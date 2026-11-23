@@ -57,7 +57,15 @@ bool TestXMemAndRuntime(const std::filesystem::path& bin_dir) {
     using AllocFn = void* (WINAPI*)(std::size_t, std::uint64_t);
     using FreeFn = void (WINAPI*)(void*, std::uint64_t);
     using VAllocFn = void* (WINAPI*)(void*, std::size_t, DWORD, DWORD, std::uint64_t);
-    using VQueryFn = std::size_t (WINAPI*)(const void*, PMEMORY_BASIC_INFORMATION, std::size_t);
+    // Test XMemVirtualQuery (3 params, 64-byte struct) + XMemGetWorkingSetStatistics (120-byte struct)
+    struct XMemQInfo {
+        MEMORY_BASIC_INFORMATION mbi;
+        std::uint32_t xbox_flags;
+        std::uint32_t mem_type;
+        std::uint64_t reserved;
+    };
+    static_assert(sizeof(XMemQInfo) == 64);
+    using VQueryFn = BOOL (WINAPI*)(HANDLE, const void*, XMemQInfo*);
 
     auto pAlloc = reinterpret_cast<AllocFn>(GetProcAddress(xmem, "XMemAlloc"));
     auto pFree = reinterpret_cast<FreeFn>(GetProcAddress(xmem, "XMemFree"));
@@ -74,8 +82,9 @@ bool TestXMemAndRuntime(const std::filesystem::path& bin_dir) {
     pFree(block, 0);
 
     void* vmem = pVAlloc ? pVAlloc(nullptr, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0) : nullptr;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!vmem || !pVQuery || pVQuery(vmem, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize < 65536) {
+    XMemQInfo qinfo{};
+    if (!vmem || !pVQuery || !pVQuery(GetCurrentProcess(), vmem, &qinfo) ||
+        qinfo.mbi.RegionSize < 65536 || (qinfo.xbox_flags & 0x3u) != 0x3u) {
         std::fprintf(stderr, "[FAIL] XMemVirtualAlloc/XMemVirtualQuery roundtrip failed\n");
         if (vmem) VirtualFree(vmem, 0, MEM_RELEASE);
         FreeLibrary(xmem);
@@ -233,6 +242,50 @@ int main() {
         ok = false;
     } else {
         std::printf("[PASS] xsx_launcher --inspect negative test returned exit=%d\n", bad_rc);
+    }
+
+    // Verify PKT-02 alias DLLs exist and run xsx_xmem_test_target under --run-controlled
+    if (!std::filesystem::exists(bin_dir / L"xsx_bvh.dll", ec) ||
+        !std::filesystem::exists(bin_dir / L"xsx_ffx.dll", ec)) {
+        std::fprintf(stderr, "[FAIL] Missing short-named alias DLLs xsx_bvh.dll / xsx_ffx.dll in bin/\n");
+        ok = false;
+    } else {
+        std::printf("[PASS] Middleware alias DLLs xsx_bvh.dll and xsx_ffx.dll present\n");
+    }
+
+    const std::filesystem::path xmem_target = bin_dir / L"xsx_xmem_test_target.exe";
+    if (std::filesystem::exists(xmem_target, ec)) {
+        const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
+                                 xmem_target.wstring() + L"\" --timeout-ms 10000";
+        const int run_rc = RunProcessAndWait(cmd);
+        if (run_rc != 0) {
+            std::fprintf(stderr, "[FAIL] xsx_launcher --run-controlled xsx_xmem_test_target returned %d\n", run_rc);
+            ok = false;
+        } else {
+            std::printf("[PASS] xsx_launcher --run-controlled xsx_xmem_test_target exited cleanly (0)\n");
+        }
+
+        // Real colliding-DLL in-RAM override test inside build/bin/collision_test/
+        const auto col_dir = bin_dir / L"collision_test";
+        std::filesystem::create_directories(col_dir, ec);
+        const auto col_exe = col_dir / L"xsx_xmem_test_target.exe";
+        std::filesystem::copy_file(xmem_target, col_exe, std::filesystem::copy_options::overwrite_existing, ec);
+        // Place a 0-byte dummy colliding XboxBvhBuilder.dll in col_dir
+        {
+            HANDLE h = CreateFileW((col_dir / L"XboxBvhBuilder.dll").c_str(), GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        const std::wstring col_cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
+                                     col_exe.wstring() + L"\" --timeout-ms 10000";
+        const int col_rc = RunProcessAndWait(col_cmd);
+        std::filesystem::remove_all(col_dir, ec);
+        if (col_rc != 0) {
+            std::fprintf(stderr, "[FAIL] Colliding-DLL in-RAM override test returned %d\n", col_rc);
+            ok = false;
+        } else {
+            std::printf("[PASS] Colliding-DLL in-RAM import override (XboxBvhBuilder.dll -> xsx_bvh.dll) passed\n");
+        }
     }
 
     return ok ? 0 : 1;

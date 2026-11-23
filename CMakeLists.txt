@@ -11,7 +11,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 if(MSVC)
     add_compile_options(/W4 /permissive- /EHsc /utf-8)
-    add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
 endif()
 
 add_library(xsx_core SHARED
@@ -23,6 +23,7 @@ target_compile_definitions(xsx_core PRIVATE XSX_CORE_EXPORTS)
 
 add_executable(xsx_launcher
     src/loader/main.cpp
+    src/loader/live_runner.cpp
     src/loader/veh_handler.cpp
 )
 target_link_libraries(xsx_launcher PRIVATE xsx_core)
@@ -39,7 +40,10 @@ endfunction()
 
 add_xsx_shim(shim_xmem xmem src/shims/xmem/xmem.def
     src/shims/xmem/xmem_shim.cpp
+    src/shims/xmem/xmem_manager.cpp
 )
+target_link_libraries(shim_xmem PRIVATE onecore)
+
 add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_xs_shim.cpp
 )
@@ -71,7 +75,26 @@ add_xsx_shim(shim_ffx_loader amd_fidelityfx_loader_xbox src/shims/middleware/amd
     src/shims/middleware/ffx_loader_shim.cpp
 )
 
+# Short-named alias copies in bin/ for in-RAM import overrides of colliding middleware DLLs (DEC-015).
+add_custom_command(TARGET shim_xbox_bvh_builder POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:shim_xbox_bvh_builder>"
+        "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/xsx_bvh.dll"
+)
+add_custom_command(TARGET shim_ffx_loader POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:shim_ffx_loader>"
+        "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/xsx_ffx.dll"
+)
+
 enable_testing()
+
+add_executable(xsx_xmem_test_target
+    tests/xmem_unit_target.cpp
+)
+target_link_libraries(xsx_xmem_test_target PRIVATE xsx_core shim_xmem shim_xbox_bvh_builder)
+add_test(NAME xsx_xmem_unit_test COMMAND xsx_xmem_test_target)
+
 add_executable(xsx_smoke_tests
     tests/smoke_tests.cpp
 )

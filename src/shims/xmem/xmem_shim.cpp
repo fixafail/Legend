@@ -1,117 +1,92 @@
 #include "common/logger.h"
+#include "shims/xmem/xmem_manager.h"
 
 #include <windows.h>
 
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
-
-namespace {
-constexpr std::size_t kMinXboxAlignment = 64;
-}
 
 extern "C" {
 
 void* WINAPI XMemAllocDefault(std::size_t size, std::uint64_t attributes) {
-    (void)attributes;
     XSX_LOG_STUB("xmem.dll", "XMemAllocDefault");
-    const std::size_t alloc_size = size == 0 ? kMinXboxAlignment : size;
-    return _aligned_malloc(alloc_size, kMinXboxAlignment);
+    return xsx::mem::UnifiedMemoryManager::Instance().Alloc(size, attributes);
 }
 
 void* WINAPI XMemAlloc(std::size_t size, std::uint64_t attributes) {
-    (void)attributes;
     XSX_LOG_STUB("xmem.dll", "XMemAlloc");
-    const std::size_t alloc_size = size == 0 ? kMinXboxAlignment : size;
-    return _aligned_malloc(alloc_size, kMinXboxAlignment);
+    return xsx::mem::UnifiedMemoryManager::Instance().Alloc(size, attributes);
 }
 
 void WINAPI XMemFreeDefault(void* address, std::uint64_t attributes) {
-    (void)attributes;
     XSX_LOG_STUB("xmem.dll", "XMemFreeDefault");
-    if (address) {
-        _aligned_free(address);
-    }
+    xsx::mem::UnifiedMemoryManager::Instance().Free(address, attributes);
 }
 
 void WINAPI XMemFree(void* address, std::uint64_t attributes) {
-    (void)attributes;
     XSX_LOG_STUB("xmem.dll", "XMemFree");
-    if (address) {
-        _aligned_free(address);
-    }
+    xsx::mem::UnifiedMemoryManager::Instance().Free(address, attributes);
 }
 
-BOOL WINAPI XMemAllocatePhysicalPages(std::uint64_t num_pages,
-                                      std::uint64_t* page_nums,
-                                      std::uint64_t* page_attrs,
-                                      std::uint32_t alignment,
-                                      std::uint32_t page_size_flags) {
-    (void)num_pages;
-    (void)page_nums;
-    (void)page_attrs;
-    (void)alignment;
-    (void)page_size_flags;
+BOOL WINAPI XMemAllocatePhysicalPages(std::uint32_t flags,
+                                      std::uintptr_t* num_pages_inout,
+                                      std::uintptr_t* page_array_out) {
     XSX_LOG_STUB("xmem.dll", "XMemAllocatePhysicalPages");
-    return FALSE;
+    return xsx::mem::UnifiedMemoryManager::Instance().AllocatePhysicalPages(
+               flags, num_pages_inout, page_array_out)
+               ? TRUE
+               : FALSE;
 }
 
-BOOL WINAPI XMemFreePhysicalPages(std::uint64_t num_pages, const std::uint64_t* page_nums) {
-    (void)num_pages;
-    (void)page_nums;
+BOOL WINAPI XMemFreePhysicalPages(std::uintptr_t num_pages, const std::uintptr_t* page_array) {
     XSX_LOG_STUB("xmem.dll", "XMemFreePhysicalPages");
-    return FALSE;
+    return xsx::mem::UnifiedMemoryManager::Instance().FreePhysicalPages(num_pages, page_array)
+               ? TRUE
+               : FALSE;
 }
 
 void* WINAPI XMemMapPhysicalPages(void* virtual_address,
-                                  std::uint64_t num_pages,
-                                  const std::uint64_t* page_nums,
-                                  std::uint32_t protect,
-                                  std::uint64_t attributes) {
-    (void)virtual_address;
-    (void)num_pages;
-    (void)page_nums;
-    (void)protect;
-    (void)attributes;
+                                  std::uintptr_t num_pages,
+                                  const std::uintptr_t* page_array) {
     XSX_LOG_STUB("xmem.dll", "XMemMapPhysicalPages");
-    return nullptr;
+    return xsx::mem::UnifiedMemoryManager::Instance().MapPhysicalPages(
+        virtual_address, num_pages, page_array);
 }
 
-void* WINAPI XMemMapPhysicalPagesScatter(void* virtual_address,
-                                         std::uint64_t num_pages,
-                                         const std::uint64_t* page_nums,
-                                         std::uint32_t protect,
-                                         std::uint64_t attributes) {
-    (void)virtual_address;
-    (void)num_pages;
-    (void)page_nums;
-    (void)protect;
-    (void)attributes;
+BOOL WINAPI XMemMapPhysicalPagesScatter(void* const* virtual_addresses,
+                                        std::uintptr_t num_pages,
+                                        const std::uintptr_t* page_array) {
     XSX_LOG_STUB("xmem.dll", "XMemMapPhysicalPagesScatter");
-    return nullptr;
+    return xsx::mem::UnifiedMemoryManager::Instance().MapPhysicalPagesScatter(
+               virtual_addresses, num_pages, page_array)
+               ? TRUE
+               : FALSE;
 }
 
 void* WINAPI XMemVirtualAlloc(void* address,
                               std::size_t size,
-                              DWORD allocation_type,
-                              DWORD protect,
-                              std::uint64_t attributes) {
-    (void)attributes;
+                              std::uint32_t allocation_type,
+                              std::uint32_t mem_attributes,
+                              std::uint32_t protect) {
     XSX_LOG_STUB("xmem.dll", "XMemVirtualAlloc");
-    // Strip Xbox-specific high allocation flags if passed; baseline VirtualAlloc for PKT-01.
-    const DWORD win_type = allocation_type & (MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_RESET_UNDO | MEM_TOP_DOWN | MEM_LARGE_PAGES);
-    return VirtualAlloc(address, size, win_type ? win_type : (MEM_RESERVE | MEM_COMMIT), protect);
+    return xsx::mem::UnifiedMemoryManager::Instance().VirtualAllocExXbox(
+        address, size, allocation_type, mem_attributes, protect);
 }
 
-std::size_t WINAPI XMemVirtualQuery(const void* address, PMEMORY_BASIC_INFORMATION buffer, std::size_t length) {
+BOOL WINAPI XMemVirtualQuery(HANDLE process,
+                             const void* address,
+                             xsx::mem::XMemMemoryBasicInformation* info_out) {
     XSX_LOG_STUB("xmem.dll", "XMemVirtualQuery");
-    return VirtualQuery(address, buffer, length);
+    return xsx::mem::UnifiedMemoryManager::Instance().QueryVirtualMemory(process, address, info_out)
+               ? TRUE
+               : FALSE;
 }
 
-BOOL WINAPI XMemGetWorkingSetStatistics(void* stats_out) {
-    (void)stats_out;
+BOOL WINAPI XMemGetWorkingSetStatistics(std::uint32_t pool_flags,
+                                        xsx::mem::XMemWorkingSetStatistics* stats_out) {
     XSX_LOG_STUB("xmem.dll", "XMemGetWorkingSetStatistics");
-    return FALSE;
+    return xsx::mem::UnifiedMemoryManager::Instance().GetWorkingSetStatistics(pool_flags, stats_out)
+               ? TRUE
+               : FALSE;
 }
 
 BOOL WINAPI XMemIsToolsMemAvailable() {
@@ -119,16 +94,11 @@ BOOL WINAPI XMemIsToolsMemAvailable() {
     return FALSE;
 }
 
-HRESULT WINAPI XMemTransferMemory(void* dst, const void* src, std::size_t size, std::uint32_t flags) {
-    (void)flags;
+BOOL WINAPI XMemTransferMemory(std::uint32_t flags, std::size_t size_bytes) {
     XSX_LOG_STUB("xmem.dll", "XMemTransferMemory");
-    if (!dst || !src) {
-        return E_INVALIDARG;
-    }
-    if (size > 0) {
-        std::memcpy(dst, src, size);
-    }
-    return S_OK;
+    return xsx::mem::UnifiedMemoryManager::Instance().TransferMemory(flags, size_bytes)
+               ? TRUE
+               : FALSE;
 }
 
 } // extern "C"

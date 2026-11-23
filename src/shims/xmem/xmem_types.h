@@ -1,0 +1,75 @@
+#pragma once
+
+#include <windows.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace xsx::mem {
+
+enum class PageSizeKind : std::uint8_t {
+    Page4KB = 0,
+    Page64KB = 1,
+    Page4MB = 2,
+    Reserved = 3,
+};
+
+union XAllocAttributes {
+    std::uint64_t raw = 0;
+    struct {
+        std::uint64_t object_type : 14;
+        std::uint64_t page_size : 2;
+        std::uint64_t allocator_id : 8;
+        std::uint64_t alignment_log2 : 5;
+        std::uint64_t memory_type : 4;
+        std::uint64_t reserved : 31;
+    } fields;
+
+    [[nodiscard]] PageSizeKind GetPageSizeKind() const noexcept {
+        return static_cast<PageSizeKind>(fields.page_size & 0x3u);
+    }
+
+    [[nodiscard]] std::size_t GetEffectiveAlignment() const noexcept {
+        std::size_t align = 64;
+        if (fields.alignment_log2 > 6 && fields.alignment_log2 < 28) {
+            align = std::size_t{1} << fields.alignment_log2;
+        }
+        switch (GetPageSizeKind()) {
+            case PageSizeKind::Page64KB:
+                if (align < 65536) align = 65536;
+                break;
+            case PageSizeKind::Page4MB:
+                if (align < (4u * 1024u * 1024u)) align = 4u * 1024u * 1024u;
+                break;
+            case PageSizeKind::Page4KB:
+            case PageSizeKind::Reserved:
+                break;
+        }
+        return align;
+    }
+};
+
+struct XMemMemoryBasicInformation {
+    MEMORY_BASIC_INFORMATION mbi{};
+    std::uint32_t xbox_flags = 0;   // offset +0x30: bits 0x3 checked by XboxBvhBuilder
+    std::uint32_t memory_type = 0;  // offset +0x34
+    std::uint64_t reserved = 0;     // offset +0x38
+};
+static_assert(sizeof(XMemMemoryBasicInformation) == 64, "XMemMemoryBasicInformation must be 64 bytes");
+static_assert(offsetof(XMemMemoryBasicInformation, xbox_flags) == 0x30, "xbox_flags must sit at +0x30");
+
+struct XMemWorkingSetStatistics {
+    std::uint64_t total_budget_bytes = 0;      // +0x00
+    std::uint64_t current_used_bytes = 0;      // +0x08
+    std::uint64_t available_limit_bytes = 0;   // +0x10
+    std::uint64_t reserved_offset_bytes = 0;   // +0x18
+    std::uint64_t extra[11]{};                 // +0x20 .. +0x77 (total 120 bytes)
+};
+static_assert(sizeof(XMemWorkingSetStatistics) == 120, "XMemWorkingSetStatistics must be 120 bytes");
+
+constexpr std::size_t kPageSize64K = 65536;
+constexpr std::size_t kPageSize4M = 4u * 1024u * 1024u;
+constexpr std::uint64_t kTitleMemoryBudgetBytes = 14495514624ULL; // 13.5 GiB (Series X retail)
+constexpr std::uint64_t kToolsMemoryBudgetBytes = 1073741824ULL;  // 1.0 GiB
+
+} // namespace xsx::mem
