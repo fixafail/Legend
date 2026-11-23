@@ -1,0 +1,239 @@
+#include "common/logger.h"
+#include "common/pe_inspect.h"
+
+#include <windows.h>
+#include <unknwn.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::filesystem::path GetBinDir() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return std::filesystem::path(std::wstring(buf, len)).parent_path();
+}
+
+bool CheckDllExports(const std::filesystem::path& bin_dir,
+                     const wchar_t* dll_name,
+                     const std::vector<const char*>& names,
+                     const std::vector<std::uint16_t>& ordinals = {}) {
+    const auto full = bin_dir / dll_name;
+    HMODULE mod = LoadLibraryW(full.c_str());
+    if (!mod) {
+        std::fprintf(stderr, "[FAIL] Could not load %ls (err=%lu)\n", dll_name, GetLastError());
+        return false;
+    }
+
+    bool ok = true;
+    for (const char* name : names) {
+        if (!GetProcAddress(mod, name)) {
+            std::fprintf(stderr, "[FAIL] %ls missing export: %s\n", dll_name, name);
+            ok = false;
+        }
+    }
+    for (std::uint16_t ord : ordinals) {
+        if (!GetProcAddress(mod, reinterpret_cast<LPCSTR>(static_cast<ULONG_PTR>(ord)))) {
+            std::fprintf(stderr, "[FAIL] %ls missing ordinal: #%u\n", dll_name, ord);
+            ok = false;
+        }
+    }
+    FreeLibrary(mod);
+    if (ok) {
+        std::printf("[PASS] %ls (%zu named, %zu ordinal checks)\n",
+                    dll_name, names.size(), ordinals.size());
+    }
+    return ok;
+}
+
+bool TestXMemAndRuntime(const std::filesystem::path& bin_dir) {
+    HMODULE xmem = LoadLibraryW((bin_dir / L"xmem.dll").c_str());
+    if (!xmem) return false;
+    using AllocFn = void* (WINAPI*)(std::size_t, std::uint64_t);
+    using FreeFn = void (WINAPI*)(void*, std::uint64_t);
+    using VAllocFn = void* (WINAPI*)(void*, std::size_t, DWORD, DWORD, std::uint64_t);
+    using VQueryFn = std::size_t (WINAPI*)(const void*, PMEMORY_BASIC_INFORMATION, std::size_t);
+
+    auto pAlloc = reinterpret_cast<AllocFn>(GetProcAddress(xmem, "XMemAlloc"));
+    auto pFree = reinterpret_cast<FreeFn>(GetProcAddress(xmem, "XMemFree"));
+    auto pVAlloc = reinterpret_cast<VAllocFn>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    auto pVQuery = reinterpret_cast<VQueryFn>(GetProcAddress(xmem, "XMemVirtualQuery"));
+
+    void* block = pAlloc ? pAlloc(4096, 0) : nullptr;
+    if (!block || (reinterpret_cast<std::uintptr_t>(block) % 64) != 0) {
+        std::fprintf(stderr, "[FAIL] XMemAlloc did not return 64-byte aligned block\n");
+        FreeLibrary(xmem);
+        return false;
+    }
+    std::memset(block, 0xA5, 4096);
+    pFree(block, 0);
+
+    void* vmem = pVAlloc ? pVAlloc(nullptr, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0) : nullptr;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!vmem || !pVQuery || pVQuery(vmem, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize < 65536) {
+        std::fprintf(stderr, "[FAIL] XMemVirtualAlloc/XMemVirtualQuery roundtrip failed\n");
+        if (vmem) VirtualFree(vmem, 0, MEM_RELEASE);
+        FreeLibrary(xmem);
+        return false;
+    }
+    VirtualFree(vmem, 0, MEM_RELEASE);
+    FreeLibrary(xmem);
+
+    HMODULE xgr = LoadLibraryW((bin_dir / L"xgameruntime.dll").c_str());
+    if (!xgr) return false;
+    using DevTypeFn = std::uint32_t (WINAPI*)();
+    using ConsoleIdFn = HRESULT (WINAPI*)(std::size_t, char*, std::size_t*);
+    auto pDev = reinterpret_cast<DevTypeFn>(GetProcAddress(xgr, "XSystemGetDeviceType"));
+    auto pCid = reinterpret_cast<ConsoleIdFn>(GetProcAddress(xgr, "XSystemGetConsoleId"));
+    char cid[64]{};
+    std::size_t used = 0;
+    if (!pDev || pDev() != 4 || !pCid || FAILED(pCid(sizeof(cid), cid, &used)) || used == 0) {
+        std::fprintf(stderr, "[FAIL] xgameruntime functional baseline check failed\n");
+        FreeLibrary(xgr);
+        return false;
+    }
+    FreeLibrary(xgr);
+
+    HMODULE d3d12xs = LoadLibraryW((bin_dir / L"d3d12_xs.dll").c_str());
+    if (!d3d12xs) return false;
+    struct RootSigDesc11 {
+        UINT NumParameters;
+        const void* pParameters;
+        UINT NumStaticSamplers;
+        const void* pStaticSamplers;
+        UINT Flags;
+    };
+    struct VersionedRootSigDesc {
+        UINT Version;
+        RootSigDesc11 Desc_1_1;
+    };
+    using SerFn = HRESULT (WINAPI*)(const void*, void**, void**);
+    auto pSer = reinterpret_cast<SerFn>(GetProcAddress(d3d12xs, "D3D12SerializeVersionedRootSignature"));
+    VersionedRootSigDesc rs{};
+    rs.Version = 2; // D3D_ROOT_SIGNATURE_VERSION_1_1
+    IUnknown* blob = nullptr;
+    IUnknown* err_blob = nullptr;
+    const HRESULT hr_ser = pSer ? pSer(&rs, reinterpret_cast<void**>(&blob), reinterpret_cast<void**>(&err_blob)) : E_FAIL;
+    if (err_blob) err_blob->Release();
+    if (blob) blob->Release();
+    FreeLibrary(d3d12xs);
+    if (FAILED(hr_ser) || !blob) {
+        std::fprintf(stderr, "[FAIL] d3d12_xs D3D12SerializeVersionedRootSignature forwarding failed (hr=0x%08lX)\n", hr_ser);
+        return false;
+    }
+
+    std::printf("[PASS] XMem, xgameruntime & d3d12_xs functional checks\n");
+    return true;
+}
+
+int RunProcessAndWait(const std::wstring& cmdline) {
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring mutable_cmd = cmdline;
+    if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, 60000);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+}
+
+} // namespace
+
+int main() {
+    const auto bin_dir = GetBinDir();
+    xsx::SetLogConsoleEnabled(false);
+
+    bool ok = true;
+    ok &= CheckDllExports(bin_dir, L"xmem.dll", {
+        "XMemAlloc", "XMemAllocDefault", "XMemAllocatePhysicalPages", "XMemFree",
+        "XMemFreeDefault", "XMemFreePhysicalPages", "XMemGetWorkingSetStatistics",
+        "XMemIsToolsMemAvailable", "XMemMapPhysicalPages", "XMemMapPhysicalPagesScatter",
+        "XMemTransferMemory", "XMemVirtualAlloc", "XMemVirtualQuery"
+    });
+    ok &= CheckDllExports(bin_dir, L"d3d12_xs.dll", {
+        "D3D12ConfigureVirtualMemoryX", "D3D12CreateRootSignatureDeserializer",
+        "D3D12SerializeVersionedRootSignature", "D3D12XboxCreateDevice"
+    });
+    ok &= CheckDllExports(bin_dir, L"xg_xs.dll", {"XGCreateTextureComputer", "XGSuggestSwizzleMode"});
+    ok &= CheckDllExports(bin_dir, L"XCRDAPI.dll", {"DStorageGetFactory"});
+    ok &= CheckDllExports(bin_dir, L"GameInput.dll", {"GameInputCreate"}, {1});
+    ok &= CheckDllExports(bin_dir, L"chad.dll", {
+        "XDspActivate", "XDspConnectWithMaximumStreamLimit", "XDspDeactivate",
+        "XDspDisconnect", "XDspSubmitCommand"
+    });
+    ok &= CheckDllExports(bin_dir, L"xapu.dll", {
+        "XApuConnect", "XApuDequeueResult", "XApuDisconnect",
+        "XApuEnqueueCommand", "XApuGetResultCount"
+    });
+    ok &= CheckDllExports(bin_dir, L"AcpHal.dll", {
+        "AcpHalAllocateShapeContexts", "AcpHalCreate", "AcpHalReleaseShapeContexts",
+        "ApuAlloc", "ApuCreateHeap", "ApuFree", "ApuIsVirtualAddressValid",
+        "ApuMapApuAddress", "ApuMapVirtualAddress"
+    });
+    ok &= CheckDllExports(bin_dir, L"xgameruntime.dll", {
+        "XGameRuntimeInitialize", "XGameRuntimeUninitialize", "XSystemGetConsoleId",
+        "XSystemGetDeviceType", "XGameUiShowPlayerProfileCardAsync", "XGameUiShowTextEntryAsync",
+        "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync",
+        "XNetworkingQuerySecurityInformationForUrlAsync",
+        "XStoreAcquireLicenseForDurablesAsync", "XStoreAcquireLicenseForPackageAsync",
+        "XStoreGetUserCollectionsIdAsync", "XStoreGetUserPurchaseIdAsync",
+        "XStoreQueryAssociatedProductsAsync", "XStoreQueryConsumableBalanceRemainingAsync",
+        "XStoreQueryEntitledProductsAsync", "XStoreQueryGameLicenseAsync",
+        "XStoreReportConsumableFulfillmentAsync", "XStoreShowProductPageUIAsync",
+        "XStoreShowPurchaseUIAsync", "XStoreShowRedeemTokenUIAsync",
+        "XUserGetTokenAndSignatureAsync", "XUserResolvePrivilegeWithUiAsync"
+    });
+    ok &= CheckDllExports(bin_dir, L"XboxBvhBuilder.dll", {
+        "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z",
+        "??1XboxBvhBuilder@@QEAA@XZ",
+        "?BuildRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@IPEBUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC@@@Z",
+        "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z",
+        "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z",
+        "?CpuValidateResultX@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z",
+        "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z",
+        "?RehydrateRaytracingAccelerationStructureBatchedX@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        "?RehydrateRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJPEAUID3D12Device11@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+        "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z",
+        "?ValidateRehydrateAccelerationStructureBuildDesc@XboxBvhBuilder@@QEAAJPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z"
+    }, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+    ok &= CheckDllExports(bin_dir, L"amd_fidelityfx_loader_xbox.dll", {
+        "ffxConfigure", "ffxCreateContext", "ffxDestroyContext", "ffxDispatch", "ffxQuery"
+    }, {1, 2, 3, 4, 5});
+
+    ok &= TestXMemAndRuntime(bin_dir);
+
+    const std::filesystem::path launcher = bin_dir / L"xsx_launcher.exe";
+    const std::filesystem::path target = LR"(i:\1-gta6xbox\GTA6\game_scarlett_master.exe)";
+    std::error_code ec;
+    if (std::filesystem::exists(target, ec)) {
+        const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --inspect \"" + target.wstring() + L"\"";
+        const int rc = RunProcessAndWait(cmd);
+        if (rc != 0) {
+            std::fprintf(stderr, "[FAIL] xsx_launcher --inspect returned %d\n", rc);
+            ok = false;
+        } else {
+            std::printf("[PASS] xsx_launcher --inspect resolved 100%% of game_scarlett_master.exe imports\n");
+        }
+    }
+
+    const int bad_rc = RunProcessAndWait(L"\"" + launcher.wstring() + L"\" --inspect \"nonexistent_dummy.exe\"");
+    if (bad_rc == 0) {
+        std::fprintf(stderr, "[FAIL] xsx_launcher --inspect unexpectedly succeeded on nonexistent file\n");
+        ok = false;
+    } else {
+        std::printf("[PASS] xsx_launcher --inspect negative test returned exit=%d\n", bad_rc);
+    }
+
+    return ok ? 0 : 1;
+}

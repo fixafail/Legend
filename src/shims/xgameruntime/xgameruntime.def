@@ -1,0 +1,24 @@
+LIBRARY "xgameruntime.dll"
+EXPORTS
+    XGameRuntimeInitialize
+    XGameRuntimeUninitialize
+    XSystemGetConsoleId
+    XSystemGetDeviceType
+    XGameUiShowPlayerProfileCardAsync
+    XGameUiShowTextEntryAsync
+    XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync
+    XNetworkingQuerySecurityInformationForUrlAsync
+    XStoreAcquireLicenseForDurablesAsync
+    XStoreAcquireLicenseForPackageAsync
+    XStoreGetUserCollectionsIdAsync
+    XStoreGetUserPurchaseIdAsync
+    XStoreQueryAssociatedProductsAsync
+    XStoreQueryConsumableBalanceRemainingAsync
+    XStoreQueryEntitledProductsAsync
+    XStoreQueryGameLicenseAsync
+    XStoreReportConsumableFulfillmentAsync
+    XStoreShowProductPageUIAsync
+    XStoreShowPurchaseUIAsync
+    XStoreShowRedeemTokenUIAsync
+    XUserGetTokenAndSignatureAsync
+    XUserResolvePrivilegeWithUiAsync
