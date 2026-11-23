@@ -36,6 +36,7 @@ Desktop.ini
 *.log
 *.tmp
 *.dmp
+logs/
 
 # Emulator-specific large or proprietary assets
 roms/
