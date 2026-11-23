@@ -1,0 +1,48 @@
+# Build outputs
+build/
+out/
+bin/
+obj/
+target/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.lib
+*.exp
+
+# IDE / Editor state
+.vs/
+.idea/
+*.suo
+*.user
+
+# Scripting / Tooling caches
+__pycache__/
+.venv/
+venv/
+node_modules/
+
+# OS / Logs / Crash artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
+*.tmp
+*.dmp
+
+# Emulator-specific large or proprietary assets
+roms/
+games/
+dumps/
+firmware/
+keys/
+*.iso
+*.xiso
+*.xvd
