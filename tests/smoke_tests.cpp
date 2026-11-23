@@ -190,6 +190,8 @@ int main() {
         "ApuMapApuAddress", "ApuMapVirtualAddress"
     });
     ok &= CheckDllExports(bin_dir, L"xgameruntime.dll", {
+        "DllCanUnloadNow", "InitializeApiImpl", "InitializeApiImplEx", "InitializeApiImplEx2",
+        "QueryApiImpl", "UninitializeApiImpl", "XErrorReport", "XsxEnsureGameRuntimeLinked",
         "XGameRuntimeInitialize", "XGameRuntimeUninitialize", "XSystemGetConsoleId",
         "XSystemGetDeviceType", "XGameUiShowPlayerProfileCardAsync", "XGameUiShowTextEntryAsync",
         "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync",
@@ -201,6 +203,11 @@ int main() {
         "XStoreReportConsumableFulfillmentAsync", "XStoreShowProductPageUIAsync",
         "XStoreShowPurchaseUIAsync", "XStoreShowRedeemTokenUIAsync",
         "XUserGetTokenAndSignatureAsync", "XUserResolvePrivilegeWithUiAsync"
+    });
+    ok &= CheckDllExports(bin_dir, L"libHttpClient.GDK.dll", {
+        "HCInitialize", "HCCleanupAsync", "HCHttpCallCreate", "HCHttpCallCloseHandle",
+        "HCHttpCallPerformAsync", "HCHttpCallResponseGetStatusCode",
+        "HCHttpCallResponseGetNetworkErrorCode"
     });
     ok &= CheckDllExports(bin_dir, L"XboxBvhBuilder.dll", {
         "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z",
@@ -244,13 +251,29 @@ int main() {
         std::printf("[PASS] xsx_launcher --inspect negative test returned exit=%d\n", bad_rc);
     }
 
-    // Verify PKT-02 alias DLLs exist and run xsx_xmem_test_target under --run-controlled
+    // Verify PKT-02 & PKT-03 alias DLLs exist and run unit targets under --run-controlled
     if (!std::filesystem::exists(bin_dir / L"xsx_bvh.dll", ec) ||
-        !std::filesystem::exists(bin_dir / L"xsx_ffx.dll", ec)) {
-        std::fprintf(stderr, "[FAIL] Missing short-named alias DLLs xsx_bvh.dll / xsx_ffx.dll in bin/\n");
+        !std::filesystem::exists(bin_dir / L"xsx_ffx.dll", ec) ||
+        !std::filesystem::exists(bin_dir / L"xsx_http.dll", ec) ||
+        !std::filesystem::exists(bin_dir / L"xsx_whp.dll", ec) ||
+        !std::filesystem::exists(bin_dir / L"xsx_ws.dll", ec)) {
+        std::fprintf(stderr, "[FAIL] Missing short-named alias DLLs in bin/\n");
         ok = false;
     } else {
-        std::printf("[PASS] Middleware alias DLLs xsx_bvh.dll and xsx_ffx.dll present\n");
+        std::printf("[PASS] Middleware & network guard DLLs (xsx_bvh, xsx_ffx, xsx_http, xsx_whp, xsx_ws) present\n");
+    }
+
+    const std::filesystem::path xgr_target = bin_dir / L"xsx_xgr_test_target.exe";
+    if (std::filesystem::exists(xgr_target, ec)) {
+        const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
+                                 xgr_target.wstring() + L"\" --timeout-ms 15000";
+        const int run_rc = RunProcessAndWait(cmd);
+        if (run_rc != 0) {
+            std::fprintf(stderr, "[FAIL] xsx_launcher --run-controlled xsx_xgr_test_target returned %d\n", run_rc);
+            ok = false;
+        } else {
+            std::printf("[PASS] xsx_launcher --run-controlled xsx_xgr_test_target (live network guards) passed (0)\n");
+        }
     }
 
     const std::filesystem::path xmem_target = bin_dir / L"xsx_xmem_test_target.exe";

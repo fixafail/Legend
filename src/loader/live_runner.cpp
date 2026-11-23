@@ -106,7 +106,7 @@ bool PatchChildStringInRam(HANDLE proc, std::uintptr_t addr, const std::string& 
     return ok && written == len;
 }
 
-void ApplyInRamImportOverrides(HANDLE proc, const std::filesystem::path& game_dir) {
+void ApplyInRamImportOverrides(HANDLE proc, const std::filesystem::path& game_dir, const std::filesystem::path& bin_dir) {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (!ntdll) return;
     auto pNtQuery = reinterpret_cast<NtQueryInformationProcessFn>(
@@ -151,10 +151,14 @@ void ApplyInRamImportOverrides(HANDLE proc, const std::filesystem::path& game_di
     struct OverrideRule {
         const char* orig_lower;
         const char* alias_name;
+        bool always_override;
     };
     constexpr OverrideRule kRules[] = {
-        {"xboxbvhbuilder.dll", "xsx_bvh.dll"},
-        {"amd_fidelityfx_loader_xbox.dll", "xsx_ffx.dll"},
+        {"xboxbvhbuilder.dll",             "xsx_bvh.dll",  false},
+        {"amd_fidelityfx_loader_xbox.dll", "xsx_ffx.dll",  false},
+        {"libhttpclient.gdk.dll",          "xsx_http.dll", true},
+        {"winhttp.dll",                    "xsx_whp.dll",  true},
+        {"ws2_32.dll",                     "xsx_ws.dll",   true},
     };
 
     const std::uintptr_t imp_va = image_base + imp_dir.VirtualAddress;
@@ -176,7 +180,9 @@ void ApplyInRamImportOverrides(HANDLE proc, const std::filesystem::path& game_di
         for (const auto& rule : kRules) {
             if (lower == rule.orig_lower) {
                 std::error_code ec;
-                if (std::filesystem::exists(game_dir / dll_name, ec)) {
+                const bool has_alias = std::filesystem::exists(bin_dir / rule.alias_name, ec);
+                const bool need_override = rule.always_override || std::filesystem::exists(game_dir / dll_name, ec);
+                if (has_alias && need_override && std::strlen(rule.alias_name) <= dll_name.size()) {
                     if (PatchChildStringInRam(proc, name_va, rule.alias_name)) {
                         XSX_LOG_INFO("LIVE", std::string("In-RAM import override: ") + dll_name + " -> " + rule.alias_name);
                     } else {
@@ -240,7 +246,7 @@ int RunControlled(const std::filesystem::path& exe_path, std::uint32_t timeout_m
         return 2;
     }
 
-    ApplyInRamImportOverrides(pi.hProcess, exe_path.parent_path());
+    ApplyInRamImportOverrides(pi.hProcess, exe_path.parent_path(), bin_dir);
     ResumeThread(pi.hThread);
 
     const auto start_time = std::chrono::steady_clock::now();

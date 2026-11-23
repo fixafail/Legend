@@ -1,146 +1,166 @@
+#include "shims/xgameruntime/providers.h"
 #include "common/logger.h"
 
 #include <windows.h>
 
 #include <cstdint>
-#include <cstring>
 
 extern "C" {
 
+// Offizielle dynamische Einstiegspunkte von xgameruntime.dll (durch xgameruntime.lib im Spiel geladen)
+HRESULT WINAPI DllCanUnloadNow() {
+    return xsx::xgr::IsSandboxRuntimeInitialized() ? S_FALSE : S_OK;
+}
+
+HRESULT WINAPI InitializeApiImplEx2(std::uint64_t api_version,
+                                    std::uint64_t min_version,
+                                    std::uint64_t options,
+                                    void* extra) {
+    return xsx::xgr::InitializeSandboxRuntime(api_version, min_version, options, extra);
+}
+
+HRESULT WINAPI InitializeApiImplEx(std::uint64_t api_version,
+                                   std::uint64_t min_version,
+                                   std::uint64_t options) {
+    return InitializeApiImplEx2(api_version, min_version, options, nullptr);
+}
+
+HRESULT WINAPI InitializeApiImpl(std::uint64_t api_version, std::uint64_t min_version) {
+    return InitializeApiImplEx2(api_version, min_version, 0, nullptr);
+}
+
+HRESULT WINAPI QueryApiImpl(const GUID* provider_guid, REFIID iid, void** api_out) {
+    return xsx::xgr::QuerySandboxApiImpl(provider_guid, iid, api_out);
+}
+
+void WINAPI UninitializeApiImpl() {
+    xsx::xgr::UninitializeSandboxRuntime();
+}
+
+bool WINAPI XErrorReport(HRESULT hr, const char* message) {
+    XSX_LOG_WARN("XErrorReport", message ? message : "<null>");
+    (void)hr;
+    return false;
+}
+
+// Preload-Anker fuer xmem.dll (DEC-016)
+void WINAPI XsxEnsureGameRuntimeLinked() {
+    // Bewusst leichtgewichtig: Das Linken gegen dieses Symbol erzwingt das Vorladen
+    // dieser xgameruntime.dll in PEB->Ldr vor dem ersten LoadLibraryExW(..., 0x800).
+}
+
+// Direkte benannte C-Exporte (abwaertskompatibel zu PKT-01)
 HRESULT WINAPI XGameRuntimeInitialize() {
-    XSX_LOG_STUB("xgameruntime.dll", "XGameRuntimeInitialize");
-    return S_OK;
+    return InitializeApiImpl(0x633600002712ULL, 0x65F400001EDDULL);
 }
 
 void WINAPI XGameRuntimeUninitialize() {
-    XSX_LOG_STUB("xgameruntime.dll", "XGameRuntimeUninitialize");
+    UninitializeApiImpl();
 }
 
 HRESULT WINAPI XSystemGetConsoleId(std::size_t id_size, char* id_out, std::size_t* used_out) {
-    XSX_LOG_STUB("xgameruntime.dll", "XSystemGetConsoleId");
-    constexpr const char kFakeConsoleId[] = "00000000.00000000.00000000.00000000";
-    constexpr std::size_t kNeeded = sizeof(kFakeConsoleId);
-    if (used_out) {
-        *used_out = kNeeded;
-    }
-    if (!id_out || id_size < kNeeded) {
-        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-    }
-    std::memcpy(id_out, kFakeConsoleId, kNeeded);
-    return S_OK;
+    return xsx::xgr::SandboxGetConsoleId(id_size, id_out, used_out);
 }
 
 std::uint32_t WINAPI XSystemGetDeviceType() {
-    XSX_LOG_STUB("xgameruntime.dll", "XSystemGetDeviceType");
-    return 4; // XSystemDeviceType::XboxScarlettAnaconda
+    return xsx::xgr::SandboxGetDeviceType();
 }
 
-HRESULT WINAPI XGameUiShowPlayerProfileCardAsync(void* async, void* user, std::uint64_t target_xuid) {
-    (void)async; (void)user; (void)target_xuid;
-    XSX_LOG_STUB("xgameruntime.dll", "XGameUiShowPlayerProfileCardAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XGameUiShowPlayerProfileCardAsync(void* async, void* /*user*/, std::uint64_t /*target_xuid*/) {
+    return xsx::xgr::SandboxCompleteAsyncSimple(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async), S_OK);
 }
 
-HRESULT WINAPI XGameUiShowTextEntryAsync(void* async, const char* title, const char* desc, const char* def_text, std::uint32_t scope, std::uint32_t max_chars) {
-    (void)async; (void)title; (void)desc; (void)def_text; (void)scope; (void)max_chars;
-    XSX_LOG_STUB("xgameruntime.dll", "XGameUiShowTextEntryAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XGameUiShowTextEntryAsync(void* async, const char* /*title*/, const char* /*desc*/, const char* /*def_text*/, std::uint32_t /*scope*/, std::uint32_t /*max_chars*/) {
+    return xsx::xgr::SandboxCompleteAsyncSimple(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async), S_OK);
 }
 
 HRESULT WINAPI XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync(void* async) {
-    (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync");
-    return E_NOTIMPL;
+    return xsx::xgr::SandboxNetworkingQueryLocalUdpPortAsync(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async));
 }
 
 HRESULT WINAPI XNetworkingQuerySecurityInformationForUrlAsync(void* async, const char* url) {
-    (void)async; (void)url;
-    XSX_LOG_STUB("xgameruntime.dll", "XNetworkingQuerySecurityInformationForUrlAsync");
-    return E_NOTIMPL;
+    return xsx::xgr::SandboxNetworkingQuerySecurityForUrlAsync(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async), url);
 }
 
-HRESULT WINAPI XStoreAcquireLicenseForDurablesAsync(void* ctx, const char* store_id, void* async) {
-    (void)ctx; (void)store_id; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreAcquireLicenseForDurablesAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreAcquireLicenseForDurablesAsync(void* /*ctx*/, const char* /*store_id*/, void* async) {
+    return xsx::xgr::SandboxCompleteAsyncSimple(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async), S_OK);
 }
 
-HRESULT WINAPI XStoreAcquireLicenseForPackageAsync(void* ctx, const char* pkg_id, void* async) {
-    (void)ctx; (void)pkg_id; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreAcquireLicenseForPackageAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreAcquireLicenseForPackageAsync(void* /*ctx*/, const char* /*pkg_id*/, void* async) {
+    return xsx::xgr::SandboxCompleteAsyncSimple(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async), S_OK);
 }
 
-HRESULT WINAPI XStoreGetUserCollectionsIdAsync(void* ctx, const char* service_ticket, const char* publisher_id, void* async) {
-    (void)ctx; (void)service_ticket; (void)publisher_id; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreGetUserCollectionsIdAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreGetUserCollectionsIdAsync(void* /*ctx*/, const char* /*service_ticket*/, const char* /*publisher_id*/, void* async) {
+    return xsx::xgr::SandboxCompleteAsyncSimple(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async), E_NOTIMPL);
 }
 
-HRESULT WINAPI XStoreGetUserPurchaseIdAsync(void* ctx, const char* service_ticket, const char* publisher_id, void* async) {
-    (void)ctx; (void)service_ticket; (void)publisher_id; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreGetUserPurchaseIdAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreGetUserPurchaseIdAsync(void* /*ctx*/, const char* /*service_ticket*/, const char* /*publisher_id*/, void* async) {
+    return xsx::xgr::SandboxCompleteAsyncSimple(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async), E_NOTIMPL);
 }
 
-HRESULT WINAPI XStoreQueryAssociatedProductsAsync(void* ctx, std::uint32_t kinds, void* async) {
-    (void)ctx; (void)kinds; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreQueryAssociatedProductsAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreQueryAssociatedProductsAsync(void* /*ctx*/, std::uint32_t /*kinds*/, void* async) {
+    return xsx::xgr::SandboxCompleteAsyncSimple(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async), S_OK);
 }
 
-HRESULT WINAPI XStoreQueryConsumableBalanceRemainingAsync(void* ctx, const char* store_id, void* async) {
-    (void)ctx; (void)store_id; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreQueryConsumableBalanceRemainingAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreQueryConsumableBalanceRemainingAsync(void* /*ctx*/, const char* /*store_id*/, void* async) {
+    return xsx::xgr::SandboxCompleteAsyncSimple(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async), S_OK);
 }
 
-HRESULT WINAPI XStoreQueryEntitledProductsAsync(void* ctx, std::uint32_t kinds, void* async) {
-    (void)ctx; (void)kinds; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreQueryEntitledProductsAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreQueryEntitledProductsAsync(void* /*ctx*/, std::uint32_t /*kinds*/, void* async) {
+    return xsx::xgr::SandboxCompleteAsyncSimple(
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async), S_OK);
 }
 
 HRESULT WINAPI XStoreQueryGameLicenseAsync(void* ctx, void* async) {
-    (void)ctx; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreQueryGameLicenseAsync");
-    return E_NOTIMPL;
+    return xsx::xgr::SandboxStoreQueryGameLicenseAsync(
+        reinterpret_cast<xsx::xgr::XStoreContextHandle>(ctx),
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async));
 }
 
-HRESULT WINAPI XStoreReportConsumableFulfillmentAsync(void* ctx, const char* store_id, std::uint32_t qty, GUID tracking_id, void* async) {
-    (void)ctx; (void)store_id; (void)qty; (void)tracking_id; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreReportConsumableFulfillmentAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreReportConsumableFulfillmentAsync(void* /*ctx*/, const char* /*store_id*/, std::uint32_t /*qty*/, GUID /*tracking_id*/, void* async) {
+    return async ? S_OK : E_INVALIDARG;
 }
 
-HRESULT WINAPI XStoreShowProductPageUIAsync(void* ctx, const char* store_id, void* async) {
-    (void)ctx; (void)store_id; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreShowProductPageUIAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreShowProductPageUIAsync(void* /*ctx*/, const char* /*store_id*/, void* async) {
+    return async ? E_NOTIMPL : E_INVALIDARG;
 }
 
-HRESULT WINAPI XStoreShowPurchaseUIAsync(void* ctx, const char* store_id, const char* name, const char* price, void* async) {
-    (void)ctx; (void)store_id; (void)name; (void)price; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreShowPurchaseUIAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreShowPurchaseUIAsync(void* /*ctx*/, const char* /*store_id*/, const char* /*name*/, const char* /*price*/, void* async) {
+    return async ? E_NOTIMPL : E_INVALIDARG;
 }
 
-HRESULT WINAPI XStoreShowRedeemTokenUIAsync(void* ctx, const char* token, const char** allowed_ids, std::size_t count, BOOL allow_ui, void* async) {
-    (void)ctx; (void)token; (void)allowed_ids; (void)count; (void)allow_ui; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XStoreShowRedeemTokenUIAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XStoreShowRedeemTokenUIAsync(void* /*ctx*/, const char* /*token*/, const char** /*allowed_ids*/, std::size_t /*count*/, BOOL /*allow_ui*/, void* async) {
+    return async ? E_NOTIMPL : E_INVALIDARG;
 }
 
-HRESULT WINAPI XUserGetTokenAndSignatureAsync(void* user, std::uint32_t options, const char* method, const char* url, std::size_t hdr_cnt, const void* hdrs, std::size_t body_sz, const void* body, void* async) {
-    (void)user; (void)options; (void)method; (void)url; (void)hdr_cnt; (void)hdrs; (void)body_sz; (void)body; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XUserGetTokenAndSignatureAsync");
-    return E_NOTIMPL;
+HRESULT WINAPI XUserGetTokenAndSignatureAsync(void* user,
+                                             std::uint32_t options,
+                                             const char* method,
+                                             const char* url,
+                                             std::size_t hdr_cnt,
+                                             const void* hdrs,
+                                             std::size_t body_sz,
+                                             const void* body,
+                                             void* async) {
+    return xsx::xgr::SandboxUserGetTokenAndSignatureAsync(
+        reinterpret_cast<xsx::xgr::XUserHandle>(user), options, method, url, hdr_cnt, hdrs, body_sz, body,
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async));
 }
 
 HRESULT WINAPI XUserResolvePrivilegeWithUiAsync(void* user, std::uint32_t options, std::uint32_t priv, void* async) {
-    (void)user; (void)options; (void)priv; (void)async;
-    XSX_LOG_STUB("xgameruntime.dll", "XUserResolvePrivilegeWithUiAsync");
-    return E_NOTIMPL;
+    return xsx::xgr::SandboxUserResolvePrivilegeWithUiAsync(
+        reinterpret_cast<xsx::xgr::XUserHandle>(user), options, priv,
+        reinterpret_cast<xsx::xgr::XAsyncBlock*>(async));
 }
 
 } // extern "C"

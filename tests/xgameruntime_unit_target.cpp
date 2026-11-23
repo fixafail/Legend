@@ -1,0 +1,442 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <winhttp.h>
+
+#include "shims/xgameruntime/xgr_types.h"
+#include "common/logger.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+extern "C" {
+void* WINAPI XMemAllocDefault(std::size_t size, std::uint64_t attributes);
+void WINAPI XMemFreeDefault(void* address, std::uint64_t attributes);
+
+HRESULT __cdecl HCInitialize(void* args);
+void __cdecl HCCleanup();
+HRESULT __cdecl HCHttpCallCreate(void** call_out);
+HRESULT __cdecl HCHttpCallCloseHandle(void* call);
+HRESULT __cdecl HCHttpCallRequestSetUrl(void* call, const char* method, const char* url);
+HRESULT __cdecl HCHttpCallPerformAsync(void* call, xsx::xgr::XAsyncBlock* async);
+HRESULT __cdecl HCHttpCallResponseGetStatusCode(void* call, std::uint32_t* code_out);
+HRESULT __cdecl HCHttpCallResponseGetNetworkErrorCode(void* call, HRESULT* err_out, std::uint32_t* plat_out);
+}
+
+namespace {
+
+constexpr GUID MakeGuid(std::uint32_t d1, std::uint16_t d2, std::uint16_t d3,
+                        std::uint8_t b0, std::uint8_t b1, std::uint8_t b2, std::uint8_t b3,
+                        std::uint8_t b4, std::uint8_t b5, std::uint8_t b6, std::uint8_t b7) {
+    return GUID{d1, d2, d3, {b0, b1, b2, b3, b4, b5, b6, b7}};
+}
+
+std::filesystem::path GetBinDir() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return std::filesystem::path(std::wstring(buf, n)).parent_path();
+}
+
+template <typename Fn>
+Fn Slot(void* obj, std::size_t byte_offset) {
+    auto** vt = *reinterpret_cast<void***>(obj);
+    return reinterpret_cast<Fn>(vt[byte_offset / sizeof(void*)]);
+}
+
+std::atomic<int> g_manual_callbacks{0};
+void CALLBACK OnAsyncComplete(xsx::xgr::XAsyncBlock* async) {
+    if (async && async->context) {
+        auto* flag = static_cast<std::atomic<int>*>(async->context);
+        flag->fetch_add(1, std::memory_order_acq_rel);
+    }
+    g_manual_callbacks.fetch_add(1, std::memory_order_acq_rel);
+}
+
+bool Check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s\n", msg);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+int main() {
+    xsx::SetLogConsoleEnabled(false);
+    const auto bin_dir = GetBinDir();
+    const auto test_saves = bin_dir / L"test_saves_xgr";
+    std::error_code ec;
+    std::filesystem::remove_all(test_saves, ec);
+    SetEnvironmentVariableW(L"XSX_SAVE_ROOT", test_saves.c_str());
+
+    // Anchor xmem.dll in IAT so xgameruntime.dll is preloaded before LOAD_LIBRARY_SEARCH_SYSTEM32
+    void* anchor_mem = XMemAllocDefault(64, 0);
+    if (!Check(anchor_mem != nullptr, "XMemAllocDefault preload anchor failed")) return 1;
+    XMemFreeDefault(anchor_mem, 0);
+
+    // 1. Test LOAD_LIBRARY_SEARCH_SYSTEM32 returns OUR build/bin/xgameruntime.dll!
+    HMODULE h_xgr = LoadLibraryExW(L"xgameruntime.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!Check(h_xgr != nullptr, "LoadLibraryExW(xgameruntime.dll, 0x800) failed")) return 1;
+    wchar_t mod_path[MAX_PATH]{};
+    GetModuleFileNameW(h_xgr, mod_path, MAX_PATH);
+    const std::filesystem::path loaded_path(mod_path);
+    if (!Check(loaded_path.parent_path() == bin_dir, "LOAD_LIBRARY_SEARCH_SYSTEM32 loaded System32 instead of sandbox xgameruntime.dll")) {
+        std::fprintf(stderr, "  loaded: %ls\n  expected dir: %ls\n", mod_path, bin_dir.c_str());
+        return 1;
+    }
+    std::printf("[PASS] LOAD_LIBRARY_SEARCH_SYSTEM32 resolved sandbox xgameruntime.dll\n");
+
+    using InitEx2Fn = HRESULT(WINAPI*)(std::uint64_t, std::uint64_t, std::uint64_t, void*);
+    using UninitFn  = void(WINAPI*)();
+    using QueryFn   = HRESULT(WINAPI*)(const GUID*, REFIID, void**);
+    auto pInitEx2 = reinterpret_cast<InitEx2Fn>(GetProcAddress(h_xgr, "InitializeApiImplEx2"));
+    auto pUninit  = reinterpret_cast<UninitFn>(GetProcAddress(h_xgr, "UninitializeApiImpl"));
+    auto pQuery   = reinterpret_cast<QueryFn>(GetProcAddress(h_xgr, "QueryApiImpl"));
+    if (!Check(pInitEx2 && pUninit && pQuery, "Missing InitializeApiImplEx2/UninitializeApiImpl/QueryApiImpl")) return 1;
+
+    // 2. InitializeApiImplEx2 with exact tokens from game_scarlett_master.exe
+    if (!Check(SUCCEEDED(pInitEx2(0x633600002712ULL, 0x65F400001EDDULL, 2, nullptr)), "InitializeApiImplEx2 failed")) return 1;
+
+    // Query all 20 known Provider GUIDs used by game_scarlett_master.exe + companion DLLs
+    constexpr GUID kAllProviders[] = {
+        MakeGuid(0x073B7DCB,0x1FCF,0x4030,0x94,0xBE,0xE3,0xC9,0xEB,0x62,0x34,0x28), // Async/TaskQueue
+        MakeGuid(0x01ACD177,0x91F9,0x4763,0xA3,0x8E,0xCC,0xBB,0x55,0xCE,0x32,0xE0), // XUser
+        MakeGuid(0x0DD112AC,0x7C24,0x448C,0xB9,0x2B,0x39,0x60,0xFB,0x5B,0xD3,0x0C), // XStore
+        MakeGuid(0x704C3F58,0xE629,0x4CC2,0xB1,0x97,0x30,0x51,0x1B,0x99,0x6F,0xE2), // XGameSave
+        MakeGuid(0xAF406016,0xE850,0x4AA8,0xA8,0x8D,0x2F,0x3D,0xCB,0x9D,0xAC,0x7E), // XPackage
+        MakeGuid(0xE349BD1A,0xFC20,0x4E40,0xB9,0x9C,0x41,0x78,0xCC,0x6B,0x40,0x9F), // XSystem
+        MakeGuid(0xB884675D,0xB738,0x4A9C,0x81,0x5D,0x9A,0x9A,0x1E,0x0C,0x6C,0x9B), // XAnalytics
+        MakeGuid(0x973A344E,0x24BF,0x4D0F,0x84,0x57,0x56,0xC5,0x34,0x89,0x2B,0x29), // XGameTitle
+        MakeGuid(0x8836FE87,0xEDB9,0x4FE3,0x8D,0xAD,0x05,0xF0,0xD2,0xCD,0x5B,0x40), // XThread
+        MakeGuid(0x8CA467F7,0x22E8,0x4096,0x84,0x56,0xBB,0x8A,0xA1,0x3F,0x79,0xD8), // XError
+        MakeGuid(0x37E56907,0x2F10,0x41E8,0xB7,0x2F,0x36,0xED,0xB1,0x85,0x33,0x1A), // XNetworking
+        MakeGuid(0xDFCD4649,0x4FF8,0x4043,0xBA,0x07,0x35,0xD6,0x07,0xDF,0x98,0xB0), // XGameUi
+        MakeGuid(0x3E241977,0x6237,0x41E9,0x85,0x59,0x10,0x2C,0x2D,0x99,0x83,0xF1), // XAccessibility
+        MakeGuid(0x1B339674,0x328D,0x4283,0xA2,0x00,0x31,0x71,0xF1,0x8D,0x36,0x39), // XGameApp
+        MakeGuid(0xA4F1AEE2,0x4BF1,0x4485,0xB0,0x08,0xA7,0xC2,0x6D,0x52,0xAC,0x27), // XAppCapture1
+        MakeGuid(0x186D5592,0xA72D,0x45FB,0x95,0x60,0x11,0xAE,0xD0,0xE6,0x64,0x7A), // XAppCapture2
+        MakeGuid(0x03F0FE74,0xFDD9,0x4E5C,0xB6,0x30,0xF9,0x33,0x9C,0x47,0xAC,0xC5), // XDisplay
+        MakeGuid(0xF4FAF4D4,0x2D04,0x4FCE,0xB3,0xE0,0x47,0x4A,0x71,0x3A,0x3E,0x84), // GameEnv
+        MakeGuid(0xBBFBDCC7,0xBFE7,0x409B,0xA5,0xCA,0xED,0xF0,0x54,0x96,0x0B,0x4D), // XGameEvent
+        MakeGuid(0x0A2192AA,0xB2D5,0x4D58,0x83,0xBE,0x38,0x3B,0x6D,0x80,0x79,0x9E), // XGameStreaming
+        MakeGuid(0x0651AAE2,0x4012,0x4077,0xBF,0x84,0x8B,0x90,0x97,0x09,0x0E,0x2C), // XGameInvite
+    };
+    for (const auto& pg : kAllProviders) {
+        void* obj = nullptr;
+        if (!Check(SUCCEEDED(pQuery(&pg, pg, &obj)) && obj != nullptr, "QueryApiImpl failed for provider")) return 1;
+        Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj); // Release
+    }
+    std::printf("[PASS] QueryApiImpl succeeded across all %zu providers\n", std::size(kAllProviders));
+
+    // 3. XTaskQueue (Manual + ThreadPool) & XAsync test
+    void* tq_obj = nullptr;
+    pQuery(&kAllProviders[0], kAllProviders[0], &tq_obj);
+    xsx::xgr::XTaskQueueHandle manual_q = nullptr;
+    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XTaskQueueDispatchMode, xsx::xgr::XTaskQueueDispatchMode, xsx::xgr::XTaskQueueHandle*)>(tq_obj, 0x60)(
+            tq_obj, xsx::xgr::XTaskQueueDispatchMode::Manual, xsx::xgr::XTaskQueueDispatchMode::Manual, &manual_q)),
+            "XTaskQueueCreate failed")) return 1;
+
+    std::atomic<int> work_ran{0};
+    xsx::xgr::XAsyncBlock ab{};
+    ab.queue = manual_q;
+    ab.context = &work_ran;
+    ab.callback = &OnAsyncComplete;
+    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, xsx::xgr::XAsyncWork)>(tq_obj, 0x30)(
+            tq_obj, &ab, [](xsx::xgr::XAsyncBlock* a) -> HRESULT {
+                static_cast<std::atomic<int>*>(a->context)->fetch_add(10, std::memory_order_acq_rel);
+                return S_OK;
+            })), "XAsyncRun failed")) return 1;
+
+    // Pump manual Work then Completion
+    if (!Check(Slot<bool(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, xsx::xgr::XTaskQueuePort, std::uint32_t)>(tq_obj, 0x80)(
+            tq_obj, manual_q, xsx::xgr::XTaskQueuePort::Work, 100), "Manual Work dispatch failed")) return 1;
+    if (!Check(Slot<bool(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, xsx::xgr::XTaskQueuePort, std::uint32_t)>(tq_obj, 0x80)(
+            tq_obj, manual_q, xsx::xgr::XTaskQueuePort::Completion, 100), "Manual Completion dispatch failed")) return 1;
+    if (!Check(work_ran.load() == 11, "Manual XAsyncRun + completion callback count mismatch")) return 1;
+
+    // AUD-03 regression: real Win32 RegisterWaiter + SetEvent + UnregisterWaiter
+    {
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        std::atomic<int> waiter_hits{0};
+        xsx::xgr::XTaskQueueRegistrationToken wtok{};
+        const HRESULT hr_wait = Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, xsx::xgr::XTaskQueuePort,
+                                                      HANDLE, void*, xsx::xgr::XTaskQueueCallback,
+                                                      xsx::xgr::XTaskQueueRegistrationToken*)>(tq_obj, 0xB8)(
+            tq_obj, manual_q, xsx::xgr::XTaskQueuePort::Work, ev, &waiter_hits,
+            [](void* ctx, bool canceled) {
+                if (!canceled && ctx) {
+                    static_cast<std::atomic<int>*>(ctx)->fetch_add(1, std::memory_order_acq_rel);
+                }
+            },
+            &wtok);
+        if (!Check(SUCCEEDED(hr_wait) && wtok.token != 0, "RegisterWaiter failed")) {
+            if (ev) CloseHandle(ev);
+            return 1;
+        }
+        SetEvent(ev);
+        if (!Check(Slot<bool(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, xsx::xgr::XTaskQueuePort, std::uint32_t)>(tq_obj, 0x80)(
+                tq_obj, manual_q, xsx::xgr::XTaskQueuePort::Work, 500), "RegisterWaiter dispatch timed out")) {
+            CloseHandle(ev);
+            return 1;
+        }
+        if (!Check(waiter_hits.load() == 1, "RegisterWaiter callback did not run")) {
+            CloseHandle(ev);
+            return 1;
+        }
+        Slot<void(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, xsx::xgr::XTaskQueueRegistrationToken)>(tq_obj, 0xA8)(
+            tq_obj, manual_q, wtok);
+        CloseHandle(ev);
+    }
+
+    Slot<void(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle)>(tq_obj, 0x88)(tq_obj, manual_q);
+    Slot<ULONG(WINAPI*)(void*)>(tq_obj, 0x10)(tq_obj);
+    std::printf("[PASS] XTaskQueue Manual, RegisterWaiter & XAsyncRun passed\n");
+
+    // 4. XSystem / XAnalytics / XGameTitle checks
+    {
+        void* sys_obj = nullptr;
+        pQuery(&kAllProviders[5], kAllProviders[5], &sys_obj);
+        char cid[64]{};
+        std::size_t used = 0;
+        const HRESULT hr_small = Slot<HRESULT(WINAPI*)(void*, std::size_t, char*, std::size_t*)>(sys_obj, 0x28)(sys_obj, 16, cid, &used);
+        const HRESULT hr_ok    = Slot<HRESULT(WINAPI*)(void*, std::size_t, char*, std::size_t*)>(sys_obj, 0x28)(sys_obj, sizeof(cid), cid, &used);
+        if (!Check(hr_small == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && SUCCEEDED(hr_ok) && used == 45,
+                   "XSystemGetConsoleId 45-byte contract failed")) return 1;
+        Slot<ULONG(WINAPI*)(void*)>(sys_obj, 0x10)(sys_obj);
+
+        void* an_obj = nullptr;
+        pQuery(&kAllProviders[6], kAllProviders[6], &an_obj);
+        xsx::xgr::XSystemAnalyticsInfo ainfo{};
+        Slot<xsx::xgr::XSystemAnalyticsInfo*(WINAPI*)(void*, xsx::xgr::XSystemAnalyticsInfo*)>(an_obj, 0x18)(an_obj, &ainfo);
+        if (!Check(std::strcmp(ainfo.family, "Xbox.Scarlett") == 0 && std::strcmp(ainfo.form, "Xbox Series X") == 0,
+                   "XSystemGetAnalyticsInfo mismatch")) return 1;
+        Slot<ULONG(WINAPI*)(void*)>(an_obj, 0x10)(an_obj);
+
+        void* tid_obj = nullptr;
+        pQuery(&kAllProviders[7], kAllProviders[7], &tid_obj);
+        std::uint32_t title_id = 0;
+        Slot<HRESULT(WINAPI*)(void*, std::uint32_t*)>(tid_obj, 0x18)(tid_obj, &title_id);
+        if (!Check(title_id == 0x7952987Au, "XGameGetXboxTitleId != 0x7952987A")) return 1;
+        Slot<ULONG(WINAPI*)(void*)>(tid_obj, 0x10)(tid_obj);
+    }
+
+    // 5. XUser & XStore checks
+    xsx::xgr::XUserHandle user_h = nullptr;
+    {
+        void* usr_obj = nullptr;
+        pQuery(&kAllProviders[1], kAllProviders[1], &usr_obj);
+        xsx::xgr::XAsyncBlock uab{};
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, std::uint32_t, xsx::xgr::XAsyncBlock*)>(usr_obj, 0x38)(usr_obj, 1, &uab)),
+                   "XUserAddAsync failed")) return 1;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, xsx::xgr::XUserHandle*)>(usr_obj, 0x40)(usr_obj, &uab, &user_h)) && user_h != nullptr,
+                   "XUserAddResult failed")) return 1;
+        char gtag[32]{};
+        std::size_t gused = 0;
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XUserHandle, std::uint32_t, std::size_t, char*, std::size_t*)>(usr_obj, 0x78)(
+            usr_obj, user_h, 0, sizeof(gtag), gtag, &gused);
+        if (!Check(std::strcmp(gtag, "PlayerOne") == 0, "XUserGetGamertag != PlayerOne")) return 1;
+
+        xsx::xgr::XAsyncBlock tab{};
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XUserHandle, std::uint32_t, const char*, const char*, std::size_t, const void*, std::size_t, const void*, xsx::xgr::XAsyncBlock*)>(
+            usr_obj, 0xB8)(usr_obj, user_h, 0, "GET", "https://auth.xboxlive.com/", 0, nullptr, 0, nullptr, &tab);
+        std::size_t tsz = 0;
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, std::size_t*)>(usr_obj, 0xC0)(usr_obj, &tab, &tsz);
+        std::vector<std::uint8_t> tbuf(tsz);
+        xsx::xgr::XUserGetTokenAndSignatureData* tdata = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, std::size_t, void*, xsx::xgr::XUserGetTokenAndSignatureData**, std::size_t*)>(
+            usr_obj, 0xC8)(usr_obj, &tab, tbuf.size(), tbuf.data(), &tdata, &tsz);
+        if (!Check(tdata && tdata->token && std::strncmp(tdata->token, "XBL3.0", 6) == 0, "Offline XBL token check failed")) return 1;
+
+        void* st_obj = nullptr;
+        pQuery(&kAllProviders[2], kAllProviders[2], &st_obj);
+        xsx::xgr::XStoreContextHandle sctx = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XUserHandle, xsx::xgr::XStoreContextHandle*)>(st_obj, 0x18)(st_obj, user_h, &sctx);
+        xsx::xgr::XAsyncBlock lab{};
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XStoreContextHandle, xsx::xgr::XAsyncBlock*)>(st_obj, 0xE0)(st_obj, sctx, &lab);
+        xsx::xgr::XStoreGameLicense slic{};
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, xsx::xgr::XStoreGameLicense*)>(st_obj, 0xE8)(st_obj, &lab, &slic);
+        if (!Check(slic.isActive && !slic.isTrial && std::strcmp(slic.skuStoreId, "9NL3WWNZLZZN") == 0,
+                   "XStoreGameLicense check failed")) return 1;
+        Slot<void(WINAPI*)(void*, xsx::xgr::XStoreContextHandle)>(st_obj, 0x20)(st_obj, sctx);
+        Slot<ULONG(WINAPI*)(void*)>(st_obj, 0x10)(st_obj);
+
+        Slot<void(WINAPI*)(void*, xsx::xgr::XUserHandle)>(usr_obj, 0x20)(usr_obj, user_h);
+        Slot<ULONG(WINAPI*)(void*)>(usr_obj, 0x10)(usr_obj);
+    }
+    std::printf("[PASS] XSystem, XUser, and XStore checks passed\n");
+
+    // 6. XGameSave disk persistence + quota + path-traversal rejection
+    {
+        void* gs_obj = nullptr;
+        pQuery(&kAllProviders[3], kAllProviders[3], &gs_obj);
+        xsx::xgr::XGameSaveProviderHandle gsp = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XUserHandle, const char*, bool, xsx::xgr::XGameSaveProviderHandle*)>(gs_obj, 0x18)(
+                gs_obj, nullptr, "scid", false, &gsp)) && gsp != nullptr, "XGameSaveInitializeProvider failed")) return 1;
+
+        std::int64_t quota0 = 0;
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle, std::int64_t*)>(gs_obj, 0x38)(gs_obj, gsp, &quota0);
+        if (!Check(quota0 == xsx::xgr::kGameSaveQuotaBytes, "Initial XGameSave quota != 2048 MB")) return 1;
+
+        // Security check: path traversal & Win32 reserved device/trailing dot names must be rejected!
+        xsx::xgr::XGameSaveContainerHandle bad_cont = nullptr;
+        const HRESULT hr_trav = Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle, const char*, xsx::xgr::XGameSaveContainerHandle*)>(gs_obj, 0x80)(
+            gs_obj, gsp, "..\\escape", &bad_cont);
+        if (!Check(FAILED(hr_trav) && bad_cont == nullptr, "Path traversal container '..\\escape' was not rejected!")) return 1;
+        const HRESULT hr_dev = Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle, const char*, xsx::xgr::XGameSaveContainerHandle*)>(gs_obj, 0x80)(
+            gs_obj, gsp, "CON.sav", &bad_cont);
+        if (!Check(hr_dev == xsx::xgr::kErrGameSaveInvalidContainerName && bad_cont == nullptr, "Reserved device stem 'CON.sav' was not rejected!")) return 1;
+        const HRESULT hr_dot = Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle, const char*, xsx::xgr::XGameSaveContainerHandle*)>(gs_obj, 0x80)(
+            gs_obj, gsp, "slot1.", &bad_cont);
+        if (!Check(hr_dot == xsx::xgr::kErrGameSaveInvalidContainerName && bad_cont == nullptr, "Trailing dot container 'slot1.' was not rejected!")) return 1;
+
+        // Create container, write 2 blobs via SubmitUpdateAsync, close everything, reopen and read back!
+        xsx::xgr::XGameSaveContainerHandle cont = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle, const char*, xsx::xgr::XGameSaveContainerHandle*)>(gs_obj, 0x80)(
+                gs_obj, gsp, "autosave0", &cont)), "CreateContainer autosave0 failed")) return 1;
+
+        xsx::xgr::XGameSaveUpdateHandle upd = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveContainerHandle, const char*, xsx::xgr::XGameSaveUpdateHandle*)>(gs_obj, 0xB8)(
+            gs_obj, cont, "Autosave Slot", &upd);
+        const std::uint8_t blobA[5] = {1, 2, 3, 4, 5};
+        const char blobB[] = "LosSantos_XSX_Save";
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveUpdateHandle, const char*, const std::uint8_t*, std::size_t)>(gs_obj, 0xC8)(
+            gs_obj, upd, "header", blobA, sizeof(blobA));
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveUpdateHandle, const char*, const std::uint8_t*, std::size_t)>(gs_obj, 0xC8)(
+            gs_obj, upd, "payload", reinterpret_cast<const std::uint8_t*>(blobB), sizeof(blobB));
+
+        xsx::xgr::XAsyncBlock sab{};
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveUpdateHandle, xsx::xgr::XAsyncBlock*)>(gs_obj, 0xE0)(gs_obj, upd, &sab);
+        void* tq2 = nullptr;
+        pQuery(&kAllProviders[0], kAllProviders[0], &tq2);
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, bool)>(tq2, 0x18)(tq2, &sab, true);
+        Slot<ULONG(WINAPI*)(void*)>(tq2, 0x10)(tq2);
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*)>(gs_obj, 0xE8)(gs_obj, &sab)), "SubmitUpdateAsyncResult failed")) return 1;
+
+        Slot<void(WINAPI*)(void*, xsx::xgr::XGameSaveUpdateHandle)>(gs_obj, 0xC0)(gs_obj, upd);
+        Slot<void(WINAPI*)(void*, xsx::xgr::XGameSaveContainerHandle)>(gs_obj, 0x88)(gs_obj, cont);
+        Slot<void(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle)>(gs_obj, 0x30)(gs_obj, gsp);
+
+        // Reopen provider & verify persisted data on disk
+        xsx::xgr::XGameSaveProviderHandle gsp2 = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XUserHandle, const char*, bool, xsx::xgr::XGameSaveProviderHandle*)>(gs_obj, 0x18)(
+            gs_obj, nullptr, "scid", false, &gsp2);
+        std::int64_t quota1 = 0;
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle, std::int64_t*)>(gs_obj, 0x38)(gs_obj, gsp2, &quota1);
+        if (!Check(quota1 < quota0, "Quota did not decrease after writing save blobs")) return 1;
+
+        xsx::xgr::XGameSaveContainerHandle cont2 = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle, const char*, xsx::xgr::XGameSaveContainerHandle*)>(gs_obj, 0x80)(
+            gs_obj, gsp2, "autosave0", &cont2);
+        const char* bnames[2] = {"header", "payload"};
+        std::uint32_t bcnt = 2;
+        std::vector<std::uint8_t> rbuf(1024);
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveContainerHandle, const char**, std::uint32_t*, std::size_t, xsx::xgr::XGameSaveBlob*)>(gs_obj, 0xA0)(
+                gs_obj, cont2, bnames, &bcnt, rbuf.size(), reinterpret_cast<xsx::xgr::XGameSaveBlob*>(rbuf.data()))),
+                "ReadBlobData roundtrip failed")) return 1;
+        auto* out_blobs = reinterpret_cast<xsx::xgr::XGameSaveBlob*>(rbuf.data());
+        if (!Check(bcnt == 2 && out_blobs[0].info.size == sizeof(blobA) && std::memcmp(out_blobs[0].data, blobA, sizeof(blobA)) == 0 &&
+                   out_blobs[1].info.size == sizeof(blobB) && std::memcmp(out_blobs[1].data, blobB, sizeof(blobB)) == 0,
+                   "ReadBlobData payload mismatch after reopen")) return 1;
+
+        Slot<void(WINAPI*)(void*, xsx::xgr::XGameSaveContainerHandle)>(gs_obj, 0x88)(gs_obj, cont2);
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle, const char*)>(gs_obj, 0x50)(gs_obj, gsp2, "autosave0");
+        Slot<void(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle)>(gs_obj, 0x30)(gs_obj, gsp2);
+        Slot<ULONG(WINAPI*)(void*)>(gs_obj, 0x10)(gs_obj);
+    }
+    std::printf("[PASS] XGameSave 2048MB disk persistence & traversal protection passed\n");
+
+    // 7. libHttpClient Offline Guard test (always runs against our shim)
+    {
+        if (!Check(SUCCEEDED(HCInitialize(nullptr)), "HCInitialize failed")) return 1;
+        void* call = nullptr;
+        HCHttpCallCreate(&call);
+        HCHttpCallRequestSetUrl(call, "POST", "https://title.mgt.xboxlive.com/titles/7952987A");
+        xsx::xgr::XAsyncBlock hcab{};
+        if (!Check(SUCCEEDED(HCHttpCallPerformAsync(call, &hcab)), "HCHttpCallPerformAsync failed")) return 1;
+        void* tq3 = nullptr;
+        pQuery(&kAllProviders[0], kAllProviders[0], &tq3);
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, bool)>(tq3, 0x18)(tq3, &hcab, true);
+        Slot<ULONG(WINAPI*)(void*)>(tq3, 0x10)(tq3);
+        std::uint32_t sc = 999;
+        HRESULT net_hr = S_OK;
+        HCHttpCallResponseGetStatusCode(call, &sc);
+        HCHttpCallResponseGetNetworkErrorCode(call, &net_hr, nullptr);
+        if (!Check(sc == 0 && FAILED(net_hr), "libHttpClient did not return offline error")) return 1;
+        HCHttpCallCloseHandle(call);
+        HCCleanup();
+    }
+    std::printf("[PASS] libHttpClient offline guard passed\n");
+
+    // 8. When running under xsx_launcher --run-controlled, verify WinHTTP & WS2 in-RAM guards live!
+    const bool under_whp_guard = GetModuleHandleW(L"xsx_whp.dll") != nullptr;
+    const bool under_ws_guard  = GetModuleHandleW(L"xsx_ws.dll") != nullptr;
+    if (under_whp_guard) {
+        HINTERNET hs = WinHttpOpen(L"XSXTest/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+        HINTERNET hc = WinHttpConnect(hs, L"xboxlive.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+        HINTERNET hr = WinHttpOpenRequest(hc, L"GET", L"/auth", nullptr, nullptr, nullptr, 0);
+        const BOOL sent = WinHttpSendRequest(hr, nullptr, 0, nullptr, 0, 0, 0);
+        const DWORD err = GetLastError();
+        WinHttpCloseHandle(hr);
+        WinHttpCloseHandle(hc);
+        WinHttpCloseHandle(hs);
+        if (!Check(sent == FALSE && err == 12029, "WinHTTP guard did not block outbound request with 12029")) return 1;
+        std::printf("[PASS] Live WinHTTP guard blocked outbound HTTPS (err=12029)\n");
+    }
+    if (under_ws_guard) {
+        WSADATA wsa{};
+        if (!Check(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "WSAStartup via xsx_ws failed")) return 1;
+        struct addrinfo* ai = nullptr;
+        const int dns_rc = getaddrinfo("example.com", "443", nullptr, &ai);
+        if (!Check(dns_rc == WSAHOST_NOT_FOUND && ai == nullptr, "WS2 guard did not block external DNS")) return 1;
+        // AUD-03 regression: gethostbyname("") must not leak local LAN adapter IPs
+        HMODULE h_ws = GetModuleHandleW(L"xsx_ws.dll");
+        using GetHostByNameFn = struct hostent*(WSAAPI*)(const char*);
+        auto fn_ghbn = h_ws ? reinterpret_cast<GetHostByNameFn>(GetProcAddress(h_ws, "gethostbyname")) : nullptr;
+        if (!Check(fn_ghbn != nullptr && fn_ghbn("") == nullptr && WSAGetLastError() == WSAHOST_NOT_FOUND,
+                   "WS2 guard did not block gethostbyname(\"\") LAN enumeration")) return 1;
+
+        SOCKET ext_s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in ext_addr{};
+        ext_addr.sin_family = AF_INET;
+        ext_addr.sin_port = htons(53);
+        inet_pton(AF_INET, "8.8.8.8", &ext_addr.sin_addr);
+        const int conn_rc = connect(ext_s, reinterpret_cast<const sockaddr*>(&ext_addr), sizeof(ext_addr));
+        const int conn_err = WSAGetLastError();
+        closesocket(ext_s);
+        if (!Check(conn_rc == SOCKET_ERROR && conn_err == WSAECONNREFUSED, "WS2 guard did not block outbound 8.8.8.8:53")) return 1;
+
+        // Verify loopback 127.0.0.1 bind/listen/connect still works!
+        SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in lb{};
+        lb.sin_family = AF_INET;
+        inet_pton(AF_INET, "127.0.0.1", &lb.sin_addr);
+        lb.sin_port = 0;
+        if (!Check(bind(srv, reinterpret_cast<const sockaddr*>(&lb), sizeof(lb)) == 0 && listen(srv, 1) == 0,
+                   "Loopback bind/listen failed")) {
+            closesocket(srv);
+            return 1;
+        }
+        int lblen = sizeof(lb);
+        getsockname(srv, reinterpret_cast<sockaddr*>(&lb), &lblen);
+        SOCKET cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        const int lb_conn = connect(cli, reinterpret_cast<const sockaddr*>(&lb), sizeof(lb));
+        closesocket(cli);
+        closesocket(srv);
+        if (!Check(lb_conn == 0, "Loopback 127.0.0.1 connect failed under WS2 guard")) return 1;
+        std::printf("[PASS] Live WS2 guard blocked external DNS+connect while preserving 127.0.0.1 loopback\n");
+    }
+
+    pUninit();
+    FreeLibrary(h_xgr);
+    std::filesystem::remove_all(test_saves, ec);
+    SetEnvironmentVariableW(L"XSX_SAVE_ROOT", nullptr);
+    return 0;
+}

@@ -44,6 +44,7 @@ games/
 dumps/
 firmware/
 keys/
+saves/
 *.iso
 *.xiso
 *.xvd

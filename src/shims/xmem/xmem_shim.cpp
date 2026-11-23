@@ -4,6 +4,50 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <filesystem>
+
+namespace {
+
+HMODULE g_preloaded_xgr = nullptr;
+
+void PreloadSiblingGameRuntime(HMODULE self_module) {
+    if (GetModuleHandleW(L"xgameruntime.dll") != nullptr) {
+        return;
+    }
+    wchar_t mod_path[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(self_module, mod_path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path xgr_path =
+        std::filesystem::path(mod_path).parent_path() / L"xgameruntime.dll";
+    if (!std::filesystem::exists(xgr_path, ec)) {
+        return;
+    }
+    g_preloaded_xgr = LoadLibraryExW(
+        xgr_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (g_preloaded_xgr) {
+        using AnchorFn = void(WINAPI*)();
+        auto fn = reinterpret_cast<AnchorFn>(GetProcAddress(g_preloaded_xgr, "XsxEnsureGameRuntimeLinked"));
+        if (fn) fn();
+    }
+}
+
+} // namespace
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hinst);
+        PreloadSiblingGameRuntime(hinst);
+    } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+        if (g_preloaded_xgr) {
+            FreeLibrary(g_preloaded_xgr);
+            g_preloaded_xgr = nullptr;
+        }
+    }
+    return TRUE;
+}
 
 extern "C" {
 

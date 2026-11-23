@@ -67,7 +67,28 @@ add_xsx_shim(shim_acphal AcpHal src/shims/audio/acphal.def
 )
 add_xsx_shim(shim_xgameruntime xgameruntime src/shims/xgameruntime/xgameruntime.def
     src/shims/xgameruntime/xgameruntime_shim.cpp
+    src/shims/xgameruntime/task_queue.cpp
+    src/shims/xgameruntime/gamesave_provider.cpp
+    src/shims/xgameruntime/providers.cpp
 )
+
+add_xsx_shim(shim_httpclient libHttpClient.GDK src/shims/network/libHttpClient.GDK.def
+    src/shims/network/httpclient_shim.cpp
+)
+add_custom_command(TARGET shim_httpclient POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:shim_httpclient>"
+        "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/xsx_http.dll"
+)
+
+add_xsx_shim(shim_winhttp xsx_whp src/shims/network/winhttp.def
+    src/shims/network/winhttp_shim.cpp
+)
+
+add_xsx_shim(shim_ws2 xsx_ws src/shims/network/ws2_32.def
+    src/shims/network/ws2_shim.cpp
+)
+
 add_xsx_shim(shim_xbox_bvh_builder XboxBvhBuilder src/shims/middleware/XboxBvhBuilder.def
     src/shims/middleware/xbox_bvh_builder_shim.cpp
 )
@@ -94,6 +115,12 @@ add_executable(xsx_xmem_test_target
 )
 target_link_libraries(xsx_xmem_test_target PRIVATE xsx_core shim_xmem shim_xbox_bvh_builder)
 add_test(NAME xsx_xmem_unit_test COMMAND xsx_xmem_test_target)
+
+add_executable(xsx_xgr_test_target
+    tests/xgameruntime_unit_target.cpp
+)
+target_link_libraries(xsx_xgr_test_target PRIVATE xsx_core shim_xmem shim_httpclient winhttp ws2_32)
+add_test(NAME xsx_xgr_unit_test COMMAND xsx_xgr_test_target)
 
 add_executable(xsx_smoke_tests
     tests/smoke_tests.cpp

@@ -1,0 +1,1127 @@
+#include "shims/xgameruntime/providers.h"
+#include "shims/xgameruntime/gamesave_provider.h"
+#include "shims/xgameruntime/task_queue.h"
+#include "common/logger.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace xsx::xgr {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// GUID-Helfer & Fallback-COM-Basis
+// ---------------------------------------------------------------------------
+constexpr GUID MakeGuid(std::uint32_t d1, std::uint16_t d2, std::uint16_t d3,
+                        std::uint8_t b0, std::uint8_t b1, std::uint8_t b2, std::uint8_t b3,
+                        std::uint8_t b4, std::uint8_t b5, std::uint8_t b6, std::uint8_t b7) {
+    return GUID{d1, d2, d3, {b0, b1, b2, b3, b4, b5, b6, b7}};
+}
+
+bool GuidEqual(const GUID* a, const GUID& b) {
+    if (!a) return false;
+    return std::memcmp(a, &b, sizeof(GUID)) == 0;
+}
+
+std::string GuidToString(const GUID* g) {
+    if (!g) return "<null-guid>";
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf),
+                  "%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                  static_cast<unsigned long>(g->Data1), g->Data2, g->Data3,
+                  g->Data4[0], g->Data4[1], g->Data4[2], g->Data4[3],
+                  g->Data4[4], g->Data4[5], g->Data4[6], g->Data4[7]);
+    return buf;
+}
+
+// Alle 20 Provider-GUIDs (17 in game_scarlett_master.exe + 3 in XCurl / libHttpClient.GDK)
+constexpr GUID kGuidAsyncTaskQueue = MakeGuid(0x073B7DCB, 0x1FCF, 0x4030, 0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28);
+constexpr GUID kGuidXUser          = MakeGuid(0x01ACD177, 0x91F9, 0x4763, 0xA3, 0x8E, 0xCC, 0xBB, 0x55, 0xCE, 0x32, 0xE0);
+constexpr GUID kGuidXStore         = MakeGuid(0x0DD112AC, 0x7C24, 0x448C, 0xB9, 0x2B, 0x39, 0x60, 0xFB, 0x5B, 0xD3, 0x0C);
+constexpr GUID kGuidXGameSave      = MakeGuid(0x704C3F58, 0xE629, 0x4CC2, 0xB1, 0x97, 0x30, 0x51, 0x1B, 0x99, 0x6F, 0xE2);
+constexpr GUID kGuidXPackage       = MakeGuid(0xAF406016, 0xE850, 0x4AA8, 0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E);
+constexpr GUID kGuidXSystem        = MakeGuid(0xE349BD1A, 0xFC20, 0x4E40, 0xB9, 0x9C, 0x41, 0x78, 0xCC, 0x6B, 0x40, 0x9F);
+constexpr GUID kGuidXAnalytics     = MakeGuid(0xB884675D, 0xB738, 0x4A9C, 0x81, 0x5D, 0x9A, 0x9A, 0x1E, 0x0C, 0x6C, 0x9B);
+constexpr GUID kGuidXGameTitle     = MakeGuid(0x973A344E, 0x24BF, 0x4D0F, 0x84, 0x57, 0x56, 0xC5, 0x34, 0x89, 0x2B, 0x29);
+constexpr GUID kGuidXThread        = MakeGuid(0x8836FE87, 0xEDB9, 0x4FE3, 0x8D, 0xAD, 0x05, 0xF0, 0xD2, 0xCD, 0x5B, 0x40);
+constexpr GUID kGuidXError         = MakeGuid(0x8CA467F7, 0x22E8, 0x4096, 0x84, 0x56, 0xBB, 0x8A, 0xA1, 0x3F, 0x79, 0xD8);
+constexpr GUID kGuidXNetworking    = MakeGuid(0x37E56907, 0x2F10, 0x41E8, 0xB7, 0x2F, 0x36, 0xED, 0xB1, 0x85, 0x33, 0x1A);
+constexpr GUID kGuidXGameUi        = MakeGuid(0xDFCD4649, 0x4FF8, 0x4043, 0xBA, 0x07, 0x35, 0xD6, 0x07, 0xDF, 0x98, 0xB0);
+constexpr GUID kGuidXAccessibility = MakeGuid(0x3E241977, 0x6237, 0x41E9, 0x85, 0x59, 0x10, 0x2C, 0x2D, 0x99, 0x83, 0xF1);
+constexpr GUID kGuidXGameApp       = MakeGuid(0x1B339674, 0x328D, 0x4283, 0xA2, 0x00, 0x31, 0x71, 0xF1, 0x8D, 0x36, 0x39);
+constexpr GUID kGuidXAppCapture1   = MakeGuid(0xA4F1AEE2, 0x4BF1, 0x4485, 0xB0, 0x08, 0xA7, 0xC2, 0x6D, 0x52, 0xAC, 0x27);
+constexpr GUID kGuidXAppCapture2   = MakeGuid(0x186D5592, 0xA72D, 0x45FB, 0x95, 0x60, 0x11, 0xAE, 0xD0, 0xE6, 0x64, 0x7A);
+constexpr GUID kGuidXDisplay       = MakeGuid(0x03F0FE74, 0xFDD9, 0x4E5C, 0xB6, 0x30, 0xF9, 0x33, 0x9C, 0x47, 0xAC, 0xC5);
+constexpr GUID kGuidGameEnv        = MakeGuid(0xF4FAF4D4, 0x2D04, 0x4FCE, 0xB3, 0xE0, 0x47, 0x4A, 0x71, 0x3A, 0x3E, 0x84);
+constexpr GUID kGuidXGameEvent     = MakeGuid(0xBBFBDCC7, 0xBFE7, 0x409B, 0xA5, 0xCA, 0xED, 0xF0, 0x54, 0x96, 0x0B, 0x4D);
+constexpr GUID kGuidXGameStream    = MakeGuid(0x0A2192AA, 0xB2D5, 0x4D58, 0x83, 0xBE, 0x38, 0x3B, 0x6D, 0x80, 0x79, 0x9E);
+constexpr GUID kGuidXGameInvite    = MakeGuid(0x0651AAE2, 0x4012, 0x4077, 0xBF, 0x84, 0x8B, 0x90, 0x97, 0x09, 0x0E, 0x2C);
+constexpr GUID kGuidUnknown7D82    = MakeGuid(0x7D824997, 0x10DC, 0x45AB, 0x86, 0xB7, 0x27, 0x37, 0x76, 0x7C, 0x0B, 0xF1);
+constexpr GUID kGuidUnknown95FD    = MakeGuid(0x95FD18D2, 0x74DD, 0x4D7C, 0xAA, 0x1B, 0x0B, 0x51, 0x82, 0x76, 0x65, 0xD6);
+
+struct ComObjectBase {
+    const void* const* vtable = nullptr;
+    std::atomic<std::uint32_t> ref_count{1};
+    const char* debug_name = "UnknownProvider";
+};
+
+HRESULT WINAPI BaseQi(ComObjectBase* self, REFIID /*riid*/, void** ppv) {
+    if (!ppv) return E_POINTER;
+    self->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *ppv = self;
+    return S_OK;
+}
+
+ULONG WINAPI BaseAddRef(ComObjectBase* self) {
+    return self->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+ULONG WINAPI BaseRelease(ComObjectBase* self) {
+    const ULONG r = self->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (r == 0) delete self;
+    return r;
+}
+
+template <std::size_t SlotOffset>
+HRESULT WINAPI FallbackStub(ComObjectBase* self) {
+    static std::mutex log_m;
+    static std::unordered_set<std::string> logged;
+    const std::string key = std::string(self && self->debug_name ? self->debug_name : "?") +
+                            "+0x" + ([&] {
+                                char b[16]{};
+                                std::snprintf(b, sizeof(b), "%zX", SlotOffset);
+                                return std::string(b);
+                            })();
+    std::lock_guard<std::mutex> lock(log_m);
+    if (logged.insert(key).second) {
+        XSX_LOG_STUB("QueryApiImpl", key);
+    }
+    return S_OK;
+}
+
+template <std::size_t... Is>
+const void* const* BuildFallbackVtableImpl(std::index_sequence<Is...>) {
+    static const void* table[96] = {
+        reinterpret_cast<const void*>(&BaseQi),
+        reinterpret_cast<const void*>(&BaseAddRef),
+        reinterpret_cast<const void*>(&BaseRelease),
+        reinterpret_cast<const void*>(&FallbackStub<(Is + 3) * 8>)...
+    };
+    return table;
+}
+
+const void* const* GetFallbackVtable() {
+    static const void* const* tbl = BuildFallbackVtableImpl(std::make_index_sequence<93>{});
+    return tbl;
+}
+
+ComObjectBase* MakeObject(const void* const* vt, const char* name) {
+    auto* o = new ComObjectBase();
+    o->vtable = vt;
+    o->debug_name = name;
+    return o;
+}
+
+// ---------------------------------------------------------------------------
+// Globaler Offline-Zustand
+// ---------------------------------------------------------------------------
+std::mutex g_rt_mutex;
+bool g_rt_initialized = false;
+std::uint32_t g_rt_init_refs = 0;
+
+} // namespace
+
+struct XUserObject {
+    std::atomic<std::uint32_t> ref_count{1};
+    std::uint64_t xuid = 0x000901F9F8A7B6C5ULL;
+    XUserLocalId local_id{1};
+    std::string gamertag = "PlayerOne";
+};
+
+struct XStoreContextObject {
+    std::atomic<std::uint32_t> ref_count{1};
+    XUserHandle user = nullptr;
+};
+
+struct XStoreLicenseObject {
+    std::atomic<std::uint32_t> ref_count{1};
+    std::string id;
+    bool valid = true;
+};
+
+struct XPackageMountObject {
+    std::atomic<std::uint32_t> ref_count{1};
+    std::filesystem::path mount_path;
+};
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// 1. Async / TaskQueue (073B7DCB-1FCF-4030-94BE-E3C9EB623428)
+// ---------------------------------------------------------------------------
+HRESULT WINAPI VtAsyncGetStatus(void* /*self*/, XAsyncBlock* async, bool wait) {
+    return TaskQueueEngine::Instance().AsyncGetStatus(async, wait);
+}
+HRESULT WINAPI VtAsyncGetResultSize(void* /*self*/, XAsyncBlock* async, std::size_t* sz) {
+    return TaskQueueEngine::Instance().AsyncGetResultSize(async, sz);
+}
+void WINAPI VtAsyncCancel(void* /*self*/, XAsyncBlock* async) {
+    TaskQueueEngine::Instance().AsyncCancel(async);
+}
+HRESULT WINAPI VtAsyncRun(void* /*self*/, XAsyncBlock* async, XAsyncWork work) {
+    return TaskQueueEngine::Instance().AsyncRun(async, work);
+}
+HRESULT WINAPI VtAsyncGetResult(void* /*self*/, XAsyncBlock* async, const void* id, std::size_t sz, void* buf, std::size_t* used) {
+    return TaskQueueEngine::Instance().AsyncGetResult(async, id, sz, buf, used);
+}
+HRESULT WINAPI VtAsyncBeginAlloc(void* /*self*/, XAsyncBlock* async, void* ctx, const void* id, const char* idn, XAsyncProvider prov, std::size_t ctx_sz) {
+    return TaskQueueEngine::Instance().AsyncBeginAlloc(async, ctx, id, idn, prov, ctx_sz);
+}
+HRESULT WINAPI VtAsyncSchedule(void* /*self*/, XAsyncBlock* async, std::uint32_t delay_ms) {
+    return TaskQueueEngine::Instance().AsyncSchedule(async, delay_ms);
+}
+void WINAPI VtAsyncComplete(void* /*self*/, XAsyncBlock* async, HRESULT hr, std::size_t req_sz) {
+    TaskQueueEngine::Instance().AsyncComplete(async, hr, req_sz);
+}
+HRESULT WINAPI VtAsyncBegin(void* /*self*/, XAsyncBlock* async, void* ctx, const void* id, const char* idn, XAsyncProvider prov) {
+    return TaskQueueEngine::Instance().AsyncBegin(async, ctx, id, idn, prov);
+}
+HRESULT WINAPI VtTqCreate(void* /*self*/, XTaskQueueDispatchMode wm, XTaskQueueDispatchMode cm, XTaskQueueHandle* q) {
+    return TaskQueueEngine::Instance().CreateTaskQueue(wm, cm, q);
+}
+HRESULT WINAPI VtTqGetPort(void* /*self*/, XTaskQueueHandle q, XTaskQueuePort port, XTaskQueuePortHandle* pout) {
+    return TaskQueueEngine::Instance().GetPort(q, port, pout);
+}
+HRESULT WINAPI VtTqCreateComposite(void* /*self*/, XTaskQueuePortHandle wp, XTaskQueuePortHandle cp, XTaskQueueHandle* q) {
+    return TaskQueueEngine::Instance().CreateCompositeTaskQueue(wp, cp, q);
+}
+HRESULT WINAPI VtTqDupHandle(void* /*self*/, XTaskQueueHandle q, XTaskQueueHandle* dout) {
+    return TaskQueueEngine::Instance().DuplicateHandle(q, dout);
+}
+bool WINAPI VtTqDispatch(void* /*self*/, XTaskQueueHandle q, XTaskQueuePort port, std::uint32_t timeout_ms) {
+    return TaskQueueEngine::Instance().Dispatch(q, port, timeout_ms);
+}
+void WINAPI VtTqClose(void* /*self*/, XTaskQueueHandle q) {
+    TaskQueueEngine::Instance().CloseTaskQueue(q);
+}
+HRESULT WINAPI VtTqTermSimple(void* /*self*/, XTaskQueueHandle q, bool wait) {
+    return TaskQueueEngine::Instance().Terminate(q, wait, nullptr, nullptr);
+}
+HRESULT WINAPI VtTqTerm(void* /*self*/, XTaskQueueHandle q, bool wait, void* ctx, XTaskQueueTerminatedCallback cb) {
+    return TaskQueueEngine::Instance().Terminate(q, wait, ctx, cb);
+}
+HRESULT WINAPI VtTqSubmitDelayed(void* /*self*/, XTaskQueueHandle q, XTaskQueuePort port, std::uint32_t delay_ms, void* ctx, XTaskQueueCallback cb) {
+    return TaskQueueEngine::Instance().SubmitDelayedCallback(q, port, delay_ms, ctx, cb);
+}
+void WINAPI VtTqUnregWaiter(void* /*self*/, XTaskQueueHandle q, XTaskQueueRegistrationToken tok) {
+    TaskQueueEngine::Instance().UnregisterWaiter(q, tok);
+}
+HRESULT WINAPI VtTqSubmitCallback(void* /*self*/, XTaskQueueHandle q, XTaskQueuePort port, void* ctx, XTaskQueueCallback cb) {
+    return TaskQueueEngine::Instance().SubmitCallback(q, port, ctx, cb);
+}
+HRESULT WINAPI VtTqRegisterWaiter(void* /*self*/, XTaskQueueHandle q, XTaskQueuePort port, HANDLE h, void* ctx, XTaskQueueCallback cb, XTaskQueueRegistrationToken* tok) {
+    return TaskQueueEngine::Instance().RegisterWaiter(q, port, h, ctx, cb, tok);
+}
+void WINAPI VtTqUnregMonitor(void* /*self*/, XTaskQueueHandle q, XTaskQueueRegistrationToken tok) {
+    TaskQueueEngine::Instance().UnregisterMonitor(q, tok);
+}
+bool WINAPI VtTqGetProcessQueue(void* /*self*/, XTaskQueueHandle* qout) {
+    return TaskQueueEngine::Instance().GetCurrentProcessTaskQueue(qout);
+}
+void WINAPI VtTqSetProcessQueue(void* /*self*/, XTaskQueueHandle q) {
+    TaskQueueEngine::Instance().SetCurrentProcessTaskQueue(q);
+}
+
+const void* const* GetAsyncTaskQueueVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        const auto* fb = GetFallbackVtable();
+        std::memcpy(vt, fb, sizeof(vt));
+        vt[3]  = reinterpret_cast<const void*>(&VtAsyncGetStatus);      // +0x18
+        vt[4]  = reinterpret_cast<const void*>(&VtAsyncGetResultSize);  // +0x20
+        vt[5]  = reinterpret_cast<const void*>(&VtAsyncCancel);         // +0x28
+        vt[6]  = reinterpret_cast<const void*>(&VtAsyncRun);            // +0x30
+        vt[7]  = reinterpret_cast<const void*>(&VtAsyncGetResult);      // +0x38
+        vt[8]  = reinterpret_cast<const void*>(&VtAsyncBeginAlloc);     // +0x40
+        vt[9]  = reinterpret_cast<const void*>(&VtAsyncSchedule);       // +0x48
+        vt[10] = reinterpret_cast<const void*>(&VtAsyncComplete);       // +0x50
+        vt[11] = reinterpret_cast<const void*>(&VtAsyncBegin);          // +0x58
+        vt[12] = reinterpret_cast<const void*>(&VtTqCreate);            // +0x60
+        vt[13] = reinterpret_cast<const void*>(&VtTqGetPort);           // +0x68
+        vt[14] = reinterpret_cast<const void*>(&VtTqCreateComposite);   // +0x70
+        vt[15] = reinterpret_cast<const void*>(&VtTqDupHandle);         // +0x78
+        vt[16] = reinterpret_cast<const void*>(&VtTqDispatch);          // +0x80
+        vt[17] = reinterpret_cast<const void*>(&VtTqClose);             // +0x88
+        vt[18] = reinterpret_cast<const void*>(&VtTqTermSimple);        // +0x90
+        vt[19] = reinterpret_cast<const void*>(&VtTqTerm);              // +0x98
+        vt[20] = reinterpret_cast<const void*>(&VtTqSubmitDelayed);     // +0xA0
+        vt[21] = reinterpret_cast<const void*>(&VtTqUnregWaiter);       // +0xA8
+        vt[22] = reinterpret_cast<const void*>(&VtTqSubmitCallback);    // +0xB0
+        vt[23] = reinterpret_cast<const void*>(&VtTqRegisterWaiter);    // +0xB8
+        vt[24] = reinterpret_cast<const void*>(&VtTqUnregMonitor);      // +0xC0
+        vt[25] = reinterpret_cast<const void*>(&VtTqGetProcessQueue);   // +0xC8
+        vt[26] = reinterpret_cast<const void*>(&VtTqSetProcessQueue);   // +0xD0
+        built = true;
+    }
+    return vt;
+}
+
+// ---------------------------------------------------------------------------
+// 2. XUser Provider (01ACD177-91F9-4763-A38E-CCBB55CE32E0)
+// ---------------------------------------------------------------------------
+XUserObject* MakeDefaultUser() {
+    return new XUserObject();
+}
+
+HRESULT WINAPI VtUserDuplicate(void* /*self*/, XUserHandle user, XUserHandle* dup) {
+    if (!user || !dup) return E_INVALIDARG;
+    user->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *dup = user;
+    return S_OK;
+}
+void WINAPI VtUserClose(void* /*self*/, XUserHandle user) {
+    if (user && user->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete user;
+    }
+}
+std::int32_t WINAPI VtUserCompare(void* /*self*/, XUserHandle u1, XUserHandle u2) {
+    if (u1 == u2) return 0;
+    if (!u1) return -1;
+    if (!u2) return 1;
+    return (u1->local_id.value == u2->local_id.value) ? 0 : (u1->local_id.value < u2->local_id.value ? -1 : 1);
+}
+HRESULT WINAPI VtUserGetMaxUsers(void* /*self*/, std::uint32_t* max_users) {
+    if (!max_users) return E_POINTER;
+    *max_users = 4;
+    return S_OK;
+}
+HRESULT WINAPI VtUserAddAsync(void* /*self*/, std::uint32_t /*options*/, XAsyncBlock* async) {
+    if (!async) return E_INVALIDARG;
+    XUserHandle u = MakeDefaultUser();
+    return TaskQueueEngine::Instance().CompleteWithPayload(async, &VtUserAddAsync, "XUserAddAsync", S_OK, &u, sizeof(u));
+}
+HRESULT WINAPI VtUserAddResult(void* /*self*/, XAsyncBlock* async, XUserHandle* new_user) {
+    if (!new_user) return E_POINTER;
+    std::size_t used = 0;
+    return TaskQueueEngine::Instance().AsyncGetResult(async, &VtUserAddAsync, sizeof(*new_user), new_user, &used);
+}
+HRESULT WINAPI VtUserGetId(void* /*self*/, XUserHandle user, std::uint64_t* xuid_out) {
+    if (!user || !xuid_out) return E_INVALIDARG;
+    *xuid_out = user->xuid;
+    return S_OK;
+}
+HRESULT WINAPI VtUserFindById(void* /*self*/, std::uint64_t xuid, XUserHandle* user_out) {
+    if (!user_out) return E_POINTER;
+    auto* u = MakeDefaultUser();
+    u->xuid = xuid ? xuid : u->xuid;
+    *user_out = u;
+    return S_OK;
+}
+HRESULT WINAPI VtUserGetLocalId(void* /*self*/, XUserHandle user, XUserLocalId* local_id_out) {
+    if (!user || !local_id_out) return E_INVALIDARG;
+    *local_id_out = user->local_id;
+    return S_OK;
+}
+HRESULT WINAPI VtUserFindByLocalId(void* /*self*/, XUserLocalId id, XUserHandle* user_out) {
+    if (!user_out) return E_POINTER;
+    auto* u = MakeDefaultUser();
+    u->local_id = id;
+    *user_out = u;
+    return S_OK;
+}
+HRESULT WINAPI VtUserGetIsGuest(void* /*self*/, XUserHandle user, bool* is_guest) {
+    if (!user || !is_guest) return E_INVALIDARG;
+    *is_guest = false;
+    return S_OK;
+}
+HRESULT WINAPI VtUserGetState(void* /*self*/, XUserHandle user, std::uint32_t* state_out) {
+    if (!user || !state_out) return E_INVALIDARG;
+    *state_out = 0; // XUserState::SignedIn
+    return S_OK;
+}
+HRESULT WINAPI VtUserGetGamertag(void* /*self*/,
+                                 XUserHandle user,
+                                 std::uint32_t /*component*/,
+                                 std::size_t gamertag_size,
+                                 char* gamertag,
+                                 std::size_t* used_out) {
+    if (!user) return E_INVALIDARG;
+    const std::size_t needed = user->gamertag.size() + 1;
+    if (used_out) *used_out = needed;
+    if (!gamertag || gamertag_size < needed) {
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    }
+    std::memcpy(gamertag, user->gamertag.c_str(), needed);
+    return S_OK;
+}
+HRESULT WINAPI VtUserGetGamerPictureAsync(void* /*self*/, XUserHandle /*user*/, std::uint32_t /*size*/, XAsyncBlock* async) {
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &VtUserGetGamerPictureAsync, "XUserGetGamerPictureAsync", HRESULT_FROM_WIN32(ERROR_NOT_FOUND), nullptr, 0);
+}
+HRESULT WINAPI VtUserGetGamerPictureResultSize(void* /*self*/, XAsyncBlock* async, std::size_t* sz) {
+    return TaskQueueEngine::Instance().AsyncGetResultSize(async, sz);
+}
+HRESULT WINAPI VtUserGetGamerPictureResult(void* /*self*/, XAsyncBlock* async, std::size_t /*sz*/, void* /*buf*/, std::size_t* /*used*/) {
+    return TaskQueueEngine::Instance().AsyncGetResult(async, &VtUserGetGamerPictureAsync, 0, nullptr, nullptr);
+}
+HRESULT WINAPI VtUserGetAgeGroup(void* /*self*/, XUserHandle user, std::uint32_t* age_group) {
+    if (!user || !age_group) return E_INVALIDARG;
+    *age_group = 3; // XUserAgeGroup::Adult
+    return S_OK;
+}
+HRESULT WINAPI VtUserCheckPrivilege(void* /*self*/,
+                                    XUserHandle user,
+                                    std::uint32_t /*options*/,
+                                    std::uint32_t /*privilege*/,
+                                    bool* has_priv,
+                                    std::uint32_t* reason) {
+    if (!user || !has_priv) return E_INVALIDARG;
+    *has_priv = true;
+    if (reason) *reason = 0;
+    return S_OK;
+}
+HRESULT WINAPI VtUserResolvePrivAsync(void* /*self*/,
+                                      XUserHandle /*user*/,
+                                      std::uint32_t /*options*/,
+                                      std::uint32_t /*priv*/,
+                                      XAsyncBlock* async) {
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &VtUserResolvePrivAsync, "XUserResolvePrivilegeWithUiAsync", S_OK, nullptr, 0);
+}
+HRESULT WINAPI VtUserResolvePrivResult(void* /*self*/, XAsyncBlock* async) {
+    return TaskQueueEngine::Instance().AsyncGetResult(async, &VtUserResolvePrivAsync, 0, nullptr, nullptr);
+}
+
+constexpr char kOfflineTokenStr[] = "XBL3.0 x=649390992820020901;OfflineSandboxToken";
+
+HRESULT WINAPI VtUserGetTokenAndSigAsync(void* /*self*/,
+                                         XUserHandle /*user*/,
+                                         std::uint32_t /*options*/,
+                                         const char* /*method*/,
+                                         const char* url,
+                                         std::size_t /*hdr_cnt*/,
+                                         const void* /*hdrs*/,
+                                         std::size_t /*body_sz*/,
+                                         const void* /*body*/,
+                                         XAsyncBlock* async) {
+    if (!async) return E_INVALIDARG;
+    XSX_LOG_INFO("XUser", std::string("Synthesizing offline token for URL ") + (url ? url : "<none>"));
+    const std::size_t token_sz = sizeof(kOfflineTokenStr);
+    const std::size_t sig_sz = 1;
+    std::vector<std::uint8_t> payload(sizeof(XUserGetTokenAndSignatureData) + token_sz + sig_sz);
+    std::memcpy(payload.data() + sizeof(XUserGetTokenAndSignatureData), kOfflineTokenStr, token_sz);
+    payload[sizeof(XUserGetTokenAndSignatureData) + token_sz] = 0;
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &VtUserGetTokenAndSigAsync, "XUserGetTokenAndSignatureAsync", S_OK, payload.data(), payload.size());
+}
+HRESULT WINAPI VtUserGetTokenAndSigSize(void* /*self*/, XAsyncBlock* async, std::size_t* sz) {
+    return TaskQueueEngine::Instance().AsyncGetResultSize(async, sz);
+}
+HRESULT WINAPI VtUserGetTokenAndSigResult(void* /*self*/,
+                                          XAsyncBlock* async,
+                                          std::size_t buf_sz,
+                                          void* buf,
+                                          XUserGetTokenAndSignatureData** data_out,
+                                          std::size_t* used_out) {
+    std::size_t used = 0;
+    const HRESULT hr = TaskQueueEngine::Instance().AsyncGetResult(
+        async, &VtUserGetTokenAndSigAsync, buf_sz, buf, &used);
+    if (SUCCEEDED(hr) && buf) {
+        auto* hdr = reinterpret_cast<XUserGetTokenAndSignatureData*>(buf);
+        const char* tok = reinterpret_cast<const char*>(hdr + 1);
+        const char* sig = tok + sizeof(kOfflineTokenStr);
+        hdr->tokenSize = sizeof(kOfflineTokenStr);
+        hdr->signatureSize = 1;
+        hdr->token = tok;
+        hdr->signature = sig;
+        if (data_out) *data_out = hdr;
+        if (used_out) *used_out = used;
+    }
+    return hr;
+}
+HRESULT WINAPI VtUserGetTokenAndSigUtf16Async(void* /*self*/,
+                                              XUserHandle /*user*/,
+                                              std::uint32_t /*options*/,
+                                              const wchar_t* /*method*/,
+                                              const wchar_t* /*url*/,
+                                              std::size_t /*hdr_cnt*/,
+                                              const void* /*hdrs*/,
+                                              std::size_t /*body_sz*/,
+                                              const void* /*body*/,
+                                              XAsyncBlock* async) {
+    if (!async) return E_INVALIDARG;
+    constexpr wchar_t kWToken[] = L"XBL3.0 x=649390992820020901;OfflineSandboxToken";
+    const std::size_t total = sizeof(XUserGetTokenAndSignatureUtf16Data) + sizeof(kWToken) + sizeof(wchar_t);
+    std::vector<std::uint8_t> payload(total, 0);
+    std::memcpy(payload.data() + sizeof(XUserGetTokenAndSignatureUtf16Data), kWToken, sizeof(kWToken));
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &VtUserGetTokenAndSigUtf16Async, "XUserGetTokenAndSignatureUtf16Async", S_OK, payload.data(), payload.size());
+}
+HRESULT WINAPI VtUserGetTokenAndSigUtf16Size(void* /*self*/, XAsyncBlock* async, std::size_t* sz) {
+    return TaskQueueEngine::Instance().AsyncGetResultSize(async, sz);
+}
+HRESULT WINAPI VtUserGetTokenAndSigUtf16Result(void* /*self*/,
+                                               XAsyncBlock* async,
+                                               std::size_t buf_sz,
+                                               void* buf,
+                                               XUserGetTokenAndSignatureUtf16Data** data_out,
+                                               std::size_t* used_out) {
+    std::size_t used = 0;
+    const HRESULT hr = TaskQueueEngine::Instance().AsyncGetResult(
+        async, &VtUserGetTokenAndSigUtf16Async, buf_sz, buf, &used);
+    if (SUCCEEDED(hr) && buf) {
+        constexpr std::size_t kTokenCount = sizeof("XBL3.0 x=649390992820020901;OfflineSandboxToken");
+        auto* hdr = reinterpret_cast<XUserGetTokenAndSignatureUtf16Data*>(buf);
+        const auto* tok = reinterpret_cast<const wchar_t*>(hdr + 1);
+        const auto* sig = tok + kTokenCount;
+        hdr->tokenCount = kTokenCount;
+        hdr->signatureCount = 1;
+        hdr->token = tok;
+        hdr->signature = sig;
+        if (data_out) *data_out = hdr;
+        if (used_out) *used_out = used;
+    }
+    return hr;
+}
+HRESULT WINAPI VtUserRegisterChangeEvent(void* /*self*/,
+                                         XTaskQueueHandle /*q*/,
+                                         void* /*ctx*/,
+                                         void* /*cb*/,
+                                         XTaskQueueRegistrationToken* tok) {
+    static std::atomic<std::uint64_t> next_tok{100};
+    if (!tok) return E_POINTER;
+    tok->token = next_tok.fetch_add(1, std::memory_order_relaxed);
+    return S_OK;
+}
+void WINAPI VtUserUnregisterChangeEvent(void* /*self*/, XTaskQueueRegistrationToken /*tok*/, bool /*wait*/) {}
+
+const void* const* GetXUserVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3]  = reinterpret_cast<const void*>(&VtUserDuplicate);                // +0x18
+        vt[4]  = reinterpret_cast<const void*>(&VtUserClose);                    // +0x20
+        vt[5]  = reinterpret_cast<const void*>(&VtUserCompare);                  // +0x28
+        vt[6]  = reinterpret_cast<const void*>(&VtUserGetMaxUsers);              // +0x30
+        vt[7]  = reinterpret_cast<const void*>(&VtUserAddAsync);                 // +0x38
+        vt[8]  = reinterpret_cast<const void*>(&VtUserAddResult);                // +0x40
+        vt[9]  = reinterpret_cast<const void*>(&VtUserGetId);                    // +0x48
+        vt[10] = reinterpret_cast<const void*>(&VtUserFindById);                 // +0x50
+        vt[11] = reinterpret_cast<const void*>(&VtUserGetLocalId);               // +0x58
+        vt[12] = reinterpret_cast<const void*>(&VtUserFindByLocalId);            // +0x60
+        vt[13] = reinterpret_cast<const void*>(&VtUserGetIsGuest);               // +0x68
+        vt[14] = reinterpret_cast<const void*>(&VtUserGetState);                 // +0x70
+        vt[15] = reinterpret_cast<const void*>(&VtUserGetGamertag);              // +0x78
+        vt[16] = reinterpret_cast<const void*>(&VtUserGetGamerPictureAsync);     // +0x80
+        vt[17] = reinterpret_cast<const void*>(&VtUserGetGamerPictureResultSize);// +0x88
+        vt[18] = reinterpret_cast<const void*>(&VtUserGetGamerPictureResult);    // +0x90
+        vt[19] = reinterpret_cast<const void*>(&VtUserGetAgeGroup);              // +0x98
+        vt[20] = reinterpret_cast<const void*>(&VtUserCheckPrivilege);           // +0xA0
+        vt[21] = reinterpret_cast<const void*>(&VtUserResolvePrivAsync);         // +0xA8
+        vt[22] = reinterpret_cast<const void*>(&VtUserResolvePrivResult);        // +0xB0
+        vt[23] = reinterpret_cast<const void*>(&VtUserGetTokenAndSigAsync);      // +0xB8
+        vt[24] = reinterpret_cast<const void*>(&VtUserGetTokenAndSigSize);       // +0xC0
+        vt[25] = reinterpret_cast<const void*>(&VtUserGetTokenAndSigResult);     // +0xC8
+        vt[26] = reinterpret_cast<const void*>(&VtUserGetTokenAndSigUtf16Async); // +0xD0
+        vt[27] = reinterpret_cast<const void*>(&VtUserGetTokenAndSigUtf16Size);  // +0xD8
+        vt[28] = reinterpret_cast<const void*>(&VtUserGetTokenAndSigUtf16Result);// +0xE0
+        vt[33] = reinterpret_cast<const void*>(&VtUserRegisterChangeEvent);      // +0x108
+        vt[34] = reinterpret_cast<const void*>(&VtUserUnregisterChangeEvent);    // +0x110
+        built = true;
+    }
+    return vt;
+}
+
+// ---------------------------------------------------------------------------
+// 3. XStore Provider (0DD112AC-7C24-448C-B92B-3960FB5BD30C)
+// ---------------------------------------------------------------------------
+HRESULT WINAPI VtStoreCreateContext(void* /*self*/, XUserHandle user, XStoreContextHandle* ctx_out) {
+    if (!ctx_out) return E_POINTER;
+    auto* c = new XStoreContextObject();
+    c->user = user;
+    *ctx_out = c;
+    return S_OK;
+}
+void WINAPI VtStoreCloseContext(void* /*self*/, XStoreContextHandle ctx) {
+    if (ctx && ctx->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete ctx;
+    }
+}
+HRESULT WINAPI VtStoreDupContext(void* /*self*/, XStoreContextHandle ctx, XStoreContextHandle* dup_out) {
+    if (!ctx || !dup_out) return E_INVALIDARG;
+    ctx->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *dup_out = ctx;
+    return S_OK;
+}
+void WINAPI VtStoreCloseLicenseHandle(void* /*self*/, XStoreLicenseHandle lic) {
+    if (lic && lic->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete lic;
+    }
+}
+HRESULT WINAPI VtStoreAcquireLicForPkgAsync(void* /*self*/, XStoreContextHandle /*ctx*/, const char* pkg_id, XAsyncBlock* async) {
+    if (!async) return E_INVALIDARG;
+    auto* lic = new XStoreLicenseObject();
+    lic->id = pkg_id ? pkg_id : kPackageFullId;
+    lic->valid = true;
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &VtStoreAcquireLicForPkgAsync, "XStoreAcquireLicenseForPackageAsync", S_OK, &lic, sizeof(lic));
+}
+HRESULT WINAPI VtStoreAcquireLicForPkgResult(void* /*self*/, XAsyncBlock* async, XStoreLicenseHandle* lic_out) {
+    if (!lic_out) return E_POINTER;
+    std::size_t used = 0;
+    return TaskQueueEngine::Instance().AsyncGetResult(
+        async, &VtStoreAcquireLicForPkgAsync, sizeof(*lic_out), lic_out, &used);
+}
+bool WINAPI VtStoreIsLicenseValid(void* /*self*/, XStoreLicenseHandle lic) {
+    return lic ? lic->valid : false;
+}
+HRESULT WINAPI VtStoreQueryGameLicenseAsync(void* /*self*/, XStoreContextHandle /*ctx*/, XAsyncBlock* async) {
+    if (!async) return E_INVALIDARG;
+    XStoreGameLicense lic{};
+    std::snprintf(lic.skuStoreId, sizeof(lic.skuStoreId), "%s", kGameStoreId);
+    lic.isActive = true;
+    lic.isTrial = false;
+    lic.isTrialOwnedByThisUser = false;
+    lic.isDiscLicense = false;
+    lic.expirationDate = 0x7FFFFFFFLL;
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &VtStoreQueryGameLicenseAsync, "XStoreQueryGameLicenseAsync", S_OK, &lic, sizeof(lic));
+}
+HRESULT WINAPI VtStoreQueryGameLicenseResult(void* /*self*/, XAsyncBlock* async, XStoreGameLicense* lic_out) {
+    if (!lic_out) return E_POINTER;
+    std::size_t used = 0;
+    return TaskQueueEngine::Instance().AsyncGetResult(
+        async, &VtStoreQueryGameLicenseAsync, sizeof(*lic_out), lic_out, &used);
+}
+HRESULT WINAPI VtStoreQueryAddOnLicensesAsync(void* /*self*/, XStoreContextHandle /*ctx*/, XAsyncBlock* async) {
+    if (!async) return E_INVALIDARG;
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &VtStoreQueryAddOnLicensesAsync, "XStoreQueryAddOnLicensesAsync", S_OK, nullptr, 0);
+}
+HRESULT WINAPI VtStoreQueryAddOnLicensesCount(void* /*self*/, XAsyncBlock* async, std::uint32_t* count_out) {
+    const HRESULT hr = TaskQueueEngine::Instance().AsyncGetResult(
+        async, &VtStoreQueryAddOnLicensesAsync, 0, nullptr, nullptr);
+    if (count_out) *count_out = 0;
+    return hr;
+}
+HRESULT WINAPI VtStoreQueryAddOnLicensesResult(void* /*self*/, XAsyncBlock* /*async*/, std::uint32_t /*count*/, void* /*arr*/) {
+    return S_OK;
+}
+HRESULT WINAPI VtStoreGenericSimpleAsync(void* /*self*/, XStoreContextHandle /*ctx*/, void* /*a1*/, XAsyncBlock* async) {
+    if (!async) return E_INVALIDARG;
+    return TaskQueueEngine::Instance().CompleteWithPayload(async, &VtStoreGenericSimpleAsync, "XStoreSimpleAsync", S_OK, nullptr, 0);
+}
+HRESULT WINAPI VtStoreGenericAsync2(void* /*self*/, XStoreContextHandle /*ctx*/, void* /*a1*/, void* /*a2*/, XAsyncBlock* async) {
+    if (!async) return E_INVALIDARG;
+    return TaskQueueEngine::Instance().CompleteWithPayload(async, &VtStoreGenericAsync2, "XStoreSimpleAsync2", S_OK, nullptr, 0);
+}
+HRESULT WINAPI VtStoreGenericAsyncResult(void* /*self*/, XAsyncBlock* async) {
+    return TaskQueueEngine::Instance().AsyncGetResult(async, nullptr, 0, nullptr, nullptr);
+}
+
+const void* const* GetXStoreVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3]  = reinterpret_cast<const void*>(&VtStoreCreateContext);           // +0x18
+        vt[4]  = reinterpret_cast<const void*>(&VtStoreCloseContext);            // +0x20
+        vt[5]  = reinterpret_cast<const void*>(&VtStoreDupContext);              // +0x28
+        vt[19] = reinterpret_cast<const void*>(&VtStoreCloseLicenseHandle);      // +0x98
+        vt[20] = reinterpret_cast<const void*>(&VtStoreAcquireLicForPkgAsync);   // +0xA0
+        vt[21] = reinterpret_cast<const void*>(&VtStoreAcquireLicForPkgResult);  // +0xA8
+        vt[22] = reinterpret_cast<const void*>(&VtStoreIsLicenseValid);          // +0xB0
+        vt[28] = reinterpret_cast<const void*>(&VtStoreQueryGameLicenseAsync);   // +0xE0
+        vt[29] = reinterpret_cast<const void*>(&VtStoreQueryGameLicenseResult);  // +0xE8
+        vt[30] = reinterpret_cast<const void*>(&VtStoreQueryAddOnLicensesAsync); // +0xF0
+        vt[31] = reinterpret_cast<const void*>(&VtStoreQueryAddOnLicensesCount); // +0xF8
+        vt[32] = reinterpret_cast<const void*>(&VtStoreQueryAddOnLicensesResult);// +0x100
+        vt[49] = reinterpret_cast<const void*>(&VtStoreGenericSimpleAsync);      // +0x188
+        vt[50] = reinterpret_cast<const void*>(&VtStoreGenericAsyncResult);      // +0x190
+        vt[51] = reinterpret_cast<const void*>(&VtStoreGenericAsync2);           // +0x198
+        vt[52] = reinterpret_cast<const void*>(&VtStoreGenericAsyncResult);      // +0x1A0
+        built = true;
+    }
+    return vt;
+}
+
+// ---------------------------------------------------------------------------
+// 4. XPackage Provider (AF406016-E850-4AA8-A88D-2F3DCB9DAC7E)
+// ---------------------------------------------------------------------------
+HRESULT WINAPI VtPkgGetCurrentId(void* /*self*/, std::size_t buf_sz, char* buf) {
+    constexpr std::size_t needed = sizeof(kPackageFullId);
+    if (!buf || buf_sz < needed) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(buf, kPackageFullId, needed);
+    return S_OK;
+}
+bool WINAPI VtPkgIsPackagedProcess(void* /*self*/) {
+    return true;
+}
+HRESULT WINAPI VtPkgFindChunkAvail(void* /*self*/,
+                                   const char* /*pkg_id*/,
+                                   std::uint32_t /*sel_count*/,
+                                   const XPackageChunkSelector* /*sels*/,
+                                   std::uint32_t* avail_out) {
+    if (!avail_out) return E_POINTER;
+    *avail_out = 0; // XPackageChunkAvailability::Ready (Installed)
+    return S_OK;
+}
+HRESULT WINAPI VtPkgEnumerate(void* /*self*/,
+                              std::uint32_t /*kind*/,
+                              std::uint32_t /*scope*/,
+                              void* context,
+                              bool(CALLBACK* cb)(void*, const XPackageDetails*)) {
+    if (!cb) return S_OK;
+    XPackageDetails det{};
+    det.packageIdentifier = kPackageFullId;
+    det.version = XVersion{{1, 0, 2, 1}};
+    det.kind = 0;
+    det.displayName = "Americas (Offline Sandbox)";
+    det.description = "Xbox Series X Title Package";
+    det.publisher = "Rockstar Games";
+    det.storeId = kGameStoreId;
+    det.installing = false;
+    det.index = 0;
+    det.count = 1;
+    det.ageLimit = 18;
+    cb(context, &det);
+    return S_OK;
+}
+HRESULT WINAPI VtPkgMountWithUiAsync(void* /*self*/, const char* pkg_id, XAsyncBlock* async) {
+    if (!async) return E_INVALIDARG;
+    auto* m = new XPackageMountObject();
+    wchar_t exe_buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    auto base_dir = std::filesystem::path(exe_buf).parent_path();
+    if (pkg_id && std::strstr(pkg_id, "story000") != nullptr) {
+        m->mount_path = base_dir / L"pack" / L"story000";
+    } else {
+        m->mount_path = base_dir;
+    }
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &VtPkgMountWithUiAsync, "XPackageMountWithUiAsync", S_OK, &m, sizeof(m));
+}
+HRESULT WINAPI VtPkgMountWithUiResult(void* /*self*/, XAsyncBlock* async, XPackageMountHandle* out) {
+    if (!out) return E_POINTER;
+    std::size_t used = 0;
+    return TaskQueueEngine::Instance().AsyncGetResult(async, &VtPkgMountWithUiAsync, sizeof(*out), out, &used);
+}
+HRESULT WINAPI VtPkgGetMountPathSize(void* /*self*/, XPackageMountHandle m, std::size_t* sz_out) {
+    if (!m || !sz_out) return E_INVALIDARG;
+    *sz_out = m->mount_path.string().size() + 1;
+    return S_OK;
+}
+HRESULT WINAPI VtPkgGetMountPath(void* /*self*/, XPackageMountHandle m, std::size_t sz, char* buf) {
+    if (!m || !buf) return E_INVALIDARG;
+    const std::string s = m->mount_path.string();
+    if (sz < s.size() + 1) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(buf, s.c_str(), s.size() + 1);
+    return S_OK;
+}
+void WINAPI VtPkgCloseMountHandle(void* /*self*/, XPackageMountHandle m) {
+    if (m && m->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete m;
+    }
+}
+
+const void* const* GetXPackageVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3]  = reinterpret_cast<const void*>(&VtPkgGetCurrentId);       // +0x18
+        vt[4]  = reinterpret_cast<const void*>(&VtPkgIsPackagedProcess);  // +0x20
+        vt[9]  = reinterpret_cast<const void*>(&VtPkgEnumerate);          // +0x48
+        vt[12] = reinterpret_cast<const void*>(&VtPkgFindChunkAvail);     // +0x60
+        vt[24] = reinterpret_cast<const void*>(&VtPkgGetMountPathSize);   // +0xC0
+        vt[25] = reinterpret_cast<const void*>(&VtPkgGetMountPath);       // +0xC8
+        vt[26] = reinterpret_cast<const void*>(&VtPkgCloseMountHandle);   // +0xD0
+        vt[37] = reinterpret_cast<const void*>(&VtPkgMountWithUiAsync);   // +0x128
+        vt[38] = reinterpret_cast<const void*>(&VtPkgMountWithUiResult);  // +0x130
+        built = true;
+    }
+    return vt;
+}
+
+// ---------------------------------------------------------------------------
+// 5. XSystem (E349BD1A) / XAnalytics (B884675D) / XGameTitle (973A344E)
+// ---------------------------------------------------------------------------
+HRESULT WINAPI VtSysGetSandboxId(void* /*self*/, std::size_t sz, char* out, std::size_t* used) {
+    constexpr char kSandbox[] = "RETAIL";
+    if (sz < kSandboxIdRequiredSize || !out) {
+        if (used) *used = sizeof(kSandbox);
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    }
+    std::memcpy(out, kSandbox, sizeof(kSandbox));
+    if (used) *used = sizeof(kSandbox);
+    return S_OK;
+}
+HRESULT WINAPI VtSysGetDeviceId(void* /*self*/, std::size_t sz, char* out, std::size_t* used) {
+    constexpr char kDevId[] = "XSX000000000001";
+    if (sz < kDeviceIdRequiredSize || !out) {
+        if (used) *used = sizeof(kDevId);
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    }
+    std::memcpy(out, kDevId, sizeof(kDevId));
+    if (used) *used = sizeof(kDevId);
+    return S_OK;
+}
+HRESULT WINAPI VtSysGetConsoleId(void* /*self*/, std::size_t sz, char* out, std::size_t* used) {
+    return SandboxGetConsoleId(sz, out, used);
+}
+
+const void* const* GetXSystemVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3] = reinterpret_cast<const void*>(&VtSysGetSandboxId); // +0x18
+        vt[4] = reinterpret_cast<const void*>(&VtSysGetDeviceId);  // +0x20
+        vt[5] = reinterpret_cast<const void*>(&VtSysGetConsoleId); // +0x28
+        built = true;
+    }
+    return vt;
+}
+
+XSystemAnalyticsInfo* WINAPI VtAnalyticsGetInfo(void* /*self*/, XSystemAnalyticsInfo* out) {
+    if (out) {
+        std::memset(out, 0, sizeof(*out));
+        out->osVersion = XVersion{{10, 0, 26100, 9662}};
+        out->hostingOsVersion = XVersion{{10, 0, 26100, 9662}};
+        std::snprintf(out->family, sizeof(out->family), "Xbox.Scarlett");
+        std::snprintf(out->form, sizeof(out->form), "Xbox Series X");
+    }
+    return out;
+}
+
+const void* const* GetXAnalyticsVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3] = reinterpret_cast<const void*>(&VtAnalyticsGetInfo); // +0x18
+        built = true;
+    }
+    return vt;
+}
+
+HRESULT WINAPI VtGameGetXboxTitleId(void* /*self*/, std::uint32_t* title_id_out) {
+    if (!title_id_out) return E_POINTER;
+    *title_id_out = kGameTitleId;
+    return S_OK;
+}
+
+const void* const* GetXGameTitleVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3] = reinterpret_cast<const void*>(&VtGameGetXboxTitleId); // +0x18
+        built = true;
+    }
+    return vt;
+}
+
+// ---------------------------------------------------------------------------
+// 6. XThread / XError / XNetworking / XDisplay / GameEnvironment
+// ---------------------------------------------------------------------------
+bool WINAPI VtThreadIsTimeSensitive(void* /*self*/) {
+    return false;
+}
+HRESULT WINAPI VtThreadSetTimeSensitive(void* /*self*/, bool /*ts*/) {
+    return S_OK;
+}
+const void* const* GetXThreadVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3] = reinterpret_cast<const void*>(&VtThreadIsTimeSensitive);  // +0x18
+        vt[4] = reinterpret_cast<const void*>(&VtThreadSetTimeSensitive); // +0x20
+        built = true;
+    }
+    return vt;
+}
+
+bool WINAPI VtErrorReport(void* /*self*/, HRESULT hr, const char* msg) {
+    char buf[256]{};
+    std::snprintf(buf, sizeof(buf), "XErrorReport hr=0x%08lX msg=%s",
+                  static_cast<unsigned long>(hr), msg ? msg : "<null>");
+    XSX_LOG_WARN("XERROR", buf);
+    return false;
+}
+void WINAPI VtErrorSetCallback(void* /*self*/, void* /*cb*/, void* /*ctx*/) {}
+void WINAPI VtErrorSetOptions(void* /*self*/, std::uint32_t /*opt1*/, std::uint32_t /*opt2*/) {}
+const void* const* GetXErrorVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3] = reinterpret_cast<const void*>(&VtErrorReport);      // +0x18
+        vt[4] = reinterpret_cast<const void*>(&VtErrorSetCallback); // +0x20
+        vt[5] = reinterpret_cast<const void*>(&VtErrorSetOptions);  // +0x28
+        built = true;
+    }
+    return vt;
+}
+
+HRESULT WINAPI VtNetGetConnectivityHint(void* /*self*/, XNetworkingConnectivityHint* hint_out) {
+    if (!hint_out) return E_POINTER;
+    std::memset(hint_out, 0, sizeof(*hint_out));
+    hint_out->networkConnectivityLevel = 0; // None (Offline)
+    hint_out->networkInitialized = true;
+    return S_OK;
+}
+HRESULT WINAPI VtNetQueryUdpPortAsync(void* /*self*/, XAsyncBlock* async) {
+    return SandboxNetworkingQueryLocalUdpPortAsync(async);
+}
+HRESULT WINAPI VtNetQueryUdpPortResult(void* /*self*/, XAsyncBlock* async, std::uint16_t* port_out) {
+    if (port_out) *port_out = 0;
+    return TaskQueueEngine::Instance().AsyncGetResult(async, nullptr, 0, nullptr, nullptr);
+}
+HRESULT WINAPI VtNetQuerySecurityAsync(void* /*self*/, const char* url, XAsyncBlock* async) {
+    return SandboxNetworkingQuerySecurityForUrlAsync(async, url);
+}
+
+const void* const* GetXNetworkingVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3]  = reinterpret_cast<const void*>(&VtNetQuerySecurityAsync);  // +0x18
+        vt[11] = reinterpret_cast<const void*>(&VtNetQueryUdpPortAsync);   // +0x58
+        vt[12] = reinterpret_cast<const void*>(&VtNetQueryUdpPortResult);  // +0x60
+        vt[15] = reinterpret_cast<const void*>(&VtNetGetConnectivityHint); // +0x78
+        built = true;
+    }
+    return vt;
+}
+
+std::uint32_t WINAPI VtEnvGetDeviceType(void* /*self*/) {
+    return SandboxGetDeviceType();
+}
+const void* const* GetGameEnvVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[4] = reinterpret_cast<const void*>(&VtEnvGetDeviceType); // +0x20
+        vt[5] = reinterpret_cast<const void*>(&VtEnvGetDeviceType); // +0x28
+        built = true;
+    }
+    return vt;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Öffentliche Sandbox-APIs & Lifecycle
+// ---------------------------------------------------------------------------
+HRESULT InitializeSandboxRuntime(std::uint64_t /*api_version*/,
+                                 std::uint64_t /*min_version*/,
+                                 std::uint64_t /*options*/,
+                                 void* /*extra*/) {
+    std::lock_guard<std::mutex> lock(g_rt_mutex);
+    g_rt_initialized = true;
+    ++g_rt_init_refs;
+    TaskQueueEngine::Instance().Initialize();
+    return S_OK;
+}
+
+void UninitializeSandboxRuntime() {
+    bool should_shutdown = false;
+    {
+        std::lock_guard<std::mutex> lock(g_rt_mutex);
+        if (g_rt_init_refs > 0) {
+            --g_rt_init_refs;
+        }
+        if (g_rt_init_refs == 0 && g_rt_initialized) {
+            g_rt_initialized = false;
+            should_shutdown = true;
+        }
+    }
+    if (should_shutdown) {
+        TaskQueueEngine::Instance().Shutdown();
+        ShutdownGameSaveProvider();
+    }
+}
+
+bool IsSandboxRuntimeInitialized() {
+    std::lock_guard<std::mutex> lock(g_rt_mutex);
+    return g_rt_initialized;
+}
+
+HRESULT QuerySandboxApiImpl(const GUID* provider_guid, REFIID /*iid*/, void** ppv) {
+    if (!provider_guid || !ppv) return E_INVALIDARG;
+    *ppv = nullptr;
+
+    // Lazy init falls direkter Aufruf vor XGameRuntimeInitialize erfolgt
+    if (!IsSandboxRuntimeInitialized()) {
+        TaskQueueEngine::Instance().Initialize();
+    }
+
+    if (GuidEqual(provider_guid, kGuidAsyncTaskQueue)) {
+        *ppv = MakeObject(GetAsyncTaskQueueVtable(), "XAsyncTaskQueue");
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidXUser)) {
+        *ppv = MakeObject(GetXUserVtable(), "XUser");
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidXStore)) {
+        *ppv = MakeObject(GetXStoreVtable(), "XStore");
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidXGameSave)) {
+        *ppv = CreateGameSaveProviderVtableObject(GetFallbackVtable());
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidXPackage)) {
+        *ppv = MakeObject(GetXPackageVtable(), "XPackage");
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidXSystem)) {
+        *ppv = MakeObject(GetXSystemVtable(), "XSystem");
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidXAnalytics)) {
+        *ppv = MakeObject(GetXAnalyticsVtable(), "XAnalytics");
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidXGameTitle)) {
+        *ppv = MakeObject(GetXGameTitleVtable(), "XGameTitle");
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidXThread)) {
+        *ppv = MakeObject(GetXThreadVtable(), "XThread");
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidXError)) {
+        *ppv = MakeObject(GetXErrorVtable(), "XError");
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidXNetworking)) {
+        *ppv = MakeObject(GetXNetworkingVtable(), "XNetworking");
+        return S_OK;
+    }
+    if (GuidEqual(provider_guid, kGuidGameEnv)) {
+        *ppv = MakeObject(GetGameEnvVtable(), "GameEnvironment");
+        return S_OK;
+    }
+
+    // Bekannte Sekundaer-Provider sauber mit Fallback-COM-Vtable bedienen
+    const char* known_name = nullptr;
+    if (GuidEqual(provider_guid, kGuidXGameUi))             known_name = "XGameUi";
+    else if (GuidEqual(provider_guid, kGuidXAccessibility)) known_name = "XAccessibility";
+    else if (GuidEqual(provider_guid, kGuidXGameApp))       known_name = "XGameApplication";
+    else if (GuidEqual(provider_guid, kGuidXAppCapture1))   known_name = "XAppCapture";
+    else if (GuidEqual(provider_guid, kGuidXAppCapture2))   known_name = "XAppCaptureEx";
+    else if (GuidEqual(provider_guid, kGuidXDisplay))       known_name = "XDisplay";
+    else if (GuidEqual(provider_guid, kGuidXGameEvent))     known_name = "XGameEvent";
+    else if (GuidEqual(provider_guid, kGuidXGameStream))    known_name = "XGameStreaming";
+    else if (GuidEqual(provider_guid, kGuidXGameInvite))    known_name = "XGameInvite";
+    else if (GuidEqual(provider_guid, kGuidUnknown7D82))    known_name = "XStoreCatalogExt";
+    else if (GuidEqual(provider_guid, kGuidUnknown95FD))    known_name = "XAppCaptureExt2";
+
+    if (known_name) {
+        *ppv = MakeObject(GetFallbackVtable(), known_name);
+        return S_OK;
+    }
+
+    XSX_LOG_WARN("QueryApiImpl", "Unhandled Provider GUID " + GuidToString(provider_guid) + " (returning generic COM fallback)");
+    *ppv = MakeObject(GetFallbackVtable(), "GenericProvider");
+    return S_OK;
+}
+
+HRESULT SandboxGetConsoleId(std::size_t id_size, char* id_out, std::size_t* used_out) {
+    if (used_out) *used_out = kConsoleIdRequiredSize;
+    if (!id_out || id_size < kConsoleIdRequiredSize) {
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    }
+    std::memcpy(id_out, kConsoleIdStr, kConsoleIdRequiredSize);
+    return S_OK;
+}
+
+std::uint32_t SandboxGetDeviceType() {
+    return 4u; // XSystemDeviceType::XboxScarlettAnaconda
+}
+
+HRESULT SandboxStoreQueryGameLicenseAsync(XStoreContextHandle ctx, XAsyncBlock* async) {
+    return VtStoreQueryGameLicenseAsync(nullptr, ctx, async);
+}
+
+HRESULT SandboxUserGetTokenAndSignatureAsync(XUserHandle user,
+                                             std::uint32_t options,
+                                             const char* method,
+                                             const char* url,
+                                             std::size_t hdr_cnt,
+                                             const void* hdrs,
+                                             std::size_t body_sz,
+                                             const void* body,
+                                             XAsyncBlock* async) {
+    return VtUserGetTokenAndSigAsync(nullptr, user, options, method, url, hdr_cnt, hdrs, body_sz, body, async);
+}
+
+HRESULT SandboxUserResolvePrivilegeWithUiAsync(XUserHandle user,
+                                               std::uint32_t options,
+                                               std::uint32_t privilege,
+                                               XAsyncBlock* async) {
+    return VtUserResolvePrivAsync(nullptr, user, options, privilege, async);
+}
+
+HRESULT SandboxNetworkingQueryLocalUdpPortAsync(XAsyncBlock* async) {
+    if (!async) return E_INVALIDARG;
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &SandboxNetworkingQueryLocalUdpPortAsync,
+        "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync",
+        HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE), nullptr, 0);
+}
+
+HRESULT SandboxNetworkingQuerySecurityForUrlAsync(XAsyncBlock* async, const char* url) {
+    if (!async) return E_INVALIDARG;
+    XSX_LOG_INFO("NET_GUARD", std::string("Blocked XNetworkingQuerySecurityInformationForUrlAsync: ") + (url ? url : "<null>"));
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &SandboxNetworkingQuerySecurityForUrlAsync,
+        "XNetworkingQuerySecurityInformationForUrlAsync",
+        HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE), nullptr, 0);
+}
+
+HRESULT SandboxCompleteAsyncSimple(XAsyncBlock* async, HRESULT result) {
+    if (!async) return E_INVALIDARG;
+    return TaskQueueEngine::Instance().CompleteWithPayload(
+        async, &SandboxCompleteAsyncSimple, "SandboxCompleteAsyncSimple", result, nullptr, 0);
+}
+
+} // namespace xsx::xgr

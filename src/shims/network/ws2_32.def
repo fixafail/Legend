@@ -1,0 +1,27 @@
+EXPORTS
+    accept          = xsx_impl_accept          @1
+    bind            = xsx_impl_bind            @2
+    closesocket     = xsx_impl_closesocket     @3
+    connect         = xsx_impl_connect         @4
+    getsockname     = xsx_impl_getsockname     @6
+    getsockopt      = xsx_impl_getsockopt      @7
+    htons           = xsx_impl_htons           @9
+    ioctlsocket     = xsx_impl_ioctlsocket     @10
+    inet_addr       = xsx_impl_inet_addr       @11
+    listen          = xsx_impl_listen          @13
+    recv            = xsx_impl_recv            @16
+    recvfrom        = xsx_impl_recvfrom        @17
+    select          = xsx_impl_select          @18
+    send            = xsx_impl_send            @19
+    sendto          = xsx_impl_sendto          @20
+    setsockopt      = xsx_impl_setsockopt      @21
+    shutdown        = xsx_impl_shutdown        @22
+    socket          = xsx_impl_socket          @23
+    gethostbyname   = xsx_impl_gethostbyname   @52
+    gethostname     = xsx_impl_gethostname     @57
+    WSAGetLastError = xsx_impl_WSAGetLastError @111
+    WSAStartup      = xsx_impl_WSAStartup      @115
+    __WSAFDIsSet    = xsx_impl___WSAFDIsSet    @151
+    freeaddrinfo    = xsx_impl_freeaddrinfo    @152
+    getaddrinfo     = xsx_impl_getaddrinfo     @153
+    inet_pton       = xsx_impl_inet_pton

@@ -1,5 +1,18 @@
 LIBRARY "xgameruntime.dll"
 EXPORTS
+    ; Offizielle GDK-Laufzeit-Einstiegspunkte (dynamisch via LoadLibraryExW/GetProcAddress vom Spiel geladen)
+    DllCanUnloadNow
+    InitializeApiImpl
+    InitializeApiImplEx
+    InitializeApiImplEx2
+    QueryApiImpl
+    UninitializeApiImpl
+    XErrorReport
+
+    ; Preload-Anker fuer statische Import-Bindung gegen LOAD_LIBRARY_SEARCH_SYSTEM32 (DEC-016)
+    XsxEnsureGameRuntimeLinked
+
+    ; Direkte C-Exporte (PKT-01 / Abwaertskompatibilitaet)
     XGameRuntimeInitialize
     XGameRuntimeUninitialize
     XSystemGetConsoleId
