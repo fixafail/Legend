@@ -154,8 +154,9 @@ void ApplyInRamImportOverrides(HANDLE proc, const std::filesystem::path& game_di
         bool always_override;
     };
     constexpr OverrideRule kRules[] = {
-        {"xboxbvhbuilder.dll",             "xsx_bvh.dll",  false},
-        {"amd_fidelityfx_loader_xbox.dll", "xsx_ffx.dll",  false},
+        {"xboxbvhbuilder.dll",             "xsx_bvh.dll",  true},
+        {"amd_fidelityfx_loader_xbox.dll", "xsx_ffx.dll",  true},
+        {"amd_fidelityfx_upscaler_xbox.dll","xsx_ffx.dll", true},
         {"libhttpclient.gdk.dll",          "xsx_http.dll", true},
         {"winhttp.dll",                    "xsx_whp.dll",  true},
         {"ws2_32.dll",                     "xsx_ws.dll",   true},

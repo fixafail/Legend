@@ -98,6 +98,11 @@ struct XsxD3D12Telemetry {
     std::uint64_t shaders_recompiled;
     std::uint64_t shader_cache_hits;
     std::uint64_t native_pso_count;
+    std::uint64_t dxr_build_calls;
+    std::uint64_t dxr_dispatch_rays_calls;
+    std::uint64_t vrs_calls;
+    std::uint64_t mesh_dispatch_calls;
+    std::uint64_t sampler_feedback_views;
     bool using_warp;
     bool has_swap_chain;
 };
@@ -117,6 +122,11 @@ struct IXsxD3D12Diagnostics : IUnknown {
                                                       std::size_t linear_dst_size) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetTelemetry(XsxD3D12Telemetry* out) = 0;
     virtual ID3D12Device* STDMETHODCALLTYPE GetNativeDevice() = 0;
+    virtual ID3D12GraphicsCommandList* STDMETHODCALLTYPE UnwrapCommandListNative(void* cmd_list) = 0;
+    virtual ID3D12Resource* STDMETHODCALLTYPE UnwrapResourceNative(void* resource) = 0;
+    virtual D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE TranslateGpuVirtualAddress(D3D12_GPU_VIRTUAL_ADDRESS va) = 0;
+    virtual ID3D12Resource* STDMETHODCALLTYPE ResolveResourceFromGpuVa(D3D12_GPU_VIRTUAL_ADDRESS va,
+                                                                       std::uint64_t* byte_offset_out) = 0;
 };
 
 } // namespace xsx::d3d

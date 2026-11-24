@@ -14,6 +14,8 @@ enum class ShaderStage : std::uint8_t {
     Hull = 3,
     Domain = 4,
     Compute = 5,
+    Mesh = 6,
+    Amplification = 7,
     Unknown = 255
 };
 

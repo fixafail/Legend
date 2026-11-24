@@ -166,6 +166,12 @@ add_executable(xsx_shader_test_target
 target_link_libraries(xsx_shader_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs)
 add_test(NAME xsx_shader_unit_test COMMAND xsx_shader_test_target)
 
+add_executable(xsx_middleware_test_target
+    tests/middleware_unit_target.cpp
+)
+target_link_libraries(xsx_middleware_test_target PRIVATE xsx_core shim_xmem shim_d3d12_xs shim_xbox_bvh_builder shim_ffx_loader)
+add_test(NAME xsx_middleware_unit_test COMMAND xsx_middleware_test_target)
+
 add_executable(xsx_smoke_tests
     tests/smoke_tests.cpp
 )

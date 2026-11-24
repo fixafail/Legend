@@ -373,7 +373,30 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         case ShaderStage::Geometry: res.entry_point = "GSMain"; break;
         case ShaderStage::Hull: res.entry_point = "HSMain"; break;
         case ShaderStage::Domain: res.entry_point = "DSMain"; break;
+        case ShaderStage::Mesh: res.entry_point = "MSMain"; break;
+        case ShaderStage::Amplification: res.entry_point = "ASMain"; break;
         default: res.entry_point = "CSMain"; break;
+    }
+
+    if (res.stage == ShaderStage::Mesh) {
+        res.used_signature_fallback = (ssa.blocks.empty() || container.kind == ContainerKind::OpaqueSignatureOnly);
+        std::ostringstream ms;
+        ms << "struct MSOut { float4 pos : SV_Position; };\n";
+        ms << "[outputtopology(\"triangle\")]\n";
+        ms << "[numthreads(" << (std::max<std::uint32_t>)(1u, container.num_threads[0]) << ", 1, 1)]\n";
+        ms << "void MSMain(uint gtid : SV_GroupThreadID, out vertices MSOut verts[3], out indices uint3 tris[1]) {\n";
+        ms << "    SetMeshOutputCounts(3, 1);\n";
+        ms << "    if (gtid == 0u) { verts[0].pos = float4(-1.0f, 1.0f, 0.0f, 1.0f); verts[1].pos = float4(3.0f, 1.0f, 0.0f, 1.0f); verts[2].pos = float4(-1.0f, -3.0f, 0.0f, 1.0f); tris[0] = uint3(0, 1, 2); }\n";
+        ms << "}\n";
+        res.source = ms.str();
+        return res;
+    }
+    if (res.stage == ShaderStage::Amplification) {
+        res.used_signature_fallback = true;
+        res.source = "struct ASPayload { uint count; };\n"
+                     "[numthreads(1, 1, 1)]\n"
+                     "void ASMain() { ASPayload p; p.count = 1u; DispatchMesh(1, 1, 1, p); }\n";
+        return res;
     }
 
     // Standard-IO aufbauen, wenn keine Signaturen im Container mitkamen (z. B. RawRdna2Isa VS/PS)

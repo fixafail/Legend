@@ -130,7 +130,10 @@ DxilCompileResult CompileHlslToSignedDxil(const std::string& hlsl_source,
         return res;
     }
 
-    const std::uint32_t sm_minor = (std::min<std::uint32_t>)(6u, (std::max<std::uint32_t>)(0u, max_sm_minor));
+    std::uint32_t sm_minor = (std::min<std::uint32_t>)(6u, (std::max<std::uint32_t>)(0u, max_sm_minor));
+    if (stage == ShaderStage::Mesh || stage == ShaderStage::Amplification) {
+        sm_minor = (std::max<std::uint32_t>)(5u, sm_minor);
+    }
     const char* prefix = ShaderStageName(stage);
     if (stage == ShaderStage::Unknown) prefix = "cs";
     res.target_profile = std::string(prefix) + "_6_" + std::to_string(sm_minor);

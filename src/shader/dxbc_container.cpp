@@ -82,8 +82,13 @@ void ParsePsv0Chunk(const std::uint8_t* chunk, std::size_t chunk_size, ParsedSha
     // PSVRuntimeInfo0: +0x18 (offset 24 im Info-Block): ShaderStage (u8), UsesViewID (u8), ...
     if (info_size >= 28u) {
         const std::uint8_t stage_val = info[24];
+        // D3D12_SHVER_TYPE: 0=PS, 1=VS, 2=GS, 3=HS, 4=DS, 5=CS, 13=MS, 14=AS
         if (stage_val <= static_cast<std::uint8_t>(ShaderStage::Compute)) {
             out.stage = static_cast<ShaderStage>(stage_val);
+        } else if (stage_val == 13u) {
+            out.stage = ShaderStage::Mesh;
+        } else if (stage_val == 14u) {
+            out.stage = ShaderStage::Amplification;
         }
     }
     if (out.stage == ShaderStage::Compute && info_size >= 0x34u) {
@@ -379,6 +384,8 @@ const char* ShaderStageName(ShaderStage stage) noexcept {
         case ShaderStage::Hull: return "hs";
         case ShaderStage::Domain: return "ds";
         case ShaderStage::Compute: return "cs";
+        case ShaderStage::Mesh: return "ms";
+        case ShaderStage::Amplification: return "as";
         default: return "unknown";
     }
 }
