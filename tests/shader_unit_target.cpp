@@ -4,6 +4,7 @@
 #include "shader/hlsl_emitter.h"
 #include "shader/rdna2_decoder.h"
 #include "shader/shader_cache.h"
+#include "shader/shader_corpus.h"
 #include "shader/shader_recompiler.h"
 #include "shader/ssa_ir.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
@@ -766,6 +767,135 @@ bool TestPkt11Rdna2Extensions() {
     return true;
 }
 
+bool TestPkt13CorpusAndXboxPsoSlots(const std::filesystem::path& bin_dir) {
+    const auto temp_dir = bin_dir / "pkt13_corpus_unit_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+
+    // 1. Harvester Deduplizierung & Persistenz
+    SignatureElement pos_out{};
+    pos_out.semantic_name = "SV_Position";
+    pos_out.system_value = 1u;
+    pos_out.component_type = 3u;
+    pos_out.mask = 0xFu;
+
+    SignatureElement col_out{};
+    col_out.semantic_name = "SV_Target";
+    col_out.component_type = 3u;
+    col_out.mask = 0xFu;
+
+    const auto vs_blob = BuildSyntheticAcccDxbc(
+        ShaderStage::Vertex, {}, {pos_out},
+        {EncVop1(0x01u, 0u, 242u), EncExp0(12u, 0xFu, false, true), EncExp1(0u, 0u, 0u, 0u), EncSopp(0x01u, 0)});
+    const auto ps_blob = BuildSyntheticAcccDxbc(
+        ShaderStage::Pixel, {}, {col_out},
+        {EncVop1(0x01u, 0u, 242u), EncExp0(0u, 0xFu, false, true), EncExp1(0u, 0u, 0u, 0u), EncSopp(0x01u, 0)});
+
+    {
+        ShaderCorpusHarvester harv;
+        harv.SetDirectory(temp_dir);
+        const bool w1 = harv.RecordBlob(vs_blob.data(), vs_blob.size(), ShaderStage::Vertex, "UnitVS");
+        const bool w2 = harv.RecordBlob(vs_blob.data(), vs_blob.size(), ShaderStage::Vertex, "UnitVSDup");
+        const bool w3 = harv.RecordBlob(ps_blob.data(), ps_blob.size(), ShaderStage::Pixel, "UnitPS");
+        const auto st = harv.GetStats();
+        if (!w1 || !w2 || !w3 || st.total_seen != 3u || st.unique_harvested != 2u || st.newly_written != 2u ||
+            !std::filesystem::exists(temp_dir / "manifest.tsv")) {
+            std::fprintf(stderr, "[FAIL] PKT-13 ShaderCorpusHarvester dedup failed (seen=%llu uniq=%llu new=%llu)\n",
+                         st.total_seen, st.unique_harvested, st.newly_written);
+            std::filesystem::remove_all(temp_dir, ec);
+            return false;
+        }
+    }
+    {
+        ShaderCorpusHarvester harv2;
+        harv2.SetDirectory(temp_dir);
+        const bool w4 = harv2.RecordBlob(vs_blob.data(), vs_blob.size(), ShaderStage::Vertex, "UnitVSReload");
+        const bool w5 = harv2.RecordBlob(ps_blob.data(), ps_blob.size(), ShaderStage::Pixel, "UnitPSReload");
+        const auto st2 = harv2.GetStats();
+        if (!w4 || !w5 || st2.existing_on_disk != 2u || st2.newly_written != 0u) {
+            std::fprintf(stderr, "[FAIL] PKT-13 ShaderCorpusHarvester reload dedup failed (exist=%llu new=%llu)\n",
+                         st2.existing_on_disk, st2.newly_written);
+            std::filesystem::remove_all(temp_dir, ec);
+            return false;
+        }
+    }
+
+    // 2. ScanCorpusDirectory + FormatCorpusReport mit aktivem ShaderRecompiler
+    ShaderRecompiler recomp;
+    recomp.Initialize(temp_dir / "cache");
+    ShaderCorpusReport rep{};
+    const std::size_t scanned = ScanCorpusDirectory(temp_dir, &recomp, rep);
+    const std::string text_rep = FormatCorpusReport(rep);
+    std::filesystem::remove_all(temp_dir, ec);
+    if (scanned != 2u || rep.total_blobs != 2u || rep.recompile_succeeded != 2u ||
+        rep.unknown_rdna2_insts != 0u || text_rep.find("Shader Corpus Analysis Report") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] PKT-13 ScanCorpusDirectory failed (scanned=%zu ok=%u unk=%llu)\n",
+                     scanned, rep.recompile_succeeded, rep.unknown_rdna2_insts);
+        return false;
+    }
+
+    // 3. Echte DXIL-Kompilierung ueber +0x2B0 Basis-Stream -> +0x1B8 CreateDerivedPipelineStateX (Stride 0x14C)
+    void* dev_raw = nullptr;
+    if (FAILED(D3D12XboxCreateDevice(nullptr, nullptr, xsx::d3d::kIidID3D12Device11, &dev_raw)) || !dev_raw) {
+        std::fprintf(stderr, "[FAIL] PKT-13 D3D12XboxCreateDevice failed\n");
+        return false;
+    }
+    xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+    VtblCall<HRESULT(WINAPI*)(void*, REFIID, void**)>(dev_raw, 0x00)(
+        dev_raw, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag));
+
+    struct alignas(void*) BaseGfxStream {
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS> vs;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS> ps;
+        StreamSubobject<D3D12_RASTERIZER_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER> rast;
+        StreamSubobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY> topo;
+        StreamSubobject<D3D12_RT_FORMAT_ARRAY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS> rtf;
+    } gstream{};
+    gstream.vs.inner = {vs_blob.data(), vs_blob.size()};
+    gstream.ps.inner = {ps_blob.data(), ps_blob.size()};
+    gstream.rast.inner = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, 0,
+                          D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
+    gstream.topo.inner = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    gstream.rtf.inner.NumRenderTargets = 1u;
+    gstream.rtf.inner.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    D3D12_PIPELINE_STATE_STREAM_DESC gs_desc{sizeof(gstream), &gstream};
+    void* base_pso = nullptr;
+    const HRESULT hr_base = VtblCall<HRESULT(WINAPI*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**)>(
+        dev_raw, 0x2B0)(dev_raw, &gs_desc, xsx::d3d::kIidID3D12PipelineState, &base_pso);
+
+    // Override Stride 0x14C: type=1 (Rasterizer), CullMode = NONE
+    std::uint8_t ov_buf[0x14C]{};
+    const std::uint32_t ov_type = 1u;
+    std::memcpy(ov_buf, &ov_type, 4u);
+    D3D12_RASTERIZER_DESC ov_rast = gstream.rast.inner;
+    ov_rast.CullMode = D3D12_CULL_MODE_NONE;
+    std::memcpy(ov_buf + 4u, &ov_rast, sizeof(ov_rast));
+
+    void* derived_pso = nullptr;
+    const HRESULT hr_der = VtblCall<HRESULT(WINAPI*)(void*, void*, UINT, const void*, REFIID, void**)>(
+        dev_raw, 0x1B8)(dev_raw, base_pso, 1u, ov_buf, xsx::d3d::kIidID3D12PipelineState, &derived_pso);
+
+    xsx::d3d::XsxD3D12Telemetry tel{};
+    if (diag) diag->GetTelemetry(&tel);
+
+    using RelFn = ULONG(WINAPI*)(void*);
+    if (derived_pso) VtblCall<RelFn>(derived_pso, 0x10)(derived_pso);
+    if (base_pso) VtblCall<RelFn>(base_pso, 0x10)(base_pso);
+    if (diag) diag->Release();
+    VtblCall<RelFn>(dev_raw, 0x10)(dev_raw);
+
+    if (FAILED(hr_base) || FAILED(hr_der) || !base_pso || !derived_pso || tel.native_pso_count < 2ULL) {
+        std::fprintf(stderr, "[FAIL] PKT-13 Derived PSO (+0x1B8) native compilation failed: base=0x%08lX der=0x%08lX nat=%llu\n",
+                     static_cast<unsigned long>(hr_base), static_cast<unsigned long>(hr_der), tel.native_pso_count);
+        return false;
+    }
+
+    std::printf("[PASS] PKT-13 ShaderCorpusHarvester, Analyzer & Derived PSO (+0x1B8, native_psos=%llu) verified\n",
+                tel.native_pso_count);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -778,5 +908,6 @@ int main() {
     ok &= TestRealGta6ContainersAndCache(bin_dir);
     ok &= TestGpuComputeAndGraphicsPsos();
     ok &= TestPkt11Rdna2Extensions();
+    ok &= TestPkt13CorpusAndXboxPsoSlots(bin_dir);
     return ok ? 0 : 1;
 }

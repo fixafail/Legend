@@ -37,11 +37,37 @@ add_library(xsx_shader STATIC
     src/shader/hlsl_emitter.cpp
     src/shader/dxc_compiler.cpp
     src/shader/shader_cache.cpp
+    src/shader/shader_corpus.cpp
     src/shader/shader_recompiler.cpp
     src/shims/xcrdapi/decompression.cpp
 )
 target_include_directories(xsx_shader PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${XSX_WINSDK_INCLUDE_DXC}")
 target_link_libraries(xsx_shader PUBLIC xsx_core)
+
+# DirectX 12 Agility SDK 1.614.1 (D3D12SDKVersion = 614) fuer natives SM 6.6 Bindless & Wave64 ohne Admin-Rechte (DEC-045)
+set(XSX_AGILITY_NUPKG "${CMAKE_BINARY_DIR}/_deps/agility_sdk/Microsoft.Direct3D.D3D12.1.614.1.nupkg")
+set(XSX_AGILITY_EXTRACT_DIR "${CMAKE_BINARY_DIR}/_deps/agility_sdk/extracted")
+set(XSX_AGILITY_OUT_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/D3D12")
+if(NOT EXISTS "${XSX_AGILITY_OUT_DIR}/D3D12Core.dll")
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/_deps/agility_sdk" "${XSX_AGILITY_OUT_DIR}")
+    if(NOT EXISTS "${XSX_AGILITY_NUPKG}")
+        message(STATUS "Downloading Microsoft.Direct3D.D3D12 1.614.1 NuGet package...")
+        file(DOWNLOAD
+            "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.614.1"
+            "${XSX_AGILITY_NUPKG}"
+            EXPECTED_HASH SHA256=9880aa91602dd51dd6cf7911a2bca7a2323513b15338573cde014b3356eeaff2
+            TLS_VERIFY ON
+        )
+    endif()
+    file(ARCHIVE_EXTRACT INPUT "${XSX_AGILITY_NUPKG}" DESTINATION "${XSX_AGILITY_EXTRACT_DIR}")
+    file(COPY_FILE "${XSX_AGILITY_EXTRACT_DIR}/build/native/bin/x64/D3D12Core.dll" "${XSX_AGILITY_OUT_DIR}/D3D12Core.dll")
+    file(COPY_FILE "${XSX_AGILITY_EXTRACT_DIR}/build/native/bin/x64/d3d12SDKLayers.dll" "${XSX_AGILITY_OUT_DIR}/d3d12SDKLayers.dll")
+endif()
+
+add_executable(xsx_shader_corpus_tool
+    src/tools/shader_corpus_tool.cpp
+)
+target_link_libraries(xsx_shader_corpus_tool PRIVATE xsx_shader xsx_core)
 
 add_executable(xsx_launcher
     src/loader/main.cpp

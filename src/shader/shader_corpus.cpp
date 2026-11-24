@@ -1,0 +1,423 @@
+#include "shader/shader_corpus.h"
+#include "shader/rdna2_decoder.h"
+#include "shader/shader_cache.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+
+namespace xsx::shader {
+
+namespace {
+
+bool IsAsciiFourCC(const std::uint8_t* p) noexcept {
+    for (int i = 0; i < 4; ++i) {
+        const std::uint8_t c = p[i];
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::uint32_t ReadLeU32(const std::uint8_t* p) noexcept {
+    std::uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+ShaderStage InferStageFromFilename(const std::filesystem::path& p) noexcept {
+    const std::string stem = p.stem().string();
+    const auto pos = stem.rfind('_');
+    if (pos == std::string::npos) return ShaderStage::Unknown;
+    const std::string suf = stem.substr(pos + 1u);
+    if (suf == "ps") return ShaderStage::Pixel;
+    if (suf == "vs") return ShaderStage::Vertex;
+    if (suf == "gs") return ShaderStage::Geometry;
+    if (suf == "hs") return ShaderStage::Hull;
+    if (suf == "ds") return ShaderStage::Domain;
+    if (suf == "cs") return ShaderStage::Compute;
+    if (suf == "ms") return ShaderStage::Mesh;
+    if (suf == "as") return ShaderStage::Amplification;
+    return ShaderStage::Unknown;
+}
+
+bool AppendLineWin32(const std::filesystem::path& path, const std::string& header_if_new, const std::string& line) noexcept {
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    const bool is_empty = GetFileSizeEx(h, &sz) && sz.QuadPart == 0;
+    DWORD written = 0;
+    BOOL ok = TRUE;
+    if (is_empty && !header_if_new.empty()) {
+        ok = WriteFile(h, header_if_new.data(), static_cast<DWORD>(header_if_new.size()), &written, nullptr);
+    }
+    if (ok && !line.empty()) {
+        ok = WriteFile(h, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    }
+    CloseHandle(h);
+    return ok == TRUE;
+}
+
+bool WriteBinaryAtomically(const std::filesystem::path& final_path, const void* data, std::size_t size) noexcept {
+    std::filesystem::path tmp_path = final_path;
+    tmp_path += L".tmp";
+    HANDLE h = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(h, data, static_cast<DWORD>(size), &written, nullptr) &&
+                    written == static_cast<DWORD>(size);
+    CloseHandle(h);
+    std::error_code ec;
+    if (!ok) {
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    if (!MoveFileExW(tmp_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    return true;
+}
+
+std::size_t StageBucketIndex(ShaderStage st) noexcept {
+    const auto v = static_cast<std::uint8_t>(st);
+    return (v <= static_cast<std::uint8_t>(ShaderStage::Amplification)) ? static_cast<std::size_t>(v) : 8u;
+}
+
+const char* EncodingName(InstEncoding enc) noexcept {
+    switch (enc) {
+        case InstEncoding::Sop1: return "SOP1";
+        case InstEncoding::Sop2: return "SOP2";
+        case InstEncoding::Sopc: return "SOPC";
+        case InstEncoding::Sopk: return "SOPK";
+        case InstEncoding::Sopp: return "SOPP";
+        case InstEncoding::Smem: return "SMEM";
+        case InstEncoding::Vop1: return "VOP1";
+        case InstEncoding::Vop2: return "VOP2";
+        case InstEncoding::Vopc: return "VOPC";
+        case InstEncoding::Vop3: return "VOP3";
+        case InstEncoding::Vop3p: return "VOP3P";
+        case InstEncoding::Mubuf: return "MUBUF";
+        case InstEncoding::Mtbuf: return "MTBUF";
+        case InstEncoding::Mimg: return "MIMG";
+        case InstEncoding::Ds: return "DS";
+        case InstEncoding::Exp: return "EXP";
+        default: return "UNKNOWN";
+    }
+}
+
+} // namespace
+
+void ShaderCorpusHarvester::SetDirectory(const std::filesystem::path& dir) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    corpus_dir_ = dir;
+}
+
+std::filesystem::path ShaderCorpusHarvester::GetDirectory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return corpus_dir_;
+}
+
+bool ShaderCorpusHarvester::RecordBlob(const void* data,
+                                       std::size_t size,
+                                       ShaderStage stage,
+                                       const char* origin_tag) noexcept {
+    if (!data || size == 0u || size > 64u * 1024u * 1024u) return false;
+    total_seen_.fetch_add(1u, std::memory_order_relaxed);
+
+    const std::string sha_hex = Sha256ToHex(ComputeSha256(data, size));
+    const std::string stage_str = ShaderStageName(stage);
+    const std::string key = sha_hex + "_" + stage_str;
+
+    std::filesystem::path dir;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (corpus_dir_.empty()) return false;
+        if (!seen_keys_.insert(key).second) {
+            return true; // Bereits in dieser Sitzung erfasst
+        }
+        dir = corpus_dir_;
+    }
+
+    unique_harvested_.fetch_add(1u, std::memory_order_relaxed);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    const auto blob_path = dir / (key + ".dxbc");
+    if (std::filesystem::exists(blob_path, ec)) {
+        existing_on_disk_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
+    if (!WriteBinaryAtomically(blob_path, data, size)) {
+        return false;
+    }
+    newly_written_.fetch_add(1u, std::memory_order_relaxed);
+
+    ParsedShaderContainer parsed{};
+    const bool parsed_ok = ParseShaderContainer(data, size, stage, parsed);
+    const ShaderStage eff_stage = (parsed.stage != ShaderStage::Unknown) ? parsed.stage : stage;
+
+    char row[512]{};
+    std::snprintf(row, sizeof(row), "%s\t%s\t%zu\t%s\t%zu\t%zu\t%zu\t%zu\t%u\t%s\n",
+                  sha_hex.c_str(),
+                  ShaderStageName(eff_stage),
+                  size,
+                  parsed_ok ? ContainerKindName(parsed.kind) : "ParseFailed",
+                  parsed.rdna2_words.size(),
+                  parsed.inputs.size(),
+                  parsed.outputs.size(),
+                  parsed.resources.size(),
+                  parsed.has_rts0 ? 1u : 0u,
+                  (origin_tag && origin_tag[0] != '\0') ? origin_tag : "-");
+
+    static const std::string kHeader =
+        "sha256\tstage\tsize_bytes\tcontainer_kind\trdna2_dwords\tinputs\toutputs\tresources\thas_rts0\torigin\n";
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        (void)AppendLineWin32(dir / L"manifest.tsv", kHeader, row);
+    }
+    return true;
+}
+
+ShaderCorpusStats ShaderCorpusHarvester::GetStats() const noexcept {
+    ShaderCorpusStats s{};
+    s.total_seen = total_seen_.load(std::memory_order_relaxed);
+    s.unique_harvested = unique_harvested_.load(std::memory_order_relaxed);
+    s.newly_written = newly_written_.load(std::memory_order_relaxed);
+    s.existing_on_disk = existing_on_disk_.load(std::memory_order_relaxed);
+    return s;
+}
+
+void AnalyzeSingleBlob(const void* data,
+                       std::size_t size,
+                       ShaderStage stage_hint,
+                       const std::string& label,
+                       ShaderRecompiler* opt_recompiler,
+                       ShaderCorpusReport& inout_report) noexcept {
+    ++inout_report.total_blobs;
+    ParsedShaderContainer parsed{};
+    if (!ParseShaderContainer(data, size, stage_hint, parsed)) {
+        ++inout_report.parse_failures;
+        if (inout_report.failure_samples.size() < 16u) {
+            inout_report.failure_samples.push_back(label + ": Parse failed (" + parsed.diagnostic + ")");
+        }
+        return;
+    }
+
+    const auto kind_idx = static_cast<std::size_t>(parsed.kind);
+    if (kind_idx < std::size(inout_report.container_counts)) {
+        ++inout_report.container_counts[kind_idx];
+    }
+    const ShaderStage eff_stage = (parsed.stage != ShaderStage::Unknown) ? parsed.stage : stage_hint;
+    ++inout_report.stage_counts[StageBucketIndex(eff_stage)];
+
+    if (!parsed.rdna2_words.empty()) {
+        const auto insts = DecodeRdna2Program(parsed.rdna2_words);
+        inout_report.total_rdna2_insts += insts.size();
+        for (const auto& ins : insts) {
+            const auto enc_idx = static_cast<std::size_t>(ins.encoding);
+            if (enc_idx < std::size(inout_report.encoding_counts)) {
+                ++inout_report.encoding_counts[enc_idx];
+            }
+            const std::string mnem = ins.mnemonic.empty() ? "unknown" : ins.mnemonic;
+            ++inout_report.mnemonic_histogram[mnem];
+            if (ins.encoding == InstEncoding::Unknown) {
+                ++inout_report.unknown_rdna2_insts;
+                if (inout_report.unknown_word_samples.size() < 32u ||
+                    inout_report.unknown_word_samples.find(ins.raw_words[0]) != inout_report.unknown_word_samples.end()) {
+                    ++inout_report.unknown_word_samples[ins.raw_words[0]];
+                }
+            }
+        }
+    }
+
+    if (opt_recompiler) {
+        ++inout_report.recompile_attempted;
+        const ShaderStage target_stage = (eff_stage != ShaderStage::Unknown) ? eff_stage : ShaderStage::Compute;
+        const auto rr = opt_recompiler->Recompile(data, size, target_stage);
+        if (rr.success && !rr.dxil_bytecode.empty()) {
+            ++inout_report.recompile_succeeded;
+        } else {
+            ++inout_report.recompile_failed;
+            if (inout_report.failure_samples.size() < 16u) {
+                inout_report.failure_samples.push_back(label + " [" + ShaderStageName(target_stage) + "]: " + rr.diagnostic);
+            }
+        }
+    }
+}
+
+std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
+                                ShaderRecompiler* opt_recompiler,
+                                ShaderCorpusReport& inout_report) noexcept {
+    std::error_code ec;
+    if (!std::filesystem::exists(corpus_dir, ec)) return 0u;
+
+    std::vector<std::filesystem::path> files;
+    for (const auto& ent : std::filesystem::directory_iterator(corpus_dir, ec)) {
+        if (!ent.is_regular_file(ec)) continue;
+        const auto ext = ent.path().extension().string();
+        if (ext == ".dxbc" || ext == ".bin") {
+            files.push_back(ent.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+
+    std::size_t count = 0u;
+    for (const auto& fp : files) {
+        std::ifstream f(fp, std::ios::binary | std::ios::ate);
+        if (!f) continue;
+        const auto sz = f.tellg();
+        if (sz <= 0 || sz > static_cast<std::streamoff>(64 * 1024 * 1024)) continue;
+        std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
+        f.seekg(0);
+        if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
+        AnalyzeSingleBlob(buf.data(), buf.size(), InferStageFromFilename(fp),
+                          fp.filename().string(), opt_recompiler, inout_report);
+        ++count;
+    }
+    return count;
+}
+
+std::size_t ScanEmbeddedDxbcInBinary(const std::filesystem::path& pe_path,
+                                     ShaderRecompiler* opt_recompiler,
+                                     ShaderCorpusReport& inout_report) noexcept {
+    std::ifstream f(pe_path, std::ios::binary | std::ios::ate);
+    if (!f) return 0u;
+    const auto fsz = f.tellg();
+    if (fsz < 64 || fsz > static_cast<std::streamoff>(512LL * 1024LL * 1024LL)) return 0u;
+
+    std::vector<std::uint8_t> img(static_cast<std::size_t>(fsz));
+    f.seekg(0);
+    if (!f.read(reinterpret_cast<char*>(img.data()), fsz)) return 0u;
+
+    std::unordered_set<std::string> dedup;
+    std::size_t found = 0u;
+    const std::string base_name = pe_path.filename().string();
+
+    for (std::size_t off = 0u; off + 36u <= img.size(); off += 4u) {
+        if (img[off] != 'D' || img[off + 1u] != 'X' || img[off + 2u] != 'B' || img[off + 3u] != 'C') {
+            continue;
+        }
+        const std::uint32_t ver = ReadLeU32(img.data() + off + 20u);
+        const std::uint32_t total_sz = ReadLeU32(img.data() + off + 24u);
+        const std::uint32_t chunk_cnt = ReadLeU32(img.data() + off + 28u);
+        if (ver != 1u || total_sz < 44u || total_sz > 8u * 1024u * 1024u ||
+            chunk_cnt == 0u || chunk_cnt > 32u ||
+            off + total_sz > img.size() ||
+            32u + static_cast<std::size_t>(chunk_cnt) * 4u > total_sz) {
+            continue;
+        }
+
+        bool valid_chunks = true;
+        bool has_shader_chunk = false;
+        for (std::uint32_t c = 0u; c < chunk_cnt; ++c) {
+            const std::uint32_t coff = ReadLeU32(img.data() + off + 32u + static_cast<std::size_t>(c) * 4u);
+            if (coff < 32u + chunk_cnt * 4u || coff + 8u > total_sz) {
+                valid_chunks = false;
+                break;
+            }
+            const std::uint8_t* ch = img.data() + off + coff;
+            const std::uint32_t csz = ReadLeU32(ch + 4u);
+            if (!IsAsciiFourCC(ch) || static_cast<std::uint64_t>(coff) + 8ULL + csz > total_sz) {
+                valid_chunks = false;
+                break;
+            }
+            if (std::memcmp(ch, "DXIL", 4) == 0 || std::memcmp(ch, "ACCC", 4) == 0 ||
+                std::memcmp(ch, "PSV0", 4) == 0 || std::memcmp(ch, "SHEX", 4) == 0 ||
+                std::memcmp(ch, "SHDR", 4) == 0) {
+                has_shader_chunk = true;
+            }
+        }
+        if (!valid_chunks || !has_shader_chunk) continue;
+
+        const std::string sha = Sha256ToHex(ComputeSha256(img.data() + off, total_sz));
+        if (dedup.insert(sha).second) {
+            char label[160]{};
+            std::snprintf(label, sizeof(label), "%s+0x%zx", base_name.c_str(), off);
+            AnalyzeSingleBlob(img.data() + off, total_sz, ShaderStage::Unknown, label, opt_recompiler, inout_report);
+            ++found;
+        }
+        off += ((total_sz + 3u) & ~3u) - 4u;
+    }
+    return found;
+}
+
+std::string FormatCorpusReport(const ShaderCorpusReport& r) noexcept {
+    std::ostringstream os;
+    os << "=== XSX Shader Corpus Analysis Report ===\n";
+    os << "Total shader blobs:   " << r.total_blobs << " (parse_failures=" << r.parse_failures << ")\n";
+    os << "\n-- Container Kinds --\n";
+    for (std::size_t i = 0; i < std::size(r.container_counts); ++i) {
+        if (r.container_counts[i] == 0u) continue;
+        os << "  " << ContainerKindName(static_cast<ContainerKind>(i)) << ": " << r.container_counts[i] << "\n";
+    }
+    os << "\n-- Shader Stages --\n";
+    static constexpr ShaderStage kStages[9] = {
+        ShaderStage::Pixel, ShaderStage::Vertex, ShaderStage::Geometry, ShaderStage::Hull,
+        ShaderStage::Domain, ShaderStage::Compute, ShaderStage::Mesh, ShaderStage::Amplification,
+        ShaderStage::Unknown};
+    for (std::size_t i = 0; i < 9u; ++i) {
+        if (r.stage_counts[i] == 0u) continue;
+        os << "  " << ShaderStageName(kStages[i]) << ": " << r.stage_counts[i] << "\n";
+    }
+    os << "\n-- RDNA-2 (gfx10) ISA Coverage --\n";
+    os << "  Decoded instructions: " << r.total_rdna2_insts
+       << " (unknown=" << r.unknown_rdna2_insts;
+    if (r.total_rdna2_insts > 0u) {
+        const double cov = 100.0 * static_cast<double>(r.total_rdna2_insts - r.unknown_rdna2_insts) /
+                           static_cast<double>(r.total_rdna2_insts);
+        char pct[32]{};
+        std::snprintf(pct, sizeof(pct), ", known=%.2f%%", cov);
+        os << pct;
+    }
+    os << ")\n";
+    for (std::size_t i = 0; i < std::size(r.encoding_counts); ++i) {
+        if (r.encoding_counts[i] == 0u) continue;
+        os << "    " << EncodingName(static_cast<InstEncoding>(i)) << ": " << r.encoding_counts[i] << "\n";
+    }
+
+    if (!r.mnemonic_histogram.empty()) {
+        std::vector<std::pair<std::string, std::uint64_t>> top(
+            r.mnemonic_histogram.begin(), r.mnemonic_histogram.end());
+        std::sort(top.begin(), top.end(),
+                  [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+        os << "\n-- Top Mnemonics --\n";
+        const std::size_t limit = (std::min<std::size_t>)(25u, top.size());
+        for (std::size_t i = 0; i < limit; ++i) {
+            os << "  " << top[i].first << ": " << top[i].second << "\n";
+        }
+    }
+
+    if (!r.unknown_word_samples.empty()) {
+        os << "\n-- Unknown Opcode Samples (word0) --\n";
+        for (const auto& kv : r.unknown_word_samples) {
+            char hex[64]{};
+            std::snprintf(hex, sizeof(hex), "  0x%08X (top6=0x%02X, top9=0x%03X): %llu\n",
+                          kv.first, (kv.first >> 26) & 0x3Fu, (kv.first >> 23) & 0x1FFu,
+                          static_cast<unsigned long long>(kv.second));
+            os << hex;
+        }
+    }
+
+    if (r.recompile_attempted > 0u) {
+        os << "\n-- Batch Recompile Validation --\n";
+        os << "  Attempted: " << r.recompile_attempted
+           << " | Succeeded: " << r.recompile_succeeded
+           << " | Failed: " << r.recompile_failed << "\n";
+    }
+    if (!r.failure_samples.empty()) {
+        os << "\n-- Diagnostic Failure Samples --\n";
+        for (const auto& s : r.failure_samples) {
+            os << "  " << s << "\n";
+        }
+    }
+    return os.str();
+}
+
+} // namespace xsx::shader

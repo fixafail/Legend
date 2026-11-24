@@ -37,6 +37,7 @@ Desktop.ini
 *.tmp
 *.dmp
 logs/
+sandbox/
 
 # Emulator-specific large or proprietary assets
 roms/

@@ -649,18 +649,27 @@ int main() {
             DestroyWindow(hwnd);
             return 1;
         }
-        void* slot_pso = nullptr;
+        void* slot_pso = reinterpret_cast<void*>(0x1);
         std::uint64_t dummy_desc[4]{1, 2, 3, 4};
-        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const void*, REFIID, void**)>(dev, 0x1C8)(
-                       dev, dummy_desc, xsx::d3d::kIidID3D12PipelineState, &slot_pso)) && slot_pso != nullptr,
-                   "Xbox Device PSO slot (+0x1C8) failed")) {
+        const HRESULT hr_1c8 = Slot<HRESULT(WINAPI*)(void*, const void*, REFIID, void**)>(dev, 0x1C8)(
+            dev, dummy_desc, xsx::d3d::kIidID3D12PipelineState, &slot_pso);
+        if (!Check(hr_1c8 == static_cast<HRESULT>(0x887E0002L) && slot_pso == nullptr,
+                   "Xbox Device prebaked PSO slot (+0x1C8) must return D3D12_ERROR_DRIVER_VERSION_MISMATCH")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        void* slot_pso_218 = reinterpret_cast<void*>(0x1);
+        const HRESULT hr_218 = Slot<HRESULT(WINAPI*)(void*, const void*, REFIID, void**)>(dev, 0x218)(
+            dev, dummy_desc, xsx::d3d::kIidID3D12PipelineState, &slot_pso_218);
+        if (!Check(hr_218 == static_cast<HRESULT>(0x887E0002L) && slot_pso_218 == nullptr,
+                   "Xbox Device prebaked PSO slot (+0x218) must return D3D12_ERROR_DRIVER_VERSION_MISMATCH")) {
             DestroyWindow(hwnd);
             return 1;
         }
         void* slot_pso6 = nullptr;
         if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const void*, UINT, const void*, REFIID, void**)>(dev, 0x1B8)(
-                       dev, dummy_desc, 1u, dummy_desc, xsx::d3d::kIidID3D12PipelineState, &slot_pso6)) && slot_pso6 != nullptr,
-                   "Xbox Device 6-arg PSO slot (+0x1B8) failed")) {
+                       dev, sl_pso, 1u, dummy_desc, xsx::d3d::kIidID3D12PipelineState, &slot_pso6)) && slot_pso6 != nullptr,
+                   "Xbox Device 6-arg derived PSO slot (+0x1B8) failed")) {
             DestroyWindow(hwnd);
             return 1;
         }
@@ -691,7 +700,6 @@ int main() {
         }
 
         csig->Release();
-        Slot<ULONG(WINAPI*)(void*)>(slot_pso, 0x10)(slot_pso);
         Slot<ULONG(WINAPI*)(void*)>(sl_pso, 0x10)(sl_pso);
         Slot<ULONG(WINAPI*)(void*)>(cl2, 0x10)(cl2);
         Slot<ULONG(WINAPI*)(void*)>(cb_res, 0x10)(cb_res);
@@ -823,6 +831,101 @@ int main() {
             return 1;
         }
         std::printf("[PASS] PKT-12 RTV/DSV casting, uninitialized clear guard & deferred resource retirement passed\n");
+    }
+
+    // 9. PKT-13: Agility SDK 1.614.1 (SM 6.6+, HEAP_DIRECTLY_INDEXED 0xC00 ohne Flag-Strip),
+    // CreateComputePipelineStateX (+0x1F0) & Scarlett-Mesh-Shader-Stream (+0x2B0 Typ 23/24)
+    {
+        D3D12_FEATURE_DATA_SHADER_MODEL sm_feat{D3D_SHADER_MODEL_6_6};
+        const HRESULT sm_hr = Slot<HRESULT(WINAPI*)(void*, D3D12_FEATURE, void*, UINT)>(dev, 0x68)(
+            dev, D3D12_FEATURE_SHADER_MODEL, &sm_feat, sizeof(sm_feat));
+        if (!Check(SUCCEEDED(sm_hr) && sm_feat.HighestShaderModel >= D3D_SHADER_MODEL_6_6,
+                   "PKT-13 CheckFeatureSupport(D3D_SHADER_MODEL_6_6) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        HMODULE h_shim = GetModuleHandleW(L"d3d12_xs.dll");
+        using PfnSerVer = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+        const auto fn_ser_ver = h_shim ? reinterpret_cast<PfnSerVer>(
+                                             GetProcAddress(h_shim, "D3D12SerializeVersionedRootSignature"))
+                                       : nullptr;
+        if (!Check(fn_ser_ver != nullptr, "PKT-13 D3D12SerializeVersionedRootSignature export missing")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrs{};
+        vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        vrs.Desc_1_1.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(0x400u | 0x800u); // HEAP_DIRECTLY_INDEXED
+        ID3DBlob* rs_blob = nullptr;
+        ID3DBlob* rs_err = nullptr;
+        const HRESULT ser_hr = fn_ser_ver(&vrs, &rs_blob, &rs_err);
+        if (rs_err) rs_err->Release();
+        if (!Check(SUCCEEDED(ser_hr) && rs_blob != nullptr && rs_blob->GetBufferSize() >= 48u,
+                   "PKT-13 D3D12SerializeVersionedRootSignature(0xC00) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        // Pruefen, dass RTS0 die Flags 0xC00 nativ enthaelt (kein Strip durch System-19041-Fallback)
+        bool found_unstripped_rts0 = false;
+        const auto* bytes = static_cast<const std::uint8_t*>(rs_blob->GetBufferPointer());
+        const std::size_t bsz = rs_blob->GetBufferSize();
+        for (std::size_t off = 0u; off + 32u <= bsz; off += 4u) {
+            if (std::memcmp(bytes + off, "RTS0", 4u) == 0) {
+                std::uint32_t rts_flags = 0u;
+                std::memcpy(&rts_flags, bytes + off + 8u + 20u, sizeof(rts_flags));
+                if ((rts_flags & 0xC00u) == 0xC00u) {
+                    found_unstripped_rts0 = true;
+                    break;
+                }
+            }
+        }
+        ID3D12RootSignature* ag_rs = nullptr;
+        const HRESULT crs_hr = Slot<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+            dev, 0u, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+            __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&ag_rs));
+        rs_blob->Release();
+        if (!Check(found_unstripped_rts0 && SUCCEEDED(crs_hr) && ag_rs != nullptr,
+                   "PKT-13 Agility SDK RootSignature 0xC00 native creation/flag retention failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        ag_rs->Release();
+
+        // +0x1F0 (CreateComputePipelineStateX, 6 Argumente wie in 0x14247FE66)
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cpso_desc{};
+        void* cpso_x = nullptr;
+        const HRESULT hr_1f0 = Slot<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*,
+                                                     std::uint64_t, std::uint64_t, REFIID, void**)>(dev, 0x1F0)(
+            dev, &cpso_desc, 0ULL, 0ULL, xsx::d3d::kIidID3D12PipelineState, &cpso_x);
+        if (!Check(SUCCEEDED(hr_1f0) && cpso_x != nullptr,
+                   "PKT-13 CreateComputePipelineStateX (+0x1F0) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        Slot<ULONG(WINAPI*)(void*)>(cpso_x, 0x10)(cpso_x);
+
+        // Scarlett-Mesh-Shader-Stream (+0x2B0): Typ 23 (Scarlett-AS) + Typ 24 (Scarlett-MS) + leere IA/DS-Tokens
+        struct alignas(void*) ScarlettMeshStream {
+            struct alignas(void*) { std::uint32_t t = 23u; std::uint32_t pad = 0u; D3D12_SHADER_BYTECODE bc{}; } as_tok;
+            struct alignas(void*) { std::uint32_t t = 24u; std::uint32_t pad = 0u; D3D12_SHADER_BYTECODE bc{}; } ms_tok;
+            struct alignas(void*) { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS; D3D12_SHADER_BYTECODE bc{}; } ds_tok;
+            struct alignas(void*) { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT; D3D12_INPUT_LAYOUT_DESC il{}; } il_tok;
+            struct alignas(void*) { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY; D3D12_PRIMITIVE_TOPOLOGY_TYPE pt = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; } pt_tok;
+        } ms_stream{};
+        D3D12_PIPELINE_STATE_STREAM_DESC ms_sdesc{sizeof(ms_stream), &ms_stream};
+        void* ms_pso = nullptr;
+        const HRESULT hr_ms = Slot<HRESULT(WINAPI*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**)>(dev, 0x2B0)(
+            dev, &ms_sdesc, xsx::d3d::kIidID3D12PipelineState, &ms_pso);
+        if (!Check(SUCCEEDED(hr_ms) && ms_pso != nullptr,
+                   "PKT-13 Scarlett AS/MS (23/24) stream translation (+0x2B0) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        Slot<ULONG(WINAPI*)(void*)>(ms_pso, 0x10)(ms_pso);
+        std::printf("[PASS] PKT-13 Agility SDK 614 (SM 6.6+, 0xC00 native), +0x1F0 ComputePSO & Scarlett AS/MS stream passed\n");
     }
 
     Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);

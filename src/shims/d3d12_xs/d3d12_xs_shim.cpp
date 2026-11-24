@@ -62,46 +62,49 @@ HRESULT WINAPI D3D12ConfigureVirtualMemoryX(void* config) {
 HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* root_signature,
                                                     ID3DBlob** blob,
                                                     ID3DBlob** error_blob) {
-    HMODULE d3d12 = GetDesktopD3D12();
-    if (!d3d12) {
-        return E_FAIL;
-    }
-    using Fn = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
-    const auto fn = reinterpret_cast<Fn>(GetProcAddress(d3d12, "D3D12SerializeVersionedRootSignature"));
-    if (!fn) {
-        return E_NOTIMPL;
-    }
     ID3DBlob* local_err = nullptr;
-    HRESULT hr = fn(root_signature, blob, error_blob ? error_blob : &local_err);
-    // Aeltere System-D3D12Core (z. B. Win10 19041) kennt die SM-6.6-Flags HEAP_DIRECTLY_INDEXED nicht.
-    // RAGE prueft den Fehler nicht; ohne Root Signature folgt eine AV. Fallback: Flags entfernen.
-    constexpr UINT kDirectlyIndexedFlags = 0x400u | 0x800u;
-    if (hr == E_INVALIDARG && root_signature &&
-        (root_signature->Version == D3D_ROOT_SIGNATURE_VERSION_1_1 ||
-         root_signature->Version == D3D_ROOT_SIGNATURE_VERSION_1_2) &&
-        (static_cast<UINT>(root_signature->Desc_1_1.Flags) & kDirectlyIndexedFlags) != 0u) {
-        D3D12_VERSIONED_ROOT_SIGNATURE_DESC stripped = *root_signature;
-        if (stripped.Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
-            stripped.Desc_1_1.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
-                static_cast<UINT>(stripped.Desc_1_1.Flags) & ~kDirectlyIndexedFlags);
-        } else {
-            stripped.Desc_1_2.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
-                static_cast<UINT>(stripped.Desc_1_2.Flags) & ~kDirectlyIndexedFlags);
+    HRESULT hr = xsx::d3d::SerializeRootSignatureWithAgility(
+        root_signature, blob, error_blob ? error_blob : &local_err);
+    if (hr == E_NOTIMPL) {
+        HMODULE d3d12 = GetDesktopD3D12();
+        if (!d3d12) {
+            return E_FAIL;
         }
-        if (error_blob && *error_blob) {
-            (*error_blob)->Release();
-            *error_blob = nullptr;
+        using Fn = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+        const auto fn = reinterpret_cast<Fn>(GetProcAddress(d3d12, "D3D12SerializeVersionedRootSignature"));
+        if (!fn) {
+            return E_NOTIMPL;
         }
-        if (local_err) {
-            local_err->Release();
-            local_err = nullptr;
-        }
-        hr = fn(&stripped, blob, error_blob ? error_blob : &local_err);
-        static std::atomic<std::uint32_t> strip_logs{0};
-        if (strip_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-            XSX_LOG_WARN("d3d12_xs.dll",
-                         "D3D12SerializeVersionedRootSignature: HEAP_DIRECTLY_INDEXED-Flags vom Runtime abgelehnt, "
-                         "Retry ohne Flags hr=" + HrToHex(hr));
+        hr = fn(root_signature, blob, error_blob ? error_blob : &local_err);
+        // Fallback nur falls kein Agility SDK verfuegbar ist und System-D3D12Core (z. B. 19041) 0xC00 ablehnt.
+        constexpr UINT kDirectlyIndexedFlags = 0x400u | 0x800u;
+        if (hr == E_INVALIDARG && root_signature &&
+            (root_signature->Version == D3D_ROOT_SIGNATURE_VERSION_1_1 ||
+             root_signature->Version == D3D_ROOT_SIGNATURE_VERSION_1_2) &&
+            (static_cast<UINT>(root_signature->Desc_1_1.Flags) & kDirectlyIndexedFlags) != 0u) {
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC stripped = *root_signature;
+            if (stripped.Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
+                stripped.Desc_1_1.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
+                    static_cast<UINT>(stripped.Desc_1_1.Flags) & ~kDirectlyIndexedFlags);
+            } else {
+                stripped.Desc_1_2.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
+                    static_cast<UINT>(stripped.Desc_1_2.Flags) & ~kDirectlyIndexedFlags);
+            }
+            if (error_blob && *error_blob) {
+                (*error_blob)->Release();
+                *error_blob = nullptr;
+            }
+            if (local_err) {
+                local_err->Release();
+                local_err = nullptr;
+            }
+            hr = fn(&stripped, blob, error_blob ? error_blob : &local_err);
+            static std::atomic<std::uint32_t> strip_logs{0};
+            if (strip_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                XSX_LOG_WARN("d3d12_xs.dll",
+                             "D3D12SerializeVersionedRootSignature: HEAP_DIRECTLY_INDEXED-Flags vom System-Runtime abgelehnt, "
+                             "Retry ohne Flags hr=" + HrToHex(hr));
+            }
         }
     }
     if (FAILED(hr)) {
@@ -135,6 +138,11 @@ HRESULT WINAPI D3D12CreateRootSignatureDeserializer(LPCVOID src_data,
                                                     SIZE_T src_data_size,
                                                     REFIID interface_iid,
                                                     void** pp_deserializer) {
+    const HRESULT ahr = xsx::d3d::CreateRootSignatureDeserializerWithAgility(
+        src_data, src_data_size, interface_iid, pp_deserializer);
+    if (ahr != E_NOTIMPL) {
+        return ahr;
+    }
     HMODULE d3d12 = GetDesktopD3D12();
     if (!d3d12) {
         return E_FAIL;
