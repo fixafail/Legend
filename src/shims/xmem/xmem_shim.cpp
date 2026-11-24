@@ -4,7 +4,9 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 
@@ -70,8 +72,8 @@ std::size_t DecodeClwbLength(const unsigned char* ip) noexcept {
     return len;
 }
 
-// AMD-Zen-Befehl CLZERO (0F 01 FC) und CLWB (66 [REX] 0F AE /6) auf Host-CPUs ohne Support (#UD) emulieren.
-// CLZERO: Cacheline (64 B) an [RAX & ~63] nullen; CLWB: Cache-Writeback-Hint (x86-kohärent -> No-Op + _mm_sfence).
+// AMD-Zen-Befehle CLZERO ([67] 0F 01 FC), MONITORX ([67] 0F 01 FA), MWAITX ([67] 0F 01 FB)
+// und CLWB (66 [REX] 0F AE /6) auf Host-CPUs ohne Support (#UD) emulieren.
 LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord ||
         ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) {
@@ -79,11 +81,25 @@ LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
     }
     CONTEXT* ctx = ep->ContextRecord;
     const auto* ip = reinterpret_cast<const unsigned char*>(ctx->Rip);
-    if (ip[0] == 0x0Fu && ip[1] == 0x01u && ip[2] == 0xFCu) {
-        void* line = reinterpret_cast<void*>(ctx->Rax & ~static_cast<DWORD64>(63u));
-        std::memset(line, 0, 64u);
-        ctx->Rip += 3u;
-        return EXCEPTION_CONTINUE_EXECUTION;
+    const std::size_t p67 = (ip[0] == 0x67u) ? 1u : 0u;
+    if (ip[p67] == 0x0Fu && ip[p67 + 1u] == 0x01u) {
+        const unsigned char sub = ip[p67 + 2u];
+        if (sub == 0xFAu) { // MONITORX
+            ctx->Rip += static_cast<DWORD64>(p67 + 3u);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        if (sub == 0xFBu) { // MWAITX
+            YieldProcessor();
+            ctx->Rip += static_cast<DWORD64>(p67 + 3u);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        if (sub == 0xFCu) { // CLZERO
+            const DWORD64 base_addr = p67 ? (ctx->Rax & 0xFFFFFFFFULL) : ctx->Rax;
+            void* line = reinterpret_cast<void*>(base_addr & ~static_cast<DWORD64>(63u));
+            std::memset(line, 0, 64u);
+            ctx->Rip += static_cast<DWORD64>(p67 + 3u);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
     }
     const std::size_t clwb_len = DecodeClwbLength(ip);
     if (clwb_len > 0u) {
@@ -92,6 +108,14 @@ LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// Speicher-Mapping-Diagnose: nur die ersten Aufrufe protokollieren, um Logs klein zu halten.
+void LogXMemCall(const char* msg) noexcept {
+    static std::atomic<std::uint32_t> logged{0};
+    if (logged.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+        XSX_LOG_INFO("xmem.dll", msg);
+    }
 }
 
 } // namespace
@@ -154,18 +178,27 @@ void* WINAPI XMemMapPhysicalPages(void* virtual_address,
                                   std::uintptr_t num_pages,
                                   const std::uintptr_t* page_array) {
     XSX_LOG_STUB("xmem.dll", "XMemMapPhysicalPages");
-    return xsx::mem::UnifiedMemoryManager::Instance().MapPhysicalPages(
+    void* result = xsx::mem::UnifiedMemoryManager::Instance().MapPhysicalPages(
         virtual_address, num_pages, page_array);
+    char msg[160]{};
+    std::snprintf(msg, sizeof(msg), "XMemMapPhysicalPages addr=%p pages=%zu -> %p", virtual_address,
+                  static_cast<std::size_t>(num_pages), result);
+    LogXMemCall(msg);
+    return result;
 }
 
 BOOL WINAPI XMemMapPhysicalPagesScatter(void* const* virtual_addresses,
                                         std::uintptr_t num_pages,
                                         const std::uintptr_t* page_array) {
     XSX_LOG_STUB("xmem.dll", "XMemMapPhysicalPagesScatter");
-    return xsx::mem::UnifiedMemoryManager::Instance().MapPhysicalPagesScatter(
-               virtual_addresses, num_pages, page_array)
-               ? TRUE
-               : FALSE;
+    const bool ok = xsx::mem::UnifiedMemoryManager::Instance().MapPhysicalPagesScatter(
+        virtual_addresses, num_pages, page_array);
+    char msg[160]{};
+    std::snprintf(msg, sizeof(msg), "XMemMapPhysicalPagesScatter first=%p pages=%zu -> %d",
+                  (virtual_addresses && num_pages) ? virtual_addresses[0] : nullptr,
+                  static_cast<std::size_t>(num_pages), ok ? 1 : 0);
+    LogXMemCall(msg);
+    return ok ? TRUE : FALSE;
 }
 
 void* WINAPI XMemVirtualAlloc(void* address,
@@ -174,8 +207,13 @@ void* WINAPI XMemVirtualAlloc(void* address,
                               std::uint32_t mem_attributes,
                               std::uint32_t protect) {
     XSX_LOG_STUB("xmem.dll", "XMemVirtualAlloc");
-    return xsx::mem::UnifiedMemoryManager::Instance().VirtualAllocExXbox(
+    void* result = xsx::mem::UnifiedMemoryManager::Instance().VirtualAllocExXbox(
         address, size, allocation_type, mem_attributes, protect);
+    char msg[200]{};
+    std::snprintf(msg, sizeof(msg), "XMemVirtualAlloc addr=%p size=0x%zX type=0x%X attr=0x%X prot=0x%X -> %p",
+                  address, size, allocation_type, mem_attributes, protect, result);
+    LogXMemCall(msg);
+    return result;
 }
 
 BOOL WINAPI XMemVirtualQuery(HANDLE process,

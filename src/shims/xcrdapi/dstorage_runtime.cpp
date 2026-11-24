@@ -3,6 +3,8 @@
 #include "common/logger.h"
 #include "common/vfs_sandbox.h"
 
+#include <d3d12.h>
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -17,6 +19,33 @@
 namespace xsx::ds {
 
 namespace {
+
+// Prueft, ob [ptr, ptr+size) vollstaendig committed und beschreibbar ist. Xbox-Ziele liegen
+// teils in xmem-Placeholder-Aperturen; ein fehlgeschlagenes Mapping darf nicht zur AV im Worker fuehren.
+bool IsWritableRange(void* ptr, std::uint64_t size) noexcept {
+    constexpr DWORD kWritable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    auto cur = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uintptr_t end = cur + static_cast<std::uintptr_t>(size);
+    if (end < cur) return false;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & kWritable) == 0u || (mbi.Protect & PAGE_GUARD) != 0u) {
+            return false;
+        }
+        cur = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    return true;
+}
+
+void WarnUnwritableDestination(const void* dst, std::uint64_t size, std::uint64_t options) noexcept {
+    static std::atomic<std::uint32_t> warned{0};
+    if (warned.fetch_add(1u, std::memory_order_relaxed) >= 16u) return;
+    char msg[192]{};
+    std::snprintf(msg, sizeof(msg), "ExecuteRequest: Ziel %p (size=0x%llX, options=0x%llX) nicht beschreibbar -> Request verworfen",
+                  dst, static_cast<unsigned long long>(size), static_cast<unsigned long long>(options));
+    XSX_LOG_WARN("XCRDAPI.dll", msg);
+}
 
 bool GuidEqual(const GUID& a, const GUID& b) noexcept {
     return std::memcmp(&a, &b, sizeof(GUID)) == 0;
@@ -34,13 +63,26 @@ XMemWritePhysicalPagesFn ResolveXMemWritePhysicalPages() noexcept {
                   : nullptr;
 }
 
+struct ThreadLocalIoEvent {
+    HANDLE handle = nullptr;
+    ThreadLocalIoEvent() noexcept {
+        handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    ~ThreadLocalIoEvent() {
+        if (handle) {
+            CloseHandle(handle);
+            handle = nullptr;
+        }
+    }
+};
+
 // ---------------------------------------------------------------------------
 // IDStorageFileX (43704F9F-27C6-4A9F-8815-D16527894DF4)
 // ---------------------------------------------------------------------------
 struct DStorageFileImpl {
     const void* const* vtable = nullptr;
     std::atomic<ULONG> ref_count{1};
-    std::mutex mutex;
+    SRWLOCK srw_lock = SRWLOCK_INIT;
     HANDLE handle = INVALID_HANDLE_VALUE;
     std::uint64_t file_size = 0;
 
@@ -70,48 +112,76 @@ struct DStorageFileImpl {
 
     static void WINAPI Close(DStorageFileImpl* self) {
         if (!self) return;
-        std::lock_guard<std::mutex> lock(self->mutex);
+        AcquireSRWLockExclusive(&self->srw_lock);
         if (self->handle != INVALID_HANDLE_VALUE) {
             CloseHandle(self->handle);
             self->handle = INVALID_HANDLE_VALUE;
         }
+        ReleaseSRWLockExclusive(&self->srw_lock);
     }
 
     static HRESULT WINAPI GetFileInformation(DStorageFileImpl* self, BY_HANDLE_FILE_INFORMATION* info) {
         if (!self || !info) return E_INVALIDARG;
-        std::lock_guard<std::mutex> lock(self->mutex);
-        if (self->handle == INVALID_HANDLE_VALUE) return E_HANDLE;
-        return GetFileInformationByHandle(self->handle, info)
-                   ? S_OK
-                   : HRESULT_FROM_WIN32(GetLastError());
+        AcquireSRWLockShared(&self->srw_lock);
+        const HANDLE h = self->handle;
+        const HRESULT hr = (h == INVALID_HANDLE_VALUE)
+                               ? E_HANDLE
+                               : (GetFileInformationByHandle(h, info) ? S_OK : HRESULT_FROM_WIN32(GetLastError()));
+        ReleaseSRWLockShared(&self->srw_lock);
+        return hr;
     }
 
-    HRESULT ReadRange(std::uint64_t offset, std::uint32_t size, std::vector<std::uint8_t>& out) {
-        out.resize(size);
+    HRESULT ReadRangeDirect(std::uint64_t offset, std::uint32_t size, std::uint8_t* dst) {
         if (size == 0) return S_OK;
-        std::lock_guard<std::mutex> lock(mutex);
-        if (handle == INVALID_HANDLE_VALUE) return E_HANDLE;
+        if (!dst) return E_INVALIDARG;
+        static thread_local ThreadLocalIoEvent tls_ev;
+        AcquireSRWLockShared(&srw_lock);
+        if (handle == INVALID_HANDLE_VALUE) {
+            ReleaseSRWLockShared(&srw_lock);
+            return E_HANDLE;
+        }
         if (offset > file_size || static_cast<std::uint64_t>(size) > (file_size - offset)) {
+            ReleaseSRWLockShared(&srw_lock);
             return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
         }
 
+        HRESULT hr = S_OK;
         std::size_t total_read = 0;
         while (total_read < size) {
             const std::uint64_t cur_off = offset + total_read;
             OVERLAPPED ov{};
             ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFu);
             ov.OffsetHigh = static_cast<DWORD>(cur_off >> 32);
+            if (tls_ev.handle) {
+                ResetEvent(tls_ev.handle);
+                ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<std::uintptr_t>(tls_ev.handle) | 1ULL);
+            }
             const DWORD want = static_cast<DWORD>((std::min<std::size_t>)(size - total_read, 0x40000000u));
             DWORD got = 0;
-            if (!ReadFile(handle, out.data() + total_read, want, &got, &ov)) {
-                return HRESULT_FROM_WIN32(GetLastError());
+            if (!ReadFile(handle, dst + total_read, want, &got, &ov)) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) {
+                    hr = HRESULT_FROM_WIN32(err);
+                    break;
+                }
+                if (!GetOverlappedResult(handle, &ov, &got, TRUE)) {
+                    hr = HRESULT_FROM_WIN32(GetLastError());
+                    break;
+                }
             }
             if (got == 0) {
-                return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+                hr = HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+                break;
             }
             total_read += got;
         }
-        return S_OK;
+        ReleaseSRWLockShared(&srw_lock);
+        return hr;
+    }
+
+    HRESULT ReadRange(std::uint64_t offset, std::uint32_t size, std::vector<std::uint8_t>& out) {
+        out.resize(size);
+        return (size == 0) ? S_OK : ReadRangeDirect(offset, size, out.data());
     }
 };
 
@@ -341,6 +411,18 @@ struct DStorageQueueImpl {
             return E_INVALIDARG;
         }
 
+        if (!dest_phys && !IsWritableRange(req.destination, req.destination_size)) {
+            WarnUnwritableDestination(req.destination, req.destination_size, req.options);
+            return HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS);
+        }
+
+        const bool uncompressed_direct = !dest_phys && ((req.options & kOptionCompressionMask) == 0u);
+        if (!src_mem && uncompressed_direct && req.source_size == req.destination_size) {
+            auto* file = reinterpret_cast<DStorageFileImpl*>(req.source);
+            return file->ReadRangeDirect(req.file_offset, req.destination_size,
+                                         static_cast<std::uint8_t*>(req.destination));
+        }
+
         std::vector<std::uint8_t> src_storage;
         const std::uint8_t* src_ptr = nullptr;
         if (src_mem) {
@@ -354,7 +436,6 @@ struct DStorageQueueImpl {
             src_ptr = src_storage.data();
         }
 
-        const bool uncompressed_direct = !dest_phys && ((req.options & kOptionCompressionMask) == 0u);
         if (uncompressed_direct) {
             return DecompressRequestPayload(req.options, src_ptr, req.source_size,
                                             static_cast<std::uint8_t*>(req.destination),
@@ -404,6 +485,17 @@ struct DStorageQueueImpl {
                 if (!op.canceled) {
                     const HRESULT hr = ExecuteRequest(op.request);
                     if (FAILED(hr)) {
+                        static std::atomic<std::uint32_t> failed_logs{0};
+                        if (failed_logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                            char msg[200]{};
+                            std::snprintf(msg, sizeof(msg),
+                                          "ExecuteRequest failed hr=0x%08lX options=0x%llX src_size=0x%X dst_size=0x%X",
+                                          static_cast<unsigned long>(hr),
+                                          static_cast<unsigned long long>(op.request.options),
+                                          static_cast<unsigned>(op.request.source_size),
+                                          static_cast<unsigned>(op.request.destination_size));
+                            XSX_LOG_WARN("XCRDAPI.dll", msg);
+                        }
                         RecordError(hr, 0, op.request);
                     }
                 }
@@ -423,11 +515,19 @@ struct DStorageQueueImpl {
                 }
             } else if (op.kind == QueueOp::Kind::Signal) {
                 if (op.fence) {
-                    void** vt = *reinterpret_cast<void***>(op.fence);
-                    using FenceSignalFn = HRESULT(WINAPI*)(void*, std::uint64_t);
-                    auto fn = reinterpret_cast<FenceSignalFn>(vt[9]); // ID3D12Fence::Signal (+0x48)
-                    if (fn) {
-                        fn(op.fence, op.fence_value);
+                    auto* unk = static_cast<IUnknown*>(op.fence);
+                    ID3D12Fence* real_fence = nullptr;
+                    if (SUCCEEDED(unk->QueryInterface(__uuidof(ID3D12Fence), reinterpret_cast<void**>(&real_fence))) &&
+                        real_fence) {
+                        (void)real_fence->Signal(op.fence_value);
+                        real_fence->Release();
+                    } else {
+                        void** vt = *reinterpret_cast<void***>(op.fence);
+                        using FenceSignalFn = HRESULT(WINAPI*)(void*, std::uint64_t);
+                        auto fn = reinterpret_cast<FenceSignalFn>(vt[9]); // Legacy MockD3D12Fence fallback
+                        if (fn) {
+                            fn(op.fence, op.fence_value);
+                        }
                     }
                 }
             } else if (op.kind == QueueOp::Kind::SetEvent) {
@@ -674,7 +774,8 @@ struct DStorageFactoryImpl {
         *ppv = nullptr;
         const std::wstring mapped = xsx::vfs::ResolveVfsPath(path, false);
         HANDLE h = CreateFileW(mapped.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                               OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             return HRESULT_FROM_WIN32(GetLastError());
         }

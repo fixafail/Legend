@@ -33,11 +33,14 @@ int main() {
     std::filesystem::remove_all(temp_base, ec);
     std::filesystem::create_directories(prot_dir, ec);
 
-    // Schreibgeschuetzte Originaldatei im mock-protected_game anlegen
+    // Schreibgeschuetzte Originaldateien im mock-protected_game anlegen (vor Aktivierung des Write-Guards!)
     const auto orig_rpf = prot_dir / L"mock.rpf";
+    std::filesystem::create_directories(prot_dir / L"sub", ec);
     {
         std::ofstream ofs(orig_rpf, std::ios::binary);
         ofs << "ORIGINAL_RPF_DATA";
+        std::ofstream ofs2(prot_dir / L"sub" / L"tex.dds", std::ios::binary);
+        ofs2 << "DDS_PAYLOAD";
     }
     FILETIME orig_ft{};
     {
@@ -136,7 +139,37 @@ int main() {
         }
     }
 
-    // 5. Dynamisches LoadLibraryW auf kollidierende Xbox-DLL wird auf xsx_ffx.dll umgeleitet
+    // 5. PKT-12 RAGE URI-Schemata (mit und ohne Slash: game:mock.rpf, platform:/sub/tex.dds, cache:shaders.bin)
+    // sowie CreateFile2 & FindFirstFileExW IAT-Hooks
+    {
+        HANDLE hg = CreateFile2(L"game:mock.rpf", GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, nullptr);
+        HANDLE hp = CreateFile2(L"platform:/sub/tex.dds", GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, nullptr);
+        HANDLE hc = CreateFile2(L"cache:pso/shaders.bin", GENERIC_WRITE, 0u, CREATE_ALWAYS, nullptr);
+        if (hg == INVALID_HANDLE_VALUE || hp == INVALID_HANDLE_VALUE || hc == INVALID_HANDLE_VALUE) {
+            std::fprintf(stderr, "[FAIL] CreateFile2 on RAGE URI schemes failed (hg=%p hp=%p hc=%p)\n", hg, hp, hc);
+            if (hg != INVALID_HANDLE_VALUE) CloseHandle(hg);
+            if (hp != INVALID_HANDLE_VALUE) CloseHandle(hp);
+            if (hc != INVALID_HANDLE_VALUE) CloseHandle(hc);
+            return 1;
+        }
+        CloseHandle(hg);
+        CloseHandle(hp);
+        CloseHandle(hc);
+
+        WIN32_FIND_DATAW fd{};
+        HANDLE hf = FindFirstFileExW(L"platform:/sub/*.dds", FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0u);
+        if (hf == INVALID_HANDLE_VALUE) {
+            std::fprintf(stderr, "[FAIL] FindFirstFileExW(platform:/sub/*.dds) failed\n");
+            return 1;
+        }
+        FindClose(hf);
+        if (!std::filesystem::exists(sand_dir / L"temp" / L"pso" / L"shaders.bin", ec)) {
+            std::fprintf(stderr, "[FAIL] cache:pso/shaders.bin was not redirected to sandbox/temp\n");
+            return 1;
+        }
+    }
+
+    // 6. Dynamisches LoadLibraryW auf kollidierende Xbox-DLL wird auf xsx_ffx.dll umgeleitet
     HMODULE h_ffx = LoadLibraryW(L"amd_fidelityfx_upscaler_xbox.dll");
     if (!h_ffx) {
         std::fprintf(stderr, "[FAIL] Dynamic LoadLibraryW redirect for amd_fidelityfx_upscaler_xbox.dll failed\n");

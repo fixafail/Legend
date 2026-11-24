@@ -82,7 +82,36 @@ std::vector<std::uint8_t> MakeZlibStored(const std::uint8_t* data, std::size_t l
     return out;
 }
 
-// Minimaler ID3D12Fence-Mock zur Pruefung von Queue::EnqueueSignal (+0x28 -> Fence[9]/+0x48)
+// COM-konformer ID3D12Fence-Mock (mit Signal auf Slot 10 / +0x50) + Legacy-Mock (Slot 9)
+struct ComFenceMock {
+    const void* const* vtable = nullptr;
+    std::atomic<std::uint64_t> signaled_value{0};
+
+    static HRESULT WINAPI Qi(ComFenceMock* self, REFIID riid, void** ppv) {
+        static const GUID kIidFence = {0x0a753dcfu, 0xc4d8u, 0x4b91u, {0xadu, 0xf6u, 0xbeu, 0x5au, 0x60u, 0xd9u, 0x5au, 0x76u}};
+        if (ppv && std::memcmp(&riid, &kIidFence, sizeof(GUID)) == 0) {
+            *ppv = self;
+            return S_OK;
+        }
+        if (ppv) *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    static ULONG WINAPI Ref(void*) { return 1; }
+    static HRESULT WINAPI SignalSlot10(ComFenceMock* self, std::uint64_t val) {
+        self->signaled_value.store(val, std::memory_order_release);
+        return S_OK;
+    }
+};
+
+const void* const kComFenceVt[11] = {
+    reinterpret_cast<const void*>(&ComFenceMock::Qi),
+    reinterpret_cast<const void*>(&ComFenceMock::Ref),
+    reinterpret_cast<const void*>(&ComFenceMock::Ref),
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    reinterpret_cast<const void*>(&ComFenceMock::SignalSlot10), // Slot 10 (+0x50)
+};
+
+// Minimaler ID3D12Fence-Mock zur Pruefung des Legacy-Fallbacks (vt[9])
 struct MockD3D12Fence {
     const void* const* vtable = nullptr;
     std::atomic<std::uint64_t> signaled_value{0};
@@ -366,6 +395,77 @@ int main() {
     fnQueryQ(queue2_obj, &q2_info);
     if (!Check(q2_info.desc.capacity == 8192u, "Queue capacity > 8192 was not clamped")) return 1;
     Slot<ULONG(WINAPI*)(void*)>(queue2_obj, 0x10)(queue2_obj); // Release ohne Close()
+
+    // 8. PKT-12 Lasttest: 4 parallele IDStorageQueueX1-Instanzen lesen gleichzeitig Raw- & Zlib-Chunks
+    // aus derselben IDStorageFileX-Instanz (SRWLOCK Shared + FILE_FLAG_OVERLAPPED)
+    {
+        void* par_status = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, std::uint32_t, const char*, REFIID, void**)>(factory, 0x28)(
+                       factory, 4u, "ParallelRpfStatus", xsx::ds::kIidIDStorageStatusArrayX, &par_status)) &&
+                       par_status != nullptr,
+                   "CreateStatusArray(ParallelRpfStatus) failed")) {
+            return 1;
+        }
+        void* par_queues[4]{};
+        std::vector<char> par_raw[4];
+        std::vector<char> par_dyn[4];
+        for (std::uint32_t qi = 0; qi < 4u; ++qi) {
+            xsx::ds::DSTORAGE_QUEUE_DESC1_X pqd{};
+            pqd.capacity = 64u;
+            pqd.priority = static_cast<std::int8_t>(qi & 3u);
+            pqd.name = "ParallelRpfQueue";
+            if (!Check(SUCCEEDED(fnCreateQ1(factory, &pqd, xsx::ds::kIidIDStorageQueueX1, &par_queues[qi])) &&
+                           par_queues[qi] != nullptr,
+                       "Parallel CreateQueue1 failed")) {
+                return 1;
+            }
+            par_raw[qi].assign(raw_text.size() + 1u, 0);
+            par_dyn[qi].assign(dyn_expected.size() + 1u, 0);
+            for (int rep = 0; rep < 8; ++rep) {
+                xsx::ds::DSTORAGE_REQUEST_X pr0{};
+                pr0.destination = par_raw[qi].data();
+                pr0.destination_size = static_cast<std::uint32_t>(raw_text.size());
+                pr0.source = file_obj;
+                pr0.file_offset = off_raw;
+                pr0.source_size = static_cast<std::uint32_t>(raw_text.size());
+                fnEnqReq(par_queues[qi], &pr0);
+
+                xsx::ds::DSTORAGE_REQUEST_X pr1{};
+                pr1.options = xsx::ds::kOptionZlibBit;
+                pr1.destination = par_dyn[qi].data();
+                pr1.destination_size = static_cast<std::uint32_t>(dyn_expected.size());
+                pr1.source = file_obj;
+                pr1.file_offset = off_dyn;
+                pr1.source_size = sizeof(kDynZlibStream);
+                fnEnqReq(par_queues[qi], &pr1);
+            }
+            fnEnqStat(par_queues[qi], par_status, qi);
+        }
+        ComFenceMock com_fence{kComFenceVt};
+        for (std::uint32_t qi = 0; qi < 4u; ++qi) {
+            if (qi == 3u) {
+                fnEnqSignal(par_queues[qi], &com_fence, 777ULL);
+            }
+            fnSubmit(par_queues[qi]);
+        }
+        for (std::uint32_t qi = 0; qi < 4u; ++qi) {
+            if (!Check(WaitStatus(par_status, qi), "Parallel RPF queue timed out")) return 1;
+            const HRESULT phr = Slot<HRESULT(WINAPI*)(void*, std::uint32_t)>(par_status, 0x20)(par_status, qi);
+            if (!Check(SUCCEEDED(phr) && std::string(par_raw[qi].data()) == raw_text &&
+                           std::string(par_dyn[qi].data()) == dyn_expected,
+                       "Parallel RPF queue payload mismatch")) {
+                return 1;
+            }
+            fnCloseQ(par_queues[qi]);
+            Slot<ULONG(WINAPI*)(void*)>(par_queues[qi], 0x10)(par_queues[qi]);
+        }
+        if (!Check(com_fence.signaled_value.load(std::memory_order_acquire) == 777ULL,
+                   "COM ID3D12Fence::Signal (Slot 10 / +0x50) via EnqueueSignal failed")) {
+            return 1;
+        }
+        Slot<ULONG(WINAPI*)(void*)>(par_status, 0x10)(par_status);
+        std::printf("[PASS] PKT-12 4-queue concurrent SRWLOCK/OVERLAPPED RPF streaming + COM Fence Signal passed\n");
+    }
 
     // RAGE DestroyQueue ruft nur Close() auf; pruefen wir Close() + sauberes Cleanup
     fnCloseQ(queue_obj);

@@ -338,11 +338,13 @@ bool UnifiedMemoryManager::EnsureStandalone64KPlaceholderLocked(std::uintptr_t s
         return true; // Already an exact 64-KiB standalone placeholder
     }
 
+    // VirtualQuery liefert BaseAddress immer als abgefragte Seite; nur AllocationBase == slot belegt
+    // einen eigenstaendigen Placeholder (sonst endet lediglich ein groesserer Placeholder am Slot-Ende).
     MEMORY_BASIC_INFORMATION mbi{};
     const bool already_standalone =
         (VirtualQuery(reinterpret_cast<LPCVOID>(slot_va), &mbi, sizeof(mbi)) != 0) &&
         (mbi.State == MEM_RESERVE) &&
-        (reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) == slot_va) &&
+        (reinterpret_cast<std::uintptr_t>(mbi.AllocationBase) == slot_va) &&
         (mbi.RegionSize == kPageSize64K);
 
     if (!already_standalone &&
@@ -450,9 +452,14 @@ bool UnifiedMemoryManager::MapSingle64KSlotLocked(std::uintptr_t slot_va, std::u
                                 pinfo.section_offset, kPageSize64K,
                                 MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
     if (!view) {
-        char msg[160]{};
-        std::snprintf(msg, sizeof(msg), "MapViewOfFile3 failed at 0x%llX err=%lu",
-                      static_cast<unsigned long long>(slot_va), GetLastError());
+        const DWORD err = GetLastError();
+        MEMORY_BASIC_INFORMATION mbi{};
+        (void)VirtualQuery(reinterpret_cast<LPCVOID>(slot_va), &mbi, sizeof(mbi));
+        char msg[256]{};
+        std::snprintf(msg, sizeof(msg),
+                      "MapViewOfFile3 failed at 0x%llX err=%lu (state=0x%lX type=0x%lX base=%p size=0x%zX alloc_base=%p)",
+                      static_cast<unsigned long long>(slot_va), err, mbi.State, mbi.Type, mbi.BaseAddress,
+                      mbi.RegionSize, mbi.AllocationBase);
         XSX_LOG_ERROR("xmem.dll", msg);
         return false;
     }

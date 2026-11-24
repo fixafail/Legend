@@ -92,6 +92,8 @@ std::vector<wchar_t> BuildChildEnvironment(const std::filesystem::path& bin_dir,
     if (!log_file.empty()) {
         UpsertEnvEntry(entries, L"XSX_LOG_FILE", log_file.wstring());
     }
+    // Ohne diese Variable aktiviert DEBUG_ONLY_THIS_PROCESS den NT-Debug-Heap (0xBAADF00D-Fuellmuster).
+    UpsertEnvEntry(entries, L"_NO_DEBUG_HEAP", L"1");
 
     if (_wcsicmp(exe_dir.c_str(), bin_dir.c_str()) != 0) {
         const auto sandbox_dir = bin_dir.parent_path() / L"sandbox";
@@ -326,8 +328,125 @@ void DumpThreadDiagnostics(HANDLE proc,
             }
             XSX_LOG_ERROR("LIVE", trace);
         }
+
+        if (code == EXCEPTION_ACCESS_VIOLATION && ctx.Rsi >= 0x10000ULL) {
+            std::uint64_t mem_q[12]{};
+            const std::uintptr_t base_q = static_cast<std::uintptr_t>(ctx.Rsi & ~7ULL) - 0x20u;
+            if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base_q), mem_q, sizeof(mem_q), &got) && got >= 64) {
+                std::string mline = "Mem[RSI-0x20..+0x40]:";
+                for (std::size_t i = 0; i < got / 8u; ++i) {
+                    char qbuf[40]{};
+                    const int rel = static_cast<int>(i * 8) - 0x20;
+                    std::snprintf(qbuf, sizeof(qbuf), " [%+d]=0x%llX", rel, static_cast<unsigned long long>(mem_q[i]));
+                    mline += qbuf;
+                }
+                XSX_LOG_ERROR("LIVE", mline);
+            }
+        }
     }
     CloseHandle(th);
+}
+
+struct WatchObjConfig {
+    bool enabled = false;
+    std::uintptr_t entry_rva = 0;
+    std::uintptr_t exit_rva = 0;
+    std::uintptr_t watched_addr = 0;
+    std::uint32_t hits = 0;
+};
+
+WatchObjConfig ParseWatchObjEnv() noexcept {
+    WatchObjConfig cfg{};
+    wchar_t buf[128]{};
+    const DWORD n = GetEnvironmentVariableW(L"XSX_WATCH_OBJ_RVA", buf, static_cast<DWORD>(std::size(buf)));
+    if (n == 0u || n >= std::size(buf)) return cfg;
+    wchar_t* end1 = nullptr;
+    const unsigned long long r1 = std::wcstoull(buf, &end1, 16);
+    if (!end1 || *end1 != L',') return cfg;
+    wchar_t* end2 = nullptr;
+    const unsigned long long r2 = std::wcstoull(end1 + 1, &end2, 16);
+    if (r1 != 0ULL && r2 != 0ULL) {
+        cfg.enabled = true;
+        cfg.entry_rva = static_cast<std::uintptr_t>(r1);
+        cfg.exit_rva = static_cast<std::uintptr_t>(r2);
+    }
+    return cfg;
+}
+
+void ApplyHardwareBreakpointsToThread(DWORD tid,
+                                      std::uintptr_t exec_bp1,
+                                      std::uintptr_t exec_bp2,
+                                      std::uintptr_t write_wp0) noexcept {
+    HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
+    if (!th) return;
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (GetThreadContext(th, &ctx)) {
+        ctx.Dr0 = static_cast<DWORD64>(write_wp0);
+        ctx.Dr1 = static_cast<DWORD64>(exec_bp1);
+        ctx.Dr2 = static_cast<DWORD64>(exec_bp2);
+        DWORD64 dr7 = 0ULL;
+        if (write_wp0 != 0u) {
+            // L0=1, RW0=01 (write only), LEN0=10 (8-byte qword)
+            dr7 |= (1ULL << 0) | (1ULL << 16) | (2ULL << 18);
+        }
+        if (exec_bp1 != 0u) {
+            // L1=1, RW1=00 (exec), LEN1=00 (1-byte)
+            dr7 |= (1ULL << 2);
+        }
+        if (exec_bp2 != 0u) {
+            // L2=1, RW2=00 (exec), LEN2=00 (1-byte)
+            dr7 |= (1ULL << 4);
+        }
+        ctx.Dr7 = dr7;
+        ctx.Dr6 = 0ULL;
+        (void)SetThreadContext(th, &ctx);
+    }
+    CloseHandle(th);
+}
+
+// MSVC-C++-Exception (0xE06D7363, x64): Info[1]=Objekt, Info[2]=ThrowInfo-RVA-Basis, Info[3]=Image-Base.
+// ThrowInfo{attr, pmfnUnwind, pForwardCompat, pCatchableTypeArray} -> CatchableTypeArray{n, rva[]}
+// -> CatchableType{props, pType, ...} -> TypeDescriptor{vft, spare, name[]}.
+void DumpCppExceptionInfo(HANDLE proc, const EXCEPTION_RECORD& rec) {
+    if (rec.NumberParameters < 4u || rec.ExceptionInformation[0] != 0x19930520u) return;
+    const auto obj = static_cast<std::uintptr_t>(rec.ExceptionInformation[1]);
+    const auto throw_info = static_cast<std::uintptr_t>(rec.ExceptionInformation[2]);
+    const auto image_base = static_cast<std::uintptr_t>(rec.ExceptionInformation[3]);
+    if (throw_info == 0u || image_base == 0u) return;
+    auto read = [proc](std::uintptr_t a, void* out, std::size_t n) {
+        SIZE_T got = 0;
+        return ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(a), out, n, &got) != FALSE && got == n;
+    };
+    std::uint32_t ti[4]{};
+    std::int32_t cta_count = 0;
+    std::uint32_t ct_rva = 0;
+    std::uint32_t ct[2]{};
+    char name[128]{};
+    if (!read(throw_info, ti, sizeof(ti)) || ti[3] == 0u ||
+        !read(image_base + ti[3], &cta_count, sizeof(cta_count)) || cta_count <= 0 ||
+        !read(image_base + ti[3] + 4u, &ct_rva, sizeof(ct_rva)) ||
+        !read(image_base + ct_rva, ct, sizeof(ct)) || ct[1] == 0u ||
+        !read(image_base + ct[1] + 16u, name, sizeof(name) - 1u)) {
+        return;
+    }
+    std::uint64_t payload[2]{};
+    std::string info = std::string("C++ exception type=") + name;
+    if (obj != 0u && read(obj, payload, sizeof(payload))) {
+        char hx[80]{};
+        std::snprintf(hx, sizeof(hx), " obj[0]=0x%llX obj[8]=0x%llX", static_cast<unsigned long long>(payload[0]),
+                      static_cast<unsigned long long>(payload[1]));
+        info += hx;
+        char what[160]{};
+        if (payload[1] > 0x10000u && read(static_cast<std::uintptr_t>(payload[1]), what, sizeof(what) - 1u)) {
+            bool printable = what[0] != '\0';
+            for (const char* p = what; *p && printable; ++p) {
+                printable = static_cast<unsigned char>(*p) >= 0x20u && static_cast<unsigned char>(*p) < 0x7Fu;
+            }
+            if (printable) info += std::string(" what=\"") + what + "\"";
+        }
+    }
+    XSX_LOG_ERROR("LIVE", info);
 }
 
 } // namespace
@@ -484,6 +603,9 @@ int RunControlled(const std::filesystem::path& exe_path,
     std::unordered_map<std::uintptr_t, std::uint32_t> soft_assert_hits;
     int av_stack_scans = 0;
     std::uint64_t clzero_passes = 0u;
+    std::uint64_t fc_cpp_exceptions = 0u;
+    WatchObjConfig watch_cfg = ParseWatchObjEnv();
+    std::vector<DWORD> live_tids{pi.dwThreadId};
 
     while (running) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -492,6 +614,7 @@ int RunControlled(const std::filesystem::path& exe_path,
             timed_out = true;
             XSX_LOG_WARN("LIVE", "Controlled execution timeout reached; terminating child process");
             TerminateProcess(pi.hProcess, 124);
+            DebugActiveProcessStop(pi.dwProcessId);
             break;
         }
 
@@ -514,6 +637,25 @@ int RunControlled(const std::filesystem::path& exe_path,
                 mods.push_back(LoadedModuleInfo{
                     base, ReadRemoteImageSize(pi.hProcess, base), exe_path.filename().string()});
                 XSX_LOG_INFO("LIVE", "Child process created (" + exe_path.filename().string() + ")");
+                break;
+            }
+
+            case CREATE_THREAD_DEBUG_EVENT: {
+                if (ev.u.CreateThread.hThread) {
+                    CloseHandle(ev.u.CreateThread.hThread);
+                }
+                live_tids.push_back(ev.dwThreadId);
+                if (watch_cfg.enabled && !mods.empty()) {
+                    ApplyHardwareBreakpointsToThread(ev.dwThreadId,
+                                                     mods.front().base + watch_cfg.entry_rva,
+                                                     mods.front().base + watch_cfg.exit_rva,
+                                                     watch_cfg.watched_addr);
+                }
+                break;
+            }
+
+            case EXIT_THREAD_DEBUG_EVENT: {
+                live_tids.erase(std::remove(live_tids.begin(), live_tids.end(), ev.dwThreadId), live_tids.end());
                 break;
             }
 
@@ -541,10 +683,26 @@ int RunControlled(const std::filesystem::path& exe_path,
                 const auto& ods = ev.u.DebugString;
                 if (ods.lpDebugStringData && ods.nDebugStringLength > 0 && ods.nDebugStringLength < 2048) {
                     if (!ods.fUnicode) {
-                        std::string s(ods.nDebugStringLength, '\0');
+                        std::string raw(ods.nDebugStringLength, '\0');
                         SIZE_T got = 0;
-                        if (ReadProcessMemory(pi.hProcess, ods.lpDebugStringData, s.data(), s.size(), &got)) {
-                            s.resize(strnlen(s.data(), got));
+                        if (ReadProcessMemory(pi.hProcess, ods.lpDebugStringData, raw.data(), raw.size(), &got)) {
+                            const std::size_t alen = strnlen(raw.data(), got);
+                            std::string s;
+                            if (alen > 0u) {
+                                const int wlen = MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(alen), nullptr, 0);
+                                if (wlen > 0) {
+                                    std::wstring ws(static_cast<std::size_t>(wlen), L'\0');
+                                    MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(alen), ws.data(), wlen);
+                                    const int ulen = WideCharToMultiByte(CP_UTF8, 0, ws.data(), wlen, nullptr, 0, nullptr, nullptr);
+                                    if (ulen > 0) {
+                                        s.resize(static_cast<std::size_t>(ulen), '\0');
+                                        WideCharToMultiByte(CP_UTF8, 0, ws.data(), wlen, s.data(), ulen, nullptr, nullptr);
+                                    }
+                                }
+                            }
+                            while (!s.empty() && (s.back() == '\r' || s.back() == '\n')) {
+                                s.pop_back();
+                            }
                             XSX_LOG_INFO("CHILD_DBG", s);
                             if (s.find("Removing Device") != std::string::npos) {
                                 DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods, "D3D12 Removing Device");
@@ -555,15 +713,16 @@ int RunControlled(const std::filesystem::path& exe_path,
                         SIZE_T got = 0;
                         if (ReadProcessMemory(pi.hProcess, ods.lpDebugStringData, ws.data(),
                                               ws.size() * sizeof(wchar_t), &got)) {
-                            const int n = WideCharToMultiByte(CP_UTF8, 0, ws.data(),
-                                                              static_cast<int>(got / sizeof(wchar_t)),
-                                                              nullptr, 0, nullptr, nullptr);
+                            const std::size_t wlen = wcsnlen(ws.data(), got / sizeof(wchar_t));
+                            const int n = (wlen > 0u)
+                                              ? WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(wlen),
+                                                                    nullptr, 0, nullptr, nullptr)
+                                              : 0;
                             if (n > 0) {
                                 std::string s(static_cast<std::size_t>(n), '\0');
-                                WideCharToMultiByte(CP_UTF8, 0, ws.data(),
-                                                    static_cast<int>(got / sizeof(wchar_t)),
+                                WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(wlen),
                                                     s.data(), n, nullptr, nullptr);
-                                XSX_LOG_INFO("CHILD_DBG", s.c_str());
+                                XSX_LOG_INFO("CHILD_DBG", s);
                             }
                         }
                     }
@@ -576,24 +735,98 @@ int RunControlled(const std::filesystem::path& exe_path,
                 const DWORD code = ex.ExceptionRecord.ExceptionCode;
                 if (code == EXCEPTION_BREAKPOINT && !seen_initial_bp) {
                     seen_initial_bp = true;
+                    if (watch_cfg.enabled && !mods.empty()) {
+                        for (DWORD tid : live_tids) {
+                            ApplyHardwareBreakpointsToThread(tid,
+                                                             mods.front().base + watch_cfg.entry_rva,
+                                                             mods.front().base + watch_cfg.exit_rva,
+                                                             0u);
+                        }
+                    }
                     cont_status = DBG_CONTINUE;
                     break;
                 }
 
-                // Emulate CLZERO (0F 01 FC) and CLWB (66 [REX] 0F AE /6) via child VEH (xmem.dll) or fallback
+                if (watch_cfg.enabled && code == EXCEPTION_SINGLE_STEP && !mods.empty()) {
+                    const std::uintptr_t bp1 = mods.front().base + watch_cfg.entry_rva;
+                    const std::uintptr_t bp2 = mods.front().base + watch_cfg.exit_rva;
+                    HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, ev.dwThreadId);
+                    if (th) {
+                        CONTEXT ctx{};
+                        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_DEBUG_REGISTERS;
+                        if (GetThreadContext(th, &ctx)) {
+                            const DWORD64 dr6 = ctx.Dr6;
+                            if ((dr6 & 0x1ULL) != 0ULL && watch_cfg.watched_addr != 0u) {
+                                std::uint64_t new_val = 0;
+                                SIZE_T got = 0;
+                                (void)ReadProcessMemory(pi.hProcess, reinterpret_cast<LPCVOID>(watch_cfg.watched_addr),
+                                                        &new_val, sizeof(new_val), &got);
+                                if (watch_cfg.hits++ < 8u) {
+                                    char wmsg[224]{};
+                                    std::snprintf(wmsg, sizeof(wmsg),
+                                                  "WATCHPOINT HIT #%u on [0x%llX] -> new_qword=0x%llX at %s (T%lu)",
+                                                  watch_cfg.hits,
+                                                  static_cast<unsigned long long>(watch_cfg.watched_addr),
+                                                  static_cast<unsigned long long>(new_val),
+                                                  FormatRemoteAddress(mods, static_cast<std::uintptr_t>(ctx.Rip)).c_str(),
+                                                  ev.dwThreadId);
+                                    XSX_LOG_ERROR("LIVE", wmsg);
+                                    DumpThreadDiagnostics(pi.hProcess, ev.dwThreadId, static_cast<std::uintptr_t>(ctx.Rip),
+                                                          code, ex.dwFirstChance, mods);
+                                    DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods, "watchpoint write");
+                                }
+                                ctx.Dr6 = 0ULL;
+                                ctx.EFlags |= 0x10000u;
+                                (void)SetThreadContext(th, &ctx);
+                                CloseHandle(th);
+                                cont_status = DBG_CONTINUE;
+                                break;
+                            }
+                            if ((dr6 & 0x2ULL) != 0ULL || ctx.Rip == bp1) {
+                                watch_cfg.watched_addr = static_cast<std::uintptr_t>(ctx.Rcx & ~7ULL);
+                                ctx.Dr6 = 0ULL;
+                                ctx.EFlags |= 0x10000u;
+                                (void)SetThreadContext(th, &ctx);
+                                CloseHandle(th);
+                                for (DWORD tid : live_tids) {
+                                    ApplyHardwareBreakpointsToThread(tid, bp1, bp2, watch_cfg.watched_addr);
+                                }
+                                cont_status = DBG_CONTINUE;
+                                break;
+                            }
+                            if ((dr6 & 0x4ULL) != 0ULL || ctx.Rip == bp2) {
+                                watch_cfg.watched_addr = 0u;
+                                ctx.Dr6 = 0ULL;
+                                ctx.EFlags |= 0x10000u;
+                                (void)SetThreadContext(th, &ctx);
+                                CloseHandle(th);
+                                for (DWORD tid : live_tids) {
+                                    ApplyHardwareBreakpointsToThread(tid, bp1, bp2, 0u);
+                                }
+                                cont_status = DBG_CONTINUE;
+                                break;
+                            }
+                        }
+                        CloseHandle(th);
+                    }
+                }
+
+                // Emulate MONITORX/MWAITX/CLZERO ([67] 0F 01 FA..FC) and CLWB (66 [REX] 0F AE /6) via child VEH (xmem.dll)
                 if (code == EXCEPTION_ILLEGAL_INSTRUCTION) {
                     unsigned char op[8]{};
                     SIZE_T got = 0;
                     if (ex.dwFirstChance != 0 &&
                         ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, sizeof(op), &got) && got >= 3) {
-                        const bool is_clzero = (op[0] == 0x0Fu && op[1] == 0x01u && op[2] == 0xFCu);
+                        const std::size_t p67 = (op[0] == 0x67u) ? 1u : 0u;
+                        const bool is_amd_0f01 = (p67 + 2u < got && op[p67] == 0x0Fu && op[p67 + 1u] == 0x01u &&
+                                                  (op[p67 + 2u] >= 0xFAu && op[p67 + 2u] <= 0xFCu));
                         std::size_t p = (op[0] == 0x66u) ? 1u : 0u;
                         if (p == 1u && got >= 5 && op[1] >= 0x40u && op[1] <= 0x4Fu) ++p;
                         const bool is_clwb = (p > 0u && p + 2u < got && op[p] == 0x0Fu && op[p + 1u] == 0xAEu &&
                                               ((op[p + 2u] & 0x38u) == 0x30u) && ((op[p + 2u] >> 6) != 3u));
-                        if (is_clzero || is_clwb) {
+                        if (is_amd_0f01 || is_clwb) {
                             if (clzero_passes++ == 0u) {
-                                XSX_LOG_WARN("LIVE", "AMD CLZERO/CLWB detected; delegated to in-process VEH emulation (xmem.dll)");
+                                XSX_LOG_WARN("LIVE", "AMD Zen ISA (MONITORX/MWAITX/CLZERO/CLWB) detected; delegated to in-process VEH emulation (xmem.dll)");
                             }
                             cont_status = DBG_EXCEPTION_NOT_HANDLED;
                             break;
@@ -603,21 +836,65 @@ int RunControlled(const std::filesystem::path& exe_path,
 
                 const auto addr = reinterpret_cast<std::uintptr_t>(ex.ExceptionRecord.ExceptionAddress);
 
-                // RAGE-Soft-Asserts: einzelnes int 3 (0xCC) im Spielmodul, dem kein weiteres
-                // 0xCC folgt (kein Padding), wird geloggt und uebersprungen (DEC-035).
+                // RAGE-Soft-Asserts & Clang-Tail-Traps: einzelnes int 3 (0xCC) im Spielmodul, dem kein
+                // weiteres 0xCC folgt (kein Padding), wird geloggt und uebersprungen (DEC-035).
+                // Folgt unmittelbar ein rueckwaertiger unbedingter Sprung (0xE9 rel32 < 0) eines kalten
+                // Clang-__builtin_trap()-Blocks, wird stattdessen der Funktionsepilog angesteuert.
                 if (code == EXCEPTION_BREAKPOINT && ex.dwFirstChance != 0 && !mods.empty() &&
                     addr >= mods.front().base && addr < mods.front().base + mods.front().size &&
                     soft_assert_skips < kMaxSoftAssertSkips) {
-                    unsigned char op[2]{};
+                    unsigned char op[6]{};
                     SIZE_T got = 0;
-                    if (ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, 2, &got) &&
-                        got == 2 && op[0] == 0xCC && op[1] != 0xCC) {
+                    if (ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, sizeof(op), &got) &&
+                        got >= 2 && op[0] == 0xCC && op[1] != 0xCC) {
+                        std::uintptr_t resume_rip = addr + 1u;
+                        bool zero_rax = false;
+                        if (got >= 6 && op[1] == 0xE9) {
+                            std::int32_t rel = 0;
+                            std::memcpy(&rel, &op[2], sizeof(rel));
+                            if (rel < 0 && addr >= mods.front().base + 256u) {
+                                unsigned char back[256]{};
+                                SIZE_T bgot = 0;
+                                const std::uintptr_t scan_base = addr - sizeof(back);
+                                if (ReadProcessMemory(pi.hProcess, reinterpret_cast<LPCVOID>(scan_base),
+                                                      back, sizeof(back), &bgot) && bgot == sizeof(back)) {
+                                    for (std::size_t i = sizeof(back) - 5u; i > 0u; --i) {
+                                        std::size_t k = 0u;
+                                        if (back[i] == 0x48u && back[i + 1u] == 0x83u && back[i + 2u] == 0xC4u) {
+                                            k = i + 4u;
+                                        } else if (i + 7u < sizeof(back) && back[i] == 0x48u &&
+                                                   back[i + 1u] == 0x81u && back[i + 2u] == 0xC4u) {
+                                            k = i + 7u;
+                                        }
+                                        if (k == 0u) continue;
+                                        for (int pops = 0; pops < 10 && k < sizeof(back); ++pops) {
+                                            if (back[k] >= 0x58u && back[k] <= 0x5Fu) {
+                                                ++k;
+                                            } else if (k + 1u < sizeof(back) && back[k] == 0x41u &&
+                                                       back[k + 1u] >= 0x58u && back[k + 1u] <= 0x5Fu) {
+                                                k += 2u;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        if (k < sizeof(back) && back[k] == 0xC3u) {
+                                            resume_rip = scan_base + i;
+                                            zero_rax = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, ev.dwThreadId);
                         if (th) {
                             CONTEXT ctx{};
-                            ctx.ContextFlags = CONTEXT_CONTROL;
+                            ctx.ContextFlags = zero_rax ? (CONTEXT_CONTROL | CONTEXT_INTEGER) : CONTEXT_CONTROL;
                             if (GetThreadContext(th, &ctx)) {
-                                ctx.Rip = static_cast<DWORD64>(addr + 1u);
+                                if (zero_rax) {
+                                    ctx.Rax = 0;
+                                }
+                                ctx.Rip = static_cast<DWORD64>(resume_rip);
                                 if (SetThreadContext(th, &ctx)) {
                                     ++soft_assert_skips;
                                     if (++soft_assert_hits[addr] == 1u) {
@@ -634,7 +911,34 @@ int RunControlled(const std::filesystem::path& exe_path,
                     }
                 }
 
+                if (ex.dwFirstChance != 0 && (code == 0x406D1388u || code == 0xE06D7363u)) {
+                    if (code == 0xE06D7363u && ex.ExceptionRecord.NumberParameters >= 4u) {
+                        const auto throw_base = static_cast<std::uintptr_t>(ex.ExceptionRecord.ExceptionInformation[3]);
+                        bool is_benign_sys_cache = false;
+                        for (const auto& m : mods) {
+                            if (m.base == throw_base && ToLowerAscii(m.name) == "d3dscache.dll") {
+                                is_benign_sys_cache = true;
+                                break;
+                            }
+                        }
+                        if (is_benign_sys_cache) {
+                            cont_status = DBG_EXCEPTION_NOT_HANDLED;
+                            break;
+                        }
+                    }
+                    if (code == 0x406D1388u || ++fc_cpp_exceptions > 16u) {
+                        cont_status = DBG_EXCEPTION_NOT_HANDLED;
+                        break;
+                    }
+                }
+
                 DumpThreadDiagnostics(pi.hProcess, ev.dwThreadId, addr, code, ex.dwFirstChance, mods);
+                if (code == 0xE06D7363u) {
+                    DumpCppExceptionInfo(pi.hProcess, ex.ExceptionRecord);
+                    if (fc_cpp_exceptions <= 16u) {
+                        DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods, "C++ exception");
+                    }
+                }
                 if (code == EXCEPTION_ACCESS_VIOLATION && ex.dwFirstChance != 0 && av_stack_scans < 2) {
                     ++av_stack_scans;
                     DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods, "first-chance access violation");

@@ -146,7 +146,7 @@ bool ExecAndWait(ID3D12Device* nat_dev, void* q_raw, void* cl_raw) {
     if (FAILED(nat_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || !fence) return false;
     static std::atomic<UINT64> seq{1};
     const UINT64 v = seq.fetch_add(1, std::memory_order_relaxed);
-    VtblCall<SigFn>(q_raw, 0x70)(q_raw, fence, v);
+    VtblCall<SigFn>(q_raw, 0x80)(q_raw, fence, v);
     if (fence->GetCompletedValue() < v) {
         HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (ev) {

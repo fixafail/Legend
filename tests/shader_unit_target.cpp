@@ -378,7 +378,7 @@ bool TestGpuComputeAndGraphicsPsos() {
     ID3D12Fence* cs_fence = nullptr;
     nat_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cs_fence));
     using SigFn = HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64);
-    VtblCall<SigFn>(q_raw, 0x70)(q_raw, cs_fence, 1ULL);
+    VtblCall<SigFn>(q_raw, 0x80)(q_raw, cs_fence, 1ULL);
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (cs_fence->GetCompletedValue() < 1ULL) {
         cs_fence->SetEventOnCompletion(1ULL, ev);
@@ -484,8 +484,8 @@ bool TestGpuComputeAndGraphicsPsos() {
     const HRESULT hr_g = VtblCall<CreateStreamPsoFn>(dev_raw, 0x2B0)(
         dev_raw, &stream_desc, xsx::d3d::kIidID3D12PipelineState, &gfx_pso);
 
-    // RenderTarget (64x64 RGBA8) + RTV Heap + DrawInstanced(3,1,0,0)
-    ID3D12Resource* rt = nullptr;
+    // RenderTarget (64x64 RGBA8) + RTV Heap ueber XboxDevice (+0xD8, +0x70, +0xA0) + DrawInstanced(3,1,0,0)
+    void* rt = nullptr;
     ID3D12Resource* rt_rb = nullptr;
     D3D12_RESOURCE_DESC rt_desc{};
     rt_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -496,17 +496,21 @@ bool TestGpuComputeAndGraphicsPsos() {
     rt_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     rt_desc.SampleDesc = {1, 0};
     rt_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt));
+    using CreateCommFn = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CreateHeapFn = HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+    using GetCpuStartFn = std::uint64_t(WINAPI*)(void*);
+    using CreateRtvFn = void(WINAPI*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, std::uint64_t);
+    VtblCall<CreateCommFn>(dev_raw, 0xD8)(dev_raw, &hp_def, D3D12_HEAP_FLAG_NONE, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, xsx::d3d::kIidID3D12Resource, &rt);
 
     D3D12_RESOURCE_DESC rt_rb_desc = rdesc;
     rt_rb_desc.Width = 64ULL * 256ULL;
     nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rt_rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rt_rb));
 
     D3D12_DESCRIPTOR_HEAP_DESC rtv_hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-    ID3D12DescriptorHeap* rtv_heap = nullptr;
-    nat_dev->CreateDescriptorHeap(&rtv_hd, IID_PPV_ARGS(&rtv_heap));
-    const auto rtv_h = rtv_heap->GetCPUDescriptorHandleForHeapStart();
-    nat_dev->CreateRenderTargetView(rt, nullptr, rtv_h);
+    void* rtv_heap = nullptr;
+    VtblCall<CreateHeapFn>(dev_raw, 0x70)(dev_raw, &rtv_hd, xsx::d3d::kIidID3D12DescriptorHeap, &rtv_heap);
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv_h{static_cast<SIZE_T>(VtblCall<GetCpuStartFn>(rtv_heap, 0x48)(rtv_heap))};
+    VtblCall<CreateRtvFn>(dev_raw, 0xA0)(dev_raw, rt, nullptr, static_cast<std::uint64_t>(rtv_h.ptr));
 
     alloc->Reset();
     using ResetFn = HRESULT(WINAPI*)(void*, ID3D12CommandAllocator*, void*);
@@ -528,18 +532,18 @@ bool TestGpuComputeAndGraphicsPsos() {
     VtblCall<SetRtFn>(cl_raw, 0x190)(cl_raw, 1u, &rtv_h, TRUE, nullptr);
     VtblCall<DrawFn>(cl_raw, 0x60)(cl_raw, 3u, 1u, 0u, 0u);
 
-    bar.Transition = {rt, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    bar.Transition = {static_cast<ID3D12Resource*>(rt), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
     VtblCall<BarrierFn>(cl_raw, 0xD0)(cl_raw, 1u, &bar);
 
     D3D12_TEXTURE_COPY_LOCATION dst_loc{rt_rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
     dst_loc.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 256};
-    D3D12_TEXTURE_COPY_LOCATION src_loc{rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    D3D12_TEXTURE_COPY_LOCATION src_loc{static_cast<ID3D12Resource*>(rt), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     VtblCall<CopyTexFn>(cl_raw, 0x80)(cl_raw, &dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
     VtblCall<CloseFn>(cl_raw, 0x48)(cl_raw);
     VtblCall<ExecFn>(q_raw, 0x50)(q_raw, 1u, lists);
 
     nat_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cs_fence));
-    VtblCall<SigFn>(q_raw, 0x70)(q_raw, cs_fence, 1ULL);
+    VtblCall<SigFn>(q_raw, 0x80)(q_raw, cs_fence, 1ULL);
     ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (cs_fence->GetCompletedValue() < 1ULL) {
         cs_fence->SetEventOnCompletion(1ULL, ev);
@@ -562,9 +566,9 @@ bool TestGpuComputeAndGraphicsPsos() {
     if (c_pso) VtblCall<RelFn>(c_pso, 0x10)(c_pso);
     VtblCall<RelFn>(cl_raw, 0x10)(cl_raw);
     VtblCall<RelFn>(q_raw, 0x10)(q_raw);
-    rtv_heap->Release();
+    if (rtv_heap) VtblCall<RelFn>(rtv_heap, 0x10)(rtv_heap);
     rt_rb->Release();
-    rt->Release();
+    if (rt) VtblCall<RelFn>(rt, 0x10)(rt);
     rs->Release();
     rb_buf->Release();
     uav_buf->Release();

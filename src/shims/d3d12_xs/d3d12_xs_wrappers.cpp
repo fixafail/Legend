@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -58,6 +59,205 @@ DXGI_FORMAT SanitizeNonBufferFormat(DXGI_FORMAT fmt) noexcept {
     // Gueltige Desktop-Formate oberhalb von 115 (P208/V208/V408, Sampler-Feedback, A4B4G4R4) erhalten
     if ((u >= 130u && u <= 132u) || (u >= 189u && u <= 191u)) return fmt;
     return DXGI_FORMAT_R10G10B10A2_UNORM;
+}
+
+DXGI_FORMAT SanitizeDepthResourceFormat(DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags) noexcept {
+    const bool allow_srv = (static_cast<std::uint32_t>(flags) & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0u;
+    switch (fmt) {
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            return allow_srv ? DXGI_FORMAT_R32G8X24_TYPELESS : fmt;
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT:
+            return allow_srv ? DXGI_FORMAT_R32_TYPELESS : fmt;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+            return allow_srv ? DXGI_FORMAT_R24G8_TYPELESS : fmt;
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_D16_UNORM:
+            return allow_srv ? DXGI_FORMAT_R16_TYPELESS : fmt;
+        default:
+            // Xbox-only Depth+Stencil-Formate (z. B. 0x76 = D16_UNORM_S8_UINT) auf planares Desktop-Format abbilden
+            return allow_srv ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    }
+}
+
+UINT SanitizeShader4ComponentMapping(UINT m) noexcept {
+    if ((m & 0xFFFFF000u) != 0x1000u) return D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    if (((m >> 0) & 7u) >= 6u || ((m >> 3) & 7u) >= 6u || ((m >> 6) & 7u) >= 6u || ((m >> 9) & 7u) >= 6u) {
+        return D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    }
+    return m;
+}
+
+DXGI_FORMAT ResolveCompatibleSrvFormat(DXGI_FORMAT res_fmt, DXGI_FORMAT req_fmt, UINT* inout_plane) noexcept {
+    const auto req_u = static_cast<std::uint32_t>(req_fmt);
+    const bool want_stencil = (inout_plane && *inout_plane == 1u) ||
+                              req_fmt == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT ||
+                              req_fmt == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
+                              req_u == 120u; // Xbox DXGI_FORMAT_X16_TYPELESS_G8_UINT (0x78)
+    if (res_fmt == DXGI_FORMAT_R32G8X24_TYPELESS) {
+        if (inout_plane) *inout_plane = want_stencil ? 1u : 0u;
+        return want_stencil ? DXGI_FORMAT_X32_TYPELESS_G8X24_UINT : DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    }
+    if (res_fmt == DXGI_FORMAT_R24G8_TYPELESS) {
+        if (inout_plane) *inout_plane = want_stencil ? 1u : 0u;
+        return want_stencil ? DXGI_FORMAT_X24_TYPELESS_G8_UINT : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    }
+    if (res_fmt != DXGI_FORMAT_NV12 && res_fmt != DXGI_FORMAT_P010 &&
+        res_fmt != DXGI_FORMAT_P016 && res_fmt != DXGI_FORMAT_420_OPAQUE) {
+        if (inout_plane) *inout_plane = 0u;
+    }
+    switch (res_fmt) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R32G32B32A32_FLOAT && req_fmt <= DXGI_FORMAT_R32G32B32A32_SINT)
+                       ? req_fmt : DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case DXGI_FORMAT_R32G32B32_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R32G32B32_FLOAT && req_fmt <= DXGI_FORMAT_R32G32B32_SINT)
+                       ? req_fmt : DXGI_FORMAT_R32G32B32_FLOAT;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R16G16B16A16_FLOAT && req_fmt <= DXGI_FORMAT_R16G16B16A16_SINT)
+                       ? req_fmt : DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R32G32_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R32G32_FLOAT && req_fmt <= DXGI_FORMAT_R32G32_SINT)
+                       ? req_fmt : DXGI_FORMAT_R32G32_FLOAT;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_R10G10B10A2_UNORM || req_fmt == DXGI_FORMAT_R10G10B10A2_UINT)
+                       ? req_fmt : DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R8G8B8A8_UNORM && req_fmt <= DXGI_FORMAT_R8G8B8A8_SINT)
+                       ? req_fmt : DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R16G16_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R16G16_FLOAT && req_fmt <= DXGI_FORMAT_R16G16_SINT)
+                       ? req_fmt : DXGI_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R32_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R32_FLOAT && req_fmt <= DXGI_FORMAT_R32_SINT)
+                       ? req_fmt : DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R8G8_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R8G8_UNORM && req_fmt <= DXGI_FORMAT_R8G8_SINT)
+                       ? req_fmt : DXGI_FORMAT_R8G8_UNORM;
+        case DXGI_FORMAT_R16_TYPELESS:
+            if (req_u == 120u) return DXGI_FORMAT_R16_UINT;
+            if (req_u == 119u) return DXGI_FORMAT_R16_UNORM;
+            return (req_fmt == DXGI_FORMAT_R16_FLOAT ||
+                    (req_fmt >= DXGI_FORMAT_R16_UNORM && req_fmt <= DXGI_FORMAT_R16_SINT))
+                       ? req_fmt : DXGI_FORMAT_R16_UNORM;
+        case DXGI_FORMAT_R8_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R8_UNORM && req_fmt <= DXGI_FORMAT_R8_SINT)
+                       ? req_fmt : DXGI_FORMAT_R8_UNORM;
+        case DXGI_FORMAT_BC1_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_BC1_UNORM || req_fmt == DXGI_FORMAT_BC1_UNORM_SRGB)
+                       ? req_fmt : DXGI_FORMAT_BC1_UNORM;
+        case DXGI_FORMAT_BC2_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_BC2_UNORM || req_fmt == DXGI_FORMAT_BC2_UNORM_SRGB)
+                       ? req_fmt : DXGI_FORMAT_BC2_UNORM;
+        case DXGI_FORMAT_BC3_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_BC3_UNORM || req_fmt == DXGI_FORMAT_BC3_UNORM_SRGB)
+                       ? req_fmt : DXGI_FORMAT_BC3_UNORM;
+        case DXGI_FORMAT_BC4_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_BC4_UNORM || req_fmt == DXGI_FORMAT_BC4_SNORM)
+                       ? req_fmt : DXGI_FORMAT_BC4_UNORM;
+        case DXGI_FORMAT_BC5_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_BC5_UNORM || req_fmt == DXGI_FORMAT_BC5_SNORM)
+                       ? req_fmt : DXGI_FORMAT_BC5_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_B8G8R8A8_UNORM || req_fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+                       ? req_fmt : DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_B8G8R8X8_UNORM || req_fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB)
+                       ? req_fmt : DXGI_FORMAT_B8G8R8X8_UNORM;
+        case DXGI_FORMAT_BC6H_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_BC6H_UF16 || req_fmt == DXGI_FORMAT_BC6H_SF16)
+                       ? req_fmt : DXGI_FORMAT_BC6H_UF16;
+        case DXGI_FORMAT_BC7_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_BC7_UNORM || req_fmt == DXGI_FORMAT_BC7_UNORM_SRGB)
+                       ? req_fmt : DXGI_FORMAT_BC7_UNORM;
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_D16_UNORM:
+            return DXGI_FORMAT_UNKNOWN;
+        default:
+            // Nicht-typelose Ressource (ohne CastableFormats): View-Format muss exakt res_fmt entsprechen
+            return res_fmt;
+    }
+}
+
+DXGI_FORMAT ResolveCompatibleDsvFormat(DXGI_FORMAT res_fmt) noexcept {
+    switch (res_fmt) {
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT:
+            return DXGI_FORMAT_D32_FLOAT;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+            return DXGI_FORMAT_D24_UNORM_S8_UINT;
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_D16_UNORM:
+            return DXGI_FORMAT_D16_UNORM;
+        default:
+            return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+DXGI_FORMAT ResolveCompatibleRtvFormat(DXGI_FORMAT res_fmt, DXGI_FORMAT req_fmt) noexcept {
+    switch (res_fmt) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_R32G32B32A32_UINT || req_fmt == DXGI_FORMAT_R32G32B32A32_SINT)
+                       ? req_fmt
+                       : DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R16G16B16A16_FLOAT && req_fmt <= DXGI_FORMAT_R16G16B16A16_SINT)
+                       ? req_fmt
+                       : DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R32G32_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_R32G32_UINT || req_fmt == DXGI_FORMAT_R32G32_SINT)
+                       ? req_fmt
+                       : DXGI_FORMAT_R32G32_FLOAT;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_R10G10B10A2_UINT) ? req_fmt : DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R8G8B8A8_UNORM && req_fmt <= DXGI_FORMAT_R8G8B8A8_SINT)
+                       ? req_fmt
+                       : DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R16G16_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R16G16_FLOAT && req_fmt <= DXGI_FORMAT_R16G16_SINT)
+                       ? req_fmt
+                       : DXGI_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R32_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_R32_UINT || req_fmt == DXGI_FORMAT_R32_SINT)
+                       ? req_fmt
+                       : DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R8G8_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R8G8_UNORM && req_fmt <= DXGI_FORMAT_R8G8_SINT)
+                       ? req_fmt
+                       : DXGI_FORMAT_R8G8_UNORM;
+        case DXGI_FORMAT_R16_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_R16_UNORM || req_fmt == DXGI_FORMAT_R16_UINT ||
+                    req_fmt == DXGI_FORMAT_R16_SNORM || req_fmt == DXGI_FORMAT_R16_SINT)
+                       ? req_fmt
+                       : DXGI_FORMAT_R16_FLOAT;
+        case DXGI_FORMAT_R8_TYPELESS:
+            return (req_fmt >= DXGI_FORMAT_R8_UNORM && req_fmt <= DXGI_FORMAT_R8_SINT)
+                       ? req_fmt
+                       : DXGI_FORMAT_R8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ? req_fmt : DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+            return (req_fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) ? req_fmt : DXGI_FORMAT_B8G8R8X8_UNORM;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_D16_UNORM:
+            return DXGI_FORMAT_UNKNOWN;
+        default:
+            // Nicht-typelose Ressource (ohne CastableFormats): RTV-Format muss exakt res_fmt entsprechen
+            return res_fmt;
+    }
 }
 
 std::uint64_t EstimateBytesPerElement(DXGI_FORMAT fmt) noexcept {
@@ -118,6 +318,127 @@ std::uint64_t EstimateResourceAllocationBytes(const D3D12_RESOURCE_DESC& d) noex
     return AlignUp64((std::max<std::uint64_t>)(65536ULL, bytes), 65536ULL);
 }
 
+bool IsWritableCpuRange(std::uint64_t va, std::size_t bytes) noexcept {
+    if (va < 0x10000ULL || bytes == 0u) return false;
+    std::uintptr_t cur = static_cast<std::uintptr_t>(va);
+    const std::uintptr_t end = cur + bytes;
+    if (end < cur) return false;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0 ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u ||
+            (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0u) {
+            return false;
+        }
+        const std::uintptr_t reg_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (reg_end <= cur) return false;
+        cur = reg_end;
+    }
+    return true;
+}
+
+std::size_t ComputeUnifiedTextureShadowLayout(const D3D12_RESOURCE_DESC& d,
+                                              UINT target_sub,
+                                              std::size_t* out_sub_offset,
+                                              std::size_t* out_min_xmem_bytes) noexcept {
+    if (out_sub_offset) *out_sub_offset = 0u;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        const auto sz = static_cast<std::size_t>(AlignUp64((std::max<std::uint64_t>)(4096ULL, d.Width), 65536ULL));
+        if (out_min_xmem_bytes) *out_min_xmem_bytes = sz;
+        return sz;
+    }
+    std::uint64_t block_dim = 1ULL;
+    std::uint64_t bpe = EstimateBytesPerElement(d.Format);
+    switch (d.Format) {
+        case DXGI_FORMAT_BC1_TYPELESS:
+        case DXGI_FORMAT_BC1_UNORM:
+        case DXGI_FORMAT_BC1_UNORM_SRGB:
+        case DXGI_FORMAT_BC4_TYPELESS:
+        case DXGI_FORMAT_BC4_UNORM:
+        case DXGI_FORMAT_BC4_SNORM:
+            block_dim = 4ULL;
+            bpe = 8ULL;
+            break;
+        case DXGI_FORMAT_BC2_TYPELESS:
+        case DXGI_FORMAT_BC2_UNORM:
+        case DXGI_FORMAT_BC2_UNORM_SRGB:
+        case DXGI_FORMAT_BC3_TYPELESS:
+        case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC3_UNORM_SRGB:
+        case DXGI_FORMAT_BC5_TYPELESS:
+        case DXGI_FORMAT_BC5_UNORM:
+        case DXGI_FORMAT_BC5_SNORM:
+        case DXGI_FORMAT_BC6H_TYPELESS:
+        case DXGI_FORMAT_BC6H_UF16:
+        case DXGI_FORMAT_BC6H_SF16:
+        case DXGI_FORMAT_BC7_TYPELESS:
+        case DXGI_FORMAT_BC7_UNORM:
+        case DXGI_FORMAT_BC7_UNORM_SRGB:
+            block_dim = 4ULL;
+            bpe = 16ULL;
+            break;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+            block_dim = 1ULL;
+            bpe = 8ULL;
+            break;
+        default:
+            break;
+    }
+
+    const bool is_3d = (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+    const std::uint64_t w0 = (std::max<std::uint64_t>)(1ULL, d.Width);
+    const std::uint64_t h0 = (std::max<std::uint64_t>)(1ULL, d.Height);
+    const std::uint64_t array_slices = is_3d ? 1ULL : (std::max<std::uint64_t>)(1ULL, d.DepthOrArraySize);
+    const std::uint64_t depth0 = is_3d ? (std::max<std::uint64_t>)(1ULL, d.DepthOrArraySize) : 1ULL;
+    const std::uint64_t samples = (std::max<std::uint64_t>)(1ULL, d.SampleDesc.Count);
+
+    UINT mips = d.MipLevels;
+    if (mips == 0u) {
+        std::uint64_t mdim = (std::max)(w0, (std::max)(h0, depth0));
+        mips = 1u;
+        while (mdim > 1ULL && mips < 15u) {
+            mdim >>= 1;
+            ++mips;
+        }
+    }
+    mips = (std::max<UINT>)(1u, (std::min<UINT>)(mips, 15u));
+    const UINT target_mip = target_sub % mips;
+    const std::uint64_t target_slice = (target_sub / mips) % array_slices;
+
+    std::uint64_t padded_running = 0ULL;
+    std::uint64_t min_running = 0ULL;
+    for (UINT m = 0u; m < mips; ++m) {
+        const std::uint64_t mw = (std::max<std::uint64_t>)(1ULL, w0 >> m);
+        const std::uint64_t mh = (std::max<std::uint64_t>)(1ULL, h0 >> m);
+        const std::uint64_t md = is_3d ? (std::max<std::uint64_t>)(1ULL, depth0 >> m) : 1ULL;
+        const std::uint64_t bw = AlignUp64((mw + block_dim - 1ULL) / block_dim, 8ULL);
+        const std::uint64_t bh = AlignUp64((mh + block_dim - 1ULL) / block_dim, 8ULL);
+
+        const std::uint64_t raw_row = bw * bpe;
+        const std::uint64_t pad_row = AlignUp64(raw_row, 256ULL);
+        const std::uint64_t raw_mip = raw_row * bh * md;
+        const std::uint64_t pad_mip = pad_row * bh * md;
+
+        min_running = AlignUp64(min_running, 256ULL);
+        padded_running = AlignUp64(padded_running, 256ULL);
+        if (m == target_mip && out_sub_offset) {
+            *out_sub_offset = static_cast<std::size_t>(min_running + target_slice * raw_mip);
+        }
+        min_running += raw_mip * array_slices * samples;
+        padded_running += pad_mip * array_slices * samples;
+    }
+
+    const auto min_total = static_cast<std::size_t>(AlignUp64((std::max<std::uint64_t>)(65536ULL, min_running), 65536ULL));
+    const auto pad_total = static_cast<std::size_t>(AlignUp64((std::max<std::uint64_t>)(65536ULL, padded_running), 65536ULL));
+    if (out_min_xmem_bytes) *out_min_xmem_bytes = min_total;
+    if (out_sub_offset && *out_sub_offset >= min_total) *out_sub_offset = 0u;
+    return (std::max)(min_total, pad_total);
+}
+
 D3D12_RESOURCE_DESC SanitizeResourceDesc(const D3D12_RESOURCE_DESC& in) noexcept {
     D3D12_RESOURCE_DESC out = in;
     if (out.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -131,10 +452,15 @@ D3D12_RESOURCE_DESC SanitizeResourceDesc(const D3D12_RESOURCE_DESC& in) noexcept
         out.SampleDesc.Quality = 0u;
         out.Alignment = (out.Alignment == 65536ULL) ? 65536ULL : 0ULL;
     } else {
-        out.Width = (std::max<std::uint64_t>)(1ULL, out.Width);
-        out.Height = (std::max<std::uint32_t>)(1u, out.Height);
-        out.DepthOrArraySize = (std::max<std::uint16_t>)(1u, out.DepthOrArraySize);
-        out.Format = SanitizeNonBufferFormat(out.Format);
+        const std::uint64_t max_wh = (out.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 2048ULL : 16384ULL;
+        out.Width = (std::min<std::uint64_t>)(max_wh, (std::max<std::uint64_t>)(1ULL, out.Width));
+        out.Height = (out.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+                         ? 1u
+                         : static_cast<UINT>((std::min<std::uint64_t>)(max_wh, (std::max<std::uint32_t>)(1u, out.Height)));
+        out.DepthOrArraySize = (std::min<std::uint16_t>)(2048u, (std::max<std::uint16_t>)(1u, out.DepthOrArraySize));
+        if (out.MipLevels > 15u) out.MipLevels = 1u;
+        const bool want_ds = (static_cast<std::uint32_t>(out.Flags) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u;
+        out.Format = want_ds ? SanitizeDepthResourceFormat(out.Format, out.Flags) : SanitizeNonBufferFormat(out.Format);
         if (out.SampleDesc.Count == 0u) out.SampleDesc.Count = 1u;
         if (static_cast<std::uint32_t>(out.Layout) > static_cast<std::uint32_t>(D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)) {
             out.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -145,6 +471,10 @@ D3D12_RESOURCE_DESC SanitizeResourceDesc(const D3D12_RESOURCE_DESC& in) noexcept
     }
     // Entferne konsolenspezifische Flags ausserhalb Desktop-D3D12_RESOURCE_FLAGS
     out.Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<std::uint32_t>(out.Flags) & 0x7Fu);
+    if ((out.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+        out.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+            out.Flags & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+    }
     return out;
 }
 
@@ -166,6 +496,27 @@ D3D12_RESOURCE_DESC ResourceDescFromDesc1(const D3D12_RESOURCE_DESC1& in) noexce
 struct XboxDevice;
 struct XboxCommandQueue;
 
+// Diagnose-Bitmaske XSX_D3D12_BISECT: 1 = Spiel-Submits verwerfen, 2 = PresentX-Kopie auslassen,
+// 4 = Transition-Barriers protokollieren (begrenzt).
+constexpr std::uint32_t kBisectSkipSubmit = 1u;
+constexpr std::uint32_t kBisectSkipPresentCopy = 2u;
+constexpr std::uint32_t kBisectLogBarriers = 4u;
+constexpr std::uint32_t kBisectSkipClearRtv = 8u;
+constexpr std::uint32_t kBisectSkipTransitions = 16u;
+constexpr std::uint32_t kBisectSkipEvict = 32u;
+constexpr std::uint32_t kBisectFreshAllocators = 64u;
+constexpr std::uint32_t kBisectSyncSubmit = 128u;
+constexpr std::uint32_t kBisectHeadless = 256u;
+constexpr std::uint32_t kBisectTraceOps = 512u;
+std::uint32_t BisectFlags() noexcept {
+    static const std::uint32_t flags = [] {
+        char buf[16]{};
+        const DWORD n = GetEnvironmentVariableA("XSX_D3D12_BISECT", buf, 16u);
+        return (n > 0u && n < 16u) ? static_cast<std::uint32_t>(std::strtoul(buf, nullptr, 0)) : 0u;
+    }();
+    return flags;
+}
+
 // ---------------------------------------------------------------------------
 // D3D12 DRED (Device Removed Extended Data) - opt-in ueber XSX_D3D12_DRED=1
 // ---------------------------------------------------------------------------
@@ -185,6 +536,82 @@ void EnableDredIfRequested(HMODULE h_d3d12) noexcept {
     }
 }
 
+// Opt-in ueber XSX_D3D12_DEBUG_SDK=<Ordner mit Agility-SDK D3D12Core.dll + d3d12SDKLayers.dll>.
+// Laedt die Debug-Layer ueber ID3D12SDKConfiguration1::CreateDeviceFactory (kein Developer Mode noetig,
+// siehe DirectX-Specs "D3D12 Independent Devices"). XSX_D3D12_GBV=1 aktiviert zusaetzlich GPU-Based Validation.
+ID3D12DeviceFactory* CreateDebugDeviceFactoryIfRequested(HMODULE h_d3d12) noexcept {
+    // Werte aus d3d12.h (Windows SDK 10.0.26100); lokal definiert, da dxguid.lib nicht gelinkt wird.
+    static constexpr GUID kClsidSdkConfiguration{0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}};
+    static constexpr GUID kClsidDebug{0xf2352aeb, 0xdd84, 0x49fe, {0xb9, 0x7b, 0xa9, 0xdc, 0xfd, 0xcc, 0x1b, 0x4f}};
+    static constexpr GUID kClsidDred{0x4a75bbc4, 0x9ff4, 0x4ad8, {0x9f, 0x18, 0xab, 0xae, 0x84, 0xdc, 0x5f, 0xf2}};
+    char sdk_dir[MAX_PATH]{};
+    const DWORD n = h_d3d12 ? GetEnvironmentVariableA("XSX_D3D12_DEBUG_SDK", sdk_dir, MAX_PATH) : 0u;
+    if (n == 0u || n >= MAX_PATH - 2u) return nullptr;
+    if (sdk_dir[n - 1u] != '\\' && sdk_dir[n - 1u] != '/') {
+        sdk_dir[n] = '\\';
+        sdk_dir[n + 1u] = '\0';
+    }
+    using PfnGetInterface = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
+    auto fn = reinterpret_cast<PfnGetInterface>(GetProcAddress(h_d3d12, "D3D12GetInterface"));
+    ID3D12SDKConfiguration1* cfg = nullptr;
+    if (!fn || FAILED(fn(kClsidSdkConfiguration, __uuidof(ID3D12SDKConfiguration1), reinterpret_cast<void**>(&cfg))) || !cfg) {
+        XSX_LOG_WARN("d3d12_xs.dll", "XSX_D3D12_DEBUG_SDK: ID3D12SDKConfiguration1 unavailable");
+        return nullptr;
+    }
+    std::uint32_t sdk_ver = D3D12_SDK_VERSION;
+    char ver_buf[16]{};
+    if (GetEnvironmentVariableA("XSX_D3D12_DEBUG_SDK_VERSION", ver_buf, 16u) > 0u) {
+        sdk_ver = static_cast<std::uint32_t>(std::strtoul(ver_buf, nullptr, 10));
+    }
+    ID3D12DeviceFactory* factory = nullptr;
+    {
+        // Windows 10 sucht d3d12SDKLayers.dll nicht im SDK-Ordner: vorab laden, damit der Namensabgleich greift.
+        char layers[MAX_PATH + 32]{};
+        std::snprintf(layers, sizeof(layers), "%sd3d12SDKLayers.dll", sdk_dir);
+        if (!LoadLibraryExA(layers, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
+            XSX_LOG_WARN("d3d12_xs.dll", "XSX_D3D12_DEBUG_SDK: d3d12SDKLayers.dll could not be preloaded");
+        }
+    }
+    const HRESULT hr = cfg->CreateDeviceFactory(sdk_ver, sdk_dir, __uuidof(ID3D12DeviceFactory), reinterpret_cast<void**>(&factory));
+    cfg->Release();
+    if (FAILED(hr) || !factory) {
+        char msg[MAX_PATH + 96]{};
+        std::snprintf(msg, sizeof(msg), "XSX_D3D12_DEBUG_SDK: CreateDeviceFactory(%u, %s) failed hr=0x%08lX",
+                      sdk_ver, sdk_dir, static_cast<unsigned long>(hr));
+        XSX_LOG_WARN("d3d12_xs.dll", msg);
+        return nullptr;
+    }
+    ID3D12Debug* dbg0 = nullptr;
+    ID3D12Debug1* dbg = nullptr;
+    const HRESULT dhr = factory->GetConfigurationInterface(kClsidDebug, __uuidof(ID3D12Debug), reinterpret_cast<void**>(&dbg0));
+    if (SUCCEEDED(dhr) && dbg0) {
+        (void)dbg0->QueryInterface(__uuidof(ID3D12Debug1), reinterpret_cast<void**>(&dbg));
+        dbg0->EnableDebugLayer();
+        dbg0->Release();
+    }
+    if (dbg) {
+        dbg->EnableDebugLayer();
+        wchar_t gbv[4]{};
+        const bool want_gbv = GetEnvironmentVariableW(L"XSX_D3D12_GBV", gbv, 4u) == 1u && gbv[0] == L'1';
+        dbg->SetEnableGPUBasedValidation(want_gbv ? TRUE : FALSE);
+        dbg->Release();
+        XSX_LOG_INFO("d3d12_xs.dll", want_gbv ? "D3D12 debug layer enabled (+GPU-based validation)" : "D3D12 debug layer enabled");
+    } else {
+        char msg[128]{};
+        std::snprintf(msg, sizeof(msg), "XSX_D3D12_DEBUG_SDK: debug interface unavailable hr=0x%08lX", static_cast<unsigned long>(dhr));
+        XSX_LOG_WARN("d3d12_xs.dll", msg);
+    }
+    ID3D12DeviceRemovedExtendedDataSettings* dred = nullptr;
+    if (SUCCEEDED(factory->GetConfigurationInterface(kClsidDred,
+                                                     __uuidof(ID3D12DeviceRemovedExtendedDataSettings),
+                                                     reinterpret_cast<void**>(&dred))) && dred) {
+        dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        dred->Release();
+    }
+    return factory;
+}
+
 void LogDredReportOnce(ID3D12Device* dev) noexcept {
     static std::atomic<bool> done{false};
     if (!dev || done.exchange(true)) return;
@@ -202,13 +629,31 @@ void LogDredReportOnce(ID3D12Device* dev) noexcept {
         int n = 0;
         for (const D3D12_AUTO_BREADCRUMB_NODE* node = bc.pHeadAutoBreadcrumbNode; node && n < 16; node = node->pNext, ++n) {
             const UINT done_ops = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0u;
-            if (done_ops >= node->BreadcrumbCount) continue;
-            const int next_op = node->pCommandHistory ? static_cast<int>(node->pCommandHistory[done_ops]) : -1;
-            char line[224]{};
-            std::snprintf(line, sizeof(line), "DRED breadcrumb list=%s queue=%s completed=%u/%u next_op=%d",
-                          node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "?",
-                          node->pCommandQueueDebugNameA ? node->pCommandQueueDebugNameA : "?",
-                          done_ops, node->BreadcrumbCount, next_op);
+            const int next_op = (node->pCommandHistory && done_ops < node->BreadcrumbCount)
+                                    ? static_cast<int>(node->pCommandHistory[done_ops])
+                                    : -1;
+            std::string ops_str = "[";
+            if (node->pCommandHistory) {
+                const UINT cap = (std::min<UINT>)(node->BreadcrumbCount, 32u);
+                for (UINT k = 0u; k < cap; ++k) {
+                    if (k > 0u) ops_str += ",";
+                    ops_str += std::to_string(static_cast<int>(node->pCommandHistory[k]));
+                }
+            }
+            ops_str += "]";
+            std::string cl_name = node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "";
+            if (cl_name.empty() && node->pCommandListDebugNameW) {
+                for (const wchar_t* p = node->pCommandListDebugNameW; *p; ++p) cl_name.push_back(static_cast<char>(*p & 0x7F));
+            }
+            std::string q_name = node->pCommandQueueDebugNameA ? node->pCommandQueueDebugNameA : "";
+            if (q_name.empty() && node->pCommandQueueDebugNameW) {
+                for (const wchar_t* p = node->pCommandQueueDebugNameW; *p; ++p) q_name.push_back(static_cast<char>(*p & 0x7F));
+            }
+            char line[384]{};
+            std::snprintf(line, sizeof(line), "DRED breadcrumb list=%s queue=%s completed=%u/%u next_op=%d ops=%s",
+                          cl_name.empty() ? "?" : cl_name.c_str(),
+                          q_name.empty() ? "?" : q_name.c_str(),
+                          done_ops, node->BreadcrumbCount, next_op, ops_str.c_str());
             XSX_LOG_ERROR("d3d12_xs.dll", line);
         }
         if (n == 0) XSX_LOG_ERROR("d3d12_xs.dll", "DRED: no breadcrumb nodes (no command list executed)");
@@ -424,6 +869,10 @@ const void* const kPsoVtable[12] = {
 // ---------------------------------------------------------------------------
 // XboxResource (inkl. Scarlett-Clang sret GetDesc +0x50 & xbox_va Override)
 // ---------------------------------------------------------------------------
+void UnregisterViewResourcesForNative(ID3D12Resource* nat) noexcept;
+void RetireNativeResource(ID3D12Resource* nat) noexcept;
+void AdvanceRetireEpochAndCollect(bool flush_all = false) noexcept;
+
 struct XboxResource {
     const void* const* vtable = kResourceVtable;
     std::atomic<ULONG> ref_count{1};
@@ -431,11 +880,21 @@ struct XboxResource {
     D3D12_GPU_VIRTUAL_ADDRESS xbox_va = 0;
     D3D12_HEAP_TYPE heap_type = D3D12_HEAP_TYPE_DEFAULT;
     std::atomic<std::uint32_t> tracked_state{D3D12_RESOURCE_STATE_COMMON};
+    std::mutex map_mutex;
+    void* cpu_shadow_ptr = nullptr;
+    std::size_t cpu_shadow_size = 0;
+    std::atomic<bool> used_unified_map{false};
 
     ~XboxResource() {
         UnregisterResourceVa(this);
+        if (cpu_shadow_ptr) {
+            VirtualFree(cpu_shadow_ptr, 0, MEM_RELEASE);
+            cpu_shadow_ptr = nullptr;
+            cpu_shadow_size = 0;
+        }
         if (native) {
-            native->Release();
+            UnregisterViewResourcesForNative(native);
+            RetireNativeResource(native);
             native = nullptr;
         }
     }
@@ -476,9 +935,46 @@ struct XboxResource {
         return QiPrimaryXboxDevice(nullptr, riid, ppv) == S_OK ? S_OK : s->native->GetDevice(riid, ppv);
     }
     static HRESULT WINAPI Map(XboxResource* s, UINT sub, const D3D12_RANGE* r, void** pp) {
-        return s->native->Map(sub, r, pp);
+        if (!s || !s->native) return E_INVALIDARG;
+        const HRESULT hr = s->native->Map(sub, r, pp);
+        if (SUCCEEDED(hr)) {
+            return hr;
+        }
+        // Auf Xbox Series X Unified Memory koennen auch DEFAULT-Texturen/Buffer direkt per CPU gemappt werden
+        // (z. B. RAGE grcTextureD3D12::LockRect @ 0x145121891 fuer Scaleform GFx GradientImage).
+        const D3D12_RESOURCE_DESC rd = s->native->GetDesc();
+        std::size_t sub_off = 0u;
+        std::size_t min_xmem_bytes = 0u;
+        const std::size_t shadow_bytes = ComputeUnifiedTextureShadowLayout(rd, sub, &sub_off, &min_xmem_bytes);
+
+        std::lock_guard<std::mutex> lock(s->map_mutex);
+        std::uint8_t* base = nullptr;
+        if (s->xbox_va != 0ULL && IsWritableCpuRange(s->xbox_va, min_xmem_bytes) && sub_off < min_xmem_bytes) {
+            base = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(s->xbox_va));
+        } else {
+            if (!s->cpu_shadow_ptr || s->cpu_shadow_size < shadow_bytes) {
+                void* new_mem = VirtualAlloc(nullptr, shadow_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (!new_mem) return E_OUTOFMEMORY;
+                if (s->cpu_shadow_ptr) {
+                    std::memcpy(new_mem, s->cpu_shadow_ptr, (std::min)(s->cpu_shadow_size, shadow_bytes));
+                    VirtualFree(s->cpu_shadow_ptr, 0, MEM_RELEASE);
+                }
+                s->cpu_shadow_ptr = new_mem;
+                s->cpu_shadow_size = shadow_bytes;
+            }
+            base = static_cast<std::uint8_t*>(s->cpu_shadow_ptr);
+        }
+        s->used_unified_map.store(true, std::memory_order_release);
+        if (pp) {
+            *pp = base + sub_off;
+        }
+        return S_OK;
     }
     static void WINAPI Unmap(XboxResource* s, UINT sub, const D3D12_RANGE* w) {
+        if (!s || !s->native) return;
+        if (s->used_unified_map.load(std::memory_order_acquire)) {
+            return;
+        }
         s->native->Unmap(sub, w);
     }
     // Dual-ABI sret (+0x50): unterstuetzt sowohl MSVC-COM (RCX=self, RDX=out) @ 0x14501F80B als auch Clang (RCX=out, RDX=self)
@@ -562,6 +1058,240 @@ const void* const kResourceVtable[20] = {
 // XboxDescriptorHeap (8-Byte-Register-Returns auf +0x48 / +0x50, sret +0x40)
 // Unterstuetzt zusaetzlich platzierte Xbox-Descriptor-Heaps (+0x10/+0x18)
 // ---------------------------------------------------------------------------
+std::mutex g_xbox_rs_mutex;
+std::vector<const void*> g_xbox_game_root_sigs;
+
+bool IsXboxGameRootSig(const void* rs) noexcept {
+    if (!rs) return false;
+    std::lock_guard<std::mutex> lock(g_xbox_rs_mutex);
+    return std::find(g_xbox_game_root_sigs.begin(), g_xbox_game_root_sigs.end(), rs) != g_xbox_game_root_sigs.end();
+}
+
+struct ViewResEntry {
+    ID3D12Resource* res = nullptr;
+    std::uint64_t shadow_cpu_handle = 0;
+    bool is_dsv = false;
+};
+
+struct ShadowViewPool {
+    static constexpr UINT kChunkSize = 4096u;
+    ID3D12Device* dev = nullptr;
+    UINT rtv_incr = 32u;
+    UINT dsv_incr = 32u;
+    std::vector<ID3D12DescriptorHeap*> rtv_heaps;
+    std::vector<ID3D12DescriptorHeap*> dsv_heaps;
+    UINT rtv_next = kChunkSize;
+    UINT dsv_next = kChunkSize;
+};
+
+std::mutex g_view_res_mutex;
+std::unordered_map<std::uint64_t, ViewResEntry> g_view_resources;
+ShadowViewPool g_shadow_view_pool;
+
+void ResetShadowViewPoolLocked(ID3D12Device* new_dev) noexcept {
+    for (ID3D12DescriptorHeap* h : g_shadow_view_pool.rtv_heaps) {
+        if (h) h->Release();
+    }
+    for (ID3D12DescriptorHeap* h : g_shadow_view_pool.dsv_heaps) {
+        if (h) h->Release();
+    }
+    g_shadow_view_pool.rtv_heaps.clear();
+    g_shadow_view_pool.dsv_heaps.clear();
+    g_shadow_view_pool.dev = new_dev;
+    g_shadow_view_pool.rtv_incr = new_dev
+        ? (std::max)(1u, new_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV))
+        : 32u;
+    g_shadow_view_pool.dsv_incr = new_dev
+        ? (std::max)(1u, new_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV))
+        : 32u;
+    g_shadow_view_pool.rtv_next = ShadowViewPool::kChunkSize;
+    g_shadow_view_pool.dsv_next = ShadowViewPool::kChunkSize;
+    g_view_resources.clear();
+}
+
+void ShutdownShadowViewPool(ID3D12Device* dev) noexcept {
+    std::lock_guard<std::mutex> lock(g_view_res_mutex);
+    if (!dev || g_shadow_view_pool.dev == dev) {
+        ResetShadowViewPoolLocked(nullptr);
+    }
+}
+
+std::uint64_t AcquireShadowViewSlotLocked(ID3D12Device* nat_dev, std::uint64_t cpu_handle, bool is_dsv) noexcept {
+    if (!nat_dev || cpu_handle == 0ULL) return 0ULL;
+    if (g_shadow_view_pool.dev != nat_dev) {
+        ResetShadowViewPoolLocked(nat_dev);
+    }
+    const auto existing = g_view_resources.find(cpu_handle);
+    if (existing != g_view_resources.end() &&
+        existing->second.shadow_cpu_handle != 0ULL &&
+        existing->second.is_dsv == is_dsv) {
+        return existing->second.shadow_cpu_handle;
+    }
+    auto& heaps = is_dsv ? g_shadow_view_pool.dsv_heaps : g_shadow_view_pool.rtv_heaps;
+    UINT& next_idx = is_dsv ? g_shadow_view_pool.dsv_next : g_shadow_view_pool.rtv_next;
+    const UINT incr = is_dsv ? g_shadow_view_pool.dsv_incr : g_shadow_view_pool.rtv_incr;
+    if (next_idx >= ShadowViewPool::kChunkSize || heaps.empty()) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = is_dsv ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = ShadowViewPool::kChunkSize;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        ID3D12DescriptorHeap* nh = nullptr;
+        if (FAILED(nat_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&nh))) || !nh) {
+            return 0ULL;
+        }
+        heaps.push_back(nh);
+        next_idx = 0u;
+    }
+    const std::uint64_t base = static_cast<std::uint64_t>(heaps.back()->GetCPUDescriptorHandleForHeapStart().ptr);
+    return base + static_cast<std::uint64_t>(next_idx++) * incr;
+}
+
+std::uint64_t AcquireShadowViewSlot(ID3D12Device* nat_dev, std::uint64_t cpu_handle, bool is_dsv) noexcept {
+    std::lock_guard<std::mutex> lock(g_view_res_mutex);
+    return AcquireShadowViewSlotLocked(nat_dev, cpu_handle, is_dsv);
+}
+
+struct RetiredResEntry {
+    ID3D12Resource* res = nullptr;
+    std::uint64_t epoch = 0;
+};
+std::mutex g_retire_mutex;
+std::uint64_t g_retire_epoch = 1;
+std::vector<RetiredResEntry> g_retired_resources;
+
+void RetireNativeResource(ID3D12Resource* nat) noexcept {
+    if (!nat) return;
+    std::vector<ID3D12Resource*> overflow;
+    {
+        std::lock_guard<std::mutex> lock(g_retire_mutex);
+        g_retired_resources.push_back({nat, g_retire_epoch});
+        if (g_retired_resources.size() > 512u) {
+            const std::size_t trim = g_retired_resources.size() - 384u;
+            overflow.reserve(trim);
+            for (std::size_t i = 0; i < trim; ++i) {
+                overflow.push_back(g_retired_resources[i].res);
+            }
+            g_retired_resources.erase(g_retired_resources.begin(),
+                                      g_retired_resources.begin() + static_cast<std::ptrdiff_t>(trim));
+        }
+    }
+    for (ID3D12Resource* r : overflow) {
+        if (r) r->Release();
+    }
+}
+
+void AdvanceRetireEpochAndCollect(bool flush_all) noexcept {
+    std::vector<ID3D12Resource*> ready;
+    {
+        std::lock_guard<std::mutex> lock(g_retire_mutex);
+        const std::uint64_t now_ep = ++g_retire_epoch;
+        auto it = g_retired_resources.begin();
+        while (it != g_retired_resources.end()) {
+            if (flush_all || now_ep >= it->epoch + 4ULL) {
+                ready.push_back(it->res);
+                it = g_retired_resources.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (ID3D12Resource* r : ready) {
+        if (r) r->Release();
+    }
+}
+
+struct XboxRtvDsvHeapRange {
+    const void* owner = nullptr;
+    std::uint64_t native_base = 0;
+    std::uint64_t native_size = 0;
+};
+std::vector<XboxRtvDsvHeapRange> g_rtv_dsv_heaps;
+
+void RegisterXboxRtvDsvHeapRange(const void* owner, std::uint64_t base, std::uint64_t size) noexcept {
+    if (!owner || base == 0ULL || size == 0ULL) return;
+    std::lock_guard<std::mutex> lock(g_view_res_mutex);
+    g_rtv_dsv_heaps.push_back({owner, base, size});
+}
+
+void UnregisterXboxRtvDsvHeapRange(const void* owner) noexcept {
+    if (!owner) return;
+    std::lock_guard<std::mutex> lock(g_view_res_mutex);
+    g_rtv_dsv_heaps.erase(
+        std::remove_if(g_rtv_dsv_heaps.begin(), g_rtv_dsv_heaps.end(),
+                       [owner](const XboxRtvDsvHeapRange& r) { return r.owner == owner; }),
+        g_rtv_dsv_heaps.end());
+}
+
+bool IsInXboxRtvDsvHeapRangeLocked(std::uint64_t cpu_handle) noexcept {
+    if (cpu_handle == 0ULL) return false;
+    for (const auto& r : g_rtv_dsv_heaps) {
+        if (cpu_handle >= r.native_base && cpu_handle < r.native_base + r.native_size) return true;
+    }
+    return false;
+}
+
+bool IsInXboxRtvDsvHeapRange(std::uint64_t cpu_handle) noexcept {
+    if (cpu_handle == 0ULL) return false;
+    std::lock_guard<std::mutex> lock(g_view_res_mutex);
+    return IsInXboxRtvDsvHeapRangeLocked(cpu_handle);
+}
+
+void UnregisterViewResource(std::uint64_t cpu_handle) noexcept {
+    if (cpu_handle == 0ULL) return;
+    std::lock_guard<std::mutex> lock(g_view_res_mutex);
+    const auto it = g_view_resources.find(cpu_handle);
+    if (it != g_view_resources.end()) {
+        it->second.res = nullptr;
+    }
+}
+
+void RegisterViewResource(std::uint64_t cpu_handle,
+                          void* raw_res,
+                          std::uint64_t shadow_cpu_handle,
+                          bool is_dsv) noexcept {
+    if (cpu_handle == 0ULL || shadow_cpu_handle == 0ULL) return;
+    std::lock_guard<std::mutex> lock(g_view_res_mutex);
+    auto* xr = raw_res ? static_cast<XboxResource*>(raw_res) : nullptr;
+    ID3D12Resource* nat = (xr && xr->vtable == kResourceVtable) ? xr->native : static_cast<ID3D12Resource*>(raw_res);
+    const bool allow_state = !xr || xr->vtable != kResourceVtable ||
+                             (xr->heap_type == D3D12_HEAP_TYPE_DEFAULT &&
+                              xr->tracked_state.load(std::memory_order_relaxed) !=
+                                  static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE));
+    if (nat && allow_state) {
+        g_view_resources[cpu_handle] = ViewResEntry{nat, shadow_cpu_handle, is_dsv};
+    } else {
+        g_view_resources[cpu_handle] = ViewResEntry{nullptr, shadow_cpu_handle, is_dsv};
+    }
+}
+
+bool LookupViewEntry(std::uint64_t cpu_handle,
+                     bool want_dsv,
+                     ID3D12Resource** out_res,
+                     std::uint64_t* out_shadow) noexcept {
+    if (out_res) *out_res = nullptr;
+    if (out_shadow) *out_shadow = 0ULL;
+    if (cpu_handle == 0ULL) return false;
+    std::lock_guard<std::mutex> lock(g_view_res_mutex);
+    const auto it = g_view_resources.find(cpu_handle);
+    if (it == g_view_resources.end() || it->second.is_dsv != want_dsv ||
+        !it->second.res || it->second.shadow_cpu_handle == 0ULL) {
+        return false;
+    }
+    if (out_res) *out_res = it->second.res;
+    if (out_shadow) *out_shadow = it->second.shadow_cpu_handle;
+    return true;
+}
+
+void UnregisterViewResourcesForNative(ID3D12Resource* nat) noexcept {
+    if (!nat) return;
+    std::lock_guard<std::mutex> lock(g_view_res_mutex);
+    for (auto& kv : g_view_resources) {
+        if (kv.second.res == nat) {
+            kv.second.res = nullptr;
+        }
+    }
+}
+
 struct PlacedDescHeapEntry {
     const void* owner = nullptr;
     std::uint64_t placed_base = 0;
@@ -616,6 +1346,7 @@ struct XboxDescriptorHeap {
     UINT logical_num_descriptors = 0;
 
     ~XboxDescriptorHeap() {
+        UnregisterXboxRtvDsvHeapRange(this);
         UnregisterPlacedDescHeap(this);
         if (native) {
             native->Release();
@@ -753,6 +1484,12 @@ struct XboxDevice {
     ID3D12RootSignature* fallback_root_sig = nullptr;
     ID3D12RootSignature* fallback_mesh_root_sig = nullptr;
 
+    static constexpr std::uint64_t kTransientCbvRingBytes = 16ULL * 1024ULL * 1024ULL;
+    ID3D12Resource* transient_cbv_ring = nullptr;
+    std::uint8_t* transient_cbv_cpu = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS transient_cbv_gpu = 0;
+    std::atomic<std::uint64_t> transient_cbv_cursor{0};
+
     D3D12_RAYTRACING_TIER dxr_tier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
     D3D12_VARIABLE_SHADING_RATE_TIER vrs_tier = D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
     D3D12_MESH_SHADER_TIER mesh_tier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
@@ -776,6 +1513,18 @@ struct XboxDevice {
 
     ~XboxDevice() {
         untiler.Shutdown();
+        ShutdownShadowViewPool(native);
+        AdvanceRetireEpochAndCollect(true);
+        if (transient_cbv_ring) {
+            if (transient_cbv_cpu) {
+                const D3D12_RANGE no_write{0u, 0u};
+                transient_cbv_ring->Unmap(0u, &no_write);
+                transient_cbv_cpu = nullptr;
+            }
+            transient_cbv_ring->Release();
+            transient_cbv_ring = nullptr;
+            transient_cbv_gpu = 0;
+        }
         if (fallback_mesh_root_sig) {
             fallback_mesh_root_sig->Release();
             fallback_mesh_root_sig = nullptr;
@@ -1319,20 +2068,68 @@ void SignalRegisteredFrameEvents() noexcept {
 // ---------------------------------------------------------------------------
 // XboxCommandList (192 Slots nach Scarlett-ABI + Unified-Memory/Descriptor-Guards)
 // ---------------------------------------------------------------------------
+void AcquireOpenAllocRef(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept;
+void ReleaseOpenAllocRef(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept;
+void TagSubmittedAllocInFlight(void* raw_xa, ID3D12CommandAllocator* nat_alloc, ID3D12Fence* fence, std::uint64_t val) noexcept;
+
 struct XboxCommandList {
     const void* const* vtable = kCmdListVtable;
+    // Xbox GDK Inline-CommandList-Header & State-Shadow (+0x08..+0x2007):
+    // game_scarlett_master.exe greift direkt auf [cl+0x18] (m_pCur), [cl+0x30] (m_pLimit),
+    // [cl+0x140..0x141] sowie [cl+0x544..0x563] zu (0x140032770 / 0x140033BD8).
+    // Solange m_pCur == m_pLimit == 0, waehlt RAGE sauber den virtuellen kCmdListVtable-Pfad.
+    std::uint8_t xbox_inline_state[0x2000]{};
     std::atomic<ULONG> ref_count{1};
     XboxDevice* owner = nullptr;
     ID3D12GraphicsCommandList* native = nullptr;
     ID3D12CommandAllocator* fallback_alloc = nullptr;
+    void* bound_xbox_alloc = nullptr;
+    ID3D12CommandAllocator* bound_nat_alloc = nullptr;
     std::mutex state_mutex;
     bool is_open = true;
     bool has_valid_recording = true;
     bool has_bound_pso = false;
     bool has_compute_rs = false;
     bool has_graphics_rs = false;
+    bool compute_rs_is_fallback = false;
+    bool graphics_rs_is_fallback = false;
+    std::uint64_t bound_cbv_gpu_begin = 0;
+    std::uint64_t bound_cbv_gpu_end = 0;
+    std::uint64_t bound_cbv_placed_base = 0;
+    std::uint64_t bound_cbv_placed_size = 0;
+    std::uint64_t bound_samp_gpu_begin = 0;
+    std::uint64_t bound_samp_gpu_end = 0;
+    std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> local_states;
+    std::vector<ID3D12Resource*> kept_resources;
+
+    void ReleaseKeptResources() noexcept {
+        for (ID3D12Resource* r : kept_resources) {
+            if (r) RetireNativeResource(r);
+        }
+        kept_resources.clear();
+    }
+
+    void KeepResourceAliveLocked(ID3D12Resource* r) {
+        if (!r) return;
+        if (std::find(kept_resources.begin(), kept_resources.end(), r) == kept_resources.end()) {
+            r->AddRef();
+            kept_resources.push_back(r);
+        }
+    }
+
+    void KeepResourceAlive(ID3D12Resource* r) {
+        if (!r) return;
+        std::lock_guard<std::mutex> lock(state_mutex);
+        KeepResourceAliveLocked(r);
+    }
 
     ~XboxCommandList() {
+        if (is_open && bound_xbox_alloc && bound_nat_alloc) {
+            ReleaseOpenAllocRef(bound_xbox_alloc, bound_nat_alloc);
+        }
+        bound_xbox_alloc = nullptr;
+        bound_nat_alloc = nullptr;
+        ReleaseKeptResources();
         if (native) {
             native->Release();
             native = nullptr;
@@ -1358,11 +2155,18 @@ struct XboxCommandList {
                 reinterpret_cast<void**>(&s->fallback_alloc));
         }
         if (s->fallback_alloc && SUCCEEDED(s->native->Reset(s->fallback_alloc, nullptr))) {
+            static std::atomic<std::uint32_t> eo_logs{0};
+            if (eo_logs.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+                char line[96]{};
+                std::snprintf(line, sizeof(line), "EnsureOpen implicit reopen cl=%p (fallback allocator)", static_cast<void*>(s));
+                XSX_LOG_WARN("d3d12_xs.dll", line);
+            }
             s->is_open = true;
             s->has_valid_recording = true;
             s->has_bound_pso = false;
             s->has_compute_rs = false;
             s->has_graphics_rs = false;
+            s->local_states.clear();
             return true;
         }
         return false;
@@ -1405,10 +2209,35 @@ struct XboxCommandList {
     static D3D12_COMMAND_LIST_TYPE WINAPI GetType(XboxCommandList* s) { return s->native->GetType(); }
 
     static HRESULT WINAPI Close(XboxCommandList* s) {
+        if (TraceOp(s, "Close")) return S_OK;
         std::lock_guard<std::mutex> lock(s->state_mutex);
         if (!s->is_open) return S_OK;
+        if (!s->local_states.empty()) {
+            std::vector<D3D12_RESOURCE_BARRIER> restore;
+            restore.reserve(s->local_states.size());
+            for (const auto& kv : s->local_states) {
+                if (kv.first && kv.second != D3D12_RESOURCE_STATE_COMMON) {
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    b.Transition.pResource = kv.first;
+                    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    b.Transition.StateBefore = kv.second;
+                    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                    restore.push_back(b);
+                }
+            }
+            s->local_states.clear();
+            if (!restore.empty()) {
+                if ((BisectFlags() & kBisectLogBarriers) != 0u) LogBarriers(s, "CL", restore.data(), restore.size());
+                if ((BisectFlags() & kBisectSkipTransitions) == 0u)
+                    s->native->ResourceBarrier(static_cast<UINT>(restore.size()), restore.data());
+            }
+        }
         const HRESULT hr = s->native->Close();
         s->is_open = false;
+        if (s->bound_xbox_alloc && s->bound_nat_alloc) {
+            ReleaseOpenAllocRef(s->bound_xbox_alloc, s->bound_nat_alloc);
+        }
         if (FAILED(hr)) {
             s->has_valid_recording = false;
             static std::atomic<int> close_err_cnt{0};
@@ -1423,12 +2252,20 @@ struct XboxCommandList {
         return S_OK;
     }
     static HRESULT WINAPI Reset(XboxCommandList* s, ID3D12CommandAllocator* alloc, void* pso) {
+        if (TraceOp(s, "Reset")) return S_OK;
         if (!s || !s->native) return E_INVALIDARG;
         std::lock_guard<std::mutex> lock(s->state_mutex);
         if (s->is_open) {
+            s->local_states.clear();
             (void)s->native->Close();
             s->is_open = false;
+            if (s->bound_xbox_alloc && s->bound_nat_alloc) {
+                ReleaseOpenAllocRef(s->bound_xbox_alloc, s->bound_nat_alloc);
+            }
         }
+        s->bound_xbox_alloc = nullptr;
+        s->bound_nat_alloc = nullptr;
+        s->ReleaseKeptResources();
         ID3D12CommandAllocator* nat_alloc = UnwrapCommandAllocator(alloc);
         if (!nat_alloc) {
             if (!s->fallback_alloc && s->owner && s->owner->native) {
@@ -1447,16 +2284,39 @@ struct XboxCommandList {
                     reinterpret_cast<void**>(&s->fallback_alloc));
             }
             if (s->fallback_alloc) {
+                static std::atomic<std::uint32_t> fb_logs{0};
+                if (fb_logs.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+                    char line[160]{};
+                    std::snprintf(line, sizeof(line), "CommandList::Reset native Reset failed hr=0x%08lX cl=%p alloc=%p -> fallback allocator",
+                                  static_cast<unsigned long>(hr), static_cast<void*>(s), static_cast<void*>(alloc));
+                    XSX_LOG_WARN("d3d12_xs.dll", line);
+                }
                 (void)s->fallback_alloc->Reset();
                 hr = s->native->Reset(s->fallback_alloc, nat_pso);
+                if (SUCCEEDED(hr)) nat_alloc = s->fallback_alloc;
             }
         }
         if (SUCCEEDED(hr)) {
+            std::memset(s->xbox_inline_state, 0, sizeof(s->xbox_inline_state));
+            if (nat_alloc != s->fallback_alloc && alloc) {
+                s->bound_xbox_alloc = static_cast<void*>(alloc);
+                s->bound_nat_alloc = nat_alloc;
+                AcquireOpenAllocRef(s->bound_xbox_alloc, s->bound_nat_alloc);
+            }
             s->is_open = true;
             s->has_valid_recording = true;
             s->has_bound_pso = (nat_pso != nullptr);
             s->has_compute_rs = false;
             s->has_graphics_rs = false;
+            s->compute_rs_is_fallback = false;
+            s->graphics_rs_is_fallback = false;
+            s->bound_cbv_gpu_begin = 0;
+            s->bound_cbv_gpu_end = 0;
+            s->bound_cbv_placed_base = 0;
+            s->bound_cbv_placed_size = 0;
+            s->bound_samp_gpu_begin = 0;
+            s->bound_samp_gpu_end = 0;
+            s->local_states.clear();
         } else {
             s->has_valid_recording = false;
         }
@@ -1464,9 +2324,11 @@ struct XboxCommandList {
     }
     // Xbox ResetX (+0x458, Slot 139 @ 0x142474CCE): (self, pAllocator, pInitialState, flags)
     static HRESULT WINAPI ResetX(XboxCommandList* s, ID3D12CommandAllocator* alloc, void* pso, UINT /*flags*/) {
+        if (TraceOp(s, "ResetX")) return S_OK;
         return Reset(s, alloc, pso);
     }
     static void WINAPI ClearState(XboxCommandList* s, void* pso) {
+        if (TraceOp(s, "ClearState")) return;
         if (!EnsureOpen(s)) return;
         auto* nat_pso = UnwrapPipelineState(pso);
         s->native->ClearState(nat_pso);
@@ -1475,19 +2337,38 @@ struct XboxCommandList {
         s->has_graphics_rs = false;
     }
     static void WINAPI DrawInstanced(XboxCommandList* s, UINT vc, UINT ic, UINT sv, UINT si) {
-        if (EnsureOpen(s) && s->has_bound_pso) s->native->DrawInstanced(vc, ic, sv, si);
+        if (TraceOp(s, "DrawInstanced")) return;
+        if (EnsureOpen(s) && s->has_bound_pso && s->has_graphics_rs &&
+            s->bound_cbv_placed_base == 0ULL && !s->graphics_rs_is_fallback) {
+            s->native->DrawInstanced(vc, ic, sv, si);
+        }
     }
     static void WINAPI DrawIndexedInstanced(XboxCommandList* s, UINT idx, UINT ic, UINT si, INT bv, UINT inst) {
-        if (EnsureOpen(s) && s->has_bound_pso) s->native->DrawIndexedInstanced(idx, ic, si, bv, inst);
+        if (TraceOp(s, "DrawIndexedInstanced")) return;
+        if (EnsureOpen(s) && s->has_bound_pso && s->has_graphics_rs &&
+            s->bound_cbv_placed_base == 0ULL && !s->graphics_rs_is_fallback) {
+            s->native->DrawIndexedInstanced(idx, ic, si, bv, inst);
+        }
     }
     static void WINAPI Dispatch(XboxCommandList* s, UINT x, UINT y, UINT z) {
-        if (EnsureOpen(s) && s->has_bound_pso) s->native->Dispatch(x, y, z);
+        if (TraceOp(s, "Dispatch")) return;
+        if (EnsureOpen(s) && s->has_bound_pso && s->has_compute_rs &&
+            s->bound_cbv_placed_base == 0ULL && !s->compute_rs_is_fallback) {
+            s->native->Dispatch(x, y, z);
+        }
     }
     static void WINAPI CopyBufferRegion(XboxCommandList* s, void* dst, UINT64 doff, void* src, UINT64 soff, UINT64 bytes) {
-        if (!EnsureOpen(s)) return;
+        if (TraceOp(s, "CopyBufferRegion")) return;
+        if (!EnsureOpen(s) || bytes == 0ULL) return;
         auto* nd = UnwrapResource(dst);
         auto* ns = UnwrapResource(src);
-        if (nd && ns && bytes > 0ULL) s->native->CopyBufferRegion(nd, doff, ns, soff, bytes);
+        if (!nd || !ns) return;
+        const auto dd = nd->GetDesc();
+        const auto sd = ns->GetDesc();
+        if (dd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && sd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            doff <= dd.Width && bytes <= dd.Width - doff && soff <= sd.Width && bytes <= sd.Width - soff) {
+            s->native->CopyBufferRegion(nd, doff, ns, soff, bytes);
+        }
     }
     static void WINAPI CopyTextureRegion(XboxCommandList* s,
                                          const D3D12_TEXTURE_COPY_LOCATION* dst,
@@ -1499,15 +2380,41 @@ struct XboxCommandList {
         D3D12_TEXTURE_COPY_LOCATION sr = *src;
         d.pResource = UnwrapResource(d.pResource);
         sr.pResource = UnwrapResource(sr.pResource);
-        if (d.pResource && sr.pResource) {
+        if (!d.pResource || !sr.pResource) return;
+        const auto valid_loc = [](const D3D12_TEXTURE_COPY_LOCATION& loc) noexcept -> bool {
+            const auto rd = loc.pResource->GetDesc();
+            if (loc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+                if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+                const std::uint64_t row_pitch = loc.PlacedFootprint.Footprint.RowPitch;
+                if (row_pitch == 0ULL || (row_pitch & 0xFFULL) != 0ULL) return false;
+                return loc.PlacedFootprint.Offset < rd.Width;
+            }
+            if (loc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+                const UINT planes = (rd.Format == DXGI_FORMAT_R24G8_TYPELESS || rd.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                                     rd.Format == DXGI_FORMAT_R32G8X24_TYPELESS || rd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+                                        ? 2u : 1u;
+                const UINT arr = (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1u : (std::max<UINT>)(1u, rd.DepthOrArraySize);
+                const UINT total_sub = (std::max<UINT>)(1u, rd.MipLevels) * arr * planes;
+                return loc.SubresourceIndex < total_sub;
+            }
+            return false;
+        };
+        if (valid_loc(d) && valid_loc(sr)) {
+            TransitionWrappedResource(s, dst->pResource, D3D12_RESOURCE_STATE_COPY_DEST);
+            TransitionWrappedResource(s, src->pResource, D3D12_RESOURCE_STATE_COPY_SOURCE);
             s->native->CopyTextureRegion(&d, dx, dy, dz, &sr, box);
         }
     }
     static void WINAPI CopyResource(XboxCommandList* s, void* dst, void* src) {
+        if (TraceOp(s, "CopyResource")) return;
         if (!EnsureOpen(s)) return;
         auto* nd = UnwrapResource(dst);
         auto* ns = UnwrapResource(src);
-        if (nd && ns) s->native->CopyResource(nd, ns);
+        if (nd && ns) {
+            TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+            TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            s->native->CopyResource(nd, ns);
+        }
     }
     static void WINAPI CopyTiles(XboxCommandList* s, void* res, const D3D12_TILED_RESOURCE_COORDINATE* c,
                                  const D3D12_TILE_REGION_SIZE* sz, void* buf, UINT64 off, D3D12_TILE_COPY_FLAGS f) {
@@ -1517,27 +2424,54 @@ struct XboxCommandList {
         if (nr && nb) s->native->CopyTiles(nr, c, sz, nb, off, f);
     }
     static void WINAPI ResolveSubresource(XboxCommandList* s, void* dst, UINT ds, void* src, UINT ss, DXGI_FORMAT fmt) {
+        if (TraceOp(s, "ResolveSubresource")) return;
         if (!EnsureOpen(s)) return;
         auto* nd = UnwrapResource(dst);
         auto* ns = UnwrapResource(src);
-        if (nd && ns) s->native->ResolveSubresource(nd, ds, ns, ss, fmt);
+        if (nd && ns) {
+            TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+            TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+            s->native->ResolveSubresource(nd, ds, ns, ss, fmt);
+        }
     }
     static void WINAPI IASetPrimitiveTopology(XboxCommandList* s, D3D12_PRIMITIVE_TOPOLOGY t) {
-        if (EnsureOpen(s)) s->native->IASetPrimitiveTopology(t);
+        if (TraceOp(s, "IASetPrimitiveTopology", static_cast<std::uint64_t>(t))) return;
+        const D3D12_PRIMITIVE_TOPOLOGY nt = SanitizeTopology(t);
+        if (nt != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED && EnsureOpen(s)) s->native->IASetPrimitiveTopology(nt);
+    }
+    // Xbox reicht RDNA-Hardwarewerte (VGT_DI_PRIM_TYPE) durch, die Desktop-D3D12 nicht kennt;
+    // ungueltige Werte fuehren auf Desktop-Treibern zum GPU-Hang (TDR 0x887A0006).
+    static D3D12_PRIMITIVE_TOPOLOGY SanitizeTopology(D3D12_PRIMITIVE_TOPOLOGY t) noexcept {
+        const auto v = static_cast<std::uint32_t>(t);
+        if ((v >= 1u && v <= 5u) || (v >= 10u && v <= 13u) || (v >= 33u && v <= 64u)) return t;
+        constexpr std::uint32_t kXboxRectList = 0x11u;
+        static std::atomic<std::uint32_t> warned{0};
+        if (warned.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+            char line[128]{};
+            std::snprintf(line, sizeof(line), "IASetPrimitiveTopology: Xbox-Topologie 0x%X -> %s", v,
+                          v == kXboxRectList ? "TRIANGLELIST (RECTLIST-Naeherung)" : "verworfen");
+            XSX_LOG_WARN("d3d12_xs.dll", line);
+        }
+        return v == kXboxRectList ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST : D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     }
     static void WINAPI RSSetViewports(XboxCommandList* s, UINT n, const D3D12_VIEWPORT* vp) {
+        if (TraceOp(s, "RSSetViewports")) return;
         if (n > 0u && vp && EnsureOpen(s)) s->native->RSSetViewports(n, vp);
     }
     static void WINAPI RSSetScissorRects(XboxCommandList* s, UINT n, const D3D12_RECT* r) {
+        if (TraceOp(s, "RSSetScissorRects")) return;
         if (n > 0u && r && EnsureOpen(s)) s->native->RSSetScissorRects(n, r);
     }
     static void WINAPI OMSetBlendFactor(XboxCommandList* s, const FLOAT f[4]) {
+        if (TraceOp(s, "OMSetBlendFactor")) return;
         if (EnsureOpen(s)) s->native->OMSetBlendFactor(f);
     }
     static void WINAPI OMSetStencilRef(XboxCommandList* s, UINT r) {
+        if (TraceOp(s, "OMSetStencilRef")) return;
         if (EnsureOpen(s)) s->native->OMSetStencilRef(r);
     }
     static void WINAPI SetPipelineState(XboxCommandList* s, void* pso) {
+        if (TraceOp(s, "SetPipelineState")) return;
         if (!EnsureOpen(s)) return;
         auto* nat = UnwrapPipelineState(pso);
         s->has_bound_pso = (nat != nullptr);
@@ -1578,11 +2512,91 @@ struct XboxCommandList {
         return static_cast<D3D12_RESOURCE_STATES>(bits);
     }
 
+    static void TransitionNativeDefaultResource(XboxCommandList* s,
+                                                ID3D12Resource* nat_res,
+                                                D3D12_RESOURCE_STATES raw_want) {
+        if (!s || !s->native || !nat_res) return;
+        const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
+        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return;
+        const D3D12_COMMAND_LIST_TYPE cl_type = s->native->GetType();
+        const D3D12_RESOURCE_STATES after = SanitizeStateForResource(raw_want, rd, cl_type);
+        std::lock_guard<std::mutex> lock(s->state_mutex);
+        s->KeepResourceAliveLocked(nat_res);
+        const auto it = s->local_states.find(nat_res);
+        const D3D12_RESOURCE_STATES before = (it != s->local_states.end()) ? it->second : D3D12_RESOURCE_STATE_COMMON;
+        if (before == after) return;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = nat_res;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+        if ((BisectFlags() & kBisectLogBarriers) != 0u) LogBarriers(s, "TR", &b, 1u);
+        if ((BisectFlags() & kBisectSkipTransitions) == 0u) s->native->ResourceBarrier(1u, &b);
+        s->local_states[nat_res] = after;
+    }
+
+    static bool TraceOp(XboxCommandList* s, const char* name, std::uint64_t a = 0ULL, std::uint64_t b = 0ULL) noexcept {
+        static const std::string skip_list = [] {
+            char buf[512]{};
+            const DWORD n = GetEnvironmentVariableA("XSX_D3D12_SKIPOPS", buf, 512u);
+            return (n > 0u && n < 512u) ? ("," + std::string(buf) + ",") : std::string();
+        }();
+        const bool skip = !skip_list.empty() && skip_list.find("," + std::string(name) + ",") != std::string::npos;
+        if ((BisectFlags() & kBisectTraceOps) == 0u) return skip;
+        static std::atomic<std::uint32_t> traced{0};
+        if (traced.fetch_add(1u, std::memory_order_relaxed) >= 1500u) return skip;
+        char line[160]{};
+        std::snprintf(line, sizeof(line), "OP cl=%p open=%d %s%s a=0x%llX b=0x%llX", static_cast<void*>(s),
+                      (s && s->is_open) ? 1 : 0, name, skip ? " (skipped)" : "", static_cast<unsigned long long>(a),
+                      static_cast<unsigned long long>(b));
+        XSX_LOG_INFO("d3d12_xs.dll", line);
+        return skip;
+    }
+
+    static void LogBarriers(XboxCommandList* s, const char* tag, const D3D12_RESOURCE_BARRIER* b, std::size_t n) noexcept {
+        static std::atomic<std::uint32_t> logged{0};
+        for (std::size_t i = 0; i < n; ++i) {
+            if (logged.fetch_add(1u, std::memory_order_relaxed) >= 400u) return;
+            char line[224]{};
+            if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                const D3D12_RESOURCE_DESC rd = b[i].Transition.pResource->GetDesc();
+                D3D12_HEAP_PROPERTIES hp{};
+                D3D12_HEAP_FLAGS hf = D3D12_HEAP_FLAG_NONE;
+                const HRESULT hph = b[i].Transition.pResource->GetHeapProperties(&hp, &hf);
+                std::snprintf(line, sizeof(line), "Barrier %s cl=%p res=%p dim=%u %llux%u fmt=%u fl=0x%X lay=%u heap=%d/%u %X->%X",
+                              tag, static_cast<void*>(s), static_cast<void*>(b[i].Transition.pResource),
+                              static_cast<unsigned>(rd.Dimension), static_cast<unsigned long long>(rd.Width), rd.Height,
+                              static_cast<unsigned>(rd.Format), static_cast<unsigned>(rd.Flags),
+                              static_cast<unsigned>(rd.Layout), SUCCEEDED(hph) ? 1 : 0, static_cast<unsigned>(hp.Type),
+                              static_cast<unsigned>(b[i].Transition.StateBefore),
+                              static_cast<unsigned>(b[i].Transition.StateAfter));
+            } else {
+                std::snprintf(line, sizeof(line), "Barrier %s cl=%p type=%u res=%p", tag, static_cast<void*>(s),
+                              static_cast<unsigned>(b[i].Type), static_cast<void*>(b[i].UAV.pResource));
+            }
+            XSX_LOG_INFO("d3d12_xs.dll", line);
+        }
+    }
+
+    static void TransitionWrappedResource(XboxCommandList* s, void* raw_res, D3D12_RESOURCE_STATES raw_want) {
+        if (!s || !raw_res) return;
+        auto* xr = static_cast<XboxResource*>(raw_res);
+        if (xr->vtable != kResourceVtable || xr->heap_type != D3D12_HEAP_TYPE_DEFAULT || !xr->native) return;
+        if (xr->tracked_state.load(std::memory_order_relaxed) ==
+            static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)) {
+            return;
+        }
+        TransitionNativeDefaultResource(s, xr->native, raw_want);
+    }
+
     static void WINAPI ResourceBarrier(XboxCommandList* s, UINT n, const D3D12_RESOURCE_BARRIER* barriers) {
+        if (TraceOp(s, "ResourceBarrier")) return;
         if (n == 0 || !barriers || !EnsureOpen(s)) return;
         const D3D12_COMMAND_LIST_TYPE cl_type = s->native->GetType();
         std::vector<D3D12_RESOURCE_BARRIER> clean;
         clean.reserve(n);
+        std::lock_guard<std::mutex> lock(s->state_mutex);
         for (UINT i = 0; i < n; ++i) {
             D3D12_RESOURCE_BARRIER b = barriers[i];
             if ((b.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) != 0) {
@@ -1597,6 +2611,7 @@ struct XboxCommandList {
                 if (!nat_res) continue;
 
                 const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
+                s->KeepResourceAliveLocked(nat_res);
                 if (is_wrapped) {
                     if (as_x->heap_type != D3D12_HEAP_TYPE_DEFAULT) {
                         continue; // UPLOAD/READBACK duerfen keine Transition-Barriers erhalten
@@ -1605,8 +2620,6 @@ struct XboxCommandList {
                     if (cur_raw == static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)) {
                         continue;
                     }
-                    // Buffer verfallen in Desktop-D3D12 nach jedem ExecuteCommandLists implizit nach COMMON;
-                    // UAV-Speicherbarriere synchronisiert Schreibzugriffe ohne State-Decay-Konflikt.
                     if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
                         if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
                             cl_type != D3D12_COMMAND_LIST_TYPE_COPY) {
@@ -1618,9 +2631,11 @@ struct XboxCommandList {
                         continue;
                     }
                     const D3D12_RESOURCE_STATES after = SanitizeStateForResource(b.Transition.StateAfter, rd, cl_type);
-                    const D3D12_RESOURCE_STATES before = static_cast<D3D12_RESOURCE_STATES>(
-                        as_x->tracked_state.exchange(static_cast<std::uint32_t>(after), std::memory_order_acq_rel));
+                    const auto it = s->local_states.find(nat_res);
+                    const D3D12_RESOURCE_STATES before =
+                        (it != s->local_states.end()) ? it->second : D3D12_RESOURCE_STATE_COMMON;
                     if (before == after) continue;
+                    s->local_states[nat_res] = after;
                     b.Transition.pResource = nat_res;
                     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                     b.Transition.StateBefore = before;
@@ -1633,111 +2648,224 @@ struct XboxCommandList {
                 }
             } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
                 if (cl_type == D3D12_COMMAND_LIST_TYPE_COPY) continue;
-                b.Aliasing.pResourceBefore = UnwrapResource(b.Aliasing.pResourceBefore);
-                b.Aliasing.pResourceAfter = UnwrapResource(b.Aliasing.pResourceAfter);
-                if (!b.Aliasing.pResourceBefore && !b.Aliasing.pResourceAfter) continue;
+                // CreatePlacedResourceX-Ressourcen sind CommittedResources ohne gemeinsamen ID3D12Heap:
+                // ALIASING auf CommittedResources ist auf Desktop-D3D12 unzulaessig -> globale UAV-Barrier.
+                D3D12_RESOURCE_BARRIER uav_b{};
+                uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uav_b.UAV.pResource = nullptr;
+                clean.push_back(uav_b);
+                continue;
             } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
                 if (cl_type == D3D12_COMMAND_LIST_TYPE_COPY) continue;
-                b.UAV.pResource = UnwrapResource(b.UAV.pResource);
+                ID3D12Resource* uav_res = UnwrapResource(b.UAV.pResource);
+                if (uav_res && (uav_res->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) {
+                    uav_res = nullptr;
+                }
+                if (uav_res) s->KeepResourceAliveLocked(uav_res);
+                b.UAV.pResource = uav_res;
             } else {
                 continue;
             }
             clean.push_back(b);
         }
         if (!clean.empty()) {
+            if ((BisectFlags() & kBisectLogBarriers) != 0u) LogBarriers(s, "RB", clean.data(), clean.size());
             s->native->ResourceBarrier(static_cast<UINT>(clean.size()), clean.data());
         }
     }
     static void WINAPI ExecuteBundle(XboxCommandList* s, void* bundle) {
+        if (TraceOp(s, "ExecuteBundle")) return;
         auto* nb = static_cast<ID3D12GraphicsCommandList*>(UnwrapCommandList(bundle));
         if (nb) s->native->ExecuteBundle(nb);
     }
     static void WINAPI SetDescriptorHeaps(XboxCommandList* s, UINT n, void* const* heaps) {
+        if (TraceOp(s, "SetDescriptorHeaps")) return;
         if (n == 0 || !heaps || !EnsureOpen(s)) return;
         ID3D12DescriptorHeap* filtered[2]{};
         UINT count = 0u;
         bool seen_cbv = false;
         bool seen_samp = false;
+        s->bound_cbv_gpu_begin = s->bound_cbv_gpu_end = 0;
+        s->bound_cbv_placed_base = s->bound_cbv_placed_size = 0;
+        s->bound_samp_gpu_begin = s->bound_samp_gpu_end = 0;
         for (UINT i = 0; i < n; ++i) {
-            ID3D12DescriptorHeap* nh = UnwrapDescriptorHeap(heaps[i]);
+            if (!heaps[i]) continue;
+            auto* xh = static_cast<XboxDescriptorHeap*>(heaps[i]);
+            const bool is_xh = (xh->vtable == kDescHeapVtable);
+            ID3D12DescriptorHeap* nh = is_xh ? xh->native : static_cast<ID3D12DescriptorHeap*>(heaps[i]);
             if (!nh) continue;
             const D3D12_DESCRIPTOR_HEAP_DESC hd = nh->GetDesc();
             if ((hd.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) == 0) continue;
+            const UINT incr = (s->owner && s->owner->native)
+                                  ? (std::max)(1u, s->owner->native->GetDescriptorHandleIncrementSize(hd.Type))
+                                  : 32u;
+            const std::uint64_t gpu_start = nh->GetGPUDescriptorHandleForHeapStart().ptr;
+            const std::uint64_t gpu_span = static_cast<std::uint64_t>(hd.NumDescriptors) * incr;
             if (hd.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !seen_cbv) {
                 seen_cbv = true;
                 filtered[count++] = nh;
+                s->bound_cbv_gpu_begin = gpu_start;
+                s->bound_cbv_gpu_end = gpu_start + gpu_span;
+                if (is_xh && xh->placed_cpu_base != 0ULL) {
+                    s->bound_cbv_placed_base = xh->placed_cpu_base;
+                    s->bound_cbv_placed_size = xh->placed_byte_size;
+                }
             } else if (hd.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && !seen_samp) {
                 seen_samp = true;
                 filtered[count++] = nh;
+                s->bound_samp_gpu_begin = gpu_start;
+                s->bound_samp_gpu_end = gpu_start + gpu_span;
             }
         }
         if (count > 0u) {
             s->native->SetDescriptorHeaps(count, filtered);
         }
     }
+    static std::uint64_t TranslateBoundGpuDescHandle(XboxCommandList* s, std::uint64_t h) noexcept {
+        if (!s || h == 0ULL) return 0ULL;
+        const std::uint64_t cbv_span = s->bound_cbv_gpu_end - s->bound_cbv_gpu_begin;
+        if (cbv_span > 0ULL) {
+            if (s->bound_cbv_placed_base != 0ULL && h >= s->bound_cbv_placed_base &&
+                h < s->bound_cbv_placed_base + s->bound_cbv_placed_size) {
+                const std::uint64_t delta = (h - s->bound_cbv_placed_base) % cbv_span;
+                return s->bound_cbv_gpu_begin + delta;
+            }
+            // Auch geclampte Offsets oberhalb von NumDescriptors abfangen (1.245M -> 1.0M)
+            if (h >= s->bound_cbv_gpu_begin && h < s->bound_cbv_gpu_begin + cbv_span * 2ULL) {
+                const std::uint64_t delta = (h - s->bound_cbv_gpu_begin) % cbv_span;
+                return s->bound_cbv_gpu_begin + delta;
+            }
+        }
+        if (s->bound_samp_gpu_end > s->bound_samp_gpu_begin &&
+            h >= s->bound_samp_gpu_begin && h < s->bound_samp_gpu_end) {
+            return h;
+        }
+        return 0ULL;
+    }
+    static D3D12_GPU_VIRTUAL_ADDRESS TranslateSafeGpuVa(D3D12_GPU_VIRTUAL_ADDRESS va) noexcept {
+        if (va == 0ULL) return 0ULL;
+        if (ResolveResourceGlobal(va, nullptr) != nullptr) {
+            return TranslateGpuVaGlobal(va);
+        }
+        if ((va >> 40) != 0ULL) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi)) != 0 &&
+                mbi.State == MEM_COMMIT) {
+                return 0ULL; // Unaufgeloeste Xbox-CPU-VA nicht ungeprueft an Desktop-GPU reichen
+            }
+        }
+        return va;
+    }
     static void WINAPI SetComputeRootSignature(XboxCommandList* s, ID3D12RootSignature* rs) {
+        if (TraceOp(s, "SetComputeRootSignature")) return;
         if (!EnsureOpen(s)) return;
         s->has_compute_rs = (rs != nullptr);
-        if (rs) s->native->SetComputeRootSignature(rs);
+        s->compute_rs_is_fallback = rs != nullptr &&
+                                    (IsXboxGameRootSig(rs) ||
+                                     (s->owner && (rs == s->owner->fallback_root_sig || rs == s->owner->fallback_mesh_root_sig)));
+        if (rs && !IsXboxGameRootSig(rs)) s->native->SetComputeRootSignature(rs);
     }
     static void WINAPI SetGraphicsRootSignature(XboxCommandList* s, ID3D12RootSignature* rs) {
+        if (TraceOp(s, "SetGraphicsRootSignature")) return;
         if (!EnsureOpen(s)) return;
         s->has_graphics_rs = (rs != nullptr);
-        if (rs) s->native->SetGraphicsRootSignature(rs);
+        s->graphics_rs_is_fallback = rs != nullptr &&
+                                     (IsXboxGameRootSig(rs) ||
+                                      (s->owner && (rs == s->owner->fallback_root_sig || rs == s->owner->fallback_mesh_root_sig)));
+        if (rs && !IsXboxGameRootSig(rs)) s->native->SetGraphicsRootSignature(rs);
     }
     static void WINAPI SetComputeRootDescriptorTable(XboxCommandList* s, UINT idx, std::uint64_t h) {
-        if (s->has_compute_rs && h != 0ULL) s->native->SetComputeRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{h});
+        if (TraceOp(s, "SetComputeRootDescriptorTable")) return;
+        const std::uint64_t th = TranslateBoundGpuDescHandle(s, h);
+        if (s->has_compute_rs && th != 0ULL && (!s->compute_rs_is_fallback || idx == 3u)) {
+            s->native->SetComputeRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{th});
+        }
     }
     static void WINAPI SetGraphicsRootDescriptorTable(XboxCommandList* s, UINT idx, std::uint64_t h) {
-        if (s->has_graphics_rs && h != 0ULL) s->native->SetGraphicsRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{h});
+        if (TraceOp(s, "SetGraphicsRootDescriptorTable")) return;
+        const std::uint64_t th = TranslateBoundGpuDescHandle(s, h);
+        if (s->has_graphics_rs && th != 0ULL && (!s->graphics_rs_is_fallback || idx == 3u)) {
+            s->native->SetGraphicsRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{th});
+        }
     }
     static void WINAPI SetComputeRoot32BitConstant(XboxCommandList* s, UINT idx, UINT v, UINT off) {
-        if (s->has_compute_rs) s->native->SetComputeRoot32BitConstant(idx, v, off);
+        if (TraceOp(s, "SetComputeRoot32BitConstant")) return;
+        if (s->has_compute_rs && !s->compute_rs_is_fallback) s->native->SetComputeRoot32BitConstant(idx, v, off);
     }
     static void WINAPI SetGraphicsRoot32BitConstant(XboxCommandList* s, UINT idx, UINT v, UINT off) {
-        if (s->has_graphics_rs) s->native->SetGraphicsRoot32BitConstant(idx, v, off);
+        if (TraceOp(s, "SetGraphicsRoot32BitConstant")) return;
+        if (s->has_graphics_rs && !s->compute_rs_is_fallback && !s->graphics_rs_is_fallback) {
+            s->native->SetGraphicsRoot32BitConstant(idx, v, off);
+        }
     }
     static void WINAPI SetComputeRoot32BitConstants(XboxCommandList* s, UINT idx, UINT n, const void* d, UINT off) {
-        if (s->has_compute_rs && d && n > 0u) s->native->SetComputeRoot32BitConstants(idx, n, d, off);
+        if (TraceOp(s, "SetComputeRoot32BitConstants")) return;
+        if (s->has_compute_rs && !s->compute_rs_is_fallback && d && n > 0u) {
+            s->native->SetComputeRoot32BitConstants(idx, n, d, off);
+        }
     }
     static void WINAPI SetGraphicsRoot32BitConstants(XboxCommandList* s, UINT idx, UINT n, const void* d, UINT off) {
-        if (s->has_graphics_rs && d && n > 0u) s->native->SetGraphicsRoot32BitConstants(idx, n, d, off);
+        if (TraceOp(s, "SetGraphicsRoot32BitConstants")) return;
+        if (s->has_graphics_rs && !s->graphics_rs_is_fallback && d && n > 0u) {
+            s->native->SetGraphicsRoot32BitConstants(idx, n, d, off);
+        }
     }
     static void WINAPI SetComputeRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
-        const auto tr = TranslateGpuVaGlobal(va) & ~0xFFULL;
-        if (s->has_compute_rs && tr != 0ULL) s->native->SetComputeRootConstantBufferView(idx, tr);
+        if (TraceOp(s, "SetComputeRootCBV")) return;
+        const auto tr = TranslateSafeGpuVa(va) & ~0xFFULL;
+        if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 2u)) {
+            s->native->SetComputeRootConstantBufferView(idx, tr);
+        }
     }
     static void WINAPI SetGraphicsRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
-        const auto tr = TranslateGpuVaGlobal(va) & ~0xFFULL;
-        if (s->has_graphics_rs && tr != 0ULL) s->native->SetGraphicsRootConstantBufferView(idx, tr);
+        if (TraceOp(s, "SetGraphicsRootCBV")) return;
+        const auto tr = TranslateSafeGpuVa(va) & ~0xFFULL;
+        if (s->has_graphics_rs && tr != 0ULL && (!s->graphics_rs_is_fallback || idx == 2u)) {
+            s->native->SetGraphicsRootConstantBufferView(idx, tr);
+        }
     }
     static void WINAPI SetComputeRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
-        const auto tr = TranslateGpuVaGlobal(va);
-        if (s->has_compute_rs && tr != 0ULL) s->native->SetComputeRootShaderResourceView(idx, tr);
+        if (TraceOp(s, "SetComputeRootSRV")) return;
+        const auto tr = TranslateSafeGpuVa(va);
+        if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 1u)) {
+            s->native->SetComputeRootShaderResourceView(idx, tr);
+        }
     }
     static void WINAPI SetGraphicsRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
-        const auto tr = TranslateGpuVaGlobal(va);
-        if (s->has_graphics_rs && tr != 0ULL) s->native->SetGraphicsRootShaderResourceView(idx, tr);
+        if (TraceOp(s, "SetGraphicsRootSRV")) return;
+        const auto tr = TranslateSafeGpuVa(va);
+        if (s->has_graphics_rs && tr != 0ULL && (!s->graphics_rs_is_fallback || idx == 1u)) {
+            s->native->SetGraphicsRootShaderResourceView(idx, tr);
+        }
     }
     static void WINAPI SetComputeRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
-        const auto tr = TranslateGpuVaGlobal(va);
-        if (s->has_compute_rs && tr != 0ULL) s->native->SetComputeRootUnorderedAccessView(idx, tr);
+        if (TraceOp(s, "SetComputeRootUAV")) return;
+        const auto tr = TranslateSafeGpuVa(va);
+        if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 0u)) {
+            s->native->SetComputeRootUnorderedAccessView(idx, tr);
+        }
     }
     static void WINAPI SetGraphicsRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
-        const auto tr = TranslateGpuVaGlobal(va);
-        if (s->has_graphics_rs && tr != 0ULL) s->native->SetGraphicsRootUnorderedAccessView(idx, tr);
+        if (TraceOp(s, "SetGraphicsRootUAV")) return;
+        const auto tr = TranslateSafeGpuVa(va);
+        if (s->has_graphics_rs && tr != 0ULL && (!s->graphics_rs_is_fallback || idx == 0u)) {
+            s->native->SetGraphicsRootUnorderedAccessView(idx, tr);
+        }
     }
     static void WINAPI IASetIndexBuffer(XboxCommandList* s, const D3D12_INDEX_BUFFER_VIEW* v) {
+        if (TraceOp(s, "IASetIndexBuffer")) return;
         if (!EnsureOpen(s)) return;
         if (!v) {
             s->native->IASetIndexBuffer(nullptr);
             return;
         }
         D3D12_INDEX_BUFFER_VIEW tr = *v;
-        tr.BufferLocation = TranslateGpuVaGlobal(v->BufferLocation);
+        tr.BufferLocation = TranslateSafeGpuVa(v->BufferLocation);
+        if (v->BufferLocation != 0ULL && tr.BufferLocation == 0ULL) return;
         s->native->IASetIndexBuffer(&tr);
     }
     static void WINAPI IASetVertexBuffers(XboxCommandList* s, UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) {
+        if (TraceOp(s, "IASetVertexBuffers")) return;
         if (!EnsureOpen(s)) return;
         if (n == 0u || !v) {
             s->native->IASetVertexBuffers(start, n, v);
@@ -1745,92 +2873,227 @@ struct XboxCommandList {
         }
         std::vector<D3D12_VERTEX_BUFFER_VIEW> tr(v, v + n);
         for (auto& item : tr) {
-            item.BufferLocation = TranslateGpuVaGlobal(item.BufferLocation);
+            const auto orig = item.BufferLocation;
+            item.BufferLocation = TranslateSafeGpuVa(orig);
+            if (orig != 0ULL && item.BufferLocation == 0ULL) {
+                item.SizeInBytes = 0u;
+            }
         }
         s->native->IASetVertexBuffers(start, n, tr.data());
     }
     static void WINAPI SOSetTargets(XboxCommandList* s, UINT start, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW* v) {
+        if (TraceOp(s, "SOSetTargets")) return;
         if (EnsureOpen(s)) s->native->SOSetTargets(start, n, v);
     }
     static void WINAPI OMSetRenderTargets(XboxCommandList* s, UINT num_rtv, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs, BOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
+        if (TraceOp(s, "OMSetRenderTargets")) return;
         if (!EnsureOpen(s)) return;
         D3D12_CPU_DESCRIPTOR_HANDLE rtv_tr[8]{};
+        ID3D12Resource* bound_rts[8]{};
+        UINT valid_rtv_cnt = 0u;
+        UINT ref_samples = 0u;
+        std::uint64_t max_rt_w = 0ULL;
+        UINT max_rt_h = 0u;
         const UINT cnt = (std::min)(num_rtv, 8u);
+        const UINT rtv_incr = (s->owner && s->owner->native)
+                                  ? s->owner->native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+                                  : 32u;
         if (rtvs && cnt > 0u) {
-            if (single) {
-                rtv_tr[0].ptr = static_cast<SIZE_T>(TranslateDescCpuHandle(rtvs[0].ptr));
-            } else {
-                for (UINT i = 0; i < cnt; ++i) {
-                    rtv_tr[i].ptr = static_cast<SIZE_T>(TranslateDescCpuHandle(rtvs[i].ptr));
+            const std::uint64_t base0 = TranslateDescCpuHandle(rtvs[0].ptr);
+            for (UINT i = 0; i < cnt; ++i) {
+                const std::uint64_t h_ptr = single ? (base0 + static_cast<std::uint64_t>(i) * rtv_incr)
+                                                   : TranslateDescCpuHandle(rtvs[i].ptr);
+                ID3D12Resource* nr = nullptr;
+                std::uint64_t sh = 0ULL;
+                if (!LookupViewEntry(h_ptr, false, &nr, &sh) && single && i > 0u) {
+                    // Fallback auf 64-Byte Xbox-RTV-Stride bei RTsSingleHandleToDescriptorRange=TRUE
+                    (void)LookupViewEntry(TranslateDescCpuHandle(rtvs[0].ptr + static_cast<std::uint64_t>(i) * 64ULL),
+                                          false, &nr, &sh);
                 }
+                if (!nr || sh == 0ULL) continue;
+                bool dup = false;
+                for (UINT k = 0; k < valid_rtv_cnt; ++k) {
+                    if (rtv_tr[k].ptr == static_cast<SIZE_T>(sh) || bound_rts[k] == nr) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                const D3D12_RESOURCE_DESC rtd = nr->GetDesc();
+                if (ref_samples == 0u) ref_samples = rtd.SampleDesc.Count;
+                else if (rtd.SampleDesc.Count != ref_samples) continue;
+                max_rt_w = (std::max)(max_rt_w, rtd.Width);
+                max_rt_h = (std::max)(max_rt_h, rtd.Height);
+                TransitionNativeDefaultResource(s, nr, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                bound_rts[valid_rtv_cnt] = nr;
+                rtv_tr[valid_rtv_cnt].ptr = static_cast<SIZE_T>(sh);
+                ++valid_rtv_cnt;
             }
         }
         D3D12_CPU_DESCRIPTOR_HANDLE dsv_tr{};
         const D3D12_CPU_DESCRIPTOR_HANDLE* use_dsv = nullptr;
         if (dsv && dsv->ptr != 0u) {
-            dsv_tr.ptr = static_cast<SIZE_T>(TranslateDescCpuHandle(dsv->ptr));
-            use_dsv = &dsv_tr;
+            const std::uint64_t d_ptr = TranslateDescCpuHandle(dsv->ptr);
+            ID3D12Resource* nd = nullptr;
+            std::uint64_t d_sh = 0ULL;
+            if (LookupViewEntry(d_ptr, true, &nd, &d_sh) && nd && d_sh != 0ULL) {
+                const D3D12_RESOURCE_DESC dsd = nd->GetDesc();
+                const bool compat = (valid_rtv_cnt == 0u) ||
+                                    (dsd.SampleDesc.Count == ref_samples &&
+                                     dsd.Width >= max_rt_w && dsd.Height >= max_rt_h);
+                if (compat) {
+                    TransitionNativeDefaultResource(s, nd, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    dsv_tr.ptr = static_cast<SIZE_T>(d_sh);
+                    use_dsv = &dsv_tr;
+                }
+            }
         }
-        s->native->OMSetRenderTargets(cnt, (rtvs && cnt > 0u) ? rtv_tr : nullptr, single, use_dsv);
+        s->native->OMSetRenderTargets(valid_rtv_cnt, valid_rtv_cnt > 0u ? rtv_tr : nullptr, FALSE, use_dsv);
     }
     static void WINAPI ClearDepthStencilView(XboxCommandList* s, std::uint64_t h, D3D12_CLEAR_FLAGS f, FLOAT d, UINT8 st, UINT nr, const D3D12_RECT* r) {
+        if (TraceOp(s, "ClearDepthStencilView")) return;
         if (!EnsureOpen(s)) return;
         const std::uint64_t th = TranslateDescCpuHandle(h);
-        if (th != 0ULL) s->native->ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(th)}, f, d, st, nr, r);
+        ID3D12Resource* nd = nullptr;
+        std::uint64_t sh = 0ULL;
+        if (!LookupViewEntry(th, true, &nd, &sh) || !nd || sh == 0ULL) return;
+        const D3D12_RESOURCE_DESC rd = nd->GetDesc();
+        std::uint32_t flags = static_cast<std::uint32_t>(f) &
+                              static_cast<std::uint32_t>(D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL);
+        if (rd.Format == DXGI_FORMAT_D32_FLOAT || rd.Format == DXGI_FORMAT_R32_TYPELESS ||
+            rd.Format == DXGI_FORMAT_D16_UNORM || rd.Format == DXGI_FORMAT_R16_TYPELESS) {
+            flags &= ~static_cast<std::uint32_t>(D3D12_CLEAR_FLAG_STENCIL);
+        }
+        if (flags == 0u) return;
+        std::vector<D3D12_RECT> valid_rects;
+        if (nr > 0u && r) {
+            valid_rects.reserve(nr);
+            const LONG max_w = static_cast<LONG>((std::min<std::uint64_t>)(rd.Width, 16384ULL));
+            const LONG max_h = static_cast<LONG>((std::min<UINT>)(rd.Height, 16384u));
+            for (UINT i = 0; i < nr; ++i) {
+                D3D12_RECT c{
+                    (std::max<LONG>)(0, r[i].left),
+                    (std::max<LONG>)(0, r[i].top),
+                    (std::min<LONG>)(max_w, r[i].right),
+                    (std::min<LONG>)(max_h, r[i].bottom),
+                };
+                if (c.left < c.right && c.top < c.bottom) valid_rects.push_back(c);
+            }
+            if (valid_rects.empty()) return;
+        }
+        TransitionNativeDefaultResource(s, nd, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        s->native->ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(sh)},
+                                         static_cast<D3D12_CLEAR_FLAGS>(flags), d, st,
+                                         static_cast<UINT>(valid_rects.size()),
+                                         valid_rects.empty() ? nullptr : valid_rects.data());
     }
     static void WINAPI ClearRenderTargetView(XboxCommandList* s, std::uint64_t h, const FLOAT rgba[4], UINT nr, const D3D12_RECT* r) {
-        if (!EnsureOpen(s)) return;
+        if (TraceOp(s, "ClearRenderTargetView")) return;
+        if (!EnsureOpen(s) || !rgba) return;
         const std::uint64_t th = TranslateDescCpuHandle(h);
-        if (th != 0ULL && rgba) s->native->ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(th)}, rgba, nr, r);
+        ID3D12Resource* nrt = nullptr;
+        std::uint64_t sh = 0ULL;
+        if (!LookupViewEntry(th, false, &nrt, &sh) || !nrt || sh == 0ULL) return;
+        const D3D12_RESOURCE_DESC rd = nrt->GetDesc();
+        std::vector<D3D12_RECT> valid_rects;
+        if (nr > 0u && r) {
+            valid_rects.reserve(nr);
+            const LONG max_w = static_cast<LONG>((std::min<std::uint64_t>)(rd.Width, 16384ULL));
+            const LONG max_h = static_cast<LONG>((std::min<UINT>)(rd.Height, 16384u));
+            for (UINT i = 0; i < nr; ++i) {
+                D3D12_RECT c{
+                    (std::max<LONG>)(0, r[i].left),
+                    (std::max<LONG>)(0, r[i].top),
+                    (std::min<LONG>)(max_w, r[i].right),
+                    (std::min<LONG>)(max_h, r[i].bottom),
+                };
+                if (c.left < c.right && c.top < c.bottom) valid_rects.push_back(c);
+            }
+            if (valid_rects.empty()) return;
+        }
+        TransitionNativeDefaultResource(s, nrt, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if ((BisectFlags() & kBisectLogBarriers) != 0u) {
+            static std::atomic<std::uint32_t> clr_logs{0};
+            if (clr_logs.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+                char line[200]{};
+                std::snprintf(line, sizeof(line), "ClearRTV cl=%p res=%p xh=0x%llX sh=0x%llX rgba=%g,%g,%g,%g rects=%zu",
+                              static_cast<void*>(s), static_cast<void*>(nrt), static_cast<unsigned long long>(h),
+                              static_cast<unsigned long long>(sh), rgba[0], rgba[1], rgba[2], rgba[3], valid_rects.size());
+                XSX_LOG_INFO("d3d12_xs.dll", line);
+            }
+        }
+        if ((BisectFlags() & kBisectSkipClearRtv) != 0u) return;
+        s->native->ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(sh)}, rgba,
+                                         static_cast<UINT>(valid_rects.size()),
+                                         valid_rects.empty() ? nullptr : valid_rects.data());
     }
     static void WINAPI ClearUavUint(XboxCommandList* s, std::uint64_t gh, std::uint64_t ch, void* res, const UINT vals[4], UINT nr, const D3D12_RECT* r) {
+        if (TraceOp(s, "ClearUavUint")) return;
         if (!EnsureOpen(s)) return;
         auto* nr_res = UnwrapResource(res);
+        const std::uint64_t tgh = TranslateBoundGpuDescHandle(s, gh);
         const std::uint64_t tch = TranslateDescCpuHandle(ch);
-        if (nr_res && gh != 0ULL && tch != 0ULL && vals) {
-            s->native->ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE{gh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(tch)},
+        if (nr_res && tgh != 0ULL && tch != 0ULL && vals) {
+            s->native->ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE{tgh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(tch)},
                                                     nr_res, vals, nr, r);
         }
     }
     static void WINAPI ClearUavFloat(XboxCommandList* s, std::uint64_t gh, std::uint64_t ch, void* res, const FLOAT vals[4], UINT nr, const D3D12_RECT* r) {
+        if (TraceOp(s, "ClearUavFloat")) return;
         if (!EnsureOpen(s)) return;
         auto* nr_res = UnwrapResource(res);
+        const std::uint64_t tgh = TranslateBoundGpuDescHandle(s, gh);
         const std::uint64_t tch = TranslateDescCpuHandle(ch);
-        if (nr_res && gh != 0ULL && tch != 0ULL && vals) {
-            s->native->ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE{gh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(tch)},
+        if (nr_res && tgh != 0ULL && tch != 0ULL && vals) {
+            s->native->ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE{tgh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(tch)},
                                                      nr_res, vals, nr, r);
         }
     }
     static void WINAPI DiscardResource(XboxCommandList* s, void* res, const D3D12_DISCARD_REGION* r) {
+        if (TraceOp(s, "DiscardResource")) return;
         if (!EnsureOpen(s)) return;
         auto* nr = UnwrapResource(res);
         if (nr) s->native->DiscardResource(nr, r);
     }
     static void WINAPI BeginQuery(XboxCommandList* s, ID3D12QueryHeap* qh, D3D12_QUERY_TYPE t, UINT idx) {
+        if (TraceOp(s, "BeginQuery")) return;
         if (qh) s->native->BeginQuery(qh, t, idx);
     }
     static void WINAPI EndQuery(XboxCommandList* s, ID3D12QueryHeap* qh, D3D12_QUERY_TYPE t, UINT idx) {
+        if (TraceOp(s, "EndQuery")) return;
         if (qh) s->native->EndQuery(qh, t, idx);
     }
     static void WINAPI ResolveQueryData(XboxCommandList* s, ID3D12QueryHeap* qh, D3D12_QUERY_TYPE t, UINT st, UINT cnt, void* dst, UINT64 off) {
+        if (TraceOp(s, "ResolveQueryData")) return;
         auto* nd = UnwrapResource(dst);
         if (qh && nd) s->native->ResolveQueryData(qh, t, st, cnt, nd, off);
     }
     static void WINAPI SetPredication(XboxCommandList* s, void* res, UINT64 off, D3D12_PREDICATION_OP op) {
-        if (EnsureOpen(s)) s->native->SetPredication(UnwrapResource(res), off, op);
+        if (TraceOp(s, "SetPredication")) return;
+        if (!EnsureOpen(s)) return;
+        auto* nr = UnwrapResource(res);
+        if (res && !nr) return;
+        s->native->SetPredication(nr, off, op);
     }
     static void WINAPI SetMarker(XboxCommandList* s, UINT meta, const void* d, UINT sz) {
+        if (TraceOp(s, "SetMarker")) return;
         if (EnsureOpen(s)) s->native->SetMarker(meta, d, sz);
     }
     static void WINAPI BeginEvent(XboxCommandList* s, UINT meta, const void* d, UINT sz) {
+        if (TraceOp(s, "BeginEvent")) return;
         if (EnsureOpen(s)) s->native->BeginEvent(meta, d, sz);
     }
     static void WINAPI EndEvent(XboxCommandList* s) {
+        if (TraceOp(s, "EndEvent")) return;
         if (EnsureOpen(s)) s->native->EndEvent();
     }
     static void WINAPI ExecuteIndirect(XboxCommandList* s, ID3D12CommandSignature* cs, UINT maxc, void* arg, UINT64 aoff, void* cnt, UINT64 coff) {
+        if (TraceOp(s, "ExecuteIndirect")) return;
         auto* nat_arg = UnwrapResource(arg);
-        if (EnsureOpen(s) && s->has_bound_pso && cs && nat_arg && maxc > 0u) {
+        const bool valid_rs = (s->has_graphics_rs && !s->graphics_rs_is_fallback) ||
+                              (s->has_compute_rs && !s->compute_rs_is_fallback);
+        if (EnsureOpen(s) && s->has_bound_pso && valid_rs && s->bound_cbv_placed_base == 0ULL &&
+            cs && nat_arg && maxc > 0u) {
             s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, UnwrapResource(cnt), coff);
         }
     }
@@ -1852,6 +3115,7 @@ struct XboxCommandList {
         return S_OK;
     }
     static void WINAPI AtomicCopyBufferUINT(XboxCommandList* s, void* dst, UINT64 doff, void* src, UINT64 soff, UINT cnt, void* const* deps, const D3D12_SUBRESOURCE_RANGE_UINT64* ranges) {
+        if (TraceOp(s, "AtomicCopyBufferUINT")) return;
         ID3D12GraphicsCommandList1* cl1 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList1), reinterpret_cast<void**>(&cl1))) && cl1) {
             std::vector<ID3D12Resource*> nat_deps(cnt);
@@ -1861,6 +3125,7 @@ struct XboxCommandList {
         }
     }
     static void WINAPI AtomicCopyBufferUINT64(XboxCommandList* s, void* dst, UINT64 doff, void* src, UINT64 soff, UINT cnt, void* const* deps, const D3D12_SUBRESOURCE_RANGE_UINT64* ranges) {
+        if (TraceOp(s, "AtomicCopyBufferUINT64")) return;
         ID3D12GraphicsCommandList1* cl1 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList1), reinterpret_cast<void**>(&cl1))) && cl1) {
             std::vector<ID3D12Resource*> nat_deps(cnt);
@@ -1870,6 +3135,7 @@ struct XboxCommandList {
         }
     }
     static void WINAPI OMSetDepthBounds(XboxCommandList* s, FLOAT minv, FLOAT maxv) {
+        if (TraceOp(s, "OMSetDepthBounds")) return;
         ID3D12GraphicsCommandList1* cl1 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList1), reinterpret_cast<void**>(&cl1))) && cl1) {
             cl1->OMSetDepthBounds(minv, maxv);
@@ -1877,6 +3143,7 @@ struct XboxCommandList {
         }
     }
     static void WINAPI SetSamplePositions(XboxCommandList* s, UINT ns, UINT np, D3D12_SAMPLE_POSITION* sp) {
+        if (TraceOp(s, "SetSamplePositions")) return;
         ID3D12GraphicsCommandList1* cl1 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList1), reinterpret_cast<void**>(&cl1))) && cl1) {
             cl1->SetSamplePositions(ns, np, sp);
@@ -1884,6 +3151,7 @@ struct XboxCommandList {
         }
     }
     static void WINAPI ResolveSubresourceRegion(XboxCommandList* s, void* dst, UINT ds, UINT dx, UINT dy, void* src, UINT ss, D3D12_RECT* rect, DXGI_FORMAT fmt, D3D12_RESOLVE_MODE mode) {
+        if (TraceOp(s, "ResolveSubresourceRegion")) return;
         ID3D12GraphicsCommandList1* cl1 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList1), reinterpret_cast<void**>(&cl1))) && cl1) {
             cl1->ResolveSubresourceRegion(UnwrapResource(dst), ds, dx, dy, UnwrapResource(src), ss, rect, fmt, mode);
@@ -1891,6 +3159,7 @@ struct XboxCommandList {
         }
     }
     static void WINAPI SetViewInstanceMask(XboxCommandList* s, UINT mask) {
+        if (TraceOp(s, "SetViewInstanceMask")) return;
         ID3D12GraphicsCommandList1* cl1 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList1), reinterpret_cast<void**>(&cl1))) && cl1) {
             cl1->SetViewInstanceMask(mask);
@@ -1898,15 +3167,28 @@ struct XboxCommandList {
         }
     }
     static void WINAPI WriteBufferImmediate(XboxCommandList* s, UINT cnt, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER* p, const D3D12_WRITEBUFFERIMMEDIATE_MODE* m) {
+        if (TraceOp(s, "WriteBufferImmediate")) return;
+        if (!s || cnt == 0u || !p || !EnsureOpen(s)) return;
+        std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> copy;
+        copy.reserve(cnt);
+        std::vector<D3D12_WRITEBUFFERIMMEDIATE_MODE> modes;
+        if (m) modes.reserve(cnt);
+        for (UINT i = 0; i < cnt; ++i) {
+            const auto tr = TranslateSafeGpuVa(p[i].Dest);
+            if (tr != 0ULL) {
+                copy.push_back({tr, p[i].Value});
+                if (m) modes.push_back(m[i]);
+            }
+        }
+        if (copy.empty()) return;
         ID3D12GraphicsCommandList2* cl2 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), reinterpret_cast<void**>(&cl2))) && cl2) {
-            std::vector<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> copy(p, p + cnt);
-            for (auto& item : copy) item.Dest = TranslateGpuVaGlobal(item.Dest);
-            cl2->WriteBufferImmediate(cnt, copy.data(), m);
+            cl2->WriteBufferImmediate(static_cast<UINT>(copy.size()), copy.data(), m ? modes.data() : nullptr);
             cl2->Release();
         }
     }
     static void WINAPI BeginRenderPass(XboxCommandList* s, UINT nrt, const D3D12_RENDER_PASS_RENDER_TARGET_DESC* rts, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* ds, D3D12_RENDER_PASS_FLAGS fl) {
+        if (TraceOp(s, "BeginRenderPass")) return;
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
             cl4->BeginRenderPass(nrt, rts, ds, fl);
@@ -1914,6 +3196,7 @@ struct XboxCommandList {
         }
     }
     static void WINAPI EndRenderPass(XboxCommandList* s) {
+        if (TraceOp(s, "EndRenderPass")) return;
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
             cl4->EndRenderPass();
@@ -1926,37 +3209,55 @@ struct XboxCommandList {
                                                             const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC* postbuild) {
         if (!s || !desc) return;
         if (s->owner) s->owner->dxr_build_calls.fetch_add(1, std::memory_order_relaxed);
-        if (!s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0) return;
+        if (!s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0 || !EnsureOpen(s)) return;
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tr = *desc;
-        tr.DestAccelerationStructureData = TranslateGpuVaGlobal(desc->DestAccelerationStructureData);
-        tr.SourceAccelerationStructureData = TranslateGpuVaGlobal(desc->SourceAccelerationStructureData);
-        tr.ScratchAccelerationStructureData = TranslateGpuVaGlobal(desc->ScratchAccelerationStructureData);
+        tr.DestAccelerationStructureData = TranslateSafeGpuVa(desc->DestAccelerationStructureData);
+        tr.SourceAccelerationStructureData = TranslateSafeGpuVa(desc->SourceAccelerationStructureData);
+        tr.ScratchAccelerationStructureData = TranslateSafeGpuVa(desc->ScratchAccelerationStructureData);
+        if (tr.DestAccelerationStructureData == 0ULL || tr.ScratchAccelerationStructureData == 0ULL ||
+            (desc->SourceAccelerationStructureData != 0ULL && tr.SourceAccelerationStructureData == 0ULL)) {
+            return;
+        }
         std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geom_copy;
         if (desc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
-            tr.Inputs.InstanceDescs = TranslateGpuVaGlobal(desc->Inputs.InstanceDescs);
+            tr.Inputs.InstanceDescs = TranslateSafeGpuVa(desc->Inputs.InstanceDescs);
+            if (desc->Inputs.NumDescs > 0u && tr.Inputs.InstanceDescs == 0ULL) return;
         } else if (desc->Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY &&
                    desc->Inputs.pGeometryDescs && desc->Inputs.NumDescs > 0u) {
             geom_copy.assign(desc->Inputs.pGeometryDescs, desc->Inputs.pGeometryDescs + desc->Inputs.NumDescs);
             for (auto& g : geom_copy) {
                 if (g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
-                    g.Triangles.Transform3x4 = TranslateGpuVaGlobal(g.Triangles.Transform3x4);
-                    g.Triangles.IndexBuffer = TranslateGpuVaGlobal(g.Triangles.IndexBuffer);
-                    g.Triangles.VertexBuffer.StartAddress = TranslateGpuVaGlobal(g.Triangles.VertexBuffer.StartAddress);
+                    const auto orig_tf = g.Triangles.Transform3x4;
+                    const auto orig_ib = g.Triangles.IndexBuffer;
+                    const auto orig_vb = g.Triangles.VertexBuffer.StartAddress;
+                    g.Triangles.Transform3x4 = TranslateSafeGpuVa(orig_tf);
+                    g.Triangles.IndexBuffer = TranslateSafeGpuVa(orig_ib);
+                    g.Triangles.VertexBuffer.StartAddress = TranslateSafeGpuVa(orig_vb);
+                    if ((orig_tf != 0ULL && g.Triangles.Transform3x4 == 0ULL) ||
+                        (orig_ib != 0ULL && g.Triangles.IndexBuffer == 0ULL) ||
+                        (g.Triangles.VertexCount > 0u && g.Triangles.VertexBuffer.StartAddress == 0ULL)) {
+                        return;
+                    }
                 } else {
-                    g.AABBs.AABBs.StartAddress = TranslateGpuVaGlobal(g.AABBs.AABBs.StartAddress);
+                    const auto orig_ab = g.AABBs.AABBs.StartAddress;
+                    g.AABBs.AABBs.StartAddress = TranslateSafeGpuVa(orig_ab);
+                    if (g.AABBs.AABBCount > 0u && g.AABBs.AABBs.StartAddress == 0ULL) return;
                 }
             }
             tr.Inputs.pGeometryDescs = geom_copy.data();
         }
         std::vector<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC> pb_copy;
         if (postbuild && num_postbuild > 0u) {
-            pb_copy.assign(postbuild, postbuild + num_postbuild);
-            for (auto& p : pb_copy) p.DestBuffer = TranslateGpuVaGlobal(p.DestBuffer);
+            pb_copy.reserve(num_postbuild);
+            for (UINT i = 0; i < num_postbuild; ++i) {
+                const auto db = TranslateSafeGpuVa(postbuild[i].DestBuffer);
+                if (db != 0ULL) pb_copy.push_back({db, postbuild[i].InfoType});
+            }
         }
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
-            cl4->BuildRaytracingAccelerationStructure(&tr, num_postbuild, pb_copy.empty() ? nullptr : pb_copy.data());
+            cl4->BuildRaytracingAccelerationStructure(&tr, static_cast<UINT>(pb_copy.size()), pb_copy.empty() ? nullptr : pb_copy.data());
             cl4->Release();
         }
     }
@@ -1964,14 +3265,20 @@ struct XboxCommandList {
                                                    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC* desc,
                                                    UINT num_as,
                                                    const D3D12_GPU_VIRTUAL_ADDRESS* src_as) {
-        if (!s || !desc || !src_as || !s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0) return;
+        if (!s || !desc || !src_as || num_as == 0u || !s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0 || !EnsureOpen(s)) return;
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC tr_d = *desc;
-        tr_d.DestBuffer = TranslateGpuVaGlobal(desc->DestBuffer);
-        std::vector<D3D12_GPU_VIRTUAL_ADDRESS> vas(num_as);
-        for (UINT i = 0; i < num_as; ++i) vas[i] = TranslateGpuVaGlobal(src_as[i]);
+        tr_d.DestBuffer = TranslateSafeGpuVa(desc->DestBuffer);
+        if (tr_d.DestBuffer == 0ULL) return;
+        std::vector<D3D12_GPU_VIRTUAL_ADDRESS> vas;
+        vas.reserve(num_as);
+        for (UINT i = 0; i < num_as; ++i) {
+            const auto va = TranslateSafeGpuVa(src_as[i]);
+            if (va != 0ULL) vas.push_back(va);
+        }
+        if (vas.empty()) return;
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
-            cl4->EmitRaytracingAccelerationStructurePostbuildInfo(&tr_d, num_as, vas.data());
+            cl4->EmitRaytracingAccelerationStructurePostbuildInfo(&tr_d, static_cast<UINT>(vas.size()), vas.data());
             cl4->Release();
         }
     }
@@ -1979,14 +3286,18 @@ struct XboxCommandList {
                                                            D3D12_GPU_VIRTUAL_ADDRESS dst,
                                                            D3D12_GPU_VIRTUAL_ADDRESS src,
                                                            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode) {
-        if (!s || !s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0) return;
+        if (!s || !s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0 || !EnsureOpen(s)) return;
+        const auto td = TranslateSafeGpuVa(dst);
+        const auto ts = TranslateSafeGpuVa(src);
+        if (td == 0ULL || ts == 0ULL) return;
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
-            cl4->CopyRaytracingAccelerationStructure(TranslateGpuVaGlobal(dst), TranslateGpuVaGlobal(src), mode);
+            cl4->CopyRaytracingAccelerationStructure(td, ts, mode);
             cl4->Release();
         }
     }
     static void WINAPI SetPipelineState1(XboxCommandList* s, void* state_obj) {
+        if (TraceOp(s, "SetPipelineState1")) return;
         if (!s || !state_obj) return;
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
@@ -1999,14 +3310,16 @@ struct XboxCommandList {
         }
     }
     static void WINAPI DispatchRays(XboxCommandList* s, const D3D12_DISPATCH_RAYS_DESC* desc) {
+        if (TraceOp(s, "DispatchRays")) return;
         if (!s || !desc) return;
         if (s->owner) s->owner->dxr_dispatch_rays_calls.fetch_add(1, std::memory_order_relaxed);
-        if (!s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0) return;
+        if (!s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0 || !EnsureOpen(s)) return;
         D3D12_DISPATCH_RAYS_DESC tr = *desc;
-        tr.RayGenerationShaderRecord.StartAddress = TranslateGpuVaGlobal(tr.RayGenerationShaderRecord.StartAddress);
-        tr.MissShaderTable.StartAddress = TranslateGpuVaGlobal(tr.MissShaderTable.StartAddress);
-        tr.HitGroupTable.StartAddress = TranslateGpuVaGlobal(tr.HitGroupTable.StartAddress);
-        tr.CallableShaderTable.StartAddress = TranslateGpuVaGlobal(tr.CallableShaderTable.StartAddress);
+        tr.RayGenerationShaderRecord.StartAddress = TranslateSafeGpuVa(tr.RayGenerationShaderRecord.StartAddress);
+        if (tr.RayGenerationShaderRecord.StartAddress == 0ULL) return;
+        tr.MissShaderTable.StartAddress = TranslateSafeGpuVa(tr.MissShaderTable.StartAddress);
+        tr.HitGroupTable.StartAddress = TranslateSafeGpuVa(tr.HitGroupTable.StartAddress);
+        tr.CallableShaderTable.StartAddress = TranslateSafeGpuVa(tr.CallableShaderTable.StartAddress);
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
             cl4->DispatchRays(&tr);
@@ -2014,6 +3327,7 @@ struct XboxCommandList {
         }
     }
     static void WINAPI RSSetShadingRate(XboxCommandList* s, D3D12_SHADING_RATE base_rate, const D3D12_SHADING_RATE_COMBINER* combiners) {
+        if (TraceOp(s, "RSSetShadingRate")) return;
         if (!s) return;
         if (s->owner) s->owner->vrs_calls.fetch_add(1, std::memory_order_relaxed);
         if (!s->owner || s->owner->vrs_tier < D3D12_VARIABLE_SHADING_RATE_TIER_1) return;
@@ -2024,6 +3338,7 @@ struct XboxCommandList {
         }
     }
     static void WINAPI RSSetShadingRateImage(XboxCommandList* s, void* image) {
+        if (TraceOp(s, "RSSetShadingRateImage")) return;
         if (!s) return;
         if (s->owner) s->owner->vrs_calls.fetch_add(1, std::memory_order_relaxed);
         if (!s->owner || s->owner->vrs_tier < D3D12_VARIABLE_SHADING_RATE_TIER_2) return;
@@ -2034,6 +3349,7 @@ struct XboxCommandList {
         }
     }
     static void WINAPI DispatchMesh(XboxCommandList* s, UINT x, UINT y, UINT z) {
+        if (TraceOp(s, "DispatchMesh")) return;
         if (!s) return;
         if (s->owner) s->owner->mesh_dispatch_calls.fetch_add(1, std::memory_order_relaxed);
         if (!s->owner || s->owner->mesh_tier < D3D12_MESH_SHADER_TIER_1 || !s->has_bound_pso) return;
@@ -2048,6 +3364,178 @@ struct XboxCommandList {
 };
 
 // ---------------------------------------------------------------------------
+// XboxFence (Unified-Memory-Polling ueber Slot +0x60 GetCpuVirtualAddressX @ 0x144FB0AE6)
+// ---------------------------------------------------------------------------
+extern const void* const kFenceVtable[24];
+
+#pragma warning(push)
+#pragma warning(disable : 4324)
+struct alignas(64) XboxFence {
+    const void* const* vtable = kFenceVtable;
+    std::atomic<ULONG> ref_count{1};
+    XboxDevice* owner = nullptr;
+    ID3D12Fence* native = nullptr;
+    HANDLE sync_event = nullptr;
+    HANDLE wait_object = nullptr;
+    std::atomic<std::uint64_t> max_signaled_val{0};
+    alignas(64) volatile LONGLONG cpu_completed_value = 0;
+
+    void AdvanceMaxSignaled(std::uint64_t val) noexcept {
+        if (val == UINT64_MAX) return;
+        std::uint64_t cur = max_signaled_val.load(std::memory_order_relaxed);
+        while (cur < val && !max_signaled_val.compare_exchange_weak(
+                                cur, val, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+    }
+
+    void AdvanceCompletedValue(std::uint64_t val) noexcept {
+        if (val == UINT64_MAX) return;
+        const LONGLONG want = static_cast<LONGLONG>(val);
+        LONGLONG cur = InterlockedCompareExchange64(&cpu_completed_value, 0, 0);
+        while (static_cast<std::uint64_t>(cur) < val) {
+            const LONGLONG prev = InterlockedCompareExchange64(&cpu_completed_value, want, cur);
+            if (prev == cur) break;
+            cur = prev;
+        }
+    }
+
+    std::uint64_t SyncFromNative() noexcept {
+        if (native) {
+            const UINT64 nv = native->GetCompletedValue();
+            if (nv != UINT64_MAX) {
+                AdvanceCompletedValue(nv);
+            }
+        }
+        return static_cast<std::uint64_t>(InterlockedCompareExchange64(&cpu_completed_value, 0, 0));
+    }
+
+    void NotifyGpuSignalQueued(std::uint64_t val) noexcept {
+        AdvanceMaxSignaled(val);
+        const std::uint64_t cur = SyncFromNative();
+        if (cur < val && native && sync_event) {
+            (void)native->SetEventOnCompletion(val, sync_event);
+        }
+    }
+
+    static VOID CALLBACK OnCompletionWaitCallback(PVOID context, BOOLEAN /*timed_out*/) {
+        auto* self = static_cast<XboxFence*>(context);
+        if (self) {
+            (void)self->SyncFromNative();
+        }
+    }
+
+    ~XboxFence() {
+        if (wait_object) {
+            (void)UnregisterWaitEx(wait_object, INVALID_HANDLE_VALUE);
+            wait_object = nullptr;
+        }
+        if (sync_event) {
+            CloseHandle(sync_event);
+            sync_event = nullptr;
+        }
+        if (native) {
+            native->Release();
+            native = nullptr;
+        }
+        if (owner) {
+            XboxDevice::Release(owner);
+            owner = nullptr;
+        }
+    }
+
+    static HRESULT WINAPI Qi(XboxFence* self, REFIID riid, void** ppv) {
+        if (!ppv) return E_POINTER;
+        if (GuidEqual(riid, __uuidof(IUnknown)) || GuidEqual(riid, __uuidof(ID3D12Object)) ||
+            GuidEqual(riid, __uuidof(ID3D12DeviceChild)) || GuidEqual(riid, __uuidof(ID3D12Pageable)) ||
+            GuidEqual(riid, __uuidof(ID3D12Fence)) || GuidEqual(riid, __uuidof(ID3D12Fence1)) ||
+            GuidEqual(riid, kIidID3D12XboxReserved)) {
+            self->ref_count.fetch_add(1, std::memory_order_relaxed);
+            *ppv = self;
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    static ULONG WINAPI AddRef(XboxFence* self) {
+        return self->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    static ULONG WINAPI Release(XboxFence* self) {
+        const ULONG r = self->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete self;
+        return r;
+    }
+    static HRESULT WINAPI GetPrivateData(XboxFence* s, REFGUID g, UINT* sz, void* d) { return s->native->GetPrivateData(g, sz, d); }
+    static HRESULT WINAPI SetPrivateData(XboxFence* s, REFGUID g, UINT sz, const void* d) { return s->native->SetPrivateData(g, sz, d); }
+    static HRESULT WINAPI SetPrivateDataInterface(XboxFence* s, REFGUID g, const IUnknown* d) { return s->native->SetPrivateDataInterface(g, d); }
+    static HRESULT WINAPI SetName(XboxFence* s, LPCWSTR n) { return s->native->SetName(n); }
+    static HRESULT WINAPI GetDevice(XboxFence* s, REFIID riid, void** ppv) {
+        return s->owner ? XboxDevice::Qi(s->owner, riid, ppv) : s->native->GetDevice(riid, ppv);
+    }
+    static UINT64 WINAPI GetCompletedValue(XboxFence* s) {
+        return s ? s->SyncFromNative() : 0ULL;
+    }
+    static HRESULT WINAPI SetEventOnCompletion(XboxFence* s, UINT64 val, HANDLE ev) {
+        if (!s || !s->native) return E_INVALIDARG;
+        const HRESULT hr = s->native->SetEventOnCompletion(val, ev);
+        (void)s->SyncFromNative();
+        return hr;
+    }
+    static HRESULT WINAPI Signal(XboxFence* s, UINT64 val) {
+        if (!s || !s->native) return E_INVALIDARG;
+        const HRESULT hr = s->native->Signal(val);
+        if (SUCCEEDED(hr)) {
+            s->AdvanceMaxSignaled(val);
+            s->AdvanceCompletedValue(val);
+        }
+        return hr;
+    }
+    static D3D12_FENCE_FLAGS WINAPI GetCreationFlags(XboxFence* /*s*/) {
+        return D3D12_FENCE_FLAG_NONE;
+    }
+    // Xbox Slot 12 (+0x60): liefert CPU-Zeiger auf das 64-Bit-Fence-Wort im Unified Memory
+    static const volatile UINT64* WINAPI GetCpuVirtualAddressX(XboxFence* s) {
+        if (!s) return nullptr;
+        (void)s->SyncFromNative();
+        return reinterpret_cast<const volatile UINT64*>(&s->cpu_completed_value);
+    }
+    static HRESULT WINAPI StubOk() { return S_OK; }
+};
+#pragma warning(pop)
+
+const void* const kFenceVtable[24] = {
+    reinterpret_cast<const void*>(&XboxFence::Qi),                    // 0  +0x00
+    reinterpret_cast<const void*>(&XboxFence::AddRef),                // 1  +0x08
+    reinterpret_cast<const void*>(&XboxFence::Release),               // 2  +0x10
+    reinterpret_cast<const void*>(&XboxFence::GetPrivateData),        // 3  +0x18
+    reinterpret_cast<const void*>(&XboxFence::SetPrivateData),        // 4  +0x20
+    reinterpret_cast<const void*>(&XboxFence::SetPrivateDataInterface), // 5 +0x28
+    reinterpret_cast<const void*>(&XboxFence::SetName),               // 6  +0x30
+    reinterpret_cast<const void*>(&XboxFence::GetDevice),             // 7  +0x38
+    reinterpret_cast<const void*>(&XboxFence::GetCompletedValue),     // 8  +0x40
+    reinterpret_cast<const void*>(&XboxFence::SetEventOnCompletion),  // 9  +0x48
+    reinterpret_cast<const void*>(&XboxFence::Signal),                // 10 +0x50
+    reinterpret_cast<const void*>(&XboxFence::GetCreationFlags),      // 11 +0x58
+    reinterpret_cast<const void*>(&XboxFence::GetCpuVirtualAddressX), // 12 +0x60
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 13 +0x68
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 14 +0x70
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 15 +0x78
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 16 +0x80
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 17 +0x88
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 18 +0x90
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 19 +0x98
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 20 +0xA0
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 21 +0xA8
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 22 +0xB0
+    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 23 +0xB8
+};
+
+ID3D12Fence* UnwrapFence(void* p) noexcept {
+    if (!p) return nullptr;
+    auto* xf = static_cast<XboxFence*>(p);
+    return (xf->vtable == kFenceVtable) ? xf->native : static_cast<ID3D12Fence*>(p);
+}
+
+// ---------------------------------------------------------------------------
 // XboxCommandQueue (40 Slots + PresentX + SwapChain + ExecuteCommandListsX)
 // ---------------------------------------------------------------------------
 struct XboxCommandQueue {
@@ -2058,13 +3546,17 @@ struct XboxCommandQueue {
 
     std::mutex present_mutex;
     IDXGISwapChain3* swap_chain = nullptr;
+    DXGI_FORMAT swap_chain_fmt = DXGI_FORMAT_UNKNOWN;
     ID3D12CommandAllocator* copy_alloc = nullptr;
     ID3D12GraphicsCommandList* copy_list = nullptr;
     ID3D12Fence* copy_fence = nullptr;
     HANDLE copy_event = nullptr;
     std::uint64_t copy_fence_val = 0;
+    ID3D12Fence* submit_fence = nullptr;
+    std::uint64_t submit_fence_val = 0;
 
     ~XboxCommandQueue() {
+        if (submit_fence) { submit_fence->Release(); submit_fence = nullptr; }
         if (copy_list) { copy_list->Release(); copy_list = nullptr; }
         if (copy_alloc) { copy_alloc->Release(); copy_alloc = nullptr; }
         if (copy_fence) { copy_fence->Release(); copy_fence = nullptr; }
@@ -2115,34 +3607,124 @@ struct XboxCommandQueue {
         if (!s || !s->native || count == 0 || !lists) return;
         const D3D12_COMMAND_LIST_TYPE q_type = s->native->GetDesc().Type;
         std::vector<ID3D12CommandList*> nat;
+        std::vector<std::pair<void*, ID3D12CommandAllocator*>> sub_allocs;
         nat.reserve(count);
+        sub_allocs.reserve(count);
         for (UINT i = 0; i < count; ++i) {
             if (!lists[i]) continue;
             auto* xcl = static_cast<XboxCommandList*>(lists[i]);
+            void* xa_ptr = nullptr;
+            ID3D12CommandAllocator* na_ptr = nullptr;
             if (xcl->vtable == kCmdListVtable) {
+                const bool was_open = xcl->is_open;
                 if (xcl->is_open) {
                     (void)XboxCommandList::Close(xcl);
+                }
+                static std::atomic<std::uint32_t> ecl_logs{0};
+                if ((BisectFlags() & kBisectTraceOps) != 0u && ecl_logs.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+                    char line[200]{};
+                    std::snprintf(line, sizeof(line), "ECL q=T%u i=%u/%u cl=%p was_open=%d valid=%d xa=%p na=%p fb=%p",
+                                  static_cast<unsigned>(q_type), i, count, static_cast<void*>(xcl), was_open ? 1 : 0,
+                                  xcl->has_valid_recording ? 1 : 0, xcl->bound_xbox_alloc,
+                                  static_cast<void*>(xcl->bound_nat_alloc), static_cast<void*>(xcl->fallback_alloc));
+                    XSX_LOG_INFO("d3d12_xs.dll", line);
                 }
                 if (!xcl->has_valid_recording) {
                     continue;
                 }
                 xcl->has_valid_recording = false;
+                xa_ptr = xcl->bound_xbox_alloc;
+                na_ptr = xcl->bound_nat_alloc;
             }
             auto* nl = static_cast<ID3D12GraphicsCommandList*>(UnwrapCommandList(lists[i]));
             if (nl && nl->GetType() == q_type) {
                 nat.push_back(nl);
+                if (xa_ptr && na_ptr) sub_allocs.emplace_back(xa_ptr, na_ptr);
             }
         }
+        if ((BisectFlags() & kBisectSkipSubmit) != 0u) nat.clear();
         if (!nat.empty()) {
+            std::lock_guard<std::mutex> qlock(s->present_mutex);
             s->native->ExecuteCommandLists(static_cast<UINT>(nat.size()), nat.data());
+            if (!s->submit_fence && s->owner && s->owner->native) {
+                (void)s->owner->native->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s->submit_fence));
+            }
+            if (s->submit_fence && !sub_allocs.empty()) {
+                const std::uint64_t fv = ++s->submit_fence_val;
+                if (SUCCEEDED(s->native->Signal(s->submit_fence, fv))) {
+                    for (const auto& pr : sub_allocs) {
+                        TagSubmittedAllocInFlight(pr.first, pr.second, s->submit_fence, fv);
+                    }
+                }
+            }
+            if ((BisectFlags() & kBisectSyncSubmit) != 0u && s->submit_fence) {
+                const std::uint64_t sv = ++s->submit_fence_val;
+                if (SUCCEEDED(s->native->Signal(s->submit_fence, sv)) && s->submit_fence->GetCompletedValue() < sv) {
+                    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    if (ev && SUCCEEDED(s->submit_fence->SetEventOnCompletion(sv, ev))) {
+                        if (WaitForSingleObject(ev, 3000u) == WAIT_TIMEOUT) {
+                            char line[128]{};
+                            std::snprintf(line, sizeof(line), "BISECT sync submit #%llu timed out (lists=%zu)",
+                                          static_cast<unsigned long long>(sv), nat.size());
+                            XSX_LOG_WARN("d3d12_xs.dll", line);
+                        }
+                    }
+                    if (ev) CloseHandle(ev);
+                }
+            }
         }
         s->owner->execute_count.fetch_add(1, std::memory_order_relaxed);
     }
     static void WINAPI SetMarker(XboxCommandQueue* s, UINT meta, const void* d, UINT sz) { s->native->SetMarker(meta, d, sz); }
     static void WINAPI BeginEvent(XboxCommandQueue* s, UINT meta, const void* d, UINT sz) { s->native->BeginEvent(meta, d, sz); }
     static void WINAPI EndEvent(XboxCommandQueue* s) { s->native->EndEvent(); }
-    static HRESULT WINAPI Signal(XboxCommandQueue* s, ID3D12Fence* fence, UINT64 val) { return s->native->Signal(fence, val); }
-    static HRESULT WINAPI Wait(XboxCommandQueue* s, ID3D12Fence* fence, UINT64 val) { return s->native->Wait(fence, val); }
+    static HRESULT WINAPI Signal(XboxCommandQueue* s, void* fence, UINT64 val) {
+        if (!s || !s->native || !fence) return E_INVALIDARG;
+        std::lock_guard<std::mutex> qlock(s->present_mutex);
+        auto* xf = static_cast<XboxFence*>(fence);
+        static std::atomic<std::uint32_t> sig_logs{0};
+        if ((BisectFlags() & kBisectTraceOps) != 0u && sig_logs.fetch_add(1u, std::memory_order_relaxed) < 96u) {
+            char line[160]{};
+            std::snprintf(line, sizeof(line), "Queue::Signal q=T%u fence=%p wrapped=%d val=%llu",
+                          static_cast<unsigned>(s->native->GetDesc().Type), fence,
+                          xf->vtable == kFenceVtable ? 1 : 0, static_cast<unsigned long long>(val));
+            XSX_LOG_INFO("d3d12_xs.dll", line);
+        }
+        if (xf->vtable == kFenceVtable) {
+            const HRESULT hr = s->native->Signal(xf->native, val);
+            if (SUCCEEDED(hr)) {
+                xf->NotifyGpuSignalQueued(val);
+            }
+            return hr;
+        }
+        return s->native->Signal(static_cast<ID3D12Fence*>(fence), val);
+    }
+    static HRESULT WINAPI Wait(XboxCommandQueue* s, void* fence, UINT64 val) {
+        if (!s || !s->native || !fence) return E_INVALIDARG;
+        auto* xf = static_cast<XboxFence*>(fence);
+        static std::atomic<std::uint32_t> wait_logs{0};
+        if ((BisectFlags() & kBisectTraceOps) != 0u && wait_logs.fetch_add(1u, std::memory_order_relaxed) < 96u) {
+            char line[200]{};
+            const bool wrapped = xf->vtable == kFenceVtable;
+            std::snprintf(line, sizeof(line), "Queue::Wait q=T%u fence=%p wrapped=%d val=%llu max_sig=%llu completed=%llu",
+                          static_cast<unsigned>(s->native->GetDesc().Type), fence, wrapped ? 1 : 0,
+                          static_cast<unsigned long long>(val),
+                          static_cast<unsigned long long>(wrapped ? xf->max_signaled_val.load() : 0ULL),
+                          static_cast<unsigned long long>(wrapped ? xf->SyncFromNative() : UnwrapFence(fence)->GetCompletedValue()));
+            XSX_LOG_INFO("d3d12_xs.dll", line);
+        }
+        if (xf->vtable == kFenceVtable) {
+            if (val <= xf->max_signaled_val.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> qlock(s->present_mutex);
+                return s->native->Wait(xf->native, val);
+            }
+            // Kein vorangegangenes Desktop-Queue::Signal(>= val) vorhanden (z. B. Xbox-Inline-Fence):
+            // verhindert endlose Blockade der WDDM-Queue (2s TDR / 0x887A0006).
+            return S_OK;
+        }
+        ID3D12Fence* nf = UnwrapFence(fence);
+        return nf ? s->native->Wait(nf, val) : E_INVALIDARG;
+    }
     static HRESULT WINAPI GetTimestampFrequency(XboxCommandQueue* s, UINT64* freq_out) {
         if (!freq_out) return E_INVALIDARG;
         const HRESULT hr = s->native->GetTimestampFrequency(freq_out);
@@ -2203,16 +3785,14 @@ struct XboxCommandQueue {
             if (pid != c->self_pid) return TRUE;
             RECT rc{};
             c->get_cli(hwnd, &rc);
-            if (c->is_vis(hwnd) && (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0) {
+            const LONG cw = rc.right - rc.left;
+            const LONG ch = rc.bottom - rc.top;
+            // Ignoriere unsichtbare 0x0-Systemhilfsfenster (Default IME, MSCTFIME UI, OleMainThreadWndClass)
+            if (c->is_vis(hwnd) && cw >= 64 && ch >= 64) {
                 c->found = hwnd;
-                c->w = static_cast<std::uint32_t>(rc.right - rc.left);
-                c->h = static_cast<std::uint32_t>(rc.bottom - rc.top);
+                c->w = static_cast<std::uint32_t>(cw);
+                c->h = static_cast<std::uint32_t>(ch);
                 return FALSE;
-            }
-            if (!c->found) {
-                c->found = hwnd;
-                c->w = static_cast<std::uint32_t>((std::max<LONG>)(0, rc.right - rc.left));
-                c->h = static_cast<std::uint32_t>((std::max<LONG>)(0, rc.bottom - rc.top));
             }
             return TRUE;
         }, reinterpret_cast<LPARAM>(&ctx));
@@ -2237,6 +3817,12 @@ struct XboxCommandQueue {
 
         ID3D12Resource* src_tex = UnwrapResource(planes[0].pp_resources[0]);
         if (!src_tex) return E_INVALIDARG;
+        const D3D12_RESOURCE_DESC pre_src_desc = src_tex->GetDesc();
+        // Ueberspringe 1x1-Dummy-Boot-Plane (Frame 1) vor Fenster-/SwapChain-Anlage
+        if (!s->swap_chain && !s->owner->swap_hwnd && pre_src_desc.Width <= 1ULL && pre_src_desc.Height <= 1u) {
+            AdvanceRetireEpochAndCollect(false);
+            return S_OK;
+        }
 
         HWND hwnd = nullptr;
         std::uint32_t sw = 0;
@@ -2250,13 +3836,35 @@ struct XboxCommandQueue {
                     HWND detected = FindCurrentProcessWindow(cw, ch);
                     if (!detected) {
                         HMODULE h_u32 = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                        using PfnRegClass = ATOM(WINAPI*)(const WNDCLASSEXW*);
+                        using PfnDefProc = LRESULT(WINAPI*)(HWND, UINT, WPARAM, LPARAM);
                         using PfnCreateWin = HWND(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+                        using PfnShowWin = BOOL(WINAPI*)(HWND, int);
+                        using PfnUpdateWin = BOOL(WINAPI*)(HWND);
+                        auto pReg = h_u32 ? reinterpret_cast<PfnRegClass>(GetProcAddress(h_u32, "RegisterClassExW")) : nullptr;
+                        auto pDef = h_u32 ? reinterpret_cast<PfnDefProc>(GetProcAddress(h_u32, "DefWindowProcW")) : nullptr;
                         auto pCreate = h_u32 ? reinterpret_cast<PfnCreateWin>(GetProcAddress(h_u32, "CreateWindowExW")) : nullptr;
+                        auto pShow = h_u32 ? reinterpret_cast<PfnShowWin>(GetProcAddress(h_u32, "ShowWindow")) : nullptr;
+                        auto pUpd = h_u32 ? reinterpret_cast<PfnUpdateWin>(GetProcAddress(h_u32, "UpdateWindow")) : nullptr;
+                        const HINSTANCE h_inst = GetModuleHandleW(nullptr);
+                        const wchar_t* cls_name = L"XsxEmulatorViewportWnd";
+                        if (pReg && pDef) {
+                            WNDCLASSEXW wc{};
+                            wc.cbSize = sizeof(wc);
+                            wc.lpfnWndProc = pDef;
+                            wc.hInstance = h_inst;
+                            wc.hbrBackground = nullptr;
+                            wc.lpszClassName = cls_name;
+                            (void)pReg(&wc);
+                        }
                         if (pCreate) {
-                            detected = pCreate(0u, L"STATIC", L"xsx_emulator - Direct3D 12XS",
+                            detected = pCreate(0u, pReg ? cls_name : L"STATIC",
+                                               L"xsx_emulator - Direct3D 12XS Live Output",
                                                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                                               CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720,
-                                               nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+                                               120, 80, 1280, 720,
+                                               nullptr, nullptr, h_inst, nullptr);
+                            if (detected && pShow) (void)pShow(detected, SW_SHOW);
+                            if (detected && pUpd) (void)pUpd(detected);
                             cw = 1280u;
                             ch = 720u;
                         }
@@ -2267,7 +3875,7 @@ struct XboxCommandQueue {
                             s->owner->swap_width = cw;
                             s->owner->swap_height = ch;
                         }
-                        XSX_LOG_INFO("d3d12_xs.dll", "PresentX auto-bound process HWND for SwapChain presentation");
+                        XSX_LOG_INFO("d3d12_xs.dll", "PresentX auto-bound visible HWND for SwapChain presentation");
                     }
                 }
             }
@@ -2275,7 +3883,7 @@ struct XboxCommandQueue {
             sw = s->owner->swap_width;
             sh = s->owner->swap_height;
         }
-        if (!hwnd || !s->owner->dxgi_factory) {
+        if (!hwnd || !s->owner->dxgi_factory || (BisectFlags() & kBisectHeadless) != 0u) {
             return S_OK; // Headless PresentX: zaehlt gueltigen Frame & gibt S_OK zurueck
         }
 
@@ -2301,6 +3909,12 @@ struct XboxCommandQueue {
 
         std::lock_guard<std::mutex> plock(s->present_mutex);
         const D3D12_RESOURCE_DESC src_desc = src_tex->GetDesc();
+        // Ueberspringe SwapChain-Anlage waehrend RAGEs 1x1-Dummy-Boot-Plane (Frame 1), damit die
+        // SwapChain erst auf dem eigentlichen Backbuffer-Format (z. B. R10G10B10A2_UNORM) erzeugt wird.
+        if (!s->swap_chain && src_desc.Width <= 1ULL && src_desc.Height <= 1u) {
+            AdvanceRetireEpochAndCollect(false);
+            return S_OK;
+        }
         const UINT target_w = sw ? sw : static_cast<UINT>((std::max<std::uint64_t>)(1ULL, src_desc.Width));
         const UINT target_h = sh ? sh : (std::max<std::uint32_t>)(1u, src_desc.Height);
         const DXGI_FORMAT sc_fmt = NormalizeSwapChainFormat(src_desc.Format);
@@ -2319,47 +3933,53 @@ struct XboxCommandQueue {
             HRESULT hr = s->owner->dxgi_factory->CreateSwapChainForHwnd(
                 s->native, hwnd, &sc_desc, nullptr, nullptr, &sc1);
             if (FAILED(hr) || !sc1) {
-                return hr;
+                return S_OK;
             }
             hr = sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&s->swap_chain));
             sc1->Release();
             if (FAILED(hr) || !s->swap_chain) {
-                return hr;
+                return S_OK;
             }
+            s->swap_chain_fmt = sc_fmt;
             s->owner->has_swap_chain.store(true, std::memory_order_release);
 
-            hr = s->owner->native->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s->copy_alloc));
-            if (SUCCEEDED(hr)) {
+            if (!s->copy_alloc) {
+                hr = s->owner->native->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s->copy_alloc));
+            }
+            if (SUCCEEDED(hr) && !s->copy_list) {
                 hr = s->owner->native->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s->copy_alloc, nullptr,
                                                          IID_PPV_ARGS(&s->copy_list));
-                if (SUCCEEDED(hr) && s->copy_list) s->copy_list->Close();
+                if (SUCCEEDED(hr) && s->copy_list) {
+                    s->copy_list->SetName(L"PresentX_CopyList");
+                    s->copy_list->Close();
+                }
             }
-            if (SUCCEEDED(hr)) {
+            if (SUCCEEDED(hr) && !s->copy_fence) {
                 hr = s->owner->native->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s->copy_fence));
                 s->copy_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             }
-            if (FAILED(hr)) return hr;
+            if (FAILED(hr)) return S_OK;
         }
 
         const UINT bb_idx = s->swap_chain->GetCurrentBackBufferIndex();
         ID3D12Resource* backbuffer = nullptr;
         HRESULT hr = s->swap_chain->GetBuffer(bb_idx, IID_PPV_ARGS(&backbuffer));
         if (FAILED(hr) || !backbuffer) {
-            return hr;
+            return S_OK;
         }
 
-        if (s->copy_alloc && s->copy_list && s->copy_fence) {
+        if (s->copy_alloc && s->copy_list && s->copy_fence && (BisectFlags() & kBisectSkipPresentCopy) == 0u) {
             hr = s->copy_alloc->Reset();
             if (SUCCEEDED(hr)) hr = s->copy_list->Reset(s->copy_alloc, nullptr);
             if (SUCCEEDED(hr)) {
                 auto* src_xr = static_cast<XboxResource*>(planes[0].pp_resources[0]);
                 const bool src_is_wrapped = (src_xr && src_xr->vtable == kResourceVtable &&
                                              src_xr->heap_type == D3D12_HEAP_TYPE_DEFAULT);
+                // Alle XboxCommandLists stellen DEFAULT-Ressourcen bei Close() auf COMMON zurueck:
                 const D3D12_RESOURCE_STATES src_prev = src_is_wrapped
-                    ? static_cast<D3D12_RESOURCE_STATES>(src_xr->tracked_state.load(std::memory_order_acquire))
+                    ? D3D12_RESOURCE_STATE_COMMON
                     : D3D12_RESOURCE_STATE_COPY_SOURCE;
-                const bool need_src_tr = src_is_wrapped && src_prev != D3D12_RESOURCE_STATE_COMMON &&
-                                         src_prev != D3D12_RESOURCE_STATE_COPY_SOURCE;
+                const bool need_src_tr = src_is_wrapped;
 
                 D3D12_RESOURCE_BARRIER pre_b[2]{};
                 UINT pre_cnt = 1u;
@@ -2388,10 +4008,15 @@ struct XboxCommandQueue {
                 src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                 src_loc.SubresourceIndex = 0;
 
+                const D3D12_RESOURCE_DESC bb_desc = backbuffer->GetDesc();
                 D3D12_BOX box{0, 0, 0,
-                              static_cast<UINT>((std::min<std::uint64_t>)(target_w, src_desc.Width)),
-                              (std::min<UINT>)(target_h, src_desc.Height), 1u};
-                if (src_desc.Format == sc_fmt) {
+                              static_cast<UINT>((std::min<std::uint64_t>)(bb_desc.Width, src_desc.Width)),
+                              (std::min<UINT>)(bb_desc.Height, src_desc.Height), 1u};
+                if (src_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                    src_desc.SampleDesc.Count == 1u &&
+                    NormalizeSwapChainFormat(src_desc.Format) == bb_desc.Format &&
+                    EstimateBytesPerElement(src_desc.Format) == EstimateBytesPerElement(bb_desc.Format) &&
+                    box.right > 0u && box.bottom > 0u) {
                     s->copy_list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
                 }
 
@@ -2431,8 +4056,9 @@ struct XboxCommandQueue {
                     WaitForSingleObject(s->copy_event, 5000u);
                 }
             }
+            AdvanceRetireEpochAndCollect(false);
         }
-        return hr;
+        return S_OK;
     }
 
     // Xbox ExecuteCommandListsX (+0x118): (self, count, lists, token, flags)
@@ -2579,6 +4205,9 @@ HRESULT WrapResource(ID3D12Resource* nat,
 
 HRESULT WrapQueue(XboxDevice* dev, ID3D12CommandQueue* nat, REFIID riid, void** ppv) {
     if (!nat || !ppv) return E_INVALIDARG;
+    wchar_t qname[32]{};
+    swprintf_s(qname, L"GameQueue_T%u", static_cast<unsigned>(nat->GetDesc().Type));
+    nat->SetName(qname);
     auto* xq = new XboxCommandQueue();
     XboxDevice::AddRef(dev);
     xq->owner = dev;
@@ -2612,15 +4241,35 @@ HRESULT WINAPI Dev_CreateCommandQueue(XboxDevice* d, const D3D12_COMMAND_QUEUE_D
 extern const void* const kCmdAllocVtable[192];
 
 struct XboxCommandAllocator {
+    struct PooledAlloc {
+        ID3D12CommandAllocator* nat = nullptr;
+        ID3D12Fence* fence = nullptr;
+        std::uint64_t fence_val = 0;
+        int open_cl_count = 0;
+    };
+
     const void* const* vtable = kCmdAllocVtable;
+    std::uint8_t xbox_inline_state[0x400]{};
     std::atomic<ULONG> ref_count{1};
     ID3D12CommandAllocator* native = nullptr;
     XboxDevice* owner = nullptr;
+    D3D12_COMMAND_LIST_TYPE alloc_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    std::mutex pool_mutex;
+    std::vector<PooledAlloc> pool;
 
     ~XboxCommandAllocator() {
-        if (native) native->Release();
+        {
+            std::lock_guard<std::mutex> lock(pool_mutex);
+            for (auto& e : pool) {
+                if (e.fence) e.fence->Release();
+                if (e.nat) e.nat->Release();
+            }
+            pool.clear();
+            native = nullptr;
+        }
         if (owner) XboxDevice::Release(owner);
     }
+
     static HRESULT WINAPI Qi(XboxCommandAllocator* self, REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
         if (GuidEqual(riid, __uuidof(IUnknown)) || GuidEqual(riid, __uuidof(ID3D12Object)) ||
@@ -2648,13 +4297,93 @@ struct XboxCommandAllocator {
     static HRESULT WINAPI GetDevice(XboxCommandAllocator* s, REFIID riid, void** ppv) {
         return s->owner ? XboxDevice::Qi(s->owner, riid, ppv) : s->native->GetDevice(riid, ppv);
     }
-    static HRESULT WINAPI Reset(XboxCommandAllocator* s) { return s->native->Reset(); }
-    static HRESULT WINAPI ResetX(XboxCommandAllocator* s) {
-        if (s && s->native) (void)s->native->Reset();
+    static HRESULT WINAPI Reset(XboxCommandAllocator* s) {
+        if (!s) return E_INVALIDARG;
+        std::lock_guard<std::mutex> lock(s->pool_mutex);
+        const bool fresh_only = (BisectFlags() & kBisectFreshAllocators) != 0u;
+        for (auto& e : s->pool) {
+            if (fresh_only) break;
+            if (!e.nat || e.open_cl_count > 0) continue;
+            if (!e.fence || e.fence->GetCompletedValue() >= e.fence_val) {
+                if (SUCCEEDED(e.nat->Reset())) {
+                    s->native = e.nat;
+                    return S_OK;
+                }
+            }
+        }
+        if (s->owner && s->owner->native) {
+            ID3D12CommandAllocator* fresh = nullptr;
+            const HRESULT hr = s->owner->native->CreateCommandAllocator(
+                s->alloc_type, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&fresh));
+            if (SUCCEEDED(hr) && fresh) {
+                s->pool.push_back({fresh, nullptr, 0ULL, 0});
+                s->native = fresh;
+                return S_OK;
+            }
+            return hr;
+        }
+        return s->native ? s->native->Reset() : E_FAIL;
+    }
+    // Xbox Slot 9 (+0x48 @ 0x1401884FE): ConfigureChunkCallbackX(self, pfnAllocCallback, pContext)
+    // Desktop-D3D12 verwaltet CommandAllocator-Chunks intern im Treiber -> No-Op S_OK (NIEMALS Reset!).
+    static HRESULT WINAPI ConfigureChunkCallbackX(XboxCommandAllocator* /*s*/, const void* /*cb*/, void* /*ctx*/) {
         return S_OK;
     }
     static HRESULT WINAPI StubOk() { return S_OK; }
 };
+
+void AcquireOpenAllocRef(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept {
+    if (!raw_xa || !nat_alloc) return;
+    auto* xa = static_cast<XboxCommandAllocator*>(raw_xa);
+    if (xa->vtable != kCmdAllocVtable) return;
+    std::lock_guard<std::mutex> lock(xa->pool_mutex);
+    for (auto& e : xa->pool) {
+        if (e.nat == nat_alloc) {
+            if (e.open_cl_count > 0) {
+                static std::atomic<std::uint32_t> conc_logs{0};
+                if (conc_logs.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+                    char line[128]{};
+                    std::snprintf(line, sizeof(line), "Allocator concurrent recording xa=%p na=%p open=%d",
+                                  raw_xa, static_cast<void*>(nat_alloc), e.open_cl_count);
+                    XSX_LOG_WARN("d3d12_xs.dll", line);
+                }
+            }
+            ++e.open_cl_count;
+            return;
+        }
+    }
+}
+
+void ReleaseOpenAllocRef(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept {
+    if (!raw_xa || !nat_alloc) return;
+    auto* xa = static_cast<XboxCommandAllocator*>(raw_xa);
+    if (xa->vtable != kCmdAllocVtable) return;
+    std::lock_guard<std::mutex> lock(xa->pool_mutex);
+    for (auto& e : xa->pool) {
+        if (e.nat == nat_alloc) {
+            if (e.open_cl_count > 0) --e.open_cl_count;
+            return;
+        }
+    }
+}
+
+void TagSubmittedAllocInFlight(void* raw_xa, ID3D12CommandAllocator* nat_alloc, ID3D12Fence* fence, std::uint64_t val) noexcept {
+    if (!raw_xa || !nat_alloc || !fence || val == 0ULL) return;
+    auto* xa = static_cast<XboxCommandAllocator*>(raw_xa);
+    if (xa->vtable != kCmdAllocVtable) return;
+    std::lock_guard<std::mutex> lock(xa->pool_mutex);
+    for (auto& e : xa->pool) {
+        if (e.nat == nat_alloc) {
+            if (e.fence != fence) {
+                fence->AddRef();
+                if (e.fence) e.fence->Release();
+                e.fence = fence;
+            }
+            if (val > e.fence_val) e.fence_val = val;
+            return;
+        }
+    }
+}
 
 #define XSX_ALLOC_STUB reinterpret_cast<const void*>(&XboxCommandAllocator::StubOk)
 const void* const kCmdAllocVtable[192] = {
@@ -2667,7 +4396,7 @@ const void* const kCmdAllocVtable[192] = {
     reinterpret_cast<const void*>(&XboxCommandAllocator::SetName),                 // 6 +0x30
     reinterpret_cast<const void*>(&XboxCommandAllocator::GetDevice),               // 7 +0x38
     reinterpret_cast<const void*>(&XboxCommandAllocator::Reset),                   // 8 +0x40
-    reinterpret_cast<const void*>(&XboxCommandAllocator::ResetX),                  // 9 +0x48 (RAGE @ 0x1401884FE)
+    reinterpret_cast<const void*>(&XboxCommandAllocator::ConfigureChunkCallbackX), // 9 +0x48 (RAGE @ 0x1401884FE)
     XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
     XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
     XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
@@ -2713,7 +4442,9 @@ HRESULT WINAPI Dev_CreateCommandAllocator(XboxDevice* d, D3D12_COMMAND_LIST_TYPE
     const HRESULT hr = d->native->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&nat));
     if (FAILED(hr) || !nat) return hr;
     auto* xa = new XboxCommandAllocator();
+    xa->alloc_type = type;
     xa->native = nat;
+    xa->pool.push_back({nat, nullptr, 0ULL, 0});
     XboxDevice::AddRef(d);
     xa->owner = d;
     const HRESULT qhr = XboxCommandAllocator::Qi(xa, riid, ppv);
@@ -2840,13 +4571,14 @@ HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHI
         const bool ok_hs = RecompileStageBytecode(d, desc->HS, xsx::shader::ShaderStage::Hull, rr_hs, translated.HS);
         const bool ok_gs = RecompileStageBytecode(d, desc->GS, xsx::shader::ShaderStage::Geometry, rr_gs, translated.GS);
 
+        const bool xbox_rs = translated.pRootSignature && IsXboxGameRootSig(translated.pRootSignature);
         ID3D12RootSignature* owned_rs = nullptr;
         if (!translated.pRootSignature) {
             const auto& rts = !rr_vs.embedded_rts0.empty() ? rr_vs.embedded_rts0 : rr_ps.embedded_rts0;
             owned_rs = EnsureDefaultRootSignature(d, rts);
             translated.pRootSignature = owned_rs;
         }
-        if (ok_vs && ok_ps && ok_ds && ok_hs && ok_gs) {
+        if (!xbox_rs && ok_vs && ok_ps && ok_ds && ok_hs && ok_gs) {
             const HRESULT hr = d->native->CreateGraphicsPipelineState(
                 &translated, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat));
             if (SUCCEEDED(hr) && nat) {
@@ -2870,12 +4602,13 @@ HRESULT WINAPI Dev_CreateComputePipelineState(XboxDevice* d, const D3D12_COMPUTE
         D3D12_COMPUTE_PIPELINE_STATE_DESC translated = *desc;
         xsx::shader::RecompileResult rr_cs;
         const bool ok_cs = RecompileStageBytecode(d, desc->CS, xsx::shader::ShaderStage::Compute, rr_cs, translated.CS);
+        const bool xbox_rs = translated.pRootSignature && IsXboxGameRootSig(translated.pRootSignature);
         ID3D12RootSignature* owned_rs = nullptr;
         if (!translated.pRootSignature) {
             owned_rs = EnsureDefaultRootSignature(d, rr_cs.embedded_rts0);
             translated.pRootSignature = owned_rs;
         }
-        if (ok_cs) {
+        if (!xbox_rs && ok_cs) {
             const HRESULT hr = d->native->CreateComputePipelineState(
                 &translated, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat));
             if (SUCCEEDED(hr) && nat) {
@@ -2896,14 +4629,25 @@ HRESULT WINAPI Dev_CreateCommandList(XboxDevice* d, UINT node_mask, D3D12_COMMAN
     if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
     ID3D12PipelineState* nat_pso = UnwrapPipelineState(init_pso);
+    ID3D12CommandAllocator* nat_alloc = UnwrapCommandAllocator(alloc);
     ID3D12GraphicsCommandList* nat = nullptr;
-    const HRESULT hr = d->native->CreateCommandList(node_mask, type, UnwrapCommandAllocator(alloc), nat_pso,
+    const HRESULT hr = d->native->CreateCommandList(node_mask, type, nat_alloc, nat_pso,
                                                     __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&nat));
     if (FAILED(hr) || !nat) return hr;
+    {
+        wchar_t clname[32]{};
+        swprintf_s(clname, L"GameCL_T%u", static_cast<unsigned>(type));
+        nat->SetName(clname);
+    }
     auto* xcl = new XboxCommandList();
     XboxDevice::AddRef(d);
     xcl->owner = d;
     xcl->native = nat;
+    if (alloc && nat_alloc) {
+        xcl->bound_xbox_alloc = static_cast<void*>(alloc);
+        xcl->bound_nat_alloc = nat_alloc;
+        AcquireOpenAllocRef(xcl->bound_xbox_alloc, xcl->bound_nat_alloc);
+    }
     xcl->is_open = true;
     xcl->has_bound_pso = (nat_pso != nullptr);
     const HRESULT qhr = XboxCommandList::Qi(xcl, riid, ppv);
@@ -2989,15 +4733,21 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
         XSX_LOG_INFO("d3d12_xs.dll", msg);
     }
 
+    const std::uint64_t native_cpu_base = static_cast<std::uint64_t>(nat->GetCPUDescriptorHandleForHeapStart().ptr);
+    const std::uint64_t native_cpu_bytes = static_cast<std::uint64_t>(used_num) * incr;
+
     auto* xh = new XboxDescriptorHeap();
     xh->native = nat;
     xh->placed_cpu_base = placed_ptr;
     xh->placed_byte_size = placed_sz;
     xh->logical_num_descriptors = raw_num;
+    if (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+        RegisterXboxRtvDsvHeapRange(xh, native_cpu_base, native_cpu_bytes);
+    }
     if (placed_ptr != 0ULL) {
         RegisterPlacedDescHeap(xh, placed_ptr, placed_sz,
-                               static_cast<std::uint64_t>(nat->GetCPUDescriptorHandleForHeapStart().ptr),
-                               static_cast<std::uint64_t>(used_num) * incr);
+                               native_cpu_base,
+                               native_cpu_bytes);
     }
     const HRESULT qhr = XboxDescriptorHeap::Qi(xh, riid, ppv);
     XboxDescriptorHeap::Release(xh);
@@ -3009,7 +4759,107 @@ UINT WINAPI Dev_GetDescIncr(XboxDevice* d, D3D12_DESCRIPTOR_HEAP_TYPE type) {
 }
 
 HRESULT WINAPI Dev_CreateRootSignature(XboxDevice* d, UINT node_mask, const void* blob, SIZE_T sz, REFIID riid, void** ppv) {
-    return d->native->CreateRootSignature(node_mask, blob, sz, riid, ppv);
+    if (!d || !d->native || !ppv) return E_INVALIDARG;
+    const HRESULT hr = d->native->CreateRootSignature(node_mask, blob, sz, riid, ppv);
+    {
+        static std::atomic<std::uint32_t> rs_logs{0};
+        if (rs_logs.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg), "CreateRootSignature blob=%p size=%zu hr=0x%08lX", blob,
+                          static_cast<std::size_t>(sz), static_cast<unsigned long>(hr));
+            XSX_LOG_INFO("d3d12_xs.dll", msg);
+        }
+    }
+    if (SUCCEEDED(hr) && *ppv) {
+        std::lock_guard<std::mutex> lock(g_xbox_rs_mutex);
+        if (std::find(g_xbox_game_root_sigs.begin(), g_xbox_game_root_sigs.end(), *ppv) == g_xbox_game_root_sigs.end()) {
+            g_xbox_game_root_sigs.push_back(*ppv);
+        }
+        return hr;
+    }
+    ID3D12RootSignature* fb = EnsureDefaultRootSignature(d, {});
+    if (!fb) return hr;
+    const HRESULT qhr = fb->QueryInterface(riid, ppv);
+    fb->Release();
+    if (SUCCEEDED(qhr) && *ppv) {
+        std::lock_guard<std::mutex> lock(g_xbox_rs_mutex);
+        if (std::find(g_xbox_game_root_sigs.begin(), g_xbox_game_root_sigs.end(), *ppv) == g_xbox_game_root_sigs.end()) {
+            g_xbox_game_root_sigs.push_back(*ppv);
+        }
+    }
+    return qhr;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS StageTransientCpuCbv(XboxDevice* d,
+                                               std::uint64_t cpu_va,
+                                               UINT size_in_bytes,
+                                               UINT* aligned_size_out) noexcept {
+    if (!d || !d->native || cpu_va < 0x10000ULL) return 0ULL;
+    const UINT copy_bytes = static_cast<UINT>((std::min<std::uint64_t>)(
+        (std::max<std::uint64_t>)(1ULL, size_in_bytes), 65536ULL));
+    const UINT aligned_sz = static_cast<UINT>((std::min<std::uint64_t>)(
+        AlignUp64((std::max<std::uint64_t>)(256ULL, copy_bytes), 256ULL), 65536ULL));
+
+    // Verifiziere lueckenlos committeten, lesbaren CPU-Adressbereich im Unified Memory
+    std::uintptr_t cur = static_cast<std::uintptr_t>(cpu_va);
+    const std::uintptr_t end = cur + copy_bytes;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0 ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u) {
+            return 0ULL;
+        }
+        const std::uintptr_t reg_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (reg_end <= cur) return 0ULL;
+        cur = reg_end;
+    }
+
+    if (!d->transient_cbv_cpu) {
+        std::lock_guard<std::mutex> lock(d->mutex);
+        if (!d->transient_cbv_cpu) {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = XboxDevice::kTransientCbvRingBytes;
+            rd.Height = 1u;
+            rd.DepthOrArraySize = 1u;
+            rd.MipLevels = 1u;
+            rd.Format = DXGI_FORMAT_UNKNOWN;
+            rd.SampleDesc.Count = 1u;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ID3D12Resource* ring = nullptr;
+            if (SUCCEEDED(d->native->CreateCommittedResource(
+                    &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&ring))) &&
+                ring) {
+                void* mapped = nullptr;
+                const D3D12_RANGE no_read{0u, 0u};
+                if (SUCCEEDED(ring->Map(0u, &no_read, &mapped)) && mapped) {
+                    ring->SetName(L"XsxTransientCbvRing");
+                    d->transient_cbv_gpu = ring->GetGPUVirtualAddress();
+                    d->transient_cbv_ring = ring;
+                    d->transient_cbv_cpu = static_cast<std::uint8_t*>(mapped);
+                } else {
+                    ring->Release();
+                }
+            }
+        }
+    }
+    if (!d->transient_cbv_cpu || d->transient_cbv_gpu == 0ULL) return 0ULL;
+
+    std::uint64_t off = d->transient_cbv_cursor.fetch_add(aligned_sz, std::memory_order_relaxed) %
+                        XboxDevice::kTransientCbvRingBytes;
+    if (off + aligned_sz > XboxDevice::kTransientCbvRingBytes) {
+        off = 0ULL;
+    }
+    std::memcpy(d->transient_cbv_cpu + off, reinterpret_cast<const void*>(cpu_va), copy_bytes);
+    if (aligned_sz > copy_bytes) {
+        std::memset(d->transient_cbv_cpu + off + copy_bytes, 0, aligned_sz - copy_bytes);
+    }
+    if (aligned_size_out) *aligned_size_out = aligned_sz;
+    return d->transient_cbv_gpu + off;
 }
 
 void WINAPI Dev_CreateCBV(XboxDevice* d, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, std::uint64_t dest) {
@@ -3018,8 +4868,8 @@ void WINAPI Dev_CreateCBV(XboxDevice* d, const D3D12_CONSTANT_BUFFER_VIEW_DESC* 
         d->native->CreateConstantBufferView(nullptr, dst);
         return;
     }
-    // Xbox-Unified-Memory: BufferLocation ist haeufig eine CPU-/Aperture-Adresse eines Placed-Resource.
-    // Desktop-D3D12 entfernt das Device bei ungueltiger VA oder nicht 256-B-ausgerichteter Groesse (INVALID_CALL).
+    // Xbox-Unified-Memory: BufferLocation ist haeufig eine CPU-/Aperture-Adresse eines Placed-Resource
+    // oder eine transiente Suballokation in einer XMemVirtualAlloc-CPU-Arena.
     std::uint64_t res_off = 0ULL;
     ID3D12Resource* backing = ResolveResourceGlobal(desc->BufferLocation, &res_off);
     D3D12_CONSTANT_BUFFER_VIEW_DESC clean{};
@@ -3038,6 +4888,16 @@ void WINAPI Dev_CreateCBV(XboxDevice* d, const D3D12_CONSTANT_BUFFER_VIEW_DESC* 
             return;
         }
     }
+
+    UINT staged_sz = 0u;
+    const D3D12_GPU_VIRTUAL_ADDRESS staged_va =
+        StageTransientCpuCbv(d, desc->BufferLocation, desc->SizeInBytes, &staged_sz);
+    if (staged_va != 0ULL && staged_sz >= 256u) {
+        clean.BufferLocation = staged_va;
+        clean.SizeInBytes = staged_sz;
+        d->native->CreateConstantBufferView(&clean, dst);
+        return;
+    }
     static std::atomic<int> cbv_log_cnt{0};
     if (cbv_log_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
         char msg[160]{};
@@ -3048,23 +4908,526 @@ void WINAPI Dev_CreateCBV(XboxDevice* d, const D3D12_CONSTANT_BUFFER_VIEW_DESC* 
     d->cbv_null_fallbacks.fetch_add(1, std::memory_order_relaxed);
     d->native->CreateConstantBufferView(nullptr, dst);
 }
-void WINAPI Dev_CreateSRV(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, std::uint64_t dest) {
-    d->native->CreateShaderResourceView(UnwrapResource(res), desc, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(TranslateDescCpuHandle(dest))});
+void UpgradeUnsupportedTextureFormat(ID3D12Device* nat_dev, D3D12_RESOURCE_DESC& clean) noexcept {
+    if (!nat_dev || clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        (clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+        return;
+    }
+    if ((clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
+        const DXGI_FORMAT rtv_fmt = ResolveCompatibleRtvFormat(clean.Format, clean.Format);
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{rtv_fmt, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+        if (rtv_fmt == DXGI_FORMAT_UNKNOWN ||
+            FAILED(nat_dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) ||
+            (fs.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) == 0) {
+            clean.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        }
+    }
+    if ((clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
+        const DXGI_FORMAT uav_fmt = ResolveCompatibleSrvFormat(clean.Format, clean.Format, nullptr);
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{uav_fmt, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+        if (uav_fmt == DXGI_FORMAT_UNKNOWN ||
+            FAILED(nat_dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) ||
+            (fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) == 0) {
+            clean.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        }
+    }
 }
+
+void WINAPI Dev_CreateSRV(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, std::uint64_t dest) {
+    if (!d || !d->native) return;
+    auto* nat_res = UnwrapResource(res);
+    const std::uint64_t dst = TranslateDescCpuHandle(dest);
+    if (dst == 0ULL || (!nat_res && !desc)) return;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC clean{};
+    if (desc) clean = *desc;
+    clean.Shader4ComponentMapping = desc ? SanitizeShader4ComponentMapping(desc->Shader4ComponentMapping)
+                                         : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+
+    if (!nat_res) {
+        if (clean.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+            if (d->dxr_tier < D3D12_RAYTRACING_TIER_1_0) return;
+            std::uint64_t off = 0ULL;
+            ID3D12Resource* backing = ResolveResourceGlobal(clean.RaytracingAccelerationStructure.Location, &off);
+            if (!backing) return;
+            clean.RaytracingAccelerationStructure.Location = backing->GetGPUVirtualAddress() + (off & ~0xFFULL);
+            d->native->CreateShaderResourceView(nullptr, &clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
+            return;
+        }
+        if (clean.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN ||
+            static_cast<UINT>(clean.ViewDimension) > static_cast<UINT>(D3D12_SRV_DIMENSION_TEXTURE3D)) {
+            clean.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        }
+        if (clean.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+            clean.Buffer.Flags = static_cast<D3D12_BUFFER_SRV_FLAGS>(static_cast<UINT>(clean.Buffer.Flags) & 1u);
+            if ((clean.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0) {
+                clean.Format = DXGI_FORMAT_R32_TYPELESS;
+                clean.Buffer.StructureByteStride = 0u;
+            } else if (clean.Buffer.StructureByteStride > 0u) {
+                clean.Format = DXGI_FORMAT_UNKNOWN;
+            } else if (clean.Format == DXGI_FORMAT_UNKNOWN || static_cast<UINT>(clean.Format) > 115u) {
+                clean.Format = DXGI_FORMAT_R32_UINT;
+            }
+        } else {
+            UINT plane = 0u;
+            DXGI_FORMAT fmt = clean.Format;
+            if (fmt == DXGI_FORMAT_UNKNOWN || static_cast<UINT>(fmt) > 115u) fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+            clean.Format = ResolveCompatibleSrvFormat(fmt, fmt, &plane);
+            if (clean.Format == DXGI_FORMAT_UNKNOWN) clean.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
+            if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) clean.Texture2D.MipLevels = 1u;
+            else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+                clean.Texture2DArray.MipLevels = 1u;
+                clean.Texture2DArray.ArraySize = 1u;
+            } else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE) clean.TextureCube.MipLevels = 1u;
+            else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) {
+                clean.TextureCubeArray.MipLevels = 1u;
+                clean.TextureCubeArray.NumCubes = 1u;
+            } else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D) clean.Texture3D.MipLevels = 1u;
+            else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D) clean.Texture1D.MipLevels = 1u;
+            else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1DARRAY) {
+                clean.Texture1DArray.MipLevels = 1u;
+                clean.Texture1DArray.ArraySize = 1u;
+            }
+        }
+        d->native->CreateShaderResourceView(nullptr, &clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
+        return;
+    }
+
+    const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
+    if ((rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return;
+
+    const UINT max_mips = (std::max<UINT>)(1u, rd.MipLevels);
+    const UINT max_arr = (std::max<UINT>)(1u, rd.DepthOrArraySize);
+    auto clamp_mips = [max_mips](UINT& most_detailed, UINT& mip_levels) noexcept {
+        if (most_detailed >= max_mips) most_detailed = max_mips - 1u;
+        const UINT rem = max_mips - most_detailed;
+        if (mip_levels == 0u || mip_levels == static_cast<UINT>(-1) || mip_levels > rem) {
+            mip_levels = rem;
+        }
+    };
+    auto clamp_array = [max_arr](UINT& first_slice, UINT& array_size) noexcept {
+        if (first_slice >= max_arr) first_slice = 0u;
+        const UINT rem = max_arr - first_slice;
+        if (array_size == 0u || array_size == static_cast<UINT>(-1) || array_size > rem) {
+            array_size = rem;
+        }
+    };
+
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        clean.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        clean.Buffer.Flags = static_cast<D3D12_BUFFER_SRV_FLAGS>(static_cast<UINT>(clean.Buffer.Flags) & 1u);
+        std::uint64_t elem_bytes = 4ULL;
+        if ((clean.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0) {
+            clean.Format = DXGI_FORMAT_R32_TYPELESS;
+            clean.Buffer.StructureByteStride = 0u;
+            elem_bytes = 4ULL;
+        } else if (clean.Buffer.StructureByteStride > 0u) {
+            clean.Format = DXGI_FORMAT_UNKNOWN;
+            elem_bytes = clean.Buffer.StructureByteStride;
+        } else {
+            if (clean.Format == DXGI_FORMAT_UNKNOWN || static_cast<UINT>(clean.Format) > 115u) {
+                clean.Format = DXGI_FORMAT_R32_UINT;
+            }
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{clean.Format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+            if (FAILED(d->native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) ||
+                (fs.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) == 0) {
+                clean.Format = DXGI_FORMAT_R32_UINT;
+            }
+            elem_bytes = (std::max<std::uint64_t>)(1ULL, EstimateBytesPerElement(clean.Format));
+        }
+        const std::uint64_t total_elems = rd.Width / elem_bytes;
+        if (total_elems == 0ULL) return;
+        if (clean.Buffer.FirstElement >= total_elems) clean.Buffer.FirstElement = 0ULL;
+        const std::uint64_t rem = total_elems - clean.Buffer.FirstElement;
+        if (clean.Buffer.NumElements == 0u || clean.Buffer.NumElements > rem) {
+            clean.Buffer.NumElements = static_cast<UINT>((std::min<std::uint64_t>)(rem, 0x7FFFFFFFULL));
+        }
+    } else if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+        UINT plane = 0u;
+        clean.Format = ResolveCompatibleSrvFormat(rd.Format, desc ? desc->Format : rd.Format, &plane);
+        if (clean.Format == DXGI_FORMAT_UNKNOWN) return;
+        if (!desc || (clean.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE1D &&
+                      clean.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE1DARRAY)) {
+            std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
+            clean.ViewDimension = (max_arr > 1u) ? D3D12_SRV_DIMENSION_TEXTURE1DARRAY : D3D12_SRV_DIMENSION_TEXTURE1D;
+        }
+        if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D) {
+            clamp_mips(clean.Texture1D.MostDetailedMip, clean.Texture1D.MipLevels);
+        } else {
+            clamp_mips(clean.Texture1DArray.MostDetailedMip, clean.Texture1DArray.MipLevels);
+            clamp_array(clean.Texture1DArray.FirstArraySlice, clean.Texture1DArray.ArraySize);
+        }
+    } else if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        UINT plane = 0u;
+        clean.Format = ResolveCompatibleSrvFormat(rd.Format, desc ? desc->Format : rd.Format, &plane);
+        if (clean.Format == DXGI_FORMAT_UNKNOWN) return;
+        if (!desc || clean.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE3D) {
+            std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
+            clean.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        }
+        clamp_mips(clean.Texture3D.MostDetailedMip, clean.Texture3D.MipLevels);
+    } else {
+        // TEXTURE2D
+        if (rd.SampleDesc.Count > 1u) {
+            UINT plane = 0u;
+            clean.Format = ResolveCompatibleSrvFormat(rd.Format, desc ? desc->Format : rd.Format, &plane);
+            if (clean.Format == DXGI_FORMAT_UNKNOWN) return;
+            if (!desc || (clean.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DMS &&
+                          clean.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY)) {
+                std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
+                clean.ViewDimension = (max_arr > 1u) ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY : D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            }
+            if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY) {
+                clamp_array(clean.Texture2DMSArray.FirstArraySlice, clean.Texture2DMSArray.ArraySize);
+            }
+        } else {
+            if (!desc || (clean.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D &&
+                          clean.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2DARRAY &&
+                          clean.ViewDimension != D3D12_SRV_DIMENSION_TEXTURECUBE &&
+                          clean.ViewDimension != D3D12_SRV_DIMENSION_TEXTURECUBEARRAY)) {
+                std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
+                clean.ViewDimension = (max_arr > 1u) ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY : D3D12_SRV_DIMENSION_TEXTURE2D;
+            }
+            if ((clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE ||
+                 clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) && max_arr < 6u) {
+                const UINT mip0 = clean.TextureCube.MostDetailedMip;
+                const UINT mips = clean.TextureCube.MipLevels;
+                const FLOAT lod_clamp = clean.TextureCube.ResourceMinLODClamp;
+                std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
+                if (max_arr > 1u) {
+                    clean.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    clean.Texture2DArray.MostDetailedMip = mip0;
+                    clean.Texture2DArray.MipLevels = mips;
+                    clean.Texture2DArray.ArraySize = max_arr;
+                    clean.Texture2DArray.ResourceMinLODClamp = lod_clamp;
+                } else {
+                    clean.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    clean.Texture2D.MostDetailedMip = mip0;
+                    clean.Texture2D.MipLevels = mips;
+                    clean.Texture2D.ResourceMinLODClamp = lod_clamp;
+                }
+            }
+            UINT plane = 0u;
+            if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) plane = clean.Texture2D.PlaneSlice;
+            else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) plane = clean.Texture2DArray.PlaneSlice;
+            clean.Format = ResolveCompatibleSrvFormat(rd.Format, desc ? desc->Format : rd.Format, &plane);
+            if (clean.Format == DXGI_FORMAT_UNKNOWN) return;
+
+            if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+                clamp_mips(clean.Texture2D.MostDetailedMip, clean.Texture2D.MipLevels);
+                clean.Texture2D.PlaneSlice = plane;
+            } else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+                clamp_mips(clean.Texture2DArray.MostDetailedMip, clean.Texture2DArray.MipLevels);
+                clamp_array(clean.Texture2DArray.FirstArraySlice, clean.Texture2DArray.ArraySize);
+                clean.Texture2DArray.PlaneSlice = plane;
+            } else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE) {
+                clamp_mips(clean.TextureCube.MostDetailedMip, clean.TextureCube.MipLevels);
+            } else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) {
+                clamp_mips(clean.TextureCubeArray.MostDetailedMip, clean.TextureCubeArray.MipLevels);
+                if (clean.TextureCubeArray.First2DArrayFace >= max_arr ||
+                    max_arr - clean.TextureCubeArray.First2DArrayFace < 6u) {
+                    clean.TextureCubeArray.First2DArrayFace = 0u;
+                }
+                const UINT max_cubes = (max_arr - clean.TextureCubeArray.First2DArrayFace) / 6u;
+                if (clean.TextureCubeArray.NumCubes == 0u || clean.TextureCubeArray.NumCubes > max_cubes) {
+                    clean.TextureCubeArray.NumCubes = max_cubes;
+                }
+            }
+        }
+    }
+
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{clean.Format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+        if (FAILED(d->native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) ||
+            (fs.Support1 & (D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE)) == 0) {
+            return;
+        }
+    }
+
+    d->native->CreateShaderResourceView(nat_res, &clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
+    static std::atomic<bool> removal_logged{false};
+    if (!removal_logged.load(std::memory_order_relaxed)) {
+        const HRESULT rr = d->native->GetDeviceRemovedReason();
+        if (FAILED(rr) && !removal_logged.exchange(true)) {
+            char msg[400]{};
+            std::snprintf(msg, sizeof(msg),
+                          "CreateSRV -> device removed reason=0x%08lX res=%p dim=%u w=%llu h=%u fmt=%u mips=%u "
+                          "depth=%u samples=%u layout=%u flags=0x%X align=0x%llX | "
+                          "clean fmt=%u dim=%u mapping=0x%X raw=[%08X %08X %08X %08X] req_fmt=%u dest=0x%llX dst=0x%llX",
+                          static_cast<unsigned long>(rr), static_cast<void*>(nat_res), static_cast<unsigned>(rd.Dimension),
+                          static_cast<unsigned long long>(rd.Width), rd.Height, static_cast<unsigned>(rd.Format),
+                          static_cast<unsigned>(rd.MipLevels), static_cast<unsigned>(rd.DepthOrArraySize),
+                          rd.SampleDesc.Count, static_cast<unsigned>(rd.Layout), static_cast<unsigned>(rd.Flags),
+                          static_cast<unsigned long long>(rd.Alignment),
+                          static_cast<unsigned>(clean.Format),
+                          static_cast<unsigned>(clean.ViewDimension),
+                          clean.Shader4ComponentMapping,
+                          clean.Texture2D.MostDetailedMip, clean.Texture2D.MipLevels,
+                          clean.Texture2D.PlaneSlice,
+                          static_cast<unsigned>(std::bit_cast<std::uint32_t>(clean.Texture2D.ResourceMinLODClamp)),
+                          desc ? static_cast<unsigned>(desc->Format) : 0u,
+                          static_cast<unsigned long long>(dest), static_cast<unsigned long long>(dst));
+            XSX_LOG_ERROR("d3d12_xs.dll", msg);
+        }
+    }
+}
+
 void WINAPI Dev_CreateUAV(XboxDevice* d, void* res, void* cnt, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, std::uint64_t dest) {
-    d->native->CreateUnorderedAccessView(UnwrapResource(res), UnwrapResource(cnt), desc, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(TranslateDescCpuHandle(dest))});
+    if (!d || !d->native) return;
+    auto* nat_res = UnwrapResource(res);
+    auto* nat_cnt = UnwrapResource(cnt);
+    const std::uint64_t dst = TranslateDescCpuHandle(dest);
+    if (dst == 0ULL || (!nat_res && !desc)) return;
+
+    if (!nat_res) {
+        if (nat_cnt) return;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC clean = *desc;
+        if (clean.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN ||
+            static_cast<UINT>(clean.ViewDimension) > static_cast<UINT>(D3D12_UAV_DIMENSION_TEXTURE3D)) {
+            clean.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        }
+        if (clean.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+            clean.Buffer.Flags = static_cast<D3D12_BUFFER_UAV_FLAGS>(static_cast<UINT>(clean.Buffer.Flags) & 1u);
+            clean.Buffer.CounterOffsetInBytes = 0ULL;
+            if ((clean.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0) {
+                clean.Format = DXGI_FORMAT_R32_TYPELESS;
+                clean.Buffer.StructureByteStride = 0u;
+            } else if (clean.Buffer.StructureByteStride > 0u) {
+                clean.Format = DXGI_FORMAT_UNKNOWN;
+            } else if (clean.Format == DXGI_FORMAT_UNKNOWN || static_cast<UINT>(clean.Format) > 115u) {
+                clean.Format = DXGI_FORMAT_R32_UINT;
+            }
+        } else {
+            if (clean.Format == DXGI_FORMAT_UNKNOWN || static_cast<UINT>(clean.Format) > 115u) {
+                clean.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            }
+            clean.Format = ResolveCompatibleSrvFormat(clean.Format, clean.Format, nullptr);
+            std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
+            if (clean.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) clean.Texture2DArray.ArraySize = 1u;
+            else if (clean.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE1DARRAY) clean.Texture1DArray.ArraySize = 1u;
+            else if (clean.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE3D) clean.Texture3D.WSize = 1u;
+        }
+        d->native->CreateUnorderedAccessView(nullptr, nullptr, &clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
+        return;
+    }
+
+    const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
+    if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) return;
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC clean{};
+    if (desc) clean = *desc;
+    const UINT max_mips = (std::max<UINT>)(1u, rd.MipLevels);
+    const UINT max_arr = (std::max<UINT>)(1u, rd.DepthOrArraySize);
+
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        clean.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        clean.Buffer.Flags = static_cast<D3D12_BUFFER_UAV_FLAGS>(static_cast<UINT>(clean.Buffer.Flags) & 1u);
+        std::uint64_t elem_bytes = 4ULL;
+        if ((clean.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0) {
+            clean.Format = DXGI_FORMAT_R32_TYPELESS;
+            clean.Buffer.StructureByteStride = 0u;
+            nat_cnt = nullptr;
+            clean.Buffer.CounterOffsetInBytes = 0ULL;
+            elem_bytes = 4ULL;
+        } else if (clean.Buffer.StructureByteStride > 0u) {
+            clean.Format = DXGI_FORMAT_UNKNOWN;
+            elem_bytes = clean.Buffer.StructureByteStride;
+            if (!nat_cnt) {
+                clean.Buffer.CounterOffsetInBytes = 0ULL;
+            } else {
+                const D3D12_RESOURCE_DESC crd = nat_cnt->GetDesc();
+                if (crd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                    (crd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 ||
+                    (clean.Buffer.CounterOffsetInBytes & 0xFFFULL) != 0ULL ||
+                    clean.Buffer.CounterOffsetInBytes + 4ULL > crd.Width) {
+                    nat_cnt = nullptr;
+                    clean.Buffer.CounterOffsetInBytes = 0ULL;
+                }
+            }
+        } else {
+            nat_cnt = nullptr;
+            clean.Buffer.CounterOffsetInBytes = 0ULL;
+            if (clean.Format == DXGI_FORMAT_UNKNOWN || static_cast<UINT>(clean.Format) > 115u) {
+                clean.Format = DXGI_FORMAT_R32_UINT;
+            }
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{clean.Format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+            if (FAILED(d->native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) ||
+                (fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) == 0) {
+                clean.Format = DXGI_FORMAT_R32_UINT;
+            }
+            elem_bytes = (std::max<std::uint64_t>)(1ULL, EstimateBytesPerElement(clean.Format));
+        }
+        const std::uint64_t total_elems = rd.Width / elem_bytes;
+        if (total_elems == 0ULL) return;
+        if (clean.Buffer.FirstElement >= total_elems) clean.Buffer.FirstElement = 0ULL;
+        const std::uint64_t rem = total_elems - clean.Buffer.FirstElement;
+        if (clean.Buffer.NumElements == 0u || clean.Buffer.NumElements > rem) {
+            clean.Buffer.NumElements = static_cast<UINT>((std::min<std::uint64_t>)(rem, 0x7FFFFFFFULL));
+        }
+    } else {
+        nat_cnt = nullptr;
+        UINT plane = 0u;
+        clean.Format = ResolveCompatibleSrvFormat(rd.Format, desc ? desc->Format : rd.Format, &plane);
+        if (clean.Format == DXGI_FORMAT_UNKNOWN) return;
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{clean.Format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+        if (FAILED(d->native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) ||
+            (fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) == 0) {
+            return;
+        }
+        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+            if (!desc || (clean.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE1D &&
+                          clean.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE1DARRAY)) {
+                std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
+                clean.ViewDimension = (max_arr > 1u) ? D3D12_UAV_DIMENSION_TEXTURE1DARRAY : D3D12_UAV_DIMENSION_TEXTURE1D;
+            }
+            if (clean.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE1D) {
+                if (clean.Texture1D.MipSlice >= max_mips) clean.Texture1D.MipSlice = 0u;
+            } else {
+                if (clean.Texture1DArray.MipSlice >= max_mips) clean.Texture1DArray.MipSlice = 0u;
+                if (clean.Texture1DArray.FirstArraySlice >= max_arr) clean.Texture1DArray.FirstArraySlice = 0u;
+                if (clean.Texture1DArray.ArraySize == 0u ||
+                    clean.Texture1DArray.FirstArraySlice + clean.Texture1DArray.ArraySize > max_arr) {
+                    clean.Texture1DArray.ArraySize = max_arr - clean.Texture1DArray.FirstArraySlice;
+                }
+            }
+        } else if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+            if (!desc || clean.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE3D) {
+                std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
+                clean.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            }
+            if (clean.Texture3D.MipSlice >= max_mips) clean.Texture3D.MipSlice = 0u;
+            const UINT mip_d = (std::max<UINT>)(1u, max_arr >> clean.Texture3D.MipSlice);
+            if (clean.Texture3D.FirstWSlice >= mip_d) clean.Texture3D.FirstWSlice = 0u;
+            if (clean.Texture3D.WSize == 0u || clean.Texture3D.WSize == static_cast<UINT>(-1) ||
+                clean.Texture3D.FirstWSlice + clean.Texture3D.WSize > mip_d) {
+                clean.Texture3D.WSize = mip_d - clean.Texture3D.FirstWSlice;
+            }
+        } else {
+            if (!desc || (clean.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D &&
+                          clean.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2DARRAY)) {
+                std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
+                clean.ViewDimension = (max_arr > 1u) ? D3D12_UAV_DIMENSION_TEXTURE2DARRAY : D3D12_UAV_DIMENSION_TEXTURE2D;
+            }
+            if (clean.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D) {
+                if (clean.Texture2D.MipSlice >= max_mips) clean.Texture2D.MipSlice = 0u;
+                clean.Texture2D.PlaneSlice = plane;
+            } else {
+                if (clean.Texture2DArray.MipSlice >= max_mips) clean.Texture2DArray.MipSlice = 0u;
+                if (clean.Texture2DArray.FirstArraySlice >= max_arr) clean.Texture2DArray.FirstArraySlice = 0u;
+                if (clean.Texture2DArray.ArraySize == 0u ||
+                    clean.Texture2DArray.FirstArraySlice + clean.Texture2DArray.ArraySize > max_arr) {
+                    clean.Texture2DArray.ArraySize = max_arr - clean.Texture2DArray.FirstArraySlice;
+                }
+                clean.Texture2DArray.PlaneSlice = plane;
+            }
+        }
+    }
+
+    d->native->CreateUnorderedAccessView(nat_res, nat_cnt, &clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
+    static std::atomic<bool> uav_removal_logged{false};
+    if (!uav_removal_logged.load(std::memory_order_relaxed)) {
+        const HRESULT rr = d->native->GetDeviceRemovedReason();
+        if (FAILED(rr) && !uav_removal_logged.exchange(true)) {
+            char msg[256]{};
+            std::snprintf(msg, sizeof(msg),
+                          "CreateUAV -> device removed reason=0x%08lX res=%p dim=%u fmt=%u clean_fmt=%u view_dim=%u",
+                          static_cast<unsigned long>(rr), static_cast<void*>(nat_res),
+                          static_cast<unsigned>(rd.Dimension), static_cast<unsigned>(rd.Format),
+                          static_cast<unsigned>(clean.Format), static_cast<unsigned>(clean.ViewDimension));
+            XSX_LOG_ERROR("d3d12_xs.dll", msg);
+        }
+    }
 }
 void WINAPI Dev_CreateRTV(XboxDevice* d, void* res, const D3D12_RENDER_TARGET_VIEW_DESC* desc, std::uint64_t dest) {
-    d->native->CreateRenderTargetView(UnwrapResource(res), desc, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(TranslateDescCpuHandle(dest))});
+    const std::uint64_t dst = TranslateDescCpuHandle(dest);
+    if (!d || !d->native || dst == 0ULL) return;
+    UnregisterViewResource(dst);
+    auto* nat_res = UnwrapResource(res);
+    if (!nat_res) return;
+    const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
+    if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) return;
+    const DXGI_FORMAT rtv_fmt = ResolveCompatibleRtvFormat(rd.Format, desc ? desc->Format : rd.Format);
+    if (rtv_fmt == DXGI_FORMAT_UNKNOWN) return;
+
+    const std::uint64_t sh = AcquireShadowViewSlot(d->native, dst, false);
+    if (sh == 0ULL) return;
+
+    D3D12_RENDER_TARGET_VIEW_DESC clean{};
+    const D3D12_RENDER_TARGET_VIEW_DESC* use_desc = nullptr;
+    if (desc) {
+        clean = *desc;
+        clean.Format = rtv_fmt;
+        if (clean.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D && clean.Texture2D.MipSlice >= (std::max<UINT>)(1u, rd.MipLevels)) {
+            clean.Texture2D.MipSlice = 0u;
+        } else if (clean.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) {
+            if (clean.Texture2DArray.MipSlice >= (std::max<UINT>)(1u, rd.MipLevels)) clean.Texture2DArray.MipSlice = 0u;
+            if (clean.Texture2DArray.FirstArraySlice >= rd.DepthOrArraySize) clean.Texture2DArray.FirstArraySlice = 0u;
+            if (clean.Texture2DArray.ArraySize == 0u ||
+                clean.Texture2DArray.FirstArraySlice + clean.Texture2DArray.ArraySize > rd.DepthOrArraySize) {
+                clean.Texture2DArray.ArraySize = rd.DepthOrArraySize - clean.Texture2DArray.FirstArraySlice;
+            }
+        }
+        use_desc = &clean;
+    } else if (rd.Format != rtv_fmt) {
+        clean.Format = rtv_fmt;
+        clean.ViewDimension = (rd.DepthOrArraySize > 1u) ? D3D12_RTV_DIMENSION_TEXTURE2DARRAY : D3D12_RTV_DIMENSION_TEXTURE2D;
+        if (clean.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) {
+            clean.Texture2DArray.ArraySize = rd.DepthOrArraySize;
+        }
+        use_desc = &clean;
+    }
+    d->native->CreateRenderTargetView(nat_res, use_desc, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(sh)});
+    if (IsInXboxRtvDsvHeapRange(dst)) {
+        d->native->CreateRenderTargetView(nat_res, use_desc, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
+    }
+    RegisterViewResource(dst, res, sh, false);
 }
 void WINAPI Dev_CreateDSV(XboxDevice* d, void* res, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc, std::uint64_t dest) {
-    d->native->CreateDepthStencilView(UnwrapResource(res), desc, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(TranslateDescCpuHandle(dest))});
+    const std::uint64_t dst = TranslateDescCpuHandle(dest);
+    if (!d || !d->native || dst == 0ULL) return;
+    UnregisterViewResource(dst);
+    auto* nat_res = UnwrapResource(res);
+    if (!nat_res) return;
+    const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
+    if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) return;
+    const DXGI_FORMAT dsv_fmt = ResolveCompatibleDsvFormat(rd.Format);
+    if (dsv_fmt == DXGI_FORMAT_UNKNOWN) return;
+
+    const std::uint64_t sh = AcquireShadowViewSlot(d->native, dst, true);
+    if (sh == 0ULL) return;
+
+    D3D12_DEPTH_STENCIL_VIEW_DESC clean{};
+    if (desc) {
+        clean = *desc;
+        clean.Format = dsv_fmt;
+        clean.Flags = static_cast<D3D12_DSV_FLAGS>(static_cast<std::uint32_t>(clean.Flags) & 0x3u);
+        if (clean.Format == DXGI_FORMAT_D32_FLOAT || clean.Format == DXGI_FORMAT_D16_UNORM) {
+            clean.Flags = static_cast<D3D12_DSV_FLAGS>(clean.Flags & ~D3D12_DSV_FLAG_READ_ONLY_STENCIL);
+        }
+        if (clean.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D && clean.Texture2D.MipSlice >= (std::max<UINT>)(1u, rd.MipLevels)) {
+            clean.Texture2D.MipSlice = 0u;
+        }
+    } else {
+        clean.Format = dsv_fmt;
+        clean.ViewDimension = (rd.DepthOrArraySize > 1u) ? D3D12_DSV_DIMENSION_TEXTURE2DARRAY : D3D12_DSV_DIMENSION_TEXTURE2D;
+        if (clean.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) {
+            clean.Texture2DArray.ArraySize = rd.DepthOrArraySize;
+        }
+    }
+    d->native->CreateDepthStencilView(nat_res, &clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(sh)});
+    if (IsInXboxRtvDsvHeapRange(dst)) {
+        d->native->CreateDepthStencilView(nat_res, &clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
+    }
+    RegisterViewResource(dst, res, sh, true);
 }
 void WINAPI Dev_CreateSampler(XboxDevice* d, const D3D12_SAMPLER_DESC* desc, std::uint64_t dest) {
     if (!desc) return;
+    const std::uint64_t dst = TranslateDescCpuHandle(dest);
+    if (dst == 0ULL) return;
     D3D12_SAMPLER_DESC clean = *desc;
     clean.MaxAnisotropy = (std::max<UINT>)(1u, (std::min<UINT>)(16u, clean.MaxAnisotropy));
-    d->native->CreateSampler(&clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(TranslateDescCpuHandle(dest))});
+    d->native->CreateSampler(&clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
 }
 void WINAPI Dev_CopyDescriptors(XboxDevice* d, UINT nd, const D3D12_CPU_DESCRIPTOR_HANDLE* dh, const UINT* ds,
                                 UINT ns, const D3D12_CPU_DESCRIPTOR_HANDLE* sh, const UINT* ss, D3D12_DESCRIPTOR_HEAP_TYPE tp) {
@@ -3072,11 +5435,92 @@ void WINAPI Dev_CopyDescriptors(XboxDevice* d, UINT nd, const D3D12_CPU_DESCRIPT
     for (UINT i = 0; i < nd; ++i) d_tr[i].ptr = static_cast<SIZE_T>(TranslateDescCpuHandle(dh[i].ptr));
     std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> s_tr(ns);
     for (UINT i = 0; i < ns; ++i) s_tr[i].ptr = static_cast<SIZE_T>(TranslateDescCpuHandle(sh[i].ptr));
+    if (tp == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || tp == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+        const bool is_dsv = (tp == D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        const UINT incr = (std::max)(1u, d->native->GetDescriptorHandleIncrementSize(tp));
+        bool all_in_native_heaps = true;
+        {
+            std::lock_guard<std::mutex> lock(g_view_res_mutex);
+            for (UINT i = 0; i < nd; ++i) {
+                if (!IsInXboxRtvDsvHeapRangeLocked(d_tr[i].ptr)) all_in_native_heaps = false;
+            }
+            for (UINT i = 0; i < ns; ++i) {
+                if (!IsInXboxRtvDsvHeapRangeLocked(s_tr[i].ptr)) all_in_native_heaps = false;
+            }
+            UINT di = 0u, doff = 0u, si = 0u, soff = 0u;
+            while (di < nd && si < ns) {
+                const UINT dcnt = ds ? ds[di] : 1u;
+                const UINT scnt = ss ? ss[si] : 1u;
+                if (doff >= dcnt) { ++di; doff = 0u; continue; }
+                if (soff >= scnt) { ++si; soff = 0u; continue; }
+                const std::uint64_t sptr = s_tr[si].ptr + static_cast<std::uint64_t>(soff) * incr;
+                const std::uint64_t dptr = d_tr[di].ptr + static_cast<std::uint64_t>(doff) * incr;
+                const auto it = g_view_resources.find(sptr);
+                if (it != g_view_resources.end() && it->second.res && it->second.shadow_cpu_handle != 0ULL) {
+                    const ViewResEntry src_entry = it->second;
+                    const std::uint64_t d_sh = AcquireShadowViewSlotLocked(d->native, dptr, is_dsv);
+                    if (d_sh != 0ULL) {
+                        d->native->CopyDescriptorsSimple(1u, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(d_sh)},
+                                                         D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(src_entry.shadow_cpu_handle)}, tp);
+                        g_view_resources[dptr] = ViewResEntry{src_entry.res, d_sh, src_entry.is_dsv};
+                    }
+                } else {
+                    const auto dit = g_view_resources.find(dptr);
+                    if (dit != g_view_resources.end()) dit->second.res = nullptr;
+                }
+                ++doff;
+                ++soff;
+            }
+        }
+        if (all_in_native_heaps) {
+            d->native->CopyDescriptors(nd, nd ? d_tr.data() : dh, ds, ns, ns ? s_tr.data() : sh, ss, tp);
+        }
+        return;
+    }
     d->native->CopyDescriptors(nd, nd ? d_tr.data() : dh, ds, ns, ns ? s_tr.data() : sh, ss, tp);
 }
 void WINAPI Dev_CopyDescriptorsSimple(XboxDevice* d, UINT n, std::uint64_t dh, std::uint64_t sh, D3D12_DESCRIPTOR_HEAP_TYPE tp) {
-    d->native->CopyDescriptorsSimple(n, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(TranslateDescCpuHandle(dh))},
-                                     D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(TranslateDescCpuHandle(sh))}, tp);
+    const std::uint64_t d_base = TranslateDescCpuHandle(dh);
+    const std::uint64_t s_base = TranslateDescCpuHandle(sh);
+    if (d_base == 0ULL || s_base == 0ULL || n == 0u) return;
+    if (tp == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || tp == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
+        const bool is_dsv = (tp == D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+        const UINT incr = (std::max)(1u, d->native->GetDescriptorHandleIncrementSize(tp));
+        bool both_in_native_heaps = false;
+        {
+            std::lock_guard<std::mutex> lock(g_view_res_mutex);
+            both_in_native_heaps = IsInXboxRtvDsvHeapRangeLocked(d_base) && IsInXboxRtvDsvHeapRangeLocked(s_base);
+            for (UINT i = 0; i < n; ++i) {
+                std::uint64_t sptr = s_base + static_cast<std::uint64_t>(i) * incr;
+                std::uint64_t dptr = d_base + static_cast<std::uint64_t>(i) * incr;
+                auto it = g_view_resources.find(sptr);
+                if (it == g_view_resources.end() && i > 0u && !both_in_native_heaps) {
+                    sptr = TranslateDescCpuHandle(sh + static_cast<std::uint64_t>(i) * 64ULL);
+                    dptr = TranslateDescCpuHandle(dh + static_cast<std::uint64_t>(i) * 64ULL);
+                    it = g_view_resources.find(sptr);
+                }
+                if (it != g_view_resources.end() && it->second.res && it->second.shadow_cpu_handle != 0ULL) {
+                    const ViewResEntry src_entry = it->second;
+                    const std::uint64_t d_sh = AcquireShadowViewSlotLocked(d->native, dptr, is_dsv);
+                    if (d_sh != 0ULL) {
+                        d->native->CopyDescriptorsSimple(1u, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(d_sh)},
+                                                         D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(src_entry.shadow_cpu_handle)}, tp);
+                        g_view_resources[dptr] = ViewResEntry{src_entry.res, d_sh, src_entry.is_dsv};
+                    }
+                } else {
+                    const auto dit = g_view_resources.find(dptr);
+                    if (dit != g_view_resources.end()) dit->second.res = nullptr;
+                }
+            }
+        }
+        if (both_in_native_heaps) {
+            d->native->CopyDescriptorsSimple(n, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(d_base)},
+                                             D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(s_base)}, tp);
+        }
+        return;
+    }
+    d->native->CopyDescriptorsSimple(n, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(d_base)},
+                                     D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(s_base)}, tp);
 }
 
 // Dual-ABI sret (+0xC8): unterstuetzt sowohl (sret_out, self) als auch (self, sret_out)
@@ -3165,15 +5609,46 @@ HRESULT WINAPI Dev_CreateCommittedResource(XboxDevice* d,
                                            void** ppv) {
     if (!d || !hp || !desc || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
-    const D3D12_RESOURCE_DESC clean = SanitizeResourceDesc(*desc);
-    const D3D12_CLEAR_VALUE* use_cv = (clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-        (clean.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))) ? cv : nullptr;
+    D3D12_RESOURCE_DESC clean = SanitizeResourceDesc(*desc);
+    UpgradeUnsupportedTextureFormat(d->native, clean);
+    D3D12_CLEAR_VALUE sanitized_cv{};
+    const D3D12_CLEAR_VALUE* use_cv = nullptr;
+    if (cv && clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        sanitized_cv = *cv;
+        if ((clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+            sanitized_cv.Format = ResolveCompatibleDsvFormat(clean.Format);
+            if (sanitized_cv.Format != DXGI_FORMAT_UNKNOWN) use_cv = &sanitized_cv;
+        } else if ((clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
+            sanitized_cv.Format = ResolveCompatibleRtvFormat(clean.Format, cv->Format);
+            if (sanitized_cv.Format != DXGI_FORMAT_UNKNOWN) use_cv = &sanitized_cv;
+        }
+    }
     const D3D12_HEAP_FLAGS clean_hf = static_cast<D3D12_HEAP_FLAGS>(static_cast<std::uint32_t>(hf) & 0x3FFu);
+    D3D12_RESOURCE_STATES norm_st = D3D12_RESOURCE_STATE_COMMON;
+    if (hp->Type == D3D12_HEAP_TYPE_UPLOAD) norm_st = D3D12_RESOURCE_STATE_GENERIC_READ;
+    else if (hp->Type == D3D12_HEAP_TYPE_READBACK) norm_st = D3D12_RESOURCE_STATE_COPY_DEST;
+    else if ((clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+             init_state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) {
+        norm_st = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    }
     ID3D12Resource* nat = nullptr;
-    const HRESULT hr = d->native->CreateCommittedResource(hp, clean_hf, &clean, init_state, use_cv,
-                                                          __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+    HRESULT hr = d->native->CreateCommittedResource(hp, clean_hf, &clean, norm_st, use_cv,
+                                                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+    if (FAILED(hr) && clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        clean.MipLevels = 1u;
+        clean.SampleDesc = {1u, 0u};
+        clean.Alignment = 0ULL;
+        hr = d->native->CreateCommittedResource(hp, clean_hf, &clean, norm_st, nullptr,
+                                                __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+        if (FAILED(hr)) {
+            clean.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            clean.Flags = static_cast<D3D12_RESOURCE_FLAGS>(clean.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+            hr = d->native->CreateCommittedResource(hp, clean_hf, &clean, norm_st, nullptr,
+                                                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+        }
+    }
     if (FAILED(hr)) return hr;
-    return WrapResource(nat, 0ULL, riid, ppv, hp->Type, init_state);
+    return WrapResource(nat, 0ULL, riid, ppv, hp->Type, norm_st);
 }
 
 HRESULT WINAPI Dev_CreateHeap(XboxDevice* d, const D3D12_HEAP_DESC* desc, REFIID riid, void** ppv) {
@@ -3186,12 +5661,19 @@ HRESULT WINAPI Dev_CreatePlacedResource(XboxDevice* d, ID3D12Heap* heap, UINT64 
     if (!d || !desc || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
     const D3D12_RESOURCE_DESC clean = SanitizeResourceDesc(*desc);
+    const D3D12_HEAP_TYPE htype = heap ? heap->GetDesc().Properties.Type : D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_STATES norm_st = D3D12_RESOURCE_STATE_COMMON;
+    if (htype == D3D12_HEAP_TYPE_UPLOAD) norm_st = D3D12_RESOURCE_STATE_GENERIC_READ;
+    else if (htype == D3D12_HEAP_TYPE_READBACK) norm_st = D3D12_RESOURCE_STATE_COPY_DEST;
+    else if ((clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+             st == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) {
+        norm_st = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    }
     ID3D12Resource* nat = nullptr;
-    const HRESULT hr = d->native->CreatePlacedResource(heap, offset, &clean, st, cv,
+    const HRESULT hr = d->native->CreatePlacedResource(heap, offset, &clean, norm_st, cv,
                                                        __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
     if (FAILED(hr)) return hr;
-    const D3D12_HEAP_TYPE htype = heap ? heap->GetDesc().Properties.Type : D3D12_HEAP_TYPE_DEFAULT;
-    return WrapResource(nat, 0ULL, riid, ppv, htype, st);
+    return WrapResource(nat, 0ULL, riid, ppv, htype, norm_st);
 }
 
 HRESULT WINAPI Dev_CreateReservedResource(XboxDevice* d, const D3D12_RESOURCE_DESC* desc,
@@ -3199,10 +5681,20 @@ HRESULT WINAPI Dev_CreateReservedResource(XboxDevice* d, const D3D12_RESOURCE_DE
     if (!d || !desc || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
     const D3D12_RESOURCE_DESC clean = SanitizeResourceDesc(*desc);
+    // Auf Xbox werden virtuelle Render-/Depth-Targets ueber XMemMapPhysicalPagesScatter statt Queue::UpdateTileMappings
+    // hinterlegt; fuer moderate RTV/DSV-Groessen direkt physischen DEFAULT-Speicher committen, um NULL-Tile-Faults zu vermeiden.
+    if ((clean.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0 &&
+        EstimateResourceAllocationBytes(clean) <= (256ULL << 20)) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        if (SUCCEEDED(Dev_CreateCommittedResource(d, &hp, D3D12_HEAP_FLAG_NONE, &clean, st, cv, riid, ppv)) && *ppv) {
+            return S_OK;
+        }
+    }
     ID3D12Resource* nat = nullptr;
-    const HRESULT hr = d->native->CreateReservedResource(&clean, st, cv, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+    const HRESULT hr = d->native->CreateReservedResource(&clean, D3D12_RESOURCE_STATE_COMMON, cv,
+                                                         __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
     if (FAILED(hr)) return hr;
-    return WrapResource(nat, 0ULL, riid, ppv, D3D12_HEAP_TYPE_DEFAULT, st);
+    return WrapResource(nat, 0ULL, riid, ppv, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
 }
 
 HRESULT WINAPI Dev_CreateSharedHandle(XboxDevice* d, ID3D12DeviceChild* o, const SECURITY_ATTRIBUTES* a, DWORD acc, LPCWSTR nm, HANDLE* h) {
@@ -3214,10 +5706,66 @@ HRESULT WINAPI Dev_OpenSharedHandle(XboxDevice* d, HANDLE h, REFIID riid, void**
 HRESULT WINAPI Dev_OpenSharedHandleByName(XboxDevice* d, LPCWSTR nm, DWORD acc, HANDLE* h) {
     return d->native->OpenSharedHandleByName(nm, acc, h);
 }
-HRESULT WINAPI Dev_MakeResident(XboxDevice* d, UINT n, ID3D12Pageable* const* objs) { return d->native->MakeResident(n, objs); }
-HRESULT WINAPI Dev_Evict(XboxDevice* d, UINT n, ID3D12Pageable* const* objs) { return d->native->Evict(n, objs); }
+ID3D12Pageable* UnwrapPageable(ID3D12Pageable* p) noexcept {
+    if (!p) return nullptr;
+    const void* const* vt = *reinterpret_cast<const void* const* const*>(p);
+    if (vt == kResourceVtable) return reinterpret_cast<XboxResource*>(p)->native;
+    if (vt == kDescHeapVtable) return reinterpret_cast<XboxDescriptorHeap*>(p)->native;
+    if (vt == kCmdAllocVtable) return reinterpret_cast<XboxCommandAllocator*>(p)->native;
+    if (vt == kFenceVtable) return reinterpret_cast<XboxFence*>(p)->native;
+    if (vt == kPsoVtable) return reinterpret_cast<XboxPipelineState*>(p)->native;
+    return p;
+}
+
+HRESULT WINAPI Dev_MakeResident(XboxDevice* d, UINT n, ID3D12Pageable* const* objs) {
+    if (!d || !d->native) return E_INVALIDARG;
+    if (n == 0u || !objs) return S_OK;
+    std::vector<ID3D12Pageable*> nat;
+    nat.reserve(n);
+    for (UINT i = 0; i < n; ++i) {
+        if (ID3D12Pageable* up = UnwrapPageable(objs[i])) nat.push_back(up);
+    }
+    return nat.empty() ? S_OK : d->native->MakeResident(static_cast<UINT>(nat.size()), nat.data());
+}
+HRESULT WINAPI Dev_Evict(XboxDevice* d, UINT n, ID3D12Pageable* const* objs) {
+    if (!d || !d->native) return E_INVALIDARG;
+    if (n == 0u || !objs) return S_OK;
+    static std::atomic<std::uint32_t> evict_logs{0};
+    if (evict_logs.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+        char line[96]{};
+        std::snprintf(line, sizeof(line), "Device::Evict n=%u first=%p", n, static_cast<const void*>(objs[0]));
+        XSX_LOG_INFO("d3d12_xs.dll", line);
+    }
+    if ((BisectFlags() & kBisectSkipEvict) != 0u) return S_OK;
+    std::vector<ID3D12Pageable*> nat;
+    nat.reserve(n);
+    for (UINT i = 0; i < n; ++i) {
+        if (ID3D12Pageable* up = UnwrapPageable(objs[i])) nat.push_back(up);
+    }
+    return nat.empty() ? S_OK : d->native->Evict(static_cast<UINT>(nat.size()), nat.data());
+}
 HRESULT WINAPI Dev_CreateFence(XboxDevice* d, UINT64 val, D3D12_FENCE_FLAGS fl, REFIID riid, void** ppv) {
-    return d->native->CreateFence(val, fl, riid, ppv);
+    if (!d || !d->native || !ppv) return E_INVALIDARG;
+    *ppv = nullptr;
+    const D3D12_FENCE_FLAGS clean_fl = static_cast<D3D12_FENCE_FLAGS>(static_cast<std::uint32_t>(fl) & 0xFu);
+    ID3D12Fence* nat = nullptr;
+    const HRESULT hr = d->native->CreateFence(val, clean_fl, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&nat));
+    if (FAILED(hr) || !nat) return hr;
+    auto* xf = new XboxFence();
+    XboxDevice::AddRef(d);
+    xf->owner = d;
+    xf->native = nat;
+    xf->max_signaled_val.store(val, std::memory_order_relaxed);
+    xf->cpu_completed_value = static_cast<LONGLONG>(val);
+    xf->sync_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (xf->sync_event) {
+        (void)RegisterWaitForSingleObject(&xf->wait_object, xf->sync_event,
+                                          &XboxFence::OnCompletionWaitCallback, xf,
+                                          INFINITE, WT_EXECUTEDEFAULT);
+    }
+    const HRESULT qhr = XboxFence::Qi(xf, riid, ppv);
+    XboxFence::Release(xf);
+    return qhr;
 }
 HRESULT WINAPI Dev_GetDeviceRemovedReason(XboxDevice* d) { return d->native->GetDeviceRemovedReason(); }
 void WINAPI Dev_GetCopyableFootprints(XboxDevice* d, const D3D12_RESOURCE_DESC* desc, UINT fs, UINT ns,
@@ -3325,6 +5873,11 @@ HRESULT WINAPI DevX_CreateCommandListX(XboxDevice* d, const D3D12XBOX_COMMAND_LI
                                                     __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&nat));
         dev4->Release();
         if (FAILED(hr) || !nat) return hr;
+        {
+            wchar_t clname[32]{};
+            swprintf_s(clname, L"GameCLX_T%u", static_cast<unsigned>(tp));
+            nat->SetName(clname);
+        }
         auto* xcl = new XboxCommandList();
         XboxDevice::AddRef(d);
         xcl->owner = d;
@@ -3523,6 +6076,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
 
         bool stream_valid = true;
         bool has_root_sig = false;
+        bool has_xbox_game_rs = false;
         bool has_mesh_stage = false;
         std::vector<std::uint8_t> stream_rts0;
         std::string stream_trace;
@@ -3550,6 +6104,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
             if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
                 auto* p_rs = *reinterpret_cast<ID3D12RootSignature* const*>(payload);
                 has_root_sig = (p_rs != nullptr);
+                has_xbox_game_rs = (p_rs != nullptr) && IsXboxGameRootSig(p_rs);
                 rs_payload_off = static_cast<std::size_t>(payload - stream_copy.data());
             }
             xsx::shader::ShaderStage stage = xsx::shader::ShaderStage::Unknown;
@@ -3620,6 +6175,12 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
                 stream_copy.resize(old_sz + sizeof(tok), 0u);
                 std::memcpy(stream_copy.data() + old_sz, &tok, sizeof(tok));
             }
+        }
+
+        if (stream_valid && has_xbox_game_rs) {
+            // Rekompilierter DXIL-Cache wurde erwärmt; Xbox-Fallback-RootSig nicht gegen D3D12Core validieren,
+            // um unpassende GPU-Root-Table-Zugriffe (0x887A0006) zu verhindern.
+            stream_valid = false;
         }
 
         ID3D12Device4* dev4 = nullptr;
@@ -3811,7 +6372,17 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
     *ppv = nullptr;
     d->placed_x_count.fetch_add(1, std::memory_order_relaxed);
 
-    const D3D12_RESOURCE_DESC clean = ResourceDescFromDesc1(*desc1);
+    D3D12_RESOURCE_DESC clean = ResourceDescFromDesc1(*desc1);
+    UpgradeUnsupportedTextureFormat(d->native, clean);
+    // Xbox Unified Memory erlaubt implizite RTV-Erzeugung auf Farbtexturen auch ohne explizites ALLOW_RENDER_TARGET
+    if (clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        (clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0 && clean.SampleDesc.Count == 1u) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{clean.Format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+        if (SUCCEEDED(d->native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) &&
+            (fs.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0) {
+            clean.Flags = static_cast<D3D12_RESOURCE_FLAGS>(clean.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        }
+    }
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     hp.CreationNodeMask = 1;
@@ -3829,12 +6400,50 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
         initial_layout == static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)) {
         init_st = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     }
-    const D3D12_CLEAR_VALUE* use_cv = (clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-        (clean.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))) ? cv : nullptr;
+    D3D12_CLEAR_VALUE sanitized_cv{};
+    const D3D12_CLEAR_VALUE* use_cv = nullptr;
+    if (cv && clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        sanitized_cv = *cv;
+        if ((clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+            sanitized_cv.Format = ResolveCompatibleDsvFormat(clean.Format);
+            if (sanitized_cv.Format != DXGI_FORMAT_UNKNOWN) use_cv = &sanitized_cv;
+        } else if ((clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
+            sanitized_cv.Format = ResolveCompatibleRtvFormat(clean.Format, cv->Format);
+            if (sanitized_cv.Format != DXGI_FORMAT_UNKNOWN) use_cv = &sanitized_cv;
+        }
+    }
 
     ID3D12Resource* nat = nullptr;
-    const HRESULT hr = d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &clean, init_st,
-                                                          use_cv, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+    HRESULT hr = d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &clean, init_st,
+                                                    use_cv, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+    if (FAILED(hr) && clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        static std::atomic<std::uint32_t> fail_logs{0};
+        if (fail_logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+            char m[256]{};
+            std::snprintf(m, sizeof(m),
+                          "CreatePlacedResourceX first try hr=0x%08lX dim=%u %llux%u d=%u mips=%u fmt=%u flags=0x%X "
+                          "layout=%u samples=%u align=0x%llX st=0x%X cv=%d",
+                          static_cast<unsigned long>(hr), static_cast<unsigned>(clean.Dimension),
+                          static_cast<unsigned long long>(clean.Width), clean.Height,
+                          static_cast<unsigned>(clean.DepthOrArraySize), static_cast<unsigned>(clean.MipLevels),
+                          static_cast<unsigned>(clean.Format), static_cast<unsigned>(clean.Flags),
+                          static_cast<unsigned>(clean.Layout), clean.SampleDesc.Count,
+                          static_cast<unsigned long long>(clean.Alignment), static_cast<unsigned>(init_st),
+                          use_cv ? 1 : 0);
+            XSX_LOG_WARN("d3d12_xs.dll", m);
+        }
+        clean.MipLevels = 1u;
+        clean.SampleDesc = {1u, 0u};
+        clean.Alignment = 0ULL;
+        hr = d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &clean, init_st,
+                                                nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+        if (FAILED(hr)) {
+            clean.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            clean.Flags = static_cast<D3D12_RESOURCE_FLAGS>(clean.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+            hr = d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &clean, D3D12_RESOURCE_STATE_COMMON,
+                                                    nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+        }
+    }
     static std::atomic<int> placed_log_cnt{0};
     if (placed_log_cnt.fetch_add(1, std::memory_order_relaxed) < 12) {
         char msg[192]{};
@@ -3870,13 +6479,13 @@ const void* const kQueueVtable[40] = {
     reinterpret_cast<const void*>(&XboxCommandQueue::SetMarker),            // +0x58
     reinterpret_cast<const void*>(&XboxCommandQueue::BeginEvent),           // +0x60
     reinterpret_cast<const void*>(&XboxCommandQueue::EndEvent),             // +0x68
-    reinterpret_cast<const void*>(&XboxCommandQueue::Signal),               // +0x70
-    reinterpret_cast<const void*>(&XboxCommandQueue::Wait),                 // +0x78
-    reinterpret_cast<const void*>(&XboxCommandQueue::GetTimestampFrequency),// +0x80
-    reinterpret_cast<const void*>(&XboxCommandQueue::GetClockCalibration),  // +0x88
+    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x70 (Xbox Queue Extension 0)
+    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x78 (Xbox Queue Extension 1)
+    reinterpret_cast<const void*>(&XboxCommandQueue::Signal),               // +0x80 (Xbox Slot 16 @ 0x142482605)
+    reinterpret_cast<const void*>(&XboxCommandQueue::Wait),                 // +0x88 (Xbox Slot 17)
     reinterpret_cast<const void*>(&XboxCommandQueue::GetTimestampFrequency),// +0x90 (Xbox Slot 18 @ 0x1424841A6)
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x98
-    reinterpret_cast<const void*>(&XboxCommandQueue::GetDesc),              // +0xA0 (sret)
+    reinterpret_cast<const void*>(&XboxCommandQueue::GetClockCalibration),  // +0x98 (Xbox Slot 19)
+    reinterpret_cast<const void*>(&XboxCommandQueue::GetDesc),              // +0xA0 (Xbox Slot 20, sret)
     reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0xA8
     reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0xB0
     reinterpret_cast<const void*>(&XboxCommandQueue::SuspendX),             // +0xB8
@@ -4205,8 +6814,15 @@ HRESULT CreateXboxDeviceObject(void* adapter,
 
     IDXGIFactory4* factory = nullptr;
     EnableDredIfRequested(h_d3d12);
+    ID3D12DeviceFactory* dev_factory = CreateDebugDeviceFactoryIfRequested(h_d3d12);
+    auto create_dev = [&](IUnknown* adp, ID3D12Device** out) -> HRESULT {
+        return dev_factory
+                   ? dev_factory->CreateDevice(adp, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(out))
+                   : fn_create_dev(adp, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(out));
+    };
     HRESULT hr = fn_create_dxgi(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory));
     if (FAILED(hr)) {
+        if (dev_factory) dev_factory->Release();
         XSX_LOG_ERROR("d3d12_xs.dll", "CreateDXGIFactory1(IDXGIFactory4) failed");
         return hr;
     }
@@ -4214,8 +6830,7 @@ HRESULT CreateXboxDeviceObject(void* adapter,
     ID3D12Device* nat_dev = nullptr;
     bool using_warp = false;
     if (adapter) {
-        hr = fn_create_dev(static_cast<IUnknown*>(adapter), D3D_FEATURE_LEVEL_12_0,
-                           __uuidof(ID3D12Device), reinterpret_cast<void**>(&nat_dev));
+        hr = create_dev(static_cast<IUnknown*>(adapter), &nat_dev);
     } else {
         IDXGIAdapter1* best_hw = nullptr;
         for (UINT idx = 0; factory->EnumAdapters1(idx, &best_hw) != DXGI_ERROR_NOT_FOUND; ++idx) {
@@ -4225,8 +6840,7 @@ HRESULT CreateXboxDeviceObject(void* adapter,
                 best_hw->Release();
                 continue;
             }
-            if (SUCCEEDED(fn_create_dev(best_hw, D3D_FEATURE_LEVEL_12_0,
-                                        __uuidof(ID3D12Device), reinterpret_cast<void**>(&nat_dev)))) {
+            if (SUCCEEDED(create_dev(best_hw, &nat_dev))) {
                 best_hw->Release();
                 break;
             }
@@ -4235,11 +6849,15 @@ HRESULT CreateXboxDeviceObject(void* adapter,
         if (!nat_dev) {
             IDXGIAdapter* warp = nullptr;
             if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) && warp) {
-                hr = fn_create_dev(warp, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&nat_dev));
+                hr = create_dev(warp, &nat_dev);
                 warp->Release();
                 using_warp = SUCCEEDED(hr) && nat_dev != nullptr;
             }
         }
+    }
+    if (dev_factory) {
+        dev_factory->Release();
+        dev_factory = nullptr;
     }
 
     if (!nat_dev) {

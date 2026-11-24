@@ -275,13 +275,28 @@ int wmain(int argc, wchar_t** argv) {
     if (positional.size() >= 2 && positional[0] == L"--inspect") {
         exit_code = RunInspect(std::filesystem::path(positional[1]));
     } else if (positional.size() >= 2 && positional[0] == L"--run-controlled") {
+        const std::filesystem::path target_exe(positional[1]);
+        if (log_file.empty()) {
+            wchar_t env_log[MAX_PATH * 4]{};
+            const DWORD env_n = GetEnvironmentVariableW(L"XSX_LOG_FILE", env_log, static_cast<DWORD>(std::size(env_log)));
+            if (env_n > 0u && env_n < std::size(env_log)) {
+                log_file = std::filesystem::path(std::wstring(env_log, env_n));
+                xsx::SetLogFilePath(log_file.wstring());
+            } else {
+                const auto self_dir = GetSelfDirectory();
+                if (_wcsicmp(target_exe.parent_path().c_str(), self_dir.c_str()) != 0) {
+                    log_file = self_dir.parent_path() / L"sandbox" / L"logs" / L"xsx_runtime.log";
+                    xsx::SetLogFilePath(log_file.wstring());
+                }
+            }
+        }
         std::uint32_t timeout_ms = 10000;
         for (std::size_t i = 2; i + 1 < positional.size(); ++i) {
             if (positional[i] == L"--timeout-ms") {
                 timeout_ms = static_cast<std::uint32_t>(std::wcstoul(positional[i + 1].data(), nullptr, 10));
             }
         }
-        exit_code = xsx::loader::RunControlled(std::filesystem::path(positional[1]), timeout_ms, log_file);
+        exit_code = xsx::loader::RunControlled(target_exe, timeout_ms, log_file);
     } else {
         std::wprintf(L"xsx_launcher (PKT-09)\n");
         std::wprintf(L"Usage:\n");

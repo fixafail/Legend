@@ -251,13 +251,31 @@ int main() {
         return 1;
     }
     HANDLE fev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(direct_q, 0x70)(direct_q, fence, 1ULL);
+    Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(direct_q, 0x80)(direct_q, fence, 1ULL);
     if (fence->GetCompletedValue() < 1ULL) {
         fence->SetEventOnCompletion(1ULL, fev);
         WaitForSingleObject(fev, 5000u);
     }
     CloseHandle(fev);
-    std::printf("[PASS] D3D12XS Scarlett ABI, PlacedResourceX, ExecuteCommandListsX & GPU Fence passed\n");
+    // PKT-12: XboxFence Slot +0x60 (GetCpuVirtualAddressX) Unified-Memory-Polling verifizieren
+    const volatile UINT64* fence_cpu_va = Slot<const volatile UINT64*(WINAPI*)(void*)>(fence, 0x60)(fence);
+    if (!Check(fence_cpu_va != nullptr && (reinterpret_cast<std::uintptr_t>(fence_cpu_va) % 64u) == 0u,
+               "XboxFence::GetCpuVirtualAddressX (+0x60) null or not 64-byte cacheline aligned")) {
+        return 1;
+    }
+    Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(direct_q, 0x80)(direct_q, fence, 7ULL);
+    for (int spin = 0; spin < 500 && *fence_cpu_va < 7ULL; ++spin) {
+        Sleep(5u);
+    }
+    if (!Check(*fence_cpu_va >= 7ULL && fence->GetCompletedValue() >= 7ULL,
+               "XboxFence (+0x60) cpu_completed_value did not advance after Queue::Signal (+0x80)")) {
+        return 1;
+    }
+    Slot<HRESULT(WINAPI*)(void*, UINT64)>(fence, 0x50)(fence, 9ULL);
+    if (!Check(*fence_cpu_va == 9ULL, "XboxFence::Signal (+0x50) did not immediately update *fence_cpu_va")) {
+        return 1;
+    }
+    std::printf("[PASS] D3D12XS Scarlett ABI, PlacedResourceX, ExecuteCommandListsX & XboxFence (+0x60/+0x80) passed\n");
 
     // 4. Hidden HWND SwapChain + Schedule/WaitFrameEventX + PresentX + QueryFrameStatisticsX
     HWND hwnd = CreateHiddenTestWindow(128, 128);
@@ -596,6 +614,16 @@ int main() {
         }
         void* heaps_arr[1] = {cbv_heap};
         Slot<void(WINAPI*)(void*, UINT, void* const*)>(cl2, 0x100)(cl2, 1u, heaps_arr);
+        // PKT-12: Xbox GDK Inline-CommandList-Zugriffe ([cl+0x18]==0, [cl+0x30]==0, Schreibzugriff auf +0x544/+0x554)
+        auto* cl2_bytes = static_cast<std::uint8_t*>(cl2);
+        if (!Check(*reinterpret_cast<const std::uint64_t*>(cl2_bytes + 0x18) == 0ULL &&
+                       *reinterpret_cast<const std::uint64_t*>(cl2_bytes + 0x30) == 0ULL,
+                   "XboxCommandList inline PM4 ring fields (+0x18/+0x30) must be 0 so RAGE uses virtual path")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        std::memset(cl2_bytes + 0x544, 0x5A, 32u); // darf s->native nicht korrumpieren!
+        Slot<void(WINAPI*)(void*, void*)>(cl2, 0x110)(cl2, nullptr); // SetGraphicsRootSignature(nullptr)
         volatile std::uint32_t bop_fence_word = 0u;
         Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint32_t, std::uint32_t, std::uint64_t)>(cl2, 0x238)(
             cl2, reinterpret_cast<std::uint64_t>(const_cast<std::uint32_t*>(&bop_fence_word)), 0xCAFE1234u, 0u, 0ULL);
@@ -670,6 +698,131 @@ int main() {
         Slot<ULONG(WINAPI*)(void*)>(cbv_heap, 0x10)(cbv_heap);
         Slot<ULONG(WINAPI*)(void*)>(pkt11_alloc, 0x10)(pkt11_alloc);
         std::printf("[PASS] PKT-11 CommandList (+0x100/+0x238), CBV VA translation, Shaderless PSO, CmdSig 105 & FrameEventX passed\n");
+    }
+
+    // 8. PKT-12: RTV/DSV Format-Casting (sRGB auf Placed B8G8R8A8_UNORM ohne explizites ALLOW_RENDER_TARGET),
+    // uninitialisierte RTV/DSV-Clear-Guards & Deferred-Resource-Retirement vor GPU-Execute
+    {
+        void* p12_alloc = nullptr;
+        void* p12_cl = nullptr;
+        void* p12_q = nullptr;
+        D3D12_COMMAND_QUEUE_DESC qd12{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(
+            dev, &qd12, xsx::d3d::kIidID3D12CommandQueue, &p12_q);
+        Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &p12_alloc);
+        xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC cld12{0u, 0u};
+        Slot<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
+            dev, &cld12, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &p12_cl);
+
+        D3D12_DESCRIPTOR_HEAP_DESC rhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        D3D12_DESCRIPTOR_HEAP_DESC dhd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        void* rheap = nullptr;
+        void* dheap = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+            dev, &rhd, xsx::d3d::kIidID3D12DescriptorHeap, &rheap);
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+            dev, &dhd, xsx::d3d::kIidID3D12DescriptorHeap, &dheap);
+        const std::uint64_t rbase = Slot<std::uint64_t(WINAPI*)(void*)>(rheap, 0x48)(rheap);
+        const std::uint64_t dbase = Slot<std::uint64_t(WINAPI*)(void*)>(dheap, 0x48)(dheap);
+        const UINT rinc = Slot<UINT(WINAPI*)(void*, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0x78)(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+
+        // Placed BGRA8 ohne ALLOW_RENDER_TARGET + sRGB-RTV-Cast + vorzeitiges Release vor ExecuteCommandListsX
+        D3D12_RESOURCE_DESC1 bgra{};
+        bgra.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        bgra.Width = 256u;
+        bgra.Height = 256u;
+        bgra.DepthOrArraySize = 1u;
+        bgra.MipLevels = 1u;
+        bgra.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        bgra.SampleDesc.Count = 1u;
+        void* bgra_tex = nullptr;
+        if (!Check(SUCCEEDED(fnCreatePlacedX(dev, 0x40200000ULL, &bgra, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &bgra_tex)) && bgra_tex != nullptr,
+                   "PKT-12 CreatePlacedResourceX(B8G8R8A8_UNORM) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        D3D12_RENDER_TARGET_VIEW_DESC srgb_rtv{};
+        srgb_rtv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        srgb_rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        Slot<void(WINAPI*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, std::uint64_t)>(dev, 0xA0)(
+            dev, bgra_tex, &srgb_rtv, rbase);
+
+        // Xbox Depth-Format (>115) mit ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
+        D3D12_RESOURCE_DESC1 xdepth = bgra;
+        xdepth.Format = static_cast<DXGI_FORMAT>(0x8Bu);
+        xdepth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        void* ds_tex = nullptr;
+        if (!Check(SUCCEEDED(fnCreatePlacedX(dev, 0x40300000ULL, &xdepth, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &ds_tex)) && ds_tex != nullptr,
+                   "PKT-12 CreatePlacedResourceX(Xbox Depth) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        Slot<void(WINAPI*)(void*, void*, const D3D12_DEPTH_STENCIL_VIEW_DESC*, std::uint64_t)>(dev, 0xA8)(
+            dev, ds_tex, nullptr, dbase);
+
+        Slot<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(p12_cl, 0x458)(p12_cl, p12_alloc, nullptr, 0u);
+        const FLOAT ccol[4] = {0.1f, 0.2f, 0.3f, 1.0f};
+        // Uninitialisierter RTV-Slot (rbase + rinc) darf keinen VA=0x0 GPU-Page-Fault ausloesen
+        Slot<void(WINAPI*)(void*, std::uint64_t, const FLOAT*, UINT, const D3D12_RECT*)>(p12_cl, 0x1A0)(
+            p12_cl, rbase + rinc, ccol, 0u, nullptr);
+        // Gueltiger gecasteter RTV + Xbox-DSV Clear
+        Slot<void(WINAPI*)(void*, std::uint64_t, const FLOAT*, UINT, const D3D12_RECT*)>(p12_cl, 0x1A0)(
+            p12_cl, rbase, ccol, 0u, nullptr);
+        Slot<void(WINAPI*)(void*, std::uint64_t, D3D12_CLEAR_FLAGS, FLOAT, UINT8, UINT, const D3D12_RECT*)>(p12_cl, 0x198)(
+            p12_cl, dbase, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0u, 0u, nullptr);
+        // Ressourcen vor ExecuteCommandListsX auf CPU freigeben (Unified-Memory-Verhalten)
+        Slot<ULONG(WINAPI*)(void*)>(bgra_tex, 0x10)(bgra_tex);
+        Slot<ULONG(WINAPI*)(void*)>(ds_tex, 0x10)(ds_tex);
+        Slot<HRESULT(WINAPI*)(void*)>(p12_cl, 0x48)(p12_cl);
+        Slot<HRESULT(WINAPI*)(void*, UINT, void* const*, std::uint64_t, UINT)>(p12_q, 0x118)(p12_q, 1u, &p12_cl, 1ULL, 0u);
+
+        ID3D12Fence* p12_fence = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+            dev, 0ULL, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&p12_fence));
+        const volatile UINT64* p12_va = Slot<const volatile UINT64*(WINAPI*)(void*)>(p12_fence, 0x60)(p12_fence);
+        Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(p12_q, 0x80)(p12_q, p12_fence, 1ULL);
+        for (int sp = 0; sp < 500 && *p12_va < 1ULL; ++sp) Sleep(5u);
+
+        // Unified-Memory Map/Unmap auf DEFAULT-TEXTURE2D (z. B. Scaleform GFx 256x1 RGBA32F GradientImage)
+        D3D12_RESOURCE_DESC1 grad_desc{};
+        grad_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        grad_desc.Width = 256u;
+        grad_desc.Height = 1u;
+        grad_desc.DepthOrArraySize = 1u;
+        grad_desc.MipLevels = 1u;
+        grad_desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        grad_desc.SampleDesc.Count = 1u;
+        void* grad_tex = nullptr;
+        if (!Check(SUCCEEDED(fnCreatePlacedX(dev, 0x40400000ULL, &grad_desc, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &grad_tex)) && grad_tex != nullptr,
+                   "PKT-12 CreatePlacedResourceX(256x1 RGBA32F) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        void* grad_mapped = nullptr;
+        D3D12_RANGE read_r{0u, 4096u};
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(grad_tex, 0x40)(
+                       grad_tex, 0u, &read_r, &grad_mapped)) && grad_mapped != nullptr,
+                   "PKT-12 XboxResource::Map (+0x40) on DEFAULT TEXTURE2D failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        std::memset(grad_mapped, 0x3F, 4096u);
+        Slot<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(grad_tex, 0x48)(grad_tex, 0u, &read_r);
+        Slot<ULONG(WINAPI*)(void*)>(grad_tex, 0x10)(grad_tex);
+
+        const HRESULT rem_hr = Slot<HRESULT(WINAPI*)(void*)>(dev, 0x128)(dev);
+        p12_fence->Release();
+        Slot<ULONG(WINAPI*)(void*)>(dheap, 0x10)(dheap);
+        Slot<ULONG(WINAPI*)(void*)>(rheap, 0x10)(rheap);
+        Slot<ULONG(WINAPI*)(void*)>(p12_cl, 0x10)(p12_cl);
+        Slot<ULONG(WINAPI*)(void*)>(p12_alloc, 0x10)(p12_alloc);
+        Slot<ULONG(WINAPI*)(void*)>(p12_q, 0x10)(p12_q);
+        if (!Check(SUCCEEDED(rem_hr), "PKT-12 RTV/DSV clear + deferred retirement triggered device removal")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        std::printf("[PASS] PKT-12 RTV/DSV casting, uninitialized clear guard & deferred resource retirement passed\n");
     }
 
     Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);

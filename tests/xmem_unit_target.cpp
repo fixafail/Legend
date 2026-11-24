@@ -210,11 +210,16 @@ int main() {
         void* exec_page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
         ok &= AssertTrue(exec_page != nullptr, "VirtualAlloc(PAGE_EXECUTE_READWRITE) for CPU-Compat test failed");
         if (exec_page) {
-            // mov rax, rcx (48 89 C8); clzero (0F 01 FC); clwb [rcx+10h] (66 0F AE 71 10); ret (C3)
+            // mov rax, rcx (48 89 C8); clzero (0F 01 FC); clwb [rcx+10h] (66 0F AE 71 10);
+            // xor ecx, ecx (31 C9); xor edx, edx (31 D2); monitorx (0F 01 FA); mwaitx (0F 01 FB); ret (C3)
             static constexpr unsigned char kStub[] = {
                 0x48u, 0x89u, 0xC8u,
                 0x0Fu, 0x01u, 0xFCu,
                 0x66u, 0x0Fu, 0xAEu, 0x71u, 0x10u,
+                0x31u, 0xC9u,
+                0x31u, 0xD2u,
+                0x0Fu, 0x01u, 0xFAu,
+                0x0Fu, 0x01u, 0xFBu,
                 0xC3u
             };
             std::memcpy(exec_page, kStub, sizeof(kStub));
@@ -233,11 +238,33 @@ int main() {
                 if (cache_buf[128u + i] != 0xABu) post_untouched = false;
             }
             ok &= AssertTrue(pre_untouched && line_zeroed && post_untouched,
-                             "CLZERO/CLWB VEH emulation failed 64-byte cacheline boundary semantics");
+                             "CLZERO/CLWB/MONITORX/MWAITX VEH emulation failed 64-byte cacheline semantics");
             VirtualFree(exec_page, 0, MEM_RELEASE);
         }
     }
 
-    std::printf("[PASS] xsx_xmem_test_target completed all PKT-02 + PKT-10 + PKT-11 assertions\n");
+    // 12. Regression: Scatter-Mapping des LETZTEN 64-KiB-Slots eines groesseren Placeholders.
+    // VirtualQuery meldet dort BaseAddress==slot und RegionSize==64 KiB, obwohl der Slot noch nicht
+    // abgespalten ist; MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) scheiterte dann mit ERROR_INVALID_ADDRESS.
+    {
+        void* tail_ap = XMemVirtualAlloc(nullptr, 4 * xsx::mem::kPageSize64K, 0x20402000u, 0x21u, 0x2004u);
+        ok &= AssertTrue(tail_ap != nullptr, "Tail-slot placeholder reserve failed");
+        auto* tail_b = static_cast<unsigned char*>(tail_ap);
+        std::uintptr_t tail_pfn[1]{};
+        std::uintptr_t tail_cnt = 1;
+        ok &= AssertTrue(XMemAllocatePhysicalPages(0x280u, &tail_cnt, tail_pfn) == TRUE && tail_cnt == 1,
+                         "Tail-slot XMemAllocatePhysicalPages failed");
+        void* tail_slot[1] = {tail_b + 3 * xsx::mem::kPageSize64K};
+        ok &= AssertTrue(XMemMapPhysicalPagesScatter(tail_slot, 1, tail_pfn) == TRUE,
+                         "Scatter mapping of trailing placeholder slot failed");
+        if (ok) {
+            static_cast<volatile unsigned char*>(tail_slot[0])[7] = 0x3Cu;
+        }
+        ok &= AssertTrue(XMemMapPhysicalPagesScatter(tail_slot, 1, nullptr) == TRUE, "Tail-slot unmap failed");
+        ok &= AssertTrue(VirtualFree(tail_ap, 0, MEM_RELEASE) == TRUE, "VirtualFree tail_ap failed");
+        ok &= AssertTrue(XMemFreePhysicalPages(1, tail_pfn) == TRUE, "Tail-slot FreePhysicalPages failed");
+    }
+
+    std::printf("[PASS] xsx_xmem_test_target completed all PKT-02 + PKT-10 + PKT-11 + PKT-12 assertions\n");
     return ok ? 0 : 1;
 }

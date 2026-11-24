@@ -16,7 +16,7 @@ namespace xsx::audio {
 
 namespace {
 
-constexpr std::size_t kApuArenaSize = 64ULL * 1024ULL * 1024ULL;
+constexpr std::size_t kApuArenaSize = 512ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kApuStartOffset = 0x1000ULL;
 constexpr std::size_t kRingSlots = 8u;
 constexpr std::size_t kRingMaxSamples = 4096u * 2u; // 4096 Stereo-Frames @ 48 kHz
@@ -82,8 +82,23 @@ bool IsPowerOfTwo(std::uint32_t v) noexcept {
 
 void EnsureApuArenaLocked(AudioState& s) noexcept {
     if (s.apu_base) return;
-    s.apu_base = static_cast<std::uint8_t*>(
-        VirtualAlloc(nullptr, kApuArenaSize, MEM_RESERVE, PAGE_READWRITE));
+    // Auf Xbox Series X liegt der APU-Heap im unteren < 4-GiB-Adressraum, sodass 32-Bit-APU_ADDRESS
+    // und 64-Bit-CPU-Zeiger identisch sind (game_scarlett_master.exe zero-extended APU_ADDRESS direkt).
+    for (std::uintptr_t hint = 0x20000000ULL; hint <= 0xB0000000ULL && !s.apu_base; hint += 0x08000000ULL) {
+        void* cand = VirtualAlloc(reinterpret_cast<void*>(hint), kApuArenaSize, MEM_RESERVE, PAGE_READWRITE);
+        if (cand) {
+            const auto caddr = reinterpret_cast<std::uintptr_t>(cand);
+            if (caddr + kApuArenaSize <= 0xFFFFFFFFULL) {
+                s.apu_base = static_cast<std::uint8_t*>(cand);
+                break;
+            }
+            VirtualFree(cand, 0, MEM_RELEASE);
+        }
+    }
+    if (!s.apu_base) {
+        s.apu_base = static_cast<std::uint8_t*>(
+            VirtualAlloc(nullptr, kApuArenaSize, MEM_RESERVE, PAGE_READWRITE));
+    }
     if (s.apu_base) {
         s.apu_blocks.clear();
         s.apu_blocks.push_back(ApuBlock{kApuStartOffset, kApuArenaSize - kApuStartOffset, false});
@@ -328,6 +343,9 @@ std::uint32_t ApuHeapMapTo32(const void* virtual_addr) noexcept {
         const auto base = reinterpret_cast<std::uintptr_t>(s.apu_base);
         const auto addr = reinterpret_cast<std::uintptr_t>(virtual_addr);
         if (addr >= base && addr < base + kApuArenaSize) {
+            if (base + kApuArenaSize <= 0xFFFFFFFFULL) {
+                return static_cast<std::uint32_t>(addr);
+            }
             return static_cast<std::uint32_t>(addr - base);
         }
     }
@@ -338,8 +356,16 @@ void* ApuHeapMapTo64(std::uint32_t apu_addr) noexcept {
     if (apu_addr == 0u) return nullptr;
     auto& s = GetState();
     std::lock_guard<std::mutex> lock(s.apu_mutex);
-    if (s.apu_base && apu_addr < kApuArenaSize) {
-        return s.apu_base + apu_addr;
+    if (s.apu_base) {
+        const auto base = reinterpret_cast<std::uintptr_t>(s.apu_base);
+        if (base + kApuArenaSize <= 0xFFFFFFFFULL &&
+            static_cast<std::uintptr_t>(apu_addr) >= base &&
+            static_cast<std::uintptr_t>(apu_addr) < base + kApuArenaSize) {
+            return reinterpret_cast<void*>(static_cast<std::uintptr_t>(apu_addr));
+        }
+        if (apu_addr < kApuArenaSize) {
+            return s.apu_base + apu_addr;
+        }
     }
     return reinterpret_cast<void*>(static_cast<std::uintptr_t>(apu_addr));
 }

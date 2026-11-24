@@ -120,6 +120,10 @@ void EnsureDirectoryTree(const std::wstring& dir_path) noexcept {
     std::filesystem::create_directories(std::filesystem::path(dir_path), ec);
 }
 
+bool PathExistsRaw(const std::wstring& path) noexcept {
+    return ::GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
 bool FileExistsRaw(const std::wstring& path) noexcept {
     const DWORD attr = ::GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0u;
@@ -185,33 +189,45 @@ std::wstring ResolveVfsPathWithInfo(std::wstring_view raw_path,
     const std::wstring dumps_root = JoinSubpath(sand_dir, L"dumps");
 
     std::wstring_view rel;
+    const wchar_t prot_drv = (prot_dir.size() >= 2u && prot_dir[1] == L':')
+                                 ? static_cast<wchar_t>(std::towlower(prot_dir[0]))
+                                 : L'\0';
+    const wchar_t sand_drv = (sand_dir.size() >= 2u && sand_dir[1] == L':')
+                                 ? static_cast<wchar_t>(std::towlower(sand_dir[0]))
+                                 : L'\0';
+    const auto is_host_drive = [&](std::wstring_view pfx) noexcept {
+        return pfx.size() == 2u && pfx[1] == L':' && (pfx[0] == prot_drv || pfx[0] == sand_drv);
+    };
 
     // 1. D:\LocalDumps -> <sandbox>\dumps
-    if (TryStripSchemeOrDrive(clean_lower, clean, L"d:\\localdumps", rel)) {
+    if (TryStripSchemeOrDrive(clean_lower, clean, L"d:\\localdumps", rel) ||
+        TryStripSchemeOrDrive(clean_lower, clean, L"d:localdumps", rel)) {
         GetCounters().console_drive_mappings.fetch_add(1, std::memory_order_relaxed);
         const std::wstring dst = JoinSubpath(dumps_root, rel);
         if (for_write) EnsureParentDirectories(dst);
         return dst;
     }
 
-    // 2. Temp / Scratch Laufwerke (T:\, S:\, Z:\, scratch:\)
-    if (TryStripSchemeOrDrive(clean_lower, clean, L"t:\\", rel) ||
-        TryStripSchemeOrDrive(clean_lower, clean, L"s:\\", rel) ||
-        TryStripSchemeOrDrive(clean_lower, clean, L"z:\\", rel) ||
-        TryStripSchemeOrDrive(clean_lower, clean, L"scratch:\\", rel) ||
-        TryStripSchemeOrDrive(clean_lower, clean, L"t:", rel)) {
-        GetCounters().console_drive_mappings.fetch_add(1, std::memory_order_relaxed);
-        const std::wstring dst = JoinSubpath(temp_root, rel);
-        if (for_write) EnsureParentDirectories(dst);
-        return dst;
+    // 2. Temp / Scratch / Cache / Save Laufwerke & RAGE-Schemata -> <sandbox>\temp
+    const wchar_t* const kTempPrefixes[] = {
+        L"scratch:", L"shadercache:", L"cache:", L"save:", L"temp:", L"user:", L"t:", L"s:", L"z:"
+    };
+    for (const wchar_t* pfx : kTempPrefixes) {
+        if (!is_host_drive(pfx) && TryStripSchemeOrDrive(clean_lower, clean, pfx, rel)) {
+            GetCounters().console_drive_mappings.fetch_add(1, std::memory_order_relaxed);
+            const std::wstring dst = JoinSubpath(temp_root, rel);
+            if (for_write) EnsureParentDirectories(dst);
+            return dst;
+        }
     }
 
-    // 3. Virtuelle Spiel-/Content-Laufwerke (G:\, D:\, game:\, title:\, xg:\, common:\, update:\)
+    // 3. Virtuelle Spiel-/Archiv-Laufwerke & RAGE-Schemata -> <protected_dir> (Read-Only) / <sandbox>\overlay (CoW)
     const wchar_t* const kGamePrefixes[] = {
-        L"g:\\", L"d:\\", L"game:\\", L"title:\\", L"xg:\\", L"common:\\", L"update:\\", L"g:", L"d:"
+        L"game:", L"title:", L"update:", L"common:", L"platform:", L"pack:",
+        L"dlc:", L"assets:", L"audio:", L"movies:", L"xg:", L"g:", L"d:"
     };
     for (const wchar_t* pfx : kGamePrefixes) {
-        if (TryStripSchemeOrDrive(clean_lower, clean, pfx, rel)) {
+        if (!is_host_drive(pfx) && TryStripSchemeOrDrive(clean_lower, clean, pfx, rel)) {
             GetCounters().console_drive_mappings.fetch_add(1, std::memory_order_relaxed);
             is_inside_protected_out = true;
             protected_counterpart_out = JoinSubpath(prot_dir, rel);
@@ -222,7 +238,7 @@ std::wstring ResolveVfsPathWithInfo(std::wstring_view raw_path,
                 return ov;
             }
             GetCounters().read_lookups.fetch_add(1, std::memory_order_relaxed);
-            if (FileExistsRaw(ov)) return ov;
+            if (!rel.empty() && PathExistsRaw(ov)) return ov;
             return protected_counterpart_out;
         }
     }
@@ -257,7 +273,7 @@ std::wstring ResolveVfsPathWithInfo(std::wstring_view raw_path,
             return ov;
         }
         GetCounters().read_lookups.fetch_add(1, std::memory_order_relaxed);
-        if (FileExistsRaw(ov)) return ov;
+        if (!rel_from_prot.empty() && PathExistsRaw(ov)) return ov;
         return full_path;
     }
 
@@ -397,12 +413,40 @@ HANDLE WINAPI Hook_CreateFileA(LPCSTR lpFileName,
                             dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 }
 
+HANDLE WINAPI Hook_CreateFile2(LPCWSTR lpFileName,
+                               DWORD dwDesiredAccess,
+                               DWORD dwShareMode,
+                               DWORD dwCreationDisposition,
+                               LPCREATEFILE2_EXTENDED_PARAMETERS pCreateExParams) {
+    if (!lpFileName) {
+        return ::CreateFile2(lpFileName, dwDesiredAccess, dwShareMode, dwCreationDisposition, pCreateExParams);
+    }
+    const bool wants_write =
+        (dwDesiredAccess & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA |
+                            FILE_WRITE_ATTRIBUTES | DELETE)) != 0u ||
+        (dwCreationDisposition != OPEN_EXISTING);
+
+    bool in_prot = false;
+    std::wstring prot_src;
+    const std::wstring mapped = ResolveVfsPathWithInfo(lpFileName, wants_write, in_prot, prot_src);
+    if (wants_write && in_prot) {
+        CopyProtectedToOverlayIfNeeded(prot_src, mapped, dwCreationDisposition);
+    }
+    return ::CreateFile2(mapped.c_str(), dwDesiredAccess, dwShareMode, dwCreationDisposition, pCreateExParams);
+}
+
 DWORD WINAPI Hook_GetFileAttributesW(LPCWSTR lpFileName) {
     if (!lpFileName) return INVALID_FILE_ATTRIBUTES;
     bool in_prot = false;
     std::wstring prot_src;
     const std::wstring mapped = ResolveVfsPathWithInfo(lpFileName, false, in_prot, prot_src);
     return ::GetFileAttributesW(mapped.c_str());
+}
+
+DWORD WINAPI Hook_GetFileAttributesA(LPCSTR lpFileName) {
+    if (!lpFileName) return INVALID_FILE_ATTRIBUTES;
+    const std::wstring wpath = Utf8OrAnsiToWide(lpFileName);
+    return Hook_GetFileAttributesW(wpath.c_str());
 }
 
 BOOL WINAPI Hook_GetFileAttributesExW(LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation) {
@@ -413,12 +457,52 @@ BOOL WINAPI Hook_GetFileAttributesExW(LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS
     return ::GetFileAttributesExW(mapped.c_str(), fInfoLevelId, lpFileInformation);
 }
 
+BOOL WINAPI Hook_GetFileAttributesExA(LPCSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation) {
+    if (!lpFileName) return FALSE;
+    const std::wstring wpath = Utf8OrAnsiToWide(lpFileName);
+    return Hook_GetFileAttributesExW(wpath.c_str(), fInfoLevelId, lpFileInformation);
+}
+
 HANDLE WINAPI Hook_FindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFindFileData) {
     if (!lpFileName) return INVALID_HANDLE_VALUE;
     bool in_prot = false;
     std::wstring prot_src;
     const std::wstring mapped = ResolveVfsPathWithInfo(lpFileName, false, in_prot, prot_src);
     return ::FindFirstFileW(mapped.c_str(), lpFindFileData);
+}
+
+HANDLE WINAPI Hook_FindFirstFileExW(LPCWSTR lpFileName,
+                                    FINDEX_INFO_LEVELS fInfoLevelId,
+                                    LPVOID lpFindFileData,
+                                    FINDEX_SEARCH_OPS fSearchOp,
+                                    LPVOID lpSearchFilter,
+                                    DWORD dwAdditionalFlags) {
+    if (!lpFileName) return INVALID_HANDLE_VALUE;
+    bool in_prot = false;
+    std::wstring prot_src;
+    const std::wstring mapped = ResolveVfsPathWithInfo(lpFileName, false, in_prot, prot_src);
+    return ::FindFirstFileExW(mapped.c_str(), fInfoLevelId, lpFindFileData, fSearchOp, lpSearchFilter, dwAdditionalFlags);
+}
+
+HANDLE WINAPI Hook_FindFirstFileA(LPCSTR lpFileName, LPWIN32_FIND_DATAA lpFindFileData) {
+    if (!lpFileName) return INVALID_HANDLE_VALUE;
+    const std::wstring wpath = Utf8OrAnsiToWide(lpFileName);
+    bool in_prot = false;
+    std::wstring prot_src;
+    const std::wstring mapped = ResolveVfsPathWithInfo(wpath, false, in_prot, prot_src);
+    const int n = WideCharToMultiByte(CP_ACP, 0, mapped.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return ::FindFirstFileA(lpFileName, lpFindFileData);
+    std::string amapped(static_cast<std::size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_ACP, 0, mapped.c_str(), -1, amapped.data(), n, nullptr, nullptr);
+    return ::FindFirstFileA(amapped.c_str(), lpFindFileData);
+}
+
+DWORD WINAPI Hook_GetFullPathNameW(LPCWSTR lpFileName, DWORD nBufferLength, LPWSTR lpBuffer, LPWSTR* lpFilePart) {
+    if (!lpFileName) return ::GetFullPathNameW(lpFileName, nBufferLength, lpBuffer, lpFilePart);
+    bool in_prot = false;
+    std::wstring prot_src;
+    const std::wstring mapped = ResolveVfsPathWithInfo(lpFileName, false, in_prot, prot_src);
+    return ::GetFullPathNameW(mapped.c_str(), nBufferLength, lpBuffer, lpFilePart);
 }
 
 BOOL WINAPI Hook_CreateDirectoryW(LPCWSTR lpPathName, LPSECURITY_ATTRIBUTES lpSecurityAttributes) {
@@ -537,9 +621,15 @@ const void* LookupVfsHook(const char* name) noexcept {
     static const IatHookEntry kIatHooks[] = {
         {"createfilew",         reinterpret_cast<const void*>(&Hook_CreateFileW)},
         {"createfilea",         reinterpret_cast<const void*>(&Hook_CreateFileA)},
+        {"createfile2",         reinterpret_cast<const void*>(&Hook_CreateFile2)},
         {"getfileattributesw",  reinterpret_cast<const void*>(&Hook_GetFileAttributesW)},
+        {"getfileattributesa",  reinterpret_cast<const void*>(&Hook_GetFileAttributesA)},
         {"getfileattributesexw",reinterpret_cast<const void*>(&Hook_GetFileAttributesExW)},
+        {"getfileattributesexa",reinterpret_cast<const void*>(&Hook_GetFileAttributesExA)},
         {"findfirstfilew",      reinterpret_cast<const void*>(&Hook_FindFirstFileW)},
+        {"findfirstfileexw",    reinterpret_cast<const void*>(&Hook_FindFirstFileExW)},
+        {"findfirstfilea",      reinterpret_cast<const void*>(&Hook_FindFirstFileA)},
+        {"getfullpathnamew",    reinterpret_cast<const void*>(&Hook_GetFullPathNameW)},
         {"createdirectoryw",    reinterpret_cast<const void*>(&Hook_CreateDirectoryW)},
         {"removedirectoryw",    reinterpret_cast<const void*>(&Hook_RemoveDirectoryW)},
         {"deletefilew",         reinterpret_cast<const void*>(&Hook_DeleteFileW)},
