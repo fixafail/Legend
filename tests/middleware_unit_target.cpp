@@ -438,8 +438,8 @@ int main() {
     using VrsRateFn = void(WINAPI*)(void*, D3D12_SHADING_RATE, const D3D12_SHADING_RATE_COMBINER*);
     using VrsImgFn = void(WINAPI*)(void*, void*);
     using MeshFn = void(WINAPI*)(void*, UINT, UINT, UINT);
-    VtblCall<VrsRateFn>(cl_raw, 0x268)(cl_raw, D3D12_SHADING_RATE_2X2, nullptr);
-    VtblCall<VrsImgFn>(cl_raw, 0x270)(cl_raw, nullptr);
+    VtblCall<VrsRateFn>(cl_raw, 0x2E8)(cl_raw, D3D12_SHADING_RATE_2X2, nullptr);
+    VtblCall<VrsImgFn>(cl_raw, 0x2F0)(cl_raw, nullptr);
 
     // Sampler Feedback UAV erzeugen
     D3D12_DESCRIPTOR_HEAP_DESC uav_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -520,9 +520,9 @@ int main() {
         const auto rtv_cpu = mesh_rtv_heap->GetCPUDescriptorHandleForHeapStart();
         nat_cl->OMSetRenderTargets(1, &rtv_cpu, FALSE, nullptr);
         VtblCall<void(WINAPI*)(void*, void*)>(cl_raw, 0xC8)(cl_raw, mesh_pso);
-        VtblCall<MeshFn>(cl_raw, 0x278)(cl_raw, 1u, 1u, 1u);
+        VtblCall<MeshFn>(cl_raw, 0x2F8)(cl_raw, 1u, 1u, 1u);
     } else {
-        VtblCall<MeshFn>(cl_raw, 0x278)(cl_raw, 1u, 1u, 1u);
+        VtblCall<MeshFn>(cl_raw, 0x2F8)(cl_raw, 1u, 1u, 1u);
     }
 
     if (!ExecAndWait(nat_dev, q_raw, cl_raw)) {

@@ -122,6 +122,7 @@ std::string FormatSoppMnemonic(std::uint32_t op) {
         case 7: return "s_cbranch_vccnz";
         case 8: return "s_cbranch_execz";
         case 9: return "s_cbranch_execnz";
+        case 10: return "s_barrier";
         case 12: return "s_waitcnt";
         case 32: return "s_clause";
         default: {
@@ -136,6 +137,7 @@ std::string FormatVop1Mnemonic(std::uint32_t op) {
     switch (op) {
         case 0: return "v_nop";
         case 1: return "v_mov_b32";
+        case 2: return "v_readfirstlane_b32";
         case 4: return "v_cvt_f32_i32";
         case 5: return "v_cvt_f32_u32";
         case 6: return "v_cvt_u32_f32";
@@ -188,6 +190,7 @@ std::string FormatVop2Mnemonic(std::uint32_t op) {
 }
 
 std::string FormatVop3Mnemonic(std::uint32_t op) {
+    if (op < 256u) return "v_cmp_vop3_" + std::to_string(op);
     if (op >= 256u && op < 320u) return FormatVop2Mnemonic(op - 256u);
     if (op >= 320u && op < 448u) return FormatVop1Mnemonic(op - 320u);
     switch (op) {
@@ -197,9 +200,59 @@ std::string FormatVop3Mnemonic(std::uint32_t op) {
         case 331: return "v_fma_f32";
         case 346: return "v_lshl_add_u32";
         case 365: return "v_add3_u32";
+        case 767: return "v_mbcnt_lo_u32_b32";
+        case 768: return "v_mbcnt_hi_u32_b32";
         default: {
             char buf[32]{};
             std::snprintf(buf, sizeof(buf), "v_vop3_%u", op);
+            return buf;
+        }
+    }
+}
+
+std::string FormatVop3pMnemonic(std::uint32_t op) {
+    switch (op) {
+        case 2: return "v_dot2_f32_f16";
+        case 16: return "v_pk_fma_f16";
+        case 17: return "v_pk_mul_f16";
+        case 18: return "v_pk_add_f16";
+        case 19: return "v_pk_max_f16";
+        case 20: return "v_pk_min_f16";
+        case 38: return "v_dot2_f32_f16";
+        default: {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "v_vop3p_%u", op);
+            return buf;
+        }
+    }
+}
+
+std::string FormatMimgMnemonic(std::uint32_t op) {
+    switch (op) {
+        case 0: return "image_load";
+        case 1: return "image_load_mip";
+        case 8: return "image_store";
+        case 23: return "image_get_resinfo";
+        case 32: return "image_sample";
+        case 34: return "image_sample_l";
+        case 37: return "image_sample_lz";
+        default: {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "image_op_%u", op);
+            return buf;
+        }
+    }
+}
+
+std::string FormatDsMnemonic(std::uint32_t op) {
+    switch (op) {
+        case 13: return "ds_write_b32";
+        case 54: return "ds_read_b32";
+        case 77: return "ds_write_b64";
+        case 118: return "ds_read_b64";
+        default: {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "ds_op_%u", op);
             return buf;
         }
     }
@@ -292,7 +345,7 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
 
         // Bit 31 == 0 enthaelt VOP1 (Top7 0x3F), VOPC (Top7 0x3E), sonst VOP2.
         if ((w0 >> 25) == 0x3Fu) {
-            // VOP1: [0111111 | vdst(8) | op(8) | src0(9)]
+            // VOP1: [0111111 | vdst(8) | op(8) | src0(9)] (bei op==2 v_readfirstlane_b32 ist dst SGPR)
             ins.encoding = InstEncoding::Vop1;
             ins.opcode = (w0 >> 9) & 0xFFu;
             ins.mnemonic = FormatVop1Mnemonic(ins.opcode);
@@ -301,7 +354,8 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
             const bool has_lit = SrcUsesLiteral(s0);
             ins.word_count = has_lit ? 2u : 1u;
             if (has_lit) ins.raw_words[1] = w1;
-            ins.dst = {OperandKind::Vgpr, static_cast<std::int32_t>(vdst), 0u, false, false};
+            ins.dst = {(ins.opcode == 2u) ? OperandKind::Sgpr : OperandKind::Vgpr,
+                       static_cast<std::int32_t>(vdst), 0u, false, false};
             ins.src0 = DecodeSrc9(s0, w1);
         } else if ((w0 >> 25) == 0x3Eu) {
             // VOPC: [0111110 | op(8) | vsrc1(8) | src0(9)]
@@ -394,6 +448,31 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
             ins.dst = DecodeSrc8(sd, 0u);
             ins.src0 = DecodeSrc8(s0, w1);
             ins.src1 = DecodeSrc8(s1, w1);
+        } else if ((w0 >> 23) == 0x198u) {
+            // VOP3P (64-bit gfx10): [110011000 | op(7) | clamp(1) | opsel_hi2(1) | opsel(3) | neg_hi(3) | vdst(8)]
+            ins.encoding = InstEncoding::Vop3p;
+            ins.opcode = (w0 >> 16) & 0x7Fu;
+            ins.clamp = static_cast<std::uint8_t>((w0 >> 15) & 0x1u);
+            ins.vop3p_opsel = static_cast<std::uint8_t>((w0 >> 11) & 0x7u);
+            ins.vop3p_neg_hi = static_cast<std::uint8_t>((w0 >> 8) & 0x7u);
+            ins.vop3p_opsel_hi = static_cast<std::uint8_t>(((w1 >> 27) & 0x3u) | (((w0 >> 14) & 0x1u) << 2));
+            ins.mnemonic = FormatVop3pMnemonic(ins.opcode);
+            const std::uint32_t vdst = w0 & 0xFFu;
+            const std::uint32_t s0 = w1 & 0x1FFu;
+            const std::uint32_t s1 = (w1 >> 9) & 0x1FFu;
+            const std::uint32_t s2 = (w1 >> 18) & 0x1FFu;
+            const bool has_lit = SrcUsesLiteral(s0) || SrcUsesLiteral(s1) || SrcUsesLiteral(s2);
+            ins.word_count = has_lit ? 3u : 2u;
+            ins.raw_words[1] = w1;
+            if (has_lit) ins.raw_words[2] = w2;
+            const std::uint32_t neg_lo = (w1 >> 29) & 0x7u;
+            ins.dst = {OperandKind::Vgpr, static_cast<std::int32_t>(vdst), 0u, false, false};
+            ins.src0 = DecodeSrc9(s0, w2);
+            ins.src0.neg = (neg_lo & 1u) != 0u;
+            ins.src1 = DecodeSrc9(s1, w2);
+            ins.src1.neg = (neg_lo & 2u) != 0u;
+            ins.src2 = DecodeSrc9(s2, w2);
+            ins.src2.neg = (neg_lo & 4u) != 0u;
         } else if ((w0 >> 26) == 0x3Du) {
             // SMEM (64-bit RDNA2): [111101 | op(8) | dlc(1) | glc(1) | ... | sdata(7) | sbase(6)]
             ins.encoding = InstEncoding::Smem;
@@ -409,7 +488,7 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
             std::snprintf(buf, sizeof(buf), "s_load_op_%u", ins.opcode);
             ins.mnemonic = buf;
         } else if ((w0 >> 26) == 0x35u) {
-            // VOP3 (64-bit gfx10): [110101 | op(10) | clamp(1) | omod/abs(4) | ... | vdst(8)]
+            // VOP3 (64-bit gfx10): [110101 | op(10) | clamp(1) | omod/abs(4) | ... | vdst/sdst(8)]
             ins.encoding = InstEncoding::Vop3;
             ins.opcode = (w0 >> 16) & 0x3FFu;
             ins.clamp = static_cast<std::uint8_t>((w0 >> 15) & 0x1u);
@@ -424,7 +503,9 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
             if (has_lit) ins.raw_words[2] = w2;
             const std::uint32_t abs_mask = (w0 >> 8) & 0x7u;
             const std::uint32_t neg_mask = (w1 >> 29) & 0x7u;
-            ins.dst = {OperandKind::Vgpr, static_cast<std::int32_t>(vdst), 0u, false, false};
+            ins.dst = (ins.opcode < 256u)
+                          ? DecodeSrc8(vdst & 0x7Fu, 0u)
+                          : Rdna2Operand{OperandKind::Vgpr, static_cast<std::int32_t>(vdst), 0u, false, false};
             ins.src0 = DecodeSrc9(s0, w2);
             ins.src0.abs = (abs_mask & 1u) != 0u;
             ins.src0.neg = (neg_mask & 1u) != 0u;
@@ -473,24 +554,28 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
             ins.mem_srsrc = static_cast<std::uint8_t>(((w1 >> 16) & 0x1Fu) * 4u);
             ins.mnemonic = "tbuffer_op_" + std::to_string(ins.opcode);
         } else if ((w0 >> 26) == 0x3Cu) {
-            // MIMG (64-bit+)
+            // MIMG (64-bit+): [111100 | op(7) | ... | dmask(4) | ... ]
             ins.encoding = InstEncoding::Mimg;
             ins.word_count = 2u;
             ins.raw_words[1] = w1;
-            ins.opcode = (w0 >> 18) & 0xFFu;
+            ins.opcode = (w0 >> 18) & 0x7Fu;
+            ins.mimg_dmask = static_cast<std::uint8_t>((w0 >> 8) & 0xFu);
+            if (ins.mimg_dmask == 0u) ins.mimg_dmask = 0xFu;
             ins.mem_vaddr = static_cast<std::uint8_t>(w1 & 0xFFu);
             ins.mem_vdata = static_cast<std::uint8_t>((w1 >> 8) & 0xFFu);
             ins.mem_srsrc = static_cast<std::uint8_t>(((w1 >> 16) & 0x1Fu) * 4u);
-            ins.mnemonic = "image_op_" + std::to_string(ins.opcode);
+            ins.mnemonic = FormatMimgMnemonic(ins.opcode);
         } else if ((w0 >> 26) == 0x36u) {
-            // DS (64-bit)
+            // DS (64-bit): [110110 | op(8) | gds(1) | ... | offset1(8) | offset0(8)] + [vdst(8) | data1(8) | data0(8) | addr(8)]
             ins.encoding = InstEncoding::Ds;
             ins.word_count = 2u;
             ins.raw_words[1] = w1;
             ins.opcode = (w0 >> 18) & 0xFFu;
+            ins.mem_offset = static_cast<std::uint16_t>(w0 & 0xFFFFu);
             ins.mem_vaddr = static_cast<std::uint8_t>(w1 & 0xFFu);
+            ins.ds_data0 = static_cast<std::uint8_t>((w1 >> 8) & 0xFFu);
             ins.mem_vdata = static_cast<std::uint8_t>((w1 >> 24) & 0xFFu);
-            ins.mnemonic = "ds_op_" + std::to_string(ins.opcode);
+            ins.mnemonic = FormatDsMnemonic(ins.opcode);
         } else {
             // Alle sonstigen 64-Bit-Encodings (Top6 >= 0x30) sauber als 2 Words vorruecken
             const std::uint32_t top6 = (w0 >> 26);

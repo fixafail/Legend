@@ -78,6 +78,31 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
         TrackOperandUsage(ins.src1, prog.max_sgpr_used, prog.max_vgpr_used);
         TrackOperandUsage(ins.src2, prog.max_sgpr_used, prog.max_vgpr_used);
 
+        if (ins.encoding == InstEncoding::Sop1 && (ins.opcode == 4u || ins.opcode == 60u)) {
+            if (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 &&
+                static_cast<std::uint32_t>(ins.dst.reg_index + 2) > prog.max_sgpr_used) {
+                prog.max_sgpr_used = static_cast<std::uint32_t>(ins.dst.reg_index + 2);
+            }
+            if (ins.src0.kind == OperandKind::Sgpr && ins.src0.reg_index >= 0 &&
+                static_cast<std::uint32_t>(ins.src0.reg_index + 2) > prog.max_sgpr_used) {
+                prog.max_sgpr_used = static_cast<std::uint32_t>(ins.src0.reg_index + 2);
+            }
+        } else if (ins.encoding == InstEncoding::Sop2 &&
+                   (ins.opcode == 17u || ins.opcode == 19u || ins.opcode == 21u)) {
+            if (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 &&
+                static_cast<std::uint32_t>(ins.dst.reg_index + 2) > prog.max_sgpr_used) {
+                prog.max_sgpr_used = static_cast<std::uint32_t>(ins.dst.reg_index + 2);
+            }
+            if (ins.src0.kind == OperandKind::Sgpr && ins.src0.reg_index >= 0 &&
+                static_cast<std::uint32_t>(ins.src0.reg_index + 2) > prog.max_sgpr_used) {
+                prog.max_sgpr_used = static_cast<std::uint32_t>(ins.src0.reg_index + 2);
+            }
+            if (ins.src1.kind == OperandKind::Sgpr && ins.src1.reg_index >= 0 &&
+                static_cast<std::uint32_t>(ins.src1.reg_index + 2) > prog.max_sgpr_used) {
+                prog.max_sgpr_used = static_cast<std::uint32_t>(ins.src1.reg_index + 2);
+            }
+        }
+
         if (ins.encoding == InstEncoding::Mubuf || ins.encoding == InstEncoding::Mtbuf) {
             if (ins.mem_vdata + 4u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vdata + 4u;
             if (ins.mem_vaddr + 2u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vaddr + 2u;
@@ -86,6 +111,13 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
             else prog.uses_buffer_load = true;
         } else if (ins.encoding == InstEncoding::Mimg) {
             prog.uses_image_op = true;
+            if (ins.mem_vdata + 4u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vdata + 4u;
+            if (ins.mem_vaddr + 4u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vaddr + 4u;
+        } else if (ins.encoding == InstEncoding::Ds) {
+            prog.uses_lds = true;
+            if (ins.mem_vdata + 2u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vdata + 2u;
+            if (ins.ds_data0 + 2u > prog.max_vgpr_used) prog.max_vgpr_used = ins.ds_data0 + 2u;
+            if (ins.mem_vaddr + 1u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vaddr + 1u;
         } else if (ins.encoding == InstEncoding::Exp) {
             if (ins.exp_target == 12u) prog.exports_pos0 = true;
             else if (ins.exp_target < 8u) prog.exports_mrt[ins.exp_target] = true;

@@ -212,7 +212,10 @@ int main() {
     }
     D3D12_RESOURCE_DESC got_tex_desc{};
     Slot<D3D12_RESOURCE_DESC*(WINAPI*)(D3D12_RESOURCE_DESC*, void*)>(rt_tex, 0x50)(&got_tex_desc, rt_tex);
-    if (!Check(got_tex_desc.Width == 128 && got_tex_desc.Height == 128, "XboxResource::GetDesc (sret) mismatch")) return 1;
+    if (!Check(got_tex_desc.Width == 128 && got_tex_desc.Height == 128, "XboxResource::GetDesc (Clang sret) mismatch")) return 1;
+    D3D12_RESOURCE_DESC got_tex_desc_msvc{};
+    Slot<D3D12_RESOURCE_DESC*(WINAPI*)(void*, D3D12_RESOURCE_DESC*)>(rt_tex, 0x50)(rt_tex, &got_tex_desc_msvc);
+    if (!Check(got_tex_desc_msvc.Width == 128 && got_tex_desc_msvc.Height == 128, "XboxResource::GetDesc (MSVC COM sret) mismatch")) return 1;
 
     // RTV anlegen + ClearRenderTargetView aufzeichnen + ExecuteCommandListsX + Fence Sync
     Slot<void(WINAPI*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, std::uint64_t)>(dev, 0xA0)(dev, rt_tex, nullptr, rtv_cpu);
@@ -230,7 +233,7 @@ int main() {
     Slot<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(cmd_list, 0xD0)(cmd_list, 1u, &to_rt);
 
     const FLOAT clear_rgba[4] = {0.25f, 0.5f, 0.75f, 1.0f};
-    Slot<void(WINAPI*)(void*, std::uint64_t, const FLOAT*, UINT, const D3D12_RECT*)>(cmd_list, 0x180)(
+    Slot<void(WINAPI*)(void*, std::uint64_t, const FLOAT*, UINT, const D3D12_RECT*)>(cmd_list, 0x1A0)(
         cmd_list, rtv_cpu, clear_rgba, 0u, nullptr);
 
     D3D12_RESOURCE_BARRIER to_src = to_rt;
@@ -528,6 +531,145 @@ int main() {
             return 1;
         }
         std::printf("[PASS] PKT-10 DXGI (+0xA8 120Hz), InfoQueue rejection, StateObjectProperties & Placed/Clamped DescHeap passed\n");
+    }
+
+    // 7. PKT-11 Scarlett CommandList Vtable (+0x100 SetDescriptorHeaps, +0x238 WriteValueBottomOfPipeX),
+    // Dev_CreateCBV VA-Uebersetzung + Null-CBV-Fallback, Shaderless PSO Stream, CreateCommandSignature Typ 105 & Allocator +0x458
+    {
+        void* pkt11_alloc = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+                       dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &pkt11_alloc)) && pkt11_alloc != nullptr,
+                   "PKT-11 CreateCommandAllocator failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        // Hoher Xbox-Allocator-Slot +0x458 + GetDevice (+0x38) muss XboxDevice liefern
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(pkt11_alloc, 0x458)(pkt11_alloc)),
+                   "XboxCommandAllocator high slot +0x458 failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        void* got_dev = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(pkt11_alloc, 0x38)(
+                       pkt11_alloc, xsx::d3d::kIidID3D12Device11, &got_dev)) && got_dev == dev,
+                   "XboxCommandAllocator::GetDevice (+0x38) did not return parent XboxDevice")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        Slot<ULONG(WINAPI*)(void*)>(got_dev, 0x10)(got_dev);
+
+        // CBV Heap + Placed Resource VA (0x40100000) -> Dev_CreateCBV (+0x88) mit unaligned Offset +0x80 & Size=128 (kein Device-Removal!)
+        D3D12_DESCRIPTOR_HEAP_DESC cbv_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        void* cbv_heap = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+            dev, &cbv_hd, xsx::d3d::kIidID3D12DescriptorHeap, &cbv_heap);
+        const std::uint64_t cbv_cpu = Slot<std::uint64_t(WINAPI*)(void*)>(cbv_heap, 0x48)(cbv_heap);
+        const UINT cbv_inc = Slot<UINT(WINAPI*)(void*, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0x78)(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        void* cb_res = nullptr;
+        fnCreatePlacedX(dev, 0x40100000ULL, &buf_desc1, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &cb_res);
+        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv1{0x40100080ULL, 128u};
+        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv2{0x77770000ULL, 64u}; // Unaufgeloeste VA -> Null-CBV-Fallback
+        Slot<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, std::uint64_t)>(dev, 0x88)(dev, &cbv1, cbv_cpu);
+        Slot<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, std::uint64_t)>(dev, 0x88)(dev, &cbv2, cbv_cpu + cbv_inc);
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(dev, 0x128)(dev)),
+                   "Device was removed after Dev_CreateCBV unified-memory VA translation / fallback")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        // CommandListX (+0x248, startet geschlossen) -> Allocator::ResetX (+0x48) + CommandList::ResetX (+0x458) -> SetDescriptorHeaps (+0x100) + WriteValueBottomOfPipeX (+0x238)
+        xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC clx_desc{};
+        clx_desc.type = 0u;
+        void* cl2 = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
+                       dev, &clx_desc, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &cl2)) && cl2 != nullptr,
+                   "PKT-11 CreateCommandListX failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        Slot<HRESULT(WINAPI*)(void*)>(pkt11_alloc, 0x48)(pkt11_alloc);
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl2, 0x458)(cl2, pkt11_alloc, nullptr, 0u)),
+                   "XboxCommandList::ResetX (+0x458) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        void* heaps_arr[1] = {cbv_heap};
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(cl2, 0x100)(cl2, 1u, heaps_arr);
+        volatile std::uint32_t bop_fence_word = 0u;
+        Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint32_t, std::uint32_t, std::uint64_t)>(cl2, 0x238)(
+            cl2, reinterpret_cast<std::uint64_t>(const_cast<std::uint32_t*>(&bop_fence_word)), 0xCAFE1234u, 0u, 0ULL);
+        if (!Check(bop_fence_word == 0xCAFE1234u, "WriteValueBottomOfPipeX (+0x238) did not write target dword")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(cl2, 0x48)(cl2)), "PKT-11 CommandList Close after SetDescriptorHeaps (+0x100) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        // Shaderloser PSO-Stream (+0x2B0) + Xbox Device PSO Slot (+0x1C8) + CreateCommandSignature Typ 105 (+0x148)
+        struct alignas(void*) TopologyOnlyStream {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY;
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE topo = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        } topo_stream;
+        D3D12_PIPELINE_STATE_STREAM_DESC sdesc{sizeof(topo_stream), &topo_stream};
+        void* sl_pso = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**)>(dev, 0x2B0)(
+                       dev, &sdesc, xsx::d3d::kIidID3D12PipelineState, &sl_pso)) && sl_pso != nullptr,
+                   "Shaderless PSO stream (+0x2B0) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        void* slot_pso = nullptr;
+        std::uint64_t dummy_desc[4]{1, 2, 3, 4};
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const void*, REFIID, void**)>(dev, 0x1C8)(
+                       dev, dummy_desc, xsx::d3d::kIidID3D12PipelineState, &slot_pso)) && slot_pso != nullptr,
+                   "Xbox Device PSO slot (+0x1C8) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        void* slot_pso6 = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const void*, UINT, const void*, REFIID, void**)>(dev, 0x1B8)(
+                       dev, dummy_desc, 1u, dummy_desc, xsx::d3d::kIidID3D12PipelineState, &slot_pso6)) && slot_pso6 != nullptr,
+                   "Xbox Device 6-arg PSO slot (+0x1B8) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        Slot<ULONG(WINAPI*)(void*)>(slot_pso6, 0x10)(slot_pso6);
+
+        D3D12_INDIRECT_ARGUMENT_DESC xarg{};
+        xarg.Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(105);
+        D3D12_COMMAND_SIGNATURE_DESC csig_desc{12u, 1u, &xarg, 0u};
+        ID3D12CommandSignature* csig = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void**)>(dev, 0x148)(
+                       dev, &csig_desc, nullptr, __uuidof(ID3D12CommandSignature), reinterpret_cast<void**>(&csig))) && csig != nullptr,
+                   "CreateCommandSignature (+0x148) Xbox type 105 fallback failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        // RegisterFrameEventX (+0x270) + ScheduleFrameEventX (+0x278) Event-Signalisierung
+        HANDLE fev2 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)>(dev, 0x270)(
+            dev, 0ULL, reinterpret_cast<std::uint64_t>(fev2), 0ULL, 0ULL);
+        ResetEvent(fev2);
+        Slot<HRESULT(WINAPI*)(void*, UINT, UINT, const void*, UINT)>(dev, 0x278)(dev, 0u, 1u, nullptr, 0u);
+        const DWORD wait_rc = WaitForSingleObject(fev2, 0u);
+        CloseHandle(fev2);
+        if (!Check(wait_rc == WAIT_OBJECT_0, "RegisterFrameEventX/ScheduleFrameEventX did not signal event")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        csig->Release();
+        Slot<ULONG(WINAPI*)(void*)>(slot_pso, 0x10)(slot_pso);
+        Slot<ULONG(WINAPI*)(void*)>(sl_pso, 0x10)(sl_pso);
+        Slot<ULONG(WINAPI*)(void*)>(cl2, 0x10)(cl2);
+        Slot<ULONG(WINAPI*)(void*)>(cb_res, 0x10)(cb_res);
+        Slot<ULONG(WINAPI*)(void*)>(cbv_heap, 0x10)(cbv_heap);
+        Slot<ULONG(WINAPI*)(void*)>(pkt11_alloc, 0x10)(pkt11_alloc);
+        std::printf("[PASS] PKT-11 CommandList (+0x100/+0x238), CBV VA translation, Shaderless PSO, CmdSig 105 & FrameEventX passed\n");
     }
 
     Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);

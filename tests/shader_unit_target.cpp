@@ -361,8 +361,8 @@ bool TestGpuComputeAndGraphicsPsos() {
     using CloseFn = HRESULT(WINAPI*)(void*);
     using ExecFn = void(WINAPI*)(void*, UINT, void* const*);
 
-    VtblCall<SetCRsFn>(cl_raw, 0xE8)(cl_raw, rs);
-    VtblCall<SetCUavFn>(cl_raw, 0x148)(cl_raw, 0u, uav_buf->GetGPUVirtualAddress());
+    VtblCall<SetCRsFn>(cl_raw, 0x108)(cl_raw, rs);
+    VtblCall<SetCUavFn>(cl_raw, 0x168)(cl_raw, 0u, uav_buf->GetGPUVirtualAddress());
     VtblCall<DispatchFn>(cl_raw, 0x70)(cl_raw, 4u, 1u, 1u);
 
     D3D12_RESOURCE_BARRIER bar{};
@@ -519,13 +519,13 @@ bool TestGpuComputeAndGraphicsPsos() {
     using CopyTexFn = void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT, const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*);
 
     VtblCall<ResetFn>(cl_raw, 0x50)(cl_raw, alloc, gfx_pso);
-    VtblCall<SetGRsFn>(cl_raw, 0xF0)(cl_raw, rs);
+    VtblCall<SetGRsFn>(cl_raw, 0x110)(cl_raw, rs);
     VtblCall<SetTopoFn>(cl_raw, 0xA0)(cl_raw, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D12_VIEWPORT vp{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
     D3D12_RECT sc{0, 0, 64, 64};
     VtblCall<SetVpFn>(cl_raw, 0xA8)(cl_raw, 1u, &vp);
     VtblCall<SetScFn>(cl_raw, 0xB0)(cl_raw, 1u, &sc);
-    VtblCall<SetRtFn>(cl_raw, 0x170)(cl_raw, 1u, &rtv_h, TRUE, nullptr);
+    VtblCall<SetRtFn>(cl_raw, 0x190)(cl_raw, 1u, &rtv_h, TRUE, nullptr);
     VtblCall<DrawFn>(cl_raw, 0x60)(cl_raw, 3u, 1u, 0u, 0u);
 
     bar.Transition = {rt, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -588,6 +588,180 @@ bool TestGpuComputeAndGraphicsPsos() {
     return true;
 }
 
+bool TestPkt11Rdna2Extensions() {
+    // 1. VOP3P (v_pk_fma_f16) + DS (ds_write_b32 + s_barrier + ds_read_b32) + VOPC + Wave64 (v_readfirstlane_b32)
+    //    Prueft Dekodierung, HLSL-Emission, DXC-Kompilierung und echte GPU-Ausfuehrung!
+    const auto enc_vopc = [](std::uint32_t op, std::uint32_t vs1, std::uint32_t s0) -> std::uint32_t {
+        return (0x3Eu << 25) | ((op & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | (s0 & 0x1FFu);
+    };
+    const auto enc_vop3p0 = [](std::uint32_t op, std::uint8_t opsel_hi, std::uint8_t opsel, std::uint8_t vdst) -> std::uint32_t {
+        return (0x198u << 23) | ((op & 0x7Fu) << 16) | (((opsel_hi >> 2) & 1u) << 14) |
+               ((opsel & 0x7u) << 11) | vdst;
+    };
+    const auto enc_vop3p1 = [](std::uint8_t opsel_hi, std::uint32_t s0, std::uint32_t s1, std::uint32_t s2) -> std::uint32_t {
+        return ((static_cast<std::uint32_t>(opsel_hi) & 0x3u) << 27) |
+               ((s2 & 0x1FFu) << 18) | ((s1 & 0x1FFu) << 9) | (s0 & 0x1FFu);
+    };
+    const auto enc_ds0 = [](std::uint32_t op, std::uint16_t off) -> std::uint32_t {
+        return (0x36u << 26) | ((op & 0xFFu) << 18) | off;
+    };
+    const auto enc_ds1 = [](std::uint8_t addr, std::uint8_t data0, std::uint8_t vdst) -> std::uint32_t {
+        return (static_cast<std::uint32_t>(vdst) << 24) | (static_cast<std::uint32_t>(data0) << 8) | addr;
+    };
+    const auto enc_mimg0 = [](std::uint32_t op, std::uint8_t dmask) -> std::uint32_t {
+        return (0x3Cu << 26) | ((op & 0x7Fu) << 18) | ((static_cast<std::uint32_t>(dmask) & 0xFu) << 8);
+    };
+    const auto enc_mimg1 = [](std::uint8_t vaddr, std::uint8_t vdata) -> std::uint32_t {
+        return (static_cast<std::uint32_t>(vdata) << 8) | vaddr;
+    };
+
+    // v1 = packed fp16 (2.0, 3.0) = 0x42004000, v2 = packed fp16 (4.0, 5.0) = 0x45004400, v3 = (1.0, 2.0) = 0x40003C00
+    // v4 = v_pk_fma_f16(v1, v2, v3) -> lo = 2*4+1 = 9.0 (0x4880), hi = 3*5+2 = 17.0 (0x4C40) => 0x4C404880
+    // LDS round-trip: v5 = v0 * 4; ds_write_b32 [v5], v4; s_barrier; ds_read_b32 v6, [v5];
+    // WaveReadLaneFirst(v6) -> s4; store v6 ^ (s4 & 0) -> v6 into g_uav0[v5]
+    const std::vector<std::uint32_t> ext_cs_isa = {
+        EncVop1(1u, 1u, 255u), 0x42004000u,                        // v1 = (2.0h, 3.0h)
+        EncVop1(1u, 2u, 255u), 0x45004400u,                        // v2 = (4.0h, 5.0h)
+        EncVop1(1u, 3u, 255u), 0x40003C00u,                        // v3 = (1.0h, 2.0h)
+        enc_vop3p0(16u, 0x7u, 0x0u, 4u),                           // v_pk_fma_f16 v4, v1, v2, v3
+        enc_vop3p1(0x7u, 256u + 1u, 256u + 2u, 256u + 3u),
+        EncVop2(26u, 5u, 0u, 130u),                                // v5 = v0 << 2
+        enc_ds0(13u, 0u), enc_ds1(5u, 4u, 0u),                     // ds_write_b32 [v5], v4
+        EncSopp(10u, 0),                                           // s_barrier
+        enc_ds0(54u, 0u), enc_ds1(5u, 0u, 6u),                     // ds_read_b32 v6, [v5]
+        EncVop1(2u, 4u, 256u + 6u),                                // v_readfirstlane_b32 s4, v6
+        enc_vopc(0x82u, 0u, 128u),                                 // v_cmp_eq_i32 vcc, 0, v0
+        EncMubuf0(28u, true, 0u), EncMubuf1(5u, 6u, 0u),           // buffer_store_dword v6, v5
+        EncSopp(1u, 0)                                             // s_endpgm
+    };
+
+    // 2. MIMG image_get_resinfo + image_sample Shader-Kompilations-Check mit DefaultRootSignature
+    const std::vector<std::uint32_t> mimg_cs_isa = {
+        EncVop1(1u, 1u, 128u),                                     // v1 = 0.0f
+        EncVop1(1u, 2u, 128u),                                     // v2 = 0.0f
+        enc_mimg0(23u, 0x3u), enc_mimg1(1u, 3u),                   // image_get_resinfo v[3:4], g_tex0
+        enc_mimg0(32u, 0xFu), enc_mimg1(1u, 5u),                   // image_sample v[5:8], v[1:2], g_tex0, g_samp0
+        EncVop2(26u, 9u, 0u, 130u),                                // v9 = v0 << 2
+        EncMubuf0(28u, true, 0u), EncMubuf1(9u, 3u, 0u),           // buffer_store_dword v3, v9
+        EncSopp(1u, 0)
+    };
+
+    xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.version = 0x20004u;
+    void* dev_raw = nullptr;
+    if (FAILED(D3D12XboxCreateDevice(nullptr, &params, xsx::d3d::kIidID3D12Device11, &dev_raw)) || !dev_raw) {
+        return false;
+    }
+
+    xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+    using QiFn = HRESULT(WINAPI*)(void*, REFIID, void**);
+    VtblCall<QiFn>(dev_raw, 0x00)(dev_raw, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag));
+    ID3D12Device* nat_dev = diag ? diag->GetNativeDevice() : nullptr;
+
+    using CreateComputePsoFn = HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cdesc1{};
+    cdesc1.CS = {ext_cs_isa.data(), ext_cs_isa.size() * sizeof(std::uint32_t)};
+    void* pso_ext = nullptr;
+    const HRESULT hr1 = VtblCall<CreateComputePsoFn>(dev_raw, 0x58)(dev_raw, &cdesc1, xsx::d3d::kIidID3D12PipelineState, &pso_ext);
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cdesc2{};
+    cdesc2.CS = {mimg_cs_isa.data(), mimg_cs_isa.size() * sizeof(std::uint32_t)};
+    void* pso_mimg = nullptr;
+    const HRESULT hr2 = VtblCall<CreateComputePsoFn>(dev_raw, 0x58)(dev_raw, &cdesc2, xsx::d3d::kIidID3D12PipelineState, &pso_mimg);
+
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
+    void* q_raw = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    void* cl_raw = nullptr;
+    VtblCall<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev_raw, 0x40)(
+        dev_raw, &qd, xsx::d3d::kIidID3D12CommandQueue, &q_raw);
+    VtblCall<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev_raw, 0x48)(
+        dev_raw, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&alloc));
+    VtblCall<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, void*, REFIID, void**)>(dev_raw, 0x60)(
+        dev_raw, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, pso_ext, xsx::d3d::kIidID3D12GraphicsCommandList, &cl_raw);
+
+    D3D12_HEAP_PROPERTIES hp_def{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    D3D12_HEAP_PROPERTIES hp_rb{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    D3D12_RESOURCE_DESC bdesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 512, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC rdesc = bdesc;
+    rdesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    ID3D12Resource* uav_buf = nullptr;
+    ID3D12Resource* rb_buf = nullptr;
+    nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &bdesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uav_buf));
+    nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb_buf));
+
+    D3D12_ROOT_PARAMETER rp{};
+    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    rp.Descriptor = {0, 0};
+    D3D12_ROOT_SIGNATURE_DESC rs_d{1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    auto p_ser = reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+    ID3DBlob* rs_blob = nullptr;
+    p_ser(&rs_d, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, nullptr);
+    ID3D12RootSignature* rs = nullptr;
+    nat_dev->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(), IID_PPV_ARGS(&rs));
+    rs_blob->Release();
+
+    VtblCall<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl_raw, 0x108)(cl_raw, rs);
+    VtblCall<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl_raw, 0x168)(cl_raw, 0u, uav_buf->GetGPUVirtualAddress());
+    VtblCall<void(WINAPI*)(void*, UINT, UINT, UINT)>(cl_raw, 0x70)(cl_raw, 1u, 1u, 1u);
+
+    D3D12_RESOURCE_BARRIER bar{};
+    bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bar.Transition = {uav_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    VtblCall<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(cl_raw, 0xD0)(cl_raw, 1u, &bar);
+    VtblCall<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(cl_raw, 0x78)(cl_raw, rb_buf, 0ULL, uav_buf, 0ULL, 256ULL);
+    VtblCall<HRESULT(WINAPI*)(void*)>(cl_raw, 0x48)(cl_raw);
+
+    void* lists[1] = {cl_raw};
+    VtblCall<void(WINAPI*)(void*, UINT, void* const*)>(q_raw, 0x50)(q_raw, 1u, lists);
+
+    ID3D12Fence* fence = nullptr;
+    nat_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    VtblCall<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(q_raw, 0x70)(q_raw, fence, 1ULL);
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (fence->GetCompletedValue() < 1ULL) {
+        fence->SetEventOnCompletion(1ULL, ev);
+        WaitForSingleObject(ev, 5000u);
+    }
+    if (ev) CloseHandle(ev);
+    fence->Release();
+
+    std::uint32_t out_vals[4]{};
+    void* mapped = nullptr;
+    if (SUCCEEDED(rb_buf->Map(0, nullptr, &mapped)) && mapped) {
+        std::memcpy(out_vals, mapped, sizeof(out_vals));
+        rb_buf->Unmap(0, nullptr);
+    }
+
+    xsx::d3d::XsxD3D12Telemetry tel{};
+    if (diag) diag->GetTelemetry(&tel);
+
+    using RelFn = ULONG(WINAPI*)(void*);
+    if (pso_mimg) VtblCall<RelFn>(pso_mimg, 0x10)(pso_mimg);
+    if (pso_ext) VtblCall<RelFn>(pso_ext, 0x10)(pso_ext);
+    VtblCall<RelFn>(cl_raw, 0x10)(cl_raw);
+    VtblCall<RelFn>(q_raw, 0x10)(q_raw);
+    rs->Release();
+    rb_buf->Release();
+    uav_buf->Release();
+    alloc->Release();
+    if (diag) diag->Release();
+    VtblCall<RelFn>(dev_raw, 0x10)(dev_raw);
+
+    if (FAILED(hr1) || FAILED(hr2) || tel.native_pso_count < 2ULL ||
+        out_vals[0] != 0x4C404880u || out_vals[3] != 0x4C404880u) {
+        std::fprintf(stderr, "[FAIL] PKT-11 RDNA2 VOP3P+LDS+Wave64+MIMG check failed: hr1=0x%08lX hr2=0x%08lX psos=%llu out=[0x%08X, 0x%08X]\n",
+                     static_cast<unsigned long>(hr1), static_cast<unsigned long>(hr2),
+                     tel.native_pso_count, out_vals[0], out_vals[3]);
+        return false;
+    }
+    std::printf("[PASS] PKT-11 RDNA2 VOP3P (v_pk_fma_f16=0x%08X), DS LDS+s_barrier, Wave64 & MIMG PSO verified on GPU\n",
+                out_vals[0]);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -599,5 +773,6 @@ int main() {
     bool ok = true;
     ok &= TestRealGta6ContainersAndCache(bin_dir);
     ok &= TestGpuComputeAndGraphicsPsos();
+    ok &= TestPkt11Rdna2Extensions();
     return ok ? 0 : 1;
 }

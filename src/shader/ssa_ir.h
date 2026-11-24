@@ -50,6 +50,7 @@ struct SsaProgram {
     bool uses_buffer_store = false;
     bool uses_buffer_load = false;
     bool uses_image_op = false;
+    bool uses_lds = false;
     bool exports_pos0 = false;
     bool exports_mrt[8] = {};
     bool exports_param[32] = {};

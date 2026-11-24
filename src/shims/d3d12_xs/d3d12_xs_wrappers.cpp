@@ -429,6 +429,8 @@ struct XboxResource {
     std::atomic<ULONG> ref_count{1};
     ID3D12Resource* native = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS xbox_va = 0;
+    D3D12_HEAP_TYPE heap_type = D3D12_HEAP_TYPE_DEFAULT;
+    std::atomic<std::uint32_t> tracked_state{D3D12_RESOURCE_STATE_COMMON};
 
     ~XboxResource() {
         UnregisterResourceVa(this);
@@ -479,10 +481,42 @@ struct XboxResource {
     static void WINAPI Unmap(XboxResource* s, UINT sub, const D3D12_RANGE* w) {
         s->native->Unmap(sub, w);
     }
-    // Scarlett-Clang sret: RCX=out, RDX=self
-    static D3D12_RESOURCE_DESC* WINAPI GetDesc(D3D12_RESOURCE_DESC* out_desc, XboxResource* s) {
+    // Dual-ABI sret (+0x50): unterstuetzt sowohl MSVC-COM (RCX=self, RDX=out) @ 0x14501F80B als auch Clang (RCX=out, RDX=self)
+    static D3D12_RESOURCE_DESC* WINAPI GetDesc(void* a1, void* a2) {
+        XboxResource* s = nullptr;
+        D3D12_RESOURCE_DESC* out_desc = nullptr;
+        if (a1 && *reinterpret_cast<const void* const* const*>(a1) == kResourceVtable) {
+            s = static_cast<XboxResource*>(a1);
+            out_desc = static_cast<D3D12_RESOURCE_DESC*>(a2);
+        } else {
+            out_desc = static_cast<D3D12_RESOURCE_DESC*>(a1);
+            s = static_cast<XboxResource*>(a2);
+        }
         if (out_desc) {
-            *out_desc = s->native->GetDesc();
+            if (s && s->native) {
+                *out_desc = s->native->GetDesc();
+            } else {
+                std::memset(out_desc, 0, sizeof(*out_desc));
+            }
+        }
+        return out_desc;
+    }
+    static D3D12_RESOURCE_DESC1* WINAPI GetDesc1(void* a1, void* a2) {
+        XboxResource* s = nullptr;
+        D3D12_RESOURCE_DESC1* out_desc = nullptr;
+        if (a1 && *reinterpret_cast<const void* const* const*>(a1) == kResourceVtable) {
+            s = static_cast<XboxResource*>(a1);
+            out_desc = static_cast<D3D12_RESOURCE_DESC1*>(a2);
+        } else {
+            out_desc = static_cast<D3D12_RESOURCE_DESC1*>(a1);
+            s = static_cast<XboxResource*>(a2);
+        }
+        if (out_desc) {
+            std::memset(out_desc, 0, sizeof(*out_desc));
+            if (s && s->native) {
+                const D3D12_RESOURCE_DESC d0 = s->native->GetDesc();
+                std::memcpy(out_desc, &d0, sizeof(d0));
+            }
         }
         return out_desc;
     }
@@ -512,13 +546,13 @@ const void* const kResourceVtable[20] = {
     reinterpret_cast<const void*>(&XboxResource::GetDevice),              // +0x38
     reinterpret_cast<const void*>(&XboxResource::Map),                    // +0x40
     reinterpret_cast<const void*>(&XboxResource::Unmap),                  // +0x48
-    reinterpret_cast<const void*>(&XboxResource::GetDesc),                // +0x50 (Scarlett sret)
+    reinterpret_cast<const void*>(&XboxResource::GetDesc),                // +0x50 (Dual-ABI sret)
     reinterpret_cast<const void*>(&XboxResource::GetGPUVirtualAddress),   // +0x58
     reinterpret_cast<const void*>(&XboxResource::WriteToSubresource),     // +0x60
     reinterpret_cast<const void*>(&XboxResource::ReadFromSubresource),    // +0x68
     reinterpret_cast<const void*>(&XboxResource::GetHeapProperties),      // +0x70
     reinterpret_cast<const void*>(&XboxResource::StubOk),                 // +0x78
-    reinterpret_cast<const void*>(&XboxResource::StubOk),
+    reinterpret_cast<const void*>(&XboxResource::GetDesc1),               // +0x80 (ID3D12Resource2::GetDesc1)
     reinterpret_cast<const void*>(&XboxResource::StubOk),
     reinterpret_cast<const void*>(&XboxResource::StubOk),
     reinterpret_cast<const void*>(&XboxResource::StubOk),
@@ -623,9 +657,18 @@ struct XboxDescriptorHeap {
     static HRESULT WINAPI GetDevice(XboxDescriptorHeap* s, REFIID riid, void** ppv) {
         return QiPrimaryXboxDevice(nullptr, riid, ppv) == S_OK ? S_OK : s->native->GetDevice(riid, ppv);
     }
-    // Scarlett-Clang sret (> 8 B): RCX=out, RDX=self
-    static D3D12_DESCRIPTOR_HEAP_DESC* WINAPI GetDesc(D3D12_DESCRIPTOR_HEAP_DESC* out_desc, XboxDescriptorHeap* s) {
-        if (out_desc) {
+    // Dual-ABI sret (> 8 B): RCX=self, RDX=out (MSVC COM) oder RCX=out, RDX=self (Clang)
+    static D3D12_DESCRIPTOR_HEAP_DESC* WINAPI GetDesc(void* a1, void* a2) {
+        XboxDescriptorHeap* s = nullptr;
+        D3D12_DESCRIPTOR_HEAP_DESC* out_desc = nullptr;
+        if (a1 && *reinterpret_cast<const void* const* const*>(a1) == kDescHeapVtable) {
+            s = static_cast<XboxDescriptorHeap*>(a1);
+            out_desc = static_cast<D3D12_DESCRIPTOR_HEAP_DESC*>(a2);
+        } else {
+            out_desc = static_cast<D3D12_DESCRIPTOR_HEAP_DESC*>(a1);
+            s = static_cast<XboxDescriptorHeap*>(a2);
+        }
+        if (out_desc && s && s->native) {
             *out_desc = s->native->GetDesc();
             if (s->logical_num_descriptors != 0u) {
                 out_desc->NumDescriptors = s->logical_num_descriptors;
@@ -1248,22 +1291,55 @@ void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept {
     return d;
 }
 
+std::mutex g_frame_event_mutex;
+std::vector<HANDLE> g_registered_frame_events;
+
+void RegisterFrameEventHandle(HANDLE h) noexcept {
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    std::lock_guard<std::mutex> lock(g_frame_event_mutex);
+    if (g_registered_frame_events.size() < 16u &&
+        std::find(g_registered_frame_events.begin(), g_registered_frame_events.end(), h) == g_registered_frame_events.end()) {
+        g_registered_frame_events.push_back(h);
+    }
+}
+
+void SignalRegisteredFrameEvents() noexcept {
+    std::vector<HANDLE> copy;
+    {
+        std::lock_guard<std::mutex> lock(g_frame_event_mutex);
+        copy = g_registered_frame_events;
+    }
+    for (HANDLE h : copy) {
+        if (h && h != INVALID_HANDLE_VALUE) {
+            (void)::SetEvent(h);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// XboxCommandList (140 Slots + idempotentes Close/Reset + Resource Unwrap)
+// XboxCommandList (192 Slots nach Scarlett-ABI + Unified-Memory/Descriptor-Guards)
 // ---------------------------------------------------------------------------
 struct XboxCommandList {
     const void* const* vtable = kCmdListVtable;
     std::atomic<ULONG> ref_count{1};
     XboxDevice* owner = nullptr;
     ID3D12GraphicsCommandList* native = nullptr;
+    ID3D12CommandAllocator* fallback_alloc = nullptr;
     std::mutex state_mutex;
     bool is_open = true;
+    bool has_valid_recording = true;
     bool has_bound_pso = false;
+    bool has_compute_rs = false;
+    bool has_graphics_rs = false;
 
     ~XboxCommandList() {
         if (native) {
             native->Release();
             native = nullptr;
+        }
+        if (fallback_alloc) {
+            fallback_alloc->Release();
+            fallback_alloc = nullptr;
         }
         if (owner) {
             XboxDevice::Release(owner);
@@ -1271,11 +1347,39 @@ struct XboxCommandList {
         }
     }
 
+    static bool EnsureOpen(XboxCommandList* s) noexcept {
+        if (!s || !s->native) return false;
+        if (s->is_open) return true;
+        std::lock_guard<std::mutex> lock(s->state_mutex);
+        if (s->is_open) return true;
+        if (!s->fallback_alloc && s->owner && s->owner->native) {
+            (void)s->owner->native->CreateCommandAllocator(
+                s->native->GetType(), __uuidof(ID3D12CommandAllocator),
+                reinterpret_cast<void**>(&s->fallback_alloc));
+        }
+        if (s->fallback_alloc && SUCCEEDED(s->native->Reset(s->fallback_alloc, nullptr))) {
+            s->is_open = true;
+            s->has_valid_recording = true;
+            s->has_bound_pso = false;
+            s->has_compute_rs = false;
+            s->has_graphics_rs = false;
+            return true;
+        }
+        return false;
+    }
+
     static HRESULT WINAPI Qi(XboxCommandList* self, REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
-        if (GuidEqual(riid, __uuidof(IUnknown)) || GuidEqual(riid, __uuidof(ID3D12GraphicsCommandList)) ||
+        if (GuidEqual(riid, __uuidof(IUnknown)) || GuidEqual(riid, __uuidof(ID3D12Object)) ||
+            GuidEqual(riid, __uuidof(ID3D12DeviceChild)) || GuidEqual(riid, __uuidof(ID3D12CommandList)) ||
+            GuidEqual(riid, __uuidof(ID3D12GraphicsCommandList)) ||
+            GuidEqual(riid, __uuidof(ID3D12GraphicsCommandList1)) ||
+            GuidEqual(riid, __uuidof(ID3D12GraphicsCommandList2)) ||
+            GuidEqual(riid, __uuidof(ID3D12GraphicsCommandList3)) ||
             GuidEqual(riid, __uuidof(ID3D12GraphicsCommandList4)) ||
+            GuidEqual(riid, __uuidof(ID3D12GraphicsCommandList5)) ||
             GuidEqual(riid, __uuidof(ID3D12GraphicsCommandList6)) ||
+            GuidEqual(riid, __uuidof(ID3D12GraphicsCommandList7)) ||
             GuidEqual(riid, __uuidof(ID3D12GraphicsCommandList8)) ||
             GuidEqual(riid, kIidID3D12GraphicsCommandList) || GuidEqual(riid, kIidID3D12XboxReserved)) {
             self->ref_count.fetch_add(1, std::memory_order_relaxed);
@@ -1304,146 +1408,448 @@ struct XboxCommandList {
         std::lock_guard<std::mutex> lock(s->state_mutex);
         if (!s->is_open) return S_OK;
         const HRESULT hr = s->native->Close();
-        if (SUCCEEDED(hr)) s->is_open = false;
-        return hr;
+        s->is_open = false;
+        if (FAILED(hr)) {
+            s->has_valid_recording = false;
+            static std::atomic<int> close_err_cnt{0};
+            if (close_err_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
+                char msg[128]{};
+                std::snprintf(msg, sizeof(msg), "CommandList::Close deferred error hr=0x%08lX -> skipping submit",
+                              static_cast<unsigned long>(hr));
+                XSX_LOG_WARN("d3d12_xs.dll", msg);
+            }
+            return S_OK;
+        }
+        return S_OK;
     }
     static HRESULT WINAPI Reset(XboxCommandList* s, ID3D12CommandAllocator* alloc, void* pso) {
+        if (!s || !s->native) return E_INVALIDARG;
         std::lock_guard<std::mutex> lock(s->state_mutex);
+        if (s->is_open) {
+            (void)s->native->Close();
+            s->is_open = false;
+        }
+        ID3D12CommandAllocator* nat_alloc = UnwrapCommandAllocator(alloc);
+        if (!nat_alloc) {
+            if (!s->fallback_alloc && s->owner && s->owner->native) {
+                (void)s->owner->native->CreateCommandAllocator(
+                    s->native->GetType(), __uuidof(ID3D12CommandAllocator),
+                    reinterpret_cast<void**>(&s->fallback_alloc));
+            }
+            nat_alloc = s->fallback_alloc;
+        }
         auto* nat_pso = UnwrapPipelineState(pso);
-        const HRESULT hr = s->native->Reset(UnwrapCommandAllocator(alloc), nat_pso);
+        HRESULT hr = nat_alloc ? s->native->Reset(nat_alloc, nat_pso) : E_FAIL;
+        if (FAILED(hr) && s->owner && s->owner->native && nat_alloc != s->fallback_alloc) {
+            if (!s->fallback_alloc) {
+                (void)s->owner->native->CreateCommandAllocator(
+                    s->native->GetType(), __uuidof(ID3D12CommandAllocator),
+                    reinterpret_cast<void**>(&s->fallback_alloc));
+            }
+            if (s->fallback_alloc) {
+                (void)s->fallback_alloc->Reset();
+                hr = s->native->Reset(s->fallback_alloc, nat_pso);
+            }
+        }
         if (SUCCEEDED(hr)) {
             s->is_open = true;
+            s->has_valid_recording = true;
             s->has_bound_pso = (nat_pso != nullptr);
+            s->has_compute_rs = false;
+            s->has_graphics_rs = false;
+        } else {
+            s->has_valid_recording = false;
         }
         return hr;
     }
+    // Xbox ResetX (+0x458, Slot 139 @ 0x142474CCE): (self, pAllocator, pInitialState, flags)
+    static HRESULT WINAPI ResetX(XboxCommandList* s, ID3D12CommandAllocator* alloc, void* pso, UINT /*flags*/) {
+        return Reset(s, alloc, pso);
+    }
     static void WINAPI ClearState(XboxCommandList* s, void* pso) {
+        if (!EnsureOpen(s)) return;
         auto* nat_pso = UnwrapPipelineState(pso);
         s->native->ClearState(nat_pso);
         s->has_bound_pso = (nat_pso != nullptr);
+        s->has_compute_rs = false;
+        s->has_graphics_rs = false;
     }
     static void WINAPI DrawInstanced(XboxCommandList* s, UINT vc, UINT ic, UINT sv, UINT si) {
-        s->native->DrawInstanced(vc, ic, sv, si);
+        if (EnsureOpen(s) && s->has_bound_pso) s->native->DrawInstanced(vc, ic, sv, si);
     }
     static void WINAPI DrawIndexedInstanced(XboxCommandList* s, UINT idx, UINT ic, UINT si, INT bv, UINT inst) {
-        s->native->DrawIndexedInstanced(idx, ic, si, bv, inst);
+        if (EnsureOpen(s) && s->has_bound_pso) s->native->DrawIndexedInstanced(idx, ic, si, bv, inst);
     }
     static void WINAPI Dispatch(XboxCommandList* s, UINT x, UINT y, UINT z) {
-        s->native->Dispatch(x, y, z);
+        if (EnsureOpen(s) && s->has_bound_pso) s->native->Dispatch(x, y, z);
     }
     static void WINAPI CopyBufferRegion(XboxCommandList* s, void* dst, UINT64 doff, void* src, UINT64 soff, UINT64 bytes) {
-        s->native->CopyBufferRegion(UnwrapResource(dst), doff, UnwrapResource(src), soff, bytes);
+        if (!EnsureOpen(s)) return;
+        auto* nd = UnwrapResource(dst);
+        auto* ns = UnwrapResource(src);
+        if (nd && ns && bytes > 0ULL) s->native->CopyBufferRegion(nd, doff, ns, soff, bytes);
     }
     static void WINAPI CopyTextureRegion(XboxCommandList* s,
                                          const D3D12_TEXTURE_COPY_LOCATION* dst,
                                          UINT dx, UINT dy, UINT dz,
                                          const D3D12_TEXTURE_COPY_LOCATION* src,
                                          const D3D12_BOX* box) {
-        if (!dst || !src) return;
+        if (!dst || !src || !EnsureOpen(s)) return;
         D3D12_TEXTURE_COPY_LOCATION d = *dst;
         D3D12_TEXTURE_COPY_LOCATION sr = *src;
         d.pResource = UnwrapResource(d.pResource);
         sr.pResource = UnwrapResource(sr.pResource);
-        s->native->CopyTextureRegion(&d, dx, dy, dz, &sr, box);
+        if (d.pResource && sr.pResource) {
+            s->native->CopyTextureRegion(&d, dx, dy, dz, &sr, box);
+        }
     }
     static void WINAPI CopyResource(XboxCommandList* s, void* dst, void* src) {
-        s->native->CopyResource(UnwrapResource(dst), UnwrapResource(src));
+        if (!EnsureOpen(s)) return;
+        auto* nd = UnwrapResource(dst);
+        auto* ns = UnwrapResource(src);
+        if (nd && ns) s->native->CopyResource(nd, ns);
     }
     static void WINAPI CopyTiles(XboxCommandList* s, void* res, const D3D12_TILED_RESOURCE_COORDINATE* c,
                                  const D3D12_TILE_REGION_SIZE* sz, void* buf, UINT64 off, D3D12_TILE_COPY_FLAGS f) {
-        s->native->CopyTiles(UnwrapResource(res), c, sz, UnwrapResource(buf), off, f);
+        if (!EnsureOpen(s)) return;
+        auto* nr = UnwrapResource(res);
+        auto* nb = UnwrapResource(buf);
+        if (nr && nb) s->native->CopyTiles(nr, c, sz, nb, off, f);
     }
     static void WINAPI ResolveSubresource(XboxCommandList* s, void* dst, UINT ds, void* src, UINT ss, DXGI_FORMAT fmt) {
-        s->native->ResolveSubresource(UnwrapResource(dst), ds, UnwrapResource(src), ss, fmt);
+        if (!EnsureOpen(s)) return;
+        auto* nd = UnwrapResource(dst);
+        auto* ns = UnwrapResource(src);
+        if (nd && ns) s->native->ResolveSubresource(nd, ds, ns, ss, fmt);
     }
-    static void WINAPI IASetPrimitiveTopology(XboxCommandList* s, D3D12_PRIMITIVE_TOPOLOGY t) { s->native->IASetPrimitiveTopology(t); }
-    static void WINAPI RSSetViewports(XboxCommandList* s, UINT n, const D3D12_VIEWPORT* vp) { s->native->RSSetViewports(n, vp); }
-    static void WINAPI RSSetScissorRects(XboxCommandList* s, UINT n, const D3D12_RECT* r) { s->native->RSSetScissorRects(n, r); }
-    static void WINAPI OMSetBlendFactor(XboxCommandList* s, const FLOAT f[4]) { s->native->OMSetBlendFactor(f); }
-    static void WINAPI OMSetStencilRef(XboxCommandList* s, UINT r) { s->native->OMSetStencilRef(r); }
+    static void WINAPI IASetPrimitiveTopology(XboxCommandList* s, D3D12_PRIMITIVE_TOPOLOGY t) {
+        if (EnsureOpen(s)) s->native->IASetPrimitiveTopology(t);
+    }
+    static void WINAPI RSSetViewports(XboxCommandList* s, UINT n, const D3D12_VIEWPORT* vp) {
+        if (n > 0u && vp && EnsureOpen(s)) s->native->RSSetViewports(n, vp);
+    }
+    static void WINAPI RSSetScissorRects(XboxCommandList* s, UINT n, const D3D12_RECT* r) {
+        if (n > 0u && r && EnsureOpen(s)) s->native->RSSetScissorRects(n, r);
+    }
+    static void WINAPI OMSetBlendFactor(XboxCommandList* s, const FLOAT f[4]) {
+        if (EnsureOpen(s)) s->native->OMSetBlendFactor(f);
+    }
+    static void WINAPI OMSetStencilRef(XboxCommandList* s, UINT r) {
+        if (EnsureOpen(s)) s->native->OMSetStencilRef(r);
+    }
     static void WINAPI SetPipelineState(XboxCommandList* s, void* pso) {
+        if (!EnsureOpen(s)) return;
         auto* nat = UnwrapPipelineState(pso);
         s->has_bound_pso = (nat != nullptr);
         if (nat) s->native->SetPipelineState(nat);
     }
+    static D3D12_RESOURCE_STATES SanitizeStateForResource(D3D12_RESOURCE_STATES raw_st,
+                                                          const D3D12_RESOURCE_DESC& rd,
+                                                          D3D12_COMMAND_LIST_TYPE cl_type) noexcept {
+        std::uint32_t bits = static_cast<std::uint32_t>(raw_st) & 0x01403FFFu;
+        if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) {
+            bits &= ~static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) {
+            bits &= ~static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ);
+        }
+        if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) {
+            bits &= ~static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+                                                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+        }
+        if (cl_type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+            bits &= ~static_cast<std::uint32_t>(
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
+                D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+                D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_RESOLVE_DEST |
+                D3D12_RESOURCE_STATE_RESOLVE_SOURCE | D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE);
+        } else if (cl_type == D3D12_COMMAND_LIST_TYPE_COPY) {
+            bits &= static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+        // Exklusive Schreibzustaende in Desktop-D3D12 duerfen nicht mit anderen Bits kombiniert werden
+        if (bits & D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) return D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+        if (bits & D3D12_RESOURCE_STATE_RENDER_TARGET) return D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (bits & D3D12_RESOURCE_STATE_DEPTH_WRITE) return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        if (bits & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        if (bits & D3D12_RESOURCE_STATE_COPY_DEST) return D3D12_RESOURCE_STATE_COPY_DEST;
+        if (bits & D3D12_RESOURCE_STATE_RESOLVE_DEST) return D3D12_RESOURCE_STATE_RESOLVE_DEST;
+        if (bits & D3D12_RESOURCE_STATE_STREAM_OUT) return D3D12_RESOURCE_STATE_STREAM_OUT;
+        return static_cast<D3D12_RESOURCE_STATES>(bits);
+    }
+
     static void WINAPI ResourceBarrier(XboxCommandList* s, UINT n, const D3D12_RESOURCE_BARRIER* barriers) {
-        if (n == 0 || !barriers) return;
-        std::vector<D3D12_RESOURCE_BARRIER> copy(barriers, barriers + n);
-        for (auto& b : copy) {
+        if (n == 0 || !barriers || !EnsureOpen(s)) return;
+        const D3D12_COMMAND_LIST_TYPE cl_type = s->native->GetType();
+        std::vector<D3D12_RESOURCE_BARRIER> clean;
+        clean.reserve(n);
+        for (UINT i = 0; i < n; ++i) {
+            D3D12_RESOURCE_BARRIER b = barriers[i];
+            if ((b.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) != 0) {
+                continue; // Split-Barriers auf einfache Voll-Barrier bei END_ONLY normalisieren
+            }
+            b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
             if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
-                b.Transition.pResource = UnwrapResource(b.Transition.pResource);
+                void* raw_res = b.Transition.pResource;
+                auto* as_x = raw_res ? static_cast<XboxResource*>(raw_res) : nullptr;
+                const bool is_wrapped = (as_x && as_x->vtable == kResourceVtable);
+                ID3D12Resource* nat_res = is_wrapped ? as_x->native : static_cast<ID3D12Resource*>(raw_res);
+                if (!nat_res) continue;
+
+                const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
+                if (is_wrapped) {
+                    if (as_x->heap_type != D3D12_HEAP_TYPE_DEFAULT) {
+                        continue; // UPLOAD/READBACK duerfen keine Transition-Barriers erhalten
+                    }
+                    const auto cur_raw = as_x->tracked_state.load(std::memory_order_acquire);
+                    if (cur_raw == static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)) {
+                        continue;
+                    }
+                    // Buffer verfallen in Desktop-D3D12 nach jedem ExecuteCommandLists implizit nach COMMON;
+                    // UAV-Speicherbarriere synchronisiert Schreibzugriffe ohne State-Decay-Konflikt.
+                    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                        if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+                            cl_type != D3D12_COMMAND_LIST_TYPE_COPY) {
+                            D3D12_RESOURCE_BARRIER uav_b{};
+                            uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                            uav_b.UAV.pResource = nat_res;
+                            clean.push_back(uav_b);
+                        }
+                        continue;
+                    }
+                    const D3D12_RESOURCE_STATES after = SanitizeStateForResource(b.Transition.StateAfter, rd, cl_type);
+                    const D3D12_RESOURCE_STATES before = static_cast<D3D12_RESOURCE_STATES>(
+                        as_x->tracked_state.exchange(static_cast<std::uint32_t>(after), std::memory_order_acq_rel));
+                    if (before == after) continue;
+                    b.Transition.pResource = nat_res;
+                    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    b.Transition.StateBefore = before;
+                    b.Transition.StateAfter = after;
+                } else {
+                    b.Transition.pResource = nat_res;
+                    b.Transition.StateBefore = SanitizeStateForResource(b.Transition.StateBefore, rd, cl_type);
+                    b.Transition.StateAfter = SanitizeStateForResource(b.Transition.StateAfter, rd, cl_type);
+                    if (b.Transition.StateBefore == b.Transition.StateAfter) continue;
+                }
             } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+                if (cl_type == D3D12_COMMAND_LIST_TYPE_COPY) continue;
                 b.Aliasing.pResourceBefore = UnwrapResource(b.Aliasing.pResourceBefore);
                 b.Aliasing.pResourceAfter = UnwrapResource(b.Aliasing.pResourceAfter);
+                if (!b.Aliasing.pResourceBefore && !b.Aliasing.pResourceAfter) continue;
             } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+                if (cl_type == D3D12_COMMAND_LIST_TYPE_COPY) continue;
                 b.UAV.pResource = UnwrapResource(b.UAV.pResource);
+            } else {
+                continue;
             }
+            clean.push_back(b);
         }
-        s->native->ResourceBarrier(n, copy.data());
+        if (!clean.empty()) {
+            s->native->ResourceBarrier(static_cast<UINT>(clean.size()), clean.data());
+        }
     }
     static void WINAPI ExecuteBundle(XboxCommandList* s, void* bundle) {
-        s->native->ExecuteBundle(static_cast<ID3D12GraphicsCommandList*>(UnwrapCommandList(bundle)));
+        auto* nb = static_cast<ID3D12GraphicsCommandList*>(UnwrapCommandList(bundle));
+        if (nb) s->native->ExecuteBundle(nb);
     }
     static void WINAPI SetDescriptorHeaps(XboxCommandList* s, UINT n, void* const* heaps) {
-        if (n == 0 || !heaps) return;
-        std::vector<ID3D12DescriptorHeap*> unwrapped(n);
-        for (UINT i = 0; i < n; ++i) unwrapped[i] = UnwrapDescriptorHeap(heaps[i]);
-        s->native->SetDescriptorHeaps(n, unwrapped.data());
+        if (n == 0 || !heaps || !EnsureOpen(s)) return;
+        ID3D12DescriptorHeap* filtered[2]{};
+        UINT count = 0u;
+        bool seen_cbv = false;
+        bool seen_samp = false;
+        for (UINT i = 0; i < n; ++i) {
+            ID3D12DescriptorHeap* nh = UnwrapDescriptorHeap(heaps[i]);
+            if (!nh) continue;
+            const D3D12_DESCRIPTOR_HEAP_DESC hd = nh->GetDesc();
+            if ((hd.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) == 0) continue;
+            if (hd.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !seen_cbv) {
+                seen_cbv = true;
+                filtered[count++] = nh;
+            } else if (hd.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && !seen_samp) {
+                seen_samp = true;
+                filtered[count++] = nh;
+            }
+        }
+        if (count > 0u) {
+            s->native->SetDescriptorHeaps(count, filtered);
+        }
     }
-    static void WINAPI SetComputeRootSignature(XboxCommandList* s, ID3D12RootSignature* rs) { s->native->SetComputeRootSignature(rs); }
-    static void WINAPI SetGraphicsRootSignature(XboxCommandList* s, ID3D12RootSignature* rs) { s->native->SetGraphicsRootSignature(rs); }
+    static void WINAPI SetComputeRootSignature(XboxCommandList* s, ID3D12RootSignature* rs) {
+        if (!EnsureOpen(s)) return;
+        s->has_compute_rs = (rs != nullptr);
+        if (rs) s->native->SetComputeRootSignature(rs);
+    }
+    static void WINAPI SetGraphicsRootSignature(XboxCommandList* s, ID3D12RootSignature* rs) {
+        if (!EnsureOpen(s)) return;
+        s->has_graphics_rs = (rs != nullptr);
+        if (rs) s->native->SetGraphicsRootSignature(rs);
+    }
     static void WINAPI SetComputeRootDescriptorTable(XboxCommandList* s, UINT idx, std::uint64_t h) {
-        s->native->SetComputeRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{h});
+        if (s->has_compute_rs && h != 0ULL) s->native->SetComputeRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{h});
     }
     static void WINAPI SetGraphicsRootDescriptorTable(XboxCommandList* s, UINT idx, std::uint64_t h) {
-        s->native->SetGraphicsRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{h});
+        if (s->has_graphics_rs && h != 0ULL) s->native->SetGraphicsRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{h});
     }
-    static void WINAPI SetComputeRoot32BitConstant(XboxCommandList* s, UINT idx, UINT v, UINT off) { s->native->SetComputeRoot32BitConstant(idx, v, off); }
-    static void WINAPI SetGraphicsRoot32BitConstant(XboxCommandList* s, UINT idx, UINT v, UINT off) { s->native->SetGraphicsRoot32BitConstant(idx, v, off); }
-    static void WINAPI SetComputeRoot32BitConstants(XboxCommandList* s, UINT idx, UINT n, const void* d, UINT off) { s->native->SetComputeRoot32BitConstants(idx, n, d, off); }
-    static void WINAPI SetGraphicsRoot32BitConstants(XboxCommandList* s, UINT idx, UINT n, const void* d, UINT off) { s->native->SetGraphicsRoot32BitConstants(idx, n, d, off); }
-    static void WINAPI SetComputeRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) { s->native->SetComputeRootConstantBufferView(idx, va); }
-    static void WINAPI SetGraphicsRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) { s->native->SetGraphicsRootConstantBufferView(idx, va); }
-    static void WINAPI SetComputeRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) { s->native->SetComputeRootShaderResourceView(idx, va); }
-    static void WINAPI SetGraphicsRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) { s->native->SetGraphicsRootShaderResourceView(idx, va); }
-    static void WINAPI SetComputeRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) { s->native->SetComputeRootUnorderedAccessView(idx, va); }
-    static void WINAPI SetGraphicsRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) { s->native->SetGraphicsRootUnorderedAccessView(idx, va); }
-    static void WINAPI IASetIndexBuffer(XboxCommandList* s, const D3D12_INDEX_BUFFER_VIEW* v) { s->native->IASetIndexBuffer(v); }
-    static void WINAPI IASetVertexBuffers(XboxCommandList* s, UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) { s->native->IASetVertexBuffers(start, n, v); }
-    static void WINAPI SOSetTargets(XboxCommandList* s, UINT start, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW* v) { s->native->SOSetTargets(start, n, v); }
+    static void WINAPI SetComputeRoot32BitConstant(XboxCommandList* s, UINT idx, UINT v, UINT off) {
+        if (s->has_compute_rs) s->native->SetComputeRoot32BitConstant(idx, v, off);
+    }
+    static void WINAPI SetGraphicsRoot32BitConstant(XboxCommandList* s, UINT idx, UINT v, UINT off) {
+        if (s->has_graphics_rs) s->native->SetGraphicsRoot32BitConstant(idx, v, off);
+    }
+    static void WINAPI SetComputeRoot32BitConstants(XboxCommandList* s, UINT idx, UINT n, const void* d, UINT off) {
+        if (s->has_compute_rs && d && n > 0u) s->native->SetComputeRoot32BitConstants(idx, n, d, off);
+    }
+    static void WINAPI SetGraphicsRoot32BitConstants(XboxCommandList* s, UINT idx, UINT n, const void* d, UINT off) {
+        if (s->has_graphics_rs && d && n > 0u) s->native->SetGraphicsRoot32BitConstants(idx, n, d, off);
+    }
+    static void WINAPI SetComputeRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
+        const auto tr = TranslateGpuVaGlobal(va) & ~0xFFULL;
+        if (s->has_compute_rs && tr != 0ULL) s->native->SetComputeRootConstantBufferView(idx, tr);
+    }
+    static void WINAPI SetGraphicsRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
+        const auto tr = TranslateGpuVaGlobal(va) & ~0xFFULL;
+        if (s->has_graphics_rs && tr != 0ULL) s->native->SetGraphicsRootConstantBufferView(idx, tr);
+    }
+    static void WINAPI SetComputeRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
+        const auto tr = TranslateGpuVaGlobal(va);
+        if (s->has_compute_rs && tr != 0ULL) s->native->SetComputeRootShaderResourceView(idx, tr);
+    }
+    static void WINAPI SetGraphicsRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
+        const auto tr = TranslateGpuVaGlobal(va);
+        if (s->has_graphics_rs && tr != 0ULL) s->native->SetGraphicsRootShaderResourceView(idx, tr);
+    }
+    static void WINAPI SetComputeRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
+        const auto tr = TranslateGpuVaGlobal(va);
+        if (s->has_compute_rs && tr != 0ULL) s->native->SetComputeRootUnorderedAccessView(idx, tr);
+    }
+    static void WINAPI SetGraphicsRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
+        const auto tr = TranslateGpuVaGlobal(va);
+        if (s->has_graphics_rs && tr != 0ULL) s->native->SetGraphicsRootUnorderedAccessView(idx, tr);
+    }
+    static void WINAPI IASetIndexBuffer(XboxCommandList* s, const D3D12_INDEX_BUFFER_VIEW* v) {
+        if (!EnsureOpen(s)) return;
+        if (!v) {
+            s->native->IASetIndexBuffer(nullptr);
+            return;
+        }
+        D3D12_INDEX_BUFFER_VIEW tr = *v;
+        tr.BufferLocation = TranslateGpuVaGlobal(v->BufferLocation);
+        s->native->IASetIndexBuffer(&tr);
+    }
+    static void WINAPI IASetVertexBuffers(XboxCommandList* s, UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) {
+        if (!EnsureOpen(s)) return;
+        if (n == 0u || !v) {
+            s->native->IASetVertexBuffers(start, n, v);
+            return;
+        }
+        std::vector<D3D12_VERTEX_BUFFER_VIEW> tr(v, v + n);
+        for (auto& item : tr) {
+            item.BufferLocation = TranslateGpuVaGlobal(item.BufferLocation);
+        }
+        s->native->IASetVertexBuffers(start, n, tr.data());
+    }
+    static void WINAPI SOSetTargets(XboxCommandList* s, UINT start, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW* v) {
+        if (EnsureOpen(s)) s->native->SOSetTargets(start, n, v);
+    }
     static void WINAPI OMSetRenderTargets(XboxCommandList* s, UINT num_rtv, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs, BOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
-        s->native->OMSetRenderTargets(num_rtv, rtvs, single, dsv);
+        if (!EnsureOpen(s)) return;
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv_tr[8]{};
+        const UINT cnt = (std::min)(num_rtv, 8u);
+        if (rtvs && cnt > 0u) {
+            if (single) {
+                rtv_tr[0].ptr = static_cast<SIZE_T>(TranslateDescCpuHandle(rtvs[0].ptr));
+            } else {
+                for (UINT i = 0; i < cnt; ++i) {
+                    rtv_tr[i].ptr = static_cast<SIZE_T>(TranslateDescCpuHandle(rtvs[i].ptr));
+                }
+            }
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE dsv_tr{};
+        const D3D12_CPU_DESCRIPTOR_HANDLE* use_dsv = nullptr;
+        if (dsv && dsv->ptr != 0u) {
+            dsv_tr.ptr = static_cast<SIZE_T>(TranslateDescCpuHandle(dsv->ptr));
+            use_dsv = &dsv_tr;
+        }
+        s->native->OMSetRenderTargets(cnt, (rtvs && cnt > 0u) ? rtv_tr : nullptr, single, use_dsv);
     }
     static void WINAPI ClearDepthStencilView(XboxCommandList* s, std::uint64_t h, D3D12_CLEAR_FLAGS f, FLOAT d, UINT8 st, UINT nr, const D3D12_RECT* r) {
-        s->native->ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(h)}, f, d, st, nr, r);
+        if (!EnsureOpen(s)) return;
+        const std::uint64_t th = TranslateDescCpuHandle(h);
+        if (th != 0ULL) s->native->ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(th)}, f, d, st, nr, r);
     }
     static void WINAPI ClearRenderTargetView(XboxCommandList* s, std::uint64_t h, const FLOAT rgba[4], UINT nr, const D3D12_RECT* r) {
-        s->native->ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(h)}, rgba, nr, r);
+        if (!EnsureOpen(s)) return;
+        const std::uint64_t th = TranslateDescCpuHandle(h);
+        if (th != 0ULL && rgba) s->native->ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(th)}, rgba, nr, r);
     }
     static void WINAPI ClearUavUint(XboxCommandList* s, std::uint64_t gh, std::uint64_t ch, void* res, const UINT vals[4], UINT nr, const D3D12_RECT* r) {
-        s->native->ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE{gh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(ch)},
-                                                UnwrapResource(res), vals, nr, r);
+        if (!EnsureOpen(s)) return;
+        auto* nr_res = UnwrapResource(res);
+        const std::uint64_t tch = TranslateDescCpuHandle(ch);
+        if (nr_res && gh != 0ULL && tch != 0ULL && vals) {
+            s->native->ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE{gh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(tch)},
+                                                    nr_res, vals, nr, r);
+        }
     }
     static void WINAPI ClearUavFloat(XboxCommandList* s, std::uint64_t gh, std::uint64_t ch, void* res, const FLOAT vals[4], UINT nr, const D3D12_RECT* r) {
-        s->native->ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE{gh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(ch)},
-                                                 UnwrapResource(res), vals, nr, r);
+        if (!EnsureOpen(s)) return;
+        auto* nr_res = UnwrapResource(res);
+        const std::uint64_t tch = TranslateDescCpuHandle(ch);
+        if (nr_res && gh != 0ULL && tch != 0ULL && vals) {
+            s->native->ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE{gh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(tch)},
+                                                     nr_res, vals, nr, r);
+        }
     }
     static void WINAPI DiscardResource(XboxCommandList* s, void* res, const D3D12_DISCARD_REGION* r) {
-        s->native->DiscardResource(UnwrapResource(res), r);
+        if (!EnsureOpen(s)) return;
+        auto* nr = UnwrapResource(res);
+        if (nr) s->native->DiscardResource(nr, r);
     }
-    static void WINAPI BeginQuery(XboxCommandList* s, ID3D12QueryHeap* qh, D3D12_QUERY_TYPE t, UINT idx) { s->native->BeginQuery(qh, t, idx); }
-    static void WINAPI EndQuery(XboxCommandList* s, ID3D12QueryHeap* qh, D3D12_QUERY_TYPE t, UINT idx) { s->native->EndQuery(qh, t, idx); }
+    static void WINAPI BeginQuery(XboxCommandList* s, ID3D12QueryHeap* qh, D3D12_QUERY_TYPE t, UINT idx) {
+        if (qh) s->native->BeginQuery(qh, t, idx);
+    }
+    static void WINAPI EndQuery(XboxCommandList* s, ID3D12QueryHeap* qh, D3D12_QUERY_TYPE t, UINT idx) {
+        if (qh) s->native->EndQuery(qh, t, idx);
+    }
     static void WINAPI ResolveQueryData(XboxCommandList* s, ID3D12QueryHeap* qh, D3D12_QUERY_TYPE t, UINT st, UINT cnt, void* dst, UINT64 off) {
-        s->native->ResolveQueryData(qh, t, st, cnt, UnwrapResource(dst), off);
+        auto* nd = UnwrapResource(dst);
+        if (qh && nd) s->native->ResolveQueryData(qh, t, st, cnt, nd, off);
     }
     static void WINAPI SetPredication(XboxCommandList* s, void* res, UINT64 off, D3D12_PREDICATION_OP op) {
-        s->native->SetPredication(UnwrapResource(res), off, op);
+        if (EnsureOpen(s)) s->native->SetPredication(UnwrapResource(res), off, op);
     }
-    static void WINAPI SetMarker(XboxCommandList* s, UINT meta, const void* d, UINT sz) { s->native->SetMarker(meta, d, sz); }
-    static void WINAPI BeginEvent(XboxCommandList* s, UINT meta, const void* d, UINT sz) { s->native->BeginEvent(meta, d, sz); }
-    static void WINAPI EndEvent(XboxCommandList* s) { s->native->EndEvent(); }
+    static void WINAPI SetMarker(XboxCommandList* s, UINT meta, const void* d, UINT sz) {
+        if (EnsureOpen(s)) s->native->SetMarker(meta, d, sz);
+    }
+    static void WINAPI BeginEvent(XboxCommandList* s, UINT meta, const void* d, UINT sz) {
+        if (EnsureOpen(s)) s->native->BeginEvent(meta, d, sz);
+    }
+    static void WINAPI EndEvent(XboxCommandList* s) {
+        if (EnsureOpen(s)) s->native->EndEvent();
+    }
     static void WINAPI ExecuteIndirect(XboxCommandList* s, ID3D12CommandSignature* cs, UINT maxc, void* arg, UINT64 aoff, void* cnt, UINT64 coff) {
-        s->native->ExecuteIndirect(cs, maxc, UnwrapResource(arg), aoff, UnwrapResource(cnt), coff);
+        auto* nat_arg = UnwrapResource(arg);
+        if (EnsureOpen(s) && s->has_bound_pso && cs && nat_arg && maxc > 0u) {
+            s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, UnwrapResource(cnt), coff);
+        }
+    }
+    // Xbox Slot 71 (+0x238): WriteValueBottomOfPipeX(self, dstAddr, value32, flags, ...)
+    // Belegt durch game_scarlett_master.exe @ 0x144ED46A3 & 0x142490030 (signalisiert Unified-Memory-Fence-Dwords).
+    static HRESULT WINAPI WriteValueBottomOfPipeX(XboxCommandList* /*s*/,
+                                                  std::uint64_t dst_addr,
+                                                  std::uint32_t value,
+                                                  std::uint32_t /*flags*/,
+                                                  std::uint64_t /*extra*/) {
+        if (dst_addr >= 0x10000ULL && (dst_addr & 0x3ULL) == 0ULL) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<LPCVOID>(dst_addr), &mbi, sizeof(mbi)) != 0 &&
+                mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0u &&
+                (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)) != 0u) {
+                *reinterpret_cast<volatile std::uint32_t*>(dst_addr) = value;
+            }
+        }
+        return S_OK;
     }
     static void WINAPI AtomicCopyBufferUINT(XboxCommandList* s, void* dst, UINT64 doff, void* src, UINT64 soff, UINT cnt, void* const* deps, const D3D12_SUBRESOURCE_RANGE_UINT64* ranges) {
         ID3D12GraphicsCommandList1* cl1 = nullptr;
@@ -1706,12 +2112,30 @@ struct XboxCommandQueue {
         s->native->CopyTileMappings(UnwrapResource(dr), dc, UnwrapResource(sr), sc, rsz, fl);
     }
     static void WINAPI ExecuteCommandLists(XboxCommandQueue* s, UINT count, void* const* lists) {
-        if (!s || count == 0 || !lists) return;
-        std::vector<ID3D12CommandList*> nat(count);
+        if (!s || !s->native || count == 0 || !lists) return;
+        const D3D12_COMMAND_LIST_TYPE q_type = s->native->GetDesc().Type;
+        std::vector<ID3D12CommandList*> nat;
+        nat.reserve(count);
         for (UINT i = 0; i < count; ++i) {
-            nat[i] = UnwrapCommandList(lists[i]);
+            if (!lists[i]) continue;
+            auto* xcl = static_cast<XboxCommandList*>(lists[i]);
+            if (xcl->vtable == kCmdListVtable) {
+                if (xcl->is_open) {
+                    (void)XboxCommandList::Close(xcl);
+                }
+                if (!xcl->has_valid_recording) {
+                    continue;
+                }
+                xcl->has_valid_recording = false;
+            }
+            auto* nl = static_cast<ID3D12GraphicsCommandList*>(UnwrapCommandList(lists[i]));
+            if (nl && nl->GetType() == q_type) {
+                nat.push_back(nl);
+            }
         }
-        s->native->ExecuteCommandLists(count, nat.data());
+        if (!nat.empty()) {
+            s->native->ExecuteCommandLists(static_cast<UINT>(nat.size()), nat.data());
+        }
         s->owner->execute_count.fetch_add(1, std::memory_order_relaxed);
     }
     static void WINAPI SetMarker(XboxCommandQueue* s, UINT meta, const void* d, UINT sz) { s->native->SetMarker(meta, d, sz); }
@@ -1731,9 +2155,18 @@ struct XboxCommandQueue {
     static HRESULT WINAPI GetClockCalibration(XboxCommandQueue* s, UINT64* gpu, UINT64* cpu) {
         return s->native->GetClockCalibration(gpu, cpu);
     }
-    // Scarlett sret (+0xA0)
-    static D3D12_COMMAND_QUEUE_DESC* WINAPI GetDesc(D3D12_COMMAND_QUEUE_DESC* out_desc, XboxCommandQueue* s) {
-        if (out_desc) *out_desc = s->native->GetDesc();
+    // Dual-ABI sret (+0xA0)
+    static D3D12_COMMAND_QUEUE_DESC* WINAPI GetDesc(void* a1, void* a2) {
+        XboxCommandQueue* s = nullptr;
+        D3D12_COMMAND_QUEUE_DESC* out_desc = nullptr;
+        if (a1 && *reinterpret_cast<const void* const* const*>(a1) == kQueueVtable) {
+            s = static_cast<XboxCommandQueue*>(a1);
+            out_desc = static_cast<D3D12_COMMAND_QUEUE_DESC*>(a2);
+        } else {
+            out_desc = static_cast<D3D12_COMMAND_QUEUE_DESC*>(a1);
+            s = static_cast<XboxCommandQueue*>(a2);
+        }
+        if (out_desc && s && s->native) *out_desc = s->native->GetDesc();
         return out_desc;
     }
     // Xbox SuspendX (+0xB8) & ResumeX (+0xC0)
@@ -1795,6 +2228,7 @@ struct XboxCommandQueue {
                                    const void* /*present_params*/) {
         if (!s || !s->owner) return E_INVALIDARG;
         s->owner->present_count.fetch_add(1, std::memory_order_relaxed);
+        SignalRegisteredFrameEvents();
 
         if (plane_count == 0u || !planes || planes[0].resource_count == 0u ||
             !planes[0].pp_resources || !planes[0].pp_resources[0]) {
@@ -1814,6 +2248,19 @@ struct XboxCommandQueue {
                 if (GetEnvironmentVariableW(L"XSX_AUTO_BIND_HWND", auto_buf, 16u) == 1u && auto_buf[0] == L'1') {
                     std::uint32_t cw = 0u, ch = 0u;
                     HWND detected = FindCurrentProcessWindow(cw, ch);
+                    if (!detected) {
+                        HMODULE h_u32 = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                        using PfnCreateWin = HWND(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+                        auto pCreate = h_u32 ? reinterpret_cast<PfnCreateWin>(GetProcAddress(h_u32, "CreateWindowExW")) : nullptr;
+                        if (pCreate) {
+                            detected = pCreate(0u, L"STATIC", L"xsx_emulator - Direct3D 12XS",
+                                               WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                               CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720,
+                                               nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+                            cw = 1280u;
+                            ch = 720u;
+                        }
+                    }
                     if (detected) {
                         s->owner->swap_hwnd = detected;
                         if (cw > 0u && ch > 0u) {
@@ -1830,6 +2277,26 @@ struct XboxCommandQueue {
         }
         if (!hwnd || !s->owner->dxgi_factory) {
             return S_OK; // Headless PresentX: zaehlt gueltigen Frame & gibt S_OK zurueck
+        }
+
+        // Nicht-blockierende Win32-Nachrichtenpumpe fuer Fenster des aktuellen Threads
+        {
+            HMODULE h_u32 = GetModuleHandleW(L"user32.dll");
+            using PfnGetWinTid = DWORD(WINAPI*)(HWND, LPDWORD);
+            using PfnPeek = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
+            using PfnTrans = BOOL(WINAPI*)(const MSG*);
+            using PfnDisp = LRESULT(WINAPI*)(const MSG*);
+            auto pGetTid = h_u32 ? reinterpret_cast<PfnGetWinTid>(GetProcAddress(h_u32, "GetWindowThreadProcessId")) : nullptr;
+            auto pPeek = h_u32 ? reinterpret_cast<PfnPeek>(GetProcAddress(h_u32, "PeekMessageW")) : nullptr;
+            auto pTrans = h_u32 ? reinterpret_cast<PfnTrans>(GetProcAddress(h_u32, "TranslateMessage")) : nullptr;
+            auto pDisp = h_u32 ? reinterpret_cast<PfnDisp>(GetProcAddress(h_u32, "DispatchMessageW")) : nullptr;
+            if (pGetTid && pPeek && pTrans && pDisp && pGetTid(hwnd, nullptr) == GetCurrentThreadId()) {
+                MSG msg{};
+                for (int i = 0; i < 32 && pPeek(&msg, hwnd, 0u, 0u, PM_REMOVE); ++i) {
+                    pTrans(&msg);
+                    pDisp(&msg);
+                }
+            }
         }
 
         std::lock_guard<std::mutex> plock(s->present_mutex);
@@ -1885,13 +2352,31 @@ struct XboxCommandQueue {
             hr = s->copy_alloc->Reset();
             if (SUCCEEDED(hr)) hr = s->copy_list->Reset(s->copy_alloc, nullptr);
             if (SUCCEEDED(hr)) {
-                D3D12_RESOURCE_BARRIER b0{};
-                b0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b0.Transition.pResource = backbuffer;
-                b0.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-                b0.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                b0.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                s->copy_list->ResourceBarrier(1, &b0);
+                auto* src_xr = static_cast<XboxResource*>(planes[0].pp_resources[0]);
+                const bool src_is_wrapped = (src_xr && src_xr->vtable == kResourceVtable &&
+                                             src_xr->heap_type == D3D12_HEAP_TYPE_DEFAULT);
+                const D3D12_RESOURCE_STATES src_prev = src_is_wrapped
+                    ? static_cast<D3D12_RESOURCE_STATES>(src_xr->tracked_state.load(std::memory_order_acquire))
+                    : D3D12_RESOURCE_STATE_COPY_SOURCE;
+                const bool need_src_tr = src_is_wrapped && src_prev != D3D12_RESOURCE_STATE_COMMON &&
+                                         src_prev != D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+                D3D12_RESOURCE_BARRIER pre_b[2]{};
+                UINT pre_cnt = 1u;
+                pre_b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                pre_b[0].Transition.pResource = backbuffer;
+                pre_b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                pre_b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                pre_b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                if (need_src_tr) {
+                    pre_b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    pre_b[1].Transition.pResource = src_tex;
+                    pre_b[1].Transition.StateBefore = src_prev;
+                    pre_b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    pre_b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    pre_cnt = 2u;
+                }
+                s->copy_list->ResourceBarrier(pre_cnt, pre_b);
 
                 D3D12_TEXTURE_COPY_LOCATION dst_loc{};
                 dst_loc.pResource = backbuffer;
@@ -1910,13 +2395,22 @@ struct XboxCommandQueue {
                     s->copy_list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
                 }
 
-                D3D12_RESOURCE_BARRIER b1{};
-                b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b1.Transition.pResource = backbuffer;
-                b1.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                b1.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                b1.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                s->copy_list->ResourceBarrier(1, &b1);
+                D3D12_RESOURCE_BARRIER post_b[2]{};
+                UINT post_cnt = 1u;
+                post_b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                post_b[0].Transition.pResource = backbuffer;
+                post_b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                post_b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                post_b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                if (need_src_tr) {
+                    post_b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    post_b[1].Transition.pResource = src_tex;
+                    post_b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    post_b[1].Transition.StateAfter = src_prev;
+                    post_b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    post_cnt = 2u;
+                }
+                s->copy_list->ResourceBarrier(post_cnt, post_b);
 
                 hr = s->copy_list->Close();
                 if (SUCCEEDED(hr)) {
@@ -2065,11 +2559,18 @@ ID3D12Resource* STDMETHODCALLTYPE DiagnosticsBridge::ResolveResourceFromGpuVa(D3
 // ---------------------------------------------------------------------------
 // XboxDevice Method-Implementierungen ([3..139])
 // ---------------------------------------------------------------------------
-HRESULT WrapResource(ID3D12Resource* nat, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, REFIID riid, void** ppv) {
+HRESULT WrapResource(ID3D12Resource* nat,
+                     D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+                     REFIID riid,
+                     void** ppv,
+                     D3D12_HEAP_TYPE heap_type = D3D12_HEAP_TYPE_DEFAULT,
+                     D3D12_RESOURCE_STATES init_state = D3D12_RESOURCE_STATE_COMMON) {
     if (!nat || !ppv) return E_INVALIDARG;
     auto* xr = new XboxResource();
     xr->native = nat;
     xr->xbox_va = xbox_va;
+    xr->heap_type = heap_type;
+    xr->tracked_state.store(static_cast<std::uint32_t>(init_state), std::memory_order_relaxed);
     RegisterResourceVa(xr, xbox_va, nat);
     const HRESULT hr = XboxResource::Qi(xr, riid, ppv);
     XboxResource::Release(xr);
@@ -2148,6 +2649,10 @@ struct XboxCommandAllocator {
         return s->owner ? XboxDevice::Qi(s->owner, riid, ppv) : s->native->GetDevice(riid, ppv);
     }
     static HRESULT WINAPI Reset(XboxCommandAllocator* s) { return s->native->Reset(); }
+    static HRESULT WINAPI ResetX(XboxCommandAllocator* s) {
+        if (s && s->native) (void)s->native->Reset();
+        return S_OK;
+    }
     static HRESULT WINAPI StubOk() { return S_OK; }
 };
 
@@ -2162,7 +2667,8 @@ const void* const kCmdAllocVtable[192] = {
     reinterpret_cast<const void*>(&XboxCommandAllocator::SetName),                 // 6 +0x30
     reinterpret_cast<const void*>(&XboxCommandAllocator::GetDevice),               // 7 +0x38
     reinterpret_cast<const void*>(&XboxCommandAllocator::Reset),                   // 8 +0x40
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    reinterpret_cast<const void*>(&XboxCommandAllocator::ResetX),                  // 9 +0x48 (RAGE @ 0x1401884FE)
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
     XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
     XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
     XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
@@ -2234,8 +2740,15 @@ ID3D12RootSignature* EnsureDefaultRootSignature(XboxDevice* d,
         return cached;
     }
 
-    // Standard-Root-Signature mit u0 (UAV), t0 (SRV) und b0 (CBV) fuer automatisch rekompilierte Shader
-    D3D12_ROOT_PARAMETER params[3]{};
+    // Standard-Root-Signature mit u0 (UAV), t0 (Buffer-SRV), b0 (CBV), t1..t8 (Texture-SRV-Table) + s0 (Sampler)
+    D3D12_DESCRIPTOR_RANGE tex_range{};
+    tex_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    tex_range.NumDescriptors = 8u;
+    tex_range.BaseShaderRegister = 1u;
+    tex_range.RegisterSpace = 0u;
+    tex_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+    D3D12_ROOT_PARAMETER params[4]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     params[0].Descriptor.ShaderRegister = 0;
     params[0].Descriptor.RegisterSpace = 0;
@@ -2251,9 +2764,29 @@ ID3D12RootSignature* EnsureDefaultRootSignature(XboxDevice* d,
     params[2].Descriptor.RegisterSpace = 0;
     params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[3].DescriptorTable.NumDescriptorRanges = 1u;
+    params[3].DescriptorTable.pDescriptorRanges = &tex_range;
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_STATIC_SAMPLER_DESC samp{};
+    samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    samp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    samp.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+    samp.MinLOD = 0.0f;
+    samp.MaxLOD = D3D12_FLOAT32_MAX;
+    samp.ShaderRegister = 0u;
+    samp.RegisterSpace = 0u;
+    samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
     D3D12_ROOT_SIGNATURE_DESC rs_desc{};
-    rs_desc.NumParameters = 3;
+    rs_desc.NumParameters = 4u;
     rs_desc.pParameters = params;
+    rs_desc.NumStaticSamplers = 1u;
+    rs_desc.pStaticSamplers = &samp;
     rs_desc.Flags = allow_ia ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
                              : D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
@@ -2362,8 +2895,9 @@ HRESULT WINAPI Dev_CreateCommandList(XboxDevice* d, UINT node_mask, D3D12_COMMAN
                                      ID3D12CommandAllocator* alloc, void* init_pso, REFIID riid, void** ppv) {
     if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
+    ID3D12PipelineState* nat_pso = UnwrapPipelineState(init_pso);
     ID3D12GraphicsCommandList* nat = nullptr;
-    const HRESULT hr = d->native->CreateCommandList(node_mask, type, UnwrapCommandAllocator(alloc), UnwrapPipelineState(init_pso),
+    const HRESULT hr = d->native->CreateCommandList(node_mask, type, UnwrapCommandAllocator(alloc), nat_pso,
                                                     __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&nat));
     if (FAILED(hr) || !nat) return hr;
     auto* xcl = new XboxCommandList();
@@ -2371,6 +2905,7 @@ HRESULT WINAPI Dev_CreateCommandList(XboxDevice* d, UINT node_mask, D3D12_COMMAN
     xcl->owner = d;
     xcl->native = nat;
     xcl->is_open = true;
+    xcl->has_bound_pso = (nat_pso != nullptr);
     const HRESULT qhr = XboxCommandList::Qi(xcl, riid, ppv);
     XboxCommandList::Release(xcl);
     return qhr;
@@ -2544,12 +3079,21 @@ void WINAPI Dev_CopyDescriptorsSimple(XboxDevice* d, UINT n, std::uint64_t dh, s
                                      D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(TranslateDescCpuHandle(sh))}, tp);
 }
 
-// Scarlett-Clang sret (+0xC8): RCX=sret_out, RDX=self, R8=visibleMask, R9=numDescs, [rsp+0x28]=descs
-D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Dev_GetResourceAllocInfo(D3D12_RESOURCE_ALLOCATION_INFO* sret_out,
-                                                                XboxDevice* d,
+// Dual-ABI sret (+0xC8): unterstuetzt sowohl (sret_out, self) als auch (self, sret_out)
+D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Dev_GetResourceAllocInfo(void* a1,
+                                                                void* a2,
                                                                 UINT visible_mask,
                                                                 UINT num_descs,
                                                                 const D3D12_RESOURCE_DESC* descs) {
+    XboxDevice* d = nullptr;
+    D3D12_RESOURCE_ALLOCATION_INFO* sret_out = nullptr;
+    if (a1 && *reinterpret_cast<const void* const* const*>(a1) == kDeviceVtable) {
+        d = static_cast<XboxDevice*>(a1);
+        sret_out = static_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(a2);
+    } else {
+        sret_out = static_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(a1);
+        d = static_cast<XboxDevice*>(a2);
+    }
     if (!sret_out) return nullptr;
     if (!d || !descs || num_descs == 0u) {
         sret_out->SizeInBytes = 65536ULL;
@@ -2584,13 +3128,22 @@ D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Dev_GetResourceAllocInfo(D3D12_RESOURCE_A
     return sret_out;
 }
 
-// Scarlett-Clang sret (+0xD0): RCX=sret_out, RDX=self, R8=nodeMask, R9=heapType
-D3D12_HEAP_PROPERTIES* WINAPI Dev_GetCustomHeapProperties(D3D12_HEAP_PROPERTIES* sret_out,
-                                                          XboxDevice* d,
+// Dual-ABI sret (+0xD0): unterstuetzt sowohl (sret_out, self) als auch (self, sret_out)
+D3D12_HEAP_PROPERTIES* WINAPI Dev_GetCustomHeapProperties(void* a1,
+                                                          void* a2,
                                                           UINT node_mask,
                                                           D3D12_HEAP_TYPE heap_type) {
+    XboxDevice* d = nullptr;
+    D3D12_HEAP_PROPERTIES* sret_out = nullptr;
+    if (a1 && *reinterpret_cast<const void* const* const*>(a1) == kDeviceVtable) {
+        d = static_cast<XboxDevice*>(a1);
+        sret_out = static_cast<D3D12_HEAP_PROPERTIES*>(a2);
+    } else {
+        sret_out = static_cast<D3D12_HEAP_PROPERTIES*>(a1);
+        d = static_cast<XboxDevice*>(a2);
+    }
     if (!sret_out) return nullptr;
-    if (heap_type == D3D12_HEAP_TYPE_CUSTOM) {
+    if (d && d->native && heap_type == D3D12_HEAP_TYPE_CUSTOM) {
         *sret_out = d->native->GetCustomHeapProperties(node_mask, D3D12_HEAP_TYPE_CUSTOM);
     } else {
         sret_out->Type = heap_type;
@@ -2620,7 +3173,7 @@ HRESULT WINAPI Dev_CreateCommittedResource(XboxDevice* d,
     const HRESULT hr = d->native->CreateCommittedResource(hp, clean_hf, &clean, init_state, use_cv,
                                                           __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
     if (FAILED(hr)) return hr;
-    return WrapResource(nat, 0ULL, riid, ppv);
+    return WrapResource(nat, 0ULL, riid, ppv, hp->Type, init_state);
 }
 
 HRESULT WINAPI Dev_CreateHeap(XboxDevice* d, const D3D12_HEAP_DESC* desc, REFIID riid, void** ppv) {
@@ -2637,7 +3190,8 @@ HRESULT WINAPI Dev_CreatePlacedResource(XboxDevice* d, ID3D12Heap* heap, UINT64 
     const HRESULT hr = d->native->CreatePlacedResource(heap, offset, &clean, st, cv,
                                                        __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
     if (FAILED(hr)) return hr;
-    return WrapResource(nat, 0ULL, riid, ppv);
+    const D3D12_HEAP_TYPE htype = heap ? heap->GetDesc().Properties.Type : D3D12_HEAP_TYPE_DEFAULT;
+    return WrapResource(nat, 0ULL, riid, ppv, htype, st);
 }
 
 HRESULT WINAPI Dev_CreateReservedResource(XboxDevice* d, const D3D12_RESOURCE_DESC* desc,
@@ -2648,7 +3202,7 @@ HRESULT WINAPI Dev_CreateReservedResource(XboxDevice* d, const D3D12_RESOURCE_DE
     ID3D12Resource* nat = nullptr;
     const HRESULT hr = d->native->CreateReservedResource(&clean, st, cv, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
     if (FAILED(hr)) return hr;
-    return WrapResource(nat, 0ULL, riid, ppv);
+    return WrapResource(nat, 0ULL, riid, ppv, D3D12_HEAP_TYPE_DEFAULT, st);
 }
 
 HRESULT WINAPI Dev_CreateSharedHandle(XboxDevice* d, ID3D12DeviceChild* o, const SECURITY_ATTRIBUTES* a, DWORD acc, LPCWSTR nm, HANDLE* h) {
@@ -2776,6 +3330,7 @@ HRESULT WINAPI DevX_CreateCommandListX(XboxDevice* d, const D3D12XBOX_COMMAND_LI
         xcl->owner = d;
         xcl->native = nat;
         xcl->is_open = false; // CreateCommandList1 startet geschlossen -> Close() bleibt idempotent!
+        xcl->has_valid_recording = false;
         const HRESULT qhr = XboxCommandList::Qi(xcl, riid, ppv);
         XboxCommandList::Release(xcl);
         return qhr;
@@ -2799,13 +3354,49 @@ HRESULT WINAPI DevX_CreateDummyPsoX(XboxDevice* /*d*/, const void* /*a*/, const 
     return hr;
 }
 
-// Xbox-Device-PSO-Slots (+0x1B8/+0x1C8/+0x1F0/+0x218): (self, desc, REFIID riid, void** ppv).
-// Belegt durch game_scarlett_master.exe 0x142477557..0x142477578 (+0x1C8) und 0x1424800BF..0x1424800D5 (+0x218):
-// r8 = &IID_ID3D12PipelineState (765a30f3-...), r9 = &ppv auf dem Stack.
+// Xbox-Device-PSO-Slots (+0x1B8/+0x1C8/+0x1F0/+0x218):
+// - 4-Arg: (self, desc, REFIID riid, void** ppv) bei +0x1C8 (0x142477578) & +0x218 (0x1424800D5)
+// - 6-Arg: (self, desc, count, extra, REFIID riid, void** ppv) bei +0x1B8 (0x14247A5C2)
 template <unsigned kSlotOffset>
-HRESULT WINAPI DevX_CreatePsoSlotX(XboxDevice* d, const void* desc, const GUID* riid, void** ppv) {
+HRESULT WINAPI DevX_CreatePsoSlotX(XboxDevice* d,
+                                   const void* desc,
+                                   std::uint64_t a3,
+                                   std::uint64_t a4,
+                                   std::uint64_t a5,
+                                   std::uint64_t a6) {
+    auto is_readable_guid = [](std::uint64_t ptr) noexcept -> const GUID* {
+        if (ptr < 0x10000ULL || (ptr & 0x3ULL) != 0ULL) return nullptr;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(ptr), &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u) {
+            return nullptr;
+        }
+        const auto end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (ptr + sizeof(GUID) > end) return nullptr;
+        const auto* g = reinterpret_cast<const GUID*>(ptr);
+        if (GuidEqual(*g, __uuidof(ID3D12PipelineState)) || GuidEqual(*g, kIidID3D12PipelineState) ||
+            GuidEqual(*g, __uuidof(IUnknown)) || GuidEqual(*g, __uuidof(ID3D12DeviceChild)) ||
+            GuidEqual(*g, __uuidof(ID3D12Pageable)) || GuidEqual(*g, kIidID3D12XboxReserved)) {
+            return g;
+        }
+        return nullptr;
+    };
+
+    const std::uint64_t pairs[3][2] = {{a3, a4}, {a5, a6}, {a4, a5}};
+    const GUID* riid = nullptr;
+    void** ppv = nullptr;
+    for (const auto& pr : pairs) {
+        if (const GUID* g = is_readable_guid(pr[0])) {
+            if (pr[1] >= 0x10000ULL && (pr[1] & 0x7ULL) == 0ULL) {
+                riid = g;
+                ppv = reinterpret_cast<void**>(pr[1]);
+                break;
+            }
+        }
+    }
+
     static std::atomic<int> log_cnt{0};
-    if (log_cnt.fetch_add(1, std::memory_order_relaxed) < 2) {
+    if (log_cnt.fetch_add(1, std::memory_order_relaxed) < 4) {
         std::uint64_t head[4]{};
         MEMORY_BASIC_INFORMATION mbi{};
         if (desc && VirtualQuery(desc, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT) {
@@ -2830,7 +3421,36 @@ HRESULT WINAPI DevX_CreatePsoSlotX(XboxDevice* d, const void* desc, const GUID* 
     return hr;
 }
 
+HRESULT WINAPI DevX_RegisterFrameEventX(XboxDevice* /*d*/,
+                                        std::uint64_t a1,
+                                        std::uint64_t a2,
+                                        std::uint64_t a3,
+                                        std::uint64_t a4) {
+    const std::uint64_t cands[4] = {a1, a2, a3, a4};
+    for (std::uint64_t c : cands) {
+        if (c >= 4ULL && c < 0x10000000ULL && (c & 3ULL) == 0ULL) {
+            DWORD hflags = 0u;
+            HANDLE h = reinterpret_cast<HANDLE>(c);
+            if (GetHandleInformation(h, &hflags)) {
+                RegisterFrameEventHandle(h);
+                (void)::SetEvent(h);
+            }
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI DevX_ScheduleFrameEventX(XboxDevice* /*d*/,
+                                        UINT /*type*/,
+                                        UINT /*interval*/,
+                                        const void* /*params*/,
+                                        UINT /*flags*/) {
+    SignalRegisteredFrameEvents();
+    return S_OK;
+}
+
 HRESULT WINAPI DevX_WaitFrameEventX(XboxDevice* d, UINT /*type*/, UINT /*timeout_ms*/, void* desc_out, UINT /*flags*/, std::uint64_t* token_out) {
+    SignalRegisteredFrameEvents();
     const std::uint64_t tok = d->wait_frame_token.fetch_add(1, std::memory_order_relaxed);
     if (desc_out) std::memset(desc_out, 0, 16);
     if (token_out) *token_out = tok;
@@ -3080,7 +3700,7 @@ void WINAPI Dev8_CreateSamplerFeedbackUAV(XboxDevice* d,
     d->sampler_feedback_views.fetch_add(1, std::memory_order_relaxed);
     ID3D12Resource* nat_target = UnwrapResource(targeted_res);
     ID3D12Resource* nat_fb = UnwrapResource(feedback_res);
-    const D3D12_CPU_DESCRIPTOR_HANDLE cpu_h{static_cast<SIZE_T>(dest_cpu_handle)};
+    const D3D12_CPU_DESCRIPTOR_HANDLE cpu_h{static_cast<SIZE_T>(TranslateDescCpuHandle(dest_cpu_handle))};
 
     const D3D12_RESOURCE_DESC fb_desc = nat_fb ? nat_fb->GetDesc() : D3D12_RESOURCE_DESC{};
     const bool is_native_sf = (fb_desc.Format == DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE ||
@@ -3117,13 +3737,22 @@ void WINAPI Dev8_GetCopyableFootprints1(XboxDevice* d,
     d->native->GetCopyableFootprints(&legacy, first_sub, num_subs, base_off, layouts, num_rows, row_sizes, total_bytes);
 }
 
-// Scarlett sret (+0x360)
-D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Dev8_GetResourceAllocInfo2(D3D12_RESOURCE_ALLOCATION_INFO* sret_out,
-                                                                  XboxDevice* d,
+// Dual-ABI sret (+0x360)
+D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Dev8_GetResourceAllocInfo2(void* a1,
+                                                                  void* a2,
                                                                   UINT visible_mask,
                                                                   UINT num_descs,
                                                                   const D3D12_RESOURCE_DESC1* descs1,
                                                                   D3D12_RESOURCE_ALLOCATION_INFO1* info1) {
+    XboxDevice* d = nullptr;
+    D3D12_RESOURCE_ALLOCATION_INFO* sret_out = nullptr;
+    if (a1 && *reinterpret_cast<const void* const* const*>(a1) == kDeviceVtable) {
+        d = static_cast<XboxDevice*>(a1);
+        sret_out = static_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(a2);
+    } else {
+        sret_out = static_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(a1);
+        d = static_cast<XboxDevice*>(a2);
+    }
     if (!sret_out) return nullptr;
     if (!d || !descs1 || num_descs == 0u) {
         sret_out->SizeInBytes = 65536ULL;
@@ -3162,7 +3791,7 @@ HRESULT WINAPI Dev10_CreateCommittedResource3(XboxDevice* d,
                                                            __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
         dev10->Release();
         if (SUCCEEDED(hr) && nat) {
-            return WrapResource(nat, 0ULL, riid, ppv);
+            return WrapResource(nat, 0ULL, riid, ppv, hp->Type, D3D12_RESOURCE_STATE_COMMON);
         }
     }
     // Sicherer Fallback auf CreateCommittedResource
@@ -3220,7 +3849,7 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
     }
     if (hr == DXGI_ERROR_DEVICE_REMOVED) LogDredReportOnce(d->native);
     if (FAILED(hr) || !nat) return hr;
-    return WrapResource(nat, gpu_va, riid, ppv);
+    return WrapResource(nat, gpu_va, riid, ppv, hp.Type, init_st);
 }
 
 // ---------------------------------------------------------------------------
@@ -3269,6 +3898,7 @@ const void* const kQueueVtable[40] = {
     reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x138
 };
 
+#define XSX_CL_STUB reinterpret_cast<const void*>(&XboxCommandList::StubOk)
 const void* const kCmdListVtable[192] = {
     reinterpret_cast<const void*>(&XboxCommandList::Qi),                      // 0  +0x00
     reinterpret_cast<const void*>(&XboxCommandList::AddRef),                  // 1  +0x08
@@ -3298,117 +3928,81 @@ const void* const kCmdListVtable[192] = {
     reinterpret_cast<const void*>(&XboxCommandList::SetPipelineState),        // 25 +0xC8
     reinterpret_cast<const void*>(&XboxCommandList::ResourceBarrier),         // 26 +0xD0
     reinterpret_cast<const void*>(&XboxCommandList::ExecuteBundle),           // 27 +0xD8
-    reinterpret_cast<const void*>(&XboxCommandList::SetDescriptorHeaps),      // 28 +0xE0
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootSignature), // 29 +0xE8
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootSignature),// 30 +0xF0
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootDescriptorTable),  // 31 +0xF8
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootDescriptorTable), // 32 +0x100
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRoot32BitConstant),    // 33 +0x108
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRoot32BitConstant),   // 34 +0x110
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRoot32BitConstants),   // 35 +0x118
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRoot32BitConstants),  // 36 +0x120
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootCBV),       // 37 +0x128
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootCBV),      // 38 +0x130
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootSRV),       // 39 +0x138
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootSRV),      // 40 +0x140
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootUAV),       // 41 +0x148
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootUAV),      // 42 +0x150
-    reinterpret_cast<const void*>(&XboxCommandList::IASetIndexBuffer),        // 43 +0x158
-    reinterpret_cast<const void*>(&XboxCommandList::IASetVertexBuffers),      // 44 +0x160
-    reinterpret_cast<const void*>(&XboxCommandList::SOSetTargets),            // 45 +0x168
-    reinterpret_cast<const void*>(&XboxCommandList::OMSetRenderTargets),      // 46 +0x170
-    reinterpret_cast<const void*>(&XboxCommandList::ClearDepthStencilView),   // 47 +0x178
-    reinterpret_cast<const void*>(&XboxCommandList::ClearRenderTargetView),   // 48 +0x180
-    reinterpret_cast<const void*>(&XboxCommandList::ClearUavUint),            // 49 +0x188
-    reinterpret_cast<const void*>(&XboxCommandList::ClearUavFloat),           // 50 +0x190
-    reinterpret_cast<const void*>(&XboxCommandList::DiscardResource),         // 51 +0x198
-    reinterpret_cast<const void*>(&XboxCommandList::BeginQuery),              // 52 +0x1A0
-    reinterpret_cast<const void*>(&XboxCommandList::EndQuery),                // 53 +0x1A8
-    reinterpret_cast<const void*>(&XboxCommandList::ResolveQueryData),        // 54 +0x1B0
-    reinterpret_cast<const void*>(&XboxCommandList::SetPredication),          // 55 +0x1B8
-    reinterpret_cast<const void*>(&XboxCommandList::SetMarker),               // 56 +0x1C0
-    reinterpret_cast<const void*>(&XboxCommandList::BeginEvent),              // 57 +0x1C8
-    reinterpret_cast<const void*>(&XboxCommandList::EndEvent),                // 58 +0x1D0
-    reinterpret_cast<const void*>(&XboxCommandList::ExecuteIndirect),         // 59 +0x1D8
-    reinterpret_cast<const void*>(&XboxCommandList::AtomicCopyBufferUINT),    // 60 +0x1E0
-    reinterpret_cast<const void*>(&XboxCommandList::AtomicCopyBufferUINT64),  // 61 +0x1E8
-    reinterpret_cast<const void*>(&XboxCommandList::OMSetDepthBounds),        // 62 +0x1F0
-    reinterpret_cast<const void*>(&XboxCommandList::SetSamplePositions),      // 63 +0x1F8
-    reinterpret_cast<const void*>(&XboxCommandList::ResolveSubresourceRegion),// 64 +0x200
-    reinterpret_cast<const void*>(&XboxCommandList::SetViewInstanceMask),     // 65 +0x208
-    reinterpret_cast<const void*>(&XboxCommandList::WriteBufferImmediate),    // 66 +0x210
-    reinterpret_cast<const void*>(&XboxCommandList::StubVoid),                // 67 +0x218 SetProtectedResourceSession
-    reinterpret_cast<const void*>(&XboxCommandList::BeginRenderPass),         // 68 +0x220
-    reinterpret_cast<const void*>(&XboxCommandList::EndRenderPass),           // 69 +0x228
-    reinterpret_cast<const void*>(&XboxCommandList::StubVoid),                // 70 +0x230 InitializeMetaCommand
-    reinterpret_cast<const void*>(&XboxCommandList::StubVoid),                // 71 +0x238 ExecuteMetaCommand
-    reinterpret_cast<const void*>(&XboxCommandList::BuildRaytracingAccelerationStructure), // 72 +0x240
-    reinterpret_cast<const void*>(&XboxCommandList::EmitRaytracingPostbuildInfo),          // 73 +0x248
-    reinterpret_cast<const void*>(&XboxCommandList::CopyRaytracingAccelerationStructure),  // 74 +0x250
-    reinterpret_cast<const void*>(&XboxCommandList::SetPipelineState1),       // 75 +0x258
-    reinterpret_cast<const void*>(&XboxCommandList::DispatchRays),            // 76 +0x260
-    reinterpret_cast<const void*>(&XboxCommandList::RSSetShadingRate),        // 77 +0x268
-    reinterpret_cast<const void*>(&XboxCommandList::RSSetShadingRateImage),   // 78 +0x270
-    reinterpret_cast<const void*>(&XboxCommandList::DispatchMesh),            // 79 +0x278
-    // 80..139 (alle weiteren GraphicsCommandList7/8/Xbox Slots sicher belegt)
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    // 140..191 (hohe Xbox/Scarlett-CommandList-Slots +0x418/+0x420 ff.)
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
-    reinterpret_cast<const void*>(&XboxCommandList::StubOk), reinterpret_cast<const void*>(&XboxCommandList::StubOk),
+    // 4 Xbox-Erweiterungsslots [28..31] (+0xE0..+0xF8) vor SetDescriptorHeaps (DEC-037)
+    XSX_CL_STUB,                                                              // 28 +0xE0
+    XSX_CL_STUB,                                                              // 29 +0xE8 (RAGE @ 0x142482B99)
+    XSX_CL_STUB,                                                              // 30 +0xF0 (RAGE @ 0x1424843B0)
+    XSX_CL_STUB,                                                              // 31 +0xF8
+    // Standard-Methoden um +0x20 (+4 Slots) verschoben [32..55] (+0x100..+0x1B8)
+    reinterpret_cast<const void*>(&XboxCommandList::SetDescriptorHeaps),              // 32 +0x100
+    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootSignature),         // 33 +0x108
+    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootSignature),        // 34 +0x110
+    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootDescriptorTable),   // 35 +0x118
+    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootDescriptorTable),  // 36 +0x120
+    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRoot32BitConstant),     // 37 +0x128
+    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRoot32BitConstant),    // 38 +0x130
+    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRoot32BitConstants),    // 39 +0x138
+    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRoot32BitConstants),   // 40 +0x140
+    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootCBV),               // 41 +0x148
+    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootCBV),              // 42 +0x150
+    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootSRV),               // 43 +0x158
+    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootSRV),              // 44 +0x160
+    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootUAV),               // 45 +0x168
+    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootUAV),              // 46 +0x170
+    reinterpret_cast<const void*>(&XboxCommandList::IASetIndexBuffer),                // 47 +0x178
+    reinterpret_cast<const void*>(&XboxCommandList::IASetVertexBuffers),              // 48 +0x180
+    reinterpret_cast<const void*>(&XboxCommandList::SOSetTargets),                    // 49 +0x188
+    reinterpret_cast<const void*>(&XboxCommandList::OMSetRenderTargets),              // 50 +0x190
+    reinterpret_cast<const void*>(&XboxCommandList::ClearDepthStencilView),           // 51 +0x198
+    reinterpret_cast<const void*>(&XboxCommandList::ClearRenderTargetView),           // 52 +0x1A0
+    reinterpret_cast<const void*>(&XboxCommandList::ClearUavUint),                    // 53 +0x1A8
+    reinterpret_cast<const void*>(&XboxCommandList::ClearUavFloat),                   // 54 +0x1B0
+    reinterpret_cast<const void*>(&XboxCommandList::DiscardResource),                 // 55 +0x1B8
+    // Xbox-Query/Predication/PIX/ExecuteIndirect [56..61] (+0x1C0..+0x1E8)
+    XSX_CL_STUB,                                                                      // 56 +0x1C0
+    reinterpret_cast<const void*>(&XboxCommandList::SetPredication),                  // 57 +0x1C8
+    reinterpret_cast<const void*>(&XboxCommandList::SetMarker),                       // 58 +0x1D0
+    reinterpret_cast<const void*>(&XboxCommandList::BeginEvent),                      // 59 +0x1D8
+    reinterpret_cast<const void*>(&XboxCommandList::EndEvent),                        // 60 +0x1E0
+    reinterpret_cast<const void*>(&XboxCommandList::ExecuteIndirect),                 // 61 +0x1E8
+    // Xbox-Basis-Tail + CommandList1/WriteValueBottomOfPipeX [62..71] (+0x1F0..+0x238)
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,     // 62..67 +0x1F0..+0x218
+    reinterpret_cast<const void*>(&XboxCommandList::AtomicCopyBufferUINT),            // 68 +0x220
+    reinterpret_cast<const void*>(&XboxCommandList::AtomicCopyBufferUINT64),          // 69 +0x228
+    reinterpret_cast<const void*>(&XboxCommandList::OMSetDepthBounds),                // 70 +0x230
+    reinterpret_cast<const void*>(&XboxCommandList::WriteValueBottomOfPipeX),         // 71 +0x238
+    // Xbox-CommandList-Erweiterungen [72..87] (+0x240..+0x2B8)
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                               // 72..75 +0x240..+0x258
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                               // 76..79 +0x260..+0x278
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                               // 80..83 +0x280..+0x298
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                               // 84..87 +0x2A0..+0x2B8
+    // DXR / VRS / Mesh Shading [88..95] (+0x2C0..+0x2F8)
+    reinterpret_cast<const void*>(&XboxCommandList::BuildRaytracingAccelerationStructure), // 88 +0x2C0
+    reinterpret_cast<const void*>(&XboxCommandList::EmitRaytracingPostbuildInfo),          // 89 +0x2C8
+    reinterpret_cast<const void*>(&XboxCommandList::CopyRaytracingAccelerationStructure),  // 90 +0x2D0
+    reinterpret_cast<const void*>(&XboxCommandList::SetPipelineState1),                    // 91 +0x2D8
+    reinterpret_cast<const void*>(&XboxCommandList::DispatchRays),                         // 92 +0x2E0
+    reinterpret_cast<const void*>(&XboxCommandList::RSSetShadingRate),                     // 93 +0x2E8
+    reinterpret_cast<const void*>(&XboxCommandList::RSSetShadingRateImage),                // 94 +0x2F0
+    reinterpret_cast<const void*>(&XboxCommandList::DispatchMesh),                         // 95 +0x2F8
+    // Hohe Xbox/Scarlett-CommandList-Slots [96..191] (+0x300..+0x5F8, inkl. +0x458 ResetX @ 0x142474CCE)
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 96..103
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 104..111
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 112..119
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 120..127
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 128..135
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                                   // 136..138 (+0x440..+0x450)
+    reinterpret_cast<const void*>(&XboxCommandList::ResetX),                                                 // 139 +0x458 ResetX
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                      // 140..143 (+0x460..+0x478)
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 144..151
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 152..159
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 160..167
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 168..175
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 176..183
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 184..191
 };
+static_assert(sizeof(kCmdListVtable) / sizeof(kCmdListVtable[0]) == 192u, "kCmdListVtable size");
+#undef XSX_CL_STUB
 
 const void* const kDeviceVtable[192] = {
     reinterpret_cast<const void*>(&XboxDevice::Qi),                    // 0   +0x000
@@ -3490,9 +4084,9 @@ const void* const kDeviceVtable[192] = {
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 75  +0x258
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 76  +0x260
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 77  +0x268
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 78  +0x270 RegisterFrameEventX
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 79  +0x278 ScheduleFrameEventX
-    reinterpret_cast<const void*>(&DevX_WaitFrameEventX),              // 80  +0x280
+    reinterpret_cast<const void*>(&DevX_RegisterFrameEventX),         // 78  +0x270 RegisterFrameEventX
+    reinterpret_cast<const void*>(&DevX_ScheduleFrameEventX),         // 79  +0x278 ScheduleFrameEventX
+    reinterpret_cast<const void*>(&DevX_WaitFrameEventX),             // 80  +0x280
     reinterpret_cast<const void*>(&DevX_QueryFrameStatisticsX),        // 81  +0x288
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 82  +0x290
     // ID3D12Device1..11 + Scarlett [83..139] (0x298..0x458)

@@ -580,36 +580,23 @@ int RunControlled(const std::filesystem::path& exe_path,
                     break;
                 }
 
-                // Emulate CLWB (66 0F AE /6) on actual faulting thread
+                // Emulate CLZERO (0F 01 FC) and CLWB (66 [REX] 0F AE /6) via child VEH (xmem.dll) or fallback
                 if (code == EXCEPTION_ILLEGAL_INSTRUCTION) {
-                    unsigned char op[4]{};
+                    unsigned char op[8]{};
                     SIZE_T got = 0;
-                    // CLZERO (0F 01 FC) wird im Kindprozess per VEH (xmem.dll) emuliert: still weiterreichen.
                     if (ex.dwFirstChance != 0 &&
-                        ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, 3, &got) && got == 3 &&
-                        op[0] == 0x0F && op[1] == 0x01 && op[2] == 0xFC) {
-                        if (clzero_passes++ == 0u) {
-                            XSX_LOG_WARN("LIVE", "AMD CLZERO detected; delegated to in-process VEH emulation (xmem.dll)");
-                        }
-                        cont_status = DBG_EXCEPTION_NOT_HANDLED;
-                        break;
-                    }
-                    got = 0;
-                    if (ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, 4, &got) &&
-                        got == 4 && op[0] == 0x66 && op[1] == 0x0F && op[2] == 0xAE && ((op[3] & 0x38u) == 0x30u)) {
-                        HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, ev.dwThreadId);
-                        if (th) {
-                            CONTEXT ctx{};
-                            ctx.ContextFlags = CONTEXT_CONTROL;
-                            if (GetThreadContext(th, &ctx)) {
-                                ctx.Rip += 4;
-                                SetThreadContext(th, &ctx);
-                                cont_status = DBG_CONTINUE;
-                                XSX_LOG_WARN("LIVE", "Emulated CLWB in child process");
-                                CloseHandle(th);
-                                break;
+                        ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, sizeof(op), &got) && got >= 3) {
+                        const bool is_clzero = (op[0] == 0x0Fu && op[1] == 0x01u && op[2] == 0xFCu);
+                        std::size_t p = (op[0] == 0x66u) ? 1u : 0u;
+                        if (p == 1u && got >= 5 && op[1] >= 0x40u && op[1] <= 0x4Fu) ++p;
+                        const bool is_clwb = (p > 0u && p + 2u < got && op[p] == 0x0Fu && op[p + 1u] == 0xAEu &&
+                                              ((op[p + 2u] & 0x38u) == 0x30u) && ((op[p + 2u] >> 6) != 3u));
+                        if (is_clzero || is_clwb) {
+                            if (clzero_passes++ == 0u) {
+                                XSX_LOG_WARN("LIVE", "AMD CLZERO/CLWB detected; delegated to in-process VEH emulation (xmem.dll)");
                             }
-                            CloseHandle(th);
+                            cont_status = DBG_EXCEPTION_NOT_HANDLED;
+                            break;
                         }
                     }
                 }

@@ -133,12 +133,12 @@ void ExecuteSingleBuild(XboxBvhBuilderImpl* impl,
                 }
             }
 
-            // Bei XboxCommandList auch den Wrapper-Slot +0x240 informieren falls ungleich nat_cl
+            // Bei XboxCommandList auch den Wrapper-Slot +0x2C0 (Slot 88) informieren falls ungleich nat_cl
             if (static_cast<void*>(nat_cl) != cmd_list) {
                 using ClBuildFn = void(WINAPI*)(void*, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*, UINT,
                                                 const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*);
                 auto** vtbl = *reinterpret_cast<void***>(cmd_list);
-                reinterpret_cast<ClBuildFn>(vtbl[72])(cmd_list, desc, num_postbuild, postbuild);
+                reinterpret_cast<ClBuildFn>(vtbl[88])(cmd_list, desc, num_postbuild, postbuild);
                 cl4->Release();
                 return;
             }
@@ -153,7 +153,7 @@ void ExecuteSingleBuild(XboxBvhBuilderImpl* impl,
         using ClBuildFn = void(WINAPI*)(void*, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*, UINT,
                                         const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*);
         auto** vtbl = *reinterpret_cast<void***>(cmd_list);
-        reinterpret_cast<ClBuildFn>(vtbl[72])(cmd_list, desc, num_postbuild, postbuild);
+        reinterpret_cast<ClBuildFn>(vtbl[88])(cmd_list, desc, num_postbuild, postbuild);
     }
     EmitFallbackBvhMarker(impl, nat_cl, *desc);
 }

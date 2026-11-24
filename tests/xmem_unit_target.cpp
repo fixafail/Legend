@@ -203,6 +203,41 @@ int main() {
         ok &= AssertTrue(XMemFreePhysicalPages(4, sub_pfns) == TRUE, "Sub-placeholder FreePhysicalPages failed");
     }
 
-    std::printf("[PASS] xsx_xmem_test_target completed all PKT-02 + PKT-10 assertions\n");
+    // 11. PKT-11 CPU-Compat VEH Test: echte Maschinencode-Sequenz mit CLZERO (0F 01 FC) und CLWB (66 0F AE 71 10)
+    {
+        alignas(64) unsigned char cache_buf[192]{};
+        std::memset(cache_buf, 0xAB, sizeof(cache_buf));
+        void* exec_page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        ok &= AssertTrue(exec_page != nullptr, "VirtualAlloc(PAGE_EXECUTE_READWRITE) for CPU-Compat test failed");
+        if (exec_page) {
+            // mov rax, rcx (48 89 C8); clzero (0F 01 FC); clwb [rcx+10h] (66 0F AE 71 10); ret (C3)
+            static constexpr unsigned char kStub[] = {
+                0x48u, 0x89u, 0xC8u,
+                0x0Fu, 0x01u, 0xFCu,
+                0x66u, 0x0Fu, 0xAEu, 0x71u, 0x10u,
+                0xC3u
+            };
+            std::memcpy(exec_page, kStub, sizeof(kStub));
+            FlushInstructionCache(GetCurrentProcess(), exec_page, sizeof(kStub));
+            using ClzeroFn = void (*)(void*);
+            ClzeroFn fn = nullptr;
+            std::memcpy(&fn, &exec_page, sizeof(fn));
+            // Uebergebe unaligned Adresse innerhalb der mittleren 64-B-Cacheline [64..127]
+            fn(cache_buf + 77u);
+            bool pre_untouched = true;
+            bool line_zeroed = true;
+            bool post_untouched = true;
+            for (std::size_t i = 0; i < 64u; ++i) {
+                if (cache_buf[i] != 0xABu) pre_untouched = false;
+                if (cache_buf[64u + i] != 0x00u) line_zeroed = false;
+                if (cache_buf[128u + i] != 0xABu) post_untouched = false;
+            }
+            ok &= AssertTrue(pre_untouched && line_zeroed && post_untouched,
+                             "CLZERO/CLWB VEH emulation failed 64-byte cacheline boundary semantics");
+            VirtualFree(exec_page, 0, MEM_RELEASE);
+        }
+    }
+
+    std::printf("[PASS] xsx_xmem_test_target completed all PKT-02 + PKT-10 + PKT-11 assertions\n");
     return ok ? 0 : 1;
 }

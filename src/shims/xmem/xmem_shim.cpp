@@ -40,8 +40,38 @@ void PreloadSiblingGameRuntime(HMODULE self_module) {
 
 namespace {
 
-// AMD-Zen-Befehl CLZERO (0F 01 FC) fehlt auf Intel-CPUs (#UD). Semantik: Cacheline (64 B) an [RAX & ~63] nullen.
-// Emulation im Spielprozess, ohne Spielcode zu veraendern (DEC-036).
+std::size_t DecodeClwbLength(const unsigned char* ip) noexcept {
+    // CLWB m8: 66 [REX: 40..4F] 0F AE /6 (ModRM.reg == 6, ModRM.mod != 3)
+    if (ip[0] != 0x66u) return 0u;
+    std::size_t pos = 1u;
+    if (ip[pos] >= 0x40u && ip[pos] <= 0x4Fu) {
+        ++pos;
+    }
+    if (ip[pos] != 0x0Fu || ip[pos + 1u] != 0xAEu) return 0u;
+    const unsigned char modrm = ip[pos + 2u];
+    const unsigned char mod = (modrm >> 6) & 0x3u;
+    const unsigned char reg = (modrm >> 3) & 0x7u;
+    const unsigned char rm = modrm & 0x7u;
+    if (reg != 6u || mod == 3u) return 0u;
+    std::size_t len = pos + 3u;
+    bool has_sib = (rm == 4u);
+    unsigned char base = rm;
+    if (has_sib) {
+        const unsigned char sib = ip[len++];
+        base = sib & 0x7u;
+    }
+    if (mod == 0u) {
+        if (rm == 5u || (has_sib && base == 5u)) len += 4u;
+    } else if (mod == 1u) {
+        len += 1u;
+    } else if (mod == 2u) {
+        len += 4u;
+    }
+    return len;
+}
+
+// AMD-Zen-Befehl CLZERO (0F 01 FC) und CLWB (66 [REX] 0F AE /6) auf Host-CPUs ohne Support (#UD) emulieren.
+// CLZERO: Cacheline (64 B) an [RAX & ~63] nullen; CLWB: Cache-Writeback-Hint (x86-kohärent -> No-Op + _mm_sfence).
 LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord ||
         ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) {
@@ -49,10 +79,16 @@ LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
     }
     CONTEXT* ctx = ep->ContextRecord;
     const auto* ip = reinterpret_cast<const unsigned char*>(ctx->Rip);
-    if (ip[0] == 0x0F && ip[1] == 0x01 && ip[2] == 0xFC) {
+    if (ip[0] == 0x0Fu && ip[1] == 0x01u && ip[2] == 0xFCu) {
         void* line = reinterpret_cast<void*>(ctx->Rax & ~static_cast<DWORD64>(63u));
         std::memset(line, 0, 64u);
         ctx->Rip += 3u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    const std::size_t clwb_len = DecodeClwbLength(ip);
+    if (clwb_len > 0u) {
+        MemoryBarrier();
+        ctx->Rip += static_cast<DWORD64>(clwb_len);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;

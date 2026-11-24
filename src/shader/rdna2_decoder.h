@@ -19,6 +19,7 @@ enum class InstEncoding : std::uint8_t {
     Vop2,
     Vopc,
     Vop3,
+    Vop3p,
     Mubuf,
     Mtbuf,
     Mimg,
@@ -78,6 +79,11 @@ struct Rdna2Instruction {
     bool mem_offen = false;
     bool mem_idxen = false;
     std::uint8_t clamp = 0;
+    std::uint8_t ds_data0 = 0;
+    std::uint8_t mimg_dmask = 0xFu;
+    std::uint8_t vop3p_opsel = 0;
+    std::uint8_t vop3p_opsel_hi = 0x7u;
+    std::uint8_t vop3p_neg_hi = 0;
 };
 
 // Dekodiert einen RDNA-2-Befehlsstrom (gfx1030) vollstaendig inkl. Sprungzielen.
