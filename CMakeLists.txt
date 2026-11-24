@@ -52,6 +52,8 @@ add_xsx_shim(shim_xg_xs xg_xs src/shims/xg_xs/xg_xs.def
 )
 add_xsx_shim(shim_xcrdapi XCRDAPI src/shims/xcrdapi/xcrdapi.def
     src/shims/xcrdapi/xcrdapi_shim.cpp
+    src/shims/xcrdapi/dstorage_runtime.cpp
+    src/shims/xcrdapi/decompression.cpp
 )
 add_xsx_shim(shim_gameinput GameInput src/shims/gameinput/gameinput.def
     src/shims/gameinput/gameinput_shim.cpp
@@ -121,6 +123,12 @@ add_executable(xsx_xgr_test_target
 )
 target_link_libraries(xsx_xgr_test_target PRIVATE xsx_core shim_xmem shim_httpclient winhttp ws2_32)
 add_test(NAME xsx_xgr_unit_test COMMAND xsx_xgr_test_target)
+
+add_executable(xsx_xcrdapi_test_target
+    tests/xcrdapi_unit_target.cpp
+)
+target_link_libraries(xsx_xcrdapi_test_target PRIVATE xsx_core shim_xmem shim_xcrdapi)
+add_test(NAME xsx_xcrdapi_unit_test COMMAND xsx_xcrdapi_test_target)
 
 add_executable(xsx_smoke_tests
     tests/smoke_tests.cpp

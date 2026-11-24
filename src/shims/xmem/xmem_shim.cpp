@@ -145,4 +145,14 @@ BOOL WINAPI XMemTransferMemory(std::uint32_t flags, std::size_t size_bytes) {
                : FALSE;
 }
 
+BOOL WINAPI XMemWritePhysicalPages(const std::uintptr_t* page_array,
+                                   std::uint16_t page_offset,
+                                   const void* src_data,
+                                   std::size_t byte_count) {
+    return xsx::mem::UnifiedMemoryManager::Instance().WritePhysicalPages(
+               page_array, page_offset, src_data, byte_count)
+               ? TRUE
+               : FALSE;
+}
+
 } // extern "C"

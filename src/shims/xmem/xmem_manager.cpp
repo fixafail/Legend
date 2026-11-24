@@ -530,4 +530,54 @@ bool UnifiedMemoryManager::TransferMemory(std::uint32_t flags, std::size_t size_
     return true;
 }
 
+bool UnifiedMemoryManager::WritePhysicalPages(const std::uintptr_t* page_array,
+                                              std::uint16_t page_offset,
+                                              const void* src_data,
+                                              std::size_t byte_count) {
+    if (byte_count == 0) {
+        return true;
+    }
+    if (!page_array || !src_data) {
+        return false;
+    }
+
+    const auto* src_bytes = static_cast<const std::uint8_t*>(src_data);
+    std::size_t remaining = byte_count;
+    std::size_t written = 0;
+    std::size_t page_idx = 0;
+    std::size_t in_page_off = static_cast<std::size_t>(page_offset) & (kPageSize64K - 1);
+
+    std::lock_guard lock(mutex_);
+    while (remaining > 0) {
+        const std::uintptr_t pfn = page_array[page_idx];
+        const std::uint64_t page_id = pfn >> 4;
+        if (pfn == 0 || page_id == 0 || page_id >= physical_pages_.size() || !physical_pages_[page_id].allocated) {
+            return false;
+        }
+        const std::size_t sub_4k = static_cast<std::size_t>(pfn & 0xFu) * 4096u;
+        const std::size_t effective_off = in_page_off + (page_idx == 0 ? sub_4k : 0u);
+        if (effective_off >= kPageSize64K) {
+            return false;
+        }
+        const std::size_t chunk = (std::min)(remaining, kPageSize64K - effective_off);
+        const PhysicalPageInfo& pinfo = physical_pages_[page_id];
+        HANDLE section = sections_[pinfo.section_index].handle;
+        const DWORD off_hi = static_cast<DWORD>(pinfo.section_offset >> 32);
+        const DWORD off_lo = static_cast<DWORD>(pinfo.section_offset & 0xFFFFFFFFu);
+
+        void* view = MapViewOfFile(section, FILE_MAP_WRITE, off_hi, off_lo, kPageSize64K);
+        if (!view) {
+            return false;
+        }
+        std::memcpy(static_cast<std::uint8_t*>(view) + effective_off, src_bytes + written, chunk);
+        UnmapViewOfFile(view);
+
+        written += chunk;
+        remaining -= chunk;
+        in_page_off = 0;
+        ++page_idx;
+    }
+    return true;
+}
+
 } // namespace xsx::mem

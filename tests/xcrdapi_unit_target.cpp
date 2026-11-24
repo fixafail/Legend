@@ -1,0 +1,382 @@
+#include "shims/xcrdapi/dstorage_types.h"
+#include "shims/xcrdapi/decompression.h"
+
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+extern "C" {
+HRESULT WINAPI DStorageGetFactory(REFIID riid, void** ppv);
+BOOL WINAPI XMemAllocatePhysicalPages(std::uint32_t flags,
+                                      std::uintptr_t* num_pages_inout,
+                                      std::uintptr_t* page_array_out);
+BOOL WINAPI XMemFreePhysicalPages(std::uintptr_t num_pages, const std::uintptr_t* page_array);
+void* WINAPI XMemMapPhysicalPages(void* virtual_address,
+                                  std::uintptr_t num_pages,
+                                  const std::uintptr_t* page_array);
+BOOL WINAPI XMemVirtualAlloc(void* address,
+                             std::size_t size,
+                             std::uint32_t alloc_type,
+                             std::uint32_t mem_attrs,
+                             std::uint32_t protect);
+}
+
+namespace {
+
+bool Check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s\n", msg);
+        return false;
+    }
+    return true;
+}
+
+template <typename Fn>
+Fn Slot(void* obj, std::size_t byte_offset) {
+    void** vt = *reinterpret_cast<void***>(obj);
+    return reinterpret_cast<Fn>(vt[byte_offset / sizeof(void*)]);
+}
+
+// Erstellt einen gueltigen RFC-1950-Zlib-Stored-Strom fuer beliebige Rohdaten
+std::vector<std::uint8_t> MakeZlibStored(const std::uint8_t* data, std::size_t len) {
+    std::vector<std::uint8_t> out;
+    out.push_back(0x78);
+    out.push_back(0x01);
+    std::size_t pos = 0;
+    do {
+        const std::size_t chunk = (len - pos > 65535u) ? 65535u : (len - pos);
+        const bool is_final = (pos + chunk == len);
+        out.push_back(is_final ? 0x01u : 0x00u);
+        const std::uint16_t l16 = static_cast<std::uint16_t>(chunk);
+        const std::uint16_t nl16 = static_cast<std::uint16_t>(~l16);
+        out.push_back(static_cast<std::uint8_t>(l16 & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>(l16 >> 8));
+        out.push_back(static_cast<std::uint8_t>(nl16 & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>(nl16 >> 8));
+        if (chunk > 0) {
+            out.insert(out.end(), data + pos, data + pos + chunk);
+        }
+        pos += chunk;
+    } while (pos < len);
+
+    std::uint32_t s1 = 1;
+    std::uint32_t s2 = 0;
+    for (std::size_t i = 0; i < len; ++i) {
+        s1 = (s1 + data[i]) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    const std::uint32_t adler = (s2 << 16) | s1;
+    out.push_back(static_cast<std::uint8_t>((adler >> 24) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((adler >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((adler >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>(adler & 0xFFu));
+    return out;
+}
+
+// Minimaler ID3D12Fence-Mock zur Pruefung von Queue::EnqueueSignal (+0x28 -> Fence[9]/+0x48)
+struct MockD3D12Fence {
+    const void* const* vtable = nullptr;
+    std::atomic<std::uint64_t> signaled_value{0};
+
+    static HRESULT WINAPI Stub0(void*, REFIID, void**) { return E_NOINTERFACE; }
+    static ULONG WINAPI StubRef(void*) { return 1; }
+    static HRESULT WINAPI Signal(MockD3D12Fence* self, std::uint64_t val) {
+        self->signaled_value.store(val, std::memory_order_release);
+        return S_OK;
+    }
+};
+
+const void* const kMockFenceVt[10] = {
+    reinterpret_cast<const void*>(&MockD3D12Fence::Stub0),
+    reinterpret_cast<const void*>(&MockD3D12Fence::StubRef),
+    reinterpret_cast<const void*>(&MockD3D12Fence::StubRef),
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    reinterpret_cast<const void*>(&MockD3D12Fence::Signal),
+};
+
+bool WaitStatus(void* status_obj, std::uint32_t idx) {
+    auto fnIsComplete = Slot<bool(WINAPI*)(void*, std::uint32_t)>(status_obj, 0x18);
+    for (int i = 0; i < 500; ++i) {
+        if (fnIsComplete(status_obj, idx)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
+} // namespace
+
+int main() {
+    // 1. Factory singleton & StagingBufferSize
+    void* factory = nullptr;
+    if (!Check(SUCCEEDED(DStorageGetFactory(xsx::ds::kIidIDStorageFactoryX1, &factory)) && factory != nullptr,
+               "DStorageGetFactory failed")) {
+        return 1;
+    }
+    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, std::uint32_t)>(factory, 0x40)(factory, 0x2000000u)),
+               "SetStagingBufferSize(32 MiB) failed")) {
+        return 1;
+    }
+
+    // 2. Temporaere Testdatei mit Raw + Dynamic-Huffman Zlib + Stored Zlib + XSXBCPK1
+    const auto tmp_path = std::filesystem::temp_directory_path() / L"xsx_xcrdapi_unit_test.bin";
+    const std::string raw_text = "RPF9_HEADER_SCARLETT_RAW_BLOCK_0123456789ABCDEF";
+    const std::string dyn_expected_unit = "Xbox Series X DirectStorage RFC1950 Dynamic Huffman Stream Test! ";
+    std::string dyn_expected;
+    for (int i = 0; i < 6; ++i) dyn_expected += dyn_expected_unit;
+    static constexpr std::uint8_t kDynZlibStream[78] = {
+        0x78, 0xDA, 0x8B, 0x48, 0xCA, 0xAF, 0x50, 0x08, 0x4E, 0x2D, 0xCA, 0x4C, 0x2D, 0x56, 0x88, 0x50,
+        0x70, 0xC9, 0x2C, 0x4A, 0x4D, 0x2E, 0x09, 0x2E, 0xC9, 0x2F, 0x4A, 0x4C, 0x4F, 0x55, 0x08, 0x72,
+        0x73, 0x36, 0xB4, 0x34, 0x35, 0x50, 0x70, 0xA9, 0xCC, 0x4B, 0xCC, 0xCD, 0x4C, 0x56, 0xF0, 0x28,
+        0x4D, 0x4B, 0xCB, 0x4D, 0xCC, 0x53, 0x08, 0x2E, 0x29, 0x4A, 0x4D, 0xCC, 0x55, 0x08, 0x49, 0x2D,
+        0x2E, 0x51, 0x54, 0x88, 0x18, 0x35, 0x80, 0x72, 0x03, 0x00, 0x72, 0xD6, 0x84, 0x7F
+    };
+
+    std::vector<std::uint8_t> cross_page_plain(256);
+    for (std::size_t i = 0; i < cross_page_plain.size(); ++i) {
+        cross_page_plain[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xFFu);
+    }
+    const auto cross_page_zlib = MakeZlibStored(cross_page_plain.data(), cross_page_plain.size());
+
+    // BCPACK test container ("XSXBCPK1" + mode byte + zlib payload)
+    std::vector<std::uint8_t> bcpk_payload;
+    bcpk_payload.insert(bcpk_payload.end(), {'X', 'S', 'X', 'B', 'C', 'P', 'K', '1', 0x07});
+    bcpk_payload.insert(bcpk_payload.end(), cross_page_zlib.begin(), cross_page_zlib.end());
+
+    const std::uint64_t off_raw = 0;
+    const std::uint64_t off_dyn = raw_text.size();
+    const std::uint64_t off_cross = off_dyn + sizeof(kDynZlibStream);
+    const std::uint64_t off_bcpk = off_cross + cross_page_zlib.size();
+    {
+        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+        f.write(raw_text.data(), static_cast<std::streamsize>(raw_text.size()));
+        f.write(reinterpret_cast<const char*>(kDynZlibStream), sizeof(kDynZlibStream));
+        f.write(reinterpret_cast<const char*>(cross_page_zlib.data()), static_cast<std::streamsize>(cross_page_zlib.size()));
+        f.write(reinterpret_cast<const char*>(bcpk_payload.data()), static_cast<std::streamsize>(bcpk_payload.size()));
+    }
+
+    void* file_obj = nullptr;
+    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const wchar_t*, REFIID, void**)>(factory, 0x20)(
+            factory, tmp_path.c_str(), xsx::ds::kIidIDStorageFileX, &file_obj)) && file_obj != nullptr,
+            "OpenFile failed")) {
+        return 1;
+    }
+    BY_HANDLE_FILE_INFORMATION finfo{};
+    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, BY_HANDLE_FILE_INFORMATION*)>(file_obj, 0x20)(file_obj, &finfo)) &&
+               finfo.nFileSizeLow == off_bcpk + bcpk_payload.size(),
+               "GetFileInformation size mismatch")) {
+        return 1;
+    }
+
+    // 3. StatusArray + File Queue erstellen
+    void* status_obj = nullptr;
+    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, std::uint32_t, const char*, REFIID, void**)>(factory, 0x28)(
+            factory, 8, "TestStatus", xsx::ds::kIidIDStorageStatusArrayX, &status_obj)),
+            "CreateStatusArray failed")) {
+        return 1;
+    }
+
+    xsx::ds::DSTORAGE_QUEUE_DESC1_X qdesc{};
+    qdesc.source_type = 0;
+    qdesc.capacity = 64;
+    qdesc.priority = 2;
+    qdesc.name = "fiDeviceDirectStorage";
+    void* queue_obj = nullptr;
+    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const xsx::ds::DSTORAGE_QUEUE_DESC1_X*, REFIID, void**)>(factory, 0x50)(
+            factory, &qdesc, xsx::ds::kIidIDStorageQueueX1, &queue_obj)),
+            "CreateQueue1 failed")) {
+        return 1;
+    }
+
+    auto fnEnqReq    = Slot<void(WINAPI*)(void*, const xsx::ds::DSTORAGE_REQUEST_X*)>(queue_obj, 0x18);
+    auto fnEnqStat   = Slot<void(WINAPI*)(void*, void*, std::uint32_t)>(queue_obj, 0x20);
+    auto fnEnqSignal = Slot<void(WINAPI*)(void*, void*, std::uint64_t)>(queue_obj, 0x28);
+    auto fnSubmit    = Slot<void(WINAPI*)(void*)>(queue_obj, 0x30);
+    auto fnCancel    = Slot<void(WINAPI*)(void*, std::uint64_t, std::uint64_t)>(queue_obj, 0x38);
+    auto fnCloseQ    = Slot<void(WINAPI*)(void*)>(queue_obj, 0x40);
+    auto fnGetErrEv  = Slot<HANDLE(WINAPI*)(void*)>(queue_obj, 0x48);
+    auto fnRetrErr   = Slot<void(WINAPI*)(void*, xsx::ds::DSTORAGE_ERROR_RECORD_X*)>(queue_obj, 0x50);
+    auto fnQueryQ    = Slot<void(WINAPI*)(void*, xsx::ds::DSTORAGE_QUEUE_INFO_X*)>(queue_obj, 0x58);
+    auto fnEnqEvent  = Slot<void(WINAPI*)(void*, HANDLE)>(queue_obj, 0x60);
+
+    // 4. Raw + Dynamic-Huffman Zlib + BCPack-Container + Cancel + Fence Signal + SetEvent testen
+    std::vector<char> out_raw(raw_text.size() + 1, 0);
+    std::vector<char> out_dyn(dyn_expected.size() + 1, 0);
+    std::vector<std::uint8_t> out_bcpk(cross_page_plain.size(), 0);
+    std::vector<std::uint8_t> canceled_buf(16, 0xCC);
+
+    xsx::ds::DSTORAGE_REQUEST_X r_raw{};
+    r_raw.destination = out_raw.data();
+    r_raw.destination_size = static_cast<std::uint32_t>(raw_text.size());
+    r_raw.source = file_obj;
+    r_raw.file_offset = off_raw;
+    r_raw.source_size = static_cast<std::uint32_t>(raw_text.size());
+
+    xsx::ds::DSTORAGE_REQUEST_X r_dyn{};
+    r_dyn.options = xsx::ds::kOptionZlibBit;
+    r_dyn.destination = out_dyn.data();
+    r_dyn.destination_size = static_cast<std::uint32_t>(dyn_expected.size());
+    r_dyn.source = file_obj;
+    r_dyn.file_offset = off_dyn;
+    r_dyn.source_size = sizeof(kDynZlibStream);
+
+    xsx::ds::DSTORAGE_REQUEST_X r_bcpk{};
+    r_bcpk.options = 0x20u; // BCPack bit flag
+    r_bcpk.destination = out_bcpk.data();
+    r_bcpk.destination_size = static_cast<std::uint32_t>(out_bcpk.size());
+    r_bcpk.source = file_obj;
+    r_bcpk.file_offset = off_bcpk;
+    r_bcpk.source_size = static_cast<std::uint32_t>(bcpk_payload.size());
+
+    xsx::ds::DSTORAGE_REQUEST_X r_cancel{};
+    r_cancel.destination = canceled_buf.data();
+    r_cancel.destination_size = static_cast<std::uint32_t>(canceled_buf.size());
+    r_cancel.source = file_obj;
+    r_cancel.file_offset = 0;
+    r_cancel.source_size = 16;
+    r_cancel.cancellation_tag = 0xCAFE0001ULL;
+
+    // 5. Physischer xmem-Seiten-DMA ueber eine 64-KiB-Seitengrenze hinweg (Bit 21 = 0x200000)
+    std::uintptr_t page_cnt = 2;
+    std::uintptr_t pfns[2]{};
+    if (!Check(XMemAllocatePhysicalPages(0, &page_cnt, pfns) == TRUE && page_cnt == 2,
+               "XMemAllocatePhysicalPages failed for DirectStorage DMA test")) {
+        return 1;
+    }
+    void* mapped_va = XMemMapPhysicalPages(nullptr, 2, pfns);
+    if (!Check(mapped_va != nullptr, "XMemMapPhysicalPages failed")) {
+        return 1;
+    }
+
+    constexpr std::uint16_t kCrossOffset = 65500u; // ueberlappt Page 0 -> Page 1 (65536)
+    xsx::ds::DSTORAGE_REQUEST_X r_dma{};
+    r_dma.options = xsx::ds::kOptionZlibBit | xsx::ds::kOptionDestIsPhysicalPages;
+    r_dma.destination = pfns;
+    r_dma.page_offset = kCrossOffset;
+    r_dma.destination_size = static_cast<std::uint32_t>(cross_page_plain.size());
+    r_dma.source = file_obj;
+    r_dma.file_offset = off_cross;
+    r_dma.source_size = static_cast<std::uint32_t>(cross_page_zlib.size());
+
+    MockD3D12Fence fence{kMockFenceVt};
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+    fnEnqReq(queue_obj, &r_raw);
+    fnEnqReq(queue_obj, &r_dyn);
+    fnEnqReq(queue_obj, &r_bcpk);
+    fnEnqReq(queue_obj, &r_cancel);
+    fnEnqReq(queue_obj, &r_dma);
+    fnCancel(queue_obj, 0xFFFFFFFFULL, 0xCAFE0001ULL);
+
+    xsx::ds::DSTORAGE_QUEUE_INFO_X qinfo{};
+    fnQueryQ(queue_obj, &qinfo);
+    if (!Check(qinfo.empty_slot_count == 59, "Queue::Query empty_slot_count mismatch")) {
+        return 1;
+    }
+
+    fnEnqStat(queue_obj, status_obj, 0);
+    fnEnqSignal(queue_obj, &fence, 42ULL);
+    fnEnqEvent(queue_obj, ev);
+    fnSubmit(queue_obj);
+
+    if (!Check(WaitStatus(status_obj, 0), "StatusArray(0) timed out")) return 1;
+    if (!Check(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "EnqueueSetEvent did not fire")) return 1;
+    const HRESULT hr_batch = Slot<HRESULT(WINAPI*)(void*, std::uint32_t)>(status_obj, 0x20)(status_obj, 0);
+    if (!Check(SUCCEEDED(hr_batch), "Batch HRESULT != S_OK")) return 1;
+    if (!Check(std::string(out_raw.data()) == raw_text, "Raw file read mismatch")) return 1;
+    if (!Check(std::string(out_dyn.data()) == dyn_expected, "RFC1950 Dynamic Huffman mismatch")) return 1;
+    if (!Check(out_bcpk == cross_page_plain, "XSXBCPK1 container decompression mismatch")) return 1;
+    if (!Check(canceled_buf[0] == 0xCC, "Canceled request unexpectedly overwrote buffer")) return 1;
+    if (!Check(fence.signaled_value.load() == 42ULL, "EnqueueSignal did not invoke ID3D12Fence::Signal(42)")) return 1;
+
+    const auto* dma_view = static_cast<const std::uint8_t*>(mapped_va) + kCrossOffset;
+    if (!Check(std::memcmp(dma_view, cross_page_plain.data(), cross_page_plain.size()) == 0,
+               "Multi-page xmem physical DMA payload mismatch")) {
+        return 1;
+    }
+    std::printf("[PASS] Raw, Dynamic-Huffman Zlib, BCPack, Cancel, Fence & 64K-Crossing XMem DMA passed\n");
+
+    // 6. Negativtest: Memory-Quelle + beschaedigter Adler-32 muss Fehler + ErrorEvent ausloesen
+    auto corrupt = cross_page_zlib;
+    corrupt.back() ^= 0xFFu;
+    std::vector<std::uint8_t> bad_out(cross_page_plain.size(), 0);
+    xsx::ds::DSTORAGE_REQUEST_X r_bad{};
+    r_bad.options = xsx::ds::kOptionZlibBit | xsx::ds::kOptionSourceIsMemory;
+    r_bad.destination = bad_out.data();
+    r_bad.destination_size = static_cast<std::uint32_t>(bad_out.size());
+    r_bad.source = corrupt.data();
+    r_bad.source_size = static_cast<std::uint32_t>(corrupt.size());
+    r_bad.name = "CorruptAdler32";
+
+    fnEnqReq(queue_obj, &r_bad);
+    fnEnqStat(queue_obj, status_obj, 1);
+    fnSubmit(queue_obj);
+    if (!Check(WaitStatus(status_obj, 1), "StatusArray(1) timed out")) return 1;
+    const HRESULT hr_bad = Slot<HRESULT(WINAPI*)(void*, std::uint32_t)>(status_obj, 0x20)(status_obj, 1);
+    HANDLE err_ev = fnGetErrEv(queue_obj);
+    if (!Check(FAILED(hr_bad) && err_ev && WaitForSingleObject(err_ev, 500) == WAIT_OBJECT_0,
+               "Corrupt Adler-32 did not fail or signal ErrorEvent")) {
+        return 1;
+    }
+    xsx::ds::DSTORAGE_ERROR_RECORD_X erec{};
+    fnRetrErr(queue_obj, &erec);
+    if (!Check(erec.failure_count == 1 && FAILED(erec.first_failure.hresult), "RetrieveErrorRecord mismatch")) {
+        return 1;
+    }
+    std::printf("[PASS] Memory-source Adler-32 negative test + ErrorEvent + RetrieveErrorRecord passed\n");
+
+    // 7. Regressionstest (AUD-04): Abgeschnittener XSXBCPK1-Header muss ERROR_INVALID_DATA melden + Queue::Release ohne Close()
+    std::uint8_t trunc_bcpk[10] = {'X', 'S', 'X', 'B', 'C', 'P', 'K', '1', 0x01, 0x78};
+    std::uint8_t trunc_out[16]{};
+    xsx::ds::DSTORAGE_REQUEST_X r_trunc{};
+    r_trunc.options = 0x20u | xsx::ds::kOptionSourceIsMemory;
+    r_trunc.destination = trunc_out;
+    r_trunc.destination_size = sizeof(trunc_out);
+    r_trunc.source = trunc_bcpk;
+    r_trunc.source_size = sizeof(trunc_bcpk);
+    fnEnqReq(queue_obj, &r_trunc);
+    fnEnqStat(queue_obj, status_obj, 2);
+    fnSubmit(queue_obj);
+    if (!Check(WaitStatus(status_obj, 2), "StatusArray(2) timed out")) return 1;
+    const HRESULT hr_trunc = Slot<HRESULT(WINAPI*)(void*, std::uint32_t)>(status_obj, 0x20)(status_obj, 2);
+    if (!Check(hr_trunc == HRESULT_FROM_WIN32(ERROR_INVALID_DATA), "Truncated XSXBCPK1 did not return ERROR_INVALID_DATA")) {
+        return 1;
+    }
+
+    CloseHandle(ev);
+    // Queue 2 testen: Release() direkt ohne vorheriges Close() (AUD-04 DetachQueue-Check)
+    xsx::ds::DSTORAGE_QUEUE_DESC1_X q2_desc{};
+    q2_desc.capacity = 65000u; // testet Begrenzung auf 8192
+    q2_desc.name = "ReleaseWithoutCloseQueue";
+    void* queue2_obj = nullptr;
+    auto fnCreateQ1 = Slot<HRESULT(WINAPI*)(void*, const xsx::ds::DSTORAGE_QUEUE_DESC1_X*, REFIID, void**)>(factory, 0x50);
+    if (!Check(SUCCEEDED(fnCreateQ1(factory, &q2_desc, xsx::ds::kIidIDStorageQueueX1, &queue2_obj)) && queue2_obj != nullptr,
+               "CreateQueue1 for queue2 failed")) {
+        return 1;
+    }
+    xsx::ds::DSTORAGE_QUEUE_INFO_X q2_info{};
+    fnQueryQ(queue2_obj, &q2_info);
+    if (!Check(q2_info.desc.capacity == 8192u, "Queue capacity > 8192 was not clamped")) return 1;
+    Slot<ULONG(WINAPI*)(void*)>(queue2_obj, 0x10)(queue2_obj); // Release ohne Close()
+
+    // RAGE DestroyQueue ruft nur Close() auf; pruefen wir Close() + sauberes Cleanup
+    fnCloseQ(queue_obj);
+    Slot<ULONG(WINAPI*)(void*)>(queue_obj, 0x10)(queue_obj);
+    Slot<ULONG(WINAPI*)(void*)>(status_obj, 0x10)(status_obj);
+    Slot<void(WINAPI*)(void*)>(file_obj, 0x18)(file_obj); // File::Close
+    Slot<ULONG(WINAPI*)(void*)>(file_obj, 0x10)(file_obj);
+    Slot<ULONG(WINAPI*)(void*)>(factory, 0x10)(factory);
+    XMemFreePhysicalPages(2, pfns);
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    return 0;
+}

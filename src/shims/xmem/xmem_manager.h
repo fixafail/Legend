@@ -40,6 +40,10 @@ public:
     bool MapPhysicalPagesScatter(void* const* virtual_addresses,
                                  std::uintptr_t num_pages,
                                  const std::uintptr_t* page_array);
+    bool WritePhysicalPages(const std::uintptr_t* page_array,
+                            std::uint16_t page_offset,
+                            const void* src_data,
+                            std::size_t byte_count);
 
     bool QueryVirtualMemory(HANDLE process, const void* address, XMemMemoryBasicInformation* info_out);
     bool GetWorkingSetStatistics(std::uint32_t pool_flags, XMemWorkingSetStatistics* stats_out);

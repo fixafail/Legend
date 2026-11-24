@@ -167,7 +167,8 @@ int main() {
         "XMemAlloc", "XMemAllocDefault", "XMemAllocatePhysicalPages", "XMemFree",
         "XMemFreeDefault", "XMemFreePhysicalPages", "XMemGetWorkingSetStatistics",
         "XMemIsToolsMemAvailable", "XMemMapPhysicalPages", "XMemMapPhysicalPagesScatter",
-        "XMemTransferMemory", "XMemVirtualAlloc", "XMemVirtualQuery"
+        "XMemTransferMemory", "XMemVirtualAlloc", "XMemVirtualQuery",
+        "XMemWritePhysicalPages"
     });
     ok &= CheckDllExports(bin_dir, L"d3d12_xs.dll", {
         "D3D12ConfigureVirtualMemoryX", "D3D12CreateRootSignatureDeserializer",
@@ -273,6 +274,19 @@ int main() {
             ok = false;
         } else {
             std::printf("[PASS] xsx_launcher --run-controlled xsx_xgr_test_target (live network guards) passed (0)\n");
+        }
+    }
+
+    const std::filesystem::path xcrd_target = bin_dir / L"xsx_xcrdapi_test_target.exe";
+    if (std::filesystem::exists(xcrd_target, ec)) {
+        const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
+                                 xcrd_target.wstring() + L"\" --timeout-ms 15000";
+        const int run_rc = RunProcessAndWait(cmd);
+        if (run_rc != 0) {
+            std::fprintf(stderr, "[FAIL] xsx_launcher --run-controlled xsx_xcrdapi_test_target returned %d\n", run_rc);
+            ok = false;
+        } else {
+            std::printf("[PASS] xsx_launcher --run-controlled xsx_xcrdapi_test_target (DirectStorage + XMem DMA) passed (0)\n");
         }
     }
 
