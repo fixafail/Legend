@@ -2,6 +2,7 @@
 #include "common/logger.h"
 
 #include <windows.h>
+#include <dbghelp.h>
 
 #include <algorithm>
 #include <cctype>
@@ -331,6 +332,103 @@ void DumpThreadDiagnostics(HANDLE proc,
 
 } // namespace
 
+namespace {
+
+// Symbolisierter Stack-Scan des aktuell (im Debug-Event) angehaltenen Threads.
+void DumpSymbolizedStackScan(HANDLE proc, DWORD tid, const std::vector<LoadedModuleInfo>& mods, const char* reason) {
+    static bool sym_ready = false;
+    if (!sym_ready) {
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS);
+        sym_ready = SymInitializeW(proc, nullptr, TRUE) != FALSE;
+    } else {
+        SymRefreshModuleList(proc);
+    }
+    HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (!th) return;
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(th, &ctx)) {
+        CloseHandle(th);
+        return;
+    }
+    XSX_LOG_ERROR("LIVE", std::string("Stack walk (") + reason + ") T" + std::to_string(tid));
+    if (sym_ready) {
+        CONTEXT wctx = ctx;
+        STACKFRAME64 sf{};
+        sf.AddrPC.Offset = wctx.Rip;
+        sf.AddrPC.Mode = AddrModeFlat;
+        sf.AddrFrame.Offset = wctx.Rbp;
+        sf.AddrFrame.Mode = AddrModeFlat;
+        sf.AddrStack.Offset = wctx.Rsp;
+        sf.AddrStack.Mode = AddrModeFlat;
+        for (int f = 0; f < 32; ++f) {
+            if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, proc, th, &sf, &wctx, nullptr,
+                             SymFunctionTableAccess64, SymGetModuleBase64, nullptr) ||
+                sf.AddrPC.Offset == 0) {
+                break;
+            }
+            const auto a = static_cast<std::uintptr_t>(sf.AddrPC.Offset);
+            alignas(SYMBOL_INFOW) unsigned char sbuf2[sizeof(SYMBOL_INFOW) + 256 * sizeof(wchar_t)]{};
+            auto* si2 = reinterpret_cast<SYMBOL_INFOW*>(sbuf2);
+            si2->SizeOfStruct = sizeof(SYMBOL_INFOW);
+            si2->MaxNameLen = 255;
+            DWORD64 disp2 = 0;
+            std::string sym2;
+            if (SymFromAddrW(proc, static_cast<DWORD64>(a), &disp2, si2)) {
+                char nb[300]{};
+                WideCharToMultiByte(CP_UTF8, 0, si2->Name, -1, nb, sizeof(nb), nullptr, nullptr);
+                char h[32]{};
+                std::snprintf(h, sizeof(h), "+0x%llX", static_cast<unsigned long long>(disp2));
+                sym2 = std::string(" ") + nb + h;
+            }
+            XSX_LOG_ERROR("LIVE", "  #" + std::to_string(f) + " " + FormatRemoteAddress(mods, a) + sym2);
+        }
+    }
+    CloseHandle(th);
+    XSX_LOG_ERROR("LIVE", std::string("Stack scan (") + reason + ") T" + std::to_string(tid));
+    constexpr std::size_t kSlots = 2048u;
+    std::vector<std::uint64_t> stk(kSlots, 0u);
+    std::size_t n = 0u;
+    while (n < kSlots) {
+        const std::uintptr_t cur = static_cast<std::uintptr_t>(ctx.Rsp) + n * sizeof(std::uint64_t);
+        const std::size_t to_page_end = 0x1000u - (cur & 0xFFFu);
+        const std::size_t chunk = (std::min)(to_page_end / sizeof(std::uint64_t), kSlots - n);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(cur), stk.data() + n, chunk * sizeof(std::uint64_t), &got) ||
+            got == 0) {
+            break;
+        }
+        n += got / sizeof(std::uint64_t);
+    }
+    int printed = 0;
+    for (std::size_t i = 0; i < n && printed < 48; ++i) {
+        const std::uintptr_t a = static_cast<std::uintptr_t>(stk[i]);
+        bool in_mod = false;
+        for (const auto& m : mods) {
+            if (a >= m.base && a < m.base + m.size) {
+                in_mod = true;
+                break;
+            }
+        }
+        if (!in_mod) continue;
+        alignas(SYMBOL_INFOW) unsigned char sbuf[sizeof(SYMBOL_INFOW) + 256 * sizeof(wchar_t)]{};
+        auto* si = reinterpret_cast<SYMBOL_INFOW*>(sbuf);
+        si->SizeOfStruct = sizeof(SYMBOL_INFOW);
+        si->MaxNameLen = 255;
+        DWORD64 disp = 0;
+        std::string sym;
+        if (sym_ready && SymFromAddrW(proc, static_cast<DWORD64>(a), &disp, si)) {
+            char nb[300]{};
+            WideCharToMultiByte(CP_UTF8, 0, si->Name, -1, nb, sizeof(nb), nullptr, nullptr);
+            sym = std::string(" ") + nb + "+0x" + [&] { char h[24]{}; std::snprintf(h, sizeof(h), "%llX", static_cast<unsigned long long>(disp)); return std::string(h); }();
+        }
+        XSX_LOG_ERROR("LIVE", "  [rsp+" + std::to_string(i * 8) + "] " + FormatRemoteAddress(mods, a) + sym);
+        ++printed;
+    }
+}
+
+} // namespace
+
 int RunControlled(const std::filesystem::path& exe_path,
                   std::uint32_t timeout_ms,
                   const std::filesystem::path& log_file) {
@@ -384,6 +482,8 @@ int RunControlled(const std::filesystem::path& exe_path,
     constexpr std::size_t kMaxSoftAssertSkips = 4096u;
     std::size_t soft_assert_skips = 0u;
     std::unordered_map<std::uintptr_t, std::uint32_t> soft_assert_hits;
+    int av_stack_scans = 0;
+    std::uint64_t clzero_passes = 0u;
 
     while (running) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -446,6 +546,9 @@ int RunControlled(const std::filesystem::path& exe_path,
                         if (ReadProcessMemory(pi.hProcess, ods.lpDebugStringData, s.data(), s.size(), &got)) {
                             s.resize(strnlen(s.data(), got));
                             XSX_LOG_INFO("CHILD_DBG", s);
+                            if (s.find("Removing Device") != std::string::npos) {
+                                DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods, "D3D12 Removing Device");
+                            }
                         }
                     } else {
                         std::wstring ws(ods.nDebugStringLength, L'\0');
@@ -481,6 +584,17 @@ int RunControlled(const std::filesystem::path& exe_path,
                 if (code == EXCEPTION_ILLEGAL_INSTRUCTION) {
                     unsigned char op[4]{};
                     SIZE_T got = 0;
+                    // CLZERO (0F 01 FC) wird im Kindprozess per VEH (xmem.dll) emuliert: still weiterreichen.
+                    if (ex.dwFirstChance != 0 &&
+                        ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, 3, &got) && got == 3 &&
+                        op[0] == 0x0F && op[1] == 0x01 && op[2] == 0xFC) {
+                        if (clzero_passes++ == 0u) {
+                            XSX_LOG_WARN("LIVE", "AMD CLZERO detected; delegated to in-process VEH emulation (xmem.dll)");
+                        }
+                        cont_status = DBG_EXCEPTION_NOT_HANDLED;
+                        break;
+                    }
+                    got = 0;
                     if (ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, 4, &got) &&
                         got == 4 && op[0] == 0x66 && op[1] == 0x0F && op[2] == 0xAE && ((op[3] & 0x38u) == 0x30u)) {
                         HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, ev.dwThreadId);
@@ -534,6 +648,10 @@ int RunControlled(const std::filesystem::path& exe_path,
                 }
 
                 DumpThreadDiagnostics(pi.hProcess, ev.dwThreadId, addr, code, ex.dwFirstChance, mods);
+                if (code == EXCEPTION_ACCESS_VIOLATION && ex.dwFirstChance != 0 && av_stack_scans < 2) {
+                    ++av_stack_scans;
+                    DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods, "first-chance access violation");
+                }
                 cont_status = DBG_EXCEPTION_NOT_HANDLED;
                 break;
             }

@@ -5,6 +5,7 @@
 
 #include <dxgi1_6.h>
 #include <d3d12sdklayers.h>
+#include <intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -164,6 +165,65 @@ D3D12_RESOURCE_DESC ResourceDescFromDesc1(const D3D12_RESOURCE_DESC1& in) noexce
 
 struct XboxDevice;
 struct XboxCommandQueue;
+
+// ---------------------------------------------------------------------------
+// D3D12 DRED (Device Removed Extended Data) - opt-in ueber XSX_D3D12_DRED=1
+// ---------------------------------------------------------------------------
+void EnableDredIfRequested(HMODULE h_d3d12) noexcept {
+    wchar_t buf[8]{};
+    if (!h_d3d12 || GetEnvironmentVariableW(L"XSX_D3D12_DRED", buf, 8u) != 1u || buf[0] != L'1') return;
+    using PfnGetDebugInterface = HRESULT(WINAPI*)(REFIID, void**);
+    auto fn = reinterpret_cast<PfnGetDebugInterface>(GetProcAddress(h_d3d12, "D3D12GetDebugInterface"));
+    ID3D12DeviceRemovedExtendedDataSettings* s = nullptr;
+    if (fn && SUCCEEDED(fn(__uuidof(ID3D12DeviceRemovedExtendedDataSettings), reinterpret_cast<void**>(&s))) && s) {
+        s->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        s->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        s->Release();
+        XSX_LOG_INFO("d3d12_xs.dll", "DRED enabled (AutoBreadcrumbs + PageFault)");
+    } else {
+        XSX_LOG_WARN("d3d12_xs.dll", "DRED requested but ID3D12DeviceRemovedExtendedDataSettings unavailable");
+    }
+}
+
+void LogDredReportOnce(ID3D12Device* dev) noexcept {
+    static std::atomic<bool> done{false};
+    if (!dev || done.exchange(true)) return;
+    char hdr[96]{};
+    std::snprintf(hdr, sizeof(hdr), "Device removed: reason=0x%08lX",
+                  static_cast<unsigned long>(dev->GetDeviceRemovedReason()));
+    XSX_LOG_ERROR("d3d12_xs.dll", hdr);
+    ID3D12DeviceRemovedExtendedData* dred = nullptr;
+    if (FAILED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData), reinterpret_cast<void**>(&dred))) || !dred) {
+        XSX_LOG_WARN("d3d12_xs.dll", "DRED data unavailable (set XSX_D3D12_DRED=1)");
+        return;
+    }
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
+    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bc))) {
+        int n = 0;
+        for (const D3D12_AUTO_BREADCRUMB_NODE* node = bc.pHeadAutoBreadcrumbNode; node && n < 16; node = node->pNext, ++n) {
+            const UINT done_ops = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0u;
+            if (done_ops >= node->BreadcrumbCount) continue;
+            const int next_op = node->pCommandHistory ? static_cast<int>(node->pCommandHistory[done_ops]) : -1;
+            char line[224]{};
+            std::snprintf(line, sizeof(line), "DRED breadcrumb list=%s queue=%s completed=%u/%u next_op=%d",
+                          node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "?",
+                          node->pCommandQueueDebugNameA ? node->pCommandQueueDebugNameA : "?",
+                          done_ops, node->BreadcrumbCount, next_op);
+            XSX_LOG_ERROR("d3d12_xs.dll", line);
+        }
+        if (n == 0) XSX_LOG_ERROR("d3d12_xs.dll", "DRED: no breadcrumb nodes (no command list executed)");
+    }
+    D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
+    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf))) {
+        char line[128]{};
+        std::snprintf(line, sizeof(line), "DRED page fault VA=0x%llX existing=%p freed=%p",
+                      static_cast<unsigned long long>(pf.PageFaultVA),
+                      static_cast<const void*>(pf.pHeadExistingAllocationNode),
+                      static_cast<const void*>(pf.pHeadRecentFreedAllocationNode));
+        XSX_LOG_ERROR("d3d12_xs.dll", line);
+    }
+    dred->Release();
+}
 struct XboxCommandList;
 struct XboxDescriptorHeap;
 struct XboxResource;
@@ -177,6 +237,10 @@ extern const void* const kResourceVtable[20];
 extern const void* const kPsoVtable[12];
 
 ID3D12Resource* UnwrapResource(void* p) noexcept;
+ID3D12CommandAllocator* UnwrapCommandAllocator(void* p) noexcept;
+// Liefert das primaere XboxDevice (statt des nativen Desktop-Devices) fuer GetDevice()-Aufrufe der Wrapper.
+HRESULT QiPrimaryXboxDevice(ID3D12Device* native_fallback, REFIID riid, void** ppv) noexcept;
+std::atomic<XboxDevice*> g_primary_xbox_device{nullptr};
 ID3D12CommandList* UnwrapCommandList(void* p) noexcept;
 ID3D12CommandQueue* UnwrapCommandQueue(void* p) noexcept;
 ID3D12DescriptorHeap* UnwrapDescriptorHeap(void* p) noexcept;
@@ -407,7 +471,7 @@ struct XboxResource {
         return s->native->SetName(name);
     }
     static HRESULT WINAPI GetDevice(XboxResource* s, REFIID riid, void** ppv) {
-        return s->native->GetDevice(riid, ppv);
+        return QiPrimaryXboxDevice(nullptr, riid, ppv) == S_OK ? S_OK : s->native->GetDevice(riid, ppv);
     }
     static HRESULT WINAPI Map(XboxResource* s, UINT sub, const D3D12_RANGE* r, void** pp) {
         return s->native->Map(sub, r, pp);
@@ -557,7 +621,7 @@ struct XboxDescriptorHeap {
         return s->native->SetName(name);
     }
     static HRESULT WINAPI GetDevice(XboxDescriptorHeap* s, REFIID riid, void** ppv) {
-        return s->native->GetDevice(riid, ppv);
+        return QiPrimaryXboxDevice(nullptr, riid, ppv) == S_OK ? S_OK : s->native->GetDevice(riid, ppv);
     }
     // Scarlett-Clang sret (> 8 B): RCX=out, RDX=self
     static D3D12_DESCRIPTOR_HEAP_DESC* WINAPI GetDesc(D3D12_DESCRIPTOR_HEAP_DESC* out_desc, XboxDescriptorHeap* s) {
@@ -657,6 +721,8 @@ struct XboxDevice {
     std::atomic<std::uint64_t> placed_x_count{0};
     std::atomic<std::uint64_t> compute_untile_count{0};
     std::atomic<std::uint64_t> native_pso_count{0};
+    std::atomic<std::uint64_t> shaderless_pso_count{0};
+    std::atomic<std::uint64_t> cbv_null_fallbacks{0};
     std::atomic<std::uint64_t> dxr_build_calls{0};
     std::atomic<std::uint64_t> dxr_dispatch_rays_calls{0};
     std::atomic<std::uint64_t> vrs_calls{0};
@@ -733,12 +799,23 @@ struct XboxDevice {
     }
     static ULONG WINAPI Release(XboxDevice* self) {
         const ULONG r = self->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete self;
+        if (r == 0) {
+            XboxDevice* expected = self;
+            g_primary_xbox_device.compare_exchange_strong(expected, nullptr);
+            delete self;
+        }
         return r;
     }
     static HRESULT WINAPI StubOk() { return S_OK; }
     static HRESULT WINAPI StubZero() { return 0; }
 };
+
+HRESULT QiPrimaryXboxDevice(ID3D12Device* native_fallback, REFIID riid, void** ppv) noexcept {
+    if (!ppv) return E_POINTER;
+    XboxDevice* dev = g_primary_xbox_device.load(std::memory_order_acquire);
+    if (dev) return XboxDevice::Qi(dev, riid, ppv);
+    return native_fallback ? native_fallback->QueryInterface(riid, ppv) : E_NOINTERFACE;
+}
 
 // ---------------------------------------------------------------------------
 // DXGI COM Hierarchy (XboxDxgiDevice -> XboxDxgiAdapter -> XboxDxgiOutput)
@@ -1220,7 +1297,7 @@ struct XboxCommandList {
     static HRESULT WINAPI SetPrivateData(XboxCommandList* s, REFGUID g, UINT sz, const void* d) { return s->native->SetPrivateData(g, sz, d); }
     static HRESULT WINAPI SetPrivateDataInterface(XboxCommandList* s, REFGUID g, const IUnknown* d) { return s->native->SetPrivateDataInterface(g, d); }
     static HRESULT WINAPI SetName(XboxCommandList* s, LPCWSTR n) { return s->native->SetName(n); }
-    static HRESULT WINAPI GetDevice(XboxCommandList* s, REFIID riid, void** ppv) { return s->native->GetDevice(riid, ppv); }
+    static HRESULT WINAPI GetDevice(XboxCommandList* s, REFIID riid, void** ppv) { return s->owner ? XboxDevice::Qi(s->owner, riid, ppv) : s->native->GetDevice(riid, ppv); }
     static D3D12_COMMAND_LIST_TYPE WINAPI GetType(XboxCommandList* s) { return s->native->GetType(); }
 
     static HRESULT WINAPI Close(XboxCommandList* s) {
@@ -1233,7 +1310,7 @@ struct XboxCommandList {
     static HRESULT WINAPI Reset(XboxCommandList* s, ID3D12CommandAllocator* alloc, void* pso) {
         std::lock_guard<std::mutex> lock(s->state_mutex);
         auto* nat_pso = UnwrapPipelineState(pso);
-        const HRESULT hr = s->native->Reset(alloc, nat_pso);
+        const HRESULT hr = s->native->Reset(UnwrapCommandAllocator(alloc), nat_pso);
         if (SUCCEEDED(hr)) {
             s->is_open = true;
             s->has_bound_pso = (nat_pso != nullptr);
@@ -2027,8 +2104,115 @@ HRESULT WINAPI Dev_CreateCommandQueue(XboxDevice* d, const D3D12_COMMAND_QUEUE_D
     return WrapQueue(d, nat, riid, ppv);
 }
 
+// ---------------------------------------------------------------------------
+// XboxCommandAllocator: Xbox-Allocator-Vtable ist groesser als die Desktop-Variante
+// (game_scarlett_master.exe ruft z. B. Slot +0x458 bei 0x142474CCE auf).
+// ---------------------------------------------------------------------------
+extern const void* const kCmdAllocVtable[192];
+
+struct XboxCommandAllocator {
+    const void* const* vtable = kCmdAllocVtable;
+    std::atomic<ULONG> ref_count{1};
+    ID3D12CommandAllocator* native = nullptr;
+    XboxDevice* owner = nullptr;
+
+    ~XboxCommandAllocator() {
+        if (native) native->Release();
+        if (owner) XboxDevice::Release(owner);
+    }
+    static HRESULT WINAPI Qi(XboxCommandAllocator* self, REFIID riid, void** ppv) {
+        if (!ppv) return E_POINTER;
+        if (GuidEqual(riid, __uuidof(IUnknown)) || GuidEqual(riid, __uuidof(ID3D12Object)) ||
+            GuidEqual(riid, __uuidof(ID3D12DeviceChild)) || GuidEqual(riid, __uuidof(ID3D12Pageable)) ||
+            GuidEqual(riid, __uuidof(ID3D12CommandAllocator)) || GuidEqual(riid, kIidID3D12XboxReserved)) {
+            self->ref_count.fetch_add(1, std::memory_order_relaxed);
+            *ppv = self;
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    static ULONG WINAPI AddRef(XboxCommandAllocator* self) {
+        return self->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    static ULONG WINAPI Release(XboxCommandAllocator* self) {
+        const ULONG r = self->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete self;
+        return r;
+    }
+    static HRESULT WINAPI GetPrivateData(XboxCommandAllocator* s, REFGUID g, UINT* sz, void* d) { return s->native->GetPrivateData(g, sz, d); }
+    static HRESULT WINAPI SetPrivateData(XboxCommandAllocator* s, REFGUID g, UINT sz, const void* d) { return s->native->SetPrivateData(g, sz, d); }
+    static HRESULT WINAPI SetPrivateDataInterface(XboxCommandAllocator* s, REFGUID g, const IUnknown* d) { return s->native->SetPrivateDataInterface(g, d); }
+    static HRESULT WINAPI SetName(XboxCommandAllocator* s, LPCWSTR n) { return s->native->SetName(n); }
+    static HRESULT WINAPI GetDevice(XboxCommandAllocator* s, REFIID riid, void** ppv) {
+        return s->owner ? XboxDevice::Qi(s->owner, riid, ppv) : s->native->GetDevice(riid, ppv);
+    }
+    static HRESULT WINAPI Reset(XboxCommandAllocator* s) { return s->native->Reset(); }
+    static HRESULT WINAPI StubOk() { return S_OK; }
+};
+
+#define XSX_ALLOC_STUB reinterpret_cast<const void*>(&XboxCommandAllocator::StubOk)
+const void* const kCmdAllocVtable[192] = {
+    reinterpret_cast<const void*>(&XboxCommandAllocator::Qi),                      // 0 +0x00
+    reinterpret_cast<const void*>(&XboxCommandAllocator::AddRef),                  // 1 +0x08
+    reinterpret_cast<const void*>(&XboxCommandAllocator::Release),                 // 2 +0x10
+    reinterpret_cast<const void*>(&XboxCommandAllocator::GetPrivateData),          // 3 +0x18
+    reinterpret_cast<const void*>(&XboxCommandAllocator::SetPrivateData),          // 4 +0x20
+    reinterpret_cast<const void*>(&XboxCommandAllocator::SetPrivateDataInterface), // 5 +0x28
+    reinterpret_cast<const void*>(&XboxCommandAllocator::SetName),                 // 6 +0x30
+    reinterpret_cast<const void*>(&XboxCommandAllocator::GetDevice),               // 7 +0x38
+    reinterpret_cast<const void*>(&XboxCommandAllocator::Reset),                   // 8 +0x40
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
+    XSX_ALLOC_STUB,
+};
+static_assert(sizeof(kCmdAllocVtable) / sizeof(kCmdAllocVtable[0]) == 192u, "kCmdAllocVtable size");
+#undef XSX_ALLOC_STUB
+
+ID3D12CommandAllocator* UnwrapCommandAllocator(void* p) noexcept {
+    if (!p) return nullptr;
+    auto* xa = static_cast<XboxCommandAllocator*>(p);
+    if (xa->vtable == kCmdAllocVtable) return xa->native;
+    return static_cast<ID3D12CommandAllocator*>(p);
+}
+
 HRESULT WINAPI Dev_CreateCommandAllocator(XboxDevice* d, D3D12_COMMAND_LIST_TYPE type, REFIID riid, void** ppv) {
-    return d->native->CreateCommandAllocator(type, riid, ppv);
+    if (!d || !ppv) return E_INVALIDARG;
+    *ppv = nullptr;
+    ID3D12CommandAllocator* nat = nullptr;
+    const HRESULT hr = d->native->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&nat));
+    if (FAILED(hr) || !nat) return hr;
+    auto* xa = new XboxCommandAllocator();
+    xa->native = nat;
+    XboxDevice::AddRef(d);
+    xa->owner = d;
+    const HRESULT qhr = XboxCommandAllocator::Qi(xa, riid, ppv);
+    XboxCommandAllocator::Release(xa);
+    return qhr;
 }
 
 ID3D12RootSignature* EnsureDefaultRootSignature(XboxDevice* d,
@@ -2179,7 +2363,7 @@ HRESULT WINAPI Dev_CreateCommandList(XboxDevice* d, UINT node_mask, D3D12_COMMAN
     if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
     ID3D12GraphicsCommandList* nat = nullptr;
-    const HRESULT hr = d->native->CreateCommandList(node_mask, type, alloc, UnwrapPipelineState(init_pso),
+    const HRESULT hr = d->native->CreateCommandList(node_mask, type, UnwrapCommandAllocator(alloc), UnwrapPipelineState(init_pso),
                                                     __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&nat));
     if (FAILED(hr) || !nat) return hr;
     auto* xcl = new XboxCommandList();
@@ -2294,7 +2478,40 @@ HRESULT WINAPI Dev_CreateRootSignature(XboxDevice* d, UINT node_mask, const void
 }
 
 void WINAPI Dev_CreateCBV(XboxDevice* d, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, std::uint64_t dest) {
-    d->native->CreateConstantBufferView(desc, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(TranslateDescCpuHandle(dest))});
+    const D3D12_CPU_DESCRIPTOR_HANDLE dst{static_cast<SIZE_T>(TranslateDescCpuHandle(dest))};
+    if (!desc || desc->BufferLocation == 0ULL) {
+        d->native->CreateConstantBufferView(nullptr, dst);
+        return;
+    }
+    // Xbox-Unified-Memory: BufferLocation ist haeufig eine CPU-/Aperture-Adresse eines Placed-Resource.
+    // Desktop-D3D12 entfernt das Device bei ungueltiger VA oder nicht 256-B-ausgerichteter Groesse (INVALID_CALL).
+    std::uint64_t res_off = 0ULL;
+    ID3D12Resource* backing = ResolveResourceGlobal(desc->BufferLocation, &res_off);
+    D3D12_CONSTANT_BUFFER_VIEW_DESC clean{};
+    if (backing) {
+        const std::uint64_t res_size = backing->GetDesc().Width;
+        const std::uint64_t base_va = backing->GetGPUVirtualAddress();
+        std::uint64_t off = res_off & ~0xFFULL; // 256-B-Ausrichtung der BufferLocation
+        std::uint64_t size = AlignUp64((std::max<std::uint64_t>)(256ULL, desc->SizeInBytes), 256ULL);
+        size = (std::min<std::uint64_t>)(size, 65536ULL);
+        if (off >= res_size) off = 0ULL;
+        if (off + size > res_size) size = ((res_size - off) & ~0xFFULL);
+        if (size >= 256ULL) {
+            clean.BufferLocation = base_va + off;
+            clean.SizeInBytes = static_cast<UINT>(size);
+            d->native->CreateConstantBufferView(&clean, dst);
+            return;
+        }
+    }
+    static std::atomic<int> cbv_log_cnt{0};
+    if (cbv_log_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "CreateCBV unresolved BufferLocation=0x%llX size=%u -> null CBV",
+                      static_cast<unsigned long long>(desc->BufferLocation), desc->SizeInBytes);
+        XSX_LOG_WARN("d3d12_xs.dll", msg);
+    }
+    d->cbv_null_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    d->native->CreateConstantBufferView(nullptr, dst);
 }
 void WINAPI Dev_CreateSRV(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, std::uint64_t dest) {
     d->native->CreateShaderResourceView(UnwrapResource(res), desc, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(TranslateDescCpuHandle(dest))});
@@ -2461,7 +2678,53 @@ HRESULT WINAPI Dev_CreateQueryHeap(XboxDevice* d, const D3D12_QUERY_HEAP_DESC* d
 HRESULT WINAPI Dev_SetStablePowerState(XboxDevice* d, BOOL enable) { return d->native->SetStablePowerState(enable); }
 HRESULT WINAPI Dev_CreateCommandSignature(XboxDevice* d, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                           ID3D12RootSignature* rs, REFIID riid, void** ppv) {
-    return d->native->CreateCommandSignature(desc, rs, riid, ppv);
+    if (!d || !desc || !ppv) return E_INVALIDARG;
+    HRESULT hr = d->native->CreateCommandSignature(desc, rs, riid, ppv);
+    if (SUCCEEDED(hr)) return hr;
+
+    // Xbox-Command-Signaturen enthalten Argumenttypen/Strides, die Desktop-D3D12 ablehnt.
+    // Fallback: nur das abschliessende Draw/Dispatch-Argument mit gueltigem Stride (ohne Root-Signature).
+    std::string types;
+    D3D12_INDIRECT_ARGUMENT_DESC last{};
+    bool have_last = false;
+    for (UINT i = 0; i < desc->NumArgumentDescs && desc->pArgumentDescs; ++i) {
+        const auto t = desc->pArgumentDescs[i].Type;
+        types += " " + std::to_string(static_cast<int>(t));
+        if (t == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW || t == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ||
+            t == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH || t == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) {
+            last = desc->pArgumentDescs[i];
+            have_last = true;
+        }
+    }
+    HRESULT fb_hr = E_FAIL;
+    if (!have_last && desc->NumArgumentDescs > 0u) {
+        // Xbox-only Argumenttypen (z. B. 105): Abbildung ueber den Stride (12 B Dispatch, 16 B Draw, 20 B DrawIndexed).
+        const UINT s = desc->ByteStride;
+        last.Type = (s == 16u) ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
+                  : (s == 20u) ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+                               : D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        have_last = true;
+    }
+    if (have_last) {
+        UINT need = 12u;
+        if (last.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW) need = sizeof(D3D12_DRAW_ARGUMENTS);
+        else if (last.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) need = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+        D3D12_COMMAND_SIGNATURE_DESC fb{};
+        fb.ByteStride = (std::max)(need, (desc->ByteStride + 3u) & ~3u);
+        fb.NumArgumentDescs = 1u;
+        fb.pArgumentDescs = &last;
+        fb.NodeMask = desc->NodeMask;
+        fb_hr = d->native->CreateCommandSignature(&fb, nullptr, riid, ppv);
+    }
+    static std::atomic<int> log_cnt{0};
+    if (log_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "CreateCommandSignature hr=0x%08lX stride=%u args=%u rs=%p -> fallback hr=0x%08lX types:",
+                      static_cast<unsigned long>(hr), desc->ByteStride, desc->NumArgumentDescs,
+                      static_cast<void*>(rs), static_cast<unsigned long>(fb_hr));
+        XSX_LOG_WARN("d3d12_xs.dll", std::string(msg) + types);
+    }
+    return SUCCEEDED(fb_hr) ? fb_hr : hr;
 }
 void WINAPI Dev_GetResourceTiling(XboxDevice* d, void* res, UINT* nt, D3D12_PACKED_MIP_INFO* pm,
                                   D3D12_TILE_SHAPE* ts, UINT* nst, UINT fs, D3D12_SUBRESOURCE_TILING* st) {
@@ -2532,6 +2795,37 @@ HRESULT WINAPI DevX_CreateDummyPsoX(XboxDevice* /*d*/, const void* /*a*/, const 
     if (!ppv) return E_INVALIDARG;
     auto* xpso = new XboxPipelineState();
     const HRESULT hr = XboxPipelineState::Qi(xpso, riid, ppv);
+    XboxPipelineState::Release(xpso);
+    return hr;
+}
+
+// Xbox-Device-PSO-Slots (+0x1B8/+0x1C8/+0x1F0/+0x218): (self, desc, REFIID riid, void** ppv).
+// Belegt durch game_scarlett_master.exe 0x142477557..0x142477578 (+0x1C8) und 0x1424800BF..0x1424800D5 (+0x218):
+// r8 = &IID_ID3D12PipelineState (765a30f3-...), r9 = &ppv auf dem Stack.
+template <unsigned kSlotOffset>
+HRESULT WINAPI DevX_CreatePsoSlotX(XboxDevice* d, const void* desc, const GUID* riid, void** ppv) {
+    static std::atomic<int> log_cnt{0};
+    if (log_cnt.fetch_add(1, std::memory_order_relaxed) < 2) {
+        std::uint64_t head[4]{};
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (desc && VirtualQuery(desc, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT) {
+            std::memcpy(head, desc, sizeof(head));
+        }
+        char msg[224]{};
+        std::snprintf(msg, sizeof(msg),
+                      "Device PSO slot +0x%X (game RVA 0x%llX) desc=%p [%llX %llX %llX %llX] -> dummy PSO",
+                      kSlotOffset,
+                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(_ReturnAddress()) -
+                                                      reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr))),
+                      desc, static_cast<unsigned long long>(head[0]), static_cast<unsigned long long>(head[1]),
+                      static_cast<unsigned long long>(head[2]), static_cast<unsigned long long>(head[3]));
+        XSX_LOG_INFO("d3d12_xs.dll", msg);
+    }
+    if (!ppv || !riid) return E_INVALIDARG;
+    *ppv = nullptr;
+    if (d) d->shaderless_pso_count.fetch_add(1, std::memory_order_relaxed);
+    auto* xpso = new XboxPipelineState();
+    const HRESULT hr = XboxPipelineState::Qi(xpso, *riid, ppv);
     XboxPipelineState::Release(xpso);
     return hr;
 }
@@ -2611,10 +2905,18 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
         bool has_root_sig = false;
         bool has_mesh_stage = false;
         std::vector<std::uint8_t> stream_rts0;
+        std::string stream_trace;
+        bool has_any_shader = false;
+        std::size_t rs_payload_off = static_cast<std::size_t>(-1);
         std::size_t off = 0u;
         while (off + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= stream_copy.size()) {
             const auto stype = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(stream_copy.data() + off);
             const SubobjectLayout lay = GetSubobjectLayout(stype);
+            {
+                char tb[48]{};
+                std::snprintf(tb, sizeof(tb), " %u@%zu", static_cast<unsigned>(stype), off);
+                stream_trace += tb;
+            }
             if (lay.payload_size == 0u) {
                 stream_valid = false;
                 break;
@@ -2628,6 +2930,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
             if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
                 auto* p_rs = *reinterpret_cast<ID3D12RootSignature* const*>(payload);
                 has_root_sig = (p_rs != nullptr);
+                rs_payload_off = static_cast<std::size_t>(payload - stream_copy.data());
             }
             xsx::shader::ShaderStage stage = xsx::shader::ShaderStage::Unknown;
             if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) stage = xsx::shader::ShaderStage::Vertex;
@@ -2646,7 +2949,17 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
 
             if (stage != xsx::shader::ShaderStage::Unknown) {
                 auto* bc = reinterpret_cast<D3D12_SHADER_BYTECODE*>(payload);
+                {
+                    std::uint32_t magic = 0u;
+                    if (bc->pShaderBytecode && bc->BytecodeLength >= 4u) {
+                        std::memcpy(&magic, bc->pShaderBytecode, 4u);
+                    }
+                    char sb[64]{};
+                    std::snprintf(sb, sizeof(sb), "[len=%zu magic=%08X]", static_cast<std::size_t>(bc->BytecodeLength), magic);
+                    stream_trace += sb;
+                }
                 if (bc->pShaderBytecode && bc->BytecodeLength > 0u) {
+                    has_any_shader = true;
                     compiled_stages.emplace_back();
                     if (!RecompileStageBytecode(d, *bc, stage, compiled_stages.back(), *bc)) {
                         stream_valid = false;
@@ -2661,9 +2974,23 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
         }
 
         ID3D12RootSignature* owned_rs = nullptr;
+        if (stream_valid && !has_any_shader) {
+            // Shaderlose Xbox-State-Template-Streams sind auf Desktop-D3D12 ungueltig (E_INVALIDARG):
+            // ohne Treiberaufruf als Dummy-PSO beantworten.
+            stream_valid = false;
+            d->shaderless_pso_count.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<int> shaderless_log_cnt{0};
+            if (shaderless_log_cnt.fetch_add(1, std::memory_order_relaxed) < 4) {
+                XSX_LOG_INFO("d3d12_xs.dll", "Shaderless PSO stream (" + std::to_string(desc->SizeInBytes) +
+                                                 " B) -> dummy PSO without native call; subobjects:" + stream_trace);
+            }
+        }
         if (stream_valid && !has_root_sig) {
             owned_rs = EnsureDefaultRootSignature(d, stream_rts0, !has_mesh_stage);
-            if (owned_rs) {
+            if (owned_rs && rs_payload_off != static_cast<std::size_t>(-1)) {
+                // Vorhandenes (nullptr-)ROOT_SIGNATURE-Subobjekt in-place belegen statt Duplikat anzuhaengen
+                std::memcpy(stream_copy.data() + rs_payload_off, &owned_rs, sizeof(owned_rs));
+            } else if (owned_rs) {
                 struct alignas(void*) RootSigToken {
                     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
                     ID3D12RootSignature* rs;
@@ -2689,6 +3016,13 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
                               static_cast<unsigned long>(hr),
                               static_cast<unsigned long>(d->native->GetDeviceRemovedReason()));
                 XSX_LOG_WARN("d3d12_xs.dll", msg);
+                static std::atomic<int> pso_trace_cnt{0};
+                if (pso_trace_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    XSX_LOG_WARN("d3d12_xs.dll", "PSO stream size=" + std::to_string(desc->SizeInBytes) +
+                                                     " rs=" + std::to_string(has_root_sig ? 1 : 0) +
+                                                     " recompiled=" + std::to_string(compiled_stages.size()) +
+                                                     " subobjects:" + stream_trace);
+                }
             }
         }
         if (owned_rs) owned_rs->Release();
@@ -2884,6 +3218,7 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
                       static_cast<unsigned long>(hr));
         XSX_LOG_INFO("d3d12_xs.dll", msg);
     }
+    if (hr == DXGI_ERROR_DEVICE_REMOVED) LogDredReportOnce(d->native);
     if (FAILED(hr) || !nat) return hr;
     return WrapResource(nat, gpu_va, riid, ppv);
 }
@@ -3132,19 +3467,19 @@ const void* const kDeviceVtable[192] = {
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 52  +0x1A0
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 53  +0x1A8
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 54  +0x1B0
-    reinterpret_cast<const void*>(&DevX_CreateDummyPsoX),              // 55  +0x1B8
+    reinterpret_cast<const void*>(&DevX_CreatePsoSlotX<0x1B8u>),   // 55  +0x1B8
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 56  +0x1C0
-    reinterpret_cast<const void*>(&DevX_CreateDummyPsoX),              // 57  +0x1C8
+    reinterpret_cast<const void*>(&DevX_CreatePsoSlotX<0x1C8u>),   // 57  +0x1C8
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 58  +0x1D0
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 59  +0x1D8
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 60  +0x1E0
     reinterpret_cast<const void*>(&DevX_CreateSamplerX),               // 61  +0x1E8
-    reinterpret_cast<const void*>(&DevX_CreateDummyPsoX),              // 62  +0x1F0
+    reinterpret_cast<const void*>(&DevX_CreatePsoSlotX<0x1F0u>),   // 62  +0x1F0
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 63  +0x1F8
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 64  +0x200
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 65  +0x208
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 66  +0x210
-    reinterpret_cast<const void*>(&DevX_CreateDummyPsoX),              // 67  +0x218
+    reinterpret_cast<const void*>(&DevX_CreatePsoSlotX<0x218u>),   // 67  +0x218
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 68  +0x220
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 69  +0x228
     reinterpret_cast<const void*>(&XboxDevice::StubZero),              // 70  +0x230 WriteSamplerOrCbvDescriptorX
@@ -3275,6 +3610,7 @@ HRESULT CreateXboxDeviceObject(void* adapter,
     }
 
     IDXGIFactory4* factory = nullptr;
+    EnableDredIfRequested(h_d3d12);
     HRESULT hr = fn_create_dxgi(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory));
     if (FAILED(hr)) {
         XSX_LOG_ERROR("d3d12_xs.dll", "CreateDXGIFactory1(IDXGIFactory4) failed");
@@ -3323,6 +3659,10 @@ HRESULT CreateXboxDeviceObject(void* adapter,
     xdev->dxgi_factory = factory;
     xdev->using_warp = using_warp;
     xdev->diag.dev = xdev;
+    {
+        XboxDevice* expected = nullptr;
+        g_primary_xbox_device.compare_exchange_strong(expected, xdev);
+    }
 
     // Hardware-Tier-Abfragen (DXR 1.1, VRS Tier 2, Mesh Shading, Sampler Feedback)
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};

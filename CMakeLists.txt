@@ -48,7 +48,7 @@ add_executable(xsx_launcher
     src/loader/live_runner.cpp
     src/loader/veh_handler.cpp
 )
-target_link_libraries(xsx_launcher PRIVATE xsx_core)
+target_link_libraries(xsx_launcher PRIVATE xsx_core dbghelp)
 
 function(add_xsx_shim target_name output_name def_file)
     add_library(${target_name} SHARED ${ARGN} "${def_file}")

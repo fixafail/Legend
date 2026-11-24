@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 
 namespace {
@@ -37,9 +38,32 @@ void PreloadSiblingGameRuntime(HMODULE self_module) {
 
 } // namespace
 
+namespace {
+
+// AMD-Zen-Befehl CLZERO (0F 01 FC) fehlt auf Intel-CPUs (#UD). Semantik: Cacheline (64 B) an [RAX & ~63] nullen.
+// Emulation im Spielprozess, ohne Spielcode zu veraendern (DEC-036).
+LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord ||
+        ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    CONTEXT* ctx = ep->ContextRecord;
+    const auto* ip = reinterpret_cast<const unsigned char*>(ctx->Rip);
+    if (ip[0] == 0x0F && ip[1] == 0x01 && ip[2] == 0xFC) {
+        void* line = reinterpret_cast<void*>(ctx->Rax & ~static_cast<DWORD64>(63u));
+        std::memset(line, 0, 64u);
+        ctx->Rip += 3u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+} // namespace
+
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
+        AddVectoredExceptionHandler(1u, &XsxCpuCompatVeh);
         PreloadSiblingGameRuntime(hinst);
         xsx::vfs::InitializeVfsFromEnvironment();
     } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
