@@ -17,6 +17,7 @@ endif()
 add_library(xsx_core SHARED
     src/common/logger.cpp
     src/common/pe_inspect.cpp
+    src/common/audio_engine.cpp
 )
 target_include_directories(xsx_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(xsx_core PRIVATE XSX_CORE_EXPORTS)
@@ -82,6 +83,7 @@ add_xsx_shim(shim_xcrdapi XCRDAPI src/shims/xcrdapi/xcrdapi.def
 add_xsx_shim(shim_gameinput GameInput src/shims/gameinput/gameinput.def
     src/shims/gameinput/gameinput_shim.cpp
 )
+target_include_directories(shim_gameinput PRIVATE "${XSX_WINSDK_INCLUDE_DXC}")
 add_xsx_shim(shim_chad chad src/shims/audio/chad.def
     src/shims/audio/chad_shim.cpp
 )
@@ -171,6 +173,13 @@ add_executable(xsx_middleware_test_target
 )
 target_link_libraries(xsx_middleware_test_target PRIVATE xsx_core shim_xmem shim_d3d12_xs shim_xbox_bvh_builder shim_ffx_loader)
 add_test(NAME xsx_middleware_unit_test COMMAND xsx_middleware_test_target)
+
+add_executable(xsx_audio_input_test_target
+    tests/audio_input_unit_target.cpp
+)
+target_include_directories(xsx_audio_input_test_target PRIVATE "${XSX_WINSDK_INCLUDE_DXC}")
+target_link_libraries(xsx_audio_input_test_target PRIVATE xsx_core shim_acphal shim_xapu shim_chad shim_gameinput)
+add_test(NAME xsx_audio_input_unit_test COMMAND xsx_audio_input_test_target)
 
 add_executable(xsx_smoke_tests
     tests/smoke_tests.cpp

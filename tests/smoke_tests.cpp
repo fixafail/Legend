@@ -329,6 +329,19 @@ int main() {
         }
     }
 
+    const std::filesystem::path audio_target = bin_dir / L"xsx_audio_input_test_target.exe";
+    if (std::filesystem::exists(audio_target, ec)) {
+        const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
+                                 audio_target.wstring() + L"\" --timeout-ms 15000";
+        const int run_rc = RunProcessAndWait(cmd);
+        if (run_rc != 0) {
+            std::fprintf(stderr, "[FAIL] xsx_launcher --run-controlled xsx_audio_input_test_target returned %d\n", run_rc);
+            ok = false;
+        } else {
+            std::printf("[PASS] xsx_launcher --run-controlled xsx_audio_input_test_target (Audio + GameInput COM) passed (0)\n");
+        }
+    }
+
     const std::filesystem::path xmem_target = bin_dir / L"xsx_xmem_test_target.exe";
     if (std::filesystem::exists(xmem_target, ec)) {
         const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
