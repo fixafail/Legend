@@ -239,6 +239,9 @@ bool TryUnpackFspx(const std::uint8_t* fspx, std::size_t fspx_size, ParsedShader
 
     out.unpacked_module.assign(fspx, fspx + fspx_size);
     bool extracted_code = false;
+    std::uint32_t rsrc2 = 0u;
+    const std::uint8_t* sec7_ptr = nullptr;
+    std::size_t sec7_sz = 0u;
     for (std::uint32_t i = 0; i < entry_count; ++i) {
         const std::uint8_t* ent = fspx + 16u + static_cast<std::size_t>(i) * 16u;
         const std::uint32_t type = ReadU32(ent + 0u);
@@ -249,17 +252,24 @@ bool TryUnpackFspx(const std::uint8_t* fspx, std::size_t fspx_size, ParsedShader
         // dwords[4] Bit 20 (0x00100000) = WAVE32_EN; dwords[6] Bits [23:15] = LDS_SIZE (64 dw in W32, 128 dw in W64).
         if (type == 0u && sz >= 28u) {
             const std::uint32_t rsrc3 = ReadU32(fspx + off + 16u);
-            const std::uint32_t rsrc2 = ReadU32(fspx + off + 24u);
+            rsrc2 = ReadU32(fspx + off + 24u);
             const bool w32 = (rsrc3 & 0x00100000u) != 0u;
             const std::uint32_t lds_blocks = (rsrc2 >> 15) & 0x1FFu;
             out.is_wave32 = w32;
             out.root_abi.is_wave32 = w32;
             out.root_abi.lds_byte_size = lds_blocks * (w32 ? 256u : 512u);
+        } else if (type == 7u && sz >= 24u) {
+            sec7_ptr = fspx + off;
+            sec7_sz = sz;
         }
         // Sektion type == 6 traegt Praeambel + RDNA-2 ISA
         if (type == 6u && !extracted_code) {
             extracted_code = ExtractRdna2WordsFromCodeBlock(fspx + off, sz, out.rdna2_words);
         }
+    }
+    if (sec7_ptr) {
+        (void)ParseFspxSection7Abi(sec7_ptr, sec7_sz, rsrc2, out.is_wave32,
+                                   out.root_abi.lds_byte_size, out.resources, out.root_abi);
     }
     if (extracted_code) return true;
     return ExtractRdna2WordsFromCodeBlock(fspx, fspx_size, out.rdna2_words);

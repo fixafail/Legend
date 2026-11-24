@@ -36,7 +36,9 @@ add_library(xsx_shader STATIC
     src/shader/rdna2_decoder.cpp
     src/shader/llvm_isa_diff.cpp
     src/shader/ssa_ir.cpp
+    src/shader/wave64_classifier.cpp
     src/shader/hlsl_emitter.cpp
+    src/shader/rdna2_interpreter.cpp
     src/shader/dxc_compiler.cpp
     src/shader/scarlett_root_abi.cpp
     src/shader/shader_cache.cpp
@@ -195,6 +197,7 @@ add_test(NAME xsx_d3d12_xs_unit_test COMMAND xsx_d3d12_xs_test_target)
 
 add_executable(xsx_shader_test_target
     tests/shader_unit_target.cpp
+    tests/shader_diff_oracle_tests.cpp
 )
 target_link_libraries(xsx_shader_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs)
 add_test(NAME xsx_shader_unit_test COMMAND xsx_shader_test_target)

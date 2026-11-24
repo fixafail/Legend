@@ -59,6 +59,8 @@ struct ShaderCorpusReport {
     std::uint32_t recompile_attempted = 0;
     std::uint32_t recompile_succeeded = 0;
     std::uint32_t recompile_failed = 0;
+    std::uint32_t hlsl_switch_stmt_shaders = 0;
+    std::uint32_t hlsl_wavesize64_shaders = 0;
     std::map<std::string, std::uint64_t> mnemonic_histogram;
     std::map<std::uint32_t, std::uint64_t> unknown_word_samples;
     std::vector<std::string> failure_samples;

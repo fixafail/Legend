@@ -81,6 +81,14 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                      ScarlettRootAbi& out_abi,
                      std::vector<std::uint32_t>& out_isa_words) noexcept;
 
+bool ParseFspxSection7Abi(const std::uint8_t* sec7_bytes,
+                          std::size_t sec7_size,
+                          std::uint32_t compute_pgm_rsrc2,
+                          bool is_wave32,
+                          std::uint32_t lds_byte_size,
+                          const std::vector<PsvResourceBinding>& psv_resources,
+                          ScarlettRootAbi& out_abi) noexcept;
+
 // ---------------------------------------------------------------------------
 // AMD gfx10 (RDNA-2 / Xbox Series X) Hardware-Deskriptor-Decoder (V#, T#, S#)
 // ---------------------------------------------------------------------------

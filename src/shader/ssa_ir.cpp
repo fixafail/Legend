@@ -1,8 +1,10 @@
 #include "shader/ssa_ir.h"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <set>
+#include <vector>
 
 namespace xsx::shader {
 
@@ -50,8 +52,37 @@ bool IsBranchInstruction(const Rdna2Instruction& ins) noexcept {
            (ins.opcode == 2u || (ins.opcode >= 4u && ins.opcode <= 9u));
 }
 
+BranchCondKind DecodeBranchCond(const Rdna2Instruction& ins) noexcept {
+    switch (ins.opcode) {
+        case 4u: return BranchCondKind::SccZero;
+        case 5u: return BranchCondKind::SccNonZero;
+        case 6u: return BranchCondKind::VccZero;
+        case 7u: return BranchCondKind::VccNonZero;
+        case 8u: return BranchCondKind::ExecZero;
+        case 9u: return BranchCondKind::ExecNonZero;
+        default: return BranchCondKind::Unconditional;
+    }
+}
+
 bool IsProgramEnd(const Rdna2Instruction& ins) noexcept {
     return ins.encoding == InstEncoding::Sopp && ins.opcode == 1u;
+}
+
+BranchCondKind NegateCond(BranchCondKind c) noexcept {
+    switch (c) {
+        case BranchCondKind::SccZero: return BranchCondKind::SccNonZero;
+        case BranchCondKind::SccNonZero: return BranchCondKind::SccZero;
+        case BranchCondKind::VccZero: return BranchCondKind::VccNonZero;
+        case BranchCondKind::VccNonZero: return BranchCondKind::VccZero;
+        case BranchCondKind::ExecZero: return BranchCondKind::ExecNonZero;
+        case BranchCondKind::ExecNonZero: return BranchCondKind::ExecZero;
+        default: return c;
+    }
+}
+
+bool IsVaryingCond(BranchCondKind c) noexcept {
+    return c == BranchCondKind::ExecZero || c == BranchCondKind::ExecNonZero ||
+           c == BranchCondKind::VccZero || c == BranchCondKind::VccNonZero;
 }
 
 } // namespace
@@ -62,8 +93,9 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
     if (insts.empty()) {
         return prog;
     }
+    prog.code_end_dword = insts.back().pc_dword + insts.back().word_count;
 
-    // 1. Blockanfaenge ermitteln (PC=0, alle Branch-Ziele, Instruktion nach Branch/End)
+    // 1. Blockanfaenge und maximale Registerauslastung ermitteln
     std::set<std::uint32_t> leaders;
     leaders.insert(insts.front().pc_dword);
 
@@ -80,7 +112,22 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
         TrackOperandUsage(ins.src1, prog.max_sgpr_used, prog.max_vgpr_used);
         TrackOperandUsage(ins.src2, prog.max_sgpr_used, prog.max_vgpr_used);
 
-        if (ins.encoding == InstEncoding::Smem) {
+        if (ins.dst.kind == OperandKind::SpecialExecLo || ins.dst.kind == OperandKind::SpecialExecHi ||
+            (ins.encoding == InstEncoding::Sop1 &&
+             (ins.mnemonic.find("saveexec") != std::string::npos || ins.mnemonic.find("wrexec") != std::string::npos)) ||
+            (ins.encoding == InstEncoding::Vopc && (ins.opcode & 0x10u) != 0u) ||
+            (ins.encoding == InstEncoding::Vop3 && ins.opcode < 256u && (ins.opcode & 0x10u) != 0u)) {
+            prog.modifies_exec = true;
+        }
+
+        if (ins.encoding == InstEncoding::Sop1 && ins.mnemonic == "s_getpc_b64") {
+            prog.uses_getpc = true;
+        } else if (ins.encoding == InstEncoding::Vop1 &&
+                   (ins.mnemonic == "v_movrels_b32" || ins.mnemonic == "v_movreld_b32" ||
+                    ins.mnemonic == "v_movrelsd_b32")) {
+            prog.uses_movrel = true;
+            prog.max_vgpr_used = 256u; // Dynamische M0-Indizierung im VGPR-File
+        } else if (ins.encoding == InstEncoding::Smem) {
             prog.max_sgpr_used = (std::max)(prog.max_sgpr_used,
                                             static_cast<std::uint32_t>(ins.mem_srsrc) + ins.mem_srsrc_width);
             if (ins.smem_soffset < 106u) {
@@ -92,6 +139,12 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
             if (ins.mem_offen || ins.mem_idxen) {
                 prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
                                                 static_cast<std::uint32_t>(ins.mem_vaddr) + ins.mem_vaddr_width);
+            }
+            if (ins.mem_srsrc < 106u) {
+                prog.max_sgpr_used = (std::max)(prog.max_sgpr_used, static_cast<std::uint32_t>(ins.mem_srsrc) + 4u);
+            }
+            if (ins.mem_soffset < 106u) {
+                prog.max_sgpr_used = (std::max)(prog.max_sgpr_used, static_cast<std::uint32_t>(ins.mem_soffset) + 1u);
             }
             if ((ins.opcode >= 4u && ins.opcode <= 7u) || (ins.opcode >= 24u && ins.opcode <= 31u) ||
                 ins.opcode == 39u || (ins.opcode >= 48u && ins.opcode <= 96u)) {
@@ -105,6 +158,12 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
             if (ins.mem_offen || ins.mem_idxen) {
                 prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
                                                 static_cast<std::uint32_t>(ins.mem_vaddr) + ins.mem_vaddr_width);
+            }
+            if (ins.mem_srsrc < 106u) {
+                prog.max_sgpr_used = (std::max)(prog.max_sgpr_used, static_cast<std::uint32_t>(ins.mem_srsrc) + 4u);
+            }
+            if (ins.mem_soffset < 106u) {
+                prog.max_sgpr_used = (std::max)(prog.max_sgpr_used, static_cast<std::uint32_t>(ins.mem_soffset) + 1u);
             }
             if ((ins.opcode >= 4u && ins.opcode <= 7u) || (ins.opcode >= 12u && ins.opcode <= 15u)) {
                 prog.uses_buffer_store = true;
@@ -125,8 +184,18 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                 prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
                                                 static_cast<std::uint32_t>(ins.mem_vaddr) + ins.mem_vaddr_width);
             }
+            if (ins.mem_srsrc < 106u) {
+                prog.max_sgpr_used = (std::max)(prog.max_sgpr_used,
+                                                static_cast<std::uint32_t>(ins.mem_srsrc) + ins.mem_srsrc_width);
+            }
+            if (ins.mimg_ssamp < 106u &&
+                (ins.mnemonic.find("sample") != std::string::npos || ins.mnemonic.find("gather") != std::string::npos)) {
+                prog.max_sgpr_used = (std::max)(prog.max_sgpr_used,
+                                                static_cast<std::uint32_t>(ins.mimg_ssamp) + 4u);
+            }
         } else if (ins.encoding == InstEncoding::Flat || ins.encoding == InstEncoding::Global ||
                    ins.encoding == InstEncoding::Scratch) {
+            prog.uses_global_load = true;
             prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
                                             static_cast<std::uint32_t>(ins.mem_vdata) + ins.mem_vdata_width);
             prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
@@ -134,16 +203,34 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
             prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
                                             static_cast<std::uint32_t>(ins.mem_vaddr) + ins.mem_vaddr_width);
         } else if (ins.encoding == InstEncoding::Ds) {
-            prog.uses_lds = true;
-            if (ins.mem_vdata + 2u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vdata + 2u;
-            if (ins.ds_data0 + 2u > prog.max_vgpr_used) prog.max_vgpr_used = ins.ds_data0 + 2u;
+            if (ins.mnemonic != "ds_swizzle_b32") {
+                prog.uses_lds = true;
+                const std::uint32_t static_dw =
+                    (ins.mnemonic.find("st64") != std::string::npos)
+                        ? ((std::max<std::uint32_t>)(ins.ds_offset0, ins.ds_offset1) * 64u + 1u)
+                        : ((ins.mnemonic.find("read2") != std::string::npos || ins.mnemonic.find("write2") != std::string::npos)
+                               ? ((std::max<std::uint32_t>)(ins.ds_offset0, ins.ds_offset1) + 1u)
+                               : ((ins.mem_offset >> 2) + 4u));
+                if (static_dw > prog.max_lds_dword_accessed) prog.max_lds_dword_accessed = static_dw;
+            }
+            std::uint32_t d_w = 1u;
+            if (ins.mnemonic.find("b128") != std::string::npos) d_w = 4u;
+            else if (ins.mnemonic.find("b64") != std::string::npos || ins.mnemonic.find("read2") != std::string::npos) d_w = 2u;
+            if (ins.mem_vdata + d_w > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vdata + d_w;
+            if (ins.ds_data0 + d_w > prog.max_vgpr_used) prog.max_vgpr_used = ins.ds_data0 + d_w;
+            if (ins.ds_data1 + 1u > prog.max_vgpr_used) prog.max_vgpr_used = ins.ds_data1 + 1u;
             if (ins.mem_vaddr + 1u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vaddr + 1u;
         } else if (ins.encoding == InstEncoding::Exp) {
             if (ins.exp_target == 12u) prog.exports_pos0 = true;
+            else if (ins.exp_target == 9u) prog.exports_mrtz = true;
             else if (ins.exp_target < 8u) prog.exports_mrt[ins.exp_target] = true;
             else if (ins.exp_target >= 32u && ins.exp_target < 64u) prog.exports_param[ins.exp_target - 32u] = true;
             for (int c = 0; c < 4; ++c) {
-                if ((ins.exp_en & (1u << c)) != 0u && ins.exp_vsrc[c] + 1u > prog.max_vgpr_used) {
+                const bool used = ins.exp_compr
+                                      ? (((c < 2) && ((ins.exp_en & 0x3u) != 0u) && c == 0) ||
+                                         ((c == 1) && ((ins.exp_en & 0xCu) != 0u)))
+                                      : ((ins.exp_en & (1u << c)) != 0u);
+                if (used && ins.exp_vsrc[c] + 1u > prog.max_vgpr_used) {
                     prog.max_vgpr_used = ins.exp_vsrc[c] + 1u;
                 }
             }
@@ -163,7 +250,7 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
     }
 
     prog.max_vgpr_used = (std::min<std::uint32_t>)(prog.max_vgpr_used, 256u);
-    prog.max_sgpr_used = (std::min<std::uint32_t>)(prog.max_sgpr_used, 106u);
+    prog.max_sgpr_used = (std::min<std::uint32_t>)(prog.max_sgpr_used, 108u);
 
     // 2. Basic Blocks anlegen & PC -> BlockID mappen
     std::map<std::uint32_t, std::int32_t> pc_to_block;
@@ -193,6 +280,10 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
             pc_to_block[cur.start_pc] = cur.id;
         }
 
+        if (ins.encoding == InstEncoding::Sopp && ins.opcode == 10u) {
+            cur.has_sbarrier = true;
+        }
+
         SsaInst si{};
         si.isa = &ins;
         si.src0_ref = ResolveUse(ins.src0, s_ver, v_ver, scc_ver, vcc_ver);
@@ -220,15 +311,29 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
         if (IsProgramEnd(ins)) {
             cur.ends_with_program_end = true;
         } else if (IsBranchInstruction(ins)) {
+            cur.has_branch_inst = true;
+            cur.branch_cond = DecodeBranchCond(ins);
             cur.ends_with_uncond_branch = (ins.opcode == 2u);
         }
         cur.insts.push_back(si);
     }
     flush_block();
 
-    // 3. Kanten zwischen Basic Blocks verknuepfen
-    for (std::size_t b = 0; b < prog.blocks.size(); ++b) {
-        auto& blk = prog.blocks[b];
+    const std::int32_t num_blocks = static_cast<std::int32_t>(prog.blocks.size());
+    if (num_blocks == 0) return prog;
+
+    // 3. Kanten verknuepfen
+    auto add_edge = [&](std::int32_t u, std::int32_t v) {
+        if (v < 0 || v >= num_blocks) return;
+        auto& su = prog.blocks[static_cast<std::size_t>(u)].succs;
+        if (std::find(su.begin(), su.end(), v) == su.end()) {
+            su.push_back(v);
+            prog.blocks[static_cast<std::size_t>(v)].preds.push_back(u);
+        }
+    };
+
+    for (std::int32_t b = 0; b < num_blocks; ++b) {
+        auto& blk = prog.blocks[static_cast<std::size_t>(b)];
         const auto* last = blk.insts.empty() ? nullptr : blk.insts.back().isa;
         if (!last) continue;
 
@@ -238,9 +343,565 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                 blk.branch_block = it->second;
             }
         }
-        if (!blk.ends_with_program_end && !blk.ends_with_uncond_branch && b + 1u < prog.blocks.size()) {
-            blk.fallthrough_block = prog.blocks[b + 1u].id;
+        if (!blk.ends_with_program_end && !blk.ends_with_uncond_branch && (b + 1) < num_blocks) {
+            blk.fallthrough_block = b + 1;
         }
+        if (blk.ends_with_uncond_branch) {
+            if (blk.branch_block >= 0) add_edge(b, blk.branch_block);
+        } else if (!blk.ends_with_program_end) {
+            if (blk.fallthrough_block >= 0) add_edge(b, blk.fallthrough_block);
+            if (blk.has_branch_inst && blk.branch_block >= 0) add_edge(b, blk.branch_block);
+        }
+    }
+
+    // 4. Erreichbarkeit & DFS-RPO bestimmen
+    std::vector<std::int32_t> dfs_post;
+    dfs_post.reserve(static_cast<std::size_t>(num_blocks));
+    std::vector<std::uint8_t> color(static_cast<std::size_t>(num_blocks), 0u);
+    std::vector<std::pair<std::int32_t, std::int32_t>> retreating_edges;
+
+    std::function<void(std::int32_t)> dfs = [&](std::int32_t u) {
+        color[static_cast<std::size_t>(u)] = 1u;
+        prog.blocks[static_cast<std::size_t>(u)].reachable = true;
+        for (const std::int32_t v : prog.blocks[static_cast<std::size_t>(u)].succs) {
+            const auto cv = color[static_cast<std::size_t>(v)];
+            if (cv == 0u) {
+                dfs(v);
+            } else if (cv == 1u) {
+                retreating_edges.emplace_back(u, v);
+            }
+        }
+        color[static_cast<std::size_t>(u)] = 2u;
+        dfs_post.push_back(u);
+    };
+    dfs(0);
+
+    std::vector<std::int32_t> rpo(dfs_post.rbegin(), dfs_post.rend());
+    std::vector<std::int32_t> rpo_idx(static_cast<std::size_t>(num_blocks), -1);
+    for (std::size_t i = 0; i < rpo.size(); ++i) {
+        rpo_idx[static_cast<std::size_t>(rpo[i])] = static_cast<std::int32_t>(i);
+    }
+
+    // 5. Dominator-Baum (Cooper, Harvey & Kennedy)
+    std::vector<std::int32_t> idom(static_cast<std::size_t>(num_blocks), -1);
+    idom[0] = 0;
+    auto intersect_dom = [&](std::int32_t b1, std::int32_t b2) {
+        while (b1 != b2) {
+            while (rpo_idx[static_cast<std::size_t>(b1)] > rpo_idx[static_cast<std::size_t>(b2)]) {
+                b1 = idom[static_cast<std::size_t>(b1)];
+            }
+            while (rpo_idx[static_cast<std::size_t>(b2)] > rpo_idx[static_cast<std::size_t>(b1)]) {
+                b2 = idom[static_cast<std::size_t>(b2)];
+            }
+        }
+        return b1;
+    };
+
+    bool dom_changed = true;
+    while (dom_changed) {
+        dom_changed = false;
+        for (std::size_t i = 1u; i < rpo.size(); ++i) {
+            const std::int32_t b = rpo[i];
+            std::int32_t new_idom = -1;
+            for (const std::int32_t p : prog.blocks[static_cast<std::size_t>(b)].preds) {
+                if (idom[static_cast<std::size_t>(p)] != -1) {
+                    new_idom = (new_idom == -1) ? p : intersect_dom(p, new_idom);
+                }
+            }
+            if (new_idom != -1 && idom[static_cast<std::size_t>(b)] != new_idom) {
+                idom[static_cast<std::size_t>(b)] = new_idom;
+                dom_changed = true;
+            }
+        }
+    }
+    for (std::int32_t b = 0; b < num_blocks; ++b) {
+        prog.blocks[static_cast<std::size_t>(b)].idom = (b == 0) ? -1 : idom[static_cast<std::size_t>(b)];
+    }
+
+    auto dominates = [&](std::int32_t a, std::int32_t b) noexcept -> bool {
+        if (a < 0 || b < 0 || !prog.blocks[static_cast<std::size_t>(a)].reachable ||
+            !prog.blocks[static_cast<std::size_t>(b)].reachable) {
+            return false;
+        }
+        std::int32_t cur_b = b;
+        while (cur_b != a && cur_b != 0) {
+            const std::int32_t next_b = idom[static_cast<std::size_t>(cur_b)];
+            if (next_b < 0 || next_b == cur_b) break;
+            cur_b = next_b;
+        }
+        return cur_b == a;
+    };
+
+    // 6. Natuerliche Schleifen ermitteln & Reduzibilitaet pruefen
+    std::map<std::int32_t, std::set<std::int32_t>> loop_bodies;
+    std::set<std::pair<std::int32_t, std::int32_t>> back_edges;
+    for (const auto& edge : retreating_edges) {
+        const std::int32_t u = edge.first;
+        const std::int32_t h = edge.second;
+        if (!dominates(h, u)) {
+            prog.has_irreducible_cfg = true;
+            continue;
+        }
+        back_edges.insert(edge);
+        prog.blocks[static_cast<std::size_t>(h)].is_loop_header = true;
+        auto& body = loop_bodies[h];
+        body.insert(h);
+        std::vector<std::int32_t> stack{u};
+        while (!stack.empty()) {
+            const std::int32_t x = stack.back();
+            stack.pop_back();
+            if (body.insert(x).second) {
+                for (const std::int32_t p : prog.blocks[static_cast<std::size_t>(x)].preds) {
+                    if (prog.blocks[static_cast<std::size_t>(p)].reachable) {
+                        stack.push_back(p);
+                    }
+                }
+            }
+        }
+    }
+
+    // Innersten umschliessenden Loop-Header pro Block bestimmen (kleinste Loop-Body-Groesse)
+    for (const std::int32_t b : rpo) {
+        std::int32_t best_hdr = -1;
+        std::size_t best_sz = static_cast<std::size_t>(-1);
+        std::uint32_t depth = 0u;
+        for (const auto& kv : loop_bodies) {
+            if (kv.second.count(b) > 0u) {
+                ++depth;
+                if (kv.first != b && kv.second.size() < best_sz) {
+                    best_sz = kv.second.size();
+                    best_hdr = kv.first;
+                }
+            }
+        }
+        prog.blocks[static_cast<std::size_t>(b)].loop_depth = depth;
+        prog.blocks[static_cast<std::size_t>(b)].enclosing_loop_header = best_hdr;
+    }
+
+    // 7. Schleifen-zusammenhaengende topologische Sortierung auf dem Vorwaerts-DAG
+    if (prog.has_irreducible_cfg) {
+        prog.topo_order = rpo;
+    } else {
+        std::vector<std::int32_t> fwd_indeg(static_cast<std::size_t>(num_blocks), 0);
+        for (const std::int32_t u : rpo) {
+            for (const std::int32_t v : prog.blocks[static_cast<std::size_t>(u)].succs) {
+                if (back_edges.count({u, v}) == 0u) {
+                    ++fwd_indeg[static_cast<std::size_t>(v)];
+                }
+            }
+        }
+
+        std::set<std::int32_t> ready;
+        ready.insert(0);
+        std::vector<std::int32_t> active_loops;
+        prog.topo_order.reserve(rpo.size());
+
+        while (!ready.empty()) {
+            while (!active_loops.empty()) {
+                const std::int32_t top_h = active_loops.back();
+                const auto& body = loop_bodies[top_h];
+                bool any_left = false;
+                for (const std::int32_t m : body) {
+                    if (prog.blocks[static_cast<std::size_t>(m)].topo_pos < 0) {
+                        any_left = true;
+                        break;
+                    }
+                }
+                if (!any_left) active_loops.pop_back();
+                else break;
+            }
+
+            std::int32_t chosen = -1;
+            if (!active_loops.empty()) {
+                const auto& body = loop_bodies[active_loops.back()];
+                for (const std::int32_t cand : ready) {
+                    if (body.count(cand) > 0u) {
+                        chosen = cand;
+                        break;
+                    }
+                }
+            }
+            if (chosen < 0) {
+                chosen = *ready.begin();
+            }
+            ready.erase(chosen);
+
+            const auto pos = static_cast<std::int32_t>(prog.topo_order.size());
+            prog.blocks[static_cast<std::size_t>(chosen)].topo_pos = pos;
+            prog.topo_order.push_back(chosen);
+
+            if (prog.blocks[static_cast<std::size_t>(chosen)].is_loop_header) {
+                active_loops.push_back(chosen);
+            }
+
+            for (const std::int32_t v : prog.blocks[static_cast<std::size_t>(chosen)].succs) {
+                if (back_edges.count({chosen, v}) == 0u) {
+                    if (--fwd_indeg[static_cast<std::size_t>(v)] == 0) {
+                        ready.insert(v);
+                    }
+                }
+            }
+        }
+    }
+
+    for (std::size_t i = 0; i < prog.topo_order.size(); ++i) {
+        prog.blocks[static_cast<std::size_t>(prog.topo_order[i])].topo_pos = static_cast<std::int32_t>(i);
+    }
+
+    const std::int32_t R = static_cast<std::int32_t>(prog.topo_order.size());
+    if (R == 1 && back_edges.empty()) {
+        prog.structured_ast.push_back({StructuredStmtKind::ExecBlock, prog.topo_order[0]});
+        return prog;
+    }
+
+    // 8. Loop-Intervalle [loop_lo, loop_hi] im topo_order bestimmen
+    std::map<std::int32_t, std::pair<std::int32_t, std::int32_t>> loop_spans;
+    for (const auto& kv : loop_bodies) {
+        std::int32_t lo = R, hi = -1;
+        for (const std::int32_t m : kv.second) {
+            const std::int32_t p = prog.blocks[static_cast<std::size_t>(m)].topo_pos;
+            if (p >= 0) {
+                if (p < lo) lo = p;
+                if (p > hi) hi = p;
+            }
+        }
+        if (lo <= hi) {
+            loop_spans[kv.first] = {lo, hi};
+        }
+    }
+
+    // Hilfsabfragen fuer SESE-Regionen (verhindert _tgt-Einsatz bei sauberen if/else-Bloecken!)
+    auto range_has_sbarrier = [&](std::int32_t a, std::int32_t b_incl) -> bool {
+        for (std::int32_t p = a; p <= b_incl && p < R; ++p) {
+            if (prog.blocks[static_cast<std::size_t>(prog.topo_order[static_cast<std::size_t>(p)])].has_sbarrier) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto has_external_entry_into = [&](std::int32_t src_excl_before, std::int32_t a, std::int32_t b_incl) -> bool {
+        if (a > b_incl) return false;
+        for (std::int32_t p = a; p <= b_incl; ++p) {
+            const std::int32_t blk_id = prog.topo_order[static_cast<std::size_t>(p)];
+            for (const std::int32_t pr : prog.blocks[static_cast<std::size_t>(blk_id)].preds) {
+                if (back_edges.count({pr, blk_id}) != 0u) continue;
+                const std::int32_t pr_pos = prog.blocks[static_cast<std::size_t>(pr)].topo_pos;
+                if (pr_pos < a && pr_pos != src_excl_before) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto all_exits_land_at = [&](std::int32_t a, std::int32_t b_incl, std::int32_t merge_pos,
+                                 std::int32_t cur_loop_hdr, std::int32_t loop_lo, std::int32_t loop_hi) -> bool {
+        for (std::int32_t p = a; p <= b_incl; ++p) {
+            const auto& blk = prog.blocks[static_cast<std::size_t>(prog.topo_order[static_cast<std::size_t>(p)])];
+            if (blk.is_loop_header && loop_spans[blk.id].second > b_incl) {
+                return false;
+            }
+            if (blk.ends_with_program_end) continue;
+            for (const std::int32_t sv : blk.succs) {
+                if (back_edges.count({blk.id, sv}) != 0u) {
+                    if (sv == cur_loop_hdr) continue;
+                    const std::int32_t sv_pos = prog.blocks[static_cast<std::size_t>(sv)].topo_pos;
+                    if (sv_pos >= a && sv_pos <= b_incl) continue;
+                    return false;
+                }
+                const std::int32_t sv_pos = prog.blocks[static_cast<std::size_t>(sv)].topo_pos;
+                if (sv_pos >= a && sv_pos <= b_incl) continue;
+                if (sv_pos == merge_pos) continue;
+                if (cur_loop_hdr >= 0 && merge_pos == loop_hi + 1 && (sv_pos < loop_lo || sv_pos > loop_hi)) {
+                    return false; // Multi-Exit benoetigt _tgt
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 9. Rekursiver Strukturierer ohne switch(_bb)
+    std::function<void(std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t, bool, std::vector<StructuredStmt>&)> emit_interval;
+
+    auto emit_edge_action = [&](std::int32_t u_pos,
+                                std::int32_t target_blk,
+                                std::int32_t cur_loop_hdr,
+                                std::int32_t loop_lo,
+                                std::int32_t loop_hi,
+                                std::int32_t sub_merge_pos,
+                                bool force_set_tgt,
+                                std::vector<StructuredStmt>& out_stmts) {
+        if (target_blk < 0) {
+            out_stmts.push_back({StructuredStmtKind::ReturnShader});
+            return;
+        }
+        const std::int32_t tpos = prog.blocks[static_cast<std::size_t>(target_blk)].topo_pos;
+        if (cur_loop_hdr >= 0 && target_blk == cur_loop_hdr) {
+            out_stmts.push_back({StructuredStmtKind::LoopContinue});
+            return;
+        }
+        if (cur_loop_hdr >= 0 && (tpos < loop_lo || tpos > loop_hi)) {
+            prog.uses_target_var = true;
+            out_stmts.push_back({StructuredStmtKind::SetTarget, -1, tpos});
+            out_stmts.push_back({StructuredStmtKind::LoopBreak});
+            return;
+        }
+        if (tpos == sub_merge_pos && !force_set_tgt) {
+            return; // Natuerlicher Auslauf am Ende eines strukturierten if/else-Zweigs
+        }
+        if (tpos != u_pos + 1 || force_set_tgt) {
+            prog.uses_target_var = true;
+            out_stmts.push_back({StructuredStmtKind::SetTarget, -1, tpos});
+        }
+    };
+
+    emit_interval = [&](std::int32_t lo,
+                        std::int32_t hi,
+                        std::int32_t cur_loop_hdr,
+                        std::int32_t loop_lo,
+                        std::int32_t loop_hi,
+                        std::int32_t sub_merge_pos,
+                        bool parent_may_skip,
+                        std::vector<StructuredStmt>& out_stmts) {
+        std::vector<bool> needs_guard(static_cast<std::size_t>(hi - lo + 2), false);
+        bool any_skip_in_interval = parent_may_skip;
+
+        std::int32_t pos = lo;
+        while (pos <= hi) {
+            const std::int32_t blk_id = prog.topo_order[static_cast<std::size_t>(pos)];
+            const auto& blk = prog.blocks[static_cast<std::size_t>(blk_id)];
+
+            // 9a. Eintritt in geschachtelte Natuerliche Schleife
+            if (blk.is_loop_header && blk_id != cur_loop_hdr) {
+                const auto span = loop_spans[blk_id];
+                const std::int32_t l_hi = span.second;
+
+                StructuredStmt loop_node{};
+                loop_node.kind = StructuredStmtKind::NaturalLoop;
+                loop_node.block_id = blk_id;
+                loop_node.target_pos = pos;
+                emit_interval(pos, l_hi, blk_id, pos, l_hi, -1, false, loop_node.then_body);
+
+                if (needs_guard[static_cast<std::size_t>(pos - lo)]) {
+                    StructuredStmt g{};
+                    g.kind = StructuredStmtKind::IfTargetEq;
+                    g.target_pos = pos;
+                    g.then_body.push_back(std::move(loop_node));
+                    out_stmts.push_back(std::move(g));
+                } else {
+                    out_stmts.push_back(std::move(loop_node));
+                }
+
+                // Falls ein innerer Break aus cur_loop_hdr herausspringt oder zurueck zu cur_loop_hdr springt:
+                bool exits_beyond_next = false;
+                bool exits_outside_cur_loop = false;
+                bool continues_cur_loop = false;
+                for (std::int32_t lp = pos; lp <= l_hi; ++lp) {
+                    const auto& lb = prog.blocks[static_cast<std::size_t>(prog.topo_order[static_cast<std::size_t>(lp)])];
+                    for (const std::int32_t sv : lb.succs) {
+                        const std::int32_t svp = prog.blocks[static_cast<std::size_t>(sv)].topo_pos;
+                        if (svp < pos || svp > l_hi) {
+                            if (cur_loop_hdr >= 0 && sv == cur_loop_hdr) continues_cur_loop = true;
+                            else if (cur_loop_hdr >= 0 && (svp < loop_lo || svp > loop_hi)) exits_outside_cur_loop = true;
+                            else if (svp > l_hi + 1 && svp <= hi) {
+                                exits_beyond_next = true;
+                                for (std::int32_t sk = l_hi + 1; sk <= svp && sk <= hi; ++sk) {
+                                    needs_guard[static_cast<std::size_t>(sk - lo)] = true;
+                                }
+                            } else if (svp > hi && svp != sub_merge_pos) {
+                                exits_beyond_next = true;
+                                for (std::int32_t sk = l_hi + 1; sk <= hi; ++sk) {
+                                    needs_guard[static_cast<std::size_t>(sk - lo)] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (continues_cur_loop) {
+                    StructuredStmt c_if{};
+                    c_if.kind = StructuredStmtKind::IfTargetEq;
+                    c_if.target_pos = loop_lo;
+                    c_if.then_body.push_back({StructuredStmtKind::LoopContinue});
+                    out_stmts.push_back(std::move(c_if));
+                }
+                if (exits_outside_cur_loop) {
+                    std::set<std::int32_t> outer_targets;
+                    for (std::int32_t lp = pos; lp <= l_hi; ++lp) {
+                        const auto& lb = prog.blocks[static_cast<std::size_t>(prog.topo_order[static_cast<std::size_t>(lp)])];
+                        for (const std::int32_t sv : lb.succs) {
+                            const std::int32_t svp = prog.blocks[static_cast<std::size_t>(sv)].topo_pos;
+                            if (cur_loop_hdr >= 0 && sv != cur_loop_hdr && (svp < loop_lo || svp > loop_hi)) {
+                                outer_targets.insert(svp);
+                            }
+                        }
+                    }
+                    for (const std::int32_t otp : outer_targets) {
+                        StructuredStmt b_if{};
+                        b_if.kind = StructuredStmtKind::IfTargetEq;
+                        b_if.target_pos = otp;
+                        b_if.then_body.push_back({StructuredStmtKind::LoopBreak});
+                        out_stmts.push_back(std::move(b_if));
+                    }
+                }
+                if (exits_beyond_next) {
+                    any_skip_in_interval = true;
+                    if (l_hi + 1 <= hi) needs_guard[static_cast<std::size_t>(l_hi + 1 - lo)] = true;
+                }
+
+                pos = l_hi + 1;
+                continue;
+            }
+
+            // 9b. Pruefen auf sauberes strukturiertes SESE If / If-Else ohne _tgt!
+            const std::int32_t eff_hi_merge = (sub_merge_pos == hi + 1 || sub_merge_pos < 0) ? (hi + 1) : sub_merge_pos;
+            if (!needs_guard[static_cast<std::size_t>(pos - lo)] &&
+                blk.has_branch_inst && !blk.ends_with_uncond_branch &&
+                blk.fallthrough_block >= 0 && blk.branch_block >= 0 &&
+                back_edges.count({blk_id, blk.branch_block}) == 0u &&
+                back_edges.count({blk_id, blk.fallthrough_block}) == 0u) {
+                const std::int32_t ft_pos = prog.blocks[static_cast<std::size_t>(blk.fallthrough_block)].topo_pos;
+                const std::int32_t br_pos = prog.blocks[static_cast<std::size_t>(blk.branch_block)].topo_pos;
+                const bool br_matches_end = (br_pos <= hi) || (br_pos == eff_hi_merge);
+
+                if (ft_pos == pos + 1 && br_pos > pos + 1 && br_matches_end) {
+                    const bool barrier_blocked =
+                        IsVaryingCond(blk.branch_cond) && range_has_sbarrier(pos + 1, br_pos - 1);
+
+                    // Fall A: Einseitiges if (!branch_cond) { [pos+1 .. br_pos-1] }
+                    if (!barrier_blocked &&
+                        !has_external_entry_into(pos, pos + 1, br_pos - 1) &&
+                        all_exits_land_at(pos + 1, br_pos - 1, br_pos, cur_loop_hdr, loop_lo, loop_hi)) {
+                        out_stmts.push_back({StructuredStmtKind::ExecBlock, blk_id});
+                        if (cur_loop_hdr >= 0 && br_pos > loop_hi) {
+                            StructuredStmt full_if{};
+                            full_if.kind = StructuredStmtKind::IfCond;
+                            full_if.block_id = blk_id;
+                            full_if.cond = blk.branch_cond;
+                            prog.uses_target_var = true;
+                            full_if.then_body.push_back({StructuredStmtKind::SetTarget, -1, br_pos});
+                            full_if.then_body.push_back({StructuredStmtKind::LoopBreak});
+                            emit_interval(pos + 1, br_pos - 1, cur_loop_hdr, loop_lo, loop_hi, br_pos, false, full_if.else_body);
+                            out_stmts.push_back(std::move(full_if));
+                        } else {
+                            StructuredStmt if_st{};
+                            if_st.kind = StructuredStmtKind::IfCond;
+                            if_st.block_id = blk_id;
+                            if_st.cond = NegateCond(blk.branch_cond);
+                            emit_interval(pos + 1, br_pos - 1, cur_loop_hdr, loop_lo, loop_hi, br_pos, false, if_st.then_body);
+                            out_stmts.push_back(std::move(if_st));
+                            if (any_skip_in_interval && br_pos <= hi) {
+                                out_stmts.push_back({StructuredStmtKind::SetTarget, -1, br_pos});
+                            }
+                        }
+                        pos = br_pos;
+                        continue;
+                    }
+
+                    // Fall B: Zweiseitiges if/else mit unbedingtem Sprung am Ende von br_pos - 1
+                    if (br_pos <= hi) {
+                        const auto& mid_blk = prog.blocks[static_cast<std::size_t>(prog.topo_order[static_cast<std::size_t>(br_pos - 1)])];
+                        if (mid_blk.ends_with_uncond_branch && mid_blk.branch_block >= 0 &&
+                            back_edges.count({mid_blk.id, mid_blk.branch_block}) == 0u) {
+                            const std::int32_t merge_pos = prog.blocks[static_cast<std::size_t>(mid_blk.branch_block)].topo_pos;
+                            const bool merge_matches = (merge_pos <= hi) || (merge_pos == eff_hi_merge);
+                            if (merge_pos > br_pos && merge_matches &&
+                                !(cur_loop_hdr >= 0 && merge_pos > loop_hi) &&
+                                !(IsVaryingCond(blk.branch_cond) && range_has_sbarrier(pos + 1, merge_pos - 1)) &&
+                                !has_external_entry_into(pos, pos + 1, br_pos - 1) &&
+                                !has_external_entry_into(pos, br_pos, merge_pos - 1) &&
+                                all_exits_land_at(pos + 1, br_pos - 1, merge_pos, cur_loop_hdr, loop_lo, loop_hi) &&
+                                all_exits_land_at(br_pos, merge_pos - 1, merge_pos, cur_loop_hdr, loop_lo, loop_hi)) {
+                                out_stmts.push_back({StructuredStmtKind::ExecBlock, blk_id});
+                                StructuredStmt if_else{};
+                                if_else.kind = StructuredStmtKind::IfCond;
+                                if_else.block_id = blk_id;
+                                if_else.cond = NegateCond(blk.branch_cond);
+                                emit_interval(pos + 1, br_pos - 1, cur_loop_hdr, loop_lo, loop_hi, merge_pos, false, if_else.then_body);
+                                emit_interval(br_pos, merge_pos - 1, cur_loop_hdr, loop_lo, loop_hi, merge_pos, false, if_else.else_body);
+                                out_stmts.push_back(std::move(if_else));
+                                if (any_skip_in_interval && merge_pos <= hi) {
+                                    out_stmts.push_back({StructuredStmtKind::SetTarget, -1, merge_pos});
+                                }
+                                pos = merge_pos;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 9c. Allgemeiner Vorwaerts-/Latch-/Exit-Pfad (rein ueber if, niemals switch!)
+            const bool guarded = needs_guard[static_cast<std::size_t>(pos - lo)];
+            std::vector<StructuredStmt> blk_stmts;
+            blk_stmts.push_back({StructuredStmtKind::ExecBlock, blk_id});
+
+            auto mark_forward_skips = [&](std::int32_t target_blk) {
+                if (target_blk < 0) return;
+                const std::int32_t tp = prog.blocks[static_cast<std::size_t>(target_blk)].topo_pos;
+                if (tp > pos + 1 && tp <= hi) {
+                    any_skip_in_interval = true;
+                    for (std::int32_t k = pos + 1; k <= tp; ++k) {
+                        needs_guard[static_cast<std::size_t>(k - lo)] = true;
+                    }
+                } else if (tp > hi && tp != sub_merge_pos && !(cur_loop_hdr >= 0 && tp > loop_hi)) {
+                    any_skip_in_interval = true;
+                    for (std::int32_t k = pos + 1; k <= hi; ++k) {
+                        needs_guard[static_cast<std::size_t>(k - lo)] = true;
+                    }
+                }
+            };
+
+            if (blk.ends_with_program_end) {
+                blk_stmts.push_back({StructuredStmtKind::ReturnShader});
+            } else if (blk.ends_with_uncond_branch) {
+                mark_forward_skips(blk.branch_block);
+                const std::int32_t tp = (blk.branch_block >= 0)
+                                            ? prog.blocks[static_cast<std::size_t>(blk.branch_block)].topo_pos
+                                            : -1;
+                const bool force_set = guarded || (any_skip_in_interval && tp != sub_merge_pos);
+                emit_edge_action(pos, blk.branch_block, cur_loop_hdr, loop_lo, loop_hi, sub_merge_pos, force_set, blk_stmts);
+            } else if (blk.has_branch_inst && blk.branch_block >= 0) {
+                mark_forward_skips(blk.branch_block);
+                mark_forward_skips(blk.fallthrough_block);
+                const bool force_set = guarded || any_skip_in_interval ||
+                                       (blk.branch_block != blk.fallthrough_block);
+                StructuredStmt br_if{};
+                br_if.kind = StructuredStmtKind::IfCond;
+                br_if.block_id = blk_id;
+                br_if.cond = blk.branch_cond;
+                emit_edge_action(pos, blk.branch_block, cur_loop_hdr, loop_lo, loop_hi, sub_merge_pos, force_set, br_if.then_body);
+                emit_edge_action(pos, blk.fallthrough_block, cur_loop_hdr, loop_lo, loop_hi, sub_merge_pos, force_set, br_if.else_body);
+                blk_stmts.push_back(std::move(br_if));
+            } else {
+                mark_forward_skips(blk.fallthrough_block);
+                const std::int32_t fp = (blk.fallthrough_block >= 0)
+                                            ? prog.blocks[static_cast<std::size_t>(blk.fallthrough_block)].topo_pos
+                                            : -1;
+                const bool force_set = guarded || (any_skip_in_interval && fp != sub_merge_pos);
+                emit_edge_action(pos, blk.fallthrough_block, cur_loop_hdr, loop_lo, loop_hi, sub_merge_pos, force_set, blk_stmts);
+            }
+
+            if (guarded) {
+                prog.uses_target_var = true;
+                StructuredStmt g{};
+                g.kind = StructuredStmtKind::IfTargetEq;
+                g.target_pos = pos;
+                g.then_body = std::move(blk_stmts);
+                out_stmts.push_back(std::move(g));
+            } else {
+                for (auto& st : blk_stmts) {
+                    out_stmts.push_back(std::move(st));
+                }
+            }
+
+            ++pos;
+        }
+    };
+
+    if (!prog.has_irreducible_cfg) {
+        emit_interval(0, R - 1, -1, 0, R - 1, R, false, prog.structured_ast);
     }
 
     return prog;

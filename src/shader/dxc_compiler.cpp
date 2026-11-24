@@ -160,10 +160,17 @@ DxilCompileResult CompileHlslToSignedDxil(const std::string& hlsl_source,
 
     const std::wstring w_entry = ToWide(entry_point);
     const std::wstring w_target = ToWide(res.target_profile);
+    // Abgestuftes Optimierungsprofil nach HLSL-Quellgroesse:
+    // - <= 96 KiB (Normal-Shader): -O2 (volle Optimierung)
+    // - 96..256 KiB (grosse Shader): -O1 (SROA/Mem2Reg/InstCombine ohne GVN-Blowup)
+    // - > 256 KiB (Raytracing-/Uber-Shader mit >10k Befehlen): -O0 (vermeidet Minuten-Hangs in InstCombine)
+    const wchar_t* opt_flag = (hlsl_source.size() > 256u * 1024u)
+                                  ? L"-O0"
+                                  : ((hlsl_source.size() > 96u * 1024u) ? L"-O1" : L"-O2");
     const wchar_t* args[] = {
         L"-E", w_entry.c_str(),
         L"-T", w_target.c_str(),
-        L"-O2",
+        opt_flag,
         L"-HV", L"2021"
     };
 

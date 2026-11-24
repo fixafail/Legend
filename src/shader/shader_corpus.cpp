@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 namespace xsx::shader {
 
@@ -246,6 +247,15 @@ void AnalyzeSingleBlob(const void* data,
         ++inout_report.recompile_attempted;
         const ShaderStage target_stage = (eff_stage != ShaderStage::Unknown) ? eff_stage : ShaderStage::Compute;
         const auto rr = opt_recompiler->Recompile(data, size, target_stage);
+        if (!rr.hlsl_source.empty()) {
+            if (rr.hlsl_source.find("switch (") != std::string::npos ||
+                rr.hlsl_source.find("switch(") != std::string::npos) {
+                ++inout_report.hlsl_switch_stmt_shaders;
+            }
+            if (rr.hlsl_source.find("[WaveSize(64)]") != std::string::npos) {
+                ++inout_report.hlsl_wavesize64_shaders;
+            }
+        }
         if (rr.dropped_inst_count > 0u) {
             inout_report.dropped_instructions_total += rr.dropped_inst_count;
             ++inout_report.shaders_with_dropped_insts;
@@ -260,6 +270,47 @@ void AnalyzeSingleBlob(const void* data,
         }
     }
 }
+
+namespace {
+
+void MergeCorpusReport(ShaderCorpusReport& dst, const ShaderCorpusReport& src) {
+    dst.total_blobs += src.total_blobs;
+    dst.parse_failures += src.parse_failures;
+    for (std::size_t i = 0; i < std::size(dst.container_counts); ++i) {
+        dst.container_counts[i] += src.container_counts[i];
+    }
+    for (std::size_t i = 0; i < std::size(dst.stage_counts); ++i) {
+        dst.stage_counts[i] += src.stage_counts[i];
+    }
+    for (std::size_t i = 0; i < std::size(dst.encoding_counts); ++i) {
+        dst.encoding_counts[i] += src.encoding_counts[i];
+    }
+    dst.total_rdna2_insts += src.total_rdna2_insts;
+    dst.unknown_rdna2_insts += src.unknown_rdna2_insts;
+    dst.dropped_instructions_total += src.dropped_instructions_total;
+    dst.shaders_with_dropped_insts += src.shaders_with_dropped_insts;
+    dst.recompile_attempted += src.recompile_attempted;
+    dst.recompile_succeeded += src.recompile_succeeded;
+    dst.recompile_failed += src.recompile_failed;
+    dst.hlsl_switch_stmt_shaders += src.hlsl_switch_stmt_shaders;
+    dst.hlsl_wavesize64_shaders += src.hlsl_wavesize64_shaders;
+    for (const auto& kv : src.mnemonic_histogram) {
+        dst.mnemonic_histogram[kv.first] += kv.second;
+    }
+    for (const auto& kv : src.unknown_word_samples) {
+        if (dst.unknown_word_samples.size() < 32u ||
+            dst.unknown_word_samples.find(kv.first) != dst.unknown_word_samples.end()) {
+            dst.unknown_word_samples[kv.first] += kv.second;
+        }
+    }
+    for (const auto& s : src.failure_samples) {
+        if (dst.failure_samples.size() < 16u) {
+            dst.failure_samples.push_back(s);
+        }
+    }
+}
+
+} // namespace
 
 std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
                                 ShaderRecompiler* opt_recompiler,
@@ -277,18 +328,60 @@ std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
     }
     std::sort(files.begin(), files.end());
 
+    if (!opt_recompiler || files.size() < 8u) {
+        std::size_t count = 0u;
+        for (const auto& fp : files) {
+            std::ifstream f(fp, std::ios::binary | std::ios::ate);
+            if (!f) continue;
+            const auto sz = f.tellg();
+            if (sz <= 0 || sz > static_cast<std::streamoff>(64 * 1024 * 1024)) continue;
+            std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
+            f.seekg(0);
+            if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
+            AnalyzeSingleBlob(buf.data(), buf.size(), InferStageFromFilename(fp),
+                              fp.filename().string(), opt_recompiler, inout_report);
+            ++count;
+        }
+        return count;
+    }
+
+    const unsigned hw = (std::max)(1u, std::thread::hardware_concurrency());
+    const std::size_t worker_cnt = (std::min<std::size_t>)(files.size(), (std::min<unsigned>)(12u, hw));
+    std::vector<ShaderCorpusReport> per_file(files.size());
+    std::vector<std::uint8_t> valid_mask(files.size(), 0u);
+    std::atomic<std::size_t> next_idx{0u};
+
+    std::vector<std::thread> workers;
+    workers.reserve(worker_cnt);
+    for (std::size_t w = 0u; w < worker_cnt; ++w) {
+        workers.emplace_back([&]() {
+            for (;;) {
+                const std::size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= files.size()) break;
+                const auto& fp = files[idx];
+                std::ifstream f(fp, std::ios::binary | std::ios::ate);
+                if (!f) continue;
+                const auto sz = f.tellg();
+                if (sz <= 0 || sz > static_cast<std::streamoff>(64 * 1024 * 1024)) continue;
+                std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
+                f.seekg(0);
+                if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
+                AnalyzeSingleBlob(buf.data(), buf.size(), InferStageFromFilename(fp),
+                                  fp.filename().string(), opt_recompiler, per_file[idx]);
+                valid_mask[idx] = 1u;
+            }
+        });
+    }
+    for (auto& t : workers) {
+        if (t.joinable()) t.join();
+    }
+
     std::size_t count = 0u;
-    for (const auto& fp : files) {
-        std::ifstream f(fp, std::ios::binary | std::ios::ate);
-        if (!f) continue;
-        const auto sz = f.tellg();
-        if (sz <= 0 || sz > static_cast<std::streamoff>(64 * 1024 * 1024)) continue;
-        std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
-        f.seekg(0);
-        if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
-        AnalyzeSingleBlob(buf.data(), buf.size(), InferStageFromFilename(fp),
-                          fp.filename().string(), opt_recompiler, inout_report);
-        ++count;
+    for (std::size_t idx = 0u; idx < files.size(); ++idx) {
+        if (valid_mask[idx] != 0u) {
+            MergeCorpusReport(inout_report, per_file[idx]);
+            ++count;
+        }
     }
     return count;
 }
@@ -421,6 +514,8 @@ std::string FormatCorpusReport(const ShaderCorpusReport& r) noexcept {
            << " | Failed: " << r.recompile_failed << "\n";
         os << "  Dropped instructions: " << r.dropped_instructions_total
            << " across " << r.shaders_with_dropped_insts << " shader(s)\n";
+        os << "  Emitted switch() shaders:     " << r.hlsl_switch_stmt_shaders << "\n";
+        os << "  Emitted [WaveSize(64)] count: " << r.hlsl_wavesize64_shaders << "\n";
     }
     if (!r.failure_samples.empty()) {
         os << "\n-- Diagnostic Failure Samples --\n";
