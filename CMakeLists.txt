@@ -100,6 +100,8 @@ target_link_libraries(shim_xmem PRIVATE onecore)
 add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_xs_shim.cpp
     src/shims/d3d12_xs/d3d12_xs_telemetry.cpp
+    src/shims/d3d12_xs/d3d12_root_abi_bridge.cpp
+    src/shims/d3d12_xs/d3d12_placed_heap_watch.cpp
     src/shims/d3d12_xs/d3d12_xs_wrappers.cpp
     src/shims/d3d12_xs/d3d12_untile_compute.cpp
 )
@@ -199,6 +201,7 @@ add_executable(xsx_shader_test_target
     tests/shader_unit_target.cpp
     tests/shader_diff_oracle_tests.cpp
     tests/shader_graphics_golden_tests.cpp
+    tests/d3d12_xs_binding_oracle_tests.cpp
 )
 target_link_libraries(xsx_shader_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs)
 add_test(NAME xsx_shader_unit_test COMMAND xsx_shader_test_target)

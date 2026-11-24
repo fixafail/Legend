@@ -1,5 +1,7 @@
 #include "shims/d3d12_xs/d3d12_xs_wrappers.h"
 #include "shims/d3d12_xs/d3d12_xs_telemetry.h"
+#include "shims/d3d12_xs/d3d12_root_abi_bridge.h"
+#include "shims/d3d12_xs/d3d12_placed_heap_watch.h"
 #include "shims/d3d12_xs/d3d12_untile_compute.h"
 #include "shader/shader_corpus.h"
 #include "shader/shader_recompiler.h"
@@ -771,9 +773,10 @@ void RegisterResourceVa(const void* tag,
                         ID3D12Resource* nat_res) noexcept {
     if (!nat_res) return;
     const D3D12_RESOURCE_DESC desc = nat_res->GetDesc();
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return;
-    const D3D12_GPU_VIRTUAL_ADDRESS nat_va = nat_res->GetGPUVirtualAddress();
-    const std::uint64_t sz = (std::max<std::uint64_t>)(1ULL, desc.Width);
+    const bool is_buf = (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    if (!is_buf && xbox_va == 0ULL) return;
+    const D3D12_GPU_VIRTUAL_ADDRESS nat_va = is_buf ? nat_res->GetGPUVirtualAddress() : 0ULL;
+    const std::uint64_t sz = is_buf ? (std::max<std::uint64_t>)(1ULL, desc.Width) : 0x10000ULL;
     std::lock_guard<std::mutex> lock(g_va_mutex);
     g_va_mappings.push_back(GpuVaMapping{tag, xbox_va, nat_va, sz, nat_res});
 }
@@ -790,7 +793,7 @@ D3D12_GPU_VIRTUAL_ADDRESS TranslateGpuVaGlobal(D3D12_GPU_VIRTUAL_ADDRESS va) noe
     if (va == 0ULL) return 0ULL;
     std::lock_guard<std::mutex> lock(g_va_mutex);
     for (const auto& m : g_va_mappings) {
-        if (m.xbox_va != 0ULL && va >= m.xbox_va && va < m.xbox_va + m.size_bytes) {
+        if (m.xbox_va != 0ULL && m.native_va != 0ULL && va >= m.xbox_va && va < m.xbox_va + m.size_bytes) {
             return m.native_va + (va - m.xbox_va);
         }
         if (m.native_va != 0ULL && va >= m.native_va && va < m.native_va + m.size_bytes) {
@@ -1130,13 +1133,9 @@ const void* const kResourceVtable[20] = {
 // XboxDescriptorHeap (8-Byte-Register-Returns auf +0x48 / +0x50, sret +0x40)
 // Unterstuetzt zusaetzlich platzierte Xbox-Descriptor-Heaps (+0x10/+0x18)
 // ---------------------------------------------------------------------------
-std::mutex g_xbox_rs_mutex;
-std::vector<const void*> g_xbox_game_root_sigs;
-
+// Lock-freie RootSignature-Klassifizierung ueber XboxRootSignature-Vtable-Tag (PKT-19)
 bool IsXboxGameRootSig(const void* rs) noexcept {
-    if (!rs) return false;
-    std::lock_guard<std::mutex> lock(g_xbox_rs_mutex);
-    return std::find(g_xbox_game_root_sigs.begin(), g_xbox_game_root_sigs.end(), rs) != g_xbox_game_root_sigs.end();
+    return IsXboxGameRootSigFast(rs);
 }
 
 struct ViewResEntry {
@@ -1364,70 +1363,24 @@ void UnregisterViewResourcesForNative(ID3D12Resource* nat) noexcept {
     }
 }
 
-struct PlacedDescHeapEntry {
-    const void* owner = nullptr;
-    std::uint64_t placed_base = 0;
-    std::uint64_t placed_size = 0;
-    std::uint64_t native_base = 0;
-    std::uint64_t native_size = 0;
-    UINT incr = 32u;
-    std::vector<std::uint8_t> api_written;
-    std::vector<std::uint64_t> synced_hashes;
-};
-
-std::mutex g_desc_heap_mutex;
-std::vector<PlacedDescHeapEntry> g_placed_desc_heaps;
-
 void RegisterPlacedDescHeap(const void* owner,
+                            D3D12_DESCRIPTOR_HEAP_TYPE heap_type,
                             std::uint64_t placed_base,
                             std::uint64_t placed_size,
+                            std::uint32_t placed_stride,
                             std::uint64_t native_base,
                             std::uint64_t native_size,
                             UINT incr = 32u) noexcept {
-    if (!owner || placed_base == 0ULL || placed_size == 0ULL || native_base == 0ULL) return;
-    const UINT safe_incr = (std::max)(1u, incr);
-    const std::size_t slot_cnt = static_cast<std::size_t>(native_size / safe_incr);
-    PlacedDescHeapEntry ent{};
-    ent.owner = owner;
-    ent.placed_base = placed_base;
-    ent.placed_size = placed_size;
-    ent.native_base = native_base;
-    ent.native_size = native_size;
-    ent.incr = safe_incr;
-    ent.api_written.assign(slot_cnt, 0u);
-    ent.synced_hashes.assign(slot_cnt, 0ULL);
-    std::lock_guard<std::mutex> lock(g_desc_heap_mutex);
-    g_placed_desc_heaps.push_back(std::move(ent));
+    RegisterPlacedDescHeapWatched(owner, heap_type, placed_base, placed_size, placed_stride,
+                                  native_base, native_size, incr);
 }
 
 void UnregisterPlacedDescHeap(const void* owner) noexcept {
-    if (!owner) return;
-    std::lock_guard<std::mutex> lock(g_desc_heap_mutex);
-    g_placed_desc_heaps.erase(
-        std::remove_if(g_placed_desc_heaps.begin(), g_placed_desc_heaps.end(),
-                       [owner](const PlacedDescHeapEntry& e) { return e.owner == owner; }),
-        g_placed_desc_heaps.end());
+    UnregisterPlacedDescHeapWatched(owner);
 }
 
 std::uint64_t TranslateDescCpuHandle(std::uint64_t h, bool mark_api_written = true) noexcept {
-    if (h == 0ULL) return 0ULL;
-    std::lock_guard<std::mutex> lock(g_desc_heap_mutex);
-    for (auto& e : g_placed_desc_heaps) {
-        if (h >= e.placed_base && h < e.placed_base + e.placed_size) {
-            std::uint64_t delta = h - e.placed_base;
-            if (e.native_size > 0ULL && delta >= e.native_size) {
-                delta %= e.native_size;
-            }
-            if (mark_api_written && e.incr > 0u) {
-                const std::size_t slot = static_cast<std::size_t>(delta / e.incr);
-                if (slot < e.api_written.size()) {
-                    e.api_written[slot] = 1u;
-                }
-            }
-            return e.native_base + delta;
-        }
-    }
-    return h;
+    return TranslatePlacedDescCpuHandle(h, mark_api_written);
 }
 
 void SyncPlacedDescriptorHeap(XboxDevice* d, const void* heap_owner, D3D12_DESCRIPTOR_HEAP_TYPE heap_type) noexcept;
@@ -1559,6 +1512,9 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE TranslateGpuVirtualAddress(D3D12_GPU_VIRTUAL_ADDRESS va) override;
     ID3D12Resource* STDMETHODCALLTYPE ResolveResourceFromGpuVa(D3D12_GPU_VIRTUAL_ADDRESS va,
                                                                std::uint64_t* byte_offset_out) override;
+    void STDMETHODCALLTYPE SetAllowGameRootSignatures(bool allow) override;
+    HRESULT STDMETHODCALLTYPE GetPlacedHeapWatchTelemetry(XsxPlacedHeapWatchTelemetry* out) override;
+    void STDMETHODCALLTYPE ResetPlacedHeapWatchTelemetry() override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -1579,6 +1535,7 @@ struct XboxDevice {
     std::uint32_t swap_height = 0;
     ID3D12RootSignature* fallback_root_sig = nullptr;
     ID3D12RootSignature* fallback_mesh_root_sig = nullptr;
+    ID3D12DescriptorHeap* fallback_sampler_heap = nullptr;
 
     static constexpr std::uint64_t kTransientCbvRingBytes = 16ULL * 1024ULL * 1024ULL;
     ID3D12Resource* transient_cbv_ring = nullptr;
@@ -1620,6 +1577,10 @@ struct XboxDevice {
             transient_cbv_ring->Release();
             transient_cbv_ring = nullptr;
             transient_cbv_gpu = 0;
+        }
+        if (fallback_sampler_heap) {
+            fallback_sampler_heap->Release();
+            fallback_sampler_heap = nullptr;
         }
         if (fallback_mesh_root_sig) {
             fallback_mesh_root_sig->Release();
@@ -2189,12 +2150,20 @@ struct XboxCommandList {
     bool has_graphics_rs = false;
     bool compute_rs_is_fallback = false;
     bool graphics_rs_is_fallback = false;
+    const XboxRootSignature* bound_compute_xrs = nullptr;
+    const XboxRootSignature* bound_graphics_xrs = nullptr;
+    const XboxDescriptorHeap* bound_cbv_xh = nullptr;
+    const XboxDescriptorHeap* bound_samp_xh = nullptr;
+    UINT bound_cbv_incr = 32u;
+    UINT bound_samp_incr = 32u;
     std::uint64_t bound_cbv_gpu_begin = 0;
     std::uint64_t bound_cbv_gpu_end = 0;
     std::uint64_t bound_cbv_placed_base = 0;
     std::uint64_t bound_cbv_placed_size = 0;
     std::uint64_t bound_samp_gpu_begin = 0;
     std::uint64_t bound_samp_gpu_end = 0;
+    std::uint64_t bound_samp_placed_base = 0;
+    std::uint64_t bound_samp_placed_size = 0;
     std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> local_states;
     std::vector<ID3D12Resource*> kept_resources;
 
@@ -2406,12 +2375,20 @@ struct XboxCommandList {
             s->has_graphics_rs = false;
             s->compute_rs_is_fallback = false;
             s->graphics_rs_is_fallback = false;
+            s->bound_compute_xrs = nullptr;
+            s->bound_graphics_xrs = nullptr;
+            s->bound_cbv_xh = nullptr;
+            s->bound_samp_xh = nullptr;
+            s->bound_cbv_incr = 32u;
+            s->bound_samp_incr = 32u;
             s->bound_cbv_gpu_begin = 0;
             s->bound_cbv_gpu_end = 0;
             s->bound_cbv_placed_base = 0;
             s->bound_cbv_placed_size = 0;
             s->bound_samp_gpu_begin = 0;
             s->bound_samp_gpu_end = 0;
+            s->bound_samp_placed_base = 0;
+            s->bound_samp_placed_size = 0;
             s->local_states.clear();
         } else {
             s->has_valid_recording = false;
@@ -2431,11 +2408,14 @@ struct XboxCommandList {
         s->has_bound_pso = (nat_pso != nullptr);
         s->has_compute_rs = false;
         s->has_graphics_rs = false;
+        s->bound_compute_xrs = nullptr;
+        s->bound_graphics_xrs = nullptr;
     }
     static void WINAPI DrawInstanced(XboxCommandList* s, UINT vc, UINT ic, UINT sv, UINT si) {
         if (TraceOp(s, "DrawInstanced")) return;
         const bool exec = EnsureOpen(s) && s->has_bound_pso && s->has_graphics_rs &&
-                          s->bound_cbv_placed_base == 0ULL && !s->graphics_rs_is_fallback;
+                          (s->bound_cbv_placed_base == 0ULL || IsGameRootSigExecutionAllowed()) &&
+                          !s->graphics_rs_is_fallback;
         RecordDrawTelemetry(exec);
         if (exec) {
             s->native->DrawInstanced(vc, ic, sv, si);
@@ -2444,7 +2424,8 @@ struct XboxCommandList {
     static void WINAPI DrawIndexedInstanced(XboxCommandList* s, UINT idx, UINT ic, UINT si, INT bv, UINT inst) {
         if (TraceOp(s, "DrawIndexedInstanced")) return;
         const bool exec = EnsureOpen(s) && s->has_bound_pso && s->has_graphics_rs &&
-                          s->bound_cbv_placed_base == 0ULL && !s->graphics_rs_is_fallback;
+                          (s->bound_cbv_placed_base == 0ULL || IsGameRootSigExecutionAllowed()) &&
+                          !s->graphics_rs_is_fallback;
         RecordDrawTelemetry(exec);
         if (exec) {
             s->native->DrawIndexedInstanced(idx, ic, si, bv, inst);
@@ -2453,7 +2434,8 @@ struct XboxCommandList {
     static void WINAPI Dispatch(XboxCommandList* s, UINT x, UINT y, UINT z) {
         if (TraceOp(s, "Dispatch")) return;
         const bool exec = EnsureOpen(s) && s->has_bound_pso && s->has_compute_rs &&
-                          s->bound_cbv_placed_base == 0ULL && !s->compute_rs_is_fallback;
+                          (s->bound_cbv_placed_base == 0ULL || IsGameRootSigExecutionAllowed()) &&
+                          !s->compute_rs_is_fallback;
         RecordDispatchTelemetry(exec);
         if (exec) {
             s->native->Dispatch(x, y, z);
@@ -2469,6 +2451,8 @@ struct XboxCommandList {
         const auto sd = ns->GetDesc();
         if (dd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && sd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
             doff <= dd.Width && bytes <= dd.Width - doff && soff <= sd.Width && bytes <= sd.Width - soff) {
+            TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+            TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
             s->native->CopyBufferRegion(nd, doff, ns, soff, bytes);
         }
     }
@@ -2620,7 +2604,12 @@ struct XboxCommandList {
                                                 D3D12_RESOURCE_STATES raw_want) {
         if (!s || !s->native || !nat_res) return;
         const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
-        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return;
+        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            D3D12_HEAP_PROPERTIES hp{};
+            if (FAILED(nat_res->GetHeapProperties(&hp, nullptr)) || hp.Type != D3D12_HEAP_TYPE_DEFAULT) {
+                return;
+            }
+        }
         const D3D12_COMMAND_LIST_TYPE cl_type = s->native->GetType();
         const D3D12_RESOURCE_STATES after = SanitizeStateForResource(raw_want, rd, cl_type);
         std::lock_guard<std::mutex> lock(s->state_mutex);
@@ -2723,8 +2712,13 @@ struct XboxCommandList {
                     if (cur_raw == static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)) {
                         continue;
                     }
-                    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                        if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+                    const D3D12_RESOURCE_STATES after = SanitizeStateForResource(b.Transition.StateAfter, rd, cl_type);
+                    const auto it = s->local_states.find(nat_res);
+                    const D3D12_RESOURCE_STATES before =
+                        (it != s->local_states.end()) ? it->second : D3D12_RESOURCE_STATE_COMMON;
+                    if (before == after) {
+                        if (after == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+                            (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
                             cl_type != D3D12_COMMAND_LIST_TYPE_COPY) {
                             D3D12_RESOURCE_BARRIER uav_b{};
                             uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -2733,11 +2727,6 @@ struct XboxCommandList {
                         }
                         continue;
                     }
-                    const D3D12_RESOURCE_STATES after = SanitizeStateForResource(b.Transition.StateAfter, rd, cl_type);
-                    const auto it = s->local_states.find(nat_res);
-                    const D3D12_RESOURCE_STATES before =
-                        (it != s->local_states.end()) ? it->second : D3D12_RESOURCE_STATE_COMMON;
-                    if (before == after) continue;
                     s->local_states[nat_res] = after;
                     b.Transition.pResource = nat_res;
                     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -2807,8 +2796,12 @@ struct XboxCommandList {
             if (hd.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !seen_cbv) {
                 seen_cbv = true;
                 filtered[count++] = nh;
+                s->bound_cbv_xh = is_xh ? xh : nullptr;
+                s->bound_cbv_incr = incr;
                 s->bound_cbv_gpu_begin = gpu_start;
                 s->bound_cbv_gpu_end = gpu_start + gpu_span;
+                s->bound_cbv_placed_base = 0ULL;
+                s->bound_cbv_placed_size = 0ULL;
                 if (is_xh && xh->placed_cpu_base != 0ULL) {
                     s->bound_cbv_placed_base = xh->placed_cpu_base;
                     s->bound_cbv_placed_size = xh->placed_byte_size;
@@ -2817,35 +2810,83 @@ struct XboxCommandList {
             } else if (hd.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && !seen_samp) {
                 seen_samp = true;
                 filtered[count++] = nh;
+                s->bound_samp_xh = is_xh ? xh : nullptr;
+                s->bound_samp_incr = incr;
                 s->bound_samp_gpu_begin = gpu_start;
                 s->bound_samp_gpu_end = gpu_start + gpu_span;
+                s->bound_samp_placed_base = 0ULL;
+                s->bound_samp_placed_size = 0ULL;
                 if (is_xh && xh->placed_cpu_base != 0ULL) {
+                    s->bound_samp_placed_base = xh->placed_cpu_base;
+                    s->bound_samp_placed_size = xh->placed_byte_size;
                     SyncPlacedDescriptorHeap(s->owner, xh, hd.Type);
                 }
+            }
+        }
+        if (seen_cbv && !seen_samp && count < 2u && s->owner && s->owner->native) {
+            // Desktop-D3D12 verlangt bei gesetztem SAMPLER_HEAP_DIRECTLY_INDEXED (0x800) stets einen gebundenen
+            // Shader-Visible-Sampler-Heap, auch wenn ein Compute-Pass nur den CBV_SRV_UAV-Heap uebergibt.
+            ID3D12DescriptorHeap* fb_samp = nullptr;
+            {
+                std::lock_guard<std::mutex> dlock(s->owner->mutex);
+                if (!s->owner->fallback_sampler_heap) {
+                    D3D12_DESCRIPTOR_HEAP_DESC shd{};
+                    shd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+                    shd.NumDescriptors = 16u;
+                    shd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                    if (SUCCEEDED(s->owner->native->CreateDescriptorHeap(
+                            &shd, __uuidof(ID3D12DescriptorHeap),
+                            reinterpret_cast<void**>(&s->owner->fallback_sampler_heap))) &&
+                        s->owner->fallback_sampler_heap) {
+                        D3D12_SAMPLER_DESC def_sd{};
+                        def_sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+                        def_sd.AddressU = def_sd.AddressV = def_sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                        def_sd.MaxAnisotropy = 1u;
+                        def_sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+                        def_sd.MaxLOD = D3D12_FLOAT32_MAX;
+                        const UINT sinc = (std::max)(
+                            1u, s->owner->native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER));
+                        const SIZE_T cbase = s->owner->fallback_sampler_heap->GetCPUDescriptorHandleForHeapStart().ptr;
+                        for (UINT k = 0u; k < 16u; ++k) {
+                            s->owner->native->CreateSampler(&def_sd, D3D12_CPU_DESCRIPTOR_HANDLE{cbase + k * sinc});
+                        }
+                    }
+                }
+                fb_samp = s->owner->fallback_sampler_heap;
+            }
+            if (fb_samp) {
+                filtered[count++] = fb_samp;
             }
         }
         if (count > 0u) {
             s->native->SetDescriptorHeaps(count, filtered);
         }
     }
-    static std::uint64_t TranslateBoundGpuDescHandle(XboxCommandList* s, std::uint64_t h) noexcept {
+    static std::uint64_t TranslateBoundGpuDescHandle(XboxCommandList* s,
+                                                     std::uint64_t h,
+                                                     bool prefer_sampler = false,
+                                                     std::uint32_t* out_slot = nullptr) noexcept {
+        if (out_slot) *out_slot = 0u;
         if (!s || h == 0ULL) return 0ULL;
-        const std::uint64_t cbv_span = s->bound_cbv_gpu_end - s->bound_cbv_gpu_begin;
-        if (cbv_span > 0ULL) {
-            if (s->bound_cbv_placed_base != 0ULL && h >= s->bound_cbv_placed_base &&
-                h < s->bound_cbv_placed_base + s->bound_cbv_placed_size) {
-                const std::uint64_t delta = (h - s->bound_cbv_placed_base) % cbv_span;
-                return s->bound_cbv_gpu_begin + delta;
-            }
-            // Auch geclampte Offsets oberhalb von NumDescriptors abfangen (1.245M -> 1.0M)
-            if (h >= s->bound_cbv_gpu_begin && h < s->bound_cbv_gpu_begin + cbv_span * 2ULL) {
-                const std::uint64_t delta = (h - s->bound_cbv_gpu_begin) % cbv_span;
-                return s->bound_cbv_gpu_begin + delta;
+        std::uint64_t th = 0ULL;
+        std::uint32_t slot = 0u;
+        if (prefer_sampler) {
+            if (LookupPlacedHeapGpuTranslation(s->bound_samp_xh, h, s->bound_samp_gpu_begin, s->bound_samp_gpu_end,
+                                               s->bound_samp_incr, th, slot)) {
+                if (out_slot) *out_slot = slot;
+                return th;
             }
         }
-        if (s->bound_samp_gpu_end > s->bound_samp_gpu_begin &&
-            h >= s->bound_samp_gpu_begin && h < s->bound_samp_gpu_end) {
-            return h;
+        if (LookupPlacedHeapGpuTranslation(s->bound_cbv_xh, h, s->bound_cbv_gpu_begin, s->bound_cbv_gpu_end,
+                                           s->bound_cbv_incr, th, slot)) {
+            if (out_slot) *out_slot = slot;
+            return th;
+        }
+        if (!prefer_sampler &&
+            LookupPlacedHeapGpuTranslation(s->bound_samp_xh, h, s->bound_samp_gpu_begin, s->bound_samp_gpu_end,
+                                           s->bound_samp_incr, th, slot)) {
+            if (out_slot) *out_slot = slot;
+            return th;
         }
         return 0ULL;
     }
@@ -2866,33 +2907,53 @@ struct XboxCommandList {
     static void WINAPI SetComputeRootSignature(XboxCommandList* s, ID3D12RootSignature* rs) {
         if (TraceOp(s, "SetComputeRootSignature")) return;
         if (!EnsureOpen(s)) return;
-        s->has_compute_rs = (rs != nullptr);
-        s->compute_rs_is_fallback = rs != nullptr &&
-                                    (IsXboxGameRootSig(rs) ||
-                                     (s->owner && (rs == s->owner->fallback_root_sig || rs == s->owner->fallback_mesh_root_sig)));
-        if (rs && !IsXboxGameRootSig(rs)) s->native->SetComputeRootSignature(rs);
+        const XboxRootSignature* xrs = AsXboxRootSignature(rs);
+        ID3D12RootSignature* nat_rs = UnwrapRootSignature(rs);
+        const bool blocked_game = (xrs && xrs->is_game_rs && !IsGameRootSigExecutionAllowed());
+        s->has_compute_rs = (nat_rs != nullptr);
+        s->bound_compute_xrs = xrs;
+        s->compute_rs_is_fallback = nat_rs != nullptr &&
+                                    (blocked_game ||
+                                     (s->owner && (nat_rs == s->owner->fallback_root_sig || nat_rs == s->owner->fallback_mesh_root_sig)));
+        if (nat_rs && !blocked_game) s->native->SetComputeRootSignature(nat_rs);
     }
     static void WINAPI SetGraphicsRootSignature(XboxCommandList* s, ID3D12RootSignature* rs) {
         if (TraceOp(s, "SetGraphicsRootSignature")) return;
         if (!EnsureOpen(s)) return;
-        s->has_graphics_rs = (rs != nullptr);
-        s->graphics_rs_is_fallback = rs != nullptr &&
-                                     (IsXboxGameRootSig(rs) ||
-                                      (s->owner && (rs == s->owner->fallback_root_sig || rs == s->owner->fallback_mesh_root_sig)));
-        if (rs && !IsXboxGameRootSig(rs)) s->native->SetGraphicsRootSignature(rs);
+        const XboxRootSignature* xrs = AsXboxRootSignature(rs);
+        ID3D12RootSignature* nat_rs = UnwrapRootSignature(rs);
+        const bool blocked_game = (xrs && xrs->is_game_rs && !IsGameRootSigExecutionAllowed());
+        s->has_graphics_rs = (nat_rs != nullptr);
+        s->bound_graphics_xrs = xrs;
+        s->graphics_rs_is_fallback = nat_rs != nullptr &&
+                                     (blocked_game ||
+                                      (s->owner && (nat_rs == s->owner->fallback_root_sig || nat_rs == s->owner->fallback_mesh_root_sig)));
+        if (nat_rs && !blocked_game) s->native->SetGraphicsRootSignature(nat_rs);
     }
     static void WINAPI SetComputeRootDescriptorTable(XboxCommandList* s, UINT idx, std::uint64_t h) {
         if (TraceOp(s, "SetComputeRootDescriptorTable")) return;
-        const std::uint64_t th = TranslateBoundGpuDescHandle(s, h);
+        const XboxRootSignature* xrs = s->bound_compute_xrs;
+        const bool is_samp = (xrs && idx < xrs->num_game_params && xrs->params[idx].is_sampler_table);
+        std::uint32_t slot_idx = 0u;
+        const std::uint64_t th = TranslateBoundGpuDescHandle(s, h, is_samp, &slot_idx);
         if (s->has_compute_rs && th != 0ULL && (!s->compute_rs_is_fallback || idx == 3u)) {
             s->native->SetComputeRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{th});
+            if (xrs && xrs->table_base_root_param_idx != 0xFFFFFFFFu && idx < xrs->table_base_num_dwords) {
+                s->native->SetComputeRoot32BitConstant(xrs->table_base_root_param_idx, slot_idx, idx);
+            }
         }
     }
     static void WINAPI SetGraphicsRootDescriptorTable(XboxCommandList* s, UINT idx, std::uint64_t h) {
         if (TraceOp(s, "SetGraphicsRootDescriptorTable")) return;
-        const std::uint64_t th = TranslateBoundGpuDescHandle(s, h);
+        const XboxRootSignature* xrs = s->bound_graphics_xrs;
+        const bool is_samp = (xrs && idx < xrs->num_game_params && xrs->params[idx].is_sampler_table);
+        std::uint32_t slot_idx = 0u;
+        const std::uint64_t th = TranslateBoundGpuDescHandle(s, h, is_samp, &slot_idx);
         if (s->has_graphics_rs && th != 0ULL && (!s->graphics_rs_is_fallback || idx == 3u)) {
             s->native->SetGraphicsRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{th});
+            if (xrs && xrs->table_base_root_param_idx != 0xFFFFFFFFu && idx < xrs->table_base_num_dwords) {
+                s->native->SetGraphicsRoot32BitConstant(xrs->table_base_root_param_idx, slot_idx, idx);
+            }
         }
     }
     static void WINAPI SetComputeRoot32BitConstant(XboxCommandList* s, UINT idx, UINT v, UINT off) {
@@ -2949,6 +3010,13 @@ struct XboxCommandList {
         if (TraceOp(s, "SetComputeRootUAV")) return;
         const auto tr = TranslateSafeGpuVa(va);
         if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 0u)) {
+            if (ID3D12Resource* backing = ResolveResourceGlobal(va, nullptr)) {
+                const auto bd = backing->GetDesc();
+                if (bd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                    (bd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
+                    TransitionNativeDefaultResource(s, backing, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+            }
             s->native->SetComputeRootUnorderedAccessView(idx, tr);
         }
     }
@@ -2956,6 +3024,13 @@ struct XboxCommandList {
         if (TraceOp(s, "SetGraphicsRootUAV")) return;
         const auto tr = TranslateSafeGpuVa(va);
         if (s->has_graphics_rs && tr != 0ULL && (!s->graphics_rs_is_fallback || idx == 0u)) {
+            if (ID3D12Resource* backing = ResolveResourceGlobal(va, nullptr)) {
+                const auto bd = backing->GetDesc();
+                if (bd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                    (bd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
+                    TransitionNativeDefaultResource(s, backing, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+            }
             s->native->SetGraphicsRootUnorderedAccessView(idx, tr);
         }
     }
@@ -4294,6 +4369,24 @@ ID3D12Resource* STDMETHODCALLTYPE DiagnosticsBridge::ResolveResourceFromGpuVa(D3
                                                                            std::uint64_t* byte_offset_out) {
     return ResolveResourceGlobal(va, byte_offset_out);
 }
+void STDMETHODCALLTYPE DiagnosticsBridge::SetAllowGameRootSignatures(bool allow) {
+    SetAllowGameRootSigExecution(allow);
+}
+HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetPlacedHeapWatchTelemetry(XsxPlacedHeapWatchTelemetry* out) {
+    if (!out) return E_INVALIDARG;
+    const PlacedHeapWatchStats st = GetPlacedHeapWatchStats();
+    out->registered_heaps = st.registered_heaps;
+    out->write_watch_capable_heaps = st.write_watch_capable_heaps;
+    out->sync_calls = st.sync_calls;
+    out->idle_fast_exits = st.idle_fast_exits;
+    out->dirty_pages_observed = st.dirty_pages_observed;
+    out->fallback_scans = st.fallback_scans;
+    out->descriptors_materialized = st.descriptors_materialized;
+    return S_OK;
+}
+void STDMETHODCALLTYPE DiagnosticsBridge::ResetPlacedHeapWatchTelemetry() {
+    ResetPlacedHeapWatchStats();
+}
 
 // ---------------------------------------------------------------------------
 // XboxDevice Method-Implementierungen ([3..139])
@@ -4305,6 +4398,10 @@ HRESULT WrapResource(ID3D12Resource* nat,
                      D3D12_HEAP_TYPE heap_type = D3D12_HEAP_TYPE_DEFAULT,
                      D3D12_RESOURCE_STATES init_state = D3D12_RESOURCE_STATE_COMMON) {
     if (!nat || !ppv) return E_INVALIDARG;
+    if (xbox_va == 0ULL && nat->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        static std::atomic<std::uint64_t> s_synth_tex_va{0x7F00000000ULL};
+        xbox_va = s_synth_tex_va.fetch_add(0x10000ULL, std::memory_order_relaxed);
+    }
     auto* xr = new XboxResource();
     xr->native = nat;
     xr->xbox_va = xbox_va;
@@ -4584,34 +4681,42 @@ ID3D12RootSignature* EnsureDefaultRootSignature(XboxDevice* d,
         return cached;
     }
 
-    // Standard-Root-Signature mit u0 (UAV), t0 (Buffer-SRV), b0 (CBV), t1..t8 (Texture-SRV-Table) + s0 (Sampler)
-    D3D12_DESCRIPTOR_RANGE tex_range{};
-    tex_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    tex_range.NumDescriptors = 8u;
-    tex_range.BaseShaderRegister = 1u;
-    tex_range.RegisterSpace = 0u;
-    tex_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+    // Standard-Root-Signature mit u0 (UAV), t0 (Buffer-SRV), b0 (CBV), t1..t8 (Texture-SRV-Table),
+    // b999/space31 (_xsx_root_tables) + s0 (Static Sampler) + SM-6.6-HEAP_DIRECTLY_INDEXED (0xC00)
+    D3D12_DESCRIPTOR_RANGE1 tex_range1{};
+    tex_range1.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    tex_range1.NumDescriptors = 8u;
+    tex_range1.BaseShaderRegister = 1u;
+    tex_range1.RegisterSpace = 0u;
+    tex_range1.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+    tex_range1.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-    D3D12_ROOT_PARAMETER params[4]{};
-    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    params[0].Descriptor.ShaderRegister = 0;
-    params[0].Descriptor.RegisterSpace = 0;
-    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_PARAMETER1 params1[5]{};
+    params1[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params1[0].Descriptor.ShaderRegister = 0;
+    params1[0].Descriptor.RegisterSpace = 0;
+    params1[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-    params[1].Descriptor.ShaderRegister = 0;
-    params[1].Descriptor.RegisterSpace = 0;
-    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params1[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params1[1].Descriptor.ShaderRegister = 0;
+    params1[1].Descriptor.RegisterSpace = 0;
+    params1[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    params[2].Descriptor.ShaderRegister = 0;
-    params[2].Descriptor.RegisterSpace = 0;
-    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params1[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params1[2].Descriptor.ShaderRegister = 0;
+    params1[2].Descriptor.RegisterSpace = 0;
+    params1[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    params[3].DescriptorTable.NumDescriptorRanges = 1u;
-    params[3].DescriptorTable.pDescriptorRanges = &tex_range;
-    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params1[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params1[3].DescriptorTable.NumDescriptorRanges = 1u;
+    params1[3].DescriptorTable.pDescriptorRanges = &tex_range1;
+    params1[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params1[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params1[4].Constants.ShaderRegister = kSyntheticRootTablesRegister;
+    params1[4].Constants.RegisterSpace = kSyntheticRootTablesSpace;
+    params1[4].Constants.Num32BitValues = 16u;
+    params1[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     D3D12_STATIC_SAMPLER_DESC samp{};
     samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -4626,26 +4731,69 @@ ID3D12RootSignature* EnsureDefaultRootSignature(XboxDevice* d,
     samp.RegisterSpace = 0u;
     samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
-    rs_desc.NumParameters = 4u;
-    rs_desc.pParameters = params;
-    rs_desc.NumStaticSamplers = 1u;
-    rs_desc.pStaticSamplers = &samp;
-    rs_desc.Flags = allow_ia ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-                             : D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    constexpr UINT kBindlessFlags = 0x400u | 0x800u;
+    const UINT base_flags = allow_ia ? static_cast<UINT>(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) : 0u;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrs{};
+    vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    vrs.Desc_1_1.NumParameters = 5u;
+    vrs.Desc_1_1.pParameters = params1;
+    vrs.Desc_1_1.NumStaticSamplers = 1u;
+    vrs.Desc_1_1.pStaticSamplers = &samp;
+    vrs.Desc_1_1.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(base_flags | kBindlessFlags);
 
-    HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
-    auto p_ser = h_d3d12 ? reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature")) : nullptr;
     ID3DBlob* blob = nullptr;
     ID3DBlob* err = nullptr;
-    if (p_ser && SUCCEEDED(p_ser(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) && blob) {
+    if (SUCCEEDED(SerializeRootSignatureWithAgility(&vrs, &blob, &err)) && blob) {
         (void)d->native->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                              __uuidof(ID3D12RootSignature),
                                              reinterpret_cast<void**>(&cached));
     }
-    if (blob) blob->Release();
-    if (err) err->Release();
+    if (blob) { blob->Release(); blob = nullptr; }
+    if (err) { err->Release(); err = nullptr; }
+
+    if (!cached) {
+        D3D12_DESCRIPTOR_RANGE tex_range{};
+        tex_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        tex_range.NumDescriptors = 8u;
+        tex_range.BaseShaderRegister = 1u;
+        tex_range.RegisterSpace = 0u;
+        tex_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[5]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[3].DescriptorTable.NumDescriptorRanges = 1u;
+        params[3].DescriptorTable.pDescriptorRanges = &tex_range;
+        params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[4].Constants.ShaderRegister = kSyntheticRootTablesRegister;
+        params[4].Constants.RegisterSpace = kSyntheticRootTablesSpace;
+        params[4].Constants.Num32BitValues = 16u;
+        params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+        rs_desc.NumParameters = 5u;
+        rs_desc.pParameters = params;
+        rs_desc.NumStaticSamplers = 1u;
+        rs_desc.pStaticSamplers = &samp;
+        rs_desc.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(base_flags);
+
+        HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+        auto p_ser = h_d3d12 ? reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature")) : nullptr;
+        if (p_ser && SUCCEEDED(p_ser(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) && blob) {
+            (void)d->native->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                 __uuidof(ID3D12RootSignature),
+                                                 reinterpret_cast<void**>(&cached));
+        }
+        if (blob) blob->Release();
+        if (err) err->Release();
+    }
 
     if (cached) {
         cached->AddRef();
@@ -4690,14 +4838,16 @@ HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHI
         const bool all_stages_ok = ok_vs && ok_ps && ok_ds && ok_hs && ok_gs;
         if (!all_stages_ok) pso_failed = true;
 
-        const bool xbox_rs = translated.pRootSignature && IsXboxGameRootSig(translated.pRootSignature);
+        const bool xbox_rs = desc->pRootSignature && IsXboxGameRootSig(desc->pRootSignature);
+        const bool block_game_rs = xbox_rs && !IsGameRootSigExecutionAllowed();
+        translated.pRootSignature = UnwrapRootSignature(desc->pRootSignature);
         ID3D12RootSignature* owned_rs = nullptr;
         if (!translated.pRootSignature) {
             const auto& rts = !rr_vs.embedded_rts0.empty() ? rr_vs.embedded_rts0 : rr_ps.embedded_rts0;
             owned_rs = EnsureDefaultRootSignature(d, rts);
             translated.pRootSignature = owned_rs;
         }
-        if (!xbox_rs && all_stages_ok) {
+        if (!block_game_rs && all_stages_ok) {
             const HRESULT hr = d->native->CreateGraphicsPipelineState(
                 &translated, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat));
             if (SUCCEEDED(hr) && nat) {
@@ -4728,13 +4878,15 @@ HRESULT WINAPI Dev_CreateComputePipelineState(XboxDevice* d, const D3D12_COMPUTE
         xsx::shader::RecompileResult rr_cs;
         const bool ok_cs = RecompileStageBytecode(d, desc->CS, xsx::shader::ShaderStage::Compute, rr_cs, translated.CS, "CreateComputePSO");
         if (!ok_cs) pso_failed = true;
-        const bool xbox_rs = translated.pRootSignature && IsXboxGameRootSig(translated.pRootSignature);
+        const bool xbox_rs = desc->pRootSignature && IsXboxGameRootSig(desc->pRootSignature);
+        const bool block_game_rs = xbox_rs && !IsGameRootSigExecutionAllowed();
+        translated.pRootSignature = UnwrapRootSignature(desc->pRootSignature);
         ID3D12RootSignature* owned_rs = nullptr;
         if (!translated.pRootSignature) {
             owned_rs = EnsureDefaultRootSignature(d, rr_cs.embedded_rts0);
             translated.pRootSignature = owned_rs;
         }
-        if (!xbox_rs && ok_cs) {
+        if (!block_game_rs && ok_cs) {
             const HRESULT hr = d->native->CreateComputePipelineState(
                 &translated, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat));
             if (SUCCEEDED(hr) && nat) {
@@ -4798,9 +4950,10 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
     const UINT incr = (std::max)(1u, d->native->GetDescriptorHandleIncrementSize(clean.Type));
     std::uint64_t placed_ptr = 0;
     std::uint64_t placed_sz = 0;
+    std::uint32_t placed_stride = incr;
 
     // Erkenne optionale platzierte Xbox-Descriptor-Heap-Angaben bei [desc+0x10]/[desc+0x18]
-    // sicher (nur wenn 32B lesbar + exakte Groesse NumDescriptors * incr + gueltiger MEM_COMMIT-Puffer).
+    // sicher (auch 16-Byte Xbox-S#-Sampler-Stride wenn Desktop-Treiber 32-Byte-Sampler-Inkrement nutzt).
     MEMORY_BASIC_INFORMATION mbi_d{};
     const auto desc_va = reinterpret_cast<std::uintptr_t>(desc);
     if ((desc_va & 7u) == 0u && VirtualQuery(desc, &mbi_d, sizeof(mbi_d)) != 0 &&
@@ -4809,22 +4962,24 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
         const auto* ext = reinterpret_cast<const std::uint64_t*>(desc);
         const std::uint64_t cand_ptr = ext[2];
         const std::uint64_t cand_sz = ext[3];
-        if (cand_ptr != 0ULL && cand_sz == static_cast<std::uint64_t>(clean.NumDescriptors) * incr &&
-            (cand_ptr & 0x1FULL) == 0ULL) {
+        const std::uint64_t raw_n = (std::max)(1u, clean.NumDescriptors);
+        const bool match_native = (cand_sz == raw_n * incr);
+        const bool match_samp16 = (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && cand_sz == raw_n * 16ULL);
+        if (cand_ptr != 0ULL && (match_native || match_samp16) && (cand_ptr & 0xFULL) == 0ULL) {
             MEMORY_BASIC_INFORMATION mbi_p{};
             if (VirtualQuery(reinterpret_cast<LPCVOID>(cand_ptr), &mbi_p, sizeof(mbi_p)) != 0 &&
                 mbi_p.State == MEM_COMMIT && (mbi_p.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0) {
                 placed_ptr = cand_ptr;
                 placed_sz = cand_sz;
+                placed_stride = match_samp16 ? 16u : incr;
             }
         }
     }
 
     const UINT raw_num = clean.NumDescriptors;
-    const UINT is_sv_cbv = (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-                            (clean.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0);
     const UINT caps[] = {
-        is_sv_cbv ? (std::min)(raw_num, 1000000u) : raw_num,
+        raw_num,
+        (std::min)(raw_num, 1000000u),
         (std::min)(raw_num, 524288u),
         (std::min)(raw_num, 262144u),
         (std::min)(raw_num, 65536u),
@@ -4875,7 +5030,7 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
         RegisterXboxRtvDsvHeapRange(xh, native_cpu_base, native_cpu_bytes);
     }
     if (placed_ptr != 0ULL) {
-        RegisterPlacedDescHeap(xh, placed_ptr, placed_sz,
+        RegisterPlacedDescHeap(xh, clean.Type, placed_ptr, placed_sz, placed_stride,
                                native_cpu_base,
                                native_cpu_bytes,
                                incr);
@@ -4887,99 +5042,21 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
 
 void WINAPI Dev_CreateSRV(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, std::uint64_t dest);
 
+void CreateSrvFromWatchedHeap(void* user_ctx,
+                              ID3D12Resource* nat_res,
+                              const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                              std::uint64_t native_cpu_handle) noexcept {
+    Dev_CreateSRV(static_cast<XboxDevice*>(user_ctx), nat_res, desc, native_cpu_handle);
+}
+
 void SyncPlacedDescriptorHeap(XboxDevice* d, const void* heap_owner, D3D12_DESCRIPTOR_HEAP_TYPE heap_type) noexcept {
     if (!d || !d->native || !heap_owner) return;
-    if (heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-        heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-        return;
-    }
-
-    struct PendingSlot {
-        std::uint64_t native_cpu_handle = 0;
-        std::uint32_t words[8]{};
-    };
-    std::vector<PendingSlot> pending;
-
-    {
-        std::lock_guard<std::mutex> lock(g_desc_heap_mutex);
-        PlacedDescHeapEntry* ent = nullptr;
-        for (auto& cand : g_placed_desc_heaps) {
-            if (cand.owner == heap_owner) {
-                ent = &cand;
-                break;
-            }
-        }
-        if (!ent || ent->placed_base == 0ULL || ent->incr < 16u) return;
-
-        constexpr std::size_t kMaxScanSlots = 8192u;
-        const std::size_t scan_cnt = (std::min<std::size_t>)(
-            ent->api_written.size(),
-            (std::min<std::size_t>)(kMaxScanSlots, static_cast<std::size_t>(ent->placed_size / ent->incr)));
-        const std::size_t copy_bytes = (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
-                                           ? (std::min<std::size_t>)(16u, ent->incr)
-                                           : (std::min<std::size_t>)(32u, ent->incr);
-        if (scan_cnt == 0u || !IsWritableCpuRange(ent->placed_base, scan_cnt * ent->incr)) return;
-
-        const auto* base_ptr = reinterpret_cast<const std::uint8_t*>(ent->placed_base);
-        for (std::size_t i = 0u; i < scan_cnt; ++i) {
-            if (ent->api_written[i] != 0u) continue;
-            const auto* slot_ptr = base_ptr + i * ent->incr;
-            std::uint64_t q0 = 0ULL, q1 = 0ULL;
-            std::memcpy(&q0, slot_ptr, 8u);
-            std::memcpy(&q1, slot_ptr + 8u, 8u);
-            std::uint64_t any_bits = q0 | q1;
-            if (copy_bytes >= 32u) {
-                std::uint64_t q2 = 0ULL, q3 = 0ULL;
-                std::memcpy(&q2, slot_ptr + 16u, 8u);
-                std::memcpy(&q3, slot_ptr + 24u, 8u);
-                any_bits |= q2 | q3;
-            }
-            if (any_bits == 0ULL) continue;
-
-            std::uint64_t fnv = 14695981039346656037ULL;
-            for (std::size_t b = 0u; b < copy_bytes; ++b) {
-                fnv ^= slot_ptr[b];
-                fnv *= 1099511628211ULL;
-            }
-            if (ent->synced_hashes[i] == fnv) continue;
-            ent->synced_hashes[i] = fnv;
-
-            PendingSlot ps{};
-            ps.native_cpu_handle = ent->native_base + static_cast<std::uint64_t>(i) * ent->incr;
-            std::memcpy(ps.words, slot_ptr, copy_bytes);
-            pending.push_back(ps);
-        }
-    }
-
-    for (const auto& ps : pending) {
-        if (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-            xsx::shader::DecodedGfx10SamplerDesc ds{};
-            if (xsx::shader::DecodeGfx10SSharp(ps.words, ds)) {
-                d->native->CreateSampler(&ds.sampler_desc,
-                                         D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(ps.native_cpu_handle)});
-            }
-            continue;
-        }
-
-        xsx::shader::DecodedGfx10ImageDesc dimg{};
-        if (xsx::shader::DecodeGfx10TSharp(ps.words, dimg)) {
-            if (ID3D12Resource* nat_res = ResolveResourceGlobal(dimg.gpu_va, nullptr)) {
-                Dev_CreateSRV(d, nat_res, &dimg.srv_desc, ps.native_cpu_handle);
-            }
-            continue;
-        }
-
-        xsx::shader::DecodedGfx10BufferDesc dbuf{};
-        if (xsx::shader::DecodeGfx10VSharp(ps.words, dbuf)) {
-            std::uint64_t byte_off = 0ULL;
-            if (ID3D12Resource* nat_res = ResolveResourceGlobal(dbuf.gpu_va, &byte_off)) {
-                D3D12_SHADER_RESOURCE_VIEW_DESC srv = dbuf.srv_desc;
-                const std::uint64_t elem_sz = dbuf.is_structured ? (std::max)(1u, dbuf.stride) : 4u;
-                srv.Buffer.FirstElement = byte_off / elem_sz;
-                Dev_CreateSRV(d, nat_res, &srv, ps.native_cpu_handle);
-            }
-        }
-    }
+    PlacedMaterializeCallbacks cb{};
+    cb.user_ctx = d;
+    cb.native_dev = d->native;
+    cb.resolve_resource = &ResolveResourceGlobal;
+    cb.create_srv = &CreateSrvFromWatchedHeap;
+    SyncPlacedDescriptorHeapWatched(heap_owner, heap_type, cb);
 }
 
 UINT WINAPI Dev_GetDescIncr(XboxDevice* d, D3D12_DESCRIPTOR_HEAP_TYPE type) {
@@ -4988,7 +5065,7 @@ UINT WINAPI Dev_GetDescIncr(XboxDevice* d, D3D12_DESCRIPTOR_HEAP_TYPE type) {
 
 HRESULT WINAPI Dev_CreateRootSignature(XboxDevice* d, UINT node_mask, const void* blob, SIZE_T sz, REFIID riid, void** ppv) {
     if (!d || !d->native || !ppv) return E_INVALIDARG;
-    const HRESULT hr = d->native->CreateRootSignature(node_mask, blob, sz, riid, ppv);
+    const HRESULT hr = CreateWrappedGameRootSignature(d->native, node_mask, blob, sz, riid, ppv);
     {
         static std::atomic<std::uint32_t> rs_logs{0};
         if (rs_logs.fetch_add(1u, std::memory_order_relaxed) < 64u) {
@@ -4999,22 +5076,12 @@ HRESULT WINAPI Dev_CreateRootSignature(XboxDevice* d, UINT node_mask, const void
         }
     }
     if (SUCCEEDED(hr) && *ppv) {
-        std::lock_guard<std::mutex> lock(g_xbox_rs_mutex);
-        if (std::find(g_xbox_game_root_sigs.begin(), g_xbox_game_root_sigs.end(), *ppv) == g_xbox_game_root_sigs.end()) {
-            g_xbox_game_root_sigs.push_back(*ppv);
-        }
         return hr;
     }
     ID3D12RootSignature* fb = EnsureDefaultRootSignature(d, {});
     if (!fb) return hr;
-    const HRESULT qhr = fb->QueryInterface(riid, ppv);
+    const HRESULT qhr = WrapFallbackRootSignatureAsGame(fb, riid, ppv);
     fb->Release();
-    if (SUCCEEDED(qhr) && *ppv) {
-        std::lock_guard<std::mutex> lock(g_xbox_rs_mutex);
-        if (std::find(g_xbox_game_root_sigs.begin(), g_xbox_game_root_sigs.end(), *ppv) == g_xbox_game_root_sigs.end()) {
-            g_xbox_game_root_sigs.push_back(*ppv);
-        }
-    }
     return qhr;
 }
 
@@ -6329,7 +6396,7 @@ HRESULT WINAPI DevX_CreateDerivedPipelineStateX(XboxDevice* d,
             }
         }
 
-        if (!out_pso->has_xbox_game_rs) {
+        if (!out_pso->has_xbox_game_rs || IsGameRootSigExecutionAllowed()) {
             ID3D12Device4* dev4 = nullptr;
             if (SUCCEEDED(d->native->QueryInterface(__uuidof(ID3D12Device4), reinterpret_cast<void**>(&dev4))) && dev4) {
                 D3D12_PIPELINE_STATE_STREAM_DESC sdesc{out_pso->cached_stream.size(), out_pso->cached_stream.data()};
@@ -6480,7 +6547,9 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
                 auto* p_rs = *reinterpret_cast<ID3D12RootSignature* const*>(payload);
                 has_root_sig = (p_rs != nullptr);
                 has_xbox_game_rs = (p_rs != nullptr) && IsXboxGameRootSig(p_rs);
-                stream_caller_rs = p_rs;
+                ID3D12RootSignature* nat_rs = UnwrapRootSignature(p_rs);
+                std::memcpy(payload, &nat_rs, sizeof(nat_rs));
+                stream_caller_rs = nat_rs;
                 rs_payload_off = static_cast<std::size_t>(payload - stream_copy.data());
             } else if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) {
                 auto* rtf = reinterpret_cast<D3D12_RT_FORMAT_ARRAY*>(payload);
@@ -6620,8 +6689,8 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
                 final_owned_rs = stream_caller_rs;
             }
         }
-        if (stream_valid && has_xbox_game_rs) {
-            // Bis PKT-16 (universelle SM-6.6-Root-ABI aktiv): Spiel-PSO noch nicht scharf an D3D12Core binden.
+        if (stream_valid && has_xbox_game_rs && !IsGameRootSigExecutionAllowed()) {
+            // Bis PKT-20 (Allowlist): Spiel-PSO ohne Freigabe nicht scharf an D3D12Core binden.
             stream_valid = false;
         }
 

@@ -324,6 +324,25 @@ const ScarlettRootDescriptor* ScarlettRootAbi::FindRootDescriptorBySgpr(std::uin
     return nullptr;
 }
 
+const ScarlettRootTableParam* ScarlettRootAbi::FindRootTableBySgpr(std::uint32_t table_sgpr) const noexcept {
+    for (const auto& rt : root_tables) {
+        if (rt.table_ptr_sgpr == table_sgpr) {
+            return &rt;
+        }
+    }
+    return nullptr;
+}
+
+const ScarlettRootConstantRange* ScarlettRootAbi::FindRootConstantByReg(std::uint32_t space,
+                                                                        std::uint32_t shader_reg) const noexcept {
+    for (const auto& rc : root_constants) {
+        if (rc.register_space == space && rc.shader_register == shader_reg) {
+            return &rc;
+        }
+    }
+    return nullptr;
+}
+
 bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                      std::size_t fssm_size,
                      const std::vector<PsvResourceBinding>& psv_resources,
@@ -394,6 +413,14 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
     out_abi.is_wave32 = (stage_flags & 0x20u) != 0u;
     out_abi.lds_byte_size = lds_bytes;
     out_abi.active_stage_slot = active_slot;
+    if (active_slot == 11) {
+        // Compute StageHeader +0x24 Bits [20:16] = USER_SGPR_COUNT (SV_GroupID.xyz startet direkt dahinter)
+        const std::uint32_t user_sgprs = (stage_flags >> 16) & 0x1Fu;
+        if (user_sgprs > 0u) {
+            out_abi.compute_gid_sgpr = static_cast<std::int32_t>(user_sgprs);
+            out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, user_sgprs + 3u);
+        }
+    }
 
     // 1b. Pixel-Shader-spezifische SPI-Hardware-Register & attr->ISG1-Zuordnung (active_slot == 5)
     if (active_slot == 5 && sh + 0x1A0ULL <= fssm_size) {
@@ -509,6 +536,27 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
             }
             out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, tb.table_ptr_sgpr + 1u);
             out_abi.table_bindings.push_back(tb);
+            if (!out_abi.FindRootTableBySgpr(tb.table_ptr_sgpr)) {
+                out_abi.root_tables.push_back({tb.root_param_index, tb.table_ptr_sgpr, false});
+            }
+        } else if (e.rclass == 0x100u || e.rclass == 0x102u || e.rclass == 0x103u) {
+            if (!out_abi.FindRootDescriptorBySgpr(e.sgpr)) {
+                ScarlettRootDescriptor rd{};
+                rd.kind = (e.rclass == 0x102u) ? ScarlettRootDescKind::RootCbv
+                        : ((e.rclass == 0x103u) ? ScarlettRootDescKind::RootUav : ScarlettRootDescKind::RootSrv);
+                rd.shader_register = e.reg;
+                rd.root_param_index = e.root_idx;
+                rd.start_sgpr = e.sgpr;
+                for (const auto& psv : psv_resources) {
+                    if (PsvMatchesRsrcClass(psv.res_type, e.rclass) &&
+                        e.reg >= psv.lower_bound && e.reg <= psv.upper_bound) {
+                        rd.register_space = psv.space;
+                        break;
+                    }
+                }
+                out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, rd.start_sgpr + 2u);
+                out_abi.root_descriptors.push_back(rd);
+            }
         } else if (e.rclass == 0x401u) {
             ScarlettStaticSampler ss{};
             ss.sampler_register = e.reg;
@@ -523,7 +571,7 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
         }
     }
 
-    // 4. META-Tabelle parsen (RootConstants, RootSRV/UAV, System-SGPR-Basen)
+    // 4. META-Tabelle parsen (RootConstants, RootSRV/UAV, DescriptorTable-SGPRs, Bindless-Heap-Basen)
     const std::uint64_t meta_abs = 0x10ULL + meta_off;
     if (meta_cnt > 0u && meta_cnt <= 1024u && meta_off != kInvalidOffset &&
         meta_abs + static_cast<std::uint64_t>(meta_cnt) * 20ULL <= fssm_size) {
@@ -552,24 +600,34 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                 out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, rc.start_sgpr + rc.num_dwords);
                 out_abi.root_constants.push_back(rc);
             } else if ((kind == 1u || kind == 2u) && f2 >= 2u) {
-                ScarlettRootDescriptor rd{};
-                rd.kind = (kind == 1u) ? ScarlettRootDescKind::RootSrv : ScarlettRootDescKind::RootUav;
-                rd.shader_register = f3;
-                rd.root_param_index = (f4 >> 8) & 0xFFFFu;
-                rd.start_sgpr = f4 & 0xFFu;
-                for (const auto& psv : psv_resources) {
-                    const auto pt = static_cast<PsvResourceType>(psv.res_type);
-                    const bool ok = (kind == 1u)
-                                        ? (pt == PsvResourceType::SrvRaw || pt == PsvResourceType::SrvStructured || pt == PsvResourceType::SrvTyped)
-                                        : (pt == PsvResourceType::UavRaw || pt == PsvResourceType::UavStructured || pt == PsvResourceType::Cbv);
-                    if (ok && f3 >= psv.lower_bound && f3 <= psv.upper_bound) {
-                        rd.register_space = psv.space;
-                        if (pt == PsvResourceType::Cbv) rd.kind = ScarlettRootDescKind::RootCbv;
-                        break;
+                const std::uint32_t rd_sgpr = f4 & 0xFFu;
+                if (!out_abi.FindRootDescriptorBySgpr(rd_sgpr)) {
+                    ScarlettRootDescriptor rd{};
+                    rd.kind = (kind == 1u) ? ScarlettRootDescKind::RootSrv : ScarlettRootDescKind::RootUav;
+                    rd.shader_register = f3;
+                    rd.root_param_index = (f4 >> 8) & 0xFFFFu;
+                    rd.start_sgpr = rd_sgpr;
+                    for (const auto& psv : psv_resources) {
+                        const auto pt = static_cast<PsvResourceType>(psv.res_type);
+                        const bool ok = (kind == 1u)
+                                            ? (pt == PsvResourceType::SrvRaw || pt == PsvResourceType::SrvStructured || pt == PsvResourceType::SrvTyped)
+                                            : (pt == PsvResourceType::UavRaw || pt == PsvResourceType::UavStructured || pt == PsvResourceType::Cbv);
+                        if (ok && f3 >= psv.lower_bound && f3 <= psv.upper_bound) {
+                            rd.register_space = psv.space;
+                            if (pt == PsvResourceType::Cbv) rd.kind = ScarlettRootDescKind::RootCbv;
+                            break;
+                        }
                     }
+                    out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, rd.start_sgpr + 2u);
+                    out_abi.root_descriptors.push_back(rd);
                 }
-                out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, rd.start_sgpr + 2u);
-                out_abi.root_descriptors.push_back(rd);
+            } else if (kind == 3u) {
+                const std::uint32_t tbl_root = (f4 >> 8) & 0xFFFFu;
+                const std::uint32_t tbl_sgpr = f4 & 0xFFu;
+                out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, tbl_sgpr + 1u);
+                if (!out_abi.FindRootTableBySgpr(tbl_sgpr)) {
+                    out_abi.root_tables.push_back({tbl_root, tbl_sgpr, false});
+                }
             } else if (kind == 4u) {
                 for (auto& ss : out_abi.static_samplers) {
                     if (ss.sampler_register == f3) {
@@ -577,13 +635,21 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                     }
                 }
             } else if (kind == 5u) {
-                out_abi.compute_gid_sgpr = static_cast<std::int32_t>(f4 & 0xFFu);
-                out_abi.max_abi_sgpr_used =
-                    (std::max)(out_abi.max_abi_sgpr_used, static_cast<std::uint32_t>(out_abi.compute_gid_sgpr) + 3u);
+                const std::int32_t k5_sgpr = static_cast<std::int32_t>(f4 & 0xFFu);
+                if (active_slot == 11 && out_abi.compute_gid_sgpr < 0) {
+                    // Synthetische Test-FSSM-Module ohne gesetztes USER_SGPR_COUNT in StageHeader+0x24
+                    out_abi.compute_gid_sgpr = k5_sgpr;
+                    out_abi.max_abi_sgpr_used =
+                        (std::max)(out_abi.max_abi_sgpr_used, static_cast<std::uint32_t>(k5_sgpr) + 3u);
+                } else {
+                    out_abi.bindless_res_heap_sgpr = k5_sgpr;
+                    out_abi.max_abi_sgpr_used =
+                        (std::max)(out_abi.max_abi_sgpr_used, static_cast<std::uint32_t>(k5_sgpr) + 1u);
+                }
             } else if (kind == 6u) {
-                out_abi.graphics_sys_sgpr = static_cast<std::int32_t>(f4 & 0xFFu);
+                out_abi.bindless_samp_heap_sgpr = static_cast<std::int32_t>(f4 & 0xFFu);
                 out_abi.max_abi_sgpr_used =
-                    (std::max)(out_abi.max_abi_sgpr_used, static_cast<std::uint32_t>(out_abi.graphics_sys_sgpr) + 2u);
+                    (std::max)(out_abi.max_abi_sgpr_used, static_cast<std::uint32_t>(out_abi.bindless_samp_heap_sgpr) + 1u);
             }
         }
     }
@@ -657,6 +723,9 @@ bool ParseFspxSection7Abi(const std::uint8_t* sec7_bytes,
             }
             out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, sgpr + 1u);
             out_abi.table_bindings.push_back(tb);
+            if (!out_abi.FindRootTableBySgpr(sgpr)) {
+                out_abi.root_tables.push_back({root_idx, sgpr, false});
+            }
         } else if (rclass == 0x100u || rclass == 0x102u || rclass == 0x103u || rclass == 0x002u) {
             if (rclass == 0x002u && desc_dwords > 0u) {
                 ScarlettRootConstantRange rc{};

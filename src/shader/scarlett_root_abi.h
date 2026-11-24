@@ -53,12 +53,20 @@ struct ScarlettStaticSampler {
     std::uint32_t encoded_flags = 0;
 };
 
+struct ScarlettRootTableParam {
+    std::uint32_t root_param_index = 0;
+    std::uint32_t table_ptr_sgpr = 0;
+    bool is_sampler_table = false;
+};
+
 struct ScarlettRootAbi {
     bool has_fssm_abi = false;
     bool is_wave32 = false;               // StageHeader +0x24 Bit 5 (0x20): 1=Wave32, 0=Wave64
     std::int32_t active_stage_slot = -1;
-    std::int32_t compute_gid_sgpr = -1;  // META kind=5: Basis-SGPR fuer SV_GroupID.xyz in CS
-    std::int32_t graphics_sys_sgpr = -1; // META kind=6: Erste System-SGPR hinter User-Data in VS/PS
+    std::int32_t compute_gid_sgpr = -1;       // CS StageHeader +0x24 Bits [20:16]: USER_SGPR_COUNT -> SV_GroupID.xyz
+    std::int32_t graphics_sys_sgpr = -1;      // System-SGPR-Hinweis fuer VS/PS
+    std::int32_t bindless_res_heap_sgpr = -1; // META kind=5: CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED Basis-SGPR
+    std::int32_t bindless_samp_heap_sgpr = -1;// META kind=6: SAMPLER_HEAP_DIRECTLY_INDEXED Basis-SGPR
     std::uint32_t max_abi_sgpr_used = 0;
     std::uint32_t lds_byte_size = 0;      // StageHeader +0x5C: exakte LDS-Groesse in Bytes
     std::uint32_t spi_ps_input_ena = 0;   // PS StageHeader +0x194: SPI_PS_INPUT_ENA
@@ -69,11 +77,15 @@ struct ScarlettRootAbi {
     std::vector<ScarlettRootConstantRange> root_constants;
     std::vector<ScarlettRootDescriptor> root_descriptors;
     std::vector<ScarlettTableBinding> table_bindings;
+    std::vector<ScarlettRootTableParam> root_tables;
     std::vector<ScarlettStaticSampler> static_samplers;
 
     const ScarlettTableBinding* FindTableBinding(std::uint32_t table_sgpr,
                                                  std::uint32_t dword_offset) const noexcept;
     const ScarlettRootDescriptor* FindRootDescriptorBySgpr(std::uint32_t start_sgpr) const noexcept;
+    const ScarlettRootTableParam* FindRootTableBySgpr(std::uint32_t table_sgpr) const noexcept;
+    const ScarlettRootConstantRange* FindRootConstantByReg(std::uint32_t space,
+                                                           std::uint32_t shader_reg) const noexcept;
 };
 
 // Parst ein entpacktes Xbox-Series-X-FSSM-Modul exakt anhand seines StageHeaders (+0x18..+0x70),

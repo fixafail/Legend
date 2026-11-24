@@ -107,6 +107,16 @@ struct XsxD3D12Telemetry {
     bool has_swap_chain;
 };
 
+struct XsxPlacedHeapWatchTelemetry {
+    std::uint64_t registered_heaps;
+    std::uint64_t write_watch_capable_heaps;
+    std::uint64_t sync_calls;
+    std::uint64_t idle_fast_exits;
+    std::uint64_t dirty_pages_observed;
+    std::uint64_t fallback_scans;
+    std::uint64_t descriptors_materialized;
+};
+
 struct IXsxD3D12Diagnostics : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE BindSwapChainWindow(HWND hwnd,
                                                             std::uint32_t width,
@@ -127,6 +137,9 @@ struct IXsxD3D12Diagnostics : IUnknown {
     virtual D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE TranslateGpuVirtualAddress(D3D12_GPU_VIRTUAL_ADDRESS va) = 0;
     virtual ID3D12Resource* STDMETHODCALLTYPE ResolveResourceFromGpuVa(D3D12_GPU_VIRTUAL_ADDRESS va,
                                                                        std::uint64_t* byte_offset_out) = 0;
+    virtual void STDMETHODCALLTYPE SetAllowGameRootSignatures(bool allow) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPlacedHeapWatchTelemetry(XsxPlacedHeapWatchTelemetry* out) = 0;
+    virtual void STDMETHODCALLTYPE ResetPlacedHeapWatchTelemetry() = 0;
 };
 
 } // namespace xsx::d3d

@@ -66,10 +66,18 @@ void* UnifiedMemoryManager::Alloc(std::size_t size, std::uint64_t attributes) {
             ext.Type = MemExtendedParameterAddressRequirements;
             ext.Pointer = &req;
             ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, commit_size,
-                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &ext, 1);
+                                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE, &ext, 1);
+            if (!ptr) {
+                ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, commit_size,
+                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &ext, 1);
+            }
         } else {
             ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, commit_size,
-                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, nullptr, 0);
+                                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE, nullptr, 0);
+            if (!ptr) {
+                ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, commit_size,
+                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, nullptr, 0);
+            }
         }
         used_virtual = (ptr != nullptr);
     }
@@ -211,15 +219,22 @@ void* UnifiedMemoryManager::VirtualAllocExXbox(void* address,
     const DWORD final_type = win_type ? win_type : (MEM_RESERVE | MEM_COMMIT);
 
     void* ptr = nullptr;
+    const DWORD watch_flag = is_reserve ? MEM_WRITE_WATCH : 0u;
     if (!address && is_reserve && align > kPageSize64K) {
         MEM_ADDRESS_REQUIREMENTS req{};
         req.Alignment = align;
         MEM_EXTENDED_PARAMETER ext{};
         ext.Type = MemExtendedParameterAddressRequirements;
         ext.Pointer = &req;
-        ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, aligned_size, final_type, win_protect, &ext, 1);
+        ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, aligned_size, final_type | watch_flag, win_protect, &ext, 1);
+        if (!ptr && watch_flag != 0u) {
+            ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, aligned_size, final_type, win_protect, &ext, 1);
+        }
     } else {
-        ptr = VirtualAlloc2(GetCurrentProcess(), address, aligned_size, final_type, win_protect, nullptr, 0);
+        ptr = VirtualAlloc2(GetCurrentProcess(), address, aligned_size, final_type | watch_flag, win_protect, nullptr, 0);
+        if (!ptr && watch_flag != 0u) {
+            ptr = VirtualAlloc2(GetCurrentProcess(), address, aligned_size, final_type, win_protect, nullptr, 0);
+        }
     }
 
     if (ptr && is_reserve) {
