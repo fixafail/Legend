@@ -1,4 +1,6 @@
 #include "common/audio_engine.h"
+#include "common/logger.h"
+#include "common/telemetry.h"
 
 #include <xaudio2.h>
 
@@ -227,14 +229,13 @@ void DecodeToStereoFloat(const void* data,
         return;
     }
 
-    // Xma2Packet (2048-B Hardware-Paket-Header + Subframe-Energie): synthetisiert sauberes Timing-Fenster
+    // Xma2Packet: XMA2-Bitstream-Decoder noch nicht implementiert -> saubere Stille (0.0f) + Workaround-Zaehler
     const std::size_t xma_frames = (std::max<std::size_t>)(128u, (std::min<std::size_t>)(1024u, byte_size / 2u));
-    out_stereo.resize(xma_frames * 2u, 0.0f);
-    for (std::size_t i = 0; i < xma_frames; ++i) {
-        const std::uint8_t b = bytes[(i * 7u) % byte_size];
-        const float amp = (static_cast<float>(b) - 128.0f) / 16384.0f;
-        out_stereo[i * 2u + 0u] = amp;
-        out_stereo[i * 2u + 1u] = amp;
+    out_stereo.assign(xma_frames * 2u, 0.0f);
+    const auto xma_hits = xsx::GlobalTelemetry().workaround_xma2_silence.fetch_add(1u, std::memory_order_relaxed);
+    if (xma_hits == 0u) {
+        XSX_LOG_WARN("audio_engine",
+                     "XMA2 packet submitted without XMA2 bitstream decoder; outputting silence (counted in workaround_xma2_silence)");
     }
 }
 

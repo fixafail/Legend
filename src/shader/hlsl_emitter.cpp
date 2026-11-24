@@ -121,21 +121,51 @@ int FindDeclResource(const std::vector<DeclResourceInfo>& list,
     return -1;
 }
 
-std::string EmitOperandAsU32(const Rdna2Operand& op, std::uint32_t max_s, std::uint32_t max_v) {
+struct DropTracker {
+    std::uint32_t count = 0u;
+    std::string first_reason;
+    bool cur_inst_dropped = false;
+
+    void BeginInst() noexcept { cur_inst_dropped = false; }
+
+    void Drop(const Rdna2Instruction& ins, const char* why) {
+        if (cur_inst_dropped) return;
+        cur_inst_dropped = true;
+        ++count;
+        if (first_reason.empty()) {
+            char buf[192]{};
+            std::snprintf(buf, sizeof(buf), "%s [mnemonic=%s enc=%u op=%u w0=0x%08X]",
+                          why,
+                          ins.mnemonic.empty() ? "unknown" : ins.mnemonic.c_str(),
+                          static_cast<unsigned>(ins.encoding),
+                          ins.opcode,
+                          ins.raw_words[0]);
+            first_reason = buf;
+        }
+    }
+};
+
+std::string EmitOperandAsU32(const Rdna2Instruction& ins,
+                             const Rdna2Operand& op,
+                             std::uint32_t max_s,
+                             std::uint32_t max_v,
+                             DropTracker& dt) {
     char buf[64]{};
     switch (op.kind) {
         case OperandKind::Sgpr: {
-            const auto idx = (op.reg_index >= 0 && static_cast<std::uint32_t>(op.reg_index) < max_s)
-                                 ? static_cast<std::uint32_t>(op.reg_index)
-                                 : 0u;
-            std::snprintf(buf, sizeof(buf), "s[%u]", idx);
+            if (op.reg_index < 0 || static_cast<std::uint32_t>(op.reg_index) >= max_s) {
+                dt.Drop(ins, "SGPR source out of range");
+                return "s[0]";
+            }
+            std::snprintf(buf, sizeof(buf), "s[%u]", static_cast<std::uint32_t>(op.reg_index));
             return buf;
         }
         case OperandKind::Vgpr: {
-            const auto idx = (op.reg_index >= 0 && static_cast<std::uint32_t>(op.reg_index) < max_v)
-                                 ? static_cast<std::uint32_t>(op.reg_index)
-                                 : 0u;
-            std::snprintf(buf, sizeof(buf), "v[%u]", idx);
+            if (op.reg_index < 0 || static_cast<std::uint32_t>(op.reg_index) >= max_v) {
+                dt.Drop(ins, "VGPR source out of range");
+                return "v[0]";
+            }
+            std::snprintf(buf, sizeof(buf), "v[%u]", static_cast<std::uint32_t>(op.reg_index));
             return buf;
         }
         case OperandKind::InlineInt:
@@ -155,7 +185,11 @@ std::string EmitOperandAsU32(const Rdna2Operand& op, std::uint32_t max_s, std::u
     }
 }
 
-std::string EmitOperandAsF32(const Rdna2Operand& op, std::uint32_t max_s, std::uint32_t max_v) {
+std::string EmitOperandAsF32(const Rdna2Instruction& ins,
+                             const Rdna2Operand& op,
+                             std::uint32_t max_s,
+                             std::uint32_t max_v,
+                             DropTracker& dt) {
     if (op.kind == OperandKind::InlineFloatBits || op.kind == OperandKind::Literal32) {
         char buf[64]{};
         std::snprintf(buf, sizeof(buf), "asfloat(0x%08Xu)", op.literal_u32);
@@ -164,16 +198,18 @@ std::string EmitOperandAsF32(const Rdna2Operand& op, std::uint32_t max_s, std::u
         if (op.neg) expr = "(-(" + expr + "))";
         return expr;
     }
-    std::string expr = "asfloat(" + EmitOperandAsU32(op, max_s, max_v) + ")";
+    std::string expr = "asfloat(" + EmitOperandAsU32(ins, op, max_s, max_v, dt) + ")";
     if (op.abs) expr = "abs(" + expr + ")";
     if (op.neg) expr = "(-(" + expr + "))";
     return expr;
 }
 
-std::string EmitDstAssignU32(const Rdna2Operand& dst,
+std::string EmitDstAssignU32(const Rdna2Instruction& ins,
+                             const Rdna2Operand& dst,
                              const std::string& rhs_u32,
                              std::uint32_t max_s,
-                             std::uint32_t max_v) {
+                             std::uint32_t max_v,
+                             DropTracker& dt) {
     if (dst.kind == OperandKind::Sgpr && dst.reg_index >= 0 &&
         static_cast<std::uint32_t>(dst.reg_index) < max_s) {
         return "s[" + std::to_string(dst.reg_index) + "] = (" + rhs_u32 + ");";
@@ -197,24 +233,35 @@ std::string EmitDstAssignU32(const Rdna2Operand& dst,
     if (dst.kind == OperandKind::SpecialScc) {
         return "scc = (" + rhs_u32 + ");";
     }
+    dt.Drop(ins, "Destination register out of range or unsupported");
     return "// dst ignoriert";
 }
 
 std::string EmitDstAssignF32(const Rdna2Instruction& ins,
                              const std::string& rhs_f32,
                              std::uint32_t max_s,
-                             std::uint32_t max_v) {
+                             std::uint32_t max_v,
+                             DropTracker& dt) {
     std::string expr = rhs_f32;
     if (ins.clamp) {
         expr = "saturate(" + expr + ")";
     }
-    return EmitDstAssignU32(ins.dst, "asuint(" + expr + ")", max_s, max_v);
+    return EmitDstAssignU32(ins, ins.dst, "asuint(" + expr + ")", max_s, max_v, dt);
 }
 
-std::string EmitPairElemU32(const Rdna2Operand& op, int hi, std::uint32_t max_s, std::uint32_t max_v) {
+std::string EmitPairElemU32(const Rdna2Instruction& ins,
+                            const Rdna2Operand& op,
+                            int hi,
+                            std::uint32_t max_s,
+                            std::uint32_t max_v,
+                            DropTracker& dt) {
     if (op.kind == OperandKind::Sgpr && op.reg_index >= 0) {
         const auto idx = static_cast<std::uint32_t>(op.reg_index + hi);
-        return "s[" + std::to_string(idx < max_s ? idx : 0u) + "]";
+        if (idx >= max_s) {
+            dt.Drop(ins, "SGPR 64-bit source out of range");
+            return "s[0]";
+        }
+        return "s[" + std::to_string(idx) + "]";
     }
     if (op.kind == OperandKind::SpecialExecLo || op.kind == OperandKind::SpecialExecHi) {
         return hi ? "exec_hi" : "exec_lo";
@@ -222,13 +269,15 @@ std::string EmitPairElemU32(const Rdna2Operand& op, int hi, std::uint32_t max_s,
     if (op.kind == OperandKind::SpecialVccLo || op.kind == OperandKind::SpecialVccHi) {
         return hi ? "vcc_hi" : "vcc_lo";
     }
-    return hi ? "0u" : EmitOperandAsU32(op, max_s, max_v);
+    return hi ? "0u" : EmitOperandAsU32(ins, op, max_s, max_v, dt);
 }
 
-std::string EmitPairAssignU32(const Rdna2Operand& dst,
+std::string EmitPairAssignU32(const Rdna2Instruction& ins,
+                              const Rdna2Operand& dst,
                               const std::string& lo_expr,
                               const std::string& hi_expr,
-                              std::uint32_t max_s) {
+                              std::uint32_t max_s,
+                              DropTracker& dt) {
     if (dst.kind == OperandKind::Sgpr && dst.reg_index >= 0 &&
         static_cast<std::uint32_t>(dst.reg_index + 1) < max_s) {
         return "s[" + std::to_string(dst.reg_index) + "] = (" + lo_expr + "); s[" +
@@ -240,6 +289,7 @@ std::string EmitPairAssignU32(const Rdna2Operand& dst,
     if (dst.kind == OperandKind::SpecialVccLo) {
         return "vcc_lo = (" + lo_expr + "); vcc_hi = (" + hi_expr + ");";
     }
+    dt.Drop(ins, "64-bit destination register out of range or unsupported");
     return "// b64 dst ignoriert";
 }
 
@@ -276,12 +326,16 @@ std::string FormatVopcCondition(std::uint32_t op,
     }
 }
 
-void EmitMimgAccess(std::ostringstream& os,
+bool EmitMimgAccess(std::ostringstream& os,
                     const Rdna2Instruction& ins,
                     const std::string& tex_expr,
                     std::uint32_t res_kind,
                     const std::string& samp_expr,
-                    std::uint32_t max_v) {
+                    std::uint32_t max_v,
+                    DropTracker& dt) {
+    if (ins.mem_vdata >= max_v || ins.mem_vaddr >= max_v) {
+        dt.Drop(ins, "MIMG VGPR out of range");
+    }
     const std::uint32_t vd = (ins.mem_vdata < max_v) ? ins.mem_vdata : 0u;
     const std::uint32_t va = (ins.mem_vaddr < max_v) ? ins.mem_vaddr : 0u;
     const std::uint8_t dm = ins.mimg_dmask ? ins.mimg_dmask : 0xFu;
@@ -321,8 +375,9 @@ void EmitMimgAccess(std::ostringstream& os,
             if (dm & 0x8u) os << " v[" << (out_slot++ % max_v) << "] = 1u;";
             os << " }\n";
         }
+        return true;
     } else if (ins.opcode == 0u || ins.opcode == 1u) {
-        if (res_kind == 5u || res_kind == 9u) return; // TextureCube besitzt kein .Load()
+        if (res_kind == 5u || res_kind == 9u) return false; // TextureCube besitzt kein .Load()
         os << "{ float4 _img = ";
         if (res_kind == 1u) {
             os << tex_expr << ".Load(int2((int)v[" << va << "], 0));";
@@ -341,6 +396,7 @@ void EmitMimgAccess(std::ostringstream& os,
             }
         }
         os << " }\n";
+        return true;
     } else if (ins.opcode >= 32u && ins.opcode <= 63u && !samp_expr.empty() && res_kind != 3u && res_kind != 8u) {
         os << "{ float4 _img = ";
         if (res_kind == 1u) {
@@ -363,10 +419,12 @@ void EmitMimgAccess(std::ostringstream& os,
             }
         }
         os << " }\n";
+        return true;
     }
+    return false;
 }
 
-void EmitInstructionHlsl(std::ostringstream& os,
+bool EmitInstructionHlsl(std::ostringstream& os,
                          const Rdna2Instruction& ins,
                          ShaderStage stage,
                          std::uint32_t max_s,
@@ -377,18 +435,21 @@ void EmitInstructionHlsl(std::ostringstream& os,
                          std::uint32_t default_tex_kind,
                          const std::string& samp_name,
                          bool allow_lds_sync,
+                         bool is_block_terminator,
+                         bool is_multi_block,
                          std::uint32_t max_sm_minor,
                          const ParsedShaderContainer& container,
                          const std::vector<DeclResourceInfo>& decl_resources,
                          SgprProvenance& prov,
                          const std::vector<SignatureElement>& ps_outputs,
-                         const std::vector<SignatureElement>& vs_outputs) {
-    const std::string s0u = EmitOperandAsU32(ins.src0, max_s, max_v);
-    const std::string s1u = EmitOperandAsU32(ins.src1, max_s, max_v);
-    const std::string s2u = EmitOperandAsU32(ins.src2, max_s, max_v);
-    const std::string s0f = EmitOperandAsF32(ins.src0, max_s, max_v);
-    const std::string s1f = EmitOperandAsF32(ins.src1, max_s, max_v);
-    const std::string s2f = EmitOperandAsF32(ins.src2, max_s, max_v);
+                         const std::vector<SignatureElement>& vs_outputs,
+                         DropTracker& dt) {
+    const std::string s0u = EmitOperandAsU32(ins, ins.src0, max_s, max_v, dt);
+    const std::string s1u = EmitOperandAsU32(ins, ins.src1, max_s, max_v, dt);
+    const std::string s2u = EmitOperandAsU32(ins, ins.src2, max_s, max_v, dt);
+    const std::string s0f = EmitOperandAsF32(ins, ins.src0, max_s, max_v, dt);
+    const std::string s1f = EmitOperandAsF32(ins, ins.src1, max_s, max_v, dt);
+    const std::string s2f = EmitOperandAsF32(ins, ins.src2, max_s, max_v, dt);
 
     // SGPR-Aliasing bei Nicht-Move-Schreibzugriffen invalidieren
     if (ins.encoding != InstEncoding::Sop1 && ins.encoding != InstEncoding::Smem &&
@@ -397,6 +458,7 @@ void EmitInstructionHlsl(std::ostringstream& os,
         prov.loaded_rsrc_idx[static_cast<std::size_t>(ins.dst.reg_index)] = -1;
     }
 
+    bool handled = false;
     switch (ins.encoding) {
         case InstEncoding::Sop1: {
             if (ins.opcode == 3u) {
@@ -411,7 +473,8 @@ void EmitInstructionHlsl(std::ostringstream& os,
                         prov.loaded_rsrc_idx[di] = -1;
                     }
                 }
-                os << EmitDstAssignU32(ins.dst, s0u, max_s, max_v) << "\n";
+                os << EmitDstAssignU32(ins, ins.dst, s0u, max_s, max_v, dt) << "\n";
+                handled = true;
             } else if (ins.opcode == 4u) {
                 if (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index + 1 < 128) {
                     const auto di = static_cast<std::size_t>(ins.dst.reg_index);
@@ -426,32 +489,38 @@ void EmitInstructionHlsl(std::ostringstream& os,
                         prov.loaded_rsrc_idx[di] = prov.loaded_rsrc_idx[di + 1u] = -1;
                     }
                 }
-                os << EmitPairAssignU32(ins.dst,
-                                        EmitPairElemU32(ins.src0, 0, max_s, max_v),
-                                        EmitPairElemU32(ins.src0, 1, max_s, max_v),
-                                        max_s) << "\n";
+                os << EmitPairAssignU32(ins, ins.dst,
+                                        EmitPairElemU32(ins, ins.src0, 0, max_s, max_v, dt),
+                                        EmitPairElemU32(ins, ins.src0, 1, max_s, max_v, dt),
+                                        max_s, dt) << "\n";
+                handled = true;
             } else if (ins.opcode == 7u) {
-                os << EmitDstAssignU32(ins.dst, "~(" + s0u + ")", max_s, max_v) << "\n";
+                os << EmitDstAssignU32(ins, ins.dst, "~(" + s0u + ")", max_s, max_v, dt) << "\n";
+                handled = true;
             } else if (ins.opcode == 36u) {
-                os << EmitDstAssignU32(ins.dst, "exec_lo", max_s, max_v) << " exec_lo = (" << s0u << ") & exec_lo;\n";
+                os << EmitDstAssignU32(ins, ins.dst, "exec_lo", max_s, max_v, dt) << " exec_lo = (" << s0u << ") & exec_lo;\n";
+                handled = true;
             } else if (ins.opcode == 60u) {
-                const std::string m_lo = EmitPairElemU32(ins.src0, 0, max_s, max_v);
-                const std::string m_hi = EmitPairElemU32(ins.src0, 1, max_s, max_v);
-                os << EmitPairAssignU32(ins.dst, "exec_lo", "exec_hi", max_s)
+                const std::string m_lo = EmitPairElemU32(ins, ins.src0, 0, max_s, max_v, dt);
+                const std::string m_hi = EmitPairElemU32(ins, ins.src0, 1, max_s, max_v, dt);
+                os << EmitPairAssignU32(ins, ins.dst, "exec_lo", "exec_hi", max_s, dt)
                    << " exec_lo = (" << m_lo << ") & exec_lo; exec_hi = (" << m_hi << ") & exec_hi;\n";
+                handled = true;
             }
             break;
         }
         case InstEncoding::Smem: {
-            std::uint32_t dwords = 1u;
-            if (ins.opcode == 1u || ins.opcode == 9u) dwords = 2u;
+            std::uint32_t dwords = 0u;
+            if (ins.opcode == 0u || ins.opcode == 8u) dwords = 1u;
+            else if (ins.opcode == 1u || ins.opcode == 9u) dwords = 2u;
             else if (ins.opcode == 2u || ins.opcode == 10u) dwords = 4u;
             else if (ins.opcode == 3u || ins.opcode == 11u) dwords = 8u;
             else if (ins.opcode == 4u || ins.opcode == 12u) dwords = 16u;
+            if (dwords == 0u) break;
 
             const std::uint32_t sdata = (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0)
                                             ? static_cast<std::uint32_t>(ins.dst.reg_index)
-                                            : 0u;
+                                            : max_s;
             const std::uint32_t sbase = ins.mem_srsrc;
 
             // 1. Descriptor-Ladevorgang aus einer Root-DescriptorTable (V#/CBV 4 Dwords oder T# 8 Dwords)
@@ -467,17 +536,17 @@ void EmitInstructionHlsl(std::ostringstream& os,
                     prov.table_base_sgpr[sdata + k] = -1;
                     prov.loaded_rsrc_idx[sdata + k] = (k == 0u) ? r_idx : -1;
                 }
+                handled = (r_idx >= 0);
                 break;
             }
 
             // 2. Konstanten- oder Puffer-Ladevorgang ueber geladenen CBV/RootSRV/Buffer-Deskriptor
-            if (sbase < 128u && prov.loaded_rsrc_idx[sbase] >= 0) {
+            if (sbase < 128u && prov.loaded_rsrc_idx[sbase] >= 0 && sdata + dwords <= max_s) {
                 const int r_idx = prov.loaded_rsrc_idx[sbase];
                 const auto& rinfo = decl_resources[static_cast<std::size_t>(r_idx)];
                 const std::string soff_part = (ins.smem_soffset < 106u && ins.smem_soffset < max_s)
                                                   ? ("s[" + std::to_string(ins.smem_soffset) + "] + ")
                                                   : std::string();
-                static const char* const kVecComp[4] = {"x", "y", "z", "w"};
                 if (rinfo.res_type == PsvResourceType::Cbv) {
                     os << "{ uint _cbo = (" << soff_part << ins.smem_imm_offset << "u) >> 2;";
                     for (std::uint32_t k = 0u; k < dwords && (sdata + k) < max_s; ++k) {
@@ -488,6 +557,7 @@ void EmitInstructionHlsl(std::ostringstream& os,
                         os << " s[" << (sdata + k) << "] = _t" << k << ";";
                     }
                     os << " }\n";
+                    handled = true;
                 } else if (rinfo.res_type == PsvResourceType::SrvRaw ||
                            rinfo.res_type == PsvResourceType::SrvStructured ||
                            rinfo.res_type == PsvResourceType::UavRaw ||
@@ -501,8 +571,8 @@ void EmitInstructionHlsl(std::ostringstream& os,
                         os << " s[" << (sdata + k) << "] = _t" << k << ";";
                     }
                     os << " }\n";
+                    handled = true;
                 }
-                (void)kVecComp;
             }
 
             for (std::uint32_t k = 0u; k < dwords && (sdata + k) < 128u; ++k) {
@@ -513,18 +583,20 @@ void EmitInstructionHlsl(std::ostringstream& os,
         }
         case InstEncoding::Sop2: {
             if (ins.opcode == 17u) {
-                os << EmitPairAssignU32(ins.dst,
-                                        "(scc != 0u) ? (" + EmitPairElemU32(ins.src0, 0, max_s, max_v) + ") : (" + EmitPairElemU32(ins.src1, 0, max_s, max_v) + ")",
-                                        "(scc != 0u) ? (" + EmitPairElemU32(ins.src0, 1, max_s, max_v) + ") : (" + EmitPairElemU32(ins.src1, 1, max_s, max_v) + ")",
-                                        max_s) << "\n";
+                os << EmitPairAssignU32(ins, ins.dst,
+                                        "(scc != 0u) ? (" + EmitPairElemU32(ins, ins.src0, 0, max_s, max_v, dt) + ") : (" + EmitPairElemU32(ins, ins.src1, 0, max_s, max_v, dt) + ")",
+                                        "(scc != 0u) ? (" + EmitPairElemU32(ins, ins.src0, 1, max_s, max_v, dt) + ") : (" + EmitPairElemU32(ins, ins.src1, 1, max_s, max_v, dt) + ")",
+                                        max_s, dt) << "\n";
+                handled = true;
                 break;
             }
             if (ins.opcode == 19u || ins.opcode == 21u) {
                 const char* bop = (ins.opcode == 19u) ? " & " : " | ";
-                os << EmitPairAssignU32(ins.dst,
-                                        EmitPairElemU32(ins.src0, 0, max_s, max_v) + bop + EmitPairElemU32(ins.src1, 0, max_s, max_v),
-                                        EmitPairElemU32(ins.src0, 1, max_s, max_v) + bop + EmitPairElemU32(ins.src1, 1, max_s, max_v),
-                                        max_s) << "\n";
+                os << EmitPairAssignU32(ins, ins.dst,
+                                        EmitPairElemU32(ins, ins.src0, 0, max_s, max_v, dt) + bop + EmitPairElemU32(ins, ins.src1, 0, max_s, max_v, dt),
+                                        EmitPairElemU32(ins, ins.src0, 1, max_s, max_v, dt) + bop + EmitPairElemU32(ins, ins.src1, 1, max_s, max_v, dt),
+                                        max_s, dt) << "\n";
+                handled = true;
                 break;
             }
             std::string expr;
@@ -542,24 +614,38 @@ void EmitInstructionHlsl(std::ostringstream& os,
             else if (ins.opcode == 30u) expr = s0u + " >> (" + s1u + " & 31u)";
             else if (ins.opcode == 32u) expr = "asuint((int)" + s0u + " >> (" + s1u + " & 31u))";
             else if (ins.opcode == 44u) expr = "asuint((int)" + s0u + " * (int)" + s1u + ")";
-            if (!expr.empty()) os << EmitDstAssignU32(ins.dst, expr, max_s, max_v) << "\n";
+            if (!expr.empty()) {
+                os << EmitDstAssignU32(ins, ins.dst, expr, max_s, max_v, dt) << "\n";
+                handled = true;
+            }
             break;
         }
         case InstEncoding::Sopp: {
-            if (ins.opcode == 10u && stage == ShaderStage::Compute && allow_lds_sync) {
+            if (ins.opcode == 0u || ins.opcode == 12u) {
+                handled = true; // s_nop / s_waitcnt
+            } else if (ins.opcode == 1u && is_block_terminator) {
+                handled = true; // s_endpgm am Blockende
+            } else if (is_multi_block && is_block_terminator &&
+                       (ins.opcode == 2u || (ins.opcode >= 4u && ins.opcode <= 9u))) {
+                handled = true; // s_branch / s_cbranch_* als Blockterminator
+            } else if (ins.opcode == 10u && stage == ShaderStage::Compute && allow_lds_sync) {
                 os << "GroupMemoryBarrierWithGroupSync();\n";
+                handled = true;
             }
             break;
         }
         case InstEncoding::Sopk: {
             if (ins.opcode == 0u) {
-                os << EmitDstAssignU32(ins.dst, "asuint((int)" + std::to_string(ins.simm16) + ")", max_s, max_v) << "\n";
+                os << EmitDstAssignU32(ins, ins.dst, "asuint((int)" + std::to_string(ins.simm16) + ")", max_s, max_v, dt) << "\n";
+                handled = true;
             } else if (ins.opcode == 15u) {
-                const auto cur = EmitOperandAsU32(ins.dst, max_s, max_v);
-                os << EmitDstAssignU32(ins.dst, cur + " + asuint((int)" + std::to_string(ins.simm16) + ")", max_s, max_v) << "\n";
+                const auto cur = EmitOperandAsU32(ins, ins.dst, max_s, max_v, dt);
+                os << EmitDstAssignU32(ins, ins.dst, cur + " + asuint((int)" + std::to_string(ins.simm16) + ")", max_s, max_v, dt) << "\n";
+                handled = true;
             } else if (ins.opcode == 16u) {
-                const auto cur = EmitOperandAsU32(ins.dst, max_s, max_v);
-                os << EmitDstAssignU32(ins.dst, "asuint((int)" + cur + " * " + std::to_string(ins.simm16) + ")", max_s, max_v) << "\n";
+                const auto cur = EmitOperandAsU32(ins, ins.dst, max_s, max_v, dt);
+                os << EmitDstAssignU32(ins, ins.dst, "asuint((int)" + cur + " * " + std::to_string(ins.simm16) + ")", max_s, max_v, dt) << "\n";
+                handled = true;
             }
             break;
         }
@@ -580,92 +666,111 @@ void EmitInstructionHlsl(std::ostringstream& os,
                 case 11: cmp = s0u + " <= " + s1u; break;
                 default: break;
             }
-            if (!cmp.empty()) os << "scc = (" << cmp << ") ? 1u : 0u;\n";
+            if (!cmp.empty()) {
+                os << "scc = (" << cmp << ") ? 1u : 0u;\n";
+                handled = true;
+            }
             break;
         }
         case InstEncoding::Vopc: {
             const std::string cond = FormatVopcCondition(ins.opcode, s0f, s1f, s0u, s1u);
-            os << EmitDstAssignU32(ins.dst, cond + " ? 1u : 0u", max_s, max_v) << "\n";
+            os << EmitDstAssignU32(ins, ins.dst, cond + " ? 1u : 0u", max_s, max_v, dt) << "\n";
+            handled = true;
             break;
         }
         case InstEncoding::Vop1: {
-            if (ins.opcode == 1u) os << EmitDstAssignU32(ins.dst, s0u, max_s, max_v) << "\n";
-            else if (ins.opcode == 2u) os << EmitDstAssignU32(ins.dst, "WaveReadLaneFirst(" + s0u + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 4u) os << EmitDstAssignF32(ins, "(float)(int)" + s0u, max_s, max_v) << "\n";
-            else if (ins.opcode == 5u) os << EmitDstAssignF32(ins, "(float)" + s0u, max_s, max_v) << "\n";
-            else if (ins.opcode == 6u) os << EmitDstAssignU32(ins.dst, "(uint)max(0.0f, " + s0f + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 7u) os << EmitDstAssignU32(ins.dst, "asuint((int)" + s0f + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 32u) os << EmitDstAssignF32(ins, "frac(" + s0f + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 42u) os << EmitDstAssignF32(ins, "rcp(" + s0f + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 46u) os << EmitDstAssignF32(ins, "rsqrt(" + s0f + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 51u) os << EmitDstAssignF32(ins, "sqrt(" + s0f + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 53u) os << EmitDstAssignF32(ins, "sin(" + s0f + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 54u) os << EmitDstAssignF32(ins, "cos(" + s0f + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 55u) os << EmitDstAssignU32(ins.dst, "~(" + s0u + ")", max_s, max_v) << "\n";
+            handled = true;
+            if (ins.opcode == 1u) os << EmitDstAssignU32(ins, ins.dst, s0u, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 2u) os << EmitDstAssignU32(ins, ins.dst, "WaveReadLaneFirst(" + s0u + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 4u) os << EmitDstAssignF32(ins, "(float)(int)" + s0u, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 5u) os << EmitDstAssignF32(ins, "(float)" + s0u, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 6u) os << EmitDstAssignU32(ins, ins.dst, "(uint)max(0.0f, " + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 7u) os << EmitDstAssignU32(ins, ins.dst, "asuint((int)" + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 32u) os << EmitDstAssignF32(ins, "frac(" + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 42u) os << EmitDstAssignF32(ins, "rcp(" + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 46u) os << EmitDstAssignF32(ins, "rsqrt(" + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 51u) os << EmitDstAssignF32(ins, "sqrt(" + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 53u) os << EmitDstAssignF32(ins, "sin(" + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 54u) os << EmitDstAssignF32(ins, "cos(" + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 55u) os << EmitDstAssignU32(ins, ins.dst, "~(" + s0u + ")", max_s, max_v, dt) << "\n";
+            else handled = false;
             break;
         }
         case InstEncoding::Vop2: {
-            if (ins.opcode == 1u) os << EmitDstAssignU32(ins.dst, "(vcc_lo != 0u) ? (" + s1u + ") : (" + s0u + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 3u) os << EmitDstAssignF32(ins, s0f + " + " + s1f, max_s, max_v) << "\n";
-            else if (ins.opcode == 4u) os << EmitDstAssignF32(ins, s0f + " - " + s1f, max_s, max_v) << "\n";
-            else if (ins.opcode == 5u) os << EmitDstAssignF32(ins, s1f + " - " + s0f, max_s, max_v) << "\n";
-            else if (ins.opcode == 7u) os << EmitDstAssignF32(ins, s0f + " * " + s1f, max_s, max_v) << "\n";
-            else if (ins.opcode == 9u) os << EmitDstAssignU32(ins.dst, "asuint((int)" + s0u + " * (int)" + s1u + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 11u) os << EmitDstAssignU32(ins.dst, s0u + " * " + s1u, max_s, max_v) << "\n";
-            else if (ins.opcode == 15u) os << EmitDstAssignF32(ins, "min(" + s0f + ", " + s1f + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 16u) os << EmitDstAssignF32(ins, "max(" + s0f + ", " + s1f + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 19u) os << EmitDstAssignU32(ins.dst, "min(" + s0u + ", " + s1u + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 20u) os << EmitDstAssignU32(ins.dst, "max(" + s0u + ", " + s1u + ")", max_s, max_v) << "\n";
-            else if (ins.opcode == 22u) os << EmitDstAssignU32(ins.dst, s1u + " >> (" + s0u + " & 31u)", max_s, max_v) << "\n";
-            else if (ins.opcode == 26u) os << EmitDstAssignU32(ins.dst, s1u + " << (" + s0u + " & 31u)", max_s, max_v) << "\n";
-            else if (ins.opcode == 27u) os << EmitDstAssignU32(ins.dst, s0u + " & " + s1u, max_s, max_v) << "\n";
-            else if (ins.opcode == 28u) os << EmitDstAssignU32(ins.dst, s0u + " | " + s1u, max_s, max_v) << "\n";
-            else if (ins.opcode == 29u) os << EmitDstAssignU32(ins.dst, s0u + " ^ " + s1u, max_s, max_v) << "\n";
-            else if (ins.opcode == 37u) os << EmitDstAssignU32(ins.dst, s0u + " + " + s1u, max_s, max_v) << "\n";
-            else if (ins.opcode == 38u) os << EmitDstAssignU32(ins.dst, s0u + " - " + s1u, max_s, max_v) << "\n";
+            handled = true;
+            if (ins.opcode == 1u) os << EmitDstAssignU32(ins, ins.dst, "(vcc_lo != 0u) ? (" + s1u + ") : (" + s0u + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 3u) os << EmitDstAssignF32(ins, s0f + " + " + s1f, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 4u) os << EmitDstAssignF32(ins, s0f + " - " + s1f, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 5u) os << EmitDstAssignF32(ins, s1f + " - " + s0f, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 7u) os << EmitDstAssignF32(ins, s0f + " * " + s1f, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 9u) os << EmitDstAssignU32(ins, ins.dst, "asuint((int)" + s0u + " * (int)" + s1u + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 11u) os << EmitDstAssignU32(ins, ins.dst, s0u + " * " + s1u, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 15u) os << EmitDstAssignF32(ins, "min(" + s0f + ", " + s1f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 16u) os << EmitDstAssignF32(ins, "max(" + s0f + ", " + s1f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 19u) os << EmitDstAssignU32(ins, ins.dst, "min(" + s0u + ", " + s1u + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 20u) os << EmitDstAssignU32(ins, ins.dst, "max(" + s0u + ", " + s1u + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 22u) os << EmitDstAssignU32(ins, ins.dst, s1u + " >> (" + s0u + " & 31u)", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 26u) os << EmitDstAssignU32(ins, ins.dst, s1u + " << (" + s0u + " & 31u)", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 27u) os << EmitDstAssignU32(ins, ins.dst, s0u + " & " + s1u, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 28u) os << EmitDstAssignU32(ins, ins.dst, s0u + " | " + s1u, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 29u) os << EmitDstAssignU32(ins, ins.dst, s0u + " ^ " + s1u, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 37u) os << EmitDstAssignU32(ins, ins.dst, s0u + " + " + s1u, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 38u) os << EmitDstAssignU32(ins, ins.dst, s0u + " - " + s1u, max_s, max_v, dt) << "\n";
             else if (ins.opcode == 43u) {
-                const std::string dst_f = "asfloat(v[" + std::to_string(ins.dst.reg_index) + "])";
-                os << EmitDstAssignF32(ins, "mad(" + s0f + ", " + s1f + ", " + dst_f + ")", max_s, max_v) << "\n";
-            }
+                const std::string dst_f = (ins.dst.kind == OperandKind::Vgpr && ins.dst.reg_index >= 0 &&
+                                           static_cast<std::uint32_t>(ins.dst.reg_index) < max_v)
+                                              ? ("asfloat(v[" + std::to_string(ins.dst.reg_index) + "])")
+                                              : "0.0f";
+                os << EmitDstAssignF32(ins, "mad(" + s0f + ", " + s1f + ", " + dst_f + ")", max_s, max_v, dt) << "\n";
+            } else handled = false;
             break;
         }
         case InstEncoding::Vop3: {
             if (ins.opcode < 256u) {
                 Rdna2Instruction sub = ins;
                 sub.encoding = InstEncoding::Vopc;
-                EmitInstructionHlsl(os, sub, stage, max_s, max_v, has_uav_u0, has_srv_t0,
-                                    default_tex_name, default_tex_kind, samp_name, allow_lds_sync,
-                                    max_sm_minor, container, decl_resources, prov, ps_outputs, vs_outputs);
+                handled = EmitInstructionHlsl(os, sub, stage, max_s, max_v, has_uav_u0, has_srv_t0,
+                                              default_tex_name, default_tex_kind, samp_name, allow_lds_sync,
+                                              is_block_terminator, is_multi_block, max_sm_minor, container,
+                                              decl_resources, prov, ps_outputs, vs_outputs, dt);
             } else if (ins.opcode == 323u || ins.opcode == 331u) {
-                os << EmitDstAssignF32(ins, "mad(" + s0f + ", " + s1f + ", " + s2f + ")", max_s, max_v) << "\n";
+                os << EmitDstAssignF32(ins, "mad(" + s0f + ", " + s1f + ", " + s2f + ")", max_s, max_v, dt) << "\n";
+                handled = true;
             } else if (ins.opcode == 325u) {
-                os << EmitDstAssignU32(ins.dst, s0u + " * " + s1u + " + " + s2u, max_s, max_v) << "\n";
+                os << EmitDstAssignU32(ins, ins.dst, s0u + " * " + s1u + " + " + s2u, max_s, max_v, dt) << "\n";
+                handled = true;
             } else if (ins.opcode == 346u) {
-                os << EmitDstAssignU32(ins.dst, "(" + s0u + " << (" + s1u + " & 31u)) + " + s2u, max_s, max_v) << "\n";
+                os << EmitDstAssignU32(ins, ins.dst, "(" + s0u + " << (" + s1u + " & 31u)) + " + s2u, max_s, max_v, dt) << "\n";
+                handled = true;
             } else if (ins.opcode == 365u) {
-                os << EmitDstAssignU32(ins.dst, s0u + " + " + s1u + " + " + s2u, max_s, max_v) << "\n";
+                os << EmitDstAssignU32(ins, ins.dst, s0u + " + " + s1u + " + " + s2u, max_s, max_v, dt) << "\n";
+                handled = true;
             } else if (ins.opcode == 767u) {
-                os << EmitDstAssignU32(ins.dst,
+                os << EmitDstAssignU32(ins, ins.dst,
                                        "countbits((" + s0u + ") & ((WaveGetLaneIndex() >= 32u) ? 0xFFFFFFFFu : ((1u << WaveGetLaneIndex()) - 1u))) + (" + s1u + ")",
-                                       max_s, max_v) << "\n";
+                                       max_s, max_v, dt) << "\n";
+                handled = true;
             } else if (ins.opcode == 768u) {
-                os << EmitDstAssignU32(ins.dst,
+                os << EmitDstAssignU32(ins, ins.dst,
                                        "((WaveGetLaneIndex() > 32u) ? countbits((" + s0u + ") & ((1u << (WaveGetLaneIndex() - 32u)) - 1u)) : 0u) + (" + s1u + ")",
-                                       max_s, max_v) << "\n";
+                                       max_s, max_v, dt) << "\n";
+                handled = true;
             } else if (ins.opcode >= 256u && ins.opcode < 320u) {
                 Rdna2Instruction sub = ins;
                 sub.encoding = InstEncoding::Vop2;
                 sub.opcode = ins.opcode - 256u;
-                EmitInstructionHlsl(os, sub, stage, max_s, max_v, has_uav_u0, has_srv_t0,
-                                    default_tex_name, default_tex_kind, samp_name, allow_lds_sync,
-                                    max_sm_minor, container, decl_resources, prov, ps_outputs, vs_outputs);
+                handled = EmitInstructionHlsl(os, sub, stage, max_s, max_v, has_uav_u0, has_srv_t0,
+                                              default_tex_name, default_tex_kind, samp_name, allow_lds_sync,
+                                              is_block_terminator, is_multi_block, max_sm_minor, container,
+                                              decl_resources, prov, ps_outputs, vs_outputs, dt);
             } else if (ins.opcode >= 320u && ins.opcode < 448u) {
                 Rdna2Instruction sub = ins;
                 sub.encoding = InstEncoding::Vop1;
                 sub.opcode = ins.opcode - 320u;
-                EmitInstructionHlsl(os, sub, stage, max_s, max_v, has_uav_u0, has_srv_t0,
-                                    default_tex_name, default_tex_kind, samp_name, allow_lds_sync,
-                                    max_sm_minor, container, decl_resources, prov, ps_outputs, vs_outputs);
+                handled = EmitInstructionHlsl(os, sub, stage, max_s, max_v, has_uav_u0, has_srv_t0,
+                                              default_tex_name, default_tex_kind, samp_name, allow_lds_sync,
+                                              is_block_terminator, is_multi_block, max_sm_minor, container,
+                                              decl_resources, prov, ps_outputs, vs_outputs, dt);
             }
             break;
         }
@@ -688,7 +793,8 @@ void EmitInstructionHlsl(std::ostringstream& os,
             const std::string c1 = unpack_half(s2u, 2, true);
             if (ins.opcode == 2u || ins.opcode == 38u) {
                 const std::string dot = "(" + a0 + " * " + b0 + " + " + a1 + " * " + b1 + " + " + s2f + ")";
-                os << EmitDstAssignF32(ins, dot, max_s, max_v) << "\n";
+                os << EmitDstAssignF32(ins, dot, max_s, max_v, dt) << "\n";
+                handled = true;
                 break;
             }
             std::string r0, r1;
@@ -714,12 +820,14 @@ void EmitInstructionHlsl(std::ostringstream& os,
                     r1 = "saturate(" + r1 + ")";
                 }
                 const std::string packed = "(f32tof16(" + r0 + ") & 0xFFFFu) | ((f32tof16(" + r1 + ") & 0xFFFFu) << 16)";
-                os << EmitDstAssignU32(ins.dst, packed, max_s, max_v) << "\n";
+                os << EmitDstAssignU32(ins, ins.dst, packed, max_s, max_v, dt) << "\n";
+                handled = true;
             }
             break;
         }
         case InstEncoding::Ds: {
             if (stage != ShaderStage::Compute) break;
+            if (ins.mem_vaddr >= max_v) dt.Drop(ins, "DS vaddr out of range");
             const std::uint32_t va = (ins.mem_vaddr < max_v) ? ins.mem_vaddr : 0u;
             const std::uint32_t d0 = (ins.ds_data0 < max_v) ? ins.ds_data0 : 0u;
             const std::uint32_t vd = (ins.mem_vdata < max_v) ? ins.mem_vdata : 0u;
@@ -727,13 +835,21 @@ void EmitInstructionHlsl(std::ostringstream& os,
             const std::string idx = "(((v[" + std::to_string(va) + "] + " + std::to_string(off0) + "u) >> 2) & 1023u)";
             const std::string idx1 = "((((v[" + std::to_string(va) + "] + " + std::to_string(off0) + "u) >> 2) + 1u) & 1023u)";
             if (ins.opcode == 13u) {
+                if (ins.ds_data0 >= max_v) dt.Drop(ins, "DS data0 out of range");
                 os << "g_lds[" << idx << "] = v[" << d0 << "];\n";
+                handled = true;
             } else if (ins.opcode == 77u) {
+                if (ins.ds_data0 + 1u >= max_v) dt.Drop(ins, "DS data0 pair out of range");
                 os << "g_lds[" << idx << "] = v[" << d0 << "]; g_lds[" << idx1 << "] = v[" << (d0 + 1u) % max_v << "];\n";
+                handled = true;
             } else if (ins.opcode == 54u) {
+                if (ins.mem_vdata >= max_v) dt.Drop(ins, "DS vdst out of range");
                 os << "v[" << vd << "] = g_lds[" << idx << "];\n";
+                handled = true;
             } else if (ins.opcode == 118u) {
+                if (ins.mem_vdata + 1u >= max_v) dt.Drop(ins, "DS vdst pair out of range");
                 os << "v[" << vd << "] = g_lds[" << idx << "]; v[" << (vd + 1u) % max_v << "] = g_lds[" << idx1 << "];\n";
+                handled = true;
             }
             break;
         }
@@ -748,23 +864,28 @@ void EmitInstructionHlsl(std::ostringstream& os,
                 }
             }
             if (!use_tex.empty()) {
-                EmitMimgAccess(os, ins, use_tex, use_kind, samp_name, max_v);
+                handled = EmitMimgAccess(os, ins, use_tex, use_kind, samp_name, max_v, dt);
             } else if (max_sm_minor >= 6u && ins.mem_srsrc < max_s) {
                 // SM 6.6 Bindless-Zugriff ueber lokale Variable (vermeidet DXC llvm::cast ICE bei C-Style-Cast)
-                os << "{ Texture2D<float4> _btex = ResourceDescriptorHeap[NonUniformResourceIndex(s["
-                   << static_cast<unsigned>(ins.mem_srsrc) << "] & 0xFFFFu)]; ";
-                std::string bsmp = samp_name;
-                if (bsmp.empty()) {
-                    os << "SamplerState _bsmp = SamplerDescriptorHeap[0]; ";
-                    bsmp = "_bsmp";
+                std::ostringstream sub_os;
+                std::string bsmp = samp_name.empty() ? "_bsmp" : samp_name;
+                if (EmitMimgAccess(sub_os, ins, "_btex", 2u, bsmp, max_v, dt)) {
+                    os << "{ Texture2D<float4> _btex = ResourceDescriptorHeap[NonUniformResourceIndex(s["
+                       << static_cast<unsigned>(ins.mem_srsrc) << "] & 0xFFFFu)]; ";
+                    if (samp_name.empty()) {
+                        os << "SamplerState _bsmp = SamplerDescriptorHeap[0]; ";
+                    }
+                    os << sub_os.str() << "}\n";
+                    handled = true;
                 }
-                EmitMimgAccess(os, ins, "_btex", 2u, bsmp, max_v);
-                os << "}\n";
             }
             break;
         }
         case InstEncoding::Mubuf:
         case InstEncoding::Mtbuf: {
+            if (ins.mem_vdata >= max_v || (ins.mem_offen && ins.mem_vaddr >= max_v)) {
+                dt.Drop(ins, "MUBUF/MTBUF VGPR out of range");
+            }
             const std::uint32_t vd = (ins.mem_vdata < max_v) ? ins.mem_vdata : 0u;
             const std::uint32_t va = (ins.mem_vaddr < max_v) ? ins.mem_vaddr : 0u;
             const std::string addr = ins.mem_offen
@@ -787,25 +908,34 @@ void EmitInstructionHlsl(std::ostringstream& os,
 
             if (!uav_target.empty() && (ins.opcode == 28u || ins.opcode == 12u)) {
                 os << uav_target << ".Store(" << addr << ", v[" << vd << "]);\n";
+                handled = true;
             } else if (!uav_target.empty() && (ins.opcode == 29u)) {
                 os << uav_target << ".Store2(" << addr << ", uint2(v[" << vd << "], v[" << (vd + 1u) % max_v << "]));\n";
+                handled = true;
             } else if (!uav_target.empty() && (ins.opcode == 31u || ins.opcode == 15u)) {
                 os << uav_target << ".Store4(" << addr << ", uint4(v[" << vd << "], v[" << (vd + 1u) % max_v << "], v["
                    << (vd + 2u) % max_v << "], v[" << (vd + 3u) % max_v << "]));\n";
+                handled = true;
             } else if (!srv_target.empty() && (ins.opcode == 20u || ins.opcode == 8u)) {
                 os << "v[" << vd << "] = " << srv_target << ".Load(" << addr << ");\n";
+                handled = true;
             } else if (!srv_target.empty() && ins.opcode == 22u) {
                 os << "{ uint2 _ld2 = " << srv_target << ".Load2(" << addr << "); v[" << vd << "] = _ld2.x; v["
                    << (vd + 1u) % max_v << "] = _ld2.y; }\n";
+                handled = true;
             } else if (!srv_target.empty() && (ins.opcode == 24u || ins.opcode == 11u)) {
                 os << "{ uint4 _ld4 = " << srv_target << ".Load4(" << addr << "); v[" << vd << "] = _ld4.x; v["
                    << (vd + 1u) % max_v << "] = _ld4.y; v[" << (vd + 2u) % max_v << "] = _ld4.z; v["
                    << (vd + 3u) % max_v << "] = _ld4.w; }\n";
+                handled = true;
             }
             break;
         }
         case InstEncoding::Exp: {
             const auto chan_expr = [&](int c) -> std::string {
+                if ((ins.exp_en & (1u << c)) != 0u && ins.exp_vsrc[c] >= max_v) {
+                    dt.Drop(ins, "EXP vsrc out of range");
+                }
                 const std::uint32_t vr = (ins.exp_vsrc[c] < max_v) ? ins.exp_vsrc[c] : 0u;
                 return "asfloat(v[" + std::to_string(vr) + "])";
             };
@@ -815,6 +945,7 @@ void EmitInstructionHlsl(std::ostringstream& os,
                     const std::string sem = UpperAscii(ResolveSemantic(vs_outputs[idx], false, stage));
                     if (sem == "SV_POSITION") {
                         os << "output.out" << idx << " = " << vec4 << ";\n";
+                        handled = true;
                     }
                 }
             } else if (stage == ShaderStage::Vertex && ins.exp_target >= 32u && ins.exp_target < 64u) {
@@ -827,6 +958,7 @@ void EmitInstructionHlsl(std::ostringstream& os,
                         else if (ch == 3) os << "output.out" << idx << " = (" << vec4 << ").xyz;\n";
                         else if (ch == 2) os << "output.out" << idx << " = (" << vec4 << ").xy;\n";
                         else os << "output.out" << idx << " = (" << vec4 << ").x;\n";
+                        handled = true;
                     }
                 }
             } else if (stage == ShaderStage::Pixel && ins.exp_target < 8u) {
@@ -837,6 +969,7 @@ void EmitInstructionHlsl(std::ostringstream& os,
                         else if (ch == 3) os << "output.out" << idx << " = (" << vec4 << ").xyz;\n";
                         else if (ch == 2) os << "output.out" << idx << " = (" << vec4 << ").xy;\n";
                         else os << "output.out" << idx << " = (" << vec4 << ").x;\n";
+                        handled = true;
                     }
                 }
             }
@@ -845,6 +978,10 @@ void EmitInstructionHlsl(std::ostringstream& os,
         default:
             break;
     }
+    if (!handled) {
+        dt.Drop(ins, (ins.encoding == InstEncoding::Unknown) ? "Unknown encoding/opcode" : "Unhandled instruction");
+    }
+    return handled;
 }
 
 } // namespace
@@ -866,8 +1003,20 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         default: res.entry_point = "CSMain"; break;
     }
 
+    auto count_ssa_insts = [&]() noexcept -> std::uint32_t {
+        std::uint32_t total = 0u;
+        for (const auto& blk : ssa.blocks) {
+            total += static_cast<std::uint32_t>(blk.insts.size());
+        }
+        return total;
+    };
+
     if (res.stage == ShaderStage::Mesh) {
         res.used_signature_fallback = (ssa.blocks.empty() || container.kind == ContainerKind::OpaqueSignatureOnly);
+        if (!container.rdna2_words.empty()) {
+            res.dropped_instructions = (std::max<std::uint32_t>)(1u, count_ssa_insts());
+            res.first_drop_reason = "Mesh shader replaced by stub triangle";
+        }
         std::ostringstream ms;
         ms << "struct MSOut { float4 pos : SV_Position; };\n";
         ms << "[outputtopology(\"triangle\")]\n";
@@ -881,6 +1030,10 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     }
     if (res.stage == ShaderStage::Amplification) {
         res.used_signature_fallback = true;
+        if (!container.rdna2_words.empty()) {
+            res.dropped_instructions = (std::max<std::uint32_t>)(1u, count_ssa_insts());
+            res.first_drop_reason = "Amplification shader replaced by stub dispatch";
+        }
         res.source = "struct ASPayload { uint count; };\n"
                      "[numthreads(1, 1, 1)]\n"
                      "void ASMain() { ASPayload p; p.count = 1u; DispatchMesh(1, 1, 1, p); }\n";
@@ -1143,6 +1296,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         }
     }
 
+    DropTracker drop_tracker{};
     if (ssa.blocks.empty() || container.kind == ContainerKind::OpaqueSignatureOnly) {
         res.used_signature_fallback = true;
         if (res.stage == ShaderStage::Compute && has_uav_u0) {
@@ -1150,11 +1304,16 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         }
     } else if (ssa.blocks.size() == 1u) {
         SgprProvenance prov = init_prov;
-        for (const auto& si : ssa.blocks[0].insts) {
+        const auto& inst_vec = ssa.blocks[0].insts;
+        for (std::size_t idx = 0; idx < inst_vec.size(); ++idx) {
+            const auto& si = inst_vec[idx];
             if (!si.isa) continue;
-            EmitInstructionHlsl(os, *si.isa, res.stage, max_s, max_v, has_uav_u0, has_srv_t0,
-                                default_tex_name, default_tex_kind, samp_name, true,
-                                max_sm_minor, container, decl_resources, prov, outputs, outputs);
+            drop_tracker.BeginInst();
+            const bool is_term = (idx + 1u == inst_vec.size());
+            (void)EmitInstructionHlsl(os, *si.isa, res.stage, max_s, max_v, has_uav_u0, has_srv_t0,
+                                      default_tex_name, default_tex_kind, samp_name, true,
+                                      is_term, false, max_sm_minor, container, decl_resources, prov,
+                                      outputs, outputs, drop_tracker);
         }
     } else {
         SgprProvenance prov = init_prov;
@@ -1163,11 +1322,15 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         os << "        switch (_bb) {\n";
         for (const auto& blk : ssa.blocks) {
             os << "            case " << blk.id << ": {\n";
-            for (const auto& si : blk.insts) {
+            for (std::size_t idx = 0; idx < blk.insts.size(); ++idx) {
+                const auto& si = blk.insts[idx];
                 if (!si.isa) continue;
-                EmitInstructionHlsl(os, *si.isa, res.stage, max_s, max_v, has_uav_u0, has_srv_t0,
-                                    default_tex_name, default_tex_kind, samp_name, false,
-                                    max_sm_minor, container, decl_resources, prov, outputs, outputs);
+                drop_tracker.BeginInst();
+                const bool is_term = (idx + 1u == blk.insts.size());
+                (void)EmitInstructionHlsl(os, *si.isa, res.stage, max_s, max_v, has_uav_u0, has_srv_t0,
+                                          default_tex_name, default_tex_kind, samp_name, false,
+                                          is_term, true, max_sm_minor, container, decl_resources, prov,
+                                          outputs, outputs, drop_tracker);
             }
             const auto* last = blk.insts.empty() ? nullptr : blk.insts.back().isa;
             if (blk.ends_with_program_end) {
@@ -1200,6 +1363,8 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     }
     os << "}\n";
 
+    res.dropped_instructions = drop_tracker.count;
+    res.first_drop_reason = std::move(drop_tracker.first_reason);
     res.source = os.str();
     return res;
 }

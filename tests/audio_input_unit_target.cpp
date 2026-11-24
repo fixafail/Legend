@@ -1,5 +1,6 @@
 #include "common/audio_engine.h"
 #include "common/logger.h"
+#include "common/telemetry.h"
 #include "shims/gameinput/gameinput_types.h"
 
 #include <windows.h>
@@ -164,10 +165,12 @@ int main() {
         return 1;
     }
 
-    // Zusaetzlicher IMA-ADPCM + XMA2-Codec-Pfad ueber chad + AudioEngine
+    // Zusaetzlicher IMA-ADPCM + XMA2-Silence-Workaround-Pfad ueber chad + AudioEngine
     const std::uint8_t adpcm_pkt[36]{0x00, 0x10, 0x05, 0x00, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC};
     const std::uint8_t xma2_pkt[256]{0x80, 0x40, 0x20, 0x10};
     xsx::audio::AudioSubmitEncodedBuffer(adpcm_pkt, sizeof(adpcm_pkt), 1u, 48000u, xsx::audio::AudioCodecFormat::ImaAdpcm);
+    xsx::audio::XsxAudioTelemetry adpcm_tel{};
+    xsx::audio::AudioGetTelemetry(&adpcm_tel);
     xsx::audio::AudioSubmitEncodedBuffer(xma2_pkt, sizeof(xma2_pkt), 2u, 48000u, xsx::audio::AudioCodecFormat::Xma2Packet);
 
     auto pDspConn = reinterpret_cast<HRESULT(WINAPI*)(void*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, void**)>(
@@ -193,10 +196,13 @@ int main() {
 
     xsx::audio::XsxAudioTelemetry audio_tel{};
     xsx::audio::AudioGetTelemetry(&audio_tel);
-    if (audio_tel.audio_frames_submitted == 0ULL || audio_tel.last_peak_amplitude <= 0.0f ||
+    if (audio_tel.audio_frames_submitted == 0ULL || adpcm_tel.last_peak_amplitude <= 0.0f ||
+        audio_tel.last_peak_amplitude != 0.0f ||
+        xsx::GlobalTelemetry().workaround_xma2_silence.load() == 0ULL ||
         (audio_tel.xaudio2_active == 0u && audio_tel.null_sink_active == 0u)) {
-        std::fprintf(stderr, "[FAIL] AudioEngine telemetry invalid (frames=%llu, xa2=%u, null=%u)\n",
-                     audio_tel.audio_frames_submitted, audio_tel.xaudio2_active, audio_tel.null_sink_active);
+        std::fprintf(stderr, "[FAIL] AudioEngine telemetry invalid (frames=%llu, adpcm_peak=%.4f, xma_peak=%.4f, xa2=%u, null=%u)\n",
+                     audio_tel.audio_frames_submitted, adpcm_tel.last_peak_amplitude, audio_tel.last_peak_amplitude,
+                     audio_tel.xaudio2_active, audio_tel.null_sink_active);
         return 1;
     }
 

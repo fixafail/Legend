@@ -13,17 +13,19 @@ namespace {
 
 inline constexpr std::uint32_t kCacheMagic = 0x314C4958u; // "XIL1" bzw. mit Praefix unten
 inline constexpr char kFileMagic[8] = {'X', 'S', 'X', 'D', 'X', 'I', 'L', '1'};
-inline constexpr std::uint32_t kSchemaVersion = 2u;
+inline constexpr std::uint32_t kSchemaVersion = 3u;
 
 #pragma pack(push, 1)
 struct CacheFileHeader {
     char magic[8];
     std::uint32_t schema_version;
     std::uint32_t payload_size;
+    std::uint32_t dropped_insts;
+    std::uint32_t decoded_insts;
     std::uint8_t payload_sha256[32];
 };
 #pragma pack(pop)
-static_assert(sizeof(CacheFileHeader) == 48, "CacheFileHeader must be 48 bytes");
+static_assert(sizeof(CacheFileHeader) == 56, "CacheFileHeader must be 56 bytes");
 
 inline std::uint32_t Rotr32(std::uint32_t x, std::uint32_t n) noexcept {
     return (x >> n) | (x << (32u - n));
@@ -134,13 +136,18 @@ std::string ShaderDiskCache::BuildKeyHex(const void* source_bytes,
     return Sha256ToHex(ComputeSha256(preimage.data(), preimage.size()));
 }
 
-bool ShaderDiskCache::Lookup(const std::string& key_hex, std::vector<std::uint8_t>& dxil_out) noexcept {
+bool ShaderDiskCache::Lookup(const std::string& key_hex,
+                             std::vector<std::uint8_t>& dxil_out,
+                             std::uint32_t* out_dropped_insts,
+                             std::uint32_t* out_decoded_insts) noexcept {
     std::filesystem::path dir;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = mem_cache_.find(key_hex);
         if (it != mem_cache_.end()) {
-            dxil_out = it->second;
+            dxil_out = it->second.dxil;
+            if (out_dropped_insts) *out_dropped_insts = it->second.dropped_insts;
+            if (out_decoded_insts) *out_decoded_insts = it->second.decoded_insts;
             mem_hits_.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -170,9 +177,11 @@ bool ShaderDiskCache::Lookup(const std::string& key_hex, std::vector<std::uint8_
                         const auto digest = ComputeSha256(payload, hdr.payload_size);
                         if (std::memcmp(digest.data(), hdr.payload_sha256, 32u) == 0) {
                             dxil_out.assign(payload, payload + hdr.payload_size);
+                            if (out_dropped_insts) *out_dropped_insts = hdr.dropped_insts;
+                            if (out_decoded_insts) *out_decoded_insts = hdr.decoded_insts;
                             {
                                 std::lock_guard<std::mutex> lock(mutex_);
-                                mem_cache_[key_hex] = dxil_out;
+                                mem_cache_[key_hex] = CachedEntry{dxil_out, hdr.dropped_insts, hdr.decoded_insts};
                             }
                             disk_hits_.fetch_add(1, std::memory_order_relaxed);
                             return true;
@@ -196,12 +205,15 @@ bool ShaderDiskCache::Lookup(const std::string& key_hex, std::vector<std::uint8_
     return false;
 }
 
-bool ShaderDiskCache::Store(const std::string& key_hex, const std::vector<std::uint8_t>& dxil) noexcept {
+bool ShaderDiskCache::Store(const std::string& key_hex,
+                            const std::vector<std::uint8_t>& dxil,
+                            std::uint32_t dropped_insts,
+                            std::uint32_t decoded_insts) noexcept {
     if (dxil.empty()) return false;
     std::filesystem::path dir;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        mem_cache_[key_hex] = dxil;
+        mem_cache_[key_hex] = CachedEntry{dxil, dropped_insts, decoded_insts};
         dir = cache_dir_;
     }
 
@@ -217,6 +229,8 @@ bool ShaderDiskCache::Store(const std::string& key_hex, const std::vector<std::u
     std::memcpy(hdr.magic, kFileMagic, sizeof(kFileMagic));
     hdr.schema_version = kSchemaVersion;
     hdr.payload_size = static_cast<std::uint32_t>(dxil.size());
+    hdr.dropped_insts = dropped_insts;
+    hdr.decoded_insts = decoded_insts;
     const auto digest = ComputeSha256(dxil.data(), dxil.size());
     std::memcpy(hdr.payload_sha256, digest.data(), 32u);
 

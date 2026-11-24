@@ -1,4 +1,5 @@
 #include "shims/d3d12_xs/d3d12_xs_wrappers.h"
+#include "shims/d3d12_xs/d3d12_xs_telemetry.h"
 #include "shims/d3d12_xs/d3d12_untile_compute.h"
 #include "shader/shader_corpus.h"
 #include "shader/shader_recompiler.h"
@@ -461,7 +462,9 @@ D3D12_RESOURCE_DESC SanitizeResourceDesc(const D3D12_RESOURCE_DESC& in) noexcept
         out.DepthOrArraySize = (std::min<std::uint16_t>)(2048u, (std::max<std::uint16_t>)(1u, out.DepthOrArraySize));
         if (out.MipLevels > 15u) out.MipLevels = 1u;
         const bool want_ds = (static_cast<std::uint32_t>(out.Flags) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u;
+        const DXGI_FORMAT orig_fmt = out.Format;
         out.Format = want_ds ? SanitizeDepthResourceFormat(out.Format, out.Flags) : SanitizeNonBufferFormat(out.Format);
+        RecordFormatSanitizeTelemetry(orig_fmt, out.Format);
         if (out.SampleDesc.Count == 0u) out.SampleDesc.Count = 1u;
         if (static_cast<std::uint32_t>(out.Layout) > static_cast<std::uint32_t>(D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)) {
             out.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -2431,22 +2434,28 @@ struct XboxCommandList {
     }
     static void WINAPI DrawInstanced(XboxCommandList* s, UINT vc, UINT ic, UINT sv, UINT si) {
         if (TraceOp(s, "DrawInstanced")) return;
-        if (EnsureOpen(s) && s->has_bound_pso && s->has_graphics_rs &&
-            s->bound_cbv_placed_base == 0ULL && !s->graphics_rs_is_fallback) {
+        const bool exec = EnsureOpen(s) && s->has_bound_pso && s->has_graphics_rs &&
+                          s->bound_cbv_placed_base == 0ULL && !s->graphics_rs_is_fallback;
+        RecordDrawTelemetry(exec);
+        if (exec) {
             s->native->DrawInstanced(vc, ic, sv, si);
         }
     }
     static void WINAPI DrawIndexedInstanced(XboxCommandList* s, UINT idx, UINT ic, UINT si, INT bv, UINT inst) {
         if (TraceOp(s, "DrawIndexedInstanced")) return;
-        if (EnsureOpen(s) && s->has_bound_pso && s->has_graphics_rs &&
-            s->bound_cbv_placed_base == 0ULL && !s->graphics_rs_is_fallback) {
+        const bool exec = EnsureOpen(s) && s->has_bound_pso && s->has_graphics_rs &&
+                          s->bound_cbv_placed_base == 0ULL && !s->graphics_rs_is_fallback;
+        RecordDrawTelemetry(exec);
+        if (exec) {
             s->native->DrawIndexedInstanced(idx, ic, si, bv, inst);
         }
     }
     static void WINAPI Dispatch(XboxCommandList* s, UINT x, UINT y, UINT z) {
         if (TraceOp(s, "Dispatch")) return;
-        if (EnsureOpen(s) && s->has_bound_pso && s->has_compute_rs &&
-            s->bound_cbv_placed_base == 0ULL && !s->compute_rs_is_fallback) {
+        const bool exec = EnsureOpen(s) && s->has_bound_pso && s->has_compute_rs &&
+                          s->bound_cbv_placed_base == 0ULL && !s->compute_rs_is_fallback;
+        RecordDispatchTelemetry(exec);
+        if (exec) {
             s->native->Dispatch(x, y, z);
         }
     }
@@ -2537,6 +2546,7 @@ struct XboxCommandList {
     static D3D12_PRIMITIVE_TOPOLOGY SanitizeTopology(D3D12_PRIMITIVE_TOPOLOGY t) noexcept {
         const auto v = static_cast<std::uint32_t>(t);
         if ((v >= 1u && v <= 5u) || (v >= 10u && v <= 13u) || (v >= 33u && v <= 64u)) return t;
+        RecordTopologyApproxTelemetry();
         constexpr std::uint32_t kXboxRectList = 0x11u;
         static std::atomic<std::uint32_t> warned{0};
         if (warned.fetch_add(1u, std::memory_order_relaxed) < 8u) {
@@ -3187,10 +3197,12 @@ struct XboxCommandList {
     static void WINAPI ExecuteIndirect(XboxCommandList* s, ID3D12CommandSignature* cs, UINT maxc, void* arg, UINT64 aoff, void* cnt, UINT64 coff) {
         if (TraceOp(s, "ExecuteIndirect")) return;
         auto* nat_arg = UnwrapResource(arg);
-        const bool valid_rs = (s->has_graphics_rs && !s->graphics_rs_is_fallback) ||
-                              (s->has_compute_rs && !s->compute_rs_is_fallback);
-        if (EnsureOpen(s) && s->has_bound_pso && valid_rs && s->bound_cbv_placed_base == 0ULL &&
-            cs && nat_arg && maxc > 0u) {
+        const bool valid_rs = s && ((s->has_graphics_rs && !s->graphics_rs_is_fallback) ||
+                                    (s->has_compute_rs && !s->compute_rs_is_fallback));
+        const bool exec = EnsureOpen(s) && s->has_bound_pso && valid_rs && s->bound_cbv_placed_base == 0ULL &&
+                          cs && nat_arg && maxc > 0u;
+        RecordIndirectTelemetry(exec);
+        if (exec) {
             s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, UnwrapResource(cnt), coff);
         }
     }
@@ -3449,7 +3461,9 @@ struct XboxCommandList {
         if (TraceOp(s, "DispatchMesh")) return;
         if (!s) return;
         if (s->owner) s->owner->mesh_dispatch_calls.fetch_add(1, std::memory_order_relaxed);
-        if (!s->owner || s->owner->mesh_tier < D3D12_MESH_SHADER_TIER_1 || !s->has_bound_pso) return;
+        const bool can_exec = s->owner && s->owner->mesh_tier >= D3D12_MESH_SHADER_TIER_1 && s->has_bound_pso;
+        RecordMeshDispatchTelemetry(can_exec);
+        if (!can_exec) return;
         ID3D12GraphicsCommandList6* cl6 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList6), reinterpret_cast<void**>(&cl6))) && cl6) {
             cl6->DispatchMesh(x, y, z);
@@ -3905,6 +3919,8 @@ struct XboxCommandQueue {
                                    const void* /*present_params*/) {
         if (!s || !s->owner) return E_INVALIDARG;
         s->owner->present_count.fetch_add(1, std::memory_order_relaxed);
+        xsx::RecordPresentFrameTick();
+        PollDeviceRemovedTelemetry(s->owner->native);
         SignalRegisteredFrameEvents();
 
         if (plane_count == 0u || !planes || planes[0].resource_count == 0u ||
@@ -4660,7 +4676,9 @@ bool RecompileStageBytecode(XboxDevice* d,
 HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
     if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
+    ScopedPsoTelemetry pso_tel;
     ID3D12PipelineState* nat = nullptr;
+    bool pso_failed = false;
     if (desc) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC translated = *desc;
         xsx::shader::RecompileResult rr_vs, rr_ps, rr_ds, rr_hs, rr_gs;
@@ -4669,6 +4687,8 @@ HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHI
         const bool ok_ds = RecompileStageBytecode(d, desc->DS, xsx::shader::ShaderStage::Domain, rr_ds, translated.DS, "CreateGraphicsPSO");
         const bool ok_hs = RecompileStageBytecode(d, desc->HS, xsx::shader::ShaderStage::Hull, rr_hs, translated.HS, "CreateGraphicsPSO");
         const bool ok_gs = RecompileStageBytecode(d, desc->GS, xsx::shader::ShaderStage::Geometry, rr_gs, translated.GS, "CreateGraphicsPSO");
+        const bool all_stages_ok = ok_vs && ok_ps && ok_ds && ok_hs && ok_gs;
+        if (!all_stages_ok) pso_failed = true;
 
         const bool xbox_rs = translated.pRootSignature && IsXboxGameRootSig(translated.pRootSignature);
         ID3D12RootSignature* owned_rs = nullptr;
@@ -4677,15 +4697,19 @@ HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHI
             owned_rs = EnsureDefaultRootSignature(d, rts);
             translated.pRootSignature = owned_rs;
         }
-        if (!xbox_rs && ok_vs && ok_ps && ok_ds && ok_hs && ok_gs) {
+        if (!xbox_rs && all_stages_ok) {
             const HRESULT hr = d->native->CreateGraphicsPipelineState(
                 &translated, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat));
             if (SUCCEEDED(hr) && nat) {
                 d->native_pso_count.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                pso_failed = true;
+                PollDeviceRemovedTelemetry(d->native);
             }
         }
         if (owned_rs) owned_rs->Release();
     }
+    pso_tel.Finish(nat != nullptr, pso_failed);
     auto* xpso = new XboxPipelineState();
     xpso->native = nat;
     const HRESULT qhr = XboxPipelineState::Qi(xpso, riid, ppv);
@@ -4696,11 +4720,14 @@ HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHI
 HRESULT WINAPI Dev_CreateComputePipelineState(XboxDevice* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
     if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
+    ScopedPsoTelemetry pso_tel;
     ID3D12PipelineState* nat = nullptr;
+    bool pso_failed = false;
     if (desc) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC translated = *desc;
         xsx::shader::RecompileResult rr_cs;
         const bool ok_cs = RecompileStageBytecode(d, desc->CS, xsx::shader::ShaderStage::Compute, rr_cs, translated.CS, "CreateComputePSO");
+        if (!ok_cs) pso_failed = true;
         const bool xbox_rs = translated.pRootSignature && IsXboxGameRootSig(translated.pRootSignature);
         ID3D12RootSignature* owned_rs = nullptr;
         if (!translated.pRootSignature) {
@@ -4712,10 +4739,14 @@ HRESULT WINAPI Dev_CreateComputePipelineState(XboxDevice* d, const D3D12_COMPUTE
                 &translated, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat));
             if (SUCCEEDED(hr) && nat) {
                 d->native_pso_count.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                pso_failed = true;
+                PollDeviceRemovedTelemetry(d->native);
             }
         }
         if (owned_rs) owned_rs->Release();
     }
+    pso_tel.Finish(nat != nullptr, pso_failed);
     auto* xpso = new XboxPipelineState();
     xpso->native = nat;
     const HRESULT qhr = XboxPipelineState::Qi(xpso, riid, ppv);
@@ -5110,6 +5141,7 @@ void UpgradeUnsupportedTextureFormat(ID3D12Device* nat_dev, D3D12_RESOURCE_DESC&
         (clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
         return;
     }
+    const DXGI_FORMAT before_fmt = clean.Format;
     if ((clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
         const DXGI_FORMAT rtv_fmt = ResolveCompatibleRtvFormat(clean.Format, clean.Format);
         D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{rtv_fmt, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
@@ -5128,6 +5160,7 @@ void UpgradeUnsupportedTextureFormat(ID3D12Device* nat_dev, D3D12_RESOURCE_DESC&
             clean.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         }
     }
+    RecordFormatSanitizeTelemetry(before_fmt, clean.Format);
 }
 
 void WINAPI Dev_CreateSRV(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, std::uint64_t dest) {
@@ -5167,10 +5200,14 @@ void WINAPI Dev_CreateSRV(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_
             }
         } else {
             UINT plane = 0u;
+            const DXGI_FORMAT req_null_fmt = clean.Format;
             DXGI_FORMAT fmt = clean.Format;
             if (fmt == DXGI_FORMAT_UNKNOWN || static_cast<UINT>(fmt) > 115u) fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
             clean.Format = ResolveCompatibleSrvFormat(fmt, fmt, &plane);
             if (clean.Format == DXGI_FORMAT_UNKNOWN) clean.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            if (req_null_fmt != DXGI_FORMAT_UNKNOWN) {
+                RecordFormatSanitizeTelemetry(req_null_fmt, clean.Format);
+            }
             std::memset(&clean.Buffer, 0, sizeof(clean.Buffer));
             if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) clean.Texture2D.MipLevels = 1u;
             else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
@@ -5310,6 +5347,9 @@ void WINAPI Dev_CreateSRV(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_
             else if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) plane = clean.Texture2DArray.PlaneSlice;
             clean.Format = ResolveCompatibleSrvFormat(rd.Format, desc ? desc->Format : rd.Format, &plane);
             if (clean.Format == DXGI_FORMAT_UNKNOWN) return;
+            if (desc && desc->Format != DXGI_FORMAT_UNKNOWN) {
+                RecordFormatSanitizeTelemetry(desc->Format, clean.Format);
+            }
 
             if (clean.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
                 clamp_mips(clean.Texture2D.MostDetailedMip, clean.Texture2D.MipLevels);
@@ -6245,6 +6285,8 @@ HRESULT WINAPI DevX_CreateDerivedPipelineStateX(XboxDevice* d,
         }
     }
 
+    ScopedPsoTelemetry pso_tel;
+    bool derived_failed = false;
     auto* out_pso = new XboxPipelineState();
     if (base_xpso && !base_xpso->cached_stream.empty()) {
         out_pso->cached_stream = base_xpso->cached_stream;
@@ -6295,6 +6337,9 @@ HRESULT WINAPI DevX_CreateDerivedPipelineStateX(XboxDevice* d,
                                                         reinterpret_cast<void**>(&out_pso->native))) &&
                     out_pso->native) {
                     d->native_pso_count.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    derived_failed = true;
+                    PollDeviceRemovedTelemetry(d->native);
                 }
                 dev4->Release();
             }
@@ -6302,6 +6347,7 @@ HRESULT WINAPI DevX_CreateDerivedPipelineStateX(XboxDevice* d,
     } else {
         d->shaderless_pso_count.fetch_add(1, std::memory_order_relaxed);
     }
+    pso_tel.Finish(out_pso->native != nullptr, derived_failed);
 
     const HRESULT hr = XboxPipelineState::Qi(out_pso, *riid, ppv);
     XboxPipelineState::Release(out_pso);
@@ -6338,6 +6384,7 @@ HRESULT WINAPI DevX_ScheduleFrameEventX(XboxDevice* /*d*/,
 
 HRESULT WINAPI DevX_WaitFrameEventX(XboxDevice* d, UINT /*type*/, UINT /*timeout_ms*/, void* desc_out, UINT /*flags*/, std::uint64_t* token_out) {
     SignalRegisteredFrameEvents();
+    xsx::MaybeTick1Hz();
     const std::uint64_t tok = d->wait_frame_token.fetch_add(1, std::memory_order_relaxed);
     if (desc_out) std::memset(desc_out, 0, 16);
     if (token_out) *token_out = tok;
@@ -6363,6 +6410,8 @@ HRESULT WINAPI DevX_QueryFrameStatisticsX(XboxDevice* d, std::uint64_t token, UI
 HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** ppv) {
     if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
+    ScopedPsoTelemetry pso_tel;
+    bool stream_pso_failed = false;
     ID3D12PipelineState* nat = nullptr;
     std::vector<std::uint8_t> final_stream;
     std::shared_ptr<std::vector<std::vector<std::uint8_t>>> final_stage_dxil;
@@ -6440,13 +6489,17 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
                     if (i >= rtf->NumRenderTargets || rtf->RTFormats[i] == DXGI_FORMAT_UNKNOWN) {
                         rtf->RTFormats[i] = DXGI_FORMAT_UNKNOWN;
                     } else {
+                        const DXGI_FORMAT orig_rt = rtf->RTFormats[i];
                         rtf->RTFormats[i] = SanitizeNonBufferFormat(rtf->RTFormats[i]);
+                        RecordFormatSanitizeTelemetry(orig_rt, rtf->RTFormats[i]);
                     }
                 }
             } else if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
                 auto* dsf = reinterpret_cast<DXGI_FORMAT*>(payload);
                 if (*dsf != DXGI_FORMAT_UNKNOWN) {
+                    const DXGI_FORMAT orig_ds = *dsf;
                     *dsf = ResolveCompatibleDsvFormat(SanitizeDepthResourceFormat(*dsf, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+                    RecordFormatSanitizeTelemetry(orig_ds, *dsf);
                 }
             }
 
@@ -6482,6 +6535,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
                     D3D12_SHADER_BYTECODE dummy_bc{};
                     if (!RecompileStageBytecode(d, *bc, stage, rr, dummy_bc, "CreatePipelineStateStream")) {
                         stream_valid = false;
+                        stream_pso_failed = true;
                     } else {
                         if (stream_rts0.empty() && !rr.embedded_rts0.empty()) {
                             stream_rts0 = std::move(rr.embedded_rts0);
@@ -6579,6 +6633,8 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
             if (SUCCEEDED(hr) && nat) {
                 d->native_pso_count.fetch_add(1, std::memory_order_relaxed);
             } else {
+                stream_pso_failed = true;
+                PollDeviceRemovedTelemetry(d->native);
                 char msg[160]{};
                 std::snprintf(msg, sizeof(msg),
                               "Dev2_CreatePipelineState failed hr=0x%08lX removed_reason=0x%08lX, falling back to dummy PSO",
@@ -6596,6 +6652,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
         }
         if (owned_rs) owned_rs->Release();
     }
+    pso_tel.Finish(nat != nullptr, stream_pso_failed);
 
     auto* xpso = new XboxPipelineState();
     xpso->native = nat;

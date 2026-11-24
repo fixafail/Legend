@@ -1,4 +1,5 @@
 #include "common/logger.h"
+#include "common/telemetry.h"
 #include "shader/dxbc_container.h"
 #include "shader/dxc_compiler.h"
 #include "shader/hlsl_emitter.h"
@@ -1153,6 +1154,70 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     return true;
 }
 
+bool TestPkt15StrictDropValidationAndCache(const std::filesystem::path& bin_dir) {
+    const auto tmp_cache = bin_dir / "pkt15_strict_cache_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_cache, ec);
+
+    // 1. Unbekanntes Encoding/Opcode (0xFFFFFFFFu) + gueltiger Store + s_endpgm
+    const auto unk_blob = BuildSyntheticAcccDxbc(
+        ShaderStage::Compute, {}, {},
+        {0xFFFFFFFFu, EncVop1(0x01u, 0u, 130u), EncMubuf0(28u, 0u, false), EncMubuf1(0u, 0u, 0u), EncSopp(0x01u, 0)});
+
+    ShaderRecompiler rec;
+    rec.Initialize(tmp_cache, 6u);
+
+    // Laufzeitmodus (strict=false): zaehlt dropped_inst_count == 1, kompiliert und legt Schema-v3-.dxilc an
+    const auto rr_rt = rec.Recompile(unk_blob.data(), unk_blob.size(), ShaderStage::Compute);
+    if (!rr_rt.success || rr_rt.dropped_inst_count != 1u) {
+        std::fprintf(stderr, "[FAIL] PKT-15 runtime drop counter mismatch: ok=%d dropped=%u\n",
+                     rr_rt.success ? 1 : 0, rr_rt.dropped_inst_count);
+        std::filesystem::remove_all(tmp_cache, ec);
+        return false;
+    }
+
+    // Disk-Cache-Reload muss dropped_inst_count == 1 bewahren und im Strict-Modus hart fehlschlagen
+    ShaderRecompiler rec_warm;
+    rec_warm.Initialize(tmp_cache, 6u);
+    rec_warm.SetStrictValidation(true);
+    const auto rr_strict_cached = rec_warm.Recompile(unk_blob.data(), unk_blob.size(), ShaderStage::Compute);
+    if (rr_strict_cached.success || rr_strict_cached.dropped_inst_count != 1u) {
+        std::fprintf(stderr, "[FAIL] PKT-15 strict validation did not reject cached shader with dropped_insts=%u\n",
+                     rr_strict_cached.dropped_inst_count);
+        std::filesystem::remove_all(tmp_cache, ec);
+        return false;
+    }
+
+    // 2. Kaltkompilierung im Strict-Modus bei SGPR ausserhalb [0, max_s=112) (s120) -> harter Fehler
+    const auto oob_sgpr_blob = BuildSyntheticAcccDxbc(
+        ShaderStage::Compute, {}, {},
+        {EncSopk(0x00u, 120u, 42), EncSopp(0x01u, 0)});
+    ShaderRecompiler rec_strict;
+    rec_strict.Initialize({}, 6u);
+    rec_strict.SetStrictValidation(true);
+    const auto rr_oob = rec_strict.Recompile(oob_sgpr_blob.data(), oob_sgpr_blob.size(), ShaderStage::Compute);
+    std::filesystem::remove_all(tmp_cache, ec);
+    if (rr_oob.success || rr_oob.dropped_inst_count == 0u) {
+        std::fprintf(stderr, "[FAIL] PKT-15 strict validation did not reject out-of-range SGPR (ok=%d dropped=%u)\n",
+                     rr_oob.success ? 1 : 0, rr_oob.dropped_inst_count);
+        return false;
+    }
+
+    // 3. Sauberer Shader im Strict-Modus -> success == true, dropped_inst_count == 0
+    const auto clean_blob = BuildSyntheticAcccDxbc(
+        ShaderStage::Compute, {}, {},
+        {EncVop1(0x01u, 1u, 135u), EncMubuf0(28u, 0u, false), EncMubuf1(1u, 0u, 0u), EncSopp(0x01u, 0)});
+    const auto rr_clean = rec_strict.Recompile(clean_blob.data(), clean_blob.size(), ShaderStage::Compute);
+    if (!rr_clean.success || rr_clean.dropped_inst_count != 0u) {
+        std::fprintf(stderr, "[FAIL] PKT-15 strict validation rejected clean shader (ok=%d dropped=%u diag=%s)\n",
+                     rr_clean.success ? 1 : 0, rr_clean.dropped_inst_count, rr_clean.diagnostic.c_str());
+        return false;
+    }
+
+    std::printf("[PASS] PKT-15 Strict shader validation (unknown opcode + OOB SGPR rejected, cache v3 drop count preserved)\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1167,5 +1232,6 @@ int main() {
     ok &= TestPkt11Rdna2Extensions();
     ok &= TestPkt13CorpusAndXboxPsoSlots(bin_dir);
     ok &= TestPkt14ScarlettRootAbiAndGfx10Descriptors(bin_dir);
+    ok &= TestPkt15StrictDropValidationAndCache(bin_dir);
     return ok ? 0 : 1;
 }

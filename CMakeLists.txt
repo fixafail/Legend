@@ -16,6 +16,7 @@ endif()
 
 add_library(xsx_core SHARED
     src/common/logger.cpp
+    src/common/telemetry.cpp
     src/common/pe_inspect.cpp
     src/common/audio_engine.cpp
     src/common/vfs_sandbox.cpp
@@ -95,6 +96,7 @@ target_link_libraries(shim_xmem PRIVATE onecore)
 
 add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_xs_shim.cpp
+    src/shims/d3d12_xs/d3d12_xs_telemetry.cpp
     src/shims/d3d12_xs/d3d12_xs_wrappers.cpp
     src/shims/d3d12_xs/d3d12_untile_compute.cpp
 )

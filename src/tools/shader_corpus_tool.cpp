@@ -14,6 +14,7 @@ int main(int argc, char** argv) {
     std::filesystem::path cache_dir;
     std::filesystem::path out_report_path;
     bool enable_recompile = true;
+    bool strict_mode = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -27,9 +28,11 @@ int main(int argc, char** argv) {
             out_report_path = argv[++i];
         } else if (arg == "--no-recompile") {
             enable_recompile = false;
+        } else if (arg == "--strict") {
+            strict_mode = true;
         } else if (arg == "--help" || arg == "-h") {
             std::printf("Usage: xsx_shader_corpus_tool [--corpus-dir <dir>] [--scan-pe <pe>] "
-                        "[--cache-dir <dir>] [--no-recompile] [--out <file>]\n");
+                        "[--cache-dir <dir>] [--no-recompile] [--strict] [--out <file>]\n");
             return 0;
         }
     }
@@ -41,6 +44,9 @@ int main(int argc, char** argv) {
     xsx::shader::ShaderRecompiler recompiler;
     if (enable_recompile) {
         recompiler.Initialize(cache_dir, 6u);
+        if (strict_mode) {
+            recompiler.SetStrictValidation(true);
+        }
     }
     xsx::shader::ShaderRecompiler* rec_ptr = enable_recompile ? &recompiler : nullptr;
 

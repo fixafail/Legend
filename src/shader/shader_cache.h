@@ -35,15 +35,27 @@ public:
                                    std::uint8_t stage,
                                    std::uint32_t sm_minor) noexcept;
 
-    bool Lookup(const std::string& key_hex, std::vector<std::uint8_t>& dxil_out) noexcept;
-    bool Store(const std::string& key_hex, const std::vector<std::uint8_t>& dxil) noexcept;
+    bool Lookup(const std::string& key_hex,
+                std::vector<std::uint8_t>& dxil_out,
+                std::uint32_t* out_dropped_insts = nullptr,
+                std::uint32_t* out_decoded_insts = nullptr) noexcept;
+    bool Store(const std::string& key_hex,
+               const std::vector<std::uint8_t>& dxil,
+               std::uint32_t dropped_insts = 0u,
+               std::uint32_t decoded_insts = 0u) noexcept;
     void ClearMemoryCache() noexcept;
     ShaderCacheStats GetStats() const noexcept;
 
 private:
+    struct CachedEntry {
+        std::vector<std::uint8_t> dxil;
+        std::uint32_t dropped_insts = 0u;
+        std::uint32_t decoded_insts = 0u;
+    };
+
     mutable std::mutex mutex_;
     std::filesystem::path cache_dir_;
-    std::unordered_map<std::string, std::vector<std::uint8_t>> mem_cache_;
+    std::unordered_map<std::string, CachedEntry> mem_cache_;
     std::atomic<std::uint64_t> mem_hits_{0};
     std::atomic<std::uint64_t> disk_hits_{0};
     std::atomic<std::uint64_t> misses_{0};

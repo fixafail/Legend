@@ -1,5 +1,6 @@
 #include "loader/live_runner.h"
 #include "common/logger.h"
+#include "common/telemetry.h"
 
 #include <windows.h>
 #include <dbghelp.h>
@@ -64,7 +65,8 @@ void UpsertEnvEntry(std::vector<std::wstring>& entries,
 
 std::vector<wchar_t> BuildChildEnvironment(const std::filesystem::path& bin_dir,
                                            const std::filesystem::path& exe_dir,
-                                           const std::filesystem::path& log_file) {
+                                           const std::filesystem::path& log_file,
+                                           const std::wstring& telemetry_shm_name) {
     LPWCH raw_env = GetEnvironmentStringsW();
     std::vector<std::wstring> entries;
     bool path_found = false;
@@ -91,6 +93,9 @@ std::vector<wchar_t> BuildChildEnvironment(const std::filesystem::path& bin_dir,
 
     if (!log_file.empty()) {
         UpsertEnvEntry(entries, L"XSX_LOG_FILE", log_file.wstring());
+    }
+    if (!telemetry_shm_name.empty()) {
+        UpsertEnvEntry(entries, L"XSX_TELEMETRY_SHM", telemetry_shm_name);
     }
     // Ohne diese Variable aktiviert DEBUG_ONLY_THIS_PROCESS den NT-Debug-Heap (0xBAADF00D-Fuellmuster).
     UpsertEnvEntry(entries, L"_NO_DEBUG_HEAP", L"1");
@@ -559,7 +564,13 @@ int RunControlled(const std::filesystem::path& exe_path,
 
     const auto bin_dir = GetLauncherBinDir();
     const auto exe_dir = exe_path.parent_path();
-    auto env_block = BuildChildEnvironment(bin_dir, exe_dir, log_file);
+    static std::atomic<std::uint32_t> shm_seq{0};
+    const std::wstring shm_name = L"Local\\XsxTelemetry_" + std::to_wstring(GetCurrentProcessId()) +
+                                  L"_" + std::to_wstring(shm_seq.fetch_add(1u, std::memory_order_relaxed));
+    xsx::TelemetrySharedBlock* shm_telemetry = nullptr;
+    void* shm_handle = xsx::CreateTelemetrySharedMemory(shm_name, &shm_telemetry);
+
+    auto env_block = BuildChildEnvironment(bin_dir, exe_dir, log_file, shm_telemetry ? shm_name : std::wstring{});
     const std::wstring app_path = exe_path.wstring();
     const std::wstring work_dir = exe_dir.wstring();
 
@@ -586,6 +597,7 @@ int RunControlled(const std::filesystem::path& exe_path,
         char msg[128]{};
         std::snprintf(msg, sizeof(msg), "CreateProcessW failed err=%lu", GetLastError());
         XSX_LOG_ERROR("LIVE", msg);
+        xsx::CloseTelemetrySharedMemory(shm_handle, shm_telemetry);
         return 2;
     }
 
@@ -705,6 +717,9 @@ int RunControlled(const std::filesystem::path& exe_path,
                             }
                             XSX_LOG_INFO("CHILD_DBG", s);
                             if (s.find("Removing Device") != std::string::npos) {
+                                if (shm_telemetry) {
+                                    shm_telemetry->device_removed_count.fetch_add(1u, std::memory_order_relaxed);
+                                }
                                 DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods, "D3D12 Removing Device");
                             }
                         }
@@ -897,6 +912,9 @@ int RunControlled(const std::filesystem::path& exe_path,
                                 ctx.Rip = static_cast<DWORD64>(resume_rip);
                                 if (SetThreadContext(th, &ctx)) {
                                     ++soft_assert_skips;
+                                    if (shm_telemetry) {
+                                        shm_telemetry->workaround_soft_assert_skip.fetch_add(1u, std::memory_order_relaxed);
+                                    }
                                     if (++soft_assert_hits[addr] == 1u) {
                                         XSX_LOG_WARN("LIVE", "Skipped RAGE soft assert (int 3) at " +
                                                                  FormatRemoteAddress(mods, addr));
@@ -959,6 +977,9 @@ int RunControlled(const std::filesystem::path& exe_path,
         ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, cont_status);
     }
 
+    const double total_elapsed_s = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - start_time).count();
+
     if (timed_out) {
         exit_code = 124;
     }
@@ -966,6 +987,11 @@ int RunControlled(const std::filesystem::path& exe_path,
     WaitForSingleObject(pi.hProcess, 2000);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+
+    if (shm_telemetry) {
+        xsx::LogTelemetrySummaryOnce(timed_out ? "TIMEOUT_EXIT" : "PROCESS_EXIT", shm_telemetry, total_elapsed_s);
+    }
+    xsx::CloseTelemetrySharedMemory(shm_handle, shm_telemetry);
 
     char msg[96]{};
     std::snprintf(msg, sizeof(msg), "Controlled process finished with exit_code=%d", exit_code);

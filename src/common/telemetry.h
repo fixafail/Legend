@@ -1,0 +1,115 @@
+#pragma once
+
+#include "common/logger.h"
+
+#include <atomic>
+#include <cstdint>
+#include <string>
+
+namespace xsx {
+
+inline constexpr std::uint32_t kTelemetryMagic = 0x58535854u; // "XSXT"
+inline constexpr std::uint32_t kTelemetryVersion = 1u;
+inline constexpr std::size_t kFrameTimeRingCapacity = 4096u;
+
+#pragma warning(push)
+#pragma warning(disable : 4324)
+struct alignas(64) TelemetrySharedBlock {
+    std::uint32_t magic = kTelemetryMagic;
+    std::uint32_t version = kTelemetryVersion;
+    std::atomic<std::int64_t> start_qpc{0};
+    std::atomic<std::int64_t> qpc_freq{0};
+    std::atomic<std::int64_t> last_1hz_qpc{0};
+    std::atomic<std::int64_t> last_present_qpc{0};
+
+    // Frame-Timing um PresentX
+    std::atomic<std::uint64_t> present_frames{0};
+    std::atomic<std::uint64_t> frame_intervals{0};
+    std::atomic<std::uint64_t> frame_time_ns_total{0};
+    std::atomic<std::uint64_t> frame_ring_write{0};
+    std::atomic<std::uint64_t> frame_ring_ns[kFrameTimeRingCapacity]{};
+
+    // Draws / Dispatches / Indirect / Mesh
+    std::atomic<std::uint64_t> draws_executed{0};
+    std::atomic<std::uint64_t> draws_skipped{0};
+    std::atomic<std::uint64_t> dispatches_executed{0};
+    std::atomic<std::uint64_t> dispatches_skipped{0};
+    std::atomic<std::uint64_t> indirect_executed{0};
+    std::atomic<std::uint64_t> indirect_skipped{0};
+    std::atomic<std::uint64_t> mesh_dispatches_executed{0};
+    std::atomic<std::uint64_t> mesh_dispatches_skipped{0};
+
+    // PSOs & Shader-Pipeline
+    std::atomic<std::uint64_t> psos_native{0};
+    std::atomic<std::uint64_t> psos_dummy{0};
+    std::atomic<std::uint64_t> psos_failed{0};
+    std::atomic<std::uint64_t> pso_create_calls{0};
+    std::atomic<std::uint64_t> pso_create_ns_total{0};
+
+    std::atomic<std::uint64_t> shaders_compiled{0};
+    std::atomic<std::uint64_t> shaders_cache_hits{0};
+    std::atomic<std::uint64_t> shaders_failed{0};
+    std::atomic<std::uint64_t> shader_compile_ns_total{0};
+    std::atomic<std::uint64_t> dropped_instructions_total{0};
+    std::atomic<std::uint64_t> shaders_with_dropped_insts{0};
+
+    // VEH-Treffer je Instruktionstyp
+    std::atomic<std::uint64_t> veh_monitorx{0};
+    std::atomic<std::uint64_t> veh_mwaitx{0};
+    std::atomic<std::uint64_t> veh_clzero{0};
+    std::atomic<std::uint64_t> veh_clwb{0};
+
+    // Workaround-Zaehler (jeder mit festem Abbaupfad)
+    std::atomic<std::uint64_t> workaround_draw_skip{0};
+    std::atomic<std::uint64_t> workaround_dummy_pso{0};
+    std::atomic<std::uint64_t> workaround_soft_assert_skip{0};
+    std::atomic<std::uint64_t> workaround_format_sanitize{0};
+    std::atomic<std::uint64_t> workaround_topology_approx{0};
+    std::atomic<std::uint64_t> workaround_xma2_silence{0};
+
+    // Device-Removed / TDR
+    std::atomic<std::uint64_t> device_removed_count{0};
+    std::atomic<std::uint32_t> last_device_removed_hr{0};
+    std::atomic<std::uint32_t> summary_logged{0};
+};
+#pragma warning(pop)
+
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free, "64-bit atomics must be lock-free for shared memory");
+
+struct FrameTimeStatsMs {
+    double avg_ms = 0.0;
+    double p99_ms = 0.0;
+    std::uint64_t sample_count = 0;
+};
+
+XSX_CORE_API TelemetrySharedBlock& GlobalTelemetry() noexcept;
+XSX_CORE_API void ResetGlobalTelemetry() noexcept;
+
+// Erzeugt benannten Shared-Memory-Block (fuer xsx_launcher -> Kindprozess ueber XSX_TELEMETRY_SHM).
+XSX_CORE_API void* CreateTelemetrySharedMemory(const std::wstring& mapping_name,
+                                               TelemetrySharedBlock** out_view) noexcept;
+XSX_CORE_API void CloseTelemetrySharedMemory(void* mapping_handle,
+                                             TelemetrySharedBlock* view) noexcept;
+
+XSX_CORE_API std::int64_t QueryQpcNow() noexcept;
+XSX_CORE_API std::uint64_t QpcDeltaToNs(std::int64_t delta_ticks) noexcept;
+
+// Erfasst einen PresentX-Frame-Zeitpunkt und prueft das 1-Hz-Intervall.
+XSX_CORE_API void RecordPresentFrameTick() noexcept;
+
+// Prueft kostenguenstig, ob >= 1 Sekunde vergangen ist, und gibt ggf. eine [TELEM 1Hz]-Zeile aus.
+XSX_CORE_API void MaybeTick1Hz() noexcept;
+
+XSX_CORE_API FrameTimeStatsMs ComputeFrameTimeStats(const TelemetrySharedBlock& blk,
+                                                    std::uint64_t since_ring_index = 0,
+                                                    bool use_lifetime_avg = true) noexcept;
+
+XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& blk,
+                                                const char* reason_tag = "RUN_END",
+                                                double override_elapsed_s = -1.0);
+
+XSX_CORE_API void LogTelemetrySummaryOnce(const char* reason_tag = "RUN_END",
+                                          const TelemetrySharedBlock* opt_blk = nullptr,
+                                          double override_elapsed_s = -1.0) noexcept;
+
+} // namespace xsx

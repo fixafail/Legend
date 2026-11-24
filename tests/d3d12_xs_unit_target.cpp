@@ -1,3 +1,4 @@
+#include "common/telemetry.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 #include "shims/xg_xs/xg_types.h"
 
@@ -1009,6 +1010,49 @@ int main() {
             return 1;
         }
         std::printf("[PASS] PKT-14 Placed Xbox DescriptorHeap raw gfx10 T# materialization verified\n");
+    }
+
+    // 11. PKT-15: Prozessweite Telemetrie-Zaehler (PresentX Frame-Timing, PSOs, Draws/Workarounds & Summary-Tabelle)
+    {
+        void* p15_alloc = nullptr;
+        void* p15_cl = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &p15_alloc);
+        xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC cld15{0u, 0u};
+        Slot<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
+            dev, &cld15, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &p15_cl);
+        Slot<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(p15_cl, 0x458)(p15_cl, p15_alloc, nullptr, 0u);
+        // Topologie 0x11 (RECTLIST) + DrawInstanced ohne PSO -> zaehlt topo_approx & draws_skipped
+        Slot<void(WINAPI*)(void*, D3D12_PRIMITIVE_TOPOLOGY)>(p15_cl, 0xA0)(
+            p15_cl, static_cast<D3D12_PRIMITIVE_TOPOLOGY>(0x11u));
+        Slot<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(p15_cl, 0x60)(p15_cl, 3u, 1u, 0u, 0u);
+        Slot<HRESULT(WINAPI*)(void*)>(p15_cl, 0x48)(p15_cl);
+        Slot<ULONG(WINAPI*)(void*)>(p15_cl, 0x10)(p15_cl);
+        Slot<ULONG(WINAPI*)(void*)>(p15_alloc, 0x10)(p15_alloc);
+
+        // Zweiter PresentX-Tick fuer echtes Intervall (avg/p99 > 0)
+        Sleep(2u);
+        xsx::RecordPresentFrameTick();
+
+        const auto& gt = xsx::GlobalTelemetry();
+        const auto ft = xsx::ComputeFrameTimeStats(gt, 0u, true);
+        const std::string summary = xsx::FormatTelemetrySummary(gt, "UNIT_TEST");
+        if (!Check(gt.present_frames.load() >= 2u && ft.sample_count >= 1u && ft.avg_ms > 0.0 && ft.p99_ms > 0.0 &&
+                       gt.draws_skipped.load() >= 1u && gt.workaround_draw_skip.load() >= 1u &&
+                       gt.workaround_topology_approx.load() >= 1u && gt.workaround_format_sanitize.load() >= 1u &&
+                       gt.psos_dummy.load() >= 1u && gt.device_removed_count.load() == 0u &&
+                       summary.find("Draws per Frame") != std::string::npos &&
+                       summary.find("Workaround Counters") != std::string::npos,
+                   "PKT-15 GlobalTelemetry counters or summary table validation failed")) {
+            Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        std::printf("[PASS] PKT-15 Telemetry counters (frames=%llu, avg=%.2fms, p99=%.2fms, draws_skip=%llu, dummy_pso=%llu) verified\n",
+                    static_cast<unsigned long long>(gt.present_frames.load()),
+                    ft.avg_ms, ft.p99_ms,
+                    static_cast<unsigned long long>(gt.draws_skipped.load()),
+                    static_cast<unsigned long long>(gt.psos_dummy.load()));
     }
 
     Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);

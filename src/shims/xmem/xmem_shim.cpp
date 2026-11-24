@@ -1,4 +1,5 @@
 #include "common/logger.h"
+#include "common/telemetry.h"
 #include "common/vfs_sandbox.h"
 #include "shims/xmem/xmem_manager.h"
 
@@ -85,15 +86,21 @@ LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
     if (ip[p67] == 0x0Fu && ip[p67 + 1u] == 0x01u) {
         const unsigned char sub = ip[p67 + 2u];
         if (sub == 0xFAu) { // MONITORX
+            const auto n = xsx::GlobalTelemetry().veh_monitorx.fetch_add(1u, std::memory_order_relaxed);
+            if ((n & 0xFFFu) == 0u) xsx::MaybeTick1Hz();
             ctx->Rip += static_cast<DWORD64>(p67 + 3u);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if (sub == 0xFBu) { // MWAITX
+            const auto n = xsx::GlobalTelemetry().veh_mwaitx.fetch_add(1u, std::memory_order_relaxed);
+            if ((n & 0xFFFu) == 0u) xsx::MaybeTick1Hz();
             YieldProcessor();
             ctx->Rip += static_cast<DWORD64>(p67 + 3u);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if (sub == 0xFCu) { // CLZERO
+            const auto n = xsx::GlobalTelemetry().veh_clzero.fetch_add(1u, std::memory_order_relaxed);
+            if ((n & 0xFFFu) == 0u) xsx::MaybeTick1Hz();
             const DWORD64 base_addr = p67 ? (ctx->Rax & 0xFFFFFFFFULL) : ctx->Rax;
             void* line = reinterpret_cast<void*>(base_addr & ~static_cast<DWORD64>(63u));
             std::memset(line, 0, 64u);
@@ -103,6 +110,8 @@ LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
     }
     const std::size_t clwb_len = DecodeClwbLength(ip);
     if (clwb_len > 0u) {
+        const auto n = xsx::GlobalTelemetry().veh_clwb.fetch_add(1u, std::memory_order_relaxed);
+        if ((n & 0xFFFu) == 0u) xsx::MaybeTick1Hz();
         MemoryBarrier();
         ctx->Rip += static_cast<DWORD64>(clwb_len);
         return EXCEPTION_CONTINUE_EXECUTION;

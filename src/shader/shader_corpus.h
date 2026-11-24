@@ -54,6 +54,8 @@ struct ShaderCorpusReport {
     std::uint64_t encoding_counts[18]{};
     std::uint64_t total_rdna2_insts = 0;
     std::uint64_t unknown_rdna2_insts = 0;
+    std::uint64_t dropped_instructions_total = 0;
+    std::uint32_t shaders_with_dropped_insts = 0;
     std::uint32_t recompile_attempted = 0;
     std::uint32_t recompile_succeeded = 0;
     std::uint32_t recompile_failed = 0;

@@ -241,6 +241,10 @@ void AnalyzeSingleBlob(const void* data,
         ++inout_report.recompile_attempted;
         const ShaderStage target_stage = (eff_stage != ShaderStage::Unknown) ? eff_stage : ShaderStage::Compute;
         const auto rr = opt_recompiler->Recompile(data, size, target_stage);
+        if (rr.dropped_inst_count > 0u) {
+            inout_report.dropped_instructions_total += rr.dropped_inst_count;
+            ++inout_report.shaders_with_dropped_insts;
+        }
         if (rr.success && !rr.dxil_bytecode.empty()) {
             ++inout_report.recompile_succeeded;
         } else {
@@ -410,6 +414,8 @@ std::string FormatCorpusReport(const ShaderCorpusReport& r) noexcept {
         os << "  Attempted: " << r.recompile_attempted
            << " | Succeeded: " << r.recompile_succeeded
            << " | Failed: " << r.recompile_failed << "\n";
+        os << "  Dropped instructions: " << r.dropped_instructions_total
+           << " across " << r.shaders_with_dropped_insts << " shader(s)\n";
     }
     if (!r.failure_samples.empty()) {
         os << "\n-- Diagnostic Failure Samples --\n";

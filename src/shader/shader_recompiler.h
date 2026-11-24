@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace xsx::shader {
@@ -20,6 +22,7 @@ struct RecompileResult {
     ContainerKind source_kind = ContainerKind::Unknown;
     ShaderStage stage = ShaderStage::Unknown;
     std::uint32_t decoded_inst_count = 0;
+    std::uint32_t dropped_inst_count = 0;
     std::vector<std::uint8_t> dxil_bytecode;
     std::vector<std::uint8_t> embedded_rts0;
     std::string hlsl_source;
@@ -33,11 +36,15 @@ struct RecompilerTelemetry {
     std::uint64_t dxc_compiles = 0;
     std::uint64_t passthroughs = 0;
     std::uint64_t failures = 0;
+    std::uint64_t dropped_instructions = 0;
+    std::uint64_t shaders_with_dropped_insts = 0;
 };
 
 class ShaderRecompiler {
 public:
     void Initialize(const std::filesystem::path& cache_dir, std::uint32_t max_sm_minor = 6u) noexcept;
+    void SetStrictValidation(bool strict) noexcept { strict_validation_.store(strict, std::memory_order_relaxed); }
+    bool IsStrictValidation() const noexcept { return strict_validation_.load(std::memory_order_relaxed); }
 
     RecompileResult Recompile(const void* bytecode,
                               std::size_t bytecode_size,
@@ -48,12 +55,19 @@ public:
     RecompilerTelemetry GetTelemetry() const noexcept;
 
 private:
+    void RecordUniqueDropTelemetry(const std::string& key_hex, std::uint32_t dropped_insts, const std::string& detail) noexcept;
+
     ShaderDiskCache cache_;
     std::uint32_t max_sm_minor_ = 6u;
+    std::atomic<bool> strict_validation_{false};
     std::atomic<std::uint64_t> total_requests_{0};
     std::atomic<std::uint64_t> dxc_compiles_{0};
     std::atomic<std::uint64_t> passthroughs_{0};
     std::atomic<std::uint64_t> failures_{0};
+    std::atomic<std::uint64_t> dropped_instructions_{0};
+    std::atomic<std::uint64_t> shaders_with_dropped_insts_{0};
+    mutable std::mutex counted_keys_mutex_;
+    std::unordered_set<std::string> counted_keys_;
 };
 
 } // namespace xsx::shader
