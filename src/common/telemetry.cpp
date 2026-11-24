@@ -384,6 +384,15 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
                   static_cast<unsigned long long>(b.workaround_topology_approx.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(b.workaround_xma2_silence.load(std::memory_order_relaxed)));
     os << buf;
+    std::snprintf(buf, sizeof(buf),
+                  "  %-42s | cached=%llu mips_detiled=%llu hits=%llu gpu_auth=%llu sfs_clamp=%llu\n",
+                  "UMA Texture Cache (PKT-21)",
+                  static_cast<unsigned long long>(b.uma_textures_cached.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(b.uma_mips_detiled.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(b.uma_cache_hits.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(b.uma_gpu_auth_binds.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(b.uma_sfs_clamped_views.load(std::memory_order_relaxed)));
+    os << buf;
     std::snprintf(buf, sizeof(buf), "  %-42s | %llu (last_hr=0x%08X)\n",
                   "Device-Removed / TDR",
                   static_cast<unsigned long long>(b.device_removed_count.load(std::memory_order_relaxed)),

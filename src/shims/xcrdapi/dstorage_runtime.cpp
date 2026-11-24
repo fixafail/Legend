@@ -52,6 +52,7 @@ bool GuidEqual(const GUID& a, const GUID& b) noexcept {
 }
 
 using XMemWritePhysicalPagesFn = BOOL(WINAPI*)(const std::uintptr_t*, std::uint16_t, const void*, std::size_t);
+using XMemNotifyUmaWriteFn = void(WINAPI*)(const void*, std::size_t);
 
 XMemWritePhysicalPagesFn ResolveXMemWritePhysicalPages() noexcept {
     HMODULE h_xmem = GetModuleHandleW(L"xmem.dll");
@@ -60,6 +61,13 @@ XMemWritePhysicalPagesFn ResolveXMemWritePhysicalPages() noexcept {
     }
     return h_xmem ? reinterpret_cast<XMemWritePhysicalPagesFn>(
                         GetProcAddress(h_xmem, "XMemWritePhysicalPages"))
+                  : nullptr;
+}
+
+XMemNotifyUmaWriteFn ResolveXMemNotifyUmaWrite() noexcept {
+    HMODULE h_xmem = GetModuleHandleW(L"xmem.dll");
+    return h_xmem ? reinterpret_cast<XMemNotifyUmaWriteFn>(
+                        GetProcAddress(h_xmem, "XMemNotifyUmaWrite"))
                   : nullptr;
 }
 
@@ -419,8 +427,14 @@ struct DStorageQueueImpl {
         const bool uncompressed_direct = !dest_phys && ((req.options & kOptionCompressionMask) == 0u);
         if (!src_mem && uncompressed_direct && req.source_size == req.destination_size) {
             auto* file = reinterpret_cast<DStorageFileImpl*>(req.source);
-            return file->ReadRangeDirect(req.file_offset, req.destination_size,
-                                         static_cast<std::uint8_t*>(req.destination));
+            const HRESULT rhr = file->ReadRangeDirect(req.file_offset, req.destination_size,
+                                                      static_cast<std::uint8_t*>(req.destination));
+            if (SUCCEEDED(rhr)) {
+                if (auto notify_fn = ResolveXMemNotifyUmaWrite()) {
+                    notify_fn(req.destination, req.destination_size);
+                }
+            }
+            return rhr;
         }
 
         std::vector<std::uint8_t> src_storage;
@@ -437,9 +451,15 @@ struct DStorageQueueImpl {
         }
 
         if (uncompressed_direct) {
-            return DecompressRequestPayload(req.options, src_ptr, req.source_size,
-                                            static_cast<std::uint8_t*>(req.destination),
-                                            req.destination_size);
+            const HRESULT uhr = DecompressRequestPayload(req.options, src_ptr, req.source_size,
+                                                         static_cast<std::uint8_t*>(req.destination),
+                                                         req.destination_size);
+            if (SUCCEEDED(uhr)) {
+                if (auto notify_fn = ResolveXMemNotifyUmaWrite()) {
+                    notify_fn(req.destination, req.destination_size);
+                }
+            }
+            return uhr;
         }
 
         std::vector<std::uint8_t> decoded;
@@ -463,6 +483,10 @@ struct DStorageQueueImpl {
             const auto* pages = reinterpret_cast<const std::uintptr_t*>(req.destination);
             if (!write_fn(pages, req.page_offset, decoded.data(), decoded.size())) {
                 return E_INVALIDARG;
+            }
+        } else {
+            if (auto notify_fn = ResolveXMemNotifyUmaWrite()) {
+                notify_fn(req.destination, req.destination_size);
             }
         }
         return S_OK;

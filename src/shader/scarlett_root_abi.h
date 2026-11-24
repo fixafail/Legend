@@ -123,7 +123,9 @@ struct DecodedGfx10BufferDesc {
 };
 
 struct DecodedGfx10ImageDesc {
-    std::uint64_t gpu_va = 0;
+    std::uint64_t gpu_va = 0;         // Bereinigte Basisadresse (= image_base_va, ohne pipe_bank_xor)
+    std::uint64_t raw_va = 0;         // Ungefilterte 40-Bit-256B-Adresse aus W0/W1
+    std::uint64_t image_base_va = 0;  // 64KB/4KB/256B-bereinigte Basisadresse
     std::uint32_t width = 1;
     std::uint32_t height = 1;
     std::uint32_t depth_or_array = 1;
@@ -133,6 +135,10 @@ struct DecodedGfx10ImageDesc {
     std::uint32_t array_size = 1;
     std::uint32_t sample_count = 1;
     std::uint32_t swizzle_mode = 0;
+    std::uint8_t pipe_bank_xor = 0;
+    std::uint8_t max_mip = 0;
+    std::uint8_t total_resource_mips = 1;
+    bool compression_en = false;
     DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
     D3D12_RESOURCE_DIMENSION resource_dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     UINT shader_4_component_mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -165,7 +171,9 @@ void EncodeGfx10TSharp2D(std::uint64_t gpu_va,
                          DXGI_FORMAT format,
                          std::uint32_t swizzle_mode,
                          bool is_cube,
-                         std::uint32_t out_words[8]) noexcept;
+                         std::uint32_t out_words[8],
+                         std::uint8_t pipe_bank_xor = 0u,
+                         std::uint32_t total_resource_mips = 0u) noexcept;
 
 void EncodeGfx10SSharp(const D3D12_SAMPLER_DESC& desc, std::uint32_t out_words[4]) noexcept;
 

@@ -14,3 +14,5 @@ EXPORTS
     XMemVirtualAlloc
     XMemVirtualQuery
     XMemWritePhysicalPages
+    XMemNotifyUmaWrite
+    XMemQueryUmaRangeState

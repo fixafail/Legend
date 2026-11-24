@@ -2,6 +2,7 @@
 #include "shader/scarlett_root_abi.h"
 
 #include <windows.h>
+#include <immintrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -12,6 +13,25 @@
 namespace xsx::d3d {
 
 namespace {
+
+using PfnXMemQueryUmaRangeState = BOOL(WINAPI*)(std::uint64_t base_va,
+                                                std::uint64_t size_bytes,
+                                                std::uint64_t* page_resident_bits_out,
+                                                std::size_t max_bit_qwords,
+                                                std::uint64_t* max_epoch_out);
+
+PfnXMemQueryUmaRangeState ResolveXMemQueryFn() noexcept {
+    static std::atomic<PfnXMemQueryUmaRangeState> s_fn{nullptr};
+    PfnXMemQueryUmaRangeState fn = s_fn.load(std::memory_order_acquire);
+    if (fn) return fn;
+    HMODULE h_xmem = GetModuleHandleW(L"xmem.dll");
+    if (!h_xmem) return nullptr;
+    fn = reinterpret_cast<PfnXMemQueryUmaRangeState>(GetProcAddress(h_xmem, "XMemQueryUmaRangeState"));
+    if (fn) {
+        s_fn.store(fn, std::memory_order_release);
+    }
+    return fn;
+}
 
 struct WatchedHeapEntry {
     const void* owner = nullptr;
@@ -27,7 +47,7 @@ struct WatchedHeapEntry {
     bool initial_full_scan_done = false;
     ULONG page_size = 4096u;
     std::vector<std::uint8_t> api_written;
-    std::vector<std::uint64_t> synced_hashes;
+    std::vector<std::uint8_t> shadow_bytes;
     std::vector<PVOID> scratch_pages;
 };
 
@@ -60,46 +80,144 @@ bool IsReadableRange(std::uint64_t va, std::size_t len) noexcept {
     return true;
 }
 
-std::uint64_t HashSlotWords(const std::uint8_t* ptr, std::size_t copy_bytes) noexcept {
-    std::uint64_t h0 = 0ULL, h1 = 0ULL;
-    std::memcpy(&h0, ptr, 8u);
-    std::memcpy(&h1, ptr + 8u, 8u);
-    std::uint64_t any = h0 | h1;
-    std::uint64_t mix = (h0 * 0x9E3779B97F4A7C15ULL) ^ (h1 * 0xBF58476D1CE4E5B9ULL);
-    if (copy_bytes >= 32u) {
-        std::uint64_t h2 = 0ULL, h3 = 0ULL;
-        std::memcpy(&h2, ptr + 16u, 8u);
-        std::memcpy(&h3, ptr + 24u, 8u);
-        any |= (h2 | h3);
-        mix ^= (h2 * 0x94D049BB133111EBULL) ^ (h3 * 0xD6E8FEB86659FD93ULL);
-    }
-    if (any == 0ULL) return 0ULL;
-    return (mix == 0ULL) ? 1ULL : mix;
-}
-
 struct PendingSlot {
-    std::uint64_t native_cpu_handle = 0;
+    std::uint32_t slot_index = 0u;
+    std::uint64_t native_cpu_handle = 0ULL;
     std::uint32_t words[8]{};
 };
 
-void InspectSlotRangeLocked(WatchedHeapEntry& ent,
-                            std::size_t begin_slot,
-                            std::size_t end_slot,
-                            std::size_t copy_bytes,
-                            std::vector<PendingSlot>& out_pending) {
+// AVX2 256-Bit Shadow-Diff fuer 32-Byte-Slots (und 128-Bit SSE2/Scalar fuer 16-Byte-Sampler-Slots)
+void InspectSlotRangeAvx2Locked(WatchedHeapEntry& ent,
+                                std::size_t begin_slot,
+                                std::size_t end_slot,
+                                std::size_t copy_bytes,
+                                std::vector<PendingSlot>& out_pending) {
     const std::size_t clamped_end = (std::min)(end_slot, ent.native_slot_count);
     if (begin_slot >= clamped_end) return;
+
     const auto* base_ptr = reinterpret_cast<const std::uint8_t*>(ent.placed_base);
+    std::uint8_t* shadow_base = ent.shadow_bytes.data();
+
+    if (ent.placed_stride == 32u && copy_bytes == 32u) {
+        for (std::size_t i = begin_slot; i < clamped_end; ++i) {
+            const std::size_t byte_off = i << 5;
+            const auto* slot_ptr = reinterpret_cast<const __m256i*>(base_ptr + byte_off);
+            auto* shd_ptr = reinterpret_cast<__m256i*>(shadow_base + byte_off);
+
+            const __m256i cur_v = _mm256_loadu_si256(slot_ptr);
+            const __m256i shd_v = _mm256_loadu_si256(shd_ptr);
+            const __m256i xdiff = _mm256_xor_si256(cur_v, shd_v);
+            if (_mm256_testz_si256(xdiff, xdiff) != 0) {
+                continue;
+            }
+            _mm256_storeu_si256(shd_ptr, cur_v);
+            if (ent.api_written[i] != 0u || _mm256_testz_si256(cur_v, cur_v) != 0) {
+                continue;
+            }
+            PendingSlot ps{};
+            ps.slot_index = static_cast<std::uint32_t>(i);
+            ps.native_cpu_handle = ent.native_base + static_cast<std::uint64_t>(i) * ent.native_incr;
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(ps.words), cur_v);
+            out_pending.push_back(ps);
+        }
+        return;
+    }
+
     for (std::size_t i = begin_slot; i < clamped_end; ++i) {
+        const std::size_t byte_off = i * static_cast<std::size_t>(ent.placed_stride);
+        const std::uint8_t* slot_ptr = base_ptr + byte_off;
+        std::uint8_t* shd_ptr = shadow_base + i * copy_bytes;
+        if (std::memcmp(slot_ptr, shd_ptr, copy_bytes) == 0) {
+            continue;
+        }
+        std::memcpy(shd_ptr, slot_ptr, copy_bytes);
         if (ent.api_written[i] != 0u) continue;
-        const auto* slot_ptr = base_ptr + i * static_cast<std::size_t>(ent.placed_stride);
-        const std::uint64_t digest = HashSlotWords(slot_ptr, copy_bytes);
-        if (digest == 0ULL || ent.synced_hashes[i] == digest) continue;
-        ent.synced_hashes[i] = digest;
+        bool non_zero = false;
+        for (std::size_t b = 0u; b < copy_bytes; ++b) {
+            if (slot_ptr[b] != 0u) {
+                non_zero = true;
+                break;
+            }
+        }
+        if (!non_zero) continue;
         PendingSlot ps{};
+        ps.slot_index = static_cast<std::uint32_t>(i);
         ps.native_cpu_handle = ent.native_base + static_cast<std::uint64_t>(i) * ent.native_incr;
         std::memcpy(ps.words, slot_ptr, copy_bytes);
         out_pending.push_back(ps);
+    }
+}
+
+void ScanAllCommittedRegionsFallbackLocked(WatchedHeapEntry& ent,
+                                           std::size_t copy_bytes,
+                                           std::vector<PendingSlot>& out_pending) {
+    const std::uint64_t watch_bytes =
+        static_cast<std::uint64_t>(ent.native_slot_count) * ent.placed_stride;
+    if (watch_bytes == 0ULL) return;
+
+    // 1. Schneller XMem-64KiB-Residency-Filter (ueberspringt ungemappte Placeholder in O(1) ohne Syscall)
+    constexpr std::size_t kMaxHeapPageQwords = 16u; // 16 * 64 * 64 KiB = bis zu 64 MiB Placed Heap
+    std::uint64_t page_bits[kMaxHeapPageQwords]{};
+    const std::uint64_t first_page = ent.placed_base & ~0xFFFFULL;
+    const std::uint64_t end_va = ent.placed_base + watch_bytes;
+    const std::size_t total_64k_pages = static_cast<std::size_t>((end_va - first_page + 0xFFFFULL) >> 16);
+
+    if (total_64k_pages <= kMaxHeapPageQwords * 64u) {
+        if (PfnXMemQueryUmaRangeState fn_q = ResolveXMemQueryFn()) {
+            std::uint64_t dummy_ep = 0ULL;
+            if (fn_q(ent.placed_base, watch_bytes, page_bits, kMaxHeapPageQwords, &dummy_ep) != FALSE) {
+                std::size_t p = 0u;
+                while (p < total_64k_pages) {
+                    if ((page_bits[p >> 6] & (1ULL << (p & 63u))) == 0ULL) {
+                        ++p;
+                        continue;
+                    }
+                    // Fasse zusammenhaengende residente 64-KiB-Seiten zu einem einzigen AVX2-Scan-Lauf zusammen
+                    const std::size_t run_beg = p;
+                    while (p < total_64k_pages && (page_bits[p >> 6] & (1ULL << (p & 63u))) != 0ULL) {
+                        ++p;
+                    }
+                    const std::uint64_t reg_beg_va =
+                        (std::max)(ent.placed_base, first_page + static_cast<std::uint64_t>(run_beg) * 0x10000ULL);
+                    const std::uint64_t reg_end_va =
+                        (std::min)(end_va, first_page + static_cast<std::uint64_t>(p) * 0x10000ULL);
+                    if (reg_end_va > reg_beg_va &&
+                        IsReadableRange(reg_beg_va, static_cast<std::size_t>(reg_end_va - reg_beg_va))) {
+                        const std::size_t s_beg =
+                            static_cast<std::size_t>((reg_beg_va - ent.placed_base) / ent.placed_stride);
+                        const std::size_t s_end =
+                            static_cast<std::size_t>((reg_end_va - ent.placed_base) / ent.placed_stride);
+                        InspectSlotRangeAvx2Locked(ent, s_beg, s_end, copy_bytes, out_pending);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    // 2. Generischer VirtualQuery-Sprung ueber alle committeten Regionen (ohne 8.192-Slot-Deckel!)
+    std::uint64_t cur_va = ent.placed_base;
+    while (cur_va < end_va) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur_va), &mbi, sizeof(mbi)) == 0) {
+            break;
+        }
+        const std::uint64_t reg_end =
+            reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + static_cast<std::uint64_t>(mbi.RegionSize);
+        if (reg_end <= cur_va) break;
+
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0u) {
+            const std::uint64_t clamp_beg = (std::max)(ent.placed_base, cur_va);
+            const std::uint64_t clamp_end = (std::min)(end_va, reg_end);
+            if (clamp_end > clamp_beg) {
+                const std::size_t s_beg =
+                    static_cast<std::size_t>((clamp_beg - ent.placed_base) / ent.placed_stride);
+                const std::size_t s_end =
+                    static_cast<std::size_t>((clamp_end - ent.placed_base) / ent.placed_stride);
+                InspectSlotRangeAvx2Locked(ent, s_beg, s_end, copy_bytes, out_pending);
+            }
+        }
+        cur_va = reg_end;
     }
 }
 
@@ -121,6 +239,11 @@ void RegisterPlacedDescHeapWatched(const void* owner,
         static_cast<std::size_t>(placed_size / safe_pstride));
     if (n_slots == 0u) return;
 
+    const std::size_t copy_bytes = (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+                                       ? (std::min<std::size_t>)(16u, safe_pstride)
+                                       : (std::min<std::size_t>)(32u, safe_pstride);
+    const std::size_t shadow_stride = (safe_pstride == 32u && copy_bytes == 32u) ? 32u : copy_bytes;
+
     WatchedHeapEntry ent{};
     ent.owner = owner;
     ent.heap_type = heap_type;
@@ -132,9 +255,8 @@ void RegisterPlacedDescHeapWatched(const void* owner,
     ent.native_incr = safe_nincr;
     ent.native_slot_count = n_slots;
     ent.api_written.assign(n_slots, 0u);
-    ent.synced_hashes.assign(n_slots, 0ULL);
+    ent.shadow_bytes.assign(n_slots * shadow_stride, 0u);
 
-    // Pruefe einmalig ohne Reset, ob die Region MEM_WRITE_WATCH unterstuetzt
     PVOID probe_addr[1]{};
     ULONG_PTR probe_cnt = 1u;
     ULONG gran = 4096u;
@@ -274,7 +396,7 @@ void SyncPlacedDescriptorHeapWatched(const void* owner,
                     const std::uint64_t rel_end = (std::min<std::uint64_t>)(watch_bytes, page_end - ent->placed_base);
                     const std::size_t s_beg = static_cast<std::size_t>(rel_beg / ent->placed_stride);
                     const std::size_t s_end = static_cast<std::size_t>((rel_end + ent->placed_stride - 1ULL) / ent->placed_stride);
-                    InspectSlotRangeLocked(*ent, s_beg, s_end, copy_bytes, pending);
+                    InspectSlotRangeAvx2Locked(*ent, s_beg, s_end, copy_bytes, pending);
                 }
                 ent->initial_full_scan_done = true;
             } else {
@@ -283,12 +405,8 @@ void SyncPlacedDescriptorHeapWatched(const void* owner,
         }
 
         if (!ent->supports_write_watch) {
-            // Fallback nur fuer Dateimapping-Views ohne MEM_WRITE_WATCH (z. B. MapViewOfFile3)
             g_stat_fallback_scans.fetch_add(1u, std::memory_order_relaxed);
-            constexpr std::size_t kFallbackMaxSlots = 8192u;
-            const std::size_t scan_cnt = (std::min<std::size_t>)(ent->native_slot_count, kFallbackMaxSlots);
-            if (!IsReadableRange(ent->placed_base, scan_cnt * ent->placed_stride)) return;
-            InspectSlotRangeLocked(*ent, 0u, scan_cnt, copy_bytes, pending);
+            ScanAllCommittedRegionsFallbackLocked(*ent, copy_bytes, pending);
         }
     }
 
@@ -308,6 +426,10 @@ void SyncPlacedDescriptorHeapWatched(const void* owner,
 
         xsx::shader::DecodedGfx10ImageDesc dimg{};
         if (xsx::shader::DecodeGfx10TSharp(ps.words, dimg)) {
+            if (cb.resolve_tsharp_srv &&
+                cb.resolve_tsharp_srv(cb.user_ctx, dimg, ps.native_cpu_handle, owner, ps.slot_index)) {
+                continue;
+            }
             if (cb.resolve_resource && cb.create_srv) {
                 if (ID3D12Resource* nat_res = cb.resolve_resource(dimg.gpu_va, nullptr)) {
                     cb.create_srv(cb.user_ctx, nat_res, &dimg.srv_desc, ps.native_cpu_handle);
@@ -322,8 +444,6 @@ void SyncPlacedDescriptorHeapWatched(const void* owner,
                 std::uint64_t byte_off = 0ULL;
                 if (ID3D12Resource* nat_res = cb.resolve_resource(dbuf.gpu_va, &byte_off)) {
                     D3D12_SHADER_RESOURCE_VIEW_DESC srv = dbuf.srv_desc;
-                    // Rekompilierte HLSL-Shader adressieren sowohl SrvRaw als auch SrvStructured als ByteAddressBuffer;
-                    // lege strukturierte V#-Deskriptoren mit durch 4 teilbarem Stride/Offset als RAW-SRV an.
                     if (dbuf.is_structured && (dbuf.stride & 3u) == 0u && (byte_off & 3ULL) == 0ULL) {
                         srv.Format = DXGI_FORMAT_R32_TYPELESS;
                         srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;

@@ -105,6 +105,8 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_pso_allowlist.cpp
     src/shims/d3d12_xs/d3d12_rectlist_expander.cpp
     src/shims/d3d12_xs/d3d12_backbuffer_capture.cpp
+    src/shims/d3d12_xs/gfx10_surface_layout.cpp
+    src/shims/d3d12_xs/uma_texture_cache.cpp
     src/shims/d3d12_xs/d3d12_xs_wrappers.cpp
     src/shims/d3d12_xs/d3d12_untile_compute.cpp
 )
@@ -206,6 +208,8 @@ add_executable(xsx_shader_test_target
     tests/shader_graphics_golden_tests.cpp
     tests/d3d12_xs_binding_oracle_tests.cpp
     tests/d3d12_xs_pkt20_tests.cpp
+    tests/d3d12_xs_pkt21_tests.cpp
+    src/shims/d3d12_xs/gfx10_surface_layout.cpp
 )
 target_link_libraries(xsx_shader_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs)
 add_test(NAME xsx_shader_unit_test COMMAND xsx_shader_test_target)

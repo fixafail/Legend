@@ -167,6 +167,7 @@ int main() {
         "XMemAlloc", "XMemAllocDefault", "XMemAllocatePhysicalPages", "XMemFree",
         "XMemFreeDefault", "XMemFreePhysicalPages", "XMemGetWorkingSetStatistics",
         "XMemIsToolsMemAvailable", "XMemMapPhysicalPages", "XMemMapPhysicalPagesScatter",
+        "XMemNotifyUmaWrite", "XMemQueryUmaRangeState",
         "XMemTransferMemory", "XMemVirtualAlloc", "XMemVirtualQuery",
         "XMemWritePhysicalPages"
     });

@@ -264,4 +264,19 @@ BOOL WINAPI XMemWritePhysicalPages(const std::uintptr_t* page_array,
                : FALSE;
 }
 
+void WINAPI XMemNotifyUmaWrite(const void* va, std::size_t byte_count) {
+    xsx::mem::UnifiedMemoryManager::Instance().NotifyUmaWrite(va, byte_count);
+}
+
+BOOL WINAPI XMemQueryUmaRangeState(std::uint64_t base_va,
+                                   std::uint64_t size_bytes,
+                                   std::uint64_t* page_resident_bits_out,
+                                   std::size_t max_bit_qwords,
+                                   std::uint64_t* max_epoch_out) {
+    return xsx::mem::UnifiedMemoryManager::Instance().QueryUmaRangeState(
+               base_va, size_bytes, page_resident_bits_out, max_bit_qwords, max_epoch_out)
+               ? TRUE
+               : FALSE;
+}
+
 } // extern "C"

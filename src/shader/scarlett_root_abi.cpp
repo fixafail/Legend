@@ -845,29 +845,58 @@ bool DecodeGfx10TSharp(const std::uint32_t words[8], DecodedGfx10ImageDesc& out)
     const std::uint32_t img_fmt = (words[1] >> 20) & 0x1FFu;
     if (img_fmt == 0u) return false;
 
-    const std::uint32_t width_m1 = ((words[2] & 0xFFFu) << 2) | ((words[1] >> 30) & 0x3u);
-    const std::uint32_t height_m1 = (words[2] >> 12) & 0x3FFFu;
+    const std::uint32_t width_m1 = ((words[2] & 0x3FFFu) << 2) | ((words[1] >> 30) & 0x3u);
+    const std::uint32_t height_m1 = (words[2] >> 14) & 0x3FFFu;
     const std::uint32_t base_lvl = (words[3] >> 12) & 0xFu;
     const std::uint32_t last_lvl = (words[3] >> 16) & 0xFu;
     const std::uint32_t sw_mode = (words[3] >> 20) & 0x1Fu;
     const std::uint32_t depth_field = words[4] & 0x1FFFu;
     const std::uint32_t base_arr = (words[4] >> 16) & 0x1FFFu;
+    const std::uint32_t max_mip_field = (words[5] >> 4) & 0xFu;
+    const bool comp_en = ((words[6] >> 21) & 0x1u) != 0u;
     const float min_lod = static_cast<float>((words[1] >> 8) & 0xFFFu) / 256.0f;
 
-    out.gpu_va = va;
+    const bool is_64k_sw = (sw_mode >= 8u && sw_mode <= 11u) || (sw_mode >= 16u && sw_mode <= 19u) ||
+                           (sw_mode >= 24u && sw_mode <= 27u);
+    const bool is_4k_sw = (sw_mode >= 4u && sw_mode <= 7u) || (sw_mode >= 20u && sw_mode <= 23u);
+    std::uint64_t clean_va = va;
+    std::uint8_t pb_xor = 0u;
+    if (is_64k_sw) {
+        clean_va = va & ~0xFFFFULL;
+        if (sw_mode >= 24u && sw_mode <= 27u) {
+            pb_xor = static_cast<std::uint8_t>((va >> 8) & 0xFFu);
+        }
+    } else if (is_4k_sw) {
+        clean_va = va & ~0xFFFULL;
+        if (sw_mode >= 20u && sw_mode <= 23u) {
+            pb_xor = static_cast<std::uint8_t>((va >> 8) & 0x0Fu);
+        }
+    }
+    if (clean_va < 0x10000ULL) return false;
+
+    out.raw_va = va;
+    out.image_base_va = clean_va;
+    out.gpu_va = clean_va;
     out.width = width_m1 + 1u;
     out.height = height_m1 + 1u;
     out.base_level = base_lvl;
     out.swizzle_mode = sw_mode;
+    out.pipe_bank_xor = pb_xor;
+    out.max_mip = static_cast<std::uint8_t>(max_mip_field);
+    out.compression_en = comp_en;
     out.format = DecodeGfx10ImgFormat(img_fmt);
     out.shader_4_component_mapping = DecodeComponentMapping(words[3]);
 
     if (rsrc_type == 14u || rsrc_type == 15u) {
         out.mip_levels = 1u;
         out.sample_count = 1u << (std::min)(4u, last_lvl);
+        out.total_resource_mips = 1u;
     } else {
         out.mip_levels = (last_lvl >= base_lvl) ? (last_lvl - base_lvl + 1u) : 1u;
         out.sample_count = 1u;
+        const std::uint32_t view_end = base_lvl + out.mip_levels;
+        out.total_resource_mips = static_cast<std::uint8_t>(
+            (std::min)(16u, (std::max)(max_mip_field + 1u, view_end)));
     }
 
     out.srv_desc.Format = out.format;
@@ -1060,27 +1089,40 @@ void EncodeGfx10TSharp2D(std::uint64_t gpu_va,
                          DXGI_FORMAT format,
                          std::uint32_t swizzle_mode,
                          bool is_cube,
-                         std::uint32_t out_words[8]) noexcept {
+                         std::uint32_t out_words[8],
+                         std::uint8_t pipe_bank_xor,
+                         std::uint32_t total_resource_mips) noexcept {
     if (!out_words) return;
     std::memset(out_words, 0, sizeof(std::uint32_t) * 8u);
     const std::uint32_t w_m1 = (std::max)(1u, width) - 1u;
     const std::uint32_t h_m1 = (std::max)(1u, height) - 1u;
     const std::uint32_t last_mip = base_mip + (std::max)(1u, mip_levels) - 1u;
+    const std::uint32_t max_mip = (total_resource_mips > 0u)
+                                      ? ((std::max)(total_resource_mips - 1u, last_mip))
+                                      : last_mip;
     const std::uint32_t img_fmt = EncodeGfx10ImgFormat(format);
     const std::uint32_t dst_sel = (4u << 0) | (5u << 3) | (6u << 6) | (7u << 9);
     const std::uint32_t rtype = is_cube ? 11u : ((array_slices > 1u) ? 13u : 9u);
 
-    out_words[0] = static_cast<std::uint32_t>((gpu_va >> 8) & 0xFFFFFFFFULL);
+    std::uint32_t xor_low = 0u;
+    if (swizzle_mode >= 24u && swizzle_mode <= 27u) {
+        xor_low = static_cast<std::uint32_t>(pipe_bank_xor);
+    } else if (swizzle_mode >= 20u && swizzle_mode <= 23u) {
+        xor_low = static_cast<std::uint32_t>(pipe_bank_xor & 0x0Fu);
+    }
+
+    out_words[0] = static_cast<std::uint32_t>((gpu_va >> 8) & 0xFFFFFFFFULL) | xor_low;
     out_words[1] = static_cast<std::uint32_t>((gpu_va >> 40) & 0xFFULL) |
                    ((img_fmt & 0x1FFu) << 20) |
                    ((w_m1 & 0x3u) << 30);
-    out_words[2] = ((w_m1 >> 2) & 0xFFFu) | ((h_m1 & 0x3FFFu) << 12);
+    out_words[2] = ((w_m1 >> 2) & 0x3FFFu) | ((h_m1 & 0x3FFFu) << 14);
     out_words[3] = dst_sel |
                    ((base_mip & 0xFu) << 12) |
                    ((last_mip & 0xFu) << 16) |
                    ((swizzle_mode & 0x1Fu) << 20) |
                    (rtype << 28);
     out_words[4] = ((std::max)(1u, array_slices) - 1u) & 0x1FFFu;
+    out_words[5] = (max_mip & 0xFu) << 4;
 }
 
 void EncodeGfx10SSharp(const D3D12_SAMPLER_DESC& desc, std::uint32_t out_words[4]) noexcept {

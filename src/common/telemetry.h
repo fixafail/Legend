@@ -67,6 +67,13 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> workaround_topology_approx{0};
     std::atomic<std::uint64_t> workaround_xma2_silence{0};
 
+    // UMA-Textur-Cache & gfx10-Detiler (PKT-21)
+    std::atomic<std::uint64_t> uma_textures_cached{0};
+    std::atomic<std::uint64_t> uma_mips_detiled{0};
+    std::atomic<std::uint64_t> uma_cache_hits{0};
+    std::atomic<std::uint64_t> uma_gpu_auth_binds{0};
+    std::atomic<std::uint64_t> uma_sfs_clamped_views{0};
+
     // Device-Removed / TDR
     std::atomic<std::uint64_t> device_removed_count{0};
     std::atomic<std::uint32_t> last_device_removed_hr{0};

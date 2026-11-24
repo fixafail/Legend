@@ -13,6 +13,7 @@
 #include "shader_graphics_golden_tests.h"
 #include "d3d12_xs_binding_oracle_tests.h"
 #include "d3d12_xs_pkt20_tests.h"
+#include "d3d12_xs_pkt21_tests.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
@@ -1337,5 +1338,6 @@ int main() {
     ok &= xsx::shader::TestPkt18GraphicsIoAndGoldenImage();
     ok &= xsx::shader::TestPkt19DescriptorIndexAndWriteWatch();
     ok &= xsx::shader::TestPkt20AllowlistRectListAndUnmap(bin_dir);
+    ok &= xsx::shader::TestPkt21Gfx10DetilingAndUmaCache(bin_dir);
     return ok ? 0 : 1;
 }

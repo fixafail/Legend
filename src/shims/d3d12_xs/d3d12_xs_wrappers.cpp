@@ -6,6 +6,7 @@
 #include "shims/d3d12_xs/d3d12_rectlist_expander.h"
 #include "shims/d3d12_xs/d3d12_backbuffer_capture.h"
 #include "shims/d3d12_xs/d3d12_untile_compute.h"
+#include "shims/d3d12_xs/uma_texture_cache.h"
 #include "shader/shader_corpus.h"
 #include "shader/shader_recompiler.h"
 #include "common/logger.h"
@@ -1043,8 +1044,11 @@ struct XboxResource {
     std::size_t cpu_shadow_size = 0;
     std::atomic<bool> used_unified_map{false};
     std::atomic<bool> native_mapped{false};
+    D3D12_RESOURCE_FLAGS guest_orig_flags = D3D12_RESOURCE_FLAG_NONE;
+    std::uint32_t guest_swizzle_mode = 0u;
 
     ~XboxResource() {
+        UnregisterPlacedTextureVa(this);
         UnregisterResourceVa(this);
         if (cpu_shadow_ptr) {
             VirtualFree(cpu_shadow_ptr, 0, MEM_RELEASE);
@@ -1479,7 +1483,10 @@ struct XboxDescriptorHeap {
     std::uint64_t placed_byte_size = 0;
     UINT logical_num_descriptors = 0;
 
+    static void NotifyDeviceUnreg(const void* owner) noexcept;
+
     ~XboxDescriptorHeap() {
+        NotifyDeviceUnreg(this);
         UnregisterXboxRtvDsvHeapRange(this);
         UnregisterPlacedDescHeap(this);
         if (native) {
@@ -1615,6 +1622,8 @@ struct XboxDevice {
     ID3D12Device* native = nullptr;
     IDXGIFactory4* dxgi_factory = nullptr;
     D3D12ComputeUntiler untiler;
+    D3D12Gfx10Detiler gfx10_detiler;
+    UmaTextureCache uma_tex_cache;
     xsx::shader::ShaderRecompiler recompiler;
     xsx::shader::ShaderCorpusHarvester corpus_harvester;
     DiagnosticsBridge diag;
@@ -1656,6 +1665,8 @@ struct XboxDevice {
     std::atomic<bool> has_swap_chain{false};
 
     ~XboxDevice() {
+        uma_tex_cache.Shutdown();
+        gfx10_detiler.Shutdown();
         untiler.Shutdown();
         ShutdownShadowViewPool(native);
         AdvanceRetireEpochAndCollect(true);
@@ -2654,6 +2665,7 @@ struct XboxCommandList {
             return false;
         };
         if (valid_loc(d) && valid_loc(sr)) {
+            MarkTextureGpuAuthoritative(dst->pResource, d.pResource);
             TransitionWrappedResource(s, dst->pResource, D3D12_RESOURCE_STATE_COPY_DEST);
             TransitionWrappedResource(s, src->pResource, D3D12_RESOURCE_STATE_COPY_SOURCE);
             s->native->CopyTextureRegion(&d, dx, dy, dz, &sr, box);
@@ -2665,6 +2677,7 @@ struct XboxCommandList {
         auto* nd = UnwrapResource(dst);
         auto* ns = UnwrapResource(src);
         if (nd && ns) {
+            MarkTextureGpuAuthoritative(dst, nd);
             TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_COPY_DEST);
             TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
             s->native->CopyResource(nd, ns);
@@ -2683,6 +2696,7 @@ struct XboxCommandList {
         auto* nd = UnwrapResource(dst);
         auto* ns = UnwrapResource(src);
         if (nd && ns) {
+            MarkTextureGpuAuthoritative(dst, nd);
             TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_RESOLVE_DEST);
             TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
             s->native->ResolveSubresource(nd, ds, ns, ss, fmt);
@@ -3366,6 +3380,7 @@ struct XboxCommandList {
             }
             if (valid_rects.empty()) return;
         }
+        MarkTextureGpuAuthoritative(nullptr, nd);
         TransitionNativeDefaultResource(s, nd, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         s->native->ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(sh)},
                                          static_cast<D3D12_CLEAR_FLAGS>(flags), d, st,
@@ -3396,6 +3411,7 @@ struct XboxCommandList {
             }
             if (valid_rects.empty()) return;
         }
+        MarkTextureGpuAuthoritative(nullptr, nrt);
         TransitionNativeDefaultResource(s, nrt, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if ((BisectFlags() & kBisectLogBarriers) != 0u) {
             static std::atomic<std::uint32_t> clr_logs{0};
@@ -3419,6 +3435,7 @@ struct XboxCommandList {
         const std::uint64_t tgh = TranslateBoundGpuDescHandle(s, gh);
         const std::uint64_t tch = TranslateDescCpuHandle(ch);
         if (nr_res && tgh != 0ULL && tch != 0ULL && vals) {
+            MarkTextureGpuAuthoritative(res, nr_res);
             s->native->ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE{tgh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(tch)},
                                                     nr_res, vals, nr, r);
         }
@@ -3430,6 +3447,7 @@ struct XboxCommandList {
         const std::uint64_t tgh = TranslateBoundGpuDescHandle(s, gh);
         const std::uint64_t tch = TranslateDescCpuHandle(ch);
         if (nr_res && tgh != 0ULL && tch != 0ULL && vals) {
+            MarkTextureGpuAuthoritative(res, nr_res);
             s->native->ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE{tgh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(tch)},
                                                      nr_res, vals, nr, r);
         }
@@ -4048,8 +4066,29 @@ struct XboxCommandQueue {
         }
         if ((BisectFlags() & kBisectSkipSubmit) != 0u) nat.clear();
         if (!nat.empty()) {
+            ID3D12Fence* detile_fence = nullptr;
+            std::uint64_t detile_sig = 0ULL;
+            if (s->owner && s->owner->native &&
+                (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT || q_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
+                s->owner->uma_tex_cache.RefreshDirtyBoundDescriptors(s->owner->native, &s->owner->gfx10_detiler);
+                const UmaTextureCacheStats ust = s->owner->uma_tex_cache.GetStats();
+                auto& tel = xsx::GlobalTelemetry();
+                tel.uma_textures_cached.store(ust.textures_cached, std::memory_order_relaxed);
+                tel.uma_mips_detiled.store(ust.mips_detiled, std::memory_order_relaxed);
+                tel.uma_cache_hits.store(ust.cache_hits, std::memory_order_relaxed);
+                tel.uma_gpu_auth_binds.store(ust.gpu_authoritative_binds, std::memory_order_relaxed);
+                tel.uma_sfs_clamped_views.store(ust.sfs_clamped_views, std::memory_order_relaxed);
+
+                if (ID3D12GraphicsCommandList* detile_cl = s->owner->gfx10_detiler.FlushPendingJobsToCommandList(
+                        s->owner->native, q_type, &detile_fence, &detile_sig)) {
+                    nat.insert(nat.begin(), detile_cl);
+                }
+            }
             std::lock_guard<std::mutex> qlock(s->present_mutex);
             s->native->ExecuteCommandLists(static_cast<UINT>(nat.size()), nat.data());
+            if (detile_fence && detile_sig > 0ULL) {
+                (void)s->native->Signal(detile_fence, detile_sig);
+            }
             if (!s->submit_fence && s->owner && s->owner->native) {
                 (void)s->owner->native->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s->submit_fence));
             }
@@ -4470,6 +4509,9 @@ struct XboxCommandQueue {
                 }
             }
             AdvanceRetireEpochAndCollect(false);
+            if (s->owner) {
+                s->owner->uma_tex_cache.AdvanceFrame(s->owner->present_count.load(std::memory_order_relaxed));
+            }
         }
         return S_OK;
     }
@@ -4694,9 +4736,13 @@ HRESULT WrapResource(ID3D12Resource* nat,
                      REFIID riid,
                      void** ppv,
                      D3D12_HEAP_TYPE heap_type = D3D12_HEAP_TYPE_DEFAULT,
-                     D3D12_RESOURCE_STATES init_state = D3D12_RESOURCE_STATE_COMMON) {
+                     D3D12_RESOURCE_STATES init_state = D3D12_RESOURCE_STATE_COMMON,
+                     D3D12_RESOURCE_FLAGS guest_orig_flags = D3D12_RESOURCE_FLAG_NONE,
+                     std::uint32_t guest_swizzle_mode = 0u,
+                     bool has_explicit_placed_va = false) {
     if (!nat || !ppv) return E_INVALIDARG;
-    if (xbox_va == 0ULL && nat->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+    const D3D12_RESOURCE_DESC ndesc = nat->GetDesc();
+    if (xbox_va == 0ULL && ndesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         static std::atomic<std::uint64_t> s_synth_tex_va{0x7F00000000ULL};
         xbox_va = s_synth_tex_va.fetch_add(0x10000ULL, std::memory_order_relaxed);
     }
@@ -4704,8 +4750,26 @@ HRESULT WrapResource(ID3D12Resource* nat,
     xr->native = nat;
     xr->xbox_va = xbox_va;
     xr->heap_type = heap_type;
+    xr->guest_orig_flags = guest_orig_flags;
+    xr->guest_swizzle_mode = guest_swizzle_mode;
     xr->tracked_state.store(static_cast<std::uint32_t>(init_state), std::memory_order_relaxed);
     RegisterResourceVa(xr, xbox_va, nat);
+    if (ndesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && xbox_va != 0ULL) {
+        const bool is_gpu_auth = !has_explicit_placed_va ||
+            ((guest_orig_flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                  D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0);
+        PlacedTextureRegistration preg{};
+        preg.owner_tag = xr;
+        preg.base_va = xbox_va & ~0xFFFFULL;
+        preg.exact_va = xbox_va;
+        preg.byte_size = 0x10000ULL;
+        preg.native_res = nat;
+        preg.guest_orig_flags = guest_orig_flags;
+        preg.guest_swizzle_mode = guest_swizzle_mode;
+        RegisterPlacedTextureVa(preg, is_gpu_auth ? ResourceDataOrigin::GpuAuthoritative
+                                                  : ResourceDataOrigin::UmaCpuOrStreamed);
+    }
     const HRESULT hr = XboxResource::Qi(xr, riid, ppv);
     XboxResource::Release(xr);
     return hr;
@@ -5500,6 +5564,23 @@ void CreateSrvFromWatchedHeap(void* user_ctx,
     Dev_CreateSRV(static_cast<XboxDevice*>(user_ctx), nat_res, desc, native_cpu_handle);
 }
 
+void XboxDescriptorHeap::NotifyDeviceUnreg(const void* owner) noexcept {
+    if (XboxDevice* pdev = g_primary_xbox_device.load(std::memory_order_acquire)) {
+        pdev->uma_tex_cache.OnPlacedHeapUnregistered(owner);
+    }
+}
+
+bool ResolveTSharpSrvFromWatchedHeap(void* user_ctx,
+                                     const xsx::shader::DecodedGfx10ImageDesc& dimg,
+                                     std::uint64_t native_cpu_handle,
+                                     const void* heap_owner,
+                                     std::uint32_t slot_index) noexcept {
+    auto* d = static_cast<XboxDevice*>(user_ctx);
+    if (!d || !d->native) return false;
+    return d->uma_tex_cache.ResolveTSharpAndCreateSrv(
+        d->native, &d->gfx10_detiler, dimg, native_cpu_handle, heap_owner, slot_index);
+}
+
 void SyncPlacedDescriptorHeap(XboxDevice* d, const void* heap_owner, D3D12_DESCRIPTOR_HEAP_TYPE heap_type) noexcept {
     if (!d || !d->native || !heap_owner) return;
     PlacedMaterializeCallbacks cb{};
@@ -5507,6 +5588,7 @@ void SyncPlacedDescriptorHeap(XboxDevice* d, const void* heap_owner, D3D12_DESCR
     cb.native_dev = d->native;
     cb.resolve_resource = &ResolveResourceGlobal;
     cb.create_srv = &CreateSrvFromWatchedHeap;
+    cb.resolve_tsharp_srv = &ResolveTSharpSrvFromWatchedHeap;
     SyncPlacedDescriptorHeapWatched(heap_owner, heap_type, cb);
 }
 
@@ -5990,6 +6072,7 @@ void WINAPI Dev_CreateUAV(XboxDevice* d, void* res, void* cnt, const D3D12_UNORD
         return;
     }
 
+    MarkTextureGpuAuthoritative(res, nat_res);
     const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
     if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) return;
 
@@ -6132,6 +6215,7 @@ void WINAPI Dev_CreateRTV(XboxDevice* d, void* res, const D3D12_RENDER_TARGET_VI
     UnregisterViewResource(dst);
     auto* nat_res = UnwrapResource(res);
     if (!nat_res) return;
+    MarkTextureGpuAuthoritative(res, nat_res);
     const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
     if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) return;
     const DXGI_FORMAT rtv_fmt = ResolveCompatibleRtvFormat(rd.Format, desc ? desc->Format : rd.Format);
@@ -6176,6 +6260,7 @@ void WINAPI Dev_CreateDSV(XboxDevice* d, void* res, const D3D12_DEPTH_STENCIL_VI
     UnregisterViewResource(dst);
     auto* nat_res = UnwrapResource(res);
     if (!nat_res) return;
+    MarkTextureGpuAuthoritative(res, nat_res);
     const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
     if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) return;
     const DXGI_FORMAT dsv_fmt = ResolveCompatibleDsvFormat(rd.Format);
@@ -7801,6 +7886,9 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
     *ppv = nullptr;
     d->placed_x_count.fetch_add(1, std::memory_order_relaxed);
 
+    const D3D12_RESOURCE_FLAGS guest_orig_flags =
+        static_cast<D3D12_RESOURCE_FLAGS>(static_cast<std::uint32_t>(desc1->Flags) & 0x7Fu);
+    const std::uint32_t guest_swizzle = static_cast<std::uint32_t>(desc1->Layout);
     D3D12_RESOURCE_DESC clean = ResourceDescFromDesc1(*desc1);
     UpgradeUnsupportedTextureFormat(d->native, clean);
     // Xbox Unified Memory erlaubt implizite RTV-Erzeugung auf Farbtexturen auch ohne explizites ALLOW_RENDER_TARGET
@@ -7887,7 +7975,7 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
     }
     if (hr == DXGI_ERROR_DEVICE_REMOVED) LogDredReportOnce(d->native);
     if (FAILED(hr) || !nat) return hr;
-    return WrapResource(nat, gpu_va, riid, ppv, hp.Type, init_st);
+    return WrapResource(nat, gpu_va, riid, ppv, hp.Type, init_st, guest_orig_flags, guest_swizzle, gpu_va != 0ULL);
 }
 
 // ---------------------------------------------------------------------------

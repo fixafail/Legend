@@ -1,5 +1,7 @@
 #pragma once
 
+#include "shader/scarlett_root_abi.h"
+
 #include <d3d12.h>
 
 #include <cstddef>
@@ -25,6 +27,11 @@ struct PlacedMaterializeCallbacks {
                        ID3D12Resource* nat_res,
                        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                        std::uint64_t native_cpu_handle) noexcept = nullptr;
+    bool (*resolve_tsharp_srv)(void* user_ctx,
+                               const xsx::shader::DecodedGfx10ImageDesc& dimg,
+                               std::uint64_t native_cpu_handle,
+                               const void* heap_owner,
+                               std::uint32_t slot_index) noexcept = nullptr;
 };
 
 void RegisterPlacedDescHeapWatched(const void* owner,
