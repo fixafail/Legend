@@ -1,0 +1,53 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace xsx::d3d {
+
+enum class PsoCategory : std::uint8_t {
+    ExternalOrNonGame = 0,
+    UiBlitClear = 1,
+    Compute = 2,
+    Scene3D = 3,
+};
+
+struct PsoClassification {
+    PsoCategory category = PsoCategory::ExternalOrNonGame;
+    std::uint64_t pso_hash = 0;
+    std::string vs_entry;
+    std::string ps_entry;
+    std::string cs_entry;
+    std::string ms_entry;
+    std::string vs_hash;
+    std::string ps_hash;
+    std::string cs_hash;
+};
+
+// Klassifiziert ein PSO anhand von RootSig-Herkunft, Shader-Stages, FSSM-Entry-Namen und Cache-Hashes.
+PsoClassification ClassifyGamePso(bool has_xbox_game_rs,
+                                  bool is_compute,
+                                  bool has_mesh_stage,
+                                  const std::string& vs_entry,
+                                  const std::string& ps_entry,
+                                  const std::string& cs_entry,
+                                  const std::string& ms_entry,
+                                  const std::string& vs_hash,
+                                  const std::string& ps_hash,
+                                  const std::string& cs_hash) noexcept;
+
+// Setzt die aktive Freigabestufe programmatisch (-1 = Umgebungsvariable XSX_PSO_ALLOW_STAGE verwenden,
+// 0 = aus, 1 = UiBlitClear, 2 = UiBlitClear + Compute, 3 = Alle inkl. Scene3D/Mesh).
+void SetPsoAllowlistStageOverride(int stage) noexcept;
+int GetEffectivePsoAllowlistStage() noexcept;
+
+// Liefert true, wenn entweder SetAllowGameRootSignatures(true) aktiv ist oder XSX_PSO_ALLOW_STAGE >= 1
+// bzw. XSX_PSO_ALLOW_HASHES gesetzt ist.
+bool IsAnyGamePsoAllowlistActive() noexcept;
+
+// Prueft, ob ein gegebenes PSO unter der aktuellen Stufe + Hash-Allow/Deny-Listen ausgefuehrt werden darf.
+bool IsPsoAllowedForExecution(const PsoClassification& cls) noexcept;
+
+const char* PsoCategoryName(PsoCategory cat) noexcept;
+
+} // namespace xsx::d3d

@@ -517,6 +517,38 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
     std::int32_t max_branch_target_dword = 0;
     const std::uint8_t mask_w = is_wave32 ? 1u : 2u;
 
+    struct PcTrackReg {
+        bool known = false;
+        std::uint32_t bits = 0u;
+        bool from_pc = false;
+    };
+    PcTrackReg sgpr_pc[108]{};
+    PcTrackReg scc_pc{};
+    auto eval_pc_const32 = [&](const Rdna2Operand& op, std::uint32_t& out_v, bool& out_fp) noexcept -> bool {
+        if (op.kind == OperandKind::Sgpr && op.reg_index >= 0 && op.reg_index < 108) {
+            if (!sgpr_pc[op.reg_index].known) return false;
+            out_v = sgpr_pc[op.reg_index].bits;
+            out_fp = sgpr_pc[op.reg_index].from_pc;
+            return true;
+        }
+        if (op.kind == OperandKind::InlineInt) {
+            out_v = static_cast<std::uint32_t>(static_cast<std::int32_t>(op.reg_index));
+            out_fp = false;
+            return true;
+        }
+        if (op.kind == OperandKind::InlineFloatBits || op.kind == OperandKind::Literal32) {
+            out_v = op.literal_u32;
+            out_fp = false;
+            return true;
+        }
+        if (op.kind == OperandKind::SpecialNull) {
+            out_v = 0u;
+            out_fp = false;
+            return true;
+        }
+        return false;
+    };
+
     while (pc < n) {
         const std::uint32_t w0 = words[pc];
         if (w0 == 0xBF9F0000u) break; // s_code_end
@@ -1225,6 +1257,96 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
         }
 
         const std::uint32_t step = (ins.word_count == 0u) ? 1u : ins.word_count;
+
+        // Statische Aufloesung von PC-relativen gfx10-Langspruengen (s_getpc_b64 + s_add_u32 + s_addc_u32 + s_setpc_b64)
+        if (ins.encoding == InstEncoding::Sop1 && ins.mnemonic == "s_getpc_b64" &&
+            ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index + 1 < 108) {
+            sgpr_pc[ins.dst.reg_index] = {true, static_cast<std::uint32_t>((pc + step) * 4u), true};
+            sgpr_pc[ins.dst.reg_index + 1] = {true, 0u, true};
+        } else if (ins.encoding == InstEncoding::Sop1 && ins.mnemonic == "s_mov_b32" &&
+                   ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index < 108) {
+            std::uint32_t v = 0u;
+            bool fp = false;
+            if (eval_pc_const32(ins.src0, v, fp)) sgpr_pc[ins.dst.reg_index] = {true, v, fp};
+            else sgpr_pc[ins.dst.reg_index] = {};
+        } else if (ins.encoding == InstEncoding::Sop2 &&
+                   (ins.mnemonic == "s_add_u32" || ins.mnemonic == "s_add_i32" ||
+                    ins.mnemonic == "s_sub_u32" || ins.mnemonic == "s_sub_i32") &&
+                   ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index < 108) {
+            std::uint32_t va = 0u, vb = 0u;
+            bool fpa = false, fpb = false;
+            if (eval_pc_const32(ins.src0, va, fpa) && eval_pc_const32(ins.src1, vb, fpb)) {
+                if (StartsWith(ins.mnemonic, "s_add")) {
+                    const std::uint64_t sum = static_cast<std::uint64_t>(va) + static_cast<std::uint64_t>(vb);
+                    sgpr_pc[ins.dst.reg_index] = {true, static_cast<std::uint32_t>(sum), fpa || fpb};
+                    scc_pc = {true, (sum >> 32) != 0u ? 1u : 0u, false};
+                } else {
+                    sgpr_pc[ins.dst.reg_index] = {true, va - vb, fpa || fpb};
+                    scc_pc = {true, (va < vb) ? 1u : 0u, false};
+                }
+            } else {
+                sgpr_pc[ins.dst.reg_index] = {};
+                scc_pc = {};
+            }
+        } else if (ins.encoding == InstEncoding::Sop2 &&
+                   (ins.mnemonic == "s_addc_u32" || ins.mnemonic == "s_subb_u32") &&
+                   ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index < 108) {
+            std::uint32_t va = 0u, vb = 0u;
+            bool fpa = false, fpb = false;
+            if (eval_pc_const32(ins.src0, va, fpa) && eval_pc_const32(ins.src1, vb, fpb) && scc_pc.known) {
+                if (ins.mnemonic == "s_addc_u32") {
+                    const std::uint64_t sum = static_cast<std::uint64_t>(va) + static_cast<std::uint64_t>(vb) +
+                                              static_cast<std::uint64_t>(scc_pc.bits ? 1u : 0u);
+                    sgpr_pc[ins.dst.reg_index] = {true, static_cast<std::uint32_t>(sum), fpa || fpb};
+                    scc_pc = {true, (sum >> 32) != 0u ? 1u : 0u, false};
+                } else {
+                    const std::uint64_t borrow = scc_pc.bits ? 1ULL : 0ULL;
+                    sgpr_pc[ins.dst.reg_index] = {true, va - vb - static_cast<std::uint32_t>(borrow), fpa || fpb};
+                    scc_pc = {true, (static_cast<std::uint64_t>(va) < static_cast<std::uint64_t>(vb) + borrow) ? 1u : 0u, false};
+                }
+            } else {
+                sgpr_pc[ins.dst.reg_index] = {};
+                scc_pc = {};
+            }
+        } else if (ins.encoding == InstEncoding::Sop1 && ins.mnemonic == "s_setpc_b64" &&
+                   ins.src0.kind == OperandKind::Sgpr && ins.src0.reg_index >= 0 && ins.src0.reg_index + 1 < 108) {
+            const int rlo = ins.src0.reg_index;
+            if (sgpr_pc[rlo].known && sgpr_pc[rlo + 1].known &&
+                (sgpr_pc[rlo].from_pc || sgpr_pc[rlo + 1].from_pc) &&
+                sgpr_pc[rlo + 1].bits == 0u && (sgpr_pc[rlo].bits & 3u) == 0u) {
+                const std::uint32_t tgt_dw = sgpr_pc[rlo].bits >> 2;
+                if (tgt_dw < n) {
+                    ins.branch_target_dword = static_cast<std::int32_t>(tgt_dw);
+                    if (ins.branch_target_dword > max_branch_target_dword) {
+                        max_branch_target_dword = ins.branch_target_dword;
+                    }
+                }
+            }
+            for (auto& s : sgpr_pc) s = {};
+            scc_pc = {};
+        } else if (ins.encoding == InstEncoding::Sopp &&
+                   (ins.opcode == 1u || ins.opcode == 2u || (ins.opcode >= 4u && ins.opcode <= 9u))) {
+            for (auto& s : sgpr_pc) s = {};
+            scc_pc = {};
+        } else {
+            if (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0) {
+                const int w = (ins.dst.reg_width > 0u) ? static_cast<int>(ins.dst.reg_width) : 1;
+                for (int k = 0; k < w && (ins.dst.reg_index + k) < 108; ++k) {
+                    sgpr_pc[ins.dst.reg_index + k] = {};
+                }
+            }
+            if (ins.sdst.kind == OperandKind::Sgpr && ins.sdst.reg_index >= 0) {
+                const int w = (ins.sdst.reg_width > 0u) ? static_cast<int>(ins.sdst.reg_width) : 1;
+                for (int k = 0; k < w && (ins.sdst.reg_index + k) < 108; ++k) {
+                    sgpr_pc[ins.sdst.reg_index + k] = {};
+                }
+            }
+            if (ins.encoding == InstEncoding::Sop1 || ins.encoding == InstEncoding::Sop2 ||
+                ins.encoding == InstEncoding::Sopc || ins.encoding == InstEncoding::Sopk) {
+                scc_pc = {};
+            }
+        }
+
         const bool is_final_end =
             (ins.encoding == InstEncoding::Sopp && ins.opcode == 1u &&
              static_cast<std::int32_t>(pc + step) > max_branch_target_dword);

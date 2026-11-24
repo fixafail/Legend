@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <string>
 
 namespace xsx::d3d {
 
@@ -30,6 +31,7 @@ struct XboxRootSignature {
     std::uint32_t table_base_root_param_idx = 0xFFFFFFFFu;
     std::uint32_t table_base_num_dwords = 0;
     std::array<RootParamSummary, kMaxTrackedRootParams> params{};
+    std::string debug_summary;
 
     ~XboxRootSignature() {
         if (native) {

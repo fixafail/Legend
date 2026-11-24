@@ -575,6 +575,7 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
     const std::uint64_t meta_abs = 0x10ULL + meta_off;
     if (meta_cnt > 0u && meta_cnt <= 1024u && meta_off != kInvalidOffset &&
         meta_abs + static_cast<std::uint64_t>(meta_cnt) * 20ULL <= fssm_size) {
+        out_abi.has_meta_section = true;
         for (std::uint32_t m = 0u; m < meta_cnt; ++m) {
             const std::uint8_t* p = fssm_bytes + meta_abs + static_cast<std::size_t>(m) * 20u;
             const std::uint32_t kind = ReadU32(p + 0u);

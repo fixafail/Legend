@@ -149,6 +149,15 @@ void ParsePsv0Chunk(const std::uint8_t* chunk, std::size_t chunk_size, ParsedSha
                         const std::uint8_t* se = chunk + pos + i * sig_elem_sz;
                         out.inputs[i].interp_mode = se[13u];
                     }
+                    const std::size_t out_base = pos + static_cast<std::size_t>(sig_in_cnt) * sig_elem_sz;
+                    if (sig_out_cnt > 0u &&
+                        out_base + static_cast<std::size_t>(sig_out_cnt) * sig_elem_sz <= chunk_size) {
+                        const std::size_t n_out = (std::min<std::size_t>)(sig_out_cnt, out.outputs.size());
+                        for (std::size_t j = 0u; j < n_out; ++j) {
+                            const std::uint8_t* se_out = chunk + out_base + j * sig_elem_sz;
+                            out.outputs[j].interp_mode = se_out[13u];
+                        }
+                    }
                 }
             }
         }

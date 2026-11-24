@@ -170,11 +170,14 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                     range_copies[i].assign(p.DescriptorTable.pDescriptorRanges,
                                            p.DescriptorTable.pDescriptorRanges + p.DescriptorTable.NumDescriptorRanges);
                     for (auto& rg : range_copies[i]) {
-                        // Auf SM 6.6 / Tier 3 erlauben DESCRIPTORS_VOLATILE | DATA_VOLATILE dynamische Placed-Heaps ohne Validierungsfehler
+                        // Auf SM 6.6 / Tier 3 erlauben DESCRIPTORS_VOLATILE | DATA_VOLATILE dynamische Placed-Heaps
+                        // ohne Validierungsfehler. Wichtig: DATA_STATIC (0x8) & STATIC_KEEPING_BOUNDS (0x10000) muessen
+                        // geloescht werden, da DESCRIPTORS_VOLATILE | DATA_STATIC in RS 1.1 unzulaessig ist!
                         if (rg.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
-                            rg.Flags |= D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+                            rg.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE |
+                                       D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
                         } else {
-                            rg.Flags |= D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+                            rg.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
                         }
                     }
                     aug_params[i].DescriptorTable.pDescriptorRanges = range_copies[i].data();
@@ -231,12 +234,98 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
 
             ID3DBlob* aug_blob = nullptr;
             ID3DBlob* err_blob = nullptr;
-            if (SUCCEEDED(SerializeRootSignatureWithAgility(&out_vdesc, &aug_blob, &err_blob)) && aug_blob) {
-                if (SUCCEEDED(native_dev->CreateRootSignature(
-                        node_mask, aug_blob->GetBufferPointer(), aug_blob->GetBufferSize(),
-                        __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&xrs->native))) &&
-                    xrs->native) {
+            const HRESULT ser_hr = SerializeRootSignatureWithAgility(&out_vdesc, &aug_blob, &err_blob);
+            if (SUCCEEDED(ser_hr) && aug_blob) {
+                const HRESULT crs_hr = native_dev->CreateRootSignature(
+                    node_mask, aug_blob->GetBufferPointer(), aug_blob->GetBufferSize(),
+                    __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&xrs->native));
+                if (SUCCEEDED(crs_hr) && xrs->native) {
                     xrs->has_directly_indexed_heaps = true;
+                } else {
+                    static std::atomic<int> aug_crs_warn{0};
+                    if (aug_crs_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+                        char wmsg[256]{};
+                        std::snprintf(wmsg, sizeof(wmsg),
+                                      "Augmented CreateRootSignature failed hr=0x%08lX (blob=%zu B params=%u dw=%u samps=%u)",
+                                      static_cast<unsigned long>(crs_hr), static_cast<std::size_t>(blob_size),
+                                      src.NumParameters, dword_cost, src.NumStaticSamplers);
+                        XSX_LOG_WARN("d3d12_xs.dll", wmsg);
+                    }
+                }
+            } else {
+                static std::atomic<int> aug_ser_warn{0};
+                if (aug_ser_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    const char* emsg = (err_blob && err_blob->GetBufferPointer())
+                                           ? static_cast<const char*>(err_blob->GetBufferPointer())
+                                           : "";
+                    char wmsg[384]{};
+                    std::snprintf(wmsg, sizeof(wmsg),
+                                  "SerializeRootSignatureWithAgility failed hr=0x%08lX (blob=%zu B params=%u dw=%u samps=%u): %.180s",
+                                  static_cast<unsigned long>(ser_hr), static_cast<std::size_t>(blob_size),
+                                  src.NumParameters, dword_cost, src.NumStaticSamplers, emsg);
+                    XSX_LOG_WARN("d3d12_xs.dll", wmsg);
+                }
+            }
+            if (max_table_idx >= 0 && xrs->table_base_root_param_idx == 0xFFFFFFFFu) {
+                static std::atomic<int> full_rs_warn{0};
+                if (full_rs_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    char wmsg[256]{};
+                    std::snprintf(wmsg, sizeof(wmsg),
+                                  "RootSignature had no room for _xsx_root_tables (blob=%zu B params=%u dw=%u max_tbl=%d)",
+                                  static_cast<std::size_t>(blob_size), src.NumParameters, dword_cost, max_table_idx);
+                    XSX_LOG_WARN("d3d12_xs.dll", wmsg);
+                }
+            }
+            {
+                char hdr[160]{};
+                std::snprintf(hdr, sizeof(hdr), "RS(sz=%zu,fl=0x%X,np=%u,ns=%u,dw=%u,aug=%d):",
+                              static_cast<std::size_t>(blob_size), static_cast<unsigned>(src.Flags),
+                              src.NumParameters, src.NumStaticSamplers, dword_cost,
+                              xrs->has_directly_indexed_heaps ? 1 : 0);
+                xrs->debug_summary = hdr;
+                for (UINT i = 0u; i < src.NumParameters; ++i) {
+                    const auto& p = src.pParameters[i];
+                    char pb[128]{};
+                    if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                        std::snprintf(pb, sizeof(pb), " P%u[TBL vis=%u nr=%u:", i,
+                                      static_cast<unsigned>(p.ShaderVisibility), p.DescriptorTable.NumDescriptorRanges);
+                        xrs->debug_summary += pb;
+                        const UINT cap_r = (std::min<UINT>)(p.DescriptorTable.NumDescriptorRanges, 24u);
+                        for (UINT r = 0u; r < cap_r; ++r) {
+                            const auto& rg = p.DescriptorTable.pDescriptorRanges[r];
+                            const char rc = (rg.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) ? 't'
+                                          : (rg.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) ? 'u'
+                                          : (rg.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) ? 'b' : 's';
+                            char rb[64]{};
+                            std::snprintf(rb, sizeof(rb), "%c%u+%u(sp%u)", rc, rg.BaseShaderRegister,
+                                          rg.NumDescriptors, rg.RegisterSpace);
+                            if (r > 0u) xrs->debug_summary += ",";
+                            xrs->debug_summary += rb;
+                        }
+                        if (p.DescriptorTable.NumDescriptorRanges > cap_r) xrs->debug_summary += ",...";
+                        xrs->debug_summary += "]";
+                    } else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+                        std::snprintf(pb, sizeof(pb), " P%u[RC b%u,sp%u,n=%u,vis=%u]", i,
+                                      p.Constants.ShaderRegister, p.Constants.RegisterSpace,
+                                      p.Constants.Num32BitValues, static_cast<unsigned>(p.ShaderVisibility));
+                        xrs->debug_summary += pb;
+                    } else {
+                        const char dc = (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV) ? 't'
+                                      : (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) ? 'u' : 'b';
+                        std::snprintf(pb, sizeof(pb), " P%u[RD %c%u,sp%u,vis=%u]", i, dc,
+                                      p.Descriptor.ShaderRegister, p.Descriptor.RegisterSpace,
+                                      static_cast<unsigned>(p.ShaderVisibility));
+                        xrs->debug_summary += pb;
+                    }
+                }
+                for (UINT si = 0u; si < (std::min<UINT>)(src.NumStaticSamplers, 24u); ++si) {
+                    const auto& ss = src.pStaticSamplers[si];
+                    char sb[64]{};
+                    std::snprintf(sb, sizeof(sb), " SS(s%u,sp%u,vis=%u,cmp=%u)",
+                                  ss.ShaderRegister, ss.RegisterSpace,
+                                  static_cast<unsigned>(ss.ShaderVisibility),
+                                  static_cast<unsigned>(ss.ComparisonFunc));
+                    xrs->debug_summary += sb;
                 }
             }
             if (aug_blob) aug_blob->Release();

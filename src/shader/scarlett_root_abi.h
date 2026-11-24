@@ -61,6 +61,7 @@ struct ScarlettRootTableParam {
 
 struct ScarlettRootAbi {
     bool has_fssm_abi = false;
+    bool has_meta_section = false;
     bool is_wave32 = false;               // StageHeader +0x24 Bit 5 (0x20): 1=Wave32, 0=Wave64
     std::int32_t active_stage_slot = -1;
     std::int32_t compute_gid_sgpr = -1;       // CS StageHeader +0x24 Bits [20:16]: USER_SGPR_COUNT -> SV_GroupID.xyz

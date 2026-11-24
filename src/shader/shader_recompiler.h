@@ -23,8 +23,11 @@ struct RecompileResult {
     ShaderStage stage = ShaderStage::Unknown;
     std::uint32_t decoded_inst_count = 0;
     std::uint32_t dropped_inst_count = 0;
+    std::uint32_t ps_flat_input_reg_mask = 0;
     std::vector<std::uint8_t> dxil_bytecode;
     std::vector<std::uint8_t> embedded_rts0;
+    std::vector<SignatureElement> output_signature;
+    std::string debug_entry_name;
     std::string hlsl_source;
     std::string cache_key_hex;
     std::string diagnostic;

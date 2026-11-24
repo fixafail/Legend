@@ -79,6 +79,30 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     out.source_kind = parsed.kind;
     out.stage = (parsed.stage != ShaderStage::Unknown) ? parsed.stage : expected_stage;
     out.embedded_rts0 = parsed.rts0_bytes;
+    out.output_signature = parsed.outputs;
+    out.debug_entry_name = parsed.root_abi.debug_entry_name;
+
+    const auto compute_ps_flat_mask = [](const ParsedShaderContainer& p, std::uint32_t vintrp_flat_mask) noexcept -> std::uint32_t {
+        std::uint32_t mask = 0u;
+        for (const auto& in_el : p.inputs) {
+            if (in_el.register_index < 32u && (in_el.component_type != 3u || in_el.interp_mode == 1u)) {
+                mask |= (1u << in_el.register_index);
+            }
+        }
+        if (vintrp_flat_mask != 0u) {
+            for (std::uint32_t a = 0u; a < 32u; ++a) {
+                if ((vintrp_flat_mask & (1u << a)) == 0u) continue;
+                const std::uint32_t reg = (a < p.root_abi.ps_attr_to_isg_reg.size())
+                                              ? static_cast<std::uint32_t>(p.root_abi.ps_attr_to_isg_reg[a])
+                                              : a;
+                if (reg < 32u) mask |= (1u << reg);
+            }
+        }
+        return mask;
+    };
+    if (out.stage == ShaderStage::Pixel) {
+        out.ps_flat_input_reg_mask = compute_ps_flat_mask(parsed, 0u);
+    }
 
     // 1. Natives Desktop-DXIL direkt durchreichen
     if (parsed.kind == ContainerKind::NativeDesktopDxil && !parsed.native_dxbc_bytes.empty()) {
@@ -98,6 +122,12 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     if (cache_.Lookup(out.cache_key_hex, out.dxil_bytecode, &cached_dropped, &cached_decoded)) {
         out.dropped_inst_count = cached_dropped;
         out.decoded_inst_count = cached_decoded;
+        if (out.stage == ShaderStage::Pixel && out.ps_flat_input_reg_mask == 0u &&
+            parsed.kind != ContainerKind::ScarlettXdatFssm &&
+            !parsed.rdna2_words.empty() && parsed.rdna2_words.size() <= 512u) {
+            const auto ssa_cached = BuildSsaProgram(out.stage, DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32));
+            out.ps_flat_input_reg_mask = compute_ps_flat_mask(parsed, ssa_cached.vintrp_flat_attr_mask);
+        }
         RecordUniqueDropTelemetry(out.cache_key_hex, cached_dropped, "cached");
         if (strict && cached_dropped > 0u) {
             out.dxil_bytecode.clear();
@@ -119,6 +149,9 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     out.decoded_inst_count = static_cast<std::uint32_t>(insts.size());
 
     const auto ssa = BuildSsaProgram(out.stage, insts);
+    if (out.stage == ShaderStage::Pixel) {
+        out.ps_flat_input_reg_mask = compute_ps_flat_mask(parsed, ssa.vintrp_flat_attr_mask);
+    }
     const auto hlsl = EmitHlslFromSsa(parsed, ssa, max_sm_minor_);
     out.hlsl_source = hlsl.source;
     out.used_signature_fallback = hlsl.used_signature_fallback;

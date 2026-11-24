@@ -47,12 +47,20 @@ SsaValueRef ResolveUse(const Rdna2Operand& op,
     return ref;
 }
 
+bool IsSetPcBranch(const Rdna2Instruction& ins) noexcept {
+    return ins.encoding == InstEncoding::Sop1 && ins.mnemonic == "s_setpc_b64" && ins.branch_target_dword >= 0;
+}
+
 bool IsBranchInstruction(const Rdna2Instruction& ins) noexcept {
-    return ins.encoding == InstEncoding::Sopp &&
-           (ins.opcode == 2u || (ins.opcode >= 4u && ins.opcode <= 9u));
+    return (ins.encoding == InstEncoding::Sopp &&
+            (ins.opcode == 2u || (ins.opcode >= 4u && ins.opcode <= 9u))) ||
+           IsSetPcBranch(ins);
 }
 
 BranchCondKind DecodeBranchCond(const Rdna2Instruction& ins) noexcept {
+    if (IsSetPcBranch(ins)) {
+        return BranchCondKind::Unconditional;
+    }
     switch (ins.opcode) {
         case 4u: return BranchCondKind::SccZero;
         case 5u: return BranchCondKind::SccNonZero;
@@ -202,6 +210,10 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                                             static_cast<std::uint32_t>(ins.ds_data0) + ins.mem_vdata_width);
             prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
                                             static_cast<std::uint32_t>(ins.mem_vaddr) + ins.mem_vaddr_width);
+            if (ins.flat_saddr < 106u) {
+                prog.max_sgpr_used = (std::max)(prog.max_sgpr_used,
+                                                static_cast<std::uint32_t>(ins.flat_saddr) + 2u);
+            }
         } else if (ins.encoding == InstEncoding::Ds) {
             if (ins.mnemonic != "ds_swizzle_b32") {
                 prog.uses_lds = true;
@@ -323,7 +335,7 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
         } else if (IsBranchInstruction(ins)) {
             cur.has_branch_inst = true;
             cur.branch_cond = DecodeBranchCond(ins);
-            cur.ends_with_uncond_branch = (ins.opcode == 2u);
+            cur.ends_with_uncond_branch = (ins.encoding == InstEncoding::Sopp && ins.opcode == 2u) || IsSetPcBranch(ins);
         }
         cur.insts.push_back(si);
     }

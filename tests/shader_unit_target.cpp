@@ -12,6 +12,7 @@
 #include "shader_diff_oracle_tests.h"
 #include "shader_graphics_golden_tests.h"
 #include "d3d12_xs_binding_oracle_tests.h"
+#include "d3d12_xs_pkt20_tests.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
@@ -983,11 +984,11 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
         std::memcpy(fssm.data() + 0x18u + i * 8u, &dead, 8u);
     }
 
-    // Code: s_load_dwordx4 s[0:3], s[4:5], 0x10; v0 = gid.x (s[10]); v1 = s[6] + s[7]*gid.x; store(gid.x*4, v1)
+    // Code: s_load_dwordx4 s[0:3], s[4:5], 0x20; v0 = gid.x (s[10]); v1 = s[6] + s[7]*gid.x; store(gid.x*4, v1)
     const std::vector<std::uint32_t> fssm_code = {
         0xD5801111u, 0x03FF2222u, 0x12345678u,
         0xD5803333u, 0x03FE4444u, 0x87654321u,
-        0xF4080002u, 0xFA000010u,              // s_load_dwordx4 s[0:3], s[4:5], 0x10
+        0xF4080002u, 0xFA000020u,              // s_load_dwordx4 s[0:3], s[4:5], 0x20 (Xbox 32B Slot +1)
         EncSop2(38u, 8u, 10u, 7u),             // s_mul_i32 s8, s7, s10 (gfx10 op=38)
         EncSop2(0u, 8u, 8u, 6u),               // s_add_u32 s8, s6, s8
         EncSop2(30u, 9u, 2u | 128u, 10u),      // s_lshl_b32 s9, s10, 2 (gfx10 op=30)
@@ -1020,8 +1021,8 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     };
     std::memcpy(fssm.data() + 0x10u + meta_off, meta_words, sizeof(meta_words));
 
-    // RSRC[0]: class=0x303 (Table UAV), dword_off=4 (0x10 B), reg=0 (u0), stride=1, packed=0x000404 (root=0, s4, 4dw)
-    const std::uint32_t rsrc_words[5] = {0x303u, 4u, 0u, 1u, 0x000404u};
+    // RSRC[0]: class=0x303 (Table UAV), dword_off=8 (0x20 B = Slot +1), reg=0 (u0), stride=1, packed=0x000404 (root=0, s4, 4dw)
+    const std::uint32_t rsrc_words[5] = {0x303u, 8u, 0u, 1u, 0x000404u};
     std::memcpy(fssm.data() + 0x10u + rsrc_off, rsrc_words, sizeof(rsrc_words));
 
     PsvResourceBinding psv_uav{7u, 0u, 0u, 0u, 11u, 0u}; // UavRaw u0, space0
@@ -1056,21 +1057,34 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
         dev_raw, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag));
     ID3D12Device* nat_dev = diag->GetNativeDevice();
 
-    D3D12_DESCRIPTOR_RANGE uav_rng{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, 0u};
-    D3D12_ROOT_PARAMETER rps[2]{};
+    D3D12_DESCRIPTOR_RANGE1 uav_rng{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 0u};
+    D3D12_ROOT_PARAMETER1 rps[3]{};
     rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     rps[0].DescriptorTable = {1u, &uav_rng};
     rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     rps[1].Constants = {0u, 0u, 2u};
     rps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    D3D12_ROOT_SIGNATURE_DESC rsd{2u, rps, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    rps[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rps[2].Constants = {999u, 31u, 1u};
+    rps[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    const D3D12_ROOT_SIGNATURE_FLAGS rsf = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
+        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+        D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrsd{};
+    vrsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    vrsd.Desc_1_1 = {3u, rps, 0u, nullptr, rsf};
 
-    HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
-    auto p_ser = reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+    HMODULE h_d3d12_xs = GetModuleHandleW(L"d3d12_xs.dll");
+    using PfnSerV = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+    auto p_serv = h_d3d12_xs ? reinterpret_cast<PfnSerV>(GetProcAddress(h_d3d12_xs, "D3D12SerializeVersionedRootSignature")) : nullptr;
     ID3DBlob* rsb = nullptr;
-    p_ser(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, nullptr);
+    if (!p_serv || FAILED(p_serv(&vrsd, &rsb, nullptr)) || !rsb) {
+        std::fprintf(stderr, "[FAIL] PKT-14 D3D12SerializeVersionedRootSignature failed\n");
+        diag->Release();
+        VtblCall<ULONG(WINAPI*)(void*)>(dev_raw, 0x10)(dev_raw);
+        return false;
+    }
     ID3D12RootSignature* rs = nullptr;
     nat_dev->CreateRootSignature(0u, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs));
     rsb->Release();
@@ -1092,15 +1106,18 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&uav_buf));
     nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb_buf));
 
-    D3D12_DESCRIPTOR_HEAP_DESC dhd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    D3D12_DESCRIPTOR_HEAP_DESC dhd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
     ID3D12DescriptorHeap* dheap = nullptr;
     nat_dev->CreateDescriptorHeap(&dhd, IID_PPV_ARGS(&dheap));
+    const UINT inc_sz = nat_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE slot2_cpu = dheap->GetCPUDescriptorHandleForHeapStart();
+    slot2_cpu.ptr += static_cast<SIZE_T>(2u * inc_sz); // _xsx_tbl_0 (=1) + Slot +1 (0x20>>5) = Heap-Index 2
     D3D12_UNORDERED_ACCESS_VIEW_DESC uvd{};
     uvd.Format = DXGI_FORMAT_R32_TYPELESS;
     uvd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     uvd.Buffer.NumElements = 64u;
     uvd.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    nat_dev->CreateUnorderedAccessView(uav_buf, nullptr, &uvd, dheap->GetCPUDescriptorHandleForHeapStart());
+    nat_dev->CreateUnorderedAccessView(uav_buf, nullptr, &uvd, slot2_cpu);
 
     D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
     ID3D12CommandQueue* q = nullptr;
@@ -1113,9 +1130,12 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     ID3D12DescriptorHeap* heaps[1] = {dheap};
     cl->SetDescriptorHeaps(1u, heaps);
     cl->SetComputeRootSignature(rs);
-    cl->SetComputeRootDescriptorTable(0u, dheap->GetGPUDescriptorHandleForHeapStart());
+    D3D12_GPU_DESCRIPTOR_HANDLE slot1_gpu = dheap->GetGPUDescriptorHandleForHeapStart();
+    slot1_gpu.ptr += static_cast<UINT64>(1u * inc_sz);
+    cl->SetComputeRootDescriptorTable(0u, slot1_gpu);
     const std::uint32_t root_consts[2] = {1000u, 37u};
     cl->SetComputeRoot32BitConstants(1u, 2u, root_consts, 0u);
+    cl->SetComputeRoot32BitConstant(2u, 1u, 0u); // _xsx_tbl_0 = 1
     cl->Dispatch(3u, 1u, 1u);
 
     D3D12_RESOURCE_BARRIER bar{};
@@ -1316,5 +1336,6 @@ int main() {
     ok &= xsx::shader::TestPkt17CpuVsGpuDifferentialOracle();
     ok &= xsx::shader::TestPkt18GraphicsIoAndGoldenImage();
     ok &= xsx::shader::TestPkt19DescriptorIndexAndWriteWatch();
+    ok &= xsx::shader::TestPkt20AllowlistRectListAndUnmap(bin_dir);
     return ok ? 0 : 1;
 }

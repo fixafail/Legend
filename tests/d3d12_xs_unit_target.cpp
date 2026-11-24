@@ -1022,9 +1022,13 @@ int main() {
         Slot<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
             dev, &cld15, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &p15_cl);
         Slot<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(p15_cl, 0x458)(p15_cl, p15_alloc, nullptr, 0u);
-        // Topologie 0x11 (RECTLIST) + DrawInstanced ohne PSO -> zaehlt topo_approx & draws_skipped
+        // Topologie 0x11 (RECTLIST -> exakter gs_6_6-Pfad, topo_approx bleibt 0) + unbekannte Xbox-Topologie 0x13 -> zaehlt topo_approx & draws_skipped
+        const std::uint64_t topo_before_rect = xsx::GlobalTelemetry().workaround_topology_approx.load();
         Slot<void(WINAPI*)(void*, D3D12_PRIMITIVE_TOPOLOGY)>(p15_cl, 0xA0)(
             p15_cl, static_cast<D3D12_PRIMITIVE_TOPOLOGY>(0x11u));
+        const std::uint64_t topo_after_rect = xsx::GlobalTelemetry().workaround_topology_approx.load();
+        Slot<void(WINAPI*)(void*, D3D12_PRIMITIVE_TOPOLOGY)>(p15_cl, 0xA0)(
+            p15_cl, static_cast<D3D12_PRIMITIVE_TOPOLOGY>(0x13u));
         Slot<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(p15_cl, 0x60)(p15_cl, 3u, 1u, 0u, 0u);
         Slot<HRESULT(WINAPI*)(void*)>(p15_cl, 0x48)(p15_cl);
         Slot<ULONG(WINAPI*)(void*)>(p15_cl, 0x10)(p15_cl);
@@ -1037,7 +1041,8 @@ int main() {
         const auto& gt = xsx::GlobalTelemetry();
         const auto ft = xsx::ComputeFrameTimeStats(gt, 0u, true);
         const std::string summary = xsx::FormatTelemetrySummary(gt, "UNIT_TEST");
-        if (!Check(gt.present_frames.load() >= 2u && ft.sample_count >= 1u && ft.avg_ms > 0.0 && ft.p99_ms > 0.0 &&
+        if (!Check(topo_after_rect == topo_before_rect &&
+                       gt.present_frames.load() >= 2u && ft.sample_count >= 1u && ft.avg_ms > 0.0 && ft.p99_ms > 0.0 &&
                        gt.draws_skipped.load() >= 1u && gt.workaround_draw_skip.load() >= 1u &&
                        gt.workaround_topology_approx.load() >= 1u && gt.workaround_format_sanitize.load() >= 1u &&
                        gt.psos_dummy.load() >= 1u && gt.device_removed_count.load() == 0u &&

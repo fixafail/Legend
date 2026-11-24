@@ -140,6 +140,10 @@ struct IXsxD3D12Diagnostics : IUnknown {
     virtual void STDMETHODCALLTYPE SetAllowGameRootSignatures(bool allow) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetPlacedHeapWatchTelemetry(XsxPlacedHeapWatchTelemetry* out) = 0;
     virtual void STDMETHODCALLTYPE ResetPlacedHeapWatchTelemetry() = 0;
+    virtual void STDMETHODCALLTYPE SetPsoAllowlistStage(int stage) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CaptureTextureToBmp(void* xbox_or_native_tex,
+                                                          const char* bmp_path,
+                                                          std::uint64_t* out_non_black_pixels) = 0;
 };
 
 } // namespace xsx::d3d
