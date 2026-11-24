@@ -23,6 +23,12 @@ struct ProcessBasicInfo {
     PVOID reserved3 = nullptr;
 };
 
+struct LoadedModuleInfo {
+    std::uintptr_t base = 0;
+    std::size_t size = 0;
+    std::string name;
+};
+
 using NtQueryInformationProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 
 std::string ToLowerAscii(std::string s) {
@@ -41,7 +47,22 @@ std::filesystem::path GetLauncherBinDir() {
     return std::filesystem::path(buf).parent_path();
 }
 
-std::vector<wchar_t> BuildChildEnvironment(const std::filesystem::path& bin_dir) {
+void UpsertEnvEntry(std::vector<std::wstring>& entries,
+                    const std::wstring& key,
+                    const std::wstring& value) {
+    const std::wstring prefix = key + L"=";
+    for (auto& e : entries) {
+        if (e.size() >= prefix.size() && _wcsnicmp(e.c_str(), prefix.c_str(), prefix.size()) == 0) {
+            e = prefix + value;
+            return;
+        }
+    }
+    entries.push_back(prefix + value);
+}
+
+std::vector<wchar_t> BuildChildEnvironment(const std::filesystem::path& bin_dir,
+                                           const std::filesystem::path& exe_dir,
+                                           const std::filesystem::path& log_file) {
     LPWCH raw_env = GetEnvironmentStringsW();
     std::vector<std::wstring> entries;
     bool path_found = false;
@@ -64,6 +85,18 @@ std::vector<wchar_t> BuildChildEnvironment(const std::filesystem::path& bin_dir)
 
     if (!path_found) {
         entries.push_back(L"PATH=" + bin_dir.wstring());
+    }
+
+    if (!log_file.empty()) {
+        UpsertEnvEntry(entries, L"XSX_LOG_FILE", log_file.wstring());
+    }
+
+    if (_wcsicmp(exe_dir.c_str(), bin_dir.c_str()) != 0) {
+        const auto sandbox_dir = bin_dir.parent_path() / L"sandbox";
+        UpsertEnvEntry(entries, L"XSX_PROTECTED_DIR", exe_dir.wstring());
+        UpsertEnvEntry(entries, L"XSX_SHIM_DIR", bin_dir.wstring());
+        UpsertEnvEntry(entries, L"XSX_SANDBOX_DIR", sandbox_dir.wstring());
+        UpsertEnvEntry(entries, L"XSX_AUTO_BIND_HWND", L"1");
     }
 
     std::vector<wchar_t> block;
@@ -93,20 +126,21 @@ bool ReadChildCString(HANDLE proc, std::uintptr_t addr, std::string& out, std::s
 }
 
 bool PatchChildStringInRam(HANDLE proc, std::uintptr_t addr, const std::string& replacement) {
-    // Only overwrite when replacement (including NUL) fits cleanly in original slot.
     DWORD old_prot = 0;
-    const SIZE_T len = replacement.size() + 1;
-    if (!VirtualProtectEx(proc, reinterpret_cast<LPVOID>(addr), len, PAGE_READWRITE, &old_prot)) {
+    const std::size_t bytes = replacement.size() + 1;
+    if (!VirtualProtectEx(proc, reinterpret_cast<LPVOID>(addr), bytes, PAGE_READWRITE, &old_prot)) {
         return false;
     }
     SIZE_T written = 0;
-    const BOOL ok = WriteProcessMemory(proc, reinterpret_cast<LPVOID>(addr), replacement.c_str(), len, &written);
+    const BOOL ok = WriteProcessMemory(proc, reinterpret_cast<LPVOID>(addr), replacement.c_str(), bytes, &written);
     DWORD dummy = 0;
-    VirtualProtectEx(proc, reinterpret_cast<LPVOID>(addr), len, old_prot, &dummy);
-    return ok && written == len;
+    VirtualProtectEx(proc, reinterpret_cast<LPVOID>(addr), bytes, old_prot, &dummy);
+    return ok && written == bytes;
 }
 
-void ApplyInRamImportOverrides(HANDLE proc, const std::filesystem::path& game_dir, const std::filesystem::path& bin_dir) {
+void ApplyInRamImportOverrides(HANDLE proc,
+                               const std::filesystem::path& game_dir,
+                               const std::filesystem::path& bin_dir) {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (!ntdll) return;
     auto pNtQuery = reinterpret_cast<NtQueryInformationProcessFn>(
@@ -120,7 +154,6 @@ void ApplyInRamImportOverrides(HANDLE proc, const std::filesystem::path& game_di
         return;
     }
 
-    // In 64-bit Windows PEB, ImageBaseAddress is at offset +0x10.
     std::uintptr_t image_base = 0;
     SIZE_T got = 0;
     if (!ReadProcessMemory(proc,
@@ -209,9 +242,97 @@ std::string DescribePathFromHandle(HANDLE hfile) {
     return utf8;
 }
 
+std::size_t ReadRemoteImageSize(HANDLE proc, std::uintptr_t base) noexcept {
+    if (!base) return 0u;
+    IMAGE_DOS_HEADER dos{};
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base), &dos, sizeof(dos), &got) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE) {
+        return 0x10000u;
+    }
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base + dos.e_lfanew), &nt, sizeof(nt), &got) ||
+        nt.Signature != IMAGE_NT_SIGNATURE) {
+        return 0x10000u;
+    }
+    return nt.OptionalHeader.SizeOfImage;
+}
+
+std::string FormatRemoteAddress(const std::vector<LoadedModuleInfo>& mods, std::uintptr_t addr) {
+    char buf[160]{};
+    for (const auto& m : mods) {
+        if (addr >= m.base && addr < m.base + m.size) {
+            std::snprintf(buf, sizeof(buf), "%s+0x%llX (0x%016llX)",
+                          m.name.c_str(),
+                          static_cast<unsigned long long>(addr - m.base),
+                          static_cast<unsigned long long>(addr));
+            return std::string(buf);
+        }
+    }
+    std::snprintf(buf, sizeof(buf), "0x%016llX", static_cast<unsigned long long>(addr));
+    return std::string(buf);
+}
+
+void DumpThreadDiagnostics(HANDLE proc,
+                           DWORD tid,
+                           std::uintptr_t exc_addr,
+                           DWORD code,
+                           DWORD first_chance,
+                           const std::vector<LoadedModuleInfo>& mods) {
+    char hdr[256]{};
+    std::snprintf(hdr, sizeof(hdr),
+                  "Exception 0x%08lX (first_chance=%lu, T%lu) at %s",
+                  code, first_chance, tid, FormatRemoteAddress(mods, exc_addr).c_str());
+    XSX_LOG_ERROR("LIVE", hdr);
+
+    HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (!th) return;
+
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_ALL;
+    if (GetThreadContext(th, &ctx)) {
+        char reg1[256]{}, reg2[256]{};
+        std::snprintf(reg1, sizeof(reg1),
+                      "Regs RAX=0x%llX RBX=0x%llX RCX=0x%llX RDX=0x%llX RSI=0x%llX RDI=0x%llX",
+                      ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx, ctx.Rsi, ctx.Rdi);
+        std::snprintf(reg2, sizeof(reg2),
+                      "Regs RSP=0x%llX RBP=0x%llX R8=0x%llX R9=0x%llX R10=0x%llX RIP=0x%llX",
+                      ctx.Rsp, ctx.Rbp, ctx.R8, ctx.R9, ctx.R10, ctx.Rip);
+        XSX_LOG_ERROR("LIVE", reg1);
+        XSX_LOG_ERROR("LIVE", reg2);
+
+        unsigned char code_bytes[16]{};
+        SIZE_T got = 0;
+        if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(ctx.Rip), code_bytes, sizeof(code_bytes), &got) && got > 0) {
+            std::string hex = "Code[RIP]:";
+            for (SIZE_T i = 0; i < got; ++i) {
+                char b[8]{};
+                std::snprintf(b, sizeof(b), " %02X", code_bytes[i]);
+                hex += b;
+            }
+            XSX_LOG_ERROR("LIVE", hex);
+        }
+
+        std::uint64_t stk[8]{};
+        if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(ctx.Rsp), stk, sizeof(stk), &got) && got >= 8) {
+            const std::size_t n = got / sizeof(std::uint64_t);
+            std::string trace = "Stack[RSP]:";
+            for (std::size_t i = 0; i < n; ++i) {
+                if (stk[i] == 0) continue;
+                trace += " [" + std::to_string(i * 8) + "]=" +
+                         FormatRemoteAddress(mods, static_cast<std::uintptr_t>(stk[i]));
+            }
+            XSX_LOG_ERROR("LIVE", trace);
+        }
+    }
+    CloseHandle(th);
+}
+
 } // namespace
 
-int RunControlled(const std::filesystem::path& exe_path, std::uint32_t timeout_ms) {
+int RunControlled(const std::filesystem::path& exe_path,
+                  std::uint32_t timeout_ms,
+                  const std::filesystem::path& log_file) {
     std::error_code ec;
     if (!std::filesystem::exists(exe_path, ec)) {
         XSX_LOG_ERROR("LIVE", "Executable does not exist: " + exe_path.string());
@@ -219,10 +340,12 @@ int RunControlled(const std::filesystem::path& exe_path, std::uint32_t timeout_m
     }
 
     const auto bin_dir = GetLauncherBinDir();
-    auto env_block = BuildChildEnvironment(bin_dir);
+    const auto exe_dir = exe_path.parent_path();
+    auto env_block = BuildChildEnvironment(bin_dir, exe_dir, log_file);
     const std::wstring app_path = exe_path.wstring();
-    const std::wstring work_dir = exe_path.parent_path().wstring();
+    const std::wstring work_dir = exe_dir.wstring();
 
+    const UINT prev_err_mode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -239,6 +362,7 @@ int RunControlled(const std::filesystem::path& exe_path, std::uint32_t timeout_m
         work_dir.empty() ? nullptr : work_dir.c_str(),
         &si,
         &pi);
+    SetErrorMode(prev_err_mode);
 
     if (!created) {
         char msg[128]{};
@@ -247,7 +371,7 @@ int RunControlled(const std::filesystem::path& exe_path, std::uint32_t timeout_m
         return 2;
     }
 
-    ApplyInRamImportOverrides(pi.hProcess, exe_path.parent_path(), bin_dir);
+    ApplyInRamImportOverrides(pi.hProcess, exe_dir, bin_dir);
     ResumeThread(pi.hThread);
 
     const auto start_time = std::chrono::steady_clock::now();
@@ -255,6 +379,7 @@ int RunControlled(const std::filesystem::path& exe_path, std::uint32_t timeout_m
     bool seen_initial_bp = false;
     bool timed_out = false;
     int exit_code = 1;
+    std::vector<LoadedModuleInfo> mods;
 
     while (running) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -277,19 +402,34 @@ int RunControlled(const std::filesystem::path& exe_path, std::uint32_t timeout_m
 
         DWORD cont_status = DBG_CONTINUE;
         switch (ev.dwDebugEventCode) {
-            case CREATE_PROCESS_DEBUG_EVENT:
+            case CREATE_PROCESS_DEBUG_EVENT: {
                 if (ev.u.CreateProcessInfo.hFile) {
                     CloseHandle(ev.u.CreateProcessInfo.hFile);
                 }
-                XSX_LOG_INFO("LIVE", "Child process created");
+                const auto base = reinterpret_cast<std::uintptr_t>(ev.u.CreateProcessInfo.lpBaseOfImage);
+                mods.push_back(LoadedModuleInfo{
+                    base, ReadRemoteImageSize(pi.hProcess, base), exe_path.filename().string()});
+                XSX_LOG_INFO("LIVE", "Child process created (" + exe_path.filename().string() + ")");
                 break;
+            }
 
             case LOAD_DLL_DEBUG_EVENT: {
                 const std::string dll_path = DescribePathFromHandle(ev.u.LoadDll.hFile);
                 if (ev.u.LoadDll.hFile) {
                     CloseHandle(ev.u.LoadDll.hFile);
                 }
+                const auto base = reinterpret_cast<std::uintptr_t>(ev.u.LoadDll.lpBaseOfDll);
+                const std::string short_name = std::filesystem::path(dll_path).filename().string();
+                mods.push_back(LoadedModuleInfo{base, ReadRemoteImageSize(pi.hProcess, base), short_name});
                 XSX_LOG_INFO("LIVE", "Loaded DLL: " + dll_path);
+                break;
+            }
+
+            case UNLOAD_DLL_DEBUG_EVENT: {
+                const auto base = reinterpret_cast<std::uintptr_t>(ev.u.UnloadDll.lpBaseOfDll);
+                mods.erase(std::remove_if(mods.begin(), mods.end(),
+                                          [base](const LoadedModuleInfo& m) { return m.base == base; }),
+                           mods.end());
                 break;
             }
 
@@ -333,30 +473,31 @@ int RunControlled(const std::filesystem::path& exe_path, std::uint32_t timeout_m
                     break;
                 }
 
-                // Emulate CLWB (66 0F AE /6) in remote child if encountered.
+                // Emulate CLWB (66 0F AE /6) on actual faulting thread
                 if (code == EXCEPTION_ILLEGAL_INSTRUCTION) {
                     unsigned char op[4]{};
                     SIZE_T got = 0;
                     if (ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, 4, &got) &&
                         got == 4 && op[0] == 0x66 && op[1] == 0x0F && op[2] == 0xAE && ((op[3] & 0x38u) == 0x30u)) {
-                        CONTEXT ctx{};
-                        ctx.ContextFlags = CONTEXT_CONTROL;
-                        if (GetThreadContext(pi.hThread, &ctx)) {
-                            ctx.Rip += 4;
-                            SetThreadContext(pi.hThread, &ctx);
-                            cont_status = DBG_CONTINUE;
-                            XSX_LOG_WARN("LIVE", "Emulated CLWB in child process");
-                            break;
+                        HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, ev.dwThreadId);
+                        if (th) {
+                            CONTEXT ctx{};
+                            ctx.ContextFlags = CONTEXT_CONTROL;
+                            if (GetThreadContext(th, &ctx)) {
+                                ctx.Rip += 4;
+                                SetThreadContext(th, &ctx);
+                                cont_status = DBG_CONTINUE;
+                                XSX_LOG_WARN("LIVE", "Emulated CLWB in child process");
+                                CloseHandle(th);
+                                break;
+                            }
+                            CloseHandle(th);
                         }
                     }
                 }
 
-                char buf[192]{};
-                std::snprintf(buf, sizeof(buf),
-                              "Exception 0x%08lX (first_chance=%lu) at addr=0x%016llX",
-                              code, ex.dwFirstChance,
-                              static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(ex.ExceptionRecord.ExceptionAddress)));
-                XSX_LOG_ERROR("LIVE", buf);
+                const auto addr = reinterpret_cast<std::uintptr_t>(ex.ExceptionRecord.ExceptionAddress);
+                DumpThreadDiagnostics(pi.hProcess, ev.dwThreadId, addr, code, ex.dwFirstChance, mods);
                 cont_status = DBG_EXCEPTION_NOT_HANDLED;
                 break;
             }

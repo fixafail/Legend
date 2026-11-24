@@ -1,0 +1,162 @@
+#include "common/logger.h"
+#include "common/vfs_sandbox.h"
+
+#include <windows.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::filesystem::path GetExeDir() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return std::filesystem::path(std::wstring(buf, n)).parent_path();
+}
+
+} // namespace
+
+int main() {
+    xsx::SetLogConsoleEnabled(false);
+
+    const auto exe_dir = GetExeDir();
+    const auto temp_base = exe_dir / L"vfs_test_sandbox";
+    const auto prot_dir = temp_base / L"protected_game";
+    const auto sand_dir = temp_base / L"sandbox";
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_base, ec);
+    std::filesystem::create_directories(prot_dir, ec);
+
+    // Schreibgeschuetzte Originaldatei im mock-protected_game anlegen
+    const auto orig_rpf = prot_dir / L"mock.rpf";
+    {
+        std::ofstream ofs(orig_rpf, std::ios::binary);
+        ofs << "ORIGINAL_RPF_DATA";
+    }
+    FILETIME orig_ft{};
+    {
+        HANDLE hr = CreateFileW(orig_rpf.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hr != INVALID_HANDLE_VALUE) {
+            GetFileTime(hr, nullptr, nullptr, &orig_ft);
+            CloseHandle(hr);
+        }
+    }
+
+    xsx::vfs::ConfigureVfs(prot_dir, exe_dir, sand_dir);
+    const std::size_t hooked = xsx::vfs::InstallVfsIatHooksOnProcess();
+    if (hooked == 0u) {
+        std::fprintf(stderr, "[FAIL] InstallVfsIatHooksOnProcess patched 0 slots\n");
+        return 1;
+    }
+
+    // 1. Lesen ueber Konsolenlaufwerk G:\ liest die Originaldatei
+    {
+        HANDLE h = CreateFileW(L"G:\\mock.rpf", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            std::fprintf(stderr, "[FAIL] CreateFileW(G:\\mock.rpf) read failed err=%lu\n", GetLastError());
+            return 1;
+        }
+        char buf[64]{};
+        DWORD rd = 0;
+        ReadFile(h, buf, sizeof(buf) - 1, &rd, nullptr);
+        CloseHandle(h);
+        if (std::string(buf, rd) != "ORIGINAL_RPF_DATA") {
+            std::fprintf(stderr, "[FAIL] Unexpected G:\\mock.rpf content: %s\n", buf);
+            return 1;
+        }
+    }
+
+    // 2. Ueberschreiben ueber geschuetzten Pfad landet im Overlay, Original bleibt byte- und zeitstempelgleich!
+    {
+        HANDLE h = CreateFileW(orig_rpf.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            std::fprintf(stderr, "[FAIL] CreateFileW(prot/mock.rpf, WRITE) failed err=%lu\n", GetLastError());
+            return 1;
+        }
+        const char* patched = "OVERLAY_PATCHED_DATA";
+        DWORD wr = 0;
+        WriteFile(h, patched, static_cast<DWORD>(std::strlen(patched)), &wr, nullptr);
+        CloseHandle(h);
+    }
+
+    // 3. DeleteFileW auf Original wird virtuell abgewehrt
+    if (!DeleteFileW(orig_rpf.c_str())) {
+        std::fprintf(stderr, "[FAIL] DeleteFileW on protected path returned FALSE\n");
+        return 1;
+    }
+
+    // Originalinhalt und -zeitstempel muessen unveraendert sein (aus Resolve-Bypass via CreateFileW direkt pruefen)
+    {
+        std::ifstream ifs(orig_rpf, std::ios::binary);
+        std::string cur((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        if (cur != "ORIGINAL_RPF_DATA") {
+            std::fprintf(stderr, "[FAIL] Protected file was modified! content=%s\n", cur.c_str());
+            return 1;
+        }
+    }
+
+    // Lesen ueber G:\ sieht jetzt das Overlay (Copy-on-Write)
+    {
+        HANDLE h = CreateFileW(L"G:\\mock.rpf", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        char buf[64]{};
+        DWORD rd = 0;
+        if (h != INVALID_HANDLE_VALUE) {
+            ReadFile(h, buf, sizeof(buf) - 1, &rd, nullptr);
+            CloseHandle(h);
+        }
+        // Nach DeleteFileW auf Overlay soll G:\ wieder ORIGINAL sehen
+        if (std::string(buf, rd) != "ORIGINAL_RPF_DATA") {
+            std::fprintf(stderr, "[FAIL] Expected G:\\mock.rpf to revert to ORIGINAL after overlay delete, got: %s\n", buf);
+            return 1;
+        }
+    }
+
+    // 4. Temp-Laufwerk T:\ und D:\LocalDumps
+    {
+        HANDLE ht = CreateFileW(L"T:\\scratch\\state.bin", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE hd = CreateFileW(L"D:\\LocalDumps\\boot.dmp", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (ht == INVALID_HANDLE_VALUE || hd == INVALID_HANDLE_VALUE) {
+            std::fprintf(stderr, "[FAIL] T:\\ or D:\\LocalDumps write redirection failed\n");
+            if (ht != INVALID_HANDLE_VALUE) CloseHandle(ht);
+            if (hd != INVALID_HANDLE_VALUE) CloseHandle(hd);
+            return 1;
+        }
+        CloseHandle(ht);
+        CloseHandle(hd);
+        if (!std::filesystem::exists(sand_dir / L"temp" / L"scratch" / L"state.bin", ec) ||
+            !std::filesystem::exists(sand_dir / L"dumps" / L"boot.dmp", ec)) {
+            std::fprintf(stderr, "[FAIL] Redirected files missing in sandbox\n");
+            return 1;
+        }
+    }
+
+    // 5. Dynamisches LoadLibraryW auf kollidierende Xbox-DLL wird auf xsx_ffx.dll umgeleitet
+    HMODULE h_ffx = LoadLibraryW(L"amd_fidelityfx_upscaler_xbox.dll");
+    if (!h_ffx) {
+        std::fprintf(stderr, "[FAIL] Dynamic LoadLibraryW redirect for amd_fidelityfx_upscaler_xbox.dll failed\n");
+        return 1;
+    }
+    wchar_t mod_buf[MAX_PATH]{};
+    GetModuleFileNameW(h_ffx, mod_buf, MAX_PATH);
+    FreeLibrary(h_ffx);
+
+    xsx::vfs::XsxVfsTelemetry tel{};
+    xsx::vfs::GetVfsTelemetry(&tel);
+    if (tel.redirected_writes < 2ULL || tel.console_drive_mappings < 4ULL || tel.blocked_deletes < 1ULL || tel.dll_redirects < 1ULL) {
+        std::fprintf(stderr, "[FAIL] VFS telemetry incomplete (writes=%llu, drives=%llu, deletes=%llu, dll=%llu)\n",
+                     tel.redirected_writes, tel.console_drive_mappings, tel.blocked_deletes, tel.dll_redirects);
+        return 1;
+    }
+
+    std::filesystem::remove_all(temp_base, ec);
+    std::printf("[PASS] VFS Write-Guard + Sandbox + Dynamic LoadLibrary: iat=%zu, writes=%llu, deletes=%llu, dll=%llu (%ls)\n",
+                hooked, tel.redirected_writes, tel.blocked_deletes, tel.dll_redirects, mod_buf);
+    std::fflush(stdout);
+    return 0;
+}

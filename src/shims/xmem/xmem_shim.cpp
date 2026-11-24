@@ -1,4 +1,5 @@
 #include "common/logger.h"
+#include "common/vfs_sandbox.h"
 #include "shims/xmem/xmem_manager.h"
 
 #include <windows.h>
@@ -40,6 +41,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
         PreloadSiblingGameRuntime(hinst);
+        xsx::vfs::InitializeVfsFromEnvironment();
     } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
         if (g_preloaded_xgr) {
             FreeLibrary(g_preloaded_xgr);

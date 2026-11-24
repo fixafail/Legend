@@ -44,9 +44,18 @@ void EnsureFileOpened(LoggerState& st) {
     }
     st.file_initialized = true;
 
-    std::filesystem::path target = st.custom_path.empty()
-        ? (std::filesystem::current_path() / L"logs" / L"xsx_runtime.log")
-        : std::filesystem::path(st.custom_path);
+    std::filesystem::path target;
+    if (!st.custom_path.empty()) {
+        target = std::filesystem::path(st.custom_path);
+    } else {
+        wchar_t env_buf[MAX_PATH * 4]{};
+        const DWORD env_n = GetEnvironmentVariableW(L"XSX_LOG_FILE", env_buf, static_cast<DWORD>(std::size(env_buf)));
+        if (env_n > 0u && env_n < std::size(env_buf)) {
+            target = std::filesystem::path(std::wstring(env_buf, env_n));
+        } else {
+            target = std::filesystem::current_path() / L"logs" / L"xsx_runtime.log";
+        }
+    }
 
     std::error_code ec;
     if (target.has_parent_path()) {

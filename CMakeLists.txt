@@ -11,13 +11,14 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 if(MSVC)
     add_compile_options(/W4 /permissive- /EHsc /utf-8)
-    add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+    add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00 _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
 endif()
 
 add_library(xsx_core SHARED
     src/common/logger.cpp
     src/common/pe_inspect.cpp
     src/common/audio_engine.cpp
+    src/common/vfs_sandbox.cpp
 )
 target_include_directories(xsx_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(xsx_core PRIVATE XSX_CORE_EXPORTS)
@@ -180,6 +181,12 @@ add_executable(xsx_audio_input_test_target
 target_include_directories(xsx_audio_input_test_target PRIVATE "${XSX_WINSDK_INCLUDE_DXC}")
 target_link_libraries(xsx_audio_input_test_target PRIVATE xsx_core shim_acphal shim_xapu shim_chad shim_gameinput)
 add_test(NAME xsx_audio_input_unit_test COMMAND xsx_audio_input_test_target)
+
+add_executable(xsx_vfs_test_target
+    tests/vfs_unit_target.cpp
+)
+target_link_libraries(xsx_vfs_test_target PRIVATE xsx_core shim_xcrdapi)
+add_test(NAME xsx_vfs_unit_test COMMAND xsx_vfs_test_target)
 
 add_executable(xsx_smoke_tests
     tests/smoke_tests.cpp

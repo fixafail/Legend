@@ -1,6 +1,7 @@
 #include "shims/xcrdapi/dstorage_runtime.h"
 #include "shims/xcrdapi/decompression.h"
 #include "common/logger.h"
+#include "common/vfs_sandbox.h"
 
 #include <algorithm>
 #include <atomic>
@@ -671,7 +672,8 @@ struct DStorageFactoryImpl {
                                    void** ppv) {
         if (!path || !*path || !ppv) return E_INVALIDARG;
         *ppv = nullptr;
-        HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        const std::wstring mapped = xsx::vfs::ResolveVfsPath(path, false);
+        HANDLE h = CreateFileW(mapped.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             return HRESULT_FROM_WIN32(GetLastError());

@@ -255,21 +255,38 @@ int wmain(int argc, wchar_t** argv) {
     xsx::veh::InstallVectoredExceptionHandler();
 
     int exit_code = 0;
-    if (argc >= 3 && std::wstring_view(argv[1]) == L"--inspect") {
-        exit_code = RunInspect(std::filesystem::path(argv[2]));
-    } else if (argc >= 3 && std::wstring_view(argv[1]) == L"--run-controlled") {
+    std::filesystem::path log_file;
+    std::vector<std::wstring_view> positional;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring_view arg(argv[i]);
+        if (arg == L"--log-file" && i + 1 < argc) {
+            log_file = std::filesystem::path(argv[++i]);
+        } else {
+            positional.push_back(arg);
+        }
+    }
+    if (!log_file.empty()) {
+        std::error_code ec;
+        const auto abs_log = std::filesystem::weakly_canonical(log_file, ec);
+        if (!ec) log_file = abs_log;
+        xsx::SetLogFilePath(log_file.wstring());
+    }
+
+    if (positional.size() >= 2 && positional[0] == L"--inspect") {
+        exit_code = RunInspect(std::filesystem::path(positional[1]));
+    } else if (positional.size() >= 2 && positional[0] == L"--run-controlled") {
         std::uint32_t timeout_ms = 10000;
-        for (int i = 3; i + 1 < argc; ++i) {
-            if (std::wstring_view(argv[i]) == L"--timeout-ms") {
-                timeout_ms = static_cast<std::uint32_t>(std::wcstoul(argv[i + 1], nullptr, 10));
+        for (std::size_t i = 2; i + 1 < positional.size(); ++i) {
+            if (positional[i] == L"--timeout-ms") {
+                timeout_ms = static_cast<std::uint32_t>(std::wcstoul(positional[i + 1].data(), nullptr, 10));
             }
         }
-        exit_code = xsx::loader::RunControlled(std::filesystem::path(argv[2]), timeout_ms);
+        exit_code = xsx::loader::RunControlled(std::filesystem::path(positional[1]), timeout_ms, log_file);
     } else {
-        std::wprintf(L"xsx_launcher (PKT-02)\n");
+        std::wprintf(L"xsx_launcher (PKT-09)\n");
         std::wprintf(L"Usage:\n");
-        std::wprintf(L"  xsx_launcher.exe --inspect <path-to-game.exe>\n");
-        std::wprintf(L"  xsx_launcher.exe --run-controlled <path-to-exe> [--timeout-ms <ms>]\n");
+        std::wprintf(L"  xsx_launcher.exe [--log-file <path>] --inspect <path-to-game.exe>\n");
+        std::wprintf(L"  xsx_launcher.exe [--log-file <path>] --run-controlled <path-to-exe> [--timeout-ms <ms>]\n");
         exit_code = 1;
     }
 

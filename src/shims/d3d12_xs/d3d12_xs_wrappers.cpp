@@ -1023,6 +1023,54 @@ struct XboxCommandQueue {
     static HRESULT WINAPI SuspendX(XboxCommandQueue* /*s*/, UINT /*flags*/) { return S_OK; }
     static HRESULT WINAPI ResumeX(XboxCommandQueue* /*s*/) { return S_OK; }
 
+    static HWND FindCurrentProcessWindow(std::uint32_t& out_w, std::uint32_t& out_h) noexcept {
+        HMODULE h_user = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!h_user) return nullptr;
+        using EnumWinFn = BOOL(WINAPI*)(WNDENUMPROC, LPARAM);
+        using GetPidFn = DWORD(WINAPI*)(HWND, LPDWORD);
+        using IsVisFn = BOOL(WINAPI*)(HWND);
+        using GetCliFn = BOOL(WINAPI*)(HWND, LPRECT);
+        auto pEnum = reinterpret_cast<EnumWinFn>(GetProcAddress(h_user, "EnumWindows"));
+        auto pGetPid = reinterpret_cast<GetPidFn>(GetProcAddress(h_user, "GetWindowThreadProcessId"));
+        auto pIsVis = reinterpret_cast<IsVisFn>(GetProcAddress(h_user, "IsWindowVisible"));
+        auto pGetCli = reinterpret_cast<GetCliFn>(GetProcAddress(h_user, "GetClientRect"));
+        if (!pEnum || !pGetPid || !pIsVis || !pGetCli) return nullptr;
+
+        struct SearchCtx {
+            DWORD self_pid = GetCurrentProcessId();
+            GetPidFn get_pid = nullptr;
+            IsVisFn is_vis = nullptr;
+            GetCliFn get_cli = nullptr;
+            HWND found = nullptr;
+            std::uint32_t w = 0u;
+            std::uint32_t h = 0u;
+        } ctx{GetCurrentProcessId(), pGetPid, pIsVis, pGetCli, nullptr, 0u, 0u};
+
+        pEnum([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<SearchCtx*>(lp);
+            DWORD pid = 0u;
+            c->get_pid(hwnd, &pid);
+            if (pid != c->self_pid) return TRUE;
+            RECT rc{};
+            c->get_cli(hwnd, &rc);
+            if (c->is_vis(hwnd) && (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0) {
+                c->found = hwnd;
+                c->w = static_cast<std::uint32_t>(rc.right - rc.left);
+                c->h = static_cast<std::uint32_t>(rc.bottom - rc.top);
+                return FALSE;
+            }
+            if (!c->found) {
+                c->found = hwnd;
+                c->w = static_cast<std::uint32_t>((std::max<LONG>)(0, rc.right - rc.left));
+                c->h = static_cast<std::uint32_t>((std::max<LONG>)(0, rc.bottom - rc.top));
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+        out_w = ctx.w;
+        out_h = ctx.h;
+        return ctx.found;
+    }
+
     // Xbox PresentX (+0x100)
     static HRESULT WINAPI PresentX(XboxCommandQueue* s,
                                    UINT plane_count,
@@ -1044,6 +1092,21 @@ struct XboxCommandQueue {
         std::uint32_t sh = 0;
         {
             std::lock_guard<std::mutex> lock(s->owner->mutex);
+            if (!s->owner->swap_hwnd) {
+                wchar_t auto_buf[16]{};
+                if (GetEnvironmentVariableW(L"XSX_AUTO_BIND_HWND", auto_buf, 16u) == 1u && auto_buf[0] == L'1') {
+                    std::uint32_t cw = 0u, ch = 0u;
+                    HWND detected = FindCurrentProcessWindow(cw, ch);
+                    if (detected) {
+                        s->owner->swap_hwnd = detected;
+                        if (cw > 0u && ch > 0u) {
+                            s->owner->swap_width = cw;
+                            s->owner->swap_height = ch;
+                        }
+                        XSX_LOG_INFO("d3d12_xs.dll", "PresentX auto-bound process HWND for SwapChain presentation");
+                    }
+                }
+            }
             hwnd = s->owner->swap_hwnd;
             sw = s->owner->swap_width;
             sh = s->owner->swap_height;
