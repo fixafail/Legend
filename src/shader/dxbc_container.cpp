@@ -220,7 +220,11 @@ bool TryUnpackXdat(const std::uint8_t* xdat,
             out.unpacked_module.data(), out.unpacked_module.size(), &written);
         if (SUCCEEDED(hr) && written > 0u) {
             out.unpacked_module.resize(written);
-            (void)ExtractRdna2WordsFromCodeBlock(out.unpacked_module.data(), out.unpacked_module.size(), out.rdna2_words);
+            if (!ParseFssmModule(out.unpacked_module.data(), out.unpacked_module.size(),
+                                 out.resources, out.root_abi, out.rdna2_words)) {
+                (void)ExtractRdna2WordsFromCodeBlock(
+                    out.unpacked_module.data(), out.unpacked_module.size(), out.rdna2_words);
+            }
             return true;
         }
     }

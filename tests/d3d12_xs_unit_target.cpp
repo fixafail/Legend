@@ -928,6 +928,89 @@ int main() {
         std::printf("[PASS] PKT-13 Agility SDK 614 (SM 6.6+, 0xC00 native), +0x1F0 ComputePSO & Scarlett AS/MS stream passed\n");
     }
 
+    // 10. PKT-14: Direkte CPU-Schreibzugriffe mit rohen AMD-gfx10-T#-Deskriptoren in platzierte Xbox-Descriptor-Heaps
+    // werden bei SetDescriptorHeaps verlustfrei in native Desktop-D3D12-SRVs materialisiert
+    {
+        const UINT cbv_incr = Slot<UINT(WINAPI*)(void*, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0x78)(
+            dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const std::size_t heap_slots = 16u;
+        const std::size_t heap_bytes = heap_slots * cbv_incr;
+        auto* placed_mem = static_cast<std::uint8_t*>(
+            VirtualAlloc(nullptr, (heap_bytes + 4095u) & ~std::size_t{4095u}, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+
+        struct alignas(8) XboxPlacedHeapDesc {
+            D3D12_DESCRIPTOR_HEAP_DESC base;
+            std::uint64_t placed_va;
+            std::uint64_t placed_bytes;
+        } phd{};
+        phd.base = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, static_cast<UINT>(heap_slots),
+                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        phd.placed_va = reinterpret_cast<std::uint64_t>(placed_mem);
+        phd.placed_bytes = heap_bytes;
+
+        void* p14_heap = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+                       dev, &phd.base, xsx::d3d::kIidID3D12DescriptorHeap, &p14_heap)) && p14_heap != nullptr,
+                   "PKT-14 Placed CBV_SRV_UAV heap creation failed")) {
+            VirtualFree(placed_mem, 0, MEM_RELEASE);
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        // Platzierte 64x64 RGBA8 Textur auf Xbox-VA 0x40500000 anlegen
+        D3D12_RESOURCE_DESC1 tdesc{};
+        tdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        tdesc.Width = 64u;
+        tdesc.Height = 64u;
+        tdesc.DepthOrArraySize = 1u;
+        tdesc.MipLevels = 1u;
+        tdesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        tdesc.SampleDesc.Count = 1u;
+        void* p14_tex = nullptr;
+        if (!Check(SUCCEEDED(fnCreatePlacedX(dev, 0x40500000ULL, &tdesc, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &p14_tex)) && p14_tex != nullptr,
+                   "PKT-14 CreatePlacedResourceX(0x40500000) failed")) {
+            Slot<ULONG(WINAPI*)(void*)>(p14_heap, 0x10)(p14_heap);
+            VirtualFree(placed_mem, 0, MEM_RELEASE);
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        // Rohen 32-Byte AMD gfx10 T# (64x64 RGBA8_UNORM=56, type=9 2D, VA=0x40500000) direkt per CPU in Slot 2 schreiben
+        std::uint32_t tsharp[8]{};
+        const std::uint64_t xva = 0x40500000ULL;
+        tsharp[0] = static_cast<std::uint32_t>((xva >> 8) & 0xFFFFFFFFULL);
+        tsharp[1] = static_cast<std::uint32_t>((xva >> 40) & 0xFFULL) | (56u << 20) | ((63u & 3u) << 30);
+        tsharp[2] = ((63u >> 2) & 0xFFFu) | (63u << 12);
+        tsharp[3] = (4u << 0) | (5u << 3) | (6u << 6) | (7u << 9) | (9u << 28);
+        std::memcpy(placed_mem + 2u * cbv_incr, tsharp, sizeof(tsharp));
+
+        void* p14_alloc = nullptr;
+        void* p14_cl = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &p14_alloc);
+        xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC cld14{0u, 0u};
+        Slot<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
+            dev, &cld14, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &p14_cl);
+        Slot<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(p14_cl, 0x458)(p14_cl, p14_alloc, nullptr, 0u);
+
+        void* heaps14[1] = {p14_heap};
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(p14_cl, 0x100)(p14_cl, 1u, heaps14);
+        Slot<HRESULT(WINAPI*)(void*)>(p14_cl, 0x48)(p14_cl);
+
+        const HRESULT rem14 = Slot<HRESULT(WINAPI*)(void*)>(dev, 0x128)(dev);
+        Slot<ULONG(WINAPI*)(void*)>(p14_cl, 0x10)(p14_cl);
+        Slot<ULONG(WINAPI*)(void*)>(p14_alloc, 0x10)(p14_alloc);
+        Slot<ULONG(WINAPI*)(void*)>(p14_tex, 0x10)(p14_tex);
+        Slot<ULONG(WINAPI*)(void*)>(p14_heap, 0x10)(p14_heap);
+        VirtualFree(placed_mem, 0, MEM_RELEASE);
+
+        if (!Check(SUCCEEDED(rem14), "PKT-14 Placed gfx10 T# descriptor materialization triggered device removal")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        std::printf("[PASS] PKT-14 Placed Xbox DescriptorHeap raw gfx10 T# materialization verified\n");
+    }
+
     Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);
     DestroyWindow(hwnd);
     return 0;

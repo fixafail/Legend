@@ -474,7 +474,7 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
             ins.src2 = DecodeSrc9(s2, w2);
             ins.src2.neg = (neg_lo & 4u) != 0u;
         } else if ((w0 >> 26) == 0x3Du) {
-            // SMEM (64-bit RDNA2): [111101 | op(8) | dlc(1) | glc(1) | ... | sdata(7) | sbase(6)]
+            // SMEM (64-bit RDNA2): [111101 | op(8) | ... | sdata(7) | sbase(6)] + [soffset(7) | offset(21)]
             ins.encoding = InstEncoding::Smem;
             ins.opcode = (w0 >> 18) & 0xFFu;
             ins.word_count = 2u;
@@ -483,10 +483,27 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
             const std::uint32_t sbase = w0 & 0x3Fu;
             ins.dst = {OperandKind::Sgpr, static_cast<std::int32_t>(sdata), 0u, false, false};
             ins.mem_srsrc = static_cast<std::uint8_t>(sbase * 2u);
+            ins.smem_soffset = static_cast<std::uint8_t>((w1 >> 25) & 0x7Fu);
+            ins.smem_imm_offset = w1 & 0x1FFFFFu;
             ins.mem_offset = static_cast<std::uint16_t>(w1 & 0xFFFFu);
-            char buf[32]{};
-            std::snprintf(buf, sizeof(buf), "s_load_op_%u", ins.opcode);
-            ins.mnemonic = buf;
+            switch (ins.opcode) {
+                case 0u: ins.mnemonic = "s_load_dword"; break;
+                case 1u: ins.mnemonic = "s_load_dwordx2"; break;
+                case 2u: ins.mnemonic = "s_load_dwordx4"; break;
+                case 3u: ins.mnemonic = "s_load_dwordx8"; break;
+                case 4u: ins.mnemonic = "s_load_dwordx16"; break;
+                case 8u: ins.mnemonic = "s_buffer_load_dword"; break;
+                case 9u: ins.mnemonic = "s_buffer_load_dwordx2"; break;
+                case 10u: ins.mnemonic = "s_buffer_load_dwordx4"; break;
+                case 11u: ins.mnemonic = "s_buffer_load_dwordx8"; break;
+                case 12u: ins.mnemonic = "s_buffer_load_dwordx16"; break;
+                default: {
+                    char buf[32]{};
+                    std::snprintf(buf, sizeof(buf), "s_load_op_%u", ins.opcode);
+                    ins.mnemonic = buf;
+                    break;
+                }
+            }
         } else if ((w0 >> 26) == 0x35u) {
             // VOP3 (64-bit gfx10): [110101 | op(10) | clamp(1) | omod/abs(4) | ... | vdst/sdst(8)]
             ins.encoding = InstEncoding::Vop3;

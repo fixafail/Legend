@@ -16,6 +16,7 @@ struct EmittedHlsl {
 
 // Erzeugt aus einem geparsten Container + SSA-IR vollstaendig kompilierbares HLSL (SM 6.x).
 EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
-                            const SsaProgram& ssa) noexcept;
+                            const SsaProgram& ssa,
+                            std::uint32_t max_sm_minor = 6u) noexcept;
 
 } // namespace xsx::shader

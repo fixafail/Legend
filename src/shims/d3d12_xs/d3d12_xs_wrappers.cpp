@@ -1367,6 +1367,9 @@ struct PlacedDescHeapEntry {
     std::uint64_t placed_size = 0;
     std::uint64_t native_base = 0;
     std::uint64_t native_size = 0;
+    UINT incr = 32u;
+    std::vector<std::uint8_t> api_written;
+    std::vector<std::uint64_t> synced_hashes;
 };
 
 std::mutex g_desc_heap_mutex;
@@ -1376,10 +1379,22 @@ void RegisterPlacedDescHeap(const void* owner,
                             std::uint64_t placed_base,
                             std::uint64_t placed_size,
                             std::uint64_t native_base,
-                            std::uint64_t native_size) noexcept {
+                            std::uint64_t native_size,
+                            UINT incr = 32u) noexcept {
     if (!owner || placed_base == 0ULL || placed_size == 0ULL || native_base == 0ULL) return;
+    const UINT safe_incr = (std::max)(1u, incr);
+    const std::size_t slot_cnt = static_cast<std::size_t>(native_size / safe_incr);
+    PlacedDescHeapEntry ent{};
+    ent.owner = owner;
+    ent.placed_base = placed_base;
+    ent.placed_size = placed_size;
+    ent.native_base = native_base;
+    ent.native_size = native_size;
+    ent.incr = safe_incr;
+    ent.api_written.assign(slot_cnt, 0u);
+    ent.synced_hashes.assign(slot_cnt, 0ULL);
     std::lock_guard<std::mutex> lock(g_desc_heap_mutex);
-    g_placed_desc_heaps.push_back(PlacedDescHeapEntry{owner, placed_base, placed_size, native_base, native_size});
+    g_placed_desc_heaps.push_back(std::move(ent));
 }
 
 void UnregisterPlacedDescHeap(const void* owner) noexcept {
@@ -1391,20 +1406,28 @@ void UnregisterPlacedDescHeap(const void* owner) noexcept {
         g_placed_desc_heaps.end());
 }
 
-std::uint64_t TranslateDescCpuHandle(std::uint64_t h) noexcept {
+std::uint64_t TranslateDescCpuHandle(std::uint64_t h, bool mark_api_written = true) noexcept {
     if (h == 0ULL) return 0ULL;
     std::lock_guard<std::mutex> lock(g_desc_heap_mutex);
-    for (const auto& e : g_placed_desc_heaps) {
+    for (auto& e : g_placed_desc_heaps) {
         if (h >= e.placed_base && h < e.placed_base + e.placed_size) {
             std::uint64_t delta = h - e.placed_base;
             if (e.native_size > 0ULL && delta >= e.native_size) {
                 delta %= e.native_size;
+            }
+            if (mark_api_written && e.incr > 0u) {
+                const std::size_t slot = static_cast<std::size_t>(delta / e.incr);
+                if (slot < e.api_written.size()) {
+                    e.api_written[slot] = 1u;
+                }
             }
             return e.native_base + delta;
         }
     }
     return h;
 }
+
+void SyncPlacedDescriptorHeap(XboxDevice* d, const void* heap_owner, D3D12_DESCRIPTOR_HEAP_TYPE heap_type) noexcept;
 
 struct XboxDescriptorHeap {
     const void* const* vtable = kDescHeapVtable;
@@ -2779,12 +2802,16 @@ struct XboxCommandList {
                 if (is_xh && xh->placed_cpu_base != 0ULL) {
                     s->bound_cbv_placed_base = xh->placed_cpu_base;
                     s->bound_cbv_placed_size = xh->placed_byte_size;
+                    SyncPlacedDescriptorHeap(s->owner, xh, hd.Type);
                 }
             } else if (hd.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && !seen_samp) {
                 seen_samp = true;
                 filtered[count++] = nh;
                 s->bound_samp_gpu_begin = gpu_start;
                 s->bound_samp_gpu_end = gpu_start + gpu_span;
+                if (is_xh && xh->placed_cpu_base != 0ULL) {
+                    SyncPlacedDescriptorHeap(s->owner, xh, hd.Type);
+                }
             }
         }
         if (count > 0u) {
@@ -4819,11 +4846,109 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
     if (placed_ptr != 0ULL) {
         RegisterPlacedDescHeap(xh, placed_ptr, placed_sz,
                                native_cpu_base,
-                               native_cpu_bytes);
+                               native_cpu_bytes,
+                               incr);
     }
     const HRESULT qhr = XboxDescriptorHeap::Qi(xh, riid, ppv);
     XboxDescriptorHeap::Release(xh);
     return qhr;
+}
+
+void WINAPI Dev_CreateSRV(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, std::uint64_t dest);
+
+void SyncPlacedDescriptorHeap(XboxDevice* d, const void* heap_owner, D3D12_DESCRIPTOR_HEAP_TYPE heap_type) noexcept {
+    if (!d || !d->native || !heap_owner) return;
+    if (heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        return;
+    }
+
+    struct PendingSlot {
+        std::uint64_t native_cpu_handle = 0;
+        std::uint32_t words[8]{};
+    };
+    std::vector<PendingSlot> pending;
+
+    {
+        std::lock_guard<std::mutex> lock(g_desc_heap_mutex);
+        PlacedDescHeapEntry* ent = nullptr;
+        for (auto& cand : g_placed_desc_heaps) {
+            if (cand.owner == heap_owner) {
+                ent = &cand;
+                break;
+            }
+        }
+        if (!ent || ent->placed_base == 0ULL || ent->incr < 16u) return;
+
+        constexpr std::size_t kMaxScanSlots = 8192u;
+        const std::size_t scan_cnt = (std::min<std::size_t>)(
+            ent->api_written.size(),
+            (std::min<std::size_t>)(kMaxScanSlots, static_cast<std::size_t>(ent->placed_size / ent->incr)));
+        const std::size_t copy_bytes = (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+                                           ? (std::min<std::size_t>)(16u, ent->incr)
+                                           : (std::min<std::size_t>)(32u, ent->incr);
+        if (scan_cnt == 0u || !IsWritableCpuRange(ent->placed_base, scan_cnt * ent->incr)) return;
+
+        const auto* base_ptr = reinterpret_cast<const std::uint8_t*>(ent->placed_base);
+        for (std::size_t i = 0u; i < scan_cnt; ++i) {
+            if (ent->api_written[i] != 0u) continue;
+            const auto* slot_ptr = base_ptr + i * ent->incr;
+            std::uint64_t q0 = 0ULL, q1 = 0ULL;
+            std::memcpy(&q0, slot_ptr, 8u);
+            std::memcpy(&q1, slot_ptr + 8u, 8u);
+            std::uint64_t any_bits = q0 | q1;
+            if (copy_bytes >= 32u) {
+                std::uint64_t q2 = 0ULL, q3 = 0ULL;
+                std::memcpy(&q2, slot_ptr + 16u, 8u);
+                std::memcpy(&q3, slot_ptr + 24u, 8u);
+                any_bits |= q2 | q3;
+            }
+            if (any_bits == 0ULL) continue;
+
+            std::uint64_t fnv = 14695981039346656037ULL;
+            for (std::size_t b = 0u; b < copy_bytes; ++b) {
+                fnv ^= slot_ptr[b];
+                fnv *= 1099511628211ULL;
+            }
+            if (ent->synced_hashes[i] == fnv) continue;
+            ent->synced_hashes[i] = fnv;
+
+            PendingSlot ps{};
+            ps.native_cpu_handle = ent->native_base + static_cast<std::uint64_t>(i) * ent->incr;
+            std::memcpy(ps.words, slot_ptr, copy_bytes);
+            pending.push_back(ps);
+        }
+    }
+
+    for (const auto& ps : pending) {
+        if (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+            xsx::shader::DecodedGfx10SamplerDesc ds{};
+            if (xsx::shader::DecodeGfx10SSharp(ps.words, ds)) {
+                d->native->CreateSampler(&ds.sampler_desc,
+                                         D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(ps.native_cpu_handle)});
+            }
+            continue;
+        }
+
+        xsx::shader::DecodedGfx10ImageDesc dimg{};
+        if (xsx::shader::DecodeGfx10TSharp(ps.words, dimg)) {
+            if (ID3D12Resource* nat_res = ResolveResourceGlobal(dimg.gpu_va, nullptr)) {
+                Dev_CreateSRV(d, nat_res, &dimg.srv_desc, ps.native_cpu_handle);
+            }
+            continue;
+        }
+
+        xsx::shader::DecodedGfx10BufferDesc dbuf{};
+        if (xsx::shader::DecodeGfx10VSharp(ps.words, dbuf)) {
+            std::uint64_t byte_off = 0ULL;
+            if (ID3D12Resource* nat_res = ResolveResourceGlobal(dbuf.gpu_va, &byte_off)) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv = dbuf.srv_desc;
+                const std::uint64_t elem_sz = dbuf.is_structured ? (std::max)(1u, dbuf.stride) : 4u;
+                srv.Buffer.FirstElement = byte_off / elem_sz;
+                Dev_CreateSRV(d, nat_res, &srv, ps.native_cpu_handle);
+            }
+        }
+    }
 }
 
 UINT WINAPI Dev_GetDescIncr(XboxDevice* d, D3D12_DESCRIPTOR_HEAP_TYPE type) {

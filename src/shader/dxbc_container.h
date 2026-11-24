@@ -1,5 +1,7 @@
 #pragma once
 
+#include "shader/scarlett_root_abi.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -75,6 +77,7 @@ struct ParsedShaderContainer {
     std::vector<std::uint8_t> native_dxbc_bytes; // Gefuellt bei NativeDesktopDxil
     std::vector<std::uint8_t> unpacked_module;   // FSSM oder FSPX Rohdaten (Diagnose)
     std::vector<std::uint32_t> rdna2_words;      // Extrahierte RDNA-2 ISA Dwords (ohne Praeambel)
+    ScarlettRootAbi root_abi{};                  // Exaktes Xbox-Series-X SGPR-/Root-ABI (bei FSSM)
     std::string diagnostic;
 };
 

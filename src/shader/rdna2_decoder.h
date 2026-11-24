@@ -75,6 +75,8 @@ struct Rdna2Instruction {
     std::uint8_t mem_vdata = 0;
     std::uint8_t mem_vaddr = 0;
     std::uint8_t mem_srsrc = 0;
+    std::uint8_t smem_soffset = 0x7Du; // 0x7D = SGPR_NULL (kein SGPR-Offset), < 106 = SGPR-Index
+    std::uint32_t smem_imm_offset = 0; // 21-Bit Byte-Offset bei SMEM
     std::uint16_t mem_offset = 0;
     bool mem_offen = false;
     bool mem_idxen = false;

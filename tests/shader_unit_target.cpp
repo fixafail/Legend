@@ -896,6 +896,263 @@ bool TestPkt13CorpusAndXboxPsoSlots(const std::filesystem::path& bin_dir) {
     return true;
 }
 
+bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bin_dir) {
+    // 1. AMD gfx10 V# (Raw, Structured & Typed) Roundtrip
+    {
+        std::uint32_t v_raw[4]{}, v_struct[4]{}, v_typed[4]{};
+        EncodeGfx10VSharp(0x0000000412340000ULL, 0u, 4096u, DXGI_FORMAT_UNKNOWN, true, v_raw);
+        EncodeGfx10VSharp(0x0000000420000000ULL, 48u, 128u, DXGI_FORMAT_UNKNOWN, false, v_struct);
+        EncodeGfx10VSharp(0x0000000430000000ULL, 0u, 1024u, DXGI_FORMAT_R32G32B32A32_FLOAT, false, v_typed);
+
+        DecodedGfx10BufferDesc d_raw{}, d_struct{}, d_typed{};
+        if (!DecodeGfx10VSharp(v_raw, d_raw) || !d_raw.is_raw ||
+            d_raw.gpu_va != 0x0000000412340000ULL || d_raw.srv_desc.Buffer.NumElements != 1024u ||
+            !DecodeGfx10VSharp(v_struct, d_struct) || !d_struct.is_structured ||
+            d_struct.stride != 48u || d_struct.srv_desc.Buffer.NumElements != 128u ||
+            !DecodeGfx10VSharp(v_typed, d_typed) || !d_typed.is_typed ||
+            d_typed.format != DXGI_FORMAT_R32G32B32A32_FLOAT || d_typed.srv_desc.Buffer.NumElements != 64u) {
+            std::fprintf(stderr, "[FAIL] PKT-14 gfx10 V# decoder roundtrip failed\n");
+            return false;
+        }
+    }
+
+    // 2. AMD gfx10 T# (2D BC7_SRGB + Cube RGBA16F) & S# (Anisotropic + Comparison) Roundtrip
+    {
+        std::uint32_t t_2d[8]{}, t_cube[8]{};
+        EncodeGfx10TSharp2D(0x0000000500100000ULL, 1920u, 1080u, 1u, 0u, 5u,
+                            DXGI_FORMAT_BC7_UNORM_SRGB, 9u, false, t_2d);
+        EncodeGfx10TSharp2D(0x0000000500800000ULL, 512u, 512u, 6u, 1u, 4u,
+                            DXGI_FORMAT_R16G16B16A16_FLOAT, 12u, true, t_cube);
+
+        DecodedGfx10ImageDesc di_2d{}, di_cube{};
+        if (!DecodeGfx10TSharp(t_2d, di_2d) || di_2d.gpu_va != 0x0000000500100000ULL ||
+            di_2d.width != 1920u || di_2d.height != 1080u || di_2d.mip_levels != 5u ||
+            di_2d.format != DXGI_FORMAT_BC7_UNORM_SRGB || di_2d.swizzle_mode != 9u ||
+            di_2d.srv_desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+            !DecodeGfx10TSharp(t_cube, di_cube) || di_cube.width != 512u ||
+            di_cube.base_level != 1u || di_cube.mip_levels != 4u ||
+            di_cube.format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+            di_cube.srv_desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURECUBE) {
+            std::fprintf(stderr, "[FAIL] PKT-14 gfx10 T# decoder roundtrip failed\n");
+            return false;
+        }
+
+        D3D12_SAMPLER_DESC s_in{};
+        s_in.Filter = D3D12_FILTER_COMPARISON_ANISOTROPIC;
+        s_in.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        s_in.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        s_in.AddressW = D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+        s_in.MipLODBias = -0.5f;
+        s_in.MaxAnisotropy = 16u;
+        s_in.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        s_in.MinLOD = 0.0f;
+        s_in.MaxLOD = 12.0f;
+        std::uint32_t s_words[4]{};
+        EncodeGfx10SSharp(s_in, s_words);
+        DecodedGfx10SamplerDesc ds{};
+        if (!DecodeGfx10SSharp(s_words, ds) ||
+            ds.sampler_desc.Filter != D3D12_FILTER_COMPARISON_ANISOTROPIC ||
+            ds.sampler_desc.MaxAnisotropy != 16u ||
+            ds.sampler_desc.ComparisonFunc != D3D12_COMPARISON_FUNC_LESS_EQUAL ||
+            ds.sampler_desc.AddressU != D3D12_TEXTURE_ADDRESS_MODE_WRAP ||
+            ds.sampler_desc.AddressV != D3D12_TEXTURE_ADDRESS_MODE_CLAMP ||
+            ds.sampler_desc.AddressW != D3D12_TEXTURE_ADDRESS_MODE_MIRROR) {
+            std::fprintf(stderr, "[FAIL] PKT-14 gfx10 S# decoder roundtrip failed\n");
+            return false;
+        }
+    }
+
+    // 3. Synthetisches FSSM-Compute-Modul mit META kind=0 (RootConstants b0 -> s[6:7]),
+    // META kind=5 (SV_GroupID -> s[10:12]) und RSRC 0x303 (RWByteAddressBuffer u0 @ s4+0x10)
+    // auf echter GPU ausfuehren: out[gid.x] = s[6] + s[7] * gid.x
+    std::vector<std::uint8_t> fssm(0x280u, 0u);
+    std::memcpy(fssm.data(), "FSSM", 4u);
+    const std::uint32_t fver = 0x00000101u;
+    const std::uint64_t fpay = fssm.size() - 0x10u;
+    const std::uint64_t slot_cnt = 6ULL;
+    std::memcpy(fssm.data() + 0x04u, &fver, 4u);
+    std::memcpy(fssm.data() + 0x08u, &fpay, 8u);
+    std::memcpy(fssm.data() + 0x10u, &slot_cnt, 8u);
+    for (std::size_t i = 0; i < 12u; ++i) {
+        const std::uint64_t dead = (i == 11u) ? 0xB0ULL : 0xDEADBEEFDEADBEEFULL;
+        std::memcpy(fssm.data() + 0x18u + i * 8u, &dead, 8u);
+    }
+
+    // Code: s_load_dwordx4 s[0:3], s[4:5], 0x10; v0 = gid.x (s[10]); v1 = s[6] + s[7]*gid.x; store(gid.x*4, v1)
+    const std::vector<std::uint32_t> fssm_code = {
+        0xD5801111u, 0x03FF2222u, 0x12345678u,
+        0xD5803333u, 0x03FE4444u, 0x87654321u,
+        0xF4080002u, 0xFA000010u,              // s_load_dwordx4 s[0:3], s[4:5], 0x10
+        EncSop2(44u, 8u, 10u, 7u),             // s_mul_i32 s8, s7, s10 (s10 == gid.x)
+        EncSop2(0u, 8u, 8u, 6u),               // s_add_u32 s8, s6, s8
+        EncSop2(28u, 9u, 2u | 128u, 10u),      // s_lshl_b32 s9, s10, 2 (gid.x * 4)
+        EncVop1(1u, 0u, 9u),                   // v_mov_b32 v0, s9 (byte offset)
+        EncVop1(1u, 1u, 8u),                   // v_mov_b32 v1, s8 (value)
+        EncMubuf0(28u, true, 0u), EncMubuf1(0u, 1u, 0u), // buffer_store_dword v1, v0, s[0:3], 0 offen
+        EncSopp(1u, 0)                         // s_endpgm
+    };
+    const std::uint64_t code_off = 0x130ULL; // abs = 0x140
+    const std::uint64_t code_sz = fssm_code.size() * 4ULL;
+    const std::uint64_t meta_off = code_off + code_sz;
+    const std::uint32_t meta_cnt = 2u;
+    const std::uint64_t rsrc_off = meta_off + meta_cnt * 20ULL;
+    const std::uint32_t rsrc_cnt = 1u;
+    const std::uint64_t str_off = 0xDEADBEEFDEADBEEFULL;
+    std::memcpy(fssm.data() + 0xB0u + 0x10u, &code_off, 8u);
+    std::memcpy(fssm.data() + 0xB0u + 0x18u, &code_sz, 8u);
+    std::memcpy(fssm.data() + 0xB0u + 0x38u, &meta_off, 8u);
+    std::memcpy(fssm.data() + 0xB0u + 0x40u, &rsrc_off, 8u);
+    std::memcpy(fssm.data() + 0xB0u + 0x48u, &meta_cnt, 4u);
+    std::memcpy(fssm.data() + 0xB0u + 0x4Cu, &rsrc_cnt, 4u);
+    std::memcpy(fssm.data() + 0xB0u + 0x70u, &str_off, 8u);
+    std::memcpy(fssm.data() + 0x10u + code_off, fssm_code.data(), static_cast<std::size_t>(code_sz));
+
+    // META[0]: kind=0 (RootConstants), f2=2 dwords, f3=0 (b0), f4=0x106 (root_param=1, start_sgpr=6)
+    // META[1]: kind=5 (Compute GID base), f2=1, f3=0, f4=10 (s10..s12)
+    const std::uint32_t meta_words[10] = {
+        0u, 0u, 2u, 0u, 0x106u,
+        5u, 0u, 1u, 0u, 10u
+    };
+    std::memcpy(fssm.data() + 0x10u + meta_off, meta_words, sizeof(meta_words));
+
+    // RSRC[0]: class=0x303 (Table UAV), dword_off=4 (0x10 B), reg=0 (u0), stride=1, packed=0x000404 (root=0, s4, 4dw)
+    const std::uint32_t rsrc_words[5] = {0x303u, 4u, 0u, 1u, 0x000404u};
+    std::memcpy(fssm.data() + 0x10u + rsrc_off, rsrc_words, sizeof(rsrc_words));
+
+    PsvResourceBinding psv_uav{7u, 0u, 0u, 0u, 11u, 0u}; // UavRaw u0, space0
+    PsvResourceBinding psv_cbv{2u, 0u, 0u, 0u, 13u, 0u}; // Cbv b0, space0
+    ParsedShaderContainer synth{};
+    synth.kind = ContainerKind::ScarlettXdatFssm;
+    synth.stage = ShaderStage::Compute;
+    synth.resources = {psv_uav, psv_cbv};
+    if (!ParseFssmModule(fssm.data(), fssm.size(), synth.resources, synth.root_abi, synth.rdna2_words) ||
+        !synth.root_abi.has_fssm_abi || synth.root_abi.compute_gid_sgpr != 10 ||
+        synth.root_abi.root_constants.size() != 1u || synth.root_abi.table_bindings.size() != 1u) {
+        std::fprintf(stderr, "[FAIL] PKT-14 ParseFssmModule failed on synthetic CS\n");
+        return false;
+    }
+
+    const auto dec_insts = DecodeRdna2Program(synth.rdna2_words);
+    const auto ssa = BuildSsaProgram(ShaderStage::Compute, dec_insts);
+    const auto hlsl = EmitHlslFromSsa(synth, ssa, 6u);
+    const auto dxc = CompileHlslToSignedDxil(hlsl.source, hlsl.entry_point, ShaderStage::Compute, 6u);
+    if (!dxc.success || dxc.bytecode.empty()) {
+        std::fprintf(stderr, "[FAIL] PKT-14 DXC compile of FSSM RootABI CS failed: %s\n", dxc.errors.c_str());
+        return false;
+    }
+
+    // Auf GPU mit nativer RootSignature (Param 0: UAV DescriptorTable u0, Param 1: 2x 32BitConstants b0) ausfuehren
+    void* dev_raw = nullptr;
+    if (FAILED(D3D12XboxCreateDevice(nullptr, nullptr, xsx::d3d::kIidID3D12Device11, &dev_raw)) || !dev_raw) {
+        return false;
+    }
+    xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+    VtblCall<HRESULT(WINAPI*)(void*, REFIID, void**)>(dev_raw, 0x00)(
+        dev_raw, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag));
+    ID3D12Device* nat_dev = diag->GetNativeDevice();
+
+    D3D12_DESCRIPTOR_RANGE uav_rng{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, 0u};
+    D3D12_ROOT_PARAMETER rps[2]{};
+    rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rps[0].DescriptorTable = {1u, &uav_rng};
+    rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rps[1].Constants = {0u, 0u, 2u};
+    rps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rsd{2u, rps, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+
+    HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    auto p_ser = reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+    ID3DBlob* rsb = nullptr;
+    p_ser(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, nullptr);
+    ID3D12RootSignature* rs = nullptr;
+    nat_dev->CreateRootSignature(0u, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs));
+    rsb->Release();
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+    cpd.pRootSignature = rs;
+    cpd.CS = {dxc.bytecode.data(), dxc.bytecode.size()};
+    ID3D12PipelineState* pso = nullptr;
+    const HRESULT phr = nat_dev->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&pso));
+
+    D3D12_HEAP_PROPERTIES hp_def{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_HEAP_PROPERTIES hp_rb{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 256u, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u},
+                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC rbd = bd;
+    rbd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    ID3D12Resource* uav_buf = nullptr;
+    ID3D12Resource* rb_buf = nullptr;
+    nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&uav_buf));
+    nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb_buf));
+
+    D3D12_DESCRIPTOR_HEAP_DESC dhd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    ID3D12DescriptorHeap* dheap = nullptr;
+    nat_dev->CreateDescriptorHeap(&dhd, IID_PPV_ARGS(&dheap));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uvd{};
+    uvd.Format = DXGI_FORMAT_R32_TYPELESS;
+    uvd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uvd.Buffer.NumElements = 64u;
+    uvd.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    nat_dev->CreateUnorderedAccessView(uav_buf, nullptr, &uvd, dheap->GetCPUDescriptorHandleForHeapStart());
+
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+    ID3D12CommandQueue* q = nullptr;
+    ID3D12CommandAllocator* ca = nullptr;
+    ID3D12GraphicsCommandList* cl = nullptr;
+    nat_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q));
+    nat_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca));
+    nat_dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, pso, IID_PPV_ARGS(&cl));
+
+    ID3D12DescriptorHeap* heaps[1] = {dheap};
+    cl->SetDescriptorHeaps(1u, heaps);
+    cl->SetComputeRootSignature(rs);
+    cl->SetComputeRootDescriptorTable(0u, dheap->GetGPUDescriptorHandleForHeapStart());
+    const std::uint32_t root_consts[2] = {1000u, 37u};
+    cl->SetComputeRoot32BitConstants(1u, 2u, root_consts, 0u);
+    cl->Dispatch(3u, 1u, 1u);
+
+    D3D12_RESOURCE_BARRIER bar{};
+    bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bar.Transition = {uav_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    cl->ResourceBarrier(1u, &bar);
+    cl->CopyBufferRegion(rb_buf, 0ULL, uav_buf, 0ULL, 16ULL);
+    cl->Close();
+    ID3D12CommandList* cls[1] = {cl};
+    q->ExecuteCommandLists(1u, cls);
+    WaitQueueGpu(nat_dev, q);
+
+    std::uint32_t out_v[3]{};
+    void* mp = nullptr;
+    if (SUCCEEDED(rb_buf->Map(0u, nullptr, &mp)) && mp) {
+        std::memcpy(out_v, mp, sizeof(out_v));
+        rb_buf->Unmap(0u, nullptr);
+    }
+
+    cl->Release();
+    ca->Release();
+    q->Release();
+    dheap->Release();
+    rb_buf->Release();
+    uav_buf->Release();
+    if (pso) pso->Release();
+    rs->Release();
+    diag->Release();
+    VtblCall<ULONG(WINAPI*)(void*)>(dev_raw, 0x10)(dev_raw);
+
+    if (FAILED(phr) || out_v[0] != 1000u || out_v[1] != 1037u || out_v[2] != 1074u) {
+        std::fprintf(stderr, "[FAIL] PKT-14 FSSM RootABI GPU execution failed: hr=0x%08lX out=[%u, %u, %u]\n",
+                     static_cast<unsigned long>(phr), out_v[0], out_v[1], out_v[2]);
+        return false;
+    }
+
+    (void)bin_dir;
+    std::printf("[PASS] PKT-14 Scarlett FSSM Root-ABI (RootConstants + GID@s10 + Table@s4 -> [%u,%u,%u]) & gfx10 T#/V#/S# verified\n",
+                out_v[0], out_v[1], out_v[2]);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -909,5 +1166,6 @@ int main() {
     ok &= TestGpuComputeAndGraphicsPsos();
     ok &= TestPkt11Rdna2Extensions();
     ok &= TestPkt13CorpusAndXboxPsoSlots(bin_dir);
+    ok &= TestPkt14ScarlettRootAbiAndGfx10Descriptors(bin_dir);
     return ok ? 0 : 1;
 }

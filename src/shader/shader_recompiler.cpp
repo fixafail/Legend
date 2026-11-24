@@ -60,7 +60,7 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     out.decoded_inst_count = static_cast<std::uint32_t>(insts.size());
 
     const auto ssa = BuildSsaProgram(out.stage, insts);
-    const auto hlsl = EmitHlslFromSsa(parsed, ssa);
+    const auto hlsl = EmitHlslFromSsa(parsed, ssa, max_sm_minor_);
     out.hlsl_source = hlsl.source;
     out.used_signature_fallback = hlsl.used_signature_fallback;
 

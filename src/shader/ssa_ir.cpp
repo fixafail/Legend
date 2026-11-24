@@ -103,7 +103,21 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
             }
         }
 
-        if (ins.encoding == InstEncoding::Mubuf || ins.encoding == InstEncoding::Mtbuf) {
+        if (ins.encoding == InstEncoding::Smem) {
+            std::uint32_t dwords = 1u;
+            if (ins.opcode == 1u || ins.opcode == 9u) dwords = 2u;
+            else if (ins.opcode == 2u || ins.opcode == 10u) dwords = 4u;
+            else if (ins.opcode == 3u || ins.opcode == 11u) dwords = 8u;
+            else if (ins.opcode == 4u || ins.opcode == 12u) dwords = 16u;
+            if (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0) {
+                prog.max_sgpr_used = (std::max)(prog.max_sgpr_used, static_cast<std::uint32_t>(ins.dst.reg_index) + dwords);
+            }
+            const std::uint32_t sbase_cnt = (ins.opcode >= 8u && ins.opcode <= 12u) ? 4u : 2u;
+            prog.max_sgpr_used = (std::max)(prog.max_sgpr_used, static_cast<std::uint32_t>(ins.mem_srsrc) + sbase_cnt);
+            if (ins.smem_soffset < 106u) {
+                prog.max_sgpr_used = (std::max)(prog.max_sgpr_used, static_cast<std::uint32_t>(ins.smem_soffset) + 1u);
+            }
+        } else if (ins.encoding == InstEncoding::Mubuf || ins.encoding == InstEncoding::Mtbuf) {
             if (ins.mem_vdata + 4u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vdata + 4u;
             if (ins.mem_vaddr + 2u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vaddr + 2u;
             if (ins.opcode >= 12u && ins.opcode <= 15u) prog.uses_buffer_store = true;

@@ -36,6 +36,7 @@ add_library(xsx_shader STATIC
     src/shader/ssa_ir.cpp
     src/shader/hlsl_emitter.cpp
     src/shader/dxc_compiler.cpp
+    src/shader/scarlett_root_abi.cpp
     src/shader/shader_cache.cpp
     src/shader/shader_corpus.cpp
     src/shader/shader_recompiler.cpp
