@@ -69,6 +69,7 @@ struct ParsedShaderContainer {
     ShaderStage stage = ShaderStage::Unknown;
     bool has_dxbc_header = false;
     bool has_rts0 = false;
+    bool is_wave32 = false;                      // True bei FSSM StageHeader +0x24 Bit 5 (Wave32 CS)
     std::uint32_t num_threads[3] = {1u, 1u, 1u};
     std::vector<SignatureElement> inputs;
     std::vector<SignatureElement> outputs;

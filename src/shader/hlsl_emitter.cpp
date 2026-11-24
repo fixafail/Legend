@@ -302,8 +302,8 @@ std::string FormatVopcCondition(std::uint32_t op,
     if (op < 0x80u) {
         switch (low & 0xFu) {
             case 0x0: return "false";
-            case 0x1: return "(" + s0f + " == " + s1f + ")";
-            case 0x2: return "(" + s0f + " < " + s1f + ")";
+            case 0x1: return "(" + s0f + " < " + s1f + ")";
+            case 0x2: return "(" + s0f + " == " + s1f + ")";
             case 0x3: return "(" + s0f + " <= " + s1f + ")";
             case 0x4: return "(" + s0f + " > " + s1f + ")";
             case 0x5: return "(" + s0f + " != " + s1f + ")";
@@ -313,7 +313,7 @@ std::string FormatVopcCondition(std::uint32_t op,
             default: return "(" + s0f + " != " + s1f + ")";
         }
     }
-    const bool is_unsigned = ((op & 0x10u) != 0u);
+    const bool is_unsigned = ((op & 0x40u) != 0u);
     switch (op & 0x7u) {
         case 0: return "false";
         case 1: return is_unsigned ? ("(" + s0u + " < " + s1u + ")") : ("((int)" + s0u + " < (int)" + s1u + ")");
@@ -341,7 +341,7 @@ bool EmitMimgAccess(std::ostringstream& os,
     const std::uint8_t dm = ins.mimg_dmask ? ins.mimg_dmask : 0xFu;
     static const char* const kComp[4] = {"x", "y", "z", "w"};
 
-    if (ins.opcode == 23u) {
+    if (ins.opcode == 14u) {
         if (res_kind == 1u) {
             os << "{ uint _tw = 0u; " << tex_expr << ".GetDimensions(_tw);";
             std::uint32_t out_slot = vd;
@@ -497,10 +497,10 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             } else if (ins.opcode == 7u) {
                 os << EmitDstAssignU32(ins, ins.dst, "~(" + s0u + ")", max_s, max_v, dt) << "\n";
                 handled = true;
-            } else if (ins.opcode == 36u) {
+            } else if (ins.opcode == 60u) {
                 os << EmitDstAssignU32(ins, ins.dst, "exec_lo", max_s, max_v, dt) << " exec_lo = (" << s0u << ") & exec_lo;\n";
                 handled = true;
-            } else if (ins.opcode == 60u) {
+            } else if (ins.opcode == 36u) {
                 const std::string m_lo = EmitPairElemU32(ins, ins.src0, 0, max_s, max_v, dt);
                 const std::string m_hi = EmitPairElemU32(ins, ins.src0, 1, max_s, max_v, dt);
                 os << EmitPairAssignU32(ins, ins.dst, "exec_lo", "exec_hi", max_s, dt)
@@ -582,7 +582,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             break;
         }
         case InstEncoding::Sop2: {
-            if (ins.opcode == 17u) {
+            if (ins.opcode == 11u) {
                 os << EmitPairAssignU32(ins, ins.dst,
                                         "(scc != 0u) ? (" + EmitPairElemU32(ins, ins.src0, 0, max_s, max_v, dt) + ") : (" + EmitPairElemU32(ins, ins.src1, 0, max_s, max_v, dt) + ")",
                                         "(scc != 0u) ? (" + EmitPairElemU32(ins, ins.src0, 1, max_s, max_v, dt) + ") : (" + EmitPairElemU32(ins, ins.src1, 1, max_s, max_v, dt) + ")",
@@ -590,8 +590,8 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 handled = true;
                 break;
             }
-            if (ins.opcode == 19u || ins.opcode == 21u) {
-                const char* bop = (ins.opcode == 19u) ? " & " : " | ";
+            if (ins.opcode == 15u || ins.opcode == 17u || ins.opcode == 19u) {
+                const char* bop = (ins.opcode == 15u) ? " & " : ((ins.opcode == 17u) ? " | " : " ^ ");
                 os << EmitPairAssignU32(ins, ins.dst,
                                         EmitPairElemU32(ins, ins.src0, 0, max_s, max_v, dt) + bop + EmitPairElemU32(ins, ins.src1, 0, max_s, max_v, dt),
                                         EmitPairElemU32(ins, ins.src0, 1, max_s, max_v, dt) + bop + EmitPairElemU32(ins, ins.src1, 1, max_s, max_v, dt),
@@ -602,18 +602,18 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             std::string expr;
             if (ins.opcode == 0u || ins.opcode == 2u) expr = s0u + " + " + s1u;
             else if (ins.opcode == 1u || ins.opcode == 3u) expr = s0u + " - " + s1u;
-            else if (ins.opcode == 12u) expr = "asuint(min((int)" + s0u + ", (int)" + s1u + "))";
-            else if (ins.opcode == 13u) expr = "min(" + s0u + ", " + s1u + ")";
-            else if (ins.opcode == 14u) expr = "asuint(max((int)" + s0u + ", (int)" + s1u + "))";
-            else if (ins.opcode == 15u) expr = "max(" + s0u + ", " + s1u + ")";
-            else if (ins.opcode == 16u) expr = "(scc != 0u) ? (" + s0u + ") : (" + s1u + ")";
-            else if (ins.opcode == 18u) expr = s0u + " & " + s1u;
-            else if (ins.opcode == 20u) expr = s0u + " | " + s1u;
-            else if (ins.opcode == 22u) expr = s0u + " ^ " + s1u;
-            else if (ins.opcode == 28u) expr = s0u + " << (" + s1u + " & 31u)";
-            else if (ins.opcode == 30u) expr = s0u + " >> (" + s1u + " & 31u)";
-            else if (ins.opcode == 32u) expr = "asuint((int)" + s0u + " >> (" + s1u + " & 31u))";
-            else if (ins.opcode == 44u) expr = "asuint((int)" + s0u + " * (int)" + s1u + ")";
+            else if (ins.opcode == 6u) expr = "asuint(min((int)" + s0u + ", (int)" + s1u + "))";
+            else if (ins.opcode == 7u) expr = "min(" + s0u + ", " + s1u + ")";
+            else if (ins.opcode == 8u) expr = "asuint(max((int)" + s0u + ", (int)" + s1u + "))";
+            else if (ins.opcode == 9u) expr = "max(" + s0u + ", " + s1u + ")";
+            else if (ins.opcode == 10u) expr = "(scc != 0u) ? (" + s0u + ") : (" + s1u + ")";
+            else if (ins.opcode == 14u) expr = s0u + " & " + s1u;
+            else if (ins.opcode == 16u) expr = s0u + " | " + s1u;
+            else if (ins.opcode == 18u) expr = s0u + " ^ " + s1u;
+            else if (ins.opcode == 30u) expr = s0u + " << (" + s1u + " & 31u)";
+            else if (ins.opcode == 32u) expr = s0u + " >> (" + s1u + " & 31u)";
+            else if (ins.opcode == 34u) expr = "asuint((int)" + s0u + " >> (" + s1u + " & 31u))";
+            else if (ins.opcode == 38u) expr = "asuint((int)" + s0u + " * (int)" + s1u + ")";
             if (!expr.empty()) {
                 os << EmitDstAssignU32(ins, ins.dst, expr, max_s, max_v, dt) << "\n";
                 handled = true;
@@ -679,30 +679,38 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             break;
         }
         case InstEncoding::Vop1: {
+            if (ins.sub_encoding != InstSubEncoding::None && ins.sub_encoding != InstSubEncoding::Literal) {
+                break; // SDWA/DPP wird in Phase C (PKT-17) vollstaendig gesenkt
+            }
             handled = true;
             if (ins.opcode == 1u) os << EmitDstAssignU32(ins, ins.dst, s0u, max_s, max_v, dt) << "\n";
             else if (ins.opcode == 2u) os << EmitDstAssignU32(ins, ins.dst, "WaveReadLaneFirst(" + s0u + ")", max_s, max_v, dt) << "\n";
-            else if (ins.opcode == 4u) os << EmitDstAssignF32(ins, "(float)(int)" + s0u, max_s, max_v, dt) << "\n";
-            else if (ins.opcode == 5u) os << EmitDstAssignF32(ins, "(float)" + s0u, max_s, max_v, dt) << "\n";
-            else if (ins.opcode == 6u) os << EmitDstAssignU32(ins, ins.dst, "(uint)max(0.0f, " + s0f + ")", max_s, max_v, dt) << "\n";
-            else if (ins.opcode == 7u) os << EmitDstAssignU32(ins, ins.dst, "asuint((int)" + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 5u) os << EmitDstAssignF32(ins, "(float)(int)" + s0u, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 6u) os << EmitDstAssignF32(ins, "(float)" + s0u, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 7u) os << EmitDstAssignU32(ins, ins.dst, "(uint)max(0.0f, " + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 8u) os << EmitDstAssignU32(ins, ins.dst, "asuint((int)" + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 10u) os << EmitDstAssignU32(ins, ins.dst, "f32tof16(" + s0f + ") & 0xFFFFu", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 11u) os << EmitDstAssignF32(ins, "f16tof32((" + s0u + ") & 0xFFFFu)", max_s, max_v, dt) << "\n";
             else if (ins.opcode == 32u) os << EmitDstAssignF32(ins, "frac(" + s0f + ")", max_s, max_v, dt) << "\n";
             else if (ins.opcode == 42u) os << EmitDstAssignF32(ins, "rcp(" + s0f + ")", max_s, max_v, dt) << "\n";
             else if (ins.opcode == 46u) os << EmitDstAssignF32(ins, "rsqrt(" + s0f + ")", max_s, max_v, dt) << "\n";
             else if (ins.opcode == 51u) os << EmitDstAssignF32(ins, "sqrt(" + s0f + ")", max_s, max_v, dt) << "\n";
-            else if (ins.opcode == 53u) os << EmitDstAssignF32(ins, "sin(" + s0f + ")", max_s, max_v, dt) << "\n";
-            else if (ins.opcode == 54u) os << EmitDstAssignF32(ins, "cos(" + s0f + ")", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 53u) os << EmitDstAssignF32(ins, "sin(6.28318530718f * (" + s0f + "))", max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 54u) os << EmitDstAssignF32(ins, "cos(6.28318530718f * (" + s0f + "))", max_s, max_v, dt) << "\n";
             else if (ins.opcode == 55u) os << EmitDstAssignU32(ins, ins.dst, "~(" + s0u + ")", max_s, max_v, dt) << "\n";
             else handled = false;
             break;
         }
         case InstEncoding::Vop2: {
+            if (ins.sub_encoding != InstSubEncoding::None && ins.sub_encoding != InstSubEncoding::Literal) {
+                break; // SDWA/DPP wird in Phase C (PKT-17) vollstaendig gesenkt
+            }
             handled = true;
             if (ins.opcode == 1u) os << EmitDstAssignU32(ins, ins.dst, "(vcc_lo != 0u) ? (" + s1u + ") : (" + s0u + ")", max_s, max_v, dt) << "\n";
             else if (ins.opcode == 3u) os << EmitDstAssignF32(ins, s0f + " + " + s1f, max_s, max_v, dt) << "\n";
             else if (ins.opcode == 4u) os << EmitDstAssignF32(ins, s0f + " - " + s1f, max_s, max_v, dt) << "\n";
             else if (ins.opcode == 5u) os << EmitDstAssignF32(ins, s1f + " - " + s0f, max_s, max_v, dt) << "\n";
-            else if (ins.opcode == 7u) os << EmitDstAssignF32(ins, s0f + " * " + s1f, max_s, max_v, dt) << "\n";
+            else if (ins.opcode == 7u || ins.opcode == 8u) os << EmitDstAssignF32(ins, s0f + " * " + s1f, max_s, max_v, dt) << "\n";
             else if (ins.opcode == 9u) os << EmitDstAssignU32(ins, ins.dst, "asuint((int)" + s0u + " * (int)" + s1u + ")", max_s, max_v, dt) << "\n";
             else if (ins.opcode == 11u) os << EmitDstAssignU32(ins, ins.dst, s0u + " * " + s1u, max_s, max_v, dt) << "\n";
             else if (ins.opcode == 15u) os << EmitDstAssignF32(ins, "min(" + s0f + ", " + s1f + ")", max_s, max_v, dt) << "\n";
@@ -716,12 +724,16 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             else if (ins.opcode == 29u) os << EmitDstAssignU32(ins, ins.dst, s0u + " ^ " + s1u, max_s, max_v, dt) << "\n";
             else if (ins.opcode == 37u) os << EmitDstAssignU32(ins, ins.dst, s0u + " + " + s1u, max_s, max_v, dt) << "\n";
             else if (ins.opcode == 38u) os << EmitDstAssignU32(ins, ins.dst, s0u + " - " + s1u, max_s, max_v, dt) << "\n";
-            else if (ins.opcode == 43u) {
+            else if (ins.opcode == 31u || ins.opcode == 43u) {
                 const std::string dst_f = (ins.dst.kind == OperandKind::Vgpr && ins.dst.reg_index >= 0 &&
                                            static_cast<std::uint32_t>(ins.dst.reg_index) < max_v)
                                               ? ("asfloat(v[" + std::to_string(ins.dst.reg_index) + "])")
                                               : "0.0f";
                 os << EmitDstAssignF32(ins, "mad(" + s0f + ", " + s1f + ", " + dst_f + ")", max_s, max_v, dt) << "\n";
+            } else if (ins.opcode == 32u || ins.opcode == 44u) {
+                os << EmitDstAssignF32(ins, "mad(" + s0f + ", " + s2f + ", " + s1f + ")", max_s, max_v, dt) << "\n";
+            } else if (ins.opcode == 33u || ins.opcode == 45u) {
+                os << EmitDstAssignF32(ins, "mad(" + s0f + ", " + s1f + ", " + s2f + ")", max_s, max_v, dt) << "\n";
             } else handled = false;
             break;
         }
@@ -733,29 +745,29 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                                               default_tex_name, default_tex_kind, samp_name, allow_lds_sync,
                                               is_block_terminator, is_multi_block, max_sm_minor, container,
                                               decl_resources, prov, ps_outputs, vs_outputs, dt);
-            } else if (ins.opcode == 323u || ins.opcode == 331u) {
+            } else if (ins.opcode == 320u || ins.opcode == 321u || ins.opcode == 327u) {
                 os << EmitDstAssignF32(ins, "mad(" + s0f + ", " + s1f + ", " + s2f + ")", max_s, max_v, dt) << "\n";
                 handled = true;
-            } else if (ins.opcode == 325u) {
+            } else if (ins.opcode == 323u) {
                 os << EmitDstAssignU32(ins, ins.dst, s0u + " * " + s1u + " + " + s2u, max_s, max_v, dt) << "\n";
                 handled = true;
-            } else if (ins.opcode == 346u) {
+            } else if (ins.opcode == 838u) {
                 os << EmitDstAssignU32(ins, ins.dst, "(" + s0u + " << (" + s1u + " & 31u)) + " + s2u, max_s, max_v, dt) << "\n";
                 handled = true;
-            } else if (ins.opcode == 365u) {
+            } else if (ins.opcode == 877u) {
                 os << EmitDstAssignU32(ins, ins.dst, s0u + " + " + s1u + " + " + s2u, max_s, max_v, dt) << "\n";
                 handled = true;
-            } else if (ins.opcode == 767u) {
+            } else if (ins.opcode == 869u) {
                 os << EmitDstAssignU32(ins, ins.dst,
                                        "countbits((" + s0u + ") & ((WaveGetLaneIndex() >= 32u) ? 0xFFFFFFFFu : ((1u << WaveGetLaneIndex()) - 1u))) + (" + s1u + ")",
                                        max_s, max_v, dt) << "\n";
                 handled = true;
-            } else if (ins.opcode == 768u) {
+            } else if (ins.opcode == 870u) {
                 os << EmitDstAssignU32(ins, ins.dst,
                                        "((WaveGetLaneIndex() > 32u) ? countbits((" + s0u + ") & ((1u << (WaveGetLaneIndex() - 32u)) - 1u)) : 0u) + (" + s1u + ")",
                                        max_s, max_v, dt) << "\n";
                 handled = true;
-            } else if (ins.opcode >= 256u && ins.opcode < 320u) {
+            } else if (ins.opcode >= 256u && ins.opcode < 320u && !ins.is_vop3b) {
                 Rdna2Instruction sub = ins;
                 sub.encoding = InstEncoding::Vop2;
                 sub.opcode = ins.opcode - 256u;
@@ -763,10 +775,10 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                                               default_tex_name, default_tex_kind, samp_name, allow_lds_sync,
                                               is_block_terminator, is_multi_block, max_sm_minor, container,
                                               decl_resources, prov, ps_outputs, vs_outputs, dt);
-            } else if (ins.opcode >= 320u && ins.opcode < 448u) {
+            } else if (ins.opcode >= 384u && ins.opcode < 512u) {
                 Rdna2Instruction sub = ins;
                 sub.encoding = InstEncoding::Vop1;
-                sub.opcode = ins.opcode - 320u;
+                sub.opcode = ins.opcode - 384u;
                 handled = EmitInstructionHlsl(os, sub, stage, max_s, max_v, has_uav_u0, has_srv_t0,
                                               default_tex_name, default_tex_kind, samp_name, allow_lds_sync,
                                               is_block_terminator, is_multi_block, max_sm_minor, container,
@@ -791,26 +803,26 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             const std::string b1 = unpack_half(s1u, 1, true);
             const std::string c0 = unpack_half(s2u, 2, false);
             const std::string c1 = unpack_half(s2u, 2, true);
-            if (ins.opcode == 2u || ins.opcode == 38u) {
+            if (ins.opcode == 19u) {
                 const std::string dot = "(" + a0 + " * " + b0 + " + " + a1 + " * " + b1 + " + " + s2f + ")";
                 os << EmitDstAssignF32(ins, dot, max_s, max_v, dt) << "\n";
                 handled = true;
                 break;
             }
             std::string r0, r1;
-            if (ins.opcode == 16u) {
+            if (ins.opcode == 14u) {
                 r0 = "mad(" + a0 + ", " + b0 + ", " + c0 + ")";
                 r1 = "mad(" + a1 + ", " + b1 + ", " + c1 + ")";
-            } else if (ins.opcode == 17u) {
+            } else if (ins.opcode == 16u) {
                 r0 = "(" + a0 + " * " + b0 + ")";
                 r1 = "(" + a1 + " * " + b1 + ")";
-            } else if (ins.opcode == 18u) {
+            } else if (ins.opcode == 15u) {
                 r0 = "(" + a0 + " + " + b0 + ")";
                 r1 = "(" + a1 + " + " + b1 + ")";
-            } else if (ins.opcode == 19u) {
+            } else if (ins.opcode == 18u) {
                 r0 = "max(" + a0 + ", " + b0 + ")";
                 r1 = "max(" + a1 + ", " + b1 + ")";
-            } else if (ins.opcode == 20u) {
+            } else if (ins.opcode == 17u) {
                 r0 = "min(" + a0 + ", " + b0 + ")";
                 r1 = "min(" + a1 + ", " + b1 + ")";
             }
@@ -906,24 +918,42 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             const std::string uav_target = !tracked_uav.empty() ? tracked_uav : (has_uav_u0 ? "g_uav0" : "");
             const std::string srv_target = !tracked_srv.empty() ? tracked_srv : (has_srv_t0 ? "g_srv0" : uav_target);
 
-            if (!uav_target.empty() && (ins.opcode == 28u || ins.opcode == 12u)) {
+            const bool is_mt = (ins.encoding == InstEncoding::Mtbuf);
+            const bool is_st1 = is_mt ? (ins.opcode == 4u) : (ins.opcode == 28u || ins.opcode == 4u);
+            const bool is_st2 = is_mt ? (ins.opcode == 5u) : (ins.opcode == 29u || ins.opcode == 5u);
+            const bool is_st3 = is_mt ? (ins.opcode == 6u) : (ins.opcode == 31u || ins.opcode == 6u);
+            const bool is_st4 = is_mt ? (ins.opcode == 7u) : (ins.opcode == 30u || ins.opcode == 7u);
+            const bool is_ld1 = is_mt ? (ins.opcode == 0u) : (ins.opcode == 12u || ins.opcode == 0u);
+            const bool is_ld2 = is_mt ? (ins.opcode == 1u) : (ins.opcode == 13u || ins.opcode == 1u);
+            const bool is_ld3 = is_mt ? (ins.opcode == 2u) : (ins.opcode == 15u || ins.opcode == 2u);
+            const bool is_ld4 = is_mt ? (ins.opcode == 3u) : (ins.opcode == 14u || ins.opcode == 3u);
+
+            if (!uav_target.empty() && is_st1) {
                 os << uav_target << ".Store(" << addr << ", v[" << vd << "]);\n";
                 handled = true;
-            } else if (!uav_target.empty() && (ins.opcode == 29u)) {
+            } else if (!uav_target.empty() && is_st2) {
                 os << uav_target << ".Store2(" << addr << ", uint2(v[" << vd << "], v[" << (vd + 1u) % max_v << "]));\n";
                 handled = true;
-            } else if (!uav_target.empty() && (ins.opcode == 31u || ins.opcode == 15u)) {
+            } else if (!uav_target.empty() && is_st3) {
+                os << uav_target << ".Store3(" << addr << ", uint3(v[" << vd << "], v[" << (vd + 1u) % max_v << "], v["
+                   << (vd + 2u) % max_v << "]));\n";
+                handled = true;
+            } else if (!uav_target.empty() && is_st4) {
                 os << uav_target << ".Store4(" << addr << ", uint4(v[" << vd << "], v[" << (vd + 1u) % max_v << "], v["
                    << (vd + 2u) % max_v << "], v[" << (vd + 3u) % max_v << "]));\n";
                 handled = true;
-            } else if (!srv_target.empty() && (ins.opcode == 20u || ins.opcode == 8u)) {
+            } else if (!srv_target.empty() && is_ld1) {
                 os << "v[" << vd << "] = " << srv_target << ".Load(" << addr << ");\n";
                 handled = true;
-            } else if (!srv_target.empty() && ins.opcode == 22u) {
+            } else if (!srv_target.empty() && is_ld2) {
                 os << "{ uint2 _ld2 = " << srv_target << ".Load2(" << addr << "); v[" << vd << "] = _ld2.x; v["
                    << (vd + 1u) % max_v << "] = _ld2.y; }\n";
                 handled = true;
-            } else if (!srv_target.empty() && (ins.opcode == 24u || ins.opcode == 11u)) {
+            } else if (!srv_target.empty() && is_ld3) {
+                os << "{ uint3 _ld3 = " << srv_target << ".Load3(" << addr << "); v[" << vd << "] = _ld3.x; v["
+                   << (vd + 1u) % max_v << "] = _ld3.y; v[" << (vd + 2u) % max_v << "] = _ld3.z; }\n";
+                handled = true;
+            } else if (!srv_target.empty() && is_ld4) {
                 os << "{ uint4 _ld4 = " << srv_target << ".Load4(" << addr << "); v[" << vd << "] = _ld4.x; v["
                    << (vd + 1u) % max_v << "] = _ld4.y; v[" << (vd + 2u) % max_v << "] = _ld4.z; v["
                    << (vd + 3u) % max_v << "] = _ld4.w; }\n";

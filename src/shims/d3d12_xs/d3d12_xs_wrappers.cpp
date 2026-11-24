@@ -7406,17 +7406,31 @@ HRESULT CreateXboxDeviceObject(void* adapter,
                 corpus_dir = val;
             }
         } else {
-            wchar_t sb_env[MAX_PATH]{};
-            const DWORD sblen = GetEnvironmentVariableW(L"XSX_VFS_SANDBOX_DIR", sb_env, MAX_PATH);
-            if (sblen > 0u && sblen < MAX_PATH) {
-                corpus_dir = std::filesystem::path(std::wstring(sb_env, sblen)) / L"shader_corpus";
-            } else {
-                std::error_code ec;
-                const auto repo_cand = bin_dir.parent_path().parent_path();
-                if (std::filesystem::exists(repo_cand / L"CMakeLists.txt", ec)) {
-                    corpus_dir = repo_cand / L"sandbox" / L"shader_corpus";
+            // Synthetische Unit- und Smoke-Tests (xsx_*.exe) duerfen ohne explizites XSX_SHADER_CORPUS_DIR
+            // niemals Test-Blobs in den echten Spiel-Shader-Korpus (sandbox/shader_corpus) schreiben.
+            wchar_t host_exe_buf[MAX_PATH]{};
+            const DWORD helen = GetModuleFileNameW(nullptr, host_exe_buf, MAX_PATH);
+            std::wstring host_stem = (helen > 0u && helen < MAX_PATH)
+                ? std::filesystem::path(std::wstring(host_exe_buf, helen)).stem().wstring()
+                : std::wstring{};
+            for (auto& ch : host_stem) {
+                if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+            const bool is_emulator_test_bin =
+                (host_stem.rfind(L"xsx_", 0u) == 0u) || (host_stem.find(L"test") != std::wstring::npos);
+            if (!is_emulator_test_bin) {
+                wchar_t sb_env[MAX_PATH]{};
+                const DWORD sblen = GetEnvironmentVariableW(L"XSX_VFS_SANDBOX_DIR", sb_env, MAX_PATH);
+                if (sblen > 0u && sblen < MAX_PATH) {
+                    corpus_dir = std::filesystem::path(std::wstring(sb_env, sblen)) / L"shader_corpus";
                 } else {
-                    corpus_dir = bin_dir / L"shader_corpus";
+                    std::error_code ec;
+                    const auto repo_cand = bin_dir.parent_path().parent_path();
+                    if (std::filesystem::exists(repo_cand / L"CMakeLists.txt", ec)) {
+                        corpus_dir = repo_cand / L"sandbox" / L"shader_corpus";
+                    } else {
+                        corpus_dir = bin_dir / L"shader_corpus";
+                    }
                 }
             }
         }

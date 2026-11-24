@@ -3,6 +3,7 @@
 #include "shader/dxbc_container.h"
 #include "shader/dxc_compiler.h"
 #include "shader/hlsl_emitter.h"
+#include "shader/llvm_isa_diff.h"
 #include "shader/rdna2_decoder.h"
 #include "shader/shader_cache.h"
 #include "shader/shader_corpus.h"
@@ -45,14 +46,14 @@ constexpr std::uint32_t EncVop2(std::uint32_t op, std::uint32_t vd, std::uint32_
     return ((op & 0x3Fu) << 25) | ((vd & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | (s0 & 0x1FFu);
 }
 constexpr std::uint32_t EncMubuf0(std::uint32_t op, bool offen, std::uint16_t off) {
-    return (0x3Au << 26) | ((op & 0x7Fu) << 18) | (offen ? (1u << 12) : 0u) | (off & 0xFFFu);
+    return (0x38u << 26) | ((op & 0x7Fu) << 18) | (offen ? (1u << 12) : 0u) | (off & 0xFFFu);
 }
 constexpr std::uint32_t EncMubuf1(std::uint8_t vaddr, std::uint8_t vdata, std::uint8_t srsrc_div4) {
-    return (static_cast<std::uint32_t>(srsrc_div4 & 0x1Fu) << 16) |
+    return (128u << 24) | (static_cast<std::uint32_t>(srsrc_div4 & 0x1Fu) << 16) |
            (static_cast<std::uint32_t>(vdata) << 8) | vaddr;
 }
 constexpr std::uint32_t EncExp0(std::uint8_t target, std::uint8_t en, bool compr, bool done) {
-    return (0x38u << 26) | (done ? (1u << 11) : 0u) | (compr ? (1u << 10) : 0u) |
+    return (0x3Eu << 26) | (done ? (1u << 11) : 0u) | (compr ? (1u << 10) : 0u) |
            ((static_cast<std::uint32_t>(target) & 0x3Fu) << 4) | (en & 0xFu);
 }
 constexpr std::uint32_t EncExp1(std::uint8_t v0, std::uint8_t v1, std::uint8_t v2, std::uint8_t v3) {
@@ -434,16 +435,16 @@ bool TestGpuComputeAndGraphicsPsos() {
     //   v6 = 0.0f; v7 = 1.0f; exp pos0 (12), v4,v5,v6,v7, done=1
     const std::vector<std::uint32_t> vs_isa = {
         EncVop2(27u, 1u, 0u, 129u),        // v_and_b32 v1, 1, v0
-        EncVop1(5u, 2u, 256u + 1u),        // v_cvt_f32_u32 v2, v1
-        EncVop2(7u, 2u, 2u, 246u),         // v_mul_f32 v2, 4.0f, v2
+        EncVop1(6u, 2u, 256u + 1u),        // v_cvt_f32_u32 v2, v1 (gfx10 op=6)
+        EncVop2(8u, 2u, 2u, 246u),         // v_mul_f32 v2, 4.0f, v2 (gfx10 op=8)
         EncVop2(3u, 4u, 2u, 243u),         // v_add_f32 v4, -1.0f, v2
         EncVop2(27u, 3u, 0u, 130u),        // v_and_b32 v3, 2, v0
-        EncVop1(5u, 8u, 256u + 3u),        // v_cvt_f32_u32 v8, v3
-        EncVop2(7u, 8u, 8u, 244u),         // v_mul_f32 v8, 2.0f, v8
+        EncVop1(6u, 8u, 256u + 3u),        // v_cvt_f32_u32 v8, v3 (gfx10 op=6)
+        EncVop2(8u, 8u, 8u, 244u),         // v_mul_f32 v8, 2.0f, v8 (gfx10 op=8)
         EncVop2(4u, 5u, 8u, 242u),         // v_sub_f32 v5, 1.0f, v8 -> Clockwise (-1,1),(3,1),(-1,-3)
         EncVop1(1u, 6u, 128u),             // v_mov_b32 v6, 0
         EncVop1(1u, 7u, 242u),             // v_mov_b32 v7, 1.0f
-        EncExp0(12u, 0xFu, false, true),   // exp pos0, v4, v5, v6, v7, done
+        EncExp0(12u, 0xFu, false, true),   // exp pos0, v4, v5, v6, v7, done (gfx10 0x3E)
         EncExp1(4u, 5u, 6u, 7u),
         EncSopp(1u, 0)                     // s_endpgm
     };
@@ -615,7 +616,7 @@ bool TestPkt11Rdna2Extensions() {
         return (static_cast<std::uint32_t>(vdst) << 24) | (static_cast<std::uint32_t>(data0) << 8) | addr;
     };
     const auto enc_mimg0 = [](std::uint32_t op, std::uint8_t dmask) -> std::uint32_t {
-        return (0x3Cu << 26) | ((op & 0x7Fu) << 18) | ((static_cast<std::uint32_t>(dmask) & 0xFu) << 8);
+        return (0x3Cu << 26) | ((op & 0x7Fu) << 18) | ((static_cast<std::uint32_t>(dmask) & 0xFu) << 8) | (1u << 3);
     };
     const auto enc_mimg1 = [](std::uint8_t vaddr, std::uint8_t vdata) -> std::uint32_t {
         return (static_cast<std::uint32_t>(vdata) << 8) | vaddr;
@@ -629,7 +630,7 @@ bool TestPkt11Rdna2Extensions() {
         EncVop1(1u, 1u, 255u), 0x42004000u,                        // v1 = (2.0h, 3.0h)
         EncVop1(1u, 2u, 255u), 0x45004400u,                        // v2 = (4.0h, 5.0h)
         EncVop1(1u, 3u, 255u), 0x40003C00u,                        // v3 = (1.0h, 2.0h)
-        enc_vop3p0(16u, 0x7u, 0x0u, 4u),                           // v_pk_fma_f16 v4, v1, v2, v3
+        enc_vop3p0(14u, 0x7u, 0x0u, 4u),                           // v_pk_fma_f16 v4, v1, v2, v3 (gfx10 op=14)
         enc_vop3p1(0x7u, 256u + 1u, 256u + 2u, 256u + 3u),
         EncVop2(26u, 5u, 0u, 130u),                                // v5 = v0 << 2
         enc_ds0(13u, 0u), enc_ds1(5u, 4u, 0u),                     // ds_write_b32 [v5], v4
@@ -645,7 +646,7 @@ bool TestPkt11Rdna2Extensions() {
     const std::vector<std::uint32_t> mimg_cs_isa = {
         EncVop1(1u, 1u, 128u),                                     // v1 = 0.0f
         EncVop1(1u, 2u, 128u),                                     // v2 = 0.0f
-        enc_mimg0(23u, 0x3u), enc_mimg1(1u, 3u),                   // image_get_resinfo v[3:4], g_tex0
+        enc_mimg0(14u, 0x3u), enc_mimg1(1u, 3u),                   // image_get_resinfo v[3:4], v1, g_tex0 (gfx10 op=14)
         enc_mimg0(32u, 0xFu), enc_mimg1(1u, 5u),                   // image_sample v[5:8], v[1:2], g_tex0, g_samp0
         EncVop2(26u, 9u, 0u, 130u),                                // v9 = v0 << 2
         EncMubuf0(28u, true, 0u), EncMubuf1(9u, 3u, 0u),           // buffer_store_dword v3, v9
@@ -984,9 +985,9 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
         0xD5801111u, 0x03FF2222u, 0x12345678u,
         0xD5803333u, 0x03FE4444u, 0x87654321u,
         0xF4080002u, 0xFA000010u,              // s_load_dwordx4 s[0:3], s[4:5], 0x10
-        EncSop2(44u, 8u, 10u, 7u),             // s_mul_i32 s8, s7, s10 (s10 == gid.x)
+        EncSop2(38u, 8u, 10u, 7u),             // s_mul_i32 s8, s7, s10 (gfx10 op=38)
         EncSop2(0u, 8u, 8u, 6u),               // s_add_u32 s8, s6, s8
-        EncSop2(28u, 9u, 2u | 128u, 10u),      // s_lshl_b32 s9, s10, 2 (gid.x * 4)
+        EncSop2(30u, 9u, 2u | 128u, 10u),      // s_lshl_b32 s9, s10, 2 (gfx10 op=30)
         EncVop1(1u, 0u, 9u),                   // v_mov_b32 v0, s9 (byte offset)
         EncVop1(1u, 1u, 8u),                   // v_mov_b32 v1, s8 (value)
         EncMubuf0(28u, true, 0u), EncMubuf1(0u, 1u, 0u), // buffer_store_dword v1, v0, s[0:3], 0 offen
@@ -1162,12 +1163,12 @@ bool TestPkt15StrictDropValidationAndCache(const std::filesystem::path& bin_dir)
     // 1. Unbekanntes Encoding/Opcode (0xFFFFFFFFu) + gueltiger Store + s_endpgm
     const auto unk_blob = BuildSyntheticAcccDxbc(
         ShaderStage::Compute, {}, {},
-        {0xFFFFFFFFu, EncVop1(0x01u, 0u, 130u), EncMubuf0(28u, 0u, false), EncMubuf1(0u, 0u, 0u), EncSopp(0x01u, 0)});
+        {0xFFFFFFFFu, EncVop1(0x01u, 0u, 130u), EncMubuf0(28u, false, 0u), EncMubuf1(0u, 0u, 0u), EncSopp(0x01u, 0)});
 
     ShaderRecompiler rec;
     rec.Initialize(tmp_cache, 6u);
 
-    // Laufzeitmodus (strict=false): zaehlt dropped_inst_count == 1, kompiliert und legt Schema-v3-.dxilc an
+    // Laufzeitmodus (strict=false): zaehlt dropped_inst_count == 1, kompiliert und legt Schema-v4-.dxilc an
     const auto rr_rt = rec.Recompile(unk_blob.data(), unk_blob.size(), ShaderStage::Compute);
     if (!rr_rt.success || rr_rt.dropped_inst_count != 1u) {
         std::fprintf(stderr, "[FAIL] PKT-15 runtime drop counter mismatch: ok=%d dropped=%u\n",
@@ -1206,7 +1207,7 @@ bool TestPkt15StrictDropValidationAndCache(const std::filesystem::path& bin_dir)
     // 3. Sauberer Shader im Strict-Modus -> success == true, dropped_inst_count == 0
     const auto clean_blob = BuildSyntheticAcccDxbc(
         ShaderStage::Compute, {}, {},
-        {EncVop1(0x01u, 1u, 135u), EncMubuf0(28u, 0u, false), EncMubuf1(1u, 0u, 0u), EncSopp(0x01u, 0)});
+        {EncVop1(0x01u, 1u, 135u), EncMubuf0(28u, false, 0u), EncMubuf1(1u, 0u, 0u), EncSopp(0x01u, 0)});
     const auto rr_clean = rec_strict.Recompile(clean_blob.data(), clean_blob.size(), ShaderStage::Compute);
     if (!rr_clean.success || rr_clean.dropped_inst_count != 0u) {
         std::fprintf(stderr, "[FAIL] PKT-15 strict validation rejected clean shader (ok=%d dropped=%u diag=%s)\n",
@@ -1214,7 +1215,82 @@ bool TestPkt15StrictDropValidationAndCache(const std::filesystem::path& bin_dir)
         return false;
     }
 
-    std::printf("[PASS] PKT-15 Strict shader validation (unknown opcode + OOB SGPR rejected, cache v3 drop count preserved)\n");
+    std::printf("[PASS] PKT-15 Strict shader validation (unknown opcode + OOB SGPR rejected, cache v4 drop count preserved)\n");
+    return true;
+}
+
+bool TestPkt16Gfx10DecoderAndLlvmOracle(const std::filesystem::path& bin_dir) {
+    // 1. Pruefe alle vormals fehlerhaften gfx10-Kodierungen (VINTRP=1dw, MIMG NSA=3dw, EXP=0x3E,
+    //    MUBUF=0x38, MTBUF=0x3A, GLOBAL=0x37, SDWA=0xF9, DPP16=0xFA, DPP8=0xE9, Multi-s_endpgm + s_getpc-Pool)
+    const std::vector<std::uint32_t> gfx10_probe = {
+        0xC82C0C00u,                                 // 0 (1dw): v_interp_p1_f32_e32 v11, v0, attr3.x
+        0xC80A0002u,                                 // 1 (1dw): v_interp_mov_f32_e32 v2, p0, attr0.x
+        0xF0800F0Au, 0x0030000Bu, 0x0000000Au,       // 2..4 (3dw): image_sample v[0:3], [v11, v10], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D (NSA)
+        0xE8701000u, 0x00000605u,                    // 5..6 (2dw): tbuffer_load_format_x v6, v5, s[0:3], s0 format:[BUF_FMT_8_8_UNORM] offen
+        0xDC288000u, 0x167D0006u,                    // 7..8 (2dw): global_load_ushort v22, v[6:7], off
+        0x7E0414F9u, 0x0006051Bu,                    // 9..10 (2dw): v_cvt_f16_f32_sdwa v2, v27 dst_sel:WORD_1 dst_unused:UNUSED_PAD src0_sel:DWORD
+        0x7E0602FAu, 0xFF0CB100u,                    // 11..12 (2dw): v_mov_b32_dpp v3, v0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1 fi:1
+        0x1E0404E9u, 0xDE54C102u,                    // 13..14 (2dw): v_min_f32_dpp v2, v2, v2 dpp8:[1,0,3,2,5,4,7,6]
+        0x422E2AF5u, 0x40400000u,                    // 15..16 (2dw): v_madak_f32 v23, -2.0, v21, 0x40400000 (Scarlett mad/mac)
+        0xBF840001u,                                 // 17 (1dw): s_cbranch_scc0 1 -> target dw 19 (springt ueber erstes s_endpgm!)
+        0xBF810000u,                                 // 18 (1dw): s_endpgm (frueher Exit — darf NICHT abbrechen!)
+        0xF8001C0Fu, 0x01010000u,                    // 19..20 (2dw): exp mrt0, v0, v0, v1, v1 done compr vm (0x3E!)
+        0xBF810000u,                                 // 21 (1dw): s_endpgm (letztes erreichbares s_endpgm!)
+        // Scarlett s_getpc_b64 Konstantenpool-Footer [0xBF810000, N=2, c0, c1, 0xBF810000]:
+        0xBF810000u, 2u, 0x3F800000u, 0x40000000u, 0xBF810000u
+    };
+
+    const auto dec = DecodeRdna2Program(gfx10_probe, false);
+    if (dec.size() != 13u ||
+        dec[0].encoding != InstEncoding::Vintrp || dec[0].word_count != 1u ||
+        dec[1].encoding != InstEncoding::Vintrp || dec[1].word_count != 1u ||
+        dec[2].encoding != InstEncoding::Mimg || dec[2].word_count != 3u || dec[2].mimg_nsa != 1u ||
+        dec[3].encoding != InstEncoding::Mtbuf || dec[3].mtbuf_ufmt != 14u ||
+        dec[4].encoding != InstEncoding::Global ||
+        dec[5].sub_encoding != InstSubEncoding::Sdwa ||
+        dec[6].sub_encoding != InstSubEncoding::Dpp16 ||
+        dec[7].sub_encoding != InstSubEncoding::Dpp8 ||
+        !dec[8].is_scarlett_mad_mac ||
+        dec[11].encoding != InstEncoding::Exp || !dec[11].exp_compr || !dec[11].exp_vm ||
+        dec[12].pc_dword != 21u) {
+        std::fprintf(stderr, "[FAIL] PKT-16 gfx10 decoder structural check failed (size=%zu)\n", dec.size());
+        return false;
+    }
+
+    // 2. Wave32 vs Wave64 Maskenbreite (v_add_co_u32 sdst=s75 ungerades SGPR in Wave32!)
+    const std::vector<std::uint32_t> w32_probe = {
+        0xD70F4B5Eu, 0x02007964u, // v_add_co_u32 v94, s75, v100, s60
+        0xBF810000u
+    };
+    const auto dec_w32 = DecodeRdna2Program(w32_probe, true);
+    if (dec_w32.size() != 2u || !dec_w32[0].is_vop3b ||
+        dec_w32[0].sdst.reg_index != 75 || dec_w32[0].sdst.reg_width != 1u ||
+        FormatRdna2Disassembly(dec_w32[0], true) != "v_add_co_u32 v94, s75, v100, s60") {
+        std::fprintf(stderr, "[FAIL] PKT-16 Wave32 VOP3B sdst check failed: '%s'\n",
+                     dec_w32.empty() ? "" : FormatRdna2Disassembly(dec_w32[0], true).c_str());
+        return false;
+    }
+
+    // 3. Wenn llvm-mc.exe in build/_deps/llvm/bin vorhanden ist: Live-Orakel-Pruefung!
+    const auto llvm_mc = bin_dir.parent_path() / "_deps" / "llvm" / "bin" / "llvm-mc.exe";
+    std::error_code ec;
+    if (std::filesystem::exists(llvm_mc, ec)) {
+        std::vector<LlvmIsaShaderEntry> entries = {
+            {"unit_gfx10_w64", false, gfx10_probe},
+            {"unit_gfx10_w32", true, w32_probe}
+        };
+        LlvmIsaDiffReport rep{};
+        if (!VerifyCorpusAgainstLlvmMc(llvm_mc, entries, rep) || !rep.Passed() ||
+            rep.const_pool_shaders_verified != 1u || rep.scarlett_mad_mac_gfx1010_verified != 1u) {
+            std::fprintf(stderr, "[FAIL] PKT-16 llvm-mc live oracle failed:\n%s\n",
+                         FormatLlvmIsaDiffReport(rep).c_str());
+            return false;
+        }
+        std::printf("[PASS] PKT-16 gfx10 decoder & live llvm-mc oracle verified (%llu insts, 0 diffs)\n",
+                    static_cast<unsigned long long>(rep.total_instructions_checked));
+    } else {
+        std::printf("[PASS] PKT-16 gfx10 decoder structural & disassembly checks verified\n");
+    }
     return true;
 }
 
@@ -1233,5 +1309,6 @@ int main() {
     ok &= TestPkt13CorpusAndXboxPsoSlots(bin_dir);
     ok &= TestPkt14ScarlettRootAbiAndGfx10Descriptors(bin_dir);
     ok &= TestPkt15StrictDropValidationAndCache(bin_dir);
+    ok &= TestPkt16Gfx10DecoderAndLlvmOracle(bin_dir);
     return ok ? 0 : 1;
 }

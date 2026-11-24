@@ -102,10 +102,15 @@ const char* EncodingName(InstEncoding enc) noexcept {
         case InstEncoding::Vopc: return "VOPC";
         case InstEncoding::Vop3: return "VOP3";
         case InstEncoding::Vop3p: return "VOP3P";
+        case InstEncoding::Vintrp: return "VINTRP";
+        case InstEncoding::Ldsdir: return "LDSDIR";
         case InstEncoding::Mubuf: return "MUBUF";
         case InstEncoding::Mtbuf: return "MTBUF";
         case InstEncoding::Mimg: return "MIMG";
         case InstEncoding::Ds: return "DS";
+        case InstEncoding::Flat: return "FLAT";
+        case InstEncoding::Global: return "GLOBAL";
+        case InstEncoding::Scratch: return "SCRATCH";
         case InstEncoding::Exp: return "EXP";
         default: return "UNKNOWN";
     }
@@ -218,7 +223,7 @@ void AnalyzeSingleBlob(const void* data,
     ++inout_report.stage_counts[StageBucketIndex(eff_stage)];
 
     if (!parsed.rdna2_words.empty()) {
-        const auto insts = DecodeRdna2Program(parsed.rdna2_words);
+        const auto insts = DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32);
         inout_report.total_rdna2_insts += insts.size();
         for (const auto& ins : insts) {
             const auto enc_idx = static_cast<std::size_t>(ins.encoding);

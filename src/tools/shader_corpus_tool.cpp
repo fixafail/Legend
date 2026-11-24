@@ -1,3 +1,4 @@
+#include "shader/llvm_isa_diff.h"
 #include "shader/shader_corpus.h"
 #include "shader/shader_recompiler.h"
 
@@ -13,7 +14,9 @@ int main(int argc, char** argv) {
     std::vector<std::filesystem::path> pe_files;
     std::filesystem::path cache_dir;
     std::filesystem::path out_report_path;
+    std::filesystem::path llvm_mc_path;
     bool enable_recompile = true;
+    bool recompile_explicit = false;
     bool strict_mode = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -26,15 +29,25 @@ int main(int argc, char** argv) {
             cache_dir = argv[++i];
         } else if (arg == "--out" && i + 1 < argc) {
             out_report_path = argv[++i];
+        } else if (arg == "--llvm-diff" && i + 1 < argc) {
+            llvm_mc_path = argv[++i];
         } else if (arg == "--no-recompile") {
             enable_recompile = false;
+            recompile_explicit = true;
+        } else if (arg == "--recompile") {
+            enable_recompile = true;
+            recompile_explicit = true;
         } else if (arg == "--strict") {
             strict_mode = true;
         } else if (arg == "--help" || arg == "-h") {
             std::printf("Usage: xsx_shader_corpus_tool [--corpus-dir <dir>] [--scan-pe <pe>] "
-                        "[--cache-dir <dir>] [--no-recompile] [--strict] [--out <file>]\n");
+                        "[--cache-dir <dir>] [--no-recompile] [--strict] [--llvm-diff <llvm-mc.exe>] [--out <file>]\n");
             return 0;
         }
+    }
+
+    if (!llvm_mc_path.empty() && !recompile_explicit && !strict_mode) {
+        enable_recompile = false; // Reiner Decoder-Orakel-Modus ohne unnoetigen DXC-Durchlauf, sofern nicht angefordert
     }
 
     if (corpus_dirs.empty() && pe_files.empty()) {
@@ -60,7 +73,22 @@ int main(int argc, char** argv) {
         std::printf("[INFO] Scanned PE binary '%s' -> %zu unique embedded DXBC blobs\n", pe.string().c_str(), n);
     }
 
-    const std::string formatted = xsx::shader::FormatCorpusReport(report);
+    std::string formatted = xsx::shader::FormatCorpusReport(report);
+
+    bool llvm_ok = true;
+    if (!llvm_mc_path.empty()) {
+        std::vector<xsx::shader::LlvmIsaShaderEntry> diff_entries;
+        for (const auto& dir : corpus_dirs) {
+            (void)xsx::shader::CollectShadersFromDirectoryForDiff(dir, diff_entries);
+        }
+        for (const auto& pe : pe_files) {
+            (void)xsx::shader::CollectShadersFromPeForDiff(pe, diff_entries);
+        }
+        xsx::shader::LlvmIsaDiffReport diff_rep{};
+        llvm_ok = xsx::shader::VerifyCorpusAgainstLlvmMc(llvm_mc_path, diff_entries, diff_rep);
+        formatted += xsx::shader::FormatLlvmIsaDiffReport(diff_rep);
+    }
+
     std::printf("\n%s", formatted.c_str());
 
     if (!out_report_path.empty()) {
@@ -75,5 +103,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    return (report.parse_failures == 0u) ? 0 : 2;
+    if (report.parse_failures != 0u) return 2;
+    if (!llvm_mc_path.empty() && (report.unknown_rdna2_insts != 0u || !llvm_ok)) return 3;
+    if (strict_mode && (report.recompile_failed != 0u || report.dropped_instructions_total != 0u)) return 4;
+    return 0;
 }

@@ -352,10 +352,12 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
 
     const std::uint64_t code_off = ReadU64(fssm_bytes + sh + 0x10u);
     const std::uint64_t code_sz = ReadU64(fssm_bytes + sh + 0x18u);
+    const std::uint32_t stage_flags = ReadU32(fssm_bytes + sh + 0x24u);
     const std::uint64_t meta_off = ReadU64(fssm_bytes + sh + 0x38u);
     const std::uint64_t rsrc_off = ReadU64(fssm_bytes + sh + 0x40u);
     const std::uint32_t meta_cnt = ReadU32(fssm_bytes + sh + 0x48u);
     const std::uint32_t rsrc_cnt = ReadU32(fssm_bytes + sh + 0x4Cu);
+    const std::uint32_t lds_bytes = ReadU32(fssm_bytes + sh + 0x5Cu);
     const std::uint64_t str_off = ReadU64(fssm_bytes + sh + 0x70u);
 
     const std::uint64_t code_abs = 0x10ULL + code_off;
@@ -363,7 +365,8 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
         return false;
     }
 
-    // 1. Exakter ISA-Slice aus [code_abs, code_abs + code_sz): 0xD580-Hash-Praeambel ueberspringen
+    // 1. Exakter ISA-Slice aus [code_abs, code_abs + code_sz): 0xD580-Hash-Praeambel ueberspringen,
+    //    aber NICHT beim ersten s_endpgm (0xBF810000) abbrechen (46 Multi-s_endpgm-Shader + 24 s_getpc-Konstantenpools!).
     const std::size_t total_code_dwords = static_cast<std::size_t>(code_sz / 4ULL);
     std::size_t isa_start = 0u;
     for (std::size_t k = 0u; k + 3u <= (std::min<std::size_t>)(16u, total_code_dwords); ++k) {
@@ -380,14 +383,16 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
     for (std::size_t i = isa_start; i < total_code_dwords; ++i) {
         const std::uint32_t w = ReadU32(fssm_bytes + code_abs + i * 4u);
         if (w == 0xBF9F0000u) break; // s_code_end padding
+        if (i > isa_start && (w >> 16) == 0xD580u) break; // Sekundaere Epilog-Praeambel
         out_isa_words.push_back(w);
-        if (w == 0xBF810000u) break; // s_endpgm
     }
     if (out_isa_words.empty()) {
         return false;
     }
 
     out_abi.has_fssm_abi = true;
+    out_abi.is_wave32 = (stage_flags & 0x20u) != 0u;
+    out_abi.lds_byte_size = lds_bytes;
     out_abi.active_stage_slot = active_slot;
 
     // 2. Debug-Entrypoint-Name extrahieren (bei str_abs + 0x12 liegt uint16_t name_len + ASCII-Name)

@@ -115,7 +115,7 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
 
     // 3. RDNA-2 ISA -> SSA-IR -> HLSL -> DXC/dxil.dll (inkl. QPC-Messung)
     const std::int64_t t0 = xsx::QueryQpcNow();
-    const auto insts = DecodeRdna2Program(parsed.rdna2_words);
+    const auto insts = DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32);
     out.decoded_inst_count = static_cast<std::uint32_t>(insts.size());
 
     const auto ssa = BuildSsaProgram(out.stage, insts);

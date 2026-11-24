@@ -51,7 +51,7 @@ struct ShaderCorpusReport {
     std::uint32_t parse_failures = 0;
     std::uint32_t container_counts[6]{};
     std::uint32_t stage_counts[9]{};
-    std::uint64_t encoding_counts[18]{};
+    std::uint64_t encoding_counts[24]{};
     std::uint64_t total_rdna2_insts = 0;
     std::uint64_t unknown_rdna2_insts = 0;
     std::uint64_t dropped_instructions_total = 0;

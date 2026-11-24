@@ -55,10 +55,12 @@ struct ScarlettStaticSampler {
 
 struct ScarlettRootAbi {
     bool has_fssm_abi = false;
+    bool is_wave32 = false;               // StageHeader +0x24 Bit 5 (0x20): 1=Wave32, 0=Wave64
     std::int32_t active_stage_slot = -1;
     std::int32_t compute_gid_sgpr = -1;  // META kind=5: Basis-SGPR fuer SV_GroupID.xyz in CS
     std::int32_t graphics_sys_sgpr = -1; // META kind=6: Erste System-SGPR hinter User-Data in VS/PS
     std::uint32_t max_abi_sgpr_used = 0;
+    std::uint32_t lds_byte_size = 0;      // StageHeader +0x5C: exakte LDS-Groesse in Bytes
     std::string debug_entry_name;
 
     std::vector<ScarlettRootConstantRange> root_constants;

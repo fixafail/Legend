@@ -137,23 +137,23 @@ bool ExtractRdna2WordsFromCodeBlock(const std::uint8_t* code,
     std::size_t start_dword = 0u;
     bool found_preamble = false;
 
-    // Empirisch in FSSM & FSPX belegte 6-Dword-Praeambel vor dem ersten Befehl:
-    // w[0] = xxxxD580 (hi16 == 0xD580), w[1] = xxxx03FF (hi16 == 0x03FF),
-    // w[3] = xxxxD580, w[4] = xxxx03FE
+    // Empirisch in FSSM & FSPX belegte 3-Dword-Hash-Tripel vor dem ersten Befehl:
+    // w[0] = 0xD580xxxx, w[1] = 0x03FExxxx oder 0x03FFxxxx ((w1 >> 17) == 0x01FF), w[2] = 32-Bit-Hash.
     for (std::size_t i = 0; i + 6u <= dword_count; ++i) {
         const std::uint32_t w0 = ReadU32(code + i * 4u);
         const std::uint32_t w1 = ReadU32(code + (i + 1u) * 4u);
         const std::uint32_t w3 = ReadU32(code + (i + 3u) * 4u);
         const std::uint32_t w4 = ReadU32(code + (i + 4u) * 4u);
-        if ((w0 >> 16) == 0xD580u && (w1 >> 16) == 0x03FFu &&
-            (w3 >> 16) == 0xD580u && (w4 >> 16) == 0x03FEu) {
+        if ((w0 >> 16) == 0xD580u && (w1 >> 17) == 0x01FFu &&
+            (w3 >> 16) == 0xD580u && (w4 >> 17) == 0x01FFu) {
             start_dword = i + 6u;
-            // Optionales zweites 3-Dword-Hash-Paar ueberspringen (wie in game_scarlett_master.exe FSSM)
-            if (start_dword + 3u <= dword_count) {
-                const std::uint32_t w6 = ReadU32(code + start_dword * 4u);
-                const std::uint32_t w7 = ReadU32(code + (start_dword + 1u) * 4u);
-                if ((w6 >> 16) == 0xD580u && (w7 >> 16) == 0x03FEu) {
+            while (start_dword + 3u <= dword_count) {
+                const std::uint32_t wn0 = ReadU32(code + start_dword * 4u);
+                const std::uint32_t wn1 = ReadU32(code + (start_dword + 1u) * 4u);
+                if ((wn0 >> 16) == 0xD580u && (wn1 >> 17) == 0x01FFu) {
                     start_dword += 3u;
+                } else {
+                    break;
                 }
             }
             found_preamble = true;
@@ -176,8 +176,8 @@ bool ExtractRdna2WordsFromCodeBlock(const std::uint8_t* code,
     for (std::size_t i = start_dword; i < dword_count; ++i) {
         const std::uint32_t w = ReadU32(code + i * 4u);
         if (w == 0xBF9F0000u) break; // s_code_end padding
+        if (i > start_dword && (w >> 16) == 0xD580u) break;
         words_out.push_back(w);
-        if (w == 0xBF810000u) break; // s_endpgm
     }
     return !words_out.empty();
 }
@@ -225,6 +225,7 @@ bool TryUnpackXdat(const std::uint8_t* xdat,
                 (void)ExtractRdna2WordsFromCodeBlock(
                     out.unpacked_module.data(), out.unpacked_module.size(), out.rdna2_words);
             }
+            out.is_wave32 = out.root_abi.is_wave32;
             return true;
         }
     }
@@ -237,19 +238,30 @@ bool TryUnpackFspx(const std::uint8_t* fspx, std::size_t fspx_size, ParsedShader
     if (entry_count > 64u || 16u + static_cast<std::size_t>(entry_count) * 16u > fspx_size) return false;
 
     out.unpacked_module.assign(fspx, fspx + fspx_size);
+    bool extracted_code = false;
     for (std::uint32_t i = 0; i < entry_count; ++i) {
         const std::uint8_t* ent = fspx + 16u + static_cast<std::size_t>(i) * 16u;
         const std::uint32_t type = ReadU32(ent + 0u);
         const std::uint32_t off = ReadU32(ent + 4u);
         const std::uint32_t sz = ReadU32(ent + 8u);
         if (static_cast<std::size_t>(off) + sz > fspx_size) continue;
-        // Empirisch in FSPX (amd_fidelityfx_upscaler_xbox.dll): Sektion type == 6 traegt Praeambel + RDNA-2 ISA
-        if (type == 6u) {
-            if (ExtractRdna2WordsFromCodeBlock(fspx + off, sz, out.rdna2_words)) {
-                return true;
-            }
+        // Sektion type == 0 (28 B) traegt COMPUTE_PGM_RSRC2/3:
+        // dwords[4] Bit 20 (0x00100000) = WAVE32_EN; dwords[6] Bits [23:15] = LDS_SIZE (64 dw in W32, 128 dw in W64).
+        if (type == 0u && sz >= 28u) {
+            const std::uint32_t rsrc3 = ReadU32(fspx + off + 16u);
+            const std::uint32_t rsrc2 = ReadU32(fspx + off + 24u);
+            const bool w32 = (rsrc3 & 0x00100000u) != 0u;
+            const std::uint32_t lds_blocks = (rsrc2 >> 15) & 0x1FFu;
+            out.is_wave32 = w32;
+            out.root_abi.is_wave32 = w32;
+            out.root_abi.lds_byte_size = lds_blocks * (w32 ? 256u : 512u);
+        }
+        // Sektion type == 6 traegt Praeambel + RDNA-2 ISA
+        if (type == 6u && !extracted_code) {
+            extracted_code = ExtractRdna2WordsFromCodeBlock(fspx + off, sz, out.rdna2_words);
         }
     }
+    if (extracted_code) return true;
     return ExtractRdna2WordsFromCodeBlock(fspx, fspx_size, out.rdna2_words);
 }
 

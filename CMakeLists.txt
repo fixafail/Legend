@@ -34,6 +34,7 @@ endif()
 add_library(xsx_shader STATIC
     src/shader/dxbc_container.cpp
     src/shader/rdna2_decoder.cpp
+    src/shader/llvm_isa_diff.cpp
     src/shader/ssa_ir.cpp
     src/shader/hlsl_emitter.cpp
     src/shader/dxc_compiler.cpp

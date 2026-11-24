@@ -9,11 +9,12 @@ namespace xsx::shader {
 namespace {
 
 void TrackOperandUsage(const Rdna2Operand& op, std::uint32_t& max_s, std::uint32_t& max_v) noexcept {
+    const std::uint32_t w = (op.reg_width > 0u) ? op.reg_width : 1u;
     if (op.kind == OperandKind::Sgpr && op.reg_index >= 0) {
-        const auto next = static_cast<std::uint32_t>(op.reg_index + 1);
+        const auto next = static_cast<std::uint32_t>(op.reg_index) + w;
         if (next > max_s) max_s = next;
     } else if (op.kind == OperandKind::Vgpr && op.reg_index >= 0) {
-        const auto next = static_cast<std::uint32_t>(op.reg_index + 1);
+        const auto next = static_cast<std::uint32_t>(op.reg_index) + w;
         if (next > max_v) max_v = next;
     }
 }
@@ -74,59 +75,64 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
     for (std::size_t i = 0; i < insts.size(); ++i) {
         const auto& ins = insts[i];
         TrackOperandUsage(ins.dst, prog.max_sgpr_used, prog.max_vgpr_used);
+        TrackOperandUsage(ins.sdst, prog.max_sgpr_used, prog.max_vgpr_used);
         TrackOperandUsage(ins.src0, prog.max_sgpr_used, prog.max_vgpr_used);
         TrackOperandUsage(ins.src1, prog.max_sgpr_used, prog.max_vgpr_used);
         TrackOperandUsage(ins.src2, prog.max_sgpr_used, prog.max_vgpr_used);
 
-        if (ins.encoding == InstEncoding::Sop1 && (ins.opcode == 4u || ins.opcode == 60u)) {
-            if (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 &&
-                static_cast<std::uint32_t>(ins.dst.reg_index + 2) > prog.max_sgpr_used) {
-                prog.max_sgpr_used = static_cast<std::uint32_t>(ins.dst.reg_index + 2);
-            }
-            if (ins.src0.kind == OperandKind::Sgpr && ins.src0.reg_index >= 0 &&
-                static_cast<std::uint32_t>(ins.src0.reg_index + 2) > prog.max_sgpr_used) {
-                prog.max_sgpr_used = static_cast<std::uint32_t>(ins.src0.reg_index + 2);
-            }
-        } else if (ins.encoding == InstEncoding::Sop2 &&
-                   (ins.opcode == 17u || ins.opcode == 19u || ins.opcode == 21u)) {
-            if (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 &&
-                static_cast<std::uint32_t>(ins.dst.reg_index + 2) > prog.max_sgpr_used) {
-                prog.max_sgpr_used = static_cast<std::uint32_t>(ins.dst.reg_index + 2);
-            }
-            if (ins.src0.kind == OperandKind::Sgpr && ins.src0.reg_index >= 0 &&
-                static_cast<std::uint32_t>(ins.src0.reg_index + 2) > prog.max_sgpr_used) {
-                prog.max_sgpr_used = static_cast<std::uint32_t>(ins.src0.reg_index + 2);
-            }
-            if (ins.src1.kind == OperandKind::Sgpr && ins.src1.reg_index >= 0 &&
-                static_cast<std::uint32_t>(ins.src1.reg_index + 2) > prog.max_sgpr_used) {
-                prog.max_sgpr_used = static_cast<std::uint32_t>(ins.src1.reg_index + 2);
-            }
-        }
-
         if (ins.encoding == InstEncoding::Smem) {
-            std::uint32_t dwords = 1u;
-            if (ins.opcode == 1u || ins.opcode == 9u) dwords = 2u;
-            else if (ins.opcode == 2u || ins.opcode == 10u) dwords = 4u;
-            else if (ins.opcode == 3u || ins.opcode == 11u) dwords = 8u;
-            else if (ins.opcode == 4u || ins.opcode == 12u) dwords = 16u;
-            if (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0) {
-                prog.max_sgpr_used = (std::max)(prog.max_sgpr_used, static_cast<std::uint32_t>(ins.dst.reg_index) + dwords);
-            }
-            const std::uint32_t sbase_cnt = (ins.opcode >= 8u && ins.opcode <= 12u) ? 4u : 2u;
-            prog.max_sgpr_used = (std::max)(prog.max_sgpr_used, static_cast<std::uint32_t>(ins.mem_srsrc) + sbase_cnt);
+            prog.max_sgpr_used = (std::max)(prog.max_sgpr_used,
+                                            static_cast<std::uint32_t>(ins.mem_srsrc) + ins.mem_srsrc_width);
             if (ins.smem_soffset < 106u) {
                 prog.max_sgpr_used = (std::max)(prog.max_sgpr_used, static_cast<std::uint32_t>(ins.smem_soffset) + 1u);
             }
-        } else if (ins.encoding == InstEncoding::Mubuf || ins.encoding == InstEncoding::Mtbuf) {
-            if (ins.mem_vdata + 4u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vdata + 4u;
-            if (ins.mem_vaddr + 2u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vaddr + 2u;
-            if (ins.opcode >= 12u && ins.opcode <= 15u) prog.uses_buffer_store = true;
-            else if (ins.opcode >= 28u && ins.opcode <= 31u) prog.uses_buffer_store = true;
-            else prog.uses_buffer_load = true;
+        } else if (ins.encoding == InstEncoding::Mubuf) {
+            prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
+                                            static_cast<std::uint32_t>(ins.mem_vdata) + ins.mem_vdata_width);
+            if (ins.mem_offen || ins.mem_idxen) {
+                prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
+                                                static_cast<std::uint32_t>(ins.mem_vaddr) + ins.mem_vaddr_width);
+            }
+            if ((ins.opcode >= 4u && ins.opcode <= 7u) || (ins.opcode >= 24u && ins.opcode <= 31u) ||
+                ins.opcode == 39u || (ins.opcode >= 48u && ins.opcode <= 96u)) {
+                prog.uses_buffer_store = true;
+            } else {
+                prog.uses_buffer_load = true;
+            }
+        } else if (ins.encoding == InstEncoding::Mtbuf) {
+            prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
+                                            static_cast<std::uint32_t>(ins.mem_vdata) + ins.mem_vdata_width);
+            if (ins.mem_offen || ins.mem_idxen) {
+                prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
+                                                static_cast<std::uint32_t>(ins.mem_vaddr) + ins.mem_vaddr_width);
+            }
+            if ((ins.opcode >= 4u && ins.opcode <= 7u) || (ins.opcode >= 12u && ins.opcode <= 15u)) {
+                prog.uses_buffer_store = true;
+            } else {
+                prog.uses_buffer_load = true;
+            }
         } else if (ins.encoding == InstEncoding::Mimg) {
             prog.uses_image_op = true;
-            if (ins.mem_vdata + 4u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vdata + 4u;
-            if (ins.mem_vaddr + 4u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vaddr + 4u;
+            prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
+                                            static_cast<std::uint32_t>(ins.mem_vdata) + ins.mem_vdata_width);
+            if (ins.mimg_nsa != 0u) {
+                const std::uint8_t lim = (std::min<std::uint8_t>)(ins.mem_vaddr_width, 5u);
+                for (std::uint8_t k = 0u; k < lim; ++k) {
+                    prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
+                                                    static_cast<std::uint32_t>(ins.mimg_vaddrs[k]) + 1u);
+                }
+            } else {
+                prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
+                                                static_cast<std::uint32_t>(ins.mem_vaddr) + ins.mem_vaddr_width);
+            }
+        } else if (ins.encoding == InstEncoding::Flat || ins.encoding == InstEncoding::Global ||
+                   ins.encoding == InstEncoding::Scratch) {
+            prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
+                                            static_cast<std::uint32_t>(ins.mem_vdata) + ins.mem_vdata_width);
+            prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
+                                            static_cast<std::uint32_t>(ins.ds_data0) + ins.mem_vdata_width);
+            prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
+                                            static_cast<std::uint32_t>(ins.mem_vaddr) + ins.mem_vaddr_width);
         } else if (ins.encoding == InstEncoding::Ds) {
             prog.uses_lds = true;
             if (ins.mem_vdata + 2u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vdata + 2u;
