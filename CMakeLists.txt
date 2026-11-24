@@ -21,6 +21,26 @@ add_library(xsx_core SHARED
 target_include_directories(xsx_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(xsx_core PRIVATE XSX_CORE_EXPORTS)
 
+set(XSX_WINSDK_INCLUDE_DXC "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um")
+if(NOT EXISTS "${XSX_WINSDK_INCLUDE_DXC}/dxcapi.h")
+    file(GLOB XSX_WINSDK_INCLUDES "C:/Program Files (x86)/Windows Kits/10/Include/10.0.*/um")
+    list(SORT XSX_WINSDK_INCLUDES ORDER DESCENDING)
+    list(GET XSX_WINSDK_INCLUDES 0 XSX_WINSDK_INCLUDE_DXC)
+endif()
+
+add_library(xsx_shader STATIC
+    src/shader/dxbc_container.cpp
+    src/shader/rdna2_decoder.cpp
+    src/shader/ssa_ir.cpp
+    src/shader/hlsl_emitter.cpp
+    src/shader/dxc_compiler.cpp
+    src/shader/shader_cache.cpp
+    src/shader/shader_recompiler.cpp
+    src/shims/xcrdapi/decompression.cpp
+)
+target_include_directories(xsx_shader PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${XSX_WINSDK_INCLUDE_DXC}")
+target_link_libraries(xsx_shader PUBLIC xsx_core)
+
 add_executable(xsx_launcher
     src/loader/main.cpp
     src/loader/live_runner.cpp
@@ -49,6 +69,7 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_xs_wrappers.cpp
     src/shims/d3d12_xs/d3d12_untile_compute.cpp
 )
+target_link_libraries(shim_d3d12_xs PRIVATE xsx_shader)
 add_xsx_shim(shim_xg_xs xg_xs src/shims/xg_xs/xg_xs.def
     src/shims/xg_xs/xg_xs_shim.cpp
     src/shims/xg_xs/xg_texture_computer.cpp
@@ -138,6 +159,12 @@ add_executable(xsx_d3d12_xs_test_target
 )
 target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core shim_xmem shim_d3d12_xs shim_xg_xs)
 add_test(NAME xsx_d3d12_xs_unit_test COMMAND xsx_d3d12_xs_test_target)
+
+add_executable(xsx_shader_test_target
+    tests/shader_unit_target.cpp
+)
+target_link_libraries(xsx_shader_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs)
+add_test(NAME xsx_shader_unit_test COMMAND xsx_shader_test_target)
 
 add_executable(xsx_smoke_tests
     tests/smoke_tests.cpp

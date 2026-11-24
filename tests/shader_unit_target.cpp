@@ -1,0 +1,603 @@
+#include "common/logger.h"
+#include "shader/dxbc_container.h"
+#include "shader/dxc_compiler.h"
+#include "shader/hlsl_emitter.h"
+#include "shader/rdna2_decoder.h"
+#include "shader/shader_cache.h"
+#include "shader/shader_recompiler.h"
+#include "shader/ssa_ir.h"
+#include "shims/d3d12_xs/d3d12_xs_types.h"
+
+#include <d3d12.h>
+#include <windows.h>
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+
+extern "C" HRESULT WINAPI D3D12XboxCreateDevice(void*, const xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS*, REFIID, void**);
+
+namespace {
+
+using namespace xsx::shader;
+
+// Minimal-Encoder fuer RDNA-2 ISA Testprogramme
+constexpr std::uint32_t EncSopk(std::uint32_t op, std::uint32_t sd, std::int16_t simm) {
+    return (0xBu << 28) | ((op & 0x1Fu) << 23) | ((sd & 0x7Fu) << 16) | static_cast<std::uint16_t>(simm);
+}
+constexpr std::uint32_t EncSopc(std::uint32_t op, std::uint32_t s1, std::uint32_t s0) {
+    return (0x17Eu << 23) | ((op & 0x7Fu) << 16) | ((s1 & 0xFFu) << 8) | (s0 & 0xFFu);
+}
+constexpr std::uint32_t EncSopp(std::uint32_t op, std::int16_t simm) {
+    return (0x17Fu << 23) | ((op & 0x7Fu) << 16) | static_cast<std::uint16_t>(simm);
+}
+constexpr std::uint32_t EncSop2(std::uint32_t op, std::uint32_t sd, std::uint32_t s1, std::uint32_t s0) {
+    return (0x2u << 30) | ((op & 0x7Fu) << 23) | ((sd & 0x7Fu) << 16) | ((s1 & 0xFFu) << 8) | (s0 & 0xFFu);
+}
+constexpr std::uint32_t EncVop1(std::uint32_t op, std::uint32_t vd, std::uint32_t s0) {
+    return (0x3Fu << 25) | ((vd & 0xFFu) << 17) | ((op & 0xFFu) << 9) | (s0 & 0x1FFu);
+}
+constexpr std::uint32_t EncVop2(std::uint32_t op, std::uint32_t vd, std::uint32_t vs1, std::uint32_t s0) {
+    return ((op & 0x3Fu) << 25) | ((vd & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | (s0 & 0x1FFu);
+}
+constexpr std::uint32_t EncMubuf0(std::uint32_t op, bool offen, std::uint16_t off) {
+    return (0x3Au << 26) | ((op & 0x7Fu) << 18) | (offen ? (1u << 12) : 0u) | (off & 0xFFFu);
+}
+constexpr std::uint32_t EncMubuf1(std::uint8_t vaddr, std::uint8_t vdata, std::uint8_t srsrc_div4) {
+    return (static_cast<std::uint32_t>(srsrc_div4 & 0x1Fu) << 16) |
+           (static_cast<std::uint32_t>(vdata) << 8) | vaddr;
+}
+constexpr std::uint32_t EncExp0(std::uint8_t target, std::uint8_t en, bool compr, bool done) {
+    return (0x38u << 26) | (done ? (1u << 11) : 0u) | (compr ? (1u << 10) : 0u) |
+           ((static_cast<std::uint32_t>(target) & 0x3Fu) << 4) | (en & 0xFu);
+}
+constexpr std::uint32_t EncExp1(std::uint8_t v0, std::uint8_t v1, std::uint8_t v2, std::uint8_t v3) {
+    return (static_cast<std::uint32_t>(v3) << 24) | (static_cast<std::uint32_t>(v2) << 16) |
+           (static_cast<std::uint32_t>(v1) << 8) | v0;
+}
+
+template <typename Inner, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type>
+struct alignas(void*) StreamSubobject {
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Type;
+    Inner inner{};
+};
+
+template <typename T>
+T VtblCall(void* obj, std::size_t byte_off) {
+    auto** vtbl = *reinterpret_cast<void***>(obj);
+    return reinterpret_cast<T>(vtbl[byte_off / sizeof(void*)]);
+}
+
+bool WaitQueueGpu(ID3D12Device* nat_dev, ID3D12CommandQueue* nat_q) {
+    ID3D12Fence* fence = nullptr;
+    if (FAILED(nat_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || !fence) return false;
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const HRESULT hr = nat_q->Signal(fence, 1);
+    if (SUCCEEDED(hr) && fence->GetCompletedValue() < 1) {
+        fence->SetEventOnCompletion(1, ev);
+        WaitForSingleObject(ev, 5000);
+    }
+    if (ev) CloseHandle(ev);
+    fence->Release();
+    return SUCCEEDED(hr);
+}
+
+// Baut einen minimalen DXBC-Container (ISG1 + OSG1 + PSV0 + ACCC/FSPX) fuer VS/PS-Tests
+std::vector<std::uint8_t> BuildSyntheticAcccDxbc(ShaderStage stage,
+                                                 const std::vector<SignatureElement>& ins,
+                                                 const std::vector<SignatureElement>& outs,
+                                                 const std::vector<std::uint32_t>& isa_words) {
+    auto write_sig = [](const char* fourcc, const std::vector<SignatureElement>& elems) {
+        std::vector<std::uint8_t> ch;
+        const auto append_u32 = [&](std::uint32_t v) {
+            const std::size_t p = ch.size();
+            ch.resize(p + 4u);
+            std::memcpy(ch.data() + p, &v, 4u);
+        };
+        std::vector<std::uint8_t> body;
+        const auto b_u32 = [&](std::uint32_t v) {
+            const std::size_t p = body.size();
+            body.resize(p + 4u);
+            std::memcpy(body.data() + p, &v, 4u);
+        };
+        b_u32(static_cast<std::uint32_t>(elems.size()));
+        b_u32(8u);
+        std::size_t str_base = 8u + elems.size() * 32u;
+        std::vector<std::uint32_t> name_offs(elems.size());
+        std::vector<std::uint8_t> strtab;
+        for (std::size_t i = 0; i < elems.size(); ++i) {
+            name_offs[i] = static_cast<std::uint32_t>(str_base + strtab.size());
+            const auto& nm = elems[i].semantic_name;
+            strtab.insert(strtab.end(), nm.begin(), nm.end());
+            strtab.push_back(0u);
+        }
+        for (std::size_t i = 0; i < elems.size(); ++i) {
+            b_u32(elems[i].stream);
+            b_u32(name_offs[i]);
+            b_u32(elems[i].semantic_index);
+            b_u32(elems[i].system_value);
+            b_u32(elems[i].component_type);
+            b_u32(elems[i].register_index);
+            b_u32(static_cast<std::uint32_t>(elems[i].mask) | (static_cast<std::uint32_t>(elems[i].rw_mask) << 8));
+            b_u32(0u);
+        }
+        body.insert(body.end(), strtab.begin(), strtab.end());
+        ch.insert(ch.end(), fourcc, fourcc + 4);
+        append_u32(static_cast<std::uint32_t>(body.size()));
+        ch.insert(ch.end(), body.begin(), body.end());
+        return ch;
+    };
+
+    // PSV0 Chunk
+    std::vector<std::uint8_t> psv_ch;
+    {
+        std::vector<std::uint8_t> psv(4u + 0x34u + 4u, 0u);
+        const std::uint32_t info_sz = 0x34u;
+        std::memcpy(psv.data(), &info_sz, 4u);
+        psv[4u + 24u] = static_cast<std::uint8_t>(stage);
+        psv_ch.insert(psv_ch.end(), {'P', 'S', 'V', '0'});
+        const std::uint32_t sz = static_cast<std::uint32_t>(psv.size());
+        psv_ch.resize(8u);
+        std::memcpy(psv_ch.data() + 4u, &sz, 4u);
+        psv_ch.insert(psv_ch.end(), psv.begin(), psv.end());
+    }
+
+    // ACCC Chunk mit FSPX + Sektion 6 (Praeambel + ISA)
+    std::vector<std::uint8_t> accc_ch;
+    {
+        std::vector<std::uint32_t> payload_words = {
+            0xD5800000u, 0x03FF0001u, 0x00000000u,
+            0xD5800001u, 0x03FE0002u, 0x00000000u
+        };
+        payload_words.insert(payload_words.end(), isa_words.begin(), isa_words.end());
+        const std::uint32_t sec_off = 32u;
+        const std::uint32_t sec_sz = static_cast<std::uint32_t>(payload_words.size() * 4u);
+        const std::uint32_t total_sz = sec_off + sec_sz;
+        std::vector<std::uint8_t> fspx(total_sz, 0u);
+        std::memcpy(fspx.data(), "FSPX", 4u);
+        const std::uint32_t ver = 1u;
+        const std::uint32_t cnt = 1u;
+        const std::uint32_t sec_type = 6u;
+        std::memcpy(fspx.data() + 4u, &ver, 4u);
+        std::memcpy(fspx.data() + 8u, &cnt, 4u);
+        std::memcpy(fspx.data() + 12u, &total_sz, 4u);
+        std::memcpy(fspx.data() + 16u, &sec_type, 4u);
+        std::memcpy(fspx.data() + 20u, &sec_off, 4u);
+        std::memcpy(fspx.data() + 24u, &sec_sz, 4u);
+        std::memcpy(fspx.data() + sec_off, payload_words.data(), sec_sz);
+
+        accc_ch.insert(accc_ch.end(), {'A', 'C', 'C', 'C'});
+        accc_ch.resize(8u);
+        std::memcpy(accc_ch.data() + 4u, &total_sz, 4u);
+        accc_ch.insert(accc_ch.end(), fspx.begin(), fspx.end());
+    }
+
+    auto isg = write_sig("ISG1", ins);
+    auto osg = write_sig("OSG1", outs);
+    const std::uint32_t header_sz = 32u + 4u * 4u;
+    std::vector<std::uint8_t> dxbc(header_sz, 0u);
+    std::memcpy(dxbc.data(), "DXBC", 4u);
+    const std::uint32_t one = 1u;
+    const std::uint32_t four = 4u;
+    std::memcpy(dxbc.data() + 20u, &one, 4u);
+    std::memcpy(dxbc.data() + 28u, &four, 4u);
+
+    auto append_chunk = [&](std::size_t idx, const std::vector<std::uint8_t>& ch) {
+        const std::uint32_t off = static_cast<std::uint32_t>(dxbc.size());
+        std::memcpy(dxbc.data() + 32u + idx * 4u, &off, 4u);
+        dxbc.insert(dxbc.end(), ch.begin(), ch.end());
+    };
+    append_chunk(0u, isg);
+    append_chunk(1u, osg);
+    append_chunk(2u, psv_ch);
+    append_chunk(3u, accc_ch);
+    const std::uint32_t tot = static_cast<std::uint32_t>(dxbc.size());
+    std::memcpy(dxbc.data() + 24u, &tot, 4u);
+    return dxbc;
+}
+
+bool TestRealGta6ContainersAndCache(const std::filesystem::path& bin_dir) {
+    const auto cache_dir = bin_dir / L"test_shader_cache";
+    std::error_code ec;
+    std::filesystem::remove_all(cache_dir, ec);
+
+    // 1. Authentische Scarlett Shader-Container aus GTA6 Read-Only pruefen (falls vorhanden)
+    const std::filesystem::path exe_path = LR"(i:\1-gta6xbox\GTA6\game_scarlett_master.exe)";
+    if (std::filesystem::exists(exe_path, ec)) {
+        std::ifstream f(exe_path, std::ios::binary);
+        f.seekg(0x688cd3c);
+        std::vector<std::uint8_t> blob(992u);
+        f.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+
+        ShaderRecompiler rec;
+        rec.Initialize(cache_dir, 6u);
+        const auto r1 = rec.Recompile(blob.data(), blob.size(), ShaderStage::Vertex);
+        if (!r1.success || r1.source_kind != ContainerKind::ScarlettXdatFssm ||
+            r1.decoded_inst_count < 10u || r1.dxil_bytecode.size() < 64u) {
+            std::fprintf(stderr, "[FAIL] Recompile game_scarlett_master.exe XDAT shader failed: %s\n", r1.diagnostic.c_str());
+            return false;
+        }
+        std::printf("[PASS] GTA6 EXE XDAT->XBCH->FSSM shader recompiled (%u RDNA2 insts -> %zu B signed DXIL)\n",
+                    r1.decoded_inst_count, r1.dxil_bytecode.size());
+
+        // Warm-Disk-Hit ueber neue Instanz
+        ShaderRecompiler rec2;
+        rec2.Initialize(cache_dir, 6u);
+        const auto r2 = rec2.Recompile(blob.data(), blob.size(), ShaderStage::Vertex);
+        if (!r2.success || !r2.from_cache || rec2.Cache().GetStats().disk_hits != 1u ||
+            r2.dxil_bytecode != r1.dxil_bytecode) {
+            std::fprintf(stderr, "[FAIL] Disk shader cache warm hit check failed\n");
+            return false;
+        }
+        std::printf("[PASS] Shader disk cache hit verified (disk_hits=1, dxc_compiles=0)\n");
+
+        // Korruptions-Recovery pruefen
+        const auto cache_file = cache_dir / (r1.cache_key_hex + ".dxilc");
+        {
+            std::ofstream cf(cache_file, std::ios::binary | std::ios::trunc);
+            const char junk[] = "CORRUPTED_DXIL";
+            cf.write(junk, sizeof(junk));
+        }
+        ShaderRecompiler rec3;
+        rec3.Initialize(cache_dir, 6u);
+        const auto r3 = rec3.Recompile(blob.data(), blob.size(), ShaderStage::Vertex);
+        if (!r3.success || r3.from_cache || rec3.Cache().GetStats().corrupt_evictions != 1u) {
+            std::fprintf(stderr, "[FAIL] Corrupt cache self-healing failed\n");
+            return false;
+        }
+        std::printf("[PASS] Corrupt cache file evicted & recompiled cleanly\n");
+    }
+
+    const std::filesystem::path ffx_path = LR"(i:\1-gta6xbox\GTA6\amd_fidelityfx_upscaler_xbox.dll)";
+    if (std::filesystem::exists(ffx_path, ec)) {
+        std::ifstream f(ffx_path, std::ios::binary);
+        f.seekg(0x6f1b0);
+        std::vector<std::uint8_t> blob(4376u);
+        f.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+
+        ShaderRecompiler rec;
+        rec.Initialize(cache_dir, 6u);
+        const auto r = rec.Recompile(blob.data(), blob.size(), ShaderStage::Compute);
+        if (!r.success || r.source_kind != ContainerKind::ScarlettAcccFspx || r.decoded_inst_count < 20u) {
+            std::fprintf(stderr, "[FAIL] Recompile FFX ACCC/FSPX shader failed: %s\n", r.diagnostic.c_str());
+            return false;
+        }
+        std::printf("[PASS] FFX ACCC->FSPX Compute shader recompiled (%u RDNA2 insts -> %zu B signed DXIL)\n",
+                    r.decoded_inst_count, r.dxil_bytecode.size());
+    }
+
+    std::filesystem::remove_all(cache_dir, ec);
+    return true;
+}
+
+bool TestGpuComputeAndGraphicsPsos() {
+    xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.version = 0x20004u;
+    void* dev_raw = nullptr;
+    if (FAILED(D3D12XboxCreateDevice(nullptr, &params, xsx::d3d::kIidID3D12Device11, &dev_raw)) || !dev_raw) {
+        std::fprintf(stderr, "[FAIL] D3D12XboxCreateDevice failed\n");
+        return false;
+    }
+
+    xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+    using QiFn = HRESULT(WINAPI*)(void*, REFIID, void**);
+    VtblCall<QiFn>(dev_raw, 0x00)(dev_raw, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag));
+    ID3D12Device* nat_dev = diag ? diag->GetNativeDevice() : nullptr;
+
+    // ------------------------------------------------------------------------
+    // 1. Echter RDNA-2 Compute-Shader mit Branch + Loop + buffer_store_dword
+    //    Input v0 = ThreadID (0..3).
+    //    Rechnet: s0 = 3; loop: v2 = v2 + 10; s0 -= 1; cmp gt s0, 0; cbranch loop
+    //    v3 = v0 << 2 (Byte-Offset fuer g_uav0.Store), v4 = v0 + 100 + v2 (= v0 + 130)
+    // ------------------------------------------------------------------------
+    const std::vector<std::uint32_t> cs_isa = {
+        EncSopk(0u, 0u, 3),            // 0: s_movk_i32 s0, 3
+        EncVop1(1u, 2u, 128u),         // 1: v_mov_b32 v2, 0
+        EncVop2(37u, 2u, 2u, 138u),    // 2: v_add_nc_u32 v2, 10, v2 (loop start PC=2)
+        EncSopk(15u, 0u, -1),          // 3: s_addk_i32 s0, -1
+        EncSopc(2u, 128u, 0u),         // 4: s_cmp_gt_i32 s0, 0
+        EncSopp(5u, -4),               // 5: s_cbranch_scc1 -4 (ziel = 5 + 1 - 4 = 2)
+        EncVop2(26u, 3u, 0u, 130u),    // 6: v_lshlrev_b32 v3, 2, v0 (v3 = v0 * 4)
+        EncVop2(37u, 4u, 0u, 256u + 2u), // 7: v_add_nc_u32 v4, v2, v0 (v4 = 30 + dtid.x)
+        EncVop2(37u, 4u, 4u, 255u),    // 8-9: v_add_nc_u32 v4, 0x64(100), v4 (v4 = 130 + dtid.x)
+        100u,                          // Literal 100
+        EncMubuf0(28u, true, 0u),      // 10-11: buffer_store_dword v4, v3, ... (offen=1)
+        EncMubuf1(3u, 4u, 0u),
+        EncSopp(1u, 0)                 // 12: s_endpgm
+    };
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cdesc{};
+    cdesc.CS.pShaderBytecode = cs_isa.data();
+    cdesc.CS.BytecodeLength = cs_isa.size() * sizeof(std::uint32_t);
+    void* c_pso = nullptr;
+    using CreateComputePsoFn = HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
+    const HRESULT hr_c = VtblCall<CreateComputePsoFn>(dev_raw, 0x58)(dev_raw, &cdesc, xsx::d3d::kIidID3D12PipelineState, &c_pso);
+
+    // CommandQueue (+0x40), Allocator (+0x48), CommandList (+0x60)
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
+    void* q_raw = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    void* cl_raw = nullptr;
+    using CreateQFn = HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+    using CreateAllocFn = HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateClFn = HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, void*, REFIID, void**);
+    VtblCall<CreateQFn>(dev_raw, 0x40)(dev_raw, &qd, xsx::d3d::kIidID3D12CommandQueue, &q_raw);
+    VtblCall<CreateAllocFn>(dev_raw, 0x48)(dev_raw, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&alloc));
+    VtblCall<CreateClFn>(dev_raw, 0x60)(dev_raw, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, c_pso, xsx::d3d::kIidID3D12GraphicsCommandList, &cl_raw);
+
+    // UAV Buffer + Readback Buffer
+    ID3D12Resource* uav_buf = nullptr;
+    ID3D12Resource* rb_buf = nullptr;
+    D3D12_HEAP_PROPERTIES hp_def{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    D3D12_HEAP_PROPERTIES hp_rb{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    D3D12_RESOURCE_DESC bdesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC rdesc = bdesc;
+    rdesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &bdesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uav_buf));
+    nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb_buf));
+
+    // Root Signature fuer u0 erstellen & ausfuehren
+    D3D12_ROOT_PARAMETER rp{};
+    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    rp.Descriptor = {0, 0};
+    D3D12_ROOT_SIGNATURE_DESC rs_d{1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    auto p_ser = reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+    ID3DBlob* rs_blob = nullptr;
+    p_ser(&rs_d, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, nullptr);
+    ID3D12RootSignature* rs = nullptr;
+    nat_dev->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(), IID_PPV_ARGS(&rs));
+    rs_blob->Release();
+
+    // Unwrap CommandList + CommandQueue fuer direkten Dispatch-Test mit native uav_buf
+    using SetCRsFn = void(WINAPI*)(void*, ID3D12RootSignature*);
+    using SetCUavFn = void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+    using DispatchFn = void(WINAPI*)(void*, UINT, UINT, UINT);
+    using CopyBufFn = void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64);
+    using BarrierFn = void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*);
+    using CloseFn = HRESULT(WINAPI*)(void*);
+    using ExecFn = void(WINAPI*)(void*, UINT, void* const*);
+
+    VtblCall<SetCRsFn>(cl_raw, 0xE8)(cl_raw, rs);
+    VtblCall<SetCUavFn>(cl_raw, 0x148)(cl_raw, 0u, uav_buf->GetGPUVirtualAddress());
+    VtblCall<DispatchFn>(cl_raw, 0x70)(cl_raw, 4u, 1u, 1u);
+
+    D3D12_RESOURCE_BARRIER bar{};
+    bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bar.Transition = {uav_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    VtblCall<BarrierFn>(cl_raw, 0xD0)(cl_raw, 1u, &bar);
+    VtblCall<CopyBufFn>(cl_raw, 0x78)(cl_raw, rb_buf, 0ULL, uav_buf, 0ULL, 16ULL);
+    VtblCall<CloseFn>(cl_raw, 0x48)(cl_raw);
+    void* lists[1] = {cl_raw};
+    VtblCall<ExecFn>(q_raw, 0x50)(q_raw, 1u, lists);
+
+    // Warten ueber native Queue aus XboxDevice Telemetry? WrapQueue->native nutzen wir via WaitQueueGpu nicht noetig, Signal auf q_raw (+0x70)
+    ID3D12Fence* cs_fence = nullptr;
+    nat_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cs_fence));
+    using SigFn = HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64);
+    VtblCall<SigFn>(q_raw, 0x70)(q_raw, cs_fence, 1ULL);
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (cs_fence->GetCompletedValue() < 1ULL) {
+        cs_fence->SetEventOnCompletion(1ULL, ev);
+        WaitForSingleObject(ev, 5000);
+    }
+    if (ev) CloseHandle(ev);
+    cs_fence->Release();
+
+    void* mapped = nullptr;
+    rb_buf->Map(0, nullptr, &mapped);
+    std::uint32_t out_vals[4]{};
+    if (mapped) std::memcpy(out_vals, mapped, sizeof(out_vals));
+    rb_buf->Unmap(0, nullptr);
+
+    if (FAILED(hr_c) || !c_pso || out_vals[0] != 130u || out_vals[1] != 131u || out_vals[2] != 132u || out_vals[3] != 133u) {
+        std::fprintf(stderr, "[FAIL] GPU RDNA2 Compute execution mismatch: got [%u, %u, %u, %u]\n",
+                     out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
+        return false;
+    }
+    std::printf("[PASS] RDNA2 Compute Shader (loop + branch + buffer_store_dword) executed on GPU: [%u, %u, %u, %u]\n",
+                out_vals[0], out_vals[1], out_vals[2], out_vals[3]);
+
+    // ------------------------------------------------------------------------
+    // 2. Graphics PSO Stream (+0x2B0 Dev2_CreatePipelineState) mit ACCC/FSPX VS + PS
+    //    VS: Fullscreen Triangle per SV_VertexID (v0 = vid):
+    //        vid==0 -> (-1, -1), vid==1 -> (3, -1), vid==2 -> (-1, 3), z=0, w=1
+    //        Vereinfacht: Test-VS setzt pos0 = float4(v4, v5, 0, 1) mit v4=(vid==1)?3:-1, v5=(vid==2)?3:-1
+    //    PS: setzt mrt0 = float4(0.25, 0.50, 0.75, 1.0) -> RGBA(64, 128, 191, 255)
+    // ------------------------------------------------------------------------
+    const auto float_bits = [](float f) {
+        std::uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        return u;
+    };
+    // VS: prueft v0 == 1 -> pos = (3,-1,0,1), v0 == 2 -> pos = (-1,3,0,1), sonst (-1,-1,0,1)
+    // Der Einfachheit halber in VOP1/SOP: v4 = -1.0f, v5 = -1.0f, v6 = 0.0f, v7 = 1.0f; wenn dt/vid==1 -> v4=3.0f ...
+    // Oder mit VCC: v_cmp_eq_u32 (kombiniert ueber s_mov + branch): nutzen wir sauber RDNA2 Branch!
+    // Block 0: v4=-1, v5=-1, v6=0, v7=1; v_mov v10=v0; v_add_nc s0... einfacher: s_movk / oder einfach VOP1:
+    // Da VOP1/VOP2 direkt arbeiten: machen wir vs_isa ueber v0 direkt:
+    //   v1 = float(v0): v_cvt_f32_u32 v1, v0
+    //   v2 = v1 * 4.0f (136? InlineFloatBits 246 = 4.0f):
+    //   vid=0: x=0-1=-1, vid=1: x=4-1=3! Also v4 = v1 * 4.0f + (-1.0f) -> Fuer vid=2 waere x=7 (deckt Viewport ebenfalls voll ab!)
+    //   Wait: vid=0 -> (-1,-1), vid=1 -> (3,-1), vid=2 -> (-1,3):
+    //   x: vid==1 => 3, vid!=1 => -1; y: vid==2 => 3, vid!=2 => -1.
+    //   Aber noch viel robuster fuer Fullscreen:
+    //   vid=0: x=-1, y=-1; vid=1: x=3, y=-1; vid=2: x=-1, y=7 -> Spannt Riesendreieck auf!
+    //   y = (vid & 2) * 2.0f - 1.0f! Und x = (vid & 1) * 4.0f - 1.0f!
+    //   Das braucht ZERO Branches!
+    //   v1 = v0 & 1; v2 = float(v1); v4 = v2 * 4.0f - 1.0f
+    //   v3 = v0 & 2; v8 = float(v3); v5 = v8 * 2.0f - 1.0f
+    //   v6 = 0.0f; v7 = 1.0f; exp pos0 (12), v4,v5,v6,v7, done=1
+    const std::vector<std::uint32_t> vs_isa = {
+        EncVop2(27u, 1u, 0u, 129u),        // v_and_b32 v1, 1, v0
+        EncVop1(5u, 2u, 256u + 1u),        // v_cvt_f32_u32 v2, v1
+        EncVop2(7u, 2u, 2u, 246u),         // v_mul_f32 v2, 4.0f, v2
+        EncVop2(3u, 4u, 2u, 243u),         // v_add_f32 v4, -1.0f, v2
+        EncVop2(27u, 3u, 0u, 130u),        // v_and_b32 v3, 2, v0
+        EncVop1(5u, 8u, 256u + 3u),        // v_cvt_f32_u32 v8, v3
+        EncVop2(7u, 8u, 8u, 244u),         // v_mul_f32 v8, 2.0f, v8
+        EncVop2(4u, 5u, 8u, 242u),         // v_sub_f32 v5, 1.0f, v8 -> Clockwise (-1,1),(3,1),(-1,-3)
+        EncVop1(1u, 6u, 128u),             // v_mov_b32 v6, 0
+        EncVop1(1u, 7u, 242u),             // v_mov_b32 v7, 1.0f
+        EncExp0(12u, 0xFu, false, true),   // exp pos0, v4, v5, v6, v7, done
+        EncExp1(4u, 5u, 6u, 7u),
+        EncSopp(1u, 0)                     // s_endpgm
+    };
+    const std::vector<std::uint32_t> ps_isa = {
+        EncVop1(1u, 0u, 255u), float_bits(0.25f), // v0 = 0.25f
+        EncVop1(1u, 1u, 240u),                    // v1 = 0.50f
+        EncVop1(1u, 2u, 255u), float_bits(0.75f), // v2 = 0.75f
+        EncVop1(1u, 3u, 242u),                    // v3 = 1.00f
+        EncExp0(0u, 0xFu, false, true),           // exp mrt0, v0, v1, v2, v3, done
+        EncExp1(0u, 1u, 2u, 3u),
+        EncSopp(1u, 0)                            // s_endpgm
+    };
+
+    SignatureElement vs_in{"SV_VertexID", 0, 6, 1, 0, 1, 1, 0};
+    SignatureElement vs_out{"SV_Position", 0, 1, 3, 0, 0xF, 0xF, 0};
+    SignatureElement ps_in{"SV_Position", 0, 1, 3, 0, 0xF, 0xF, 0};
+    SignatureElement ps_out{"SV_Target", 0, 64, 3, 0, 0xF, 0xF, 0};
+
+    const auto vs_dxbc = BuildSyntheticAcccDxbc(ShaderStage::Vertex, {vs_in}, {vs_out}, vs_isa);
+    const auto ps_dxbc = BuildSyntheticAcccDxbc(ShaderStage::Pixel, {ps_in}, {ps_out}, ps_isa);
+
+    // Authentischer D3D12 Pipeline State Stream wie in game_scarlett_master.exe @ 0x14086F090
+    struct GfxStream {
+        StreamSubobject<ID3D12RootSignature*, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> rs;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS> vs;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS> ps;
+        StreamSubobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY> topo;
+        StreamSubobject<D3D12_RT_FORMAT_ARRAY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS> rtvs;
+    } stream{};
+    stream.rs.inner = rs;
+    stream.vs.inner = {vs_dxbc.data(), vs_dxbc.size()};
+    stream.ps.inner = {ps_dxbc.data(), ps_dxbc.size()};
+    stream.topo.inner = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    stream.rtvs.inner.NumRenderTargets = 1;
+    stream.rtvs.inner.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    D3D12_PIPELINE_STATE_STREAM_DESC stream_desc{sizeof(stream), &stream};
+    void* gfx_pso = nullptr;
+    using CreateStreamPsoFn = HRESULT(WINAPI*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
+    const HRESULT hr_g = VtblCall<CreateStreamPsoFn>(dev_raw, 0x2B0)(
+        dev_raw, &stream_desc, xsx::d3d::kIidID3D12PipelineState, &gfx_pso);
+
+    // RenderTarget (64x64 RGBA8) + RTV Heap + DrawInstanced(3,1,0,0)
+    ID3D12Resource* rt = nullptr;
+    ID3D12Resource* rt_rb = nullptr;
+    D3D12_RESOURCE_DESC rt_desc{};
+    rt_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rt_desc.Width = 64;
+    rt_desc.Height = 64;
+    rt_desc.DepthOrArraySize = 1;
+    rt_desc.MipLevels = 1;
+    rt_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rt_desc.SampleDesc = {1, 0};
+    rt_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&rt));
+
+    D3D12_RESOURCE_DESC rt_rb_desc = rdesc;
+    rt_rb_desc.Width = 64ULL * 256ULL;
+    nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rt_rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rt_rb));
+
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    ID3D12DescriptorHeap* rtv_heap = nullptr;
+    nat_dev->CreateDescriptorHeap(&rtv_hd, IID_PPV_ARGS(&rtv_heap));
+    const auto rtv_h = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    nat_dev->CreateRenderTargetView(rt, nullptr, rtv_h);
+
+    alloc->Reset();
+    using ResetFn = HRESULT(WINAPI*)(void*, ID3D12CommandAllocator*, void*);
+    using SetGRsFn = void(WINAPI*)(void*, ID3D12RootSignature*);
+    using SetTopoFn = void(WINAPI*)(void*, D3D12_PRIMITIVE_TOPOLOGY);
+    using SetVpFn = void(WINAPI*)(void*, UINT, const D3D12_VIEWPORT*);
+    using SetScFn = void(WINAPI*)(void*, UINT, const D3D12_RECT*);
+    using SetRtFn = void(WINAPI*)(void*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE*);
+    using DrawFn = void(WINAPI*)(void*, UINT, UINT, UINT, UINT);
+    using CopyTexFn = void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT, const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*);
+
+    VtblCall<ResetFn>(cl_raw, 0x50)(cl_raw, alloc, gfx_pso);
+    VtblCall<SetGRsFn>(cl_raw, 0xF0)(cl_raw, rs);
+    VtblCall<SetTopoFn>(cl_raw, 0xA0)(cl_raw, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    D3D12_VIEWPORT vp{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+    D3D12_RECT sc{0, 0, 64, 64};
+    VtblCall<SetVpFn>(cl_raw, 0xA8)(cl_raw, 1u, &vp);
+    VtblCall<SetScFn>(cl_raw, 0xB0)(cl_raw, 1u, &sc);
+    VtblCall<SetRtFn>(cl_raw, 0x170)(cl_raw, 1u, &rtv_h, TRUE, nullptr);
+    VtblCall<DrawFn>(cl_raw, 0x60)(cl_raw, 3u, 1u, 0u, 0u);
+
+    bar.Transition = {rt, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    VtblCall<BarrierFn>(cl_raw, 0xD0)(cl_raw, 1u, &bar);
+
+    D3D12_TEXTURE_COPY_LOCATION dst_loc{rt_rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    dst_loc.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 256};
+    D3D12_TEXTURE_COPY_LOCATION src_loc{rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    VtblCall<CopyTexFn>(cl_raw, 0x80)(cl_raw, &dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
+    VtblCall<CloseFn>(cl_raw, 0x48)(cl_raw);
+    VtblCall<ExecFn>(q_raw, 0x50)(q_raw, 1u, lists);
+
+    nat_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cs_fence));
+    VtblCall<SigFn>(q_raw, 0x70)(q_raw, cs_fence, 1ULL);
+    ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (cs_fence->GetCompletedValue() < 1ULL) {
+        cs_fence->SetEventOnCompletion(1ULL, ev);
+        WaitForSingleObject(ev, 5000);
+    }
+    if (ev) CloseHandle(ev);
+    cs_fence->Release();
+
+    void* rt_mapped = nullptr;
+    rt_rb->Map(0, nullptr, &rt_mapped);
+    std::uint8_t px[4]{};
+    if (rt_mapped) std::memcpy(px, static_cast<const std::uint8_t*>(rt_mapped) + 256u * 32u + 32u * 4u, 4u);
+    rt_rb->Unmap(0, nullptr);
+
+    xsx::d3d::XsxD3D12Telemetry tel{};
+    if (diag) diag->GetTelemetry(&tel);
+
+    using RelFn = ULONG(WINAPI*)(void*);
+    if (gfx_pso) VtblCall<RelFn>(gfx_pso, 0x10)(gfx_pso);
+    if (c_pso) VtblCall<RelFn>(c_pso, 0x10)(c_pso);
+    VtblCall<RelFn>(cl_raw, 0x10)(cl_raw);
+    VtblCall<RelFn>(q_raw, 0x10)(q_raw);
+    rtv_heap->Release();
+    rt_rb->Release();
+    rt->Release();
+    rs->Release();
+    rb_buf->Release();
+    uav_buf->Release();
+    alloc->Release();
+    if (diag) diag->Release();
+    VtblCall<RelFn>(dev_raw, 0x10)(dev_raw);
+
+    if (FAILED(hr_g) || !gfx_pso || px[0] < 60 || px[0] > 68 || px[1] < 124 || px[1] > 132 || px[2] < 188 || px[2] > 195 || px[3] != 255) {
+        std::fprintf(stderr, "[FAIL] GPU RDNA2 Graphics PSO stream pixel mismatch: RGBA(%u,%u,%u,%u)\n",
+                     px[0], px[1], px[2], px[3]);
+        return false;
+    }
+    if (tel.native_pso_count < 2ULL || (tel.shaders_recompiled + tel.shader_cache_hits) < 3ULL) {
+        std::fprintf(stderr, "[FAIL] Unexpected D3D12 shader telemetry: pso=%llu, recompiled=%llu, cache_hits=%llu\n",
+                     tel.native_pso_count, tel.shaders_recompiled, tel.shader_cache_hits);
+        return false;
+    }
+
+    std::printf("[PASS] RDNA2 Graphics PSO (+0x2B0 stream) rendered RGBA(%u,%u,%u,%u) (native_psos=%llu, recompiled=%llu, cache_hits=%llu)\n",
+                px[0], px[1], px[2], px[3], tel.native_pso_count, tel.shaders_recompiled, tel.shader_cache_hits);
+    return true;
+}
+
+} // namespace
+
+int main() {
+    xsx::SetLogConsoleEnabled(false);
+    wchar_t buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    const auto bin_dir = std::filesystem::path(std::wstring(buf, len)).parent_path();
+
+    bool ok = true;
+    ok &= TestRealGta6ContainersAndCache(bin_dir);
+    ok &= TestGpuComputeAndGraphicsPsos();
+    return ok ? 0 : 1;
+}

@@ -1,5 +1,6 @@
 #include "shims/d3d12_xs/d3d12_xs_wrappers.h"
 #include "shims/d3d12_xs/d3d12_untile_compute.h"
+#include "shader/shader_recompiler.h"
 #include "common/logger.h"
 
 #include <dxgi1_4.h>
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -382,23 +384,30 @@ struct XboxDevice {
     ID3D12Device* native = nullptr;
     IDXGIFactory4* dxgi_factory = nullptr;
     D3D12ComputeUntiler untiler;
+    xsx::shader::ShaderRecompiler recompiler;
     DiagnosticsBridge diag;
 
     std::mutex mutex;
     HWND swap_hwnd = nullptr;
     std::uint32_t swap_width = 0;
     std::uint32_t swap_height = 0;
+    ID3D12RootSignature* fallback_root_sig = nullptr;
 
     std::atomic<std::uint64_t> wait_frame_token{1};
     std::atomic<std::uint64_t> present_count{0};
     std::atomic<std::uint64_t> execute_count{0};
     std::atomic<std::uint64_t> placed_x_count{0};
     std::atomic<std::uint64_t> compute_untile_count{0};
+    std::atomic<std::uint64_t> native_pso_count{0};
     bool using_warp = false;
     std::atomic<bool> has_swap_chain{false};
 
     ~XboxDevice() {
         untiler.Shutdown();
+        if (fallback_root_sig) {
+            fallback_root_sig->Release();
+            fallback_root_sig = nullptr;
+        }
         if (native) {
             native->Release();
             native = nullptr;
@@ -949,11 +958,15 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::ComputeUntile2D(ID3D12CommandQueue*
 }
 HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetTelemetry(XsxD3D12Telemetry* out) {
     if (!out) return E_INVALIDARG;
+    const auto rstat = dev->recompiler.GetTelemetry();
     out->present_count = dev->present_count.load(std::memory_order_relaxed);
     out->wait_frame_token = dev->wait_frame_token.load(std::memory_order_relaxed);
     out->execute_count = dev->execute_count.load(std::memory_order_relaxed);
     out->placed_resource_x_count = dev->placed_x_count.load(std::memory_order_relaxed);
     out->compute_untile_count = dev->compute_untile_count.load(std::memory_order_relaxed);
+    out->shaders_recompiled = rstat.dxc_compiles + rstat.passthroughs;
+    out->shader_cache_hits = rstat.cache_hits;
+    out->native_pso_count = dev->native_pso_count.load(std::memory_order_relaxed);
     out->using_warp = dev->using_warp;
     out->has_swap_chain = dev->has_swap_chain.load(std::memory_order_acquire);
     return S_OK;
@@ -1007,25 +1020,140 @@ HRESULT WINAPI Dev_CreateCommandAllocator(XboxDevice* d, D3D12_COMMAND_LIST_TYPE
     return d->native->CreateCommandAllocator(type, riid, ppv);
 }
 
+ID3D12RootSignature* EnsureDefaultRootSignature(XboxDevice* d, const std::vector<std::uint8_t>& rts0) noexcept {
+    if (!rts0.empty()) {
+        ID3D12RootSignature* rs = nullptr;
+        if (SUCCEEDED(d->native->CreateRootSignature(0, rts0.data(), rts0.size(),
+                                                     __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&rs))) &&
+            rs) {
+            return rs; // Aufrufer besitzt Ref
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(d->mutex);
+    if (d->fallback_root_sig) {
+        d->fallback_root_sig->AddRef();
+        return d->fallback_root_sig;
+    }
+
+    // Standard-Root-Signature mit u0 (UAV), t0 (SRV) und b0 (CBV) fuer automatisch rekompilierte Shader
+    D3D12_ROOT_PARAMETER params[3]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[0].Descriptor.ShaderRegister = 0;
+    params[0].Descriptor.RegisterSpace = 0;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[1].Descriptor.ShaderRegister = 0;
+    params[1].Descriptor.RegisterSpace = 0;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[2].Descriptor.ShaderRegister = 0;
+    params[2].Descriptor.RegisterSpace = 0;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.NumParameters = 3;
+    rs_desc.pParameters = params;
+    rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+    HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    auto p_ser = h_d3d12 ? reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature")) : nullptr;
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* err = nullptr;
+    if (p_ser && SUCCEEDED(p_ser(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) && blob) {
+        (void)d->native->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                             __uuidof(ID3D12RootSignature),
+                                             reinterpret_cast<void**>(&d->fallback_root_sig));
+    }
+    if (blob) blob->Release();
+    if (err) err->Release();
+
+    if (d->fallback_root_sig) {
+        d->fallback_root_sig->AddRef();
+    }
+    return d->fallback_root_sig;
+}
+
+bool RecompileStageBytecode(XboxDevice* d,
+                            const D3D12_SHADER_BYTECODE& in_bc,
+                            xsx::shader::ShaderStage stage,
+                            xsx::shader::RecompileResult& out_res,
+                            D3D12_SHADER_BYTECODE& out_bc) noexcept {
+    if (!in_bc.pShaderBytecode || in_bc.BytecodeLength == 0u) {
+        out_bc = in_bc;
+        return true;
+    }
+    out_res = d->recompiler.Recompile(in_bc.pShaderBytecode, in_bc.BytecodeLength, stage);
+    if (!out_res.success || out_res.dxil_bytecode.empty()) {
+        return false;
+    }
+    out_bc.pShaderBytecode = out_res.dxil_bytecode.data();
+    out_bc.BytecodeLength = out_res.dxil_bytecode.size();
+    return true;
+}
+
 HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
-    if (!ppv) return E_INVALIDARG;
+    if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
     ID3D12PipelineState* nat = nullptr;
-    const HRESULT hr = desc ? d->native->CreateGraphicsPipelineState(desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat)) : E_INVALIDARG;
+    if (desc) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC translated = *desc;
+        xsx::shader::RecompileResult rr_vs, rr_ps, rr_ds, rr_hs, rr_gs;
+        const bool ok_vs = RecompileStageBytecode(d, desc->VS, xsx::shader::ShaderStage::Vertex, rr_vs, translated.VS);
+        const bool ok_ps = RecompileStageBytecode(d, desc->PS, xsx::shader::ShaderStage::Pixel, rr_ps, translated.PS);
+        const bool ok_ds = RecompileStageBytecode(d, desc->DS, xsx::shader::ShaderStage::Domain, rr_ds, translated.DS);
+        const bool ok_hs = RecompileStageBytecode(d, desc->HS, xsx::shader::ShaderStage::Hull, rr_hs, translated.HS);
+        const bool ok_gs = RecompileStageBytecode(d, desc->GS, xsx::shader::ShaderStage::Geometry, rr_gs, translated.GS);
+
+        ID3D12RootSignature* owned_rs = nullptr;
+        if (!translated.pRootSignature) {
+            const auto& rts = !rr_vs.embedded_rts0.empty() ? rr_vs.embedded_rts0 : rr_ps.embedded_rts0;
+            owned_rs = EnsureDefaultRootSignature(d, rts);
+            translated.pRootSignature = owned_rs;
+        }
+        if (ok_vs && ok_ps && ok_ds && ok_hs && ok_gs) {
+            const HRESULT hr = d->native->CreateGraphicsPipelineState(
+                &translated, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat));
+            if (SUCCEEDED(hr) && nat) {
+                d->native_pso_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (owned_rs) owned_rs->Release();
+    }
     auto* xpso = new XboxPipelineState();
-    if (SUCCEEDED(hr) && nat) xpso->native = nat;
+    xpso->native = nat;
     const HRESULT qhr = XboxPipelineState::Qi(xpso, riid, ppv);
     XboxPipelineState::Release(xpso);
     return qhr;
 }
 
 HRESULT WINAPI Dev_CreateComputePipelineState(XboxDevice* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
-    if (!ppv) return E_INVALIDARG;
+    if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
     ID3D12PipelineState* nat = nullptr;
-    const HRESULT hr = desc ? d->native->CreateComputePipelineState(desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat)) : E_INVALIDARG;
+    if (desc) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC translated = *desc;
+        xsx::shader::RecompileResult rr_cs;
+        const bool ok_cs = RecompileStageBytecode(d, desc->CS, xsx::shader::ShaderStage::Compute, rr_cs, translated.CS);
+        ID3D12RootSignature* owned_rs = nullptr;
+        if (!translated.pRootSignature) {
+            owned_rs = EnsureDefaultRootSignature(d, rr_cs.embedded_rts0);
+            translated.pRootSignature = owned_rs;
+        }
+        if (ok_cs) {
+            const HRESULT hr = d->native->CreateComputePipelineState(
+                &translated, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat));
+            if (SUCCEEDED(hr) && nat) {
+                d->native_pso_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (owned_rs) owned_rs->Release();
+    }
     auto* xpso = new XboxPipelineState();
-    if (SUCCEEDED(hr) && nat) xpso->native = nat;
+    xpso->native = nat;
     const HRESULT qhr = XboxPipelineState::Qi(xpso, riid, ppv);
     XboxPipelineState::Release(xpso);
     return qhr;
@@ -1318,18 +1446,132 @@ HRESULT WINAPI DevX_QueryFrameStatisticsX(XboxDevice* d, std::uint64_t token, UI
 }
 
 // --- ID3D12Device2..11 & Scarlett Extensions ([83..139] = 0x298..0x458) ---
-HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** ppv) {
-    if (!ppv) return E_INVALIDARG;
-    *ppv = nullptr;
-    ID3D12Device4* dev4 = nullptr;
-    ID3D12PipelineState* nat = nullptr;
-    if (desc && SUCCEEDED(d->native->QueryInterface(__uuidof(ID3D12Device4), reinterpret_cast<void**>(&dev4))) && dev4) {
-        // Auf Desktop ID3D12Device2::CreatePipelineState weiterleiten (falls gueltiges DXIL enthalten)
-        (void)dev4->CreatePipelineState(desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat));
-        dev4->Release();
+struct SubobjectLayout {
+    std::size_t payload_offset; // 4 bei 4-Byte-Alignment des Inner-Typs, 8 bei Pointer-/64-Bit-Typen
+    std::size_t payload_size;
+};
+
+SubobjectLayout GetSubobjectLayout(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t) noexcept {
+    switch (t) {
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: return {8u, sizeof(ID3D12RootSignature*)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: return {8u, sizeof(D3D12_SHADER_BYTECODE)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: return {8u, sizeof(D3D12_STREAM_OUTPUT_DESC)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: return {4u, sizeof(D3D12_BLEND_DESC)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: return {4u, sizeof(UINT)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER: return {4u, sizeof(D3D12_RASTERIZER_DESC)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: return {4u, sizeof(D3D12_DEPTH_STENCIL_DESC)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: return {8u, sizeof(D3D12_INPUT_LAYOUT_DESC)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE: return {4u, sizeof(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY: return {4u, sizeof(D3D12_PRIMITIVE_TOPOLOGY_TYPE)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: return {4u, sizeof(D3D12_RT_FORMAT_ARRAY)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT: return {4u, sizeof(DXGI_FORMAT)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC: return {4u, sizeof(DXGI_SAMPLE_DESC)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK: return {4u, sizeof(UINT)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: return {8u, sizeof(D3D12_CACHED_PIPELINE_STATE)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: return {4u, sizeof(D3D12_PIPELINE_STATE_FLAGS)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: return {4u, sizeof(D3D12_DEPTH_STENCIL_DESC1)};
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: return {8u, sizeof(D3D12_VIEW_INSTANCING_DESC)};
+        default: return {0u, 0u};
     }
+}
+
+HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** ppv) {
+    if (!d || !ppv) return E_INVALIDARG;
+    *ppv = nullptr;
+    ID3D12PipelineState* nat = nullptr;
+
+    if (desc && desc->pPipelineStateSubobjectStream && desc->SizeInBytes >= 8u) {
+        std::vector<std::uint8_t> stream_copy(
+            static_cast<const std::uint8_t*>(desc->pPipelineStateSubobjectStream),
+            static_cast<const std::uint8_t*>(desc->pPipelineStateSubobjectStream) + desc->SizeInBytes);
+        std::vector<xsx::shader::RecompileResult> compiled_stages;
+        compiled_stages.reserve(6);
+
+        bool stream_valid = true;
+        bool has_root_sig = false;
+        std::vector<std::uint8_t> stream_rts0;
+        std::size_t off = 0u;
+        while (off + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= stream_copy.size()) {
+            const auto stype = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(stream_copy.data() + off);
+            const SubobjectLayout lay = GetSubobjectLayout(stype);
+            if (lay.payload_size == 0u) {
+                stream_valid = false;
+                break;
+            }
+            const std::size_t tok_sz = AlignUp64(lay.payload_offset + lay.payload_size, sizeof(void*));
+            if (off + lay.payload_offset + lay.payload_size > stream_copy.size()) {
+                stream_valid = false;
+                break;
+            }
+            auto* payload = stream_copy.data() + off + lay.payload_offset;
+            if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
+                auto* p_rs = *reinterpret_cast<ID3D12RootSignature* const*>(payload);
+                if (p_rs != nullptr) {
+                    has_root_sig = true;
+                } else {
+                    has_root_sig = false;
+                }
+            }
+            xsx::shader::ShaderStage stage = xsx::shader::ShaderStage::Unknown;
+            if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) stage = xsx::shader::ShaderStage::Vertex;
+            else if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) stage = xsx::shader::ShaderStage::Pixel;
+            else if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS) stage = xsx::shader::ShaderStage::Domain;
+            else if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS) stage = xsx::shader::ShaderStage::Hull;
+            else if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS) stage = xsx::shader::ShaderStage::Geometry;
+            else if (stype == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) stage = xsx::shader::ShaderStage::Compute;
+
+            if (stage != xsx::shader::ShaderStage::Unknown) {
+                auto* bc = reinterpret_cast<D3D12_SHADER_BYTECODE*>(payload);
+                if (bc->pShaderBytecode && bc->BytecodeLength > 0u) {
+                    compiled_stages.emplace_back();
+                    if (!RecompileStageBytecode(d, *bc, stage, compiled_stages.back(), *bc)) {
+                        stream_valid = false;
+                        break;
+                    }
+                    if (stream_rts0.empty() && !compiled_stages.back().embedded_rts0.empty()) {
+                        stream_rts0 = compiled_stages.back().embedded_rts0;
+                    }
+                }
+            }
+            off += tok_sz;
+        }
+
+        ID3D12RootSignature* owned_rs = nullptr;
+        if (stream_valid && !has_root_sig) {
+            owned_rs = EnsureDefaultRootSignature(d, stream_rts0);
+            if (owned_rs) {
+                struct alignas(void*) RootSigToken {
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+                    ID3D12RootSignature* rs;
+                };
+                const RootSigToken tok{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, owned_rs};
+                const std::size_t old_sz = stream_copy.size();
+                stream_copy.resize(old_sz + sizeof(tok));
+                std::memcpy(stream_copy.data() + old_sz, &tok, sizeof(tok));
+            }
+        }
+
+        ID3D12Device4* dev4 = nullptr;
+        if (stream_valid && SUCCEEDED(d->native->QueryInterface(__uuidof(ID3D12Device4), reinterpret_cast<void**>(&dev4))) && dev4) {
+            D3D12_PIPELINE_STATE_STREAM_DESC patched{stream_copy.size(), stream_copy.data()};
+            const HRESULT hr = dev4->CreatePipelineState(&patched, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&nat));
+            dev4->Release();
+            if (SUCCEEDED(hr) && nat) {
+                d->native_pso_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (owned_rs) owned_rs->Release();
+    }
+
     auto* xpso = new XboxPipelineState();
-    xpso->native = nat; // kann bis PKT-06 nullptr bleiben (Fallback)
+    xpso->native = nat;
     const HRESULT hr = XboxPipelineState::Qi(xpso, riid, ppv);
     XboxPipelineState::Release(xpso);
     return hr;
@@ -1810,6 +2052,23 @@ HRESULT CreateXboxDeviceObject(void* adapter,
     xdev->dxgi_factory = factory;
     xdev->using_warp = using_warp;
     xdev->diag.dev = xdev;
+
+    // Hoechstes unterstuetztes Shader Model abfragen & Shader-Disk-Cache neben der DLL anlegen
+    std::uint32_t sm_minor = 6u;
+    D3D12_FEATURE_DATA_SHADER_MODEL sm_data{D3D_SHADER_MODEL_6_6};
+    if (SUCCEEDED(nat_dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm_data, sizeof(sm_data)))) {
+        const std::uint32_t raw = static_cast<std::uint32_t>(sm_data.HighestShaderModel);
+        if (raw >= 0x60u && raw <= 0x6Fu) {
+            sm_minor = (std::min<std::uint32_t>)(6u, raw & 0xFu);
+        }
+    }
+    wchar_t mod_path[MAX_PATH]{};
+    HMODULE self_mod = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&CreateXboxDeviceObject), &self_mod);
+    const DWORD mlen = GetModuleFileNameW(self_mod, mod_path, MAX_PATH);
+    const auto cache_dir = std::filesystem::path(std::wstring(mod_path, mlen)).parent_path() / L"shader_cache";
+    xdev->recompiler.Initialize(cache_dir, sm_minor);
 
     XSX_LOG_INFO("d3d12_xs.dll",
                  std::string("Created XboxDevice (backend=") + (using_warp ? "WARP" : "Hardware") +

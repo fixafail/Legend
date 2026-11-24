@@ -95,6 +95,9 @@ struct XsxD3D12Telemetry {
     std::uint64_t execute_count;
     std::uint64_t placed_resource_x_count;
     std::uint64_t compute_untile_count;
+    std::uint64_t shaders_recompiled;
+    std::uint64_t shader_cache_hits;
+    std::uint64_t native_pso_count;
     bool using_warp;
     bool has_swap_chain;
 };
