@@ -1,0 +1,119 @@
+#pragma once
+
+#include <d3d12.h>
+#include <windows.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace xsx::d3d {
+
+// Interne Diagnose- & Interop-GUID (ueber ID3D12Device::QueryInterface zugaenglich,
+// damit d3d12_xs.def exakt auf den 4 konsoleneigenen Exporten bleibt).
+// {9E5B2A10-4D37-4982-8B1E-3F7A9C120001}
+inline constexpr GUID kIidXsxD3D12Diagnostics = {
+    0x9E5B2A10u, 0x4D37u, 0x4982u, {0x8Bu, 0x1Eu, 0x3Fu, 0x7Au, 0x9Cu, 0x12u, 0x00u, 0x01u}};
+
+// Standard/Xbox D3D12 Interface-GUIDs aus game_scarlett_master.exe (.rdata 0x1461E0618..)
+inline constexpr GUID kIidIUnknown = {
+    0x00000000u, 0x0000u, 0x0000u, {0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u}};
+inline constexpr GUID kIidID3D12Device = {
+    0x189819F1u, 0x1DB6u, 0x4B57u, {0xBEu, 0x54u, 0x18u, 0x21u, 0x33u, 0x9Bu, 0x85u, 0xF7u}};
+inline constexpr GUID kIidID3D12Device11 = {
+    0x5405C344u, 0xD457u, 0x444Eu, {0xB4u, 0xDDu, 0x23u, 0x66u, 0xE4u, 0x5Au, 0xEEu, 0x39u}};
+inline constexpr GUID kIidID3D12CommandQueue = {
+    0x0EC870A6u, 0x5D7Eu, 0x4C22u, {0x8Cu, 0xFCu, 0x5Bu, 0xAAu, 0xE0u, 0x76u, 0x16u, 0xEDu}};
+inline constexpr GUID kIidID3D12DescriptorHeap = {
+    0x8EFB471Du, 0x616Cu, 0x4F49u, {0x90u, 0xF7u, 0x12u, 0x7Bu, 0xB7u, 0x63u, 0xFAu, 0x51u}};
+inline constexpr GUID kIidID3D12Resource = {
+    0x696442BEu, 0xA72Eu, 0x4059u, {0xBCu, 0x79u, 0x5Bu, 0x5Cu, 0x98u, 0x04u, 0x0Fu, 0x0Bu}};
+inline constexpr GUID kIidID3D12GraphicsCommandList = {
+    0x5B160D0Fu, 0xAC1Bu, 0x4185u, {0x8Bu, 0xA8u, 0xB3u, 0xAEu, 0x42u, 0xA5u, 0xA4u, 0x55u}};
+inline constexpr GUID kIidID3D12PipelineState = {
+    0x765A30F3u, 0xF624u, 0x4C6Fu, {0xA8u, 0x28u, 0xACu, 0xE9u, 0x48u, 0x62u, 0x24u, 0x45u}};
+inline constexpr GUID kIidID3D12XboxReserved = {
+    0xC3827890u, 0x4024u, 0x474Cu, {0x98u, 0xCFu, 0x64u, 0x5Bu, 0x51u, 0xDCu, 0x48u, 0x74u}};
+
+#pragma pack(push, 8)
+struct D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION {
+    std::uint32_t flags;
+    std::uint32_t num_page_tables;
+    std::uint64_t reserved[3];
+};
+static_assert(sizeof(D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION) == 32,
+              "D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION must be 32 bytes");
+
+struct D3D12XBOX_CREATE_DEVICE_PARAMETERS {
+    std::uint32_t version;                         // +0x00 (0x20004 in GTA6)
+    std::uint32_t process_debug_flags;             // +0x04
+    std::uint32_t graphics_command_queue_ring_sz;  // +0x08 (0x100000 in GTA6)
+    std::uint32_t graphics_scratch_memory_sz;      // +0x0C
+    void* process_debug_delegate;                  // +0x10
+    std::uint32_t compute_scratch_memory_sz;       // +0x18
+    std::uint32_t flags;                           // +0x1C
+    std::uint32_t disable_dx_validation;           // +0x20
+    std::uint32_t suspend_policy;                  // +0x24
+    std::uint32_t auto_depth_compress;             // +0x28
+    std::uint32_t reserved2C;                      // +0x2C
+    std::uint64_t reserved30;                      // +0x30
+    std::uint32_t reserved38;                      // +0x38
+    std::uint32_t max_frame_events;                // +0x3C (0x20 in GTA6)
+};
+static_assert(sizeof(D3D12XBOX_CREATE_DEVICE_PARAMETERS) == 64,
+              "D3D12XBOX_CREATE_DEVICE_PARAMETERS must be 64 bytes");
+
+struct D3D12XBOX_COMMAND_QUEUE_DESC {
+    std::uint32_t type;        // +0x00 (D3D12_COMMAND_LIST_TYPE)
+    std::int32_t priority;     // +0x04
+    std::uint32_t flags;       // +0x08
+    std::uint32_t node_mask;   // +0x0C
+};
+
+struct D3D12XBOX_COMMAND_LIST_DESC {
+    std::uint32_t type;        // +0x00
+    std::uint32_t node_mask;   // +0x04
+    std::uint32_t flags;       // +0x08
+    std::uint32_t reserved;    // +0x0C
+};
+
+struct D3D12XBOX_PRESENT_PLANE_PARAMETERS {
+    std::uint64_t token;        // +0x00
+    std::uint32_t resource_count; // +0x08
+    std::uint32_t reserved0C;   // +0x0C
+    void* const* pp_resources;  // +0x10
+    const RECT* source_rect;    // +0x18
+    const RECT* dest_rect;      // +0x20
+    std::uint32_t color_space;  // +0x28
+    std::uint32_t flags;        // +0x2C
+    std::uint64_t reserved30[3]; // +0x30..+0x47 -> 72 bytes
+};
+#pragma pack(pop)
+
+struct XsxD3D12Telemetry {
+    std::uint64_t present_count;
+    std::uint64_t wait_frame_token;
+    std::uint64_t execute_count;
+    std::uint64_t placed_resource_x_count;
+    std::uint64_t compute_untile_count;
+    bool using_warp;
+    bool has_swap_chain;
+};
+
+struct IXsxD3D12Diagnostics : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE BindSwapChainWindow(HWND hwnd,
+                                                            std::uint32_t width,
+                                                            std::uint32_t height) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ComputeUntile2D(ID3D12CommandQueue* xbox_or_native_queue,
+                                                      const void* tiled_src_bytes,
+                                                      std::size_t tiled_src_size,
+                                                      std::uint32_t elem_width,
+                                                      std::uint32_t elem_height,
+                                                      std::uint32_t bytes_per_element,
+                                                      std::uint32_t dst_row_pitch,
+                                                      void* linear_dst_out,
+                                                      std::size_t linear_dst_size) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTelemetry(XsxD3D12Telemetry* out) = 0;
+    virtual ID3D12Device* STDMETHODCALLTYPE GetNativeDevice() = 0;
+};
+
+} // namespace xsx::d3d

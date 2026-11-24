@@ -46,9 +46,12 @@ target_link_libraries(shim_xmem PRIVATE onecore)
 
 add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_xs_shim.cpp
+    src/shims/d3d12_xs/d3d12_xs_wrappers.cpp
+    src/shims/d3d12_xs/d3d12_untile_compute.cpp
 )
 add_xsx_shim(shim_xg_xs xg_xs src/shims/xg_xs/xg_xs.def
     src/shims/xg_xs/xg_xs_shim.cpp
+    src/shims/xg_xs/xg_texture_computer.cpp
 )
 add_xsx_shim(shim_xcrdapi XCRDAPI src/shims/xcrdapi/xcrdapi.def
     src/shims/xcrdapi/xcrdapi_shim.cpp
@@ -129,6 +132,12 @@ add_executable(xsx_xcrdapi_test_target
 )
 target_link_libraries(xsx_xcrdapi_test_target PRIVATE xsx_core shim_xmem shim_xcrdapi)
 add_test(NAME xsx_xcrdapi_unit_test COMMAND xsx_xcrdapi_test_target)
+
+add_executable(xsx_d3d12_xs_test_target
+    tests/d3d12_xs_unit_target.cpp
+)
+target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core shim_xmem shim_d3d12_xs shim_xg_xs)
+add_test(NAME xsx_d3d12_xs_unit_test COMMAND xsx_d3d12_xs_test_target)
 
 add_executable(xsx_smoke_tests
     tests/smoke_tests.cpp

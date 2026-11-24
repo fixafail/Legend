@@ -290,6 +290,19 @@ int main() {
         }
     }
 
+    const std::filesystem::path d3d_target = bin_dir / L"xsx_d3d12_xs_test_target.exe";
+    if (std::filesystem::exists(d3d_target, ec)) {
+        const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
+                                 d3d_target.wstring() + L"\" --timeout-ms 20000";
+        const int run_rc = RunProcessAndWait(cmd);
+        if (run_rc != 0) {
+            std::fprintf(stderr, "[FAIL] xsx_launcher --run-controlled xsx_d3d12_xs_test_target returned %d\n", run_rc);
+            ok = false;
+        } else {
+            std::printf("[PASS] xsx_launcher --run-controlled xsx_d3d12_xs_test_target (D3D12XS + Compute Untile) passed (0)\n");
+        }
+    }
+
     const std::filesystem::path xmem_target = bin_dir / L"xsx_xmem_test_target.exe";
     if (std::filesystem::exists(xmem_target, ec)) {
         const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
