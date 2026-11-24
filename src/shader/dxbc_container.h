@@ -38,6 +38,7 @@ struct SignatureElement {
     std::uint32_t register_index = 0;
     std::uint8_t mask = 0x0F;
     std::uint8_t rw_mask = 0x0F;
+    std::uint8_t interp_mode = 0;     // DXIL InterpolationMode (1=Constant, 2=Linear, 3=LinearCentroid, 4=Nopersp...)
     std::uint32_t stream = 0;
 };
 

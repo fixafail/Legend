@@ -113,7 +113,20 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
        << "float Rdna2_CubeMa(float x, float y, float z) {\n"
        << "    float m = max(abs(x), max(abs(y), abs(z)));\n"
        << "    return 2.0f * m;\n"
+       << "}\n"
+       << "int Rdna2_SignExt6(uint raw, uint shift) {\n"
+       << "    return asint(((raw >> shift) & 0x3Fu) << 26) >> 26;\n"
        << "}\n";
+
+    if (stage == ShaderStage::Pixel) {
+        os << "bool Rdna2_QuadAny(bool b) { uint u = b ? 1u : 0u; u |= QuadReadAcrossX(u); u |= QuadReadAcrossY(u); return u != 0u; }\n"
+           << "float Rdna2_QuadDdx1(float v) { return QuadReadLaneAt(v, 1u) - QuadReadLaneAt(v, 0u); }\n"
+           << "float Rdna2_QuadDdy1(float v) { return QuadReadLaneAt(v, 2u) - QuadReadLaneAt(v, 0u); }\n"
+           << "float2 Rdna2_QuadDdx2(float2 v) { return QuadReadLaneAt(v, 1u) - QuadReadLaneAt(v, 0u); }\n"
+           << "float2 Rdna2_QuadDdy2(float2 v) { return QuadReadLaneAt(v, 2u) - QuadReadLaneAt(v, 0u); }\n"
+           << "float3 Rdna2_QuadDdx3(float3 v) { return QuadReadLaneAt(v, 1u) - QuadReadLaneAt(v, 0u); }\n"
+           << "float3 Rdna2_QuadDdy3(float3 v) { return QuadReadLaneAt(v, 2u) - QuadReadLaneAt(v, 0u); }\n";
+    }
 
     if (w64.dep_class != Wave64DependencyClass::WaveSizeIndependent) {
         os << "uint Rdna2_DsSwizzle32(uint val, uint offset16) {\n"

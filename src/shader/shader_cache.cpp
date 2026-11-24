@@ -13,7 +13,7 @@ namespace {
 
 inline constexpr std::uint32_t kCacheMagic = 0x314C4958u; // "XIL1" bzw. mit Praefix unten
 inline constexpr char kFileMagic[8] = {'X', 'S', 'X', 'D', 'X', 'I', 'L', '1'};
-inline constexpr std::uint32_t kSchemaVersion = 5u;
+inline constexpr std::uint32_t kSchemaVersion = 6u;
 
 #pragma pack(push, 1)
 struct CacheFileHeader {

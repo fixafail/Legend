@@ -395,6 +395,21 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
     out_abi.lds_byte_size = lds_bytes;
     out_abi.active_stage_slot = active_slot;
 
+    // 1b. Pixel-Shader-spezifische SPI-Hardware-Register & attr->ISG1-Zuordnung (active_slot == 5)
+    if (active_slot == 5 && sh + 0x1A0ULL <= fssm_size) {
+        const std::uint32_t attr_cnt = ReadU32(fssm_bytes + sh + 0x188u);
+        out_abi.spi_ps_input_ena = ReadU32(fssm_bytes + sh + 0x194u);
+        out_abi.spi_ps_input_addr = ReadU32(fssm_bytes + sh + 0x198u);
+        const std::uint32_t capped = (std::min<std::uint32_t>)(attr_cnt, 32u);
+        if (sh + 0x88ULL + static_cast<std::uint64_t>(capped) * 8ULL <= fssm_size) {
+            out_abi.ps_attr_to_isg_reg.resize(capped);
+            for (std::uint32_t a = 0u; a < capped; ++a) {
+                const std::uint32_t entry_w0 = ReadU32(fssm_bytes + sh + 0x88u + static_cast<std::size_t>(a) * 8u);
+                out_abi.ps_attr_to_isg_reg[a] = static_cast<std::uint8_t>((entry_w0 >> 8) & 0xFFu);
+            }
+        }
+    }
+
     // 2. Debug-Entrypoint-Name extrahieren (bei str_abs + 0x12 liegt uint16_t name_len + ASCII-Name)
     const std::uint64_t str_abs = 0x10ULL + str_off;
     if (str_off != kInvalidOffset && str_abs + 20ULL <= fssm_size) {

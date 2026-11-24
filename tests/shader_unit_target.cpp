@@ -10,6 +10,7 @@
 #include "shader/shader_recompiler.h"
 #include "shader/ssa_ir.h"
 #include "shader_diff_oracle_tests.h"
+#include "shader_graphics_golden_tests.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
@@ -1312,5 +1313,6 @@ int main() {
     ok &= TestPkt15StrictDropValidationAndCache(bin_dir);
     ok &= TestPkt16Gfx10DecoderAndLlvmOracle(bin_dir);
     ok &= xsx::shader::TestPkt17CpuVsGpuDifferentialOracle();
+    ok &= xsx::shader::TestPkt18GraphicsIoAndGoldenImage();
     return ok ? 0 : 1;
 }

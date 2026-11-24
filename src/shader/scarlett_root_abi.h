@@ -61,6 +61,9 @@ struct ScarlettRootAbi {
     std::int32_t graphics_sys_sgpr = -1; // META kind=6: Erste System-SGPR hinter User-Data in VS/PS
     std::uint32_t max_abi_sgpr_used = 0;
     std::uint32_t lds_byte_size = 0;      // StageHeader +0x5C: exakte LDS-Groesse in Bytes
+    std::uint32_t spi_ps_input_ena = 0;   // PS StageHeader +0x194: SPI_PS_INPUT_ENA
+    std::uint32_t spi_ps_input_addr = 0;  // PS StageHeader +0x198: SPI_PS_INPUT_ADDR (Baryzentrik & POS_X..W VGPRs)
+    std::vector<std::uint8_t> ps_attr_to_isg_reg; // PS StageHeader +0x88: attr0..31 -> ISG1 register_index
     std::string debug_entry_name;
 
     std::vector<ScarlettRootConstantRange> root_constants;

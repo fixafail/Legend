@@ -198,6 +198,7 @@ add_test(NAME xsx_d3d12_xs_unit_test COMMAND xsx_d3d12_xs_test_target)
 add_executable(xsx_shader_test_target
     tests/shader_unit_target.cpp
     tests/shader_diff_oracle_tests.cpp
+    tests/shader_graphics_golden_tests.cpp
 )
 target_link_libraries(xsx_shader_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs)
 add_test(NAME xsx_shader_unit_test COMMAND xsx_shader_test_target)

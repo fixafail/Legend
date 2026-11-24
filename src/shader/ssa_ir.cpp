@@ -220,9 +220,19 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
             if (ins.ds_data0 + d_w > prog.max_vgpr_used) prog.max_vgpr_used = ins.ds_data0 + d_w;
             if (ins.ds_data1 + 1u > prog.max_vgpr_used) prog.max_vgpr_used = ins.ds_data1 + 1u;
             if (ins.mem_vaddr + 1u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vaddr + 1u;
+        } else if (ins.encoding == InstEncoding::Vintrp || ins.encoding == InstEncoding::Ldsdir) {
+            prog.uses_vintrp = true;
+            if (ins.vintrp_attr < 32u) {
+                if ((ins.encoding == InstEncoding::Vintrp && ins.opcode == 2u) ||
+                    ins.encoding == InstEncoding::Ldsdir) {
+                    prog.vintrp_flat_attr_mask |= (1u << ins.vintrp_attr);
+                } else {
+                    prog.vintrp_persp_attr_mask |= (1u << ins.vintrp_attr);
+                }
+            }
         } else if (ins.encoding == InstEncoding::Exp) {
             if (ins.exp_target == 12u) prog.exports_pos0 = true;
-            else if (ins.exp_target == 9u) prog.exports_mrtz = true;
+            else if (ins.exp_target == 8u) prog.exports_mrtz = true;
             else if (ins.exp_target < 8u) prog.exports_mrt[ins.exp_target] = true;
             else if (ins.exp_target >= 32u && ins.exp_target < 64u) prog.exports_param[ins.exp_target - 32u] = true;
             for (int c = 0; c < 4; ++c) {

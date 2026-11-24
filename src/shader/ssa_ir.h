@@ -104,7 +104,10 @@ struct SsaProgram {
     bool uses_getpc = false;
     bool uses_global_load = false;
     bool uses_movrel = false;
+    bool uses_vintrp = false;
     bool modifies_exec = false;
+    std::uint32_t vintrp_flat_attr_mask = 0;  // Bitmaske fuer via v_interp_mov_f32 gelesene Attribute (0..31)
+    std::uint32_t vintrp_persp_attr_mask = 0; // Bitmaske fuer via v_interp_p1/p2 gelesene Attribute (0..31)
     bool exports_pos0 = false;
     bool exports_mrtz = false;
     bool exports_mrt[8] = {};

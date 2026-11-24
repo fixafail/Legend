@@ -104,24 +104,54 @@ void ParsePsv0Chunk(const std::uint8_t* chunk, std::size_t chunk_size, ParsedSha
     const std::size_t after_info = 4u + info_size;
     if (after_info + 4u > chunk_size) return;
     const std::uint32_t res_count = ReadU32(chunk + after_info);
-    if (res_count == 0u || res_count > 1024u || after_info + 8u > chunk_size) return;
-    const std::uint32_t res_stride = ReadU32(chunk + after_info + 4u);
-    if (res_stride != 24u && res_stride != 16u) return;
-    if (after_info + 8u + static_cast<std::size_t>(res_count) * res_stride > chunk_size) return;
-
-    out.resources.clear();
-    for (std::uint32_t i = 0; i < res_count; ++i) {
-        const std::uint8_t* r = chunk + after_info + 8u + static_cast<std::size_t>(i) * res_stride;
-        PsvResourceBinding b{};
-        b.res_type = ReadU32(r + 0u);
-        b.space = ReadU32(r + 4u);
-        b.lower_bound = ReadU32(r + 8u);
-        b.upper_bound = ReadU32(r + 12u);
-        if (res_stride >= 24u) {
-            b.res_kind = ReadU32(r + 16u);
-            b.res_flags = ReadU32(r + 20u);
+    std::size_t pos = after_info + 4u;
+    if (res_count > 0u) {
+        if (res_count > 1024u || pos + 4u > chunk_size) return;
+        const std::uint32_t res_stride = ReadU32(chunk + pos);
+        pos += 4u;
+        if ((res_stride != 24u && res_stride != 16u) ||
+            pos + static_cast<std::size_t>(res_count) * res_stride > chunk_size) {
+            return;
         }
-        out.resources.push_back(b);
+        out.resources.clear();
+        for (std::uint32_t i = 0; i < res_count; ++i) {
+            const std::uint8_t* r = chunk + pos + static_cast<std::size_t>(i) * res_stride;
+            PsvResourceBinding b{};
+            b.res_type = ReadU32(r + 0u);
+            b.space = ReadU32(r + 4u);
+            b.lower_bound = ReadU32(r + 8u);
+            b.upper_bound = ReadU32(r + 12u);
+            if (res_stride >= 24u) {
+                b.res_kind = ReadU32(r + 16u);
+                b.res_flags = ReadU32(r + 20u);
+            }
+            out.resources.push_back(b);
+        }
+        pos += static_cast<std::size_t>(res_count) * res_stride;
+    }
+
+    // PSVSignatureElement0-Tabelle parsen (liefert InterpolationMode fuer PS-Inputs bei Byte +13)
+    if (info_size >= 0x20u && pos + 8u <= chunk_size) {
+        const std::uint8_t sig_in_cnt = info[0x1Cu];
+        const std::uint8_t sig_out_cnt = info[0x1Du];
+        const std::uint32_t str_sz = ReadU32(chunk + pos);
+        pos += 4u + ((static_cast<std::size_t>(str_sz) + 3u) & ~std::size_t(3u));
+        if (pos + 4u <= chunk_size) {
+            const std::uint32_t sem_idx_cnt = ReadU32(chunk + pos);
+            pos += 4u + static_cast<std::size_t>(sem_idx_cnt) * 4u;
+            if ((sig_in_cnt > 0u || sig_out_cnt > 0u) && pos + 4u <= chunk_size) {
+                const std::uint32_t sig_elem_sz = ReadU32(chunk + pos);
+                pos += 4u;
+                if (sig_elem_sz >= 16u &&
+                    pos + static_cast<std::size_t>(sig_in_cnt) * sig_elem_sz <= chunk_size) {
+                    const std::size_t n_match = (std::min<std::size_t>)(sig_in_cnt, out.inputs.size());
+                    for (std::size_t i = 0u; i < n_match; ++i) {
+                        const std::uint8_t* se = chunk + pos + i * sig_elem_sz;
+                        out.inputs[i].interp_mode = se[13u];
+                    }
+                }
+            }
+        }
     }
 }
 

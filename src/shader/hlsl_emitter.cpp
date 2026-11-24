@@ -38,6 +38,44 @@ int MaskChannelCount(std::uint8_t mask) noexcept {
     return (std::max)(1, cnt);
 }
 
+int PopCountMaskBefore(std::uint8_t mask, int chan) noexcept {
+    int cnt = 0;
+    for (int i = 0; i < chan && i < 4; ++i) {
+        if ((mask & (1u << i)) != 0u) ++cnt;
+    }
+    return cnt;
+}
+
+struct SpiPsInputLayout {
+    int pos_vgpr[4] = {-1, -1, -1, -1};
+    int front_face_vgpr = -1;
+    int sample_cov_vgpr = -1;
+    std::uint32_t total_vgprs = 0u;
+};
+
+SpiPsInputLayout ComputeSpiPsInputLayout(std::uint32_t spi_addr) noexcept {
+    SpiPsInputLayout lay{};
+    std::uint32_t v = 0u;
+    if (spi_addr & 0x0001u) v += 2u; // PERSP_SAMPLE_ENA
+    if (spi_addr & 0x0002u) v += 2u; // PERSP_CENTER_ENA
+    if (spi_addr & 0x0004u) v += 2u; // PERSP_CENTROID_ENA
+    if (spi_addr & 0x0008u) v += 3u; // PERSP_PULL_MODEL_ENA
+    if (spi_addr & 0x0010u) v += 2u; // LINEAR_SAMPLE_ENA
+    if (spi_addr & 0x0020u) v += 2u; // LINEAR_CENTER_ENA
+    if (spi_addr & 0x0040u) v += 2u; // LINEAR_CENTROID_ENA
+    if (spi_addr & 0x0080u) v += 1u; // LINE_STIPPLE_TEX_ENA
+    if (spi_addr & 0x0100u) lay.pos_vgpr[0] = static_cast<int>(v++); // POS_X_FLOAT_ENA
+    if (spi_addr & 0x0200u) lay.pos_vgpr[1] = static_cast<int>(v++); // POS_Y_FLOAT_ENA
+    if (spi_addr & 0x0400u) lay.pos_vgpr[2] = static_cast<int>(v++); // POS_Z_FLOAT_ENA
+    if (spi_addr & 0x0800u) lay.pos_vgpr[3] = static_cast<int>(v++); // POS_W_FLOAT_ENA
+    if (spi_addr & 0x1000u) lay.front_face_vgpr = static_cast<int>(v++); // FRONT_FACE_ENA
+    if (spi_addr & 0x2000u) v += 1u; // ANCILLARY_ENA
+    if (spi_addr & 0x4000u) lay.sample_cov_vgpr = static_cast<int>(v++); // SAMPLE_COVERAGE_ENA
+    if (spi_addr & 0x8000u) v += 1u; // POS_FIXED_PT_ENA
+    lay.total_vgprs = v;
+    return lay;
+}
+
 std::string HlslVectorType(std::uint32_t comp_type, std::uint8_t mask) {
     const char* base = ComponentScalarType(comp_type);
     const int n = MaskChannelCount(mask);
@@ -58,6 +96,8 @@ std::string ResolveSemantic(const SignatureElement& el, bool is_input, ShaderSta
     if (el.system_value == 8u) return "SV_InstanceID";
     if (el.system_value == 64u) return "SV_Target";
     if (el.system_value == 65u) return "SV_Depth";
+    if (el.system_value == 66u) return "SV_Coverage";
+    if (el.system_value == 9u) return "SV_IsFrontFace";
     if (!is_input && stage == ShaderStage::Vertex && el.register_index == 0u && up == "POSITION") {
         return "SV_Position";
     }
@@ -297,6 +337,8 @@ struct EmitCtx {
     const std::vector<DeclResourceInfo>* decl_resources = nullptr;
     const std::vector<SignatureElement>* inputs = nullptr;
     const std::vector<SignatureElement>* outputs = nullptr;
+    std::vector<std::uint32_t> ps_attr_regs;
+    std::vector<std::uint32_t> vs_param_regs;
 };
 
 std::string SgprName(std::uint32_t idx, std::uint32_t max_s) {
@@ -578,6 +620,17 @@ void EmitMimgResultCommit(std::ostringstream& os,
     }
 }
 
+bool IsMimgCmpMnemonic(const std::string& mn) noexcept {
+    std::size_t pos = mn.find('_', 6u);
+    while (pos != std::string::npos) {
+        const std::size_t next = mn.find('_', pos + 1u);
+        const std::string tok = mn.substr(pos + 1u, (next == std::string::npos) ? std::string::npos : (next - pos - 1u));
+        if (tok == "c") return true;
+        pos = next;
+    }
+    return false;
+}
+
 bool EmitMimgAccess(std::ostringstream& os,
                     const EmitCtx& ctx,
                     const Rdna2Instruction& ins,
@@ -585,6 +638,7 @@ bool EmitMimgAccess(std::ostringstream& os,
                     std::uint32_t res_kind,
                     const std::string& samp_expr,
                     const std::string& cmp_samp_expr,
+                    bool inside_varying,
                     DropTracker& dt) {
     if (ins.mem_vdata >= ctx.max_v) {
         dt.Drop(ins, "MIMG vdata out of range");
@@ -602,47 +656,52 @@ bool EmitMimgAccess(std::ostringstream& os,
         return "asint(" + MimgAddrReg(ctx, ins, logical_idx) + ")";
     };
 
-    auto coord_f32 = [&](std::uint32_t logical_idx) -> std::string {
-        if (ins.mimg_a16) {
-            const std::string reg = MimgAddrReg(ctx, ins, logical_idx >> 1);
-            return ((logical_idx & 1u) != 0u) ? ("f16tof32((" + reg + " >> 16) & 0xFFFFu)")
-                                              : ("f16tof32(" + reg + " & 0xFFFFu)");
-        }
-        return "asfloat(" + MimgAddrReg(ctx, ins, logical_idx) + ")";
-    };
-
     if (ins.mnemonic == "image_get_resinfo") {
-        os << "{ uint _tw = 0u, _th = 1u, _td = 1u; ";
-        if (res_kind == 1u) os << tex_expr << ".GetDimensions(_tw);";
-        else if (res_kind == 3u || res_kind == 4u || res_kind == 7u || res_kind == 9u) {
-            os << tex_expr << ".GetDimensions(_tw, _th, _td);";
+        const std::string mip_e = "uint(" + coord_int(0) + ")";
+        os << "{ uint _tw = 0u, _th = 1u, _td = 1u, _tl = 1u; ";
+        if (res_kind == 1u) os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _tl);";
+        else if (res_kind == 3u) os << tex_expr << ".GetDimensions(_tw, _th, _td);";
+        else if (res_kind == 8u) os << "uint _ts = 1u; " << tex_expr << ".GetDimensions(_tw, _th, _td, _ts);";
+        else if (res_kind == 4u || res_kind == 7u || res_kind == 9u) {
+            os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _th, _td, _tl);";
+        } else if (res_kind == 6u) {
+            os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _td, _tl);";
         } else {
-            os << tex_expr << ".GetDimensions(_tw, _th);";
+            os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _th, _tl);";
         }
-        os << " float4 _ri = asfloat(uint4(_tw, _th, _td, 1u));";
+        os << " float4 _ri = asfloat(uint4(_tw, _th, _td, _tl));";
         EmitMimgResultCommit(os, ctx, ins, "_ri");
         os << " }\n";
         return true;
     }
 
-    if (ins.mnemonic == "image_load") {
+    if (ins.mnemonic == "image_load" || ins.mnemonic == "image_load_mip") {
+        const bool has_mip = (ins.mnemonic == "image_load_mip");
         os << "{ float4 _img = float4(0.0f, 0.0f, 0.0f, 0.0f); ";
         if (res_kind == 1u) {
-            os << "_img = " << tex_expr << ".Load(int2(" << coord_int(0) << ", 0));";
+            const std::string mp = has_mip ? coord_int(1) : "0";
+            os << "_img = " << tex_expr << ".Load(int2(" << coord_int(0) << ", " << mp << "));";
         } else if (res_kind == 3u) {
-            os << "_img = " << tex_expr << ".Load(int2(" << coord_int(0) << ", " << coord_int(1) << "), 0);";
+            os << "_img = " << tex_expr << ".Load(int2(" << coord_int(0) << ", " << coord_int(1) << "), " << coord_int(2) << ");";
+        } else if (res_kind == 8u) {
+            os << "_img = " << tex_expr << ".Load(int3(" << coord_int(0) << ", " << coord_int(1) << ", " << coord_int(2) << "), " << coord_int(3) << ");";
         } else if (res_kind == 4u || res_kind == 7u) {
+            const std::string mp = has_mip ? coord_int(3) : "0";
             os << "_img = " << tex_expr << ".Load(int4(" << coord_int(0) << ", " << coord_int(1)
-               << ", " << coord_int(2) << ", 0));";
+               << ", " << coord_int(2) << ", " << mp << "));";
+        } else if (res_kind == 6u) {
+            const std::string mp = has_mip ? coord_int(2) : "0";
+            os << "_img = " << tex_expr << ".Load(int3(" << coord_int(0) << ", " << coord_int(1) << ", " << mp << "));";
         } else {
-            os << "_img = " << tex_expr << ".Load(int3(" << coord_int(0) << ", " << coord_int(1) << ", 0));";
+            const std::string mp = has_mip ? coord_int(2) : "0";
+            os << "_img = " << tex_expr << ".Load(int3(" << coord_int(0) << ", " << coord_int(1) << ", " << mp << "));";
         }
         EmitMimgResultCommit(os, ctx, ins, "_img");
         os << " }\n";
         return true;
     }
 
-    if (ins.mnemonic == "image_store") {
+    if (ins.mnemonic == "image_store" || ins.mnemonic == "image_store_mip") {
         std::string vals[4] = {"0.0f", "0.0f", "0.0f", "0.0f"};
         std::uint32_t slot = vd;
         for (int c = 0; c < 4; ++c) {
@@ -658,7 +717,7 @@ bool EmitMimgAccess(std::ostringstream& os,
         const std::string v4 = "float4(" + vals[0] + ", " + vals[1] + ", " + vals[2] + ", " + vals[3] + ")";
         os << "if (" << EmitLaneActiveExpr(ctx) << ") { ";
         if (res_kind == 1u) os << tex_expr << "[uint(" << coord_int(0) << ")] = " << v4 << ";";
-        else if (res_kind == 4u || res_kind == 7u) {
+        else if (res_kind == 4u || res_kind == 7u || res_kind == 5u || res_kind == 9u) {
             os << tex_expr << "[uint3(" << coord_int(0) << ", " << coord_int(1) << ", " << coord_int(2) << ")] = " << v4 << ";";
         } else {
             os << tex_expr << "[uint2(" << coord_int(0) << ", " << coord_int(1) << ")] = " << v4 << ";";
@@ -676,51 +735,210 @@ bool EmitMimgAccess(std::ostringstream& os,
         return true;
     }
 
-    if (ins.mnemonic.find("image_gather4") == 0 && !samp_expr.empty()) {
-        const bool has_off = ins.mnemonic.find("_o") != std::string::npos;
-        const std::uint32_t c_base = has_off ? 1u : 0u;
-        const char* gfn = (dm == 0x2u) ? "GatherGreen" : ((dm == 0x4u) ? "GatherBlue" : ((dm == 0x8u) ? "GatherAlpha" : "GatherRed"));
-        std::string uv = "float2(" + coord_f32(c_base) + ", " + coord_f32(c_base + 1u) + ")";
-        if (res_kind == 5u || res_kind == 7u) {
-            uv = "float3(" + coord_f32(c_base) + ", " + coord_f32(c_base + 1u) + ", " + coord_f32(c_base + 2u) + ")";
-        } else if (res_kind == 9u) {
-            uv = "float4(" + coord_f32(c_base) + ", " + coord_f32(c_base + 1u) + ", " + coord_f32(c_base + 2u) + ", " + coord_f32(c_base + 3u) + ")";
+    // Gemeinsame Zerlegung der MIMG-Adressoperanden fuer image_sample*, image_gather4* und image_get_lod
+    if ((ins.mnemonic.find("image_sample") == 0 || ins.mnemonic.find("image_gather4") == 0 ||
+         ins.mnemonic == "image_get_lod") &&
+        res_kind != 3u && res_kind != 8u) {
+        const bool is_gather = (ins.mnemonic.find("image_gather4") == 0);
+        const bool is_get_lod = (ins.mnemonic == "image_get_lod");
+        bool has_o = false, has_b = false, has_c = false, has_d = false, has_l = false, has_lz = false, has_cl = false;
+        std::size_t pos = ins.mnemonic.find('_', 6u);
+        while (pos != std::string::npos) {
+            const std::size_t next = ins.mnemonic.find('_', pos + 1u);
+            const std::string tok =
+                ins.mnemonic.substr(pos + 1u, (next == std::string::npos) ? std::string::npos : (next - pos - 1u));
+            if (tok == "o") has_o = true;
+            else if (tok == "b") has_b = true;
+            else if (tok == "c") has_c = true;
+            else if (tok == "d" || tok == "cd") has_d = true;
+            else if (tok == "l") has_l = true;
+            else if (tok == "lz") has_lz = true;
+            else if (tok == "cl") has_cl = true;
+            pos = next;
         }
-        os << "{ float4 _img = " << tex_expr << "." << gfn << "(" << samp_expr << ", " << uv << ");";
-        EmitMimgResultCommit(os, ctx, ins, "_img", true);
-        os << " }\n";
-        return true;
-    }
+        (void)has_cl;
 
-    if (ins.mnemonic == "image_sample_c_lz" && !cmp_samp_expr.empty()) {
-        const std::string cmp_v = coord_f32(0);
-        std::string uv = "float2(" + coord_f32(1) + ", " + coord_f32(2) + ")";
-        if (res_kind == 1u) uv = coord_f32(1);
-        else if (res_kind == 5u || res_kind == 7u) uv = "float3(" + coord_f32(1) + ", " + coord_f32(2) + ", " + coord_f32(3) + ")";
-        else if (res_kind == 9u) uv = "float4(" + coord_f32(1) + ", " + coord_f32(2) + ", " + coord_f32(3) + ", " + coord_f32(4) + ")";
-        os << "{ float _cv = " << tex_expr << ".SampleCmpLevelZero(" << cmp_samp_expr << ", " << uv << ", " << cmp_v
-           << "); float4 _img = float4(_cv, _cv, _cv, _cv);";
-        EmitMimgResultCommit(os, ctx, ins, "_img");
-        os << " }\n";
-        return true;
-    }
+        if (has_c && cmp_samp_expr.empty()) return false;
+        if (!has_c && samp_expr.empty()) return false;
 
-    if (ins.mnemonic.find("image_sample") == 0 && !samp_expr.empty() && res_kind != 3u && res_kind != 8u) {
-        const bool has_lod = (ins.mnemonic == "image_sample_l");
-        std::string uv = "float2(" + coord_f32(0) + ", " + coord_f32(1) + ")";
-        std::uint32_t lod_idx = 2u;
-        if (res_kind == 1u) {
-            uv = coord_f32(0);
-            lod_idx = 1u;
-        } else if (res_kind == 4u || res_kind == 5u || res_kind == 7u) {
-            uv = "float3(" + coord_f32(0) + ", " + coord_f32(1) + ", " + coord_f32(2) + ")";
-            lod_idx = 3u;
-        } else if (res_kind == 9u) {
-            uv = "float4(" + coord_f32(0) + ", " + coord_f32(1) + ", " + coord_f32(2) + ", " + coord_f32(3) + ")";
-            lod_idx = 4u;
+        std::uint32_t dw_cur = 0u;
+        std::string off_reg_expr;
+        std::string bias_expr = "0.0f";
+        std::string cmp_expr = "0.0f";
+        if (has_o) off_reg_expr = MimgAddrReg(ctx, ins, dw_cur++);
+        if (has_b) bias_expr = "asfloat(" + MimgAddrReg(ctx, ins, dw_cur++) + ")";
+        if (has_c) cmp_expr = "asfloat(" + MimgAddrReg(ctx, ins, dw_cur++) + ")";
+
+        const std::uint32_t dim_derivs =
+            (res_kind == 1u || res_kind == 6u) ? 2u : ((res_kind == 4u) ? 6u : 4u);
+        std::string deriv_f[6];
+        if (has_d) {
+            for (std::uint32_t d = 0u; d < dim_derivs; ++d) {
+                if (ins.mimg_a16) {
+                    const std::string r = MimgAddrReg(ctx, ins, dw_cur + (d >> 1));
+                    deriv_f[d] = ((d & 1u) != 0u) ? ("f16tof32((" + r + " >> 16) & 0xFFFFu)")
+                                                  : ("f16tof32(" + r + " & 0xFFFFu)");
+                } else {
+                    deriv_f[d] = "asfloat(" + MimgAddrReg(ctx, ins, dw_cur + d) + ")";
+                }
+            }
+            dw_cur += ins.mimg_a16 ? ((dim_derivs + 1u) / 2u) : dim_derivs;
         }
-        const std::string lod_expr = has_lod ? coord_f32(lod_idx) : "0.0f";
-        os << "{ float4 _img = " << tex_expr << ".SampleLevel(" << samp_expr << ", " << uv << ", " << lod_expr << ");";
+
+        const std::uint32_t n_coords =
+            (res_kind == 1u) ? 1u
+                             : ((res_kind == 2u || res_kind == 6u) ? 2u : ((res_kind == 9u) ? 4u : 3u));
+        auto tail_f32 = [&](std::uint32_t idx) -> std::string {
+            if (ins.mimg_a16) {
+                const std::string r = MimgAddrReg(ctx, ins, dw_cur + (idx >> 1));
+                return ((idx & 1u) != 0u) ? ("f16tof32((" + r + " >> 16) & 0xFFFFu)")
+                                          : ("f16tof32(" + r + " & 0xFFFFu)");
+            }
+            return "asfloat(" + MimgAddrReg(ctx, ins, dw_cur + idx) + ")";
+        };
+
+        std::string c_f[4] = {tail_f32(0),
+                              (n_coords > 1u) ? tail_f32(1) : "0.0f",
+                              (n_coords > 2u) ? tail_f32(2) : "0.0f",
+                              (n_coords > 3u) ? tail_f32(3) : "0.0f"};
+        const std::string lod_expr = has_l ? tail_f32(n_coords) : "0.0f";
+
+        os << "{ ";
+        // Dynamischen/statischen 6-Bit-Texel-Offset (_o) exakt in normierten Texturkoordinaten addieren
+        if (has_o && res_kind != 5u && res_kind != 9u) {
+            os << "uint _otw = 1u, _oth = 1u, _otd = 1u; ";
+            if (res_kind == 1u) {
+                os << tex_expr << ".GetDimensions(_otw); ";
+                c_f[0] = "(" + c_f[0] + " + float(Rdna2_SignExt6(" + off_reg_expr + ", 0u)) / float(max(1u, _otw)))";
+            } else if (res_kind == 6u) {
+                os << tex_expr << ".GetDimensions(_otw, _otd); ";
+                c_f[0] = "(" + c_f[0] + " + float(Rdna2_SignExt6(" + off_reg_expr + ", 0u)) / float(max(1u, _otw)))";
+            } else if (res_kind == 4u) {
+                os << tex_expr << ".GetDimensions(_otw, _oth, _otd); ";
+                c_f[0] = "(" + c_f[0] + " + float(Rdna2_SignExt6(" + off_reg_expr + ", 0u)) / float(max(1u, _otw)))";
+                c_f[1] = "(" + c_f[1] + " + float(Rdna2_SignExt6(" + off_reg_expr + ", 8u)) / float(max(1u, _oth)))";
+                c_f[2] = "(" + c_f[2] + " + float(Rdna2_SignExt6(" + off_reg_expr + ", 16u)) / float(max(1u, _otd)))";
+            } else if (res_kind == 7u) {
+                os << tex_expr << ".GetDimensions(_otw, _oth, _otd); ";
+                c_f[0] = "(" + c_f[0] + " + float(Rdna2_SignExt6(" + off_reg_expr + ", 0u)) / float(max(1u, _otw)))";
+                c_f[1] = "(" + c_f[1] + " + float(Rdna2_SignExt6(" + off_reg_expr + ", 8u)) / float(max(1u, _oth)))";
+            } else {
+                os << tex_expr << ".GetDimensions(_otw, _oth); ";
+                c_f[0] = "(" + c_f[0] + " + float(Rdna2_SignExt6(" + off_reg_expr + ", 0u)) / float(max(1u, _otw)))";
+                c_f[1] = "(" + c_f[1] + " + float(Rdna2_SignExt6(" + off_reg_expr + ", 8u)) / float(max(1u, _oth)))";
+            }
+        }
+
+        std::string uv_var_decl;
+        if (n_coords == 1u) uv_var_decl = "float _uv = " + c_f[0] + "; ";
+        else if (n_coords == 2u) uv_var_decl = "float2 _uv = float2(" + c_f[0] + ", " + c_f[1] + "); ";
+        else if (n_coords == 3u) uv_var_decl = "float3 _uv = float3(" + c_f[0] + ", " + c_f[1] + ", " + c_f[2] + "); ";
+        else uv_var_decl = "float4 _uv = float4(" + c_f[0] + ", " + c_f[1] + ", " + c_f[2] + ", " + c_f[3] + "); ";
+        os << uv_var_decl;
+
+        if (is_get_lod) {
+            if (ctx.stage == ShaderStage::Pixel && !inside_varying) {
+                os << "float _lc = " << tex_expr << ".CalculateLevelOfDetail(" << samp_expr << ", _uv); "
+                   << "float _lu = " << tex_expr << ".CalculateLevelOfDetailUnclamped(" << samp_expr << ", _uv); "
+                   << "float4 _img = float4(_lc, _lu, 0.0f, 0.0f);";
+            } else {
+                os << "float4 _img = float4(0.0f, 0.0f, 0.0f, 0.0f);";
+            }
+            EmitMimgResultCommit(os, ctx, ins, "_img", true);
+            os << " }\n";
+            return true;
+        }
+
+        if (is_gather) {
+            if (res_kind == 1u || res_kind == 4u || res_kind == 6u) {
+                os << "float4 _img = " << tex_expr << ".SampleLevel(" << (has_c ? samp_expr : samp_expr) << ", _uv, 0.0f);";
+            } else if (has_c) {
+                const char* cgfn = (dm == 0x2u) ? "GatherCmpGreen"
+                                 : ((dm == 0x4u) ? "GatherCmpBlue"
+                                                  : ((dm == 0x8u) ? "GatherCmpAlpha" : "GatherCmpRed"));
+                os << "float4 _img = " << tex_expr << "." << cgfn << "(" << cmp_samp_expr << ", _uv, " << cmp_expr << ");";
+            } else {
+                const char* gfn = (dm == 0x2u) ? "GatherGreen"
+                                : ((dm == 0x4u) ? "GatherBlue"
+                                                 : ((dm == 0x8u) ? "GatherAlpha" : "GatherRed"));
+                os << "float4 _img = " << tex_expr << "." << gfn << "(" << samp_expr << ", _uv);";
+            }
+            EmitMimgResultCommit(os, ctx, ins, "_img", true);
+            os << " }\n";
+            return true;
+        }
+
+        // image_sample* Familie (Sample, SampleBias, SampleLevel, SampleGrad, SampleCmp, SampleCmpLevelZero)
+        if (has_c) {
+            if (ctx.stage == ShaderStage::Pixel && !inside_varying && !has_lz && !has_l && !has_d && !has_b) {
+                os << "float _cv = " << tex_expr << ".SampleCmp(" << cmp_samp_expr << ", _uv, " << cmp_expr << "); ";
+            } else {
+                os << "float _cv = " << tex_expr << ".SampleCmpLevelZero(" << cmp_samp_expr << ", _uv, " << cmp_expr << "); ";
+            }
+            os << "float4 _img = float4(_cv, _cv, _cv, _cv);";
+            EmitMimgResultCommit(os, ctx, ins, "_img");
+            os << " }\n";
+            return true;
+        }
+
+        if (has_d) {
+            std::string ddx_e, ddy_e;
+            if (res_kind == 1u || res_kind == 6u) {
+                ddx_e = deriv_f[0];
+                ddy_e = deriv_f[1];
+            } else if (res_kind == 4u) {
+                ddx_e = "float3(" + deriv_f[0] + ", " + deriv_f[1] + ", " + deriv_f[2] + ")";
+                ddy_e = "float3(" + deriv_f[3] + ", " + deriv_f[4] + ", " + deriv_f[5] + ")";
+            } else if (res_kind == 5u || res_kind == 9u) {
+                ddx_e = "float3(" + deriv_f[0] + ", " + deriv_f[1] + ", 0.0f)";
+                ddy_e = "float3(" + deriv_f[2] + ", " + deriv_f[3] + ", 0.0f)";
+            } else {
+                ddx_e = "float2(" + deriv_f[0] + ", " + deriv_f[1] + ")";
+                ddy_e = "float2(" + deriv_f[2] + ", " + deriv_f[3] + ")";
+            }
+            os << "float4 _img = " << tex_expr << ".SampleGrad(" << samp_expr << ", _uv, " << ddx_e << ", " << ddy_e << ");";
+        } else if (has_lz) {
+            os << "float4 _img = " << tex_expr << ".SampleLevel(" << samp_expr << ", _uv, 0.0f);";
+        } else if (has_l) {
+            os << "float4 _img = " << tex_expr << ".SampleLevel(" << samp_expr << ", _uv, " << lod_expr << ");";
+        } else if (ctx.stage == ShaderStage::Pixel) {
+            if (!inside_varying) {
+                if (has_b) {
+                    os << "float4 _img = " << tex_expr << ".SampleBias(" << samp_expr << ", _uv, " << bias_expr << ");";
+                } else {
+                    os << "float4 _img = " << tex_expr << ".Sample(" << samp_expr << ", _uv);";
+                }
+            } else {
+                // Innerhalb divergenter EXEC/VCC-Zweige oder Schleifen (390x im Korpus):
+                // 2x2-Pixel-Quad-Ableitungen via QuadReadAcrossX/Y + SampleGrad (vermeidet DXC X4014!)
+                const std::string scale_e = has_b ? (" * exp2(" + bias_expr + ")") : std::string();
+                std::string qdx, qdy;
+                if (res_kind == 1u) {
+                    qdx = "Rdna2_QuadDdx1(_uv)" + scale_e;
+                    qdy = "Rdna2_QuadDdy1(_uv)" + scale_e;
+                } else if (res_kind == 6u) {
+                    qdx = "Rdna2_QuadDdx1(_uv.x)" + scale_e;
+                    qdy = "Rdna2_QuadDdy1(_uv.x)" + scale_e;
+                } else if (res_kind == 4u || res_kind == 5u) {
+                    qdx = "Rdna2_QuadDdx3(_uv)" + scale_e;
+                    qdy = "Rdna2_QuadDdy3(_uv)" + scale_e;
+                } else if (res_kind == 9u) {
+                    qdx = "Rdna2_QuadDdx3(_uv.xyz)" + scale_e;
+                    qdy = "Rdna2_QuadDdy3(_uv.xyz)" + scale_e;
+                } else if (res_kind == 7u) {
+                    qdx = "Rdna2_QuadDdx2(_uv.xy)" + scale_e;
+                    qdy = "Rdna2_QuadDdy2(_uv.xy)" + scale_e;
+                } else {
+                    qdx = "Rdna2_QuadDdx2(_uv)" + scale_e;
+                    qdy = "Rdna2_QuadDdy2(_uv)" + scale_e;
+                }
+                os << "float4 _img = " << tex_expr << ".SampleGrad(" << samp_expr << ", _uv, " << qdx << ", " << qdy << ");";
+            }
+        } else {
+            // VS / CS besitzen keine impliziten Screen-Space-Derivate -> explizites LOD (0.0 bzw. Bias)
+            os << "float4 _img = " << tex_expr << ".SampleLevel(" << samp_expr << ", _uv, "
+               << (has_b ? bias_expr : "0.0f") << ");";
+        }
         EmitMimgResultCommit(os, ctx, ins, "_img");
         os << " }\n";
         return true;
@@ -735,6 +953,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                          SgprProvenance& prov,
                          bool& lds_dirty_since_sync,
                          DropTracker& dt,
+                         bool inside_varying = false,
                          bool is_vop3_enc = false) {
     const bool is_vop3 = is_vop3_enc || (ins.encoding == InstEncoding::Vop3);
     const std::string raw0 = EmitOperandAsU32(ctx, ins, ins.src0, dt);
@@ -796,15 +1015,32 @@ bool EmitInstructionHlsl(std::ostringstream& os,
         }
 
         case InstEncoding::Sop1: {
-            if (m == "s_mov_b32" || m == "s_wqm_b32") {
+            if (m == "s_mov_b32") {
                 os << EmitScalarAssignU32(ctx, ins, ins.dst, s0u, dt) << "\n";
-                if (m == "s_wqm_b32") os << "scc = ((" << s0u << ") != 0u) ? 1u : 0u;\n";
                 handled = true;
-            } else if (m == "s_mov_b64" || m == "s_wqm_b64") {
+            } else if (m == "s_wqm_b32") {
+                const std::string wexpr = (ctx.stage == ShaderStage::Pixel)
+                                              ? ("Rdna2_QuadAny((" + s0u + ") != 0u) ? 0xFFFFFFFFu : 0u")
+                                              : s0u;
+                os << "{ uint _wq = (" << wexpr << "); " << EmitScalarAssignU32(ctx, ins, ins.dst, "_wq", dt)
+                   << " scc = (_wq != 0u) ? 1u : 0u; }\n";
+                handled = true;
+            } else if (m == "s_mov_b64") {
                 const std::string lo = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
                 const std::string hi = EmitPairElemU32(ctx, ins, ins.src0, 1, dt);
                 os << EmitPairAssignU32(ctx, ins, ins.dst, lo, hi, dt) << "\n";
-                if (m == "s_wqm_b64") os << "scc = (((" << lo << ") | (" << hi << ")) != 0u) ? 1u : 0u;\n";
+                handled = true;
+            } else if (m == "s_wqm_b64") {
+                const std::string lo = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
+                const std::string hi = EmitPairElemU32(ctx, ins, ins.src0, 1, dt);
+                if (ctx.stage == ShaderStage::Pixel) {
+                    os << "{ uint _wm = Rdna2_QuadAny(((" << lo << ") | (" << hi << ")) != 0u) ? 0xFFFFFFFFu : 0u; "
+                       << EmitPairAssignU32(ctx, ins, ins.dst, "_wm", "_wm", dt)
+                       << " scc = (_wm != 0u) ? 1u : 0u; }\n";
+                } else {
+                    os << EmitPairAssignU32(ctx, ins, ins.dst, lo, hi, dt)
+                       << " scc = (((" << lo << ") | (" << hi << ")) != 0u) ? 1u : 0u;\n";
+                }
                 handled = true;
             } else if (m == "s_not_b32") {
                 os << "{ uint _r = ~(" << s0u << "); " << EmitScalarAssignU32(ctx, ins, ins.dst, "_r", dt)
@@ -1512,17 +1748,17 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 Rdna2Instruction sub = ins;
                 sub.encoding = InstEncoding::Vopc;
                 SgprProvenance dummy_p = pre_prov;
-                handled = EmitInstructionHlsl(os, ctx, sub, dummy_p, lds_dirty_since_sync, dt, true);
+                handled = EmitInstructionHlsl(os, ctx, sub, dummy_p, lds_dirty_since_sync, dt, inside_varying, true);
             } else if ((ins.opcode >= 256u && ins.opcode < 320u && (!ins.is_vop3b || m == "v_add_co_ci_u32"))) {
                 Rdna2Instruction sub = ins;
                 sub.encoding = InstEncoding::Vop2;
                 SgprProvenance dummy_p = pre_prov;
-                handled = EmitInstructionHlsl(os, ctx, sub, dummy_p, lds_dirty_since_sync, dt, true);
+                handled = EmitInstructionHlsl(os, ctx, sub, dummy_p, lds_dirty_since_sync, dt, inside_varying, true);
             } else if (ins.opcode >= 384u && ins.opcode < 512u) {
                 Rdna2Instruction sub = ins;
                 sub.encoding = InstEncoding::Vop1;
                 SgprProvenance dummy_p = pre_prov;
-                handled = EmitInstructionHlsl(os, ctx, sub, dummy_p, lds_dirty_since_sync, dt, true);
+                handled = EmitInstructionHlsl(os, ctx, sub, dummy_p, lds_dirty_since_sync, dt, inside_varying, true);
             } else {
                 handled = true;
                 if (m == "v_fma_f32" || m == "v_mad_f32") {
@@ -1756,32 +1992,40 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             break;
         }
 
-        case InstEncoding::Vintrp: {
+        case InstEncoding::Vintrp:
+        case InstEncoding::Ldsdir: {
+            if (ins.encoding == InstEncoding::Ldsdir && ins.mnemonic != "lds_param_load") {
+                break;
+            }
             static const char* const kComp[4] = {"x", "y", "z", "w"};
-            std::string val_expr = "0.0f";
+            std::string u32_expr = "0u";
             if (ctx.inputs) {
+                const std::uint32_t attr = ins.vintrp_attr;
+                const std::uint32_t target_reg =
+                    (attr < ctx.ps_attr_regs.size()) ? ctx.ps_attr_regs[attr] : attr;
+                const int chan = static_cast<int>(ins.vintrp_chan & 3u);
                 for (std::size_t i = 0; i < ctx.inputs->size(); ++i) {
                     const auto& in_el = (*ctx.inputs)[i];
                     const std::string sem = UpperAscii(ResolveSemantic(in_el, true, ctx.stage));
-                    if (sem == "SV_POSITION" || sem == "SV_ISFRONTFACE") continue;
-                    if (in_el.register_index == ins.vintrp_attr) {
+                    if (sem == "SV_POSITION" || sem == "SV_ISFRONTFACE" || sem == "SV_COVERAGE") continue;
+                    if (in_el.register_index == target_reg && ((in_el.mask & (1u << chan)) != 0u)) {
                         const int ch = MaskChannelCount(in_el.mask);
-                        const int c = ins.vintrp_chan & 3u;
-                        if (c < ch) {
-                            val_expr = (ch == 1) ? ("float(input.in" + std::to_string(i) + ")")
-                                                 : ("float(input.in" + std::to_string(i) + "." + kComp[c] + ")");
+                        const int local_c = PopCountMaskBefore(in_el.mask, chan);
+                        if (local_c < ch) {
+                            const std::string comp = (ch == 1)
+                                                         ? ("input.in" + std::to_string(i))
+                                                         : ("input.in" + std::to_string(i) + "." + kComp[local_c]);
+                            if (in_el.component_type == 1u) u32_expr = "uint(" + comp + ")";
+                            else if (in_el.component_type == 2u) u32_expr = "asuint(int(" + comp + "))";
+                            else u32_expr = "asuint(float(" + comp + "))";
                         }
                         break;
                     }
                 }
             }
-            // v_interp_p1_f32 + v_interp_p2_f32 bilden zusammen die Baryzentrik-Interpolation;
-            // in HLSL liefert das PS-Eingabefeld bereits den fertig perspektivisch interpolierten Attributwert!
-            if (m == "v_interp_p1_f32") {
-                os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "asuint(" + val_expr + ")", dt) << "\n";
-                handled = true;
-            } else if (m == "v_interp_p2_f32" || m == "v_interp_mov_f32") {
-                os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "asuint(" + val_expr + ")", dt) << "\n";
+            if (m == "v_interp_p1_f32" || m == "v_interp_p2_f32" ||
+                m == "v_interp_mov_f32" || m == "lds_param_load") {
+                os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, u32_expr, dt) << "\n";
                 handled = true;
             }
             break;
@@ -1894,10 +2138,11 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 use_tex = ctx.default_tex_name;
             }
 
+            const bool is_cmp_op = IsMimgCmpMnemonic(m);
             const bool needs_std_samp =
-                (m.find("sample") != std::string::npos || m.find("gather") != std::string::npos) &&
-                m != "image_sample_c_lz";
-            const bool needs_cmp_samp = (m == "image_sample_c_lz");
+                (m.find("sample") != std::string::npos || m.find("gather") != std::string::npos || m == "image_get_lod") &&
+                !is_cmp_op;
+            const bool needs_cmp_samp = is_cmp_op;
 
             if (!use_tex.empty() && m != "image_atomic_add") {
                 const bool synth_std = ctx.samp_name.empty() && needs_std_samp && ctx.max_sm_minor >= 6u;
@@ -1905,7 +2150,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 const std::string eff_smp = synth_std ? "_bsmp" : ctx.samp_name;
                 const std::string eff_csmp = synth_cmp ? "_bcsmp" : ctx.cmp_samp_name;
                 std::ostringstream bound_os;
-                if (EmitMimgAccess(bound_os, ctx, ins, use_tex, use_kind, eff_smp, eff_csmp, dt)) {
+                if (EmitMimgAccess(bound_os, ctx, ins, use_tex, use_kind, eff_smp, eff_csmp, inside_varying, dt)) {
                     if (synth_std || synth_cmp) {
                         os << "{ ";
                         if (synth_std) os << "SamplerState _bsmp = SamplerDescriptorHeap[0]; ";
@@ -1930,7 +2175,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
 
                 const std::string bsmp = ctx.samp_name.empty() ? "_bsmp" : ctx.samp_name;
                 const std::string bcsmp = ctx.cmp_samp_name.empty() ? "_bcsmp" : ctx.cmp_samp_name;
-                if (EmitMimgAccess(sub_os, ctx, ins, "_btex", b_kind, bsmp, bcsmp, dt)) {
+                if (EmitMimgAccess(sub_os, ctx, ins, "_btex", b_kind, bsmp, bcsmp, inside_varying, dt)) {
                     const char* bty = "Texture2D<float4>";
                     if (m == "image_atomic_add") bty = "RWTexture2D<uint>";
                     else if (is_uav_op) {
@@ -2099,9 +2344,9 @@ bool EmitInstructionHlsl(std::ostringstream& os,
         }
 
         case InstEncoding::Exp: {
-            if (ins.exp_target == 8u || ins.exp_en == 0u) {
-                // exp null (Pixel-Discard / Dummy-Export)
-                if (ctx.stage == ShaderStage::Pixel && ins.exp_target == 8u && ins.exp_vm) {
+            // gfx10 EXP targets: 0..7 = mrt0..7, 8 = mrtz (SV_Depth), 9 = null, 12..15 = pos0..3, 32..63 = param0..31
+            if (ins.exp_target == 9u || ins.exp_en == 0u) {
+                if (ctx.stage == ShaderStage::Pixel && ins.exp_target == 9u && ins.exp_vm && !ctx.exec_is_const_all) {
                     os << "if (!(" << EmitLaneActiveExpr(ctx) << ")) { discard; }\n";
                 }
                 handled = true;
@@ -2109,24 +2354,56 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             }
 
             std::string ch_f[4] = {"0.0f", "0.0f", "0.0f", "1.0f"};
+            std::string ch_u[4] = {"0u", "0u", "0u", "0x3F800000u"};
             if (ins.exp_compr) {
                 if ((ins.exp_en & 0x3u) != 0u) {
                     const std::string r0 = VgprName(ins.exp_vsrc[0], ctx.max_v);
                     ch_f[0] = "f16tof32(" + r0 + " & 0xFFFFu)";
                     ch_f[1] = "f16tof32((" + r0 + " >> 16) & 0xFFFFu)";
+                    ch_u[0] = "asuint(" + ch_f[0] + ")";
+                    ch_u[1] = "asuint(" + ch_f[1] + ")";
                 }
                 if ((ins.exp_en & 0xCu) != 0u) {
                     const std::string r1 = VgprName(ins.exp_vsrc[1], ctx.max_v);
                     ch_f[2] = "f16tof32(" + r1 + " & 0xFFFFu)";
                     ch_f[3] = "f16tof32((" + r1 + " >> 16) & 0xFFFFu)";
+                    ch_u[2] = "asuint(" + ch_f[2] + ")";
+                    ch_u[3] = "asuint(" + ch_f[3] + ")";
                 }
             } else {
                 for (int c = 0; c < 4; ++c) {
                     if ((ins.exp_en & (1u << c)) != 0u) {
-                        ch_f[c] = "asfloat(" + VgprName(ins.exp_vsrc[c], ctx.max_v) + ")";
+                        ch_u[c] = VgprName(ins.exp_vsrc[c], ctx.max_v);
+                        ch_f[c] = "asfloat(" + ch_u[c] + ")";
                     }
                 }
             }
+
+            auto pack_for_elem = [&](const SignatureElement& el) -> std::string {
+                std::vector<int> cs;
+                for (int c = 0; c < 4; ++c) {
+                    if ((el.mask & (1u << c)) != 0u) cs.push_back(c);
+                }
+                if (cs.empty()) cs.push_back(0);
+                const std::string ty = HlslVectorType(el.component_type, el.mask);
+                if (cs.size() == 1u) {
+                    const int c = cs[0];
+                    if (el.component_type == 1u) return ch_u[c];
+                    if (el.component_type == 2u) return "asint(" + ch_u[c] + ")";
+                    return ch_f[c];
+                }
+                std::string expr = ty + "(";
+                for (std::size_t k = 0; k < cs.size(); ++k) {
+                    if (k > 0u) expr += ", ";
+                    const int c = cs[k];
+                    if (el.component_type == 1u) expr += ch_u[c];
+                    else if (el.component_type == 2u) expr += "asint(" + ch_u[c] + ")";
+                    else expr += ch_f[c];
+                }
+                expr += ")";
+                return expr;
+            };
+
             const std::string vec4 = "float4(" + ch_f[0] + ", " + ch_f[1] + ", " + ch_f[2] + ", " + ch_f[3] + ")";
             const auto& outs = *ctx.outputs;
 
@@ -2139,21 +2416,21 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 handled = true;
             } else if (ctx.stage == ShaderStage::Vertex && ins.exp_target >= 32u && ins.exp_target < 64u) {
                 const std::uint32_t param_idx = ins.exp_target - 32u;
-                for (std::size_t idx = 0; idx < outs.size(); ++idx) {
-                    const std::string sem = UpperAscii(ResolveSemantic(outs[idx], false, ctx.stage));
-                    if (sem != "SV_POSITION" &&
-                        (outs[idx].register_index == param_idx || outs[idx].register_index == param_idx + 1u)) {
-                        const int ch = MaskChannelCount(outs[idx].mask);
-                        std::string cast_v = vec4;
-                        if (outs[idx].component_type == 1u) cast_v = "asuint(" + vec4 + ")";
-                        else if (outs[idx].component_type == 2u) cast_v = "asint(" + vec4 + ")";
-                        const char* swz = (ch == 4) ? "" : ((ch == 3) ? ".xyz" : ((ch == 2) ? ".xy" : ".x"));
-                        os << "if (" << EmitLaneActiveExpr(ctx) << ") { output.out" << idx << " = (" << cast_v << ")" << swz << "; }\n";
-                        break;
+                if (param_idx < ctx.vs_param_regs.size()) {
+                    const std::uint32_t target_reg = ctx.vs_param_regs[param_idx];
+                    for (std::size_t idx = 0; idx < outs.size(); ++idx) {
+                        const std::string sem = UpperAscii(ResolveSemantic(outs[idx], false, ctx.stage));
+                        if (sem != "SV_POSITION" && outs[idx].register_index == target_reg) {
+                            os << "if (" << EmitLaneActiveExpr(ctx) << ") { output.out" << idx << " = "
+                               << pack_for_elem(outs[idx]) << "; }\n";
+                        }
                     }
                 }
                 handled = true;
-            } else if (ctx.stage == ShaderStage::Pixel && ins.exp_target == 9u) {
+            } else if (ctx.stage == ShaderStage::Pixel && ins.exp_target == 8u) {
+                if (ins.exp_vm && !ctx.exec_is_const_all) {
+                    os << "if (!(" << EmitLaneActiveExpr(ctx) << ")) { discard; }\n";
+                }
                 for (std::size_t idx = 0; idx < outs.size(); ++idx) {
                     if (UpperAscii(ResolveSemantic(outs[idx], false, ctx.stage)) == "SV_DEPTH") {
                         os << "if (" << EmitLaneActiveExpr(ctx) << ") { output.out" << idx << " = " << ch_f[0] << "; }\n";
@@ -2161,14 +2438,15 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 }
                 handled = true;
             } else if (ctx.stage == ShaderStage::Pixel && ins.exp_target < 8u) {
+                if (ins.exp_vm && !ctx.exec_is_const_all) {
+                    os << "if (!(" << EmitLaneActiveExpr(ctx) << ")) { discard; }\n";
+                }
                 for (std::size_t idx = 0; idx < outs.size(); ++idx) {
+                    const std::string sem = UpperAscii(ResolveSemantic(outs[idx], false, ctx.stage));
+                    if (sem == "SV_DEPTH") continue;
                     if (outs[idx].semantic_index == ins.exp_target || outs[idx].register_index == ins.exp_target) {
-                        const int ch = MaskChannelCount(outs[idx].mask);
-                        std::string cast_v = vec4;
-                        if (outs[idx].component_type == 1u) cast_v = "asuint(" + vec4 + ")";
-                        else if (outs[idx].component_type == 2u) cast_v = "asint(" + vec4 + ")";
-                        const char* swz = (ch == 4) ? "" : ((ch == 3) ? ".xyz" : ((ch == 2) ? ".xy" : ".x"));
-                        os << "if (" << EmitLaneActiveExpr(ctx) << ") { output.out" << idx << " = (" << cast_v << ")" << swz << "; }\n";
+                        os << "if (" << EmitLaneActiveExpr(ctx) << ") { output.out" << idx << " = "
+                           << pack_for_elem(outs[idx]) << "; }\n";
                     }
                 }
                 handled = true;
@@ -2270,13 +2548,31 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         pos.component_type = 3u;
         pos.mask = 0x0Fu;
         outputs.push_back(pos);
-    } else if (res.stage == ShaderStage::Pixel && outputs.empty()) {
+    } else if (res.stage == ShaderStage::Pixel && outputs.empty() && !ssa.exports_mrtz) {
         SignatureElement rt{};
         rt.semantic_name = "SV_Target";
         rt.system_value = 64u;
         rt.component_type = 3u;
         rt.mask = 0x0Fu;
         outputs.push_back(rt);
+    }
+    if (res.stage == ShaderStage::Pixel && ssa.exports_mrtz) {
+        bool has_depth_out = false;
+        for (const auto& o : outputs) {
+            if (UpperAscii(ResolveSemantic(o, false, res.stage)) == "SV_DEPTH") {
+                has_depth_out = true;
+                break;
+            }
+        }
+        if (!has_depth_out) {
+            SignatureElement dp{};
+            dp.semantic_name = "SV_Depth";
+            dp.system_value = 65u;
+            dp.component_type = 3u;
+            dp.mask = 0x01u;
+            dp.rw_mask = 0x01u;
+            outputs.push_back(dp);
+        }
     }
 
     std::ostringstream os;
@@ -2423,8 +2719,63 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
 
     EmitRdna2HlslRuntimeHelpers(os, res.stage, w64, max_sm_minor);
 
+    // Sortierte Attribut-/Parameter-Tabellen fuer VS (EXP param0..31) & PS (VINTRP attr0..31 + SPI_PS_INPUT_ADDR)
+    if (res.stage == ShaderStage::Vertex) {
+        for (const auto& o : outputs) {
+            if (UpperAscii(ResolveSemantic(o, false, res.stage)) != "SV_POSITION") {
+                if (std::find(ctx.vs_param_regs.begin(), ctx.vs_param_regs.end(), o.register_index) == ctx.vs_param_regs.end()) {
+                    ctx.vs_param_regs.push_back(o.register_index);
+                }
+            }
+        }
+        std::sort(ctx.vs_param_regs.begin(), ctx.vs_param_regs.end());
+    }
+
+    SpiPsInputLayout spi_ps{};
+    int ps_sv_pos_idx = -1;
+    int ps_sv_ff_idx = -1;
+    int ps_sv_cov_idx = -1;
+    if (res.stage == ShaderStage::Pixel) {
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            const std::string up = UpperAscii(ResolveSemantic(inputs[i], true, res.stage));
+            if (up == "SV_POSITION") ps_sv_pos_idx = static_cast<int>(i);
+            else if (up == "SV_ISFRONTFACE") ps_sv_ff_idx = static_cast<int>(i);
+            else if (up == "SV_COVERAGE") ps_sv_cov_idx = static_cast<int>(i);
+        }
+        if (!container.root_abi.ps_attr_to_isg_reg.empty()) {
+            for (const std::uint8_t r : container.root_abi.ps_attr_to_isg_reg) {
+                ctx.ps_attr_regs.push_back(r);
+            }
+        } else {
+            for (const auto& in_el : inputs) {
+                const std::string up = UpperAscii(ResolveSemantic(in_el, true, res.stage));
+                if (up != "SV_POSITION" && up != "SV_ISFRONTFACE" && up != "SV_COVERAGE") {
+                    if (std::find(ctx.ps_attr_regs.begin(), ctx.ps_attr_regs.end(), in_el.register_index) ==
+                        ctx.ps_attr_regs.end()) {
+                        ctx.ps_attr_regs.push_back(in_el.register_index);
+                    }
+                }
+            }
+            std::sort(ctx.ps_attr_regs.begin(), ctx.ps_attr_regs.end());
+        }
+        std::uint32_t eff_spi_addr = container.root_abi.spi_ps_input_addr;
+        if (!container.root_abi.has_fssm_abi && eff_spi_addr == 0u) {
+            eff_spi_addr = 0x0002u;
+            if (ps_sv_pos_idx >= 0) eff_spi_addr |= 0x0F00u;
+            if (ps_sv_ff_idx >= 0) eff_spi_addr |= 0x1000u;
+            if (ps_sv_cov_idx >= 0) eff_spi_addr |= 0x4000u;
+        }
+        spi_ps = ComputeSpiPsInputLayout(eff_spi_addr);
+    }
+
     bool has_sv_vertex_id = false;
     bool has_sv_instance_id = false;
+    const bool ps_needs_auto_pos = (res.stage == ShaderStage::Pixel && ps_sv_pos_idx < 0 &&
+                                    (spi_ps.pos_vgpr[0] >= 0 || spi_ps.pos_vgpr[1] >= 0 ||
+                                     spi_ps.pos_vgpr[2] >= 0 || spi_ps.pos_vgpr[3] >= 0));
+    const bool ps_needs_auto_ff = (res.stage == ShaderStage::Pixel && ps_sv_ff_idx < 0 && spi_ps.front_face_vgpr >= 0);
+    const bool ps_needs_auto_cov = (res.stage == ShaderStage::Pixel && ps_sv_cov_idx < 0 && spi_ps.sample_cov_vgpr >= 0);
+
     if (res.stage != ShaderStage::Compute) {
         os << "struct VSIn {\n";
         for (std::size_t i = 0; i < inputs.size(); ++i) {
@@ -2432,10 +2783,42 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
             const std::string up = UpperAscii(sem);
             if (up == "SV_VERTEXID") has_sv_vertex_id = true;
             if (up == "SV_INSTANCEID") has_sv_instance_id = true;
-            os << "    " << HlslVectorType(inputs[i].component_type, inputs[i].mask) << " in" << i
+
+            const char* interp_qual = "";
+            if (res.stage == ShaderStage::Pixel &&
+                up != "SV_POSITION" && up != "SV_ISFRONTFACE" && up != "SV_COVERAGE") {
+                bool is_vintrp_flat = false;
+                for (std::size_t a = 0; a < ctx.ps_attr_regs.size() && a < 32u; ++a) {
+                    if (ctx.ps_attr_regs[a] == inputs[i].register_index) {
+                        const std::uint32_t bit = (1u << static_cast<std::uint32_t>(a));
+                        if ((ssa.vintrp_flat_attr_mask & bit) != 0u && (ssa.vintrp_persp_attr_mask & bit) == 0u) {
+                            is_vintrp_flat = true;
+                        }
+                    }
+                }
+                if (inputs[i].component_type != 3u || inputs[i].interp_mode == 1u || is_vintrp_flat) {
+                    interp_qual = "nointerpolation ";
+                } else if (inputs[i].interp_mode == 3u) {
+                    interp_qual = "centroid ";
+                } else if (inputs[i].interp_mode == 4u) {
+                    interp_qual = "noperspective ";
+                } else if (inputs[i].interp_mode == 5u) {
+                    interp_qual = "noperspective centroid ";
+                } else if (inputs[i].interp_mode == 6u) {
+                    interp_qual = "sample ";
+                } else if (inputs[i].interp_mode == 7u) {
+                    interp_qual = "noperspective sample ";
+                }
+            }
+
+            if (up == "SV_ISFRONTFACE") {
+                os << "    bool in" << i << " : SV_IsFrontFace;\n";
+                continue;
+            }
+            os << "    " << interp_qual << HlslVectorType(inputs[i].component_type, inputs[i].mask) << " in" << i
                << " : " << sem;
             if (up != "SV_VERTEXID" && up != "SV_INSTANCEID" &&
-                up != "SV_POSITION" && up != "SV_ISFRONTFACE") {
+                up != "SV_POSITION" && up != "SV_ISFRONTFACE" && up != "SV_COVERAGE") {
                 os << inputs[i].semantic_index;
             }
             os << ";\n";
@@ -2443,6 +2826,10 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         if (res.stage == ShaderStage::Vertex) {
             if (!has_sv_vertex_id) os << "    uint _auto_vid : SV_VertexID;\n";
             if (!has_sv_instance_id) os << "    uint _auto_iid : SV_InstanceID;\n";
+        } else if (res.stage == ShaderStage::Pixel) {
+            if (ps_needs_auto_pos) os << "    float4 _auto_svpos : SV_Position;\n";
+            if (ps_needs_auto_ff) os << "    bool _auto_ff : SV_IsFrontFace;\n";
+            if (ps_needs_auto_cov) os << "    uint _auto_cov : SV_Coverage;\n";
         }
         os << "};\n";
 
@@ -2451,7 +2838,11 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
             for (std::size_t i = 0; i < outputs.size(); ++i) {
                 const std::string sem = ResolveSemantic(outputs[i], false, res.stage);
                 const std::string up = UpperAscii(sem);
-                os << "    " << HlslVectorType(outputs[i].component_type, outputs[i].mask) << " out" << i
+                const char* out_qual =
+                    (res.stage == ShaderStage::Vertex && up != "SV_POSITION" && outputs[i].component_type != 3u)
+                        ? "nointerpolation "
+                        : "";
+                os << "    " << out_qual << HlslVectorType(outputs[i].component_type, outputs[i].mask) << " out" << i
                    << " : " << sem;
                 if (up != "SV_POSITION" && up != "SV_DEPTH") {
                     os << outputs[i].semantic_index;
@@ -2462,15 +2853,22 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         }
     }
 
-    std::uint32_t max_vs_in_v = 16u;
+    std::uint32_t max_stage_in_v = 16u;
     if (res.stage == ShaderStage::Vertex) {
         for (const auto& in_el : inputs) {
-            max_vs_in_v = (std::max<std::uint32_t>)(max_vs_in_v, 4u + (in_el.register_index + 1u) * 4u);
+            max_stage_in_v = (std::max<std::uint32_t>)(max_stage_in_v, 4u + (in_el.register_index + 1u) * 4u);
+        }
+    } else if (res.stage == ShaderStage::Pixel) {
+        max_stage_in_v = (std::max<std::uint32_t>)(max_stage_in_v, spi_ps.total_vgprs);
+        if (!container.root_abi.has_fssm_abi && !ssa.uses_vintrp) {
+            for (const auto& in_el : inputs) {
+                max_stage_in_v = (std::max<std::uint32_t>)(max_stage_in_v, (in_el.register_index + 1u) * 4u);
+            }
         }
     }
     ctx.max_s = (std::min<std::uint32_t>)(
         106u, (std::max<std::uint32_t>)((std::max<std::uint32_t>)(ssa.max_sgpr_used, container.root_abi.max_abi_sgpr_used), 16u));
-    ctx.max_v = (std::min<std::uint32_t>)(256u, (std::max<std::uint32_t>)(ssa.max_vgpr_used, max_vs_in_v));
+    ctx.max_v = (std::min<std::uint32_t>)(256u, (std::max<std::uint32_t>)(ssa.max_vgpr_used, max_stage_in_v));
     ctx.container = &container;
     ctx.decl_resources = &decl_resources;
     ctx.inputs = &inputs;
@@ -2486,7 +2884,8 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
            << "uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {\n";
     } else {
         const std::string ret_ty = outputs.empty() ? "void" : "PSOut";
-        const bool has_vsin = !inputs.empty() || res.stage == ShaderStage::Vertex;
+        const bool has_vsin = !inputs.empty() || res.stage == ShaderStage::Vertex ||
+                              ps_needs_auto_pos || ps_needs_auto_ff || ps_needs_auto_cov;
         os << ret_ty << " " << res.entry_point << "(" << (has_vsin ? "VSIn input" : "") << ") {\n";
         if (!outputs.empty()) {
             os << "    PSOut output;\n";
@@ -2572,9 +2971,12 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
             // Scarlett Fetch Shader (s_swappc_b64) legt Vertex-Attribute ab v[4 + register_index * 4] ab;
             // synthetische Roh-Shader ohne s_swappc_b64 starten bei v[register_index * 4].
             const std::uint32_t vbase = (has_swappc ? 4u : 0u) + inputs[i].register_index * 4u;
-            for (int c = 0; c < ch && (vbase + static_cast<std::uint32_t>(c)) < ctx.max_v; ++c) {
+            for (int c = 0; c < 4 && (vbase + static_cast<std::uint32_t>(c)) < ctx.max_v; ++c) {
+                if ((inputs[i].mask & (1u << c)) == 0u) continue;
+                const int local_c = PopCountMaskBefore(inputs[i].mask, c);
+                if (local_c >= ch) continue;
                 const std::string comp = (ch == 1) ? ("input.in" + std::to_string(i))
-                                                   : ("input.in" + std::to_string(i) + "." + kCompChar[c]);
+                                                   : ("input.in" + std::to_string(i) + "." + kCompChar[local_c]);
                 if (inputs[i].component_type == 1u) {
                     os << "    v" << (vbase + static_cast<std::uint32_t>(c)) << " = uint(" << comp << ");\n";
                 } else if (inputs[i].component_type == 2u) {
@@ -2584,28 +2986,46 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                 }
             }
         }
-    } else if (res.stage == ShaderStage::Pixel && !inputs.empty()) {
-        for (std::size_t i = 0; i < inputs.size(); ++i) {
-            const std::string up = UpperAscii(ResolveSemantic(inputs[i], true, res.stage));
-            if (up == "SV_POSITION") {
-                if (ctx.max_v >= 6u) {
-                    os << "    v2 = asuint(float(input.in" << i << ".x)); v3 = asuint(float(input.in" << i
-                       << ".y)); v4 = asuint(float(input.in" << i << ".z)); v5 = asuint(float(input.in" << i << ".w));\n";
+    } else if (res.stage == ShaderStage::Pixel) {
+        const std::string pos_src =
+            (ps_sv_pos_idx >= 0) ? ("input.in" + std::to_string(ps_sv_pos_idx)) : "input._auto_svpos";
+        for (int c = 0; c < 4; ++c) {
+            if (spi_ps.pos_vgpr[c] >= 0 && static_cast<std::uint32_t>(spi_ps.pos_vgpr[c]) < ctx.max_v) {
+                if (ps_sv_pos_idx >= 0 || ps_needs_auto_pos) {
+                    os << "    v" << spi_ps.pos_vgpr[c] << " = asuint(float(" << pos_src << "." << kCompChar[c] << "));\n";
                 }
-                continue;
             }
-            if (up == "SV_ISFRONTFACE") continue;
-            const int ch = MaskChannelCount(inputs[i].mask);
-            const std::uint32_t vbase = inputs[i].register_index * 4u;
-            for (int c = 0; c < ch && (vbase + static_cast<std::uint32_t>(c)) < ctx.max_v; ++c) {
-                const std::string comp = (ch == 1) ? ("input.in" + std::to_string(i))
-                                                   : ("input.in" + std::to_string(i) + "." + kCompChar[c]);
-                if (inputs[i].component_type == 1u) {
-                    os << "    v" << (vbase + static_cast<std::uint32_t>(c)) << " = uint(" << comp << ");\n";
-                } else if (inputs[i].component_type == 2u) {
-                    os << "    v" << (vbase + static_cast<std::uint32_t>(c)) << " = asuint(int(" << comp << "));\n";
-                } else {
-                    os << "    v" << (vbase + static_cast<std::uint32_t>(c)) << " = asuint(float(" << comp << "));\n";
+        }
+        if (spi_ps.front_face_vgpr >= 0 && static_cast<std::uint32_t>(spi_ps.front_face_vgpr) < ctx.max_v) {
+            const std::string ff_src =
+                (ps_sv_ff_idx >= 0) ? ("input.in" + std::to_string(ps_sv_ff_idx)) : "input._auto_ff";
+            os << "    v" << spi_ps.front_face_vgpr << " = (" << ff_src << ") ? 1u : 0u;\n";
+        }
+        if (spi_ps.sample_cov_vgpr >= 0 && static_cast<std::uint32_t>(spi_ps.sample_cov_vgpr) < ctx.max_v) {
+            const std::string cov_src =
+                (ps_sv_cov_idx >= 0) ? ("uint(input.in" + std::to_string(ps_sv_cov_idx) + ")") : "input._auto_cov";
+            os << "    v" << spi_ps.sample_cov_vgpr << " = " << cov_src << ";\n";
+        }
+        // Nur synthetische Nicht-FSSM-PS ohne VINTRP lesen Attribute direkt aus v[reg*4 + c]
+        if (!container.root_abi.has_fssm_abi && !ssa.uses_vintrp) {
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+                const std::string up = UpperAscii(ResolveSemantic(inputs[i], true, res.stage));
+                if (up == "SV_POSITION" || up == "SV_ISFRONTFACE" || up == "SV_COVERAGE") continue;
+                const int ch = MaskChannelCount(inputs[i].mask);
+                const std::uint32_t vbase = inputs[i].register_index * 4u;
+                for (int c = 0; c < 4 && (vbase + static_cast<std::uint32_t>(c)) < ctx.max_v; ++c) {
+                    if ((inputs[i].mask & (1u << c)) == 0u) continue;
+                    const int local_c = PopCountMaskBefore(inputs[i].mask, c);
+                    if (local_c >= ch) continue;
+                    const std::string comp = (ch == 1) ? ("input.in" + std::to_string(i))
+                                                       : ("input.in" + std::to_string(i) + "." + kCompChar[local_c]);
+                    if (inputs[i].component_type == 1u) {
+                        os << "    v" << (vbase + static_cast<std::uint32_t>(c)) << " = uint(" << comp << ");\n";
+                    } else if (inputs[i].component_type == 2u) {
+                        os << "    v" << (vbase + static_cast<std::uint32_t>(c)) << " = asuint(int(" << comp << "));\n";
+                    } else {
+                        os << "    v" << (vbase + static_cast<std::uint32_t>(c)) << " = asuint(float(" << comp << "));\n";
+                    }
                 }
             }
         }
@@ -2664,9 +3084,41 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
 
         const std::string ret_stmt = (res.stage != ShaderStage::Compute && !outputs.empty()) ? "return output;" : "return;";
         bool lds_dirty = false;
+        std::uint32_t wqm_uid = 0u;
 
-        std::function<void(const std::vector<StructuredStmt>&, int, bool)> emit_stmts =
-            [&](const std::vector<StructuredStmt>& list, int indent, bool inside_varying) {
+        // Prueft rekursiv, ob ein Teilbaum im PS implizite Derivat-MIMG-Operationen (image_sample / _b / _c / get_lod) enthaelt
+        std::function<bool(const std::vector<StructuredStmt>&)> stmts_need_ps_quad_deriv =
+            [&](const std::vector<StructuredStmt>& list) -> bool {
+                if (res.stage != ShaderStage::Pixel) return false;
+                for (const auto& s : list) {
+                    if (s.kind == StructuredStmtKind::ExecBlock) {
+                        const auto& blk = ssa.blocks[static_cast<std::size_t>(s.block_id)];
+                        for (const auto& si : blk.insts) {
+                            if (!si.isa || si.isa->encoding != InstEncoding::Mimg) continue;
+                            const std::string& mn = si.isa->mnemonic;
+                            if (mn == "image_get_lod") return true;
+                            if (mn.find("image_sample") == 0 &&
+                                mn.find("_lz") == std::string::npos &&
+                                mn.find("_l") == std::string::npos &&
+                                mn.find("_d") == std::string::npos &&
+                                mn.find("_cd") == std::string::npos) {
+                                return true;
+                            }
+                        }
+                    } else if (stmts_need_ps_quad_deriv(s.then_body) || stmts_need_ps_quad_deriv(s.else_body)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+        if (res.stage == ShaderStage::Pixel && stmts_need_ps_quad_deriv(ssa.structured_ast)) {
+            // Sobald Quad-WQM-Zweige inaktive Helper-Lanes per exec_lo=0 maskieren koennen, muss EXEC geprueft werden
+            ctx.exec_is_const_all = false;
+        }
+
+        std::function<void(const std::vector<StructuredStmt>&, int, bool, bool)> emit_stmts =
+            [&](const std::vector<StructuredStmt>& list, int indent, bool inside_varying, bool inside_quad_wqm) {
                 const std::string pad(static_cast<std::size_t>(indent * 4), ' ');
                 for (const auto& st : list) {
                     switch (st.kind) {
@@ -2677,7 +3129,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                 if (!si.isa) continue;
                                 drop_tracker.BeginInst();
                                 std::ostringstream line_os;
-                                (void)EmitInstructionHlsl(line_os, ctx, *si.isa, cur_prov, lds_dirty, drop_tracker);
+                                (void)EmitInstructionHlsl(line_os, ctx, *si.isa, cur_prov, lds_dirty, drop_tracker, inside_varying);
                                 const std::string ls = line_os.str();
                                 if (!ls.empty()) {
                                     os << pad << ls;
@@ -2690,8 +3142,8 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                             break;
                         }
                         case StructuredStmtKind::ReturnShader: {
-                            if (ctx.has_any_barrier && inside_varying) {
-                                // In Barrier-CS darf kein einzelner Thread vorzeitig aussteigen (X3663/Deadlock):
+                            if ((ctx.has_any_barrier && inside_varying) || inside_quad_wqm) {
+                                // In Barrier-CS oder Quad-WQM-PS darf keine einzelne Lane das Quad/Workgroup verlassen:
                                 // stattdessen EXEC loeschen und falls _tgt aktiv, ans Ende setzen!
                                 os << pad << "exec_lo = 0u; exec_hi = 0u;";
                                 if (ssa.uses_target_var) {
@@ -2717,18 +3169,45 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                                       st.cond == BranchCondKind::VccZero ||
                                                       st.cond == BranchCondKind::VccNonZero);
                             const std::string cexpr = FormatBranchCondExpr(ctx, st.cond);
-                            os << pad << "if (" << cexpr << ") {\n";
-                            emit_stmts(st.then_body, indent + 1, inside_varying || cond_varies);
-                            if (!st.else_body.empty()) {
-                                os << pad << "} else {\n";
-                                emit_stmts(st.else_body, indent + 1, inside_varying || cond_varies);
+                            if (res.stage == ShaderStage::Pixel && cond_varies &&
+                                (stmts_need_ps_quad_deriv(st.then_body) || stmts_need_ps_quad_deriv(st.else_body))) {
+                                const std::uint32_t qid = ++wqm_uid;
+                                os << pad << "{\n"
+                                   << pad << "    bool _lc_" << qid << " = (" << cexpr << ");\n"
+                                   << pad << "    bool _qt_" << qid << " = Rdna2_QuadAny(_lc_" << qid << ");\n"
+                                   << pad << "    bool _qe_" << qid << " = "
+                                   << (st.else_body.empty() ? "false" : ("Rdna2_QuadAny(!_lc_" + std::to_string(qid) + ")")) << ";\n"
+                                   << pad << "    uint _qelo_" << qid << " = exec_lo, _qehi_" << qid << " = exec_hi;\n"
+                                   << pad << "    if (_qt_" << qid << ") {\n"
+                                   << pad << "        if (!_lc_" << qid << ") { exec_lo = 0u; exec_hi = 0u; }\n";
+                                emit_stmts(st.then_body, indent + 2, true, true);
+                                os << pad << "        if (!_lc_" << qid << ") { exec_lo = _qelo_" << qid
+                                   << "; exec_hi = _qehi_" << qid << "; } else { _qelo_" << qid
+                                   << " = exec_lo; _qehi_" << qid << " = exec_hi; }\n"
+                                   << pad << "    }\n";
+                                if (!st.else_body.empty()) {
+                                    os << pad << "    if (_qe_" << qid << ") {\n"
+                                       << pad << "        if (_lc_" << qid << ") { exec_lo = 0u; exec_hi = 0u; }\n";
+                                    emit_stmts(st.else_body, indent + 2, true, true);
+                                    os << pad << "        if (_lc_" << qid << ") { exec_lo = _qelo_" << qid
+                                       << "; exec_hi = _qehi_" << qid << "; }\n"
+                                       << pad << "    }\n";
+                                }
+                                os << pad << "}\n";
+                            } else {
+                                os << pad << "if (" << cexpr << ") {\n";
+                                emit_stmts(st.then_body, indent + 1, inside_varying || cond_varies, inside_quad_wqm);
+                                if (!st.else_body.empty()) {
+                                    os << pad << "} else {\n";
+                                    emit_stmts(st.else_body, indent + 1, inside_varying || cond_varies, inside_quad_wqm);
+                                }
+                                os << pad << "}\n";
                             }
-                            os << pad << "}\n";
                             break;
                         }
                         case StructuredStmtKind::IfTargetEq: {
                             os << pad << "if (_tgt == " << st.target_pos << ") {\n";
-                            emit_stmts(st.then_body, indent + 1, inside_varying);
+                            emit_stmts(st.then_body, indent + 1, inside_varying, inside_quad_wqm);
                             os << pad << "}\n";
                             break;
                         }
@@ -2737,7 +3216,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                             if (ssa.uses_target_var) {
                                 os << pad << "    _tgt = " << st.target_pos << ";\n";
                             }
-                            emit_stmts(st.then_body, indent + 1, inside_varying);
+                            emit_stmts(st.then_body, indent + 1, true, inside_quad_wqm);
                             os << pad << "}\n";
                             break;
                         }
@@ -2745,7 +3224,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                 }
             };
 
-        emit_stmts(ssa.structured_ast, 1, false);
+        emit_stmts(ssa.structured_ast, 1, false, false);
     }
 
     if (res.stage != ShaderStage::Compute && !outputs.empty()) {
