@@ -170,6 +170,39 @@ int main() {
     ok &= AssertTrue(XMemTransferMemory(1u, 0x1000000u) == TRUE,
                      "XMemTransferMemory failed");
 
-    std::printf("[PASS] xsx_xmem_test_target completed all PKT-02 assertions\n");
+    // 10. PKT-10 regression: RAGE 5-step placeholder split + sub-aperture 0x20406000 re-typing
+    {
+        void* big_ap = XMemVirtualAlloc(nullptr, 4 * xsx::mem::kPageSize64K, 0x42000u, 7u, PAGE_NOACCESS);
+        ok &= AssertTrue(big_ap != nullptr, "RAGE 0x42000 master placeholder reserve failed");
+        auto* ap_b = static_cast<unsigned char*>(big_ap);
+        ok &= AssertTrue(VirtualFree(ap_b, 2 * xsx::mem::kPageSize64K, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == TRUE,
+                         "Win32 VirtualFree sub-placeholder split (0x8002) failed");
+        void* slice0 = XMemVirtualAlloc(ap_b, 2 * xsx::mem::kPageSize64K, 0x20406000u, 0x27u, 0x1004u);
+        void* slice1 = XMemVirtualAlloc(ap_b + 2 * xsx::mem::kPageSize64K, 2 * xsx::mem::kPageSize64K, 0x20406000u, 0x27u, 0x2004u);
+        ok &= AssertTrue(slice0 == ap_b && slice1 == ap_b + 2 * xsx::mem::kPageSize64K,
+                         "XMemVirtualAlloc 0x20406000 sub-placeholder re-typing failed");
+        std::uintptr_t sub_pfns[4]{};
+        std::uintptr_t req_cnt = 4;
+        ok &= AssertTrue(XMemAllocatePhysicalPages(0x280u, &req_cnt, sub_pfns) == TRUE && req_cnt == 4,
+                         "XMemAllocatePhysicalPages for sub-placeholders failed");
+        ok &= AssertTrue(XMemMapPhysicalPages(slice0, 2, &sub_pfns[0]) == slice0 &&
+                         XMemMapPhysicalPages(slice1, 2, &sub_pfns[2]) == slice1,
+                         "XMemMapPhysicalPages on split sub-placeholders failed");
+        ap_b[100] = 0x5Au;
+        ap_b[2 * xsx::mem::kPageSize64K + 100] = 0xA5u;
+        ok &= AssertTrue(ap_b[100] == 0x5Au && ap_b[2 * xsx::mem::kPageSize64K + 100] == 0xA5u,
+                         "Read/write check on mapped sub-placeholders failed");
+        void* unmap_ptrs[4] = {
+            ap_b + 0 * xsx::mem::kPageSize64K,
+            ap_b + 1 * xsx::mem::kPageSize64K,
+            ap_b + 2 * xsx::mem::kPageSize64K,
+            ap_b + 3 * xsx::mem::kPageSize64K,
+        };
+        ok &= AssertTrue(XMemMapPhysicalPagesScatter(unmap_ptrs, 4, nullptr) == TRUE, "Sub-placeholder unmap failed");
+        ok &= AssertTrue(VirtualFree(big_ap, 0, MEM_RELEASE) == TRUE, "VirtualFree big_ap failed after sub-placeholder unmap");
+        ok &= AssertTrue(XMemFreePhysicalPages(4, sub_pfns) == TRUE, "Sub-placeholder FreePhysicalPages failed");
+    }
+
+    std::printf("[PASS] xsx_xmem_test_target completed all PKT-02 + PKT-10 assertions\n");
     return ok ? 0 : 1;
 }

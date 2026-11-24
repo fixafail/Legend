@@ -381,6 +381,155 @@ int main() {
     Slot<ULONG(WINAPI*)(void*)>(direct_q, 0x10)(direct_q);
     Slot<ULONG(WINAPI*)(void*)>(rtv_heap, 0x10)(rtv_heap);
     diag->Release();
+
+    // 6. PKT-10 DXGI COM-Hierarchie (IDXGIDevice -> GetAdapter -> EnumOutputs -> +0xA8 GetDisplayModeListX),
+    // InfoQueue-Ablehnung & ID3D12StateObjectProperties
+    {
+        void* infoq = nullptr;
+        const GUID kIidInfoQueue = {0x0742A90Bu, 0xC387u, 0x483Fu, {0xB9u, 0x46u, 0x30u, 0xA7u, 0xE4u, 0xE6u, 0x14u, 0x58u}};
+        if (!Check(Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(dev, 0x00)(dev, kIidInfoQueue, &infoq) == E_NOINTERFACE && infoq == nullptr,
+                   "XboxDevice::Qi should reject ID3D12InfoQueue with E_NOINTERFACE")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        const GUID kIidDxgiDevice = {0x54EC77FAu, 0x1377u, 0x44E6u, {0x8Cu, 0x32u, 0x88u, 0xFDu, 0x5Fu, 0x44u, 0xC8u, 0x4Cu}};
+        void* dxgi_dev = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(dev, 0x00)(dev, kIidDxgiDevice, &dxgi_dev)) && dxgi_dev != nullptr,
+                   "XboxDevice::Qi(IDXGIDevice) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        void* dxgi_adap = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, void**)>(dxgi_dev, 0x38)(dxgi_dev, &dxgi_adap)) && dxgi_adap != nullptr,
+                   "IDXGIDevice::GetAdapter (+0x38) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        void* dxgi_out = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, UINT, void**)>(dxgi_adap, 0x38)(dxgi_adap, 0u, &dxgi_out)) && dxgi_out != nullptr,
+                   "IDXGIAdapter::EnumOutputs(0) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        void* dxgi_out1 = nullptr;
+        if (!Check(Slot<HRESULT(WINAPI*)(void*, UINT, void**)>(dxgi_adap, 0x38)(dxgi_adap, 1u, &dxgi_out1) == DXGI_ERROR_NOT_FOUND && dxgi_out1 == nullptr,
+                   "IDXGIAdapter::EnumOutputs(1) should return DXGI_ERROR_NOT_FOUND")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+
+        struct Mode32 { std::uint32_t w, h, num, den, fmt, scan, scale, flags; };
+        UINT mode_cnt = 0;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, UINT, UINT, UINT*, Mode32*)>(dxgi_out, 0xA8)(dxgi_out, 0u, 0u, &mode_cnt, nullptr)) && mode_cnt >= 3u,
+                   "IDXGIOutput::GetDisplayModeListX (+0xA8) count query failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        std::vector<Mode32> modes(mode_cnt);
+        Slot<HRESULT(WINAPI*)(void*, UINT, UINT, UINT*, Mode32*)>(dxgi_out, 0xA8)(dxgi_out, 0u, 0u, &mode_cnt, modes.data());
+        bool has_120hz = false;
+        for (UINT mi = 0; mi < mode_cnt; ++mi) {
+            if (modes[mi].num == 120u) has_120hz = true;
+        }
+        if (!Check(has_120hz, "GetDisplayModeListX missing 120 Hz refresh mode")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        Slot<ULONG(WINAPI*)(void*)>(dxgi_out, 0x10)(dxgi_out);
+        Slot<ULONG(WINAPI*)(void*)>(dxgi_adap, 0x10)(dxgi_adap);
+        Slot<ULONG(WINAPI*)(void*)>(dxgi_dev, 0x10)(dxgi_dev);
+
+        // StateObjectProperties Check (+0x328 CreateStateObject Fallback)
+        void* state_obj = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const void*, REFIID, void**)>(dev, 0x328)(
+                       dev, nullptr, __uuidof(ID3D12StateObject), &state_obj)) && state_obj != nullptr,
+                   "Dev5_CreateStateObject fallback failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        void* state_props = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(state_obj, 0x00)(
+                       state_obj, __uuidof(ID3D12StateObjectProperties), &state_props)) && state_props != nullptr,
+                   "Qi(ID3D12StateObjectProperties) failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        const void* sid = Slot<const void*(WINAPI*)(void*, LPCWSTR)>(state_props, 0x18)(state_props, L"RayGen");
+        if (!Check(sid != nullptr, "ID3D12StateObjectProperties::GetShaderIdentifier returned null")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        Slot<ULONG(WINAPI*)(void*)>(state_props, 0x10)(state_props);
+        Slot<ULONG(WINAPI*)(void*)>(state_obj, 0x10)(state_obj);
+
+        // Oversized > 1M ShaderVisible CBV_SRV_UAV heap + Placed CPU Descriptor Heap (+0x10/+0x18) Check
+        const UINT cbv_incr = Slot<UINT(WINAPI*)(void*, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0x78)(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        struct alignas(8) XboxPlacedHeapDesc {
+            D3D12_DESCRIPTOR_HEAP_DESC base;
+            void* placed_cpu_ptr;
+            std::uint64_t placed_size;
+        };
+        const std::size_t backing_bytes = 64u * cbv_incr;
+        void* backing_mem = VirtualAlloc(nullptr, backing_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        XboxPlacedHeapDesc pdesc{};
+        pdesc.base.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        pdesc.base.NumDescriptors = 64u;
+        pdesc.base.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        pdesc.base.NodeMask = 1u;
+        pdesc.placed_cpu_ptr = backing_mem;
+        pdesc.placed_size = backing_bytes;
+
+        void* placed_heap = nullptr;
+        if (!Check(backing_mem != nullptr && SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+                       dev, &pdesc.base, xsx::d3d::kIidID3D12DescriptorHeap, &placed_heap)) && placed_heap != nullptr,
+                   "Placed XboxDescriptorHeap creation failed")) {
+            if (backing_mem) VirtualFree(backing_mem, 0, MEM_RELEASE);
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        const std::uint64_t p_cpu = Slot<std::uint64_t(WINAPI*)(void*)>(placed_heap, 0x48)(placed_heap);
+        if (!Check(p_cpu == reinterpret_cast<std::uint64_t>(backing_mem), "Placed XboxDescriptorHeap::GetCPUStart != placed_cpu_ptr")) {
+            VirtualFree(backing_mem, 0, MEM_RELEASE);
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        Slot<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, std::uint64_t)>(dev, 0x88)(dev, nullptr, p_cpu);
+        Slot<ULONG(WINAPI*)(void*)>(placed_heap, 0x10)(placed_heap);
+        VirtualFree(backing_mem, 0, MEM_RELEASE);
+
+        D3D12_DESCRIPTOR_HEAP_DESC big_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1245184u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 1u};
+        void* big_heap = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+                       dev, &big_desc, xsx::d3d::kIidID3D12DescriptorHeap, &big_heap)) && big_heap != nullptr,
+                   "Oversized 1.24M ShaderVisible CBV_SRV_UAV DescriptorHeap clamping failed")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        Slot<ULONG(WINAPI*)(void*)>(big_heap, 0x10)(big_heap);
+
+        // Xbox-only Texturformat (> 115) + GetResourceAllocInfo (+0xC8, sret): darf weder 0 noch UINT64_MAX liefern
+        D3D12_RESOURCE_DESC xfmt_desc{};
+        xfmt_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        xfmt_desc.Width = 3840u;
+        xfmt_desc.Height = 2160u;
+        xfmt_desc.DepthOrArraySize = 1u;
+        xfmt_desc.MipLevels = 1u;
+        xfmt_desc.Format = static_cast<DXGI_FORMAT>(0x8Au);
+        xfmt_desc.SampleDesc.Count = 1u;
+        xfmt_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(0x300001u);
+        D3D12_RESOURCE_ALLOCATION_INFO xinfo{};
+        Slot<D3D12_RESOURCE_ALLOCATION_INFO*(WINAPI*)(D3D12_RESOURCE_ALLOCATION_INFO*, void*, UINT, UINT, const D3D12_RESOURCE_DESC*)>(dev, 0xC8)(
+            &xinfo, dev, 0u, 1u, &xfmt_desc);
+        if (!Check(xinfo.SizeInBytes >= 3840ULL * 2160ULL * 4ULL && xinfo.SizeInBytes != UINT64_MAX &&
+                       (xinfo.SizeInBytes % 65536ULL) == 0ULL && xinfo.Alignment >= 65536ULL,
+                   "GetResourceAllocInfo for Xbox-only 4K format returned invalid size")) {
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        std::printf("[PASS] PKT-10 DXGI (+0xA8 120Hz), InfoQueue rejection, StateObjectProperties & Placed/Clamped DescHeap passed\n");
+    }
+
     Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);
     DestroyWindow(hwnd);
     return 0;

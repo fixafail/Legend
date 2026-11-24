@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace xsx::loader {
@@ -380,6 +381,9 @@ int RunControlled(const std::filesystem::path& exe_path,
     bool timed_out = false;
     int exit_code = 1;
     std::vector<LoadedModuleInfo> mods;
+    constexpr std::size_t kMaxSoftAssertSkips = 4096u;
+    std::size_t soft_assert_skips = 0u;
+    std::unordered_map<std::uintptr_t, std::uint32_t> soft_assert_hits;
 
     while (running) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -497,6 +501,38 @@ int RunControlled(const std::filesystem::path& exe_path,
                 }
 
                 const auto addr = reinterpret_cast<std::uintptr_t>(ex.ExceptionRecord.ExceptionAddress);
+
+                // RAGE-Soft-Asserts: einzelnes int 3 (0xCC) im Spielmodul, dem kein weiteres
+                // 0xCC folgt (kein Padding), wird geloggt und uebersprungen (DEC-035).
+                if (code == EXCEPTION_BREAKPOINT && ex.dwFirstChance != 0 && !mods.empty() &&
+                    addr >= mods.front().base && addr < mods.front().base + mods.front().size &&
+                    soft_assert_skips < kMaxSoftAssertSkips) {
+                    unsigned char op[2]{};
+                    SIZE_T got = 0;
+                    if (ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, 2, &got) &&
+                        got == 2 && op[0] == 0xCC && op[1] != 0xCC) {
+                        HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, ev.dwThreadId);
+                        if (th) {
+                            CONTEXT ctx{};
+                            ctx.ContextFlags = CONTEXT_CONTROL;
+                            if (GetThreadContext(th, &ctx)) {
+                                ctx.Rip = static_cast<DWORD64>(addr + 1u);
+                                if (SetThreadContext(th, &ctx)) {
+                                    ++soft_assert_skips;
+                                    if (++soft_assert_hits[addr] == 1u) {
+                                        XSX_LOG_WARN("LIVE", "Skipped RAGE soft assert (int 3) at " +
+                                                                 FormatRemoteAddress(mods, addr));
+                                    }
+                                    cont_status = DBG_CONTINUE;
+                                    CloseHandle(th);
+                                    break;
+                                }
+                            }
+                            CloseHandle(th);
+                        }
+                    }
+                }
+
                 DumpThreadDiagnostics(pi.hProcess, ev.dwThreadId, addr, code, ex.dwFirstChance, mods);
                 cont_status = DBG_EXCEPTION_NOT_HANDLED;
                 break;

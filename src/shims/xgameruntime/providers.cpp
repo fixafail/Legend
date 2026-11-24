@@ -240,6 +240,10 @@ void WINAPI VtTqSetProcessQueue(void* /*self*/, XTaskQueueHandle q) {
     TaskQueueEngine::Instance().SetCurrentProcessTaskQueue(q);
 }
 
+HRESULT WINAPI VtTqEnsureInitialized(void* /*self*/) {
+    return S_OK;
+}
+
 const void* const* GetAsyncTaskQueueVtable() {
     static const void* vt[96]{};
     static bool built = false;
@@ -272,6 +276,7 @@ const void* const* GetAsyncTaskQueueVtable() {
         vt[24] = reinterpret_cast<const void*>(&VtTqUnregMonitor);      // +0xC0
         vt[25] = reinterpret_cast<const void*>(&VtTqGetProcessQueue);   // +0xC8
         vt[26] = reinterpret_cast<const void*>(&VtTqSetProcessQueue);   // +0xD0
+        vt[29] = reinterpret_cast<const void*>(&VtTqEnsureInitialized); // +0xE8 (0x1455DE023)
         built = true;
     }
     return vt;
@@ -756,6 +761,7 @@ const void* const* GetXPackageVtable() {
         vt[26] = reinterpret_cast<const void*>(&VtPkgCloseMountHandle);   // +0xD0
         vt[37] = reinterpret_cast<const void*>(&VtPkgMountWithUiAsync);   // +0x128
         vt[38] = reinterpret_cast<const void*>(&VtPkgMountWithUiResult);  // +0x130
+        vt[39] = reinterpret_cast<const void*>(&VtPkgEnumerate);          // +0x138 (0x1455E06EE)
         built = true;
     }
     return vt;
@@ -927,6 +933,28 @@ const void* const* GetXNetworkingVtable() {
     return vt;
 }
 
+std::uint32_t WINAPI VtDisplayTryEnableHdrMode(void* /*self*/,
+                                              std::uint32_t /*preference*/,
+                                              void* hdr_mode_info_out) {
+    if (hdr_mode_info_out) {
+        std::memset(hdr_mode_info_out, 0, 24u);
+    }
+    return 1u; // XDisplayHdrModeResult::Disabled (SDR)
+}
+
+const void* const* GetXDisplayVtable() {
+    static const void* vt[96]{};
+    static bool built = false;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (!built) {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[4] = reinterpret_cast<const void*>(&VtDisplayTryEnableHdrMode); // +0x20 (0x1455DCE4D)
+        built = true;
+    }
+    return vt;
+}
+
 std::uint32_t WINAPI VtEnvGetDeviceType(void* /*self*/) {
     return SandboxGetDeviceType();
 }
@@ -1048,7 +1076,10 @@ HRESULT QuerySandboxApiImpl(const GUID* provider_guid, REFIID /*iid*/, void** pp
     else if (GuidEqual(provider_guid, kGuidXGameApp))       known_name = "XGameApplication";
     else if (GuidEqual(provider_guid, kGuidXAppCapture1))   known_name = "XAppCapture";
     else if (GuidEqual(provider_guid, kGuidXAppCapture2))   known_name = "XAppCaptureEx";
-    else if (GuidEqual(provider_guid, kGuidXDisplay))       known_name = "XDisplay";
+    else if (GuidEqual(provider_guid, kGuidXDisplay)) {
+        *ppv = MakeObject(GetXDisplayVtable(), "XDisplay");
+        return S_OK;
+    }
     else if (GuidEqual(provider_guid, kGuidXGameEvent))     known_name = "XGameEvent";
     else if (GuidEqual(provider_guid, kGuidXGameStream))    known_name = "XGameStreaming";
     else if (GuidEqual(provider_guid, kGuidXGameInvite))    known_name = "XGameInvite";

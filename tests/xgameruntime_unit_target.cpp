@@ -196,12 +196,31 @@ int main() {
         CloseHandle(ev);
     }
 
+    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(tq_obj, 0xE8)(tq_obj)), "XAsyncTaskQueue+0xE8 failed")) return 1;
     Slot<void(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle)>(tq_obj, 0x88)(tq_obj, manual_q);
     Slot<ULONG(WINAPI*)(void*)>(tq_obj, 0x10)(tq_obj);
-    std::printf("[PASS] XTaskQueue Manual, RegisterWaiter & XAsyncRun passed\n");
+    std::printf("[PASS] XTaskQueue Manual, RegisterWaiter, +0xE8 & XAsyncRun passed\n");
 
-    // 4. XSystem / XAnalytics / XGameTitle checks
+    // 4. XSystem / XAnalytics / XGameTitle / XPackage+0x138 / XDisplay+0x20 checks
     {
+        void* pkg_obj = nullptr;
+        pQuery(&kAllProviders[4], kAllProviders[4], &pkg_obj);
+        int pkg_hits = 0;
+        const HRESULT phr = Slot<HRESULT(WINAPI*)(void*, std::uint32_t, std::uint32_t, void*, bool(CALLBACK*)(void*, const void*))>(
+            pkg_obj, 0x138)(pkg_obj, 0u, 0u, &pkg_hits, [](void* ctx, const void* det) -> bool {
+            if (ctx && det) ++(*static_cast<int*>(ctx));
+            return true;
+        });
+        Slot<ULONG(WINAPI*)(void*)>(pkg_obj, 0x10)(pkg_obj);
+        if (!Check(SUCCEEDED(phr) && pkg_hits == 1, "XPackage+0x138 enumerate failed")) return 1;
+
+        void* disp_obj = nullptr;
+        pQuery(&kAllProviders[16], kAllProviders[16], &disp_obj);
+        std::uint8_t hdr_info[24]{};
+        std::memset(hdr_info, 0xAA, sizeof(hdr_info));
+        const std::uint32_t hdr_rc = Slot<std::uint32_t(WINAPI*)(void*, std::uint32_t, void*)>(disp_obj, 0x20)(disp_obj, 0u, hdr_info);
+        Slot<ULONG(WINAPI*)(void*)>(disp_obj, 0x10)(disp_obj);
+        if (!Check(hdr_rc == 1u && hdr_info[0] == 0u, "XDisplay+0x20 TryEnableHdrMode failed")) return 1;
         void* sys_obj = nullptr;
         pQuery(&kAllProviders[5], kAllProviders[5], &sys_obj);
         char cid[64]{};

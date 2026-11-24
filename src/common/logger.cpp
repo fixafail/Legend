@@ -53,7 +53,21 @@ void EnsureFileOpened(LoggerState& st) {
         if (env_n > 0u && env_n < std::size(env_buf)) {
             target = std::filesystem::path(std::wstring(env_buf, env_n));
         } else {
-            target = std::filesystem::current_path() / L"logs" / L"xsx_runtime.log";
+            const DWORD sb_n = GetEnvironmentVariableW(L"XSX_SANDBOX_DIR", env_buf, static_cast<DWORD>(std::size(env_buf)));
+            if (sb_n > 0u && sb_n < std::size(env_buf)) {
+                target = std::filesystem::path(std::wstring(env_buf, sb_n)) / L"logs" / L"xsx_runtime.log";
+            } else {
+                HMODULE self_mod = nullptr;
+                wchar_t mod_buf[MAX_PATH]{};
+                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       reinterpret_cast<LPCWSTR>(&EnsureFileOpened), &self_mod) &&
+                    GetModuleFileNameW(self_mod, mod_buf, MAX_PATH) > 0u) {
+                    target = std::filesystem::path(mod_buf).parent_path() / L"logs" / L"xsx_runtime.log";
+                } else {
+                    target = std::filesystem::current_path() / L"logs" / L"xsx_runtime.log";
+                }
+            }
         }
     }
 

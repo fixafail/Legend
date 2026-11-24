@@ -157,14 +157,50 @@ void* UnifiedMemoryManager::VirtualAllocExXbox(void* address,
 
     std::lock_guard lock(mutex_);
 
-    // Reserve-only aperture for subsequent XMemMapPhysicalPages / Scatter mapping.
+    // Reserve-only aperture or Xbox sub-placeholder re-typing (0x20406000 without MEM_COMMIT)
     if (is_reserve && !is_commit) {
+        constexpr std::uint32_t kMemReplacePlaceholder = 0x4000u;
+        if (address != nullptr) {
+            const auto req_start = reinterpret_cast<std::uintptr_t>(address);
+            const auto req_end = req_start + aligned_size;
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(address, &mbi, sizeof(mbi)) != 0 &&
+                (mbi.State == MEM_RESERVE || (alloc_type & kMemReplacePlaceholder) != 0u)) {
+                const auto mbi_start = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+                const auto mbi_end = mbi_start + mbi.RegionSize;
+                if (mbi.State == MEM_RESERVE && mbi_start == req_start && mbi.RegionSize > aligned_size) {
+                    (void)VirtualFree(address, aligned_size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                } else if (mbi.State == MEM_RESERVE && mbi_start < req_start && req_end <= mbi_end) {
+                    (void)VirtualFree(address, aligned_size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                }
+                // Synchronize free_placeholders_ with the [req_start, req_end) sub-interval
+                auto it = free_placeholders_.upper_bound(req_start);
+                if (it != free_placeholders_.begin()) {
+                    --it;
+                    const std::uintptr_t iv_start = it->first;
+                    const std::uintptr_t iv_end = iv_start + it->second;
+                    if (req_start >= iv_start && req_end <= iv_end) {
+                        free_placeholders_.erase(it);
+                        if (req_start > iv_start) {
+                            free_placeholders_[iv_start] = req_start - iv_start;
+                        }
+                        free_placeholders_[req_start] = aligned_size;
+                        if (req_end < iv_end) {
+                            free_placeholders_[req_end] = iv_end - req_end;
+                        }
+                    }
+                } else {
+                    free_placeholders_[req_start] = aligned_size;
+                }
+                return address;
+            }
+        }
         void* base = ReservePlaceholderApertureLocked(address, aligned_size, align);
         if (!base) {
-            char msg[160]{};
+            char msg[220]{};
             std::snprintf(msg, sizeof(msg),
-                          "ReservePlaceholderAperture failed size=0x%zX err=%lu",
-                          aligned_size, GetLastError());
+                          "ReservePlaceholderAperture failed addr=%p size=0x%zX type=0x%X attr=0x%X prot=0x%X err=%lu",
+                          address, aligned_size, alloc_type, mem_attributes, protect, GetLastError());
             XSX_LOG_ERROR("xmem.dll", msg);
         }
         return base;
@@ -302,7 +338,15 @@ bool UnifiedMemoryManager::EnsureStandalone64KPlaceholderLocked(std::uintptr_t s
         return true; // Already an exact 64-KiB standalone placeholder
     }
 
-    if (!VirtualFree(reinterpret_cast<PVOID>(slot_va), kPageSize64K,
+    MEMORY_BASIC_INFORMATION mbi{};
+    const bool already_standalone =
+        (VirtualQuery(reinterpret_cast<LPCVOID>(slot_va), &mbi, sizeof(mbi)) != 0) &&
+        (mbi.State == MEM_RESERVE) &&
+        (reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) == slot_va) &&
+        (mbi.RegionSize == kPageSize64K);
+
+    if (!already_standalone &&
+        !VirtualFree(reinterpret_cast<PVOID>(slot_va), kPageSize64K,
                      MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
         char msg[160]{};
         std::snprintf(msg, sizeof(msg),
