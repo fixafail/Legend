@@ -72,7 +72,7 @@ bool GetOrBuildRectListGsDxil(const std::vector<xsx::shader::SignatureElement>& 
     for (const auto& e : outs) {
         key_os << "|" << ResolveVsOutSemantic(e) << ":" << e.semantic_index
                << ":" << e.component_type << ":" << static_cast<unsigned>(e.mask)
-               << ":" << e.register_index << ":" << static_cast<unsigned>(e.interp_mode);
+               << ":" << e.register_index << ":" << static_cast<unsigned>(e.interp_mode) << ":" << e.packed_half_varying;
     }
     const std::string cache_key = key_os.str();
     {
@@ -98,7 +98,7 @@ bool GetOrBuildRectListGsDxil(const std::vector<xsx::shader::SignatureElement>& 
 
     const auto interp_qual_str = [](const xsx::shader::SignatureElement& el, bool is_sv_pos, bool force_flat) -> const char* {
         if (is_sv_pos) return "";
-        if (el.component_type != 3u || el.interp_mode == 1u || force_flat) return "nointerpolation ";
+        if (el.packed_half_varying || el.NativeType() != 3u || el.interp_mode == 1u || force_flat) return "nointerpolation ";
         if (el.interp_mode == 3u) return "centroid ";
         if (el.interp_mode == 4u) return "noperspective ";
         if (el.interp_mode == 5u) return "noperspective centroid ";
@@ -115,7 +115,7 @@ bool GetOrBuildRectListGsDxil(const std::vector<xsx::shader::SignatureElement>& 
         const std::string up = UpperAscii(sem);
         const bool is_sv_pos = (up == "SV_POSITION");
         hlsl << "    " << interp_qual_str(outs[i], is_sv_pos, false)
-             << HlslVecType(outs[i].component_type, outs[i].mask) << " f" << i << " : " << sem;
+             << HlslVecType(outs[i].NativeType(), outs[i].NativeMask()) << " f" << i << " : " << sem;
         if (!is_sv_pos && up != "SV_DEPTH" && up != "SV_RENDERTARGETARRAYINDEX" &&
             up != "SV_VIEWPORTARRAYINDEX" && up != "SV_PRIMITIVEID") {
             hlsl << outs[i].semantic_index;
@@ -133,9 +133,9 @@ bool GetOrBuildRectListGsDxil(const std::vector<xsx::shader::SignatureElement>& 
         const bool ps_flat = !is_sv_pos && outs[i].register_index < 32u &&
                              ((ps_flat_reg_mask & (1u << outs[i].register_index)) != 0u);
         const bool flat = !is_sv_pos && (outs[i].component_type != 3u || outs[i].interp_mode == 1u || ps_flat);
-        is_flat_field[i] = flat;
+        is_flat_field[i] = flat && !outs[i].packed_half_varying;
         hlsl << "    " << interp_qual_str(outs[i], is_sv_pos, ps_flat)
-             << HlslVecType(outs[i].component_type, outs[i].mask) << " f" << i << " : " << sem;
+             << HlslVecType(outs[i].NativeType(), outs[i].NativeMask()) << " f" << i << " : " << sem;
         if (!is_sv_pos && up != "SV_DEPTH" && up != "SV_RENDERTARGETARRAYINDEX" &&
             up != "SV_VIEWPORTARRAYINDEX" && up != "SV_PRIMITIVEID") {
             hlsl << outs[i].semantic_index;
@@ -158,7 +158,14 @@ bool GetOrBuildRectListGsDxil(const std::vector<xsx::shader::SignatureElement>& 
     hlsl << "GSOut MakeFourthCorner(GSIn va, GSIn vb, GSIn vk, GSIn v0) {\n";
     hlsl << "    GSOut r;\n";
     for (std::size_t i = 0; i < outs.size(); ++i) {
-        if (is_flat_field[i]) {
+        if (outs[i].packed_half_varying) {
+            const auto field = ".f" + std::to_string(i);
+            auto corner = [&](const char* select) {
+                return "f32tof16(f16tof32(asuint(va" + field + ")" + select + ") + f16tof32(asuint(vb" + field + ")" + select +
+                       ") - f16tof32(asuint(vk" + field + ")" + select + "))";
+            };
+            hlsl << "    r" << field << " = asfloat(" << corner(" & 65535u") << " | (" << corner(" >> 16") << " << 16));\n";
+        } else if (is_flat_field[i]) {
             hlsl << "    r.f" << i << " = v0.f" << i << ";\n";
         } else {
             hlsl << "    r.f" << i << " = va.f" << i << " + vb.f" << i << " - vk.f" << i << ";\n";

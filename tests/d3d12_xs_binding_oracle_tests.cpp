@@ -1,18 +1,25 @@
 #include "d3d12_xs_binding_oracle_tests.h"
 
+#include "shader/dxc_compiler.h"
 #include "shader/dxbc_container.h"
+#include "shader/hlsl_emitter.h"
 #include "shader/scarlett_root_abi.h"
 #include "shader/shader_recompiler.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
 #include <windows.h>
+#include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <functional>
 #include <vector>
 
 extern "C" {
@@ -387,13 +394,497 @@ bool WaitQueueIdle(void* q, void* dev) {
         return false;
     }
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    Vtbl<HRESULT(WINAPI*)(void*, void*, UINT64)>(q, 0x80)(q, fence, 1ULL); // Xbox Queue::Signal = +0x80
-    if (Vtbl<UINT64(WINAPI*)(void*)>(fence, 0x40)(fence) < 1ULL) {
-        Vtbl<HRESULT(WINAPI*)(void*, UINT64, HANDLE)>(fence, 0x48)(fence, 1ULL, ev);
-        WaitForSingleObject(ev, 5000u);
+    bool complete = ev && SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, void*, UINT64)>(q, 0x80)(q, fence, 1ULL));
+    const auto value = Vtbl<UINT64(WINAPI*)(void*)>(fence, 0x40)(fence);
+    complete = complete && value != UINT64_MAX;
+    if (complete && value < 1ULL) {
+        complete = SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT64, HANDLE)>(fence, 0x48)(fence, 1ULL, ev)) &&
+                   WaitForSingleObject(ev, 5000u) == WAIT_OBJECT_0;
     }
     if (ev) CloseHandle(ev);
     Vtbl<ULONG(WINAPI*)(void*)>(fence, 0x10)(fence);
+    return complete;
+}
+
+struct PlacedBufferFixture {
+    void* device;
+    void* queue;
+    void* list;
+    void* allocator;
+    void* heap;
+    ID3D12RootSignature* root;
+    void* upload;
+    void* output;
+    void* readback;
+    UINT64 table;
+    UINT increment;
+};
+
+bool TestRawUavLoadClass() {
+    // Load the same portable table in a CS and PS. S16 merges two different
+    // descriptor classes. S20 indexes the same table dynamically.
+    const std::vector<std::uint32_t> isa{
+        EncSmem0(2, 0, 8), EncSmem1(125, 0),
+        EncSmem0(2, 4, 8), EncSmem1(125, 32),
+        EncMubuf0(12, false, false, 8), EncMubuf1(0, 1, 0),
+        EncMubuf0(12, false, false, 8), EncMubuf1(0, 2, 1),
+        EncSmem0(8, 24, 4), EncSmem1(125, 8),
+        EncSopp(4, 2), EncSop1(3, 16, 4), EncSopp(2, 1), EncSop1(3, 16, 0),
+        EncMubuf0(12, false, false, 8), EncMubuf1(0, 3, 4),
+        EncSmem0(2, 20, 8), EncSmem1(18, 0),
+        EncMubuf0(12, false, false, 8), EncMubuf1(0, 4, 5),
+        EncSopp(1, 0)
+    };
+    for (const auto stage : {ShaderStage::Compute, ShaderStage::Pixel}) {
+        const auto blob = BuildFssmDxbc(stage, stage == ShaderStage::Compute ? 11 : 5, (10u << 16) | 0x20u,
+            {}, {}, {{4, 1, 0, 11}, {7, 1, 1, 11}},
+            {{0x300, 0, 0, 4, 0, 8, 4}, {0x303, 8, 1, 4, 0, 8, 4}},
+            {{3, 0, 1, 0, 0x0008}, {3, 8, 1, 1, 0x0008}}, isa, 1);
+        ParsedShaderContainer container{};
+        if (!ParseShaderContainer(blob.data(), blob.size(), stage, container)) return false;
+        const auto code = DecodeRdna2Program(container.rdna2_words, container.is_wave32);
+        const auto result = EmitHlslFromSsa(container, BuildSsaProgram(stage, code), 6);
+        const auto& source = result.source;
+        const auto has = [&](const char* declaration) { return source.find(declaration) != std::string::npos; };
+        if (result.dropped_instructions ||
+            !has("{ RWByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s4)]") ||
+            !has("{ RWByteAddressBuffer _sbuf = ResourceDescriptorHeap[NonUniformResourceIndex(s4)]") ||
+            !has("{ ByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s0)]") ||
+            !has("{ ByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s16)]") ||
+            !has("{ ByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s20)]")) {
+            std::fprintf(stderr, "[FAIL] RAW UAV handle class and unresolved descriptor paths (stage %u)\n", UINT(stage));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TestPlacedBufferAddresses(PlacedBufferFixture f) {
+    const auto guest_heap = f.heap;
+    const auto guest_table = f.table;
+    constexpr UINT stride = 512, count = 384;
+    constexpr UINT probe_offset = (count - 1) * stride + 28;
+    const std::vector<std::uint32_t> isa{
+        EncSmem0(2, 0, 8), EncSmem1(125, 0),      // null soffset, table slot 0, structured input
+        EncSmem0(2, 4, 8), EncSmem1(125, 32),     // null soffset, table slot 1, raw output
+        EncVop1(1, 0, 255), probe_offset,
+        EncMubuf0(12, true, false), EncMubuf1(0, 1, 0),
+        EncMubuf0(28, false, false), EncMubuf1(0, 1, 1),
+        EncMubuf0(12, false, false, 16), EncMubuf1(0, 2, 1), // V# and scalar reads through the RAW UAV.
+        EncSmem0(8, 12, 4), EncSmem1(125, 16),
+        EncVop1(1, 3, 12),
+        EncMubuf0(28, false, false, 20), EncMubuf1(0, 2, 1),
+        EncMubuf0(28, false, false, 24), EncMubuf1(0, 3, 1),
+        EncSopp(1, 0)
+    };
+    const auto shader = BuildFssmDxbc(ShaderStage::Compute, 11, (10u << 16) | 0x20u, {}, {},
+        {{5, 1, 0, 12}, {7, 1, 1, 11}}, {{0x300, 0, 0, stride, 0, 8, 4}, {0x303, 8, 1, 4, 0, 8, 4}},
+        {{3, 0, 1, 0, 0x0008}, {3, 8, 1, 1, 0x0008}}, isa, 1);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc{};
+    pipeline_desc.pRootSignature = f.root;
+    pipeline_desc.CS = {shader.data(), shader.size()};
+    Microsoft::WRL::ComPtr<IUnknown> pipeline;
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(f.device, 0x58)(
+            f.device, &pipeline_desc, xsx::d3d::kIidID3D12PipelineState,
+            reinterpret_cast<void**>(pipeline.GetAddressOf()))) || !pipeline) return false;
+
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = UINT64(count + 2) * stride;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    Microsoft::WRL::ComPtr<IUnknown> gpu_buffer;
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+            D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(f.device, 0xD8)(
+            f.device, &heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            xsx::d3d::kIidID3D12Resource, reinterpret_cast<void**>(gpu_buffer.GetAddressOf()))) || !gpu_buffer) return false;
+    const UINT64 gpu = Vtbl<UINT64(WINAPI*)(void*)>(gpu_buffer.Get(), 0x58)(gpu_buffer.Get());
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC output{};
+    output.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    output.Format = DXGI_FORMAT_R32_TYPELESS;
+    output.Buffer.NumElements = 8;
+    output.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(f.device, 0x98)(
+        f.device, f.output, nullptr, &output, f.table + f.increment);
+    struct { D3D12_SHADER_RESOURCE_VIEW_DESC view{}; UINT64 address = 0; } placed;
+    placed.view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    placed.view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    placed.view.Buffer.FirstElement = 1;
+    placed.view.Buffer.NumElements = count;
+    placed.view.Buffer.StructureByteStride = stride;
+    alignas(16) std::uint8_t token[32]{};
+    auto set_view = [&](UINT64 address) {
+        placed.address = address;
+        Vtbl<void(WINAPI*)(void*, const D3D12_RESOURCE_DESC*, const void*, UINT64)>(f.device, 0x230)(
+            f.device, &buffer, &placed, reinterpret_cast<UINT64>(token));
+        std::memcpy(reinterpret_cast<void*>(f.table), token, sizeof(token));
+    };
+    auto reset = [&](void* pso) {
+        return SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(f.list, 0x458)(f.list, f.allocator, pso, 0));
+    };
+    const auto copy = Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(f.list, 0x78);
+    auto close = [&]() { return SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*)>(f.list, 0x48)(f.list)); };
+    auto submit = [&]() {
+        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(f.queue, 0x50)(f.queue, 1, &f.list);
+        return WaitQueueIdle(f.queue, f.device);
+    };
+    auto gpu_write = [&](UINT alias_offset, UINT upload_offset) {
+        if (!reset(nullptr)) return false;
+        copy(f.list, gpu_buffer.Get(), stride + probe_offset + alias_offset, f.upload, upload_offset, sizeof(UINT));
+        copy(f.list, f.output, 16, f.upload, 8, sizeof(UINT));
+        return close() && submit();
+    };
+    auto record = [&](bool verify_uav_reads = false) {
+        if (!reset(pipeline.Get())) return false;
+        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(f.list, 0x100)(f.list, 1, &f.heap);
+        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(f.list, 0x108)(f.list, f.root);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(f.list, 0x118)(f.list, 0, f.table);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(f.list, 0x70)(f.list, 1, 1, 1);
+        copy(f.list, f.readback, 0, f.output, 0, sizeof(UINT));
+        if (verify_uav_reads) copy(f.list, f.readback, sizeof(UINT), f.output, 20, 2 * sizeof(UINT));
+        return close();
+    };
+    auto read_output = [&](const char* label, UINT expected) {
+        UINT* mapped = nullptr;
+        const D3D12_RANGE range{0, sizeof(UINT)};
+        if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(f.readback, 0x40)(
+                f.readback, 0, &range, reinterpret_cast<void**>(&mapped))) || !mapped) return false;
+        const UINT result = *mapped;
+        const D3D12_RANGE no_write{};
+        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(f.readback, 0x48)(f.readback, 0, &no_write);
+        if (result != expected) std::fprintf(stderr, "[FAIL] Placed buffer %s GPU=%08x expected=%08x\n", label, result, expected);
+        return result == expected;
+    };
+    auto check = [&](const char* label, UINT expected) { return submit() && read_output(label, expected); };
+    if (!gpu_write(0, 8)) return false;
+    set_view(gpu);
+    if (!record(true) || !check("aligned native control", 42)) return false;
+    UINT* result{};
+    const D3D12_RANGE reads{sizeof(UINT), 3 * sizeof(UINT)}, no_writes{};
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(f.readback, 0x40)(
+            f.readback, 0, &reads, reinterpret_cast<void**>(&result))) || !result) return false;
+    const bool uav_reads = result[1] == 42 && result[2] == 42;
+    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(f.readback, 0x48)(f.readback, 0, &no_writes);
+    if (!uav_reads || !gpu_write(8, 8)) return false;
+    set_view(gpu + 8);
+    if (!record() || !check("native alias", 42) || !gpu_write(8, 0) ||
+        !record() || !check("same alias after GPU write", 99)) return false;
+
+    auto free_memory = [](UINT* ptr) { VirtualFree(ptr, 0, MEM_RELEASE); };
+    std::unique_ptr<UINT, decltype(free_memory)> cpu(
+        static_cast<UINT*>(VirtualAlloc(nullptr, buffer.Width, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)), free_memory);
+    if (!cpu) return false;
+    auto& word = cpu.get()[(8 + stride + probe_offset) / sizeof(UINT)];
+    word = 0xabcde123;
+    set_view(reinterpret_cast<UINT64>(cpu.get()) + 8);
+    if (!record() || !check("unregistered CPU", word) || !record()) return false;
+    word = 0xd9424310;
+    if (!check("same CPU source changed after Close", word) || !record()) return false;
+    // Protect an interior page. A partial copy must never publish stale or partially read bytes.
+    SYSTEM_INFO sys{};
+    GetSystemInfo(&sys);
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<std::uint8_t*>(cpu.get()) + sys.dwPageSize,
+                        sys.dwPageSize, PAGE_NOACCESS, &old) || !check("revoked CPU page", 0)) return false;
+    if (!record() || !check("partially readable CPU range", 0)) return false;
+    set_view(0);
+    if (!record() || !check("explicit placed null", 0)) return false;
+    Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, UINT64)>(f.device, 0x90)(
+        f.device, nullptr, &placed.view, f.table);
+    if (!record() || !check("explicit resource null", 0)) return false;
+    if (!VirtualProtect(reinterpret_cast<std::uint8_t*>(cpu.get()) + sys.dwPageSize,
+                        sys.dwPageSize, old, &old)) return false;
+    if (!record()) return false;
+    word = 0xcafebabe;
+    set_view(reinterpret_cast<UINT64>(cpu.get()) + 8);
+    if (!check("descriptor changed after Close", word)) return false;
+    word = 0xbad0face;
+    if (!check("replayed list with updated CPU source", word)) return false;
+    std::memset(reinterpret_cast<void*>(f.table), 0, sizeof(token));
+    if (!check("replayed list with erased CPU descriptor", 0)) return false;
+
+    // Two dispatches share one heap. The second root signature reaches a high
+    // slot in an unbounded table. Both CPU sources must be sampled anew at submit.
+    {
+        constexpr UINT high_slot = 70;
+        D3D12_DESCRIPTOR_RANGE1 range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1,
+                                      D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 0};
+        D3D12_ROOT_PARAMETER1 param{};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        param.DescriptorTable = {1, &range};
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC root_desc{};
+        root_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        root_desc.Desc_1_1 = {1, &param};
+        Microsoft::WRL::ComPtr<ID3DBlob> root_bytes;
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> high_root;
+        if (FAILED(D3D12SerializeVersionedRootSignature(&root_desc, &root_bytes, nullptr)) ||
+            FAILED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(f.device, 0x80)(
+                f.device, 0, root_bytes->GetBufferPointer(), root_bytes->GetBufferSize(), IID_PPV_ARGS(&high_root)))) return false;
+        auto high_isa = isa;
+        high_isa[1] = EncSmem1(125, high_slot * 32);
+        high_isa[8] = EncMubuf0(28, false, false, sizeof(UINT));
+        const auto high_cs = BuildFssmDxbc(ShaderStage::Compute, 11, (10u << 16) | 0x20u, {}, {},
+            {{5, 1, high_slot, 12}, {7, 1, 1, 11}},
+            {{0x300, high_slot * 8, high_slot, stride, 0, 8, 4}, {0x303, 8, 1, 4, 0, 8, 4}},
+            {{3, high_slot * 8, 1, high_slot, 0x0008}, {3, 8, 1, 1, 0x0008}}, high_isa, 1);
+        ParsedShaderContainer parsed;
+        if (!ParseShaderContainer(high_cs.data(), high_cs.size(), ShaderStage::Compute, parsed)) return false;
+        const auto fixed = AnalyzeFixedTableAccess(parsed);
+        if (!fixed.proven || !fixed.MayUse(0, high_slot) || fixed.MayUse(0, 9)) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC high_desc{};
+        high_desc.pRootSignature = high_root.Get();
+        high_desc.CS = {high_cs.data(), high_cs.size()};
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> high_pso;
+        if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(f.device, 0x58)(
+                f.device, &high_desc, xsx::d3d::kIidID3D12PipelineState,
+                reinterpret_cast<void**>(high_pso.GetAddressOf()))) || !high_pso) return false;
+        std::unique_ptr<UINT, decltype(free_memory)> second(
+            static_cast<UINT*>(VirtualAlloc(nullptr, buffer.Width, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)), free_memory);
+        if (!second) return false;
+        set_view(reinterpret_cast<UINT64>(cpu.get()) + 8);
+        const auto high_dest = f.table + high_slot * UINT64(f.increment);
+        if (!reset(pipeline.Get())) return false;
+        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(f.list, 0x100)(f.list, 1, &f.heap);
+        const auto bind = [&](ID3D12RootSignature* root) {
+            Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(f.list, 0x108)(f.list, root);
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(f.list, 0x118)(f.list, 0, f.table);
+            Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(f.list, 0x70)(f.list, 1, 1, 1);
+        };
+        bind(f.root);
+        Vtbl<void(WINAPI*)(void*, void*)>(f.list, 0xC8)(f.list, high_pso.Get());
+        bind(high_root.Get());
+        copy(f.list, f.readback, 0, f.output, 0, 2 * sizeof(UINT));
+        if (!close()) return false;
+        placed.address = reinterpret_cast<UINT64>(second.get()) + 8;
+        Vtbl<void(WINAPI*)(void*, const D3D12_RESOURCE_DESC*, const void*, UINT64)>(f.device, 0x230)(
+            f.device, &buffer, &placed, reinterpret_cast<UINT64>(token));
+        std::memcpy(reinterpret_cast<void*>(high_dest), token, sizeof(token));
+        auto& other = second.get()[(8 + stride + probe_offset) / sizeof(UINT)];
+        for (UINT pass = 1; pass <= 2; ++pass) {
+            word = 0x00acea00 + pass;
+            other = 0x00baca00 + pass;
+            if (!submit()) return false;
+            UINT* mapped{};
+            const D3D12_RANGE read{0, 2 * sizeof(UINT)}, no_write{};
+            if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(f.readback, 0x40)(
+                    f.readback, 0, &read, reinterpret_cast<void**>(&mapped))) || !mapped) return false;
+            const bool valid = mapped[0] == word && mapped[1] == other;
+            if (!valid) std::fprintf(stderr, "[FAIL] Submitted address table union GPU=%08x,%08x expected=%08x,%08x\n",
+                mapped[0], mapped[1], word, other);
+            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(f.readback, 0x48)(f.readback, 0, &no_write);
+            if (!valid) return false;
+        }
+        // The compiled code addresses the physical heap through a root-relative
+        // offset. The observed slot 70 is beyond this guest signature's 16 SRVs.
+        auto dynamic_isa = isa;
+        dynamic_isa[1] = EncSmem1(10, 0);
+        const auto dynamic_cs = BuildFssmDxbc(ShaderStage::Compute, 11, (12u << 16) | 0x20u, {}, {},
+            {{5, 1, high_slot, 12}, {7, 1, 1, 11}, {2, 0, 502, 13}},
+            {{0x300, high_slot * 8, high_slot, stride, 0, 8, 4}, {0x303, 8, 1, 4, 0, 8, 4}},
+            {{3, high_slot * 8, 1, high_slot, 0x0008}, {3, 8, 1, 1, 0x0008}, {0, 0, 1, 502, 0x010a}},
+            dynamic_isa, 1);
+        if (!ParseShaderContainer(dynamic_cs.data(), dynamic_cs.size(), ShaderStage::Compute, parsed)) return false;
+        const auto dynamic_scope = AnalyzeFixedTableAccess(parsed);
+        if (!dynamic_scope.ProvesSubmittedAddressReads() || dynamic_scope.proven || dynamic_scope.tables.empty() ||
+            dynamic_scope.tables[0].limit != UINT32_MAX) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC dyn_desc{};
+        dyn_desc.pRootSignature = f.root;
+        dyn_desc.CS = {dynamic_cs.data(), dynamic_cs.size()};
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> dyn_pso;
+        if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(f.device, 0x58)(
+                f.device, &dyn_desc, xsx::d3d::kIidID3D12PipelineState,
+                reinterpret_cast<void**>(dyn_pso.GetAddressOf()))) || !dyn_pso || !reset(dyn_pso.Get())) return false;
+        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(f.list, 0x100)(f.list, 1, &f.heap);
+        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(f.list, 0x108)(f.list, f.root);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(f.list, 0x118)(f.list, 0, f.table);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(f.list, 0x128)(f.list, 1, high_slot * 32, 0);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(f.list, 0x70)(f.list, 1, 1, 1);
+        copy(f.list, f.readback, 0, f.output, 0, sizeof(UINT));
+        other = 0x3510bcaa;
+        if (!close() || !check("dynamic resource-table suffix outside declared range", other)) return false;
+        // A caller may explicitly overwrite the augmented root's table-base
+        // constant. This recording has to use the conservative address refresh.
+        constexpr UINT shifted = 7;
+        const auto third_dest = high_dest + shifted * UINT64(f.increment);
+        std::memcpy(reinterpret_cast<void*>(third_dest), token, sizeof(token));
+        Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(f.device, 0x98)(
+            f.device, f.output, nullptr, &output, f.table + (shifted + 1) * UINT64(f.increment));
+        if (!reset(high_pso.Get())) return false;
+        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(f.list, 0x100)(f.list, 1, &f.heap);
+        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(f.list, 0x108)(f.list, high_root.Get());
+        Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(f.list, 0x118)(f.list, 0, f.table);
+        const auto heap_start = Vtbl<UINT64(WINAPI*)(void*)>(f.heap, 0x48)(f.heap);
+        const UINT redirected = static_cast<UINT>((f.table - heap_start) / f.increment) + shifted;
+        // This one-parameter signature is augmented with raw offsets at 1 and table bases at 2.
+        Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(f.list, 0x128)(f.list, 2, redirected, 0);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(f.list, 0x70)(f.list, 1, 1, 1);
+        copy(f.list, f.readback, 0, f.output, sizeof(UINT), sizeof(UINT));
+        other = 0xc10ccaac;
+        if (!close() || !check("explicit table-base override", other)) return false;
+        std::memset(reinterpret_cast<void*>(third_dest), 0, sizeof(token));
+        std::memset(reinterpret_cast<void*>(high_dest), 0, sizeof(token));
+        std::puts("[PASS] Submitted address SRVs at slots 0 and 70 across two root signatures, late copy and replay");
+    }
+
+    // A native descriptor heap has no guest byte mirror. Its portable API-written address
+    // must survive until a submitted command actually consumes it, including a replay.
+    D3D12_DESCRIPTOR_HEAP_DESC native_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 32,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    Microsoft::WRL::ComPtr<IUnknown> native_heap;
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(f.device, 0x70)(
+            f.device, &native_desc, xsx::d3d::kIidID3D12DescriptorHeap,
+            reinterpret_cast<void**>(native_heap.GetAddressOf()))) || !native_heap) return false;
+    f.heap = native_heap.Get();
+    const auto cpu_handle = Vtbl<UINT64(WINAPI*)(void*)>(f.heap, 0x48)(f.heap);
+    f.table = Vtbl<UINT64(WINAPI*)(void*)>(f.heap, 0x50)(f.heap);
+    placed.address = reinterpret_cast<UINT64>(cpu.get()) + 8;
+    Vtbl<void(WINAPI*)(void*, const D3D12_RESOURCE_DESC*, const void*, UINT64)>(f.device, 0x230)(
+        f.device, &buffer, &placed, cpu_handle);
+    Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(f.device, 0x98)(
+        f.device, f.output, nullptr, &output, cpu_handle + f.increment);
+    if (!record() || !check("native heap", word) || !record()) return false;
+    word = 0xe564a5da;
+    if (!check("native heap source changed after Close", word)) return false;
+    Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, UINT64)>(f.device, 0x90)(
+        f.device, nullptr, &placed.view, cpu_handle);
+    if (!check("native heap source replaced by null at replay", 0)) return false;
+
+    // The descriptor may outlive a change from guest CPU memory to a GPU-written native alias.
+    Vtbl<void(WINAPI*)(void*, const D3D12_RESOURCE_DESC*, const void*, UINT64)>(f.device, 0x230)(
+        f.device, &buffer, &placed, cpu_handle);
+    D3D12_RESOURCE_DESC1 late_desc{};
+    late_desc.Dimension = buffer.Dimension;
+    late_desc.Width = buffer.Width;
+    late_desc.Height = 1;
+    late_desc.DepthOrArraySize = late_desc.MipLevels = 1;
+    late_desc.SampleDesc.Count = 1;
+    late_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    late_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;  // CreatePlacedResourceX uses a DEFAULT buffer.
+    Microsoft::WRL::ComPtr<IUnknown> late_buffer;
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, UINT64, const D3D12_RESOURCE_DESC1*, UINT,
+            const D3D12_CLEAR_VALUE*, REFIID, void**)>(f.device, 0x428)(f.device, reinterpret_cast<UINT64>(cpu.get()),
+            &late_desc, 0, nullptr, xsx::d3d::kIidID3D12Resource,
+            reinterpret_cast<void**>(late_buffer.GetAddressOf()))) || !late_buffer) return false;
+    for (const auto [source_offset, expected] : {std::pair{8u, 42u}, std::pair{0u, 99u}}) {
+        if (!reset(nullptr)) return false;
+        copy(f.list, late_buffer.Get(), stride + probe_offset + 8, f.upload, source_offset, sizeof(UINT));
+        if (!close() || !submit() || !record() || !check("GPU backing registered after descriptor creation", expected)) return false;
+    }
+    late_buffer.Reset();
+    if (!check("CPU backing restored on replay", word)) return false;
+    std::puts("[PASS] Placed 192-KiB buffer SRVs follow GPU writes 42->99, late registrations, CPU writes after Close and null reads");
+
+    // The shader loads a scalar through a constant-table descriptor at byte 28.
+    const std::vector<UINT> constant_isa{
+        EncSmem0(2, 0, 8), EncSmem1(125, 0), EncSmem0(2, 4, 8), EncSmem1(125, 32),
+        EncSmem0(8, 12, 0), EncSmem1(125, 28), EncVop1(1, 1, 12),
+        EncMubuf0(28, false, false), EncMubuf1(0, 1, 1), EncSopp(1, 0)
+    };
+    const auto constant_shader = BuildFssmDxbc(ShaderStage::Compute, 11, (10u << 16) | 0x20u, {}, {},
+        {{2, 1, 0, 13}, {7, 1, 1, 11}}, {{0x302, 0, 0, 4, 0, 8, 4}, {0x303, 8, 1, 4, 0, 8, 4}},
+        {{3, 0, 1, 0, 8}, {3, 8, 1, 1, 8}}, constant_isa, 1);
+    ParsedShaderContainer constant_parsed;
+    if (!ParseShaderContainer(constant_shader.data(), constant_shader.size(), ShaderStage::Compute, constant_parsed)) return false;
+    const auto fixed = AnalyzeFixedTableAccess(constant_parsed);
+    if (!fixed.proven || !fixed.MayUse(0, 0) || fixed.MayUse(0, 2)) return false;
+    pipeline_desc.CS = {constant_shader.data(), constant_shader.size()};
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(f.device, 0x58)(
+            f.device, &pipeline_desc, xsx::d3d::kIidID3D12PipelineState,
+            reinterpret_cast<void**>(pipeline.ReleaseAndGetAddressOf()))) || !pipeline) return false;
+    D3D12_DESCRIPTOR_HEAP_DESC scratch_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
+    Microsoft::WRL::ComPtr<IUnknown> scratch;
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(f.device, 0x70)(
+            f.device, &scratch_desc, xsx::d3d::kIidID3D12DescriptorHeap,
+            reinterpret_cast<void**>(scratch.GetAddressOf()))) || !scratch) return false;
+    const auto scratch_slot = Vtbl<UINT64(WINAPI*)(void*)>(scratch.Get(), 0x48)(scratch.Get());
+    const auto create_cbv = Vtbl<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, UINT64)>(f.device, 0x88);
+    auto* noise = cpu.get() + 4096;
+    std::fill_n(noise, 65536 / sizeof(UINT), 0xdecaf027u);
+    const D3D12_CONSTANT_BUFFER_VIEW_DESC unrelated{reinterpret_cast<UINT64>(noise), 65536};
+    const auto native_table = f.table;
+    for (bool placed_heap : {false, true}) {
+        f.heap = placed_heap ? guest_heap : native_heap.Get();
+        f.table = placed_heap ? guest_table : native_table;
+        const UINT64 destination = placed_heap ? guest_table : cpu_handle;
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC constant{reinterpret_cast<UINT64>(cpu.get()), 256};
+        Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(f.device, 0x98)(
+            f.device, f.output, nullptr, &output, destination + f.increment);
+        if (placed_heap) {
+            create_cbv(f.device, &constant, scratch_slot);
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64, UINT64, D3D12_DESCRIPTOR_HEAP_TYPE)>(f.device, 0xC0)(
+                f.device, 1, destination, scratch_slot, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        } else {
+            create_cbv(f.device, &constant, destination);
+        }
+        auto& value = cpu.get()[7];
+        value = 0x11aa0101;
+        if (!record()) return false;
+        value = 0x22bb0202;
+        if (!check("constant edited before submit", value)) return false;
+        value = 0x33cc0303;
+        if (!check("constant edited before replay", value)) return false;
+        Microsoft::WRL::ComPtr<ID3D12Fence> gate;
+        if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(f.device, 0x120)(
+                f.device, 0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))) ||
+            FAILED(Vtbl<HRESULT(WINAPI*)(void*, void*, UINT64)>(f.queue, 0x88)(f.queue, gate.Get(), 1))) return false;
+        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(f.queue, 0x50)(f.queue, 1, &f.list);
+        for (unsigned i = 0; i < 513; ++i) create_cbv(f.device, &unrelated, scratch_slot);
+        if (FAILED(gate->Signal(1)) || !WaitQueueIdle(f.queue, f.device) ||
+            !read_output("unchanged in-flight constant while another heap creates CBVs", value)) return false;
+        DWORD previous{};
+        if (!VirtualProtect(cpu.get(), sys.dwPageSize, PAGE_NOACCESS, &previous)) return false;
+        const bool unreadable_was_null = check("unreadable constant on replay", 0);
+        if (!VirtualProtect(cpu.get(), sys.dwPageSize, previous, &previous) || !unreadable_was_null ||
+            !check("readable constant restored on replay", value)) return false;
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC native_constant{gpu, 256};
+        create_cbv(f.device, &native_constant, destination);
+        for (const auto [offset, expected] : {std::pair{8u, 42u}, std::pair{0u, 99u}}) {
+            if (!reset(nullptr)) return false;
+            copy(f.list, gpu_buffer.Get(), 28, f.upload, offset, sizeof(UINT));
+            if (!close() || !submit() || !record() || !check("native GPU-produced constant", expected)) return false;
+        }
+    }
+    std::puts("[PASS] Placed and ordinary constant tables retain in-flight data, refresh on replay, and read native GPU writes");
+
+    // Seed the DEFAULT buffer on the GPU. Its private CPU shadow has different
+    // bytes, so an over-wide shadow upload is visible in the GPU readback.
+    std::array<std::uint8_t, 256> expected_bytes{};
+    const D3D12_RANGE empty{0, 0}, middle{65, 129}, first{0, 1}, last{255, 256}, all{0, 256};
+    const D3D12_RANGE* writes[]{&middle, &empty, &first, &last, nullptr};
+    auto copy_bytes = [&](void* to, void* from) {
+        if (!reset(nullptr)) return false;
+        copy(f.list, to, 0, from, 0, expected_bytes.size());
+        return close() && submit();
+    };
+    auto* upload = static_cast<ID3D12Resource*>(f.upload);
+    auto* target = static_cast<ID3D12Resource*>(f.output);
+    auto* readback = static_cast<ID3D12Resource*>(f.readback);
+    for (const auto* written : writes) {
+        for (size_t i = 0; i < expected_bytes.size(); ++i) expected_bytes[i] = static_cast<std::uint8_t>(17 + i);
+        void* mapped = nullptr;
+        if (FAILED(upload->Map(0, &empty, &mapped))) return false;
+        std::memcpy(mapped, expected_bytes.data(), expected_bytes.size());
+        upload->Unmap(0, nullptr);
+        if (!copy_bytes(target, upload) || FAILED(target->Map(0, &empty, &mapped))) return false;
+        const auto range = written ? *written : all;
+        for (size_t i = range.Begin; i < range.End; ++i) {
+            expected_bytes[i] ^= 0xA7;
+            static_cast<std::uint8_t*>(mapped)[i] = expected_bytes[i];
+        }
+        target->Unmap(0, written);
+        if (!copy_bytes(readback, target) || FAILED(readback->Map(0, &all, &mapped))) return false;
+        const bool exact = std::memcmp(mapped, expected_bytes.data(), expected_bytes.size()) == 0;
+        readback->Unmap(0, &empty);
+        if (!exact) {
+            std::fprintf(stderr, "[FAIL] DEFAULT buffer Unmap [%zu,%zu) damaged GPU bytes\n", range.Begin, range.End);
+            return false;
+        }
+    }
+    std::puts("[PASS] DEFAULT buffer Unmap preserves GPU bytes outside empty, partial and one-byte ranges; full writes match");
     return true;
 }
 
@@ -403,9 +894,157 @@ struct PlacedHeapDescExt {
     std::uint64_t placed_bytes;
 };
 
+bool TestMrtArraySlices(void* device, xsx::d3d::IXsxD3D12Diagnostics* diag,
+                        void* queue, void* alloc, void* command_list) {
+    using Microsoft::WRL::ComPtr;
+    auto* native = diag->GetNativeDevice();
+    constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    constexpr UINT columns = 6;
+    const std::string hlsl = R"(
+        float4 vs(uint i : SV_VertexID) : SV_Position {
+            return float4(float2((i << 1) & 2, i & 2) * float2(2, -2) + float2(-1, 1), 0, 1);
+        }
+        struct Outputs { float4 red : SV_Target0; float4 green : SV_Target1; float4 yellow : SV_Target2; };
+        Outputs ps() { Outputs o = {float4(0.25,0,0,1), float4(0,0.25,0,1), float4(0.25,0.25,0,1)}; return o; }
+    )";
+    const auto vs = CompileHlslToSignedDxil(hlsl, "vs", ShaderStage::Vertex, 0);
+    const auto ps = CompileHlslToSignedDxil(hlsl, "ps", ShaderStage::Pixel, 0);
+    if (!vs.success || !ps.success) return false;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC root_desc{};
+    root_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3D12RootSignature> root;
+    if (FAILED(D3D12SerializeVersionedRootSignature(&root_desc, &blob, nullptr)) ||
+        FAILED(native->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)))) return false;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc{};
+    pso_desc.pRootSignature = root.Get();
+    pso_desc.VS = {vs.bytecode.data(), vs.bytecode.size()};
+    pso_desc.PS = {ps.bytecode.data(), ps.bytecode.size()};
+    pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso_desc.RasterizerState.DepthClipEnable = TRUE;
+    auto& blend = pso_desc.BlendState.RenderTarget[0];
+    blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+    blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+    blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+    blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso_desc.SampleMask = UINT_MAX;
+    pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso_desc.NumRenderTargets = 3;
+    std::fill_n(pso_desc.RTVFormats, 3, format);
+    pso_desc.SampleDesc.Count = 1;
+    ComPtr<ID3D12PipelineState> pso;
+    if (FAILED(native->CreateGraphicsPipelineState(&pso_desc, IID_PPV_ARGS(&pso)))) return false;
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = columns; desc.Height = 1; desc.DepthOrArraySize = 3; desc.MipLevels = 1;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 options{};
+    const bool can_cast = SUCCEEDED(native->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))) &&
+                          options.CastingFullyTypedFormatSupported;
+    desc.Format = can_cast ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : format;
+    desc.SampleDesc.Count = 1; desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_HEAP_PROPERTIES props{};
+    props.CreationNodeMask = props.VisibleNodeMask = 1;
+    props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    ComPtr<ID3D12Resource> texture, readback;
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+            D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(device, 0xd8)(
+            device, &props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            xsx::d3d::kIidID3D12Resource, reinterpret_cast<void**>(texture.GetAddressOf())))) return false;
+    auto* actual = diag->UnwrapResourceNative(texture.Get());
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[3]{};
+    UINT64 size{};
+    native->GetCopyableFootprints(&desc, 0, 3, 0, footprints, nullptr, nullptr, &size);
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.Width = size; desc.DepthOrArraySize = 1; desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE; props.Type = D3D12_HEAP_TYPE_READBACK;
+    if (FAILED(native->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                               nullptr, IID_PPV_ARGS(&readback)))) return false;
+    PlacedHeapDescExt heap_desc{};
+    heap_desc.base = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    ComPtr<ID3D12DescriptorHeap> heap;
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(device, 0x70)(
+            device, &heap_desc.base, xsx::d3d::kIidID3D12DescriptorHeap, reinterpret_cast<void**>(heap.GetAddressOf())))) return false;
+    const SIZE_T start = Vtbl<UINT64(WINAPI*)(void*)>(heap.Get(), 0x48)(heap.Get());
+    const UINT stride = native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    auto handle = [&](UINT i) { return D3D12_CPU_DESCRIPTOR_HANDLE{start + SIZE_T(i) * stride}; };
+    const auto create = Vtbl<void(WINAPI*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, UINT64)>(device, 0xa0);
+    D3D12_RENDER_TARGET_VIEW_DESC view{};
+    view.Format = format; view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY; view.Texture2DArray.ArraySize = 1;
+    for (UINT i = 0; i < 3; ++i) {
+        view.Texture2DArray.FirstArraySlice = i;
+        create(device, texture.Get(), &view, handle(i).ptr);
+    }
+    view.Texture2DArray.FirstArraySlice = 0;
+    create(device, texture.Get(), &view, handle(6).ptr); // Different RTV descriptor covering slice zero again.
+    const auto from = handle(0), to = handle(3);
+    const UINT two = 2;
+    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, UINT,
+        const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, D3D12_DESCRIPTOR_HEAP_TYPE)>(device, 0xb8)(
+        device, 1, &to, &two, 1, &from, &two, heap_desc.base.Type);
+    Vtbl<void(WINAPI*)(void*, UINT, UINT64, UINT64, D3D12_DESCRIPTOR_HEAP_TYPE)>(device, 0xc0)(
+        device, 1, handle(5).ptr, handle(2).ptr, heap_desc.base.Type);
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(command_list, 0x458)(command_list, alloc, nullptr, 0))) return false;
+    auto* list = diag->UnwrapCommandListNative(command_list);
+    auto transition = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Transition = {texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(command_list, 0xd0)(command_list, 1, &barrier);
+    };
+    transition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const FLOAT blue[] = {0,0,1,1};
+    for (UINT i = 0; i < 3; ++i) list->ClearRenderTargetView(handle(i), blue, 0, nullptr);
+    list->SetGraphicsRootSignature(root.Get()); list->SetPipelineState(pso.Get());
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const D3D12_VIEWPORT vp{0, 0, FLOAT(columns), 1, 0, 1};
+    list->RSSetViewports(1, &vp);
+    const std::array<std::array<UINT,3>,columns> cases{{
+        {0,1,2}, {0,1,2}, {3,4,5}, {7,1,2}, {0,6,2}, {0,7,2}
+    }};
+    for (UINT i = 0; i < columns; ++i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE targets[]{handle(cases[i][0]), handle(cases[i][1]), handle(cases[i][2])};
+        const D3D12_RECT sc{LONG(i),0,LONG(i+1),1};
+        list->RSSetScissorRects(1, &sc);
+        if (i == 0) list->OMSetRenderTargets(3, targets, FALSE, nullptr);
+        else Vtbl<void(WINAPI*)(void*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE*)>(
+            command_list, 0x190)(command_list, 3, targets, i == 2, nullptr);
+        list->DrawInstanced(3, 1, 0, 0);
+    }
+    transition(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    for (UINT i = 0; i < 3; ++i) {
+        D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+        src.pResource = actual; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = i;
+        dst.pResource = readback.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = footprints[i];
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*)>(command_list, 0x48)(command_list))) return false;
+    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1, &command_list);
+    if (!WaitQueueIdle(queue, device)) return false;
+    const D3D12_RANGE bytes{0, SIZE_T(size)};
+    BYTE* data{};
+    if (FAILED(readback->Map(0, &bytes, reinterpret_cast<void**>(&data)))) return false;
+    bool ok = true;
+    constexpr UINT colors[] = {0xff000040u,0xff004000u,0xff004040u};
+    for (UINT i = 0; i < columns; ++i) for (UINT j = 0; j < 3; ++j) {
+        const bool skipped = (i == 3 && j == 0) || (i >= 4 && j == 1);
+        UINT value{};
+        std::memcpy(&value, data + footprints[j].Offset + i * sizeof(UINT), sizeof(value));
+        if (value != (skipped ? 0xffff0000u : colors[j])) {
+            std::fprintf(stderr, "[FAIL] MRT column %u slice %u returned %08x\n", i, j, value); ok = false;
+        }
+    }
+    const D3D12_RANGE none{};
+    readback->Unmap(0, &none);
+    if (ok) std::puts("[PASS] Separate MRT subresources, copied RTVs, overlaps and rejected output slots");
+    return ok;
+}
+
 } // namespace
 
 bool TestPkt19DescriptorIndexAndWriteWatch() {
+    if (!TestRawUavLoadClass()) return false;
     xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS dp{};
     dp.version = 0x20004u;
     dp.graphics_command_queue_ring_sz = 0x100000u;
@@ -597,8 +1236,12 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(sbuf, 0x40)(
         sbuf, 0u, nullptr, reinterpret_cast<void**>(&sb_map));
     std::memset(sb_map, 0, 256u);
-    sb_map[8] = BitsF32(0.75f);  // Element 2 (Byte 32 = Dword 8) -> 0.75f fuer Grafik-PS
-    sb_map[0] = 42u;             // Dword 0 -> 42u fuer Compute-CS
+    // The view starts eight bytes into the real allocation. An uncorrected
+    // round-down reads 99 in compute and 0 in the graphics shader.
+    sb_map[0] = 99;
+    sb_map[2] = 42;
+    sb_map[10] = BitsF32(0.75f);
+    sb_map[15] = 0x7fff8000u;
     Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(sbuf, 0x48)(sbuf, 0u, nullptr);
 
     const std::uint64_t va_a = Vtbl<D3D12_GPU_VIRTUAL_ADDRESS(WINAPI*)(void*)>(tex_a, 0x58)(tex_a);
@@ -611,7 +1254,9 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     EncodeGfx10TSharp2D(va_a, 2u, 2u, 1u, 0u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 0u, false, t_a);
     EncodeGfx10TSharp2D(va_b, 2u, 2u, 1u, 0u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 0u, false, t_b);
     EncodeGfx10TSharp2D(va_c, 2u, 2u, 1u, 0u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, 0u, false, t_c);
-    EncodeGfx10VSharp(va_sb, 16u, 4u, DXGI_FORMAT_UNKNOWN, false, v_sb); // StructuredBuffer Stride=16!
+    // A byte-stride V# addresses this 64-byte range. The shader's reflected
+    // structure independently specifies its 16-byte indexed access.
+    EncodeGfx10VSharp(va_sb + 8u, 1u, 64u, DXGI_FORMAT_UNKNOWN, false, v_sb);
 
     D3D12_SAMPLER_DESC sd_pt{};
     sd_pt.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
@@ -629,11 +1274,14 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     std::memcpy(cbv_mem + (kTableBaseSlot + 5u) * cbv_incr, t_b, sizeof(t_b));
     // Sampler Slot 0 = POINT, Sampler Slot 3 = LINEAR (16-Byte Xbox-Stride!)
     std::memcpy(samp_mem + 0u * kXboxSampStride, s_pt, sizeof(s_pt));
-    std::memcpy(samp_mem + 3u * kXboxSampStride, s_lin, sizeof(s_lin));
+    auto* sampler3 = samp_mem + 3u * kXboxSampStride;
+    std::memcpy(sampler3, s_pt, sizeof(s_pt));
+    Vtbl<void(WINAPI*)(void*, const D3D12_SAMPLER_DESC*, UINT64)>(dev, 0xb0)(
+        dev, &sd_lin, reinterpret_cast<UINT64>(sampler3));
 
     // 4. Echte Spiel-RootSignature via D3D12SerializeVersionedRootSignature + Dev_CreateRootSignature (+0x80)
     //    Param 0 = DescriptorTable (SRV t0..t15, space1)
-    //    Param 1 = 32BitConstants (GENAU 2 Dwords auf b500, space0 -> wuerde mit uint4[256] sofort scheitern!)
+    // The same console parameter can use a different HLSL register in the live root signature.
     D3D12_DESCRIPTOR_RANGE1 srv_rng{};
     srv_rng.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     srv_rng.NumDescriptors = 16u;
@@ -648,7 +1296,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     rparams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     rparams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    rparams[1].Constants.ShaderRegister = 500u;
+    rparams[1].Constants.ShaderRegister = 502u;
     rparams[1].Constants.RegisterSpace = 0u;
     rparams[1].Constants.Num32BitValues = 2u; // Strikte 2-Dword-Grenze!
     rparams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -816,16 +1464,19 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
         dev, &rb_hp, D3D12_HEAP_FLAG_NONE, &rb_rd, D3D12_RESOURCE_STATE_COPY_DEST,
         nullptr, xsx::d3d::kIidID3D12Resource, &rb_buf);
 
-    auto run_draw_and_read = [&](std::uint32_t samp_slot, std::uint32_t dyn_tex_off, std::uint32_t& out_rgba) -> bool {
+    struct DrawTable { void* heap; std::uint64_t guest; };
+    const DrawTable original_table{cbv_heap, reinterpret_cast<std::uint64_t>(cbv_mem) + UINT64(kTableBaseSlot) * cbv_incr};
+    auto run_draw_and_read = [&](std::uint32_t samp_slot, std::uint32_t dyn_tex_off, std::uint32_t& out_rgba,
+                                 const std::function<void()>& before_submit = {}, void* next_heap = nullptr,
+                                 const DrawTable* replacement = nullptr) -> bool {
         Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, gpso, 0u);
-        void* heaps[2] = {cbv_heap, samp_heap};
+        const auto& table = replacement ? *replacement : original_table;
+        void* heaps[2] = {table.heap, samp_heap};
         Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(cl, 0x100)(cl, 2u, heaps);
         Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl, 0x110)(cl, game_rs);
 
         // Uebergebe PLACED-CPU-VA fuer Slot 68000 (wie RAGE auf Xbox!)
-        const std::uint64_t placed_tbl_va = reinterpret_cast<std::uint64_t>(cbv_mem) +
-                                            static_cast<std::uint64_t>(kTableBaseSlot) * cbv_incr;
-        Vtbl<void(WINAPI*)(void*, UINT, std::uint64_t)>(cl, 0x120)(cl, 0u, placed_tbl_va);
+        Vtbl<void(WINAPI*)(void*, UINT, std::uint64_t)>(cl, 0x120)(cl, 0u, table.guest);
         const std::uint32_t rcs[2] = {samp_slot, dyn_tex_off};
         Vtbl<void(WINAPI*)(void*, UINT, UINT, const void*, UINT)>(cl, 0x140)(cl, 1u, 2u, rcs, 0u);
 
@@ -855,7 +1506,9 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                            const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*)>(cl, 0x80)(
             cl, &dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
 
+        if (next_heap) Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(cl, 0x100)(cl, 1u, &next_heap);
         Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+        if (before_submit) before_submit();
         void* lists[1] = {cl};
         Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, lists);
         if (!WaitQueueIdle(q, dev)) return false;
@@ -932,6 +1585,76 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
         return false;
     }
 
+    // Both old heaps are referenced by a recorded draw. Replace the active heaps,
+    // close the list, and then publish a new texture and sampler by raw CPU copy.
+    D3D12_DESCRIPTOR_HEAP_DESC other_desc{};
+    other_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    other_desc.NumDescriptors = 1;
+    other_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    ID3D12DescriptorHeap* other_heap = nullptr;
+    if (FAILED(diag->GetNativeDevice()->CreateDescriptorHeap(&other_desc, IID_PPV_ARGS(&other_heap)))) return false;
+    diag->ResetPlacedHeapWatchTelemetry();
+    std::uint32_t late_pixel = 0;
+    const auto publish = [&] {
+        std::memcpy(cbv_mem + (kTableBaseSlot + 5u) * cbv_incr, t_b, sizeof(t_b));
+        std::memcpy(samp_mem + 3u * kXboxSampStride, s_pt, sizeof(s_pt));
+    };
+    const bool late_draw = run_draw_and_read(3u, 5u, late_pixel, publish, other_heap);
+    other_heap->Release();
+    xsx::d3d::XsxPlacedHeapWatchTelemetry ww_late{};
+    diag->GetPlacedHeapWatchTelemetry(&ww_late);
+    if (!late_draw || (late_pixel & 0xffffff00u) != (px1 & 0xffffff00u) ||
+        (late_pixel & 0xffu) != (px_pt & 0xffu) || ww_late.descriptors_materialized != 2 ||
+        ww_late.dirty_pages_observed != 2 || ww_late.fallback_scans != 0) {
+        std::fprintf(stderr, "[FAIL] Late volatile texture/sampler: pixel=%08x dirty=%llu materialized=%llu\n",
+                     late_pixel, ww_late.dirty_pages_observed, ww_late.descriptors_materialized);
+        return false;
+    }
+    std::memcpy(cbv_mem + (kTableBaseSlot + 5u) * cbv_incr, t_c, sizeof(t_c));
+    std::memcpy(samp_mem + 3u * kXboxSampStride, s_lin, sizeof(s_lin));
+
+    // A pagefile mapping cannot report WriteWatch pages. Its logical tail projects
+    // into the native heap; sample a late update there, including its reverse change.
+    constexpr UINT native_cap = 1000000;
+    constexpr UINT tail = native_cap + 3;
+    auto mapped_desc = cbv_hd;
+    mapped_desc.base.NumDescriptors = tail + 32;
+    const auto mapped_bytes = SIZE_T(mapped_desc.base.NumDescriptors) * cbv_incr;
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(mapped_bytes), nullptr);
+    if (!mapping) return false;
+    auto* mapped = static_cast<std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, mapped_bytes));
+    CloseHandle(mapping);
+    if (!mapped) return false;
+    mapped_desc.placed_va = reinterpret_cast<UINT64>(mapped);
+    mapped_desc.placed_bytes = mapped_bytes;
+    void* folded_heap = nullptr;
+    const auto heap_hr = Vtbl<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+        dev, &mapped_desc.base, xsx::d3d::kIidID3D12DescriptorHeap, &folded_heap);
+    if (FAILED(heap_hr)) { UnmapViewOfFile(mapped); return false; }
+    auto* tail_bytes = mapped + SIZE_T(tail) * cbv_incr;
+    std::memcpy(tail_bytes, t_a, sizeof(t_a));
+    std::memcpy(tail_bytes + 2 * cbv_incr, v_sb, sizeof(v_sb));
+    std::memcpy(tail_bytes + 5 * cbv_incr, t_b, sizeof(t_b));
+    const DrawTable folded_table{folded_heap, reinterpret_cast<UINT64>(tail_bytes)};
+    std::uint32_t folded_blue = 0, folded_green = 0;
+    diag->ResetPlacedHeapWatchTelemetry();
+    const bool folded_ok = run_draw_and_read(3, 5, folded_blue,
+        [&] { std::memcpy(tail_bytes + 5 * cbv_incr, t_c, sizeof(t_c)); }, nullptr, &folded_table)
+        && run_draw_and_read(3, 5, folded_green,
+        [&] { std::memcpy(tail_bytes + 5 * cbv_incr, t_b, sizeof(t_b)); }, nullptr, &folded_table);
+    Vtbl<ULONG(WINAPI*)(void*)>(folded_heap, 0x10)(folded_heap);
+    UnmapViewOfFile(mapped);
+    xsx::d3d::XsxPlacedHeapWatchTelemetry folded_stats{};
+    diag->GetPlacedHeapWatchTelemetry(&folded_stats);
+    if (!folded_ok || folded_blue != px2 || folded_green != px1) {
+        std::fprintf(stderr, "[FAIL] Late folded table update: blue=%08x green=%08x\n", folded_blue, folded_green);
+        return false;
+    }
+    std::printf("[PASS] Late resource/sampler writes through a heap switch (dirty=%llu, materialized=%llu); "
+                "mapped tail above one million slots tracked in both directions (full scans=%llu, materialized=%llu)\n",
+                ww_late.dirty_pages_observed, ww_late.descriptors_materialized,
+                folded_stats.fallback_scans, folded_stats.descriptors_materialized);
+
     // 7. Compute-Shader-Gegenprobe: USER_SGPR_COUNT=7 (gid.x in s7!) + META kind=5 (s6 = ResourceDescriptorHeap-Basis!)
     //    Dispatch(3, 1, 1) liest Dword 0 (=42) aus Slot 68002 via s_load_dwordx4 s[0:3], s[6:7], s0 (>>5u!)
     //    und schreibt gid.x * 100 + 42 nach RWByteAddressBuffer u0 (RootUAV Param 0).
@@ -941,7 +1664,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     cs_rp[0].Descriptor.RegisterSpace = 0u;
     cs_rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     cs_rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    cs_rp[1].Constants.ShaderRegister = 500u;
+    cs_rp[1].Constants.ShaderRegister = 503u;
     cs_rp[1].Constants.RegisterSpace = 0u;
     cs_rp[1].Constants.Num32BitValues = 1u;
     cs_rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -1040,6 +1763,105 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
         Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
     }
 
+    // Replacing a valid raw SRV with an unmapped V# must also replace the
+    // native descriptor. The preceding draw read 191 from this same slot.
+    std::uint32_t unmapped[4]{};
+    EncodeGfx10VSharp(0x00007ffffff00000ULL, 1u, 64u, DXGI_FORMAT_UNKNOWN, false, unmapped);
+    std::memcpy(cbv_mem + (kTableBaseSlot + 2u) * cbv_incr, unmapped, sizeof(unmapped));
+    std::uint32_t replaced_pixel = 0xffffffffu;
+    const bool null_srv_ok = run_draw_and_read(3u, 5u, replaced_pixel) && replaced_pixel == (px2 & 0x00ffffffu);
+    if (!null_srv_ok) {
+        std::fprintf(stderr, "[FAIL] Unmapped raw SRV retained data in alpha channel: %u\n", replaced_pixel >> 24);
+    }
+
+    // The same compiled shader must accept a new numeric view of the same
+    // source buffer. Signed and unsigned atomics can share a destination.
+    const std::vector<std::uint32_t> typed_isa{
+        EncSmem0(2, 0, 8), EncSmem1(124, 0),
+        EncSmem0(2, 4, 8), EncSmem1(124, 32),
+        EncMubuf0(1, false, false), EncMubuf1(0, 2, 0),       // load two formatted channels
+        EncMubuf0(28, false, false, 0), EncMubuf1(0, 2, 1),
+        EncMubuf0(28, false, false, 4), EncMubuf1(0, 3, 1),
+        EncVop1(1, 4, 133),                                   // initial value 5
+        EncMubuf0(28, false, false, 8), EncMubuf1(0, 4, 1),
+        EncVop1(1, 5, 255), 0x80000001u,
+        EncMubuf0(53, false, false, 8) | (1u << 14), EncMubuf1(0, 5, 1),
+        EncMubuf0(28, false, false, 12), EncMubuf1(0, 5, 1),
+        EncVop1(1, 6, 137),                                   // unsigned minimum with 9
+        EncMubuf0(54, false, false, 8) | (1u << 14), EncMubuf1(0, 6, 1),
+        EncMubuf0(28, false, false, 16), EncMubuf1(0, 6, 1),
+        EncVop1(1, 7, 144),
+        EncMubuf0(58, false, false, 8), EncMubuf1(0, 7, 1),
+        EncMubuf0(58, false, false, 8), EncMubuf1(0, 7, 1),
+        EncMubuf0(0, false, false, 8), EncMubuf1(0, 11, 1),   // read the existing UAV binding
+        EncMubuf0(28, false, false, 20), EncMubuf1(0, 11, 1),
+        EncSopp(1, 0)
+    };
+    const auto typed_shader = BuildFssmDxbc(ShaderStage::Compute, 11, (10u << 16) | 0x20u, {}, {},
+        {{3, 1, 0, 10}, {6, 1, 1, 10}}, {{0x300, 0, 0, 4, 0, 8, 4}, {0x303, 8, 1, 4, 0, 8, 4}},
+        {{3, 0, 1, 0, 0x0008}, {3, 8, 1, 1, 0x0008}}, typed_isa, 1u);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC typed_pso_desc{};
+    typed_pso_desc.pRootSignature = game_rs;
+    typed_pso_desc.CS = {typed_shader.data(), typed_shader.size()};
+    void* typed_pso = nullptr;
+    const auto typed_hr = Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(
+        dev, 0x58)(dev, &typed_pso_desc, xsx::d3d::kIidID3D12PipelineState, &typed_pso);
+    const auto typed_table = reinterpret_cast<UINT64>(cbv_mem) + UINT64(kTableBaseSlot + 8u) * cbv_incr;
+    bool typed_ok = SUCCEEDED(typed_hr) && typed_pso;
+    PlacedHeapDescExt staging_desc{};
+    staging_desc.base = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    Microsoft::WRL::ComPtr<IUnknown> staging_heap;
+    const auto staging_hr = Vtbl<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+        dev, &staging_desc.base, xsx::d3d::kIidID3D12DescriptorHeap, reinterpret_cast<void**>(staging_heap.GetAddressOf()));
+    typed_ok = typed_ok && SUCCEEDED(staging_hr) && staging_heap;
+    const auto staging_slot = typed_ok ? Vtbl<UINT64(WINAPI*)(void*)>(staging_heap.Get(), 0x48)(staging_heap.Get()) : 0;
+    for (auto format : {DXGI_FORMAT_R16G16_UINT, DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_UNORM}) {
+        if (!typed_ok) break;
+        D3D12_SHADER_RESOURCE_VIEW_DESC input{};
+        input.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        input.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        input.Format = format;
+        input.Buffer.FirstElement = 15;
+        input.Buffer.NumElements = 1;
+        Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, UINT64)>(
+            dev, 0x90)(dev, sbuf, &input, staging_slot);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT64, UINT64, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0xc0)(
+            dev, 1, typed_table, staging_slot, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC output{};
+        output.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        output.Buffer.NumElements = 8;
+        output.Format = format == DXGI_FORMAT_R16G16_SINT ? DXGI_FORMAT_R32_SINT : DXGI_FORMAT_R32_UINT;
+        Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(
+            dev, 0x98)(dev, out_uav, nullptr, &output, typed_table + cbv_incr);
+        Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, typed_pso, 0u);
+        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(cl, 0x100)(cl, 1u, cs_heaps);
+        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl, 0x108)(cl, game_rs);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(cl, 0x118)(cl, 0u, typed_table);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(cl, 0x70)(cl, 1u, 1u, 1u);
+        Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(cl, 0x78)(cl, rb_buf, 0, out_uav, 0, 24);
+        Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, cs_lists);
+        if (!WaitQueueIdle(q, dev)) { typed_ok = false; break; }
+        std::uint32_t* words = nullptr;
+        Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
+            rb_buf, 0u, nullptr, reinterpret_cast<void**>(&words));
+        if (!words) { typed_ok = false; break; }
+        bool values = words[0] == (format == DXGI_FORMAT_R16G16_SINT ? 0xffff8000u : 32768u) && words[1] == 32767u;
+        if (format == DXGI_FORMAT_R16G16_UNORM)
+            values = std::abs(std::bit_cast<float>(words[0]) - 32768.f / 65535.f) < 2e-7f &&
+                     std::abs(std::bit_cast<float>(words[1]) - 32767.f / 65535.f) < 2e-7f;
+        typed_ok = values && words[2] == 25 && words[3] == 5 && words[4] == 0x80000001u && words[5] == 25;
+        if (!typed_ok) std::fprintf(stderr, "[FAIL] Typed GPU buffer format %u read %08x %08x %08x %08x %08x %08x\n",
+            unsigned(format), words[0], words[1], words[2], words[3], words[4], words[5]);
+        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+    }
+    if (typed_pso) Vtbl<ULONG(WINAPI*)(void*)>(typed_pso, 0x10)(typed_pso);
+    if (typed_ok) std::puts("[PASS] GPU buffer format conversion, typed atomics and descriptor replacement");
+
+    const bool placed_ok = TestPlacedBufferAddresses({
+        dev, q, cl, alloc, cbv_heap, game_rs, sbuf, out_uav, rb_buf, typed_table, cbv_incr});
+    const bool mrt_ok = TestMrtArraySlices(dev, diag, q, alloc, cl);
+
     // Cleanup
     Vtbl<ULONG(WINAPI*)(void*)>(out_uav, 0x10)(out_uav);
     Vtbl<ULONG(WINAPI*)(void*)>(cpso, 0x10)(cpso);
@@ -1062,7 +1884,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     Vtbl<ULONG(WINAPI*)(void*)>(q, 0x10)(q);
     Vtbl<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);
 
-    if (!cs_ok) return false;
+    if (!cs_ok || !null_srv_ok || !typed_ok || !placed_ok || !mrt_ok) return false;
 
     std::printf("[PASS] PKT-19 GPU Descriptor-Index & WriteWatch Oracle verified (tableBase=%u > 65535, "
                 "samp3_R=%d vs samp0_R=%d, dyn_G=%d->B=%d, struct_A=%d, CS=(42,106,170), idle_dirty=0, upd_dirty=1)\n",

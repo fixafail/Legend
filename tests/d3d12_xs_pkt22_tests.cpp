@@ -265,12 +265,36 @@ bool TestCompilerFingerprintAndSingleFlight(const std::filesystem::path& cache_d
 // ---------------------------------------------------------------------------
 // 3. AsyncPsoCompilerPool Multithreaded Stress + ID3D12PipelineLibrary1 (.plib) Reload & Corrupt Recovery
 // ---------------------------------------------------------------------------
+bool CreateMeshCacheFixtures(void* device, ID3D12RootSignature* root,
+                             const std::vector<std::vector<std::uint8_t>>& shaders) {
+    for (std::size_t i = 0; i < shaders.size(); ++i) {
+        struct alignas(void*) Stream {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE root_type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
+            ID3D12RootSignature* root;
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE mesh_type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+            D3D12_SHADER_BYTECODE mesh;
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE topology_type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY;
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
+        } stream{};
+        stream.root = root;
+        stream.mesh = {shaders[i].data(), shaders[i].size()};
+        D3D12_PIPELINE_STATE_STREAM_DESC desc{i == 0 ? offsetof(Stream, topology_type) : sizeof(Stream), &stream};
+        using CreateStream = HRESULT(WINAPI*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
+        void* pso = nullptr;
+        if (FAILED(Vtbl<CreateStream>(device, 0x2b0)(device, &desc, xsx::d3d::kIidID3D12PipelineState, &pso)) || !pso)
+            return false;
+        Vtbl<ULONG(WINAPI*)(void*)>(pso, 0x10)(pso);
+    }
+    return true;
+}
+
 bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) {
     std::error_code ec;
     std::filesystem::remove_all(cache_dir, ec);
     SetEnvironmentVariableW(L"XSX_SHADER_CACHE_DIR", cache_dir.c_str());
 
     constexpr int kNumPsos = 16;
+    std::vector<std::vector<std::uint8_t>> mesh_shaders;
     std::vector<std::vector<std::uint32_t>> cs_blobs(kNumPsos);
     for (int i = 0; i < kNumPsos; ++i) {
         cs_blobs[i] = BuildSimpleComputeIsa(static_cast<std::int16_t>(1000 + i));
@@ -321,21 +345,24 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
 
         std::vector<void*> psos(kNumPsos, nullptr);
         std::atomic<int> create_errs{0};
-        std::vector<std::thread> producers;
-        for (int t = 0; t < 4; ++t) {
-            producers.emplace_back([&, t]() {
-                for (int i = t; i < kNumPsos; i += 4) {
-                    D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
-                    cd.pRootSignature = rs;
-                    cd.CS = {cs_blobs[i].data(), cs_blobs[i].size() * sizeof(std::uint32_t)};
-                    if (FAILED(Vtbl<CreateComputePsoFn>(dev, 0x58)(dev, &cd, xsx::d3d::kIidID3D12PipelineState, &psos[i])) || !psos[i]) {
-                        create_errs.fetch_add(1, std::memory_order_relaxed);
+        for (int batch = 0; batch < 2; ++batch) {
+            std::vector<std::thread> producers;
+            for (int t = 0; t < 4; ++t) {
+                producers.emplace_back([&, t, batch]() {
+                    for (int i = batch * (kNumPsos / 2) + t; i < (batch + 1) * (kNumPsos / 2); i += 4) {
+                        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+                        cd.pRootSignature = rs;
+                        cd.CS = {cs_blobs[i].data(), cs_blobs[i].size() * sizeof(std::uint32_t)};
+                        if (FAILED(Vtbl<CreateComputePsoFn>(dev, 0x58)(dev, &cd, xsx::d3d::kIidID3D12PipelineState, &psos[i])) || !psos[i]) {
+                            create_errs.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
-                }
-            });
+                });
+            }
+            for (auto& th : producers) th.join();
+            diag->WaitForAsyncPsoIdle();
+            if (!diag->FlushPipelineLibrary()) return false;
         }
-        for (auto& th : producers) th.join();
-        diag->WaitForAsyncPsoIdle();
 
         // Fuehre PSO #15 auf der GPU aus und pruefe Ergebnis (1015 + dtid.x)
         D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
@@ -389,11 +416,25 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
             rb->Unmap(0, nullptr);
         }
 
+        diag->SetForceAsyncPsoMode(false);
+        D3D12_FEATURE_DATA_D3D12_OPTIONS7 mesh_options{};
+        if (SUCCEEDED(nat_dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &mesh_options, sizeof(mesh_options))) &&
+            mesh_options.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1) {
+            for (const bool line : {true, false}) {
+                std::string source = "struct V{float4 p:SV_Position;}; [numthreads(1,1,1)] [outputtopology(\"";
+                source += line ? "line\")] void Main(out vertices V v[2],out indices uint2 e[1]){SetMeshOutputCounts(2,1);"
+                               : "triangle\")] void Main(out vertices V v[3],out indices uint3 e[1]){SetMeshOutputCounts(3,1);";
+                source += "v[0].p=float4(0,0,0,1);v[1].p=float4(1,0,0,1);";
+                source += line ? "e[0]=uint2(0,1);}" : "v[2].p=float4(0,1,0,1);e[0]=uint3(0,1,2);}";
+                auto compiled = CompileHlslToSignedDxil(source, "Main", ShaderStage::Mesh, 6);
+                if (!compiled.success) return false;
+                mesh_shaders.push_back(std::move(compiled.bytecode));
+            }
+            if (!CreateMeshCacheFixtures(dev, rs, mesh_shaders)) return false;
+        }
         const BOOL flushed = diag->FlushPipelineLibrary();
         xsx::d3d::XsxAsyncPsoTelemetry atel{};
         diag->GetAsyncPsoTelemetry(&atel);
-        diag->SetForceAsyncPsoMode(false);
-
         for (void* p : psos) if (p) Vtbl<RelFn>(p, 0x10)(p);
         Vtbl<RelFn>(cl, 0x10)(cl);
         Vtbl<RelFn>(alloc, 0x10)(alloc);
@@ -418,14 +459,72 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
     }
 
     // --- Durchlauf B: Neustart-Reload aus persistierter .plib -> alle 16 PSOs treffen LoadComputePipeline! ---
-    std::filesystem::path plib_file;
+    std::vector<std::filesystem::path> segments;
     for (const auto& ent : std::filesystem::directory_iterator(cache_dir, ec)) {
-        if (ent.path().extension() == L".plib") plib_file = ent.path();
+        if (ent.path().extension() == L".plib") segments.push_back(ent.path());
     }
-    if (plib_file.empty()) {
-        std::fprintf(stderr, "[FAIL] PKT-22 .plib file was not written to cache_dir\n");
+    if (segments.size() < 2) {
+        std::fprintf(stderr, "[FAIL] Independent native pipeline checkpoints missing\n");
         SetEnvironmentVariableW(L"XSX_SHADER_CACHE_DIR", nullptr);
         return false;
+    }
+    const auto plib_file = segments.back();
+
+    // Convert one test checkpoint to the previous on-disk format. Reload
+    // must find all sixteen descriptors across both storage formats.
+    const auto segment = segments.front();
+    const auto stem = segment.stem().wstring();
+    const auto split = stem.find(L".segment-");
+    if (split == stem.npos) return false;
+    const auto legacy = segment.parent_path() / (stem.substr(0, split) + L".plib");
+    {
+        std::ifstream src(segment, std::ios::binary);
+        std::vector<char> blob{std::istreambuf_iterator<char>(src), {}};
+        if (blob.size() < 48) return false;
+        UINT64 n = 0, digest = 14695981039346656037ull;
+        std::memcpy(&n, blob.data() + 32, sizeof(n));
+        if (n == 0 || n > blob.size() - 48) return false;
+        blob.resize(48 + static_cast<size_t>(n));
+        for (size_t i = 48; i < blob.size(); ++i) {
+            digest ^= static_cast<unsigned char>(blob[i]);
+            digest *= 1099511628211ull;
+        }
+        const UINT version = 1, index_bytes = 0;
+        std::memcpy(blob.data() + 8, &version, sizeof(version));
+        std::memcpy(blob.data() + 20, &index_bytes, sizeof(index_bytes));
+        std::memcpy(blob.data() + 40, &digest, sizeof(digest));
+        std::ofstream out(legacy, std::ios::binary);
+        if (!out.write(blob.data(), static_cast<std::streamsize>(blob.size()))) return false;
+    }
+    if (!std::filesystem::remove(segment, ec)) return false;
+    const auto legacy_time = std::filesystem::last_write_time(legacy);
+
+    // Model a compatible predecessor in this private cache. The real pipeline
+    // descriptor and bytecode must still pass the driver's LoadComputePipeline.
+    const auto current_fp = GetEffectiveCompilerFingerprint64();
+    const auto previous_fp = current_fp ^ 0x16AC72u;
+    const auto original_fp = current_fp ^ 0x231876u;
+    char map_name[64]{};
+    std::snprintf(map_name, sizeof(map_name), "native_stage_names_%016llx.tsv",
+                  static_cast<unsigned long long>(current_fp));
+    {
+        std::fstream file(plib_file, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(24);
+        file.write(reinterpret_cast<const char*>(&original_fp), sizeof(original_fp));
+        char predecessor[20]{};
+        std::snprintf(predecessor, sizeof(predecessor), "%016llx", static_cast<unsigned long long>(previous_fp));
+        std::ofstream names(cache_dir / map_name);
+        names << predecessor << '\n';
+        char older_map[64]{}, older_header[20]{};
+        std::snprintf(older_map, sizeof(older_map), "native_stage_names_%016llx.tsv", static_cast<unsigned long long>(previous_fp));
+        std::snprintf(older_header, sizeof(older_header), "%016llx", static_cast<unsigned long long>(original_fp));
+        std::ofstream(cache_dir / older_map) << older_header << '\n';
+        for (const auto& entry : std::filesystem::directory_iterator(cache_dir)) {
+            if (entry.path().extension() != ".dxilc") continue;
+            const auto key = entry.path().stem().string();
+            names << key << '\t' << key << '\n';
+        }
+        if (!file || !names) return false;
     }
 
     {
@@ -454,13 +553,16 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
         rs_blob->Release();
 
         std::vector<void*> psos2(kNumPsos, nullptr);
+        bool replaced_while_mapped = false;
         for (int i = 0; i < kNumPsos; ++i) {
+            if (i == kNumPsos / 2) replaced_while_mapped = diag2->FlushPipelineLibrary() != FALSE;
             D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
             cd.pRootSignature = rs2;
             cd.CS = {cs_blobs[i].data(), cs_blobs[i].size() * sizeof(std::uint32_t)};
             Vtbl<CreateComputePsoFn>(dev2, 0x58)(dev2, &cd, xsx::d3d::kIidID3D12PipelineState, &psos2[i]);
         }
 
+        if (!CreateMeshCacheFixtures(dev2, rs2, mesh_shaders)) return false;
         xsx::d3d::XsxAsyncPsoTelemetry atel2{};
         diag2->GetAsyncPsoTelemetry(&atel2);
         for (void* p : psos2) if (p) Vtbl<RelFn>(p, 0x10)(p);
@@ -468,9 +570,10 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
         diag2->Release();
         Vtbl<RelFn>(dev2, 0x10)(dev2);
 
-        if (atel2.plib_hits != static_cast<std::uint64_t>(kNumPsos)) {
-            std::fprintf(stderr, "[FAIL] PKT-22 Run B .plib reload expected %d hits, got %llu\n",
-                         kNumPsos, static_cast<unsigned long long>(atel2.plib_hits));
+        if (!replaced_while_mapped || std::filesystem::last_write_time(legacy) != legacy_time ||
+            atel2.plib_hits != kNumPsos + mesh_shaders.size()) {
+            std::fprintf(stderr, "[FAIL] PKT-22 Run B .plib reload expected %zu hits, got %llu\n",
+                         kNumPsos + mesh_shaders.size(), static_cast<unsigned long long>(atel2.plib_hits));
             SetEnvironmentVariableW(L"XSX_SHADER_CACHE_DIR", nullptr);
             return false;
         }
@@ -515,7 +618,8 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
 
     SetEnvironmentVariableW(L"XSX_SHADER_CACHE_DIR", nullptr);
     std::filesystem::remove_all(cache_dir, ec);
-    std::printf("[PASS] PKT-22 AsyncPsoCompilerPool (16 concurrent PSOs) & ID3D12PipelineLibrary1 (.plib 16/16 reload + corrupt recovery) verified\n");
+    std::printf("[PASS] PKT-22 pipeline library reloaded %d compute and %zu mesh pipelines, corrupt recovery verified\n",
+                kNumPsos, mesh_shaders.size());
     return true;
 }
 

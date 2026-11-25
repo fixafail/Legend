@@ -1,9 +1,12 @@
 #include "shims/d3d12_xs/d3d12_backbuffer_capture.h"
+#include "shims/d3d12_xs/d3d12_allocation_trace.h"
 #include "common/logger.h"
+#include "common/telemetry.h"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -15,6 +18,8 @@
 namespace xsx::d3d {
 
 namespace {
+
+std::atomic<bool> requested_present{false};
 
 float HalfToFloat(std::uint16_t h) noexcept {
     const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
@@ -44,13 +49,28 @@ std::uint8_t ClampByteF(float v) noexcept {
     return static_cast<std::uint8_t>(v * 255.0f + 0.5f);
 }
 
-bool WaitQueueSyncOnce(ID3D12Device* dev, ID3D12CommandQueue* q) noexcept {
+bool ExecuteAndWait(ID3D12Device* dev, ID3D12CommandQueue* q, ID3D12CommandList* list,
+                    std::mutex* submission_mutex = nullptr) noexcept {
     ID3D12Fence* fence = nullptr;
     if (FAILED(dev->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || !fence) {
         return false;
     }
-    HRESULT hr = q->Signal(fence, 1);
-    if (SUCCEEDED(hr) && fence->GetCompletedValue() < 1) hr = fence->SetEventOnCompletion(1, nullptr);
+    HRESULT hr{};
+    {
+        std::unique_lock<std::mutex> serial;
+        if (submission_mutex) serial = std::unique_lock(*submission_mutex);
+        q->ExecuteCommandLists(1, &list);
+        hr = q->Signal(fence, 1);
+    }
+    // The upload and its signal are in queue order. Other threads can now
+    // submit without waiting for this thread's CPU-visible completion.
+    while (hr == E_OUTOFMEMORY && SUCCEEDED(dev->GetDeviceRemovedReason())) {
+        Sleep(1);
+        hr = q->Signal(fence, 1);
+    }
+    if (SUCCEEDED(hr) && fence->GetCompletedValue() < 1 && FAILED(fence->SetEventOnCompletion(1, nullptr))) {
+        while (fence->GetCompletedValue() < 1 && SUCCEEDED(dev->GetDeviceRemovedReason())) Sleep(1);
+    }
     const bool ok = SUCCEEDED(hr) && fence->GetCompletedValue() == 1;
     fence->Release();
     return ok;
@@ -90,6 +110,20 @@ void DecodePixelToRgb8(DXGI_FORMAT fmt, const std::uint8_t* p, std::uint8_t& r, 
             b = ClampByteF(HalfToFloat(h[2]));
             return;
         }
+        case DXGI_FORMAT_R16G16B16A16_UNORM: {
+            std::uint16_t u[3]{};
+            std::memcpy(u, p, sizeof(u));
+            r = static_cast<std::uint8_t>((u[0] + 128u) / 257u);
+            g = static_cast<std::uint8_t>((u[1] + 128u) / 257u);
+            b = static_cast<std::uint8_t>((u[2] + 128u) / 257u);
+            return;
+        }
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: {
+            float v[3]{};
+            std::memcpy(v, p, sizeof(v));
+            r = ClampByteF(v[0]); g = ClampByteF(v[1]); b = ClampByteF(v[2]);
+            return;
+        }
         default: // R8G8B8A8_UNORM / SRGB / TYPELESS
             r = p[0]; g = p[1]; b = p[2];
             return;
@@ -103,16 +137,26 @@ std::uint32_t BytesPerPixelForReadback(DXGI_FORMAT fmt) noexcept {
         case DXGI_FORMAT_R16G16B16A16_TYPELESS:
             return 8u;
         case DXGI_FORMAT_R32G32B32A32_FLOAT:
-        case DXGI_FORMAT_R32G32B32A32_UINT:
             return 16u;
-        default:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
             return 4u;
+        default: return 0u;
     }
 }
 
 struct CaptureConfig {
     std::string dir;
     std::uint64_t every_n = 30ULL;
+    std::uint64_t interval_ms = 0;
     std::uint64_t first_frame = 5ULL;
 };
 
@@ -131,6 +175,8 @@ const CaptureConfig& GetCaptureConfig() noexcept {
             const auto v = std::strtoull(ev_buf, nullptr, 10);
             if (v > 0ULL) c.every_n = v;
         }
+        const DWORD length = GetEnvironmentVariableA("XSX_SCREENSHOT_INTERVAL_MS", ev_buf, sizeof(ev_buf));
+        if (length && length < sizeof(ev_buf)) c.interval_ms = std::strtoull(ev_buf, nullptr, 10);
         return c;
     }();
     return cfg;
@@ -143,7 +189,9 @@ bool UploadUnifiedCpuSubresourceToGpu(ID3D12Device* native_dev,
                                       ID3D12Resource* dst_default_res,
                                       UINT subresource,
                                       const std::uint8_t* src_subresource_bytes,
-                                      std::size_t src_avail_bytes) noexcept {
+                                      std::size_t src_avail_bytes,
+                                      std::mutex* submission_mutex,
+                                      UINT64 dst_buffer_offset) noexcept {
     if (!native_dev || !dst_default_res || !src_subresource_bytes || src_avail_bytes == 0u) {
         return false;
     }
@@ -169,8 +217,8 @@ bool UploadUnifiedCpuSubresourceToGpu(ID3D12Device* native_dev,
     UINT64 total_bytes = 0ULL;
 
     if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        if (subresource != 0u) return false;
-        total_bytes = (std::min<UINT64>)(rd.Width, src_avail_bytes);
+        if (subresource != 0u || dst_buffer_offset >= rd.Width) return false;
+        total_bytes = (std::min<UINT64>)(rd.Width - dst_buffer_offset, src_avail_bytes);
         if (total_bytes == 0ULL) return false;
     } else {
         const UINT total_subs = (std::max<UINT>)(1u, rd.MipLevels) *
@@ -203,6 +251,7 @@ bool UploadUnifiedCpuSubresourceToGpu(ID3D12Device* native_dev,
     }
 
     std::uint8_t* mapped = nullptr;
+    TraceGpuResource(native_dev, up_buf, "capture.upload");
     const D3D12_RANGE no_read{0u, 0u};
     if (FAILED(up_buf->Map(0u, &no_read, reinterpret_cast<void**>(&mapped))) || !mapped) {
         up_buf->Release();
@@ -243,7 +292,7 @@ bool UploadUnifiedCpuSubresourceToGpu(ID3D12Device* native_dev,
         cl->ResourceBarrier(1u, &b_in);
 
         if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            cl->CopyBufferRegion(dst_default_res, 0ULL, up_buf, 0ULL, total_bytes);
+            cl->CopyBufferRegion(dst_default_res, dst_buffer_offset, up_buf, 0ULL, total_bytes);
         } else {
             D3D12_TEXTURE_COPY_LOCATION dst_loc{};
             dst_loc.pResource = dst_default_res;
@@ -261,11 +310,7 @@ bool UploadUnifiedCpuSubresourceToGpu(ID3D12Device* native_dev,
         b_out.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
         cl->ResourceBarrier(1u, &b_out);
 
-        if (SUCCEEDED(cl->Close())) {
-            ID3D12CommandList* lists[1] = {cl};
-            direct_queue->ExecuteCommandLists(1u, lists);
-            ok = WaitQueueSyncOnce(native_dev, direct_queue);
-        }
+        if (SUCCEEDED(cl->Close())) ok = ExecuteAndWait(native_dev, direct_queue, cl, submission_mutex);
     }
     if (cl) cl->Release();
     if (alloc) alloc->Release();
@@ -273,105 +318,78 @@ bool UploadUnifiedCpuSubresourceToGpu(ID3D12Device* native_dev,
     return ok;
 }
 
-bool CaptureTexture2DToBmpFile(ID3D12Device* native_dev,
-                               ID3D12CommandQueue* direct_queue,
-                               ID3D12Resource* src_tex,
-                               D3D12_RESOURCE_STATES current_state,
-                               const std::string& bmp_path,
-                               BackbufferCaptureStats* out_stats) noexcept {
-    if (out_stats) *out_stats = BackbufferCaptureStats{};
-    if (!native_dev || !direct_queue || !src_tex || bmp_path.empty()) return false;
+TextureReadback RecordTextureReadback(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+    ID3D12Resource* source, D3D12_RESOURCE_STATES state) noexcept {
+    if (!device || !list || !source) return {};
+    const auto rd = source->GetDesc();
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.SampleDesc.Count != 1 ||
+        rd.Width <= 1 || rd.Height <= 1) return {};
+    TextureReadback capture;
+    UINT rows{};
+    UINT64 total{};
+    device->GetCopyableFootprints(&rd, 0, 1, 0, &capture.layout, &rows, &capture.row_bytes, &total);
+    if (rows != rd.Height || !capture.row_bytes || !total || total == UINT64_MAX) return {};
 
-    const D3D12_RESOURCE_DESC rd = src_tex->GetDesc();
-    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.SampleDesc.Count != 1u ||
-        rd.Width <= 1ULL || rd.Height <= 1u) {
-        return false;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = total;
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&capture.buffer)))) return {};
+    TraceGpuResource(device, capture.buffer.Get(), "capture.readback");
+    const bool transition = !(state & D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Transition = {source, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    if (transition) list->ResourceBarrier(1, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+    dst.pResource = capture.buffer.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = capture.layout;
+    src.pResource = source;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    if (transition) {
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list->ResourceBarrier(1, &barrier);
     }
+    return capture;
+}
 
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-    UINT num_rows = 0u;
-    UINT64 row_size = 0ULL;
-    UINT64 total_bytes = 0ULL;
-    native_dev->GetCopyableFootprints(&rd, 0u, 1u, 0ULL, &fp, &num_rows, &row_size, &total_bytes);
-    if (total_bytes == 0ULL || num_rows == 0u) return false;
+bool CaptureTexture2DToBmpFile(ID3D12Device* device, ID3D12CommandQueue* queue,
+    ID3D12Resource* source, D3D12_RESOURCE_STATES state,
+    const std::string& path, BackbufferCaptureStats* stats) noexcept {
+    if (stats) *stats = {};
+    if (!device || !queue || !source || path.empty()) return false;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) return false;
+    if (!BytesPerPixelForReadback(source->GetDesc().Format)) return false;
+    const auto capture = RecordTextureReadback(device, list.Get(), source, state);
+    return capture.buffer && SUCCEEDED(list->Close()) && ExecuteAndWait(device, queue, list.Get()) &&
+        WriteColorReadback(capture, path, stats);
+}
 
-    D3D12_HEAP_PROPERTIES rb_hp{};
-    rb_hp.Type = D3D12_HEAP_TYPE_READBACK;
-    rb_hp.CreationNodeMask = 1u;
-    rb_hp.VisibleNodeMask = 1u;
-    D3D12_RESOURCE_DESC rb_rd{};
-    rb_rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rb_rd.Width = (total_bytes + 255ULL) & ~255ULL;
-    rb_rd.Height = 1u;
-    rb_rd.DepthOrArraySize = 1u;
-    rb_rd.MipLevels = 1u;
-    rb_rd.SampleDesc.Count = 1u;
-    rb_rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-    ID3D12Resource* rb_buf = nullptr;
-    if (FAILED(native_dev->CreateCommittedResource(&rb_hp, D3D12_HEAP_FLAG_NONE, &rb_rd,
-                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                   IID_PPV_ARGS(&rb_buf))) || !rb_buf) {
-        return false;
-    }
-
-    ID3D12CommandAllocator* alloc = nullptr;
-    ID3D12GraphicsCommandList* cl = nullptr;
-    bool copied = false;
-    if (SUCCEEDED(native_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) && alloc &&
-        SUCCEEDED(native_dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&cl))) && cl) {
-        if (current_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-            D3D12_RESOURCE_BARRIER b0{};
-            b0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b0.Transition.pResource = src_tex;
-            b0.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            b0.Transition.StateBefore = current_state;
-            b0.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            cl->ResourceBarrier(1u, &b0);
-        }
-
-        D3D12_TEXTURE_COPY_LOCATION dst_loc{};
-        dst_loc.pResource = rb_buf;
-        dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst_loc.PlacedFootprint = fp;
-        D3D12_TEXTURE_COPY_LOCATION src_loc{};
-        src_loc.pResource = src_tex;
-        src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        src_loc.SubresourceIndex = 0u;
-        cl->CopyTextureRegion(&dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
-
-        if (current_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-            D3D12_RESOURCE_BARRIER b1{};
-            b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b1.Transition.pResource = src_tex;
-            b1.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            b1.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            b1.Transition.StateAfter = current_state;
-            cl->ResourceBarrier(1u, &b1);
-        }
-
-        if (SUCCEEDED(cl->Close())) {
-            ID3D12CommandList* lists[1] = {cl};
-            direct_queue->ExecuteCommandLists(1u, lists);
-            copied = WaitQueueSyncOnce(native_dev, direct_queue);
-        }
-    }
-    if (cl) cl->Release();
-    if (alloc) alloc->Release();
-    if (!copied) {
-        rb_buf->Release();
-        return false;
-    }
+bool WriteColorReadback(const TextureReadback& capture, const std::string& bmp_path, BackbufferCaptureStats* out_stats) noexcept {
+    if (!capture.buffer || bmp_path.empty()) return false;
+    auto* rb_buf = capture.buffer.Get();
+    const auto& fp = capture.layout;
+    const auto& rd = fp.Footprint;
+    const auto bpp = BytesPerPixelForReadback(rd.Format);
+    if (!bpp || capture.row_bytes != UINT64(rd.Width) * bpp) return false;
 
     const std::uint8_t* mapped = nullptr;
     if (FAILED(rb_buf->Map(0u, nullptr, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&mapped)))) || !mapped) {
-        rb_buf->Release();
         return false;
     }
 
     const auto w = static_cast<std::uint32_t>(rd.Width);
     const std::uint32_t h = rd.Height;
-    const std::uint32_t bpp = BytesPerPixelForReadback(rd.Format);
     const std::uint32_t bmp_stride = (w * 3u + 3u) & ~3u;
     const std::uint32_t img_bytes = bmp_stride * h;
     std::vector<std::uint8_t> bmp_pixels(img_bytes, 0u);
@@ -405,8 +423,8 @@ bool CaptureTexture2DToBmpFile(ID3D12Device* native_dev,
             }
         }
     }
-    rb_buf->Unmap(0u, nullptr);
-    rb_buf->Release();
+    const D3D12_RANGE no_writes{};
+    rb_buf->Unmap(0u, &no_writes);
 
     if (st.total_pixels > 0ULL) {
         const double inv = 1.0 / static_cast<double>(st.total_pixels);
@@ -452,15 +470,47 @@ bool CaptureTexture2DToBmpFile(ID3D12Device* native_dev,
     return ofs.good();
 }
 
-void MaybeCapturePresentBackbufferBmp(ID3D12Device* native_dev,
+void RequestNextPresentCapture() noexcept {
+    requested_present.store(true, std::memory_order_relaxed);
+}
+
+bool MaybeCapturePresentBackbufferBmp(ID3D12Device* native_dev,
                                       ID3D12CommandQueue* direct_queue,
                                       ID3D12Resource* src_tex,
                                       bool src_in_common_state,
                                       std::uint64_t present_frame_index) noexcept {
     const auto& cfg = GetCaptureConfig();
-    if (cfg.dir.empty() || !src_tex) return;
-    if (present_frame_index != cfg.first_frame && (present_frame_index % cfg.every_n) != 0ULL) {
-        return;
+    if (cfg.dir.empty() || !src_tex) return false;
+    const auto& telemetry = xsx::GlobalTelemetry();
+    static std::atomic<bool> captured_indirect{false};
+    const bool first_indirect = !captured_indirect.load(std::memory_order_relaxed) &&
+        (telemetry.indirect_executed.load(std::memory_order_relaxed) ||
+         telemetry.mesh_dispatches_executed.load(std::memory_order_relaxed)) &&
+        !captured_indirect.exchange(true, std::memory_order_relaxed);
+    static std::atomic<ULONGLONG> last_requested{0};
+    static std::atomic<unsigned> requested_count{0};
+    bool program_requested = false;
+    if (requested_present.load(std::memory_order_relaxed) && requested_count.load(std::memory_order_relaxed) < 8) {
+        auto last = last_requested.load(std::memory_order_relaxed);
+        const auto now = GetTickCount64();
+        if (now - last >= 1000 && last_requested.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+            program_requested = requested_present.exchange(false, std::memory_order_relaxed);
+            if (program_requested) requested_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const bool forced = first_indirect || program_requested;
+    if (cfg.interval_ms) {
+        static std::atomic<ULONGLONG> last_capture{0};
+        const ULONGLONG now = GetTickCount64();
+        if (forced) {
+            last_capture.store(now, std::memory_order_relaxed);
+        } else {
+            auto last = last_capture.load(std::memory_order_relaxed);
+            if ((last && (last >= now || now - last < cfg.interval_ms)) ||
+                !last_capture.compare_exchange_strong(last, now, std::memory_order_relaxed)) return false;
+        }
+    } else if (!forced && present_frame_index != cfg.first_frame && (present_frame_index % cfg.every_n) != 0ULL) {
+        return false;
     }
     char fname[64]{};
     std::snprintf(fname, sizeof(fname), "frame_%05llu.bmp", static_cast<unsigned long long>(present_frame_index));
@@ -473,15 +523,18 @@ void MaybeCapturePresentBackbufferBmp(ID3D12Device* native_dev,
                                          : 0.0;
         char msg[320]{};
         std::snprintf(msg, sizeof(msg),
-                      "Captured screenshot '%s' (%ux%u): non_black=%.2f%% (%llu/%llu) uniq_cols=%u mean_rgb=(%.1f,%.1f,%.1f) max_rgb=(%u,%u,%u)",
+                      "Captured screenshot '%s' (%ux%u): non_black=%.2f%% (%llu/%llu) uniq_cols=%u mean_rgb=(%.1f,%.1f,%.1f) max_rgb=(%u,%u,%u) program_trigger=%u",
                       full_path.c_str(), st.width, st.height, non_black_pct,
                       static_cast<unsigned long long>(st.non_black_pixels),
                       static_cast<unsigned long long>(st.total_pixels),
                       st.unique_sampled_colors,
                       st.mean_r, st.mean_g, st.mean_b,
-                      static_cast<unsigned>(st.max_r), static_cast<unsigned>(st.max_g), static_cast<unsigned>(st.max_b));
+                      static_cast<unsigned>(st.max_r), static_cast<unsigned>(st.max_g), static_cast<unsigned>(st.max_b),
+                      static_cast<unsigned>(program_requested));
         XSX_LOG_INFO("d3d12_xs.dll", msg);
+        return true;
     }
+    return false;
 }
 
 } // namespace xsx::d3d

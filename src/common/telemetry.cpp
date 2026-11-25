@@ -264,7 +264,7 @@ XSX_CORE_API void MaybeTick1Hz() noexcept {
         line, sizeof(line),
         "[1Hz t=%.1fs] frames=%llu (+%llu, avg=%.2fms p99=%.2fms) | draws/f=%.1f/%.1f (tot %llu/%llu) "
         "disp=%llu/%llu | pso=%llu/%llu/%llu (%.1fms) | shd=%llu+%lluc (%.1fms, drop=%llu/%llu) | "
-        "veh/s[mon=%.0f mw=%.0f clz=%.0f clwb=%.0f] | dev_rem=%llu",
+        "veh/s[mon=%.0f mw=%.0f clz=%.0f clwb=%.0f] | dev_rem=%llu | mesh=%llu/%llu indirect=%llu/%llu async=%llu/%llu",
         up_s,
         static_cast<unsigned long long>(cur.frames),
         static_cast<unsigned long long>(d_frames),
@@ -284,7 +284,13 @@ XSX_CORE_API void MaybeTick1Hz() noexcept {
         static_cast<unsigned long long>(b.dropped_instructions_total.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(b.shaders_with_dropped_insts.load(std::memory_order_relaxed)),
         mon_s, mw_s, clz_s, clwb_s,
-        static_cast<unsigned long long>(b.device_removed_count.load(std::memory_order_relaxed)));
+        static_cast<unsigned long long>(b.device_removed_count.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(b.mesh_dispatches_executed.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(b.mesh_dispatches_skipped.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(b.indirect_executed.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(b.indirect_skipped.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(b.async_pso_completed.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(b.async_pso_queued.load(std::memory_order_relaxed)));
     XSX_LOG_INFO("TELEM", line);
 }
 

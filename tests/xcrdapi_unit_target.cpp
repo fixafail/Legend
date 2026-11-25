@@ -82,7 +82,7 @@ std::vector<std::uint8_t> MakeZlibStored(const std::uint8_t* data, std::size_t l
     return out;
 }
 
-// COM-konformer ID3D12Fence-Mock (mit Signal auf Slot 10 / +0x50) + Legacy-Mock (Slot 9)
+// COM-konformer ID3D12Fence-Mock (mit Signal auf Slot 10 / +0x50)
 struct ComFenceMock {
     const void* const* vtable = nullptr;
     std::atomic<std::uint64_t> signaled_value{0};
@@ -111,27 +111,6 @@ const void* const kComFenceVt[11] = {
     reinterpret_cast<const void*>(&ComFenceMock::SignalSlot10), // Slot 10 (+0x50)
 };
 
-// Minimaler ID3D12Fence-Mock zur Pruefung des Legacy-Fallbacks (vt[9])
-struct MockD3D12Fence {
-    const void* const* vtable = nullptr;
-    std::atomic<std::uint64_t> signaled_value{0};
-
-    static HRESULT WINAPI Stub0(void*, REFIID, void**) { return E_NOINTERFACE; }
-    static ULONG WINAPI StubRef(void*) { return 1; }
-    static HRESULT WINAPI Signal(MockD3D12Fence* self, std::uint64_t val) {
-        self->signaled_value.store(val, std::memory_order_release);
-        return S_OK;
-    }
-};
-
-const void* const kMockFenceVt[10] = {
-    reinterpret_cast<const void*>(&MockD3D12Fence::Stub0),
-    reinterpret_cast<const void*>(&MockD3D12Fence::StubRef),
-    reinterpret_cast<const void*>(&MockD3D12Fence::StubRef),
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    reinterpret_cast<const void*>(&MockD3D12Fence::Signal),
-};
-
 bool WaitStatus(void* status_obj, std::uint32_t idx) {
     auto fnIsComplete = Slot<bool(WINAPI*)(void*, std::uint32_t)>(status_obj, 0x18);
     for (int i = 0; i < 500; ++i) {
@@ -155,7 +134,7 @@ int main() {
         return 1;
     }
 
-    // 2. Temporaere Testdatei mit Raw + Dynamic-Huffman Zlib + Stored Zlib + XSXBCPK1
+    // 2. Temporaere Testdatei mit Raw + Dynamic-Huffman Zlib + Stored Zlib + BCPack BC1
     const auto tmp_path = std::filesystem::temp_directory_path() / L"xsx_xcrdapi_unit_test.bin";
     const std::string raw_text = "RPF9_HEADER_SCARLETT_RAW_BLOCK_0123456789ABCDEF";
     const std::string dyn_expected_unit = "Xbox Series X DirectStorage RFC1950 Dynamic Huffman Stream Test! ";
@@ -175,10 +154,24 @@ int main() {
     }
     const auto cross_page_zlib = MakeZlibStored(cross_page_plain.data(), cross_page_plain.size());
 
-    // BCPACK test container ("XSXBCPK1" + mode byte + zlib payload)
-    std::vector<std::uint8_t> bcpk_payload;
-    bcpk_payload.insert(bcpk_payload.end(), {'X', 'S', 'X', 'B', 'C', 'P', 'K', '1', 0x07});
-    bcpk_payload.insert(bcpk_payload.end(), cross_page_zlib.begin(), cross_page_zlib.end());
+    // Upstream encoder symbols determine the expected output independently of native rANS decoding.
+    const auto fixture = [](const char* name) {
+        std::ifstream f(std::filesystem::path(XSX_TEST_FIXTURE_DIR) / name, std::ios::binary);
+        return std::vector<std::uint8_t>{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    };
+    const auto bcpk_payload = fixture("no_reference_bc1.bcpack");
+    auto bc4_payload = fixture("two_endpoints_bc4.bcpack");
+    if (!Check(!bcpk_payload.empty() && !bc4_payload.empty(), "Missing BCPack fixtures")) return 1;
+    std::vector<std::uint8_t> bcpk_expected(64 * 8, 0xAA); // all 16 selectors are 2
+    for (unsigned i = 0; i < 64; ++i) {
+        const std::uint16_t red_green = static_cast<std::uint16_t>(((i % 15) << 11) | ((i % 28) << 5));
+        const std::uint16_t blue = static_cast<std::uint16_t>((i + 3) % 15);
+        std::memcpy(bcpk_expected.data() + i * 8, &red_green, sizeof(red_green));
+        std::memcpy(bcpk_expected.data() + i * 8 + 2, &blue, sizeof(blue));
+    }
+
+    std::vector<std::uint8_t> overlap((std::max)(bcpk_payload.size(), bcpk_expected.size() + 3));
+    std::copy(bcpk_payload.begin(), bcpk_payload.end(), overlap.begin());
 
     const std::uint64_t off_raw = 0;
     const std::uint64_t off_dyn = raw_text.size();
@@ -213,15 +206,15 @@ int main() {
         return 1;
     }
 
-    xsx::ds::DSTORAGE_QUEUE_DESC1_X qdesc{};
+    xsx::ds::DSTORAGE_QUEUE_DESC_X qdesc{};
     qdesc.source_type = 0;
     qdesc.capacity = 64;
     qdesc.priority = 2;
     qdesc.name = "fiDeviceDirectStorage";
     void* queue_obj = nullptr;
-    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const xsx::ds::DSTORAGE_QUEUE_DESC1_X*, REFIID, void**)>(factory, 0x50)(
+    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const xsx::ds::DSTORAGE_QUEUE_DESC_X*, REFIID, void**)>(factory, 0x18)(
             factory, &qdesc, xsx::ds::kIidIDStorageQueueX1, &queue_obj)),
-            "CreateQueue1 failed")) {
+            "CreateQueue failed")) {
         return 1;
     }
 
@@ -239,7 +232,7 @@ int main() {
     // 4. Raw + Dynamic-Huffman Zlib + BCPack-Container + Cancel + Fence Signal + SetEvent testen
     std::vector<char> out_raw(raw_text.size() + 1, 0);
     std::vector<char> out_dyn(dyn_expected.size() + 1, 0);
-    std::vector<std::uint8_t> out_bcpk(cross_page_plain.size(), 0);
+    std::vector<std::uint8_t> out_bcpk(bcpk_expected.size(), 0);
     std::vector<std::uint8_t> canceled_buf(16, 0xCC);
 
     xsx::ds::DSTORAGE_REQUEST_X r_raw{};
@@ -258,12 +251,17 @@ int main() {
     r_dyn.source_size = sizeof(kDynZlibStream);
 
     xsx::ds::DSTORAGE_REQUEST_X r_bcpk{};
-    r_bcpk.options = 0x20u; // BCPack bit flag
+    r_bcpk.options = 1u << 1; // DSTORAGE_BCPACK_MODE_BC1
     r_bcpk.destination = out_bcpk.data();
     r_bcpk.destination_size = static_cast<std::uint32_t>(out_bcpk.size());
     r_bcpk.source = file_obj;
     r_bcpk.file_offset = off_bcpk;
     r_bcpk.source_size = static_cast<std::uint32_t>(bcpk_payload.size());
+    auto r_overlap = r_bcpk;
+    r_overlap.options |= xsx::ds::kOptionSourceIsMemory;
+    r_overlap.source = overlap.data();
+    r_overlap.file_offset = 0;
+    r_overlap.destination = overlap.data() + 3;
 
     xsx::ds::DSTORAGE_REQUEST_X r_cancel{};
     r_cancel.destination = canceled_buf.data();
@@ -295,7 +293,7 @@ int main() {
     r_dma.file_offset = off_cross;
     r_dma.source_size = static_cast<std::uint32_t>(cross_page_zlib.size());
 
-    MockD3D12Fence fence{kMockFenceVt};
+    ComFenceMock fence{kComFenceVt};
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
     fnEnqReq(queue_obj, &r_raw);
@@ -305,11 +303,25 @@ int main() {
     fnEnqReq(queue_obj, &r_dma);
     fnCancel(queue_obj, 0xFFFFFFFFULL, 0xCAFE0001ULL);
 
-    xsx::ds::DSTORAGE_QUEUE_INFO_X qinfo{};
-    fnQueryQ(queue_obj, &qinfo);
-    if (!Check(qinfo.empty_slot_count == 59, "Queue::Query empty_slot_count mismatch")) {
+    struct {
+        xsx::ds::DSTORAGE_QUEUE_INFO_X info{};
+        std::uint64_t canary = 0x457874656E646564ULL;
+    } query;
+    fnQueryQ(queue_obj, &query.info);
+    if (!Check(query.info.empty_slot_count == 58 && query.info.request_count_until_auto_submit == 27 &&
+               query.canary == 0x457874656E646564ULL, "Queue::Query must write the base layout and reserve one slot")) {
         return 1;
     }
+
+    fnEnqReq(queue_obj, &r_overlap);
+    std::uint64_t bc4_output = 0;
+    xsx::ds::DSTORAGE_REQUEST_X bc4_request{};
+    bc4_request.options = (4u << 1) | xsx::ds::kOptionSourceIsMemory;
+    bc4_request.source = bc4_payload.data();
+    bc4_request.source_size = static_cast<UINT>(bc4_payload.size());
+    bc4_request.destination = &bc4_output;
+    bc4_request.destination_size = sizeof(bc4_output);
+    fnEnqReq(queue_obj, &bc4_request);
 
     fnEnqStat(queue_obj, status_obj, 0);
     fnEnqSignal(queue_obj, &fence, 42ULL);
@@ -320,9 +332,13 @@ int main() {
     if (!Check(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "EnqueueSetEvent did not fire")) return 1;
     const HRESULT hr_batch = Slot<HRESULT(WINAPI*)(void*, std::uint32_t)>(status_obj, 0x20)(status_obj, 0);
     if (!Check(SUCCEEDED(hr_batch), "Batch HRESULT != S_OK")) return 1;
+    // Endpoints 128 + 10 and 128 - 3, followed by sixteen 3-bit indices of 1.
+    if (!Check(bc4_output == 0x2492492492497D8AULL, "BC4 endpoints or selectors differ")) return 1;
     if (!Check(std::string(out_raw.data()) == raw_text, "Raw file read mismatch")) return 1;
     if (!Check(std::string(out_dyn.data()) == dyn_expected, "RFC1950 Dynamic Huffman mismatch")) return 1;
-    if (!Check(out_bcpk == cross_page_plain, "XSXBCPK1 container decompression mismatch")) return 1;
+    if (!Check(out_bcpk == bcpk_expected, "BCPack BC1 container decompression mismatch")) return 1;
+    if (!Check(std::equal(bcpk_expected.begin(), bcpk_expected.end(), overlap.begin() + 3),
+               "Overlapping memory-source BC1 request corrupted the bitstream")) return 1;
     if (!Check(canceled_buf[0] == 0xCC, "Canceled request unexpectedly overwrote buffer")) return 1;
     if (!Check(fence.signaled_value.load() == 42ULL, "EnqueueSignal did not invoke ID3D12Fence::Signal(42)")) return 1;
 
@@ -362,29 +378,35 @@ int main() {
     }
     std::printf("[PASS] Memory-source Adler-32 negative test + ErrorEvent + RetrieveErrorRecord passed\n");
 
-    // 7. Regressionstest (AUD-04): Abgeschnittener XSXBCPK1-Header muss ERROR_INVALID_DATA melden + Queue::Release ohne Close()
-    std::uint8_t trunc_bcpk[10] = {'X', 'S', 'X', 'B', 'C', 'P', 'K', '1', 0x01, 0x78};
-    std::uint8_t trunc_out[16]{};
+    // 7. Regressionstest (AUD-04): Abgeschnittener BCPack BC1-Header muss ERROR_INVALID_DATA melden + Queue::Release ohne Close()
+    auto trunc_bcpk = bcpk_payload;
+    trunc_bcpk.resize(trunc_bcpk.size() / 2);
+    std::uint8_t trunc_out[64 * 8]{};
     xsx::ds::DSTORAGE_REQUEST_X r_trunc{};
-    r_trunc.options = 0x20u | xsx::ds::kOptionSourceIsMemory;
+    r_trunc.options = 2u | xsx::ds::kOptionSourceIsMemory;
     r_trunc.destination = trunc_out;
     r_trunc.destination_size = sizeof(trunc_out);
-    r_trunc.source = trunc_bcpk;
-    r_trunc.source_size = sizeof(trunc_bcpk);
+    r_trunc.source = trunc_bcpk.data();
+    r_trunc.source_size = static_cast<std::uint32_t>(trunc_bcpk.size());
     fnEnqReq(queue_obj, &r_trunc);
     fnEnqStat(queue_obj, status_obj, 2);
     fnSubmit(queue_obj);
     if (!Check(WaitStatus(status_obj, 2), "StatusArray(2) timed out")) return 1;
     const HRESULT hr_trunc = Slot<HRESULT(WINAPI*)(void*, std::uint32_t)>(status_obj, 0x20)(status_obj, 2);
-    if (!Check(hr_trunc == HRESULT_FROM_WIN32(ERROR_INVALID_DATA), "Truncated XSXBCPK1 did not return ERROR_INVALID_DATA")) {
+    if (!Check(hr_trunc == HRESULT_FROM_WIN32(ERROR_INVALID_DATA), "Truncated BCPack BC1 did not return ERROR_INVALID_DATA")) {
         return 1;
     }
 
+    ResetEvent(ev);
+    xsx::ds::DSTORAGE_REQUEST_X empty_request{};
+    for (unsigned i = 0; i < 31; ++i) fnEnqReq(queue_obj, &empty_request);
+    fnEnqEvent(queue_obj, ev);
+    if (!Check(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "Half a queue must submit automatically")) return 1;
     CloseHandle(ev);
     // Queue 2 testen: Release() direkt ohne vorheriges Close() (AUD-04 DetachQueue-Check)
     xsx::ds::DSTORAGE_QUEUE_DESC1_X q2_desc{};
-    q2_desc.capacity = 65000u; // testet Begrenzung auf 8192
-    q2_desc.name = "ReleaseWithoutCloseQueue";
+    q2_desc.base.capacity = 65000u; // testet Begrenzung auf 8192
+    q2_desc.base.name = "ReleaseWithoutCloseQueue";
     void* queue2_obj = nullptr;
     auto fnCreateQ1 = Slot<HRESULT(WINAPI*)(void*, const xsx::ds::DSTORAGE_QUEUE_DESC1_X*, REFIID, void**)>(factory, 0x50);
     if (!Check(SUCCEEDED(fnCreateQ1(factory, &q2_desc, xsx::ds::kIidIDStorageQueueX1, &queue2_obj)) && queue2_obj != nullptr,
@@ -411,9 +433,9 @@ int main() {
         std::vector<char> par_dyn[4];
         for (std::uint32_t qi = 0; qi < 4u; ++qi) {
             xsx::ds::DSTORAGE_QUEUE_DESC1_X pqd{};
-            pqd.capacity = 64u;
-            pqd.priority = static_cast<std::int8_t>(qi & 3u);
-            pqd.name = "ParallelRpfQueue";
+            pqd.base.capacity = 64u;
+            pqd.base.priority = static_cast<std::int8_t>(qi & 3u);
+            pqd.base.name = "ParallelRpfQueue";
             if (!Check(SUCCEEDED(fnCreateQ1(factory, &pqd, xsx::ds::kIidIDStorageQueueX1, &par_queues[qi])) &&
                            par_queues[qi] != nullptr,
                        "Parallel CreateQueue1 failed")) {

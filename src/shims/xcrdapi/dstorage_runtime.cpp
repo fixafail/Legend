@@ -4,6 +4,7 @@
 #include "common/vfs_sandbox.h"
 
 #include <d3d12.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -125,6 +126,8 @@ struct DStorageFileImpl {
     SRWLOCK srw_lock = SRWLOCK_INIT;
     HANDLE handle = INVALID_HANDLE_VALUE;
     std::uint64_t file_size = 0;
+    std::wstring requested_path;
+    std::string trace_name;
 
     static HRESULT WINAPI Qi(DStorageFileImpl* self, REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
@@ -243,32 +246,27 @@ struct DStorageStatusArrayImpl {
     std::string name;
 
     struct Slot {
-        std::atomic<std::uint32_t> pending_count{0};
-        std::atomic<HRESULT> hresult{S_OK};
+        std::uint32_t pending_count = 0;
+        HRESULT hresult = S_OK;
     };
+    std::mutex slot_mutex;
     std::vector<Slot> slots;
 
     explicit DStorageStatusArrayImpl(std::uint32_t cap, const char* nm)
         : vtable(nullptr), capacity(cap), name(nm ? nm : ""), slots(cap) {}
 
     void MarkQueued(std::uint32_t index) {
-        if (index < capacity) {
-            slots[index].hresult.store(E_PENDING, std::memory_order_release);
-            slots[index].pending_count.fetch_add(1, std::memory_order_acq_rel);
-        }
+        std::lock_guard lock(slot_mutex);
+        auto& slot = slots[index];
+        if (!slot.pending_count) slot.hresult = S_OK;
+        ++slot.pending_count;
     }
 
     void MarkCompleted(std::uint32_t index, HRESULT hr) {
-        if (index < capacity) {
-            const HRESULT prev = slots[index].hresult.load(std::memory_order_acquire);
-            if (prev == E_PENDING || SUCCEEDED(prev)) {
-                slots[index].hresult.store(hr, std::memory_order_release);
-            }
-            std::uint32_t cur = slots[index].pending_count.load(std::memory_order_acquire);
-            while (cur > 0 && !slots[index].pending_count.compare_exchange_weak(
-                                  cur, cur - 1, std::memory_order_acq_rel)) {
-            }
-        }
+        std::lock_guard lock(slot_mutex);
+        auto& slot = slots[index];
+        if (SUCCEEDED(slot.hresult)) slot.hresult = hr;
+        if (slot.pending_count) --slot.pending_count;
     }
 
     static HRESULT WINAPI Qi(DStorageStatusArrayImpl* self, REFIID riid, void** ppv) {
@@ -294,15 +292,15 @@ struct DStorageStatusArrayImpl {
 
     static bool WINAPI IsComplete(DStorageStatusArrayImpl* self, std::uint32_t index) {
         if (!self || index >= self->capacity) return true;
-        return self->slots[index].pending_count.load(std::memory_order_acquire) == 0;
+        std::lock_guard lock(self->slot_mutex);
+        return self->slots[index].pending_count == 0;
     }
 
     static HRESULT WINAPI GetHResult(DStorageStatusArrayImpl* self, std::uint32_t index) {
         if (!self || index >= self->capacity) return E_INVALIDARG;
-        if (self->slots[index].pending_count.load(std::memory_order_acquire) != 0) {
-            return E_PENDING;
-        }
-        return self->slots[index].hresult.load(std::memory_order_acquire);
+        std::lock_guard lock(self->slot_mutex);
+        const auto& slot = self->slots[index];
+        return slot.pending_count ? E_PENDING : slot.hresult;
     }
 };
 
@@ -329,7 +327,7 @@ struct QueueOp {
     DStorageFileImpl* pinned_file = nullptr;
     DStorageStatusArrayImpl* status_array = nullptr;
     std::uint32_t status_index = 0;
-    void* fence = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     std::uint64_t fence_value = 0;
     HANDLE event_handle = nullptr;
     bool canceled = false;
@@ -342,7 +340,8 @@ struct DStorageQueueImpl {
     const void* const* vtable = nullptr;
     std::atomic<ULONG> ref_count{1};
     DStorageFactoryImpl* owner_factory = nullptr;
-    DSTORAGE_QUEUE_DESC1_X desc{};
+    DSTORAGE_QUEUE_DESC_X desc{};
+    bool auto_submit_disabled = false;
     std::string name_copy;
 
     HANDLE error_event = nullptr;
@@ -357,14 +356,17 @@ struct DStorageQueueImpl {
     HRESULT batch_error = S_OK;
     DSTORAGE_ERROR_RECORD_X error_record{};
 
-    explicit DStorageQueueImpl(DStorageFactoryImpl* factory, const DSTORAGE_QUEUE_DESC1_X& d)
+    DStorageQueueImpl(DStorageFactoryImpl* factory, const DSTORAGE_QUEUE_DESC_X& d, bool manual_submit)
         : vtable(nullptr),
           owner_factory(factory),
           desc(d),
+          auto_submit_disabled(manual_submit),
           name_copy(d.name ? d.name : "") {
         desc.name = name_copy.empty() ? nullptr : name_copy.c_str();
         if (desc.capacity == 0) {
             desc.capacity = 128;
+        } else if (desc.capacity < 2u) {
+            desc.capacity = 2;
         } else if (desc.capacity > 8192u) {
             desc.capacity = 8192u;
         }
@@ -422,16 +424,32 @@ struct DStorageQueueImpl {
         release_ops(drop_sub);
     }
 
-    void RecordError(HRESULT hr, std::uint32_t cmd_type, const DSTORAGE_REQUEST_X& req) {
+    void RecordError(HRESULT hr, const QueueOp& op) {
         std::lock_guard<std::mutex> lock(mutex);
         if (SUCCEEDED(batch_error)) {
             batch_error = hr;
         }
         if (error_record.failure_count == 0) {
-            error_record.first_failure.hresult = hr;
-            error_record.first_failure.command_type = cmd_type;
-            error_record.first_failure.request = req;
-            error_record.first_failure.request.name = nullptr; // avoid dangling caller pointer
+            auto& first = error_record.first_failure;
+            first.hresult = hr;
+            first.command_type = static_cast<UINT>(op.kind);
+            if (op.kind == QueueOp::Kind::Signal) {
+                first.signal = {op.fence.Get(), op.fence_value};
+            } else {
+                const auto& req = op.request;
+                first.request.options = req.options;
+                first.request.destination = req.destination;
+                first.request.destination_size = req.destination_size;
+                first.request.source_size = req.source_size;
+                first.request.cancellation_tag = req.cancellation_tag;
+                if (op.pinned_file) {
+                    first.request.file_offset = req.file_offset;
+                    wcsncpy_s(first.request.filename, op.pinned_file->requested_path.c_str(), _TRUNCATE);
+                } else {
+                    first.request.source = req.source;
+                }
+                if (req.name) strncpy_s(first.request.name, req.name, _TRUNCATE);
+            }
         }
         ++error_record.failure_count;
         if (error_event) {
@@ -456,7 +474,7 @@ struct DStorageQueueImpl {
             return HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS);
         }
 
-        const bool uncompressed_direct = !dest_phys && ((req.options & kOptionCompressionMask) == 0u);
+        const bool uncompressed_direct = !dest_phys && ((req.options & kOptionProcessingMask) == 0u);
         if (!src_mem && uncompressed_direct && req.source_size == req.destination_size) {
             auto* file = reinterpret_cast<DStorageFileImpl*>(req.source);
             const HRESULT rhr = file->ReadRangeDirect(req.file_offset, req.destination_size,
@@ -502,7 +520,7 @@ struct DStorageQueueImpl {
         }
 
         const HRESULT dhr = DecompressRequestPayload(req.options, src_ptr, req.source_size,
-                                                     target_buf, req.destination_size);
+                                                     target_buf, req.destination_size, req.intermediate_size);
         if (FAILED(dhr)) {
             return dhr;
         }
@@ -527,6 +545,8 @@ struct DStorageQueueImpl {
     void WorkerLoop() {
         std::uint64_t requests = 0;
         std::uint64_t transferred = 0;
+        std::uint64_t batch = 0;
+        const bool trace_batches = GetEnvironmentVariableW(L"XSX_TRACE_STORAGE_RANGES", nullptr, 0) != 0;
         while (true) {
             QueueOp op;
             {
@@ -535,13 +555,22 @@ struct DStorageQueueImpl {
                 if (closed && submitted.empty()) {
                     return;
                 }
-                op = submitted.front();
+                op = std::move(submitted.front());
                 submitted.pop_front();
             }
 
             if (op.kind == QueueOp::Kind::Request) {
                 if (!op.canceled) {
                     const HRESULT hr = ExecuteRequest(op.request);
+                    if (op.pinned_file && !op.pinned_file->trace_name.empty()) {
+                        char range[260]{};
+                        std::snprintf(range, sizeof(range),
+                            " off=%llu src=%u dst=%p len=%u pageoff=%u opt=%llX hr=%08lX queue=%p batch=%llu",
+                            op.request.file_offset, op.request.source_size, op.request.destination,
+                            op.request.destination_size, op.request.page_offset, op.request.options,
+                            static_cast<unsigned long>(hr), static_cast<void*>(this), batch);
+                        XSX_LOG_INFO("DS_RANGE", op.pinned_file->trace_name + range);
+                    }
                     if (TraceStorage()) {
                         ++requests;
                         if (SUCCEEDED(hr)) transferred += op.request.destination_size;
@@ -578,7 +607,7 @@ struct DStorageQueueImpl {
                                 }
                             }
                         }
-                        RecordError(hr, 0, op.request);
+                        RecordError(hr, op);
                     }
                 }
                 if (op.pinned_file) {
@@ -592,25 +621,25 @@ struct DStorageQueueImpl {
                     batch_error = S_OK;
                 }
                 if (op.status_array) {
+                    if (trace_batches) {
+                        char message[160]{};
+                        std::snprintf(message, sizeof(message), "queue=%p batch=%llu array=%p slot=%u hr=%08lX",
+                            static_cast<void*>(this), batch, static_cast<void*>(op.status_array), op.status_index,
+                            static_cast<unsigned long>(status_hr));
+                        XSX_LOG_INFO("DS_STATUS", message);
+                        ++batch;
+                    }
                     op.status_array->MarkCompleted(op.status_index, status_hr);
                     DStorageStatusArrayImpl::Release(op.status_array);
                 }
             } else if (op.kind == QueueOp::Kind::Signal) {
+                {
+                    std::lock_guard lock(mutex);
+                    batch_error = S_OK;
+                }
                 if (op.fence) {
-                    auto* unk = static_cast<IUnknown*>(op.fence);
-                    ID3D12Fence* real_fence = nullptr;
-                    if (SUCCEEDED(unk->QueryInterface(__uuidof(ID3D12Fence), reinterpret_cast<void**>(&real_fence))) &&
-                        real_fence) {
-                        (void)real_fence->Signal(op.fence_value);
-                        real_fence->Release();
-                    } else {
-                        void** vt = *reinterpret_cast<void***>(op.fence);
-                        using FenceSignalFn = HRESULT(WINAPI*)(void*, std::uint64_t);
-                        auto fn = reinterpret_cast<FenceSignalFn>(vt[9]); // Legacy MockD3D12Fence fallback
-                        if (fn) {
-                            fn(op.fence, op.fence_value);
-                        }
-                    }
+                    const HRESULT hr = op.fence->Signal(op.fence_value);
+                    if (FAILED(hr)) RecordError(hr, op);
                 }
             } else if (op.kind == QueueOp::Kind::SetEvent) {
                 if (op.event_handle) {
@@ -620,7 +649,19 @@ struct DStorageQueueImpl {
         }
     }
 
-    void EnqueueOpLocked(QueueOp&& op) {
+    void SubmitLocked() {
+        if (staged.empty()) return;
+        EnsureWorkerLocked();
+        while (!staged.empty()) {
+            submitted.push_back(std::move(staged.front()));
+            staged.pop_front();
+        }
+        cv.notify_all();
+    }
+
+    void EnqueueOp(QueueOp&& op) {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [this] { return closed || staged.size() < static_cast<std::size_t>(desc.capacity - 1u); });
         if (closed) {
             if (op.pinned_file) DStorageFileImpl::Release(op.pinned_file);
             if (op.status_array) {
@@ -630,14 +671,7 @@ struct DStorageQueueImpl {
             return;
         }
         staged.push_back(std::move(op));
-        if (staged.size() >= desc.capacity) {
-            EnsureWorkerLocked();
-            while (!staged.empty()) {
-                submitted.push_back(std::move(staged.front()));
-                staged.pop_front();
-            }
-            cv.notify_all();
-        }
+        if (!auto_submit_disabled && staged.size() >= desc.capacity / 2u) SubmitLocked();
     }
 
     static HRESULT WINAPI Qi(DStorageQueueImpl* self, REFIID riid, void** ppv) {
@@ -675,8 +709,7 @@ struct DStorageQueueImpl {
             op.pinned_file = reinterpret_cast<DStorageFileImpl*>(req->source);
             DStorageFileImpl::AddRef(op.pinned_file);
         }
-        std::lock_guard<std::mutex> lock(self->mutex);
-        self->EnqueueOpLocked(std::move(op));
+        self->EnqueueOp(std::move(op));
     }
 
     static void WINAPI EnqueueStatus(DStorageQueueImpl* self, DStorageStatusArrayImpl* sa, std::uint32_t idx) {
@@ -687,30 +720,22 @@ struct DStorageQueueImpl {
         op.status_index = idx;
         DStorageStatusArrayImpl::AddRef(sa);
         sa->MarkQueued(idx);
-        std::lock_guard<std::mutex> lock(self->mutex);
-        self->EnqueueOpLocked(std::move(op));
+        self->EnqueueOp(std::move(op));
     }
 
     static void WINAPI EnqueueSignal(DStorageQueueImpl* self, void* fence, std::uint64_t val) {
         if (!self || !fence) return;
         QueueOp op;
         op.kind = QueueOp::Kind::Signal;
-        op.fence = fence;
+        op.fence = static_cast<ID3D12Fence*>(fence);
         op.fence_value = val;
-        std::lock_guard<std::mutex> lock(self->mutex);
-        self->EnqueueOpLocked(std::move(op));
+        self->EnqueueOp(std::move(op));
     }
 
     static void WINAPI Submit(DStorageQueueImpl* self) {
         if (!self) return;
         std::lock_guard<std::mutex> lock(self->mutex);
-        if (self->closed || self->staged.empty()) return;
-        self->EnsureWorkerLocked();
-        while (!self->staged.empty()) {
-            self->submitted.push_back(std::move(self->staged.front()));
-            self->staged.pop_front();
-        }
-        self->cv.notify_all();
+        if (!self->closed) self->SubmitLocked();
     }
 
     static void WINAPI CancelRequestsWithTag(DStorageQueueImpl* self, std::uint64_t mask, std::uint64_t value) {
@@ -753,12 +778,10 @@ struct DStorageQueueImpl {
         if (!self || !info_out) return;
         std::lock_guard<std::mutex> lock(self->mutex);
         info_out->desc = self->desc;
-        const std::size_t used = self->staged.size() + self->submitted.size();
-        info_out->empty_slot_count =
-            used < self->desc.capacity
-                ? static_cast<std::uint16_t>(self->desc.capacity - used)
-                : std::uint16_t{0};
-        info_out->request_count_until_auto_submit = info_out->empty_slot_count;
+        const auto staged_count = static_cast<std::uint16_t>(self->staged.size());
+        info_out->empty_slot_count = static_cast<std::uint16_t>(self->desc.capacity - 1u - staged_count);
+        info_out->request_count_until_auto_submit = self->auto_submit_disabled ? 0u :
+            static_cast<std::uint16_t>(self->desc.capacity / 2u - staged_count);
         info_out->reserved = 0;
     }
 
@@ -767,8 +790,7 @@ struct DStorageQueueImpl {
         QueueOp op;
         op.kind = QueueOp::Kind::SetEvent;
         op.event_handle = h;
-        std::lock_guard<std::mutex> lock(self->mutex);
-        self->EnqueueOpLocked(std::move(op));
+        self->EnqueueOp(std::move(op));
     }
 };
 
@@ -827,9 +849,9 @@ struct DStorageFactoryImpl {
                                        void** ppv) {
         if (!self || !desc || !ppv) return E_INVALIDARG;
         *ppv = nullptr;
-        auto* q = new DStorageQueueImpl(self, *desc);
+        auto* q = new DStorageQueueImpl(self, desc->base, (desc->options & 1u) != 0);
         if (TraceStorage()) {
-            XSX_LOG_INFO("DStorage", "Opening queue " + q->name_copy + " source=" + std::to_string(desc->source_type));
+            XSX_LOG_INFO("DStorage", "Opening queue " + q->name_copy + " source=" + std::to_string(q->desc.source_type));
         }
         q->vtable = kQueueVtable;
         if (FAILED(DStorageQueueImpl::Qi(q, riid, ppv))) {
@@ -846,10 +868,12 @@ struct DStorageFactoryImpl {
     }
 
     static HRESULT WINAPI CreateQueue(DStorageFactoryImpl* self,
-                                      const DSTORAGE_QUEUE_DESC1_X* desc,
+                                      const DSTORAGE_QUEUE_DESC_X* desc,
                                       REFIID riid,
                                       void** ppv) {
-        return CreateQueue1(self, desc, riid, ppv);
+        if (!desc) return E_INVALIDARG;
+        const DSTORAGE_QUEUE_DESC1_X extended{*desc, 0};
+        return CreateQueue1(self, &extended, riid, ppv);
     }
 
     static HRESULT WINAPI OpenFile(DStorageFactoryImpl* /*self*/,
@@ -872,9 +896,14 @@ struct DStorageFactoryImpl {
             return HRESULT_FROM_WIN32(err);
         }
         auto* f = new DStorageFileImpl();
+        f->requested_path = path;
         f->vtable = kFileVtable;
         f->handle = h;
         f->file_size = static_cast<std::uint64_t>(fsize.QuadPart);
+        if (GetEnvironmentVariableW(L"XSX_TRACE_STORAGE_RANGES", nullptr, 0)) {
+            const auto name = std::filesystem::path(mapped).filename().u8string();
+            f->trace_name.assign(name.begin(), name.end());
+        }
         const HRESULT hr = DStorageFileImpl::Qi(f, riid, ppv);
         DStorageFileImpl::Release(f);
         return hr;

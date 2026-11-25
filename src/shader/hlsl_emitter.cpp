@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 namespace xsx::shader {
@@ -47,6 +48,8 @@ int PopCountMaskBefore(std::uint8_t mask, int chan) noexcept {
 }
 
 struct SpiPsInputLayout {
+    // Sample, center, centroid, indexed first by perspective/affine mode.
+    int bary_vgpr[2][3] = {{-1, -1, -1}, {-1, -1, -1}};
     int pos_vgpr[4] = {-1, -1, -1, -1};
     int front_face_vgpr = -1;
     int sample_cov_vgpr = -1;
@@ -56,13 +59,17 @@ struct SpiPsInputLayout {
 SpiPsInputLayout ComputeSpiPsInputLayout(std::uint32_t spi_addr) noexcept {
     SpiPsInputLayout lay{};
     std::uint32_t v = 0u;
-    if (spi_addr & 0x0001u) v += 2u; // PERSP_SAMPLE_ENA
-    if (spi_addr & 0x0002u) v += 2u; // PERSP_CENTER_ENA
-    if (spi_addr & 0x0004u) v += 2u; // PERSP_CENTROID_ENA
+    auto add_bary_pairs = [&](unsigned mode, unsigned shift) {
+        for (unsigned i = 0; i < 3; ++i) {
+            if (spi_addr & (1u << (shift + i))) {
+                lay.bary_vgpr[mode][i] = static_cast<int>(v);
+                v += 2;
+            }
+        }
+    };
+    add_bary_pairs(0, 0);
     if (spi_addr & 0x0008u) v += 3u; // PERSP_PULL_MODEL_ENA
-    if (spi_addr & 0x0010u) v += 2u; // LINEAR_SAMPLE_ENA
-    if (spi_addr & 0x0020u) v += 2u; // LINEAR_CENTER_ENA
-    if (spi_addr & 0x0040u) v += 2u; // LINEAR_CENTROID_ENA
+    add_bary_pairs(1, 4);
     if (spi_addr & 0x0080u) v += 1u; // LINE_STIPPLE_TEX_ENA
     if (spi_addr & 0x0100u) lay.pos_vgpr[0] = static_cast<int>(v++); // POS_X_FLOAT_ENA
     if (spi_addr & 0x0200u) lay.pos_vgpr[1] = static_cast<int>(v++); // POS_Y_FLOAT_ENA
@@ -83,11 +90,15 @@ std::string HlslVectorType(std::uint32_t comp_type, std::uint8_t mask) {
     return std::string(base) + std::to_string(n);
 }
 
+bool IsDepthSemantic(const std::string& upper) {
+    return upper == "SV_DEPTH" || upper == "SV_DEPTHGREATEREQUAL" || upper == "SV_DEPTHLESSEQUAL";
+}
+
 std::string ResolveSemantic(const SignatureElement& el, bool is_input, ShaderStage stage) {
     const std::string up = UpperAscii(el.semantic_name);
     if (up.rfind("SV_", 0) == 0) {
         if (up == "SV_POSITION" || up == "SV_TARGET" || up == "SV_VERTEXID" ||
-            up == "SV_INSTANCEID" || up == "SV_DEPTH" || up == "SV_ISFRONTFACE") {
+            up == "SV_INSTANCEID" || IsDepthSemantic(up) || up == "SV_ISFRONTFACE") {
             return el.semantic_name;
         }
     }
@@ -96,6 +107,8 @@ std::string ResolveSemantic(const SignatureElement& el, bool is_input, ShaderSta
     if (el.system_value == 8u) return "SV_InstanceID";
     if (el.system_value == 64u) return "SV_Target";
     if (el.system_value == 65u) return "SV_Depth";
+    if (el.system_value == 67u) return "SV_DepthGreaterEqual";
+    if (el.system_value == 68u) return "SV_DepthLessEqual";
     if (el.system_value == 66u) return "SV_Coverage";
     if (el.system_value == 9u) return "SV_IsFrontFace";
     if (!is_input && stage == ShaderStage::Vertex && el.register_index == 0u && up == "POSITION") {
@@ -117,7 +130,7 @@ std::string ZeroInitExpr(std::uint32_t comp_type, std::uint8_t mask) {
 std::string DefaultInitExpr(const SignatureElement& el, bool is_pos) {
     const int n = MaskChannelCount(el.mask);
     if (is_pos && n == 4) return "float4(0.0f, 0.0f, 0.0f, 1.0f)";
-    return ZeroInitExpr(el.component_type, el.mask);
+    return ZeroInitExpr(el.NativeType(), el.NativeMask());
 }
 
 struct DeclResourceInfo {
@@ -138,6 +151,15 @@ enum class HeapPtrKind : std::uint8_t {
 };
 
 struct SgprProvenance {
+    // For heap-indexed RAW reads the SRV/UAV class is part of the native handle.
+    // Unlike the weak layout hints below, accept it only when all reachable
+    // predecessors agree. Values 1..128 identify the original root table SGPR.
+    static constexpr std::uint8_t raw_uav = 129;
+    std::array<std::uint8_t, 128> raw_sources{};
+    bool has_raw_sources = false;
+    bool IsRawUav(unsigned reg) const noexcept {
+        return has_raw_sources && reg < raw_sources.size() && raw_sources[reg] == raw_uav;
+    }
     std::array<int, 128> table_base_sgpr{};
     std::array<int, 128> loaded_rsrc_idx{};
     std::array<HeapPtrKind, 128> heap_base_kind{};
@@ -160,6 +182,19 @@ struct SgprProvenance {
 
     bool MergeFrom(const SgprProvenance& other) noexcept {
         bool changed = false;
+        if (other.has_raw_sources) {
+            if (!has_raw_sources) {
+                raw_sources = other.raw_sources;
+                has_raw_sources = changed = true;
+            } else if (raw_sources != other.raw_sources) {
+                for (size_t i = 0; i < raw_sources.size(); ++i) {
+                    if (raw_sources[i] && raw_sources[i] != other.raw_sources[i]) {
+                        raw_sources[i] = 0;
+                        changed = true;
+                    }
+                }
+            }
+        }
         for (std::size_t i = 0; i < 128u; ++i) {
             if (table_base_sgpr[i] == -1 && other.table_base_sgpr[i] >= 0) {
                 table_base_sgpr[i] = other.table_base_sgpr[i];
@@ -228,6 +263,30 @@ void StepProvenanceForInst(const Rdna2Instruction& ins,
                            const ParsedShaderContainer& container,
                            const std::vector<DeclResourceInfo>& decl_resources,
                            SgprProvenance& prov) noexcept {
+    if (prov.has_raw_sources && ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index < 128) {
+        const auto dest = static_cast<unsigned>(ins.dst.reg_index);
+        const auto count = (std::min)(128u - dest, (std::max)(1u, unsigned(ins.dst.reg_width)));
+        std::array<std::uint8_t, 2> value{};
+        if ((ins.mnemonic == "s_mov_b32" || ins.mnemonic == "s_mov_b64") &&
+            ins.src0.kind == OperandKind::Sgpr && ins.src0.reg_index >= 0 && ins.src0.reg_index < 128) {
+            const auto src = static_cast<unsigned>(ins.src0.reg_index);
+            value[0] = prov.raw_sources[src];
+            if (count == 2 && src < 127) value[1] = prov.raw_sources[src + 1];
+        } else if (ins.encoding == InstEncoding::Smem && (ins.opcode == 2 || ins.opcode == 3) &&
+                   ins.smem_soffset == 0x7d && ins.smem_offset_signed >= 0 && !(ins.smem_imm_offset % 32) &&
+                   ins.mem_srsrc < prov.raw_sources.size()) {
+            const auto table = prov.raw_sources[ins.mem_srsrc];
+            if (table && table <= 128) {
+                const auto* binding = container.root_abi.FindTableBinding(table - 1u, ins.smem_imm_offset / 4u);
+                if (binding && binding->rsrc_class == 0x303u &&
+                    (binding->psv_res_kind == 11u || binding->psv_res_kind == 12u))
+                    value[0] = SgprProvenance::raw_uav;
+            }
+        }
+        std::fill_n(prov.raw_sources.begin() + dest, count, std::uint8_t{});
+        prov.raw_sources[dest] = value[0];
+        if (count >= 2) prov.raw_sources[dest + 1] = value[1];
+    }
     if (ins.encoding == InstEncoding::Sop1) {
         if (ins.mnemonic == "s_getpc_b64" && ins.dst.kind == OperandKind::Sgpr &&
             ins.dst.reg_index >= 0 && ins.dst.reg_index + 1 < 128) {
@@ -415,6 +474,7 @@ struct EmitCtx {
     bool exec_is_const_all = false;
     bool inject_lds_raw_barriers = false;
     bool has_any_barrier = false;
+    bool uses_lds = false;
     bool has_code_pool = false;
     std::uint32_t code_pool_base_dw = 0u;
     std::uint32_t code_pool_count = 0u;
@@ -623,6 +683,47 @@ std::string EmitPredicatedValuAssignF32(const EmitCtx& ctx,
     return EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "asuint(" + fexpr + ")", dt, extra_cond);
 }
 
+bool EmitHalfInterpolation(std::ostringstream& os, const EmitCtx& ctx, const Rdna2Instruction& ins,
+                           const std::string& coordinate, const std::string& s2, DropTracker& dt) {
+    if (ctx.stage != ShaderStage::Pixel || !ctx.inputs || ins.vintrp_attr >= ctx.ps_attr_regs.size()) return false;
+    const auto reg = ctx.ps_attr_regs[ins.vintrp_attr];
+    const auto input = std::find_if(ctx.inputs->begin(), ctx.inputs->end(), [reg](const SignatureElement& e) {
+        return e.register_index == reg && e.packed_half_varying;
+    });
+    if (input == ctx.inputs->end()) return false;
+    const std::string component = "input.in" + std::to_string(input - ctx.inputs->begin()) +
+                                  "." + "xyzw"[ins.vintrp_chan];
+    const std::string shift = ins.vintrp_high ? " >> 16" : " & 65535u";
+    const auto vertex = [&](unsigned i) {
+        return "f16tof32(asuint(GetAttributeAtVertex(" + component + ", " + std::to_string(i) + "u))" + shift + ")";
+    };
+    const bool final = ins.opcode == 858u;
+    // LDS holds P0, P10=(P1-P0) and P20=(P2-P0) as binary16 coefficients.
+    const std::string delta = "f16tof32(f32tof16(" + vertex(final ? 2 : 1) + " - " + vertex(0) + "))";
+    std::string addend;
+    if (ins.opcode == 834u) {
+        addend = vertex(0);
+    } else if (final) {
+        addend = "asfloat(" + ApplyFloatBitModsExpr(s2, ins.src2) + ")";
+    } else {
+        addend = "f16tof32((" + s2 + ")" + shift + ")";
+        if (ins.src2.abs) addend = "abs(" + addend + ")";
+        if (ins.src2.neg) addend = "-(" + addend + ")";
+    }
+    std::string value = "mad(" + delta + ", " + coordinate + ", " + addend + ")";
+    if (final) {
+        if (ins.clamp) value = "saturate(" + value + ")";
+        const std::string old = VgprName(static_cast<UINT>(ins.dst.reg_index), ctx.max_v);
+        const std::string half = "f32tof16(" + value + ")";
+        const auto merged = (ins.vop3_opsel & 8u) ? "(" + old + " & 65535u) | (" + half + " << 16)"
+                                                  : "(" + old + " & 0xffff0000u) | " + half;
+        os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, merged, dt) << "\n";
+    } else {
+        os << EmitPredicatedValuAssignF32(ctx, ins, value, dt) << "\n";
+    }
+    return true;
+}
+
 std::string FormatVopcCondition(std::uint32_t op,
                                 bool is_16bit,
                                 const std::string& s0f,
@@ -724,6 +825,146 @@ bool IsMimgCmpMnemonic(const std::string& mn) noexcept {
     return false;
 }
 
+const char* UnsignedAtomicIntrinsic(std::string_view op) noexcept {
+    if (op == "add") return "InterlockedAdd";
+    if (op == "umin") return "InterlockedMin";
+    if (op == "umax") return "InterlockedMax";
+    if (op == "and") return "InterlockedAnd";
+    if (op == "or") return "InterlockedOr";
+    if (op == "xor") return "InterlockedXor";
+    if (op == "swap") return "InterlockedExchange";
+    return nullptr;
+}
+
+const char* UnsignedImageAtomic(std::string_view mnemonic) noexcept {
+    constexpr std::string_view prefix = "image_atomic_";
+    return mnemonic.starts_with(prefix) ? UnsignedAtomicIntrinsic(mnemonic.substr(prefix.size())) : nullptr;
+}
+
+const char* IntegerAtomicIntrinsic(std::string_view op) noexcept {
+    if (op == "smin") return "InterlockedMin";
+    if (op == "smax") return "InterlockedMax";
+    if (op == "sub") return "InterlockedAdd";
+    if (op == "cmpswap") return "InterlockedCompareExchange";
+    return UnsignedAtomicIntrinsic(op);
+}
+
+bool EmitRawIntegerAtomic(std::ostringstream& os, const EmitCtx& ctx, const Rdna2Instruction& ins,
+                          const std::string& declaration, const std::string& buffer, const std::string& address,
+                          unsigned data_reg, const std::string& destination) {
+    const std::string_view name = ins.mnemonic;
+    const auto prefix = name.find("_atomic_");
+    if (prefix == name.npos) return false;
+    const auto op = name.substr(prefix + 8);
+    const bool signed_minmax = op == "smin" || op == "smax";
+    const char* intrinsic = IntegerAtomicIntrinsic(op);
+    if (!intrinsic || (op == "cmpswap" && data_reg + 1 >= ctx.max_v)) return false;
+    const auto value = VgprName(data_reg, ctx.max_v);
+    os << "if (" << EmitLaneActiveExpr(ctx) << ") { " << declaration
+       << (signed_minmax ? "int _orig = 0; " : "uint _orig = 0u; ")
+       << buffer << "." << intrinsic << "(" << address << ", ";
+    if (op == "cmpswap") os << VgprName(data_reg + 1, ctx.max_v) << ", ";
+    if (signed_minmax) os << "asint(" << value << ")";
+    else if (op == "sub") os << "0u - " << value;
+    else os << value;
+    os << ", _orig);";
+    if (ins.mem_glc) os << " " << destination << (signed_minmax ? " = asuint(_orig);" : " = _orig;");
+    os << " }\n";
+    return true;
+}
+
+// D3D12 takes the signedness of a typed min/max from the UAV. RDNA2 takes it
+// from the instruction. Only opposite signedness requires a compare/exchange.
+void EmitTypedAtomicBranch(std::ostringstream& os, std::string_view op, const char* intrinsic, bool signed_view) {
+    const char* scalar = signed_view ? "int" : "uint";
+    const char* bits = signed_view ? "asint" : "asuint";
+    os << "RWBuffer<" << scalar << "> _buf = ResourceDescriptorHeap[NonUniformResourceIndex(_slot)]; "
+       << scalar << " _old; ";
+    const bool opposite_order = signed_view ? (op == "umin" || op == "umax") : (op == "smin" || op == "smax");
+    if (opposite_order) {
+        const char* order = signed_view ? "asuint" : "asint";
+        const char* select = op == "smin" || op == "umin" ? "min" : "max";
+        os << "InterlockedOr(_buf[_idx], (" << scalar << ")0, _old); "
+           << "[allow_uav_condition] [loop] for (;;) { uint _next = asuint(" << select
+           << "(" << order << "(_old), " << order << "(_arg))); if (_next == asuint(_old)) break; "
+           << scalar << " _prev; InterlockedCompareExchange(_buf[_idx], _old, " << bits
+           << "(_next), _prev); if (_prev == _old) break; _old = _prev; } ";
+    } else {
+        os << intrinsic << "(_buf[_idx], ";
+        if (op == "cmpswap") os << bits << "(_cmp), ";
+        os << bits << '(' << (op == "sub" ? "0u - _arg" : "_arg") << "), _old); ";
+    }
+    os << "_prior = asuint(_old); ";
+}
+
+bool EmitHeapBufferAtomic(std::ostringstream& os, const EmitCtx& ctx, const Rdna2Instruction& ins,
+                          const std::string& slot, const std::string& byte_address) {
+    constexpr std::string_view prefix = "buffer_atomic_";
+    const std::string_view mnemonic = ins.mnemonic;
+    if (!mnemonic.starts_with(prefix)) return false;
+    const auto op = mnemonic.substr(prefix.size());
+    const char* intrinsic = IntegerAtomicIntrinsic(op);
+    const auto data = ins.mem_vdata;
+    if (!intrinsic || (op == "cmpswap" && unsigned(data) + 1 >= ctx.max_v)) return false;
+    os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _slot = " << slot
+       << "; uint _idx = (" << byte_address << ") >> 2u; uint _arg = " << VgprName(data, ctx.max_v)
+       << "; uint _prior; ";
+    if (op == "cmpswap") os << "uint _cmp = " << VgprName(data + 1, ctx.max_v) << "; ";
+    os << "if ((_xsx_raw_offsets.Load(_slot * 4u) >> 30u) == 2u) { ";
+    EmitTypedAtomicBranch(os, op, intrinsic, true);
+    os << "} else { ";
+    EmitTypedAtomicBranch(os, op, intrinsic, false);
+    os << "} ";
+    if (ins.mem_glc) os << VgprName(data, ctx.max_v) << " = _prior; ";
+    os << "}\n";
+    return true;
+}
+
+void EmitHeapTypedBuffer(std::ostringstream& os, const EmitCtx& ctx, const Rdna2Instruction& ins,
+                         const std::string& slot, const std::string& element, bool writable, bool store) {
+    const auto count = (std::min)(unsigned(ins.mem_vdata_width), 4u);
+    os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _slot = " << slot
+       << "; uint _idx = " << element << "; uint _type = _xsx_raw_offsets.Load(_slot * 4u) >> 30u; uint4 _bits";
+    if (store) {
+        os << " = uint4(";
+        for (unsigned i = 0; i < 4; ++i) {
+            if (i) os << ", ";
+            os << (i < count ? VgprName(ins.mem_vdata + i, ctx.max_v) : "0u");
+        }
+        os << ')';
+    }
+    os << "; ";
+    for (const char* scalar : {"uint", "int", "float"}) {
+        const std::string_view type = scalar;
+        if (type == "uint") os << "if (_type == 1u) { ";
+        else if (type == "int") os << "else if (_type == 2u) { ";
+        else os << "else { ";
+        os << (writable ? "RWBuffer<" : "Buffer<") << scalar
+           << "4> _buf = ResourceDescriptorHeap[NonUniformResourceIndex(_slot)]; ";
+        if (store) os << "_buf[_idx] = as" << scalar << "(_bits); ";
+        else if (writable) os << "_bits = asuint(_buf[_idx]); ";
+        else os << "_bits = asuint(_buf.Load(int(_idx))); ";
+        os << "} ";
+    }
+    if (!store) {
+        constexpr const char* components[] = {"x", "y", "z", "w"};
+        for (unsigned i = 0; i < count; ++i)
+            os << VgprName(ins.mem_vdata + i, ctx.max_v) << " = _bits." << components[i] << "; ";
+    }
+    os << "}\n";
+}
+
+const char* AtomicImageType(std::uint32_t kind) noexcept {
+    switch (kind) {
+        case 1: return "RWTexture1D";
+        case 2: return "RWTexture2D";
+        case 4: return "RWTexture3D";
+        case 6: return "RWTexture1DArray";
+        case 7: return "RWTexture2DArray";
+        default: return nullptr;
+    }
+}
+
 bool EmitMimgAccess(std::ostringstream& os,
                     const EmitCtx& ctx,
                     const Rdna2Instruction& ins,
@@ -819,11 +1060,24 @@ bool EmitMimgAccess(std::ostringstream& os,
         return true;
     }
 
-    if (ins.mnemonic == "image_atomic_add") {
-        os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _orig = 0u; InterlockedAdd("
-           << tex_expr << "[uint2(" << coord_int(0) << ", " << coord_int(1) << ")], "
-           << VgprName(vd, ctx.max_v) << ", _orig);";
-        if (ins.mem_glc) os << " " << VgprName(vd, ctx.max_v) << " = _orig;";
+    if (const auto* op = UnsignedImageAtomic(ins.mnemonic)) {
+        const bool wide = ins.mimg_raw_dmask == 3u;
+        if (!AtomicImageType(res_kind) || (!wide && ins.mimg_raw_dmask != 1u) || ins.mimg_d16 ||
+            (wide && (ctx.max_sm_minor < 6u || vd + 1u >= ctx.max_v))) return false;
+        std::string coord = coord_int(0);
+        if (res_kind == 2u || res_kind == 6u) coord = "uint2(" + coord + ", " + coord_int(1) + ")";
+        if (res_kind == 4u || res_kind == 7u) coord = "uint3(" + coord + ", " + coord_int(1) + ", " + coord_int(2) + ")";
+        const auto low = VgprName(vd, ctx.max_v);
+        const auto high = wide ? VgprName(vd + 1u, ctx.max_v) : std::string{};
+        os << "if (" << EmitLaneActiveExpr(ctx) << ") { " << (wide ? "uint64_t" : "uint")
+           << " _orig; " << op << "(" << tex_expr << "[" << coord << "], ";
+        if (wide) os << "((uint64_t(" << high << ") << 32) | uint64_t(" << low << "))";
+        else os << low;
+        os << ", _orig);";
+        if (ins.mem_glc) {
+            os << " " << low << " = uint(_orig);";
+            if (wide) os << " " << high << " = uint(_orig >> 32);";
+        }
         os << " }\n";
         return true;
     }
@@ -1099,9 +1353,12 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 handled = true; // s_nop / s_waitcnt / s_inst_prefetch / s_clause / s_waitcnt_depctr
             } else if (ins.opcode == 1u || ins.opcode == 2u || (ins.opcode >= 4u && ins.opcode <= 9u)) {
                 handled = true; // Kontrollfluss wird vom StructuredStmt-Baum emittiert
-            } else if (ins.opcode == 10u && ctx.stage == ShaderStage::Compute) {
-                os << "GroupMemoryBarrierWithGroupSync();\n";
+            } else if (ins.opcode == 10u && (ctx.stage == ShaderStage::Compute || ctx.stage == ShaderStage::Mesh)) {
+                if (ctx.stage == ShaderStage::Compute || ctx.uses_lds) os << "GroupMemoryBarrierWithGroupSync();\n";
                 lds_dirty_since_sync = false;
+                handled = true;
+            } else if (ctx.stage == ShaderStage::Mesh && m == "s_sendmsg" && ins.uimm16 == 9u) {
+                os << "if (" << EmitLaneActiveExpr(ctx) << ") _xsx_mesh_count = m0;\n";
                 handled = true;
             }
             break;
@@ -1536,8 +1793,12 @@ bool EmitInstructionHlsl(std::ostringstream& os,
 
             // 4. SM 6.6 Bindless ByteAddressBuffer-Zugriff fuer dynamische/indirekte V#-Deskriptoren (voller 32-Bit-Index)
             if (ctx.max_sm_minor >= 6u && sgpr_range_valid(sbase, 1u) && sgpr_range_valid(sdata, dwords)) {
-                os << "{ ByteAddressBuffer _sbuf = ResourceDescriptorHeap[NonUniformResourceIndex("
-                   << SgprName(sbase, ctx.max_s) << ")]; uint _bbo = " << soff_part << ins.smem_imm_offset << "u;";
+                os << (pre_prov.IsRawUav(sbase) ? "{ RWByteAddressBuffer " : "{ ByteAddressBuffer ")
+                   << "_sbuf = ResourceDescriptorHeap[NonUniformResourceIndex("
+                   << SgprName(sbase, ctx.max_s) << ")]; uint _bbo = " << soff_part << ins.smem_imm_offset << "u";
+                if (ctx.container->root_abi.has_fssm_abi)
+                    os << " + _xsx_raw_offsets.Load(" << SgprName(sbase, ctx.max_s) << " * 4u)";
+                os << ";";
                 for (std::uint32_t k = 0u; k < dwords; ++k) {
                     os << " uint _t" << k << " = _sbuf.Load(_bbo + " << (k * 4u) << "u);";
                 }
@@ -1693,6 +1954,10 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "reversebits(" + s0u + ")", dt, dpp_extra_cond) << "\n";
             } else if (m == "v_ffbl_b32") {
                 os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "((" + s0u + ") != 0u) ? firstbitlow(" + s0u + ") : 0xFFFFFFFFu", dt, dpp_extra_cond) << "\n";
+            } else if (m == "v_ffbh_i32") {
+                const auto bits = "(" + s0u + " ^ uint(asint(" + s0u + ") >> 31))";
+                os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst,
+                    bits + " ? (31u - firstbithigh(" + bits + ")) : 0xFFFFFFFFu", dt, dpp_extra_cond) << "\n";
             } else if (m == "v_ffbh_u32") {
                 os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "((" + s0u + ") != 0u) ? (31u - firstbithigh(" + s0u + ")) : 0xFFFFFFFFu", dt, dpp_extra_cond) << "\n";
             } else {
@@ -1838,7 +2103,9 @@ bool EmitInstructionHlsl(std::ostringstream& os,
         }
 
         case InstEncoding::Vop3: {
-            if (ins.opcode < 256u) {
+            if (ins.IsHalfInterpolation()) {
+                handled = EmitHalfInterpolation(os, ctx, ins, s1f, s2u, dt);
+            } else if (ins.opcode < 256u) {
                 Rdna2Instruction sub = ins;
                 sub.encoding = InstEncoding::Vopc;
                 SgprProvenance dummy_p = pre_prov;
@@ -1892,18 +2159,31 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "((" + s0u + ") + (" + s1u + ")) << ((" + s2u + ") & 31u)", dt) << "\n";
                 } else if (m == "v_lshl_or_b32") {
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "((" + s0u + ") << ((" + s1u + ") & 31u)) | (" + s2u + ")", dt) << "\n";
+                } else if (m == "v_alignbyte_b32") {
+                    const auto byte = "((" + s2u + ") & 31u)";
+                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, byte + " < 8u ? uint(((uint64_t(" + s0u +
+                        ") << 32) | uint64_t(" + s1u + ")) >> (8u * " + byte + ")) : 0u", dt) << "\n";
+                } else if (m == "v_bfm_b32") {
+                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst,
+                        "((1u << ((" + s0u + ") & 31u)) - 1u) << ((" + s1u + ") & 31u)", dt) << "\n";
                 } else if (m == "v_alignbit_b32") {
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "uint(((uint64_t(" + s0u + ") << 32) | uint64_t(" + s1u + ")) >> ((" + s2u + ") & 31u))", dt) << "\n";
                 } else if (m == "v_bcnt_u32_b32") {
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "countbits(" + s0u + ") + (" + s1u + ")", dt) << "\n";
                 } else if (m == "v_mbcnt_lo_u32_b32") {
-                    if (ctx.is_class_c) {
+                    if (ctx.stage == ShaderStage::Mesh && !ctx.is_wave32) {
+                        os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst,
+                            "countbits((" + s0u + ") & ((gidx & 32u) != 0u ? 0xffffffffu : ((1u << (gidx & 31u)) - 1u))) + (" + s1u + ")", dt) << "\n";
+                    } else if (ctx.is_class_c) {
                         os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "W64_MbcntLo(_w64, " + s0u + ", " + s1u + ")", dt) << "\n";
                     } else {
                         os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "countbits((" + s0u + ") & ((WaveGetLaneIndex() == 0u) ? 0u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u))) + (" + s1u + ")", dt) << "\n";
                     }
                 } else if (m == "v_mbcnt_hi_u32_b32") {
-                    if (ctx.is_class_c) {
+                    if (ctx.stage == ShaderStage::Mesh && !ctx.is_wave32) {
+                        os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst,
+                            "((gidx & 32u) != 0u ? countbits((" + s0u + ") & ((1u << (gidx & 31u)) - 1u)) : 0u) + (" + s1u + ")", dt) << "\n";
+                    } else if (ctx.is_class_c) {
                         os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "W64_MbcntHi(_w64, " + s0u + ", " + s1u + ")", dt) << "\n";
                     } else {
                         os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, s1u, dt) << "\n";
@@ -2134,13 +2414,11 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 handled = true;
                 break;
             }
-            if (ctx.stage != ShaderStage::Compute) break;
-            const std::uint32_t mask_dw = ctx.lds_dwords - 1u;
+            if (ins.ds_gds || (ctx.stage != ShaderStage::Compute && ctx.stage != ShaderStage::Mesh)) break;
             const std::string va = VgprName(ins.mem_vaddr, ctx.max_v);
             const std::string d0 = VgprName(ins.ds_data0, ctx.max_v);
             const std::string d1 = VgprName(ins.ds_data1, ctx.max_v);
             const std::string base_idx = "(((" + va + " + " + std::to_string(ins.mem_offset) + "u) >> 2) % " + std::to_string(ctx.lds_dwords) + "u)";
-            (void)mask_dw;
 
             const bool is_read = m.find("read") != std::string::npos;
             if (is_read && ctx.inject_lds_raw_barriers && lds_dirty_since_sync) {
@@ -2168,24 +2446,40 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                    << VgprName(ins.mem_vdata, ctx.max_v) << " = g_lds[(_b + " << (ins.ds_offset0 * mul) << "u) % " << ctx.lds_dwords << "u]; "
                    << VgprName(ins.mem_vdata + 1u, ctx.max_v) << " = g_lds[(_b + " << (ins.ds_offset1 * mul) << "u) % " << ctx.lds_dwords << "u]; }\n";
                 handled = true;
-            } else if (m == "ds_read_b64") {
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _b = " << base_idx << "; "
-                   << VgprName(ins.mem_vdata, ctx.max_v) << " = g_lds[_b]; "
-                   << VgprName(ins.mem_vdata + 1u, ctx.max_v) << " = g_lds[(_b + 1u) % " << ctx.lds_dwords << "u]; }\n";
-                handled = true;
-            } else if (m == "ds_write_b128") {
+            } else if (m == "ds_read_b64" || m == "ds_read_b128" || m == "ds_write_b64" || m == "ds_write_b128") {
+                const unsigned words = m.ends_with("b128") ? 4u : 2u;
                 os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _b = " << base_idx << ";";
-                for (std::uint32_t k = 0u; k < 4u; ++k) {
-                    os << " g_lds[(_b + " << k << "u) % " << ctx.lds_dwords << "u] = " << VgprName(ins.ds_data0 + k, ctx.max_v) << ";";
+                for (unsigned k = 0; k < words; ++k) {
+                    const auto address = "g_lds[(_b + " + std::to_string(k) + "u) % " + std::to_string(ctx.lds_dwords) + "u]";
+                    if (is_read) os << " " << VgprName(ins.mem_vdata + k, ctx.max_v) << " = " << address << ";";
+                    else os << " " << address << " = " << VgprName(ins.ds_data0 + k, ctx.max_v) << ";";
                 }
                 os << " }\n";
-                lds_dirty_since_sync = true;
+                lds_dirty_since_sync |= !is_read;
                 handled = true;
-            } else if (m == "ds_add_u32" || m == "ds_min_u32" || m == "ds_max_u32") {
-                const char* afn = (m == "ds_add_u32") ? "InterlockedAdd" : ((m == "ds_min_u32") ? "InterlockedMin" : "InterlockedMax");
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { " << afn << "(g_lds[" << base_idx << "], " << d0 << "); }\n";
-                lds_dirty_since_sync = true;
-                handled = true;
+            } else {
+                const bool returns = m.find("_rtn_") != std::string::npos;
+                const bool cmp = m == "ds_cmpst_b32" || m == "ds_cmpst_rtn_b32";
+                const char* op = nullptr;
+                if (cmp) op = "InterlockedCompareExchange";
+                else if (m == "ds_add_u32" || m == "ds_add_rtn_u32" || m == "ds_sub_u32" || m == "ds_sub_rtn_u32") op = "InterlockedAdd";
+                else if (m == "ds_min_u32" || m == "ds_min_rtn_u32") op = "InterlockedMin";
+                else if (m == "ds_max_u32" || m == "ds_max_rtn_u32") op = "InterlockedMax";
+                else if (m == "ds_or_b32" || m == "ds_or_rtn_b32") op = "InterlockedOr";
+                else if (m == "ds_and_b32" || m == "ds_and_rtn_b32") op = "InterlockedAnd";
+                else if (m == "ds_xor_b32" || m == "ds_xor_rtn_b32") op = "InterlockedXor";
+                else if (m == "ds_wrxchg_rtn_b32") op = "InterlockedExchange";
+                if (op) {
+                    os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _old; " << op << "(g_lds[" << base_idx << "], ";
+                    if (m.starts_with("ds_sub_")) os << "0u - ";
+                    os << d0;
+                    if (cmp) os << ", " << d1;
+                    os << ", _old);";
+                    if (returns) os << " " << VgprName(ins.mem_vdata, ctx.max_v) << " = _old;";
+                    os << " }\n";
+                    lds_dirty_since_sync = true;
+                    handled = true;
+                }
             }
             break;
         }
@@ -2275,18 +2569,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     break;
                 }
                 if (is_atomic && is_raw_uav) {
-                    const char* afn = (m == "global_atomic_umin") ? "InterlockedMin"
-                                    : ((m == "global_atomic_umax") ? "InterlockedMax"
-                                    : ((m == "global_atomic_and")  ? "InterlockedAnd"
-                                    : ((m == "global_atomic_or")   ? "InterlockedOr"
-                                    : ((m == "global_atomic_xor")  ? "InterlockedXor"
-                                    : ((m == "global_atomic_swap") ? "InterlockedExchange" : "InterlockedAdd")))));
-                    os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _orig = 0u; "
-                       << rinfo.hlsl_name << "." << afn << "(" << b_addr << ", "
-                       << VgprName(ins.ds_data0, ctx.max_v) << ", _orig);";
-                    if (ins.mem_glc) os << " " << vd << " = _orig;";
-                    os << " }\n";
-                    handled = true;
+                    handled = EmitRawIntegerAtomic(os, ctx, ins, {}, rinfo.hlsl_name, b_addr, ins.ds_data0, vd);
                     break;
                 }
             }
@@ -2303,7 +2586,9 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 handled = true;
             } else if (ctx.max_sm_minor >= 6u && (m == "global_load_dword" || m == "global_load_ushort")) {
                 os << "if (" << EmitLaneActiveExpr(ctx) << ") { ByteAddressBuffer _gbuf = ResourceDescriptorHeap[0]; uint _ba = "
-                   << b_addr << "; uint _dw = _gbuf.Load(_ba & ~3u); ";
+                   << b_addr;
+                if (ctx.container->root_abi.has_fssm_abi) os << " + _xsx_raw_offsets.Load(0u)";
+                os << "; uint _dw = _gbuf.Load(_ba & ~3u); ";
                 if (m == "global_load_ushort") os << vd << " = (_dw >> ((_ba & 2u) * 8u)) & 0xFFFFu; }\n";
                 else os << vd << " = _dw; }\n";
                 handled = true;
@@ -2314,7 +2599,8 @@ bool EmitInstructionHlsl(std::ostringstream& os,
         case InstEncoding::Mimg: {
             std::string use_tex;
             std::uint32_t use_kind = ctx.default_tex_kind;
-            const bool is_uav_op = (m == "image_store" || m == "image_atomic_add");
+            const bool atomic = UnsignedImageAtomic(m) != nullptr;
+            const bool is_uav_op = (m == "image_store" || atomic);
             if (ins.mem_srsrc < 128u && pre_prov.loaded_rsrc_idx[ins.mem_srsrc] >= 0) {
                 const auto& rinfo = (*ctx.decl_resources)[static_cast<std::size_t>(pre_prov.loaded_rsrc_idx[ins.mem_srsrc])];
                 if (is_uav_op && rinfo.res_type == PsvResourceType::UavTyped && rinfo.res_kind != 10u) {
@@ -2352,7 +2638,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 cmp_samp_idx_expr = "(((((" + sw0 + ") >> 12) & 7u) >= 4u) ? 2047u : 2046u)";
             }
 
-            if (!use_tex.empty() && m != "image_atomic_add") {
+            if (!use_tex.empty() && !atomic) {
                 const bool synth_std = needs_std_samp && (has_dyn_samp || ctx.samp_name.empty()) && ctx.max_sm_minor >= 6u;
                 const bool synth_cmp = needs_cmp_samp && (has_dyn_samp || ctx.cmp_samp_name.empty()) && ctx.max_sm_minor >= 6u;
                 const std::string eff_smp = synth_std ? "_bsmp" : ctx.samp_name;
@@ -2370,7 +2656,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     handled = true;
                 }
             }
-            if (!handled && ctx.max_sm_minor >= 6u && ins.mem_srsrc < ctx.max_s) {
+            if (!handled && ctx.max_sm_minor >= 6u && ins.mem_srsrc < ctx.max_s && (!atomic || use_tex.empty())) {
                 std::ostringstream sub_os;
                 std::uint32_t b_kind = 2u;
                 if (ins.mimg_dim == 0u) b_kind = 1u;
@@ -2390,8 +2676,9 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 const std::string bsmp = synth_std ? "_bsmp" : ctx.samp_name;
                 const std::string bcsmp = synth_cmp ? "_bcsmp" : ctx.cmp_samp_name;
                 if (EmitMimgAccess(sub_os, ctx, ins, "_btex", b_kind, bsmp, bcsmp, inside_varying, dt)) {
-                    const char* bty = "Texture2D<float4>";
-                    if (m == "image_atomic_add") bty = "RWTexture2D<uint>";
+                    std::string bty = "Texture2D<float4>";
+                    if (atomic) bty = std::string(AtomicImageType(b_kind)) +
+                        (ins.mimg_raw_dmask == 3u ? "<uint64_t>" : "<uint>");
                     else if (is_uav_op) {
                         if (b_kind == 1u) bty = "RWTexture1D<float4>";
                         else if (b_kind == 4u) bty = "RWTexture3D<float4>";
@@ -2469,27 +2756,25 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             const std::uint32_t cnt = ins.mem_vdata_width;
 
             // Typed Buffer<float4> / RWBuffer<float4> Pfad (res_kind == 10, gebunden oder SM 6.6 Heap-Indexed)
-            if (!bound_res && prov_kind == 10u && ctx.max_sm_minor >= 6u && ins.mem_srsrc < ctx.max_s) {
-                static const char* const kC[4] = {"x", "y", "z", "w"};
-                if (is_store) {
-                    std::string sv[4] = {"0.0f", "0.0f", "0.0f", "0.0f"};
-                    for (std::uint32_t k = 0u; k < cnt && k < 4u; ++k) sv[k] = "asfloat(" + VgprName(vd + k, ctx.max_v) + ")";
-                    os << "if (" << EmitLaneActiveExpr(ctx) << ") { RWBuffer<float4> _btuav = ResourceDescriptorHeap[NonUniformResourceIndex("
-                       << SgprName(ins.mem_srsrc, ctx.max_s) << ")]; _btuav[" << elem_idx
-                       << "] = float4(" << sv[0] << ", " << sv[1] << ", " << sv[2] << ", " << sv[3] << "); }\n";
+            if (!bound_res && prov_kind == 10u && ctx.container->root_abi.has_fssm_abi &&
+                ctx.max_sm_minor >= 6u && ins.mem_srsrc < ctx.max_s) {
+                const auto slot = SgprName(ins.mem_srsrc, ctx.max_s);
+                if (is_atomic) {
+                    handled = EmitHeapBufferAtomic(os, ctx, ins, slot, byte_addr);
+                } else {
+                    // IDXEN counts formatted elements. SOFFSET, OFFEN and the
+                    // instruction offset are bytes within that sequence.
+                    std::string offset = std::to_string(ins.mem_offset) + "u" + soff;
+                    if (ins.mem_offen)
+                        offset += " + " + VgprName(va + (ins.mem_idxen ? 1u : 0u), ctx.max_v);
+                    const auto stride = prov_stride ? unsigned(prov_stride) : 4u;
+                    std::string index = "((" + offset + ") / " + std::to_string(stride) + "u)";
+                    if (ins.mem_idxen) index = "(" + VgprName(va, ctx.max_v) + " + " + index + ")";
+                    const bool writable = is_store || pre_prov.loaded_rsrc_class[ins.mem_srsrc] == 0x303u;
+                    EmitHeapTypedBuffer(os, ctx, ins, slot, index, writable, is_store);
                     handled = true;
-                    break;
                 }
-                if (!is_atomic) {
-                    os << "if (" << EmitLaneActiveExpr(ctx) << ") { Buffer<float4> _btsrv = ResourceDescriptorHeap[NonUniformResourceIndex("
-                       << SgprName(ins.mem_srsrc, ctx.max_s) << ")]; float4 _tb = _btsrv.Load(int(" << elem_idx << "));";
-                    for (std::uint32_t k = 0u; k < cnt && k < 4u; ++k) {
-                        os << " " << VgprName(vd + k, ctx.max_v) << " = asuint(_tb." << kC[k] << ");";
-                    }
-                    os << " }\n";
-                    handled = true;
-                    break;
-                }
+                break;
             }
             if (bound_res && bound_res->res_kind == 10u &&
                 (bound_res->res_type == PsvResourceType::SrvTyped || bound_res->res_type == PsvResourceType::UavTyped)) {
@@ -2542,19 +2827,19 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                                 SgprName(ins.mem_srsrc, ctx.max_s) + ")]; ";
                 raw_uav = "_buav";
             } else if (!is_store && !is_atomic && raw_srv.empty() && ctx.max_sm_minor >= 6u && ins.mem_srsrc < ctx.max_s) {
-                bindless_decl = "ByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(" +
+                bindless_decl = pre_prov.IsRawUav(ins.mem_srsrc) ? "RWByteAddressBuffer " : "ByteAddressBuffer ";
+                bindless_decl += "_bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(" +
                                 SgprName(ins.mem_srsrc, ctx.max_s) + ")]; ";
                 raw_srv = "_bsrv";
             }
 
+            if (!bindless_decl.empty() && ctx.container->root_abi.has_fssm_abi) {
+                byte_addr = "(" + byte_addr + " + _xsx_raw_offsets.Load(" +
+                            SgprName(ins.mem_srsrc, ctx.max_s) + " * 4u))";
+            }
+
             if (is_atomic && !raw_uav.empty()) {
-                const char* afn = (m == "buffer_atomic_umin") ? "InterlockedMin"
-                                : ((m == "buffer_atomic_umax") ? "InterlockedMax" : "InterlockedAdd");
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { " << bindless_decl << "uint _orig = 0u; "
-                   << raw_uav << "." << afn << "(" << byte_addr << ", " << VgprName(vd, ctx.max_v) << ", _orig);";
-                if (ins.mem_glc) os << " " << VgprName(vd, ctx.max_v) << " = _orig;";
-                os << " }\n";
-                handled = true;
+                handled = EmitRawIntegerAtomic(os, ctx, ins, bindless_decl, raw_uav, byte_addr, vd, VgprName(vd, ctx.max_v));
             } else if (is_store && !raw_uav.empty()) {
                 os << "if (" << EmitLaneActiveExpr(ctx) << ") { " << bindless_decl;
                 if (cnt == 1u) os << raw_uav << ".Store(" << byte_addr << ", " << VgprName(vd, ctx.max_v) << ");";
@@ -2627,6 +2912,8 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             }
 
             auto pack_for_elem = [&](const SignatureElement& el) -> std::string {
+                if (el.packed_half_varying)
+                    return "asfloat(uint4(" + ch_u[0] + ", " + ch_u[1] + ", " + ch_u[2] + ", " + ch_u[3] + "))";
                 std::vector<int> cs;
                 for (int c = 0; c < 4; ++c) {
                     if ((el.mask & (1u << c)) != 0u) cs.push_back(c);
@@ -2654,14 +2941,18 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             const std::string vec4 = "float4(" + ch_f[0] + ", " + ch_f[1] + ", " + ch_f[2] + ", " + ch_f[3] + ")";
             const auto& outs = *ctx.outputs;
 
-            if (ctx.stage == ShaderStage::Vertex && ins.exp_target == 12u) {
+            if (ctx.stage == ShaderStage::Mesh && ins.exp_target == 20u) {
+                os << "if (" << EmitLaneActiveExpr(ctx) << ") _xsx_primitive = " << ch_u[0] << ";\n";
+                handled = true;
+            } else if ((ctx.stage == ShaderStage::Vertex || ctx.stage == ShaderStage::Mesh) && ins.exp_target == 12u) {
                 for (std::size_t idx = 0; idx < outs.size(); ++idx) {
                     if (UpperAscii(ResolveSemantic(outs[idx], false, ctx.stage)) == "SV_POSITION") {
                         os << "if (" << EmitLaneActiveExpr(ctx) << ") { output.out" << idx << " = " << vec4 << "; }\n";
                     }
                 }
                 handled = true;
-            } else if (ctx.stage == ShaderStage::Vertex && ins.exp_target >= 32u && ins.exp_target < 64u) {
+            } else if ((ctx.stage == ShaderStage::Vertex || ctx.stage == ShaderStage::Mesh) &&
+                       ins.exp_target >= 32u && ins.exp_target < 64u) {
                 const std::uint32_t param_idx = ins.exp_target - 32u;
                 if (param_idx < ctx.vs_param_regs.size()) {
                     const std::uint32_t target_reg = ctx.vs_param_regs[param_idx];
@@ -2679,7 +2970,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     os << "if (!(" << EmitLaneActiveExpr(ctx) << ")) { discard; }\n";
                 }
                 for (std::size_t idx = 0; idx < outs.size(); ++idx) {
-                    if (UpperAscii(ResolveSemantic(outs[idx], false, ctx.stage)) == "SV_DEPTH") {
+                    if (IsDepthSemantic(UpperAscii(ResolveSemantic(outs[idx], false, ctx.stage)))) {
                         os << "if (" << EmitLaneActiveExpr(ctx) << ") { output.out" << idx << " = " << ch_f[0] << "; }\n";
                     }
                 }
@@ -2690,7 +2981,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 }
                 for (std::size_t idx = 0; idx < outs.size(); ++idx) {
                     const std::string sem = UpperAscii(ResolveSemantic(outs[idx], false, ctx.stage));
-                    if (sem == "SV_DEPTH") continue;
+                    if (IsDepthSemantic(sem)) continue;
                     if (outs[idx].semantic_index == ins.exp_target || outs[idx].register_index == ins.exp_target) {
                         os << "if (" << EmitLaneActiveExpr(ctx) << ") { output.out" << idx << " = "
                            << pack_for_elem(outs[idx]) << "; }\n";
@@ -2749,38 +3040,14 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         default: res.entry_point = "CSMain"; break;
     }
 
-    auto count_ssa_insts = [&]() noexcept -> std::uint32_t {
-        std::uint32_t total = 0u;
-        for (const auto& blk : ssa.blocks) total += static_cast<std::uint32_t>(blk.insts.size());
-        return total;
-    };
-
-    if (res.stage == ShaderStage::Mesh) {
-        res.used_signature_fallback = (ssa.blocks.empty() || container.kind == ContainerKind::OpaqueSignatureOnly);
-        if (!container.rdna2_words.empty()) {
-            res.dropped_instructions = (std::max<std::uint32_t>)(1u, count_ssa_insts());
-            res.first_drop_reason = "Mesh shader replaced by stub triangle";
-        }
-        std::ostringstream ms;
-        ms << "struct MSOut { float4 pos : SV_Position; };\n"
-           << "[outputtopology(\"triangle\")]\n"
-           << "[numthreads(" << (std::max<std::uint32_t>)(1u, container.num_threads[0]) << ", 1, 1)]\n"
-           << "void MSMain(uint gtid : SV_GroupThreadID, out vertices MSOut verts[3], out indices uint3 tris[1]) {\n"
-           << "    SetMeshOutputCounts(3, 1);\n"
-           << "    if (gtid == 0u) { verts[0].pos = float4(-1.0f, 1.0f, 0.0f, 1.0f); verts[1].pos = float4(3.0f, 1.0f, 0.0f, 1.0f); verts[2].pos = float4(-1.0f, -3.0f, 0.0f, 1.0f); tris[0] = uint3(0, 1, 2); }\n"
-           << "}\n";
-        res.source = ms.str();
-        return res;
-    }
-    if (res.stage == ShaderStage::Amplification) {
-        res.used_signature_fallback = true;
-        if (!container.rdna2_words.empty()) {
-            res.dropped_instructions = (std::max<std::uint32_t>)(1u, count_ssa_insts());
-            res.first_drop_reason = "Amplification shader replaced by stub dispatch";
-        }
-        res.source = "struct ASPayload { uint count; };\n[numthreads(1, 1, 1)]\n"
-                     "void ASMain() { ASPayload p; p.count = 1u; DispatchMesh(1, 1, 1, p); }\n";
-        res.source = res.source;
+    const bool mesh = res.stage == ShaderStage::Mesh;
+    if (res.stage == ShaderStage::Amplification || (mesh &&
+        (ssa.blocks.empty() || container.outputs.empty() || container.mesh_payload_bytes ||
+         !container.mesh_max_vertices || container.mesh_max_vertices > 256 ||
+         !container.mesh_max_primitives || container.mesh_max_primitives > 256 ||
+         (container.mesh_topology != 1 && container.mesh_topology != 2)))) {
+        res.first_drop_reason = "Unsupported mesh/amplification payload or output declaration";
+        for (const auto& block : ssa.blocks) res.dropped_instructions += static_cast<UINT>(block.insts.size());
         return res;
     }
 
@@ -2806,7 +3073,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     if (res.stage == ShaderStage::Pixel && ssa.exports_mrtz) {
         bool has_depth_out = false;
         for (const auto& o : outputs) {
-            if (UpperAscii(ResolveSemantic(o, false, res.stage)) == "SV_DEPTH") {
+            if (IsDepthSemantic(UpperAscii(ResolveSemantic(o, false, res.stage)))) {
                 has_depth_out = true;
                 break;
             }
@@ -2831,6 +3098,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
 
     EmitCtx ctx{};
     ctx.stage = res.stage;
+    ctx.uses_lds = ssa.uses_lds;
     ctx.max_sm_minor = max_sm_minor;
     ctx.is_wave32 = w64.container_is_native_wave32;
     ctx.is_class_c = (res.stage == ShaderStage::Compute &&
@@ -2979,6 +3247,8 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     }
 
     // Deklariere _xsx_root_tables (b999, space31) fuer alle Heap-Indexed-Tabellen bzw. dynamischen SMEM-Loads.
+    if (container.root_abi.has_fssm_abi && max_sm_minor >= 6u)
+        os << "ByteAddressBuffer _xsx_raw_offsets : register(t999, space31);\n";
     bool needs_synth_root_tables = use_heap_indexed_tables && !container.root_abi.root_tables.empty();
     if (!needs_synth_root_tables && container.root_abi.has_fssm_abi && max_sm_minor >= 6u && !container.root_abi.root_tables.empty()) {
         for (const auto& blk : ssa.blocks) {
@@ -3061,14 +3331,16 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         os << "};\n";
     }
 
-    if ((ssa.uses_lds || w64.required_lds_dwords > 0u) && res.stage == ShaderStage::Compute) {
+    if ((ssa.uses_lds || w64.required_lds_dwords > 0u) && (res.stage == ShaderStage::Compute || mesh)) {
         os << "groupshared uint g_lds[" << ctx.lds_dwords << "];\n";
     }
 
     EmitRdna2HlslRuntimeHelpers(os, res.stage, w64, max_sm_minor);
 
     // Sortierte Attribut-/Parameter-Tabellen fuer VS (EXP param0..31) & PS (VINTRP attr0..31 + SPI_PS_INPUT_ADDR)
-    if (res.stage == ShaderStage::Vertex) {
+    if ((res.stage == ShaderStage::Vertex || mesh) && !container.root_abi.export_to_osg_reg.empty()) {
+        ctx.vs_param_regs.assign(container.root_abi.export_to_osg_reg.begin(), container.root_abi.export_to_osg_reg.end());
+    } else if (res.stage == ShaderStage::Vertex || mesh) {
         for (const auto& o : outputs) {
             if (UpperAscii(ResolveSemantic(o, false, res.stage)) != "SV_POSITION") {
                 if (std::find(ctx.vs_param_regs.begin(), ctx.vs_param_regs.end(), o.register_index) == ctx.vs_param_regs.end()) {
@@ -3116,6 +3388,11 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         spi_ps = ComputeSpiPsInputLayout(eff_spi_addr);
     }
 
+    const bool conservative_depth = res.stage == ShaderStage::Pixel &&
+        std::any_of(outputs.begin(), outputs.end(), [&](const SignatureElement& el) {
+            const auto sem = UpperAscii(ResolveSemantic(el, false, res.stage));
+            return sem == "SV_DEPTHGREATEREQUAL" || sem == "SV_DEPTHLESSEQUAL";
+        });
     bool has_sv_vertex_id = false;
     bool has_sv_instance_id = false;
     const bool ps_needs_auto_pos = (res.stage == ShaderStage::Pixel && ps_sv_pos_idx < 0 &&
@@ -3132,7 +3409,8 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
             if (up == "SV_VERTEXID") has_sv_vertex_id = true;
             if (up == "SV_INSTANCEID") has_sv_instance_id = true;
 
-            const char* interp_qual = "";
+            const char* interp_qual = (conservative_depth && up == "SV_POSITION") ?
+                (inputs[i].interp_mode == 7 ? "noperspective sample " : "noperspective centroid ") : "";
             if (res.stage == ShaderStage::Pixel &&
                 up != "SV_POSITION" && up != "SV_ISFRONTFACE" && up != "SV_COVERAGE") {
                 bool is_vintrp_flat = false;
@@ -3164,7 +3442,8 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                 os << "    bool in" << i << " : SV_IsFrontFace;\n";
                 continue;
             }
-            os << "    " << interp_qual << HlslVectorType(inputs[i].component_type, inputs[i].mask) << " in" << i
+            if (inputs[i].packed_half_varying) interp_qual = "nointerpolation ";
+            os << "    " << interp_qual << HlslVectorType(inputs[i].NativeType(), inputs[i].NativeMask()) << " in" << i
                << " : " << sem;
             if (up != "SV_VERTEXID" && up != "SV_INSTANCEID" &&
                 up != "SV_POSITION" && up != "SV_ISFRONTFACE" && up != "SV_COVERAGE") {
@@ -3176,7 +3455,21 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
             if (!has_sv_vertex_id) os << "    uint _auto_vid : SV_VertexID;\n";
             if (!has_sv_instance_id) os << "    uint _auto_iid : SV_InstanceID;\n";
         } else if (res.stage == ShaderStage::Pixel) {
-            if (ps_needs_auto_pos) os << "    float4 _auto_svpos : SV_Position;\n";
+            if (ps_needs_auto_pos) os << (conservative_depth ? "    noperspective centroid " : "    ") << "float4 _auto_svpos : SV_Position;\n";
+            if (ssa.uses_half_interp) {
+                bool sample_index = false;
+                for (unsigned mode = 0; mode < 2; ++mode) {
+                    const auto& regs = spi_ps.bary_vgpr[mode];
+                    if (regs[0] < 0 && regs[1] < 0 && regs[2] < 0) continue;
+                    const bool sample_only = regs[0] >= 0 && regs[1] < 0 && regs[2] < 0;
+                    const bool centroid_only = regs[2] >= 0 && regs[0] < 0 && regs[1] < 0;
+                    sample_index |= regs[0] >= 0 && !sample_only;
+                    os << "    " << (mode ? "noperspective " : "") <<
+                        (sample_only ? "sample " : centroid_only ? "centroid " : "") <<
+                        "float3 _bary" << mode << " : SV_Barycentrics" << mode << ";\n";
+                }
+                if (sample_index) os << "    uint _bary_sample : SV_SampleIndex;\n";
+            }
             if (ps_needs_auto_ff) os << "    bool _auto_ff : SV_IsFrontFace;\n";
             if (ps_needs_auto_cov) os << "    uint _auto_cov : SV_Coverage;\n";
         }
@@ -3188,7 +3481,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                 const std::string sem = ResolveSemantic(outputs[i], false, res.stage);
                 const std::string up = UpperAscii(sem);
                 const char* out_qual = "";
-                if (res.stage == ShaderStage::Vertex && up != "SV_POSITION" && up != "SV_DEPTH") {
+                if ((res.stage == ShaderStage::Vertex || mesh) && up != "SV_POSITION" && !IsDepthSemantic(up)) {
                     if (outputs[i].component_type != 3u || outputs[i].interp_mode == 1u) {
                         out_qual = "nointerpolation ";
                     } else if (outputs[i].interp_mode == 3u) {
@@ -3203,9 +3496,10 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                         out_qual = "noperspective sample ";
                     }
                 }
-                os << "    " << out_qual << HlslVectorType(outputs[i].component_type, outputs[i].mask) << " out" << i
+                if (outputs[i].packed_half_varying) out_qual = "nointerpolation ";
+                os << "    " << out_qual << HlslVectorType(outputs[i].NativeType(), outputs[i].NativeMask()) << " out" << i
                    << " : " << sem;
-                if (up != "SV_POSITION" && up != "SV_DEPTH") {
+                if (up != "SV_POSITION" && !IsDepthSemantic(up)) {
                     os << outputs[i].semantic_index;
                 }
                 os << ";\n";
@@ -3237,12 +3531,19 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
 
     if (res.stage == ShaderStage::Compute) {
         // Auf NVIDIA RTX 4080 NIEMALS [WaveSize(64)], sondern [WaveSize(32)] fuer Klasse B & C (SM 6.6+)!
-        if (max_sm_minor >= 6u && w64.dep_class != Wave64DependencyClass::WaveSizeIndependent) {
-            os << "[WaveSize(32)]\n";
+        if (w64.serial_independent_waves && max_sm_minor >= 6u) {
+            os << "void _xsx_compute_wave(uint3 dtid, uint3 gtid, uint3 gid, uint gidx) {\n";
+        } else {
+            if (max_sm_minor >= 6u && w64.dep_class != Wave64DependencyClass::WaveSizeIndependent)
+                os << "[WaveSize(32)]\n";
+            os << "[numthreads(" << w64.emitted_threads[0] << ", " << w64.emitted_threads[1] << ", " << w64.emitted_threads[2] << ")]\n";
+            os << "void " << res.entry_point << "(uint3 dtid : SV_DispatchThreadID, "
+               << "uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {\n";
         }
-        os << "[numthreads(" << w64.emitted_threads[0] << ", " << w64.emitted_threads[1] << ", " << w64.emitted_threads[2] << ")]\n";
-        os << "void " << res.entry_point << "(uint3 dtid : SV_DispatchThreadID, "
-           << "uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {\n";
+    } else if (mesh) {
+        os << "groupshared uint _xsx_mesh_count;\n"
+           << "PSOut _xsx_mesh_body(uint3 gid, uint gidx, out uint _xsx_primitive) {\n"
+           << "    _xsx_primitive = 0x80000000u; PSOut output = (PSOut)0;\n";
     } else {
         const std::string ret_ty = outputs.empty() ? "void" : "PSOut";
         const bool has_vsin = !inputs.empty() || res.stage == ShaderStage::Vertex ||
@@ -3300,7 +3601,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     }
 
     if (res.stage == ShaderStage::Compute) {
-        if (ctx.is_class_c &&
+        if (ctx.is_class_c && !(w64.serial_independent_waves && max_sm_minor >= 6u) &&
             (w64.emitted_threads[0] != w64.orig_threads[0] ||
              w64.emitted_threads[1] != w64.orig_threads[1] ||
              w64.emitted_threads[2] != w64.orig_threads[2])) {
@@ -3329,6 +3630,12 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         } else {
             os << "    s0 = gid.x; s1 = gid.y; s2 = gid.z;\n";
         }
+    } else if (mesh) {
+        // Merged ES/GS system inputs on GFX10. Wave number occupies SGPR3[27:24].
+        // The Scarlett compiler extracts the flattened group from the upper vertex-ID bits.
+        os << "    s3 = (gidx / " << (ctx.is_wave32 ? 32u : 64u) << "u) << 24u;\n"
+           << "    v5 = gid.x * " << container.num_threads[0] * container.num_threads[1] * container.num_threads[2]
+           << "u + gidx;\n";
     } else if (res.stage == ShaderStage::Vertex) {
         os << "    v0 = " << (has_sv_vertex_id ? "0u" : "input._auto_vid") << ";\n";
         os << "    v3 = " << (has_sv_instance_id ? "0u" : "input._auto_iid") << ";\n";
@@ -3361,6 +3668,22 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     } else if (res.stage == ShaderStage::Pixel) {
         const std::string pos_src =
             (ps_sv_pos_idx >= 0) ? ("input.in" + std::to_string(ps_sv_pos_idx)) : "input._auto_svpos";
+        if (ssa.uses_half_interp) {
+            for (unsigned mode = 0; mode < 2; ++mode) {
+                const auto& regs = spi_ps.bary_vgpr[mode];
+                const std::string bary = "input._bary" + std::to_string(mode);
+                for (unsigned place = 0; place < 3; ++place) {
+                    if (regs[place] < 0) continue;
+                    std::string location = bary;
+                    if (place == 0 && (regs[1] >= 0 || regs[2] >= 0))
+                        location = "EvaluateAttributeAtSample(" + bary + ", input._bary_sample)";
+                    if (place == 2 && (regs[0] >= 0 || regs[1] >= 0))
+                        location = "EvaluateAttributeCentroid(" + bary + ")";
+                    os << "    v" << regs[place] << " = asuint(" << location << ".y);\n";
+                    os << "    v" << regs[place] + 1 << " = asuint(" << location << ".z);\n";
+                }
+            }
+        }
         for (int c = 0; c < 4; ++c) {
             if (spi_ps.pos_vgpr[c] >= 0 && static_cast<std::uint32_t>(spi_ps.pos_vgpr[c]) < ctx.max_v) {
                 if (ps_sv_pos_idx >= 0 || ps_needs_auto_pos) {
@@ -3405,14 +3728,20 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
 
     // Vorwaerts-Datenfluss fuer SGPR-Provenance ueber den gesamten CFG
     SgprProvenance init_prov{};
+    init_prov.has_raw_sources = max_sm_minor >= 6 && std::any_of(container.root_abi.table_bindings.begin(),
+        container.root_abi.table_bindings.end(), [](const auto& b) {
+            return b.rsrc_class == 0x303u && (b.psv_res_kind == 11u || b.psv_res_kind == 12u);
+        });
     for (const auto& tb : container.root_abi.table_bindings) {
         if (tb.table_ptr_sgpr < 128u) {
+            init_prov.raw_sources[tb.table_ptr_sgpr] = static_cast<std::uint8_t>(tb.table_ptr_sgpr + 1);
             init_prov.table_base_sgpr[tb.table_ptr_sgpr] = static_cast<int>(tb.table_ptr_sgpr);
             init_prov.heap_base_kind[tb.table_ptr_sgpr] = HeapPtrKind::ResHeap32B;
         }
     }
     for (const auto& rt : container.root_abi.root_tables) {
         if (rt.table_ptr_sgpr < 128u) {
+            init_prov.raw_sources[rt.table_ptr_sgpr] = rt.is_sampler_table ? 0 : static_cast<std::uint8_t>(rt.table_ptr_sgpr + 1);
             init_prov.table_base_sgpr[rt.table_ptr_sgpr] = static_cast<int>(rt.table_ptr_sgpr);
             init_prov.heap_base_kind[rt.table_ptr_sgpr] =
                 rt.is_sampler_table ? HeapPtrKind::SampHeap16B : HeapPtrKind::ResHeap32B;
@@ -3457,6 +3786,8 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                 if (exit_provs[b_idx].MergeFrom(cur_p)) p_changed = true;
             }
         }
+        if (p_changed)
+            for (auto& entry : entry_provs) entry.has_raw_sources = false;
     }
 
     DropTracker drop_tracker{};
@@ -3619,6 +3950,38 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         os << "    return output;\n";
     }
     os << "}\n";
+
+    if (w64.serial_independent_waves && max_sm_minor >= 6u) {
+        const auto x = w64.orig_threads[0], y = w64.orig_threads[1], z = w64.orig_threads[2];
+        const auto total = x * y * z;
+        os << "[WaveSize(32)]\n[numthreads(64, 1, 1)]\nvoid " << res.entry_point
+           << "(uint physical : SV_GroupIndex, uint3 gid : SV_GroupID) {\n"
+           // The ordering of hardware lanes within a workgroup is implementation-defined.
+           << "    uint lane = (WaveActiveAnyTrue(physical == 0u) ? 0u : 32u) + WaveGetLaneIndex();\n"
+           << "    [loop] for (uint base = 0u; base < " << total << "u; base += 64u) {\n"
+           << "        uint i = base + lane;\n"
+           << "        uint3 local = uint3(i % " << x << "u, (i / " << x << "u) % " << y << "u, i / " << x*y << "u);\n"
+           << "        _xsx_compute_wave(gid * uint3(" << x << "u, " << y << "u, " << z << "u) + local, local, gid, i);\n"
+           << "        if (base + 64u < " << total << "u) GroupMemoryBarrierWithGroupSync();\n"
+           << "    }\n}\n";
+    }
+
+    if (mesh) {
+        const bool triangle = container.mesh_topology == 2;
+        const char* itype = triangle ? "uint3" : "uint2";
+        os << "[outputtopology(\"" << (triangle ? "triangle" : "line") << "\")]\n"
+           << "[numthreads(" << container.num_threads[0] << "," << container.num_threads[1] << "," << container.num_threads[2] << ")]\n"
+           << "void MSMain(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex, out vertices PSOut verts["
+           << container.mesh_max_vertices << "], out indices " << itype << " prims[" << container.mesh_max_primitives << "]) {\n"
+           << "    if (gidx == 0u) _xsx_mesh_count = 0u;\n    GroupMemoryBarrierWithGroupSync();\n"
+           << "    uint prim; PSOut vertex = _xsx_mesh_body(gid, gidx, prim);\n    GroupMemoryBarrierWithGroupSync();\n"
+           << "    uint packed = _xsx_mesh_count; uint nv = min(packed & 0x7ffu, " << container.mesh_max_vertices
+           << "u); uint np = min((packed >> 12u) & 0x7ffu, " << container.mesh_max_primitives << "u);\n"
+           << "    SetMeshOutputCounts(nv, np);\n    if (gidx < nv) verts[gidx] = vertex;\n"
+           << "    if (gidx < np) { " << itype << " indices = " << itype << "(prim & 1023u, (prim >> 10) & 1023u"
+           << (triangle ? ", (prim >> 20) & 1023u" : "") << ");\n"
+           << "        prims[gidx] = ((prim & 0x80000000u) != 0u || any(indices >= nv)) ? (" << itype << ")0 : indices; }\n}\n";
+    }
 
     res.dropped_instructions = drop_tracker.count;
     res.first_drop_reason = std::move(drop_tracker.first_reason);

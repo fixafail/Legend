@@ -1,11 +1,15 @@
 #include "shims/d3d12_xs/uma_texture_cache.h"
+#include "shims/d3d12_xs/d3d12_allocation_trace.h"
+#include "shims/d3d12_xs/d3d12_texture_view.h"
 #include "common/logger.h"
+#include "common/telemetry.h"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 
 namespace xsx::d3d {
@@ -34,6 +38,7 @@ PfnXMemQueryUmaRangeState ResolveXMemQueryUmaRangeState() noexcept {
 struct RegisteredTexEntry {
     PlacedTextureRegistration reg{};
     ResourceDataOrigin origin = ResourceDataOrigin::Unknown;
+    std::uint64_t order = 0;
 };
 
 std::uint64_t CurrentUmaEpoch() noexcept {
@@ -49,8 +54,23 @@ std::uint64_t CurrentUmaEpoch() noexcept {
     return query ? query() : 0;
 }
 
-std::mutex g_tex_va_mutex;
-std::vector<RegisteredTexEntry> g_tex_va_entries;
+std::shared_mutex g_tex_va_mutex;
+std::unordered_map<const void*, RegisteredTexEntry> g_textures_by_owner;
+std::unordered_multimap<std::uint64_t, RegisteredTexEntry*> g_textures_by_va;
+std::unordered_multimap<ID3D12Resource*, RegisteredTexEntry*> g_textures_by_resource;
+std::uint64_t g_texture_order = 0;
+
+void RemoveTextureIndexes(RegisteredTexEntry& entry) {
+    const auto erase = [&entry](auto& index, auto key) {
+        const auto [first, end] = index.equal_range(key);
+        for (auto it = first; it != end; ++it) {
+            if (it->second == &entry) { index.erase(it); break; }
+        }
+    };
+    erase(g_textures_by_va, entry.reg.exact_va);
+    if (entry.reg.base_va != entry.reg.exact_va) erase(g_textures_by_va, entry.reg.base_va);
+    erase(g_textures_by_resource, entry.reg.native_res);
+}
 
 bool IsReadableMemoryRange(std::uint64_t va, std::size_t len) noexcept {
     if (va < 0x10000ULL || len == 0u) return false;
@@ -71,88 +91,37 @@ bool IsReadableMemoryRange(std::uint64_t va, std::size_t len) noexcept {
     return true;
 }
 
-std::uint64_t ComputeSpotHash64(const void* data, std::size_t byte_len) noexcept {
-    if (!data || byte_len == 0u) return 0ULL;
+std::size_t ReadTextureSample(const void* data, std::size_t byte_len, bool validated,
+                              std::array<std::uint8_t, 160>& sample) noexcept {
+    if (!data || !byte_len) return 0;
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    std::uint64_t h = 0xCBF29CE484222325ULL;
-    const auto sample = [&](std::size_t offset, std::size_t count) {
-        std::uint8_t sample_bytes[64];
+    std::size_t size = 0;
+    const auto copy = [&](std::size_t offset, std::size_t count) {
         SIZE_T got = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), bytes + offset, sample_bytes, count, &got) || got != count)
+        auto* dst = sample.data() + size;
+        if (validated) {
+            if (!CopyTextureSource(dst, bytes + offset, count)) return false;
+        } else if (!ReadProcessMemory(GetCurrentProcess(), bytes + offset, dst, count, &got) || got != count) {
             return false;
-        for (std::size_t i = 0; i < count; ++i) {
-            h ^= sample_bytes[i];
-            h *= 0x100000001B3ULL;
         }
+        size += count;
         return true;
     };
-    if (!sample(0, (std::min<std::size_t>)(64, byte_len))) return 0;
-    if (byte_len > 64 && !sample(byte_len - 64, 64)) return 0;
-    if (byte_len > 128 && !sample(byte_len / 2, 32)) return 0;
-    return (h == 0ULL) ? 1ULL : h;
+    if (!copy(0, (std::min<std::size_t>)(64, byte_len))) return 0;
+    if (byte_len > 64 && !copy(byte_len - 64, 64)) return 0;
+    if (byte_len > 128 && !copy(byte_len / 2, 32)) return 0;
+    return size;
 }
 
-void CreateDirectNativeSrv(ID3D12Device* dev,
-                           ID3D12Resource* nat_res,
-                           const xsx::shader::DecodedGfx10ImageDesc& dimg,
-                           std::uint64_t native_cpu_handle) noexcept {
-    if (!dev || !nat_res || native_cpu_handle == 0ULL) return;
-    const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv = dimg.srv_desc;
-    srv.Format = SanitizeSrvFormatForTypeless(srv.Format, rd.Format);
-
-    // Falls rd.Format konkret (nicht typeless) und von srv.Format abweichend in einer anderen Familie liegt,
-    // nutze SanitizeSrvFormatForTypeless(rd.Format, rd.Format)
-    const Gfx10FormatInfo rd_fi = ClassifyGfx10Format(rd.Format);
-    const Gfx10FormatInfo sv_fi = ClassifyGfx10Format(srv.Format);
-    if (rd_fi.valid && (!sv_fi.valid || rd_fi.typeless_format != sv_fi.typeless_format)) {
-        srv.Format = SanitizeSrvFormatForTypeless(rd.Format, rd_fi.typeless_format);
-    }
-
-    const UINT avail_mips = (std::max<UINT>)(1u, rd.MipLevels);
-    if (srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
-        if (srv.Texture2D.MostDetailedMip >= avail_mips) {
-            srv.Texture2D.MostDetailedMip = avail_mips - 1u;
-        }
-        const UINT rem = avail_mips - srv.Texture2D.MostDetailedMip;
-        if (srv.Texture2D.MipLevels == 0u || srv.Texture2D.MipLevels > rem) {
-            srv.Texture2D.MipLevels = rem;
-        }
-    } else if (srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
-        if (srv.Texture2DArray.MostDetailedMip >= avail_mips) {
-            srv.Texture2DArray.MostDetailedMip = avail_mips - 1u;
-        }
-        const UINT rem = avail_mips - srv.Texture2DArray.MostDetailedMip;
-        if (srv.Texture2DArray.MipLevels == 0u || srv.Texture2DArray.MipLevels > rem) {
-            srv.Texture2DArray.MipLevels = rem;
-        }
-        if (srv.Texture2DArray.FirstArraySlice >= rd.DepthOrArraySize) {
-            srv.Texture2DArray.FirstArraySlice = 0u;
-        }
-        const UINT rem_arr = rd.DepthOrArraySize - srv.Texture2DArray.FirstArraySlice;
-        if (srv.Texture2DArray.ArraySize == 0u || srv.Texture2DArray.ArraySize > rem_arr) {
-            srv.Texture2DArray.ArraySize = rem_arr;
-        }
-    } else if (srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE) {
-        if (rd.DepthOrArraySize < 6u) {
-            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            srv.Texture2D.MostDetailedMip = 0u;
-            srv.Texture2D.MipLevels = avail_mips;
-            srv.Texture2D.PlaneSlice = 0u;
-            srv.Texture2D.ResourceMinLODClamp = 0.0f;
-        } else {
-            if (srv.TextureCube.MostDetailedMip >= avail_mips) {
-                srv.TextureCube.MostDetailedMip = avail_mips - 1u;
-            }
-            const UINT rem = avail_mips - srv.TextureCube.MostDetailedMip;
-            if (srv.TextureCube.MipLevels == 0u || srv.TextureCube.MipLevels > rem) {
-                srv.TextureCube.MipLevels = rem;
-            }
-        }
-    }
-
-    dev->CreateShaderResourceView(nat_res, &srv,
-                                  D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(native_cpu_handle)});
+bool CreateDirectNativeSrv(ID3D12Device* dev, ID3D12Resource* resource,
+                           const xsx::shader::DecodedGfx10ImageDesc& image, UINT64 handle, bool typed_color_casts) noexcept {
+    if (!resource || !handle) return false;
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    const auto desc = resource->GetDesc();
+    if (!BuildTextureSrv(dev, desc, &image.srv_desc, view, typed_color_casts)) return false;
+    TraceColorView("TSharp.SRV", resource, desc, image.srv_desc.Format, view.Format, handle);
+    dev->CreateShaderResourceView(resource, &view, {static_cast<SIZE_T>(handle)});
+    return true;
 }
 
 } // namespace
@@ -163,38 +132,52 @@ void CreateDirectNativeSrv(ID3D12Device* dev,
 void RegisterPlacedTextureVa(const PlacedTextureRegistration& reg,
                              ResourceDataOrigin initial_origin) noexcept {
     if (!reg.owner_tag || !reg.native_res || reg.exact_va == 0ULL) return;
-    std::lock_guard<std::mutex> lock(g_tex_va_mutex);
-    for (auto& e : g_tex_va_entries) {
-        if (e.reg.owner_tag == reg.owner_tag) {
-            e.reg = reg;
-            if (initial_origin == ResourceDataOrigin::GpuAuthoritative) {
-                e.origin = ResourceDataOrigin::GpuAuthoritative;
-            }
-            return;
-        }
+    std::unique_lock lock(g_tex_va_mutex);
+    const auto [it, inserted] = g_textures_by_owner.try_emplace(reg.owner_tag);
+    auto& entry = it->second;
+    if (inserted) {
+        entry.order = ++g_texture_order;
+        entry.origin = initial_origin;
+    } else {
+        RemoveTextureIndexes(entry);
+        if (initial_origin == ResourceDataOrigin::GpuAuthoritative) entry.origin = initial_origin;
     }
-    g_tex_va_entries.push_back(RegisteredTexEntry{reg, initial_origin});
+    entry.reg = reg;
+    g_textures_by_va.emplace(reg.exact_va, &entry);
+    if (reg.base_va != reg.exact_va) g_textures_by_va.emplace(reg.base_va, &entry);
+    g_textures_by_resource.emplace(reg.native_res, &entry);
 }
 
 void UnregisterPlacedTextureVa(const void* owner_tag) noexcept {
     if (!owner_tag) return;
-    std::lock_guard<std::mutex> lock(g_tex_va_mutex);
-    g_tex_va_entries.erase(
-        std::remove_if(g_tex_va_entries.begin(), g_tex_va_entries.end(),
-                       [owner_tag](const RegisteredTexEntry& e) { return e.reg.owner_tag == owner_tag; }),
-        g_tex_va_entries.end());
+    std::unique_lock lock(g_tex_va_mutex);
+    const auto it = g_textures_by_owner.find(owner_tag);
+    if (it == g_textures_by_owner.end()) return;
+    if (auto& source = it->second.reg.linear_input) source->retired.store(true, std::memory_order_release);
+    RemoveTextureIndexes(it->second);
+    g_textures_by_owner.erase(it);
 }
 
 void MarkTextureGpuAuthoritative(const void* owner_tag,
                                  ID3D12Resource* native_res) noexcept {
     if (!owner_tag && !native_res) return;
-    std::lock_guard<std::mutex> lock(g_tex_va_mutex);
-    for (auto& e : g_tex_va_entries) {
-        if ((owner_tag && e.reg.owner_tag == owner_tag) ||
-            (native_res && e.reg.native_res == native_res)) {
-            e.origin = ResourceDataOrigin::GpuAuthoritative;
-        }
-    }
+    std::unique_lock lock(g_tex_va_mutex);
+    // For CPU-backed linear inputs, queued write commands publish authority at
+    // submission. Creating a descriptor or recording a future copy is not a write.
+    const auto mark = [](RegisteredTexEntry& entry) {
+        if (!entry.reg.linear_input) entry.origin = ResourceDataOrigin::GpuAuthoritative;
+    };
+    if (const auto it = g_textures_by_owner.find(owner_tag); it != g_textures_by_owner.end()) mark(it->second);
+    const auto [first, end] = g_textures_by_resource.equal_range(native_res);
+    for (auto it = first; it != end; ++it) mark(*it->second);
+}
+
+std::shared_ptr<LinearTextureSource> LookupLinearTextureInput(ID3D12Resource* resource) {
+    std::shared_lock lock(g_tex_va_mutex);
+    const auto [first, end] = g_textures_by_resource.equal_range(resource);
+    if (first == end || std::next(first) != end || first->second->origin != ResourceDataOrigin::UmaCpuOrStreamed)
+        return {};
+    return first->second->reg.linear_input;
 }
 
 bool LookupPlacedTextureByVa(std::uint64_t image_base_va,
@@ -206,17 +189,18 @@ bool LookupPlacedTextureByVa(std::uint64_t image_base_va,
     if (out_guest_flags) *out_guest_flags = D3D12_RESOURCE_FLAG_NONE;
     if (image_base_va == 0ULL) return false;
 
-    std::lock_guard<std::mutex> lock(g_tex_va_mutex);
-    // Bevorzuge exakten Treffer (neuester Eintrag gewinnt bei Re-Placement)
-    for (auto it = g_tex_va_entries.rbegin(); it != g_tex_va_entries.rend(); ++it) {
-        if (it->reg.exact_va == image_base_va || it->reg.base_va == image_base_va) {
-            if (out_native_res) *out_native_res = it->reg.native_res;
-            if (out_origin) *out_origin = it->origin;
-            if (out_guest_flags) *out_guest_flags = it->reg.guest_orig_flags;
-            return true;
-        }
+    std::shared_lock lock(g_tex_va_mutex);
+    const auto [first, end] = g_textures_by_va.equal_range(image_base_va);
+    const RegisteredTexEntry* newest = nullptr;
+    for (auto it = first; it != end; ++it) {
+        if (!newest || it->second->order > newest->order) newest = it->second;
     }
-    return false;
+    if (!newest) return false;
+    if (out_native_res) *out_native_res = newest->reg.native_res;
+    if (out_origin) *out_origin = newest->reg.linear_input && newest->reg.linear_input->gpu_written.load(std::memory_order_acquire)
+            ? ResourceDataOrigin::GpuAuthoritative : newest->origin;
+    if (out_guest_flags) *out_guest_flags = newest->reg.guest_orig_flags;
+    return true;
 }
 
 // ===========================================================================
@@ -236,11 +220,23 @@ std::size_t UmaTextureCache::UmaTextureKeyHash::operator()(const UmaTextureKey& 
     return static_cast<std::size_t>(h);
 }
 
+UmaTextureCache::UmaTextureCache(bool typed_color_casts) noexcept : typed_color_casts_(typed_color_casts) {
+    if (const char* value = std::getenv("XSX_UMA_TEX_BUDGET_MB")) {
+        const auto mb = std::strtol(value, nullptr, 10);
+        if (mb >= 256) budget_bytes_ = static_cast<std::uint64_t>(mb) * 1024 * 1024;
+    }
+}
+
 UmaTextureCache::~UmaTextureCache() {
     Shutdown();
 }
 
 void UmaTextureCache::Shutdown() noexcept {
+    {
+        std::lock_guard lock(linear_binding_mutex_);
+        linear_bindings_.clear();
+        has_linear_bindings_.store(false, std::memory_order_release);
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& [k, e] : entries_) {
         (void)k;
@@ -249,16 +245,21 @@ void UmaTextureCache::Shutdown() noexcept {
             e.native_tex = nullptr;
         }
     }
+    unbound_textures_.clear();
     entries_.clear();
-    last_refresh_epoch_ = 0;
-    all_bindings_tracked_ = true;
-    bound_images_.clear();
+    {
+        std::unique_lock bindings(binding_mutex_);
+        bound_images_.clear();
+    }
     has_bound_images_.store(false, std::memory_order_relaxed);
     for (auto& [tex, fr] : retired_textures_) {
         (void)fr;
         if (tex) tex->Release();
     }
     retired_textures_.clear();
+    small_heap_.Reset();
+    small_heap_offset_ = small_textures_ = small_heaps_ = 0;
+    large_texture_bytes_ = removable_top_mip_bytes_ = 0;
     total_vram_bytes_ = 0ULL;
 }
 
@@ -277,83 +278,138 @@ void UmaTextureCache::AdvanceFrame(std::uint64_t frame_index) noexcept {
         retired_textures_.end());
 }
 
-void UmaTextureCache::OnPlacedHeapUnregistered(const void* heap_owner) noexcept {
-    if (!heap_owner) return;
-    std::lock_guard lock(mutex_);
-    for (auto& item : entries_) {
-        std::erase_if(item.second.bound_slots, [&](const BoundSlot& slot) {
-            if (slot.heap_owner != heap_owner) return false;
-            bound_images_.erase(slot.native_cpu_handle);
-            return true;
-        });
+void UmaTextureCache::BindLinearDescriptor(UINT64 handle, ID3D12Resource* resource) {
+    if (!LinearTextureInputsEnabled()) return;
+    auto source = resource && resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        ? LookupLinearTextureInput(resource) : nullptr;
+    if (!source && !has_linear_bindings_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(linear_binding_mutex_);
+    if (source) linear_bindings_.insert_or_assign(handle, LinearTextureRead{resource, std::move(source)});
+    else linear_bindings_.erase(handle);
+    has_linear_bindings_.store(!linear_bindings_.empty(), std::memory_order_release);
+}
+
+void UmaTextureCache::CollectLinearDescriptors(TextureDescriptorUses& uses, LinearTextureUses& out) {
+    if (!has_linear_bindings_.load(std::memory_order_acquire)) return;
+    uses.MergeRanges();
+    std::lock_guard lock(linear_binding_mutex_);
+    if (uses.unrestricted) {
+        for (const auto& [_, read] : linear_bindings_) IncludeLinearTexture(out, read);
+    } else {
+        for (const auto& range : uses.ranges)
+            for (auto it = linear_bindings_.lower_bound(range.begin); it != linear_bindings_.end() && it->first < range.end; ++it)
+                IncludeLinearTexture(out, it->second);
     }
+}
+
+void UmaTextureCache::OnPlacedHeapUnregistered(const void* heap_owner, std::uint64_t begin, std::uint64_t end) noexcept {
+    if (heap_owner && begin < end && has_linear_bindings_.load(std::memory_order_acquire)) {
+        std::lock_guard lock(linear_binding_mutex_);
+        linear_bindings_.erase(linear_bindings_.lower_bound(begin), linear_bindings_.lower_bound(end));
+        has_linear_bindings_.store(!linear_bindings_.empty(), std::memory_order_release);
+    }
+    if (!heap_owner || begin >= end || !has_bound_images_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(mutex_);
+    std::unique_lock bindings(binding_mutex_);
+    const auto check = ++submission_check_;
+    const auto first = bound_images_.lower_bound(begin), last = bound_images_.lower_bound(end);
+    for (auto it = first; it != last; ++it) {
+        auto& entry = *it->second;
+        if (entry.last_submission_check == check) continue;
+        entry.last_submission_check = check;
+        std::erase_if(entry.bound_slots, [&](const BoundSlot& slot) { return slot.heap_owner == heap_owner; });
+        if (entry.bound_slots.empty()) TouchUnboundLocked(entry);
+    }
+    bound_images_.erase(first, last);
     has_bound_images_.store(!bound_images_.empty(), std::memory_order_release);
 }
 
 bool UmaTextureCache::ForgetDescriptor(std::uint64_t handle, ID3D12Device* write_null) noexcept {
+    if (has_linear_bindings_.load(std::memory_order_acquire)) BindLinearDescriptor(handle, nullptr);
     if (!has_bound_images_.load(std::memory_order_acquire)) return false;
+    {
+        std::shared_lock bindings(binding_mutex_);
+        if (!bound_images_.contains(handle)) return false;
+    }
     std::lock_guard lock(mutex_);
+    std::unique_lock bindings(binding_mutex_);
     auto binding = bound_images_.find(handle);
     if (binding == bound_images_.end()) return false;
-    auto entry = entries_.find(binding->second);
-    if (entry != entries_.end()) {
-        std::erase_if(entry->second.bound_slots, [&](const auto& slot) {
-            if (slot.native_cpu_handle != handle) return false;
-            if (write_null) {
-                auto desc = slot.dimg.srv_desc;
-                desc.Format = SanitizeSrvFormatForTypeless(desc.Format, entry->second.key.typeless_format);
-                write_null->CreateShaderResourceView(nullptr, &desc, {static_cast<SIZE_T>(handle)});
-            }
-            return true;
-        });
-    }
+    UmaTextureEntry& entry = *binding->second;
+    std::erase_if(entry.bound_slots, [&](const auto& slot) {
+        if (slot.native_cpu_handle != handle) return false;
+        if (write_null) {
+            auto desc = slot.dimg.srv_desc;
+            desc.Format = SanitizeSrvFormatForTypeless(desc.Format, entry.key.typeless_format);
+            write_null->CreateShaderResourceView(nullptr, &desc, {static_cast<SIZE_T>(handle)});
+        }
+        return true;
+    });
+    if (entry.bound_slots.empty()) TouchUnboundLocked(entry);
     bound_images_.erase(binding);
     has_bound_images_.store(!bound_images_.empty(), std::memory_order_release);
     return true;
 }
 
+void UmaTextureCache::TouchUnboundLocked(UmaTextureEntry& entry) {
+    entry.last_unbound_frame = current_frame_;
+    if (entry.unbound_position)
+        unbound_textures_.splice(unbound_textures_.end(), unbound_textures_, *entry.unbound_position);
+    else
+        entry.unbound_position = unbound_textures_.insert(unbound_textures_.end(), &entry);
+}
+
 void UmaTextureCache::RememberBindingLocked(UmaTextureEntry& entry, const BoundSlot& slot) {
-    if (!slot.heap_owner) return;
-    if (!entry.xmem_tracked) all_bindings_tracked_ = false;
-    bound_images_.insert_or_assign(slot.native_cpu_handle, entry.key);
+    if (!slot.heap_owner) {
+        if (entry.bound_slots.empty()) TouchUnboundLocked(entry);
+        return;
+    }
+    {
+        std::unique_lock bindings(binding_mutex_);
+        const auto [binding, inserted] = bound_images_.try_emplace(slot.native_cpu_handle, &entry);
+        if (!inserted) {
+            auto& previous = *binding->second;
+            std::erase_if(previous.bound_slots, [&](const BoundSlot& old) {
+                return old.native_cpu_handle == slot.native_cpu_handle;
+            });
+            if (&previous != &entry && previous.bound_slots.empty()) TouchUnboundLocked(previous);
+            binding->second = &entry;
+        }
+    }
+    if (entry.unbound_position) {
+        unbound_textures_.erase(*entry.unbound_position);
+        entry.unbound_position.reset();
+    }
     entry.bound_slots.push_back(slot);
     has_bound_images_.store(true, std::memory_order_release);
 }
 
 void UmaTextureCache::EvictOverBudgetLocked() noexcept {
-    if (const char* env_mb = std::getenv("XSX_UMA_TEX_BUDGET_MB")) {
-        const long mb = std::strtol(env_mb, nullptr, 10);
-        if (mb >= 256L) {
-            budget_bytes_ = static_cast<std::uint64_t>(mb) * 1024ULL * 1024ULL;
+    while (total_vram_bytes_ > budget_bytes_ && !unbound_textures_.empty()) {
+        const auto& oldest = *unbound_textures_.front();
+        if (current_frame_ <= oldest.last_unbound_frame || current_frame_ - oldest.last_unbound_frame <= 60) break;
+        if (oldest.native_tex) retired_textures_.emplace_back(oldest.native_tex, current_frame_);
+        total_vram_bytes_ -= oldest.vram_bytes;
+        if ((std::max)(oldest.key.width0, oldest.key.height0) > 1024) {
+            large_texture_bytes_ -= oldest.vram_bytes;
+            removable_top_mip_bytes_ -= oldest.removable_top_mip_bytes;
         }
+        unbound_textures_.pop_front();
+        entries_.erase(oldest.key);
     }
-    if (total_vram_bytes_ <= budget_bytes_) return;
+}
 
-    while (total_vram_bytes_ > budget_bytes_ && !entries_.empty()) {
-        auto oldest_it = entries_.end();
-        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (!it->second.bound_slots.empty() || it->second.last_used_frame + 60ULL >= current_frame_) continue;
-            if (oldest_it == entries_.end() || it->second.last_used_frame < oldest_it->second.last_used_frame) {
-                oldest_it = it;
-            }
-        }
-        if (oldest_it == entries_.end()) break;
-        if (oldest_it->second.native_tex) {
-            retired_textures_.emplace_back(oldest_it->second.native_tex, current_frame_);
-        }
-        if (total_vram_bytes_ >= oldest_it->second.vram_bytes) {
-            total_vram_bytes_ -= oldest_it->second.vram_bytes;
-        } else {
-            total_vram_bytes_ = 0ULL;
-        }
-        entries_.erase(oldest_it);
-    }
+// Array mip tails share one source page. A volume mip can span several depth
+// groups even when its first group occupies the same page as another tail mip.
+static UINT MipSourceRegion(const Gfx10SurfaceLayout& layout, UINT mip) noexcept {
+    return layout.volume ? mip : (std::min)(mip, layout.first_mip_in_tail);
 }
 
 bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
                                           D3D12Gfx10Detiler* detiler,
                                           UmaTextureEntry& entry,
-                                          bool* out_residency_changed) noexcept {
+                                          bool* out_residency_changed,
+                                          std::uint64_t submission_epoch) noexcept {
     if (out_residency_changed) *out_residency_changed = false;
     if (!native_dev || !detiler || !entry.native_tex || !entry.layout.valid) {
         return false;
@@ -362,26 +418,40 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
     const std::uint64_t base_va = entry.key.image_base_va;
     const std::uint64_t total_bytes = entry.layout.total_byte_size;
     if (total_bytes == 0ULL) return false;
-    const auto global_epoch = CurrentUmaEpoch();
-    const auto mip_hash = [&](const Gfx10MipLevelLayout& mip) {
-        std::uint64_t combined = 0;
+    const auto global_epoch = submission_epoch ? submission_epoch : CurrentUmaEpoch();
+    const auto samples_match = [&](UINT m, bool readable, bool record) {
+        const auto& mip = entry.layout.mips[m];
+        const auto region = std::size_t(MipSourceRegion(entry.layout, m)) * entry.layout.array_slices;
+        bool match = true;
+        std::array<std::uint8_t, 160> probe;
         for (unsigned slice = 0; slice < entry.layout.array_slices; ++slice) {
             const auto at = base_va + slice * entry.layout.slice_byte_size + mip.macro_block_offset;
-            const auto hash = ComputeSpotHash64(reinterpret_cast<const void*>(at), static_cast<size_t>(mip.mip_byte_size));
-            if (!slice && !hash) return std::uint64_t{0};
-            combined = combined * 0x100000001B3ULL + hash;
+            const auto size = ReadTextureSample(reinterpret_cast<const void*>(at),
+                static_cast<std::size_t>(mip.mip_byte_size), readable, probe);
+            auto& saved = entry.samples[region + slice];
+            if (saved.readable != (size != 0) || (size && std::memcmp(probe.data(), saved.bytes.data(), size)) ||
+                (!size && !slice)) match = false;
+            if (!record && !match) return false;
+            if (record) {
+                saved.readable = size != 0;
+                if (size) std::memcpy(saved.bytes.data(), probe.data(), size);
+            }
         }
-        return combined;
+        return match;
     };
-    if (global_epoch && entry.xmem_tracked && entry.valid_mip_mask && global_epoch == entry.last_validated_epoch) {
-        bool unchanged = true;
-        for (UINT m = 0; m < entry.layout.total_mips && unchanged; ++m) {
-            if (!(entry.valid_mip_mask & (1u << m))) continue;
-            const auto hash = mip_hash(entry.layout.mips[m]);
-            unchanged = hash && hash == entry.mip_spot_hashes[m];
+    const auto samples_unchanged = [&] {
+        if (!entry.uploads_complete) return false;
+        UINT checked = 0;
+        for (UINT m = 0; m < entry.layout.total_mips; ++m) {
+            const auto bit = 1u << MipSourceRegion(entry.layout, m);
+            if (!(entry.valid_mip_mask & (1u << m)) || (checked & bit)) continue;
+            if (!samples_match(m, entry.whole_range_readable, false)) return false;
+            checked |= bit;
         }
-        if (unchanged) return true;
-    }
+        return entry.valid_mip_mask != 0;
+    };
+    const bool same_epoch = global_epoch && entry.xmem_tracked && global_epoch == entry.last_validated_epoch;
+    if (same_epoch && samples_unchanged()) return true;
 
     decltype(entry.resident_pages) page_bits{};
     std::uint64_t range_epoch = 0ULL;
@@ -390,8 +460,17 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
         used_xmem = (fn_q(base_va, total_bytes, page_bits.data(), page_bits.size(), &range_epoch) != FALSE);
     }
     const bool mapping_changed = entry.xmem_tracked != used_xmem || page_bits != entry.resident_pages;
+    const auto page_capacity = std::uint64_t(page_bits.size()) * 64u * 65536u - (base_va & 65535u);
+    if (!same_epoch && used_xmem && !mapping_changed && total_bytes <= page_capacity &&
+        entry.whole_range_readable && range_epoch == entry.last_range_epoch && samples_unchanged()) {
+        entry.last_validated_epoch = global_epoch;
+        return true;
+    }
     entry.xmem_tracked = used_xmem;
     entry.resident_pages = page_bits;
+    entry.last_range_epoch = range_epoch;
+    const bool whole_readable = IsReadableMemoryRange(base_va, static_cast<std::size_t>(total_bytes));
+    entry.whole_range_readable = whole_readable;
 
     const std::uint64_t first_page = base_va & ~0xFFFFULL;
     auto is_subrange_resident = [&](std::uint64_t rel_off, std::uint64_t sub_size) -> bool {
@@ -405,12 +484,15 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
                 if (!(page_bits[p >> 6] & (1ULL << (p & 63u)))) return false;
             }
         }
-        return IsReadableMemoryRange(abs_beg, static_cast<std::size_t>(sub_size));
+        return whole_readable || IsReadableMemoryRange(abs_beg, static_cast<std::size_t>(sub_size));
     };
 
     const std::uint16_t prev_mask = entry.valid_mip_mask;
     const std::uint8_t prev_first = entry.first_valid_mip;
     std::uint16_t new_valid_mask = 0u;
+    entry.uploads_complete = true;
+    UINT sampled = 0, changed = 0;
+    const auto snapshot = ++next_snapshot_;
 
     for (std::uint32_t m = 0u; m < entry.layout.total_mips; ++m) {
         const Gfx10MipLevelLayout& ml = entry.layout.mips[m];
@@ -419,10 +501,14 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
         if (!slice0_ok) {
             continue;
         }
-        const std::uint64_t spot_h = mip_hash(ml);
+        const auto region_bit = 1u << MipSourceRegion(entry.layout, m);
+        if (!(sampled & region_bit)) {
+            if (!samples_match(m, whole_readable, true)) changed |= region_bit;
+            sampled |= region_bit;
+        }
         const bool already_valid = (prev_mask & (1u << m)) != 0u;
         const bool epoch_dirty = mapping_changed || range_epoch != entry.mip_synced_epoch[m];
-        const bool spot_dirty = (spot_h != entry.mip_spot_hashes[m]);
+        const bool spot_dirty = (changed & region_bit) != 0;
         if (already_valid && !epoch_dirty && !spot_dirty) {
             new_valid_mask |= static_cast<std::uint16_t>(1u << m);
             continue;
@@ -437,6 +523,7 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
 
             Gfx10MipDetileJobDesc jd{};
             jd.dst_texture = entry.native_tex;
+            jd.activate_destination = entry.needs_activation;
             jd.copy_footprint_format = entry.layout.fmt_info.copy_footprint_format;
             jd.dst_subresource = m + s * entry.layout.total_mips;
             jd.texel_width = ml.texel_width;
@@ -458,19 +545,26 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
             jd.mip_tail_coord_y = ml.mip_tail_coord_y;
             jd.slice_base_offset = 0u;
             jd.slice_xor = ComputeGfx10SliceXor(entry.layout, s, entry.key.pipe_bank_xor);
+            jd.blk_depth_log2 = entry.layout.blk_depth_log2;
+            jd.depth_group_stride = entry.layout.volume ? entry.layout.slice_byte_size : 0;
             std::memcpy(jd.packed_mask_x, entry.layout.packed_mask_x, sizeof(jd.packed_mask_x));
             std::memcpy(jd.packed_mask_y, entry.layout.packed_mask_y, sizeof(jd.packed_mask_y));
+            std::memcpy(jd.packed_mask_z, entry.layout.packed_mask_z, sizeof(jd.packed_mask_z));
             jd.tiled_src_data = reinterpret_cast<const void*>(base_va + slice_off);
             jd.tiled_src_size = static_cast<std::size_t>(ml.mip_byte_size);
+            jd.snapshot = snapshot;
 
             if (SUCCEEDED(detiler->EnqueueMipDetileJob(native_dev, jd))) {
+                entry.needs_activation = false;
                 stat_mips_detiled_.fetch_add(1u, std::memory_order_relaxed);
             } else uploaded = false;
         }
-        if (!uploaded) continue;
+        if (!uploaded) {
+            entry.uploads_complete = false;
+            continue;
+        }
         new_valid_mask |= static_cast<std::uint16_t>(1u << m);
         entry.mip_synced_epoch[m] = range_epoch;
-        entry.mip_spot_hashes[m] = spot_h;
     }
 
     entry.valid_mip_mask = new_valid_mask;
@@ -558,6 +652,40 @@ void UmaTextureCache::WriteClampedSrvLocked(ID3D12Device* native_dev,
         entry.native_tex, &srv, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(native_cpu_handle)});
 }
 
+Microsoft::WRL::ComPtr<ID3D12Resource> UmaTextureCache::PlaceSmallTextureLocked(
+    ID3D12Device* device, D3D12_RESOURCE_DESC desc, const Gfx10SurfaceLayout& layout, UINT64& allocation_size) noexcept {
+    constexpr UINT64 slab_size = 4 * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    constexpr GUID backing_heap = {0x1b52b980, 0x8bb7, 0x448d, {0xb9, 0xc9, 0x12, 0x24, 0x21, 0xa2, 0xad, 0xef}};
+    const auto& mip = layout.mips[0];
+    const auto top_slice_bytes = UINT64(mip.elem_width) * mip.elem_height * layout.fmt_info.bytes_per_element;
+    if (top_slice_bytes > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT / desc.DepthOrArraySize) return {};
+    desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    const auto info = device->GetResourceAllocationInfo(0, 1, &desc);
+    if (info.Alignment != desc.Alignment || !info.SizeInBytes ||
+        info.SizeInBytes >= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) return {};
+    if (!small_heap_ || small_heap_offset_ + info.SizeInBytes > slab_size) {
+        D3D12_HEAP_DESC heap_desc{};
+        heap_desc.SizeInBytes = slab_size;
+        heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap_desc.Properties.CreationNodeMask = heap_desc.Properties.VisibleNodeMask = 1;
+        heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+        Microsoft::WRL::ComPtr<ID3D12Heap> next;
+        if (FAILED(device->CreateHeap(&heap_desc, IID_PPV_ARGS(&next)))) return {};
+        TraceGpuHeap(device, next.Get(), "texture_cache.slab");
+        small_heap_ = std::move(next);
+        small_heap_offset_ = 0;
+        ++small_heaps_;
+    }
+    Microsoft::WRL::ComPtr<ID3D12Resource> placed;
+    if (FAILED(device->CreatePlacedResource(small_heap_.Get(), small_heap_offset_, &desc, D3D12_RESOURCE_STATE_COMMON,
+        nullptr, IID_PPV_ARGS(&placed))) || FAILED(placed->SetPrivateDataInterface(backing_heap, small_heap_.Get()))) return {};
+    // A retired slab remains alive through its resources, including those retained by GPU submissions.
+    small_heap_offset_ += info.SizeInBytes;
+    allocation_size = info.SizeInBytes;
+    ++small_textures_;
+    return placed;
+}
+
 bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
                                                 D3D12Gfx10Detiler* detiler,
                                                 const xsx::shader::DecodedGfx10ImageDesc& dimg,
@@ -576,17 +704,18 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     const bool has_placed = LookupPlacedTextureByVa(dimg.image_base_va, std::addressof(placed_nat), &origin);
     ForgetDescriptor(native_cpu_handle);
     const auto use_placed = [&] {
-        CreateDirectNativeSrv(native_dev, placed_nat.Get(), dimg, native_cpu_handle);
+        if (!CreateDirectNativeSrv(native_dev, placed_nat.Get(), dimg, native_cpu_handle, typed_color_casts_)) return false;
         if (resident) *resident = placed_nat;
+        return true;
     };
     if (has_placed && placed_nat && (origin == ResourceDataOrigin::GpuAuthoritative || dimg.compression_en)) {
-        use_placed();
+        if (!use_placed()) return false;
         stat_gpu_auth_binds_.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
     if (dimg.sample_count > 1u) {
         if (has_placed && placed_nat) {
-            use_placed();
+            if (!use_placed()) return false;
             stat_gpu_auth_binds_.fetch_add(1u, std::memory_order_relaxed);
             return true;
         }
@@ -597,8 +726,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     const bool is_3d = (dimg.resource_dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
     if (!fi.valid) {
         if (has_placed && placed_nat) {
-            use_placed();
-            return true;
+            return use_placed();
         }
         return false;
     }
@@ -619,12 +747,10 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     auto it = entries_.find(key);
     if (it != entries_.end()) {
         UmaTextureEntry& entry = it->second;
-        entry.last_used_frame = current_frame_;
         bool res_changed = false;
         if (!SyncEntryMipsLocked(native_dev, detiler, entry, &res_changed)) {
             if (has_placed && placed_nat) {
-                use_placed();
-                return true;
+                return use_placed();
             }
             WriteClampedSrvLocked(native_dev, entry, dimg, native_cpu_handle);
             RememberBindingLocked(entry, {heap_owner, heap_slot, native_cpu_handle, dimg});
@@ -643,8 +769,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     if (!ComputeGfx10SurfaceLayout(dimg.width, dimg.height, dimg.depth_or_array, dimg.total_resource_mips,
                                    is_3d, dimg.format, dimg.swizzle_mode, layout)) {
         if (!has_placed || !placed_nat) return false;
-        use_placed();
-        return true;
+        return use_placed();
     }
     // Pruefe vor Allokation einer DEFAULT-Textur, ob mindestens 1 Mip-Level im UMA-Speicher lesbar ist
     bool any_mip_readable = false;
@@ -657,8 +782,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     }
     if (!any_mip_readable) {
         if (has_placed && placed_nat) {
-            use_placed();
-            return true;
+            return use_placed();
         }
         return false;
     }
@@ -673,7 +797,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     rd.Alignment = 0ULL;
     rd.Width = dimg.width;
     rd.Height = (dimg.resource_dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) ? 1u : dimg.height;
-    rd.DepthOrArraySize = static_cast<UINT16>((std::max)(1u, dimg.depth_or_array));
+    rd.DepthOrArraySize = key.depth_or_array;
     rd.MipLevels = static_cast<UINT16>(layout.total_mips);
     rd.Format = fi.typeless_format;
     rd.SampleDesc.Count = 1u;
@@ -681,67 +805,158 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     rd.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-    ID3D12Resource* nat_tex = nullptr;
-    if (FAILED(native_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                   D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                   IID_PPV_ARGS(&nat_tex))) ||
-        !nat_tex) {
+    UINT64 allocation_size = 0;
+    auto resource = PlaceSmallTextureLocked(native_dev, rd, layout, allocation_size);
+    UmaTextureEntry new_ent{};
+    new_ent.needs_activation = resource != nullptr;
+    if (!resource && FAILED(native_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource)))) {
         if (has_placed && placed_nat) {
-            use_placed();
-            return true;
+            return use_placed();
         }
         return false;
     }
 
-    UmaTextureEntry new_ent{};
+    if (GpuAllocationTraceEnabled()) {
+        // This is the GFX10 image's logical extent, including sparse mips and array slices.
+        const UINT64 guest_bytes = layout.total_byte_size <= UINT64_MAX - key.image_base_va ? layout.total_byte_size : 0;
+        if (new_ent.needs_activation) {
+            TraceGpuResource(native_dev, resource.Get(), "texture_cache.placed", AllocationStorage::Placed,
+                             key.image_base_va, guest_bytes, small_heap_.Get(), small_heap_offset_ - allocation_size);
+        } else {
+            TraceGpuResource(native_dev, resource.Get(), "texture_cache.committed", AllocationStorage::Committed,
+                             key.image_base_va, guest_bytes);
+        }
+    }
     new_ent.key = key;
     new_ent.layout = layout;
-    new_ent.native_tex = nat_tex;
-    new_ent.last_used_frame = current_frame_;
-    new_ent.vram_bytes = layout.total_byte_size;
+    const auto regions = MipSourceRegion(layout, layout.total_mips - 1u) + 1u;
+    new_ent.samples.resize(std::size_t(regions) * layout.array_slices);
+    new_ent.native_tex = resource.Get();
+    if (!allocation_size) allocation_size = native_dev->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
+    if (allocation_size == UINT64_MAX) return false;
+    new_ent.vram_bytes = allocation_size;
 
     if (!SyncEntryMipsLocked(native_dev, detiler, new_ent, nullptr)) {
-        nat_tex->Release();
         if (has_placed && placed_nat) {
-            use_placed();
-            return true;
+            return use_placed();
         }
         return false;
     }
 
     total_vram_bytes_ += new_ent.vram_bytes;
+    if ((std::max)(key.width0, key.height0) > 1024) {
+        large_texture_bytes_ += allocation_size;
+        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+            auto limited = rd;
+            while ((std::max<UINT64>)(limited.Width, limited.Height) > 1024 && limited.MipLevels > 1) {
+                limited.Width = (std::max<UINT64>)(1, limited.Width >> 1);
+                limited.Height = (std::max)(1u, limited.Height >> 1);
+                --limited.MipLevels;
+            }
+            if ((std::max<UINT64>)(limited.Width, limited.Height) <= 1024) {
+                const auto tail_bytes = native_dev->GetResourceAllocationInfo(0, 1, &limited).SizeInBytes;
+                if (tail_bytes < allocation_size) new_ent.removable_top_mip_bytes = allocation_size - tail_bytes;
+                removable_top_mip_bytes_ += new_ent.removable_top_mip_bytes;
+            }
+        }
+    }
     stat_cached_.fetch_add(1u, std::memory_order_relaxed);
-    RememberBindingLocked(new_ent, {heap_owner, heap_slot, native_cpu_handle, dimg});
-    if (resident) *resident = nat_tex;
-    WriteClampedSrvLocked(native_dev, new_ent, dimg, native_cpu_handle);
-    entries_.emplace(key, std::move(new_ent));
+    auto& stored = entries_.emplace(key, std::move(new_ent)).first->second;
+    resource.Detach(); // entries_ owns the reference until eviction or shutdown.
+    RememberBindingLocked(stored, {heap_owner, heap_slot, native_cpu_handle, dimg});
+    if (resident) *resident = stored.native_tex;
+    WriteClampedSrvLocked(native_dev, stored, dimg, native_cpu_handle);
     EvictOverBudgetLocked();
     return true;
 }
 
-void UmaTextureCache::RefreshDirtyBoundDescriptors(ID3D12Device* native_dev,
-                                                   D3D12Gfx10Detiler* detiler) noexcept {
-    if (!native_dev || !detiler) return;
+void TextureDescriptorUses::Include(std::uint64_t begin, std::uint64_t end) {
+    if (unrestricted || begin >= end) return;
+    if (!ranges.empty() && begin <= ranges.back().end && ranges.back().begin <= end) {
+        auto& last = ranges.back();
+        last = {(std::min)(last.begin, begin), (std::max)(last.end, end)};
+    } else {
+        ranges.push_back({begin, end});
+    }
+}
+
+void TextureDescriptorUses::Include(const TextureDescriptorUses& other) {
+    unrestricted |= other.unrestricted;
+    may_sample |= other.may_sample;
+    if (other.largest_slots > largest_slots) {
+        largest_slots = other.largest_slots;
+        largest_origin = other.largest_origin;
+    }
+    if (!unrestricted) for (const auto& range : other.ranges) Include(range.begin, range.end);
+}
+
+void TextureDescriptorUses::MergeRanges() {
+    if (ranges.size() < 2 || unrestricted) return;
+    std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) { return a.begin < b.begin; });
+    std::size_t count = 0;
+    for (const auto range : ranges) {
+        if (count && range.begin <= ranges[count - 1].end)
+            ranges[count - 1].end = (std::max)(ranges[count - 1].end, range.end);
+        else ranges[count++] = range;
+    }
+    ranges.resize(count);
+}
+
+void UmaTextureCache::RefreshDirtyBoundDescriptors(ID3D12Device* native_dev, D3D12Gfx10Detiler* detiler,
+                                                   TextureDescriptorUses& uses) noexcept {
+    if (!native_dev || !detiler || (!uses.unrestricted && uses.ranges.empty()) ||
+        !has_bound_images_.load(std::memory_order_acquire)) return;
+    uses.MergeRanges();
+    static const bool timed = GetEnvironmentVariableW(L"XSX_D3D12_CPU_TIMINGS", nullptr, 0) != 0;
+    const auto start = timed ? xsx::QueryQpcNow() : 0;
     std::lock_guard<std::mutex> lock(mutex_);
     if (entries_.empty()) return;
-
+    const auto locked = timed ? xsx::QueryQpcNow() : 0;
+    const auto check = ++submission_check_;
     const auto epoch = CurrentUmaEpoch();
-    if (epoch && epoch == last_refresh_epoch_ && all_bindings_tracked_) return;
-    last_refresh_epoch_ = epoch;
-    all_bindings_tracked_ = true;
-    for (auto& [k, entry] : entries_) {
-        (void)k;
-        if (entry.bound_slots.empty() || !entry.native_tex) continue;
+    std::size_t checked = 0, tracked = 0;
+    const auto refresh = [&](UmaTextureEntry& entry) {
+        if (entry.last_submission_check == check || entry.bound_slots.empty() || !entry.native_tex) return;
+        entry.last_submission_check = check;
+        ++checked;
 
         // Unmapping a single page can leave the maximum epoch of the remaining pages unchanged.
         bool res_changed = false;
-        SyncEntryMipsLocked(native_dev, detiler, entry, &res_changed);
+        SyncEntryMipsLocked(native_dev, detiler, entry, &res_changed, epoch);
         if (res_changed) {
             for (const BoundSlot& bs : entry.bound_slots) {
                 WriteClampedSrvLocked(native_dev, entry, bs.dimg, bs.native_cpu_handle);
             }
         }
-        if (!entry.xmem_tracked) all_bindings_tracked_ = false;
+        tracked += entry.xmem_tracked;
+    };
+    if (uses.unrestricted) {
+        for (auto& item : entries_) refresh(item.second);
+    } else {
+        for (const auto range : uses.ranges) {
+            for (auto it = bound_images_.lower_bound(range.begin); it != bound_images_.end() && it->first < range.end; ++it) {
+                refresh(*it->second);
+            }
+        }
+    }
+    if (timed) {
+        const auto duration = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start);
+        static std::atomic<UINT64> last_report{0};
+        const auto now = GetTickCount64();
+        auto prev = last_report.load(std::memory_order_relaxed);
+        if (duration >= 10'000'000 && now - prev >= 2500 && last_report.compare_exchange_strong(prev, now)) {
+            char msg[380];
+            std::snprintf(msg, sizeof(msg), "Texture submission %.1f ms (lock %.1f), ranges=%zu full=%u checked=%zu tracked=%zu bound=%zu cached=%zu "
+                "small=%llu/%llu heaps; native_cache_bytes=%llu edge_gt_1024_bytes=%llu removable_top_mip_bytes=%llu",
+                duration / 1e6, xsx::QpcDeltaToNs(locked - start) / 1e6, uses.ranges.size(),
+                unsigned(uses.unrestricted), checked, tracked, bound_images_.size(), entries_.size(), small_textures_, small_heaps_,
+                total_vram_bytes_.load(std::memory_order_relaxed), large_texture_bytes_, removable_top_mip_bytes_);
+            if (uses.largest_origin) {
+                const auto detail = std::string(msg) + " largest_recorded={" + *uses.largest_origin + "}";
+                XSX_LOG_INFO("d3d12_xs.dll", detail);
+            } else XSX_LOG_INFO("d3d12_xs.dll", msg);
+        }
     }
 }
 
@@ -752,10 +967,7 @@ UmaTextureCacheStats UmaTextureCache::GetStats() const noexcept {
     st.cache_hits = stat_cache_hits_.load(std::memory_order_relaxed);
     st.gpu_authoritative_binds = stat_gpu_auth_binds_.load(std::memory_order_relaxed);
     st.sfs_clamped_views = stat_sfs_clamped_.load(std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        st.vram_bytes_allocated = total_vram_bytes_;
-    }
+    st.vram_bytes_allocated = total_vram_bytes_.load(std::memory_order_relaxed);
     return st;
 }
 

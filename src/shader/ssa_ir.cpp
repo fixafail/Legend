@@ -232,8 +232,9 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
             if (ins.ds_data0 + d_w > prog.max_vgpr_used) prog.max_vgpr_used = ins.ds_data0 + d_w;
             if (ins.ds_data1 + 1u > prog.max_vgpr_used) prog.max_vgpr_used = ins.ds_data1 + 1u;
             if (ins.mem_vaddr + 1u > prog.max_vgpr_used) prog.max_vgpr_used = ins.mem_vaddr + 1u;
-        } else if (ins.encoding == InstEncoding::Vintrp || ins.encoding == InstEncoding::Ldsdir) {
+        } else if (ins.IsHalfInterpolation() || ins.encoding == InstEncoding::Vintrp || ins.encoding == InstEncoding::Ldsdir) {
             prog.uses_vintrp = true;
+            prog.uses_half_interp |= ins.IsHalfInterpolation();
             if (ins.vintrp_attr < 32u) {
                 if ((ins.encoding == InstEncoding::Vintrp && ins.opcode == 2u) ||
                     ins.encoding == InstEncoding::Ldsdir) {

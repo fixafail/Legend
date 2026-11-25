@@ -1,4 +1,5 @@
 #include "shader/llvm_isa_diff.h"
+#include "shader/native_compute_optimizer.h"
 #include "shader/shader_corpus.h"
 #include "shader/shader_recompiler.h"
 
@@ -9,12 +10,60 @@
 #include <string>
 #include <vector>
 
+namespace {
+int PreparePixel(const std::filesystem::path& input_path, const std::filesystem::path& cache_dir,
+                 const std::filesystem::path& output_path) {
+    if (cache_dir.empty()) {
+        std::fprintf(stderr, "[ERR] --prepare-native-pixel requires --cache-dir\n");
+        return 2;
+    }
+    std::ifstream in(input_path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = in.tellg();
+    if (size <= 0 || size > 256 * 1024 * 1024) {
+        std::fprintf(stderr, "[ERR] Cannot read pixel shader '%s'\n", input_path.string().c_str());
+        return 1;
+    }
+    std::vector<std::uint8_t> input(static_cast<std::size_t>(size));
+    if (!in.seekg(0).read(reinterpret_cast<char*>(input.data()), size)) return 1;
+    in.close();
+    xsx::shader::ShaderDiskCache cache;
+    cache.SetDirectory(cache_dir / "native_pixel");
+    const auto compiled = xsx::shader::PreparedNativePixel(cache, input, true);
+    cache.ClearMemoryCache();
+    const auto saved = compiled ? xsx::shader::PreparedNativePixel(cache, input) : nullptr;
+    if (!saved || saved->digest != compiled->digest) {
+        std::fprintf(stderr, "[ERR] Failed to prepare and verify a persistent native pixel variant\n");
+        return 1;
+    }
+    if (!output_path.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(output_path, ec) && std::filesystem::equivalent(input_path, output_path, ec)) {
+            std::fprintf(stderr, "[ERR] Input and export must be separate files\n");
+            return 2;
+        }
+        std::ofstream out(output_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(saved->bytes.data()), static_cast<std::streamsize>(saved->bytes.size()));
+        out.close();
+        if (!out) {
+            std::fprintf(stderr, "[ERR] Failed to export '%s'\n", output_path.string().c_str());
+            return 1;
+        }
+    }
+    const auto original_hash = xsx::shader::ComputeSha256(input.data(), input.size());
+    std::printf("[INFO] Prepared native pixel: %zu -> %zu bytes, SHA256 %s -> %s\n",
+        input.size(), saved->bytes.size(), xsx::shader::Sha256ToHex(original_hash).c_str(),
+        xsx::shader::Sha256ToHex(saved->digest).c_str());
+    return 0;
+}
+} // namespace
+
 int main(int argc, char** argv) {
     std::vector<std::filesystem::path> corpus_dirs;
     std::vector<std::filesystem::path> pe_files;
     std::filesystem::path cache_dir;
     std::filesystem::path out_report_path;
     std::filesystem::path llvm_mc_path;
+    std::filesystem::path prepare_pixel_path;
     std::string dump_hlsl_target;
     bool enable_recompile = true;
     bool recompile_explicit = false;
@@ -26,6 +75,9 @@ int main(int argc, char** argv) {
             corpus_dirs.emplace_back(argv[++i]);
         } else if (arg == "--scan-pe" && i + 1 < argc) {
             pe_files.emplace_back(argv[++i]);
+        } else if (arg == "--prepare-native-pixel") {
+            if (i + 1 >= argc) return 2;
+            prepare_pixel_path = argv[++i];
         } else if (arg == "--cache-dir" && i + 1 < argc) {
             cache_dir = argv[++i];
         } else if (arg == "--out" && i + 1 < argc) {
@@ -45,10 +97,13 @@ int main(int argc, char** argv) {
         } else if (arg == "--help" || arg == "-h") {
             std::printf("Usage: xsx_shader_corpus_tool [--corpus-dir <dir>] [--scan-pe <pe>] "
                         "[--cache-dir <dir>] [--no-recompile] [--strict] [--llvm-diff <llvm-mc.exe>] "
-                        "[--dump-hlsl <path>] [--out <file>]\n");
+                        "[--dump-hlsl <path>] [--out <file>]\n"
+                        "       xsx_shader_corpus_tool --prepare-native-pixel <signed.dxil> --cache-dir <dir> [--out <export.dxil>]\n");
             return 0;
         }
     }
+
+    if (!prepare_pixel_path.empty()) return PreparePixel(prepare_pixel_path, cache_dir, out_report_path);
 
     if (!dump_hlsl_target.empty()) {
         std::ifstream in(dump_hlsl_target, std::ios::binary);

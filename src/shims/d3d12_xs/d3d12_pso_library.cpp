@@ -1,17 +1,22 @@
 #include "shims/d3d12_xs/d3d12_pso_library.h"
+#include "shims/d3d12_xs/d3d12_pipeline_stream.h"
+#include "shader/dxbc_container.h"
+#include <charconv>
+#include <fstream>
 #include "common/logger.h"
 #include "common/telemetry.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace xsx::d3d {
 
 namespace {
 
 inline constexpr char kPlibMagic[8] = {'X', 'S', 'X', 'P', 'L', 'I', 'B', '1'};
-inline constexpr std::uint32_t kPlibVersion = 1u;
+inline constexpr std::uint32_t kPlibVersion = 2u;
 
 #pragma pack(push, 1)
 struct PlibDiskHeader {
@@ -19,13 +24,22 @@ struct PlibDiskHeader {
     std::uint32_t version;
     std::int32_t luid_high;
     std::uint32_t luid_low;
-    std::uint32_t reserved0;
+    std::uint32_t index_bytes;
     std::uint64_t compiler_fingerprint;
     std::uint64_t payload_size;
     std::uint64_t payload_fnv1a64;
 };
 #pragma pack(pop)
 static_assert(sizeof(PlibDiskHeader) == 48, "PlibDiskHeader must be 48 bytes");
+
+void* MapPipelineFile(HANDLE file, bool write, std::uint64_t size) noexcept {
+    const HANDLE mapping = CreateFileMappingW(file, nullptr, write ? PAGE_READWRITE : PAGE_READONLY,
+        static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
+    if (!mapping) return nullptr;
+    void* view = MapViewOfFile(mapping, write ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(mapping);
+    return view;
+}
 
 std::uint64_t ComputeFnv1a64Plib(const void* data, std::size_t size) noexcept {
     const auto* p = static_cast<const std::uint8_t*>(data);
@@ -37,51 +51,181 @@ std::uint64_t ComputeFnv1a64Plib(const void* data, std::size_t size) noexcept {
     return h;
 }
 
+std::uint64_t SlowProgramKey(std::uint64_t program) noexcept {
+    const std::uint64_t tagged[]{0xd2277ae310b129fdull, program};
+    return ComputeFnv1a64Plib(tagged, sizeof(tagged));
+}
+
+// Native creation infers a missing topology from the MS. Pipeline libraries
+// can require this inferred value explicitly even with the identical shader
+// and root signature. Preserve the original key to recover existing entries.
+std::vector<std::uint8_t> MeshStreamWithOutputTopology(const D3D12_PIPELINE_STATE_STREAM_DESC& desc) {
+    const auto* bytes = static_cast<const std::uint8_t*>(desc.pPipelineStateSubobjectStream);
+    if (!bytes) return {};
+    D3D12_SHADER_BYTECODE mesh{};
+    std::size_t topology_offset = desc.SizeInBytes;
+    for (std::size_t pos = 0; pos < desc.SizeInBytes;) {
+        const auto remaining = desc.SizeInBytes - pos;
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type{};
+        if (remaining < sizeof(type)) return {};
+        std::memcpy(&type, bytes + pos, sizeof(type));
+        const auto layout = GetSubobjectLayout(type);
+        const auto stride = (layout.payload_offset + layout.payload_size + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+        if (!layout.payload_size || stride > remaining) return {};
+        const auto payload = pos + layout.payload_offset;
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS)
+            std::memcpy(&mesh, bytes + payload, sizeof(mesh));
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) {
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE explicit_topology{};
+            std::memcpy(&explicit_topology, bytes + payload, sizeof(explicit_topology));
+            if (explicit_topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED) return {};
+            topology_offset = payload;
+        }
+        pos += stride;
+    }
+    shader::ParsedShaderContainer parsed;
+    if (!mesh.pShaderBytecode || !shader::ParseShaderContainer(mesh.pShaderBytecode, mesh.BytecodeLength,
+            shader::ShaderStage::Mesh, parsed) || parsed.kind != shader::ContainerKind::NativeDesktopDxil ||
+        parsed.stage != shader::ShaderStage::Mesh || (parsed.mesh_topology != 1 && parsed.mesh_topology != 2)) return {};
+    const auto topology = parsed.mesh_topology == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    std::vector<std::uint8_t> result(bytes, bytes + desc.SizeInBytes);
+    if (topology_offset == desc.SizeInBytes) {
+        struct alignas(void*) TopologySubobject { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; D3D12_PRIMITIVE_TOPOLOGY_TYPE value; };
+        const TopologySubobject extra{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, topology};
+        result.resize(desc.SizeInBytes + sizeof(extra));
+        std::memcpy(result.data() + desc.SizeInBytes, &extra, sizeof(extra));
+    } else {
+        std::memcpy(result.data() + topology_offset, &topology, sizeof(topology));
+    }
+    return result;
+}
+
 } // namespace
 
 D3D12PsoLibrary::~D3D12PsoLibrary() noexcept {
     Shutdown();
 }
 
-bool D3D12PsoLibrary::CreateFreshEmptyLibraryLocked() noexcept {
-    if (plib_) {
-        plib_->Release();
-        plib_ = nullptr;
+void D3D12PsoLibrary::LoadSegmentLocked(const std::filesystem::path& path, bool legacy) noexcept {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size{};
+    const bool sized = GetFileSizeEx(file, &size) != FALSE;
+    auto segment = std::make_shared<Segment>();
+    if (sized && size.QuadPart > static_cast<LONGLONG>(sizeof(PlibDiskHeader)))
+        segment->backing.reset(MapPipelineFile(file, false, 0));
+    CloseHandle(file);
+    if (!sized) return;
+    bool invalid = size.QuadPart <= static_cast<LONGLONG>(sizeof(PlibDiskHeader));
+    if (segment->backing) {
+        const auto* hdr = static_cast<const PlibDiskHeader*>(segment->backing.get());
+        const auto bytes = static_cast<SIZE_T>(size.QuadPart) - sizeof(*hdr);
+        const auto* data = reinterpret_cast<const BYTE*>(hdr + 1);
+        invalid = std::memcmp(hdr->magic, kPlibMagic, sizeof(kPlibMagic)) != 0 ||
+            hdr->version != (legacy ? 1u : kPlibVersion) || hdr->luid_high != adapter_luid_.HighPart ||
+            hdr->luid_low != adapter_luid_.LowPart || !hdr->payload_size || hdr->payload_size > bytes ||
+            hdr->index_bytes != bytes - hdr->payload_size || (legacy != (hdr->index_bytes == 0));
+        // Cache namespaces from another compiler can still be used by that build.
+        if (!invalid && hdr->compiler_fingerprint != compiler_fingerprint_ &&
+            (native_stage_names_.empty() || !compatible_compilers_.contains(hdr->compiler_fingerprint))) return;
+        if (!invalid) invalid = ComputeFnv1a64Plib(data, bytes) != hdr->payload_fnv1a64;
+        if (!invalid && !legacy) {
+            std::string_view names(reinterpret_cast<const char*>(data + hdr->payload_size), hdr->index_bytes);
+            while (!names.empty()) {
+                const auto end = names.find('\n');
+                const auto name = names.substr(0, end);
+                if (end == names.npos || (name.size() != 37 && name.size() != 40) ||
+                    !name.starts_with("PSO_") || name[20] != '_' ||
+                    name.substr(4,16).find_first_not_of("0123456789ABCDEF") != name.npos ||
+                    name.substr(21,16).find_first_not_of("0123456789ABCDEF") != name.npos ||
+                    (name.size() == 40 && !name.ends_with("_RL"))) { invalid = true; break; }
+                segment->keys.emplace_back(name.begin(), name.end());
+                names.remove_prefix(end + 1);
+            }
+        }
+        if (!invalid) {
+            const auto hr = device_->CreatePipelineLibrary(data, static_cast<SIZE_T>(hdr->payload_size), IID_PPV_ARGS(&segment->native));
+            if (SUCCEEDED(hr)) {
+                segment->persisted = true;
+                segment->path = path;
+                if (legacy) legacy_ = std::move(segment);
+                else {
+                    for (const auto& key : segment->keys) index_.insert_or_assign(key, segment);
+                    segments_.push_back(std::move(segment));
+                }
+                return;
+            }
+            invalid = hr == E_INVALIDARG || hr == D3D12_ERROR_ADAPTER_NOT_FOUND || hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+        }
     }
-    backing_blob_.clear();
-    stored_keys_.clear();
-    if (!dev_) return false;
-
-    ID3D12Device1* dev1 = nullptr;
-    if (FAILED(dev_->QueryInterface(__uuidof(ID3D12Device1), reinterpret_cast<void**>(&dev1))) || !dev1) {
-        return false;
+    if (invalid) {
+        segment.reset();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        corrupt_resets_.fetch_add(1, std::memory_order_relaxed);
+        XSX_LOG_WARN("D3D12", "Discarding invalid native pipeline cache " + path.filename().string());
     }
-    const HRESULT hr = dev1->CreatePipelineLibrary(
-        nullptr, 0u, __uuidof(ID3D12PipelineLibrary1), reinterpret_cast<void**>(&plib_));
-    dev1->Release();
-    return SUCCEEDED(hr) && plib_ != nullptr;
 }
 
 void D3D12PsoLibrary::Initialize(ID3D12Device* dev,
                                  const std::filesystem::path& cache_dir,
                                  std::uint64_t compiler_fingerprint) noexcept {
+    Shutdown();
     std::unique_lock<std::shared_mutex> lk(rw_mutex_);
-    if (plib_) {
-        plib_->Release();
-        plib_ = nullptr;
-    }
-    backing_blob_.clear();
-    stored_keys_.clear();
     dirty_.store(false, std::memory_order_relaxed);
-    dev_ = dev;
     compiler_fingerprint_ = compiler_fingerprint;
-    if (!dev_) return;
+    {
+        std::lock_guard usage_lock(usage_mutex_);
+        usage_path_.clear();
+        known_programs_.clear();
+        warmup_programs_.clear();
+        scheduled_siblings_.clear();
+        scheduled_shader_sets_.clear();
+        first_costly_program_.clear();
+    }
+    if (!dev) return;
 
-    adapter_luid_ = dev_->GetAdapterLuid();
+    native_stage_names_.clear();
+    compatible_compilers_.clear();
+    adapter_luid_ = dev->GetAdapterLuid();
     if (!cache_dir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(cache_dir, ec);
+        {
+            std::lock_guard usage_lock(usage_mutex_);
+            usage_path_ = cache_dir / L"pso_first_use.txt";
+            std::ifstream used(usage_path_);
+            for (std::string line; std::getline(used, line);) {
+                std::uint64_t key = 0;
+                const char* end = line.data() + line.size();
+                const auto parsed = std::from_chars(line.data(), end, key, 16);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && key) known_programs_.insert(key);
+            }
+            warmup_programs_ = known_programs_;
+        }
         wchar_t fname[96]{};
+        auto generation = compiler_fingerprint_;
+        for (;;) {
+            swprintf_s(fname, L"native_stage_names_%016llx.tsv", static_cast<unsigned long long>(generation));
+            std::ifstream names(cache_dir / fname);
+            std::string header;
+            if (!std::getline(names, header) || header.size() != 16) break;
+            const auto end = header.data() + header.size();
+            std::uint64_t predecessor = 0;
+            const auto parsed = std::from_chars(header.data(), end, predecessor, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || predecessor == compiler_fingerprint_ ||
+                !compatible_compilers_.insert(predecessor).second) break;
+            if (generation == compiler_fingerprint_) {
+                for (std::string row; std::getline(names, row);) {
+                    if (row.size() != 129 || row[64] != '\t' ||
+                        row.find_first_not_of("0123456789abcdef\t") != std::string::npos ||
+                        row.find('\t') != 64 || row.rfind('\t') != 64) continue;
+                    native_stage_names_.emplace(row.substr(0, 64), row.substr(65));
+                }
+            }
+            generation = predecessor;
+        }
         swprintf_s(fname, L"pso_library_%08X_%08X.plib",
                    static_cast<unsigned>(adapter_luid_.HighPart),
                    static_cast<unsigned>(adapter_luid_.LowPart));
@@ -90,89 +234,134 @@ void D3D12PsoLibrary::Initialize(ID3D12Device* dev,
         plib_path_.clear();
     }
 
-    ID3D12Device1* dev1 = nullptr;
-    if (FAILED(dev_->QueryInterface(__uuidof(ID3D12Device1), reinterpret_cast<void**>(&dev1))) || !dev1) {
-        return;
-    }
-
-    bool loaded_from_disk = false;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&device_)))) return;
     if (!plib_path_.empty()) {
-        HANDLE h = CreateFileW(plib_path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            LARGE_INTEGER fsz{};
-            const BOOL ok_sz = GetFileSizeEx(h, &fsz);
-            if (ok_sz && fsz.QuadPart >= static_cast<LONGLONG>(sizeof(PlibDiskHeader)) &&
-                fsz.QuadPart <= 512LL * 1024LL * 1024LL) {
-                PlibDiskHeader hdr{};
-                DWORD got_hdr = 0u;
-                const BOOL ok_hdr = ReadFile(h, &hdr, sizeof(hdr), &got_hdr, nullptr) && got_hdr == sizeof(hdr);
-                const std::uint64_t expected_total = sizeof(PlibDiskHeader) + hdr.payload_size;
-                if (ok_hdr &&
-                    std::memcmp(hdr.magic, kPlibMagic, sizeof(kPlibMagic)) == 0 &&
-                    hdr.version == kPlibVersion &&
-                    hdr.luid_high == adapter_luid_.HighPart &&
-                    hdr.luid_low == adapter_luid_.LowPart &&
-                    hdr.compiler_fingerprint == compiler_fingerprint_ &&
-                    expected_total == static_cast<std::uint64_t>(fsz.QuadPart) &&
-                    hdr.payload_size > 0u) {
-                    backing_blob_.resize(static_cast<std::size_t>(hdr.payload_size));
-                    DWORD got_pay = 0u;
-                    const BOOL ok_pay = ReadFile(h, backing_blob_.data(),
-                                                 static_cast<DWORD>(backing_blob_.size()), &got_pay, nullptr) &&
-                                        got_pay == backing_blob_.size();
-                    CloseHandle(h);
-                    h = INVALID_HANDLE_VALUE;
-                    if (ok_pay && ComputeFnv1a64Plib(backing_blob_.data(), backing_blob_.size()) == hdr.payload_fnv1a64) {
-                        const HRESULT hr = dev1->CreatePipelineLibrary(
-                            backing_blob_.data(), backing_blob_.size(),
-                            __uuidof(ID3D12PipelineLibrary1), reinterpret_cast<void**>(&plib_));
-                        if (SUCCEEDED(hr) && plib_) {
-                            loaded_from_disk = true;
-                            char msg[192]{};
-                            std::snprintf(msg, sizeof(msg),
-                                          "Loaded persistent ID3D12PipelineLibrary1 (%zu KiB)",
-                                          backing_blob_.size() / 1024u);
-                            XSX_LOG_INFO("d3d12_xs.dll", msg);
-                        }
-                    }
-                }
-            }
-            if (h != INVALID_HANDLE_VALUE) {
-                CloseHandle(h);
-            }
-            if (!loaded_from_disk) {
-                backing_blob_.clear();
-                std::error_code ec;
-                std::filesystem::remove(plib_path_, ec);
-                corrupt_resets_.fetch_add(1u, std::memory_order_relaxed);
-                XSX_LOG_WARN("d3d12_xs.dll", "Evicted stale or corrupt .plib file; recreating clean PipelineLibrary");
-            }
-        } else {
-            std::error_code ec;
-            if (std::filesystem::exists(plib_path_, ec)) {
-                std::filesystem::remove(plib_path_, ec);
-                corrupt_resets_.fetch_add(1u, std::memory_order_relaxed);
-            }
+        LoadSegmentLocked(plib_path_, true);
+        std::vector<std::filesystem::path> files;
+        const auto prefix = plib_path_.stem().wstring() + L".segment-";
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(cache_dir, ec), end; it != end && !ec; it.increment(ec)) {
+            const auto& path = it->path();
+            if (path.extension() == L".plib" && path.filename().wstring().starts_with(prefix)) files.push_back(path);
         }
+        std::sort(files.begin(), files.end());
+        for (const auto& path : files) LoadSegmentLocked(path, false);
+        XSX_LOG_INFO("D3D12", "Native pipeline cache loaded " + std::to_string(index_.size()) +
+            " indexed states, legacy library=" + (legacy_ ? "yes" : "no"));
+        writer_wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
-
-    dev1->Release();
-    if (!loaded_from_disk) {
-        (void)CreateFreshEmptyLibraryLocked();
+    if (writer_wake_) {
+        costly_checkpoint_.store(false, std::memory_order_relaxed);
+        try {
+            writer_ = std::jthread([this](std::stop_token stop) {
+                auto previous = GetTickCount64();
+                while (!stop.stop_requested()) {
+                    const bool urgent = costly_checkpoint_.load(std::memory_order_acquire);
+                    const auto deadline = previous + (urgent ? 1000 : 5000);
+                    const auto now = GetTickCount64();
+                    if (now < deadline) {
+                        if (WaitForSingleObject(writer_wake_, static_cast<DWORD>(deadline - now)) == WAIT_FAILED) break;
+                        continue;
+                    }
+                    costly_checkpoint_.store(false, std::memory_order_release);
+                    (void)FlushToDisk(false);
+                    previous = GetTickCount64();
+                }
+            });
+        } catch (const std::system_error&) {
+            XSX_LOG_WARN("D3D12", "Pipeline cache will be saved at shutdown");
+        }
     }
 }
 
+PsoWarmup D3D12PsoLibrary::TakeWarmup(const PsoClassification& pipeline, std::uint64_t variant) noexcept {
+    const auto program = pipeline.program_hash, family = pipeline.permutation_family, shaders = pipeline.pso_hash;
+    if (!program) return PsoWarmup::None;
+    std::lock_guard lock(usage_mutex_);
+    const bool costly = known_programs_.contains(SlowProgramKey(program));
+    if (costly) {
+        LearnCostlyStageFamiliesLocked(pipeline);
+        if (pipeline.source_family) warmup_programs_.insert(pipeline.source_family);
+        if (pipeline.entry_family) {
+            warmup_programs_.insert(pipeline.entry_family);
+            const auto [it, inserted] = first_costly_program_.try_emplace(pipeline.entry_family, program);
+            if (!inserted && it->second != program) warmup_programs_.insert(SlowProgramKey(pipeline.entry_family));
+        }
+    }
+    const bool known_variant = variant && warmup_programs_.erase(variant) != 0;
+    const bool known_shaders = shaders && warmup_programs_.erase(shaders) != 0;
+    if (warmup_programs_.erase(program) || known_variant || known_shaders) {
+        scheduled_shader_sets_.insert(shaders);
+        if (family) warmup_programs_.insert(family);
+        scheduled_siblings_.insert(program);
+        if (known_variant) return PsoWarmup::PreviouslyBound;
+        return costly ? PsoWarmup::CostlyObserved : PsoWarmup::Observed;
+    }
+    // One native state per distinct translated shader set is enough to prepare
+    // its DXIL and driver code. Previously bound full states keep higher priority.
+    const bool costly_family = (pipeline.entry_family && warmup_programs_.contains(SlowProgramKey(pipeline.entry_family))) ||
+        std::any_of(pipeline.stage_families.begin(), pipeline.stage_families.end(),
+                    [this](auto key) { return key && known_programs_.contains(key); });
+    if (shaders && (costly || costly_family) && scheduled_shader_sets_.insert(shaders).second)
+        return PsoWarmup::CostlySibling;
+    const bool related = (family && (warmup_programs_.contains(family) || known_programs_.contains(family))) ||
+                         (pipeline.source_family && warmup_programs_.contains(pipeline.source_family)) ||
+                         (pipeline.entry_family && warmup_programs_.contains(pipeline.entry_family));
+    if (related && scheduled_siblings_.insert(program).second) return PsoWarmup::Sibling;
+    return PsoWarmup::None;
+}
+
+void D3D12PsoLibrary::LearnCostlyStageFamiliesLocked(const PsoClassification& pipeline) noexcept {
+    for (auto family : pipeline.stage_families) {
+        if (!family || known_programs_.contains(family)) continue;
+        const auto [it, inserted] = first_costly_program_.try_emplace(family, pipeline.program_hash);
+        if (!inserted && it->second != pipeline.program_hash) RecordProgramUseLocked(family);
+    }
+}
+
+bool D3D12PsoLibrary::RecordSlowBind(const PsoClassification& pipeline) noexcept {
+    if (writer_wake_ && dirty_.load(std::memory_order_acquire) &&
+        !costly_checkpoint_.exchange(true, std::memory_order_acq_rel)) {
+        SetEvent(writer_wake_);
+    }
+    if (!pipeline.program_hash) return false;
+    std::lock_guard lock(usage_mutex_);
+    LearnCostlyStageFamiliesLocked(pipeline);
+    if (!RecordProgramUseLocked(SlowProgramKey(pipeline.program_hash))) return false;
+    RecordProgramUseLocked(pipeline.source_family);
+    if (pipeline.entry_family && !RecordProgramUseLocked(pipeline.entry_family)) RecordProgramUseLocked(SlowProgramKey(pipeline.entry_family));
+    return true;
+}
+
+bool D3D12PsoLibrary::RecordProgramUse(std::uint64_t program) noexcept {
+    std::lock_guard lock(usage_mutex_);
+    return RecordProgramUseLocked(program);
+}
+
+bool D3D12PsoLibrary::RecordProgramUseLocked(std::uint64_t program) noexcept {
+    if (!program || usage_path_.empty() || !known_programs_.insert(program).second) return false;
+    std::ofstream(usage_path_, std::ios::app) << std::hex << program << '\n';
+    return true;
+}
+
 void D3D12PsoLibrary::Shutdown() noexcept {
+    if (writer_.joinable()) {
+        writer_.request_stop();
+        SetEvent(writer_wake_);
+        writer_.join();
+    }
+    if (writer_wake_) {
+        CloseHandle(writer_wake_);
+        writer_wake_ = nullptr;
+    }
     (void)FlushToDisk(false);
     std::unique_lock<std::shared_mutex> lk(rw_mutex_);
-    if (plib_) {
-        plib_->Release();
-        plib_ = nullptr;
-    }
-    backing_blob_.clear();
-    stored_keys_.clear();
-    dev_ = nullptr;
+    active_.reset();
+    legacy_.reset();
+    index_.clear();
+    segments_.clear();
+    device_.Reset();
+    plib_path_.clear();
 }
 
 std::wstring D3D12PsoLibrary::BuildPsoKeyName(std::uint64_t hash_lo, std::uint64_t hash_hi) noexcept {
@@ -183,133 +372,210 @@ std::wstring D3D12PsoLibrary::BuildPsoKeyName(std::uint64_t hash_lo, std::uint64
     return std::wstring(buf);
 }
 
-ID3D12PipelineState* D3D12PsoLibrary::TryLoadGraphics(const std::wstring& key_name,
-                                                      const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept {
-    std::unique_lock<std::shared_mutex> lk(rw_mutex_);
-    if (!plib_ || (backing_blob_.empty() && !stored_keys_.contains(key_name))) return nullptr;
-    ID3D12PipelineState* pso = nullptr;
-    const HRESULT hr = plib_->LoadGraphicsPipeline(
-        key_name.c_str(), &desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso));
-    if (SUCCEEDED(hr) && pso) {
-        hits_.fetch_add(1u, std::memory_order_relaxed);
-        xsx::GlobalTelemetry().plib_hits.fetch_add(1u, std::memory_order_relaxed);
-        return pso;
+std::unique_lock<std::mutex> D3D12PsoLibrary::LockNativeBuild(const std::wstring& key) {
+    std::mutex* entry;
+    {
+        std::lock_guard lock(keys_mutex_);
+        entry = &native_keys_[key];
+    }
+    // The entry is stable across rehashes. Only identical keys serialize,
+    // including the driver compilation and Store following a library miss.
+    return std::unique_lock(*entry);
+}
+
+template<class Load>
+ID3D12PipelineState* D3D12PsoLibrary::TryLoad(const std::wstring& key, const char* kind, Load&& load) noexcept {
+    std::shared_ptr<Segment> indexed, legacy;
+    {
+        std::shared_lock lock(rw_mutex_);
+        if (const auto it = index_.find(key); it != index_.end()) indexed = it->second;
+        legacy = legacy_;
+    }
+    for (const auto& segment : {indexed, legacy}) {
+        if (!segment) continue;
+        std::shared_lock lock(segment->driver_mutex);
+        ID3D12PipelineState* result = nullptr;
+        const HRESULT hr = load(segment->native.Get(), &result);
+        if (segment == indexed) {
+            static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_NATIVE_CACHE", nullptr, 0) != 0;
+            if (trace) {
+                const bool hit = SUCCEEDED(hr) && result;
+                const auto n = (hit ? indexed_hits_ : indexed_rejects_).fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 4 || (n & (n - 1)) == 0) {
+                    char msg[192]{};
+                    std::snprintf(msg, sizeof(msg), "Indexed pipeline %s %s #%llu hr=0x%08lX key=%ls", kind,
+                        hit ? "hit" : "rejected", static_cast<unsigned long long>(n), static_cast<unsigned long>(hr), key.c_str());
+                    XSX_LOG_INFO("D3D12", msg);
+                }
+            }
+        }
+        if (SUCCEEDED(hr) && result) {
+            hits_.fetch_add(1, std::memory_order_relaxed);
+            xsx::GlobalTelemetry().plib_hits.fetch_add(1, std::memory_order_relaxed);
+            return result;
+        }
     }
     return nullptr;
 }
 
-ID3D12PipelineState* D3D12PsoLibrary::TryLoadCompute(const std::wstring& key_name,
-                                                     const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) noexcept {
-    std::unique_lock<std::shared_mutex> lk(rw_mutex_);
-    if (!plib_ || (backing_blob_.empty() && !stored_keys_.contains(key_name))) return nullptr;
-    ID3D12PipelineState* pso = nullptr;
-    const HRESULT hr = plib_->LoadComputePipeline(
-        key_name.c_str(), &desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso));
-    if (SUCCEEDED(hr) && pso) {
-        hits_.fetch_add(1u, std::memory_order_relaxed);
-        xsx::GlobalTelemetry().plib_hits.fetch_add(1u, std::memory_order_relaxed);
-        return pso;
-    }
-    return nullptr;
+ID3D12PipelineState* D3D12PsoLibrary::TryLoadGraphics(const std::wstring& key,
+        const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept {
+    return TryLoad(key, "graphics", [&](ID3D12PipelineLibrary1* lib, ID3D12PipelineState** pso) {
+        return lib->LoadGraphicsPipeline(key.c_str(), &desc, IID_PPV_ARGS(pso));
+    });
 }
 
-ID3D12PipelineState* D3D12PsoLibrary::TryLoadStream(const std::wstring& key_name,
-                                                    const D3D12_PIPELINE_STATE_STREAM_DESC& desc) noexcept {
-    std::unique_lock<std::shared_mutex> lk(rw_mutex_);
-    if (!plib_ || (backing_blob_.empty() && !stored_keys_.contains(key_name))) return nullptr;
-    ID3D12PipelineState* pso = nullptr;
-    const HRESULT hr = plib_->LoadPipeline(
-        key_name.c_str(), &desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso));
-    if (SUCCEEDED(hr) && pso) {
-        hits_.fetch_add(1u, std::memory_order_relaxed);
-        xsx::GlobalTelemetry().plib_hits.fetch_add(1u, std::memory_order_relaxed);
-        return pso;
-    }
-    return nullptr;
+ID3D12PipelineState* D3D12PsoLibrary::TryLoadCompute(const std::wstring& key,
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) noexcept {
+    return TryLoad(key, "compute", [&](ID3D12PipelineLibrary1* lib, ID3D12PipelineState** pso) {
+        return lib->LoadComputePipeline(key.c_str(), &desc, IID_PPV_ARGS(pso));
+    });
 }
 
-bool D3D12PsoLibrary::Store(const std::wstring& key_name, ID3D12PipelineState* pso) noexcept {
-    if (!pso || key_name.empty()) return false;
-    std::unique_lock<std::shared_mutex> lk(rw_mutex_);
-    if (!plib_) return false;
-    if (stored_keys_.find(key_name) != stored_keys_.end()) {
-        return true;
+ID3D12PipelineState* D3D12PsoLibrary::TryLoadStream(const std::wstring& key,
+        const D3D12_PIPELINE_STATE_STREAM_DESC& desc) noexcept {
+    std::vector<std::uint8_t> normalized;
+    bool checked = false;
+    return TryLoad(key, "stream", [&](ID3D12PipelineLibrary1* lib, ID3D12PipelineState** pso) {
+        const auto hr = lib->LoadPipeline(key.c_str(), &desc, IID_PPV_ARGS(pso));
+        if (hr != E_INVALIDARG) return hr;
+        if (!checked) {
+            normalized = MeshStreamWithOutputTopology(desc);
+            checked = true;
+        }
+        if (normalized.empty()) return hr;
+        const D3D12_PIPELINE_STATE_STREAM_DESC explicit_desc{normalized.size(), normalized.data()};
+        return lib->LoadPipeline(key.c_str(), &explicit_desc, IID_PPV_ARGS(pso));
+    });
+}
+
+bool D3D12PsoLibrary::Store(const std::wstring& key, ID3D12PipelineState* pso) noexcept {
+    if (!pso || key.empty()) return false;
+    std::unique_lock lock(rw_mutex_);
+    if (!device_) return false;
+    if (!active_) {
+        auto segment = std::make_shared<Segment>();
+        if (FAILED(device_->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&segment->native)))) return false;
+        if (!plib_path_.empty()) {
+            FILETIME ft{};
+            GetSystemTimePreciseAsFileTime(&ft);
+            wchar_t suffix[72]{};
+            swprintf_s(suffix, L".segment-%08X%08X-%08X-%08X.plib", ft.dwHighDateTime,
+                ft.dwLowDateTime, GetCurrentProcessId(), static_cast<UINT>(segments_.size()));
+            segment->path = plib_path_.parent_path() / (plib_path_.stem().wstring() + suffix);
+        }
+        segments_.push_back(segment);
+        active_ = std::move(segment);
     }
-    const HRESULT hr = plib_->StorePipeline(key_name.c_str(), pso);
+    if (FAILED(active_->native->StorePipeline(key.c_str(), pso))) return false;
+    active_->keys.push_back(key);
+    index_.insert_or_assign(key, active_);
+    dirty_.store(true, std::memory_order_release);
+    stores_.fetch_add(1, std::memory_order_relaxed);
+    xsx::GlobalTelemetry().plib_stores.fetch_add(1, std::memory_order_relaxed);
+    // Seal populated libraries instead of repeatedly serializing the entire
+    // driver cache. A single large state can also fill a segment by itself.
+    const auto count = active_->keys.size();
+    if (count == 1 || count % 16 == 0) {
+        if (!active_->path.empty() && active_->native->GetSerializedSize() >= (32ull << 20)) {
+            active_.reset();
+            if (writer_wake_) {
+                costly_checkpoint_.store(true, std::memory_order_release);
+                SetEvent(writer_wake_);
+            }
+        }
+    }
+    return true;
+}
+
+bool D3D12PsoLibrary::SaveSegment(Segment& segment) noexcept {
+    std::string names;
+    for (const auto& key : segment.keys) {
+        for (const wchar_t c : key) names.push_back(static_cast<char>(c));
+        names.push_back('\n');
+    }
+    if (names.empty() || names.size() > UINT_MAX) return false;
+    auto temp = segment.path;
+    temp += L".tmp";
+    HANDLE file = INVALID_HANDLE_VALUE;
+    FileView output{nullptr, ::UnmapViewOfFile};
+    SIZE_T bytes = 0;
+    HRESULT hr = E_FAIL;
+    {
+        // Other segments can serve first binds throughout this driver call.
+        std::unique_lock lock(segment.driver_mutex);
+        bytes = segment.native->GetSerializedSize();
+        if (!bytes || bytes > (std::numeric_limits<SIZE_T>::max)() - sizeof(PlibDiskHeader) - names.size()) return false;
+        file = CreateFileW(temp.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        output.reset(MapPipelineFile(file, true, sizeof(PlibDiskHeader) + bytes + names.size()));
+        if (output) {
+            auto* hdr = static_cast<PlibDiskHeader*>(output.get());
+            *hdr = {};
+            std::memcpy(hdr->magic, kPlibMagic, sizeof(kPlibMagic));
+            hdr->version = kPlibVersion;
+            hdr->luid_high = adapter_luid_.HighPart;
+            hdr->luid_low = adapter_luid_.LowPart;
+            hdr->index_bytes = static_cast<UINT>(names.size());
+            hdr->compiler_fingerprint = compiler_fingerprint_;
+            hdr->payload_size = bytes;
+            hr = segment.native->Serialize(hdr + 1, bytes);
+        }
+    }
+    bool saved = false;
     if (SUCCEEDED(hr)) {
-        stored_keys_.insert(key_name);
-        dirty_.store(true, std::memory_order_release);
-        stores_.fetch_add(1u, std::memory_order_relaxed);
-        xsx::GlobalTelemetry().plib_stores.fetch_add(1u, std::memory_order_relaxed);
-        return true;
+        auto* hdr = static_cast<PlibDiskHeader*>(output.get());
+        auto* data = reinterpret_cast<BYTE*>(hdr + 1);
+        std::memcpy(data + bytes, names.data(), names.size());
+        hdr->payload_fnv1a64 = ComputeFnv1a64Plib(data, bytes + names.size());
+        saved = FlushViewOfFile(hdr, 0) && FlushFileBuffers(file);
     }
-    if (hr == E_INVALIDARG) {
-        // Bereits in der von Disk geladenen Bibliothek vorhanden
-        stored_keys_.insert(key_name);
+    output.reset();
+    CloseHandle(file);
+    if (!saved || !MoveFileExW(temp.c_str(), segment.path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
+        std::filesystem::remove(temp, ec);
+        char msg[148]{};
+        std::snprintf(msg, sizeof(msg), "Pipeline cache checkpoint failed (%zu bytes, hr=0x%08lX)", bytes, static_cast<unsigned long>(hr));
+        XSX_LOG_WARN("D3D12", msg);
+        return false;
     }
-    return false;
+    return true;
 }
 
 bool D3D12PsoLibrary::FlushToDisk(bool force) noexcept {
-    if (!force && !dirty_.load(std::memory_order_acquire)) {
-        return true;
-    }
-    std::vector<std::uint8_t> serialized;
-    std::filesystem::path target_path;
-    PlibDiskHeader hdr{};
+    if (!force && !dirty_.load(std::memory_order_acquire)) return true;
+    std::lock_guard write_order(flush_mutex_);
+    std::vector<std::shared_ptr<Segment>> pending;
     {
-        std::unique_lock<std::shared_mutex> lk(rw_mutex_);
-        if (!plib_ || plib_path_.empty()) return false;
-        if (!force && !dirty_.load(std::memory_order_relaxed)) return true;
-
-        const SIZE_T sz = plib_->GetSerializedSize();
-        if (sz == 0u || sz > 512ULL * 1024ULL * 1024ULL) return false;
-        serialized.resize(sz);
-        if (FAILED(plib_->Serialize(serialized.data(), sz))) {
-            return false;
-        }
-        dirty_.store(false, std::memory_order_release);
-        target_path = plib_path_;
-
-        std::memcpy(hdr.magic, kPlibMagic, sizeof(kPlibMagic));
-        hdr.version = kPlibVersion;
-        hdr.luid_high = adapter_luid_.HighPart;
-        hdr.luid_low = adapter_luid_.LowPart;
-        hdr.compiler_fingerprint = compiler_fingerprint_;
-        hdr.payload_size = serialized.size();
-        hdr.payload_fnv1a64 = ComputeFnv1a64Plib(serialized.data(), serialized.size());
+        std::unique_lock lock(rw_mutex_);
+        if (!device_ || plib_path_.empty() || FAILED(device_->GetDeviceRemovedReason())) return false;
+        if (!dirty_.exchange(false, std::memory_order_acq_rel)) return true;
+        active_.reset();
+        for (const auto& segment : segments_)
+            if (!segment->persisted && !segment->keys.empty()) pending.push_back(segment);
     }
+    bool saved = true;
+    for (const auto& segment : pending) {
+        if (SaveSegment(*segment)) segment->persisted = true;
+        else saved = false;
+    }
+    if (!saved) dirty_.store(true, std::memory_order_release);
+    if (!pending.empty() && saved) {
+        flushes_.fetch_add(1, std::memory_order_relaxed);
+        xsx::GlobalTelemetry().plib_flushes.fetch_add(1, std::memory_order_relaxed);
+    }
+    return saved;
+}
 
-    std::filesystem::path tmp_path = target_path;
-    tmp_path += L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
-
-    HANDLE h = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        dirty_.store(true, std::memory_order_release);
-        return false;
+const std::string& D3D12PsoLibrary::NativeStageKey(const std::string& shader_cache_key) const noexcept {
+    // These names only select candidates. Load*Pipeline always receives and
+    // validates the actual translated shader bytecode and the complete descriptor.
+    if (!native_stage_names_.empty()) {
+        const auto it = native_stage_names_.find(shader_cache_key);
+        if (it != native_stage_names_.end()) return it->second;
     }
-    DWORD written = 0u;
-    BOOL ok = WriteFile(h, &hdr, sizeof(hdr), &written, nullptr) && written == sizeof(hdr);
-    if (ok) {
-        ok = WriteFile(h, serialized.data(), static_cast<DWORD>(serialized.size()), &written, nullptr) &&
-             written == static_cast<DWORD>(serialized.size());
-    }
-    CloseHandle(h);
-    std::error_code ec;
-    if (!ok) {
-        std::filesystem::remove(tmp_path, ec);
-        dirty_.store(true, std::memory_order_release);
-        return false;
-    }
-    if (!MoveFileExW(tmp_path.c_str(), target_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        std::filesystem::remove(tmp_path, ec);
-        dirty_.store(true, std::memory_order_release);
-        return false;
-    }
-
-    flushes_.fetch_add(1u, std::memory_order_relaxed);
-    xsx::GlobalTelemetry().plib_flushes.fetch_add(1u, std::memory_order_relaxed);
-    return true;
+    return shader_cache_key;
 }
 
 D3D12PsoLibraryStats D3D12PsoLibrary::GetStats() const noexcept {
@@ -342,6 +608,7 @@ void AsyncPsoCompilerPool::Start(std::uint32_t worker_count) noexcept {
         worker_count = (std::clamp)(hw / 2u, 2u, 8u);
     }
     stop_requested_ = false;
+    previously_bound_queued_ = previously_bound_finished_ = 0;
     running_ = true;
     workers_.reserve(worker_count);
     for (std::uint32_t i = 0u; i < worker_count; ++i) {
@@ -373,14 +640,15 @@ void AsyncPsoCompilerPool::Shutdown() noexcept {
 
 void AsyncPsoCompilerPool::Enqueue(AsyncPsoPriority prio, std::function<void()> task) noexcept {
     if (!task) return;
-    const auto idx = (std::min<std::size_t>)(2u, static_cast<std::size_t>(prio));
+    const auto idx = static_cast<std::size_t>(prio);
     {
-        std::lock_guard<std::mutex> lk(mutex_);
+        std::unique_lock lk(mutex_);
         if (!running_) {
-            // Fallback falls Pool noch nicht gestartet oder bereits gestoppt
+            lk.unlock();
             task();
             return;
         }
+        if (prio == AsyncPsoPriority::PreviouslyBound) ++previously_bound_queued_;
         queues_[idx].push_back(std::move(task));
         queued_total_.fetch_add(1u, std::memory_order_relaxed);
         xsx::GlobalTelemetry().async_pso_queued.fetch_add(1u, std::memory_order_relaxed);
@@ -388,10 +656,14 @@ void AsyncPsoCompilerPool::Enqueue(AsyncPsoPriority prio, std::function<void()> 
     work_cv_.notify_one();
 }
 
+bool AsyncPsoCompilerPool::QueuesEmpty() const noexcept {
+    return std::all_of(queues_.begin(), queues_.end(), [](const auto& queue) { return queue.empty(); });
+}
+
 void AsyncPsoCompilerPool::WaitForIdle() noexcept {
     std::unique_lock<std::mutex> lk(mutex_);
     idle_cv_.wait(lk, [this]() {
-        return !running_ || (queues_[0].empty() && queues_[1].empty() && queues_[2].empty() && active_workers_ == 0u);
+        return !running_ || (QueuesEmpty() && active_workers_ == 0u);
     });
 }
 
@@ -399,16 +671,16 @@ void AsyncPsoCompilerPool::WorkerLoop() noexcept {
     (void)SetThreadDescription(GetCurrentThread(), L"XsxAsyncPsoWorker");
     for (;;) {
         std::function<void()> job;
-        AsyncPsoPriority job_prio = AsyncPsoPriority::P1_Graphics;
+        AsyncPsoPriority job_prio = AsyncPsoPriority::Graphics;
         {
             std::unique_lock<std::mutex> lk(mutex_);
             work_cv_.wait(lk, [this]() {
-                return stop_requested_ || !queues_[0].empty() || !queues_[1].empty() || !queues_[2].empty();
+                return stop_requested_ || !QueuesEmpty();
             });
-            if (stop_requested_ && queues_[0].empty() && queues_[1].empty() && queues_[2].empty()) {
+            if (stop_requested_ && QueuesEmpty()) {
                 return;
             }
-            for (std::size_t p = 0u; p < 3u; ++p) {
+            for (std::size_t p = 0u; p < queues_.size(); ++p) {
                 if (!queues_[p].empty()) {
                     job = std::move(queues_[p].front());
                     queues_[p].pop_front();
@@ -420,7 +692,7 @@ void AsyncPsoCompilerPool::WorkerLoop() noexcept {
             ++active_workers_;
         }
 
-        if (job_prio == AsyncPsoPriority::P2_Prewarm) {
+        if (job_prio == AsyncPsoPriority::Prewarm) {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         } else {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
@@ -434,7 +706,18 @@ void AsyncPsoCompilerPool::WorkerLoop() noexcept {
         {
             std::lock_guard<std::mutex> lk(mutex_);
             if (active_workers_ > 0u) --active_workers_;
-            if (queues_[0].empty() && queues_[1].empty() && queues_[2].empty() && active_workers_ == 0u) {
+            if (job_prio == AsyncPsoPriority::PreviouslyBound) ++previously_bound_finished_;
+            static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_COLD_BINDS", nullptr, 0) != 0;
+            if (trace && previously_bound_queued_) {
+                const auto now = GetTickCount64();
+                if (now - last_warmup_report_ >= 5000 ||
+                    (job_prio == AsyncPsoPriority::PreviouslyBound && previously_bound_finished_ == previously_bound_queued_)) {
+                    last_warmup_report_ = now;
+                    XSX_LOG_INFO("D3D12", "Previously bound pipeline jobs " + std::to_string(previously_bound_finished_) +
+                        "/" + std::to_string(previously_bound_queued_));
+                }
+            }
+            if (QueuesEmpty() && active_workers_ == 0u) {
                 idle_cv_.notify_all();
             }
         }

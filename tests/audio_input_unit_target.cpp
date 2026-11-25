@@ -1,10 +1,13 @@
 #include "common/audio_engine.h"
+#include "common/audio_endpoint.h"
 #include "common/logger.h"
 #include "common/telemetry.h"
 #include "shims/gameinput/gameinput_types.h"
 
 #include <windows.h>
 #include <GameInput.h>
+#include <spatialaudioclient.h>
+#include <wrl/client.h>
 
 #include <cmath>
 #include <cstdint>
@@ -13,6 +16,50 @@
 #include <vector>
 
 namespace {
+
+bool TestSpatialOutput() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IMMDevice> device;
+    ComPtr<ISpatialAudioClient> client;
+    ComPtr<IAudioFormatEnumerator> formats;
+    if (FAILED(xsx::audio::CreateSoftwareAudioEndpoint(&device)) ||
+        FAILED(device->Activate(__uuidof(ISpatialAudioClient), CLSCTX_INPROC_SERVER, nullptr,
+                                reinterpret_cast<void**>(client.GetAddressOf()))) ||
+        FAILED(client->GetSupportedAudioObjectFormatEnumerator(&formats))) return false;
+    WAVEFORMATEX* format = nullptr;
+    if (FAILED(formats->GetFormat(0, &format))) return false;
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    SpatialAudioObjectRenderStreamActivationParams params{};
+    params.ObjectFormat = format;
+    params.StaticObjectTypeMask = AudioObjectType_StereoLeft;
+    params.EventHandle = event;
+    params.Category = AudioCategory_GameEffects;
+    PROPVARIANT args{};
+    args.vt = VT_BLOB;
+    args.blob = {sizeof(params), reinterpret_cast<BYTE*>(&params)};
+    ComPtr<ISpatialAudioObjectRenderStream> stream;
+    const HRESULT hr = client->ActivateSpatialAudioStream(&args, IID_PPV_ARGS(&stream));
+    CoTaskMemFree(format);
+    bool ok = SUCCEEDED(hr) && SUCCEEDED(stream->Start()) && WaitForSingleObject(event, 500) == WAIT_OBJECT_0;
+    UINT32 frames = 0, available = 0, bytes = 0;
+    BYTE* data = nullptr;
+    ComPtr<ISpatialAudioObject> object;
+    ok = ok && SUCCEEDED(stream->BeginUpdatingAudioObjects(&available, &frames)) && frames == 480 &&
+         SUCCEEDED(stream->ActivateSpatialAudioObject(AudioObjectType_StereoLeft, &object)) &&
+         SUCCEEDED(object->GetBuffer(&data, &bytes)) && bytes == frames * sizeof(float);
+    if (ok) {
+        std::fill_n(reinterpret_cast<float*>(data), frames, .25f);
+        ok = SUCCEEDED(stream->EndUpdatingAudioObjects()) && WaitForSingleObject(event, 500) == WAIT_OBJECT_0 &&
+             SUCCEEDED(stream->Stop()) && SUCCEEDED(stream->Reset());
+        xsx::audio::XsxAudioTelemetry t{};
+        xsx::audio::AudioGetTelemetry(&t);
+        BOOL active = TRUE;
+        ok = ok && SUCCEEDED(object->IsActive(&active)) && !active && t.audio_frames_submitted >= frames &&
+             std::fabs(t.last_peak_amplitude - .25f) < .00001f;
+    }
+    if (event) CloseHandle(event);
+    return ok;
+}
 
 template <typename Fn>
 Fn VtblCall(void* obj, std::size_t byte_offset) noexcept {
@@ -50,6 +97,10 @@ void CALLBACK OnTestDevice(GameInputCallbackToken /*token*/,
 } // namespace
 
 int main() {
+    if (!TestSpatialOutput()) {
+        std::fprintf(stderr, "[FAIL] Software spatial endpoint, render clock or mono object buffer\n");
+        return 1;
+    }
     xsx::SetLogConsoleEnabled(false);
 
     // ------------------------------------------------------------------------

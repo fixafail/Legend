@@ -22,6 +22,7 @@ HRESULT DecompressRequestPayload(std::uint64_t options,
                                  const std::uint8_t* src,
                                  std::size_t src_size,
                                  std::uint8_t* dst,
-                                 std::size_t dst_size) noexcept;
+                                 std::size_t dst_size,
+                                 std::size_t intermediate_size = 0) noexcept;
 
 } // namespace xsx::ds

@@ -1,11 +1,18 @@
 #include "shims/d3d12_xs/d3d12_input_upload.h"
+#include "shims/d3d12_xs/d3d12_allocation_trace.h"
 
 #include <algorithm>
 #include <cstring>
 
 namespace xsx::d3d {
 
-UINT ReadableInputBytes(std::uint64_t address, UINT requested) noexcept {
+namespace {
+constexpr std::uint64_t kIdleUploadBudget = 8u << 20;
+constexpr std::uint64_t kTransferBudget = 128u << 20;
+constexpr std::uint64_t kPlacement = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+}
+
+std::uint64_t ReadableInputBytes(std::uint64_t address, std::uint64_t requested) noexcept {
     if (address < 0x10000 || address > UINT64_MAX - requested) return 0;
     const auto end = address + requested;
     auto cursor = address;
@@ -19,24 +26,64 @@ UINT ReadableInputBytes(std::uint64_t address, UINT requested) noexcept {
         if (next <= cursor) break;
         cursor = (std::min)(next, end);
     }
-    return static_cast<UINT>(cursor - address);
+    return cursor - address;
+}
+
+InputUploadPool::ReuseWindow::ReuseWindow(InputUploadPool& pool) noexcept : pool_(pool) {
+    std::lock_guard lock(pool_.mutex_);
+    ++pool_.active_transfers_;
+}
+
+InputUploadPool::ReuseWindow::~ReuseWindow() {
+    std::vector<Page> unused;
+    std::lock_guard lock(pool_.mutex_);
+    if (--pool_.active_transfers_ == 0) {
+        unused.swap(pool_.transfer_pages_);
+        pool_.transfer_bytes_ = 0;
+    }
+    // The lock is released before the local vector destroys its native buffers.
+}
+
+bool InputUploadPool::Take(std::vector<Page>& pages, std::uint64_t& bytes, std::uint64_t size, Page& out) noexcept {
+    auto pos = std::lower_bound(pages.begin(), pages.end(), size,
+        [](const Page& p, std::uint64_t wanted) { return p.capacity < wanted; });
+    if (pos == pages.end() || pos->capacity != size) return false;
+    out = std::move(*pos);
+    pages.erase(pos);
+    bytes -= size;
+    return true;
+}
+
+bool InputUploadPool::Store(std::vector<Page>& pages, std::uint64_t& bytes, Page& page) noexcept {
+    const auto size = page.capacity;
+    const auto pos = std::lower_bound(pages.begin(), pages.end(), size,
+        [](const Page& p, std::uint64_t wanted) { return p.capacity < wanted; });
+    page.used = 0;
+    try {
+        pages.insert(pos, std::move(page));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    bytes += size;
+    return true;
 }
 
 bool InputUploadPool::Acquire(ID3D12Device* device, std::uint64_t bytes, Page& page) noexcept {
-    if (bytes <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
+    // Small committed buffers already occupy a whole placement unit. Expose
+    // that capacity inside the pool so equal-sized allocations can be reused.
+    const std::uint64_t capacity = bytes <= kIdleUploadBudget
+        ? (bytes + kPlacement - 1) / kPlacement * kPlacement : bytes;
+    if (capacity <= kIdleUploadBudget) {
         std::lock_guard lock(mutex_);
-        if (!free_pages_.empty()) {
-            page = std::move(free_pages_.back());
-            free_pages_.pop_back();
-            return true;
-        }
+        if (Take(transfer_pages_, transfer_bytes_, capacity, page) ||
+            Take(free_pages_, free_bytes_, capacity, page)) return true;
     }
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_UPLOAD;
     heap.CreationNodeMask = heap.VisibleNodeMask = 1;
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = (std::max<std::uint64_t>)(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, bytes);
+    desc.Width = capacity;
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
@@ -45,6 +92,7 @@ bool InputUploadPool::Acquire(ID3D12Device* device, std::uint64_t bytes, Page& p
     page.capacity = desc.Width;
     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&page.resource)))) return false;
+    TraceGpuResource(device, page.resource.Get(), "input_upload.page");
     const D3D12_RANGE no_read{};
     void* mapped = nullptr;
     if (FAILED(page.resource->Map(0, &no_read, &mapped))) return false;
@@ -54,37 +102,127 @@ bool InputUploadPool::Acquire(ID3D12Device* device, std::uint64_t bytes, Page& p
 
 void InputUploadPool::Recycle(std::vector<Page>& pages) noexcept {
     std::lock_guard lock(mutex_);
-    constexpr size_t max_pages = (8u << 20) / D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     for (auto& page : pages) {
-        if (page.capacity == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT && free_pages_.size() < max_pages) {
-            page.used = 0;
-            free_pages_.push_back(std::move(page));
+        if (page.capacity > kIdleUploadBudget) continue;
+        if (page.capacity <= kIdleUploadBudget - free_bytes_) {
+            if (Store(free_pages_, free_bytes_, page)) continue;
+        } else if (!free_pages_.empty() && free_pages_.back().capacity > page.capacity) {
+            // Within the persistent budget prefer more independently reusable pages.
+            Page evicted = std::move(free_pages_.back());
+            free_bytes_ -= evicted.capacity;
+            free_pages_.pop_back();
+            Store(free_pages_, free_bytes_, page); // Existing vector capacity suffices after the pop.
+            page = std::move(evicted);
         }
+        if (active_transfers_ && page.capacity <= kTransferBudget - transfer_bytes_)
+            Store(transfer_pages_, transfer_bytes_, page);
     }
+}
+
+bool InputUploadBatch::Reserve(ID3D12Device* device, std::uint64_t size, AddressUpload& out) {
+    constexpr std::uint64_t alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+    if (!device || !size || size > UINT64_MAX - (alignment - 1)) return false;
+    const auto bytes = (size + alignment - 1) & ~(alignment - 1);
+    if (pages_.empty() || bytes > pages_.back().capacity - pages_.back().used) {
+        InputUploadPool::Page page;
+        if (!pool_->Acquire(device, bytes, page)) return false;
+        pages_.push_back(std::move(page));
+    }
+    auto& page = pages_.back();
+    const auto offset = page.used;
+    out.resource = page.resource.Get();
+    out.mapped = page.mapped + offset;
+    out.gpu = page.resource->GetGPUVirtualAddress() + offset;
+    if (bytes > size) std::memset(out.mapped + size, 0, bytes - size);
+    page.used += bytes;
+    return true;
+}
+
+static bool ReadAddress(std::uint64_t address, void* destination, SIZE_T bytes) noexcept {
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                             destination, bytes, &copied) && copied == bytes;
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS InputUploadBatch::Copy(ID3D12Device* device, std::uint64_t guest_va,
                                                  UINT size, ID3D12Resource** resource) noexcept {
     if (resource) *resource = nullptr;
-    if (!device || !guest_va || !size) return 0;
-    constexpr std::uint64_t alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
-    const auto bytes = (static_cast<std::uint64_t>(size) + alignment - 1) & ~(alignment - 1);
-    if (pages_.empty() || bytes > pages_.back().capacity - pages_.back().used) {
-        InputUploadPool::Page page;
-        if (!pool_->Acquire(device, bytes, page)) return 0;
-        pages_.push_back(std::move(page));
-    }
-    auto& page = pages_.back();
-    const auto offset = page.used;
+    AddressUpload upload{};
+    if (!guest_va || !Reserve(device, size, upload)) return 0;
     // Validate and copy exactly the referenced bytes. On large, uniformly mapped
     // UMA allocations VirtualQuery walks well beyond the data consumed by a draw.
-    SIZE_T copied = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(guest_va),
-                           page.mapped + offset, size, &copied) || copied != size) return 0;
-    if (bytes > size) std::memset(page.mapped + offset + size, 0, bytes - size);
-    page.used += bytes;
-    if (resource) *resource = page.resource.Get();
-    return page.resource->GetGPUVirtualAddress() + offset;
+    if (!ReadAddress(guest_va, upload.mapped, size)) {
+        pages_.back().used = upload.mapped - pages_.back().mapped;
+        return 0;
+    }
+    if (resource) *resource = upload.resource;
+    return upload.gpu;
+}
+
+InputUploadBatch::ConstantBytes InputUploadBatch::ReadConstant(AddressRange range) {
+    if (!range.bytes || range.bytes > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16ULL) return {};
+    auto bytes = std::make_shared<std::vector<std::uint8_t>>(static_cast<size_t>(range.bytes));
+    return ReadAddress(range.address, bytes->data(), bytes->size()) ? bytes : nullptr;
+}
+
+void InputUploadBatch::PrepareAddressViews(ID3D12Device* device, std::span<const AddressRange> ranges, const Constants& constants) {
+    // Pack known, distinct CPU sources in queue-owned pages. Size each page for
+    // its actual inputs so a short final group does not reserve an entire slab.
+    constexpr std::uint64_t limit = 4u << 20;
+    constexpr std::uint64_t alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+    static const bool pack = [] {
+        wchar_t value[4]{};
+        return GetEnvironmentVariableW(L"XSX_PACK_ADDRESS_UPLOADS", value, 4) != 1 || value[0] != L'0';
+    }();
+    using Pending = decltype(address_views_)::iterator;
+    std::vector<Pending> pending;
+    std::uint64_t group_bytes = 0;
+    auto upload_group = [&] {
+        if (pack && pending.size() > 1 &&
+            (pages_.empty() || group_bytes > pages_.back().capacity - pages_.back().used)) {
+            InputUploadPool::Page page;
+            // If the combined allocation fails, Reserve can still serve each
+            // individual view from a smaller page.
+            if (pool_->Acquire(device, group_bytes, page)) pages_.push_back(std::move(page));
+        }
+        for (auto it : pending) {
+            const auto [address, bytes, constant] = it->first;
+            AddressUpload upload{};
+            if (!Reserve(device, bytes, upload)) continue;
+            if (constant) {
+                std::memcpy(upload.mapped, it->second.constant_bytes->data(), bytes);
+            } else if (!ReadAddress(address, upload.mapped, bytes)) {
+                pages_.back().used = upload.mapped - pages_.back().mapped;
+                continue;
+            }
+            it->second.resource = upload.resource;
+            it->second.gpu = upload.gpu;
+            ++copied_count_;
+            copied_bytes_ += bytes;
+        }
+        pending.clear();
+        group_bytes = 0;
+    };
+    for (auto range : ranges) {
+        auto [it, fresh] = address_views_.try_emplace(range);
+        if (!fresh || !range.bytes || range.bytes > UINT64_MAX - (alignment - 1)) continue;
+        if (range.constant) {
+            const auto found = constants.find(range);
+            if (found == constants.end() || !found->second) continue;
+            it->second.constant_bytes = found->second;
+        } else if (ReadableInputBytes(range.address, range.bytes) != range.bytes) continue;
+        const auto padded = (range.bytes + alignment - 1) & ~(alignment - 1);
+        if (group_bytes && padded > limit - group_bytes) upload_group();
+        pending.push_back(it);
+        group_bytes += padded;
+        if (group_bytes >= limit) upload_group();
+    }
+    upload_group();
+}
+
+InputUploadBatch::AddressView InputUploadBatch::FindAddressView(AddressRange range) const {
+    const auto it = address_views_.find(range);
+    return it != address_views_.end() ? it->second : AddressView{};
 }
 
 } // namespace xsx::d3d

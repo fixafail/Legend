@@ -4,13 +4,20 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
 namespace xsx::d3d {
+
+class InputUploadBatch;
 
 // Guest code can copy a descriptor to command memory with ordinary CPU stores.
 // Keep the portable representation small enough for a four-DWORD buffer descriptor.
@@ -21,7 +28,19 @@ struct GuestView {
     static constexpr UINT constant = 0x58534342;
     static constexpr UINT view = 0x58535657;
     static constexpr UINT image = 0x5853494D;
-    bool Valid() const { return kind == constant || kind == view || kind == image; }
+    // The low two tag bits preserve the last partial DWORD without reading beyond the guest view.
+    static constexpr UINT address_srv = 0x58535240;
+    static GuestView AddressSrv(UINT64 address, UINT64 bytes) {
+        if (!address || !bytes || bytes > UINT64(UINT_MAX) * sizeof(UINT) || address > UINT64_MAX - bytes) return {};
+        return {address, static_cast<UINT>(bytes / 4), address_srv | static_cast<UINT>(bytes % 4)};
+    }
+    bool IsAddressSrv() const { return (kind & ~3u) == address_srv; }
+    UINT64 AddressBytes() const { return UINT64(size) * 4 + (kind & 3u); }
+    UINT64 SubmittedBytes() const {
+        constexpr UINT max_constant_bytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u;
+        return kind == constant ? (std::min)(size, max_constant_bytes) : AddressBytes();
+    }
+    bool Valid() const { return kind == constant || kind == view || kind == image || IsAddressSrv(); }
 };
 static_assert(sizeof(GuestView) == 16);
 
@@ -43,11 +62,33 @@ public:
                      const void* desc, size_t size, bool uav, bool& created);
     GuestView InternImage(UINT64 address, const D3D12_RESOURCE_DESC& resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& srv);
     bool DescribeImage(GuestView token, xsx::shader::DecodedGfx10ImageDesc& image) const;
+    struct DescriptorSnapshot {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    };
     SIZE_T Source(GuestView token, Microsoft::WRL::ComPtr<ID3D12Resource>* resource = nullptr,
-                  bool* uav = nullptr) const;
+                  bool* uav = nullptr, DescriptorSnapshot* snapshot = nullptr) const;
+    void SetRawOffset(GuestView& token, UINT bytes);
     void Forget(ID3D12Resource* resource);
-    void Remember(SIZE_T handle, GuestView token, ID3D12Resource* resident = nullptr);
+    void Remember(SIZE_T handle, GuestView token, ID3D12Resource* resident = nullptr, bool cpu_constant = false);
     GuestView Recall(SIZE_T handle) const;
+    bool HasAddressSrvs() const noexcept { return has_address_srvs_.load(std::memory_order_relaxed); }
+    bool ForgetAddressSrv(SIZE_T handle);
+    std::vector<std::pair<SIZE_T, GuestView>> AddressSrvs(SIZE_T begin, SIZE_T end) const;
+    struct Consumer {
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        UINT64 value;
+    };
+    // An immutable table slot can be read concurrently by multiple lists and queues.
+    // Publish the native descriptor once and keep that exact upload on every reader's fence.
+    using ConstantBytes = std::shared_ptr<const std::vector<std::uint8_t>>;
+    struct ConstantLease {
+        std::shared_ptr<InputUploadBatch> upload;
+        ID3D12Resource* resource = nullptr;
+        UINT64 offset = 0;
+    };
+    ConstantLease AcquireConstant(SIZE_T slot, const Consumer& consumer, const ConstantBytes& bytes,
+        const ConstantLease* candidate = nullptr, const std::function<void()>& publish = {});
 
 private:
     struct Heap { const void* owner; SIZE_T native; std::uint64_t guest, guest_size; UINT count, stride, guest_stride; bool shader_visible; };
@@ -57,11 +98,22 @@ private:
         ID3D12Resource* counter{};
         size_t size{};
         UINT generation = 1;
+        UINT raw_offset = 0;
         bool uav{}, live{};
     };
     mutable std::mutex mutex_;
     std::vector<Heap> heaps_;
     std::unordered_map<SIZE_T, GuestView> registered_;
+    std::map<SIZE_T, GuestView> address_srvs_;
+    struct ConstantBinding {
+        std::weak_ptr<InputUploadBatch> upload;
+        std::weak_ptr<const std::vector<std::uint8_t>> bytes;
+        std::vector<Consumer> readers;
+        ID3D12Resource* resource = nullptr;
+        UINT64 offset = 0;
+    };
+    std::unordered_map<SIZE_T, ConstantBinding> submitted_constants_;
+    std::atomic<bool> has_address_srvs_{false};
     std::unordered_map<SIZE_T, Microsoft::WRL::ComPtr<ID3D12Resource>> resident_images_;
     std::vector<xsx::shader::DecodedGfx10ImageDesc> image_shapes_;
     std::unordered_multimap<UINT, UINT> shapes_by_width_;

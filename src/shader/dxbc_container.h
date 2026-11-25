@@ -40,6 +40,11 @@ struct SignatureElement {
     std::uint8_t rw_mask = 0x0F;
     std::uint8_t interp_mode = 0;     // DXIL InterpolationMode (1=Constant, 2=Linear, 3=LinearCentroid, 4=Nopersp...)
     std::uint32_t stream = 0;
+    bool packed_half_varying = false;
+    // Packed halves use a flat, bit-preserving float channel. An inactive
+    // consumer row can have the same FLOAT16 semantic without a physical attribute record.
+    std::uint32_t NativeType() const noexcept { return packed_half_varying ? 3u : component_type; }
+    std::uint8_t NativeMask() const noexcept { return packed_half_varying ? 0xFu : mask; }
 };
 
 enum class PsvResourceType : std::uint32_t {
@@ -72,6 +77,10 @@ struct ParsedShaderContainer {
     bool has_rts0 = false;
     bool is_wave32 = false;                      // True bei FSSM StageHeader +0x24 Bit 5 (Wave32 CS)
     std::uint32_t num_threads[3] = {1u, 1u, 1u};
+    std::uint16_t mesh_max_vertices = 0;
+    std::uint16_t mesh_max_primitives = 0;
+    std::uint8_t mesh_topology = 0;
+    std::uint32_t mesh_payload_bytes = 0;
     std::vector<SignatureElement> inputs;
     std::vector<SignatureElement> outputs;
     std::vector<PsvResourceBinding> resources;
@@ -91,5 +100,6 @@ bool ParseShaderContainer(const void* data,
 
 const char* ShaderStageName(ShaderStage stage) noexcept;
 const char* ContainerKindName(ContainerKind kind) noexcept;
+bool DxilLimitsResourcesToRootTables(const std::vector<std::uint8_t>& bytecode) noexcept;
 
 } // namespace xsx::shader

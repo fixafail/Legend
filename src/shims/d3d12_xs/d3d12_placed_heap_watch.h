@@ -10,6 +10,7 @@
 namespace xsx::d3d {
 
 struct GuestView;
+struct TextureDescriptorUses;
 
 struct PlacedHeapWatchStats {
     std::uint64_t registered_heaps = 0;
@@ -30,7 +31,8 @@ struct PlacedMaterializeCallbacks {
     void (*create_srv)(void* user_ctx,
                        ID3D12Resource* nat_res,
                        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-                       std::uint64_t native_cpu_handle) noexcept = nullptr;
+                       std::uint64_t native_cpu_handle, UINT displacement,
+                       const std::uint32_t* vsharp_words, UINT64 guest_address) noexcept = nullptr;
     bool (*resolve_tsharp_srv)(void* user_ctx,
                                const xsx::shader::DecodedGfx10ImageDesc& dimg,
                                std::uint64_t native_cpu_handle,
@@ -49,7 +51,8 @@ void RegisterPlacedDescHeapWatched(const void* owner,
 
 void UnregisterPlacedDescHeapWatched(const void* owner) noexcept;
 
-std::uint64_t TranslatePlacedDescCpuHandle(std::uint64_t handle_or_va, bool mark_api_written = true) noexcept;
+std::uint64_t TranslatePlacedDescCpuHandle(std::uint64_t handle_or_va, bool api_destination = true,
+                                         UINT count = 1, const std::uint32_t* sampler_words = nullptr) noexcept;
 
 bool LookupPlacedHeapGpuTranslation(const void* owner,
                                     std::uint64_t placed_or_gpu_handle,
@@ -64,6 +67,15 @@ void SyncPlacedDescriptorHeapWatched(const void* owner,
                                      const PlacedMaterializeCallbacks& cb) noexcept;
 
 bool UseTableRangeSync(const void* owner) noexcept;
+#ifdef XSX_ENABLE_TRACE_OP
+struct PlacedMirrorSpan { UINT64 address{}; UINT stride{}, count{}; };
+PlacedMirrorSpan UniquePlacedMirror(const void* owner, UINT64 native_cpu_base, UINT native_count,
+                                  UINT physical, UINT requested) noexcept;
+#endif
+void RememberPlacedTableBytes(const void* owner, UINT native_slot, UINT count,
+                              const std::uint8_t* bytes) noexcept;
+void SyncPlacedTableRanges(const void* owner, const TextureDescriptorUses& logical_slots, UINT covered_slots,
+                           const PlacedMaterializeCallbacks& cb) noexcept;
 void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb, UINT slot,
                         SIZE_T dest, const std::uint32_t* words) noexcept;
 

@@ -37,7 +37,7 @@ public:
     static std::string BuildKeyHex(const void* source_bytes,
                                    std::size_t source_size,
                                    std::uint8_t stage,
-                                   std::uint32_t sm_minor) noexcept;
+                                   std::uint32_t sm_minor, std::uint64_t binding_key = 0) noexcept;
 
     bool Lookup(const std::string& key_hex,
                 std::vector<std::uint8_t>& dxil_out,

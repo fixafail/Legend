@@ -4,6 +4,53 @@
 
 namespace xsx::shader {
 
+// The memory and control opcodes accepted here have no workgroup rendezvous or
+// inter-wave communication. Other instructions keep the original group geometry.
+static bool AllowsIndependentWaves(const Rdna2Instruction& ins) noexcept {
+    const auto& op = ins.mnemonic;
+    if (ins.src0.kind == OperandKind::SpecialLdsDirect || ins.src1.kind == OperandKind::SpecialLdsDirect ||
+        ins.src2.kind == OperandKind::SpecialLdsDirect) return false;
+    switch (ins.encoding) {
+    case InstEncoding::Smem:
+        return !ins.mem_glc && !ins.mem_slc && !ins.mem_dlc &&
+               (op.starts_with("s_load_dword") || op.starts_with("s_buffer_load_dword"));
+    case InstEncoding::Mubuf:
+    case InstEncoding::Mtbuf:
+    case InstEncoding::Mimg:
+        if (ins.mem_lds || ins.mem_glc || ins.mem_slc || ins.mem_dlc || ins.mem_lwe || ins.mem_tfe) return false;
+        return op.starts_with("buffer_load") || op.starts_with("tbuffer_load") || op.starts_with("image_load") ||
+               op.starts_with("buffer_store") || op.starts_with("tbuffer_store") || op.starts_with("image_store") ||
+               op.starts_with("image_sample") || op.starts_with("image_gather") || op == "image_get_resinfo";
+    case InstEncoding::Sopp:
+        return op == "s_nop" || op == "s_endpgm" || op == "s_branch" || op == "s_cbranch_scc0" ||
+               op == "s_cbranch_scc1" || op == "s_cbranch_vccz" || op == "s_cbranch_vccnz" ||
+               op == "s_cbranch_execz" || op == "s_cbranch_execnz" || op == "s_waitcnt" ||
+               op == "s_inst_prefetch" || op == "s_clause";
+    case InstEncoding::Sopk:
+        if (op == "s_setreg_imm32_b32") {
+            const auto reg = static_cast<unsigned>(ins.simm16) & 63u;
+            return reg == 20 || reg == 21; // FLAT_SCR_LO/HI are unused when scratch and flat operations are excluded.
+        }
+        return op == "s_movk_i32" || op == "s_cmovk_i32" || op.starts_with("s_cmpk_") ||
+               op == "s_addk_i32" || op == "s_mulk_i32" || op.starts_with("s_waitcnt_");
+    case InstEncoding::Sop1:
+        if (op == "s_setpc_b64") return ins.branch_target_dword >= 0;
+        return op != "s_mov_fed_b32" && !op.starts_with("s_send") && !op.starts_with("s_rfe") && !op.starts_with("s_set_gpr") &&
+               !op.starts_with("s_swappc") && !op.starts_with("s_cbranch") && !op.starts_with("s_movrel");
+    case InstEncoding::Sop2:
+    case InstEncoding::Sopc:
+        return !op.starts_with("s_cbranch");
+    case InstEncoding::Vop1:
+    case InstEncoding::Vop2:
+    case InstEncoding::Vopc:
+    case InstEncoding::Vop3:
+    case InstEncoding::Vop3p:
+        return op != "v_pipeflush" && op != "v_clrexcp";
+    default:
+        return false;
+    }
+}
+
 Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& container,
                                               const SsaProgram& ssa) noexcept {
     Wave64AnalysisResult out{};
@@ -34,12 +81,19 @@ Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& conta
     bool has_explicit_sbarrier = false;
     bool has_lds_write = false;
     bool has_lds_read_after_unbarriered_write = false;
+    const auto tx = out.orig_threads[0], ty = out.orig_threads[1], tz = out.orig_threads[2];
+    bool independent = stage == ShaderStage::Compute && tx <= 1024 && ty <= 1024 && tz <= 64 &&
+        tx * ty * tz > 64 && tx * ty * tz <= 1024 && !out.container_is_native_wave32 && !ssa.blocks.empty() &&
+        !lds_bytes && !ssa.uses_lds && std::none_of(container.resources.begin(), container.resources.end(), [](const auto& r) {
+            return r.res_flags != 0 || r.res_type == static_cast<unsigned>(PsvResourceType::UavStructuredWithCounter);
+        });
 
     for (const auto& blk : ssa.blocks) {
         bool dirty_lds_in_block = has_lds_write && !has_explicit_sbarrier;
         for (const auto& si : blk.insts) {
-            if (!si.isa) continue;
+            if (!si.isa) { independent = false; continue; }
             const auto& ins = *si.isa;
+            if (independent && !AllowsIndependentWaves(ins)) independent = false;
 
             if (ins.sub_encoding == InstSubEncoding::Dpp16 ||
                 ins.sub_encoding == InstSubEncoding::Dpp8 ||
@@ -128,6 +182,7 @@ Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& conta
         out.dep_class = Wave64DependencyClass::RequiresDualWarpBridge;
         const std::uint32_t total_t = out.orig_threads[0] * out.orig_threads[1] * out.orig_threads[2];
         const std::uint32_t rounded_t = (total_t + 63u) & ~63u;
+        out.serial_independent_waves = independent;
         out.virtual_wave64_count = (std::max<std::uint32_t>)(1u, rounded_t / 64u);
         if (rounded_t != total_t) {
             out.emitted_threads[0] = rounded_t;

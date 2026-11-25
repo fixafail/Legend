@@ -975,7 +975,8 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
                 const std::uint32_t s1 = (w1 >> 9) & 0x1FFu;
                 const std::uint32_t s2 = (w1 >> 18) & 0x1FFu;
                 const std::uint32_t neg_m = (w1 >> 29) & 7u;
-                const bool has_lit = (s0 == 0xFFu || s1 == 0xFFu || s2 == 0xFFu);
+                const bool interp = ins.IsHalfInterpolation();
+                const bool has_lit = !interp && (s0 == 0xFFu || s1 == 0xFFu || s2 == 0xFFu);
                 ins.sub_encoding = has_lit ? InstSubEncoding::Literal : InstSubEncoding::None;
                 ins.word_count = has_lit ? 3u : 2u;
                 ins.raw_words[1] = w1;
@@ -1002,6 +1003,20 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
                     if (is_f) {
                         ins.src1.abs = (abs_m & 2u) != 0u;
                         ins.src1.neg = (neg_m & 2u) != 0u;
+                    }
+                } else if (interp) {
+                    ins.vintrp_attr = static_cast<std::uint8_t>(s0 & 63u);
+                    ins.vintrp_chan = static_cast<std::uint8_t>((s0 >> 6) & 3u);
+                    ins.vintrp_high = (s0 & 256u) != 0;
+                    ins.vop3_opsel = static_cast<std::uint8_t>((w0 >> 11) & 15u);
+                    ins.dst = {OperandKind::Vgpr, static_cast<std::int32_t>(vdst)};
+                    ins.src1 = DecodeSrc9(s1, 0);
+                    ins.src1.abs = (w0 & (1u << 9)) != 0;
+                    ins.src1.neg = (neg_m & 2u) != 0;
+                    if (op != 834u) {
+                        ins.src2 = DecodeSrc9(s2, 0);
+                        ins.src2.abs = (w0 & (1u << 10)) != 0;
+                        ins.src2.neg = (neg_m & 4u) != 0;
                     }
                 } else if (IsVop3B(op)) {
                     ins.is_vop3b = true;
@@ -1643,6 +1658,15 @@ std::string FormatRdna2Disassembly(const Rdna2Instruction& ins, bool is_wave32) 
 
         case InstEncoding::Vop3: {
             const std::uint32_t op = ins.opcode;
+            if (ins.IsHalfInterpolation()) {
+                static constexpr char channel[] = "xyzw";
+                std::string out = ins.mnemonic + " " + FormatOperand(ins.dst) + ", " + FormatOperand(ins.src1) +
+                    ", attr" + std::to_string(ins.vintrp_attr) + "." + channel[ins.vintrp_chan];
+                if (op != 834u) out += ", " + FormatOperand(ins.src2);
+                if (ins.vintrp_high) out += " high";
+                if (ins.clamp) out += " clamp";
+                return out;
+            }
             const bool add_e64 = (op < 320u || (op >= 384u && op < 512u)) &&
                                  op != 258u && op != 269u && op != 316u &&
                                  op != 386u && op != 485u && op != 488u;

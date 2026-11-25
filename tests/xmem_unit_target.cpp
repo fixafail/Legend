@@ -3,9 +3,11 @@
 
 #include <windows.h>
 
+#include <barrier>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 class __declspec(dllimport) XboxBvhBuilder {
@@ -21,9 +23,18 @@ BOOL WINAPI XMemAllocatePhysicalPages(std::uint32_t flags, std::uintptr_t* num_p
 BOOL WINAPI XMemFreePhysicalPages(std::uintptr_t num_pages, const std::uintptr_t* page_array);
 void* WINAPI XMemMapPhysicalPages(void* virtual_address, std::uintptr_t num_pages, const std::uintptr_t* page_array);
 BOOL WINAPI XMemMapPhysicalPagesScatter(void* const* virtual_addresses, std::uintptr_t num_pages, const std::uintptr_t* page_array);
+BOOL WINAPI XMemWritePhysicalPages(const std::uintptr_t* page_array, std::uint16_t page_offset,
+                                  const void* src_data, std::size_t byte_count);
+HRESULT WINAPI XMemAcquireGpuBacking(std::uintptr_t guest, std::size_t bytes, void** lease,
+                                     void** stable_address, std::size_t* mapped_bytes);
+void WINAPI XMemReleaseGpuBacking(void* lease);
+BOOL WINAPI XMemGpuBackingsCurrent();
 BOOL WINAPI XMemVirtualQuery(HANDLE process, const void* address, xsx::mem::XMemMemoryBasicInformation* info_out);
 BOOL WINAPI XMemGetWorkingSetStatistics(std::uint32_t pool_flags, xsx::mem::XMemWorkingSetStatistics* stats_out);
 BOOL WINAPI XMemTransferMemory(std::uint32_t flags, std::size_t size_bytes);
+void WINAPI XMemNotifyUmaWrite(const void* va, std::size_t byte_count);
+BOOL WINAPI XMemQueryUmaRangeState(std::uint64_t base, std::uint64_t size, std::uint64_t* bits,
+                                  std::size_t count, std::uint64_t* latest);
 }
 
 namespace {
@@ -36,10 +47,157 @@ bool AssertTrue(bool cond, const char* msg) {
     return true;
 }
 
+bool TestGpuBackingLeases() {
+    constexpr auto page = xsx::mem::kPageSize64K;
+    std::uintptr_t count = 5, pfns[5]{};
+    if (!AssertTrue(XMemAllocatePhysicalPages(0, &count, pfns) && count == 5, "GPU backing fixture PFNs")) return false;
+    // Writes before the very first mapping preserve the actual file positions with both allocator modes.
+    for (unsigned i = 0; i < count; ++i) {
+        const std::uint32_t word = 0xcaf10000u + i;
+        if (!AssertTrue(XMemWritePhysicalPages(pfns + i, 0, &word, sizeof(word)) != FALSE,
+                        "Prewrite original physical page")) return false;
+    }
+    auto* guest = static_cast<std::uint8_t*>(XMemVirtualAlloc(nullptr, 6 * page, 0x20402000u, 0x21u, 0x2004u));
+    if (!AssertTrue(guest != nullptr, "GPU backing fixture aperture")) return false;
+    void* alias = guest + 4 * page;
+    if (!AssertTrue(XMemMapPhysicalPages(guest, 3, pfns) == guest && XMemMapPhysicalPages(alias, 2, pfns + 1) == alias,
+                    "Three adjacent guest mappings and separate aliases on their last two pages")) return false;
+    const auto base = reinterpret_cast<std::uintptr_t>(guest);
+    const auto alias_base = reinterpret_cast<std::uintptr_t>(alias);
+    void *first{}, *second{}, *third{}, *first_va{}, *second_va{}, *third_va{};
+    std::size_t size{};
+    bool ok = AssertTrue(SUCCEEDED(XMemAcquireGpuBacking(base, page + 1, &first, &first_va, &size)) &&
+                         first && first_va && size == 2 * page, "Round the imported tail up to the final mapped page");
+    const auto overlap = HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION);
+    ok &= AssertTrue(XMemAcquireGpuBacking(base + page, sizeof(UINT), &second, &second_va, &size) == overlap &&
+                     XMemAcquireGpuBacking(alias_base, sizeof(UINT), &second, &second_va, &size) == overlap &&
+                     !second && !second_va && !size, "Reject physical overlap through either guest VA");
+    if (ok) {
+        UINT second_page_word{};
+        std::memcpy(&second_page_word, static_cast<const std::uint8_t*>(first_va) + page, sizeof(second_page_word));
+        ok &= AssertTrue(second_page_word == 0xcaf10001u, "Prewritten second page reached through the larger imported window");
+    }
+    XMemReleaseGpuBacking(first);
+    ok &= AssertTrue(SUCCEEDED(XMemAcquireGpuBacking(base, page, &first, &first_va, &size)) &&
+                     SUCCEEDED(XMemAcquireGpuBacking(base + page, sizeof(UINT), &second, &second_va, &size)) &&
+                     second && second_va && size == page, "Disjoint adjacent imports can coexist");
+    ok &= AssertTrue(SUCCEEDED(XMemAcquireGpuBacking(base + 2 * page, page, &third, &third_va, &size)) &&
+                     third && third_va && size == page, "Independent neighboring lease");
+    if (!ok) return false;
+    const auto old_word = *static_cast<const UINT*>(second_va);
+    ok &= AssertTrue(old_word == 0xcaf10001u && *static_cast<const UINT*>(first_va) == 0xcaf10000u,
+                     "The original PFN bytes are visible in their stable views");
+    void *bad = first, *bad_va = first_va;
+    std::size_t bad_size = size;
+    ok &= AssertTrue(FAILED(XMemAcquireGpuBacking(base + 1, page, &bad, &bad_va, &bad_size)) &&
+                     !bad && !bad_va && !bad_size, "Unaligned placement clears all outputs");
+    ok &= AssertTrue(FAILED(XMemAcquireGpuBacking(base, SIZE_MAX, &bad, &bad_va, &bad_size)) &&
+                     FAILED(XMemAcquireGpuBacking(base, 4 * page, &bad, &bad_va, &bad_size)), "Reject overflow and missing tail");
+    const bool current_before = XMemGpuBackingsCurrent() != FALSE;
+    void* middle = guest + page;
+    ok &= AssertTrue(current_before && XMemMapPhysicalPagesScatter(&middle, 1, pfns + 1) && XMemGpuBackingsCurrent(),
+                     "A redundant mapping keeps all leases current");
+
+    std::barrier start(3);
+    BOOL freed = FALSE;
+    std::thread release([&] { start.arrive_and_wait(); XMemReleaseGpuBacking(first); });
+    std::thread free_page([&] { start.arrive_and_wait(); freed = XMemFreePhysicalPages(1, pfns + 1); });
+    start.arrive_and_wait();
+    release.join();
+    free_page.join();
+    ok &= AssertTrue(freed && !XMemGpuBackingsCurrent() && *static_cast<const UINT*>(second_va) == old_word,
+                     "Simultaneous guest free and first release leave the surviving lease pinned and invalid");
+    ok &= AssertTrue(FAILED(XMemAcquireGpuBacking(base + page, 1, &bad, &bad_va, &bad_size)),
+                     "A still-mapped freed PFN cannot be newly leased");
+    std::uintptr_t one = 1, other{}, recycled{};
+    ok &= AssertTrue(XMemAllocatePhysicalPages(0, &one, &other) && other != pfns[1],
+                     "A retained guest-free PFN cannot be recycled");
+    XMemReleaseGpuBacking(second);
+    ok &= AssertTrue(XMemGpuBackingsCurrent() && XMemAllocatePhysicalPages(0, &one, &recycled) && recycled == pfns[1],
+                     "After the final reader, only the independent lease remains and the freed PFN can be reused");
+
+    ok &= AssertTrue(XMemMapPhysicalPagesScatter(&middle, 1, pfns + 3) && XMemGpuBackingsCurrent() &&
+                     FAILED(XMemAcquireGpuBacking(base, 3 * page, &bad, &bad_va, &bad_size)),
+                     "A fragmented section range is rejected without invalidating an unrelated lease");
+    void* last = guest + 2 * page;
+    ok &= AssertTrue(XMemMapPhysicalPagesScatter(&last, 1, pfns + 4) && !XMemGpuBackingsCurrent() &&
+                     *static_cast<const UINT*>(third_va) == 0xcaf10002u, "A changed PFN invalidates its guest interval");
+    ok &= AssertTrue(XMemAcquireGpuBacking(alias_base + page, 1, &bad, &bad_va, &bad_size) == overlap &&
+                     !bad && !bad_va && !bad_size, "A held stale native view still excludes a second physical alias");
+    XMemReleaseGpuBacking(third);
+    ok &= AssertTrue(XMemGpuBackingsCurrent() && SUCCEEDED(XMemAcquireGpuBacking(base, 1, &first, &first_va, &size)),
+                     "Acquire fresh lease after releasing a stale generation");
+    ok &= AssertTrue(XMemMapPhysicalPages(guest, 1, nullptr) == guest && !XMemGpuBackingsCurrent(),
+                     "A guest unmap invalidates the retained view");
+    XMemReleaseGpuBacking(first);
+    XMemReleaseGpuBacking(nullptr);
+    ok &= AssertTrue(XMemGpuBackingsCurrent() && XMemMapPhysicalPages(guest, 3, nullptr) == guest &&
+                     XMemMapPhysicalPages(alias, 2, nullptr) == alias && VirtualFree(guest, 0, MEM_RELEASE) &&
+                     XMemFreePhysicalPages(5, pfns) &&
+                     XMemFreePhysicalPages(1, &other), "Release stable mappings and physical pages");
+    return ok;
+}
+
+bool TestPlaceholderOwnership() {
+    constexpr auto page = xsx::mem::kPageSize64K;
+    const auto exact_reservation = [](const void* address, std::size_t bytes) {
+        MEMORY_BASIC_INFORMATION info{};
+        return VirtualQuery(address, &info, sizeof(info)) == sizeof(info) && info.State == MEM_RESERVE &&
+               info.AllocationBase == address && info.RegionSize == bytes;
+    };
+    const auto reserve = [](void* at, std::size_t bytes) {
+        return static_cast<std::uint8_t*>(XMemVirtualAlloc(at, bytes, MEM_RESERVE, 0, PAGE_READWRITE));
+    };
+    std::uintptr_t count = 4, pfns[4]{};
+    if (!AssertTrue(XMemAllocatePhysicalPages(0, &count, pfns) != FALSE, "Placeholder fixture physical pages")) return false;
+
+    auto* candidate = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4 * page, MEM_RESERVE, PAGE_NOACCESS));
+    if (!AssertTrue(candidate && VirtualFree(candidate, 0, MEM_RELEASE), "Find two neighboring address ranges")) return false;
+    auto* left = reserve(candidate, 2 * page);
+    auto* right = reserve(candidate + 2 * page, 2 * page);
+    if (!AssertTrue(left == candidate && right == left + 2 * page && exact_reservation(left, 2 * page) &&
+                    exact_reservation(right, 2 * page), "Two adjacent but independently owned Windows reservations")) return false;
+    bool ok = AssertTrue(XMemMapPhysicalPages(left, 2, pfns) == left &&
+                         XMemMapPhysicalPages(right, 2, pfns + 2) == right &&
+                         XMemMapPhysicalPages(left, 2, nullptr) == left && XMemMapPhysicalPages(right, 2, nullptr) == right &&
+                         exact_reservation(left, 2 * page) && exact_reservation(right, 2 * page),
+                         "Coalescing preserves both independent aperture bases");
+    ok &= AssertTrue(VirtualFree(right, 0, MEM_RELEASE) && VirtualFree(left, 0, MEM_RELEASE),
+                     "Each original allocation remains releasable");
+
+    auto* whole = reserve(nullptr, 4 * page);
+    if (!AssertTrue(whole != nullptr, "Single split/coalesce control reservation")) return false;
+    ok &= AssertTrue(XMemMapPhysicalPages(whole, 4, pfns) == whole && XMemMapPhysicalPages(whole, 4, nullptr) == whole &&
+                     exact_reservation(whole, 4 * page) && XMemMapPhysicalPages(whole + page, 1, pfns) == whole + page &&
+                     XMemMapPhysicalPages(whole + page, 1, nullptr) == whole + page && exact_reservation(whole, 4 * page) &&
+                     VirtualFree(whole, 0, MEM_RELEASE), "Same-aperture siblings coalesce and can be split again");
+
+    auto* mixed = reserve(nullptr, 3 * page);
+    if (!AssertTrue(mixed && XMemMapPhysicalPages(mixed, 3, pfns) == mixed &&
+                    XMemMapPhysicalPages(mixed + 2 * page, 1, nullptr) == mixed + 2 * page &&
+                    XMemMapPhysicalPages(mixed, 1, nullptr) == mixed, "Prepare two free neighbors around a used page")) return false;
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, static_cast<DWORD>(page), nullptr);
+    if (!AssertTrue(section != nullptr, "External file mapping for rejected coalesce")) return false;
+    auto* external = static_cast<std::uint8_t*>(MapViewOfFile3(section, GetCurrentProcess(), mixed + 2 * page, 0, page,
+                                                              MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0));
+    CloseHandle(section);
+    if (!AssertTrue(external == mixed + 2 * page, "Occupied neighbor backed by a valid Win32 file view")) return false;
+    external[0] = 0x65;
+    ok &= AssertTrue(!VirtualFree(mixed, 3 * page, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) &&
+                     XMemMapPhysicalPages(mixed + page, 1, nullptr) == mixed + page && exact_reservation(mixed, 2 * page) &&
+                     external[0] == 0x65, "A rejected merge preserves the occupied neighbor and still merges the free pair");
+    ok &= AssertTrue(UnmapViewOfFile2(GetCurrentProcess(), external, MEM_PRESERVE_PLACEHOLDER) &&
+                     XMemMapPhysicalPages(external, 1, pfns + 2) == external && XMemMapPhysicalPages(external, 1, nullptr) == external &&
+                     exact_reservation(mixed, 3 * page) && VirtualFree(mixed, 0, MEM_RELEASE) &&
+                     XMemFreePhysicalPages(4, pfns), "Recovered neighbor rejoins the correct original aperture");
+    return ok;
+}
+
 } // namespace
 
 int main() {
-    bool ok = true;
+    bool ok = TestGpuBackingLeases();
+    ok &= TestPlaceholderOwnership();
 
     // Independent sources, extended registers, short input and both descriptor encodings.
     M128A xmm[16]{};
@@ -71,6 +229,24 @@ int main() {
                      "XMemAlloc(0xF0814000) must be 64-KiB aligned");
     if (p64k) {
         std::memset(p64k, 0x5A, 0x60000);
+        auto* bytes = static_cast<std::uint8_t*>(p64k);
+        const auto epoch = [&](unsigned page, unsigned count = 1u) {
+            std::uint64_t latest = 0;
+            XMemQueryUmaRangeState(reinterpret_cast<std::uint64_t>(bytes) + page * 4096, count * 4096,
+                                   nullptr, 0, &latest);
+            return latest;
+        };
+        const auto initial = epoch(0);
+        XMemNotifyUmaWrite(bytes + 4095, 3);
+        const auto boundary = epoch(0);
+        XMemNotifyUmaWrite(bytes + 2 * 4096, 3 * 4096);
+        const auto middle = epoch(3);
+        XMemNotifyUmaWrite(bytes + 3 * 4096, 1);
+        ok &= AssertTrue(initial && initial < boundary && boundary < middle && epoch(3) > middle &&
+            epoch(1) == boundary && epoch(2) == middle && epoch(4) == middle && epoch(5) == initial &&
+            epoch(1, 5) == epoch(3), "Streaming writes must invalidate only the overlapping page ranges");
+        XMemNotifyUmaWrite(bytes, 0x60000);
+        ok &= AssertTrue(epoch(0) > middle && epoch(95) == epoch(3), "Whole-allocation write supersedes partial writes");
         XMemFree(p64k, 0xF0814000ULL);
     }
 

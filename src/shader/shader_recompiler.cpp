@@ -8,6 +8,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -58,6 +59,12 @@ void ShaderRecompiler::Initialize(const std::filesystem::path& cache_dir, std::u
     if (GetEnvironmentVariableW(L"XSX_SHADER_STRICT", strict_buf, 16u) > 0u && strict_buf[0] == L'1') {
         strict_validation_.store(true, std::memory_order_relaxed);
     }
+}
+
+void ShaderRecompiler::RecordPreparedHit() noexcept {
+    total_requests_.fetch_add(1u, std::memory_order_relaxed);
+    cache_.RecordExternalMemHit();
+    xsx::GlobalTelemetry().shaders_cache_hits.fetch_add(1u, std::memory_order_relaxed);
 }
 
 void ShaderRecompiler::SyncRamCacheGeneration() noexcept {
@@ -119,6 +126,13 @@ void ShaderRecompiler::RecordUniqueDropTelemetry(const std::string& key_hex,
     }
 }
 
+// Only MIMG encodings can access image texels in Scarlett ISA. Scanning all
+// DWORDs is deliberately conservative: an immediate can look like an opcode.
+static bool MayAccessTextures(const ParsedShaderContainer& shader) noexcept {
+    return !shader.root_abi.has_fssm_abi || shader.rdna2_words.empty() ||
+        std::any_of(shader.rdna2_words.begin(), shader.rdna2_words.end(), [](auto word) { return (word >> 26) == 0x3Cu; });
+}
+
 static std::vector<std::uint32_t> DescriptorTableSizes(const ScarlettRootAbi& abi) {
     std::vector<std::uint32_t> sizes;
     for (const auto& binding : abi.table_bindings) {
@@ -130,10 +144,41 @@ static std::vector<std::uint32_t> DescriptorTableSizes(const ScarlettRootAbi& ab
     return sizes;
 }
 
+static std::uint64_t MixRootBinding(std::uint64_t seed, const PipelineRootBinding& b) noexcept {
+    const std::uint32_t fields[]{b.index, static_cast<std::uint32_t>(b.kind), b.shader_register, b.space};
+    return ComputeFnv1a64(fields, sizeof(fields), seed ? seed : 14695981039346656037ULL);
+}
+
+void PipelineRootLayout::Add(PipelineRootBinding b) {
+    direct.push_back(b);
+    fingerprint = MixRootBinding(fingerprint, b);
+}
+
+// The compiled console program addresses inline values and GPU addresses by
+// root-parameter index. Register names may differ between layouts with the same ABI.
+static std::uint64_t ApplyPipelineBindings(ParsedShaderContainer& parsed, const PipelineRootLayout* layout) {
+    if (!layout || !parsed.root_abi.has_fssm_abi || !parsed.root_abi.has_meta_section || parsed.has_rts0) return 0;
+    std::uint64_t key = 0;
+    const auto apply = [&](auto& guest, ScarlettRootDescKind kind) {
+        for (const auto& native : layout->direct) {
+            if (native.index != guest.root_param_index || native.kind != kind) continue;
+            if (guest.shader_register != native.shader_register || guest.register_space != native.space) {
+                guest.shader_register = native.shader_register;
+                guest.register_space = native.space;
+                key = MixRootBinding(key, native);
+            }
+            break;
+        }
+    };
+    for (auto& c : parsed.root_abi.root_constants) apply(c, ScarlettRootDescKind::RootConstants);
+    for (auto& d : parsed.root_abi.root_descriptors) apply(d, d.kind);
+    return key;
+}
+
 bool ShaderRecompiler::ExtractQuickMetadata(const void* bytecode,
                                             std::size_t bytecode_size,
                                             ShaderStage expected_stage,
-                                            QuickShaderMetadata& out_meta) const noexcept {
+                                            QuickShaderMetadata& out_meta, const PipelineRootLayout* layout) const noexcept {
     out_meta = {};
     if (!bytecode || bytecode_size == 0u) return false;
     ParsedShaderContainer parsed{};
@@ -145,24 +190,26 @@ bool ShaderRecompiler::ExtractQuickMetadata(const void* bytecode,
     out_meta.embedded_rts0 = std::move(parsed.rts0_bytes);
     out_meta.output_signature = std::move(parsed.outputs);
     out_meta.bounded_resource_tables = parsed.root_abi.has_fssm_abi && parsed.root_abi.bindless_res_heap_sgpr < 0;
+    out_meta.may_access_textures = MayAccessTextures(parsed);
     out_meta.table_slots = DescriptorTableSizes(parsed.root_abi);
     out_meta.debug_entry_name = std::move(parsed.root_abi.debug_entry_name);
     if (out_meta.stage == ShaderStage::Pixel) {
         out_meta.ps_flat_input_reg_mask = ComputePsFlatMaskHelper(parsed, 0u);
     }
     out_meta.cache_key_hex = ShaderDiskCache::BuildKeyHex(
-        bytecode, bytecode_size, static_cast<std::uint8_t>(out_meta.stage), max_sm_minor_);
+        bytecode, bytecode_size, static_cast<std::uint8_t>(out_meta.stage), max_sm_minor_, ApplyPipelineBindings(parsed, layout));
     return true;
 }
 
 bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
                                      std::size_t bytecode_size,
                                      ShaderStage expected_stage,
-                                     RecompileResult& out_res) noexcept {
+                                     RecompileResult& out_res, const PipelineRootLayout* layout) noexcept {
     if (!bytecode || bytecode_size == 0u) return false;
     SyncRamCacheGeneration();
     const bool strict = strict_validation_.load(std::memory_order_relaxed);
-    const std::uint64_t fast_key = BuildFastRamKey(bytecode, bytecode_size, expected_stage, strict);
+    const std::uint64_t fast_key = BuildFastRamKey(bytecode, bytecode_size, expected_stage, strict) ^
+                                   (layout ? layout->fingerprint : 0u);
     auto& gt = xsx::GlobalTelemetry();
 
     {
@@ -199,7 +246,7 @@ bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
     }
 
     const std::string key_hex = ShaderDiskCache::BuildKeyHex(
-        bytecode, bytecode_size, static_cast<std::uint8_t>(stage), max_sm_minor_);
+        bytecode, bytecode_size, static_cast<std::uint8_t>(stage), max_sm_minor_, ApplyPipelineBindings(parsed, layout));
     std::vector<std::uint8_t> dxil;
     std::uint32_t cached_dropped = 0u;
     std::uint32_t cached_decoded = 0u;
@@ -220,7 +267,8 @@ bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
     built.dxil_bytecode = std::move(dxil);
     built.embedded_rts0 = std::move(parsed.rts0_bytes);
     built.output_signature = std::move(parsed.outputs);
-    built.bounded_resource_tables = parsed.root_abi.has_fssm_abi && parsed.root_abi.bindless_res_heap_sgpr < 0;
+    built.bounded_resource_tables = parsed.root_abi.has_fssm_abi && DxilLimitsResourcesToRootTables(built.dxil_bytecode);
+    built.may_access_textures = MayAccessTextures(parsed);
     built.table_slots = DescriptorTableSizes(parsed.root_abi);
     built.debug_entry_name = std::move(parsed.root_abi.debug_entry_name);
     built.cache_key_hex = key_hex;
@@ -250,7 +298,9 @@ bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
 
 RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
                                             std::size_t bytecode_size,
-                                            ShaderStage expected_stage) noexcept {
+                                           ShaderStage expected_stage, const PipelineRootLayout* layout,
+                                            std::span<const std::uint32_t> omitted_pixel_inputs,
+                                            std::span<const std::uint32_t> full_width_pixel_inputs) noexcept {
     RecompileResult out{};
     out.stage = expected_stage;
     total_requests_.fetch_add(1, std::memory_order_relaxed);
@@ -264,9 +314,16 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
         return out;
     }
 
+    auto projection_key = omitted_pixel_inputs.empty() ? 0ULL :
+        ComputeFnv1a64(omitted_pixel_inputs.data(), omitted_pixel_inputs.size_bytes(), 0x6c696e6b2d707331ULL);
+    if (!full_width_pixel_inputs.empty()) {
+        projection_key = ComputeFnv1a64(full_width_pixel_inputs.data(), full_width_pixel_inputs.size_bytes(),
+                                        projection_key ^ 0x77696474682d7073ULL);
+    }
     // 0. Schneller RAM-Ergebnis-Lookup vor Zlib-Dekompression (deckt >98% der RAGE-PSO-Aufrufe in <1 us ab!)
     SyncRamCacheGeneration();
-    const std::uint64_t fast_key = BuildFastRamKey(bytecode, bytecode_size, expected_stage, strict);
+    const std::uint64_t fast_key = BuildFastRamKey(bytecode, bytecode_size, expected_stage, strict) ^
+                                   (layout ? layout->fingerprint : 0u) ^ projection_key;
     {
         std::shared_lock<std::shared_mutex> rlk(ram_cache_mutex_);
         auto it = ram_results_.find(fast_key);
@@ -292,6 +349,7 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     out.embedded_rts0 = parsed.rts0_bytes;
     out.output_signature = parsed.outputs;
     out.bounded_resource_tables = parsed.root_abi.has_fssm_abi && parsed.root_abi.bindless_res_heap_sgpr < 0;
+    out.may_access_textures = MayAccessTextures(parsed);
     out.table_slots = DescriptorTableSizes(parsed.root_abi);
     out.debug_entry_name = parsed.root_abi.debug_entry_name;
     if (out.stage == ShaderStage::Pixel) {
@@ -310,10 +368,53 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
 
     // 2. Cache-Schluessel pruefen (RAM + Disk)
     out.cache_key_hex = ShaderDiskCache::BuildKeyHex(
-        bytecode, bytecode_size, static_cast<std::uint8_t>(out.stage), max_sm_minor_);
+        bytecode, bytecode_size, static_cast<std::uint8_t>(out.stage), max_sm_minor_, ApplyPipelineBindings(parsed, layout));
+    if (!omitted_pixel_inputs.empty() || !full_width_pixel_inputs.empty()) {
+        std::string identity = out.cache_key_hex + (full_width_pixel_inputs.empty()
+            ? "/linked-pixel-inputs-v1/" : "/linked-pixel-inputs-v2/omit/");
+        std::size_t next = 0;
+        for (auto index : omitted_pixel_inputs) {
+            if (parsed.kind != ContainerKind::ScarlettXdatFssm || out.stage != ShaderStage::Pixel ||
+                index < next || index >= parsed.inputs.size() || parsed.inputs[index].rw_mask ||
+                parsed.inputs[index].system_value) {
+                out.diagnostic = "Invalid pixel input projection";
+                return out;
+            }
+            next = std::size_t(index) + 1;
+            identity += std::to_string(index) + '/';
+        }
+        if (!full_width_pixel_inputs.empty()) {
+            identity += "full/";
+            next = 0;
+            const auto& attributes = parsed.root_abi.ps_attr_to_isg_reg;
+            for (auto index : full_width_pixel_inputs) {
+                if (parsed.kind != ContainerKind::ScarlettXdatFssm || out.stage != ShaderStage::Pixel ||
+                    !parsed.root_abi.has_fssm_abi || !parsed.root_abi.has_ps_attribute_table ||
+                    index < next || index >= parsed.inputs.size() ||
+                    std::binary_search(omitted_pixel_inputs.begin(), omitted_pixel_inputs.end(), index)) {
+                    out.diagnostic = "Invalid pixel input width projection";
+                    return out;
+                }
+                auto& el = parsed.inputs[index];
+                if (el.system_value || el.rw_mask || el.semantic_name.empty() ||
+                    _strnicmp(el.semantic_name.c_str(), "SV_", 3) == 0 || !el.mask || el.NativeMask() == 0xFu ||
+                    std::find(attributes.begin(), attributes.end(), el.register_index) != attributes.end()) {
+                    out.diagnostic = "Cannot widen a live or unverified pixel input";
+                    return out;
+                }
+                el.mask = 0xFu;
+                next = std::size_t(index) + 1;
+                identity += std::to_string(index) + '/';
+            }
+        }
+        for (auto it = omitted_pixel_inputs.rbegin(); it != omitted_pixel_inputs.rend(); ++it)
+            parsed.inputs.erase(parsed.inputs.begin() + *it);
+        out.cache_key_hex = Sha256ToHex(ComputeSha256(identity.data(), identity.size()));
+    }
     std::uint32_t cached_dropped = 0u;
     std::uint32_t cached_decoded = 0u;
     if (cache_.Lookup(out.cache_key_hex, out.dxil_bytecode, &cached_dropped, &cached_decoded)) {
+        out.bounded_resource_tables = parsed.root_abi.has_fssm_abi && DxilLimitsResourcesToRootTables(out.dxil_bytecode);
         out.dropped_inst_count = cached_dropped;
         out.decoded_inst_count = cached_decoded;
         if (out.stage == ShaderStage::Pixel && out.ps_flat_input_reg_mask == 0u &&
@@ -398,18 +499,19 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     out.dropped_inst_count = hlsl.dropped_instructions;
 
     RecordUniqueDropTelemetry(out.cache_key_hex, hlsl.dropped_instructions, hlsl.first_drop_reason);
-    if (strict && hlsl.dropped_instructions > 0u) {
+    if (hlsl.source.empty() || (strict && hlsl.dropped_instructions > 0u)) {
         const std::uint64_t dt_ns = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - t0);
         gt.shader_compile_ns_total.fetch_add(dt_ns, std::memory_order_relaxed);
         failures_.fetch_add(1, std::memory_order_relaxed);
         gt.shaders_failed.fetch_add(1u, std::memory_order_relaxed);
-        out.diagnostic = "Strict validation failed: dropped_instructions=" +
-                         std::to_string(hlsl.dropped_instructions) + " (" + hlsl.first_drop_reason + ")";
+        out.diagnostic = hlsl.source.empty() ? hlsl.first_drop_reason :
+            "Strict validation failed: dropped_instructions=" +
+            std::to_string(hlsl.dropped_instructions) + " (" + hlsl.first_drop_reason + ")";
         finish_leader(out);
         return out;
     }
 
-    const auto dxc = CompileHlslToSignedDxil(hlsl.source, hlsl.entry_point, hlsl.stage, max_sm_minor_);
+    auto dxc = CompileHlslToSignedDxil(hlsl.source, hlsl.entry_point, hlsl.stage, max_sm_minor_);
     const std::uint64_t dt_ns = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - t0);
     gt.shader_compile_ns_total.fetch_add(dt_ns, std::memory_order_relaxed);
     dxc_compiles_.fetch_add(1, std::memory_order_relaxed);
@@ -422,7 +524,8 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     }
 
     gt.shaders_compiled.fetch_add(1u, std::memory_order_relaxed);
-    out.dxil_bytecode = dxc.bytecode;
+    out.dxil_bytecode = std::move(dxc.bytecode);
+    out.bounded_resource_tables = parsed.root_abi.has_fssm_abi && DxilLimitsResourcesToRootTables(out.dxil_bytecode);
     out.success = true;
     out.diagnostic = parsed.diagnostic + " -> " + dxc.target_profile +
                      (dxc.signed_dxil ? " (signiert)" : " (unsigniert)");

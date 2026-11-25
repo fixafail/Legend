@@ -26,6 +26,19 @@ struct ScarlettRootConstantRange {
     std::uint32_t num_dwords = 0;
 };
 
+struct PipelineRootBinding {
+    std::uint32_t index;
+    ScarlettRootDescKind kind;
+    std::uint32_t shader_register;
+    std::uint32_t space;
+};
+
+struct PipelineRootLayout {
+    std::vector<PipelineRootBinding> direct;
+    std::uint64_t fingerprint = 0;
+    void Add(PipelineRootBinding binding);
+};
+
 struct ScarlettRootDescriptor {
     ScarlettRootDescKind kind = ScarlettRootDescKind::RootSrv;
     std::uint32_t shader_register = 0;
@@ -73,6 +86,9 @@ struct ScarlettRootAbi {
     std::uint32_t spi_ps_input_ena = 0;   // PS StageHeader +0x194: SPI_PS_INPUT_ENA
     std::uint32_t spi_ps_input_addr = 0;  // PS StageHeader +0x198: SPI_PS_INPUT_ADDR (Baryzentrik & POS_X..W VGPRs)
     std::vector<std::uint8_t> ps_attr_to_isg_reg; // PS StageHeader +0x88: attr0..31 -> ISG1 register_index
+    bool has_ps_attribute_table = false; // Includes a validated table with zero physical attributes.
+    std::vector<std::uint8_t> export_to_osg_reg;  // VS/MS PARAM slot -> logical output row
+    std::uint32_t packed_varying_reg_mask = 0;   // physical 4 x (two FP16 values) in a signature row
     std::string debug_entry_name;
 
     std::vector<ScarlettRootConstantRange> root_constants;
@@ -95,7 +111,8 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                      std::size_t fssm_size,
                      const std::vector<PsvResourceBinding>& psv_resources,
                      ScarlettRootAbi& out_abi,
-                     std::vector<std::uint32_t>& out_isa_words) noexcept;
+                     std::vector<std::uint32_t>& out_isa_words,
+                     std::uint32_t user_sgpr_base = 0) noexcept;
 
 bool ParseFspxSection7Abi(const std::uint8_t* sec7_bytes,
                           std::size_t sec7_size,

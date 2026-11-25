@@ -3,6 +3,7 @@
 #include "shader/scarlett_root_abi.h"
 #include "shims/d3d12_xs/d3d12_untile_compute.h"
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
+#include "shims/d3d12_xs/linear_texture_input.h"
 #include <array>
 
 #include <d3d12.h>
@@ -11,7 +12,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <list>
+#include <map>
+#include <memory>
+#include <string>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -31,7 +38,9 @@ struct PlacedTextureRegistration {
     ID3D12Resource* native_res = nullptr;
     D3D12_RESOURCE_FLAGS guest_orig_flags = D3D12_RESOURCE_FLAG_NONE;
     std::uint32_t guest_swizzle_mode = 0u;
+    std::shared_ptr<LinearTextureSource> linear_input;
 };
+std::shared_ptr<LinearTextureSource> LookupLinearTextureInput(ID3D12Resource* resource);
 
 void RegisterPlacedTextureVa(const PlacedTextureRegistration& reg,
                              ResourceDataOrigin initial_origin) noexcept;
@@ -52,9 +61,23 @@ struct UmaTextureCacheStats {
     std::uint64_t vram_bytes_allocated = 0;
 };
 
+// Native CPU descriptor ranges reachable during one command-list recording.
+struct TextureDescriptorUses {
+    struct Range { std::uint64_t begin, end; };
+    std::vector<Range> ranges;
+    bool unrestricted = false;
+    bool may_sample = false;
+    std::uint64_t largest_slots = 0; // Only collected for opt-in slow-submission diagnostics.
+    std::shared_ptr<const std::string> largest_origin;
+    void Include(std::uint64_t begin, std::uint64_t end);
+    void Include(const TextureDescriptorUses& other);
+    void MergeRanges();
+    void Clear() { ranges.clear(); unrestricted = false; may_sample = false; largest_slots = 0; largest_origin.reset(); }
+};
+
 class UmaTextureCache {
 public:
-    UmaTextureCache() = default;
+    explicit UmaTextureCache(bool typed_color_casts) noexcept;
     ~UmaTextureCache();
 
     UmaTextureCache(const UmaTextureCache&) = delete;
@@ -74,14 +97,21 @@ public:
     // Prueft gecachte UMA-Texturen bei erhoehter XMem-Epoche auf nachgestreamte SFS-Mips
     // und aktualisiert gebundene SRV-Deskriptoren inkrementell.
     void RefreshDirtyBoundDescriptors(ID3D12Device* native_dev,
-                                      D3D12Gfx10Detiler* detiler) noexcept;
+                                      D3D12Gfx10Detiler* detiler,
+                                      TextureDescriptorUses& uses) noexcept;
 
-    void OnPlacedHeapUnregistered(const void* heap_owner) noexcept;
+    void BindLinearDescriptor(UINT64 handle, ID3D12Resource* resource);
+    void CollectLinearDescriptors(TextureDescriptorUses& uses, LinearTextureUses& out);
+    void OnPlacedHeapUnregistered(const void* heap_owner, std::uint64_t begin, std::uint64_t end) noexcept;
     bool ForgetDescriptor(std::uint64_t handle, ID3D12Device* write_null = nullptr) noexcept;
 
     UmaTextureCacheStats GetStats() const noexcept;
 
 private:
+    const bool typed_color_casts_;
+    std::mutex linear_binding_mutex_;
+    std::map<UINT64, LinearTextureRead> linear_bindings_;
+    std::atomic<bool> has_linear_bindings_{};
     struct UmaTextureKey {
         std::uint64_t image_base_va = 0ULL;
         std::uint32_t width0 = 1u;
@@ -111,22 +141,35 @@ private:
         UmaTextureKey key{};
         Gfx10SurfaceLayout layout{};
         ID3D12Resource* native_tex = nullptr;
+        bool needs_activation = false;
         std::uint16_t valid_mip_mask = 0u;
         std::uint8_t first_valid_mip = 0u;
         std::uint64_t mip_synced_epoch[16]{};
-        std::uint64_t mip_spot_hashes[16]{};
+        struct Sample {
+            std::array<std::uint8_t, 160> bytes;
+            bool readable = false;
+        };
+        // All packed tail mips of one slice share the same source block.
+        std::vector<Sample> samples;
         std::array<std::uint64_t, 64> resident_pages{};
         std::uint64_t last_validated_epoch = 0;
+        std::uint64_t last_range_epoch = 0;
+        bool whole_range_readable = false;
+        bool uploads_complete = false;
+        std::uint64_t last_submission_check = 0;
         bool xmem_tracked = false;
-        std::uint64_t last_used_frame = 0ULL;
+        std::uint64_t last_unbound_frame = 0;
+        std::optional<std::list<UmaTextureEntry*>::iterator> unbound_position;
         std::uint64_t vram_bytes = 0ULL;
+        std::uint64_t removable_top_mip_bytes = 0;
         std::vector<BoundSlot> bound_slots;
     };
 
     bool SyncEntryMipsLocked(ID3D12Device* native_dev,
                              D3D12Gfx10Detiler* detiler,
                              UmaTextureEntry& entry,
-                             bool* out_residency_changed) noexcept;
+                             bool* out_residency_changed,
+                             std::uint64_t submission_epoch = 0) noexcept;
 
     void WriteClampedSrvLocked(ID3D12Device* native_dev,
                                const UmaTextureEntry& entry,
@@ -134,17 +177,28 @@ private:
                                std::uint64_t native_cpu_handle) noexcept;
 
     void EvictOverBudgetLocked() noexcept;
+    Microsoft::WRL::ComPtr<ID3D12Resource> PlaceSmallTextureLocked(ID3D12Device* device,
+        D3D12_RESOURCE_DESC desc, const Gfx10SurfaceLayout& layout, UINT64& allocation_size) noexcept;
+    void TouchUnboundLocked(UmaTextureEntry& entry);
     void RememberBindingLocked(UmaTextureEntry& entry, const BoundSlot& slot);
 
     mutable std::mutex mutex_;
+    // Descriptor misses on other recording threads need no access to texture contents.
+    mutable std::shared_mutex binding_mutex_;
     std::unordered_map<UmaTextureKey, UmaTextureEntry, UmaTextureKeyHash> entries_;
-    std::unordered_map<std::uint64_t, UmaTextureKey> bound_images_;
+    // entries_ owns the nodes. Rehashing preserves their addresses.
+    std::map<std::uint64_t, UmaTextureEntry*> bound_images_;
+    std::list<UmaTextureEntry*> unbound_textures_;
     std::atomic<bool> has_bound_images_{false};
-    std::uint64_t last_refresh_epoch_ = 0;
-    bool all_bindings_tracked_ = true;
+    std::uint64_t submission_check_ = 0;
+    std::uint64_t next_snapshot_ = 0;
     std::vector<std::pair<ID3D12Resource*, std::uint64_t>> retired_textures_;
+    Microsoft::WRL::ComPtr<ID3D12Heap> small_heap_;
+    std::uint64_t small_heap_offset_ = 0;
+    std::uint64_t small_textures_ = 0, small_heaps_ = 0;
+    std::uint64_t large_texture_bytes_ = 0, removable_top_mip_bytes_ = 0;
     std::uint64_t current_frame_ = 1ULL;
-    std::uint64_t total_vram_bytes_ = 0ULL;
+    std::atomic<std::uint64_t> total_vram_bytes_{0};
     std::uint64_t budget_bytes_ = 6ULL * 1024ULL * 1024ULL * 1024ULL; // 6 GiB Standardbudget
 
     std::atomic<std::uint64_t> stat_cached_{0};

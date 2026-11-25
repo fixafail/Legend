@@ -1,14 +1,18 @@
 #include "shader_graphics_golden_tests.h"
 
 #include "shader/dxbc_container.h"
+#include "shader/dxc_compiler.h"
+#include "common/telemetry.h"
 #include "shader/rdna2_decoder.h"
 #include "shader/shader_recompiler.h"
+#include "shims/d3d12_xs/d3d12_pipeline_stages.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
 #include <windows.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -131,6 +135,8 @@ struct FssmBuildSpec {
     std::vector<SignatureElement> outputs;
     std::vector<PsvResourceBinding> resources;
     std::vector<std::uint8_t> ps_attr_to_isg_reg;
+    std::vector<std::uint8_t> export_to_osg_reg;
+    std::uint32_t packed_rows = 0;
     std::uint32_t spi_ps_input_addr = 0x0302u;
     std::vector<ScarlettTableBinding> table_bindings;
     std::vector<std::uint32_t> isa_words;
@@ -162,7 +168,7 @@ std::vector<std::uint8_t> BuildScarlettFssmDxbc(const FssmBuildSpec& spec) {
     std::memcpy(fssm.data(), "FSSM", 4u);
     put_u32(fssm, 0x04u, 0x101u);
     put_u32(fssm, 0x08u, static_cast<std::uint32_t>(fssm_total));
-    const std::size_t stage_slot = (spec.stage == ShaderStage::Pixel) ? 5u : 0u;
+    const std::size_t stage_slot = spec.stage == ShaderStage::Pixel ? 5u : spec.stage == ShaderStage::Mesh ? 8u : 4u;
     for (std::size_t s = 0u; s < 12u; ++s) {
         put_u64(fssm, 0x18u + s * 8u, (s == stage_slot) ? sh : 0xDEADBEEFDEADBEEFULL);
     }
@@ -181,7 +187,19 @@ std::vector<std::uint8_t> BuildScarlettFssmDxbc(const FssmBuildSpec& spec) {
         for (std::size_t a = 0u; a < spec.ps_attr_to_isg_reg.size(); ++a) {
             const std::uint32_t entry_w0 = (0x0Fu << 16) | (static_cast<std::uint32_t>(spec.ps_attr_to_isg_reg[a]) << 8) | 0x06u;
             put_u32(fssm, sh + 0x88u + a * 8u, entry_w0);
-            put_u32(fssm, sh + 0x8Cu + a * 8u, 0x02000000u | (static_cast<std::uint32_t>(spec.ps_attr_to_isg_reg[a]) << 16));
+            const auto row = spec.ps_attr_to_isg_reg[a];
+            const bool packed = (spec.packed_rows & (1u << row)) != 0;
+            put_u32(fssm, sh + 0x8Cu + a * 8u, (packed ? 0x1A000000u : 0x02000000u) | (static_cast<std::uint32_t>(row) << 16));
+        }
+    } else {
+        put_u32(fssm, sh + 0x1ECu, static_cast<std::uint32_t>(spec.export_to_osg_reg.size()));
+        for (std::size_t i = 0; i < spec.export_to_osg_reg.size(); ++i) {
+            auto* record = fssm.data() + sh + 0x12Cu + 6u * i;
+            const auto row = spec.export_to_osg_reg[i];
+            record[0] = 6;
+            record[1] = row;
+            record[2] = static_cast<BYTE>(i);
+            if (spec.packed_rows & (1u << row)) { record[3] = row; record[5] = 3; }
         }
     }
 
@@ -254,7 +272,14 @@ std::vector<std::uint8_t> BuildScarlettFssmDxbc(const FssmBuildSpec& spec) {
         const std::uint32_t info_sz = 0x34u;
         body.resize(4u + info_sz, 0u);
         put_u32(body, 0u, info_sz);
-        body[4u + 24u] = static_cast<std::uint8_t>(spec.stage);
+        body[4u + 24u] = spec.stage == ShaderStage::Mesh ? 13u : static_cast<std::uint8_t>(spec.stage);
+        if (spec.stage == ShaderStage::Mesh) {
+            put_u32(body, 4u + 12u, (1u << 16) | 3u);
+            body[4u + 27u] = 2u;  // triangles
+            put_u32(body, 4u + 36u, 64u);
+            put_u32(body, 4u + 40u, 1u);
+            put_u32(body, 4u + 44u, 1u);
+        }
         body[4u + 0x1Cu] = static_cast<std::uint8_t>(spec.inputs.size());
         body[4u + 0x1Du] = static_cast<std::uint8_t>(spec.outputs.size());
 
@@ -372,9 +397,65 @@ std::uint8_t QuantizeUnorm8ThroughFp16Rtz(float v) noexcept {
     return static_cast<std::uint8_t>(std::lround(f16_as_f32 * 255.0f));
 }
 
+bool TestInactivePixelInputPacking() {
+    // A short, unused flat input shares a row with COLOR0, displacing the live
+    // SV_Position when an upstream shader exports four components for TEXCOORD5.
+    FssmBuildSpec ps;
+    ps.inputs = {{"COLOR", 0, 0, 1, 0, 1, 0, 1}, {"TEXCOORD", 5, 0, 6, 1, 7, 0, 1},
+                 {"SV_Position", 0, 1, 3, 2, 15, 3}};
+    ps.outputs = {{"SV_Target", 0, 64, 3, 0}};
+    ps.spi_ps_input_addr = 0x0300;
+    ps.isa_words = {EncExp0(0, 15, false, true), EncExp1(0, 1, 0, 1), EncSopp(1, 0)};
+    const auto guest = BuildScarlettFssmDxbc(ps);
+    ShaderRecompiler compiler;
+    compiler.Initialize({}, 6);
+    xsx::d3d::PipelineStages stages;
+    const auto source = stages.Intern(compiler, guest.data(), guest.size(), ShaderStage::Pixel, {});
+    const auto base = stages.Compile(compiler, *source);
+    if (!base) return false;
+
+    const auto upstream = [](const char* width) {
+        const std::string source = std::string("struct Out { nointerpolation uint tag:COLOR0; nointerpolation float") +
+            width + " unused:TEXCOORD5; float4 pos:SV_Position; }; Out main(uint id:SV_VertexID) {"
+            " Out v; v.tag=id; v.unused=id; v.pos=float4(id,0,0,1); return v; }";
+        return CompileHlslToSignedDxil(source, "main", ShaderStage::Vertex);
+    };
+    const auto wide = upstream("4"), narrow = upstream("3");
+    if (!wide.success || !narrow.success) return false;
+    const auto link = [&](const auto& producer) {
+        return stages.LinkPixelInputs(compiler, *source, base->dxil_bytecode, producer.bytecode, ShaderStage::Vertex);
+    };
+    const auto fixed = link(wide);
+    if (!fixed || fixed->cache_key_hex == base->cache_key_hex || link(narrow) || link(wide) != fixed) return false;
+    const auto signature = [](const auto& code) {
+        ParsedShaderContainer parsed;
+        ParseShaderContainer(code.data(), code.size(), ShaderStage::Pixel, parsed);
+        return parsed.inputs;
+    };
+    const auto before = signature(base->dxil_bytecode), after = signature(fixed->dxil_bytecode);
+    const auto position = [](const auto& inputs) {
+        return std::find_if(inputs.begin(), inputs.end(), [](const auto& el) { return el.semantic_name == "SV_Position"; });
+    };
+    const auto old_pos = position(before), new_pos = position(after);
+    if (old_pos == before.end() || new_pos == after.end() || !old_pos->rw_mask || new_pos->rw_mask != old_pos->rw_mask ||
+        old_pos->register_index != 1 || new_pos->register_index != 2) return false;
+
+    const std::uint32_t live[]{2}, inactive[]{1};
+    if (compiler.Recompile(guest.data(), guest.size(), ShaderStage::Pixel, nullptr, {}, live).success ||
+        compiler.Recompile(guest.data(), guest.size(), ShaderStage::Pixel, nullptr, inactive, inactive).success) return false;
+    ps.ps_attr_to_isg_reg = {1};
+    const auto wired = BuildScarlettFssmDxbc(ps);
+    return !compiler.Recompile(wired.data(), wired.size(), ShaderStage::Pixel, nullptr, {}, inactive).success;
+}
+
 } // namespace
 
 bool TestPkt18GraphicsIoAndGoldenImage() {
+    if (!TestInactivePixelInputPacking()) {
+        std::fprintf(stderr, "[FAIL] Inactive pixel input packing or projection cache isolation\n");
+        return false;
+    }
+    std::printf("[PASS] Inactive pixel input packing, live input preservation and producer-specific cache\n");
     // 1. D3D12-Xbox-Device + Queue + CommandList erzeugen
     xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
     params.version = 0x20004u;
@@ -643,6 +724,115 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
         return false;
     }
 
+    // One guest mesh group publishes three vertices and a single indexed triangle.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 mesh_features{};
+    const bool mesh_supported = SUCCEEDED(nat_dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7,
+        &mesh_features, sizeof(mesh_features))) && mesh_features.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
+    void* half_pso = nullptr;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 opts3{};
+    if (SUCCEEDED(nat_dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &opts3, sizeof(opts3))) &&
+        opts3.BarycentricsSupported) {
+        FssmBuildSpec vs{};
+        vs.stage = ShaderStage::Vertex;
+        vs.inputs = vs_spec.inputs;
+        vs.outputs = {{"SV_Position", 0, 1, 3, 0}, {"COLOR", 5, 0, 3, 1}, {"TEXCOORD", 3, 0, 6, 2},
+                      {"TEXCOORD", 21, 0, 6, 3}, {"TEXCOORD", 29, 0, 6, 6, 7, 7}};
+        vs.export_to_osg_reg = {2, 3};
+        vs.packed_rows = (1u << 2) | (1u << 3);
+        vs.isa_words = {EncSop1(0x21, 4, 4), EncExp0(12, 15, false, false), EncExp1(4, 5, 6, 7),
+                        EncExp0(32, 15, false, false), EncExp1(8, 9, 10, 11),
+                        EncExp0(33, 15, false, true), EncExp1(8, 9, 10, 11), EncSopp(1, 0)};
+        FssmBuildSpec ps{};
+        ps.stage = ShaderStage::Pixel;
+        ps.spi_ps_input_addr = 2;
+        ps.inputs = {vs.outputs[0], vs.outputs[1], {"TEXCOORD", 3, 0, 6, 4},
+                     {"TEXCOORD", 21, 0, 6, 5, 7, 7}, {"TEXCOORD", 13, 0, 3, 9, 15, 0}};
+        ps.outputs = {{"SV_Target", 0, 64, 3, 0}};
+        ps.ps_attr_to_isg_reg = {4};
+        ps.packed_rows = 1u << 4;
+        ps.isa_words = {
+            EncVop1(1, 9, 255), 0x38000000u,          // high half = 0.5 as explicit P1LV addend
+            0xD7420006u, 0x00020000u,                // P1LL: v6 = P0.low + I * P10.low
+            0xD7430007u, 0x04260100u,                // P1LV: v7 = v9.high + I * P10.high
+            0xD75A000Au, 0x041A0200u,                // P2: v10.lo = v6 + J * P20.low
+            0xD75A400Au, 0x041E0300u,                // P2: v10.hi = v7 + J * P20.high, preserve low
+            EncVop2(22, 11, 10, 144),               // shift v10 right by 16
+            EncVop1(11, 10, 266), EncVop1(11, 11, 267), EncVop1(1, 12, 242),
+            EncExp0(0, 15, false, true), EncExp1(10, 11, 6, 12), EncSopp(1, 0)
+        };
+        auto half_vs = BuildScarlettFssmDxbc(vs), half_ps = BuildScarlettFssmDxbc(ps);
+        ParsedShaderContainer producer, consumer;
+        if (!ParseShaderContainer(half_vs.data(), half_vs.size(), vs.stage, producer) ||
+            !ParseShaderContainer(half_ps.data(), half_ps.size(), ps.stage, consumer) ||
+            producer.outputs.size() != 4 || consumer.inputs.size() != 4 ||
+            producer.outputs.back().semantic_index != 21 || producer.outputs.back().NativeMask() != 15) {
+            std::fprintf(stderr, "[FAIL] Logical FP16 rows survived outside the physical shader interface\n");
+            return false;
+        }
+        auto half_stream = stream;
+        half_stream.vs.inner = {half_vs.data(), half_vs.size()};
+        half_stream.ps.inner = {half_ps.data(), half_ps.size()};
+        half_stream.ds.inner.DepthEnable = FALSE;
+        half_stream.dsv.inner = DXGI_FORMAT_UNKNOWN;
+        D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof(half_stream), &half_stream};
+        if (FAILED(VtblCall<CreateStreamPsoFn>(dev_raw, 0x2B0)(
+                dev_raw, &desc, xsx::d3d::kIidID3D12PipelineState, &half_pso)) || !half_pso) return false;
+    }
+    void* mesh_pso = nullptr;
+    if (mesh_supported) {
+        FssmBuildSpec ms{};
+        ms.stage = ShaderStage::Mesh;
+        ms.outputs = {{"SV_Position", 0u, 1u, 3u, 0u}, {"COLOR", 0u, 0u, 3u, 1u}};
+        ms.isa_words = {
+            EncSop1(3u,124u,255u), 0x1003u, EncSopp(16u,9), // m0 = 1 primitive, 3 vertices
+            EncVop2(27u,1u,5u,129u), EncVop2(22u,2u,5u,129u), EncVop2(27u,2u,2u,129u),
+            EncVop1(6u,1u,257u), EncVop1(6u,2u,258u), // x,y from the group thread index
+            EncVop2(3u,1u,1u,241u), EncVop2(3u,2u,2u,241u),
+            EncVop1(1u,3u,128u), EncVop1(1u,4u,242u), // z=0, w=1
+            EncVop1(1u,6u,255u), 0x00200400u, // packed indices (0,1,2)
+            EncVop1(1u,7u,240u), EncVop1(1u,8u,255u), 0x3e800000u,
+            EncExp0(20u,1u,false,false), EncExp1(6u,0u,0u,0u),
+            EncExp0(12u,15u,false,false), EncExp1(1u,2u,3u,4u),
+            EncExp0(32u,15u,false,true), EncExp1(7u,8u,4u,4u), EncSopp(1u,0)
+        };
+        const auto ms_dxbc = BuildScarlettFssmDxbc(ms);
+        ShaderRecompiler mesh_recompiler;
+        mesh_recompiler.Initialize({}, 6u);
+        mesh_recompiler.SetStrictValidation(true);
+        const auto translated = mesh_recompiler.Recompile(ms_dxbc.data(), ms_dxbc.size(), ShaderStage::Mesh);
+        if (!translated.success || translated.dropped_inst_count != 0u) {
+            std::fprintf(stderr, "[FAIL] Mesh golden translation: %s\n", translated.diagnostic.c_str());
+            return false;
+        }
+        const auto mesh_ps = CompileHlslToSignedDxil("float4 main(float4 c:COLOR0):SV_Target{return c;}",
+                                                     "main", ShaderStage::Pixel);
+        const auto host_ps = mesh_recompiler.Recompile(mesh_ps.bytecode.data(), mesh_ps.bytecode.size(), ShaderStage::Pixel);
+        if (!host_ps.passthrough_native || host_ps.dxil_bytecode != mesh_ps.bytecode) {
+            std::fprintf(stderr, "[FAIL] Native pixel shader changed during mesh pipeline translation\n");
+            return false;
+        }
+        struct {
+            StreamSubobject<ID3D12RootSignature*, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> root;
+            StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS> ms;
+            StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS> ps;
+            StreamSubobject<D3D12_RASTERIZER_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER> raster;
+            StreamSubobject<D3D12_RT_FORMAT_ARRAY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS> targets;
+        } mesh_stream{};
+        mesh_stream.root.inner = rs;
+        mesh_stream.ms.inner = {ms_dxbc.data(), ms_dxbc.size()};
+        mesh_stream.ps.inner = {mesh_ps.bytecode.data(), mesh_ps.bytecode.size()};
+        mesh_stream.raster.inner.FillMode = D3D12_FILL_MODE_SOLID;
+        mesh_stream.raster.inner.CullMode = D3D12_CULL_MODE_NONE;
+        mesh_stream.raster.inner.DepthClipEnable = TRUE;
+        mesh_stream.targets.inner = stream.rtvs.inner;
+        D3D12_PIPELINE_STATE_STREAM_DESC ms_desc{sizeof(mesh_stream), &mesh_stream};
+        if (!mesh_ps.success || FAILED(VtblCall<CreateStreamPsoFn>(dev_raw, 0x2B0)(
+                dev_raw, &ms_desc, xsx::d3d::kIidID3D12PipelineState, &mesh_pso)) || !mesh_pso) {
+            std::fprintf(stderr, "[FAIL] Mesh golden pipeline creation\n");
+            return false;
+        }
+    }
+
     // 5. Ressourcen anlegen: 64x64x7 Multi-Mip-Textur, VertexBuffer, 64x64 RT, 64x64 Depth, Readback-Puffer
     D3D12_HEAP_PROPERTIES hp_def{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_HEAP_PROPERTIES hp_up{D3D12_HEAP_TYPE_UPLOAD};
@@ -715,6 +905,12 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
         {{-1.0f, -3.0f, 0.5f, 1.0f}, {0.0f, 8.0f, 0.0f, 1.25f}, 0.875f},
     };
     std::memcpy(up_ptr + vb_off, verts, sizeof(verts));
+    const Vertex half_vertices[] = {
+        {{-1, 1, 0, 1}, {std::bit_cast<float>(0x3A003000u)}},
+        {{ 6, 2, 0, 2}, {std::bit_cast<float>(0x34003B00u)}},
+        {{-4,-12,0, 4}, {std::bit_cast<float>(0x3C003600u)}}
+    };
+    std::memcpy(up_ptr + vb_off + sizeof(verts), half_vertices, sizeof(half_vertices));
     up_buf->Unmap(0, nullptr);
 
     using CreateCommFn = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
@@ -752,7 +948,9 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
     VtblCall<CreateCommFn>(dev_raw, 0xD8)(dev_raw, &hp_def, D3D12_HEAP_FLAG_NONE, &ds_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, &ds_clear, xsx::d3d::kIidID3D12Resource, &ds_tex);
 
     D3D12_RESOURCE_DESC rb_desc = buf_desc;
-    rb_desc.Width = 64ULL * 256ULL * 2ULL;
+    constexpr UINT64 mesh_readback_offset = 64ULL * 256ULL * 2ULL;
+    const UINT64 half_readback_offset = mesh_readback_offset + (mesh_supported ? 64ULL * 256ULL : 0ULL);
+    rb_desc.Width = half_readback_offset + (half_pso ? 64ULL * 256ULL : 0ULL);
     ID3D12Resource* rb_buf = nullptr;
     nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb_buf));
 
@@ -854,6 +1052,45 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
     D3D12_TEXTURE_COPY_LOCATION ds_src{static_cast<ID3D12Resource*>(ds_tex), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     VtblCall<CopyTexFn>(cl_raw, 0x80)(cl_raw, &rb_ds_dst, 0u, 0u, 0u, &ds_src, nullptr);
 
+    if (half_pso) {
+        auto to_render = post_bars[0];
+        std::swap(to_render.Transition.StateBefore, to_render.Transition.StateAfter);
+        VtblCall<BarrierFn>(cl_raw, 0xD0)(cl_raw, 1, &to_render);
+        VtblCall<ClearRtvFn>(cl_raw, 0x1A0)(cl_raw, rtv_h, rt_clear.Color, 0, nullptr);
+        VtblCall<SetRtFn>(cl_raw, 0x190)(cl_raw, 1, &rtv_h, TRUE, nullptr);
+        using SetPipelineFn = void(WINAPI*)(void*, void*);
+        VtblCall<SetPipelineFn>(cl_raw, 0xC8)(cl_raw, half_pso);
+        auto vb = vbv;
+        vb.BufferLocation += sizeof(verts);
+        VtblCall<SetVbFn>(cl_raw, 0x180)(cl_raw, 0, 1, &vb);
+        VtblCall<DrawFn>(cl_raw, 0x60)(cl_raw, 3, 1, 0, 0);
+        VtblCall<BarrierFn>(cl_raw, 0xD0)(cl_raw, 1, &post_bars[0]);
+        auto dst = rb_rt_dst;
+        dst.PlacedFootprint.Offset = half_readback_offset;
+        VtblCall<CopyTexFn>(cl_raw, 0x80)(cl_raw, &dst, 0, 0, 0, &rt_src, nullptr);
+    }
+
+    if (mesh_pso) {
+        auto to_render = post_bars[0];
+        std::swap(to_render.Transition.StateBefore, to_render.Transition.StateAfter);
+        VtblCall<BarrierFn>(cl_raw, 0xD0)(cl_raw, 1u, &to_render);
+        VtblCall<ClearRtvFn>(cl_raw, 0x1A0)(cl_raw, rtv_h, rt_clear.Color, 0u, nullptr);
+        VtblCall<SetRtFn>(cl_raw, 0x190)(cl_raw, 1u, &rtv_h, TRUE, nullptr);
+        using SetPipelineFn = void(WINAPI*)(void*, void*);
+        using DispatchMeshFn = void(WINAPI*)(void*, UINT, UINT, UINT);
+        VtblCall<SetPipelineFn>(cl_raw, 0xC8)(cl_raw, mesh_pso);
+        const auto mesh_before = xsx::GlobalTelemetry().mesh_dispatches_executed.load();
+        VtblCall<DispatchMeshFn>(cl_raw, 0x2F8)(cl_raw, 1u, 1u, 1u);
+        if (xsx::GlobalTelemetry().mesh_dispatches_executed.load() != mesh_before + 1) {
+            std::fprintf(stderr, "[FAIL] Mesh golden dispatch did not reach the native command list\n");
+            return false;
+        }
+        VtblCall<BarrierFn>(cl_raw, 0xD0)(cl_raw, 1u, &post_bars[0]);
+        auto mesh_dst = rb_rt_dst;
+        mesh_dst.PlacedFootprint.Offset = mesh_readback_offset;
+        VtblCall<CopyTexFn>(cl_raw, 0x80)(cl_raw, &mesh_dst, 0u, 0u, 0u, &rt_src, nullptr);
+    }
+
     VtblCall<CloseFn>(cl_raw, 0x48)(cl_raw);
     void* lists[1] = {cl_raw};
     VtblCall<ExecFn>(q_raw, 0x50)(q_raw, 1u, lists);
@@ -933,6 +1170,55 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
                 ++bad_depth_px;
             }
         }
+    }
+    if (mesh_pso) {
+        std::uint32_t covered = 0;
+        std::uint32_t mismatches = 0;
+        for (UINT y = 0; y < 64; ++y) {
+            for (UINT x = 0; x < 64; ++x) {
+                const auto* p = rb_bytes + mesh_readback_offset + y * 256u + x * 4u;
+                // Linear interpolation of 0.5 lands on the R8 rounding boundary.
+                const bool colored = (p[0] == 127u || p[0] == 128u) && p[1] == 64u && p[2] == 255u && p[3] == 255u;
+                const bool clear = p[0] == 32u && p[1] == 64u && p[2] == 96u && p[3] == 255u;
+                covered += colored;
+                const bool in_box = x >= 16u && x < 48u && y >= 16u && y < 48u;
+                if (!colored && !clear) ++mismatches;
+                else if ((!in_box || x != y) && colored != (in_box && x < y)) ++mismatches;
+            }
+        }
+        if (mismatches || (covered != 496u && covered != 528u)) {
+            const auto* inner = rb_bytes + mesh_readback_offset + 36u * 256u + 20u * 4u;
+            const auto* outer = rb_bytes + mesh_readback_offset;
+            std::fprintf(stderr, "[FAIL] Mesh golden: colored=%u, mismatches=%u, inside=%u/%u/%u/%u, outside=%u/%u/%u/%u\n",
+                         covered, mismatches, inner[0], inner[1], inner[2], inner[3], outer[0], outer[1], outer[2], outer[3]);
+            bad_color_px += mismatches + 1;
+        } else {
+            std::printf("[PASS] Scarlett mesh group produced %u correctly colored pixels on a 64x64 target\n", covered);
+        }
+        VtblCall<RelFn>(mesh_pso, 0x10)(mesh_pso);
+    }
+    if (half_pso) {
+        unsigned mismatches = 0;
+        for (unsigned y = 0; y < 64; ++y) {
+            for (unsigned x = 0; x < 64; ++x) {
+                const float b = (x + 0.5f) / 128.0f, c = (y + 0.5f) / 128.0f;
+                const float weight = 1.0f - b - c + b / 2.0f + c / 4.0f;
+                const float i = b / (2.0f * weight), j = c / (4.0f * weight);
+                const float p1 = 0.125f + 0.75f * i;
+                const float expected[] = {p1 + 0.25f * j, 0.5f - 0.5f * i + 0.25f * j, p1, 1.0f};
+                const auto* pixel = rb_bytes + half_readback_offset + 256u * y + 4u * x;
+                for (unsigned ch = 0; ch < 4; ++ch)
+                    if (std::abs(static_cast<int>(pixel[ch]) - static_cast<int>(std::lround(255 * expected[ch]))) > 1) ++mismatches;
+            }
+        }
+        if (mismatches) {
+            const auto* p = rb_bytes + half_readback_offset + 256u * 32 + 4u * 32;
+            std::fprintf(stderr, "[FAIL] FP16 varying gradient: %u mismatching channels, center RGBA=%u/%u/%u/%u\n",
+                         mismatches, p[0], p[1], p[2], p[3]);
+        }
+        else std::printf("[PASS] FP16 interpolation: 4096 perspective-correct pixels, including partial P1 and both P2 halves\n");
+        bad_color_px += mismatches;
+        VtblCall<RelFn>(half_pso, 0x10)(half_pso);
     }
     rb_buf->Unmap(0, nullptr);
 

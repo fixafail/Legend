@@ -146,17 +146,15 @@ bool ExecAndWait(ID3D12Device* nat_dev, void* q_raw, void* cl_raw) {
     if (FAILED(nat_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || !fence) return false;
     static std::atomic<UINT64> seq{1};
     const UINT64 v = seq.fetch_add(1, std::memory_order_relaxed);
-    VtblCall<SigFn>(q_raw, 0x80)(q_raw, fence, v);
-    if (fence->GetCompletedValue() < v) {
+    bool completed = SUCCEEDED(VtblCall<SigFn>(q_raw, 0x80)(q_raw, fence, v));
+    if (completed && fence->GetCompletedValue() < v) {
         HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (ev) {
-            fence->SetEventOnCompletion(v, ev);
-            WaitForSingleObject(ev, 5000);
-            CloseHandle(ev);
-        }
+        completed = ev && SUCCEEDED(fence->SetEventOnCompletion(v, ev)) && WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0;
+        if (ev) CloseHandle(ev);
     }
+    completed = completed && fence->GetCompletedValue() == v && SUCCEEDED(nat_dev->GetDeviceRemovedReason());
     fence->Release();
-    return true;
+    return completed;
 }
 
 } // namespace
@@ -299,6 +297,9 @@ int main() {
     pBuild(bvh_storage, cl_raw, &build_desc, 0u, nullptr);
     XboxBatchedBvhDesc2 bdesc2{};
     bdesc2.build_desc = build_desc;
+    const D3D12_RAYTRACING_GEOMETRY_DESC* geometry_pointer = &geom;
+    bdesc2.build_desc.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS;
+    bdesc2.build_desc.Inputs.ppGeometryDescs = &geometry_pointer;
     pBatch2(bvh_storage, cl_raw, 1u, &bdesc2);
     pCopy(bvh_storage, cl_raw, kCopyVa, kBlasVa, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
     if (FAILED(pRehyd(bvh_storage, cl_raw, 1u, &build_desc, nullptr))) {

@@ -212,6 +212,31 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                 }
             }
 
+            const UINT needed_tables = static_cast<UINT>(max_table_idx + 1);
+            auto direct = std::make_shared<xsx::shader::PipelineRootLayout>();
+            for (UINT i = 0; i < n_params; ++i) {
+                const auto& p = xrs->params[i];
+                using Kind = xsx::shader::ScarlettRootDescKind;
+                Kind kind;
+                switch (p.type) {
+                    case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: kind = Kind::RootConstants; break;
+                    case D3D12_ROOT_PARAMETER_TYPE_SRV: kind = Kind::RootSrv; break;
+                    case D3D12_ROOT_PARAMETER_TYPE_UAV: kind = Kind::RootUav; break;
+                    case D3D12_ROOT_PARAMETER_TYPE_CBV: kind = Kind::RootCbv; break;
+                    default: continue;
+                }
+                direct->Add({i, kind, p.shader_register, p.register_space});
+            }
+            if (!direct->direct.empty()) xrs->compiler_layout = std::move(direct);
+            if (dword_cost + needed_tables + 2 <= D3D12_MAX_ROOT_COST) {
+                D3D12_ROOT_PARAMETER1 offsets{};
+                offsets.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                offsets.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                offsets.Descriptor = {999, kSyntheticRootTablesSpace, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+                xrs->raw_offsets_root_param = static_cast<UINT>(aug_params.size());
+                aug_params.push_back(offsets);
+                dword_cost += 2;
+            }
             if (max_table_idx >= 0 && dword_cost < 64u) {
                 const std::uint32_t needed = static_cast<std::uint32_t>(max_table_idx) + 1u;
                 const std::uint32_t avail = 64u - dword_cost;
@@ -248,6 +273,9 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                     __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&xrs->native));
                 if (SUCCEEDED(crs_hr) && xrs->native) {
                     xrs->has_directly_indexed_heaps = true;
+                    if (GetEnvironmentVariableW(L"XSX_PSO_DIAGNOSTICS_DIR", nullptr, 0))
+                        xrs->native->SetPrivateData(kSerializedValidationRoot,
+                            static_cast<UINT>(aug_blob->GetBufferSize()), aug_blob->GetBufferPointer());
                 } else {
                     static std::atomic<int> aug_crs_warn{0};
                     if (aug_crs_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -346,9 +374,13 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
     if (!xrs->native) {
         xrs->table_base_root_param_idx = 0xFFFFFFFFu;
         xrs->table_base_num_dwords = 0u;
+        xrs->raw_offsets_root_param = UINT_MAX;
         hr = native_dev->CreateRootSignature(node_mask, blob, blob_size,
                                              __uuidof(ID3D12RootSignature),
                                              reinterpret_cast<void**>(&xrs->native));
+        if (SUCCEEDED(hr) && xrs->native && blob_size <= UINT_MAX &&
+            GetEnvironmentVariableW(L"XSX_PSO_DIAGNOSTICS_DIR", nullptr, 0))
+            xrs->native->SetPrivateData(kSerializedValidationRoot, static_cast<UINT>(blob_size), blob);
     }
 
     if (FAILED(hr) || !xrs->native) {

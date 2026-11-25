@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(xsx_emulator LANGUAGES CXX RC)
+project(xsx_emulator LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,10 +19,13 @@ add_library(xsx_core SHARED
     src/common/telemetry.cpp
     src/common/pe_inspect.cpp
     src/common/audio_engine.cpp
+    src/common/audio_endpoint.cpp
+    src/common/spatial_audio_stream.cpp
     src/common/vfs_sandbox.cpp
 )
 target_include_directories(xsx_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(xsx_core PRIVATE XSX_CORE_EXPORTS)
+target_link_libraries(xsx_core PRIVATE ole32)
 
 set(XSX_WINSDK_INCLUDE_DXC "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um")
 if(NOT EXISTS "${XSX_WINSDK_INCLUDE_DXC}/dxcapi.h")
@@ -51,6 +54,9 @@ set(XSX_COMPILER_FINGERPRINT_INPUTS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/wave64_classifier.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/hlsl_emitter.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/hlsl_emitter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/hlsl_alu_helpers.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/dxc_compiler.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/shader_recompiler.cpp"
 )
 add_custom_command(
     OUTPUT "${XSX_COMPILER_FINGERPRINT_HDR}"
@@ -62,6 +68,23 @@ add_custom_command(
 )
 add_custom_target(xsx_compiler_fingerprint_gen DEPENDS "${XSX_COMPILER_FINGERPRINT_HDR}")
 
+include(FetchContent)
+set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "Use the static decoder" FORCE)
+set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "Omit the standalone gzip program" FORCE)
+set(LIBDEFLATE_GZIP_SUPPORT OFF CACHE BOOL "Only zlib streams are used" FORCE)
+set(LIBDEFLATE_COMPRESSION_SUPPORT OFF CACHE BOOL "The runtime decompresses existing assets" FORCE)
+FetchContent_Declare(libdeflate
+    URL "https://codeload.github.com/ebiggers/libdeflate/tar.gz/refs/tags/v1.26"
+    URL_HASH SHA256=bba03fffc5538576213675ce6968fcff6ce2e67d82e4d5febea2d05f9f13cf85
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(libdeflate)
+
+include(cmake/BCPack.cmake)
+add_library(xsx_decompression STATIC src/shims/xcrdapi/decompression.cpp)
+target_include_directories(xsx_decompression PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(xsx_decompression PRIVATE libdeflate::libdeflate_static xsx_bcpack xsx_core)
+
 add_library(xsx_shader STATIC
     src/shader/dxbc_container.cpp
     src/shader/rdna2_decoder.cpp
@@ -71,16 +94,17 @@ add_library(xsx_shader STATIC
     src/shader/hlsl_emitter.cpp
     src/shader/rdna2_interpreter.cpp
     src/shader/dxc_compiler.cpp
+    src/shader/native_compute_optimizer.cpp
     src/shader/scarlett_root_abi.cpp
     src/shader/shader_cache.cpp
     src/shader/shader_corpus.cpp
     src/shader/shader_recompiler.cpp
-    src/shims/xcrdapi/decompression.cpp
+    src/shader/texture_access.cpp
     "${XSX_COMPILER_FINGERPRINT_HDR}"
 )
 add_dependencies(xsx_shader xsx_compiler_fingerprint_gen)
 target_include_directories(xsx_shader PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${XSX_WINSDK_INCLUDE_DXC}" "${XSX_GENERATED_DIR}")
-target_link_libraries(xsx_shader PUBLIC xsx_core)
+target_link_libraries(xsx_shader PUBLIC xsx_core PRIVATE xsx_decompression bcrypt)
 
 # DirectX 12 Agility SDK 1.614.1 (D3D12SDKVersion = 614) fuer natives SM 6.6 Bindless & Wave64 ohne Admin-Rechte (DEC-045)
 set(XSX_AGILITY_NUPKG "${CMAKE_BINARY_DIR}/_deps/agility_sdk/Microsoft.Direct3D.D3D12.1.614.1.nupkg")
@@ -112,7 +136,7 @@ add_executable(xsx_launcher
     src/loader/live_runner.cpp
     src/loader/veh_handler.cpp
 )
-target_link_libraries(xsx_launcher PRIVATE xsx_core dbghelp)
+target_link_libraries(xsx_launcher PRIVATE xsx_core dbghelp version)
 
 function(add_xsx_shim target_name output_name def_file)
     add_library(${target_name} SHARED ${ARGN} "${def_file}")
@@ -127,6 +151,7 @@ endfunction()
 add_xsx_shim(shim_xmem xmem src/shims/xmem/xmem.def
     src/shims/xmem/xmem_shim.cpp
     src/shims/xmem/xmem_manager.cpp
+    src/shims/xmem/xmem_gpu_backing.cpp
     src/shims/xmem/zen_isa_patcher.cpp
 )
 target_link_libraries(shim_xmem PRIVATE onecore)
@@ -138,28 +163,39 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_placed_heap_watch.cpp
     src/shims/d3d12_xs/d3d12_pso_allowlist.cpp
     src/shims/d3d12_xs/d3d12_pso_library.cpp
+    src/shims/d3d12_xs/d3d12_pipeline_stages.cpp
+    src/shims/d3d12_xs/d3d12_page_pool.cpp
+    src/shims/d3d12_xs/d3d12_pipe_markers.cpp
     src/shims/d3d12_xs/d3d12_input_upload.cpp
+    src/shims/d3d12_xs/d3d12_allocation_trace.cpp
     src/shims/d3d12_xs/d3d12_guest_views.cpp
+    src/shims/d3d12_xs/d3d12_descriptor_access.cpp
+    src/shims/d3d12_xs/d3d12_raw_buffer_view.cpp
+    src/shims/d3d12_xs/d3d12_texture_view.cpp
     src/shims/d3d12_xs/d3d12_rectlist_expander.cpp
     src/shims/d3d12_xs/d3d12_backbuffer_capture.cpp
+    src/shims/d3d12_xs/draw_input_capture.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
     src/shims/d3d12_xs/uma_texture_cache.cpp
+    src/shims/d3d12_xs/linear_texture_input.cpp
     src/shims/d3d12_xs/d3d12_xs_wrappers.cpp
     src/shims/d3d12_xs/d3d12_untile_compute.cpp
 )
 if(XSX_ENABLE_TRACE_OP)
+    target_sources(shim_d3d12_xs PRIVATE src/shims/d3d12_xs/d3d12_draw_probe.cpp src/shims/d3d12_xs/d3d12_gpu_backing.cpp)
     target_compile_definitions(shim_d3d12_xs PRIVATE XSX_ENABLE_TRACE_OP=1)
 endif()
-target_link_libraries(shim_d3d12_xs PRIVATE xsx_shader)
+target_link_libraries(shim_d3d12_xs PRIVATE xsx_shader shim_xmem)
 add_xsx_shim(shim_xg_xs xg_xs src/shims/xg_xs/xg_xs.def
     src/shims/xg_xs/xg_xs_shim.cpp
     src/shims/xg_xs/xg_texture_computer.cpp
+    src/shims/d3d12_xs/gfx10_surface_layout.cpp
 )
 add_xsx_shim(shim_xcrdapi XCRDAPI src/shims/xcrdapi/xcrdapi.def
     src/shims/xcrdapi/xcrdapi_shim.cpp
     src/shims/xcrdapi/dstorage_runtime.cpp
-    src/shims/xcrdapi/decompression.cpp
 )
+target_link_libraries(shim_xcrdapi PRIVATE xsx_decompression)
 add_xsx_shim(shim_gameinput GameInput src/shims/gameinput/gameinput.def
     src/shims/gameinput/gameinput_shim.cpp
 )
@@ -227,7 +263,7 @@ enable_testing()
 add_executable(xsx_xmem_test_target
     tests/xmem_unit_target.cpp
 )
-target_link_libraries(xsx_xmem_test_target PRIVATE xsx_core shim_xmem shim_xbox_bvh_builder)
+target_link_libraries(xsx_xmem_test_target PRIVATE xsx_core shim_xmem shim_xbox_bvh_builder onecore)
 add_test(NAME xsx_xmem_unit_test COMMAND xsx_xmem_test_target)
 
 add_executable(xsx_xgr_test_target
@@ -239,6 +275,7 @@ add_test(NAME xsx_xgr_unit_test COMMAND xsx_xgr_test_target)
 add_executable(xsx_xcrdapi_test_target
     tests/xcrdapi_unit_target.cpp
 )
+target_compile_definitions(xsx_xcrdapi_test_target PRIVATE XSX_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 target_link_libraries(xsx_xcrdapi_test_target PRIVATE xsx_core shim_xmem shim_xcrdapi)
 add_test(NAME xsx_xcrdapi_unit_test COMMAND xsx_xcrdapi_test_target)
 
@@ -256,6 +293,7 @@ add_executable(xsx_shader_test_target
     tests/d3d12_xs_pkt20_tests.cpp
     tests/d3d12_xs_pkt21_tests.cpp
     tests/d3d12_xs_pkt22_tests.cpp
+    src/shims/d3d12_xs/d3d12_pipeline_stages.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
     src/shims/xmem/zen_isa_patcher.cpp
 )

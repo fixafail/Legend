@@ -1,4 +1,5 @@
 #include "common/vfs_sandbox.h"
+#include "common/audio_endpoint.h"
 
 #include <atomic>
 #include <cctype>
@@ -666,6 +667,7 @@ const void* LookupVfsHook(const char* name) noexcept {
         {"movefileexw",         reinterpret_cast<const void*>(&Hook_MoveFileExW)},
         {"setfileattributesw",  reinterpret_cast<const void*>(&Hook_SetFileAttributesW)},
         {"getdiskfreespaceexw", reinterpret_cast<const void*>(&Hook_GetDiskFreeSpaceExW)},
+        {"cocreateinstance",    reinterpret_cast<const void*>(&xsx::audio::AudioCoCreateInstance)},
         {"loadlibraryw",        reinterpret_cast<const void*>(&Hook_LoadLibraryW)},
         {"loadlibrarya",        reinterpret_cast<const void*>(&Hook_LoadLibraryA)},
         {"loadlibraryexw",      reinterpret_cast<const void*>(&Hook_LoadLibraryExW)},

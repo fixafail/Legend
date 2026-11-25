@@ -1,3 +1,4 @@
+#include "shims/d3d12_xs/d3d12_ray_geometry.h"
 #include "common/logger.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
@@ -65,7 +66,7 @@ ID3D12GraphicsCommandList* UnwrapCmdList(XboxBvhBuilderImpl* impl, void* cmd_lis
     return static_cast<ID3D12GraphicsCommandList*>(cmd_list);
 }
 
-void TranslateBuildDesc(XboxBvhBuilderImpl* impl,
+bool TranslateBuildDesc(XboxBvhBuilderImpl* impl,
                         const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC& in,
                         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC& out,
                         std::vector<D3D12_RAYTRACING_GEOMETRY_DESC>& geom_storage) noexcept {
@@ -76,20 +77,9 @@ void TranslateBuildDesc(XboxBvhBuilderImpl* impl,
 
     if (in.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
         out.Inputs.InstanceDescs = TranslateVa(impl, in.Inputs.InstanceDescs);
-    } else if (in.Inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY &&
-               in.Inputs.pGeometryDescs && in.Inputs.NumDescs > 0u) {
-        geom_storage.assign(in.Inputs.pGeometryDescs, in.Inputs.pGeometryDescs + in.Inputs.NumDescs);
-        for (auto& g : geom_storage) {
-            if (g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
-                g.Triangles.Transform3x4 = TranslateVa(impl, g.Triangles.Transform3x4);
-                g.Triangles.IndexBuffer = TranslateVa(impl, g.Triangles.IndexBuffer);
-                g.Triangles.VertexBuffer.StartAddress = TranslateVa(impl, g.Triangles.VertexBuffer.StartAddress);
-            } else {
-                g.AABBs.AABBs.StartAddress = TranslateVa(impl, g.AABBs.AABBs.StartAddress);
-            }
-        }
-        out.Inputs.pGeometryDescs = geom_storage.data();
+        return !in.Inputs.NumDescs || out.Inputs.InstanceDescs;
     }
+    return xsx::d3d::TranslateBlasGeometry(out.Inputs, geom_storage, [&](auto va) { return TranslateVa(impl, va); });
 }
 
 void EmitFallbackBvhMarker(XboxBvhBuilderImpl* impl,
@@ -114,46 +104,32 @@ void ExecuteSingleBuild(XboxBvhBuilderImpl* impl,
     if (!impl || !cmd_list || !desc) return;
     impl->build_count.fetch_add(1, std::memory_order_relaxed);
 
-    // Wenn cmd_list eine XboxCommandList ist, nutzt BuildRaytracingAccelerationStructure (+0x240) auch die d3d12_xs Telemetrie.
     ID3D12GraphicsCommandList* nat_cl = UnwrapCmdList(impl, cmd_list);
     if (!nat_cl) return;
-
+    if (static_cast<void*>(nat_cl) != cmd_list) {
+        using Build = void(WINAPI*)(void*, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*, UINT,
+                                    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*);
+        auto** table = *reinterpret_cast<void***>(cmd_list);
+        reinterpret_cast<Build>(table[88])(cmd_list, desc, num_postbuild, postbuild);
+        if (impl->dxr_tier < D3D12_RAYTRACING_TIER_1_0) EmitFallbackBvhMarker(impl, nat_cl, *desc);
+        return;
+    }
     if (impl->dxr_tier >= D3D12_RAYTRACING_TIER_1_0) {
         ID3D12GraphicsCommandList4* cl4 = nullptr;
-        if (SUCCEEDED(nat_cl->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
-            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tr{};
-            std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geom_storage;
-            TranslateBuildDesc(impl, *desc, tr, geom_storage);
-
-            std::vector<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC> pb_storage;
-            if (postbuild && num_postbuild > 0u) {
-                pb_storage.assign(postbuild, postbuild + num_postbuild);
-                for (auto& pb : pb_storage) {
-                    pb.DestBuffer = TranslateVa(impl, pb.DestBuffer);
+        if (SUCCEEDED(nat_cl->QueryInterface(IID_PPV_ARGS(&cl4)))) {
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC translated{};
+            std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometry;
+            if (TranslateBuildDesc(impl, *desc, translated, geometry)) {
+                std::vector<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC> outputs;
+                if (postbuild && num_postbuild) {
+                    outputs.assign(postbuild, postbuild + num_postbuild);
+                    for (auto& output : outputs) output.DestBuffer = TranslateVa(impl, output.DestBuffer);
                 }
+                cl4->BuildRaytracingAccelerationStructure(&translated, static_cast<UINT>(outputs.size()), outputs.data());
             }
-
-            // Bei XboxCommandList auch den Wrapper-Slot +0x2C0 (Slot 88) informieren falls ungleich nat_cl
-            if (static_cast<void*>(nat_cl) != cmd_list) {
-                using ClBuildFn = void(WINAPI*)(void*, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*, UINT,
-                                                const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*);
-                auto** vtbl = *reinterpret_cast<void***>(cmd_list);
-                reinterpret_cast<ClBuildFn>(vtbl[88])(cmd_list, desc, num_postbuild, postbuild);
-                cl4->Release();
-                return;
-            }
-            cl4->BuildRaytracingAccelerationStructure(&tr, num_postbuild, pb_storage.empty() ? nullptr : pb_storage.data());
             cl4->Release();
             return;
         }
-    }
-
-    // Fallback bei WARP / Nicht-DXR-Adapter (Pipeline-konsistente UAV-Barriere + Zaehler)
-    if (static_cast<void*>(nat_cl) != cmd_list) {
-        using ClBuildFn = void(WINAPI*)(void*, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*, UINT,
-                                        const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*);
-        auto** vtbl = *reinterpret_cast<void***>(cmd_list);
-        reinterpret_cast<ClBuildFn>(vtbl[88])(cmd_list, desc, num_postbuild, postbuild);
     }
     EmitFallbackBvhMarker(impl, nat_cl, *desc);
 }

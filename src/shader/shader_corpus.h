@@ -39,6 +39,7 @@ public:
 private:
     mutable std::mutex mutex_;
     std::filesystem::path corpus_dir_;
+    std::atomic<bool> enabled_{false};
     std::unordered_set<std::string> seen_keys_;
     std::atomic<std::uint64_t> total_seen_{0};
     std::atomic<std::uint64_t> unique_harvested_{0};

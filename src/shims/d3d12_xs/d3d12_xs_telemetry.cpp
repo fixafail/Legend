@@ -1,6 +1,255 @@
 #include "shims/d3d12_xs/d3d12_xs_telemetry.h"
+#include "shims/d3d12_xs/draw_input_capture.h"
+
+#include "common/logger.h"
+#include <wrl/client.h>
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 
 namespace xsx::d3d {
+
+struct QueueFenceTrace::State {
+    struct Observation {
+        UINT id;
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        UINT64 target, started;
+        bool reported_pending = false;
+    };
+    const void* queue;
+    D3D12_COMMAND_LIST_TYPE type;
+    static inline std::atomic<UINT64> next_queue{0};
+    const UINT64 lifetime = ++next_queue;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<Observation> pending;
+    bool closing = false;
+    UINT serial = 0;
+    std::thread worker;
+
+    explicit State(ID3D12CommandQueue* q) : queue(q), type(q->GetDesc().Type), worker([this] { Sample(); }) {}
+    ~State() {
+        { std::lock_guard lock(mutex); closing = true; }
+        changed.notify_one();
+        worker.join();
+    }
+    void LogValue(const Observation& o, UINT64 done, const char* status) const {
+        char line[220]{};
+        std::snprintf(line, sizeof(line), "%s queue=%p lifetime=%llu type=%u id=%u fence=%p target=%llu native=%llu",
+                      status, queue, lifetime, static_cast<UINT>(type), o.id, o.fence.Get(), o.target, done);
+        XSX_LOG_INFO("GPU_QUEUE", line);
+    }
+    void Sample() {
+        std::unique_lock lock(mutex);
+        for (;;) {
+            changed.wait(lock, [this] { return closing || !pending.empty(); });
+            const auto now = GetTickCount64();
+            std::erase_if(pending, [&](Observation& o) {
+                const auto done = o.fence->GetCompletedValue();
+                if (done == UINT64_MAX || done >= o.target) {
+                    LogValue(o, done, done == UINT64_MAX ? "device-removed" : "target-reached");
+                    return true;
+                }
+                if (closing || (!o.reported_pending && now - o.started >= 1000)) {
+                    LogValue(o, done, closing ? "pending-at-close" : "pending");
+                    o.reported_pending = true;
+                }
+                return false;
+            });
+            if (closing) return;
+            if (!pending.empty())
+                changed.wait_for(lock, std::chrono::milliseconds(100), [this] { return closing; });
+        }
+    }
+};
+
+QueueFenceTrace::QueueFenceTrace(ID3D12CommandQueue* queue) : state_(std::make_unique<State>(queue)) {}
+QueueFenceTrace::~QueueFenceTrace() = default;
+
+void QueueFenceTrace::Observe(const char* operation, ID3D12Fence* fence, UINT64 target, HRESULT result,
+                             const std::string& lists) {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    const auto id = ++s.serial;
+    if (id > 256) {
+        if (id == 257) XSX_LOG_INFO("GPU_QUEUE", "Queue trace reached 256 fence operations on one queue");
+        return;
+    }
+    char line[220]{};
+    std::snprintf(line, sizeof(line), "%s queue=%p lifetime=%llu type=%u id=%u fence=%p target=%llu hr=0x%08lX",
+                  operation, s.queue, s.lifetime, static_cast<UINT>(s.type), id, fence, target, static_cast<unsigned long>(result));
+    XSX_LOG_INFO("GPU_QUEUE", std::string(line) + lists);
+    if (FAILED(result) || !fence) return;
+    State::Observation observation{id, fence, target, GetTickCount64()};
+    const auto done = fence->GetCompletedValue();
+    if (done == UINT64_MAX || done >= target) {
+        s.LogValue(observation, done, done == UINT64_MAX ? "device-removed" : "target-reached");
+        return;
+    }
+    s.pending.push_back(std::move(observation));
+    s.changed.notify_one();
+}
+
+void RecordDesktopPresent(std::uint64_t frame) noexcept {
+    static const std::unique_ptr<FILE, decltype(&std::fclose)> file([]() -> FILE* {
+        wchar_t path[32768]{};
+        const auto length = GetEnvironmentVariableW(L"XSX_PRESENT_TIMES", path, static_cast<DWORD>(std::size(path)));
+        FILE* out = nullptr;
+        if (!length || length >= std::size(path) || _wfopen_s(&out, path, L"wb")) return nullptr;
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        std::fprintf(out, "qpc_frequency,%lld\nframe,qpc,draws,mesh,indirect,dispatch\n", frequency.QuadPart);
+        return out;
+    }(), std::fclose);
+    if (!file) return;
+    const auto tick = xsx::QueryQpcNow();
+    const auto& t = xsx::GlobalTelemetry();
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    std::fprintf(file.get(), "%llu,%lld,%llu,%llu,%llu,%llu\n", frame, tick,
+        t.draws_executed.load(std::memory_order_relaxed), t.mesh_dispatches_executed.load(std::memory_order_relaxed),
+        t.indirect_executed.load(std::memory_order_relaxed), t.dispatches_executed.load(std::memory_order_relaxed));
+    static ULONGLONG last_flush = 0;
+    const auto now = GetTickCount64();
+    if (now - last_flush >= 1000) {
+        std::fflush(file.get());
+        last_flush = now;
+    }
+}
+
+bool DredShaderMarkersEnabled() noexcept {
+    static const bool enabled = GetEnvironmentVariableW(L"XSX_D3D12_SHADER_MARKERS", nullptr, 0) != 0;
+    return enabled;
+}
+
+namespace {
+struct SubmittedShaderMarkers {
+    ID3D12GraphicsCommandList* list;
+    std::vector<std::string> markers;
+};
+std::mutex submitted_mutex;
+std::deque<SubmittedShaderMarkers> submitted_markers;
+std::size_t marker_count = 0;
+}
+
+void RecordSubmittedShaderMarkers(ID3D12GraphicsCommandList* list, const std::vector<std::string>& markers) {
+    if (markers.empty() || markers.size() > 65536) return;
+    std::lock_guard lock(submitted_mutex);
+    submitted_markers.push_back({list, markers});
+    marker_count += markers.size();
+    while (marker_count > 65536 || submitted_markers.size() > 1024) {
+        marker_count -= submitted_markers.front().markers.size();
+        submitted_markers.pop_front();
+    }
+}
+
+// Some runtimes retain marker opcodes without their PIX strings. Match the
+// actual native list and its full marker count. A reused list can have several
+// matching recordings, so report distinct candidates rather than picking one.
+static void LogSubmittedShaderMarkers(ID3D12GraphicsCommandList* list, const D3D12_AUTO_BREADCRUMB_OP* ops,
+                                      UINT done, UINT total) {
+    if (!DredShaderMarkersEnabled() || !ops || !done || total > 65536) return;
+    const auto before = std::count(ops, ops + done, D3D12_AUTO_BREADCRUMB_OP_SETMARKER);
+    const auto count = before + std::count(ops + done, ops + total, D3D12_AUTO_BREADCRUMB_OP_SETMARKER);
+    if (!before) return;
+    std::vector<std::string> candidates;
+    std::lock_guard lock(submitted_mutex);
+    for (auto it = submitted_markers.rbegin(); it != submitted_markers.rend(); ++it) {
+        if (it->list != list || it->markers.size() != static_cast<std::size_t>(count)) continue;
+        auto end = it->markers.begin() + before;
+        auto last = std::find_if(std::make_reverse_iterator(end), it->markers.rend(),
+                                 [](const auto& marker) { return !marker.empty(); });
+        if (last != it->markers.rend() && std::find(candidates.begin(), candidates.end(), *last) == candidates.end())
+            candidates.push_back(*last);
+    }
+    XSX_LOG_ERROR("d3d12_xs.dll", "DRED submitted markers " + std::to_string(before) + "/" +
+        std::to_string(count) + " distinct shader candidates=" + std::to_string(candidates.size()));
+    for (const auto& shader : candidates) XSX_LOG_ERROR("d3d12_xs.dll", "DRED bound stages " + shader);
+}
+
+template<class Node>
+static void LogBreadcrumbs(const Node* node) {
+    unsigned completed = 0, active = 0, pending = 0;
+    for (; node; node = node->pNext) {
+        const UINT total = node->BreadcrumbCount;
+        const UINT done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
+        if (done >= total) { ++completed; continue; }
+        if (done ? ++active > 24 : ++pending > 6) continue;
+        const UINT history_start = total > 65536 ? total - 65536 : 0;
+        const UINT first = (std::max)(history_start, done > 5 ? done - 5 : 0);
+        const UINT end = done + (std::min)(6u, total - done);
+        std::string ops;
+        for (UINT i = first; node->pCommandHistory && i < end; ++i) {
+            if (i != first) ops += ',';
+            if (i == done) ops += '*';
+            ops += std::to_string(static_cast<unsigned>(node->pCommandHistory[i % 65536]));
+        }
+        const wchar_t* context = L"";
+        if constexpr (requires { node->pBreadcrumbContexts; }) {
+            UINT nearest = 0;
+            for (UINT j = 0; node->pBreadcrumbContexts && j < node->BreadcrumbContextsCount; ++j) {
+                const auto& entry = node->pBreadcrumbContexts[j];
+                if (entry.BreadcrumbIndex <= done && entry.BreadcrumbIndex >= nearest && entry.pContextString) {
+                    nearest = entry.BreadcrumbIndex;
+                    context = entry.pContextString;
+                }
+            }
+        }
+        char line[1024]{};
+        std::snprintf(line, sizeof(line), "DRED list=%p %s%.72ls queue=%s%.72ls completed=%u/%u ops@%u=[%s] context=%.240ls",
+            static_cast<void*>(node->pCommandList),
+            node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "?",
+            node->pCommandListDebugNameW ? node->pCommandListDebugNameW : L"",
+            node->pCommandQueueDebugNameA ? node->pCommandQueueDebugNameA : "?",
+            node->pCommandQueueDebugNameW ? node->pCommandQueueDebugNameW : L"",
+            done, total, first, ops.c_str(), context);
+        XSX_LOG_ERROR("d3d12_xs.dll", line);
+        if (done) LogSubmittedShaderMarkers(node->pCommandList, node->pCommandHistory, done, total);
+    }
+    XSX_LOG_ERROR("d3d12_xs.dll", "DRED command lists completed=" + std::to_string(completed) +
+        " partially executed=" + std::to_string(active) + " pending=" + std::to_string(pending));
+}
+
+void LogDredReportOnce(ID3D12Device* dev) noexcept {
+    PollDrawInputCapture();
+    static std::atomic<bool> done{false};
+    if (!dev || done.exchange(true)) return;
+    char hdr[96]{};
+    std::snprintf(hdr, sizeof(hdr), "Device removed: reason=0x%08lX",
+                  static_cast<unsigned long>(dev->GetDeviceRemovedReason()));
+    XSX_LOG_ERROR("d3d12_xs.dll", hdr);
+    ID3D12DeviceRemovedExtendedData* dred = nullptr;
+    if (FAILED(dev->QueryInterface(__uuidof(ID3D12DeviceRemovedExtendedData), reinterpret_cast<void**>(&dred))) || !dred) {
+        XSX_LOG_WARN("d3d12_xs.dll", "DRED data unavailable (set XSX_D3D12_DRED=1)");
+        return;
+    }
+    ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 bc1{};
+    if (SUCCEEDED(dred->QueryInterface(IID_PPV_ARGS(&dred1))) && SUCCEEDED(dred1->GetAutoBreadcrumbsOutput1(&bc1))) {
+        LogBreadcrumbs(bc1.pHeadAutoBreadcrumbNode);
+    } else {
+        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
+        if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bc))) LogBreadcrumbs(bc.pHeadAutoBreadcrumbNode);
+    }
+    if (dred1) dred1->Release();
+    D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
+    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf))) {
+        char line[128]{};
+        std::snprintf(line, sizeof(line), "DRED page fault VA=0x%llX existing=%p freed=%p",
+                      static_cast<unsigned long long>(pf.PageFaultVA),
+                      static_cast<const void*>(pf.pHeadExistingAllocationNode),
+                      static_cast<const void*>(pf.pHeadRecentFreedAllocationNode));
+        XSX_LOG_ERROR("d3d12_xs.dll", line);
+    }
+    dred->Release();
+}
+
 
 void ScopedPsoTelemetry::Finish(bool created_native, bool failed_d3d_or_compile) noexcept {
     if (finished_) return;
@@ -80,6 +329,7 @@ void PollDeviceRemovedTelemetry(ID3D12Device* native_dev) noexcept {
         const std::uint32_t prev = t.last_device_removed_hr.exchange(hr_u, std::memory_order_acq_rel);
         if (prev != hr_u) {
             t.device_removed_count.fetch_add(1u, std::memory_order_relaxed);
+            LogDredReportOnce(native_dev);
         }
     }
 }

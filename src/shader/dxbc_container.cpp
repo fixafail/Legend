@@ -1,5 +1,6 @@
 #include "shader/dxbc_container.h"
 #include "shims/xcrdapi/decompression.h"
+#include <d3d12shader.h>
 
 #include <algorithm>
 #include <cstring>
@@ -76,7 +77,7 @@ void ParseSignatureChunk(const std::uint8_t* chunk,
 void ParsePsv0Chunk(const std::uint8_t* chunk, std::size_t chunk_size, ParsedShaderContainer& out) noexcept {
     if (!chunk || chunk_size < 4u) return;
     const std::uint32_t info_size = ReadU32(chunk);
-    if (info_size < 0x20u || 4u + info_size > chunk_size) return;
+    if (info_size < 0x20u || info_size > chunk_size - 4u) return;
 
     const std::uint8_t* info = chunk + 4u;
     // PSVRuntimeInfo0: +0x18 (offset 24 im Info-Block): ShaderStage (u8), UsesViewID (u8), ...
@@ -91,8 +92,15 @@ void ParsePsv0Chunk(const std::uint8_t* chunk, std::size_t chunk_size, ParsedSha
             out.stage = ShaderStage::Amplification;
         }
     }
-    if (out.stage == ShaderStage::Compute && info_size >= 0x34u) {
-        // Compute NumThreadsX/Y/Z in PSVRuntimeInfo1
+    if (out.stage == ShaderStage::Mesh) {
+        out.mesh_payload_bytes = ReadU32(info + 8);
+        out.mesh_max_vertices = ReadU16(info + 12);
+        out.mesh_max_primitives = ReadU16(info + 14);
+        out.mesh_topology = info[27];
+    }
+    if ((out.stage == ShaderStage::Compute || out.stage == ShaderStage::Mesh ||
+         out.stage == ShaderStage::Amplification) && info_size >= 0x30u) {
+        // NumThreadsX/Y/Z follow the 36-byte PSVRuntimeInfo1 in PSVRuntimeInfo2.
         const std::uint32_t tx = ReadU32(info + 0x24u);
         const std::uint32_t ty = ReadU32(info + 0x28u);
         const std::uint32_t tz = ReadU32(info + 0x2Cu);
@@ -260,11 +268,31 @@ bool TryUnpackXdat(const std::uint8_t* xdat,
         if (SUCCEEDED(hr) && written > 0u) {
             out.unpacked_module.resize(written);
             if (!ParseFssmModule(out.unpacked_module.data(), out.unpacked_module.size(),
-                                 out.resources, out.root_abi, out.rdna2_words)) {
+                                 out.resources, out.root_abi, out.rdna2_words,
+                                 out.stage == ShaderStage::Mesh ? 8u : 0u)) {
                 (void)ExtractRdna2WordsFromCodeBlock(
                     out.unpacked_module.data(), out.unpacked_module.size(), out.rdna2_words);
             }
             out.is_wave32 = out.root_abi.is_wave32;
+            if (out.root_abi.packed_varying_reg_mask) {
+                auto& varyings = out.stage == ShaderStage::Pixel ? out.inputs : out.outputs;
+                const auto& physical = out.stage == ShaderStage::Pixel ? out.root_abi.ps_attr_to_isg_reg
+                                                                      : out.root_abi.export_to_osg_reg;
+                // A packed parameter carries two logical half values in each
+                // DWORD. Only rows wired to a hardware attribute or export
+                // occupy native interface space. A permutation can retain an
+                // unused logical half row in ISG1/OSG1 with a different mask.
+                if (!physical.empty()) {
+                    std::erase_if(varyings, [&physical](const SignatureElement& el) {
+                        return el.system_value == 0 && el.component_type == 6 &&
+                            std::find(physical.begin(), physical.end(), el.register_index) == physical.end();
+                    });
+                }
+                for (auto& el : varyings) {
+                    el.packed_half_varying = el.register_index < 32u && el.system_value == 0u &&
+                        (out.root_abi.packed_varying_reg_mask & (1u << el.register_index)) != 0;
+                }
+            }
             return true;
         }
     }
@@ -372,11 +400,12 @@ bool ParseShaderContainer(const void* data,
                 }
             }
 
-            if (dxil_chunk && dxil_size >= 28u) {
-                // DxilProgramHeader: +0 ProgramVersion(u32), +4 SizeInUint32, +8 "DXIL", +12 Version, +16 BitcodeSize, +20 BitcodeOffset
-                // Direkt pruefen auf natives Desktop-LLVM-Bitcode ('B','C',0xC0,0xDE) vs. Scarlett 'XDAT'
-                const std::uint32_t bc_off = ReadU32(dxil_chunk + 20u);
-                if (8u + static_cast<std::size_t>(bc_off) + 4u <= dxil_size) {
+            if (dxil_chunk && dxil_size >= 28u && HasFourCC(dxil_chunk + 8u, "DXIL")) {
+                // DxilBitcodeHeader starts at +8. The offset is relative to the magic,
+                // followed by the byte length. Scarlett places its XDAT record at +24.
+                const std::uint32_t bc_off = ReadU32(dxil_chunk + 16u);
+                const std::uint32_t bc_len = ReadU32(dxil_chunk + 20u);
+                if (bc_off >= 16u && bc_off <= dxil_size - 8u && bc_len >= 4u && bc_len <= dxil_size - 8u - bc_off) {
                     const std::uint8_t* bc = dxil_chunk + 8u + bc_off;
                     if (bc[0] == 0x42u && bc[1] == 0x43u && bc[2] == 0xC0u && bc[3] == 0xDEu) {
                         out.kind = ContainerKind::NativeDesktopDxil;
@@ -384,7 +413,7 @@ bool ParseShaderContainer(const void* data,
                         out.diagnostic = "Natives Desktop-DXIL (BC\\xc0\\xde) Pass-Through";
                         return true;
                     }
-                    if (HasFourCC(bc, "XDAT") && TryUnpackXdat(bc, dxil_size - (8u + bc_off), dxil_chunk, dxil_size, out)) {
+                    if (HasFourCC(bc, "XDAT") && TryUnpackXdat(bc, bc_len, dxil_chunk, dxil_size, out)) {
                         out.kind = ContainerKind::ScarlettXdatFssm;
                         out.diagnostic = "Scarlett DXIL/XDAT -> XBCH(Zlib) -> FSSM entpackt";
                         return true;
@@ -438,6 +467,23 @@ bool ParseShaderContainer(const void* data,
     }
 
     out.diagnostic = "Unbekanntes Shader-Format";
+    return false;
+}
+
+bool DxilLimitsResourcesToRootTables(const std::vector<std::uint8_t>& bytecode) noexcept {
+    const auto* data = bytecode.data();
+    if (bytecode.size() < 36 || !HasFourCC(data, "DXBC")) return false;
+    const auto size = ReadU32(data + 24);
+    const auto count = ReadU32(data + 28);
+    if (size > bytecode.size() || size < 36 || count > (size - 32u) / 4u) return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto offset = ReadU32(data + 32 + 4 * i);
+        if (offset > size - 8u) return false;
+        if (!HasFourCC(data + offset, "SFI0")) continue;
+        const auto length = ReadU32(data + offset + 4);
+        if (length < 8 || length > size - offset - 8u) return false;
+        return !(ReadU64(data + offset + 8) & D3D_SHADER_REQUIRES_RESOURCE_DESCRIPTOR_HEAP_INDEXING);
+    }
     return false;
 }
 

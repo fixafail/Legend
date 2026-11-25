@@ -1,5 +1,7 @@
 #include "common/telemetry.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
+#include "shims/d3d12_xs/d3d12_page_pool.h"
+#include "shims/d3d12_xs/d3d12_gpu_va_index.h"
 #include "shims/xg_xs/xg_types.h"
 
 #include <d3d12.h>
@@ -11,6 +13,10 @@
 #include <vector>
 
 extern "C" {
+BOOL WINAPI XMemAllocatePhysicalPages(std::uint32_t, std::uintptr_t*, std::uintptr_t*);
+BOOL WINAPI XMemFreePhysicalPages(std::uintptr_t, const std::uintptr_t*);
+void* WINAPI XMemVirtualAlloc(void*, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t);
+void* WINAPI XMemMapPhysicalPages(void*, std::uintptr_t, const std::uintptr_t*);
 HRESULT WINAPI D3D12XboxCreateDevice(void* adapter, const void* creation_params, REFIID riid, void** pp_device);
 HRESULT WINAPI D3D12ConfigureVirtualMemoryX(void* config);
 HRESULT WINAPI XGCreateTextureComputer(const void* desc, void** computer_out);
@@ -25,6 +31,35 @@ bool Check(bool cond, const char* msg) {
         return false;
     }
     return true;
+}
+
+bool TestGpuVaIndex() {
+    using namespace xsx::d3d;
+    GpuVaIndex index;
+    char owners[3]{};
+    auto* big = reinterpret_cast<ID3D12Resource*>(&owners[0]);
+    auto* slice = reinterpret_cast<ID3D12Resource*>(&owners[1]);
+    auto* image = reinterpret_cast<ID3D12Resource*>(&owners[2]);
+    const UINT64 base = 0x12fff0, sub = base + 32;
+    index.Insert(image, {sub, 0, 64, image, D3D12_RESOURCE_DIMENSION_TEXTURE2D});
+    index.Insert(big, {base, 0x51000000, 0x30000000, big, D3D12_RESOURCE_DIMENSION_BUFFER});
+    index.Insert(slice, {sub, 0x9000fff0, 80, slice, D3D12_RESOURCE_DIMENSION_BUFFER});
+    bool ok = true;
+    ok &= Check(index.Find(sub).resource == image, "First registered VA lost to narrower mapping");
+    ok &= Check(index.Find(sub, D3D12_RESOURCE_DIMENSION_UNKNOWN, true).translated == 0x51000020,
+                "Guest address did not resolve to earliest translatable alias");
+    ok &= Check(index.Find(sub, D3D12_RESOURCE_DIMENSION_BUFFER).resource == slice,
+                "Exact placed buffer lost to older containing buffer");
+    ok &= Check(!index.Find(sub + 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D).resource, "Interior texture used for placed view");
+    ok &= Check(index.Find(0x90010000).offset == 16 && !index.Find(0x90010040).resource, "Native range boundary");
+    index.Remove(big);
+    index.Remove(image);
+    ok &= Check(index.Find(sub + 79).resource == slice && !index.Find(sub + 80).resource, "Removed overlapping VA still visible");
+    index.Insert(slice, {UINT64_MAX - 15, 0, 128, image, D3D12_RESOURCE_DIMENSION_TEXTURE2D});
+    ok &= Check(index.Find(UINT64_MAX).resource == image && !index.Find(1).resource, "VA range wrapped at UINT64_MAX");
+    index.Remove(slice);
+    ok &= Check(!index.Find(sub).resource && !index.Find(UINT64_MAX).resource, "Owner removal left aliases");
+    return ok;
 }
 
 template <typename Fn>
@@ -42,6 +77,7 @@ HWND CreateHiddenTestWindow(UINT w, UINT h) {
 } // namespace
 
 int main() {
+    if (!TestGpuVaIndex()) return 1;
     // 1. VirtualMemoryX & D3D12XboxCreateDevice (IID_ID3D12Device11)
     if (!Check(D3D12ConfigureVirtualMemoryX(nullptr) == E_INVALIDARG,
                "D3D12ConfigureVirtualMemoryX(nullptr) must return E_INVALIDARG")) {
@@ -320,6 +356,27 @@ int main() {
     std::printf("[PASS] SwapChain HWND + WaitFrameEventX + PresentX + FrameStatisticsX passed (warp=%d)\n",
                 tel.using_warp ? 1 : 0);
 
+    // A guest texture can use a 4 KiB placement even when its independent
+    // desktop render target needs the adapter's ordinary allocation alignment.
+    D3D12_RESOURCE_DESC1 mip_target = tex_desc1;
+    mip_target.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+    mip_target.Width = 128;
+    mip_target.Height = 72;
+    mip_target.MipLevels = 7;
+    mip_target.Format = DXGI_FORMAT_R32_FLOAT;
+    mip_target.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    mip_target.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    void* mip_resource = nullptr;
+    if (!Check(SUCCEEDED(fnCreatePlacedX(dev, 0x40300000ULL, &mip_target, 0, nullptr,
+                    xsx::d3d::kIidID3D12Resource, &mip_resource)) && mip_resource,
+               "Small-alignment render target creation failed")) return 1;
+    D3D12_RESOURCE_DESC actual_mips{};
+    Slot<D3D12_RESOURCE_DESC*(WINAPI*)(void*, D3D12_RESOURCE_DESC*)>(mip_resource, 0x50)(mip_resource, &actual_mips);
+    Slot<ULONG(WINAPI*)(void*)>(mip_resource, 0x10)(mip_resource);
+    if (!Check(actual_mips.MipLevels == 7 && actual_mips.Width == 128 && actual_mips.Height == 72 &&
+                   actual_mips.Format == DXGI_FORMAT_R32_FLOAT && actual_mips.SampleDesc.Count == 1,
+               "Native desktop render target lost a valid mip chain to the guest placement alignment")) return 1;
+
     // 5. xg_xs.dll (3-Parameter XGSuggestSwizzleMode, Layout) & echter D3D12-GPU-Compute-Untiler (RGBA8 + BC1)
     std::uint32_t swiz_mode = 999u;
     if (!Check(XGSuggestSwizzleMode(nullptr, 0u, &swiz_mode) == E_INVALIDARG, "XGSuggestSwizzleMode nullptr check failed")) {
@@ -337,7 +394,7 @@ int main() {
         xg_desc.mip_levels = 1u;
         xg_desc.format = static_cast<std::uint32_t>(fmt);
         xg_desc.sample_count = 1u;
-        xg_desc.swizzle_mode = xsx::xg::kXgSwizzleMode2D_Morton8x8;
+        xg_desc.swizzle_mode = 0x10A; // console GFX10 64 KB display swizzle
 
         std::uint32_t suggested = 999u;
         if (!Check(SUCCEEDED(XGSuggestSwizzleMode(&xg_desc, 0u, &suggested)) && suggested == 0u,
@@ -366,14 +423,35 @@ int main() {
         std::vector<std::uint8_t> tiled(static_cast<std::size_t>(layout.size_bytes), 0u);
         if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, void*, std::uint32_t, std::uint32_t, const void*, std::uint32_t, std::uint32_t)>(comp, 0x40)(
                        comp, tiled.data(), 0u, 0u, ref_linear.data(), linear_pitch, 0u)),
-                   "XG CopyIntoSubresource(Morton8x8) failed")) {
+                   "XG CopyIntoSubresource failed")) {
             return false;
         }
 
+        // The extra Scarlett argument precedes the texture pointer. A padded output
+        // distinguishes the row pitch from the slice pitch and verifies the write extent.
+        const UINT padded_pitch = linear_pitch + 19;
+        std::vector<std::uint8_t> roundtrip(padded_pitch * elem_h + 32, 0xCD);
+        auto expected = roundtrip;
+        for (UINT y = 0; y < elem_h; ++y) {
+            std::memcpy(expected.data() + y * padded_pitch, ref_linear.data() + y * linear_pitch, linear_pitch);
+        }
+        auto copy_from = Slot<HRESULT(WINAPI*)(void*, void*, UINT, UINT, UINT, const void*, UINT, UINT)>(comp, 0x48);
+        if (!Check(SUCCEEDED(copy_from(comp, roundtrip.data(), 0, 0, 0, tiled.data(), padded_pitch,
+                                       padded_pitch * elem_h)) && roundtrip == expected,
+                   "XG Scarlett tiled readback differs or overwrote row padding")) return false;
+        // The legacy MicroTile compute kernel expects Morton input. Construct its reference independently.
+        const UINT tiles_per_row = (elem_w + 7) / 8;
+        std::vector<std::uint8_t> morton(tiles_per_row * ((elem_h + 7) / 8) * 64 * bpe);
+        for (UINT y = 0; y < elem_h; ++y) {
+            for (UINT x = 0; x < elem_w; ++x) {
+                const UINT index = ((y / 8) * tiles_per_row + x / 8) * 64 + xsx::xg::EncodeMorton8x8(x, y);
+                std::memcpy(morton.data() + index * bpe, ref_linear.data() + y * linear_pitch + x * bpe, bpe);
+            }
+        }
         std::vector<std::uint8_t> gpu_untiled(ref_linear.size(), 0u);
         const HRESULT uhr = diag->ComputeUntile2D(static_cast<ID3D12CommandQueue*>(direct_q),
-                                                  tiled.data(),
-                                                  static_cast<std::size_t>(layout.plane[0].mips[0].size_bytes),
+                                                  morton.data(),
+                                                  morton.size(),
                                                   elem_w, elem_h, bpe, linear_pitch,
                                                   gpu_untiled.data(), gpu_untiled.size());
         Slot<ULONG(WINAPI*)(void*)>(comp, 0x08)(comp); // Non-IUnknown Release bei +0x08
@@ -392,6 +470,67 @@ int main() {
     if (!run_untile_test(64u, 64u, DXGI_FORMAT_BC1_UNORM, 16u, 16u, 8u, "GPU Compute-Untile 64x64 BC1")) {
         DestroyWindow(hwnd);
         return 1;
+    }
+
+    {
+        xsx::xg::XG_RESOURCE_DESC xd{};
+        xd.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        xd.width = xd.height = 1024;
+        xd.depth_or_array = 2;
+        xd.mip_levels = 11;
+        xd.format = DXGI_FORMAT_BC1_UNORM;
+        xd.sample_count = 1;
+        xd.swizzle_mode = 0x10A;
+        void* comp = nullptr;
+        if (!Check(SUCCEEDED(XGCreateTextureComputer(&xd, &comp)), "XG tiled array creation")) return 1;
+        using GetTiling = HRESULT(WINAPI*)(void*, UINT*, D3D12_PACKED_MIP_INFO*, D3D12_TILE_SHAPE*,
+                                          UINT*, UINT, D3D12_SUBRESOURCE_TILING*);
+        const auto query = Slot<GetTiling>(comp, 0x50);
+        D3D12_PACKED_MIP_INFO packed{};
+        D3D12_TILE_SHAPE shape{};
+        D3D12_SUBRESOURCE_TILING tiles[4]{};
+        UINT total = 0, count = 3;
+        HRESULT hr = query(comp, &total, &packed, &shape, &count, 0, tiles);
+        if (!Check(SUCCEEDED(hr) && total == 22 && count == 3 && shape.WidthInTexels == 512 &&
+                shape.HeightInTexels == 256 && packed.NumStandardMips == 2 && packed.NumPackedMips == 9 &&
+                packed.NumTilesForPackedMips == 1 && tiles[0].WidthInTiles == 2 && tiles[0].HeightInTiles == 4 &&
+                tiles[0].StartTileIndexInOverallResource == 3 && tiles[1].StartTileIndexInOverallResource == 1 &&
+                tiles[2].StartTileIndexInOverallResource == D3D12_PACKED_TILE && tiles[3].WidthInTiles == 0,
+                "XG packed BC1 tile shape, mip order or output limit")) return 1;
+        count = 4;
+        hr = query(comp, nullptr, nullptr, nullptr, &count, 20, tiles);
+        if (!Check(SUCCEEDED(hr) && count == 2 && tiles[0].StartTileIndexInOverallResource == D3D12_PACKED_TILE,
+                "XG subresource range exceeds last array slice")) return 1;
+        Slot<ULONG(WINAPI*)(void*)>(comp, 0x08)(comp);
+    }
+    {
+        D3D12_RESOURCE_DESC texture_desc{};
+        texture_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        texture_desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+        texture_desc.Width = texture_desc.Height = 64;
+        texture_desc.DepthOrArraySize = texture_desc.MipLevels = 1;
+        texture_desc.Format = DXGI_FORMAT_R8_UNORM;
+        texture_desc.SampleDesc.Count = 1;
+        D3D12_RESOURCE_ALLOCATION_INFO info{};
+        using Alloc = D3D12_RESOURCE_ALLOCATION_INFO*(WINAPI*)(void*,void*,UINT,UINT,const D3D12_RESOURCE_DESC*);
+        const auto alloc = Slot<Alloc>(dev, 0xC8);
+        alloc(&info, dev, 1, 1, &texture_desc);
+        if (!Check(info.SizeInBytes == 4096 && info.Alignment == 4096, "4 KB resource allocation was inflated")) return 1;
+        texture_desc.Width = texture_desc.Height = 2048;
+        alloc(&info, dev, 1, 1, &texture_desc);
+        if (!Check(info.SizeInBytes == UINT64_MAX, "invalid small alignment reported a usable allocation")) return 1;
+        texture_desc.Width = 64;
+        texture_desc.Height = 128;
+        texture_desc.MipLevels = 6;
+        texture_desc.Format = DXGI_FORMAT_BC1_UNORM;
+        texture_desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x106);
+        alloc(&info, dev, 1, 1, &texture_desc);
+        if (!Check(info.SizeInBytes == 12288 && info.Alignment == 4096, "BC1 4 KB tile mip-chain extent")) return 1;
+        texture_desc.Width = 128;
+        texture_desc.Height = 64;
+        texture_desc.Format = DXGI_FORMAT_BC7_UNORM;
+        alloc(&info, dev, 1, 1, &texture_desc);
+        if (!Check(info.SizeInBytes == 16384 && info.Alignment == 4096, "BC7 4 KB tile mip-chain extent")) return 1;
     }
 
     fence->Release();
@@ -458,6 +597,14 @@ int main() {
             DestroyWindow(hwnd);
             return 1;
         }
+        SetEnvironmentVariableW(L"XSX_DISPLAY_MODE", L"1920x1080");
+        UINT capped = static_cast<UINT>(modes.size());
+        const HRESULT capped_hr = Slot<HRESULT(WINAPI*)(void*, UINT, UINT, UINT*, Mode32*)>(dxgi_out, 0xA8)(
+            dxgi_out, 0u, 0u, &capped, modes.data());
+        SetEnvironmentVariableW(L"XSX_DISPLAY_MODE", nullptr);
+        if (!Check(SUCCEEDED(capped_hr) && capped == 2u &&
+                   modes[0].w == 1920u && modes[1].w == 1920u && modes[0].h == 1080u && modes[1].h == 1080u &&
+                   modes[0].num == 60u && modes[1].num == 120u, "Configured guest display modes differ")) return 1;
         Slot<ULONG(WINAPI*)(void*)>(dxgi_out, 0x10)(dxgi_out);
         Slot<ULONG(WINAPI*)(void*)>(dxgi_adap, 0x10)(dxgi_adap);
         Slot<ULONG(WINAPI*)(void*)>(dxgi_dev, 0x10)(dxgi_dev);
@@ -595,13 +742,30 @@ int main() {
         raw_view.Format = DXGI_FORMAT_R32_TYPELESS;
         raw_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         raw_view.Shader4ComponentMapping = 0x1918u; // V# selectors seen on the boot buffer
-        raw_view.Buffer.FirstElement = 16u;
+        raw_view.Buffer.FirstElement = 18u;
         raw_view.Buffer.NumElements = 24u;
         raw_view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
         Slot<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, std::uint64_t)>(dev, 0x90)(
             dev, cb_res, &raw_view, cbv_cpu + 2u * cbv_inc);
         if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(dev, 0x128)(dev)),
                    "Live V# component selectors on a RAW buffer SRV removed the device")) return 1;
+        auto rgb_buffer_desc = buf_desc1;
+        rgb_buffer_desc.Width = 16384;
+        void* rgb_buffer = nullptr;
+        if (!Check(SUCCEEDED(fnCreatePlacedX(dev, 0x40180000ULL, &rgb_buffer_desc, 0u, nullptr,
+                    xsx::d3d::kIidID3D12Resource, &rgb_buffer)), "RGB32 buffer allocation failed")) return 1;
+        D3D12_SHADER_RESOURCE_VIEW_DESC rgb{};
+        rgb.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        rgb.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        rgb.Buffer.NumElements = 4096;
+        for (auto fmt : {DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32_SINT}) {
+            rgb.Format = fmt;
+            Slot<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, std::uint64_t)>(dev, 0x90)(
+                dev, rgb_buffer, &rgb, cbv_cpu + 3u * cbv_inc);
+            if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(dev, 0x128)(dev)),
+                       "Oversized 96-bit buffer SRV removed the native D3D12 device")) return 1;
+        }
+        Slot<ULONG(WINAPI*)(void*)>(rgb_buffer, 0x10)(rgb_buffer);
         if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(dev, 0x128)(dev)),
                    "Device was removed after Dev_CreateCBV unified-memory VA translation / fallback")) {
             DestroyWindow(hwnd);
@@ -639,7 +803,7 @@ int main() {
         volatile std::uint32_t bop_fence_word = 0u;
         Slot<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint32_t, std::uint32_t, std::uint64_t)>(cl2, 0x238)(
             cl2, reinterpret_cast<std::uint64_t>(const_cast<std::uint32_t*>(&bop_fence_word)), 0xCAFE1234u, 0u, 0ULL);
-        if (!Check(bop_fence_word == 0xCAFE1234u, "WriteValueBottomOfPipeX (+0x238) did not write target dword")) {
+        if (!Check(bop_fence_word == 0, "Recording a bottom-of-pipe marker published it early")) {
             DestroyWindow(hwnd);
             return 1;
         }
@@ -647,6 +811,71 @@ int main() {
             DestroyWindow(hwnd);
             return 1;
         }
+
+        void* marker_q = nullptr;
+        D3D12_COMMAND_QUEUE_DESC marker_desc{};
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(
+            dev, 0x40)(dev, &marker_desc, xsx::d3d::kIidID3D12CommandQueue, &marker_q)), "Create marker test queue")) return 1;
+        ID3D12Fence* gate = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(
+            dev, 0x120)(dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&gate))),
+                   "Create marker test gate")) return 1;
+        Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(marker_q, 0x88)(marker_q, gate, 1);
+        void* marked[] = {cl2};
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(marker_q, 0x50)(marker_q, 1, marked);
+        Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(marker_q, 0x80)(marker_q, gate, 2);
+        const auto before_retirement = bop_fence_word;
+        gate->Signal(1);
+        HANDLE published = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const auto event_hr = gate->SetEventOnCompletion(2, published);
+        const bool complete = published && SUCCEEDED(event_hr) && WaitForSingleObject(published, 3000) == WAIT_OBJECT_0;
+        if (published) CloseHandle(published);
+        using CopyPages = HRESULT(WINAPI*)(void*, UINT, const xsx::d3d::PageMappingBatch*, std::uintptr_t, UINT, UINT);
+        std::uintptr_t n = 2, pfns[2]{};
+        if (!Check(XMemAllocatePhysicalPages(0, &n, pfns), "Allocate page pool")) return 1;
+        constexpr std::uintptr_t page_size = 65536;
+        auto* pool = static_cast<std::uint32_t*>(XMemMapPhysicalPages(nullptr, n, pfns));
+        auto* alias = static_cast<std::uint32_t*>(XMemVirtualAlloc(nullptr, n * page_size, MEM_RESERVE, 0, PAGE_READWRITE));
+        if (!Check(pool && alias, "Create page pool views")) return 1;
+        pool[0] = 0x892ab4;
+        pool[page_size / sizeof(*pool)] = 0x34ca72;
+        HANDLE pool_handle = nullptr;
+        const auto pool_base = reinterpret_cast<std::uintptr_t>(pool);
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, std::uintptr_t, UINT, HANDLE*)>(dev, 0x250)(
+            dev, pool_base, 2, &pool_handle)) && pool_handle, "Register page pool")) return 1;
+        xsx::d3d::PageMappingRange range{1, 1, 1};
+        xsx::d3d::PageMappingBatch batch{reinterpret_cast<std::uintptr_t>(alias), 1, &range};
+        const auto copy_pages = Slot<CopyPages>(marker_q, 0xf8);
+        Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(marker_q, 0x88)(marker_q, gate, 3);
+        const auto queued = copy_pages(marker_q, 1, &batch, pool_base, 2, 0);
+        range.first_page = 0; // Submission must own the original range after the API returns.
+        MEMORY_BASIC_INFORMATION info{};
+        VirtualQuery(alias, &info, sizeof(info));
+        const bool early = info.State == MEM_COMMIT;
+        Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(marker_q, 0x80)(marker_q, gate, 4);
+        gate->Signal(3);
+        gate->SetEventOnCompletion(4, nullptr);
+        if (!Check(SUCCEEDED(queued) && !early && alias[0] == 0x34ca72,
+                   "GPU page map ignored its queue gate, source page, or range lifetime")) return 1;
+        if (!Check(SUCCEEDED(copy_pages(marker_q, 1, &batch, pool_base, 2, 0)), "Remap existing GPU address")) return 1;
+        Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(marker_q, 0x80)(marker_q, gate, 5);
+        gate->SetEventOnCompletion(5, nullptr);
+        if (!Check(alias[0] == pool[0], "Rebound view must expose the new physical page")) return 1;
+        alias[0] = 25;
+        if (!Check(pool[0] == 25 && pool[page_size / sizeof(*pool)] == 0x34ca72, "Aliases did not share backing")) return 1;
+        range.type = 2;
+        if (!Check(SUCCEEDED(copy_pages(marker_q, 1, &batch, pool_base, 2, 0)), "Clear a GPU mapping")) return 1;
+        Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(marker_q, 0x80)(marker_q, gate, 6);
+        gate->SetEventOnCompletion(6, nullptr);
+        VirtualQuery(alias, &info, sizeof(info));
+        if (!Check(info.State == MEM_RESERVE, "Cleared GPU page remained resident")) return 1;
+        Slot<void(WINAPI*)(void*, HANDLE)>(dev, 0x258)(dev, pool_handle);
+        XMemMapPhysicalPages(pool, n, nullptr);
+        XMemFreePhysicalPages(n, pfns);
+        gate->Release();
+        Slot<ULONG(WINAPI*)(void*)>(marker_q, 0x10)(marker_q);
+        if (!Check(complete && before_retirement == 0 && bop_fence_word == 0xCAFE1234u,
+                   "Bottom-of-pipe publication must occur between the GPU wait and the following signal")) return 1;
 
         // Shaderloser PSO-Stream (+0x2B0) + Xbox Device PSO Slot (+0x1C8) + CreateCommandSignature Typ 105 (+0x148)
         struct alignas(void*) TopologyOnlyStream {

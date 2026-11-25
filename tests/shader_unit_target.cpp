@@ -4,11 +4,13 @@
 #include "shader/dxc_compiler.h"
 #include "shader/hlsl_emitter.h"
 #include "shader/llvm_isa_diff.h"
+#include "shader/native_compute_optimizer.h"
 #include "shader/rdna2_decoder.h"
 #include "shader/shader_cache.h"
 #include "shader/shader_corpus.h"
 #include "shader/shader_recompiler.h"
 #include "shader/ssa_ir.h"
+#include "shader/texture_access.h"
 #include "shader_diff_oracle_tests.h"
 #include "shader_graphics_golden_tests.h"
 #include "d3d12_xs_binding_oracle_tests.h"
@@ -205,6 +207,84 @@ std::vector<std::uint8_t> BuildSyntheticAcccDxbc(ShaderStage stage,
     const std::uint32_t tot = static_cast<std::uint32_t>(dxbc.size());
     std::memcpy(dxbc.data() + 24u, &tot, 4u);
     return dxbc;
+}
+
+bool TestNativeComputeCache(const std::filesystem::path& bin_dir) {
+    const std::string declarations = "RWByteAddressBuffer output : register(u0);\n";
+    const std::string code = "[numthreads(2,1,1)] void main(uint3 id : SV_DispatchThreadID) { output.Store(id.x*4, id.x+7); }";
+    auto source = CompileHlslToSignedDxil(declarations + code, "main", ShaderStage::Compute);
+    auto root = CompileHlslToSignedDxil(declarations + "[RootSignature(\"UAV(u0)\")]\n" + code, "main", ShaderStage::Compute);
+    if (!source.success || !root.success) return false;
+    ShaderDiskCache cache;
+    const auto dir = bin_dir / ("native_compute_cache_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+    cache.SetDirectory(dir);
+    if (OptimizeNativeCompute(cache, root.bytecode) || cache.GetStats().misses) return false;
+    const auto reference = OptimizeNativeCompute(cache, source.bytecode);
+    std::error_code ec;
+    const std::filesystem::directory_iterator entry(dir, ec);
+    if (!reference || ec || entry == std::filesystem::directory_iterator{}) return false;
+    const auto path = entry->path();
+    const auto key = path.stem().string();
+    cache.ClearMemoryCache();
+    const auto warm = OptimizeNativeCompute(cache, source.bytecode);
+    bool ok = warm && warm->bytes == reference->bytes && cache.GetStats().disk_hits == 1 && cache.GetStats().writes == 1;
+    std::vector<std::uint8_t> payload;
+    if (ok) ok = cache.Lookup(key, payload) && payload.size() > reference->bytes.size();
+    // Recompute the outer cache checksum on purpose. Validate the inner DXIL
+    // signature and source identity even when the on-disk envelope is intact.
+    for (const auto offset : {size_t{4}, payload.empty() ? size_t{0} : payload.size() - 1}) {
+        if (!ok) break;
+        payload[offset] ^= 0x21;
+        const auto before = cache.GetStats().writes;
+        ok = cache.Store(key, payload);
+        cache.ClearMemoryCache();
+        const auto repaired = OptimizeNativeCompute(cache, source.bytecode);
+        ok &= repaired && repaired->bytes == reference->bytes && cache.GetStats().writes == before + 2;
+        payload[offset] ^= 0x21;
+    }
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(dir, ec);
+    std::printf("[%s] Native compute cache, source identity, Microsoft signature and embedded-root preservation\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool TestPreparedPixelCache(const std::filesystem::path& bin_dir) {
+    const auto source = CompileHlslToSignedDxil(
+        "float4 main(float4 pos : SV_Position) : SV_Target { return pos * 0.5; }", "main", ShaderStage::Pixel);
+    const auto other = CompileHlslToSignedDxil(
+        "float4 main(float4 pos : SV_Position) : SV_Target { return pos + 0.5; }", "main", ShaderStage::Pixel);
+    if (!source.success || !other.success) return false;
+    ShaderDiskCache cache;
+    const auto dir = bin_dir / ("native_pixel_cache_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+    cache.SetDirectory(dir);
+    bool ok = !PreparedNativePixel(cache, source.bytecode) && cache.GetStats().writes == 0;
+    const auto prepared = PreparedNativePixel(cache, source.bytecode, true);
+    cache.ClearMemoryCache();
+    const auto loaded = PreparedNativePixel(cache, source.bytecode);
+    ok &= prepared && loaded && prepared->bytes == loaded->bytes && cache.GetStats().disk_hits == 1;
+    ok &= !PreparedNativePixel(cache, other.bytecode) && !OptimizeNativeCompute(cache, source.bytecode) && cache.GetStats().writes == 1;
+    std::error_code ec;
+    const std::filesystem::directory_iterator entry(dir, ec);
+    if (ec || entry == std::filesystem::directory_iterator{}) return false;
+    const auto path = entry->path();
+    const auto key = path.stem().string();
+    std::vector<std::uint8_t> payload;
+    if (cache.Lookup(key, payload) && payload.size() > 32) {
+        // The outer file checksum is valid. The native signature or provenance
+        // is not. A runtime lookup must never rebuild or use either candidate.
+        for (const auto offset : {size_t{4}, payload.size() - 1}) {
+            payload[offset] ^= 1;
+            ok &= cache.Store(key, payload);
+            cache.ClearMemoryCache();
+            const auto writes = cache.GetStats().writes;
+            ok &= !PreparedNativePixel(cache, source.bytecode) && cache.GetStats().writes == writes;
+            payload[offset] ^= 1;
+        }
+    } else ok = false;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(dir, ec);
+    std::printf("[%s] Offline pixel variants, independent persistent lookup and safe runtime fallback\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 bool TestRealGta6ContainersAndCache(const std::filesystem::path& bin_dir) {
@@ -1060,7 +1140,7 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     ID3D12Device* nat_dev = diag->GetNativeDevice();
 
     D3D12_DESCRIPTOR_RANGE1 uav_rng{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 0u};
-    D3D12_ROOT_PARAMETER1 rps[3]{};
+    D3D12_ROOT_PARAMETER1 rps[4]{};
     rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     rps[0].DescriptorTable = {1u, &uav_rng};
     rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -1070,12 +1150,15 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     rps[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     rps[2].Constants = {999u, 31u, 1u};
     rps[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rps[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    rps[3].Descriptor = {999u, 31u, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    rps[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     const D3D12_ROOT_SIGNATURE_FLAGS rsf = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
         D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
         D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrsd{};
     vrsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    vrsd.Desc_1_1 = {3u, rps, 0u, nullptr, rsf};
+    vrsd.Desc_1_1 = {4u, rps, 0u, nullptr, rsf};
 
     HMODULE h_d3d12_xs = GetModuleHandleW(L"d3d12_xs.dll");
     using PfnSerV = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
@@ -1103,6 +1186,16 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
                            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     D3D12_RESOURCE_DESC rbd = bd;
     rbd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    auto hp_upload = hp_rb;
+    hp_upload.Type = D3D12_HEAP_TYPE_UPLOAD;
+    ID3D12Resource* raw_offsets = nullptr;
+    if (FAILED(nat_dev->CreateCommittedResource(&hp_upload, D3D12_HEAP_FLAG_NONE, &rbd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&raw_offsets)))) return false;
+    void* raw_data = nullptr;
+    if (FAILED(raw_offsets->Map(0, nullptr, &raw_data))) { raw_offsets->Release(); return false; }
+    std::memset(raw_data, 0, static_cast<size_t>(rbd.Width));
+    static_cast<UINT*>(raw_data)[2] = 8;
+    raw_offsets->Unmap(0, nullptr);
     ID3D12Resource* uav_buf = nullptr;
     ID3D12Resource* rb_buf = nullptr;
     nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&uav_buf));
@@ -1138,13 +1231,14 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     const std::uint32_t root_consts[2] = {1000u, 37u};
     cl->SetComputeRoot32BitConstants(1u, 2u, root_consts, 0u);
     cl->SetComputeRoot32BitConstant(2u, 1u, 0u); // _xsx_tbl_0 = 1
+    cl->SetComputeRootShaderResourceView(3, raw_offsets->GetGPUVirtualAddress());
     cl->Dispatch(3u, 1u, 1u);
 
     D3D12_RESOURCE_BARRIER bar{};
     bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     bar.Transition = {uav_buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
     cl->ResourceBarrier(1u, &bar);
-    cl->CopyBufferRegion(rb_buf, 0ULL, uav_buf, 0ULL, 16ULL);
+    cl->CopyBufferRegion(rb_buf, 0ULL, uav_buf, 8ULL, 16ULL);
     cl->Close();
     ID3D12CommandList* cls[1] = {cl};
     q->ExecuteCommandLists(1u, cls);
@@ -1161,6 +1255,7 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     ca->Release();
     q->Release();
     dheap->Release();
+    raw_offsets->Release();
     rb_buf->Release();
     uav_buf->Release();
     if (pso) pso->Release();
@@ -1321,6 +1416,102 @@ bool TestPkt16Gfx10DecoderAndLlvmOracle(const std::filesystem::path& bin_dir) {
 
 } // namespace
 
+static bool TestTextureAccessBounds() {
+    ParsedShaderContainer shader;
+    shader.kind = ContainerKind::ScarlettXdatFssm;
+    shader.stage = ShaderStage::Pixel;
+    shader.root_abi.has_fssm_abi = shader.root_abi.has_meta_section = true;
+    shader.root_abi.root_tables.push_back({0, 8, false});
+    ScarlettTableBinding image{};
+    image.rsrc_class = 0x300u;
+    image.psv_res_kind = 2;
+    image.table_ptr_sgpr = 8;
+    image.table_dword_offset = 0x140u / 4;
+    shader.root_abi.table_bindings.push_back(image);
+    constexpr unsigned load_desc = 0xf40c0004u, byte_offset = 0xfa000140u; // s_load_dwordx8 s[0:7], s[8:9], 0x140
+    constexpr unsigned image_load = 0xf0001308u, args = 0x00001000u; // image_load v[16:17], v[0:1], s[0:7]
+    const auto check = [&](std::initializer_list<unsigned> words, TextureAccess expected) {
+        shader.rdna2_words = words;
+        const auto actual = AnalyzeTextureAccess(shader);
+        if (actual != expected) std::fprintf(stderr, "[FAIL] image descriptor provenance %u, expected %u\n",
+                                             static_cast<unsigned>(actual), static_cast<unsigned>(expected));
+        return actual == expected;
+    };
+    const auto end = EncSopp(1, 0);
+    bool ok = check({load_desc, byte_offset, image_load, args, end}, TextureAccess::RootTables);
+    const auto fixed = AnalyzeFixedTableAccess(shader);
+    ok &= fixed.proven && fixed.MayUse(0, 10) && !fixed.MayUse(0, 7) && !fixed.MayUse(0, 64) &&
+          fixed.SlotLimit(0) == 11 && fixed.SlotLimit(1) == 0;
+    shader.root_abi.table_bindings.front().table_dword_offset = 64 * 8;
+    shader.rdna2_words = {load_desc, 0xfa000800u, image_load, args, end};
+    const auto high_slot = AnalyzeFixedTableAccess(shader);
+    ok &= high_slot.proven && high_slot.MayUse(0, 64) && !high_slot.MayUse(0, 65) &&
+          !high_slot.MayUse(0, 10) && high_slot.SlotLimit(0) == 65;
+    shader.root_abi.table_bindings.front().table_dword_offset = image.table_dword_offset;
+    ok &= check({load_desc, 0x04000140u, image_load, args, end}, TextureAccess::Unknown); // register offset
+    ok &= !AnalyzeFixedTableAccess(shader).proven && AnalyzeFixedTableAccess(shader).MayUse(0, 7);
+    ok &= check({load_desc, byte_offset, EncSopp(4, 1), 0xbe800380u, image_load, args, end}, TextureAccess::Unknown);
+    ok &= !AnalyzeFixedTableAccess(shader).proven;
+    ok &= check({load_desc, byte_offset, EncSopp(4, 1), EncSopp(0, 0), image_load, args, end}, TextureAccess::RootTables);
+    ok &= AnalyzeFixedTableAccess(shader).proven;
+    // A second path through this loop overwrites the previously valid descriptor.
+    shader.rdna2_words = {load_desc, byte_offset, image_load, args, 0xbe800380u, EncSopp(4, -4), end};
+    ok &= !AnalyzeFixedTableAccess(shader).proven;
+    shader.rdna2_words = {load_desc, byte_offset, image_load, args, end};
+    shader.root_abi.root_tables.push_back({1, 8, false});
+    ok &= !AnalyzeFixedTableAccess(shader).proven;
+    shader.root_abi.root_tables.pop_back();
+    FixedTableAccess merged{true, {{std::uint64_t{1} << 5, 6}}};
+    merged.Merge(fixed);
+    ok &= merged.MayUse(0, 10) && merged.MayUse(0, 5) && !merged.MayUse(0, 7);
+    merged.Merge(high_slot);
+    ok &= merged.MayUse(0, 64) && merged.SlotLimit(0) == 65;
+    merged.Merge({});
+    ok &= merged.MayUse(0, 7);
+    // The translated VS entry fetch is supplied by IA. A rooted dynamic load
+    // can read the entire remaining heap. Unresolved heap bases stay opaque.
+    constexpr UINT vertex_fetch = 0xbe802104u; // s_swappc_b64 s[0:1], s[4:5]
+    shader.stage = ShaderStage::Vertex;
+    shader.rdna2_words = {vertex_fetch, load_desc, byte_offset, image_load, args, end};
+    auto submit = AnalyzeFixedTableAccess(shader);
+    ok &= !submit.proven && submit.ProvesSubmittedAddressReads() && submit.tables.size() == 1 &&
+          submit.tables[0].low_mask == (std::uint64_t{1} << 10);
+    submit.Merge(high_slot);
+    ok &= !submit.proven && submit.ProvesSubmittedAddressReads() && submit.tables[0].limit == 65;
+    submit.Merge({});
+    ok &= !submit.ProvesSubmittedAddressReads();
+    shader.rdna2_words = {vertex_fetch, load_desc, 0x04000140u, image_load, args, end};
+    const auto dynamic = AnalyzeFixedTableAccess(shader);
+    ok &= !dynamic.proven && dynamic.ProvesSubmittedAddressReads() && dynamic.tables.size() == 1 &&
+          dynamic.tables[0].limit == UINT32_MAX;
+    shader.root_abi.bindless_res_heap_sgpr = 8;
+    ok &= !AnalyzeFixedTableAccess(shader).ProvesSubmittedAddressReads();
+    shader.root_abi.bindless_res_heap_sgpr = -1;
+    shader.rdna2_words = {vertex_fetch, EncSopp(4, -2), end};
+    ok &= !AnalyzeFixedTableAccess(shader).ProvesSubmittedAddressReads();
+    shader.rdna2_words = {vertex_fetch, vertex_fetch, end};
+    ok &= !AnalyzeFixedTableAccess(shader).ProvesSubmittedAddressReads();
+    shader.stage = ShaderStage::Pixel;
+    shader.rdna2_words = {vertex_fetch, load_desc, byte_offset, image_load, args, end};
+    ok &= !AnalyzeFixedTableAccess(shader).ProvesSubmittedAddressReads();
+    shader.root_abi.bindless_samp_heap_sgpr = 12;
+    constexpr UINT load_sampler = 0xf4080406u; // s_load_dwordx4 s[16:19], s[12:13], s2
+    shader.rdna2_words = {load_desc, byte_offset, load_sampler, 0x04000000u, image_load, args, end};
+    const auto sampler = AnalyzeFixedTableAccess(shader);
+    ok &= !sampler.proven && sampler.ProvesSubmittedAddressReads() && sampler.tables.size() == 1 &&
+          sampler.tables[0].low_mask == (std::uint64_t{1} << 10);
+    shader.root_abi.bindless_samp_heap_sgpr = -1;
+    ok &= check({0xbe8a03ffu, image_load, end}, TextureAccess::None); // literal resembling an image opcode
+    ok &= check({load_desc, byte_offset, EncSopp(4, 1), image_load, args, end}, TextureAccess::Unknown); // jumps into a second word
+    ok &= check({load_desc, byte_offset, EncSopp(2, 20), image_load, args, end}, TextureAccess::Unknown);
+    shader.root_abi.table_bindings.front().root_param_index = 1;
+    ok &= check({load_desc, byte_offset, image_load, args, end}, TextureAccess::Unknown);
+    shader.root_abi.table_bindings.front().root_param_index = 0;
+    shader.root_abi.bindless_res_heap_sgpr = 8;
+    ok &= check({load_desc, byte_offset, image_load, args, end}, TextureAccess::Unknown);
+    return ok;
+}
+
 int main() {
     xsx::SetLogConsoleEnabled(false);
     wchar_t buf[MAX_PATH]{};
@@ -1328,6 +1519,7 @@ int main() {
     const auto bin_dir = std::filesystem::path(std::wstring(buf, len)).parent_path();
 
     bool ok = true;
+    ok &= TestTextureAccessBounds();
     ok &= TestRealGta6ContainersAndCache(bin_dir);
     ok &= TestGpuComputeAndGraphicsPsos();
     ok &= TestPkt11Rdna2Extensions();
@@ -1335,6 +1527,8 @@ int main() {
     ok &= TestPkt14ScarlettRootAbiAndGfx10Descriptors(bin_dir);
     ok &= TestPkt15StrictDropValidationAndCache(bin_dir);
     ok &= TestPkt16Gfx10DecoderAndLlvmOracle(bin_dir);
+    ok &= TestNativeComputeCache(bin_dir);
+    ok &= TestPreparedPixelCache(bin_dir);
     ok &= xsx::shader::TestPkt17CpuVsGpuDifferentialOracle();
     ok &= xsx::shader::TestPkt18GraphicsIoAndGoldenImage();
     ok &= xsx::shader::TestPkt19DescriptorIndexAndWriteWatch();

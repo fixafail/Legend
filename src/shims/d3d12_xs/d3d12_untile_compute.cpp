@@ -1,13 +1,27 @@
 #include "shims/d3d12_xs/d3d12_untile_compute.h"
+#include "shims/d3d12_xs/d3d12_allocation_trace.h"
+#include "shims/d3d12_xs/d3d12_xs_telemetry.h"
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
 #include "common/logger.h"
 
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace xsx::d3d {
+
+// UMA mappings may change between validating residency and reading the source.
+bool CopyTextureSource(void* dst, const void* src, std::size_t count) noexcept {
+    __try {
+        std::memcpy(dst, src, count);
+        return true;
+    } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+                 GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
 
 namespace {
 
@@ -126,6 +140,9 @@ cbuffer Gfx10DetileConsts : register(b0)
     uint PackedMaskY3;
     uint PackedMaskY4;
     uint PackedMaskY5;
+    uint PackedMaskZ0, PackedMaskZ1, PackedMaskZ2, PackedMaskZ3, PackedMaskZ4, PackedMaskZ5;
+    uint BlkDepthLog2;
+    uint DepthGroupStride;
 };
 
 ByteAddressBuffer   TiledSrc  : register(t0);
@@ -162,14 +179,14 @@ uint EvalMaskY(uint y)
     return r;
 }
 
-uint ComputeGfx10SrcByte(uint x, uint y, uint yXorTerm)
+uint ComputeGfx10SrcByte(uint x, uint y, uint yXorTerm, uint zBase)
 {
     uint xEff   = x + MipTailCoordX;
-    uint xb     = xEff >> BlkWidthLog2;
-    uint yb     = (y + MipTailCoordY) >> BlkHeightLog2;
+    uint xb     = x >> BlkWidthLog2;
+    uint yb     = y >> BlkHeightLog2;
     uint blkIdx = yb * BlocksPerRow + xb;
     uint inBlk  = EvalMaskX(xEff) ^ yXorTerm ^ SliceXor;
-    return SliceBaseOffset + (blkIdx << BlkSizeLog2) + inBlk;
+    return SliceBaseOffset + zBase + (blkIdx << BlkSizeLog2) + inBlk;
 }
 
 uint LoadByteAt(uint byteAddr)
@@ -192,52 +209,63 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     uint yEff     = dtid.y + MipTailCoordY;
     uint yXorTerm = EvalMaskY(yEff);
+    uint zBase = (dtid.z >> BlkDepthLog2) * DepthGroupStride;
+    if (dtid.z != 0) {
+        yXorTerm = EvalMaskPair(yXorTerm, dtid.z, 0u, PackedMaskZ0);
+        yXorTerm = EvalMaskPair(yXorTerm, dtid.z, 2u, PackedMaskZ1);
+        yXorTerm = EvalMaskPair(yXorTerm, dtid.z, 4u, PackedMaskZ2);
+        yXorTerm = EvalMaskPair(yXorTerm, dtid.z, 6u, PackedMaskZ3);
+        yXorTerm = EvalMaskPair(yXorTerm, dtid.z, 8u, PackedMaskZ4);
+        yXorTerm = EvalMaskPair(yXorTerm, dtid.z, 10u, PackedMaskZ5);
+    }
+    uint rowBase = (dtid.z * ElemHeight + dtid.y) * DstRowPitch;
 
     if (BytesPerElement == 16u)
     {
         if (dtid.x >= ElemWidth) return;
-        uint srcByte = ComputeGfx10SrcByte(dtid.x, dtid.y, yXorTerm);
-        uint dstByte = dtid.y * DstRowPitch + (dtid.x << 4);
+        uint srcByte = ComputeGfx10SrcByte(dtid.x, dtid.y, yXorTerm, zBase);
+        uint dstByte = rowBase + (dtid.x << 4);
         LinearDst.Store4(dstByte, TiledSrc.Load4(srcByte));
     }
     else if (BytesPerElement == 8u)
     {
         if (dtid.x >= ElemWidth) return;
-        uint srcByte = ComputeGfx10SrcByte(dtid.x, dtid.y, yXorTerm);
-        uint dstByte = dtid.y * DstRowPitch + (dtid.x << 3);
+        uint srcByte = ComputeGfx10SrcByte(dtid.x, dtid.y, yXorTerm, zBase);
+        uint dstByte = rowBase + (dtid.x << 3);
         LinearDst.Store2(dstByte, TiledSrc.Load2(srcByte));
     }
     else if (BytesPerElement == 4u)
     {
         if (dtid.x >= ElemWidth) return;
-        uint srcByte = ComputeGfx10SrcByte(dtid.x, dtid.y, yXorTerm);
-        uint dstByte = dtid.y * DstRowPitch + (dtid.x << 2);
+        uint srcByte = ComputeGfx10SrcByte(dtid.x, dtid.y, yXorTerm, zBase);
+        uint dstByte = rowBase + (dtid.x << 2);
         LinearDst.Store(dstByte, TiledSrc.Load(srcByte));
     }
     else if (BytesPerElement == 2u)
     {
         uint x0 = dtid.x << 1;
         if (x0 >= ElemWidth) return;
-        uint v0 = LoadU16At(ComputeGfx10SrcByte(x0, dtid.y, yXorTerm));
-        uint v1 = (x0 + 1u < ElemWidth) ? LoadU16At(ComputeGfx10SrcByte(x0 + 1u, dtid.y, yXorTerm)) : 0u;
-        uint dstByte = dtid.y * DstRowPitch + (x0 << 1);
+        uint v0 = LoadU16At(ComputeGfx10SrcByte(x0, dtid.y, yXorTerm, zBase));
+        uint v1 = (x0 + 1u < ElemWidth) ? LoadU16At(ComputeGfx10SrcByte(x0 + 1u, dtid.y, yXorTerm, zBase)) : 0u;
+        uint dstByte = rowBase + (x0 << 1);
         LinearDst.Store(dstByte, v0 | (v1 << 16));
     }
     else
     {
         uint x0 = dtid.x << 2;
         if (x0 >= ElemWidth) return;
-        uint b0 = LoadByteAt(ComputeGfx10SrcByte(x0, dtid.y, yXorTerm));
-        uint b1 = (x0 + 1u < ElemWidth) ? LoadByteAt(ComputeGfx10SrcByte(x0 + 1u, dtid.y, yXorTerm)) : 0u;
-        uint b2 = (x0 + 2u < ElemWidth) ? LoadByteAt(ComputeGfx10SrcByte(x0 + 2u, dtid.y, yXorTerm)) : 0u;
-        uint b3 = (x0 + 3u < ElemWidth) ? LoadByteAt(ComputeGfx10SrcByte(x0 + 3u, dtid.y, yXorTerm)) : 0u;
-        uint dstByte = dtid.y * DstRowPitch + x0;
+        uint b0 = LoadByteAt(ComputeGfx10SrcByte(x0, dtid.y, yXorTerm, zBase));
+        uint b1 = (x0 + 1u < ElemWidth) ? LoadByteAt(ComputeGfx10SrcByte(x0 + 1u, dtid.y, yXorTerm, zBase)) : 0u;
+        uint b2 = (x0 + 2u < ElemWidth) ? LoadByteAt(ComputeGfx10SrcByte(x0 + 2u, dtid.y, yXorTerm, zBase)) : 0u;
+        uint b3 = (x0 + 3u < ElemWidth) ? LoadByteAt(ComputeGfx10SrcByte(x0 + 3u, dtid.y, yXorTerm, zBase)) : 0u;
+        uint dstByte = rowBase + x0;
         LinearDst.Store(dstByte, b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
     }
 }
 )hlsl";
 
-constexpr std::uint64_t kDefaultRingSizeBytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB
+constexpr std::uint64_t kStagingPageBytes = 2ULL << 20;
+constexpr std::uint64_t kFreePageBudget = 32ULL << 20;
 
 std::uint32_t AlignUpU32(std::uint32_t val, std::uint32_t align) noexcept {
     return (align <= 1u) ? val : ((val + align - 1u) & ~(align - 1u));
@@ -277,19 +305,14 @@ ID3D12Resource* CreateCommittedBuffer(ID3D12Device* dev,
                                             IID_PPV_ARGS(&res)))) {
         return nullptr;
     }
+    TraceGpuResource(dev, res, "detiler.buffer");
     return res;
 }
 
 bool ProbeGpuUploadHeapSupport(ID3D12Device* dev) noexcept {
-    // D3D12_FEATURE_D3D12_OPTIONS16 = 40, struct { BOOL DynamicDepthBiasSupported; BOOL GPUUploadHeapSupported; }
-    struct Options16Compat {
-        BOOL dynamic_depth_bias_supported = FALSE;
-        BOOL gpu_upload_heap_supported = FALSE;
-    } opt16{};
-    if (SUCCEEDED(dev->CheckFeatureSupport(static_cast<D3D12_FEATURE>(40), &opt16, sizeof(opt16)))) {
-        return opt16.gpu_upload_heap_supported != FALSE;
-    }
-    return false;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 features{};
+    return SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &features, sizeof(features))) &&
+           features.GPUUploadHeapSupported;
 }
 
 } // namespace
@@ -568,68 +591,133 @@ D3D12Gfx10Detiler::~D3D12Gfx10Detiler() {
 }
 
 void D3D12Gfx10Detiler::ReclaimCompletedLocked() noexcept {
-    if (!fence_) return;
-    const std::uint64_t done = fence_->GetCompletedValue();
-    retired_buffers_.erase(
-        std::remove_if(retired_buffers_.begin(), retired_buffers_.end(),
-                       [done](const RetiredBuffer& rb) {
-                           if (rb.fence_val <= done) {
-                               if (rb.res) rb.res->Release();
-                               return true;
-                           }
-                           return false;
-                       }),
-        retired_buffers_.end());
+    const auto recycle = [this](Pages& used, Pages& free) {
+        if (used.empty()) return;
+        std::uint64_t pooled = 0;
+        for (const auto& page : free) pooled += page.capacity;
+        for (auto& page : used) {
+            if (page.capacity <= kFreePageBudget - pooled) {
+                pooled += page.capacity;
+                page.used = 0;
+                free.push_back(std::move(page));
+            } else if (page.local_upload) {
+                local_upload_bytes_ -= page.capacity;
+            }
+        }
+        used.clear();
+    };
+    for (auto& ctx : contexts_) {
+        if (ctx.destinations.empty() || ctx.fence->GetCompletedValue() < ctx.submitted) continue;
+        recycle(ctx.uploads, free_uploads_);
+        recycle(ctx.scratch, free_scratch_);
+        ctx.destinations.clear();
+    }
+}
+
+D3D12Gfx10Detiler::StagingPage* D3D12Gfx10Detiler::ReserveLocked(
+    ID3D12Device* device, bool upload, std::uint64_t bytes, std::uint64_t& offset) noexcept {
+    if (!bytes || bytes > UINT64_MAX - 65535) return nullptr;
+    const auto size = AlignUpU64(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    auto& pending = upload ? pending_uploads_ : pending_scratch_;
+    if (pending.empty() || size > pending.back().capacity - pending.back().used) {
+        ReclaimCompletedLocked();
+        auto& free = upload ? free_uploads_ : free_scratch_;
+        auto best = free.end();
+        for (auto it = free.begin(); it != free.end(); ++it) {
+            if (it->capacity >= size && (best == free.end() || it->capacity < best->capacity)) best = it;
+        }
+        if (best != free.end()) {
+            pending.push_back(std::move(*best));
+            free.erase(best);
+        } else {
+            StagingPage page{};
+            page.capacity = (std::max)(kStagingPageBytes, AlignUpU64(bytes, 65536));
+            if (upload) {
+                if (gpu_upload_active_ && page.capacity <= kFreePageBudget - local_upload_bytes_) {
+                    page.resource.Attach(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_GPU_UPLOAD,
+                        page.capacity, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ));
+                    page.local_upload = page.resource != nullptr;
+                }
+                if (!page.resource) {
+                    page.resource.Attach(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_UPLOAD, page.capacity,
+                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ));
+                }
+                const D3D12_RANGE no_read{0, 0};
+                void* mapped = nullptr;
+                if (!page.resource || FAILED(page.resource->Map(0, &no_read, &mapped)) || !mapped) return nullptr;
+                page.mapped = static_cast<std::uint8_t*>(mapped);
+                if (page.local_upload) local_upload_bytes_ += page.capacity;
+            } else {
+                page.resource.Attach(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT, page.capacity,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                if (!page.resource) return nullptr;
+            }
+            pending.push_back(std::move(page));
+        }
+    }
+    auto& page = pending.back();
+    offset = page.used;
+    page.used += size;
+    return &page;
+}
+
+HRESULT D3D12Gfx10Detiler::AcquireContextLocked(
+    ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, CmdContext*& result) noexcept {
+    result = nullptr;
+    ReclaimCompletedLocked();
+    for (auto& ctx : contexts_) {
+        if (ctx.type == type && ctx.destinations.empty()) {
+            HRESULT hr = ctx.allocator->Reset();
+            if (SUCCEEDED(hr)) hr = ctx.list->Reset(ctx.allocator.Get(), type == D3D12_COMMAND_LIST_TYPE_COPY ? nullptr : pso_);
+            if (FAILED(hr)) return hr;
+            result = &ctx;
+            return S_OK;
+        }
+    }
+    CmdContext ctx{};
+    ctx.type = type;
+    HRESULT hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ctx.fence));
+    if (SUCCEEDED(hr)) hr = device->CreateCommandAllocator(type, IID_PPV_ARGS(&ctx.allocator));
+    if (SUCCEEDED(hr)) hr = device->CreateCommandList(0, type, ctx.allocator.Get(), type == D3D12_COMMAND_LIST_TYPE_COPY ? nullptr : pso_, IID_PPV_ARGS(&ctx.list));
+    if (FAILED(hr)) return hr;
+    contexts_.push_back(std::move(ctx));
+    result = &contexts_.back();
+    return S_OK;
+}
+
+void D3D12Gfx10Detiler::DiscardUnsubmittedJobs() noexcept {
+    std::lock_guard lock(mutex_);
+    pending_jobs_.clear();
+    destination_set_.clear();
+    destinations_.clear();
+    for (const auto& page : pending_uploads_) if (page.local_upload) local_upload_bytes_ -= page.capacity;
+    pending_uploads_.clear();
+    pending_scratch_.clear();
 }
 
 void D3D12Gfx10Detiler::Shutdown() noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (fence_ && fence_event_ && next_fence_val_ > 0ULL && fence_->GetCompletedValue() < next_fence_val_) {
-        if (SUCCEEDED(fence_->SetEventOnCompletion(next_fence_val_, fence_event_))) {
-            WaitForSingleObject(fence_event_, 2000u);
-        }
+    std::lock_guard lock(mutex_);
+    for (const auto& ctx : contexts_) {
+        if (ctx.submitted && ctx.fence->GetCompletedValue() < ctx.submitted)
+            (void)ctx.fence->SetEventOnCompletion(ctx.submitted, nullptr);
     }
-    for (auto& c : direct_ctx_) {
-        if (c.cmd_list) { c.cmd_list->Release(); c.cmd_list = nullptr; }
-        if (c.allocator) { c.allocator->Release(); c.allocator = nullptr; }
-        c.fence_val = 0ULL;
-    }
-    for (auto& c : compute_ctx_) {
-        if (c.cmd_list) { c.cmd_list->Release(); c.cmd_list = nullptr; }
-        if (c.allocator) { c.allocator->Release(); c.allocator = nullptr; }
-        c.fence_val = 0ULL;
-    }
-    for (ID3D12Resource* r : batch_ephemeral_buffers_) {
-        if (r) r->Release();
-    }
-    batch_ephemeral_buffers_.clear();
-    for (const auto& rb : retired_buffers_) {
-        if (rb.res) rb.res->Release();
-    }
-    retired_buffers_.clear();
+    contexts_.clear();
+    last_upload_queue_.Reset();
+    last_upload_fence_.Reset();
+    last_upload_value_ = last_upload_report_ = 0;
+    uploaded_ = {};
     pending_jobs_.clear();
-
-    if (upload_ring_) {
-        if (upload_mapped_) {
-            upload_ring_->Unmap(0, nullptr);
-            upload_mapped_ = nullptr;
-        }
-        upload_ring_->Release();
-        upload_ring_ = nullptr;
-    }
-    if (scratch_ring_) {
-        scratch_ring_->Release();
-        scratch_ring_ = nullptr;
-    }
+    destination_set_.clear();
+    destinations_.clear();
+    pending_uploads_.clear();
+    pending_scratch_.clear();
+    free_uploads_.clear();
+    free_scratch_.clear();
+    local_upload_bytes_ = 0;
     if (pso_) { pso_->Release(); pso_ = nullptr; }
     if (root_sig_) { root_sig_->Release(); root_sig_ = nullptr; }
-    if (fence_) { fence_->Release(); fence_ = nullptr; }
-    if (fence_event_) { CloseHandle(fence_event_); fence_event_ = nullptr; }
-
-    last_src_ptr_ = nullptr;
-    last_src_size_ = 0u;
-    last_src_buf_ = nullptr;
     gpu_upload_active_ = false;
+    submission_error_ = S_OK;
     initialized_ = false;
 }
 
@@ -670,7 +758,7 @@ HRESULT D3D12Gfx10Detiler::Initialize(ID3D12Device* native_device) noexcept {
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
     params[0].Constants.RegisterSpace = 0;
-    params[0].Constants.Num32BitValues = 24;
+    params[0].Constants.Num32BitValues = 32;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -704,71 +792,9 @@ HRESULT D3D12Gfx10Detiler::Initialize(ID3D12Device* native_device) noexcept {
     cs_blob->Release();
     if (FAILED(hr)) return hr;
 
-    // Bevorzuge D3D12_HEAP_TYPE_GPU_UPLOAD (= 5, ReBAR / Agility SDK 614) mit Fallback auf UPLOAD
-    gpu_upload_active_ = false;
-    if (ProbeGpuUploadHeapSupport(native_device)) {
-        upload_ring_ = CreateCommittedBuffer(
-            native_device, static_cast<D3D12_HEAP_TYPE>(5), kDefaultRingSizeBytes,
-            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
-        if (upload_ring_) {
-            gpu_upload_active_ = true;
-        }
-    }
-    if (!upload_ring_) {
-        upload_ring_ = CreateCommittedBuffer(
-            native_device, D3D12_HEAP_TYPE_UPLOAD, kDefaultRingSizeBytes,
-            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
-    }
-    scratch_ring_ = CreateCommittedBuffer(
-        native_device, D3D12_HEAP_TYPE_DEFAULT, kDefaultRingSizeBytes,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if (!upload_ring_ || !scratch_ring_) {
-        return E_OUTOFMEMORY;
-    }
-
-    D3D12_RANGE zero_range{0, 0};
-    void* mapped = nullptr;
-    hr = upload_ring_->Map(0, &zero_range, &mapped);
-    if (FAILED(hr) || !mapped) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    upload_mapped_ = static_cast<std::uint8_t*>(mapped);
-    upload_ring_size_ = kDefaultRingSizeBytes;
-    scratch_ring_size_ = kDefaultRingSizeBytes;
-
-    for (int i = 0; i < 4; ++i) {
-        direct_ctx_[i].type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        hr = native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                   IID_PPV_ARGS(&direct_ctx_[i].allocator));
-        if (SUCCEEDED(hr)) {
-            hr = native_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                  direct_ctx_[i].allocator, pso_,
-                                                  IID_PPV_ARGS(&direct_ctx_[i].cmd_list));
-            if (SUCCEEDED(hr) && direct_ctx_[i].cmd_list) {
-                direct_ctx_[i].cmd_list->Close();
-            }
-        }
-        if (FAILED(hr)) return hr;
-
-        compute_ctx_[i].type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        hr = native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                                                   IID_PPV_ARGS(&compute_ctx_[i].allocator));
-        if (SUCCEEDED(hr)) {
-            hr = native_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                                                  compute_ctx_[i].allocator, pso_,
-                                                  IID_PPV_ARGS(&compute_ctx_[i].cmd_list));
-            if (SUCCEEDED(hr) && compute_ctx_[i].cmd_list) {
-                compute_ctx_[i].cmd_list->Close();
-            }
-        }
-        if (FAILED(hr)) return hr;
-    }
-
-    hr = native_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
-    if (FAILED(hr)) return hr;
-    fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!fence_event_) return HRESULT_FROM_WIN32(GetLastError());
-
+    gpu_upload_active_ = ProbeGpuUploadHeapSupport(native_device);
+    wchar_t trace[4]{};
+    trace_sizes_ = GetEnvironmentVariableW(L"XSX_TRACE_RENDER_SIZES", trace, 4) == 1 && trace[0] == L'1';
     initialized_ = true;
     XSX_LOG_INFO("d3d12_xs.dll", std::string("Gfx10 GPU Detiler initialized (heap=") +
                                      (gpu_upload_active_ ? "GPU_UPLOAD/ReBAR" : "UPLOAD") + ")");
@@ -783,15 +809,20 @@ bool D3D12Gfx10Detiler::HasPendingJobs() const noexcept {
 HRESULT D3D12Gfx10Detiler::EnqueueMipDetileJob(ID3D12Device* native_device,
                                                const Gfx10MipDetileJobDesc& desc) noexcept {
     if (!native_device || !desc.dst_texture || !desc.tiled_src_data || desc.tiled_src_size == 0u ||
-        desc.elem_width == 0u || desc.elem_height == 0u || desc.texel_depth == 0u ||
-        (desc.texel_depth > 1u && desc.swizzle_mode != kGfx10SwLinear)) {
+        !desc.texel_width || !desc.texel_height || !desc.texel_depth ||
+        desc.texel_width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        desc.texel_height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        desc.texel_depth > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+        !desc.bytes_per_element || desc.bytes_per_element > 16 || (desc.bytes_per_element & (desc.bytes_per_element - 1)) ||
+        (desc.texel_depth > 1u && desc.swizzle_mode != kGfx10SwLinear &&
+         (!desc.depth_group_stride || desc.depth_group_stride > UINT32_MAX))) {
         return E_INVALIDARG;
     }
     HRESULT hr = Initialize(native_device);
     if (FAILED(hr)) return hr;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    ReclaimCompletedLocked();
+    if (FAILED(submission_error_)) return submission_error_;
 
     QueuedJob job{};
     job.desc = desc;
@@ -803,171 +834,155 @@ HRESULT D3D12Gfx10Detiler::EnqueueMipDetileJob(ID3D12Device* native_device,
                                : desc.texel_height;
     const std::uint32_t fp_elems_x = desc.is_block_compressed ? (job.footprint_width / 4u) : job.footprint_width;
     const std::uint32_t fp_elems_y = desc.is_block_compressed ? (job.footprint_height / 4u) : job.footprint_height;
+    if (desc.elem_width != fp_elems_x || desc.elem_height != fp_elems_y) return E_INVALIDARG;
     job.dst_row_pitch = AlignUpU32(fp_elems_x * desc.bytes_per_element, 256u);
     const std::uint64_t dst_rows = static_cast<std::uint64_t>(fp_elems_y) * desc.texel_depth;
     const std::uint64_t dst_bytes = AlignUpU64(static_cast<std::uint64_t>(job.dst_row_pitch) * dst_rows, 512ULL);
 
     if (desc.swizzle_mode == 0u) {
         // Linearer 256B-Pitch-Upload direkt in Upload-Puffer -> CopyTextureRegion ohne Compute-Dispatch
-        ID3D12Resource* up_buf = nullptr;
-        std::uint8_t* up_dst = nullptr;
-        std::uint64_t up_off = 0ULL;
-
-        if (dst_bytes <= upload_ring_size_ / 2ULL) {
-            if (upload_write_cursor_ + dst_bytes > upload_ring_size_) {
-                upload_write_cursor_ = 0ULL;
-            }
-            up_buf = upload_ring_;
-            up_off = upload_write_cursor_;
-            up_dst = upload_mapped_ + up_off;
-            upload_write_cursor_ = AlignUpU64(upload_write_cursor_ + dst_bytes, 512ULL);
-        } else {
-            up_buf = CreateCommittedBuffer(native_device, D3D12_HEAP_TYPE_UPLOAD, dst_bytes,
-                                           D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
-            if (!up_buf) return E_OUTOFMEMORY;
-            void* m = nullptr;
-            D3D12_RANGE zr{0, 0};
-            if (FAILED(up_buf->Map(0, &zr, &m)) || !m) {
-                up_buf->Release();
-                return E_FAIL;
-            }
-            up_dst = static_cast<std::uint8_t*>(m);
-            batch_ephemeral_buffers_.push_back(up_buf);
-        }
-
-        const std::size_t src_pitch = (desc.linear_src_row_pitch != 0u)
-                                          ? static_cast<std::size_t>(desc.linear_src_row_pitch)
-                                          : static_cast<std::size_t>(AlignUpU32(desc.elem_width * desc.bytes_per_element, 256u));
-        const std::size_t copy_row_bytes = static_cast<std::size_t>(desc.elem_width) * desc.bytes_per_element;
+        const std::size_t row_bytes = std::size_t(desc.elem_width) * desc.bytes_per_element;
+        const std::size_t src_pitch = desc.linear_src_row_pitch ? desc.linear_src_row_pitch : job.dst_row_pitch;
+        const std::size_t slice_bytes = src_pitch * (fp_elems_y - 1u) + row_bytes;
+        const std::size_t src_slice = desc.depth_group_stride ? desc.depth_group_stride : src_pitch * fp_elems_y;
+        if (row_bytes > src_pitch || desc.slice_base_offset > desc.tiled_src_size) return E_INVALIDARG;
+        const auto available = desc.tiled_src_size - desc.slice_base_offset;
+        if (slice_bytes > available || (desc.texel_depth > 1 &&
+            (src_slice < slice_bytes || src_slice > (available - slice_bytes) / (desc.texel_depth - 1)))) return E_INVALIDARG;
+        auto* page = ReserveLocked(native_device, true, dst_bytes, job.src_offset);
+        if (!page) return E_OUTOFMEMORY;
+        auto* up_dst = page->mapped + job.src_offset;
+        job.src_buf = page->resource.Get();
         const auto* src_base = static_cast<const std::uint8_t*>(desc.tiled_src_data) + desc.slice_base_offset;
-        for (std::uint64_t y = 0; y < dst_rows; ++y) {
-            if (desc.slice_base_offset + static_cast<std::size_t>(y) * src_pitch + copy_row_bytes <= desc.tiled_src_size) {
-                std::memcpy(up_dst + static_cast<std::size_t>(y) * job.dst_row_pitch,
-                            src_base + static_cast<std::size_t>(y) * src_pitch,
-                            copy_row_bytes);
+        for (UINT z = 0; z < desc.texel_depth; ++z) {
+            auto* dst = up_dst + std::size_t(z) * fp_elems_y * job.dst_row_pitch;
+            const auto* src = src_base + z * src_slice;
+            if (src_pitch == row_bytes && job.dst_row_pitch == row_bytes) {
+                if (!CopyTextureSource(dst, src, row_bytes * fp_elems_y)) {
+                    page->used = job.src_offset;
+                    return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+                }
+            } else {
+                for (UINT y = 0; y < fp_elems_y; ++y) {
+                    if (!CopyTextureSource(dst + std::size_t(y) * job.dst_row_pitch, src + y * src_pitch, row_bytes)) {
+                        page->used = job.src_offset;
+                        return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+                    }
+                }
             }
         }
-        if (up_buf != upload_ring_) {
-            up_buf->Unmap(0, nullptr);
-        }
-        job.src_buf = up_buf;
-        job.src_offset = up_off;
-        job.desc.dst_texture->AddRef();
-        pending_jobs_.push_back(job);
-        return S_OK;
-    }
-
-    // gfx10-gekachelte Quelle: Mip-Tail-Deduplikation falls exakt dieselbe 64-KiB-Seite wie beim Vor-Job
-    if (desc.tiled_src_data == last_src_ptr_ && desc.tiled_src_size == last_src_size_ && last_src_buf_ != nullptr) {
-        job.src_buf = last_src_buf_;
-        job.src_offset = last_src_offset_;
     } else {
-        const std::uint64_t src_aligned = AlignUpU64(desc.tiled_src_size, 256ULL);
-        if (src_aligned <= upload_ring_size_ / 2ULL) {
-            if (upload_write_cursor_ + src_aligned > upload_ring_size_) {
-                upload_write_cursor_ = 0ULL;
-            }
-            job.src_buf = upload_ring_;
-            job.src_offset = upload_write_cursor_;
-            std::memcpy(upload_mapped_ + job.src_offset, desc.tiled_src_data, desc.tiled_src_size);
-            upload_write_cursor_ = AlignUpU64(upload_write_cursor_ + src_aligned, 256ULL);
+        auto* scratch = ReserveLocked(native_device, false, dst_bytes, job.scratch_offset);
+        if (!scratch) return E_OUTOFMEMORY;
+        job.scratch_buf = scratch->resource.Get();
+        const auto* prior = pending_jobs_.empty() ? nullptr : &pending_jobs_.back();
+        if (desc.snapshot && prior && prior->desc.snapshot == desc.snapshot &&
+            prior->desc.dst_texture == desc.dst_texture && prior->desc.tiled_src_data == desc.tiled_src_data &&
+            prior->desc.tiled_src_size == desc.tiled_src_size) {
+            job.src_buf = prior->src_buf;
+            job.src_offset = prior->src_offset;
         } else {
-            ID3D12Resource* eph_up = CreateCommittedBuffer(
-                native_device, D3D12_HEAP_TYPE_UPLOAD, src_aligned,
-                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
-            if (!eph_up) return E_OUTOFMEMORY;
-            void* m = nullptr;
-            D3D12_RANGE zr{0, 0};
-            if (FAILED(eph_up->Map(0, &zr, &m)) || !m) {
-                eph_up->Release();
-                return E_FAIL;
+            auto* upload = ReserveLocked(native_device, true, desc.tiled_src_size, job.src_offset);
+            if (!upload) {
+                scratch->used = job.scratch_offset;
+                return E_OUTOFMEMORY;
             }
-            std::memcpy(m, desc.tiled_src_data, desc.tiled_src_size);
-            eph_up->Unmap(0, nullptr);
-            batch_ephemeral_buffers_.push_back(eph_up);
-            job.src_buf = eph_up;
-            job.src_offset = 0ULL;
+            job.src_buf = upload->resource.Get();
+            if (!CopyTextureSource(upload->mapped + job.src_offset, desc.tiled_src_data, desc.tiled_src_size)) {
+                upload->used = job.src_offset;
+                scratch->used = job.scratch_offset;
+                return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+            }
         }
-        last_src_ptr_ = desc.tiled_src_data;
-        last_src_size_ = desc.tiled_src_size;
-        last_src_buf_ = job.src_buf;
-        last_src_offset_ = job.src_offset;
     }
-
-    if (dst_bytes <= scratch_ring_size_ / 2ULL) {
-        if (scratch_write_cursor_ + dst_bytes > scratch_ring_size_) {
-            scratch_write_cursor_ = 0ULL;
-        }
-        job.scratch_buf = scratch_ring_;
-        job.scratch_offset = scratch_write_cursor_;
-        scratch_write_cursor_ = AlignUpU64(scratch_write_cursor_ + dst_bytes, 512ULL);
-    } else {
-        ID3D12Resource* eph_sc = CreateCommittedBuffer(
-            native_device, D3D12_HEAP_TYPE_DEFAULT, dst_bytes,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (!eph_sc) return E_OUTOFMEMORY;
-        batch_ephemeral_buffers_.push_back(eph_sc);
-        job.scratch_buf = eph_sc;
-        job.scratch_offset = 0ULL;
-    }
-
-    job.desc.dst_texture->AddRef();
+    if (destination_set_.insert(desc.dst_texture).second) destinations_.emplace_back(desc.dst_texture);
     pending_jobs_.push_back(job);
     return S_OK;
 }
 
-ID3D12GraphicsCommandList* D3D12Gfx10Detiler::FlushPendingJobsToCommandList(
-    ID3D12Device* native_device,
-    D3D12_COMMAND_LIST_TYPE queue_type,
-    ID3D12Fence** out_signal_fence,
-    std::uint64_t* out_signal_value) noexcept {
-    if (out_signal_fence) *out_signal_fence = nullptr;
-    if (out_signal_value) *out_signal_value = 0ULL;
-    if (!native_device) return nullptr;
-    if (queue_type != D3D12_COMMAND_LIST_TYPE_DIRECT &&
-        queue_type != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-        return nullptr;
-    }
+void D3D12Gfx10Detiler::RecordTextureCopy(ID3D12GraphicsCommandList* list, const QueuedJob& job) noexcept {
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = job.desc.dst_texture;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = job.desc.dst_subresource;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    const bool linear = job.desc.swizzle_mode == 0;
+    src.pResource = linear ? job.src_buf : job.scratch_buf;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Offset = linear ? job.src_offset : job.scratch_offset;
+    src.PlacedFootprint.Footprint = {job.desc.copy_footprint_format, job.footprint_width, job.footprint_height,
+        job.desc.texel_depth, job.dst_row_pitch};
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+}
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!initialized_ || pending_jobs_.empty()) {
-        return nullptr;
+void D3D12Gfx10Detiler::DiagnoseRecordingFailure(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type) const noexcept {
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+    if (FAILED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&allocator)))) return;
+    // Replay only the recording calls. These diagnostic command lists are never executed.
+    const auto validate_copies = [&](size_t begin, size_t end) {
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+        HRESULT hr = device->CreateCommandList(0, type, allocator.Get(), nullptr, IID_PPV_ARGS(&list));
+        if (FAILED(hr)) return hr;
+        for (auto i = begin; i < end; ++i) RecordTextureCopy(list.Get(), pending_jobs_[i]);
+        return list->Close();
+    };
+    size_t begin = 0, end = pending_jobs_.size();
+    if (!end || validate_copies(begin, end) != E_INVALIDARG) {
+        XSX_LOG_ERROR("D3D12", "Independent copy recording did not reproduce the batch error");
+        return;
     }
-    ReclaimCompletedLocked();
+    while (end - begin > 1) {
+        const auto mid = begin + (end - begin) / 2;
+        if (validate_copies(begin, mid) == E_INVALIDARG) end = mid;
+        else begin = mid;
+    }
+    if (validate_copies(begin, end) != E_INVALIDARG) return;
+    const auto& j = pending_jobs_[begin];
+    const auto d = j.desc.dst_texture->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT expected{};
+    UINT64 total = 0;
+    device->GetCopyableFootprints(&d, j.desc.dst_subresource, 1, 0, &expected, nullptr, nullptr, &total);
+    const bool linear = j.desc.swizzle_mode == 0;
+    char msg[512];
+    std::snprintf(msg, sizeof(msg), "Invalid GPU texture copy in isolation: job=%zu sub=%u dest=%llux%ux%u dim=%u mips=%u fmt=%u "
+        "srcBuf=%llu at=%llu fmt=%u footprint=%ux%ux%u pitch=%u; native fmt=%u footprint=%ux%ux%u pitch=%u total=%llu",
+        begin, j.desc.dst_subresource, d.Width, d.Height, unsigned(d.DepthOrArraySize), d.Dimension, unsigned(d.MipLevels), d.Format,
+        (linear ? j.src_buf : j.scratch_buf)->GetDesc().Width, linear ? j.src_offset : j.scratch_offset,
+        j.desc.copy_footprint_format, j.footprint_width, j.footprint_height, j.desc.texel_depth, j.dst_row_pitch,
+        expected.Footprint.Format, expected.Footprint.Width, expected.Footprint.Height,
+        expected.Footprint.Depth, expected.Footprint.RowPitch, total);
+    XSX_LOG_ERROR("D3D12", msg);
+}
 
-    CmdContext* pool = (queue_type == D3D12_COMMAND_LIST_TYPE_COMPUTE) ? compute_ctx_ : direct_ctx_;
-    const std::uint64_t done = fence_->GetCompletedValue();
+HRESULT D3D12Gfx10Detiler::SubmitPendingJobs(ID3D12Device* device, ID3D12CommandQueue* queue, QueueFenceTrace* trace) noexcept {
+    if (!device || !queue) return E_INVALIDARG;
+    std::lock_guard lock(mutex_);
+    if (FAILED(submission_error_)) return submission_error_;
+    if (last_upload_queue_ && queue != last_upload_queue_.Get() &&
+        last_upload_fence_->GetCompletedValue() < last_upload_value_) {
+        const HRESULT wait = queue->Wait(last_upload_fence_.Get(), last_upload_value_);
+        if (trace) trace->Observe("texture-wait", last_upload_fence_.Get(), last_upload_value_, wait);
+        if (FAILED(wait)) return wait;
+    }
+    if (pending_jobs_.empty()) return S_OK;
+    const auto type = queue->GetDesc().Type;
+    if (type == D3D12_COMMAND_LIST_TYPE_COPY && !pending_scratch_.empty()) return E_INVALIDARG;
     CmdContext* ctx = nullptr;
-    for (int i = 0; i < 4; ++i) {
-        if (pool[i].fence_val <= done) {
-            ctx = &pool[i];
-            break;
-        }
-    }
-    if (!ctx) {
-        ctx = &pool[0];
-        if (ctx->fence_val > done && SUCCEEDED(fence_->SetEventOnCompletion(ctx->fence_val, fence_event_))) {
-            WaitForSingleObject(fence_event_, 2000u);
-        }
-    }
+    HRESULT hr = AcquireContextLocked(device, type, ctx);
+    if (FAILED(hr)) return hr;
+    auto* cl = ctx->list.Get();
 
-    if (FAILED(ctx->allocator->Reset()) || FAILED(ctx->cmd_list->Reset(ctx->allocator, pso_))) {
-        return nullptr;
-    }
-    ID3D12GraphicsCommandList* cl = ctx->cmd_list;
-
-    // Phase A: Alle Compute-Detile-Dispatches parallel ohne Zwischen-Barrier
-    bool any_compute = false;
-    bool uses_scratch_ring = false;
-    cl->SetComputeRootSignature(root_sig_);
+    std::vector<D3D12_RESOURCE_BARRIER> activations;
+    if (type != D3D12_COMMAND_LIST_TYPE_COPY) cl->SetComputeRootSignature(root_sig_);
     for (const QueuedJob& job : pending_jobs_) {
-        if (job.desc.swizzle_mode == 0u) continue;
-        any_compute = true;
-        if (job.scratch_buf == scratch_ring_) {
-            uses_scratch_ring = true;
+        if (job.desc.activate_destination) {
+            D3D12_RESOURCE_BARRIER activate{};
+            activate.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            activate.Aliasing.pResourceAfter = job.desc.dst_texture;
+            activations.push_back(activate);
         }
-
-        const std::uint32_t consts[24] = {
+        if (job.desc.swizzle_mode == 0u) continue;
+        const std::uint32_t consts[32] = {
             job.desc.elem_width,
             job.desc.elem_height,
             job.desc.bytes_per_element,
@@ -987,9 +1002,12 @@ ID3D12GraphicsCommandList* D3D12Gfx10Detiler::FlushPendingJobsToCommandList(
             job.desc.packed_mask_x[3], job.desc.packed_mask_x[4], job.desc.packed_mask_x[5],
 
             job.desc.packed_mask_y[0], job.desc.packed_mask_y[1], job.desc.packed_mask_y[2],
-            job.desc.packed_mask_y[3], job.desc.packed_mask_y[4], job.desc.packed_mask_y[5]
+            job.desc.packed_mask_y[3], job.desc.packed_mask_y[4], job.desc.packed_mask_y[5],
+            job.desc.packed_mask_z[0], job.desc.packed_mask_z[1], job.desc.packed_mask_z[2],
+            job.desc.packed_mask_z[3], job.desc.packed_mask_z[4], job.desc.packed_mask_z[5],
+            job.desc.blk_depth_log2, static_cast<UINT>(job.desc.depth_group_stride)
         };
-        cl->SetComputeRoot32BitConstants(0, 24, consts, 0);
+        cl->SetComputeRoot32BitConstants(0, 32, consts, 0);
         cl->SetComputeRootShaderResourceView(1, job.src_buf->GetGPUVirtualAddress() + job.src_offset);
         cl->SetComputeRootUnorderedAccessView(2, job.scratch_buf->GetGPUVirtualAddress() + job.scratch_offset);
 
@@ -1001,149 +1019,95 @@ ID3D12GraphicsCommandList* D3D12Gfx10Detiler::FlushPendingJobsToCommandList(
         }
         const std::uint32_t groups_x = (std::max)(1u, (threads_x + 7u) >> 3);
         const std::uint32_t groups_y = (std::max)(1u, (job.desc.elem_height + 7u) >> 3);
-        cl->Dispatch(groups_x, groups_y, 1u);
+        cl->Dispatch(groups_x, groups_y, job.desc.texel_depth);
     }
 
-    // Dedupliziere Zieltexturen fuer COMMON <-> COPY_DEST Transitions
-    std::vector<ID3D12Resource*> unique_dsts;
-    unique_dsts.reserve(pending_jobs_.size());
-    for (const QueuedJob& job : pending_jobs_) {
-        if (std::find(unique_dsts.begin(), unique_dsts.end(), job.desc.dst_texture) == unique_dsts.end()) {
-            unique_dsts.push_back(job.desc.dst_texture);
-        }
+    if (!activations.empty()) cl->ResourceBarrier(static_cast<UINT>(activations.size()), activations.data());
+    const auto transition = [](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = resource;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+        return b;
+    };
+    std::vector<D3D12_RESOURCE_BARRIER> barriers;
+    barriers.reserve(pending_scratch_.size() + destinations_.size());
+    for (const auto& page : pending_scratch_) {
+        barriers.push_back(transition(page.resource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
     }
-
-    // Phase B: Sammel-Barrier UNORDERED_ACCESS -> COPY_SOURCE und Zieltexturen COMMON -> COPY_DEST
-    std::vector<D3D12_RESOURCE_BARRIER> pre_copy_barriers;
-    if (any_compute && uses_scratch_ring) {
-        D3D12_RESOURCE_BARRIER uav_b{};
-        uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        uav_b.UAV.pResource = scratch_ring_;
-        pre_copy_barriers.push_back(uav_b);
-
-        D3D12_RESOURCE_BARRIER sc_b{};
-        sc_b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        sc_b.Transition.pResource = scratch_ring_;
-        sc_b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        sc_b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        sc_b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        pre_copy_barriers.push_back(sc_b);
+    for (const auto& tex : destinations_) {
+        barriers.push_back(transition(tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
     }
-    for (ID3D12Resource* eph : batch_ephemeral_buffers_) {
-        if (eph->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
-            D3D12_RESOURCE_BARRIER b{};
-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition.pResource = eph;
-            b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            pre_copy_barriers.push_back(b);
-        }
-    }
-    for (ID3D12Resource* tex : unique_dsts) {
-        D3D12_RESOURCE_BARRIER tb{};
-        tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        tb.Transition.pResource = tex;
-        tb.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-        tb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        tb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        pre_copy_barriers.push_back(tb);
-    }
-    if (!pre_copy_barriers.empty()) {
-        cl->ResourceBarrier(static_cast<UINT>(pre_copy_barriers.size()), pre_copy_barriers.data());
-    }
+    cl->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
     // Phase C: Hardware-CopyTextureRegion(PLACED_FOOTPRINT) in native BC1..BC7 / Farb-Texturen
     for (const QueuedJob& job : pending_jobs_) {
-        D3D12_TEXTURE_COPY_LOCATION dst_loc{};
-        dst_loc.pResource = job.desc.dst_texture;
-        dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dst_loc.SubresourceIndex = job.desc.dst_subresource;
-
-        D3D12_TEXTURE_COPY_LOCATION src_loc{};
-        src_loc.pResource = (job.desc.swizzle_mode == 0u) ? job.src_buf : job.scratch_buf;
-        src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        src_loc.PlacedFootprint.Offset = (job.desc.swizzle_mode == 0u) ? job.src_offset : job.scratch_offset;
-        src_loc.PlacedFootprint.Footprint.Format = job.desc.copy_footprint_format;
-        src_loc.PlacedFootprint.Footprint.Width = job.footprint_width;
-        src_loc.PlacedFootprint.Footprint.Height = job.footprint_height;
-        src_loc.PlacedFootprint.Footprint.Depth = job.desc.texel_depth;
-        src_loc.PlacedFootprint.Footprint.RowPitch = job.dst_row_pitch;
-
-        cl->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+        RecordTextureCopy(cl, job);
     }
 
-    // Phase D: Sammel-Barrier zurueck nach UNORDERED_ACCESS bzw. COMMON
-    std::vector<D3D12_RESOURCE_BARRIER> post_copy_barriers;
-    if (any_compute && uses_scratch_ring) {
-        D3D12_RESOURCE_BARRIER sc_b{};
-        sc_b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        sc_b.Transition.pResource = scratch_ring_;
-        sc_b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        sc_b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        sc_b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        post_copy_barriers.push_back(sc_b);
-    }
-    for (ID3D12Resource* tex : unique_dsts) {
-        D3D12_RESOURCE_BARRIER tb{};
-        tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        tb.Transition.pResource = tex;
-        tb.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        tb.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-        tb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        post_copy_barriers.push_back(tb);
-    }
-    if (!post_copy_barriers.empty()) {
-        cl->ResourceBarrier(static_cast<UINT>(post_copy_barriers.size()), post_copy_barriers.data());
+    for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    cl->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    const auto closed = cl->Close();
+    if (FAILED(closed)) {
+        XSX_LOG_ERROR("D3D12", "Detiler Close failed hr=" + std::to_string(closed) +
+            " jobs=" + std::to_string(pending_jobs_.size()) + " queue=" + std::to_string(type));
+        if (closed == E_INVALIDARG && SUCCEEDED(device->GetDeviceRemovedReason()))
+            DiagnoseRecordingFailure(device, type);
+        // This list was never executed. D3D12 cannot reset a list whose Close failed.
+        ctx->list.Reset();
+        pending_jobs_.clear();
+        destination_set_.clear();
+        destinations_.clear();
+        pending_scratch_.clear();
+        for (const auto& page : pending_uploads_) if (page.local_upload) local_upload_bytes_ -= page.capacity;
+        pending_uploads_.clear();
+        return submission_error_ = closed;
     }
 
-    if (FAILED(cl->Close())) {
-        return nullptr;
-    }
-
-    const std::uint64_t sig_val = ++next_fence_val_;
-    ctx->fence_val = sig_val;
-
-    for (const QueuedJob& job : pending_jobs_) {
-        retired_buffers_.push_back(RetiredBuffer{job.desc.dst_texture, sig_val});
-    }
-    for (ID3D12Resource* eph : batch_ephemeral_buffers_) {
-        retired_buffers_.push_back(RetiredBuffer{eph, sig_val});
-    }
-    batch_ephemeral_buffers_.clear();
-    pending_jobs_.clear();
-    last_src_ptr_ = nullptr;
-    last_src_size_ = 0u;
-    last_src_buf_ = nullptr;
-
-    if (out_signal_fence) *out_signal_fence = fence_;
-    if (out_signal_value) *out_signal_value = sig_val;
-    return cl;
-}
-
-HRESULT D3D12Gfx10Detiler::ExecutePendingJobsSync(ID3D12Device* native_device,
-                                                  ID3D12CommandQueue* native_queue) noexcept {
-    if (!native_device || !native_queue) return E_INVALIDARG;
-    const D3D12_COMMAND_QUEUE_DESC qd = native_queue->GetDesc();
-    ID3D12Fence* sig_fence = nullptr;
-    std::uint64_t sig_val = 0ULL;
-    ID3D12GraphicsCommandList* cl = FlushPendingJobsToCommandList(native_device, qd.Type, &sig_fence, &sig_val);
-    if (!cl) return S_OK;
-
-    ID3D12CommandList* lists[1] = {cl};
-    native_queue->ExecuteCommandLists(1, lists);
-    if (sig_fence && sig_val > 0ULL) {
-        HRESULT hr = native_queue->Signal(sig_fence, sig_val);
-        if (FAILED(hr)) return hr;
-        if (sig_fence->GetCompletedValue() < sig_val) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (fence_event_ && SUCCEEDED(sig_fence->SetEventOnCompletion(sig_val, fence_event_))) {
-                WaitForSingleObject(fence_event_, 10000u);
+    ctx->uploads.swap(pending_uploads_);
+    ctx->scratch.swap(pending_scratch_);
+    ctx->destinations.swap(destinations_);
+    destination_set_.clear();
+    ID3D12CommandList* lists[]{cl};
+    queue->ExecuteCommandLists(1, lists);
+    const auto next = ctx->submitted + 1;
+    submission_error_ = queue->Signal(ctx->fence.Get(), next);
+    if (trace) trace->Observe("texture-submit", ctx->fence.Get(), next, submission_error_,
+                              " mips=" + std::to_string(pending_jobs_.size()));
+    if (SUCCEEDED(submission_error_)) {
+        ctx->submitted = next;
+        last_upload_fence_ = ctx->fence;
+        last_upload_value_ = next;
+        last_upload_queue_ = queue;
+        if (trace_sizes_) {
+            bool first_size = false;
+            for (const auto& job : pending_jobs_) {
+                const auto& d = job.desc;
+                const auto edge = (std::max)(d.texel_width, d.texel_height);
+                auto& size = uploaded_[edge <= 1024 ? 0 : edge <= 2048 ? 1 : edge <= 4096 ? 2 : 3];
+                if (!size.copies++) {
+                    XSX_LOG_INFO("D3D12", "Submitted texture mip " + std::to_string(d.texel_width) + "x" +
+                        std::to_string(d.texel_height) + "x" + std::to_string(d.texel_depth) +
+                        " format=" + std::to_string(d.copy_footprint_format));
+                    first_size = true;
+                }
+                size.bytes += UINT64(d.elem_width) * d.elem_height * d.bytes_per_element * d.texel_depth;
             }
-            ReclaimCompletedLocked();
+            const auto now = GetTickCount64();
+            if (first_size || now - last_upload_report_ >= 3000) {
+                char msg[320];
+                std::snprintf(msg, sizeof(msg), "Submitted mip copies/bytes by longest edge: <=1024=%llu/%llu <=2048=%llu/%llu <=4096=%llu/%llu >4096=%llu/%llu",
+                    uploaded_[0].copies, uploaded_[0].bytes, uploaded_[1].copies, uploaded_[1].bytes,
+                    uploaded_[2].copies, uploaded_[2].bytes, uploaded_[3].copies, uploaded_[3].bytes);
+                XSX_LOG_INFO("D3D12", msg);
+                last_upload_report_ = now;
+            }
         }
     }
-    return S_OK;
+    pending_jobs_.clear();
+    return submission_error_;
 }
 
 } // namespace xsx::d3d

@@ -1,0 +1,51 @@
+#pragma once
+
+#include "shader/shader_recompiler.h"
+#include "shader/native_compute_optimizer.h"
+#include "shader/texture_access.h"
+#include <array>
+#include <map>
+#include <optional>
+
+namespace xsx::d3d {
+
+// Several pipeline descriptors can reference the same guest stage. A pipeline
+// can retain its quick metadata while another thread publishes the signed DXIL.
+struct PipelineStage {
+    using Result = std::shared_ptr<const shader::RecompileResult>;
+    std::vector<std::uint8_t> source;
+    std::shared_ptr<const shader::PipelineRootLayout> layout;
+    shader::ShaderStage kind{};
+    std::uint64_t source_id = 0;
+    std::mutex metadata_mutex, compile_mutex;
+    Result metadata, compiled;
+    std::once_flag native_compute_once;
+    std::shared_ptr<const shader::NativeShaderBinary> native_compute;
+    using PixelCode = std::shared_ptr<const std::vector<std::uint8_t>>;
+    std::map<PixelCode, std::shared_ptr<const shader::NativeShaderBinary>, std::owner_less<PixelCode>> prepared_pixels;
+    std::optional<shader::StageResourceAccess> resource_access;
+    struct PixelLinks {
+        std::vector<std::pair<std::uint32_t, shader::SignatureElement>> unused;
+        std::map<std::array<std::uint8_t, 16>, Result> by_producer;
+    };
+    std::unique_ptr<PixelLinks> links;
+    std::atomic<bool> keep_all_inputs{false};
+};
+
+class PipelineStages {
+public:
+    std::shared_ptr<PipelineStage> Intern(shader::ShaderRecompiler& compiler,
+        const void* data, std::size_t size, shader::ShaderStage kind,
+        const std::shared_ptr<const shader::PipelineRootLayout>& layout);
+    static PipelineStage::Result Prepare(shader::ShaderRecompiler& compiler, PipelineStage& stage, bool defer);
+    static PipelineStage::Result Compile(shader::ShaderRecompiler& compiler, PipelineStage& stage);
+    static PipelineStage::Result LinkPixelInputs(shader::ShaderRecompiler& compiler, PipelineStage& stage,
+        std::span<const std::uint8_t> pixel, std::span<const std::uint8_t> producer, shader::ShaderStage producer_kind);
+private:
+    std::mutex mutex_;
+    std::unordered_multimap<std::uint64_t, std::shared_ptr<PipelineStage>> stages_;
+    std::uint64_t fingerprint_ = 0, generation_ = 0;
+    bool strict_ = false;
+};
+
+} // namespace xsx::d3d

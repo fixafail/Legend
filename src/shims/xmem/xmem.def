@@ -17,3 +17,7 @@ EXPORTS
     XMemVirtualQuery @15
     XMemWritePhysicalPages @16
     XMemGetUmaEpoch @17
+    XMemGetMappedPhysicalPages @18
+    XMemAcquireGpuBacking @19
+    XMemReleaseGpuBacking @20
+    XMemGpuBackingsCurrent @21

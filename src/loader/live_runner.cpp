@@ -1,4 +1,5 @@
 #include "loader/live_runner.h"
+#include "common/capture_checkpoint.h"
 #include "common/logger.h"
 #include "common/sse4a.h"
 #include "common/telemetry.h"
@@ -6,6 +7,7 @@
 #include <windows.h>
 #include <dbghelp.h>
 #include <tlhelp32.h>
+#include <winver.h>
 
 #include <algorithm>
 #include <cctype>
@@ -28,6 +30,55 @@ struct CloseWinHandle {
     }
 };
 using ScopedHandle = std::unique_ptr<void, CloseWinHandle>;
+
+std::uint64_t RuntimeFileVersion(const std::filesystem::path& path) {
+    DWORD ignored{};
+    const auto size = GetFileVersionInfoSizeW(path.c_str(), &ignored);
+    if (!size) return 0;
+    std::vector<BYTE> data(size);
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data())) return 0;
+    VS_FIXEDFILEINFO* version{};
+    UINT length{};
+    if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&version), &length) ||
+        length < sizeof(*version) || version->dwSignature != VS_FFI_SIGNATURE) return 0;
+    return (std::uint64_t(version->dwFileVersionMS) << 32) | version->dwFileVersionLS;
+}
+
+// The title and the emulator's native DLLs share one Microsoft runtime. An
+// app-local redistributable can predate the STL used to build the native side.
+// Select the desktop redistributable at process creation, before import loading.
+struct DesktopRuntimePolicy {
+    std::vector<BYTE> data;
+    LPPROC_THREAD_ATTRIBUTE_LIST list{};
+    DWORD64 policy = PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON;
+
+    ~DesktopRuntimePolicy() { if (list) DeleteProcThreadAttributeList(list); }
+    bool Configure(const std::filesystem::path& app_dir) {
+        wchar_t system[MAX_PATH]{};
+        const auto n = GetSystemDirectoryW(system, MAX_PATH);
+        if (!n || n >= MAX_PATH) return false;
+        constexpr std::uint64_t required = (14ULL << 48) | (std::uint64_t(_MSC_VER - 1900) << 32) |
+                                            (std::uint64_t(_MSC_FULL_VER % 100000) << 16);
+        bool older = false;
+        for (const auto* name : {L"msvcp140.dll", L"vcruntime140.dll", L"vcruntime140_1.dll"}) {
+            if (RuntimeFileVersion(std::filesystem::path(system) / name) < required) return false;
+            const auto local = RuntimeFileVersion(app_dir / name);
+            older |= local && local < required;
+        }
+        if (!older) return false;
+        SIZE_T bytes{};
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+        if (!bytes) return false;
+        data.resize(bytes);
+        auto* entry = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(data.data());
+        if (!InitializeProcThreadAttributeList(entry, 1, 0, &bytes)) return false;
+        list = entry;
+        if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                                       &policy, sizeof(policy), nullptr, nullptr)) return false;
+        XSX_LOG_INFO("LIVE", "Selecting the installed desktop VC++ runtime for an older application-local runtime");
+        return true;
+    }
+};
 
 // The marker exists for the launcher's entire run. The process check also
 // covers titles already started directly or with an older launcher.
@@ -513,10 +564,10 @@ void DumpCppExceptionInfo(HANDLE proc, const EXCEPTION_RECORD& rec) {
 
 namespace {
 
-// One opt-in startup sample. Capture only call stacks from the controlled child.
+// Capture call stacks from the controlled child on request.
 void SampleTitleThreads(HANDLE process, const std::vector<DWORD>& tids,
                         const std::vector<LoadedModuleInfo>& modules) {
-    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS);
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_EXACT_SYMBOLS);
     if (!SymRefreshModuleList(process) && !SymInitializeW(process, nullptr, TRUE)) return;
     for (DWORD id : tids) {
         HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, id);
@@ -550,7 +601,18 @@ void SampleTitleThreads(HANDLE process, const std::vector<DWORD>& tids,
         }
         CloseHandle(thread);
         std::string line = "T" + std::to_string(id) + " [" + name + "]";
-        for (unsigned i = 0; i < count; ++i) line += " | " + FormatRemoteAddress(modules, frames[i]);
+        for (unsigned i = 0; i < count; ++i) {
+            line += " | " + FormatRemoteAddress(modules, frames[i]);
+            alignas(SYMBOL_INFO) char storage[sizeof(SYMBOL_INFO) + MAX_SYM_NAME]{};
+            auto* symbol = reinterpret_cast<SYMBOL_INFO*>(storage);
+            symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+            symbol->MaxNameLen = MAX_SYM_NAME;
+            DWORD64 displacement = 0;
+            if (SymFromAddr(process, frames[i], &displacement, symbol)) {
+                line += ' ';
+                line += symbol->Name;
+            }
+        }
         XSX_LOG_INFO("THREAD_SAMPLE", line);
     }
 }
@@ -559,7 +621,7 @@ void SampleTitleThreads(HANDLE process, const std::vector<DWORD>& tids,
 void DumpSymbolizedStackScan(HANDLE proc, DWORD tid, const std::vector<LoadedModuleInfo>& mods, const char* reason) {
     static bool sym_ready = false;
     if (!sym_ready) {
-        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS);
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_EXACT_SYMBOLS);
         sym_ready = SymInitializeW(proc, nullptr, TRUE) != FALSE;
     } else {
         SymRefreshModuleList(proc);
@@ -685,8 +747,11 @@ int RunControlled(const std::filesystem::path& exe_path,
     const std::wstring work_dir = exe_dir.wstring();
 
     const UINT prev_err_mode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
+    STARTUPINFOEXW si{};
+    DesktopRuntimePolicy runtime;
+    const bool prefer_desktop = runtime.Configure(exe_dir);
+    si.StartupInfo.cb = prefer_desktop ? sizeof(si) : sizeof(STARTUPINFOW);
+    if (prefer_desktop) si.lpAttributeList = runtime.list;
     PROCESS_INFORMATION pi{};
 
     XSX_LOG_INFO("LIVE", "Launching controlled process: " + exe_path.string());
@@ -696,16 +761,18 @@ int RunControlled(const std::filesystem::path& exe_path,
         nullptr,
         nullptr,
         FALSE,
-        DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+        DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT |
+            (prefer_desktop ? EXTENDED_STARTUPINFO_PRESENT : 0u),
         env_block.data(),
         work_dir.empty() ? nullptr : work_dir.c_str(),
-        &si,
+        &si.StartupInfo,
         &pi);
+    const DWORD create_error = created ? ERROR_SUCCESS : GetLastError();
     SetErrorMode(prev_err_mode);
 
     if (!created) {
         char msg[128]{};
-        std::snprintf(msg, sizeof(msg), "CreateProcessW failed err=%lu", GetLastError());
+        std::snprintf(msg, sizeof(msg), "CreateProcessW failed err=%lu", create_error);
         XSX_LOG_ERROR("LIVE", msg);
         xsx::CloseTelemetrySharedMemory(shm_handle, shm_telemetry);
         return 2;
@@ -731,6 +798,7 @@ int RunControlled(const std::filesystem::path& exe_path,
     char sample_at[24]{};
     GetEnvironmentVariableA("XSX_SAMPLE_THREADS_MS", sample_at, sizeof(sample_at));
     auto sample_after_ms = std::strtoll(sample_at, nullptr, 10);
+    const bool sample_fatal = GetEnvironmentVariableW(L"XSX_SAMPLE_FATAL_THREADS", nullptr, 0) != 0;
 
     while (running) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -816,6 +884,27 @@ int RunControlled(const std::filesystem::path& exe_path,
                         SIZE_T got = 0;
                         if (ReadProcessMemory(pi.hProcess, ods.lpDebugStringData, raw.data(), raw.size(), &got)) {
                             const std::size_t alen = strnlen(raw.data(), got);
+                            if (alen == sizeof(xsx::kBackingChangedCheckpoint) - 1 &&
+                                std::memcmp(raw.data(), xsx::kBackingChangedCheckpoint, alen) == 0 &&
+                                GetEnvironmentVariableW(L"XSX_SHARED_BUFFER_MIN_BYTES", nullptr, 0)) {
+                                XSX_LOG_WARN("LIVE", "Controlled buffer comparison stopped after a guest mapping change");
+                                if (!TerminateProcess(pi.hProcess, xsx::kBackingChangedExit))
+                                    XSX_LOG_ERROR("LIVE", "Could not stop the controlled buffer comparison");
+                                break;
+                            }
+                            const bool draw_checkpoint = alen == sizeof(xsx::kDrawSubmitCheckpoint) - 1 &&
+                                std::memcmp(raw.data(), xsx::kDrawSubmitCheckpoint, alen) == 0 &&
+                                xsx::StopBeforeCapturedDraw();
+                            const bool submit_checkpoint = alen == sizeof(xsx::kTracedSubmitCheckpoint) - 1 &&
+                                std::memcmp(raw.data(), xsx::kTracedSubmitCheckpoint, alen) == 0 &&
+                                xsx::TracedSubmitCheckpointEnabled();
+                            if (draw_checkpoint || submit_checkpoint) {
+                                XSX_LOG_INFO("LIVE", draw_checkpoint ? "Requested capture checkpoint reached before native draw submission" :
+                                    "Requested diagnostic checkpoint reached before native queue submission");
+                                if (!TerminateProcess(pi.hProcess, xsx::kCaptureCheckpointExit))
+                                    XSX_LOG_ERROR("LIVE", "Could not stop the controlled child at the capture checkpoint");
+                                break;
+                            }
                             std::string s;
                             if (alen > 0u) {
                                 const int wlen = MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(alen), nullptr, 0);
@@ -1069,6 +1158,7 @@ int RunControlled(const std::filesystem::path& exe_path,
                 }
 
                 DumpThreadDiagnostics(pi.hProcess, ev.dwThreadId, addr, code, ex.dwFirstChance, mods);
+                if (sample_fatal && ex.dwFirstChance == 0) SampleTitleThreads(pi.hProcess, live_tids, mods);
                 if (code == 0xE06D7363u) {
                     DumpCppExceptionInfo(pi.hProcess, ex.ExceptionRecord);
                     if (fc_cpp_exceptions <= 16u) {

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <numeric>
 
 namespace xsx::mem {
 
@@ -13,6 +14,18 @@ namespace {
 
 constexpr std::size_t kSectionPages = 4096; // 4096 * 64 KiB = 256 MiB per backing section
 constexpr std::uint32_t kMax21BitPageId = (1u << 20) - 1u;
+
+// Windows allocations are normally disjoint. Foreign reservations committed in
+// overlapping pieces retain their full lookup semantics through the slow path.
+auto FirstAllocationInRange(auto& allocations, std::uintptr_t address, bool overlaps) {
+    if (overlaps) return allocations.begin();
+    auto it = allocations.lower_bound(address);
+    if (it != allocations.begin()) {
+        const auto prev = std::prev(it);
+        if (address - prev->first < prev->second.size) return prev;
+    }
+    return it;
+}
 
 std::size_t AlignUp(std::size_t val, std::size_t align) noexcept {
     return (val + align - 1) & ~(align - 1);
@@ -92,7 +105,7 @@ void* UnifiedMemoryManager::Alloc(std::size_t size, std::uint64_t attributes) {
         std::unique_lock lock(mutex_);
         const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
         const std::size_t tracked = used_virtual ? AlignUp(alloc_size, kPageSize64K) : alloc_size;
-        live_allocations_[reinterpret_cast<std::uintptr_t>(ptr)] = AllocationRecord{tracked, used_virtual, ep};
+        TrackAllocationLocked(reinterpret_cast<std::uintptr_t>(ptr), {tracked, used_virtual, ep});
         total_heap_and_virtual_bytes_ += tracked;
     }
     return ptr;
@@ -110,7 +123,7 @@ void UnifiedMemoryManager::Free(void* address, std::uint64_t attributes) {
         std::unique_lock lock(mutex_);
         const auto it = live_allocations_.find(va);
         if (it != live_allocations_.end()) {
-            rec = it->second;
+            rec = std::move(it->second);
             total_heap_and_virtual_bytes_ -= rec.size;
             live_allocations_.erase(it);
             found = true;
@@ -149,10 +162,31 @@ void* UnifiedMemoryManager::ReservePlaceholderApertureLocked(void* desired_addr,
 
     if (base) {
         const auto start = reinterpret_cast<std::uintptr_t>(base);
-        free_placeholders_[start] = aligned_size;
+        RegisterReservationLocked(start, aligned_size);
         apertures_.push_back(ApertureRecord{start, aligned_size});
     }
     return base;
+}
+
+void UnifiedMemoryManager::RegisterReservationLocked(std::uintptr_t start, std::size_t bytes) {
+    const auto end = start + bytes;
+    // Callers can release their placeholders directly through Win32. A new
+    // successful reservation at that VA supersedes any historical free ranges.
+    auto it = free_placeholders_.lower_bound(start);
+    if (it != free_placeholders_.begin()) {
+        auto prev = std::prev(it);
+        const auto old_end = prev->first + prev->second.bytes;
+        if (old_end > start) {
+            if (old_end > end) free_placeholders_[end] = {old_end - end, prev->second.aperture};
+            prev->second.bytes = start - prev->first;
+        }
+    }
+    while (it != free_placeholders_.end() && it->first < end) {
+        const auto old_end = it->first + it->second.bytes;
+        if (old_end > end) free_placeholders_[end] = {old_end - end, it->second.aperture};
+        it = free_placeholders_.erase(it);
+    }
+    free_placeholders_[start] = {bytes, next_aperture_++};
 }
 
 void* UnifiedMemoryManager::VirtualAllocExXbox(void* address,
@@ -188,19 +222,20 @@ void* UnifiedMemoryManager::VirtualAllocExXbox(void* address,
                 if (it != free_placeholders_.begin()) {
                     --it;
                     const std::uintptr_t iv_start = it->first;
-                    const std::uintptr_t iv_end = iv_start + it->second;
+                    const std::uintptr_t iv_end = iv_start + it->second.bytes;
                     if (req_start >= iv_start && req_end <= iv_end) {
+                        const auto aperture = it->second.aperture;
                         free_placeholders_.erase(it);
                         if (req_start > iv_start) {
-                            free_placeholders_[iv_start] = req_start - iv_start;
+                            free_placeholders_[iv_start] = {req_start - iv_start, aperture};
                         }
-                        free_placeholders_[req_start] = aligned_size;
+                        free_placeholders_[req_start] = {aligned_size, aperture};
                         if (req_end < iv_end) {
-                            free_placeholders_[req_end] = iv_end - req_end;
+                            free_placeholders_[req_end] = {iv_end - req_end, aperture};
                         }
                     }
                 } else {
-                    free_placeholders_[req_start] = aligned_size;
+                    RegisterReservationLocked(req_start, aligned_size);
                 }
                 return address;
             }
@@ -243,18 +278,21 @@ void* UnifiedMemoryManager::VirtualAllocExXbox(void* address,
         const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
         const auto pva = reinterpret_cast<std::uintptr_t>(ptr);
         if (is_reserve) {
-            live_allocations_[pva] = AllocationRecord{aligned_size, true, ep};
+            TrackAllocationLocked(pva, {aligned_size, true, ep});
             total_heap_and_virtual_bytes_ += aligned_size;
         } else if (is_commit) {
             bool updated_existing = false;
-            for (auto& [base, rec] : live_allocations_) {
+            for (auto it = FirstAllocationInRange(live_allocations_, pva, overlapping_allocations_);
+                 it != live_allocations_.end() && it->first <= pva; ++it) {
+                auto& [base, rec] = *it;
                 if (pva >= base && pva < base + rec.size) {
-                    rec.write_epoch = ep;
+                    const auto offset = pva - base;
+                    rec.MarkWritten(offset, (std::min)(aligned_size, rec.size - offset), ep);
                     updated_existing = true;
                 }
             }
             if (!updated_existing) {
-                live_allocations_[pva] = AllocationRecord{aligned_size, true, ep};
+                TrackAllocationLocked(pva, {aligned_size, true, ep});
             }
         }
     }
@@ -270,6 +308,20 @@ bool UnifiedMemoryManager::EnsureSectionCapacityLocked(std::size_t additional_pa
     }
 
     while (free_page_ids_.size() < additional_pages) {
+        const std::size_t base_id = physical_pages_.size();
+        if (base_id + kSectionPages > kMax21BitPageId) {
+            XSX_LOG_ERROR("xmem.dll", "Exceeded 21-bit 64-KiB physical page ID space");
+            return false;
+        }
+        if (!gpu_backings_.empty()) {
+            // The last native reader may return freed PFNs during COM destruction.
+            // Keep that path allocation-free even if another section is added.
+            try {
+                free_page_ids_.reserve(base_id + kSectionPages - 1);
+            } catch (const std::bad_alloc&) {
+                return false;
+            }
+        }
         const std::uint64_t bytes = static_cast<std::uint64_t>(kSectionPages) * kPageSize64K;
         HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                         static_cast<DWORD>(bytes >> 32),
@@ -280,13 +332,7 @@ bool UnifiedMemoryManager::EnsureSectionCapacityLocked(std::size_t additional_pa
             return false;
         }
         const std::size_t sec_idx = sections_.size();
-        sections_.push_back(SectionBlock{sec, kSectionPages});
-
-        const std::size_t base_id = physical_pages_.size();
-        if (base_id + kSectionPages > kMax21BitPageId) {
-            XSX_LOG_ERROR("xmem.dll", "Exceeded 21-bit 64-KiB physical page ID space");
-            return false;
-        }
+        sections_.push_back(SectionBlock{sec, kSectionPages, base_id, {}});
 
         // Push in reverse order so low IDs pop first.
         physical_pages_.resize(base_id + kSectionPages);
@@ -347,8 +393,10 @@ bool UnifiedMemoryManager::FreePhysicalPages(std::uintptr_t num_pages, const std
         if (page_id == 0 || page_id >= physical_pages_.size() || !physical_pages_[page_id].allocated) {
             return false;
         }
-        physical_pages_[page_id].allocated = false;
-        free_page_ids_.push_back(page_id);
+        auto& page = physical_pages_[page_id];
+        page.allocated = false;
+        if (page.gpu_pins) InvalidateGpuPageLocked(page);
+        else free_page_ids_.push_back(page_id);
         if (total_physical_bytes_ >= kPageSize64K) {
             total_physical_bytes_ -= kPageSize64K;
         }
@@ -363,7 +411,8 @@ bool UnifiedMemoryManager::EnsureStandalone64KPlaceholderLocked(std::uintptr_t s
     }
     --it;
     const std::uintptr_t iv_start = it->first;
-    const std::size_t iv_size = it->second;
+    const std::size_t iv_size = it->second.bytes;
+    const auto aperture = it->second.aperture;
     const std::uintptr_t iv_end = iv_start + iv_size;
     const std::uintptr_t slot_end = slot_va + kPageSize64K;
 
@@ -394,11 +443,11 @@ bool UnifiedMemoryManager::EnsureStandalone64KPlaceholderLocked(std::uintptr_t s
 
     free_placeholders_.erase(it);
     if (slot_va > iv_start) {
-        free_placeholders_[iv_start] = slot_va - iv_start;
+        free_placeholders_[iv_start] = {slot_va - iv_start, aperture};
     }
-    free_placeholders_[slot_va] = kPageSize64K;
+    free_placeholders_[slot_va] = {kPageSize64K, aperture};
     if (slot_end < iv_end) {
-        free_placeholders_[slot_end] = iv_end - slot_end;
+        free_placeholders_[slot_end] = {iv_end - slot_end, aperture};
     }
     return true;
 }
@@ -409,29 +458,64 @@ void UnifiedMemoryManager::CoalescePlaceholdersLocked(std::uintptr_t slot_va) {
         return;
     }
 
-    std::uintptr_t merged_start = cur->first;
-    std::size_t merged_size = cur->second;
-
-    auto next = std::next(cur);
-    if (next != free_placeholders_.end() && (merged_start + merged_size) == next->first) {
-        merged_size += next->second;
-        free_placeholders_.erase(next);
-        cur->second = merged_size;
-    }
-
+    const auto merge_next = [&](auto left) {
+        const auto right = std::next(left);
+        if (right == free_placeholders_.end() || left->second.aperture != right->second.aperture ||
+            left->first + left->second.bytes != right->first) return false;
+        const auto bytes = left->second.bytes + right->second.bytes;
+        if (!VirtualFree(reinterpret_cast<void*>(left->first), bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS))
+            return false;
+        left->second.bytes = bytes;
+        free_placeholders_.erase(right);
+        return true;
+    };
     if (cur != free_placeholders_.begin()) {
         auto prev = std::prev(cur);
-        if ((prev->first + prev->second) == merged_start) {
-            merged_start = prev->first;
-            merged_size += prev->second;
-            free_placeholders_.erase(cur);
-            prev->second = merged_size;
+        if (merge_next(prev)) cur = prev;
+    }
+    merge_next(cur);
+}
+
+void UnifiedMemoryManager::PreferLinearBackingLocked(std::uintptr_t slot_va, std::size_t page_id) {
+    auto& page = physical_pages_[page_id];
+    auto& section = sections_[page.section_index];
+    const auto aperture = std::find_if(apertures_.begin(), apertures_.end(), [&](const ApertureRecord& entry) {
+        return entry.size <= section.total_pages * kPageSize64K &&
+               slot_va >= entry.base && slot_va - entry.base < entry.size;
+    });
+    if (aperture == apertures_.end()) return;
+    if (!aperture->placement_checked) {
+        aperture->placement_checked = true;
+        if (section.backing_owners.empty()) {
+            try {
+                section.backing_owners.resize(section.total_pages);
+            } catch (const std::bad_alloc&) {
+                return;
+            }
+            std::iota(section.backing_owners.begin(), section.backing_owners.end(),
+                      static_cast<std::uint32_t>(section.first_page_id));
+        }
+        const auto needed = aperture->size / kPageSize64K;
+        std::size_t free_run = 0;
+        for (std::size_t i = 0; i < section.total_pages; ++i) {
+            free_run = physical_pages_[section.backing_owners[i]].backing_exposed ? 0 : free_run + 1;
+            if (free_run == needed) {
+                aperture->preferred_section = page.section_index;
+                aperture->first_section_page = i + 1 - needed;
+                break;
+            }
         }
     }
-
-    if (merged_size > kPageSize64K) {
-        VirtualFree(reinterpret_cast<PVOID>(merged_start), merged_size,
-                    MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+    if (aperture->preferred_section != page.section_index) return;
+    const auto target = aperture->first_section_page + (slot_va - aperture->base) / kPageSize64K;
+    const auto previous = static_cast<std::size_t>(page.section_offset / kPageSize64K);
+    auto& other = physical_pages_[section.backing_owners[target]];
+    // Both host locations must still be anonymous zero-filled storage. Once a
+    // PFN has been mapped or written even a single time its backing is fixed,
+    // including after a free/reallocation or a later mapping through an alias.
+    if (target != previous && !other.backing_exposed) {
+        std::swap(other.section_offset, page.section_offset);
+        std::swap(section.backing_owners[target], section.backing_owners[previous]);
     }
 }
 
@@ -441,6 +525,43 @@ bool UnifiedMemoryManager::MapSingle64KSlotLocked(std::uintptr_t slot_va, std::u
     }
 
     const auto mapped_it = mapped_slots_.find(slot_va);
+    static const std::uintptr_t trace_offset = [] {
+        char text[32]{};
+        const DWORD n = GetEnvironmentVariableA("XSX_TRACE_MAPPING_OFFSET", text, sizeof(text));
+        if (n == 0 || n >= sizeof(text)) return UINTPTR_MAX;
+        char* end = nullptr;
+        const auto value = std::strtoull(text, &end, 0);
+        return end != text && !*end ? static_cast<std::uintptr_t>(value) : UINTPTR_MAX;
+    }();
+    if (trace_offset != UINTPTR_MAX) {
+        for (const auto& ap : apertures_) {
+            if (trace_offset >= ap.size || slot_va != ap.base + (trace_offset & ~(kPageSize64K - 1u))) continue;
+            const auto old = mapped_it == mapped_slots_.end() ? 0 : mapped_it->second.pfn;
+            char message[176]{};
+            std::snprintf(message, sizeof(message), "aperture=%p address=%p old=%llX requested=%llX",
+                reinterpret_cast<void*>(ap.base), reinterpret_cast<void*>(slot_va),
+                static_cast<unsigned long long>(old), static_cast<unsigned long long>(pfn_entry));
+            XSX_LOG_INFO("XMEM_MAP", message);
+            for (const auto& [other_va, other] : mapped_slots_) {
+                if (other_va == slot_va || (other.pfn != old && other.pfn != pfn_entry)) continue;
+                std::snprintf(message, sizeof(message), "alias=%p pfn=%llX",
+                    reinterpret_cast<void*>(other_va), static_cast<unsigned long long>(other.pfn));
+                XSX_LOG_INFO("XMEM_MAP", message);
+            }
+            void* frames[20]{};
+            const auto count = CaptureStackBackTrace(1, 20, frames, nullptr);
+            const auto title = GetModuleHandleW(nullptr);
+            for (unsigned i = 0; i < count; ++i) {
+                MEMORY_BASIC_INFORMATION info{};
+                if (VirtualQuery(frames[i], &info, sizeof(info)) && info.AllocationBase == title) {
+                    std::snprintf(message, sizeof(message), "map caller[%u] title+0x%llX", i,
+                        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(frames[i]) -
+                                                        reinterpret_cast<std::uintptr_t>(title)));
+                    XSX_LOG_INFO("XMEM_MAP", message);
+                }
+            }
+        }
+    }
     if (pfn_entry == 0) {
         if (mapped_it == mapped_slots_.end()) {
             return true; // Already unmapped
@@ -452,8 +573,10 @@ bool UnifiedMemoryManager::MapSingle64KSlotLocked(std::uintptr_t slot_va, std::u
             XSX_LOG_ERROR("xmem.dll", msg);
             return false;
         }
+        if (!gpu_backings_.empty()) InvalidateGpuMappingLocked(slot_va);
+        const auto aperture = mapped_it->second.aperture;
         mapped_slots_.erase(mapped_it);
-        free_placeholders_[slot_va] = kPageSize64K;
+        free_placeholders_[slot_va] = {kPageSize64K, aperture};
         CoalescePlaceholdersLocked(slot_va);
         global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed);
         return true;
@@ -471,15 +594,20 @@ bool UnifiedMemoryManager::MapSingle64KSlotLocked(std::uintptr_t slot_va, std::u
         if (!UnmapViewOfFile2(GetCurrentProcess(), reinterpret_cast<PVOID>(slot_va), MEM_PRESERVE_PLACEHOLDER)) {
             return false;
         }
+        if (!gpu_backings_.empty()) InvalidateGpuMappingLocked(slot_va);
+        const auto aperture = mapped_it->second.aperture;
         mapped_slots_.erase(mapped_it);
-        free_placeholders_[slot_va] = kPageSize64K;
+        free_placeholders_[slot_va] = {kPageSize64K, aperture};
     }
 
     if (!EnsureStandalone64KPlaceholderLocked(slot_va)) {
         return false;
     }
 
-    const PhysicalPageInfo& pinfo = physical_pages_[page_id];
+    auto& pinfo = physical_pages_[page_id];
+    static const bool prefer_linear = GetEnvironmentVariableW(L"XSX_LINEAR_PLACED_BUFFERS", nullptr, 0) != 0;
+    if (prefer_linear && !pinfo.backing_exposed) PreferLinearBackingLocked(slot_va, page_id);
+    pinfo.backing_exposed = true;
     HANDLE section = sections_[pinfo.section_index].handle;
     void* view = MapViewOfFile3(section, GetCurrentProcess(), reinterpret_cast<PVOID>(slot_va),
                                 pinfo.section_offset, kPageSize64K,
@@ -498,8 +626,10 @@ bool UnifiedMemoryManager::MapSingle64KSlotLocked(std::uintptr_t slot_va, std::u
     }
 
     const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    free_placeholders_.erase(slot_va);
-    mapped_slots_[slot_va] = SlotMapping{pfn_entry, ep};
+    const auto slot = free_placeholders_.find(slot_va);
+    const auto aperture = slot->second.aperture;
+    free_placeholders_.erase(slot);
+    mapped_slots_[slot_va] = SlotMapping{pfn_entry, ep, aperture};
     return true;
 }
 
@@ -526,7 +656,48 @@ void* UnifiedMemoryManager::MapPhysicalPages(void* virtual_address,
             return nullptr;
         }
     }
+    static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_BUFFER_BACKING", nullptr, 0) != 0;
+    if (trace && page_array && num_pages > 1) {
+        // Report actual file offsets. Successive guest page numbers alone do
+        // not prove the pages belong to one contiguous host file mapping.
+        static std::atomic<unsigned> reports{};
+        if (reports.fetch_add(1, std::memory_order_relaxed) < 64) {
+            std::uintptr_t first = 0;
+            for (unsigned run = 0; first < num_pages && run < 32; ++run) {
+                const auto id = page_array[first] >> 4;
+                if (!id || id >= physical_pages_.size()) break;
+                const auto& backing = physical_pages_[id];
+                auto last = first + 1;
+                for (; last < num_pages; ++last) {
+                    const auto next_id = page_array[last] >> 4;
+                    if (!next_id || next_id >= physical_pages_.size()) break;
+                    const auto& next = physical_pages_[next_id];
+                    if (next.section_index != backing.section_index ||
+                        next.section_offset != backing.section_offset + (last - first) * kPageSize64K) break;
+                }
+                char msg[192]{};
+                std::snprintf(msg, sizeof(msg), "Physical mapping run guest=0x%llx pages=%zu section=%zu offset=%llu",
+                    static_cast<unsigned long long>(base_va + first * kPageSize64K),
+                    static_cast<std::size_t>(last - first), backing.section_index,
+                    static_cast<unsigned long long>(backing.section_offset));
+                XSX_LOG_INFO("xmem.dll", msg);
+                first = last;
+            }
+            if (first != num_pages) XSX_LOG_INFO("xmem.dll", "Physical mapping run report incomplete");
+        }
+    }
     return base;
+}
+
+bool UnifiedMemoryManager::GetMappedPhysicalPages(std::uintptr_t base, std::size_t count, std::uintptr_t* pfns) const {
+    if (!pfns || !count || (base & (kPageSize64K - 1)) || count > (UINTPTR_MAX - base) / kPageSize64K) return false;
+    std::shared_lock lock(mutex_);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto it = mapped_slots_.find(base + i * kPageSize64K);
+        if (it == mapped_slots_.end()) return false;
+        pfns[i] = it->second.pfn;
+    }
+    return true;
 }
 
 bool UnifiedMemoryManager::MapPhysicalPagesScatter(void* const* virtual_addresses,
@@ -547,6 +718,17 @@ bool UnifiedMemoryManager::MapPhysicalPagesScatter(void* const* virtual_addresse
     return true;
 }
 
+void UnifiedMemoryManager::TrackAllocationLocked(std::uintptr_t address, AllocationRecord record) {
+    const auto [it, inserted] = live_allocations_.insert_or_assign(address, std::move(record));
+    (void)inserted;
+    const auto next = std::next(it);
+    if (next != live_allocations_.end() && next->first - address < it->second.size) overlapping_allocations_ = true;
+    if (it != live_allocations_.begin()) {
+        const auto prev = std::prev(it);
+        if (address - prev->first < prev->second.size) overlapping_allocations_ = true;
+    }
+}
+
 bool UnifiedMemoryManager::IsXMemAddressLocked(std::uintptr_t va) const {
     const std::uintptr_t slot = va & ~(static_cast<std::uintptr_t>(kPageSize64K) - 1);
     if (mapped_slots_.contains(slot)) {
@@ -557,7 +739,9 @@ bool UnifiedMemoryManager::IsXMemAddressLocked(std::uintptr_t va) const {
             return true;
         }
     }
-    for (const auto& [base, rec] : live_allocations_) {
+    for (auto it = FirstAllocationInRange(live_allocations_, va, overlapping_allocations_);
+         it != live_allocations_.end() && it->first <= va; ++it) {
+        const auto& [base, rec] = *it;
         if (va >= base && va < base + rec.size) {
             return true;
         }
@@ -647,6 +831,7 @@ bool UnifiedMemoryManager::WritePhysicalPages(const std::uintptr_t* page_array,
         }
         const std::size_t chunk = (std::min)(remaining, kPageSize64K - effective_off);
         PhysicalPageInfo& pinfo = physical_pages_[page_id];
+        pinfo.backing_exposed = true;
         HANDLE section = sections_[pinfo.section_index].handle;
         const DWORD off_hi = static_cast<DWORD>(pinfo.section_offset >> 32);
         const DWORD off_lo = static_cast<DWORD>(pinfo.section_offset & 0xFFFFFFFFu);
@@ -665,6 +850,39 @@ bool UnifiedMemoryManager::WritePhysicalPages(const std::uintptr_t* page_array,
         ++page_idx;
     }
     return true;
+}
+
+void UnifiedMemoryManager::AllocationRecord::MarkWritten(std::size_t offset, std::size_t length,
+                                                        std::uint64_t epoch) noexcept {
+    if (!length) return;
+    const auto first = offset / 4096;
+    const auto past = (offset + length - 1) / 4096 + 1;
+    const auto pages = (size - 1) / 4096 + 1;
+    if (first != 0 || past < pages) {
+        try {
+            auto after = page_epochs.lower_bound(past);
+            if (past < pages && (after == page_epochs.end() || after->first != past)) {
+                const auto old = after == page_epochs.begin() ? write_epoch : std::prev(after)->second;
+                after = page_epochs.emplace_hint(after, past, old);
+            }
+            after = page_epochs.erase(page_epochs.lower_bound(first), after);
+            page_epochs.emplace_hint(after, first, epoch);
+            return;
+        } catch (const std::bad_alloc&) {
+            // The whole allocation remains dirty if detailed bookkeeping cannot grow.
+        }
+    }
+    page_epochs.clear();
+    write_epoch = epoch;
+}
+
+std::uint64_t UnifiedMemoryManager::AllocationRecord::LastWrite(std::size_t offset, std::size_t length) const noexcept {
+    if (page_epochs.empty() || !length) return write_epoch;
+    const auto last = (offset + length - 1) / 4096;
+    auto it = page_epochs.upper_bound(offset / 4096);
+    auto newest = it == page_epochs.begin() ? write_epoch : std::prev(it)->second;
+    for (; it != page_epochs.end() && it->first <= last; ++it) newest = (std::max)(newest, it->second);
+    return newest;
 }
 
 void UnifiedMemoryManager::NotifyUmaWrite(const void* va, std::size_t byte_count) noexcept {
@@ -695,9 +913,12 @@ void UnifiedMemoryManager::NotifyUmaWrite(const void* va, std::size_t byte_count
         }
     }
 
-    for (auto& [alloc_base, rec] : live_allocations_) {
+    for (auto it = FirstAllocationInRange(live_allocations_, start_va, overlapping_allocations_);
+         it != live_allocations_.end() && it->first < end_va; ++it) {
+        auto& [alloc_base, rec] = *it;
         if (alloc_base + rec.size > start_va && alloc_base < end_va) {
-            rec.write_epoch = ep;
+            const auto begin = (std::max)(alloc_base, start_va);
+            rec.MarkWritten(begin - alloc_base, (std::min)(alloc_base + rec.size, end_va) - begin, ep);
         }
     }
 }
@@ -730,19 +951,21 @@ bool UnifiedMemoryManager::QueryUmaRangeState(std::uint64_t base_va,
 
     std::shared_lock lock(mutex_);
 
-    for (const auto& [alloc_base, rec] : live_allocations_) {
+    for (auto it = FirstAllocationInRange(live_allocations_, base_va, overlapping_allocations_);
+         it != live_allocations_.end() && it->first < end_va; ++it) {
+        const auto& [alloc_base, rec] = *it;
         const std::uint64_t a_beg = static_cast<std::uint64_t>(alloc_base);
         const std::uint64_t a_end = a_beg + rec.size;
-        if (a_end <= first_page || a_beg >= end_va) {
+        if (a_end <= base_va || a_beg >= end_va) {
             continue;
         }
         any_resident = true;
-        max_ep = (std::max)(max_ep, rec.write_epoch);
+        const auto begin = (std::max)(base_va, a_beg);
+        const auto end = (std::min)(end_va, a_end);
+        max_ep = (std::max)(max_ep, rec.LastWrite(begin - a_beg, end - begin));
         if (page_resident_bits_out && max_bit_qwords > 0u) {
-            const std::uint64_t ov_beg = (std::max)(first_page, a_beg & ~(static_cast<std::uint64_t>(kPageSize64K) - 1ULL));
-            const std::uint64_t ov_end = (std::min)(end_va, AlignUp(static_cast<std::size_t>(rec.size), kPageSize64K) + a_beg);
-            const std::size_t p_beg = static_cast<std::size_t>((ov_beg - first_page) / kPageSize64K);
-            const std::size_t p_end = (std::min)(num_pages, static_cast<std::size_t>((ov_end - first_page + kPageSize64K - 1ULL) / kPageSize64K));
+            const auto p_beg = static_cast<std::size_t>((begin - first_page) / kPageSize64K);
+            const auto p_end = static_cast<std::size_t>((end - 1 - first_page) / kPageSize64K) + 1;
             for (std::size_t p = p_beg; p < p_end; ++p) {
                 const std::size_t qw = p >> 6;
                 if (qw < max_bit_qwords) {

@@ -22,7 +22,10 @@ void GuestViewStore::RemoveHeap(const void* owner) {
         };
         std::erase_if(registered_, in_heap);
         std::erase_if(resident_images_, in_heap);
+        std::erase_if(address_srvs_, in_heap);
+        std::erase_if(submitted_constants_, in_heap);
     }
+    has_address_srvs_.store(!address_srvs_.empty(), std::memory_order_relaxed);
     std::erase_if(heaps_, [&](const Heap& h) { return h.owner == owner; });
 }
 
@@ -49,7 +52,7 @@ GuestView GuestViewStore::Intern(ID3D12Device* device, ID3D12Resource* resource,
         const auto& s = slots_[it->second];
         if (s.resource == resource && s.uav == uav && s.counter == counter && s.size == size &&
             (!size || std::memcmp(s.desc.data(), desc, size) == 0))
-            return {(std::uint64_t(s.generation) << 32) | it->second, 0, GuestView::view};
+            return {(std::uint64_t(s.generation) << 32) | it->second, s.raw_offset, GuestView::view};
     }
     const UINT i = free_.empty() ? static_cast<UINT>(slots_.size()) : free_.back();
     if (i / per_page == pages_.size()) {
@@ -67,6 +70,7 @@ GuestView GuestViewStore::Intern(ID3D12Device* device, ID3D12Resource* resource,
     s.counter = counter;
     s.uav = uav;
     s.live = true;
+    s.raw_offset = 0;
     s.size = size;
     if (size) std::memcpy(s.desc.data(), desc, size);
     by_resource_.emplace(resource, i);
@@ -75,13 +79,32 @@ GuestView GuestViewStore::Intern(ID3D12Device* device, ID3D12Resource* resource,
     return {(std::uint64_t(s.generation) << 32) | i, 0, GuestView::view};
 }
 
-SIZE_T GuestViewStore::Source(GuestView token, Microsoft::WRL::ComPtr<ID3D12Resource>* resource, bool* uav) const {
+void GuestViewStore::SetRawOffset(GuestView& token, UINT bytes) {
+    std::lock_guard lock(mutex_);
+    const UINT i = static_cast<UINT>(token.value);
+    if (token.kind == GuestView::view && i < slots_.size() && slots_[i].live &&
+        token.value >> 32 == slots_[i].generation) {
+        slots_[i].raw_offset = bytes;
+        token.size = bytes;
+    }
+}
+
+SIZE_T GuestViewStore::Source(GuestView token, Microsoft::WRL::ComPtr<ID3D12Resource>* resource, bool* uav,
+                              DescriptorSnapshot* snapshot) const {
     std::lock_guard lock(mutex_);
     const UINT i = static_cast<UINT>(token.value);
     if (token.kind != GuestView::view || i >= slots_.size() || !slots_[i].live ||
         token.value >> 32 != slots_[i].generation) return 0;
     if (resource) *resource = slots_[i].resource;
     if (uav) *uav = slots_[i].uav;
+    if (snapshot) {
+        const auto& slot = slots_[i];
+        *snapshot = {};
+        if (slot.uav && slot.size == sizeof(snapshot->uav))
+            std::memcpy(&snapshot->uav, slot.desc.data(), slot.size);
+        if (!slot.uav && slot.size == sizeof(snapshot->srv))
+            std::memcpy(&snapshot->srv, slot.desc.data(), slot.size);
+    }
     return pages_[i / per_page]->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(i % per_page) * stride_;
 }
 
@@ -106,11 +129,13 @@ void GuestViewStore::Forget(ID3D12Resource* resource) {
 
 GuestView GuestViewStore::InternImage(UINT64 address, const D3D12_RESOURCE_DESC& rd,
                                       const D3D12_SHADER_RESOURCE_VIEW_DESC& srv) {
-    const UINT mode = static_cast<UINT>(rd.Layout);
+    const UINT layout = static_cast<UINT>(rd.Layout);
+    if (layout > 31 && (layout & ~31u) != 0x100u) return {};
+    const UINT mode = layout & 31u;
     if (!address || !rd.Width || rd.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || !rd.Height ||
         rd.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || !rd.DepthOrArraySize ||
         rd.DepthOrArraySize > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION || rd.SampleDesc.Count != 1 ||
-        mode > 31 || !IsSupportedGfx10SwizzleMode(mode) || !ClassifyGfx10Format(srv.Format).valid) return {};
+        !IsSupportedGfx10SwizzleMode(mode) || !ClassifyGfx10Format(srv.Format).valid) return {};
 
     xsx::shader::DecodedGfx10ImageDesc image{};
     image.resource_dimension = rd.Dimension;
@@ -158,7 +183,6 @@ GuestView GuestViewStore::InternImage(UINT64 address, const D3D12_RESOURCE_DESC&
             break;
         case D3D12_SRV_DIMENSION_TEXTURE3D:
             if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
-                (rd.DepthOrArraySize > 1 && mode != kGfx10SwLinear) ||
                 rd.Width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION || rd.Height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION) return {};
             mip_range(srv.Texture3D); break;
         default: return {};
@@ -200,8 +224,18 @@ bool GuestViewStore::DescribeImage(GuestView token, xsx::shader::DecodedGfx10Ima
     return true;
 }
 
-void GuestViewStore::Remember(SIZE_T handle, GuestView token, ID3D12Resource* resident) {
+void GuestViewStore::Remember(SIZE_T handle, GuestView token, ID3D12Resource* resident, bool cpu_constant) {
     std::lock_guard lock(mutex_);
+    if (token.IsAddressSrv() || cpu_constant) {
+        auto& previous = address_srvs_[handle];
+        if (previous.kind != token.kind || previous.value != token.value || previous.size != token.size)
+            submitted_constants_.erase(handle);
+        previous = token;
+        has_address_srvs_.store(true, std::memory_order_relaxed);
+    } else if (!address_srvs_.empty() && address_srvs_.erase(handle)) {
+        submitted_constants_.erase(handle);
+        has_address_srvs_.store(!address_srvs_.empty(), std::memory_order_relaxed);
+    }
     if (token.Valid()) registered_[handle] = token;
     else registered_.erase(handle);
     if (resident) resident_images_[handle] = resident;
@@ -212,6 +246,62 @@ GuestView GuestViewStore::Recall(SIZE_T handle) const {
     std::lock_guard lock(mutex_);
     auto it = registered_.find(handle);
     return it == registered_.end() ? GuestView{} : it->second;
+}
+
+bool GuestViewStore::ForgetAddressSrv(SIZE_T handle) {
+    if (!HasAddressSrvs()) return false;
+    std::lock_guard lock(mutex_);
+    if (!address_srvs_.erase(handle)) return false;
+    submitted_constants_.erase(handle);
+    registered_.erase(handle);
+    has_address_srvs_.store(!address_srvs_.empty(), std::memory_order_relaxed);
+    return true;
+}
+
+std::vector<std::pair<SIZE_T, GuestView>> GuestViewStore::AddressSrvs(SIZE_T begin, SIZE_T end) const {
+    if (!HasAddressSrvs() || begin >= end) return {};
+    std::lock_guard lock(mutex_);
+    return {address_srvs_.lower_bound(begin), address_srvs_.lower_bound(end)};
+}
+
+GuestViewStore::ConstantLease GuestViewStore::AcquireConstant(SIZE_T slot, const Consumer& consumer, const ConstantBytes& bytes,
+    const ConstantLease* candidate, const std::function<void()>& publish) {
+    std::lock_guard lock(mutex_);
+    auto it = submitted_constants_.find(slot);
+    std::shared_ptr<InputUploadBatch> upload;
+    if (it != submitted_constants_.end()) {
+        auto& readers = it->second.readers;
+        std::erase_if(readers, [](const Consumer& reader) {
+            return reader.fence && reader.fence->GetCompletedValue() >= reader.value;
+        });
+        if (!readers.empty()) {
+            // The conservative shader scope can also contain independently updated slots.
+            // Only exactly matching contents allow us to reuse a pending native descriptor.
+            const auto previous = it->second.bytes.lock();
+            if (previous == bytes || (previous && bytes && *previous == *bytes))
+                upload = it->second.upload.lock();
+        }
+    }
+    if (!upload) {
+        if (!candidate) return {};
+        publish();
+        if (it == submitted_constants_.end()) it = submitted_constants_.try_emplace(slot).first;
+        it->second.upload = candidate->upload;
+        it->second.bytes = bytes;
+        it->second.resource = candidate->resource;
+        it->second.offset = candidate->offset;
+        it->second.readers.clear();
+        upload = candidate->upload;
+    }
+    auto& readers = it->second.readers;
+    for (auto& reader : readers) {
+        if (reader.fence.Get() == consumer.fence.Get()) {
+            reader.value = (std::max)(reader.value, consumer.value);
+            return {std::move(upload), it->second.resource, it->second.offset};
+        }
+    }
+    readers.push_back(consumer);
+    return {std::move(upload), it->second.resource, it->second.offset};
 }
 
 } // namespace xsx::d3d

@@ -671,21 +671,31 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         const std::uint32_t mul = (ins.mnemonic == "ds_read2st64_b32") ? 64u : 1u;
                         state.vgpr[l][ins.mem_vdata] = state.lds[((va >> 2) + ins.ds_offset0 * mul) % state.lds.size()];
                         state.vgpr[l][ins.mem_vdata + 1u] = state.lds[((va >> 2) + ins.ds_offset1 * mul) % state.lds.size()];
-                    } else if (ins.mnemonic == "ds_read_b64") {
-                        state.vgpr[l][ins.mem_vdata] = state.lds[base_dw % state.lds.size()];
-                        state.vgpr[l][ins.mem_vdata + 1u] = state.lds[(base_dw + 1u) % state.lds.size()];
-                    } else if (ins.mnemonic == "ds_write_b128") {
-                        for (std::uint32_t k = 0u; k < 4u; ++k) {
-                            state.lds[(base_dw + k) % state.lds.size()] = state.vgpr[l][ins.ds_data0 + k];
+                    } else if (ins.mnemonic == "ds_read_b64" || ins.mnemonic == "ds_read_b128" ||
+                               ins.mnemonic == "ds_write_b64" || ins.mnemonic == "ds_write_b128") {
+                        const auto words = ins.mnemonic.ends_with("b128") ? 4u : 2u;
+                        for (unsigned k = 0; k < words; ++k) {
+                            auto& cell = state.lds[(base_dw + k) % state.lds.size()];
+                            if (ins.mnemonic.starts_with("ds_read")) state.vgpr[l][ins.mem_vdata + k] = cell;
+                            else cell = state.vgpr[l][ins.ds_data0 + k];
                         }
-                    } else if (ins.mnemonic == "ds_add_u32") {
-                        state.lds[base_dw % state.lds.size()] += state.vgpr[l][ins.ds_data0];
-                    } else if (ins.mnemonic == "ds_min_u32") {
+                    } else {
                         auto& cell = state.lds[base_dw % state.lds.size()];
-                        cell = (std::min)(cell, state.vgpr[l][ins.ds_data0]);
-                    } else if (ins.mnemonic == "ds_max_u32") {
-                        auto& cell = state.lds[base_dw % state.lds.size()];
-                        cell = (std::max)(cell, state.vgpr[l][ins.ds_data0]);
+                        const auto old = cell;
+                        const auto data = state.vgpr[l][ins.ds_data0];
+                        const auto& m = ins.mnemonic;
+                        if (m == "ds_add_u32" || m == "ds_add_rtn_u32") cell += data;
+                        else if (m == "ds_sub_u32" || m == "ds_sub_rtn_u32") cell -= data;
+                        else if (m == "ds_min_u32" || m == "ds_min_rtn_u32") cell = (std::min)(old, data);
+                        else if (m == "ds_max_u32" || m == "ds_max_rtn_u32") cell = (std::max)(old, data);
+                        else if (m == "ds_and_b32" || m == "ds_and_rtn_b32") cell &= data;
+                        else if (m == "ds_or_b32" || m == "ds_or_rtn_b32") cell |= data;
+                        else if (m == "ds_xor_b32" || m == "ds_xor_rtn_b32") cell ^= data;
+                        else if (m == "ds_wrxchg_rtn_b32") cell = data;
+                        else if (m == "ds_cmpst_b32" || m == "ds_cmpst_rtn_b32") {
+                            if (old == data) cell = state.vgpr[l][ins.ds_data1];
+                        } else continue;
+                        if (m.find("_rtn_") != std::string::npos) state.vgpr[l][ins.mem_vdata] = old;
                     }
                 }
                 break;
@@ -734,14 +744,33 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                             }
                             state.vgpr[l][ins.mem_vdata + k] = val;
                         }
-                    } else if (ins.mnemonic == "buffer_atomic_add") {
-                        if (addr + 4u <= state.uav0_bytes.size()) {
-                            std::uint32_t old_v = 0u;
-                            std::memcpy(&old_v, state.uav0_bytes.data() + addr, 4u);
-                            const std::uint32_t new_v = old_v + state.vgpr[l][ins.mem_vdata];
-                            std::memcpy(state.uav0_bytes.data() + addr, &new_v, 4u);
-                            if (ins.mem_glc) state.vgpr[l][ins.mem_vdata] = old_v;
+                    } else if (ins.mnemonic.starts_with("buffer_atomic_")) {
+                        if (std::uint64_t(addr) + 4u > state.uav0_bytes.size()) continue;
+                        std::uint32_t old_v{};
+                        std::memcpy(&old_v, state.uav0_bytes.data() + addr, 4u);
+                        const auto value = state.vgpr[l][ins.mem_vdata];
+                        std::uint32_t next{};
+                        switch (ins.opcode) {
+                            case 48: next = value; break;
+                            case 49:
+                                if (ins.mem_vdata == 255) return false;
+                                next = old_v == state.vgpr[l][ins.mem_vdata + 1] ? value : old_v;
+                                break;
+                            case 50: next = old_v + value; break;
+                            case 51: next = old_v - value; break;
+                            case 53: next = std::bit_cast<int32_t>(old_v) < std::bit_cast<int32_t>(value) ? old_v : value; break;
+                            case 54: next = (std::min)(old_v, value); break;
+                            case 55: next = std::bit_cast<int32_t>(old_v) > std::bit_cast<int32_t>(value) ? old_v : value; break;
+                            case 56: next = (std::max)(old_v, value); break;
+                            case 57: next = old_v & value; break;
+                            case 58: next = old_v | value; break;
+                            case 59: next = old_v ^ value; break;
+                            default:
+                                if (out_error) *out_error = "Unsupported buffer atomic: " + ins.mnemonic;
+                                return false;
                         }
+                        std::memcpy(state.uav0_bytes.data() + addr, &next, 4u);
+                        if (ins.mem_glc) state.vgpr[l][ins.mem_vdata] = old_v;
                     }
                 }
                 break;
@@ -996,6 +1025,9 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         std::uint32_t v = u0, r = 0u;
                         for (int b = 0; b < 32; ++b) { r = (r << 1) | (v & 1u); v >>= 1; }
                         res_u = r;
+                    } else if (m == "v_ffbh_i32") {
+                        const auto bits = (u0 & 0x80000000u) ? ~u0 : u0;
+                        res_u = bits ? static_cast<std::uint32_t>(std::countl_zero(bits)) : UINT32_MAX;
                     } else if (m == "v_ffbl_b32") {
                         res_u = (u0 != 0u) ? static_cast<std::uint32_t>(std::countr_zero(u0)) : 0xFFFFFFFFu;
                     } else if (m == "v_cvt_f32_i32") res_u = F32ToBits(ApplyOmodClamp(static_cast<float>(static_cast<std::int32_t>(u0)), ins.omod, ins.clamp));
@@ -1115,6 +1147,12 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     } else if (m == "v_mbcnt_hi_u32_b32") {
                         const std::uint32_t pm = (l <= 32u) ? 0u : ((1u << (l - 32u)) - 1u);
                         res_u = static_cast<std::uint32_t>(std::popcount(u0 & pm)) + u1;
+                    } else if (m == "v_alignbyte_b32") {
+                        const auto shift = (u2 & 31u) * 8u;
+                        const auto pair = (std::uint64_t(u0) << 32) | u1;
+                        res_u = shift >= 64u ? 0u : static_cast<std::uint32_t>(pair >> shift);
+                    } else if (m == "v_bfm_b32") {
+                        res_u = ((1u << (u0 & 31u)) - 1u) << (u1 & 31u);
                     } else if (m == "v_bfe_u32" || m == "v_bfe_i32") {
                         const std::uint32_t off = u1 & 31u;
                         const std::uint32_t w = u2 & 31u;

@@ -1,0 +1,252 @@
+#include "shims/d3d12_xs/d3d12_pipeline_stages.h"
+#include "common/logger.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+
+namespace xsx::d3d {
+
+static bool SameLayout(const shader::PipelineRootLayout* a, const shader::PipelineRootLayout* b) {
+    if (a == b) return true;
+    if (!a || !b || a->fingerprint != b->fingerprint) return false;
+    return std::equal(a->direct.begin(), a->direct.end(), b->direct.begin(), b->direct.end(),
+        [](const auto& x, const auto& y) { return x.index == y.index && x.kind == y.kind &&
+            x.shader_register == y.shader_register && x.space == y.space; });
+}
+
+std::shared_ptr<PipelineStage> PipelineStages::Intern(shader::ShaderRecompiler& compiler,
+    const void* data, std::size_t size, shader::ShaderStage kind,
+    const std::shared_ptr<const shader::PipelineRootLayout>& layout) {
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    std::uint64_t header = 0;
+    if (size >= 12) std::memcpy(&header, bytes + 4, sizeof(header));
+    const auto hash = header ^ (size * 0x9E3779B97F4A7C15ULL) ^ static_cast<unsigned>(kind) ^
+        (layout ? layout->fingerprint : 0);
+    const auto fp = shader::GetEffectiveCompilerFingerprint64();
+    const auto generation = compiler.Cache().GetGeneration();
+    const auto strict = compiler.IsStrictValidation();
+    std::lock_guard guard(mutex_);
+    if (fp != fingerprint_ || generation != generation_ || strict != strict_) {
+        stages_.clear();
+        fingerprint_ = fp;
+        generation_ = generation;
+        strict_ = strict;
+    }
+    const auto [first, last] = stages_.equal_range(hash);
+    for (auto it = first; it != last; ++it) {
+        const auto& cached = it->second;
+        if (cached->kind == kind && cached->source.size() == size &&
+            SameLayout(cached->layout.get(), layout.get()) && !std::memcmp(cached->source.data(), bytes, size))
+            return cached;
+    }
+    auto stage = std::make_shared<PipelineStage>();
+    stage->source.assign(bytes, bytes + size);
+    stage->kind = kind;
+    stage->layout = layout;
+    const auto digest = shader::ComputeSha256(bytes, size);
+    std::memcpy(&stage->source_id, digest.data(), sizeof(stage->source_id));
+    stages_.emplace(hash, stage);
+    return stage;
+}
+
+// Called under the stage metadata lock. Pipelines sharing the source reuse its analysis.
+static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& result) {
+    if (!stage.resource_access) {
+        shader::ParsedShaderContainer guest;
+        stage.resource_access = shader::ParseShaderContainer(stage.source.data(), stage.source.size(), stage.kind, guest)
+            ? shader::AnalyzeStageResourceAccess(guest) : shader::StageResourceAccess{};
+    }
+    result.fixed_table_access = stage.resource_access->fixed_tables;
+    if (!result.may_access_textures || (!result.dxil_bytecode.empty() && result.bounded_resource_tables)) {
+        result.images_within_root_tables = true;
+        return;
+    }
+    result.may_access_textures = stage.resource_access->images != shader::TextureAccess::None;
+    result.images_within_root_tables = stage.resource_access->images != shader::TextureAccess::Unknown;
+}
+
+PipelineStage::Result PipelineStages::Prepare(shader::ShaderRecompiler& compiler, PipelineStage& stage, bool defer) {
+    {
+        std::lock_guard guard(stage.metadata_mutex);
+        if (stage.compiled) {
+            compiler.RecordPreparedHit();
+            return stage.compiled;
+        }
+        if (stage.metadata && defer) return stage.metadata;
+        if (!stage.metadata) {
+            shader::RecompileResult warm;
+            if (compiler.TryLookupWarm(stage.source.data(), stage.source.size(), stage.kind, warm, stage.layout.get())) {
+                SetResourceAccess(stage, warm);
+                stage.compiled = std::make_shared<const shader::RecompileResult>(std::move(warm));
+                return stage.compiled;
+            }
+            if (defer) {
+                shader::QuickShaderMetadata qm;
+                if (!compiler.ExtractQuickMetadata(stage.source.data(), stage.source.size(), stage.kind, qm, stage.layout.get())) return {};
+                auto info = std::make_shared<shader::RecompileResult>();
+                info->success = true;
+                info->stage = qm.stage;
+                info->ps_flat_input_reg_mask = qm.ps_flat_input_reg_mask;
+                info->embedded_rts0 = std::move(qm.embedded_rts0);
+                info->output_signature = std::move(qm.output_signature);
+                info->bounded_resource_tables = qm.bounded_resource_tables;
+                info->may_access_textures = qm.may_access_textures;
+                info->table_slots = std::move(qm.table_slots);
+                info->debug_entry_name = std::move(qm.debug_entry_name);
+                info->cache_key_hex = std::move(qm.cache_key_hex);
+                SetResourceAccess(stage, *info);
+                stage.metadata = std::move(info);
+                return stage.metadata;
+            }
+        }
+    }
+    return Compile(compiler, stage);
+}
+
+PipelineStage::Result PipelineStages::Compile(shader::ShaderRecompiler& compiler, PipelineStage& stage) {
+    std::lock_guard compiling(stage.compile_mutex);
+    {
+        std::lock_guard guard(stage.metadata_mutex);
+        if (stage.compiled) {
+            compiler.RecordPreparedHit();
+            return stage.compiled;
+        }
+    }
+    auto translated = compiler.Recompile(stage.source.data(), stage.source.size(), stage.kind, stage.layout.get());
+    if (!translated.success || translated.dxil_bytecode.empty()) {
+        XSX_LOG_WARN("D3D12", "Shader stage failed: " + translated.debug_entry_name +
+            " cache_key=" + translated.cache_key_hex + " " + translated.diagnostic.substr(0, 240));
+        return {};
+    }
+    std::string{}.swap(translated.hlsl_source);
+    std::lock_guard guard(stage.metadata_mutex);
+    SetResourceAccess(stage, translated);
+    stage.compiled = std::make_shared<const shader::RecompileResult>(std::move(translated));
+    stage.metadata.reset();
+    return stage.compiled;
+}
+
+static bool SameSemantic(const shader::SignatureElement& a, const shader::SignatureElement& b) noexcept {
+    return a.stream == b.stream && a.semantic_index == b.semantic_index &&
+           _stricmp(a.semantic_name.c_str(), b.semantic_name.c_str()) == 0;
+}
+
+static bool UserSemantic(const shader::SignatureElement& el) noexcept {
+    return !el.system_value && !el.semantic_name.empty() && _strnicmp(el.semantic_name.c_str(), "SV_", 3) != 0;
+}
+
+static const shader::SignatureElement* FindSemantic(const std::vector<shader::SignatureElement>& elements,
+                                                     const shader::SignatureElement& el) noexcept {
+    const auto found = std::find_if(elements.begin(), elements.end(), [&](const auto& item) { return SameSemantic(el, item); });
+    return found == elements.end() ? nullptr : &*found;
+}
+
+static bool ReadLocationsMatch(const std::vector<shader::SignatureElement>& inputs,
+                               const std::vector<shader::SignatureElement>& outputs) noexcept {
+    for (const auto& input : inputs) {
+        if (!input.rw_mask) continue;
+        const auto* output = FindSemantic(outputs, input);
+        if (!output) {
+            if (UserSemantic(input)) return false;
+            continue;  // System values such as SV_IsFrontFace are supplied by the rasterizer.
+        }
+        if (input.register_index != output->register_index || input.component_type != output->component_type ||
+            (input.rw_mask & ~output->mask) || std::countr_zero(input.mask) != std::countr_zero(output->mask))
+            return false;
+    }
+    return true;
+}
+
+static void FindUnusedPixelInputs(PipelineStage& stage, std::span<const std::uint8_t> pixel) {
+    shader::ParsedShaderContainer guest, native;
+    if (!shader::ParseShaderContainer(stage.source.data(), stage.source.size(), shader::ShaderStage::Pixel, guest) ||
+        guest.kind != shader::ContainerKind::ScarlettXdatFssm || !guest.root_abi.has_ps_attribute_table ||
+        !shader::ParseShaderContainer(pixel.data(), pixel.size(), shader::ShaderStage::Pixel, native) ||
+        native.kind != shader::ContainerKind::NativeDesktopDxil) return;
+    const auto& attributes = guest.root_abi.ps_attr_to_isg_reg;
+    if (attributes.empty() && std::any_of(native.inputs.begin(), native.inputs.end(),
+        [](const auto& el) { return UserSemantic(el) && el.rw_mask; })) return;
+    auto links = std::make_unique<PipelineStage::PixelLinks>();
+    for (std::uint32_t i = 0; i < guest.inputs.size(); ++i) {
+        const auto& el = guest.inputs[i];
+        if (!UserSemantic(el) || el.rw_mask || std::find(attributes.begin(), attributes.end(), el.register_index) != attributes.end())
+            continue;
+        bool declared = false, read = false;
+        for (const auto& input : native.inputs) {
+            if (!SameSemantic(input, el)) continue;
+            declared = true;
+            read |= input.rw_mask != 0;
+        }
+        if (declared && !read) links->unused.emplace_back(i, el);
+    }
+    if (!links->unused.empty()) stage.links = std::move(links);
+}
+
+PipelineStage::Result PipelineStages::LinkPixelInputs(shader::ShaderRecompiler& compiler, PipelineStage& stage,
+    std::span<const std::uint8_t> pixel, std::span<const std::uint8_t> producer, shader::ShaderStage producer_kind) {
+    if (stage.keep_all_inputs.load(std::memory_order_acquire) || pixel.empty() || producer.size() < 32 ||
+        std::memcmp(producer.data(), "DXBC", 4)) return {};
+    std::array<std::uint8_t, 16> digest{};
+    std::memcpy(digest.data(), producer.data() + 4, digest.size());
+    if (digest == std::array<std::uint8_t, 16>{}) return {};
+    std::lock_guard guard(stage.compile_mutex);
+    if (stage.keep_all_inputs.load(std::memory_order_relaxed)) return {};
+    if (!stage.links) {
+        FindUnusedPixelInputs(stage, pixel);
+        if (!stage.links) {
+            stage.keep_all_inputs.store(true, std::memory_order_release);
+            return {};
+        }
+    }
+    auto& links = *stage.links;
+    if (const auto found = links.by_producer.find(digest); found != links.by_producer.end()) return found->second;
+    shader::ParsedShaderContainer upstream;
+    if (!shader::ParseShaderContainer(producer.data(), producer.size(), producer_kind, upstream) ||
+        upstream.kind != shader::ContainerKind::NativeDesktopDxil || upstream.outputs.empty()) return {};
+    std::vector<std::uint32_t> omitted;
+    std::vector<std::pair<std::uint32_t, const shader::SignatureElement*>> width_candidates;
+    for (const auto& [index, el] : links.unused) {
+        const auto* output = FindSemantic(upstream.outputs, el);
+        if (!output) omitted.push_back(index);
+        else if (el.NativeMask() != 0xFu && output->mask == 0xFu && !(output->rw_mask & 0xFu))
+            width_candidates.emplace_back(index, output);
+    }
+    PipelineStage::Result result;
+    if (!omitted.empty()) {
+        auto linked = compiler.Recompile(stage.source.data(), stage.source.size(), stage.kind, stage.layout.get(), omitted);
+        if (!linked.success || linked.dxil_bytecode.empty()) return {};
+        std::string{}.swap(linked.hlsl_source);
+        result = std::make_shared<const shader::RecompileResult>(std::move(linked));
+    }
+    if (!width_candidates.empty()) {
+        const auto source = result ? std::span<const std::uint8_t>(result->dxil_bytecode) : pixel;
+        shader::ParsedShaderContainer current;
+        if (shader::ParseShaderContainer(source.data(), source.size(), shader::ShaderStage::Pixel, current) &&
+            !ReadLocationsMatch(current.inputs, upstream.outputs)) {
+            // DXC may pack a short inactive input into a preceding row. Rows accessed by the
+            // pixel shader then shift relative to the producer. Only widen matching native
+            // declarations that the guest attribute table and both consumer signatures leave unused.
+            std::vector<std::uint32_t> full_width;
+            for (const auto& [index, output] : width_candidates) {
+                const auto* input = FindSemantic(current.inputs, *output);
+                if (input && !input->rw_mask && input->mask != 0xFu && input->component_type == output->component_type)
+                    full_width.push_back(index);
+            }
+            if (!full_width.empty()) {
+                auto linked = compiler.Recompile(stage.source.data(), stage.source.size(), stage.kind,
+                                                 stage.layout.get(), omitted, full_width);
+                shader::ParsedShaderContainer final_stage;
+                if (linked.success && shader::ParseShaderContainer(linked.dxil_bytecode.data(), linked.dxil_bytecode.size(),
+                        shader::ShaderStage::Pixel, final_stage) && ReadLocationsMatch(final_stage.inputs, upstream.outputs)) {
+                    std::string{}.swap(linked.hlsl_source);
+                    result = std::make_shared<const shader::RecompileResult>(std::move(linked));
+                }
+            }
+        }
+    }
+    links.by_producer.emplace(digest, result);
+    return result;
+}
+
+} // namespace xsx::d3d

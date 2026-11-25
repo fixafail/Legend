@@ -175,7 +175,8 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
 
     if (stage == ShaderStage::Compute && w64.dep_class == Wave64DependencyClass::RequiresDualWarpBridge) {
         const std::uint32_t orig_total = w64.orig_threads[0] * w64.orig_threads[1] * w64.orig_threads[2];
-        const std::uint32_t max_vw = (std::max<std::uint32_t>)(1u, w64.virtual_wave64_count);
+        const bool serial = w64.serial_independent_waves && max_sm_minor >= 6u;
+        const auto max_vw = serial ? 1u : (std::max<std::uint32_t>)(1u, w64.virtual_wave64_count);
         os << "groupshared uint g_w64_half[2][" << max_vw << "][2];\n"
            << "struct W64Context { uint vwave_id; uint half_id; uint hw_lane; uint vlane; uint parity; };\n"
            << "W64Context W64_Init(uint gtid_lin, out uint exec_lo_out, out uint exec_hi_out) {\n"
@@ -190,6 +191,8 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
            << "    exec_lo_out = (rem >= 32u) ? 0xFFFFFFFFu : ((rem == 0u) ? 0u : ((1u << rem) - 1u));\n"
            << "    uint hrem = (rem > 32u) ? (rem - 32u) : 0u;\n"
            << "    exec_hi_out = (hrem >= 32u) ? 0xFFFFFFFFu : ((hrem == 0u) ? 0u : ((1u << hrem) - 1u));\n"
+           // The boundary rendezvous in the serial dispatcher permits reusing the physical group's mailbox.
+           << (serial ? "    c.vwave_id = 0u;\n" : "")
            << "    return c;\n"
            << "}\n"
            << "bool W64_LaneActive(uint lo, uint hi, uint vlane) {\n"

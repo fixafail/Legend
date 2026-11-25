@@ -105,6 +105,10 @@ struct Rdna2Instruction {
     // Interpolation & LDSDIR (0x32 / 0xCE)
     std::uint8_t vintrp_attr = 0;
     std::uint8_t vintrp_chan = 0;
+    bool vintrp_high = false;
+    bool IsHalfInterpolation() const noexcept {
+        return encoding == InstEncoding::Vop3 && (opcode == 834u || opcode == 835u || opcode == 858u);
+    }
     std::uint8_t ldsdir_wait_vdst = 0;
 
     // Speicherfelder (SMEM / MUBUF / MTBUF / MIMG / DS / FLAT / GLOBAL / SCRATCH)

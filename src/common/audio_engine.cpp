@@ -133,8 +133,13 @@ void EnsureBackendLocked(AudioState& s) noexcept {
                               ? reinterpret_cast<PfnXAudio2Create>(GetProcAddress(s.xaudio2_dll, "XAudio2Create"))
                               : nullptr;
 
-    if (pXAudio2Create && SUCCEEDED(pXAudio2Create(&s.xa2, 0u, XAUDIO2_DEFAULT_PROCESSOR)) && s.xa2) {
-        if (SUCCEEDED(s.xa2->CreateMasteringVoice(&s.master_voice, 2u, 48000u)) && s.master_voice) {
+    const char* phase = "XAudio2Create";
+    HRESULT hr = pXAudio2Create ? pXAudio2Create(&s.xa2, 0u, XAUDIO2_DEFAULT_PROCESSOR)
+                                : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (SUCCEEDED(hr) && s.xa2) {
+        phase = "CreateMasteringVoice";
+        hr = s.xa2->CreateMasteringVoice(&s.master_voice, 2u, 48000u);
+        if (SUCCEEDED(hr) && s.master_voice) {
             WAVEFORMATEX wfx{};
             wfx.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
             wfx.nChannels = 2u;
@@ -142,8 +147,13 @@ void EnsureBackendLocked(AudioState& s) noexcept {
             wfx.wBitsPerSample = 32u;
             wfx.nBlockAlign = 8u;
             wfx.nAvgBytesPerSec = 48000u * 8u;
-            if (SUCCEEDED(s.xa2->CreateSourceVoice(&s.source_voice, &wfx, 0u, 2.0f)) && s.source_voice) {
-                (void)s.source_voice->Start(0u);
+            phase = "CreateSourceVoice";
+            hr = s.xa2->CreateSourceVoice(&s.source_voice, &wfx, 0u, 2.0f);
+            if (SUCCEEDED(hr) && s.source_voice) {
+                phase = "Start";
+                hr = s.source_voice->Start(0u);
+            }
+            if (SUCCEEDED(hr) && s.source_voice) {
                 s.xaudio2_active = true;
                 s.null_sink_active = false;
                 XSX_LOG_INFO("xsx_core", "AudioEngine initialized XAudio2_9 backend (48 kHz stereo float)");
@@ -157,7 +167,10 @@ void EnsureBackendLocked(AudioState& s) noexcept {
     if (s.xa2) { s.xa2->Release(); s.xa2 = nullptr; }
     s.xaudio2_active = false;
     s.null_sink_active = true;
-    XSX_LOG_INFO("xsx_core", "AudioEngine using headless Null-Sink fallback");
+    char message[150]{};
+    std::snprintf(message, sizeof(message), "Audio output unavailable in %s (hr=0x%08lX), using null sink",
+                  phase, static_cast<unsigned long>(hr));
+    XSX_LOG_INFO("xsx_core", message);
 }
 
 // Dekodiert PCM16 / Float32 / IMA-ADPCM / XMA2-Header-Daten in Interleaved Stereo Float32

@@ -48,6 +48,7 @@ struct Gfx10MipLevelLayout {
     std::uint32_t aligned_elem_height = 1u;
     std::uint64_t macro_block_offset = 0ULL; // Relativ zum Array-Slice (0 fuer Mip-Tail!)
     std::uint64_t mip_byte_size = 0ULL;      // Blockgroesse fuer Mip-Tail, sonst pitch * aligned_h * BPE
+    std::uint64_t depth_group_bytes = 0;     // Payload of one depth block layer for a volume mip
     std::uint32_t mip_tail_coord_x = 0u;     // In Elementen
     std::uint32_t mip_tail_coord_y = 0u;     // In Elementen
     bool in_mip_tail = false;
@@ -61,6 +62,8 @@ struct Gfx10SurfaceLayout {
     std::uint32_t blk_height_elems = 1u;
     std::uint32_t blk_width_log2 = 0u;
     std::uint32_t blk_height_log2 = 0u;
+    std::uint32_t blk_depth_log2 = 0u;
+    bool volume = false;
     std::uint32_t total_mips = 1u;
     std::uint32_t first_mip_in_tail = 1u;
     std::uint32_t array_slices = 1u;
@@ -68,6 +71,7 @@ struct Gfx10SurfaceLayout {
     std::uint64_t total_byte_size = 0ULL;
     std::uint32_t packed_mask_x[6]{};        // 12 x 16-Bit F2-XOR-Masken fuer x[0..11]
     std::uint32_t packed_mask_y[6]{};        // 12 x 16-Bit F2-XOR-Masken fuer y[0..11]
+    std::uint32_t packed_mask_z[6]{};
     std::uint16_t mask_z[3]{};               // F2-XOR-Masken fuer z[0..2]
     Gfx10MipLevelLayout mips[16]{};
     bool valid = false;

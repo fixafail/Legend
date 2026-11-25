@@ -1,13 +1,19 @@
 #pragma once
 
 #include "shims/d3d12_xs/d3d12_xs_types.h"
+#include "shader/scarlett_root_abi.h"
 
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace xsx::d3d {
+
+// Serialized native root signature for opt-in, offline pipeline validation.
+inline constexpr GUID kSerializedValidationRoot = {
+    0x976ab762, 0x55ec, 0x4485, {0xb1, 0xbc, 0x09, 0x96, 0x2a, 0xb1, 0x76, 0xac}};
 
 inline constexpr std::uint32_t kSyntheticRootTablesRegister = 999u;
 inline constexpr std::uint32_t kSyntheticRootTablesSpace = 31u;
@@ -26,11 +32,13 @@ struct XboxRootSignature {
     const void* const* vtable = nullptr;
     std::atomic<ULONG> ref_count{1};
     ID3D12RootSignature* native = nullptr;
+    std::shared_ptr<const xsx::shader::PipelineRootLayout> compiler_layout;
     bool is_game_rs = false;
     bool has_directly_indexed_heaps = false;
     std::uint32_t num_game_params = 0;
     std::uint32_t table_base_root_param_idx = 0xFFFFFFFFu;
     std::uint32_t table_base_num_dwords = 0;
+    std::uint32_t raw_offsets_root_param = UINT_MAX;
     std::array<RootParamSummary, kMaxTrackedRootParams> params{};
     std::string debug_summary;
 

@@ -267,6 +267,23 @@ BOOL WINAPI XMemTransferMemory(std::uint32_t flags, std::size_t size_bytes) {
                : FALSE;
 }
 
+BOOL WINAPI XMemGetMappedPhysicalPages(std::uintptr_t base, std::size_t count, std::uintptr_t* pfns) {
+    return xsx::mem::UnifiedMemoryManager::Instance().GetMappedPhysicalPages(base, count, pfns) ? TRUE : FALSE;
+}
+
+HRESULT WINAPI XMemAcquireGpuBacking(std::uintptr_t guest, std::size_t bytes, void** lease,
+                                     void** stable_address, std::size_t* mapped_bytes) {
+    return xsx::mem::UnifiedMemoryManager::Instance().AcquireGpuBacking(guest, bytes, lease, stable_address, mapped_bytes);
+}
+
+void WINAPI XMemReleaseGpuBacking(void* lease) {
+    xsx::mem::UnifiedMemoryManager::Instance().ReleaseGpuBacking(lease);
+}
+
+BOOL WINAPI XMemGpuBackingsCurrent() {
+    return xsx::mem::UnifiedMemoryManager::Instance().GpuBackingsCurrent() ? TRUE : FALSE;
+}
+
 BOOL WINAPI XMemWritePhysicalPages(const std::uintptr_t* page_array,
                                    std::uint16_t page_offset,
                                    const void* src_data,

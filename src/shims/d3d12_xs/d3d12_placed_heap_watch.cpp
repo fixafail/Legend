@@ -1,5 +1,8 @@
+#include "common/dxgi_format.h"
 #include "shims/d3d12_xs/d3d12_placed_heap_watch.h"
 #include "shims/d3d12_xs/d3d12_guest_views.h"
+#include "shims/d3d12_xs/d3d12_raw_buffer_view.h"
+#include "shims/d3d12_xs/uma_texture_cache.h"
 #include "shader/scarlett_root_abi.h"
 
 #include <windows.h>
@@ -47,8 +50,8 @@ struct WatchedHeapEntry {
     bool supports_write_watch = false;
     bool initial_full_scan_done = false;
     ULONG page_size = 4096u;
-    std::vector<std::uint8_t> api_written;
     std::vector<std::uint8_t> shadow_bytes;
+    std::vector<std::uint16_t> nonzero_slots_per_block;
     std::vector<PVOID> scratch_pages;
 };
 
@@ -87,53 +90,79 @@ struct PendingSlot {
     std::uint32_t words[8]{};
 };
 
+constexpr std::size_t kSlotsPerBlock = 4096 / 32;
+
+bool IsZeroDescriptorRange(const __m256i* slots, std::size_t count) noexcept {
+    while (count >= 4) {
+        const auto lo = _mm256_or_si256(_mm256_loadu_si256(slots), _mm256_loadu_si256(slots + 1));
+        const auto hi = _mm256_or_si256(_mm256_loadu_si256(slots + 2), _mm256_loadu_si256(slots + 3));
+        const auto bits = _mm256_or_si256(lo, hi);
+        if (!_mm256_testz_si256(bits, bits)) return false;
+        slots += 4;
+        count -= 4;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto bits = _mm256_loadu_si256(slots + i);
+        if (!_mm256_testz_si256(bits, bits)) return false;
+    }
+    return true;
+}
+
 // AVX2 256-Bit Shadow-Diff fuer 32-Byte-Slots (und 128-Bit SSE2/Scalar fuer 16-Byte-Sampler-Slots)
 void InspectSlotRangeAvx2Locked(WatchedHeapEntry& ent,
                                 std::size_t begin_slot,
                                 std::size_t end_slot,
                                 std::size_t copy_bytes,
-                                std::vector<PendingSlot>& out_pending) {
+                                std::vector<PendingSlot>* out_pending,
+                                const std::uint8_t* first_slot = nullptr) {
     const std::size_t clamped_end = (std::min)(end_slot, ent.native_slot_count);
     if (begin_slot >= clamped_end) return;
 
-    const auto* base_ptr = reinterpret_cast<const std::uint8_t*>(ent.placed_base);
+    if (!first_slot) first_slot = reinterpret_cast<const std::uint8_t*>(ent.placed_base + begin_slot * ent.placed_stride);
     std::uint8_t* shadow_base = ent.shadow_bytes.data();
 
     if (ent.placed_stride == 32u && copy_bytes == 32u) {
-        for (std::size_t i = begin_slot; i < clamped_end; ++i) {
-            const std::size_t byte_off = i << 5;
-            const auto* slot_ptr = reinterpret_cast<const __m256i*>(base_ptr + byte_off);
-            auto* shd_ptr = reinterpret_cast<__m256i*>(shadow_base + byte_off);
-
-            const __m256i cur_v = _mm256_loadu_si256(slot_ptr);
-            const __m256i shd_v = _mm256_loadu_si256(shd_ptr);
-            const __m256i xdiff = _mm256_xor_si256(cur_v, shd_v);
-            if (_mm256_testz_si256(xdiff, xdiff) != 0) {
-                continue;
+        const auto* slots = reinterpret_cast<const __m256i*>(first_slot);
+        auto* shadow = reinterpret_cast<__m256i*>(shadow_base);
+        for (std::size_t first = begin_slot; first < clamped_end;) {
+            const auto block = first / kSlotsPerBlock;
+            const auto end = (std::min)(clamped_end, (block + 1) * kSlotsPerBlock);
+            auto& nonzero = ent.nonzero_slots_per_block[block];
+            const auto count = end - first;
+            const bool same = nonzero == 0
+                ? IsZeroDescriptorRange(slots + (first - begin_slot), count)
+                : std::memcmp(slots + (first - begin_slot), shadow + first, count * sizeof(__m256i)) == 0;
+            if (!same) {
+                for (std::size_t i = first; i < end; ++i) {
+                    const auto cur = _mm256_loadu_si256(slots + (i - begin_slot));
+                    const auto old = _mm256_loadu_si256(shadow + i);
+                    const auto diff = _mm256_xor_si256(cur, old);
+                    if (_mm256_testz_si256(diff, diff)) continue;
+                    const bool cur_zero = _mm256_testz_si256(cur, cur) != 0;
+                    const bool old_zero = _mm256_testz_si256(old, old) != 0;
+                    nonzero = static_cast<std::uint16_t>(nonzero + int(old_zero) - int(cur_zero));
+                    _mm256_storeu_si256(shadow + i, cur);
+                    if (!out_pending) continue;
+                    PendingSlot ps{};
+                    ps.slot_index = static_cast<std::uint32_t>(i);
+                    ps.native_cpu_handle = ent.native_base + i * ent.native_incr;
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(ps.words), cur);
+                    out_pending->push_back(ps);
+                }
             }
-            _mm256_storeu_si256(shd_ptr, cur_v);
-            if (ent.api_written[i] != 0u || (ent.heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER &&
-                                             _mm256_testz_si256(cur_v, cur_v) != 0)) {
-                continue;
-            }
-            PendingSlot ps{};
-            ps.slot_index = static_cast<std::uint32_t>(i);
-            ps.native_cpu_handle = ent.native_base + static_cast<std::uint64_t>(i) * ent.native_incr;
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(ps.words), cur_v);
-            out_pending.push_back(ps);
+            first = end;
         }
         return;
     }
 
     for (std::size_t i = begin_slot; i < clamped_end; ++i) {
-        const std::size_t byte_off = i * static_cast<std::size_t>(ent.placed_stride);
-        const std::uint8_t* slot_ptr = base_ptr + byte_off;
+        const std::uint8_t* slot_ptr = first_slot + (i - begin_slot) * ent.placed_stride;
         std::uint8_t* shd_ptr = shadow_base + i * copy_bytes;
         if (std::memcmp(slot_ptr, shd_ptr, copy_bytes) == 0) {
             continue;
         }
         std::memcpy(shd_ptr, slot_ptr, copy_bytes);
-        if (ent.api_written[i] != 0u) continue;
+        if (!out_pending) continue;
         bool non_zero = false;
         for (std::size_t b = 0u; b < copy_bytes; ++b) {
             if (slot_ptr[b] != 0u) {
@@ -146,7 +175,7 @@ void InspectSlotRangeAvx2Locked(WatchedHeapEntry& ent,
         ps.slot_index = static_cast<std::uint32_t>(i);
         ps.native_cpu_handle = ent.native_base + static_cast<std::uint64_t>(i) * ent.native_incr;
         std::memcpy(ps.words, slot_ptr, copy_bytes);
-        out_pending.push_back(ps);
+        out_pending->push_back(ps);
     }
 }
 
@@ -189,7 +218,7 @@ void ScanAllCommittedRegionsFallbackLocked(WatchedHeapEntry& ent,
                             static_cast<std::size_t>((reg_beg_va - ent.placed_base) / ent.placed_stride);
                         const std::size_t s_end =
                             static_cast<std::size_t>((reg_end_va - ent.placed_base) / ent.placed_stride);
-                        InspectSlotRangeAvx2Locked(ent, s_beg, s_end, copy_bytes, out_pending);
+                        InspectSlotRangeAvx2Locked(ent, s_beg, s_end, copy_bytes, &out_pending);
                     }
                 }
                 return;
@@ -216,7 +245,7 @@ void ScanAllCommittedRegionsFallbackLocked(WatchedHeapEntry& ent,
                     static_cast<std::size_t>((clamp_beg - ent.placed_base) / ent.placed_stride);
                 const std::size_t s_end =
                     static_cast<std::size_t>((clamp_end - ent.placed_base) / ent.placed_stride);
-                InspectSlotRangeAvx2Locked(ent, s_beg, s_end, copy_bytes, out_pending);
+                InspectSlotRangeAvx2Locked(ent, s_beg, s_end, copy_bytes, &out_pending);
             }
         }
         cur_va = reg_end;
@@ -256,8 +285,10 @@ void RegisterPlacedDescHeapWatched(const void* owner,
     ent.native_size = native_cpu_size;
     ent.native_incr = safe_nincr;
     ent.native_slot_count = n_slots;
-    ent.api_written.assign(n_slots, 0u);
     ent.shadow_bytes.assign(n_slots * shadow_stride, 0u);
+    if (safe_pstride == 32u && copy_bytes == 32u) {
+        ent.nonzero_slots_per_block.resize((n_slots + kSlotsPerBlock - 1) / kSlotsPerBlock);
+    }
 
     PVOID probe_addr[1]{};
     ULONG_PTR probe_cnt = 1u;
@@ -285,7 +316,8 @@ void UnregisterPlacedDescHeapWatched(const void* owner) noexcept {
         g_watched_heaps.end());
 }
 
-std::uint64_t TranslatePlacedDescCpuHandle(std::uint64_t handle_or_va, bool mark_api_written) noexcept {
+std::uint64_t TranslatePlacedDescCpuHandle(std::uint64_t handle_or_va, bool api_destination,
+                                         UINT count, const std::uint32_t* sampler_words) noexcept {
     if (handle_or_va == 0ULL) return 0ULL;
     std::lock_guard<std::mutex> lock(g_watch_mutex);
     for (auto& e : g_watched_heaps) {
@@ -295,8 +327,19 @@ std::uint64_t TranslatePlacedDescCpuHandle(std::uint64_t handle_or_va, bool mark
             if (e.native_slot_count > 0u && slot >= e.native_slot_count) {
                 slot %= e.native_slot_count;
             }
-            if (mark_api_written && e.heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && slot < e.api_written.size()) {
-                e.api_written[slot] = 1u;
+            if (api_destination && e.heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+                // An API call initializes the native sampler now. Preserve that exact
+                // sampler until a later direct CPU write actually changes the guest S#.
+                const auto logical = byte_off / e.placed_stride;
+                const auto slots = (std::min<std::uint64_t>)(count, e.placed_size / e.placed_stride - logical);
+                for (std::uint64_t i = 0; i < slots; ++i) {
+                    auto* guest = reinterpret_cast<void*>(e.placed_base + (logical + i) * e.placed_stride);
+                    auto* shadow = e.shadow_bytes.data() + ((slot + i) % e.native_slot_count) * 16;
+                    if (sampler_words && WriteProcessMemory(GetCurrentProcess(), guest, sampler_words, 16, nullptr))
+                        std::memcpy(shadow, sampler_words, 16);
+                    else
+                        (void)ReadProcessMemory(GetCurrentProcess(), guest, shadow, 16, nullptr);
+                }
             }
             return e.native_base + static_cast<std::uint64_t>(slot) * e.native_incr;
         }
@@ -344,6 +387,27 @@ bool LookupPlacedHeapGpuTranslation(const void* owner,
     }
     return false;
 }
+
+#ifdef XSX_ENABLE_TRACE_OP
+PlacedMirrorSpan UniquePlacedMirror(const void* owner, UINT64 native_cpu_base, UINT native_count,
+                                  UINT physical, UINT requested) noexcept {
+    if (!owner || physical >= native_count || !requested) return {};
+    std::lock_guard lock(g_watch_mutex);
+    for (const auto& h : g_watched_heaps) {
+        if (h.owner != owner || h.heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+            h.native_base != native_cpu_base || !h.native_incr || h.native_size / h.native_incr != native_count ||
+            !h.placed_base || h.placed_stride < sizeof(GuestView) || h.placed_size % h.placed_stride ||
+            h.placed_size > UINT64_MAX - h.placed_base) continue;
+        const auto logical = h.placed_size / h.placed_stride;
+        // LookupPlacedHeapGpuTranslation maps logical % native_count. A second
+        // preimage, or a physical tail beyond the logical allocation, is ambiguous.
+        if (physical >= logical || logical - physical > native_count) return {};
+        const auto count = (std::min<UINT64>)({requested, logical - physical, native_count - physical});
+        return {h.placed_base + UINT64(physical) * h.placed_stride, h.placed_stride, static_cast<UINT>(count)};
+    }
+    return {};
+}
+#endif
 
 void SyncPlacedDescriptorHeapWatched(const void* owner,
                                      D3D12_DESCRIPTOR_HEAP_TYPE heap_type,
@@ -398,7 +462,7 @@ void SyncPlacedDescriptorHeapWatched(const void* owner,
                     const std::uint64_t rel_end = (std::min<std::uint64_t>)(watch_bytes, page_end - ent->placed_base);
                     const std::size_t s_beg = static_cast<std::size_t>(rel_beg / ent->placed_stride);
                     const std::size_t s_end = static_cast<std::size_t>((rel_end + ent->placed_stride - 1ULL) / ent->placed_stride);
-                    InspectSlotRangeAvx2Locked(*ent, s_beg, s_end, copy_bytes, pending);
+                    InspectSlotRangeAvx2Locked(*ent, s_beg, s_end, copy_bytes, &pending);
                 }
                 ent->initial_full_scan_done = true;
             } else {
@@ -442,6 +506,60 @@ bool UseTableRangeSync(const void* owner) noexcept {
     return false;
 }
 
+// Keep the mirror in step with descriptors the recording path has already written.
+// In particular, an unchanged staged constant must retain its recording's upload.
+void RememberPlacedTableBytes(const void* owner, UINT native_slot, UINT count,
+                              const std::uint8_t* bytes) noexcept {
+    std::lock_guard lock(g_watch_mutex);
+    for (auto& ent : g_watched_heaps) {
+        if (ent.owner != owner) continue;
+        InspectSlotRangeAvx2Locked(ent, native_slot, std::size_t(native_slot) + count,
+            (std::min)(32u, ent.placed_stride), nullptr, bytes);
+        return;
+    }
+}
+
+void SyncPlacedTableRanges(const void* owner, const TextureDescriptorUses& logical_slots, UINT covered_slots,
+                           const PlacedMaterializeCallbacks& cb) noexcept {
+    std::vector<PendingSlot> pending;
+    {
+        std::lock_guard lock(g_watch_mutex);
+        for (auto& ent : g_watched_heaps) {
+            if (ent.owner != owner) continue;
+            const auto total = ent.placed_size / ent.placed_stride;
+            std::uint64_t region_begin = 0, region_end = 0;
+            bool readable = false;
+            for (const auto& span : logical_slots.ranges) {
+                const auto end = (std::min)(span.end, total);
+                auto logical = (std::max)(span.begin, UINT64(covered_slots));
+                while (logical < end) {
+                    const auto address = ent.placed_base + logical * ent.placed_stride;
+                    // Several disjoint tables usually live in the same mapped region.
+                    if (address < region_begin || address >= region_end) {
+                        MEMORY_BASIC_INFORMATION region{};
+                        if (!VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region))) break;
+                        region_begin = reinterpret_cast<std::uint64_t>(region.BaseAddress);
+                        region_end = region_begin + region.RegionSize;
+                        readable = region.State == MEM_COMMIT && !(region.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+                    }
+                    const auto native = logical % ent.native_slot_count;
+                    const auto slots = (std::min)({end - logical, ent.native_slot_count - native,
+                                                    (region_end - address) / ent.placed_stride});
+                    if (!slots) { ++logical; continue; }
+                    if (readable) InspectSlotRangeAvx2Locked(ent, native, native + slots, (std::min)(32u, ent.placed_stride),
+                                                            &pending, reinterpret_cast<const std::uint8_t*>(address));
+                    logical += slots;
+                }
+            }
+            break;
+        }
+    }
+    if (pending.empty()) return;
+    g_stat_materialized.fetch_add(pending.size(), std::memory_order_relaxed);
+    for (const auto& slot : pending)
+        MaterializeRawView(owner, cb, slot.slot_index, slot.native_cpu_handle, slot.words);
+}
+
 void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb, UINT slot,
                         SIZE_T dest, const std::uint32_t* words) noexcept {
     xsx::shader::DecodedGfx10ImageDesc dimg{};
@@ -461,33 +579,37 @@ void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb,
         }
         if (cb.resolve_resource && cb.create_srv) {
             if (ID3D12Resource* nat_res = cb.resolve_resource(dimg.gpu_va, nullptr)) {
-                cb.create_srv(cb.user_ctx, nat_res, &dimg.srv_desc, dest);
+                cb.create_srv(cb.user_ctx, nat_res, &dimg.srv_desc, dest, 0, nullptr, 0);
             }
         }
         return;
     }
 
     xsx::shader::DecodedGfx10BufferDesc dbuf{};
-    if (xsx::shader::DecodeGfx10VSharp(words, dbuf)) {
-        if (cb.resolve_resource && cb.create_srv) {
-            std::uint64_t byte_off = 0ULL;
-            if (ID3D12Resource* nat_res = cb.resolve_resource(dbuf.gpu_va, &byte_off)) {
-                D3D12_SHADER_RESOURCE_VIEW_DESC srv = dbuf.srv_desc;
-                if (dbuf.is_structured && (dbuf.stride & 3u) == 0u && (byte_off & 3ULL) == 0ULL) {
-                    srv.Format = DXGI_FORMAT_R32_TYPELESS;
-                    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                    srv.Buffer.StructureByteStride = 0u;
-                    srv.Buffer.FirstElement = byte_off / 4ULL;
-                    srv.Buffer.NumElements =
-                        static_cast<UINT>((std::max<std::uint64_t>)(1ULL, (dbuf.byte_size + 3ULL) / 4ULL));
-                } else {
-                    const std::uint64_t elem_sz = dbuf.is_structured ? (std::max)(1u, dbuf.stride) : 4u;
-                    srv.Buffer.FirstElement = byte_off / elem_sz;
-                }
-                cb.create_srv(cb.user_ctx, nat_res, &srv, dest);
-            }
-        }
+    if (!xsx::shader::DecodeGfx10VSharp(words, dbuf) || !cb.resolve_resource || !cb.create_srv) return;
+    UINT64 byte_off = 0;
+    auto* resource = cb.resolve_resource(dbuf.gpu_va, &byte_off);
+    const UINT64 width = resource ? resource->GetDesc().Width : 0;
+    auto srv = dbuf.srv_desc;
+    UINT displacement = 0;
+    if (dbuf.is_structured || dbuf.is_raw) {
+        srv.Format = DXGI_FORMAT_R32_TYPELESS;
+        srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        srv.Buffer.StructureByteStride = 0;
+        if (!MakeRawBufferRange(width, byte_off, dbuf.byte_size,
+                srv.Buffer.FirstElement, srv.Buffer.NumElements, displacement)) resource = nullptr;
+    } else {
+        const UINT64 stride = xsx::LinearFormatElementBytes(srv.Format);
+        if (stride) srv.Buffer.FirstElement = byte_off / stride;
+        if (!stride || byte_off % stride || !ClipBufferView(width, stride, srv.Buffer.FirstElement, srv.Buffer.NumElements))
+            resource = nullptr;
     }
+    if (!resource) {
+        srv.Buffer.FirstElement = 0;
+        srv.Buffer.NumElements = 1;
+        displacement = 0;
+    }
+    cb.create_srv(cb.user_ctx, resource, &srv, dest, displacement, words, dbuf.gpu_va);
 }
 
 PlacedHeapWatchStats GetPlacedHeapWatchStats() noexcept {

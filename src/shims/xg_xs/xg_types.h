@@ -21,7 +21,7 @@ enum class XgResourceDimension : std::uint32_t {
 
 enum XgSwizzleMode : std::uint32_t {
     kXgSwizzleModeLinear = 0u,
-    kXgSwizzleMode2D_Morton8x8 = 0x100u,
+    kXgSwizzleModeExplicitLinear = 0x100u,
     kXgSwizzleMode2D_Display = 0x102u,
 };
 
@@ -99,14 +99,17 @@ inline FormatMetrics GetDxgiFormatMetrics(std::uint32_t dxgi_format) noexcept {
         // 128-bit (16 B/Texel)
         case 1: case 2: case 3: case 4:
             return {16u, 1u};
+        case 5: case 6: case 7: case 8:
+            return {12u, 1u};
         // 64-bit (8 B/Texel)
         case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16: case 17: case 18:
-        case 44: case 45: case 46: case 47:
+        case 19: case 20: case 21: case 22:
             return {8u, 1u};
         // 32-bit (4 B/Texel)
         case 23: case 24: case 25: case 26: case 27: case 28: case 29: case 30: case 31: case 32:
         case 33: case 34: case 35: case 36: case 37: case 38: case 39: case 40: case 41: case 42:
-        case 43: case 87: case 88: case 90: case 91: case 92: case 93:
+        case 43: case 44: case 45: case 46: case 47:
+        case 67: case 87: case 88: case 89: case 90: case 91: case 92: case 93:
             return {4u, 1u};
         // 16-bit (2 B/Texel)
         case 48: case 49: case 50: case 51: case 52: case 53: case 54: case 55: case 56: case 57:

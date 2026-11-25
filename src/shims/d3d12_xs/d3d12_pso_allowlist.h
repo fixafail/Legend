@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -15,6 +16,11 @@ enum class PsoCategory : std::uint8_t {
 struct PsoClassification {
     PsoCategory category = PsoCategory::ExternalOrNonGame;
     std::uint64_t pso_hash = 0;
+    std::uint64_t program_hash = 0;
+    std::uint64_t permutation_family = 0;
+    std::uint64_t source_family = 0;
+    std::uint64_t entry_family = 0;
+    std::array<std::uint64_t, 2> stage_families{};
     std::string vs_entry;
     std::string ps_entry;
     std::string cs_entry;
@@ -22,6 +28,7 @@ struct PsoClassification {
     std::string vs_hash;
     std::string ps_hash;
     std::string cs_hash;
+    std::string ms_hash;
 };
 
 // Klassifiziert ein PSO anhand von RootSig-Herkunft, Shader-Stages, FSSM-Entry-Namen und Cache-Hashes.
@@ -34,7 +41,7 @@ PsoClassification ClassifyGamePso(bool has_xbox_game_rs,
                                   const std::string& ms_entry,
                                   const std::string& vs_hash,
                                   const std::string& ps_hash,
-                                  const std::string& cs_hash) noexcept;
+                                  const std::string& cs_hash, const std::string& ms_hash = {}) noexcept;
 
 // Setzt die aktive Freigabestufe programmatisch (-1 = Umgebungsvariable XSX_PSO_ALLOW_STAGE verwenden,
 // 0 = aus, 1 = UiBlitClear, 2 = UiBlitClear + Compute, 3 = Alle inkl. Scene3D/Mesh).

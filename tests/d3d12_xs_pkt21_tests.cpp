@@ -8,6 +8,7 @@
 
 #include <d3d12.h>
 #include <windows.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -358,13 +359,42 @@ bool WaitQueueIdle(ID3D12Device* nat_dev, void* q_raw) {
     if (FAILED(nat_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f))) || !f) return false;
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     const HRESULT hr = Vtbl<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(q_raw, 0x80)(q_raw, f, 1ULL);
-    if (SUCCEEDED(hr) && f->GetCompletedValue() < 1ULL && ev) {
-        f->SetEventOnCompletion(1ULL, ev);
-        WaitForSingleObject(ev, 5000u);
-    }
+    bool completed = SUCCEEDED(hr);
+    if (completed && f->GetCompletedValue() < 1ULL)
+        completed = ev && SUCCEEDED(f->SetEventOnCompletion(1ULL, ev)) && WaitForSingleObject(ev, 5000u) == WAIT_OBJECT_0;
+    completed = completed && f->GetCompletedValue() == 1ULL && SUCCEEDED(nat_dev->GetDeviceRemovedReason());
     if (ev) CloseHandle(ev);
     f->Release();
-    return SUCCEEDED(hr);
+    return completed;
+}
+
+bool SubmitWithIndependentQueue(ID3D12Device* native, void* dev, void* producer, void* const* sampled_lists) {
+    Microsoft::WRL::ComPtr<IUnknown> consumer, empty_list;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+    Microsoft::WRL::ComPtr<ID3D12Fence> gate;
+    const D3D12_COMMAND_QUEUE_DESC desc{D3D12_COMMAND_LIST_TYPE_COMPUTE};
+    if (FAILED(native->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))) ||
+        FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(
+            dev, &desc, xsx::d3d::kIidID3D12CommandQueue, reinterpret_cast<void**>(consumer.GetAddressOf()))) ||
+        FAILED(Vtbl<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+            dev, desc.Type, IID_PPV_ARGS(&allocator))) ||
+        FAILED(Vtbl<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, desc.Type, allocator.Get(), nullptr, xsx::d3d::kIidID3D12GraphicsCommandList,
+            reinterpret_cast<void**>(empty_list.GetAddressOf()))) ||
+        FAILED(Vtbl<HRESULT(WINAPI*)(void*)>(empty_list.Get(), 0x48)(empty_list.Get()))) return false;
+
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(producer, 0x88)(producer, gate.Get(), 1))) return false;
+    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(producer, 0x50)(producer, 1, sampled_lists);
+    void* independent_lists[] = {empty_list.Get()};
+    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(consumer.Get(), 0x50)(consumer.Get(), 1, independent_lists);
+    const bool independent = WaitQueueIdle(native, consumer.Get());
+    // Always release the producer, including on a regression in the dependency.
+    const auto released = gate->Signal(1);
+    if (!independent) {
+        std::fprintf(stderr, "[FAIL] Compute queue with no texture reads waited for an unrelated upload\n");
+        if (SUCCEEDED(released)) (void)WaitQueueIdle(native, consumer.Get());
+    }
+    return independent && SUCCEEDED(released);
 }
 
 // BC7 Mode-6 Solid-Color-Block (16 Bytes): Mode 6 = Bit 6 (0x40), 7-Bit R/G/B/A + 1-Bit P, Indizes = 0.
@@ -716,7 +746,7 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
         nullptr, xsx::d3d::kIidID3D12Resource, &rb_buf);
 
     auto sample_slot_uv = [&](std::uint32_t slot_idx, float u, float v, std::uint8_t rgba_out[4],
-                              void* pipeline = nullptr) -> bool {
+                              void* pipeline = nullptr, bool check_independent_queue = false) -> bool {
         Vtbl<HRESULT(WINAPI*)(void*)>(alloc, 0x40)(alloc);
         Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, pipeline ? pipeline : gpso, 0u);
         void* heaps[2] = {cbv_heap, samp_heap};
@@ -755,7 +785,11 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
 
         Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
         void* lists[1] = {cl};
-        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, lists);
+        if (check_independent_queue) {
+            if (!SubmitWithIndependentQueue(nat_dev, dev, q, lists)) return false;
+        } else {
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, lists);
+        }
         if (!WaitQueueIdle(nat_dev, q)) return false;
 
         std::uint8_t* px = nullptr;
@@ -811,7 +845,7 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
     std::memcpy(static_cast<std::uint8_t*>(placed_heap_mem) + 20000u * 32u, bc7_tsharp, 32u);
 
     std::uint8_t px_left[4]{}, px_right[4]{};
-    if (!sample_slot_uv(20000u, 0.25f, 0.5f, px_left) ||
+    if (!sample_slot_uv(20000u, 0.25f, 0.5f, px_left, nullptr, true) ||
         !sample_slot_uv(20000u, 0.75f, 0.5f, px_right)) {
         std::fprintf(stderr, "[FAIL] PKT-21: BC7 sample execution failed\n");
         return false;
@@ -905,8 +939,99 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
             return false;
         }
     }
+    // AMD 4KB_S3 RGBA8 has 8x16x8 blocks. These offsets were evaluated
+    // directly from the PAL 3D swizzle equations for x=z and y=7.
+    volume_desc.Width = volume_desc.Height = volume_desc.DepthOrArraySize = 16;
+    volume_desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x105);
+    auto* tiled_volume = linear + 65536;
+    std::memset(tiled_volume, 0, 16384);
+    constexpr UINT zs[]{1, 9, 15};
+    constexpr UINT offsets[]{0x13c, 0x313c, 0x37fc};
+    for (UINT i = 0; i < 3; ++i) {
+        const std::array<BYTE, 4> texel{75, static_cast<BYTE>(zs[i] * 15), 183, 255};
+        std::memcpy(tiled_volume + offsets[i], texel.data(), texel.size());
+    }
+    volume_view.va = reinterpret_cast<UINT64>(tiled_volume);
+    make_placed(dev, &volume_desc, &volume_view, reinterpret_cast<SIZE_T>(placed_heap_mem) + 20004u * 32u);
+    for (const UINT z : zs) {
+        std::array<BYTE, 4> actual{};
+        if (!sample_slot_uv(20004u, (float(z) + 0.5f) / 16, 7.5f / 16, actual.data(), volume_pso) ||
+            actual != std::array<BYTE, 4>{75, static_cast<BYTE>(z * 15), 183, 255}) {
+            std::fprintf(stderr, "[FAIL] Thick 4KB_S3 volume slice %u returned (%u,%u,%u,%u)\n",
+                         z, actual[0], actual[1], actual[2], actual[3]);
+            return false;
+        }
+    }
+    std::printf("[PASS] Thick 4KB_S3 volume matches three independent addresses on two depth block layers\n");
+    // 16^3 RGBA8 packs mips 1..4 into the first 4 KiB. PAL places the
+    // one-texel mip at (0,4,0), byte 0x100 for the standard 3D equation.
+    volume_desc.MipLevels = 5;
+    volume_view.srv.Texture3D.MostDetailedMip = 4;
+    const std::array<BYTE, 4> tail_pixel{251, 117, 62, 255};
+    std::memcpy(tiled_volume + 0x100, tail_pixel.data(), 4);
+    make_placed(dev, &volume_desc, &volume_view, reinterpret_cast<SIZE_T>(placed_heap_mem) + 20004u * 32u);
+    std::array<BYTE, 4> sampled_tail{};
+    if (!sample_slot_uv(20004u, 0.5f, 0.5f, sampled_tail.data(), volume_pso) || sampled_tail != tail_pixel) {
+        std::fprintf(stderr, "[FAIL] Thick volume final mip returned (%u,%u,%u,%u)\n",
+                     sampled_tail[0], sampled_tail[1], sampled_tail[2], sampled_tail[3]);
+        return false;
+    }
+    std::printf("[PASS] A five-mip thick texture samples its one-texel tail through a rebased 3D SRV\n");
     Vtbl<ULONG(WINAPI*)(void*)>(volume_pso, 0x10)(volume_pso);
     std::printf("[PASS] Both depth slices of a linear placed volume returned their expected GPU texels\n");
+
+    // Materialize ten independent 4 MiB guest textures before the first
+    // submission. Wrapping the former 32 MiB rings overwrote textures 0 and 1.
+    constexpr UINT side = 1024, count = 10, slot_start = 20100;
+    constexpr SIZE_T texels = SIZE_T(side) * side;
+    auto* streamed = static_cast<UINT*>(XMemVirtualAlloc(nullptr, count * texels * sizeof(UINT),
+        MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE));
+    if (!streamed) return false;
+    auto large_desc = linear_desc;
+    large_desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x105);
+    large_desc.Width = large_desc.Height = side;
+    for (UINT i = 0; i < count; ++i) {
+        std::fill_n(streamed + i * texels, texels, 0xff9b3400u | (i + 15u));
+        auto view = linear_view;
+        view.va = reinterpret_cast<UINT64>(streamed + i * texels);
+        make_placed(dev, &large_desc, &view, reinterpret_cast<SIZE_T>(placed_heap_mem) + (slot_start + i) * 32u);
+    }
+    for (UINT i = 0; i < count; ++i) {
+        std::array<BYTE, 4> pixel{};
+        if (!sample_slot_uv(slot_start + i, 0.25f, 0.5f, pixel.data()) ||
+            pixel != std::array<BYTE, 4>{static_cast<BYTE>(i + 15), 0x34, 0x9b, 0xff}) {
+            std::fprintf(stderr, "[FAIL] Batched texture %u sampled (%u,%u,%u,%u)\n", i, pixel[0], pixel[1], pixel[2], pixel[3]);
+            return false;
+        }
+    }
+    std::memset(static_cast<BYTE*>(placed_heap_mem) + slot_start * 32, 0, count * 32);
+    XMemFree(streamed, 0);
+    std::printf("[PASS] All ten distinct tiled textures survived one 40 MiB upload and detile batch\n");
+
+    // Even 4-KiB placements cross a 256-KiB heap boundary in this batch.
+    constexpr UINT small_count = 67, small_stride = 1024;
+    auto* small_sources = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, small_count * small_stride,
+        MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE));
+    if (!small_sources) return false;
+    for (UINT i = 0; i < small_count; ++i) {
+        auto* source = small_sources + i * small_stride;
+        const std::array<BYTE, 4> color{static_cast<BYTE>(i + 1), 107, 193, 255};
+        for (UINT x = 0; x < 4; ++x) std::memcpy(source + 256 + 4 * x, color.data(), 4);
+        auto view = linear_view;
+        view.va = reinterpret_cast<UINT64>(source);
+        make_placed(dev, &linear_desc, &view, reinterpret_cast<SIZE_T>(placed_heap_mem) + (slot_start + i) * 32u);
+    }
+    for (UINT i = 0; i < small_count; ++i) {
+        std::array<BYTE, 4> actual{};
+        if (!sample_slot_uv(slot_start + i, 0.5f, 0.75f, actual.data()) ||
+            actual != std::array<BYTE, 4>{static_cast<BYTE>(i + 1), 107, 193, 255}) {
+            std::fprintf(stderr, "[FAIL] Small texture %u sampled (%u,%u,%u,%u)\n", i, actual[0], actual[1], actual[2], actual[3]);
+            return false;
+        }
+    }
+    std::memset(static_cast<BYTE*>(placed_heap_mem) + slot_start * 32, 0, small_count * 32);
+    XMemFree(small_sources, 0);
+    std::printf("[PASS] All 67 small textures retained independent GPU texels across heap boundaries\n");
 
     // Subtest 3: GpuAuthoritative-Schutz fuer implizites Placed-RenderTarget
     // =======================================================================

@@ -4,6 +4,7 @@
 #include <unknwn.h>
 #include <windows.h>
 #include <dxcapi.h>
+#include <process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -187,10 +188,8 @@ std::uint64_t ThreadLocalDxcCompiler::GetCompilerInstancesCreated() noexcept {
     return GetDxcWorkerPool().created_count.load(std::memory_order_relaxed);
 }
 
-DxilCompileResult ThreadLocalDxcCompiler::Compile(std::string_view hlsl_source,
-                                                  std::string_view entry_point,
-                                                  ShaderStage stage,
-                                                  std::uint32_t max_sm_minor) noexcept {
+static DxilCompileResult CompileOnCurrentStack(std::string_view hlsl_source, std::string_view entry_point,
+                                               ShaderStage stage, std::uint32_t max_sm_minor) noexcept {
     DxilCompileResult res{};
     PooledDxcWorker w = AcquireDxcWorker();
     if (!w.compiler || !w.utils) {
@@ -270,6 +269,33 @@ DxilCompileResult ThreadLocalDxcCompiler::Compile(std::string_view hlsl_source,
         XSX_LOG_ERROR("xsx_shader", "DXC-Kompilierung fehlgeschlagen: " + res.errors);
     }
     return res;
+}
+
+DxilCompileResult ThreadLocalDxcCompiler::Compile(std::string_view source, std::string_view entry,
+                                                  ShaderStage stage, std::uint32_t minor) noexcept {
+    // DXC recursively traverses expression trees. Guest threads and fibers can
+    // have much smaller stacks than the standalone compiler executable.
+    constexpr unsigned reserve = 32u * 1024u * 1024u;
+    MEMORY_BASIC_INFORMATION stack{};
+    if (VirtualQuery(&stack, &stack, sizeof(stack)) &&
+        reinterpret_cast<std::uintptr_t>(&stack) - reinterpret_cast<std::uintptr_t>(stack.AllocationBase) >= reserve / 2)
+        return CompileOnCurrentStack(source, entry, stage, minor);
+    struct Job { std::string_view source, entry; ShaderStage stage; std::uint32_t minor; DxilCompileResult result; };
+    Job job{source, entry, stage, minor, {}};
+    const auto run = [](void* context) -> unsigned {
+        auto& work = *static_cast<Job*>(context);
+        SetThreadDescription(GetCurrentThread(), L"XsxShaderCompiler");
+        work.result = CompileOnCurrentStack(work.source, work.entry, work.stage, work.minor);
+        return 0;
+    };
+    HANDLE thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, reserve, run, &job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
+    if (thread) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    } else {
+        job.result.errors = "Could not create the shader compiler thread";
+    }
+    return std::move(job.result);
 }
 
 DxilCompileResult CompileHlslToSignedDxil(const std::string& hlsl_source,

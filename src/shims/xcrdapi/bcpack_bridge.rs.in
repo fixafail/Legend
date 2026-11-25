@@ -1,0 +1,24 @@
+#[path = r"@bcpack_source_dir@/bcpack.rs"]
+mod codec;
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::OnceLock;
+
+static TABLES: OnceLock<Result<codec::Tables, codec::Error>> = OnceLock::new();
+
+// The queue owns non-overlapping source and destination buffers until this returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xsx_bcpack_decode(
+    mode: u8, src: *const u8, src_size: usize, dst: *mut u8, dst_size: usize,
+) -> bool {
+    if src.is_null() || dst.is_null() || src_size == 0 || dst_size == 0
+        || src_size > isize::MAX as usize || dst_size > isize::MAX as usize {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(tables) = TABLES.get_or_init(codec::Tables::builtin) else { return false };
+        let source = unsafe { std::slice::from_raw_parts(src, src_size) };
+        let output = unsafe { std::slice::from_raw_parts_mut(dst, dst_size) };
+        codec::decode(mode, source, output, tables).is_ok()
+    })).unwrap_or(false)
+}

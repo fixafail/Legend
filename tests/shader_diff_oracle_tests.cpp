@@ -1,13 +1,17 @@
 #include "shader_diff_oracle_tests.h"
 
 #include "shader/dxbc_container.h"
+#include "shader/dxc_compiler.h"
+#include "shader/native_compute_optimizer.h"
 #include "shader/rdna2_decoder.h"
 #include "shader/rdna2_interpreter.h"
 #include "shader/shader_recompiler.h"
+#include "shader/wave64_classifier.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
 #include <windows.h>
+#include <wrl/client.h>
 
 #include <cmath>
 #include <cstdint>
@@ -138,20 +142,62 @@ constexpr std::uint32_t EncGlobal1(std::uint8_t vaddr, std::uint8_t vdst) {
     return (static_cast<std::uint32_t>(vdst) << 24) | (0x7Du << 16) | vaddr;
 }
 
+struct OracleDispatch {
+    std::uint32_t threads_y = 1, threads_z = 1;
+    D3D12_DISPATCH_ARGUMENTS groups{1, 1, 1};
+    bool indirect = false;
+    bool serial_wave64 = false;
+};
+
+bool TestSerialWaveEligibility() {
+    // Only CPU classification is exercised for excluded programs.
+    ParsedShaderContainer container{};
+    container.stage = ShaderStage::Compute;
+    container.num_threads[0] = 128;
+    container.num_threads[1] = container.num_threads[2] = 1;
+    auto selects = [&](const std::vector<std::uint32_t>& extra) {
+        std::vector<std::uint32_t> code{EncVop3A0(864,8), EncVop3A1(256,160,128)};
+        code.insert(code.end(), extra.begin(), extra.end());
+        code.push_back(EncSopp(1,0));
+        const auto isa = DecodeRdna2Program(code, container.is_wave32);
+        const auto ssa = BuildSsaProgram(container.stage, isa);
+        return ClassifyWave64Dependency(container, ssa).serial_independent_waves;
+    };
+    if (!selects({}) || selects({EncSopp(10,0)}) || selects({EncDs0(61),EncDs1(0,0,1)}) ||
+        selects({EncVop1(1,3,254)}) || selects({EncMubuf0(12,false,true) | (1u<<16), EncMubuf1(0,1)}) ||
+        selects({EncMubuf0(12,false,true) | (1u<<14), EncMubuf1(0,1)}) ||
+        selects({EncMubuf0(50,false,true), EncMubuf1(0,1)}) ||
+        selects({EncGlobal0(20), EncGlobal1(0,1)})) return false;
+    container.resources.emplace_back().res_flags = 1;
+    if (selects({})) return false;
+    container.resources[0].res_flags = 0;
+    container.resources[0].res_type = static_cast<std::uint32_t>(PsvResourceType::UavStructuredWithCounter);
+    if (selects({})) return false;
+    container.resources.clear();
+    container.root_abi.lds_byte_size = 512;
+    if (selects({})) return false;
+    container.root_abi.lds_byte_size = 0;
+    container.is_wave32 = true;
+    if (selects({})) return false;
+    container.is_wave32 = false;
+    container.num_threads[0] = 64;
+    return !selects({});
+}
+
 std::vector<std::uint8_t> BuildComputeFspxContainer(std::uint32_t num_threads_x,
                                                     bool is_wave32,
-                                                    const std::vector<std::uint32_t>& isa_words) {
-    // PSV0 Chunk mit Stage=Compute (5) und NumThreads=(num_threads_x, 1, 1)
+                                                    const std::vector<std::uint32_t>& isa_words,
+                                                    const OracleDispatch& dispatch = {}) {
+    // PSV0 preserves the original console threadgroup dimensions.
     std::vector<std::uint8_t> psv_ch;
     {
         const std::uint32_t info_sz = 0x34u;
         std::vector<std::uint8_t> psv(4u + info_sz + 4u, 0u);
         std::memcpy(psv.data(), &info_sz, 4u);
         psv[4u + 24u] = static_cast<std::uint8_t>(ShaderStage::Compute);
-        const std::uint32_t ty = 1u, tz = 1u;
         std::memcpy(psv.data() + 4u + 0x24u, &num_threads_x, 4u);
-        std::memcpy(psv.data() + 4u + 0x28u, &ty, 4u);
-        std::memcpy(psv.data() + 4u + 0x2Cu, &tz, 4u);
+        std::memcpy(psv.data() + 4u + 0x28u, &dispatch.threads_y, 4u);
+        std::memcpy(psv.data() + 4u + 0x2Cu, &dispatch.threads_z, 4u);
 
         psv_ch.insert(psv_ch.end(), {'P', 'S', 'V', '0'});
         const std::uint32_t sz = static_cast<std::uint32_t>(psv.size());
@@ -165,7 +211,7 @@ std::vector<std::uint8_t> BuildComputeFspxContainer(std::uint32_t num_threads_x,
     {
         std::vector<std::uint32_t> sec0(7u, 0u);
         sec0[4] = is_wave32 ? 0x00100000u : 0u;
-        sec0[6] = (1u << 15); // 1 LDS-Block
+        sec0[6] = dispatch.serial_wave64 ? 0u : (1u << 15);
 
         std::vector<std::uint32_t> payload = {
             0xD5800000u, 0x03FF0001u, 0x00000000u,
@@ -277,19 +323,26 @@ struct GpuDiffHarness {
         if (xbox_dev) VtblCall<ULONG(WINAPI*)(void*)>(xbox_dev, 0x10)(xbox_dev);
     }
 
+    enum class NativeCompute { Default, BeforePasses, AfterPasses };
+
     bool RunBatchAndCompare(const char* kernel_name,
                             std::uint32_t num_threads_x,
                             bool is_wave32,
                             const std::vector<std::uint32_t>& isa_words,
                             const std::vector<std::vector<std::uint32_t>>& seed_inputs_srv,
                             std::uint32_t dwords_per_lane_out,
-                            float float_abs_tol) {
+                            float float_abs_tol, NativeCompute mode = NativeCompute::Default,
+                            const OracleDispatch& dispatch = {}) {
         const std::size_t num_seeds = seed_inputs_srv.size();
         const std::uint32_t srv_stride = 512u;  // 256-Byte-Alignment fuer Root-SRV/UAV
-        const std::uint32_t uav_stride = 1024u; // Bis zu 256 Dwords Output pro Seed
+        const auto& groups = dispatch.groups;
+        const auto group_size = num_threads_x * dispatch.threads_y * dispatch.threads_z;
+        const auto invocations = group_size * groups.ThreadGroupCountX * groups.ThreadGroupCountY * groups.ThreadGroupCountZ;
+        const auto check_dwords = (std::max)(64u, invocations + (dispatch.serial_wave64 ? 64u : 0u)) * dwords_per_lane_out;
+        const auto uav_stride = (std::max)(1024u, (check_dwords * 4u + 255u) & ~255u);
 
         // 1. Rekompilieren im strikten Modus (dropped_inst_count == 0, kein switch, kein WaveSize(64)!)
-        const auto dxbc = BuildComputeFspxContainer(num_threads_x, is_wave32, isa_words);
+        const auto dxbc = BuildComputeFspxContainer(num_threads_x, is_wave32, isa_words, dispatch);
         ShaderRecompiler rec;
         rec.Initialize({}, 6u);
         rec.SetStrictValidation(true);
@@ -306,10 +359,45 @@ struct GpuDiffHarness {
             return false;
         }
 
+        if (dispatch.serial_wave64 &&
+            (rr.hlsl_source.find("void _xsx_compute_wave(") == std::string::npos ||
+             rr.hlsl_source.find("[numthreads(64, 1, 1)]") == std::string::npos)) {
+            std::fprintf(stderr, "[FAIL] DiffOracle '%s' did not emit one physical wave64 group\n", kernel_name);
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3D12CommandSignature> indirect;
+        if (dispatch.indirect) {
+            D3D12_INDIRECT_ARGUMENT_DESC arg{};
+            arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+            D3D12_COMMAND_SIGNATURE_DESC signature{};
+            signature.ByteStride = sizeof(groups);
+            signature.NumArgumentDescs = 1;
+            signature.pArgumentDescs = &arg;
+            if (FAILED(nat_dev->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&indirect)))) return false;
+        }
+
         // 2. Native Compute-PSO auf der RTX 4080 erzeugen
+        const auto* native_bytes = &rr.dxil_bytecode;
+        DxilCompileResult unoptimized;
+        std::shared_ptr<const NativeShaderBinary> optimized;
+        if (mode != NativeCompute::Default) {
+            // Use the translator's large-source (-O0) path with the same small,
+            // independently interpreted guest kernel in all test modes.
+            auto source = rr.hlsl_source;
+            source.append(256 * 1024, ' ');
+            unoptimized = CompileHlslToSignedDxil(source, "CSMain", ShaderStage::Compute);
+            if (!unoptimized.success || !unoptimized.signed_dxil) return false;
+            native_bytes = &unoptimized.bytecode;
+            if (mode == NativeCompute::AfterPasses) {
+                ShaderDiskCache cache;
+                optimized = OptimizeNativeCompute(cache, *native_bytes);
+                if (!optimized || optimized->bytes == *native_bytes) return false;
+                native_bytes = &optimized->bytes;
+            }
+        }
         D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
         cpd.pRootSignature = rs;
-        cpd.CS = {rr.dxil_bytecode.data(), rr.dxil_bytecode.size()};
+        cpd.CS = {native_bytes->data(), native_bytes->size()};
         ID3D12PipelineState* pso = nullptr;
         const HRESULT phr = nat_dev->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&pso));
         if (FAILED(phr) || !pso) {
@@ -324,7 +412,7 @@ struct GpuDiffHarness {
         D3D12_HEAP_PROPERTIES hp_up{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         D3D12_HEAP_PROPERTIES hp_def{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
         D3D12_HEAP_PROPERTIES hp_rb{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-        D3D12_RESOURCE_DESC d_srv{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, total_srv_bytes, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN,
+        D3D12_RESOURCE_DESC d_srv{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, total_srv_bytes + sizeof(groups), 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN,
                                   {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
         D3D12_RESOURCE_DESC d_uav_init = d_srv;
         d_uav_init.Width = total_uav_bytes;
@@ -348,6 +436,7 @@ struct GpuDiffHarness {
             std::memcpy(static_cast<std::uint8_t*>(srv_ptr) + s * srv_stride,
                         vec.data(), (std::min<std::size_t>)(vec.size() * 4u, srv_stride));
         }
+        std::memcpy(static_cast<std::uint8_t*>(srv_ptr) + total_srv_bytes, &groups, sizeof(groups));
         srv_up->Unmap(0u, nullptr);
 
         // UAV mit Sentinel 0xDEADBEEF vorfuellen (prueft Inaktiv-Lane- & Phantom-Lane-Schreibschutz!)
@@ -369,7 +458,8 @@ struct GpuDiffHarness {
         for (std::size_t s = 0u; s < num_seeds; ++s) {
             cl->SetComputeRootShaderResourceView(0u, srv_up->GetGPUVirtualAddress() + s * srv_stride);
             cl->SetComputeRootUnorderedAccessView(1u, uav_def->GetGPUVirtualAddress() + s * uav_stride);
-            cl->Dispatch(1u, 1u, 1u);
+            if (indirect) cl->ExecuteIndirect(indirect.Get(), 1, srv_up, total_srv_bytes, nullptr, 0);
+            else cl->Dispatch(groups.ThreadGroupCountX, groups.ThreadGroupCountY, groups.ThreadGroupCountZ);
         }
 
         D3D12_RESOURCE_BARRIER b1{};
@@ -382,22 +472,20 @@ struct GpuDiffHarness {
         ID3D12CommandList* lists[1] = {cl};
         queue->ExecuteCommandLists(1u, lists);
         ++fence_val;
-        queue->Signal(fence, fence_val);
-        if (fence->GetCompletedValue() < fence_val) {
+        bool signaled = SUCCEEDED(queue->Signal(fence, fence_val));
+        if (signaled && fence->GetCompletedValue() < fence_val) {
             HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            fence->SetEventOnCompletion(fence_val, ev);
-            WaitForSingleObject(ev, 10000u);
+            signaled = ev && SUCCEEDED(fence->SetEventOnCompletion(fence_val, ev)) &&
+                WaitForSingleObject(ev, 10000u) == WAIT_OBJECT_0;
             if (ev) CloseHandle(ev);
         }
-
         const std::uint8_t* gpu_bytes = nullptr;
-        uav_rb->Map(0u, nullptr, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&gpu_bytes)));
-
-        bool all_match = true;
-        const std::uint32_t check_dwords = 64u * dwords_per_lane_out;
+        const auto completed = fence->GetCompletedValue();
+        bool all_match = signaled && completed != UINT64_MAX && completed >= fence_val &&
+            SUCCEEDED(uav_rb->Map(0u, nullptr, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&gpu_bytes)))) && gpu_bytes;
+        if (!all_match) std::fprintf(stderr, "[FAIL] DiffOracle '%s' GPU readback unavailable\n", kernel_name);
         for (std::size_t s = 0u; s < num_seeds && all_match; ++s) {
             Rdna2WaveState cpu{};
-            cpu.InitializeComputeWave(is_wave32, num_threads_x, 0u);
             cpu.srv0_bytes.assign(srv_stride, 0u);
             std::memcpy(cpu.srv0_bytes.data(), seed_inputs_srv[s].data(),
                         (std::min<std::size_t>)(seed_inputs_srv[s].size() * 4u, srv_stride));
@@ -408,7 +496,27 @@ struct GpuDiffHarness {
             }
 
             std::string cpu_err;
-            if (!ExecuteRdna2Wave(isa_words, cpu, 200000u, &cpu_err)) {
+            const auto wave_size = is_wave32 ? 32u : 64u;
+            for (std::uint32_t group = 0; group < invocations / group_size && cpu_err.empty(); ++group) {
+                const auto gx = group % groups.ThreadGroupCountX;
+                const auto gy = group / groups.ThreadGroupCountX % groups.ThreadGroupCountY;
+                const auto gz = group / (groups.ThreadGroupCountX * groups.ThreadGroupCountY);
+                for (std::uint32_t base = 0; base < group_size && cpu_err.empty(); base += wave_size) {
+                    cpu.InitializeComputeWave(is_wave32, group_size - base, gx);
+                    cpu.sgpr[1] = gy;
+                    cpu.sgpr[2] = gz;
+                    // The synthetic FSPX has raw DispatchThreadID input in v0..v2.
+                    for (std::uint32_t lane = 0; lane < cpu.valid_lane_count; ++lane) {
+                        const auto i = base + lane;
+                        cpu.vgpr[lane][0] = gx * num_threads_x + i % num_threads_x;
+                        cpu.vgpr[lane][1] = gy * dispatch.threads_y + i / num_threads_x % dispatch.threads_y;
+                        cpu.vgpr[lane][2] = gz * dispatch.threads_z + i / (num_threads_x * dispatch.threads_y);
+                    }
+                    if (!ExecuteRdna2Wave(isa_words, cpu, 200000u, &cpu_err) && cpu_err.empty())
+                        cpu_err = "interpreter failed";
+                }
+            }
+            if (!cpu_err.empty()) {
                 std::fprintf(stderr, "[FAIL] DiffOracle '%s' CPU interpreter error on seed %zu: %s\n",
                              kernel_name, s, cpu_err.c_str());
                 all_match = false;
@@ -446,7 +554,7 @@ struct GpuDiffHarness {
             }
         }
 
-        uav_rb->Unmap(0u, nullptr);
+        if (gpu_bytes) uav_rb->Unmap(0u, nullptr);
         uav_rb->Release();
         uav_def->Release();
         uav_init_up->Release();
@@ -455,7 +563,7 @@ struct GpuDiffHarness {
 
         if (all_match) {
             std::printf("[PASS] DiffOracle '%s': %zu seeds x %u threads (%u dwords/seed) -> 0 mismatches\n",
-                        kernel_name, num_seeds, num_threads_x, check_dwords);
+                        kernel_name, num_seeds, invocations, check_dwords);
         }
         return all_match;
     }
@@ -489,7 +597,8 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
         rand_inputs[s][(s + 53u) & 63u] = F32Bits(-1.5f);
     }
 
-    bool ok = true;
+    bool ok = TestSerialWaveEligibility();
+    if (!ok) std::fprintf(stderr, "[FAIL] Independent Wave64 eligibility\n");
 
     // =========================================================================
     // Kernel 1: Divergentes if/else + Skalar-/Vektor-Schleifen + Inaktiv-Lane-Schutz
@@ -543,6 +652,8 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
             EncSopp(1u, 0)                                                          // 35:    s_endpgm
         };
         ok &= h.RunBatchAndCompare("K1_DivergentControlFlowAndExec", 64u, false, k1, rand_inputs, 1u, 0.0f);
+        ok &= h.RunBatchAndCompare("NativeComputeDivergentO0", 64u, false, k1, rand_inputs, 1u, 0.0f, GpuDiffHarness::NativeCompute::BeforePasses);
+        ok &= h.RunBatchAndCompare("NativeComputeDivergentAfterPasses", 64u, false, k1, rand_inputs, 1u, 0.0f, GpuDiffHarness::NativeCompute::AfterPasses);
     }
 
     // =========================================================================
@@ -668,6 +779,45 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
         ok &= h.RunBatchAndCompare("K4_Wave64DualWarpBridgeAndUnbarrieredLds", 64u, false, k4, rand_inputs, 4u, 0.0f);
     }
 
+    {
+        // Separate LDS cell per lane gives a deterministic oracle for returning atomics.
+        const std::vector<std::uint32_t> kernel = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u),
+            EncVop3A0(335u, 2u), EncVop3A1(257u, 256u, 256u), // byte-align input:lane
+            EncVop3A0(867u, 3u), EncVop3A1(257u, 256u, 128u), // variable bitfield mask
+            EncVop1(59u, 4u, 257u),                           // signed leading matching bits
+            EncVop2(26u, 5u, 0u, 130u),                      // v5 = lane * 4
+            EncDs0(13u), EncDs1(5u, 1u, 0u),
+            EncDs0(32u), EncDs1(5u, 2u, 10u),                // v10 = pre-add
+            EncVop2(37u, 6u, 1u, 258u),                      // expected sum
+            EncDs0(48u), EncDs1(5u, 6u, 11u) | (3u << 16),   // replace sum with mask
+            EncDs0(43u), EncDs1(5u, 4u, 12u),                // v12 = mask before xor
+            EncDs0(54u), EncDs1(5u, 0u, 13u),
+            EncVop2(26u, 20u, 0u, 132u),
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(20u, 10u),
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("ReturningLdsAtomicsAndBitFields", 64u, false, kernel, rand_inputs, 4u, 0.0f);
+        ok &= h.RunBatchAndCompare("NativeComputeLdsAtomicsAfterPasses", 64u, false, kernel, rand_inputs, 4u, 0.0f, GpuDiffHarness::NativeCompute::AfterPasses);
+    }
+
+    // Repeating a bit mask must leave the bit set. Signed extrema must
+    // compare negative inputs as integers. The final stores also check GLC.
+    for (const unsigned op : {48u, 49u, 50u, 51u, 53u, 54u, 55u, 56u, 57u, 58u, 59u}) {
+        const std::vector<std::uint32_t> kernel = {
+            EncMubuf0(12, false, true), EncMubuf1(0, 1),
+            EncVop1(1, 2, 255), 0xDEADBEEFu, // initial memory and first CAS comparison
+            EncVop2(26, 5, 0, 132),          // independent 16-byte record per lane
+            EncMubuf0(op, true, false), EncMubuf1(5, 1),
+            EncMubuf0(28, true, false, 4), EncMubuf1(5, 1),
+            EncMubuf0(op, true, false) | (1u << 14), EncMubuf1(5, 1),
+            EncMubuf0(28, true, false, 8), EncMubuf1(5, 1),
+            EncSopp(1, 0)
+        };
+        const auto name = std::string("RawBufferAtomic_") + std::to_string(op);
+        ok &= h.RunBatchAndCompare(name.c_str(), 64u, false, kernel, rand_inputs, 4u, 0.0f);
+    }
+
     // =========================================================================
     // Kernel 5: s_getpc_b64 Inline-Konstantenpool (SMEM + global_load_dword/ushort)
     //           UND Phantom-Lane-Schutz bei ungerader Gruppenbreite numthreads(48,1,1)!
@@ -719,6 +869,41 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
         ok &= h.RunBatchAndCompare("K5_GetPcConstPoolAndPhantomLane48", 48u, false, k5, rand_inputs, 1u, 0.0f);
     }
 
+    // Two different original waves take different scalar paths at a tile boundary.
+    // The write address uses all three dispatch IDs, and the result also records
+    // the original group IDs, lane-zero value and masked population count.
+    const std::vector<std::vector<std::uint32_t>> one_seed{{0u}};
+    for (const auto& shape : {std::array{8u,16u,1u}, std::array{5u,7u,3u}, std::array{3u,2u,64u}}) {
+        OracleDispatch dispatch{shape[1], shape[2], {2,2,2}, false, true};
+        const auto width = 2u * shape[0], height = 2u * shape[1];
+        const std::vector<std::uint32_t> kernel{
+            EncVop3A0(323,3), EncVop3A1(258u,128u + height,257u),  // v3 = z * height + y
+            EncVop3A0(323,3), EncVop3A1(259u,128u + width,256u),   // global linear index
+            EncVop1(1,8,136u),                                    // v8 = 8
+            EncVop2(27,9,0,129u),                                 // v9 = x & 1
+            EncSopk(0,10,93), EncSopk(0,11,17),                   // recognizable skipped-wave result
+            EncVopc(0xc1,8,257u),                                 // y < 8
+            EncSop1(36,8,106),                                    // save EXEC; select in-bounds lanes
+            EncSopp(8,4),                                         // skip both rendezvous when EXEC == 0
+            EncVopc(0xc2,9,128), EncSop1(16,10,106),               // count even x among selected lanes
+            EncVop3A0(864,11), EncVop3A1(259,128,128),             // lane-zero global index
+            EncSop1(4,126,8),                                     // restore original EXEC (including tail)
+            EncVop1(1,16,256), EncVop1(1,17,257), EncVop1(1,18,258),
+            EncVop3A0(877,19), EncVop3A1(10,11,0),                 // s10 + s11 + group.x
+            EncVop3A0(323,19), EncVop3A1(1,141,275),               // + 13 * group.y
+            EncVop3A0(323,19), EncVop3A1(2,159,275),               // + 31 * group.z
+            EncVop2(26,12,3,132),                                 // byte address: index * 16
+            EncMubuf0(30,true,false), EncMubuf1(12,16),
+            EncSopp(1,0)
+        };
+        for (bool indirect : {false, true}) {
+            dispatch.indirect = indirect;
+            const std::string name = "SerializedWave64_" + std::to_string(shape[0]) + "x" +
+                std::to_string(shape[1]) + "x" + std::to_string(shape[2]) + (indirect ? "_Indirect" : "_Direct");
+            ok &= h.RunBatchAndCompare(name.c_str(), shape[0], false, kernel, one_seed, 4, 0,
+                                       GpuDiffHarness::NativeCompute::Default, dispatch);
+        }
+    }
     return ok;
 }
 

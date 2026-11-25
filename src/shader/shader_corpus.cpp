@@ -121,7 +121,9 @@ const char* EncodingName(InstEncoding enc) noexcept {
 
 void ShaderCorpusHarvester::SetDirectory(const std::filesystem::path& dir) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (corpus_dir_ != dir) seen_keys_.clear();
     corpus_dir_ = dir;
+    enabled_.store(!dir.empty(), std::memory_order_release);
 }
 
 std::filesystem::path ShaderCorpusHarvester::GetDirectory() const {
@@ -135,6 +137,7 @@ bool ShaderCorpusHarvester::RecordBlob(const void* data,
                                        const char* origin_tag) noexcept {
     if (!data || size == 0u || size > 64u * 1024u * 1024u) return false;
     total_seen_.fetch_add(1u, std::memory_order_relaxed);
+    if (!enabled_.load(std::memory_order_acquire)) return false;
 
     const std::string sha_hex = Sha256ToHex(ComputeSha256(data, size));
     const std::string stage_str = ShaderStageName(stage);

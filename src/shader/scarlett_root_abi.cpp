@@ -1,4 +1,5 @@
 #include "shader/scarlett_root_abi.h"
+#include "common/dxgi_format.h"
 #include "shader/dxbc_container.h"
 
 #include <algorithm>
@@ -134,39 +135,6 @@ void EncodeGfx10BufFormat(DXGI_FORMAT fmt, std::uint32_t& out_dfmt, std::uint32_
         case DXGI_FORMAT_R32G32B32A32_UINT: out_dfmt = 14u; out_nfmt = 4u; break;
         case DXGI_FORMAT_R32G32B32A32_FLOAT: out_dfmt = 14u; out_nfmt = 7u; break;
         default: out_dfmt = 0u; out_nfmt = 0u; break;
-    }
-}
-
-std::uint32_t FormatBytesPerElement(DXGI_FORMAT fmt) noexcept {
-    switch (fmt) {
-        case DXGI_FORMAT_R8_UNORM:
-        case DXGI_FORMAT_R8_SNORM:
-        case DXGI_FORMAT_R8_UINT:
-        case DXGI_FORMAT_R8_SINT: return 1u;
-        case DXGI_FORMAT_R16_UNORM:
-        case DXGI_FORMAT_R16_SNORM:
-        case DXGI_FORMAT_R16_UINT:
-        case DXGI_FORMAT_R16_SINT:
-        case DXGI_FORMAT_R16_FLOAT:
-        case DXGI_FORMAT_R8G8_UNORM:
-        case DXGI_FORMAT_R8G8_SNORM:
-        case DXGI_FORMAT_R8G8_UINT:
-        case DXGI_FORMAT_R8G8_SINT: return 2u;
-        case DXGI_FORMAT_R32G32_UINT:
-        case DXGI_FORMAT_R32G32_SINT:
-        case DXGI_FORMAT_R32G32_FLOAT:
-        case DXGI_FORMAT_R16G16B16A16_UNORM:
-        case DXGI_FORMAT_R16G16B16A16_SNORM:
-        case DXGI_FORMAT_R16G16B16A16_UINT:
-        case DXGI_FORMAT_R16G16B16A16_SINT:
-        case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8u;
-        case DXGI_FORMAT_R32G32B32_UINT:
-        case DXGI_FORMAT_R32G32B32_SINT:
-        case DXGI_FORMAT_R32G32B32_FLOAT: return 12u;
-        case DXGI_FORMAT_R32G32B32A32_UINT:
-        case DXGI_FORMAT_R32G32B32A32_SINT:
-        case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16u;
-        default: return 4u;
     }
 }
 
@@ -347,7 +315,8 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                      std::size_t fssm_size,
                      const std::vector<PsvResourceBinding>& psv_resources,
                      ScarlettRootAbi& out_abi,
-                     std::vector<std::uint32_t>& out_isa_words) noexcept {
+                     std::vector<std::uint32_t>& out_isa_words,
+                     std::uint32_t user_sgpr_base) noexcept {
     out_abi = ScarlettRootAbi{};
     out_isa_words.clear();
     if (!fssm_bytes || fssm_size < 0x140u || std::memcmp(fssm_bytes, "FSSM", 4) != 0) {
@@ -429,10 +398,36 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
         out_abi.spi_ps_input_addr = ReadU32(fssm_bytes + sh + 0x198u);
         const std::uint32_t capped = (std::min<std::uint32_t>)(attr_cnt, 32u);
         if (sh + 0x88ULL + static_cast<std::uint64_t>(capped) * 8ULL <= fssm_size) {
+            out_abi.has_ps_attribute_table = capped == attr_cnt;
             out_abi.ps_attr_to_isg_reg.resize(capped);
             for (std::uint32_t a = 0u; a < capped; ++a) {
                 const std::uint32_t entry_w0 = ReadU32(fssm_bytes + sh + 0x88u + static_cast<std::size_t>(a) * 8u);
                 out_abi.ps_attr_to_isg_reg[a] = static_cast<std::uint8_t>((entry_w0 >> 8) & 0xFFu);
+                const auto reg = out_abi.ps_attr_to_isg_reg[a];
+                const auto flags = fssm_bytes[sh + 0x8Fu + static_cast<std::size_t>(a) * 8u];
+                if (reg < 32u && (flags & 0x18u) == 0x18u) out_abi.packed_varying_reg_mask |= 1u << reg;
+            }
+        }
+    }
+
+    // The 32 six-byte VS/MS export records precede their count. A packed
+    // parameter occupies one physical slot even when it represents two logical rows.
+    if ((active_slot == 4 || active_slot == 8) && sh + 0x1F0u <= fssm_size &&
+        sh + 0x1F0u <= code_abs) {
+        const auto count = ReadU32(fssm_bytes + sh + 0x1ECu);
+        if (count && count <= 32u) {
+            std::vector<std::uint8_t> regs(count, 0xFFu);
+            std::uint32_t packed = 0;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto* record = fssm_bytes + sh + 0x12Cu + 6u * i;
+                const auto reg = record[1], slot = record[2];
+                if (reg >= 32u || slot >= count || regs[slot] != 0xFFu) break;
+                regs[slot] = reg;
+                if ((record[5] & 3u) == 3u) packed |= 1u << reg;
+            }
+            if (std::find(regs.begin(), regs.end(), 0xFFu) == regs.end()) {
+                out_abi.export_to_osg_reg = std::move(regs);
+                out_abi.packed_varying_reg_mask = packed;
             }
         }
     }
@@ -472,7 +467,7 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
             e.reg = ReadU32(p + 8u);
             e.stride_or_dim = ReadU32(p + 12u);
             e.root_idx = (packed >> 16) & 0xFFFFu;
-            e.sgpr = (packed >> 8) & 0xFFu;
+            e.sgpr = user_sgpr_base + ((packed >> 8) & 0xFFu);
             e.desc_dwords = packed & 0xFFu;
             raw_rsrcs.push_back(e);
 
@@ -589,7 +584,7 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                 ScarlettRootConstantRange rc{};
                 rc.shader_register = f3;
                 rc.root_param_index = (f4 >> 8) & 0xFFFFu;
-                rc.start_sgpr = f4 & 0xFFu;
+                rc.start_sgpr = user_sgpr_base + (f4 & 0xFFu);
                 rc.num_dwords = f2;
                 for (const auto& psv : psv_resources) {
                     if (static_cast<PsvResourceType>(psv.res_type) == PsvResourceType::Cbv &&
@@ -601,7 +596,7 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                 out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, rc.start_sgpr + rc.num_dwords);
                 out_abi.root_constants.push_back(rc);
             } else if ((kind == 1u || kind == 2u) && f2 >= 2u) {
-                const std::uint32_t rd_sgpr = f4 & 0xFFu;
+                const std::uint32_t rd_sgpr = user_sgpr_base + (f4 & 0xFFu);
                 if (!out_abi.FindRootDescriptorBySgpr(rd_sgpr)) {
                     ScarlettRootDescriptor rd{};
                     rd.kind = (kind == 1u) ? ScarlettRootDescKind::RootSrv : ScarlettRootDescKind::RootUav;
@@ -624,7 +619,7 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                 }
             } else if (kind == 3u) {
                 const std::uint32_t tbl_root = (f4 >> 8) & 0xFFFFu;
-                const std::uint32_t tbl_sgpr = f4 & 0xFFu;
+                const std::uint32_t tbl_sgpr = user_sgpr_base + (f4 & 0xFFu);
                 out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, tbl_sgpr + 1u);
                 if (!out_abi.FindRootTableBySgpr(tbl_sgpr)) {
                     out_abi.root_tables.push_back({tbl_root, tbl_sgpr, false});
@@ -636,7 +631,7 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                     }
                 }
             } else if (kind == 5u) {
-                const std::int32_t k5_sgpr = static_cast<std::int32_t>(f4 & 0xFFu);
+                const std::int32_t k5_sgpr = static_cast<std::int32_t>(user_sgpr_base + (f4 & 0xFFu));
                 if (active_slot == 11 && out_abi.compute_gid_sgpr < 0) {
                     // Synthetische Test-FSSM-Module ohne gesetztes USER_SGPR_COUNT in StageHeader+0x24
                     out_abi.compute_gid_sgpr = k5_sgpr;
@@ -648,7 +643,7 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                         (std::max)(out_abi.max_abi_sgpr_used, static_cast<std::uint32_t>(k5_sgpr) + 1u);
                 }
             } else if (kind == 6u) {
-                out_abi.bindless_samp_heap_sgpr = static_cast<std::int32_t>(f4 & 0xFFu);
+                out_abi.bindless_samp_heap_sgpr = static_cast<std::int32_t>(user_sgpr_base + (f4 & 0xFFu));
                 out_abi.max_abi_sgpr_used =
                     (std::max)(out_abi.max_abi_sgpr_used, static_cast<std::uint32_t>(out_abi.bindless_samp_heap_sgpr) + 1u);
             }
@@ -820,7 +815,8 @@ bool DecodeGfx10VSharp(const std::uint32_t words[4], DecodedGfx10BufferDesc& out
         out.is_typed = true;
         out.format = DecodeGfx10BufFormat(dfmt, nfmt);
         if (out.format == DXGI_FORMAT_UNKNOWN) out.format = DXGI_FORMAT_R32_UINT;
-        const std::uint32_t bpe = FormatBytesPerElement(out.format);
+        const std::uint32_t bpe = xsx::LinearFormatElementBytes(out.format);
+        if (!bpe) return false;
         out.byte_size = static_cast<std::uint64_t>(num_rec);
         const UINT elems = static_cast<UINT>((std::max<std::uint64_t>)(1ULL, out.byte_size / bpe));
         out.srv_desc.Format = out.format;

@@ -32,6 +32,7 @@ struct Wave64AnalysisResult {
     Wave64DependencyClass dep_class = Wave64DependencyClass::WaveSizeIndependent;
     std::uint32_t reason_flags = kW64ReasonNone;
     bool inject_lds_raw_barriers = false;
+    bool serial_independent_waves = false;
     std::uint32_t orig_threads[3] = {1u, 1u, 1u};
     std::uint32_t emitted_threads[3] = {1u, 1u, 1u};
     std::uint32_t virtual_wave64_count = 1u;

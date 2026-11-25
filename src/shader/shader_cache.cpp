@@ -2,6 +2,8 @@
 #include "xsx_compiler_fingerprint.h"
 
 #include <windows.h>
+#include <bcrypt.h>
+#include <limits>
 
 #include <algorithm>
 #include <cstdio>
@@ -48,6 +50,12 @@ void SetCompilerFingerprintSaltForTesting(std::uint64_t salt) noexcept {
 }
 
 std::array<std::uint8_t, 32> ComputeSha256(const void* data, std::size_t size) noexcept {
+    if (size <= (std::numeric_limits<ULONG>::max)()) {
+        std::array<std::uint8_t, 32> digest;
+        auto* input = static_cast<UCHAR*>(const_cast<void*>(data));
+        if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, input, static_cast<ULONG>(size),
+                       digest.data(), static_cast<ULONG>(digest.size())) >= 0) return digest;
+    }
     static constexpr std::uint32_t kK[64] = {
         0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
         0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -144,7 +152,7 @@ std::uint64_t ShaderDiskCache::GetGeneration() const noexcept {
 std::string ShaderDiskCache::BuildKeyHex(const void* source_bytes,
                                          std::size_t source_size,
                                          std::uint8_t stage,
-                                         std::uint32_t sm_minor) noexcept {
+                                         std::uint32_t sm_minor, std::uint64_t binding_key) noexcept {
     const std::uint64_t fp = GetEffectiveCompilerFingerprint64();
     std::vector<std::uint8_t> preimage(20u + source_size, 0u);
     std::memcpy(preimage.data(), &kCacheMagic, 4u);
@@ -154,6 +162,10 @@ std::string ShaderDiskCache::BuildKeyHex(const void* source_bytes,
     std::memcpy(preimage.data() + 12u, &fp, 8u);
     if (source_bytes && source_size > 0u) {
         std::memcpy(preimage.data() + 20u, source_bytes, source_size);
+    }
+    if (binding_key) {
+        const auto* key = reinterpret_cast<const std::uint8_t*>(&binding_key);
+        preimage.insert(preimage.end(), key, key + sizeof(binding_key));
     }
     return Sha256ToHex(ComputeSha256(preimage.data(), preimage.size()));
 }

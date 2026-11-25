@@ -1,9 +1,11 @@
 #pragma once
 
 #include <d3d12.h>
+#include <wrl/client.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace xsx::d3d {
@@ -29,17 +31,32 @@ bool UploadUnifiedCpuSubresourceToGpu(ID3D12Device* native_dev,
                                       ID3D12Resource* dst_default_res,
                                       UINT subresource,
                                       const std::uint8_t* src_subresource_bytes,
-                                      std::size_t src_avail_bytes) noexcept;
+                                      std::size_t src_avail_bytes,
+                                      std::mutex* submission_mutex = nullptr,
+                                      UINT64 dst_buffer_offset = 0) noexcept;
 
-// Prueft XSX_SCREENSHOT_DIR / XSX_SCREENSHOT_EVERY_N und schreibt bei Fälligkeit ein 24-Bit-BMP
+// XSX_SCREENSHOT_DIR enables capture. XSX_SCREENSHOT_INTERVAL_MS selects a wall-clock
+// interval across loading and gameplay; otherwise XSX_SCREENSHOT_EVERY_N selects frames.
 // von src_tex (aus COMMON-Zustand) inkl. Log-Zeile mit quantitativer Pixelstatistik.
-void MaybeCapturePresentBackbufferBmp(ID3D12Device* native_dev,
+void RequestNextPresentCapture() noexcept;
+bool MaybeCapturePresentBackbufferBmp(ID3D12Device* native_dev,
                                       ID3D12CommandQueue* direct_queue,
                                       ID3D12Resource* src_tex,
                                       bool src_in_common_state,
                                       std::uint64_t present_frame_index) noexcept;
 
 // Direkter Readback + BMP-Export fuer Tests & gezielte Captures.
+struct TextureReadback {
+    Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    UINT64 row_bytes{};
+};
+
+TextureReadback RecordTextureReadback(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+    ID3D12Resource* source, D3D12_RESOURCE_STATES state) noexcept;
+// Requires the fence covering the recorded copy to have completed.
+bool WriteColorReadback(const TextureReadback& capture, const std::string& path, BackbufferCaptureStats* stats) noexcept;
+
 bool CaptureTexture2DToBmpFile(ID3D12Device* native_dev,
                                ID3D12CommandQueue* direct_queue,
                                ID3D12Resource* src_tex,

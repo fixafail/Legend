@@ -2,6 +2,7 @@
 
 #include "shader/dxbc_container.h"
 #include "shader/shader_cache.h"
+#include "shader/texture_access.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -32,6 +34,9 @@ struct RecompileResult {
     std::vector<std::uint8_t> embedded_rts0;
     std::vector<SignatureElement> output_signature;
     bool bounded_resource_tables = false;
+    bool may_access_textures = true;
+    bool images_within_root_tables = false;
+    FixedTableAccess fixed_table_access;
     std::vector<std::uint32_t> table_slots;
     std::string debug_entry_name;
     std::string hlsl_source;
@@ -47,6 +52,7 @@ struct QuickShaderMetadata {
     std::vector<std::uint8_t> embedded_rts0;
     std::vector<SignatureElement> output_signature;
     bool bounded_resource_tables = false;
+    bool may_access_textures = true;
     std::vector<std::uint32_t> table_slots;
     std::string debug_entry_name;
     std::string cache_key_hex;
@@ -71,23 +77,29 @@ public:
 
     RecompileResult Recompile(const void* bytecode,
                               std::size_t bytecode_size,
-                              ShaderStage expected_stage) noexcept;
+                              ShaderStage expected_stage,
+                              const PipelineRootLayout* layout = nullptr,
+                              std::span<const std::uint32_t> omitted_pixel_inputs = {},
+                              std::span<const std::uint32_t> full_width_pixel_inputs = {}) noexcept;
 
     // Nicht-blockierender Lookup (RAM-Metadaten-Cache + .dxilc-Disk-Cache). Startet NIEMALS DXC.
     bool TryLookupWarm(const void* bytecode,
                        std::size_t bytecode_size,
                        ShaderStage expected_stage,
-                       RecompileResult& out_res) noexcept;
+                       RecompileResult& out_res,
+                       const PipelineRootLayout* layout = nullptr) noexcept;
 
     // Parst nur Container-Metadaten (Entry-Name, Signaturen, RTS0, Cache-Key) ohne HLSL/DXC.
     bool ExtractQuickMetadata(const void* bytecode,
                               std::size_t bytecode_size,
                               ShaderStage expected_stage,
-                              QuickShaderMetadata& out_meta) const noexcept;
+                              QuickShaderMetadata& out_meta,
+                              const PipelineRootLayout* layout = nullptr) const noexcept;
 
     ShaderDiskCache& Cache() noexcept { return cache_; }
     const ShaderDiskCache& Cache() const noexcept { return cache_; }
     RecompilerTelemetry GetTelemetry() const noexcept;
+    void RecordPreparedHit() noexcept;
 
 private:
     struct InFlightCompile {
