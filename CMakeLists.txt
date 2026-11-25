@@ -31,6 +31,37 @@ if(NOT EXISTS "${XSX_WINSDK_INCLUDE_DXC}/dxcapi.h")
     list(GET XSX_WINSDK_INCLUDES 0 XSX_WINSDK_INCLUDE_DXC)
 endif()
 
+option(XSX_ENABLE_TRACE_OP "Enable hot-path CommandList TraceOp diagnostics" OFF)
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+set(XSX_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+set(XSX_COMPILER_FINGERPRINT_HDR "${XSX_GENERATED_DIR}/xsx_compiler_fingerprint.h")
+set(XSX_COMPILER_FINGERPRINT_INPUTS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/dxbc_container.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/dxbc_container.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/scarlett_root_abi.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/scarlett_root_abi.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/gfx10_isa_tables.inl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/rdna2_decoder.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/rdna2_decoder.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/ssa_ir.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/ssa_ir.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/wave64_classifier.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/wave64_classifier.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/hlsl_emitter.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/hlsl_emitter.cpp"
+)
+add_custom_command(
+    OUTPUT "${XSX_COMPILER_FINGERPRINT_HDR}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/gen_compiler_hash.py"
+            "${XSX_COMPILER_FINGERPRINT_HDR}" ${XSX_COMPILER_FINGERPRINT_INPUTS}
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/gen_compiler_hash.py" ${XSX_COMPILER_FINGERPRINT_INPUTS}
+    COMMENT "Generating deterministic xsx_compiler_fingerprint.h"
+    VERBATIM
+)
+add_custom_target(xsx_compiler_fingerprint_gen DEPENDS "${XSX_COMPILER_FINGERPRINT_HDR}")
+
 add_library(xsx_shader STATIC
     src/shader/dxbc_container.cpp
     src/shader/rdna2_decoder.cpp
@@ -45,8 +76,10 @@ add_library(xsx_shader STATIC
     src/shader/shader_corpus.cpp
     src/shader/shader_recompiler.cpp
     src/shims/xcrdapi/decompression.cpp
+    "${XSX_COMPILER_FINGERPRINT_HDR}"
 )
-target_include_directories(xsx_shader PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${XSX_WINSDK_INCLUDE_DXC}")
+add_dependencies(xsx_shader xsx_compiler_fingerprint_gen)
+target_include_directories(xsx_shader PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${XSX_WINSDK_INCLUDE_DXC}" "${XSX_GENERATED_DIR}")
 target_link_libraries(xsx_shader PUBLIC xsx_core)
 
 # DirectX 12 Agility SDK 1.614.1 (D3D12SDKVersion = 614) fuer natives SM 6.6 Bindless & Wave64 ohne Admin-Rechte (DEC-045)
@@ -94,6 +127,7 @@ endfunction()
 add_xsx_shim(shim_xmem xmem src/shims/xmem/xmem.def
     src/shims/xmem/xmem_shim.cpp
     src/shims/xmem/xmem_manager.cpp
+    src/shims/xmem/zen_isa_patcher.cpp
 )
 target_link_libraries(shim_xmem PRIVATE onecore)
 
@@ -103,6 +137,7 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_root_abi_bridge.cpp
     src/shims/d3d12_xs/d3d12_placed_heap_watch.cpp
     src/shims/d3d12_xs/d3d12_pso_allowlist.cpp
+    src/shims/d3d12_xs/d3d12_pso_library.cpp
     src/shims/d3d12_xs/d3d12_rectlist_expander.cpp
     src/shims/d3d12_xs/d3d12_backbuffer_capture.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
@@ -110,6 +145,9 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_xs_wrappers.cpp
     src/shims/d3d12_xs/d3d12_untile_compute.cpp
 )
+if(XSX_ENABLE_TRACE_OP)
+    target_compile_definitions(shim_d3d12_xs PRIVATE XSX_ENABLE_TRACE_OP=1)
+endif()
 target_link_libraries(shim_d3d12_xs PRIVATE xsx_shader)
 add_xsx_shim(shim_xg_xs xg_xs src/shims/xg_xs/xg_xs.def
     src/shims/xg_xs/xg_xs_shim.cpp
@@ -209,9 +247,11 @@ add_executable(xsx_shader_test_target
     tests/d3d12_xs_binding_oracle_tests.cpp
     tests/d3d12_xs_pkt20_tests.cpp
     tests/d3d12_xs_pkt21_tests.cpp
+    tests/d3d12_xs_pkt22_tests.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
+    src/shims/xmem/zen_isa_patcher.cpp
 )
-target_link_libraries(xsx_shader_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs)
+target_link_libraries(xsx_shader_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs onecore)
 add_test(NAME xsx_shader_unit_test COMMAND xsx_shader_test_target)
 
 add_executable(xsx_middleware_test_target

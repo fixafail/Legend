@@ -1,4 +1,5 @@
 #include "shader/shader_cache.h"
+#include "xsx_compiler_fingerprint.h"
 
 #include <windows.h>
 
@@ -11,9 +12,12 @@ namespace xsx::shader {
 
 namespace {
 
-inline constexpr std::uint32_t kCacheMagic = 0x314C4958u; // "XIL1" bzw. mit Praefix unten
-inline constexpr char kFileMagic[8] = {'X', 'S', 'X', 'D', 'X', 'I', 'L', '1'};
-inline constexpr std::uint32_t kSchemaVersion = 11u;
+inline constexpr std::uint32_t kCacheMagic = 0x324C4958u; // "XIL2"
+inline constexpr char kFileMagic[8] = {'X', 'S', 'X', 'D', 'X', 'I', 'L', '2'};
+inline constexpr std::uint32_t kSchemaVersion = 12u;
+
+std::atomic<std::uint64_t> g_test_fingerprint_salt{0ULL};
+std::atomic<std::uint64_t> g_global_salt_epoch{1ULL};
 
 #pragma pack(push, 1)
 struct CacheFileHeader {
@@ -22,16 +26,26 @@ struct CacheFileHeader {
     std::uint32_t payload_size;
     std::uint32_t dropped_insts;
     std::uint32_t decoded_insts;
+    std::uint64_t compiler_fingerprint;
     std::uint8_t payload_sha256[32];
 };
 #pragma pack(pop)
-static_assert(sizeof(CacheFileHeader) == 56, "CacheFileHeader must be 56 bytes");
+static_assert(sizeof(CacheFileHeader) == 64, "CacheFileHeader must be 64 bytes");
 
 inline std::uint32_t Rotr32(std::uint32_t x, std::uint32_t n) noexcept {
     return (x >> n) | (x << (32u - n));
 }
 
 } // namespace
+
+std::uint64_t GetEffectiveCompilerFingerprint64() noexcept {
+    return kGeneratedCompilerFingerprint64 ^ g_test_fingerprint_salt.load(std::memory_order_acquire);
+}
+
+void SetCompilerFingerprintSaltForTesting(std::uint64_t salt) noexcept {
+    g_test_fingerprint_salt.store(salt, std::memory_order_release);
+    g_global_salt_epoch.fetch_add(1ULL, std::memory_order_acq_rel);
+}
 
 std::array<std::uint8_t, 32> ComputeSha256(const void* data, std::size_t size) noexcept {
     static constexpr std::uint32_t kK[64] = {
@@ -114,6 +128,7 @@ std::string Sha256ToHex(const std::array<std::uint8_t, 32>& digest) noexcept {
 void ShaderDiskCache::SetDirectory(const std::filesystem::path& dir) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     cache_dir_ = dir;
+    generation_.fetch_add(1ULL, std::memory_order_acq_rel);
 }
 
 std::filesystem::path ShaderDiskCache::GetDirectory() const {
@@ -121,17 +136,24 @@ std::filesystem::path ShaderDiskCache::GetDirectory() const {
     return cache_dir_;
 }
 
+std::uint64_t ShaderDiskCache::GetGeneration() const noexcept {
+    return (generation_.load(std::memory_order_acquire) << 32) ^
+           g_global_salt_epoch.load(std::memory_order_acquire);
+}
+
 std::string ShaderDiskCache::BuildKeyHex(const void* source_bytes,
                                          std::size_t source_size,
                                          std::uint8_t stage,
                                          std::uint32_t sm_minor) noexcept {
-    std::vector<std::uint8_t> preimage(12u + source_size, 0u);
+    const std::uint64_t fp = GetEffectiveCompilerFingerprint64();
+    std::vector<std::uint8_t> preimage(20u + source_size, 0u);
     std::memcpy(preimage.data(), &kCacheMagic, 4u);
     preimage[4] = stage;
     std::memcpy(preimage.data() + 5u, &sm_minor, 4u);
     std::memcpy(preimage.data() + 9u, &kSchemaVersion, 3u);
+    std::memcpy(preimage.data() + 12u, &fp, 8u);
     if (source_bytes && source_size > 0u) {
-        std::memcpy(preimage.data() + 12u, source_bytes, source_size);
+        std::memcpy(preimage.data() + 20u, source_bytes, source_size);
     }
     return Sha256ToHex(ComputeSha256(preimage.data(), preimage.size()));
 }
@@ -140,6 +162,7 @@ bool ShaderDiskCache::Lookup(const std::string& key_hex,
                              std::vector<std::uint8_t>& dxil_out,
                              std::uint32_t* out_dropped_insts,
                              std::uint32_t* out_decoded_insts) noexcept {
+    const std::uint64_t cur_fp = GetEffectiveCompilerFingerprint64();
     std::filesystem::path dir;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -172,6 +195,7 @@ bool ShaderDiskCache::Lookup(const std::string& key_hex,
                     std::memcpy(&hdr, raw.data(), sizeof(hdr));
                     if (std::memcmp(hdr.magic, kFileMagic, sizeof(kFileMagic)) == 0 &&
                         hdr.schema_version == kSchemaVersion &&
+                        hdr.compiler_fingerprint == cur_fp &&
                         static_cast<std::size_t>(hdr.payload_size) + sizeof(CacheFileHeader) == raw.size()) {
                         const auto* payload = raw.data() + sizeof(CacheFileHeader);
                         const auto digest = ComputeSha256(payload, hdr.payload_size);
@@ -187,7 +211,6 @@ bool ShaderDiskCache::Lookup(const std::string& key_hex,
                             return true;
                         }
                     }
-                    // Korrupte Cache-Datei selbstheilend entfernen
                     std::error_code ec;
                     std::filesystem::remove(file_path, ec);
                     corrupt_evictions_.fetch_add(1, std::memory_order_relaxed);
@@ -231,10 +254,12 @@ bool ShaderDiskCache::Store(const std::string& key_hex,
     hdr.payload_size = static_cast<std::uint32_t>(dxil.size());
     hdr.dropped_insts = dropped_insts;
     hdr.decoded_insts = decoded_insts;
+    hdr.compiler_fingerprint = GetEffectiveCompilerFingerprint64();
     const auto digest = ComputeSha256(dxil.data(), dxil.size());
     std::memcpy(hdr.payload_sha256, digest.data(), 32u);
 
-    const auto tmp_path = dir / (key_hex + ".tmp");
+    const std::wstring tid_suffix = L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+    const auto tmp_path = dir / (std::wstring(key_hex.begin(), key_hex.end()) + tid_suffix);
     const auto final_path = dir / (key_hex + ".dxilc");
 
     HANDLE h = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -265,6 +290,7 @@ bool ShaderDiskCache::Store(const std::string& key_hex,
 void ShaderDiskCache::ClearMemoryCache() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     mem_cache_.clear();
+    generation_.fetch_add(1ULL, std::memory_order_acq_rel);
 }
 
 ShaderCacheStats ShaderDiskCache::GetStats() const noexcept {

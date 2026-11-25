@@ -2,6 +2,7 @@
 #include "common/telemetry.h"
 #include "common/vfs_sandbox.h"
 #include "shims/xmem/xmem_manager.h"
+#include "shims/xmem/zen_isa_patcher.h"
 
 #include <windows.h>
 
@@ -133,6 +134,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
         AddVectoredExceptionHandler(1u, &XsxCpuCompatVeh);
+        (void)xsx::mem::ApplyMainModuleZen2InRamPatches(nullptr);
         PreloadSiblingGameRuntime(hinst);
         xsx::vfs::InitializeVfsFromEnvironment();
     } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {

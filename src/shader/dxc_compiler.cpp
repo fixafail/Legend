@@ -6,6 +6,7 @@
 #include <dxcapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -26,9 +27,30 @@ struct DxcModules {
     bool initialized = false;
 };
 
+struct PooledDxcWorker {
+    IDxcUtils* utils = nullptr;
+    IDxcCompiler3* compiler = nullptr;
+    IDxcValidator* validator = nullptr;
+};
+
+// Absichtlich destruktorfreier Checkout-Pool (No-Destructor-Singleton):
+// Jeder parallele Compiler-Thread erhaelt exklusiv seine eigene persistente IDxcCompiler3-Instanz
+// ohne DxcCreateInstance-Overhead pro Shader, und beim Prozessende (ExitProcess / LdrShutdownProcess)
+// wird kein COM-Release() mehr in bereits heruntergefahrene DXC-TLS-Strukturen aufgerufen.
+struct DxcWorkerPool {
+    std::mutex mutex;
+    std::vector<PooledDxcWorker> idle;
+    std::atomic<std::uint64_t> created_count{0};
+};
+
+DxcWorkerPool& GetDxcWorkerPool() noexcept {
+    static DxcWorkerPool* pool = new DxcWorkerPool();
+    return *pool;
+}
+
 DxcModules& GetDxcModules() noexcept {
-    static DxcModules m;
-    return m;
+    static DxcModules* m = new DxcModules();
+    return *m;
 }
 
 std::filesystem::path GetModuleDir() noexcept {
@@ -49,7 +71,6 @@ void EnsureDxcLoaded() noexcept {
     std::vector<std::filesystem::path> search_dirs;
     search_dirs.push_back(GetModuleDir());
 
-    // Windows Kits 10 x64 Binaries absteigend durchsuchen (z. B. 10.0.26100.0)
     const std::filesystem::path kits_bin(LR"(C:\Program Files (x86)\Windows Kits\10\bin)");
     std::error_code ec;
     if (std::filesystem::exists(kits_bin, ec)) {
@@ -85,11 +106,47 @@ void EnsureDxcLoaded() noexcept {
     }
 }
 
-std::wstring ToWide(const std::string& s) {
+PooledDxcWorker AcquireDxcWorker() noexcept {
+    EnsureDxcLoaded();
+    auto& pool = GetDxcWorkerPool();
+    {
+        std::lock_guard<std::mutex> lk(pool.mutex);
+        if (!pool.idle.empty()) {
+            PooledDxcWorker w = pool.idle.back();
+            pool.idle.pop_back();
+            return w;
+        }
+    }
+    PooledDxcWorker w{};
+    auto& m = GetDxcModules();
+    if (m.dxc_create) {
+        if (SUCCEEDED(m.dxc_create(CLSID_DxcUtils, IID_PPV_ARGS(&w.utils))) && w.utils) {
+            if (SUCCEEDED(m.dxc_create(CLSID_DxcCompiler, IID_PPV_ARGS(&w.compiler))) && w.compiler) {
+                pool.created_count.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                w.utils->Release();
+                w.utils = nullptr;
+            }
+        }
+    }
+    if (w.compiler && m.dxil_create) {
+        (void)m.dxil_create(CLSID_DxcValidator, IID_PPV_ARGS(&w.validator));
+    }
+    return w;
+}
+
+void ReturnDxcWorker(PooledDxcWorker w) noexcept {
+    if (!w.compiler || !w.utils) return;
+    auto& pool = GetDxcWorkerPool();
+    std::lock_guard<std::mutex> lk(pool.mutex);
+    pool.idle.push_back(w);
+}
+
+std::wstring ToWide(std::string_view s) {
     if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
     std::wstring w(static_cast<std::size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
     return w;
 }
 
@@ -118,15 +175,26 @@ private:
 
 } // namespace
 
-DxilCompileResult CompileHlslToSignedDxil(const std::string& hlsl_source,
-                                          const std::string& entry_point,
-                                          ShaderStage stage,
-                                          std::uint32_t max_sm_minor) noexcept {
+ThreadLocalDxcCompiler::ThreadLocalDxcCompiler() noexcept = default;
+ThreadLocalDxcCompiler::~ThreadLocalDxcCompiler() noexcept = default;
+
+ThreadLocalDxcCompiler& ThreadLocalDxcCompiler::GetForCurrentThread() noexcept {
+    static ThreadLocalDxcCompiler singleton;
+    return singleton;
+}
+
+std::uint64_t ThreadLocalDxcCompiler::GetCompilerInstancesCreated() noexcept {
+    return GetDxcWorkerPool().created_count.load(std::memory_order_relaxed);
+}
+
+DxilCompileResult ThreadLocalDxcCompiler::Compile(std::string_view hlsl_source,
+                                                  std::string_view entry_point,
+                                                  ShaderStage stage,
+                                                  std::uint32_t max_sm_minor) noexcept {
     DxilCompileResult res{};
-    EnsureDxcLoaded();
-    auto& m = GetDxcModules();
-    if (!m.dxc_create) {
-        res.errors = "dxcompiler.dll konnte nicht geladen werden";
+    PooledDxcWorker w = AcquireDxcWorker();
+    if (!w.compiler || !w.utils) {
+        res.errors = "dxcompiler.dll Worker-Instanz konnte nicht initialisiert werden";
         return res;
     }
 
@@ -138,32 +206,8 @@ DxilCompileResult CompileHlslToSignedDxil(const std::string& hlsl_source,
     if (stage == ShaderStage::Unknown) prefix = "cs";
     res.target_profile = std::string(prefix) + "_6_" + std::to_string(sm_minor);
 
-    IDxcUtils* utils = nullptr;
-    IDxcCompiler3* compiler = nullptr;
-    HRESULT hr = m.dxc_create(CLSID_DxcUtils, IID_PPV_ARGS(&utils));
-    if (SUCCEEDED(hr)) hr = m.dxc_create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler));
-    if (FAILED(hr) || !utils || !compiler) {
-        if (compiler) compiler->Release();
-        if (utils) utils->Release();
-        res.errors = "DxcCreateInstance fuer Utils/Compiler fehlgeschlagen";
-        return res;
-    }
-
-    IDxcBlobEncoding* src_blob = nullptr;
-    hr = utils->CreateBlob(hlsl_source.data(), static_cast<UINT32>(hlsl_source.size()), DXC_CP_UTF8, &src_blob);
-    if (FAILED(hr) || !src_blob) {
-        compiler->Release();
-        utils->Release();
-        res.errors = "CreateBlob fehlgeschlagen";
-        return res;
-    }
-
     const std::wstring w_entry = ToWide(entry_point);
     const std::wstring w_target = ToWide(res.target_profile);
-    // Abgestuftes Optimierungsprofil nach HLSL-Quellgroesse:
-    // - <= 96 KiB (Normal-Shader): -O2 (volle Optimierung)
-    // - 96..256 KiB (grosse Shader): -O1 (SROA/Mem2Reg/InstCombine ohne GVN-Blowup)
-    // - > 256 KiB (Raytracing-/Uber-Shader mit >10k Befehlen): -O0 (vermeidet Minuten-Hangs in InstCombine)
     const wchar_t* opt_flag = (hlsl_source.size() > 256u * 1024u)
                                   ? L"-O0"
                                   : ((hlsl_source.size() > 96u * 1024u) ? L"-O1" : L"-O2");
@@ -175,14 +219,13 @@ DxilCompileResult CompileHlslToSignedDxil(const std::string& hlsl_source,
     };
 
     DxcBuffer src_buf{};
-    src_buf.Ptr = src_blob->GetBufferPointer();
-    src_buf.Size = src_blob->GetBufferSize();
+    src_buf.Ptr = hlsl_source.data();
+    src_buf.Size = hlsl_source.size();
     src_buf.Encoding = DXC_CP_UTF8;
 
     IDxcResult* compile_res = nullptr;
-    hr = compiler->Compile(&src_buf, args, static_cast<UINT32>(std::size(args)), nullptr, IID_PPV_ARGS(&compile_res));
-    src_blob->Release();
-
+    const HRESULT hr = w.compiler->Compile(&src_buf, args, static_cast<UINT32>(std::size(args)),
+                                           nullptr, IID_PPV_ARGS(&compile_res));
     if (SUCCEEDED(hr) && compile_res) {
         IDxcBlobUtf8* err_blob = nullptr;
         if (SUCCEEDED(compile_res->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&err_blob), nullptr)) && err_blob) {
@@ -206,32 +249,34 @@ DxilCompileResult CompileHlslToSignedDxil(const std::string& hlsl_source,
         }
     }
     if (compile_res) compile_res->Release();
-    compiler->Release();
-    utils->Release();
 
-    // Retail DXIL-Signierung ueber dxil.dll erzwingen, falls DXBC HASH noch null oder Validator verfuegbar
-    if (res.success && m.dxil_create) {
-        IDxcValidator* validator = nullptr;
-        if (SUCCEEDED(m.dxil_create(CLSID_DxcValidator, IID_PPV_ARGS(&validator))) && validator) {
-            InPlaceDxilBlob in_place(res.bytecode);
-            IDxcOperationResult* val_res = nullptr;
-            if (SUCCEEDED(validator->Validate(&in_place, DxcValidatorFlags_InPlaceEdit, &val_res)) && val_res) {
-                HRESULT vhr = E_FAIL;
-                if (SUCCEEDED(val_res->GetStatus(&vhr)) && SUCCEEDED(vhr)) {
-                    res.signed_dxil = true;
-                }
-                val_res->Release();
+    if (res.success && w.validator) {
+        InPlaceDxilBlob in_place(res.bytecode);
+        IDxcOperationResult* val_res = nullptr;
+        if (SUCCEEDED(w.validator->Validate(&in_place, DxcValidatorFlags_InPlaceEdit, &val_res)) && val_res) {
+            HRESULT vhr = E_FAIL;
+            if (SUCCEEDED(val_res->GetStatus(&vhr)) && SUCCEEDED(vhr)) {
+                res.signed_dxil = true;
             }
-            validator->Release();
+            val_res->Release();
         }
     } else if (res.success && res.bytecode.size() >= 20u) {
         res.signed_dxil = true;
     }
 
+    ReturnDxcWorker(w);
+
     if (!res.success && !res.errors.empty()) {
         XSX_LOG_ERROR("xsx_shader", "DXC-Kompilierung fehlgeschlagen: " + res.errors);
     }
     return res;
+}
+
+DxilCompileResult CompileHlslToSignedDxil(const std::string& hlsl_source,
+                                          const std::string& entry_point,
+                                          ShaderStage stage,
+                                          std::uint32_t max_sm_minor) noexcept {
+    return ThreadLocalDxcCompiler::GetForCurrentThread().Compile(hlsl_source, entry_point, stage, max_sm_minor);
 }
 
 } // namespace xsx::shader

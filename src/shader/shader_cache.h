@@ -24,7 +24,11 @@ struct ShaderCacheStats {
 std::array<std::uint8_t, 32> ComputeSha256(const void* data, std::size_t size) noexcept;
 std::string Sha256ToHex(const std::array<std::uint8_t, 32>& digest) noexcept;
 
-// Thread-sicherer RAM- + atomarer Disk-Shader-Cache ("XSXDXIL1").
+// Deterministischer 64-Bit-Compiler-Fingerprint (aus xsx_compiler_fingerprint.h + optionalem Test-Salt).
+std::uint64_t GetEffectiveCompilerFingerprint64() noexcept;
+void SetCompilerFingerprintSaltForTesting(std::uint64_t salt) noexcept;
+
+// Thread-sicherer RAM- + atomarer Disk-Shader-Cache ("XSXDXIL1", Schema v12 + Compiler-Fingerprint).
 class ShaderDiskCache {
 public:
     void SetDirectory(const std::filesystem::path& dir) noexcept;
@@ -44,6 +48,8 @@ public:
                std::uint32_t dropped_insts = 0u,
                std::uint32_t decoded_insts = 0u) noexcept;
     void ClearMemoryCache() noexcept;
+    void RecordExternalMemHit() noexcept { mem_hits_.fetch_add(1u, std::memory_order_relaxed); }
+    std::uint64_t GetGeneration() const noexcept;
     ShaderCacheStats GetStats() const noexcept;
 
 private:
@@ -56,6 +62,7 @@ private:
     mutable std::mutex mutex_;
     std::filesystem::path cache_dir_;
     std::unordered_map<std::string, CachedEntry> mem_cache_;
+    std::atomic<std::uint64_t> generation_{1};
     std::atomic<std::uint64_t> mem_hits_{0};
     std::atomic<std::uint64_t> disk_hits_{0};
     std::atomic<std::uint64_t> misses_{0};

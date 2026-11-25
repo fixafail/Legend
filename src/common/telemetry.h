@@ -9,7 +9,7 @@
 namespace xsx {
 
 inline constexpr std::uint32_t kTelemetryMagic = 0x58535854u; // "XSXT"
-inline constexpr std::uint32_t kTelemetryVersion = 1u;
+inline constexpr std::uint32_t kTelemetryVersion = 2u;
 inline constexpr std::size_t kFrameTimeRingCapacity = 4096u;
 
 #pragma warning(push)
@@ -74,6 +74,17 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> uma_gpu_auth_binds{0};
     std::atomic<std::uint64_t> uma_sfs_clamped_views{0};
 
+    // Async-PSO-Pool, PipelineLibrary & In-RAM Zen-ISA-Patch (PKT-22)
+    std::atomic<std::uint64_t> plib_hits{0};
+    std::atomic<std::uint64_t> plib_stores{0};
+    std::atomic<std::uint64_t> plib_flushes{0};
+    std::atomic<std::uint64_t> async_pso_queued{0};
+    std::atomic<std::uint64_t> async_pso_completed{0};
+    std::atomic<std::uint64_t> shader_single_flight_hits{0};
+    std::atomic<std::uint64_t> zen_patched_clzero{0};
+    std::atomic<std::uint64_t> zen_patched_monitorx{0};
+    std::atomic<std::uint64_t> zen_patched_mwaitx{0};
+
     // Device-Removed / TDR
     std::atomic<std::uint64_t> device_removed_count{0};
     std::atomic<std::uint32_t> last_device_removed_hr{0};
@@ -92,7 +103,6 @@ struct FrameTimeStatsMs {
 XSX_CORE_API TelemetrySharedBlock& GlobalTelemetry() noexcept;
 XSX_CORE_API void ResetGlobalTelemetry() noexcept;
 
-// Erzeugt benannten Shared-Memory-Block (fuer xsx_launcher -> Kindprozess ueber XSX_TELEMETRY_SHM).
 XSX_CORE_API void* CreateTelemetrySharedMemory(const std::wstring& mapping_name,
                                                TelemetrySharedBlock** out_view) noexcept;
 XSX_CORE_API void CloseTelemetrySharedMemory(void* mapping_handle,
@@ -101,10 +111,7 @@ XSX_CORE_API void CloseTelemetrySharedMemory(void* mapping_handle,
 XSX_CORE_API std::int64_t QueryQpcNow() noexcept;
 XSX_CORE_API std::uint64_t QpcDeltaToNs(std::int64_t delta_ticks) noexcept;
 
-// Erfasst einen PresentX-Frame-Zeitpunkt und prueft das 1-Hz-Intervall.
 XSX_CORE_API void RecordPresentFrameTick() noexcept;
-
-// Prueft kostenguenstig, ob >= 1 Sekunde vergangen ist, und gibt ggf. eine [TELEM 1Hz]-Zeile aus.
 XSX_CORE_API void MaybeTick1Hz() noexcept;
 
 XSX_CORE_API FrameTimeStatsMs ComputeFrameTimeStats(const TelemetrySharedBlock& blk,

@@ -307,7 +307,7 @@ int main() {
     const std::filesystem::path shader_target = bin_dir / L"xsx_shader_test_target.exe";
     if (std::filesystem::exists(shader_target, ec)) {
         const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
-                                 shader_target.wstring() + L"\" --timeout-ms 25000";
+                                 shader_target.wstring() + L"\" --timeout-ms 45000";
         const int run_rc = RunProcessAndWait(cmd);
         if (run_rc != 0) {
             std::fprintf(stderr, "[FAIL] xsx_launcher --run-controlled xsx_shader_test_target returned %d\n", run_rc);

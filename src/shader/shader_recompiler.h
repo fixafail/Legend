@@ -4,11 +4,15 @@
 #include "shader/shader_cache.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -33,10 +37,22 @@ struct RecompileResult {
     std::string diagnostic;
 };
 
+// Schnelle DXC-freie Container-Metadaten fuer asynchrone PSO-Klassifikation.
+struct QuickShaderMetadata {
+    bool valid = false;
+    ShaderStage stage = ShaderStage::Unknown;
+    std::uint32_t ps_flat_input_reg_mask = 0;
+    std::vector<std::uint8_t> embedded_rts0;
+    std::vector<SignatureElement> output_signature;
+    std::string debug_entry_name;
+    std::string cache_key_hex;
+};
+
 struct RecompilerTelemetry {
     std::uint64_t total_requests = 0;
     std::uint64_t cache_hits = 0;
     std::uint64_t dxc_compiles = 0;
+    std::uint64_t single_flight_hits = 0;
     std::uint64_t passthroughs = 0;
     std::uint64_t failures = 0;
     std::uint64_t dropped_instructions = 0;
@@ -53,22 +69,52 @@ public:
                               std::size_t bytecode_size,
                               ShaderStage expected_stage) noexcept;
 
+    // Nicht-blockierender Lookup (RAM-Metadaten-Cache + .dxilc-Disk-Cache). Startet NIEMALS DXC.
+    bool TryLookupWarm(const void* bytecode,
+                       std::size_t bytecode_size,
+                       ShaderStage expected_stage,
+                       RecompileResult& out_res) noexcept;
+
+    // Parst nur Container-Metadaten (Entry-Name, Signaturen, RTS0, Cache-Key) ohne HLSL/DXC.
+    bool ExtractQuickMetadata(const void* bytecode,
+                              std::size_t bytecode_size,
+                              ShaderStage expected_stage,
+                              QuickShaderMetadata& out_meta) const noexcept;
+
     ShaderDiskCache& Cache() noexcept { return cache_; }
     const ShaderDiskCache& Cache() const noexcept { return cache_; }
     RecompilerTelemetry GetTelemetry() const noexcept;
 
 private:
+    struct InFlightCompile {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool completed = false;
+        RecompileResult result;
+    };
+
     void RecordUniqueDropTelemetry(const std::string& key_hex, std::uint32_t dropped_insts, const std::string& detail) noexcept;
+    std::uint64_t BuildFastRamKey(const void* bytecode, std::size_t size, ShaderStage expected_stage, bool strict) const noexcept;
+    void SyncRamCacheGeneration() noexcept;
 
     ShaderDiskCache cache_;
     std::uint32_t max_sm_minor_ = 6u;
     std::atomic<bool> strict_validation_{false};
     std::atomic<std::uint64_t> total_requests_{0};
     std::atomic<std::uint64_t> dxc_compiles_{0};
+    std::atomic<std::uint64_t> single_flight_hits_{0};
     std::atomic<std::uint64_t> passthroughs_{0};
     std::atomic<std::uint64_t> failures_{0};
     std::atomic<std::uint64_t> dropped_instructions_{0};
     std::atomic<std::uint64_t> shaders_with_dropped_insts_{0};
+
+    mutable std::shared_mutex ram_cache_mutex_;
+    std::uint64_t ram_cache_gen_ = 0;
+    std::unordered_map<std::uint64_t, std::shared_ptr<const RecompileResult>> ram_results_;
+
+    std::mutex in_flight_mutex_;
+    std::unordered_map<std::string, std::shared_ptr<InFlightCompile>> in_flight_;
+
     mutable std::mutex counted_keys_mutex_;
     std::unordered_set<std::string> counted_keys_;
 };

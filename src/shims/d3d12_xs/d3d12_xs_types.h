@@ -117,6 +117,16 @@ struct XsxPlacedHeapWatchTelemetry {
     std::uint64_t descriptors_materialized;
 };
 
+struct XsxAsyncPsoTelemetry {
+    std::uint64_t plib_hits;
+    std::uint64_t plib_stores;
+    std::uint64_t plib_flushes;
+    std::uint64_t plib_corrupt_resets;
+    std::uint64_t async_queued;
+    std::uint64_t async_completed;
+    std::uint64_t single_flight_hits;
+};
+
 struct IXsxD3D12Diagnostics : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE BindSwapChainWindow(HWND hwnd,
                                                             std::uint32_t width,
@@ -144,6 +154,10 @@ struct IXsxD3D12Diagnostics : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE CaptureTextureToBmp(void* xbox_or_native_tex,
                                                           const char* bmp_path,
                                                           std::uint64_t* out_non_black_pixels) = 0;
+    virtual void STDMETHODCALLTYPE SetForceAsyncPsoMode(bool force_async) = 0;
+    virtual void STDMETHODCALLTYPE WaitForAsyncPsoIdle() = 0;
+    virtual BOOL STDMETHODCALLTYPE FlushPipelineLibrary() = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetAsyncPsoTelemetry(XsxAsyncPsoTelemetry* out) = 0;
 };
 
 } // namespace xsx::d3d

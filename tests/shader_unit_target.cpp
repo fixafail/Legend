@@ -14,6 +14,7 @@
 #include "d3d12_xs_binding_oracle_tests.h"
 #include "d3d12_xs_pkt20_tests.h"
 #include "d3d12_xs_pkt21_tests.h"
+#include "d3d12_xs_pkt22_tests.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
@@ -207,7 +208,7 @@ std::vector<std::uint8_t> BuildSyntheticAcccDxbc(ShaderStage stage,
 }
 
 bool TestRealGta6ContainersAndCache(const std::filesystem::path& bin_dir) {
-    const auto cache_dir = bin_dir / L"test_shader_cache";
+    const auto cache_dir = bin_dir / (L"test_shader_cache_" + std::to_wstring(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(cache_dir, ec);
 
@@ -775,7 +776,7 @@ bool TestPkt11Rdna2Extensions() {
 }
 
 bool TestPkt13CorpusAndXboxPsoSlots(const std::filesystem::path& bin_dir) {
-    const auto temp_dir = bin_dir / "pkt13_corpus_unit_tmp";
+    const auto temp_dir = bin_dir / ("pkt13_corpus_unit_tmp_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);
 
@@ -1180,7 +1181,7 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
 }
 
 bool TestPkt15StrictDropValidationAndCache(const std::filesystem::path& bin_dir) {
-    const auto tmp_cache = bin_dir / "pkt15_strict_cache_tmp";
+    const auto tmp_cache = bin_dir / ("pkt15_strict_cache_tmp_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(tmp_cache, ec);
 
@@ -1339,5 +1340,6 @@ int main() {
     ok &= xsx::shader::TestPkt19DescriptorIndexAndWriteWatch();
     ok &= xsx::shader::TestPkt20AllowlistRectListAndUnmap(bin_dir);
     ok &= xsx::shader::TestPkt21Gfx10DetilingAndUmaCache(bin_dir);
+    ok &= xsx::shader::TestPkt22AsyncPsoLibraryAndClzeroPatch(bin_dir);
     return ok ? 0 : 1;
 }
