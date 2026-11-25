@@ -89,10 +89,12 @@ public:
                                 const void* payload,
                                 std::size_t payload_size);
 
+    using CopyPayload = void (*)(void* destination, const void* source, std::size_t size);
     HRESULT CompleteWithFn(XAsyncBlock* async,
                            const void* identity,
                            const char* identity_name,
-                           std::function<HRESULT(std::vector<std::uint8_t>& out_buf)> fn);
+                           std::function<HRESULT(std::vector<std::uint8_t>& out_buf)> fn,
+                           CopyPayload copy_payload = nullptr);
 
     // Native modal UI needs its own message pump even on a manual or immediate game queue.
     HRESULT RunDialog(XAsyncBlock* async, const void* identity, const char* name,
@@ -100,7 +102,8 @@ public:
 
 private:
     using AsyncWorkFn = std::function<HRESULT(std::vector<std::uint8_t>&, const std::atomic<bool>&)>;
-    HRESULT StartWork(XAsyncBlock* async, const void* identity, const char* name, AsyncWorkFn work, bool separate_thread);
+    HRESULT StartWork(XAsyncBlock* async, const void* identity, const char* name, AsyncWorkFn work,
+                      bool separate_thread, CopyPayload copy_payload = nullptr);
     TaskQueueEngine() = default;
     ~TaskQueueEngine() = default;
     TaskQueueEngine(const TaskQueueEngine&) = delete;

@@ -241,72 +241,72 @@ HRESULT ExecuteSubmitUpdate(XGameSaveUpdateObject* u) {
     return S_OK;
 }
 
-HRESULT PackReadBlobsToBuffer(const std::filesystem::path& dir,
-                              const std::vector<std::string>& names,
-                              std::size_t out_buf_size,
-                              void* out_buf,
-                              std::uint32_t* out_count) {
-    if (out_count) *out_count = 0;
+// All fixed-size headers precede the UTF-8 names and byte payloads. Neither
+// names nor payloads require alignment. The first name follows the header array.
+std::uint32_t PackedBlobCount(const XGameSaveBlob* blobs) {
+    const auto header_bytes = blobs[0].info.name - reinterpret_cast<const char*>(blobs);
+    return static_cast<std::uint32_t>(header_bytes / sizeof(XGameSaveBlob));
+}
+
+void CopyReadBlobs(void* destination, const void* source, std::size_t bytes) {
+    const auto* in = static_cast<const XGameSaveBlob*>(source);
+    auto* out = static_cast<XGameSaveBlob*>(destination);
+    const auto count = PackedBlobCount(in);
+    std::memcpy(out, in, bytes);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        out[i].info.name = static_cast<char*>(destination) + (in[i].info.name - static_cast<const char*>(source));
+        out[i].data = static_cast<std::uint8_t*>(destination) +
+            (in[i].data - static_cast<const std::uint8_t*>(source));
+    }
+}
+
+HRESULT PackReadBlobsToBuffer(const std::filesystem::path& dir, const std::vector<std::string>& names,
+                              std::size_t capacity, void* output, std::vector<std::uint8_t>* owned = nullptr) {
     if (names.empty()) return S_OK;
-
-    std::vector<std::vector<std::uint8_t>> payloads(names.size());
-    {
-        std::lock_guard<std::mutex> lock(g_save_io_mutex);
-        for (std::size_t i = 0; i < names.size(); ++i) {
-            if (!IsSafeSaveComponentName(names[i].c_str())) return E_INVALIDARG;
-            const auto bpath = BlobFilePath(dir, names[i]);
-            std::error_code ec;
-            if (!std::filesystem::exists(bpath, ec)) {
-                return kErrGameSaveBlobNotFound;
-            }
-            const auto fsz = std::filesystem::file_size(bpath, ec);
-            if (ec) return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
-            payloads[i].resize(static_cast<std::size_t>(fsz));
-            if (fsz > 0) {
-                std::ifstream in(bpath, std::ios::binary);
-                if (!in.is_open()) return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
-                in.read(reinterpret_cast<char*>(payloads[i].data()), static_cast<std::streamsize>(fsz));
-                if (!in.good()) return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
-            }
-        }
+    std::lock_guard lock(g_save_io_mutex);
+    std::vector<std::uint32_t> sizes;
+    sizes.reserve(names.size());
+    std::size_t required = names.size() * sizeof(XGameSaveBlob);
+    for (const auto& name : names) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(BlobFilePath(dir, name), ec);
+        if (ec == std::errc::no_such_file_or_directory) return kErrGameSaveBlobNotFound;
+        if (ec || size > UINT32_MAX) return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+        if (required > SIZE_MAX - name.size() - 1 - size) return E_OUTOFMEMORY;
+        required += name.size() + 1 + static_cast<std::size_t>(size);
+        sizes.push_back(static_cast<std::uint32_t>(size));
     }
-
-    const std::size_t header_bytes = names.size() * sizeof(XGameSaveBlob);
-    std::size_t needed = header_bytes;
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        needed += names[i].size() + 1;
-        needed = (needed + 7u) & ~std::size_t{7u};
-        needed += payloads[i].size();
-        needed = (needed + 7u) & ~std::size_t{7u};
-    }
-
-    if (!out_buf || out_buf_size < needed) {
+    if (owned) {
+        owned->resize(required);
+        output = owned->data();
+    } else if (!output || capacity < required) {
         return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
     }
 
-    auto* base = static_cast<std::uint8_t*>(out_buf);
-    auto* structs = reinterpret_cast<XGameSaveBlob*>(base);
-    std::size_t cursor = header_bytes;
-
+    auto* headers = static_cast<XGameSaveBlob*>(output);
+    auto* cursor = reinterpret_cast<std::uint8_t*>(headers + names.size());
     for (std::size_t i = 0; i < names.size(); ++i) {
-        char* name_dst = reinterpret_cast<char*>(base + cursor);
-        std::memcpy(name_dst, names[i].c_str(), names[i].size() + 1);
-        cursor += names[i].size() + 1;
-        cursor = (cursor + 7u) & ~std::size_t{7u};
-
-        std::uint8_t* data_dst = base + cursor;
-        if (!payloads[i].empty()) {
-            std::memcpy(data_dst, payloads[i].data(), payloads[i].size());
-        }
-        cursor += payloads[i].size();
-        cursor = (cursor + 7u) & ~std::size_t{7u};
-
-        structs[i].info.name = name_dst;
-        structs[i].info.size = static_cast<std::uint32_t>(payloads[i].size());
-        structs[i].data      = data_dst;
+        const auto name_bytes = names[i].size() + 1;
+        auto& blob = headers[i];
+        blob.info.name = reinterpret_cast<char*>(cursor);
+        blob.info.size = sizes[i];
+        std::memcpy(cursor, names[i].c_str(), name_bytes);
+        cursor += name_bytes;
+        blob.data = cursor;
+        std::ifstream in(BlobFilePath(dir, names[i]), std::ios::binary);
+        if (!in.read(reinterpret_cast<char*>(cursor), sizes[i])) return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+        cursor += sizes[i];
     }
+    return S_OK;
+}
 
-    if (out_count) *out_count = static_cast<std::uint32_t>(names.size());
+HRESULT CopyBlobNames(const char** source, std::uint32_t count, std::vector<std::string>& names) {
+    if (!source && count) return E_INVALIDARG;
+    names.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (!IsSafeSaveComponentName(source[i])) return E_INVALIDARG;
+        names.emplace_back(source[i]);
+    }
     return S_OK;
 }
 
@@ -576,69 +576,41 @@ HRESULT WINAPI GsReadBlobData(void* /*self*/,
                               std::size_t blobs_size,
                               XGameSaveBlob* blob_data) {
     TraceSaveCall("GsReadBlobData");
-    if (!container || !blob_names || !count_of_blobs) return E_INVALIDARG;
-    const std::uint32_t cnt = *count_of_blobs;
+    if (!container || !count_of_blobs) return E_INVALIDARG;
+    const auto count = *count_of_blobs;
+    *count_of_blobs = 0;
     std::vector<std::string> names;
-    names.reserve(cnt);
-    for (std::uint32_t i = 0; i < cnt; ++i) {
-        if (!blob_names[i]) return E_INVALIDARG;
-        names.emplace_back(blob_names[i]);
-    }
-    return PackReadBlobsToBuffer(container->dir, names, blobs_size, blob_data, count_of_blobs);
-}
-
-struct ReadAsyncRequest {
-    std::filesystem::path dir;
-    std::vector<std::string> names;
-};
-
-static std::mutex g_read_async_mutex;
-static std::unordered_map<XAsyncBlock*, ReadAsyncRequest> g_read_async_map;
-
-HRESULT WINAPI GsReadBlobDataAsync(void* /*self*/,
-                                   XGameSaveContainerHandle container,
-                                   const char** blob_names,
-                                   std::uint32_t count_of_blobs,
-                                   XAsyncBlock* async) {
-    TraceSaveCall("GsReadBlobDataAsync");
-    if (!container || !blob_names || !async) return E_INVALIDARG;
-    ReadAsyncRequest req;
-    req.dir = container->dir;
-    for (std::uint32_t i = 0; i < count_of_blobs; ++i) {
-        if (!IsSafeSaveComponentName(blob_names[i])) return E_INVALIDARG;
-        req.names.emplace_back(blob_names[i]);
-    }
-    {
-        std::lock_guard<std::mutex> lock(g_read_async_mutex);
-        g_read_async_map[async] = std::move(req);
-    }
-    const HRESULT hr = TaskQueueEngine::Instance().CompleteWithPayload(
-        async, &GsReadBlobDataAsync, "XGameSaveReadBlobDataAsync", S_OK, nullptr, 0);
-    if (FAILED(hr)) {
-        std::lock_guard<std::mutex> lock(g_read_async_mutex);
-        g_read_async_map.erase(async);
-    }
+    const HRESULT validated = CopyBlobNames(blob_names, count, names);
+    if (FAILED(validated)) return validated;
+    const HRESULT hr = PackReadBlobsToBuffer(container->dir, names, blobs_size, blob_data);
+    if (SUCCEEDED(hr)) *count_of_blobs = count;
     return hr;
 }
 
-HRESULT WINAPI GsReadBlobDataResult(void* /*self*/,
-                                    XAsyncBlock* async,
-                                    std::size_t blobs_size,
-                                    XGameSaveBlob* blob_data,
-                                    std::uint32_t* count_of_blobs) {
-    TraceSaveCall("GsReadBlobDataResult");
-    ReadAsyncRequest req;
-    {
-        std::lock_guard<std::mutex> lock(g_read_async_mutex);
-        auto it = g_read_async_map.find(async);
-        if (it == g_read_async_map.end()) return E_INVALIDARG;
-        req = std::move(it->second);
-        g_read_async_map.erase(it);
-    }
-    const HRESULT hr = TaskQueueEngine::Instance().AsyncGetResult(
-        async, &GsReadBlobDataAsync, 0, nullptr, nullptr);
+HRESULT WINAPI GsReadBlobDataAsync(void* /*self*/, XGameSaveContainerHandle container,
+                                   const char** blob_names, std::uint32_t count_of_blobs, XAsyncBlock* async) {
+    TraceSaveCall("GsReadBlobDataAsync");
+    if (!container || !async) return E_INVALIDARG;
+    std::vector<std::string> names;
+    const HRESULT hr = CopyBlobNames(blob_names, count_of_blobs, names);
     if (FAILED(hr)) return hr;
-    return PackReadBlobsToBuffer(req.dir, req.names, blobs_size, blob_data, count_of_blobs);
+    return TaskQueueEngine::Instance().CompleteWithFn(
+        async, &GsReadBlobDataAsync, "XGameSaveReadBlobDataAsync",
+        [dir = container->dir, names = std::move(names)](auto& out) {
+            return PackReadBlobsToBuffer(dir, names, 0, nullptr, &out);
+        }, &CopyReadBlobs);
+}
+
+HRESULT WINAPI GsReadBlobDataResult(void* /*self*/, XAsyncBlock* async, std::size_t blobs_size,
+                                    XGameSaveBlob* blob_data, std::uint32_t* count_of_blobs) {
+    TraceSaveCall("GsReadBlobDataResult");
+    if (!count_of_blobs) return E_INVALIDARG;
+    *count_of_blobs = 0;
+    std::size_t used = 0;
+    const HRESULT hr = TaskQueueEngine::Instance().AsyncGetResult(
+        async, &GsReadBlobDataAsync, blobs_size, blob_data, &used);
+    if (SUCCEEDED(hr) && used) *count_of_blobs = PackedBlobCount(blob_data);
+    return hr;
 }
 
 HRESULT WINAPI GsCreateUpdate(void* /*self*/,
@@ -750,26 +722,6 @@ HRESULT WINAPI GsFilesGetRemainingQuota(void* /*self*/,
     return S_OK;
 }
 
-struct ComGameSaveObject {
-    const void* const* vtable = nullptr;
-    std::atomic<std::uint32_t> ref{1};
-};
-
-HRESULT WINAPI GsQi(ComGameSaveObject* self, REFIID /*riid*/, void** ppv) {
-    if (!ppv) return E_POINTER;
-    self->ref.fetch_add(1, std::memory_order_relaxed);
-    *ppv = self;
-    return S_OK;
-}
-ULONG WINAPI GsAddRef(ComGameSaveObject* self) {
-    return self->ref.fetch_add(1, std::memory_order_relaxed) + 1;
-}
-ULONG WINAPI GsRelease(ComGameSaveObject* self) {
-    const ULONG r = self->ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (r == 0) delete self;
-    return r;
-}
-
 const void* g_gamesave_vtable[64]{};
 
 } // namespace
@@ -802,11 +754,6 @@ bool IsSafeSaveComponentName(const char* name) {
     return true;
 }
 
-void ShutdownGameSaveProvider() {
-    std::lock_guard<std::mutex> lock(g_read_async_mutex);
-    g_read_async_map.clear();
-}
-
 std::filesystem::path GetSaveRootDirectory() {
     wchar_t env_buf[MAX_PATH * 2]{};
     const DWORD env_len = GetEnvironmentVariableW(L"XSX_SAVE_ROOT", env_buf, static_cast<DWORD>(std::size(env_buf)));
@@ -825,54 +772,42 @@ std::filesystem::path GetSaveRootDirectory() {
     return std::filesystem::current_path() / L"saves" / L"7952987A";
 }
 
-void* CreateGameSaveProviderVtableObject(const void* const* fallback_base_vtable) {
-    static bool built = false;
-    static std::mutex m;
-    {
-        std::lock_guard<std::mutex> lock(m);
-        if (!built) {
-            for (std::size_t i = 0; i < 64; ++i) {
-                g_gamesave_vtable[i] = fallback_base_vtable[i];
-            }
-            g_gamesave_vtable[0]  = reinterpret_cast<const void*>(&GsQi);
-            g_gamesave_vtable[1]  = reinterpret_cast<const void*>(&GsAddRef);
-            g_gamesave_vtable[2]  = reinterpret_cast<const void*>(&GsRelease);
-            g_gamesave_vtable[3]  = reinterpret_cast<const void*>(&GsInitializeProvider);         // +0x18
-            g_gamesave_vtable[4]  = reinterpret_cast<const void*>(&GsInitializeProviderAsync);    // +0x20
-            g_gamesave_vtable[5]  = reinterpret_cast<const void*>(&GsInitializeProviderResult);   // +0x28
-            g_gamesave_vtable[6]  = reinterpret_cast<const void*>(&GsCloseProvider);              // +0x30
-            g_gamesave_vtable[7]  = reinterpret_cast<const void*>(&GsGetRemainingQuota);          // +0x38
-            g_gamesave_vtable[8]  = reinterpret_cast<const void*>(&GsGetRemainingQuotaAsync);     // +0x40
-            g_gamesave_vtable[9]  = reinterpret_cast<const void*>(&GsGetRemainingQuotaResult);    // +0x48
-            g_gamesave_vtable[10] = reinterpret_cast<const void*>(&GsDeleteContainer);            // +0x50
-            g_gamesave_vtable[11] = reinterpret_cast<const void*>(&GsDeleteContainerAsync);       // +0x58
-            g_gamesave_vtable[12] = reinterpret_cast<const void*>(&GsDeleteContainerResult);      // +0x60
-            g_gamesave_vtable[13] = reinterpret_cast<const void*>(&GsGetContainerInfo);           // +0x68
-            g_gamesave_vtable[14] = reinterpret_cast<const void*>(&GsEnumerateContainerInfo);     // +0x70
-            g_gamesave_vtable[15] = reinterpret_cast<const void*>(&GsEnumerateContainerInfoByName);// +0x78
-            g_gamesave_vtable[16] = reinterpret_cast<const void*>(&GsCreateContainer);            // +0x80
-            g_gamesave_vtable[17] = reinterpret_cast<const void*>(&GsCloseContainer);             // +0x88
-            g_gamesave_vtable[18] = reinterpret_cast<const void*>(&GsEnumerateBlobInfo);          // +0x90
-            g_gamesave_vtable[19] = reinterpret_cast<const void*>(&GsEnumerateBlobInfoByName);    // +0x98
-            g_gamesave_vtable[20] = reinterpret_cast<const void*>(&GsReadBlobData);               // +0xA0
-            g_gamesave_vtable[21] = reinterpret_cast<const void*>(&GsReadBlobDataAsync);          // +0xA8
-            g_gamesave_vtable[22] = reinterpret_cast<const void*>(&GsReadBlobDataResult);         // +0xB0
-            g_gamesave_vtable[23] = reinterpret_cast<const void*>(&GsCreateUpdate);               // +0xB8
-            g_gamesave_vtable[24] = reinterpret_cast<const void*>(&GsCloseUpdate);                // +0xC0
-            g_gamesave_vtable[25] = reinterpret_cast<const void*>(&GsSubmitBlobWrite);            // +0xC8
-            g_gamesave_vtable[26] = reinterpret_cast<const void*>(&GsSubmitBlobDelete);           // +0xD0
-            g_gamesave_vtable[27] = reinterpret_cast<const void*>(&GsSubmitUpdate);               // +0xD8
-            g_gamesave_vtable[28] = reinterpret_cast<const void*>(&GsSubmitUpdateAsync);          // +0xE0
-            g_gamesave_vtable[29] = reinterpret_cast<const void*>(&GsSubmitUpdateResult);         // +0xE8
-            g_gamesave_vtable[30] = reinterpret_cast<const void*>(&GsFilesGetFolderWithUiAsync);  // +0xF0
-            g_gamesave_vtable[31] = reinterpret_cast<const void*>(&GsFilesGetFolderWithUiResult); // +0xF8
-            g_gamesave_vtable[32] = reinterpret_cast<const void*>(&GsFilesGetRemainingQuota);     // +0x100
-            built = true;
-        }
-    }
-    auto* obj = new ComGameSaveObject();
-    obj->vtable = g_gamesave_vtable;
-    return obj;
+const void* const* GetGameSaveVtable(const void* const* fallback_base_vtable) {
+    static std::once_flag once;
+    std::call_once(once, [fallback_base_vtable] {
+        std::copy_n(fallback_base_vtable, std::size(g_gamesave_vtable), g_gamesave_vtable);
+        g_gamesave_vtable[3]  = reinterpret_cast<const void*>(&GsInitializeProvider);         // +0x18
+        g_gamesave_vtable[4]  = reinterpret_cast<const void*>(&GsInitializeProviderAsync);    // +0x20
+        g_gamesave_vtable[5]  = reinterpret_cast<const void*>(&GsInitializeProviderResult);   // +0x28
+        g_gamesave_vtable[6]  = reinterpret_cast<const void*>(&GsCloseProvider);              // +0x30
+        g_gamesave_vtable[7]  = reinterpret_cast<const void*>(&GsGetRemainingQuota);          // +0x38
+        g_gamesave_vtable[8]  = reinterpret_cast<const void*>(&GsGetRemainingQuotaAsync);     // +0x40
+        g_gamesave_vtable[9]  = reinterpret_cast<const void*>(&GsGetRemainingQuotaResult);    // +0x48
+        g_gamesave_vtable[10] = reinterpret_cast<const void*>(&GsDeleteContainer);            // +0x50
+        g_gamesave_vtable[11] = reinterpret_cast<const void*>(&GsDeleteContainerAsync);       // +0x58
+        g_gamesave_vtable[12] = reinterpret_cast<const void*>(&GsDeleteContainerResult);      // +0x60
+        g_gamesave_vtable[13] = reinterpret_cast<const void*>(&GsGetContainerInfo);           // +0x68
+        g_gamesave_vtable[14] = reinterpret_cast<const void*>(&GsEnumerateContainerInfo);     // +0x70
+        g_gamesave_vtable[15] = reinterpret_cast<const void*>(&GsEnumerateContainerInfoByName);// +0x78
+        g_gamesave_vtable[16] = reinterpret_cast<const void*>(&GsCreateContainer);            // +0x80
+        g_gamesave_vtable[17] = reinterpret_cast<const void*>(&GsCloseContainer);             // +0x88
+        g_gamesave_vtable[18] = reinterpret_cast<const void*>(&GsEnumerateBlobInfo);          // +0x90
+        g_gamesave_vtable[19] = reinterpret_cast<const void*>(&GsEnumerateBlobInfoByName);    // +0x98
+        g_gamesave_vtable[20] = reinterpret_cast<const void*>(&GsReadBlobData);               // +0xA0
+        g_gamesave_vtable[21] = reinterpret_cast<const void*>(&GsReadBlobDataAsync);          // +0xA8
+        g_gamesave_vtable[22] = reinterpret_cast<const void*>(&GsReadBlobDataResult);         // +0xB0
+        g_gamesave_vtable[23] = reinterpret_cast<const void*>(&GsCreateUpdate);               // +0xB8
+        g_gamesave_vtable[24] = reinterpret_cast<const void*>(&GsCloseUpdate);                // +0xC0
+        g_gamesave_vtable[25] = reinterpret_cast<const void*>(&GsSubmitBlobWrite);            // +0xC8
+        g_gamesave_vtable[26] = reinterpret_cast<const void*>(&GsSubmitBlobDelete);           // +0xD0
+        g_gamesave_vtable[27] = reinterpret_cast<const void*>(&GsSubmitUpdate);               // +0xD8
+        g_gamesave_vtable[28] = reinterpret_cast<const void*>(&GsSubmitUpdateAsync);          // +0xE0
+        g_gamesave_vtable[29] = reinterpret_cast<const void*>(&GsSubmitUpdateResult);         // +0xE8
+        g_gamesave_vtable[30] = reinterpret_cast<const void*>(&GsFilesGetFolderWithUiAsync);  // +0xF0
+        g_gamesave_vtable[31] = reinterpret_cast<const void*>(&GsFilesGetFolderWithUiResult); // +0xF8
+        g_gamesave_vtable[32] = reinterpret_cast<const void*>(&GsFilesGetRemainingQuota);     // +0x100
+    });
+    return g_gamesave_vtable;
 }
 
 } // namespace xsx::xgr

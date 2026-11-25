@@ -144,6 +144,21 @@ int main() {
         std::fprintf(stderr, "[FAIL] XApuConnect failed\n");
         return 1;
     }
+    xsx::audio::XApuConnectConfig config{{1, 256, 2}, 1064960};
+    void *workspace = nullptr, *session = nullptr, *second = nullptr, *other = nullptr;
+    if (pXApuConnect(&config, &workspace, &session) != S_OK || !workspace || !session ||
+        pApuTo64(pApuTo32(workspace)) != workspace) return 1;
+    auto* bytes = static_cast<std::uint8_t*>(workspace);
+    bytes[0] = 0xA3;
+    bytes[config.shared_bytes - 1] = 0x5C;
+    config.shared_bytes = 8113;
+    if (pXApuConnect(&config, &second, &other) != S_OK || !second || second == workspace ||
+        static_cast<std::uint8_t*>(second)[8112] != 0 || bytes[0] != 0xA3 || bytes[1064959] != 0x5C) return 1;
+    pXApuDisconnect(other);
+    pXApuDisconnect(session);
+    config.shared_bytes = UINT32_MAX;
+    if (pXApuConnect(&config, &workspace, &session) != E_OUTOFMEMORY || workspace || session ||
+        pXApuConnect(&config, nullptr, &session) != E_INVALIDARG) return 1;
     xsx::audio::XApuPacket64 cmd1{}, cmd5{}, cmd2{};
     cmd1.words[0] = 1u; cmd1.words[1] = 7u;
     cmd5.words[0] = 5u; cmd5.words[1] = 7u; cmd5.words[13] = apu32; cmd5.words[14] = 2048u; cmd5.words[15] = 1u;

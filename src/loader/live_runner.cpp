@@ -1,9 +1,11 @@
 #include "loader/live_runner.h"
 #include "common/logger.h"
+#include "common/sse4a.h"
 #include "common/telemetry.h"
 
 #include <windows.h>
 #include <dbghelp.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cctype>
@@ -11,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -18,6 +21,52 @@
 namespace xsx::loader {
 
 namespace {
+
+struct CloseWinHandle {
+    void operator()(HANDLE handle) const noexcept {
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+};
+using ScopedHandle = std::unique_ptr<void, CloseWinHandle>;
+
+// The marker exists for the launcher's entire run. The process check also
+// covers titles already started directly or with an older launcher.
+DWORD AcquireTitleSlot(const std::filesystem::path& path, ScopedHandle& marker, DWORD& existing_pid) {
+    ScopedHandle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
+    if (file.get() == INVALID_HANDLE_VALUE) return GetLastError();
+    BY_HANDLE_FILE_INFORMATION id{};
+    if (!GetFileInformationByHandle(file.get(), &id)) return GetLastError();
+    wchar_t name[80]{};
+    std::swprintf(name, std::size(name), L"Local\\XSX_Title_%08lx_%08lx%08lx",
+                  id.dwVolumeSerialNumber, id.nFileIndexHigh, id.nFileIndexLow);
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, name);
+    const DWORD status = GetLastError();
+    marker.reset(mutex);
+    if (!mutex || status == ERROR_ALREADY_EXISTS) return status;
+
+    ScopedHandle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (snapshot.get() == INVALID_HANDLE_VALUE) return GetLastError();
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (!Process32FirstW(snapshot.get(), &entry)) return GetLastError();
+    const auto basename = path.filename();
+    do {
+        if (_wcsicmp(entry.szExeFile, basename.c_str()) != 0) continue;
+        ScopedHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID));
+        if (!process) continue;
+        wchar_t image[32768];
+        DWORD length = static_cast<DWORD>(std::size(image));
+        if (!QueryFullProcessImageNameW(process.get(), 0, image, &length)) continue;
+        std::error_code ec;
+        if (std::filesystem::equivalent(path, image, ec)) {
+            existing_pid = entry.th32ProcessID;
+            return ERROR_ALREADY_EXISTS;
+        }
+    } while (Process32NextW(snapshot.get(), &entry));
+    const DWORD enumeration_error = GetLastError();
+    return enumeration_error == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : enumeration_error;
+}
 
 struct ProcessBasicInfo {
     PVOID reserved1 = nullptr;
@@ -610,6 +659,19 @@ int RunControlled(const std::filesystem::path& exe_path,
         return 2;
     }
 
+    ScopedHandle title_marker;
+    DWORD existing_pid = 0;
+    const DWORD slot = AcquireTitleSlot(exe_path, title_marker, existing_pid);
+    if (slot != ERROR_SUCCESS) {
+        if (slot == ERROR_ALREADY_EXISTS) {
+            XSX_LOG_WARN("LIVE", "Title already running or starting" +
+                (existing_pid ? " (PID " + std::to_string(existing_pid) + ")" : std::string{}));
+        } else {
+            XSX_LOG_ERROR("LIVE", "Could not check title instance, Win32 error " + std::to_string(slot));
+        }
+        return static_cast<int>(slot);
+    }
+
     const auto bin_dir = GetLauncherBinDir();
     const auto exe_dir = exe_path.parent_path();
     static std::atomic<std::uint32_t> shm_seq{0};
@@ -894,9 +956,10 @@ int RunControlled(const std::filesystem::path& exe_path,
                         if (p == 1u && got >= 5 && op[1] >= 0x40u && op[1] <= 0x4Fu) ++p;
                         const bool is_clwb = (p > 0u && p + 2u < got && op[p] == 0x0Fu && op[p + 1u] == 0xAEu &&
                                               ((op[p + 2u] & 0x38u) == 0x30u) && ((op[p + 2u] >> 6) != 3u));
-                        if (is_amd_0f01 || is_clwb) {
+                        xsx::cpu::Sse4aBitField sse4a{};
+                        if (is_amd_0f01 || is_clwb || xsx::cpu::DecodeSse4a(op, got, sse4a)) {
                             if (clzero_passes++ == 0u) {
-                                XSX_LOG_WARN("LIVE", "AMD Zen ISA (MONITORX/MWAITX/CLZERO/CLWB) detected; delegated to in-process VEH emulation (xmem.dll)");
+                                XSX_LOG_INFO("LIVE", "Guest CPU instruction delegated to xmem.dll compatibility handler");
                             }
                             cont_status = DBG_EXCEPTION_NOT_HANDLED;
                             break;

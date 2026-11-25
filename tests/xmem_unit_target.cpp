@@ -1,4 +1,5 @@
 #include "shims/xmem/xmem_types.h"
+#include "common/sse4a.h"
 
 #include <windows.h>
 
@@ -39,6 +40,29 @@ bool AssertTrue(bool cond, const char* msg) {
 
 int main() {
     bool ok = true;
+
+    // Independent sources, extended registers, short input and both descriptor encodings.
+    M128A xmm[16]{};
+    xsx::cpu::Sse4aBitField field{};
+    constexpr unsigned char insert[] = {0xF2,0x45,0x0F,0x78,0xC1,0x10,0x10};
+    xmm[8].Low = UINT64_MAX;
+    xmm[9].Low = 0x12345678;
+    ok &= AssertTrue(xsx::cpu::DecodeSse4a(insert, sizeof(insert), field) && field.bytes == 7, "REX INSERTQ decode");
+    xsx::cpu::ExecuteSse4a(field, xmm);
+    ok &= AssertTrue(xmm[8].Low == 0xFFFFFFFF5678FFFFULL, "INSERTQ bit placement");
+    constexpr unsigned char extract[] = {0x66,0x41,0x0F,0x78,0xC0,0x10,0x10};
+    ok &= AssertTrue(xsx::cpu::DecodeSse4a(extract, sizeof(extract), field), "Immediate EXTRQ decode");
+    xsx::cpu::ExecuteSse4a(field, xmm);
+    ok &= AssertTrue(xmm[8].Low == 0x5678, "EXTRQ immediate register selection");
+    constexpr unsigned char insert_reg[] = {0xF2,0x0F,0x79,0xC1};
+    constexpr unsigned char extract_reg[] = {0x66,0x0F,0x79,0xC1};
+    xmm[1].High = 0x0C10; xmm[1].Low = 0xABCD;
+    ok &= AssertTrue(xsx::cpu::DecodeSse4a(insert_reg, sizeof(insert_reg), field), "Register INSERTQ decode");
+    xsx::cpu::ExecuteSse4a(field, xmm);
+    xmm[1].Low = 0x0C10;
+    ok &= AssertTrue(xmm[0].Low == 0xABCD000 && xsx::cpu::DecodeSse4a(extract_reg, sizeof(extract_reg), field), "INSERTQ register descriptor");
+    xsx::cpu::ExecuteSse4a(field, xmm);
+    ok &= AssertTrue(xmm[0].Low == 0xABCD && !xsx::cpu::DecodeSse4a(insert, sizeof(insert)-1, field), "EXTRQ register descriptor and truncation");
 
     // 1. XMemAlloc alignment tests (64 KiB attribute 0xF0814000 observed in GTA6 + 4 MiB page attribute)
     void* p64k = XMemAlloc(0x60000, 0xF0814000ULL);

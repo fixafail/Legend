@@ -80,6 +80,7 @@ struct AsyncState {
     HRESULT status = E_PENDING;
     std::size_t result_size = 0;
     std::vector<std::uint8_t> payload;
+    TaskQueueEngine::CopyPayload copy_payload = nullptr;
     bool has_payload = false;
     std::atomic<bool> cancelled{false};
     bool scheduled = false;
@@ -1037,7 +1038,7 @@ HRESULT TaskQueueEngine::AsyncGetResultSize(XAsyncBlock* async, std::size_t* buf
 }
 
 HRESULT TaskQueueEngine::AsyncGetResult(XAsyncBlock* async,
-                                        const void* /*identity*/,
+                                        const void* identity,
                                         std::size_t buffer_size,
                                         void* buffer,
                                         std::size_t* buffer_used_out) {
@@ -1050,6 +1051,9 @@ HRESULT TaskQueueEngine::AsyncGetResult(XAsyncBlock* async,
         std::lock_guard<std::mutex> lock(st->mutex);
         status_copy = st->status;
         req_size = st->result_size;
+        // Shared status-only result wrappers can finish several operations.
+        // A typed result must always belong to the matching provider.
+        if ((identity || req_size != 0) && identity != st->identity) return E_INVALIDARG;
     }
     if (status_copy == E_PENDING) return E_PENDING;
 
@@ -1066,7 +1070,8 @@ HRESULT TaskQueueEngine::AsyncGetResult(XAsyncBlock* async,
         if (buffer_used_out) *buffer_used_out = 0;
     } else if (st->has_payload) {
         if (req_size > 0 && buffer) {
-            std::memcpy(buffer, st->payload.data(), req_size);
+            if (st->copy_payload) st->copy_payload(buffer, st->payload.data(), req_size);
+            else std::memcpy(buffer, st->payload.data(), req_size);
         }
         if (buffer_used_out) *buffer_used_out = req_size;
     } else if (st->provider) {
@@ -1150,10 +1155,11 @@ HRESULT TaskQueueEngine::CompleteWithPayload(XAsyncBlock* async,
 HRESULT TaskQueueEngine::CompleteWithFn(XAsyncBlock* async,
                                         const void* identity,
                                         const char* identity_name,
-                                        std::function<HRESULT(std::vector<std::uint8_t>& out_buf)> fn) {
+                                        std::function<HRESULT(std::vector<std::uint8_t>& out_buf)> fn,
+                                        CopyPayload copy_payload) {
     if (!fn) return E_INVALIDARG;
     return StartWork(async, identity, identity_name,
-        [fn = std::move(fn)](auto& out, const auto&) { return fn(out); }, false);
+        [fn = std::move(fn)](auto& out, const auto&) { return fn(out); }, false, copy_payload);
 }
 
 HRESULT TaskQueueEngine::RunDialog(XAsyncBlock* async, const void* identity, const char* name,
@@ -1162,7 +1168,7 @@ HRESULT TaskQueueEngine::RunDialog(XAsyncBlock* async, const void* identity, con
 }
 
 HRESULT TaskQueueEngine::StartWork(XAsyncBlock* async, const void* identity, const char* identity_name,
-                                   AsyncWorkFn fn, bool separate_thread) {
+                                   AsyncWorkFn fn, bool separate_thread, CopyPayload copy_payload) {
     if (!async) return E_INVALIDARG;
     auto st = std::make_shared<AsyncState>();
     st->async = async;
@@ -1170,6 +1176,8 @@ HRESULT TaskQueueEngine::StartWork(XAsyncBlock* async, const void* identity, con
     st->identity_name = identity_name;
     st->queue = ResolveQueueOrDefault(async->queue);
     st->has_payload = true;
+
+    st->copy_payload = copy_payload;
 
     std::shared_ptr<AsyncState> prev;
     {

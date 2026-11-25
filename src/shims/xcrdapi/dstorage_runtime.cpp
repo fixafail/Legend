@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -23,6 +24,32 @@ namespace {
 bool TraceStorage() noexcept {
     static const bool enabled = GetEnvironmentVariableW(L"XSX_TRACE_STORAGE", nullptr, 0) != 0;
     return enabled;
+}
+
+// Record the producer once, while the enqueue call still has the guest stack.
+// Worker failures occur later, after that stack has unwound.
+void TracePhysicalReadBoundary(const DSTORAGE_REQUEST_X& req) {
+    if (!TraceStorage() || !(req.options & kOptionDestIsPhysicalPages) ||
+        !(req.options & kOptionZlibBit) || !req.page_offset ||
+        ((req.page_offset + req.destination_size) & 0xFFFFu) != 0) return;
+    static std::atomic_flag traced = ATOMIC_FLAG_INIT;
+    if (traced.test_and_set(std::memory_order_relaxed)) return;
+    void* stack[20]{};
+    const WORD count = CaptureStackBackTrace(1, static_cast<DWORD>(std::size(stack)), stack, nullptr);
+    const HMODULE title = GetModuleHandleW(nullptr);
+    std::string message = "Physical compressed read ending on a page boundary, title stack";
+    for (WORD i = 0; i < count; ++i) {
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(stack[i]), &module) && module == title) {
+            char rva[32]{};
+            std::snprintf(rva, sizeof(rva), " +0x%llX",
+                static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(stack[i]) -
+                                                reinterpret_cast<std::uintptr_t>(title)));
+            message += rva;
+        }
+    }
+    XSX_LOG_INFO("DStorage", message);
 }
 
 // Prueft, ob [ptr, ptr+size) vollstaendig committed und beschreibbar ist. Xbox-Ziele liegen
@@ -538,6 +565,18 @@ struct DStorageQueueImpl {
                                           static_cast<unsigned>(op.request.source_size),
                                           static_cast<unsigned>(op.request.destination_size));
                             XSX_LOG_WARN("XCRDAPI.dll", msg);
+                            if (TraceStorage() && op.pinned_file) {
+                                wchar_t path[2048]{};
+                                const DWORD n = GetFinalPathNameByHandleW(op.pinned_file->handle, path,
+                                    static_cast<DWORD>(std::size(path)), FILE_NAME_NORMALIZED);
+                                if (n && n < std::size(path)) {
+                                    char detail[260]{};
+                                    std::snprintf(detail, sizeof(detail), " offset=%llu page_offset=%u reserved12=%u reserved14=%u reserved1c=%u intermediate=%u",
+                                        op.request.file_offset, op.request.page_offset, op.request.reserved0, op.request.reserved1,
+                                        op.request.reserved2, op.request.intermediate_size);
+                                    XSX_LOG_INFO("DStorage", "Failed file range " + std::filesystem::path(path).filename().string() + detail);
+                                }
+                            }
                         }
                         RecordError(hr, 0, op.request);
                     }
@@ -626,6 +665,7 @@ struct DStorageQueueImpl {
 
     static void WINAPI EnqueueRequest(DStorageQueueImpl* self, const DSTORAGE_REQUEST_X* req) {
         if (!self || !req) return;
+        TracePhysicalReadBoundary(*req);
         QueueOp op;
         op.kind = QueueOp::Kind::Request;
         op.request = *req;

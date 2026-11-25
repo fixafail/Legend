@@ -18,6 +18,12 @@ enum class AudioCodecFormat : std::uint32_t {
 struct XApuPacket64 {
     std::uint32_t words[16];
 };
+// Prefix of the caller's XApu connection configuration. The shared allocation
+// size is in bytes at offset 12, independently of the other queue settings.
+struct XApuConnectConfig {
+    std::uint32_t settings[3];
+    std::uint32_t shared_bytes;
+};
 static_assert(sizeof(XApuPacket64) == 64u, "XApuPacket64 must be 64 bytes");
 
 struct XsxAudioTelemetry {
@@ -56,6 +62,8 @@ XSX_CORE_API HRESULT AudioSubmitEncodedBuffer(const void* data,
                                               AudioCodecFormat codec) noexcept;
 
 XSX_CORE_API HRESULT XApuEngineConnect(void** handle_out) noexcept;
+XSX_CORE_API HRESULT XApuEngineConnect(const XApuConnectConfig* config, void** shared_out,
+                                       void** handle_out) noexcept;
 XSX_CORE_API HRESULT XApuEngineDisconnect(void* handle) noexcept;
 XSX_CORE_API HRESULT XApuEngineEnqueue(void* handle, const XApuPacket64* cmd, std::uint32_t flags) noexcept;
 XSX_CORE_API std::uint32_t XApuEngineGetResultCount(void* handle) noexcept;

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -32,7 +33,8 @@ struct ApuBlock {
 struct XApuInstance {
     std::mutex mutex;
     std::deque<XApuPacket64> results;
-    bool connected = true;
+    void* shared_memory = nullptr;
+    ~XApuInstance() { ApuHeapFree(shared_memory); }
 };
 
 struct XDspInstance {
@@ -474,9 +476,28 @@ HRESULT AudioSubmitEncodedBuffer(const void* data,
 }
 
 HRESULT XApuEngineConnect(void** handle_out) noexcept {
+    return XApuEngineConnect(nullptr, nullptr, handle_out);
+}
+
+HRESULT XApuEngineConnect(const XApuConnectConfig* config, void** shared_out, void** handle_out) noexcept {
+    if (shared_out) *shared_out = nullptr;
+    if (handle_out) *handle_out = nullptr;
+    const auto size = config ? config->shared_bytes : 0u;
+    if (!handle_out || (size && !shared_out) || (shared_out && shared_out == handle_out)) return E_INVALIDARG;
+
+    std::unique_ptr<XApuInstance> inst;
+    try {
+        inst = std::make_unique<XApuInstance>();
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    if (size) {
+        const HRESULT hr = ApuHeapAlloc(&inst->shared_memory, size, 4096u);
+        if (FAILED(hr)) return hr;
+        *shared_out = inst->shared_memory;
+    }
     AudioEnsureStarted();
-    auto* inst = new XApuInstance();
-    if (handle_out) *handle_out = inst;
+    *handle_out = inst.release();
     return S_OK;
 }
 

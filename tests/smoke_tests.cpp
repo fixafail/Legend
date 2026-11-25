@@ -101,7 +101,7 @@ bool TestXMemAndRuntime(const std::filesystem::path& bin_dir) {
     auto pCid = reinterpret_cast<ConsoleIdFn>(GetProcAddress(xgr, "XSystemGetConsoleId"));
     char cid[64]{};
     std::size_t used = 0;
-    if (!pDev || pDev() != 4 || !pCid || FAILED(pCid(sizeof(cid), cid, &used)) || used == 0) {
+    if (!pDev || pDev() != 0x07 || !pCid || FAILED(pCid(sizeof(cid), cid, &used)) || used == 0) {
         std::fprintf(stderr, "[FAIL] xgameruntime functional baseline check failed\n");
         FreeLibrary(xgr);
         return false;
@@ -232,6 +232,12 @@ int main() {
     ok &= TestXMemAndRuntime(bin_dir);
 
     const std::filesystem::path launcher = bin_dir / L"xsx_launcher.exe";
+    wchar_t own_path[32768]{};
+    if (!GetModuleFileNameW(nullptr, own_path, static_cast<DWORD>(std::size(own_path))) ||
+        RunProcessAndWait(L"\"" + launcher.wstring() + L"\" --run-controlled \"" + own_path + L"\"") != ERROR_ALREADY_EXISTS) {
+        std::fprintf(stderr, "[FAIL] Launcher did not recognize the already running test process\n");
+        ok = false;
+    }
     const std::filesystem::path target = LR"(i:\1-gta6xbox\GTA6\game_scarlett_master.exe)";
     std::error_code ec;
     if (std::filesystem::exists(target, ec)) {

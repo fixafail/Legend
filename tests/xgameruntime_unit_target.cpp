@@ -199,7 +199,6 @@ int main() {
 
     if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(tq_obj, 0xE8)(tq_obj)), "XAsyncTaskQueue+0xE8 failed")) return 1;
     Slot<void(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle)>(tq_obj, 0x88)(tq_obj, manual_q);
-    Slot<ULONG(WINAPI*)(void*)>(tq_obj, 0x10)(tq_obj);
     std::printf("[PASS] XTaskQueue Manual, RegisterWaiter, +0xE8 & XAsyncRun passed\n");
 
     // 4. XSystem / XAnalytics / XGameTitle / XPackage+0x138 / XDisplay+0x20 checks
@@ -267,6 +266,32 @@ int main() {
             usr_obj, user_h, 0, sizeof(gtag), gtag, &gused);
         if (!Check(std::strcmp(gtag, "PlayerOne") == 0, "XUserGetGamertag != PlayerOne")) return 1;
 
+        constexpr GUID gamertag_iid = MakeGuid(0xCEF4FAC0,0x7676,0x4A94,0xA1,0x19,0x4C,0x43,0xF9,0xEB,0x5B,0x74);
+        void* tag_view = nullptr;
+        if (!Check(pQuery(&kAllProviders[1], gamertag_iid, &tag_view) == S_OK && tag_view != usr_obj,
+                   "Gamertag IID must resolve its own method table")) return 1;
+        using GetTag = HRESULT(WINAPI*)(void*, xsx::xgr::XUserHandle, std::uint32_t, std::size_t, char*, std::size_t*);
+        const auto get_tag = Slot<GetTag>(tag_view, 0x18);
+        for (auto component : {0u, 1u, 3u}) {
+            gtag[0] = '\0';
+            if (!Check(get_tag(tag_view, user_h, component, sizeof(gtag), gtag, nullptr) == S_OK &&
+                       std::strcmp(gtag, "PlayerOne") == 0, "Gamertag extension first slot")) return 1;
+        }
+        if (!Check(get_tag(tag_view, user_h, 2, 1, gtag, &gused) == S_OK && gused == 1 && !gtag[0] &&
+                   get_tag(tag_view, user_h, 4, sizeof(gtag), gtag, &gused) == E_INVALIDARG &&
+                   get_tag(tag_view, user_h, 0, 1, gtag, &gused) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) &&
+                   gused == sizeof("PlayerOne"), "Gamertag component and buffer contract")) return 1;
+        auto* extended = static_cast<IUnknown*>(tag_view);
+        IUnknown* identity = nullptr;
+        if (!Check(extended->QueryInterface(IID_PPV_ARGS(&identity)) == S_OK && identity == usr_obj,
+                   "Both XUser views must have one IUnknown identity")) return 1;
+        void* missing = tag_view;
+        if (!Check(identity->QueryInterface(kAllProviders[0], &missing) == E_NOINTERFACE && !missing &&
+                   pQuery(&kAllProviders[0], gamertag_iid, &missing) == E_NOINTERFACE && !missing,
+                   "Unsupported interface must not return a different ABI")) return 1;
+        identity->Release();
+        extended->Release();
+
         xsx::xgr::XAsyncBlock tab{};
         Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XUserHandle, std::uint32_t, const char*, const char*, std::size_t, const void*, std::size_t, const void*, xsx::xgr::XAsyncBlock*)>(
             usr_obj, 0xB8)(usr_obj, user_h, 0, "GET", "https://auth.xboxlive.com/", 0, nullptr, 0, nullptr, &tab);
@@ -288,6 +313,14 @@ int main() {
         Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, xsx::xgr::XStoreGameLicense*)>(st_obj, 0xE8)(st_obj, &lab, &slic);
         if (!Check(slic.isActive && !slic.isTrial && std::strcmp(slic.skuStoreId, "9NL3WWNZLZZN") == 0,
                    "XStoreGameLicense check failed")) return 1;
+        xsx::xgr::XAsyncBlock add_on{};
+        xsx::xgr::XStoreLicenseHandle unavailable = nullptr;
+        const auto acquire_add_on = Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XStoreContextHandle, const char*, xsx::xgr::XAsyncBlock*)>(st_obj, 0x238);
+        const auto acquire_result = Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, xsx::xgr::XStoreLicenseHandle*)>(st_obj, 0x240);
+        if (!Check(acquire_add_on(st_obj, sctx, "TestProduct", &add_on) == S_OK &&
+                   Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, bool)>(tq_obj, 0x18)(tq_obj, &add_on, true) == E_NOTIMPL &&
+                   acquire_result(st_obj, &add_on, &unavailable) == E_NOTIMPL && !unavailable,
+                   "Unavailable Store service must complete requests with a failure and no license")) return 1;
         Slot<void(WINAPI*)(void*, xsx::xgr::XStoreContextHandle)>(st_obj, 0x20)(st_obj, sctx);
         Slot<ULONG(WINAPI*)(void*)>(st_obj, 0x10)(st_obj);
 
@@ -369,12 +402,37 @@ int main() {
                    out_blobs[1].info.size == sizeof(blobB) && std::memcmp(out_blobs[1].data, blobB, sizeof(blobB)) == 0,
                    "ReadBlobData payload mismatch after reopen")) return 1;
 
+        xsx::xgr::XAsyncBlock read_ab{};
+        using ReadAsync = HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveContainerHandle, const char**, std::uint32_t, xsx::xgr::XAsyncBlock*);
+        using ReadResult = HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, std::size_t, xsx::xgr::XGameSaveBlob*, std::uint32_t*);
+        const auto start_read = Slot<ReadAsync>(gs_obj, 0xA8);
+        const auto finish_read = Slot<ReadResult>(gs_obj, 0xB0);
+        const auto wait_read = Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, bool)>(tq_obj, 0x18);
+        const auto read_size = Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, std::size_t*)>(tq_obj, 0x20);
+        std::size_t required = 0;
+        if (!Check(start_read(gs_obj, cont2, bnames, 2, &read_ab) == S_OK && wait_read(tq_obj, &read_ab, true) == S_OK &&
+                   read_size(tq_obj, &read_ab, &required) == S_OK && required > sizeof(blobA) + sizeof(blobB),
+                   "Async save read must advertise its complete result size")) return 1;
+        rbuf.assign(required, 0);
+        out_blobs = reinterpret_cast<xsx::xgr::XGameSaveBlob*>(rbuf.data());
+        using GenericResult = HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, const void*, std::size_t, void*, std::size_t*);
+        const auto generic_result = Slot<GenericResult>(tq_obj, 0x38);
+        if (!Check(generic_result(tq_obj, &read_ab, &read_ab, required, out_blobs, nullptr) == E_INVALIDARG,
+                   "A mismatched async result must leave the save payload available to its provider")) return 1;
+        if (!Check(FAILED(finish_read(gs_obj, &read_ab, required - 1, out_blobs, &bcnt)) &&
+                   finish_read(gs_obj, &read_ab, required, out_blobs, &bcnt) == S_OK && bcnt == 2 &&
+                   std::strcmp(out_blobs[0].info.name, bnames[0]) == 0 && std::strcmp(out_blobs[1].info.name, bnames[1]) == 0 &&
+                   out_blobs[0].data >= rbuf.data() && out_blobs[1].data + sizeof(blobB) <= rbuf.data() + required &&
+                   std::memcmp(out_blobs[0].data, blobA, sizeof(blobA)) == 0 && std::memcmp(out_blobs[1].data, blobB, sizeof(blobB)) == 0,
+                   "Async save read must survive a short buffer and return caller-owned blob pointers")) return 1;
+
         Slot<void(WINAPI*)(void*, xsx::xgr::XGameSaveContainerHandle)>(gs_obj, 0x88)(gs_obj, cont2);
         Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle, const char*)>(gs_obj, 0x50)(gs_obj, gsp2, "autosave0");
         Slot<void(WINAPI*)(void*, xsx::xgr::XGameSaveProviderHandle)>(gs_obj, 0x30)(gs_obj, gsp2);
         Slot<ULONG(WINAPI*)(void*)>(gs_obj, 0x10)(gs_obj);
     }
     std::printf("[PASS] XGameSave 2048MB disk persistence & traversal protection passed\n");
+    Slot<ULONG(WINAPI*)(void*)>(tq_obj, 0x10)(tq_obj);
 
     // 7. libHttpClient Offline Guard test (always runs against our shim)
     {

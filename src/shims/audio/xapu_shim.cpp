@@ -7,16 +7,8 @@
 
 extern "C" {
 
-// Exakte 3-Argument-Signatur aus game_scarlett_master.exe @ 0x1443AEE69:
-// rcx=ctx0, rdx=ctx1, r8=&handle_out
-HRESULT WINAPI XApuConnect(void* ctx0, void* ctx1, void** handle_out) {
-    (void)ctx0;
-    (void)ctx1;
-    void** target = handle_out ? handle_out : static_cast<void**>(nullptr);
-    if (!target) {
-        return E_INVALIDARG;
-    }
-    return xsx::audio::XApuEngineConnect(target);
+HRESULT WINAPI XApuConnect(const xsx::audio::XApuConnectConfig* config, void** shared_out, void** handle_out) {
+    return xsx::audio::XApuEngineConnect(config, shared_out, handle_out);
 }
 
 HRESULT WINAPI XApuDisconnect(void* handle) {

@@ -1,4 +1,5 @@
 #include "common/logger.h"
+#include "common/sse4a.h"
 #include "common/telemetry.h"
 #include "common/vfs_sandbox.h"
 #include "shims/xmem/xmem_manager.h"
@@ -83,6 +84,16 @@ LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
     }
     CONTEXT* ctx = ep->ContextRecord;
     const auto* ip = reinterpret_cast<const unsigned char*>(ctx->Rip);
+    xsx::cpu::Sse4aBitField bitfield{};
+    __try {
+        if (xsx::cpu::DecodeSse4a(ip, 7, bitfield)) {
+            xsx::cpu::ExecuteSse4a(bitfield, ctx->FltSave.XmmRegisters);
+            ctx->Rip += bitfield.bytes;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     const std::size_t p67 = (ip[0] == 0x67u) ? 1u : 0u;
     if (ip[p67] == 0x0Fu && ip[p67 + 1u] == 0x01u) {
         const unsigned char sub = ip[p67 + 2u];

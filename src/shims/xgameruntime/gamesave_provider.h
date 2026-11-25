@@ -8,8 +8,7 @@
 namespace xsx::xgr {
 
 // Erstellt die Vtable für XGameSave (704C3F58-E629-4CC2-B197-30511B996FE2)
-void* CreateGameSaveProviderVtableObject(const void* const* fallback_base_vtable);
-void ShutdownGameSaveProvider();
+const void* const* GetGameSaveVtable(const void* const* fallback_base_vtable);
 
 // Prüft sichere Container-/Blob-Namen ohne Path Traversal
 bool IsSafeSaveComponentName(const char* name);

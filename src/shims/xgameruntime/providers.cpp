@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -46,6 +47,7 @@ std::string GuidToString(const GUID* g) {
 // Alle 20 Provider-GUIDs (17 in game_scarlett_master.exe + 3 in XCurl / libHttpClient.GDK)
 constexpr GUID kGuidAsyncTaskQueue = MakeGuid(0x073B7DCB, 0x1FCF, 0x4030, 0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28);
 constexpr GUID kGuidXUser          = MakeGuid(0x01ACD177, 0x91F9, 0x4763, 0xA3, 0x8E, 0xCC, 0xBB, 0x55, 0xCE, 0x32, 0xE0);
+constexpr GUID kIidUserGamertag    = MakeGuid(0xCEF4FAC0, 0x7676, 0x4A94, 0xA1, 0x19, 0x4C, 0x43, 0xF9, 0xEB, 0x5B, 0x74);
 constexpr GUID kGuidXStore         = MakeGuid(0x0DD112AC, 0x7C24, 0x448C, 0xB9, 0x2B, 0x39, 0x60, 0xFB, 0x5B, 0xD3, 0x0C);
 constexpr GUID kGuidXGameSave      = MakeGuid(0x704C3F58, 0xE629, 0x4CC2, 0xB1, 0x97, 0x30, 0x51, 0x1B, 0x99, 0x6F, 0xE2);
 constexpr GUID kGuidXPackage       = MakeGuid(0xAF406016, 0xE850, 0x4AA8, 0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E);
@@ -68,34 +70,79 @@ constexpr GUID kGuidXGameInvite    = MakeGuid(0x0651AAE2, 0x4012, 0x4077, 0xBF, 
 constexpr GUID kGuidUnknown7D82    = MakeGuid(0x7D824997, 0x10DC, 0x45AB, 0x86, 0xB7, 0x27, 0x37, 0x76, 0x7C, 0x0B, 0xF1);
 constexpr GUID kGuidUnknown95FD    = MakeGuid(0x95FD18D2, 0x74DD, 0x4D7C, 0xAA, 0x1B, 0x0B, 0x51, 0x82, 0x76, 0x65, 0xD6);
 
-struct ComObjectBase {
-    const void* const* vtable = nullptr;
-    std::atomic<std::uint32_t> ref_count{1};
-    const char* debug_name = "UnknownProvider";
+constexpr GUID kIidXDisplay = MakeGuid(0x35F07670, 0x706E, 0x4BFB, 0x94, 0x76, 0x09, 0x07, 0x98, 0xC5, 0xEB, 0xF3);
+constexpr GUID kIidXNetworking = MakeGuid(0xBF2346B2, 0x39AF, 0x4658, 0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3);
+constexpr GUID kIidXPackage = MakeGuid(0x0B9D556E, 0xAB70, 0x43F4, 0xBA, 0xA0, 0x99, 0x99, 0xAC, 0x4C, 0xB0, 0x40);
+constexpr GUID kIidGameEnv = MakeGuid(0x41A4E10C, 0x5A7E, 0x41D9, 0x8C, 0x37, 0x37, 0xBD, 0xE6, 0x2A, 0x07, 0xD6);
+constexpr GUID kIidXAccessibility = MakeGuid(0xD722B373, 0x8C4D, 0x4692, 0x9E, 0x51, 0xD6, 0xAD, 0x9B, 0x37, 0xAA, 0x7D);
+constexpr GUID kIidXGameTitle = MakeGuid(0x2549F142, 0x6419, 0x4A06, 0x97, 0xB5, 0x93, 0x1A, 0xAB, 0x7C, 0x2F, 0x34);
+constexpr GUID kIidXSystem = MakeGuid(0x1861CF2E, 0xE18B, 0x4834, 0xA9, 0xF5, 0xB4, 0xA4, 0xE6, 0xEF, 0xB4, 0xCF);
+constexpr GUID kIidXGameSave = MakeGuid(0x1BFFF3AF, 0xF14A, 0x40A3, 0x8E, 0x35, 0x9A, 0xDA, 0x90, 0x65, 0x93, 0xF9);
+constexpr GUID kIidXGameUi = MakeGuid(0xEAF669DF, 0x5542, 0x4590, 0x99, 0xA3, 0x8D, 0xC0, 0x61, 0xF8, 0x37, 0xCC);
+constexpr GUID kIidXStore = MakeGuid(0xB09D803C, 0x2414, 0x4A05, 0x82, 0xC6, 0x66, 0xDF, 0xDC, 0x9E, 0x9A, 0x44);
+constexpr GUID kIidXStoreEx = MakeGuid(0x2D42FEA5, 0xE71D, 0x4B76, 0x97, 0xCD, 0xC5, 0x0A, 0xFB, 0xB3, 0xAE, 0x5D);
+constexpr GUID kIidXAppCapture = MakeGuid(0x22E672D7, 0xB4E3, 0x406C, 0xBD, 0x50, 0x8F, 0x0D, 0x25, 0x23, 0x6F, 0x9E);
+
+using Vtable = const void* const*;
+struct Provider;
+struct InterfaceView {
+    Vtable vtable;
+    Provider* owner;
+};
+struct InterfaceSpec {
+    GUID iid;
+    Vtable vtable = nullptr;
+};
+struct Provider {
+    struct Entry { GUID iid; InterfaceView view; };
+    GUID id;
+    const char* name;
+    InterfaceView base;
+    std::vector<Entry> extensions;
+    std::atomic<ULONG> references{0};
+
+    // GDK services are stateless module-lifetime objects. Requests for a view
+    // take an external reference without allocating or rebuilding method tables.
+    Provider(GUID provider_id, const char* label, Vtable table,
+             std::initializer_list<InterfaceSpec> supported = {})
+        : id(provider_id), name(label), base{table, this} {
+        extensions.reserve(supported.size());
+        for (const auto& ext : supported) {
+            extensions.push_back({ext.iid, {ext.vtable ? ext.vtable : table, this}});
+        }
+    }
+
+    HRESULT Query(REFIID iid, void** out) {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (IsEqualGUID(iid, id) || IsEqualGUID(iid, __uuidof(IUnknown))) {
+            *out = &base;
+        } else {
+            for (auto& entry : extensions) {
+                if (IsEqualGUID(iid, entry.iid)) { *out = &entry.view; break; }
+            }
+        }
+        if (!*out) return E_NOINTERFACE;
+        references.fetch_add(1, std::memory_order_relaxed);
+        return S_OK;
+    }
 };
 
-HRESULT WINAPI BaseQi(ComObjectBase* self, REFIID /*riid*/, void** ppv) {
-    if (!ppv) return E_POINTER;
-    self->ref_count.fetch_add(1, std::memory_order_relaxed);
-    *ppv = self;
-    return S_OK;
+HRESULT WINAPI BaseQi(InterfaceView* self, REFIID iid, void** out) {
+    return self->owner->Query(iid, out);
 }
-
-ULONG WINAPI BaseAddRef(ComObjectBase* self) {
-    return self->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
+ULONG WINAPI BaseAddRef(InterfaceView* self) {
+    return self->owner->references.fetch_add(1, std::memory_order_relaxed) + 1;
 }
-
-ULONG WINAPI BaseRelease(ComObjectBase* self) {
-    const ULONG r = self->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (r == 0) delete self;
-    return r;
+ULONG WINAPI BaseRelease(InterfaceView* self) {
+    return self->owner->references.fetch_sub(1, std::memory_order_relaxed) - 1;
 }
 
 template <std::size_t SlotOffset>
-HRESULT WINAPI FallbackStub(ComObjectBase* self) {
+HRESULT WINAPI FallbackStub(InterfaceView* self) {
     static std::mutex log_m;
     static std::unordered_set<std::string> logged;
-    const std::string key = std::string(self && self->debug_name ? self->debug_name : "?") +
+    const std::string key = std::string(self->owner->name) +
                             "+0x" + ([&] {
                                 char b[16]{};
                                 std::snprintf(b, sizeof(b), "%zX", SlotOffset);
@@ -122,13 +169,6 @@ const void* const* BuildFallbackVtableImpl(std::index_sequence<Is...>) {
 const void* const* GetFallbackVtable() {
     static const void* const* tbl = BuildFallbackVtableImpl(std::make_index_sequence<93>{});
     return tbl;
-}
-
-ComObjectBase* MakeObject(const void* const* vt, const char* name) {
-    auto* o = new ComObjectBase();
-    o->vtable = vt;
-    o->debug_name = name;
-    return o;
 }
 
 // ---------------------------------------------------------------------------
@@ -368,17 +408,19 @@ HRESULT WINAPI VtUserGetState(void* /*self*/, XUserHandle user, std::uint32_t* s
 }
 HRESULT WINAPI VtUserGetGamertag(void* /*self*/,
                                  XUserHandle user,
-                                 std::uint32_t /*component*/,
+                                 std::uint32_t component,
                                  std::size_t gamertag_size,
                                  char* gamertag,
                                  std::size_t* used_out) {
-    if (!user) return E_INVALIDARG;
-    const std::size_t needed = user->gamertag.size() + 1;
+    if (!user || component > 3) return E_INVALIDARG;
+    // A classic local profile has no modern suffix.
+    const char* value = component == 2 ? "" : user->gamertag.c_str();
+    const std::size_t needed = component == 2 ? 1 : user->gamertag.size() + 1;
     if (used_out) *used_out = needed;
     if (!gamertag || gamertag_size < needed) {
         return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
     }
-    std::memcpy(gamertag, user->gamertag.c_str(), needed);
+    std::memcpy(gamertag, value, needed);
     return S_OK;
 }
 HRESULT WINAPI VtUserGetGamerPictureAsync(void* /*self*/, XUserHandle /*user*/, std::uint32_t /*size*/, XAsyncBlock* async) {
@@ -649,6 +691,20 @@ HRESULT WINAPI VtStoreGenericAsyncResult(void* /*self*/, XAsyncBlock* async) {
     return TaskQueueEngine::Instance().AsyncGetResult(async, nullptr, 0, nullptr, nullptr);
 }
 
+// The local runtime has no Microsoft Store service for acquiring durable add-ons.
+// An accepted XAsyncBlock must still reach its completion port with that failure.
+HRESULT WINAPI VtStoreAcquireDurableAsync(void*, XStoreContextHandle store, const char* product, XAsyncBlock* async) {
+    if (!store || !product || !*product || !async) return E_INVALIDARG;
+    return TaskQueueEngine::Instance().CompleteWithPayload(async, &VtStoreAcquireDurableAsync,
+        "XStoreAcquireLicenseForDurablesAsync", E_NOTIMPL, nullptr, 0);
+}
+
+HRESULT WINAPI VtStoreAcquireDurableResult(void*, XAsyncBlock* async, XStoreLicenseHandle* license) {
+    if (!license) return E_INVALIDARG;
+    *license = nullptr;
+    return TaskQueueEngine::Instance().AsyncGetResult(async, &VtStoreAcquireDurableAsync, 0, nullptr, nullptr);
+}
+
 const void* const* GetXStoreVtable() {
     static const void* vt[96]{};
     static bool built = false;
@@ -672,6 +728,8 @@ const void* const* GetXStoreVtable() {
         vt[50] = reinterpret_cast<const void*>(&VtStoreGenericAsyncResult);      // +0x190
         vt[51] = reinterpret_cast<const void*>(&VtStoreGenericAsync2);           // +0x198
         vt[52] = reinterpret_cast<const void*>(&VtStoreGenericAsyncResult);      // +0x1A0
+        vt[71] = reinterpret_cast<const void*>(&VtStoreAcquireDurableAsync);     // +0x238
+        vt[72] = reinterpret_cast<const void*>(&VtStoreAcquireDurableResult);    // +0x240
         built = true;
     }
     return vt;
@@ -1014,7 +1072,6 @@ void UninitializeSandboxRuntime() {
     }
     if (should_shutdown) {
         TaskQueueEngine::Instance().Shutdown();
-        ShutdownGameSaveProvider();
     }
 }
 
@@ -1023,89 +1080,46 @@ bool IsSandboxRuntimeInitialized() {
     return g_rt_initialized;
 }
 
-HRESULT QuerySandboxApiImpl(const GUID* provider_guid, REFIID /*iid*/, void** ppv) {
-    if (!provider_guid || !ppv) return E_INVALIDARG;
+HRESULT QuerySandboxApiImpl(const GUID* provider_guid, REFIID iid, void** ppv) {
+    if (!ppv) return E_INVALIDARG;
     *ppv = nullptr;
+    if (!provider_guid) return E_INVALIDARG;
+    if (!IsSandboxRuntimeInitialized()) TaskQueueEngine::Instance().Initialize();
 
-    // Lazy init falls direkter Aufruf vor XGameRuntimeInitialize erfolgt
-    if (!IsSandboxRuntimeInitialized()) {
-        TaskQueueEngine::Instance().Initialize();
+    static const void* const gamertag_methods[] = {
+        reinterpret_cast<const void*>(&BaseQi), reinterpret_cast<const void*>(&BaseAddRef),
+        reinterpret_cast<const void*>(&BaseRelease), reinterpret_cast<const void*>(&VtUserGetGamertag)
+    };
+    static Provider services[] = {
+        {kGuidAsyncTaskQueue, "XAsyncTaskQueue", GetAsyncTaskQueueVtable()},
+        {kGuidXUser, "XUser", GetXUserVtable(), {{kIidUserGamertag, gamertag_methods}}},
+        {kGuidXStore, "XStore", GetXStoreVtable(), {{kIidXStore}, {kIidXStoreEx}}},
+        {kGuidXGameSave, "XGameSave", GetGameSaveVtable(GetFallbackVtable()), {{kIidXGameSave}}},
+        {kGuidXPackage, "XPackage", GetXPackageVtable(), {{kIidXPackage}}},
+        {kGuidXSystem, "XSystem", GetXSystemVtable(), {{kIidXSystem}}},
+        {kGuidXAnalytics, "XAnalytics", GetXAnalyticsVtable()},
+        {kGuidXGameTitle, "XGameTitle", GetXGameTitleVtable(), {{kIidXGameTitle}}},
+        {kGuidXThread, "XThread", GetXThreadVtable()},
+        {kGuidXError, "XError", GetXErrorVtable()},
+        {kGuidXNetworking, "XNetworking", GetXNetworkingVtable(), {{kIidXNetworking}}},
+        {kGuidGameEnv, "GameEnvironment", GetGameEnvVtable(), {{kIidGameEnv}}},
+        {kGuidXDisplay, "XDisplay", GetXDisplayVtable(), {{kIidXDisplay}}},
+        {kGuidXGameUi, "XGameUi", GetFallbackVtable(), {{kIidXGameUi}}},
+        {kGuidXAccessibility, "XAccessibility", GetFallbackVtable(), {{kIidXAccessibility}}},
+        {kGuidXGameApp, "XGameApplication", GetFallbackVtable()},
+        {kGuidXAppCapture1, "XAppCapture", GetFallbackVtable(), {{kIidXAppCapture}}},
+        {kGuidXAppCapture2, "XAppCaptureEx", GetFallbackVtable()},
+        {kGuidXGameEvent, "XGameEvent", GetFallbackVtable()},
+        {kGuidXGameStream, "XGameStreaming", GetFallbackVtable()},
+        {kGuidXGameInvite, "XGameInvite", GetFallbackVtable()},
+        {kGuidUnknown7D82, "XStoreCatalogExt", GetFallbackVtable()},
+        {kGuidUnknown95FD, "XAppCaptureExt2", GetFallbackVtable()},
+    };
+    for (auto& service : services) {
+        if (GuidEqual(provider_guid, service.id)) return service.Query(iid, ppv);
     }
-
-    if (GuidEqual(provider_guid, kGuidAsyncTaskQueue)) {
-        *ppv = MakeObject(GetAsyncTaskQueueVtable(), "XAsyncTaskQueue");
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidXUser)) {
-        *ppv = MakeObject(GetXUserVtable(), "XUser");
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidXStore)) {
-        *ppv = MakeObject(GetXStoreVtable(), "XStore");
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidXGameSave)) {
-        *ppv = CreateGameSaveProviderVtableObject(GetFallbackVtable());
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidXPackage)) {
-        *ppv = MakeObject(GetXPackageVtable(), "XPackage");
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidXSystem)) {
-        *ppv = MakeObject(GetXSystemVtable(), "XSystem");
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidXAnalytics)) {
-        *ppv = MakeObject(GetXAnalyticsVtable(), "XAnalytics");
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidXGameTitle)) {
-        *ppv = MakeObject(GetXGameTitleVtable(), "XGameTitle");
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidXThread)) {
-        *ppv = MakeObject(GetXThreadVtable(), "XThread");
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidXError)) {
-        *ppv = MakeObject(GetXErrorVtable(), "XError");
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidXNetworking)) {
-        *ppv = MakeObject(GetXNetworkingVtable(), "XNetworking");
-        return S_OK;
-    }
-    if (GuidEqual(provider_guid, kGuidGameEnv)) {
-        *ppv = MakeObject(GetGameEnvVtable(), "GameEnvironment");
-        return S_OK;
-    }
-
-    // Bekannte Sekundaer-Provider sauber mit Fallback-COM-Vtable bedienen
-    const char* known_name = nullptr;
-    if (GuidEqual(provider_guid, kGuidXGameUi))             known_name = "XGameUi";
-    else if (GuidEqual(provider_guid, kGuidXAccessibility)) known_name = "XAccessibility";
-    else if (GuidEqual(provider_guid, kGuidXGameApp))       known_name = "XGameApplication";
-    else if (GuidEqual(provider_guid, kGuidXAppCapture1))   known_name = "XAppCapture";
-    else if (GuidEqual(provider_guid, kGuidXAppCapture2))   known_name = "XAppCaptureEx";
-    else if (GuidEqual(provider_guid, kGuidXDisplay)) {
-        *ppv = MakeObject(GetXDisplayVtable(), "XDisplay");
-        return S_OK;
-    }
-    else if (GuidEqual(provider_guid, kGuidXGameEvent))     known_name = "XGameEvent";
-    else if (GuidEqual(provider_guid, kGuidXGameStream))    known_name = "XGameStreaming";
-    else if (GuidEqual(provider_guid, kGuidXGameInvite))    known_name = "XGameInvite";
-    else if (GuidEqual(provider_guid, kGuidUnknown7D82))    known_name = "XStoreCatalogExt";
-    else if (GuidEqual(provider_guid, kGuidUnknown95FD))    known_name = "XAppCaptureExt2";
-
-    if (known_name) {
-        *ppv = MakeObject(GetFallbackVtable(), known_name);
-        return S_OK;
-    }
-
-    XSX_LOG_WARN("QueryApiImpl", "Unhandled Provider GUID " + GuidToString(provider_guid) + " (returning generic COM fallback)");
-    *ppv = MakeObject(GetFallbackVtable(), "GenericProvider");
-    return S_OK;
+    XSX_LOG_WARN("QueryApiImpl", "Unknown provider " + GuidToString(provider_guid));
+    return E_NOINTERFACE;
 }
 
 HRESULT SandboxGetConsoleId(std::size_t id_size, char* id_out, std::size_t* used_out) {
@@ -1118,7 +1132,7 @@ HRESULT SandboxGetConsoleId(std::size_t id_size, char* id_out, std::size_t* used
 }
 
 std::uint32_t SandboxGetDeviceType() {
-    return 4u; // XSystemDeviceType::XboxScarlettAnaconda
+    return 0x07u; // XSystemDeviceType::XboxScarlettAnaconda
 }
 
 HRESULT SandboxStoreQueryGameLicenseAsync(XStoreContextHandle ctx, XAsyncBlock* async) {
