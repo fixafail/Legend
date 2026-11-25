@@ -11,6 +11,7 @@
 #include <deque>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -275,7 +276,15 @@ int wmain(int argc, wchar_t** argv) {
     if (positional.size() >= 2 && positional[0] == L"--inspect") {
         exit_code = RunInspect(std::filesystem::path(positional[1]));
     } else if (positional.size() >= 2 && positional[0] == L"--run-controlled") {
-        const std::filesystem::path target_exe(positional[1]);
+        std::error_code path_error;
+        auto target_exe = std::filesystem::absolute(std::filesystem::path(positional[1]), path_error);
+        if (!path_error) target_exe = std::filesystem::weakly_canonical(target_exe, path_error);
+        if (path_error || target_exe.empty()) {
+            std::fwprintf(stderr, L"Invalid executable path.\n");
+            return 2;
+        }
+        const auto self_dir = GetSelfDirectory();
+        const bool external_title = _wcsicmp(target_exe.parent_path().c_str(), self_dir.c_str()) != 0;
         if (log_file.empty()) {
             wchar_t env_log[MAX_PATH * 4]{};
             const DWORD env_n = GetEnvironmentVariableW(L"XSX_LOG_FILE", env_log, static_cast<DWORD>(std::size(env_log)));
@@ -283,17 +292,26 @@ int wmain(int argc, wchar_t** argv) {
                 log_file = std::filesystem::path(std::wstring(env_log, env_n));
                 xsx::SetLogFilePath(log_file.wstring());
             } else {
-                const auto self_dir = GetSelfDirectory();
-                if (_wcsicmp(target_exe.parent_path().c_str(), self_dir.c_str()) != 0) {
+                if (external_title) {
                     log_file = self_dir.parent_path() / L"sandbox" / L"logs" / L"xsx_runtime.log";
                     xsx::SetLogFilePath(log_file.wstring());
                 }
             }
         }
-        std::uint32_t timeout_ms = 10000;
-        for (std::size_t i = 2; i + 1 < positional.size(); ++i) {
-            if (positional[i] == L"--timeout-ms") {
-                timeout_ms = static_cast<std::uint32_t>(std::wcstoul(positional[i + 1].data(), nullptr, 10));
+        std::uint32_t timeout_ms = external_title ? 0u : 10000u;
+        if (positional.size() != 2) {
+            if (positional.size() != 4 || positional[2] != L"--timeout-ms" || positional[3].empty()) {
+                std::fwprintf(stderr, L"Expected --timeout-ms <milliseconds>.\n");
+                return 2;
+            }
+            timeout_ms = 0u;
+            for (const wchar_t c : positional[3]) {
+                if (c < L'0' || c > L'9' ||
+                    timeout_ms > ((std::numeric_limits<std::uint32_t>::max)() - (c - L'0')) / 10u) {
+                    std::fwprintf(stderr, L"Invalid timeout in milliseconds.\n");
+                    return 2;
+                }
+                timeout_ms = timeout_ms * 10u + static_cast<std::uint32_t>(c - L'0');
             }
         }
         exit_code = xsx::loader::RunControlled(target_exe, timeout_ms, log_file);
@@ -302,6 +320,7 @@ int wmain(int argc, wchar_t** argv) {
         std::wprintf(L"Usage:\n");
         std::wprintf(L"  xsx_launcher.exe [--log-file <path>] --inspect <path-to-game.exe>\n");
         std::wprintf(L"  xsx_launcher.exe [--log-file <path>] --run-controlled <path-to-exe> [--timeout-ms <ms>]\n");
+        std::wprintf(L"  External titles run until exit. Use --timeout-ms for a bounded capture (0 = unlimited).\n");
         exit_code = 1;
     }
 

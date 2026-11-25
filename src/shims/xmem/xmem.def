@@ -1,18 +1,19 @@
 LIBRARY "xmem.dll"
 EXPORTS
-    XMemAlloc
-    XMemAllocDefault
-    XMemAllocatePhysicalPages
-    XMemFree
-    XMemFreeDefault
-    XMemFreePhysicalPages
-    XMemGetWorkingSetStatistics
-    XMemIsToolsMemAvailable
-    XMemMapPhysicalPages
-    XMemMapPhysicalPagesScatter
-    XMemTransferMemory
-    XMemVirtualAlloc
-    XMemVirtualQuery
-    XMemWritePhysicalPages
-    XMemNotifyUmaWrite
-    XMemQueryUmaRangeState
+    XMemAlloc @1
+    XMemAllocDefault @2
+    XMemAllocatePhysicalPages @3
+    XMemFree @4
+    XMemFreeDefault @5
+    XMemFreePhysicalPages @6
+    XMemGetWorkingSetStatistics @7
+    XMemIsToolsMemAvailable @8
+    XMemMapPhysicalPages @9
+    XMemMapPhysicalPagesScatter @10
+    XMemNotifyUmaWrite @11
+    XMemQueryUmaRangeState @12
+    XMemTransferMemory @13
+    XMemVirtualAlloc @14
+    XMemVirtualQuery @15
+    XMemWritePhysicalPages @16
+    XMemGetUmaEpoch @17

@@ -2442,7 +2442,10 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             }
             const std::uint8_t prov_kind = (ins.mem_srsrc < 128u) ? pre_prov.loaded_res_kind[ins.mem_srsrc] : 0u;
             const std::uint16_t prov_stride = (ins.mem_srsrc < 128u) ? pre_prov.loaded_byte_stride[ins.mem_srsrc] : 0u;
-            const std::uint32_t idx_stride =
+            // An indexed constant buffer uses float4 register numbers. Scalar SMEM
+            // offsets and MUBUF OFFEN are byte offsets and do not use this stride.
+            const bool constant_buffer = bound_res ? bound_res->res_kind == 13u : prov_kind == 13u;
+            const std::uint32_t idx_stride = constant_buffer ? 16u :
                 (bound_res && bound_res->byte_stride >= 4u && bound_res->res_kind != 10u)
                     ? bound_res->byte_stride
                     : ((prov_stride >= 4u && prov_kind != 10u) ? static_cast<std::uint32_t>(prov_stride) : 4u);

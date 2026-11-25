@@ -1,4 +1,5 @@
 #include "shims/xgameruntime/providers.h"
+#include "shims/xgameruntime/profile_picker.h"
 #include "shims/xgameruntime/gamesave_provider.h"
 #include "shims/xgameruntime/task_queue.h"
 #include "common/logger.h"
@@ -311,15 +312,25 @@ HRESULT WINAPI VtUserGetMaxUsers(void* /*self*/, std::uint32_t* max_users) {
     *max_users = 4;
     return S_OK;
 }
-HRESULT WINAPI VtUserAddAsync(void* /*self*/, std::uint32_t /*options*/, XAsyncBlock* async) {
+HRESULT WINAPI VtUserAddAsync(void* /*self*/, std::uint32_t options, XAsyncBlock* async) {
+    if (GetEnvironmentVariableW(L"XSX_TRACE_INPUT", nullptr, 0))
+        XSX_LOG_INFO("XUser", "XUserAddAsync options=" + std::to_string(options));
     if (!async) return E_INVALIDARG;
-    XUserHandle u = MakeDefaultUser();
-    return TaskQueueEngine::Instance().CompleteWithPayload(async, &VtUserAddAsync, "XUserAddAsync", S_OK, &u, sizeof(u));
+    constexpr std::uint32_t silent = 1, allow_guests = 2, default_user_with_ui = 4;
+    if ((options & ~(silent | allow_guests | default_user_with_ui)) ||
+        ((options & silent) && (options & allow_guests))) return E_INVALIDARG;
+    if (!(options & (silent | default_user_with_ui)))
+        return TaskQueueEngine::Instance().RunDialog(async, &VtUserAddAsync, "XUserAddAsync", PickLocalProfile);
+    return TaskQueueEngine::Instance().CompleteWithPayload(async, &VtUserAddAsync, "XUserAddAsync", S_OK, nullptr, 0);
 }
 HRESULT WINAPI VtUserAddResult(void* /*self*/, XAsyncBlock* async, XUserHandle* new_user) {
     if (!new_user) return E_POINTER;
-    std::size_t used = 0;
-    return TaskQueueEngine::Instance().AsyncGetResult(async, &VtUserAddAsync, sizeof(*new_user), new_user, &used);
+    *new_user = nullptr;
+    const HRESULT hr = TaskQueueEngine::Instance().AsyncGetResult(async, &VtUserAddAsync, 0, nullptr, nullptr);
+    if (SUCCEEDED(hr)) *new_user = MakeDefaultUser();
+    if (GetEnvironmentVariableW(L"XSX_TRACE_INPUT", nullptr, 0))
+        XSX_LOG_INFO("XUser", "XUserAddResult hr=" + std::to_string(hr));
+    return hr;
 }
 HRESULT WINAPI VtUserGetId(void* /*self*/, XUserHandle user, std::uint64_t* xuid_out) {
     if (!user || !xuid_out) return E_INVALIDARG;
@@ -933,13 +944,14 @@ const void* const* GetXNetworkingVtable() {
     return vt;
 }
 
-std::uint32_t WINAPI VtDisplayTryEnableHdrMode(void* /*self*/,
-                                              std::uint32_t /*preference*/,
-                                              void* hdr_mode_info_out) {
-    if (hdr_mode_info_out) {
-        std::memset(hdr_mode_info_out, 0, 24u);
-    }
-    return 1u; // XDisplayHdrModeResult::Disabled (SDR)
+struct DisplayHdrModeInfo {
+    float min_tone_map_luminance, max_tone_map_luminance, max_full_frame_tone_map_luminance;
+};
+static_assert(sizeof(DisplayHdrModeInfo) == 12);
+
+std::uint32_t WINAPI VtDisplayTryEnableHdrMode(void*, std::uint32_t, DisplayHdrModeInfo* info) {
+    if (info) *info = {};
+    return 2u; // XDisplayHdrModeResult::Disabled. The desktop swap chain uses SDR.
 }
 
 const void* const* GetXDisplayVtable() {

@@ -370,6 +370,26 @@ void HookModuleIfInsideProtectedDir(HMODULE hmod) noexcept {
     }
 }
 
+// Keep the caller's Win32 error intact while recording optional path diagnostics.
+void TracePath(const char* operation, const std::wstring& mapped, bool success) {
+    const DWORD error = GetLastError();
+    static const bool enabled = GetEnvironmentVariableW(L"XSX_TRACE_FILE_OPENS", nullptr, 0) != 0;
+    if (enabled) {
+        static std::atomic<unsigned> calls{};
+        if (calls.fetch_add(1, std::memory_order_relaxed) < 2048) {
+            const auto path = std::filesystem::path(mapped).u8string();
+            XSX_LOG_INFO("VFS", std::string(operation) + " " + std::string(path.begin(), path.end()) + " win32=" +
+                         std::to_string(success ? ERROR_SUCCESS : error));
+        }
+    }
+    SetLastError(error);
+}
+
+HANDLE TraceFileOpen(HANDLE handle, const std::wstring& mapped) {
+    TracePath("Open", mapped, handle != INVALID_HANDLE_VALUE);
+    return handle;
+}
+
 // --- IAT Hook Funktionen ---
 HANDLE WINAPI Hook_CreateFileW(LPCWSTR lpFileName,
                                DWORD dwDesiredAccess,
@@ -393,8 +413,8 @@ HANDLE WINAPI Hook_CreateFileW(LPCWSTR lpFileName,
     if (wants_write && in_prot) {
         CopyProtectedToOverlayIfNeeded(prot_src, mapped, dwCreationDisposition);
     }
-    return ::CreateFileW(mapped.c_str(), dwDesiredAccess, dwShareMode, lpSecurityAttributes,
-                         dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
+    return TraceFileOpen(::CreateFileW(mapped.c_str(), dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+                                       dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile), mapped);
 }
 
 HANDLE WINAPI Hook_CreateFileA(LPCSTR lpFileName,
@@ -432,7 +452,7 @@ HANDLE WINAPI Hook_CreateFile2(LPCWSTR lpFileName,
     if (wants_write && in_prot) {
         CopyProtectedToOverlayIfNeeded(prot_src, mapped, dwCreationDisposition);
     }
-    return ::CreateFile2(mapped.c_str(), dwDesiredAccess, dwShareMode, dwCreationDisposition, pCreateExParams);
+    return TraceFileOpen(::CreateFile2(mapped.c_str(), dwDesiredAccess, dwShareMode, dwCreationDisposition, pCreateExParams), mapped);
 }
 
 DWORD WINAPI Hook_GetFileAttributesW(LPCWSTR lpFileName) {
@@ -440,7 +460,9 @@ DWORD WINAPI Hook_GetFileAttributesW(LPCWSTR lpFileName) {
     bool in_prot = false;
     std::wstring prot_src;
     const std::wstring mapped = ResolveVfsPathWithInfo(lpFileName, false, in_prot, prot_src);
-    return ::GetFileAttributesW(mapped.c_str());
+    const auto attributes = ::GetFileAttributesW(mapped.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) TracePath("Attributes", mapped, false);
+    return attributes;
 }
 
 DWORD WINAPI Hook_GetFileAttributesA(LPCSTR lpFileName) {
@@ -454,7 +476,9 @@ BOOL WINAPI Hook_GetFileAttributesExW(LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS
     bool in_prot = false;
     std::wstring prot_src;
     const std::wstring mapped = ResolveVfsPathWithInfo(lpFileName, false, in_prot, prot_src);
-    return ::GetFileAttributesExW(mapped.c_str(), fInfoLevelId, lpFileInformation);
+    const auto ok = ::GetFileAttributesExW(mapped.c_str(), fInfoLevelId, lpFileInformation);
+    if (!ok) TracePath("AttributesEx", mapped, false);
+    return ok;
 }
 
 BOOL WINAPI Hook_GetFileAttributesExA(LPCSTR lpFileName, GET_FILEEX_INFO_LEVELS fInfoLevelId, LPVOID lpFileInformation) {
@@ -468,7 +492,9 @@ HANDLE WINAPI Hook_FindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFindF
     bool in_prot = false;
     std::wstring prot_src;
     const std::wstring mapped = ResolveVfsPathWithInfo(lpFileName, false, in_prot, prot_src);
-    return ::FindFirstFileW(mapped.c_str(), lpFindFileData);
+    const auto handle = ::FindFirstFileW(mapped.c_str(), lpFindFileData);
+    if (handle == INVALID_HANDLE_VALUE) TracePath("Find", mapped, false);
+    return handle;
 }
 
 HANDLE WINAPI Hook_FindFirstFileExW(LPCWSTR lpFileName,
@@ -481,7 +507,9 @@ HANDLE WINAPI Hook_FindFirstFileExW(LPCWSTR lpFileName,
     bool in_prot = false;
     std::wstring prot_src;
     const std::wstring mapped = ResolveVfsPathWithInfo(lpFileName, false, in_prot, prot_src);
-    return ::FindFirstFileExW(mapped.c_str(), fInfoLevelId, lpFindFileData, fSearchOp, lpSearchFilter, dwAdditionalFlags);
+    const auto handle = ::FindFirstFileExW(mapped.c_str(), fInfoLevelId, lpFindFileData, fSearchOp, lpSearchFilter, dwAdditionalFlags);
+    if (handle == INVALID_HANDLE_VALUE) TracePath("FindEx", mapped, false);
+    return handle;
 }
 
 HANDLE WINAPI Hook_FindFirstFileA(LPCSTR lpFileName, LPWIN32_FIND_DATAA lpFindFileData) {
@@ -494,7 +522,9 @@ HANDLE WINAPI Hook_FindFirstFileA(LPCSTR lpFileName, LPWIN32_FIND_DATAA lpFindFi
     if (n <= 1) return ::FindFirstFileA(lpFileName, lpFindFileData);
     std::string amapped(static_cast<std::size_t>(n - 1), '\0');
     WideCharToMultiByte(CP_ACP, 0, mapped.c_str(), -1, amapped.data(), n, nullptr, nullptr);
-    return ::FindFirstFileA(amapped.c_str(), lpFindFileData);
+    const auto handle = ::FindFirstFileA(amapped.c_str(), lpFindFileData);
+    if (handle == INVALID_HANDLE_VALUE) TracePath("Find", mapped, false);
+    return handle;
 }
 
 DWORD WINAPI Hook_GetFullPathNameW(LPCWSTR lpFileName, DWORD nBufferLength, LPWSTR lpBuffer, LPWSTR* lpFilePart) {

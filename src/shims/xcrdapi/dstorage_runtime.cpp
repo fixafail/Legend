@@ -20,6 +20,11 @@ namespace xsx::ds {
 
 namespace {
 
+bool TraceStorage() noexcept {
+    static const bool enabled = GetEnvironmentVariableW(L"XSX_TRACE_STORAGE", nullptr, 0) != 0;
+    return enabled;
+}
+
 // Prueft, ob [ptr, ptr+size) vollstaendig committed und beschreibbar ist. Xbox-Ziele liegen
 // teils in xmem-Placeholder-Aperturen; ein fehlgeschlagenes Mapping darf nicht zur AV im Worker fuehren.
 bool IsWritableRange(void* ptr, std::uint64_t size) noexcept {
@@ -493,6 +498,8 @@ struct DStorageQueueImpl {
     }
 
     void WorkerLoop() {
+        std::uint64_t requests = 0;
+        std::uint64_t transferred = 0;
         while (true) {
             QueueOp op;
             {
@@ -508,6 +515,18 @@ struct DStorageQueueImpl {
             if (op.kind == QueueOp::Kind::Request) {
                 if (!op.canceled) {
                     const HRESULT hr = ExecuteRequest(op.request);
+                    if (TraceStorage()) {
+                        ++requests;
+                        if (SUCCEEDED(hr)) transferred += op.request.destination_size;
+                        if (requests <= 4 || (requests & (requests - 1)) == 0 || FAILED(hr)) {
+                            char msg[224]{};
+                            std::snprintf(msg, sizeof(msg),
+                                "queue=%s request=%llu completed_bytes=%llu options=0x%llX src=%u dst=%u hr=0x%08lX",
+                                name_copy.c_str(), requests, transferred, op.request.options, op.request.source_size,
+                                op.request.destination_size, static_cast<unsigned long>(hr));
+                            XSX_LOG_INFO("DStorage", msg);
+                        }
+                    }
                     if (FAILED(hr)) {
                         static std::atomic<std::uint32_t> failed_logs{0};
                         if (failed_logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
@@ -769,6 +788,9 @@ struct DStorageFactoryImpl {
         if (!self || !desc || !ppv) return E_INVALIDARG;
         *ppv = nullptr;
         auto* q = new DStorageQueueImpl(self, *desc);
+        if (TraceStorage()) {
+            XSX_LOG_INFO("DStorage", "Opening queue " + q->name_copy + " source=" + std::to_string(desc->source_type));
+        }
         q->vtable = kQueueVtable;
         if (FAILED(DStorageQueueImpl::Qi(q, riid, ppv))) {
             delete q;

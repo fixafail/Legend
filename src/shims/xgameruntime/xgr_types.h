@@ -46,9 +46,9 @@ struct XTaskQueueRegistrationToken {
 };
 
 enum class XTaskQueueDispatchMode : std::uint32_t {
-    ThreadPool           = 0,
-    SerializedThreadPool = 1,
-    Manual               = 2,
+    Manual               = 0,
+    ThreadPool           = 1,
+    SerializedThreadPool = 2,
     Immediate            = 3,
 };
 

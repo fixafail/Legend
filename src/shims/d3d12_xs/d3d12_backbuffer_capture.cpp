@@ -49,16 +49,11 @@ bool WaitQueueSyncOnce(ID3D12Device* dev, ID3D12CommandQueue* q) noexcept {
     if (FAILED(dev->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || !fence) {
         return false;
     }
-    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    const HRESULT hr = q->Signal(fence, 1ULL);
-    if (SUCCEEDED(hr) && fence->GetCompletedValue() < 1ULL && ev) {
-        if (SUCCEEDED(fence->SetEventOnCompletion(1ULL, ev))) {
-            WaitForSingleObject(ev, 5000u);
-        }
-    }
-    if (ev) CloseHandle(ev);
+    HRESULT hr = q->Signal(fence, 1);
+    if (SUCCEEDED(hr) && fence->GetCompletedValue() < 1) hr = fence->SetEventOnCompletion(1, nullptr);
+    const bool ok = SUCCEEDED(hr) && fence->GetCompletedValue() == 1;
     fence->Release();
-    return SUCCEEDED(hr);
+    return ok;
 }
 
 void DecodePixelToRgb8(DXGI_FORMAT fmt, const std::uint8_t* p, std::uint8_t& r, std::uint8_t& g, std::uint8_t& b) noexcept {
@@ -76,6 +71,14 @@ void DecodePixelToRgb8(DXGI_FORMAT fmt, const std::uint8_t* p, std::uint8_t& r, 
             r = static_cast<std::uint8_t>(((u & 0x3FFu) * 255u + 511u) / 1023u);
             g = static_cast<std::uint8_t>(((((u >> 10) & 0x3FFu) * 255u + 511u) / 1023u));
             b = static_cast<std::uint8_t>(((((u >> 20) & 0x3FFu) * 255u + 511u) / 1023u));
+            return;
+        }
+        case DXGI_FORMAT_R11G11B10_FLOAT: {
+            std::uint32_t packed;
+            std::memcpy(&packed, p, sizeof(packed));
+            r = ClampByteF(HalfToFloat(static_cast<std::uint16_t>((packed & 0x7FFu) << 4)));
+            g = ClampByteF(HalfToFloat(static_cast<std::uint16_t>(((packed >> 11) & 0x7FFu) << 4)));
+            b = ClampByteF(HalfToFloat(static_cast<std::uint16_t>((packed >> 22) << 5)));
             return;
         }
         case DXGI_FORMAT_R16G16B16A16_FLOAT:

@@ -189,6 +189,13 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                     RootParamSummary sum{};
                     sum.type = p.ParameterType;
                     if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                        std::uint64_t cursor = 0;
+                        for (const auto& range : range_copies[i]) {
+                            if (range.OffsetInDescriptorsFromTableStart != D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
+                                cursor = range.OffsetInDescriptorsFromTableStart;
+                            cursor += range.NumDescriptors;
+                            sum.table_size = (std::max)(sum.table_size, static_cast<UINT>((std::min<std::uint64_t>)(UINT_MAX, cursor)));
+                        }
                         sum.is_sampler_table = (p.DescriptorTable.NumDescriptorRanges > 0u &&
                                                 p.DescriptorTable.pDescriptorRanges &&
                                                 p.DescriptorTable.pDescriptorRanges[0].RangeType ==

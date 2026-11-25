@@ -81,7 +81,7 @@ struct AsyncState {
     std::size_t result_size = 0;
     std::vector<std::uint8_t> payload;
     bool has_payload = false;
-    bool cancelled = false;
+    std::atomic<bool> cancelled{false};
     bool scheduled = false;
     bool cleanup_called = false;
 };
@@ -417,37 +417,60 @@ std::shared_ptr<AsyncState> LookupAsyncState(XAsyncBlock* async) {
     return it->second;
 }
 
+void TraceAsync(const char* action, const AsyncState& state, HRESULT hr) {
+    static const bool enabled = GetEnvironmentVariableW(L"XSX_TRACE_TASKS", nullptr, 0) != 0;
+    if (!enabled) return;
+    static std::atomic<unsigned> samples{};
+    if (samples.fetch_add(1, std::memory_order_relaxed) >= 2048) return;
+    char line[200]{};
+    std::snprintf(line, sizeof(line), "%s %s #%llu hr=0x%08lX", action,
+                  state.identity_name ? state.identity_name : "(unnamed)", state.generation,
+                  static_cast<unsigned long>(hr));
+    XSX_LOG_INFO("TASK", line);
+}
+
 void FinalizeCompletionOnQueue(const std::shared_ptr<AsyncState>& st, HRESULT hr, std::size_t required_size) {
+    XTaskQueueHandle queue = nullptr;
+    XAsyncCompletionRoutine callback = nullptr;
     {
         std::lock_guard<std::mutex> lock(st->mutex);
+        if (st->status != E_PENDING) return;
+        callback = st->async ? st->async->callback : nullptr;
+        if (callback) {
+            queue = st->queue;
+            QueueAddRef(queue);
+        }
         st->status = hr;
         st->result_size = required_size;
         st->cv.notify_all();
     }
-    if (st->async && st->async->callback) {
-        XTaskQueueHandle q = st->queue;
-        XTaskQueuePortObject* cp = q ? q->completion_port : nullptr;
-        EnqueueToPort(q, cp, XTaskQueuePort::Completion, [st](bool /*canceled*/) {
-            if (st->async && st->async->callback) {
-                st->async->callback(st->async);
-            }
+    TraceAsync("complete", *st, hr);
+    if (queue) {
+        EnqueueToPort(queue, queue->completion_port, XTaskQueuePort::Completion, [st, callback, hr](bool) {
+            TraceAsync("callback", *st, hr);
+            callback(st->async);
         });
+        QueueRelease(queue);
     }
 }
 
 void CleanupAsyncState(const std::shared_ptr<AsyncState>& st) {
     if (!st) return;
-    if (!st->cleanup_called && st->provider) {
+    XTaskQueueHandle queue = nullptr;
+    {
+        std::lock_guard lock(st->mutex);
+        if (st->cleanup_called) return;
         st->cleanup_called = true;
+        queue = st->queue;
+        st->queue = nullptr;
+    }
+    if (st->provider) {
         XAsyncProviderData pd{};
         pd.async = st->async;
         pd.context = st->uses_allocated_context ? st->allocated_context.data() : st->user_context;
         st->provider(XAsyncOp::Cleanup, &pd);
     }
-    if (st->queue) {
-        QueueRelease(st->queue);
-        st->queue = nullptr;
-    }
+    QueueRelease(queue);
 }
 
 } // namespace
@@ -527,6 +550,8 @@ HRESULT TaskQueueEngine::CreateTaskQueue(XTaskQueueDispatchMode work_mode,
                                          XTaskQueueDispatchMode completion_mode,
                                          XTaskQueueHandle* queue_out) {
     if (!queue_out) return E_POINTER;
+    *queue_out = nullptr;
+    if (work_mode > XTaskQueueDispatchMode::Immediate || completion_mode > XTaskQueueDispatchMode::Immediate) return E_INVALIDARG;
     auto* q = new XTaskQueueObject();
     q->work_port = new XTaskQueuePortObject(work_mode);
     q->completion_port = new XTaskQueuePortObject(completion_mode);
@@ -813,6 +838,7 @@ HRESULT TaskQueueEngine::AsyncBegin(XAsyncBlock* async,
     XAsyncProviderData pdata{};
     pdata.async = async;
     pdata.context = context;
+    TraceAsync("begin", *st, E_PENDING);
     const HRESULT hr = provider(XAsyncOp::Begin, &pdata);
     if (FAILED(hr)) {
         {
@@ -871,6 +897,7 @@ HRESULT TaskQueueEngine::AsyncBeginAlloc(XAsyncBlock* async,
     XAsyncProviderData pdata{};
     pdata.async = async;
     pdata.context = st->user_context;
+    TraceAsync("begin", *st, E_PENDING);
     const HRESULT hr = provider(XAsyncOp::Begin, &pdata);
     if (FAILED(hr)) {
         std::lock_guard<std::mutex> lock(g_engine.async_mutex);
@@ -887,13 +914,22 @@ HRESULT TaskQueueEngine::AsyncSchedule(XAsyncBlock* async, std::uint32_t delay_m
     auto st = LookupAsyncState(async);
     if (!st || !st->provider) return E_INVALIDARG;
 
+    XTaskQueueHandle queue;
     {
         std::lock_guard<std::mutex> lock(st->mutex);
-        if (st->scheduled) return E_UNEXPECTED;
+        if (st->scheduled || st->status != E_PENDING) return E_UNEXPECTED;
+        queue = st->queue;
+        if (!queue) return E_UNEXPECTED;
+        QueueAddRef(queue);
         st->scheduled = true;
     }
 
     auto work_fn = [st](bool canceled) {
+        {
+            std::lock_guard lock(st->mutex);
+            st->scheduled = false; // DoWork may request the next iteration.
+            if (st->status != E_PENDING) return;
+        }
         if (canceled || st->cancelled) {
             XAsyncProviderData pd{};
             pd.async = st->async;
@@ -922,21 +958,23 @@ HRESULT TaskQueueEngine::AsyncSchedule(XAsyncBlock* async, std::uint32_t delay_m
     };
 
     if (delay_ms == 0) {
-        EnqueueToPort(st->queue, st->queue->work_port, XTaskQueuePort::Work, std::move(work_fn));
+        EnqueueToPort(queue, queue->work_port, XTaskQueuePort::Work, std::move(work_fn));
+        QueueRelease(queue);
         return S_OK;
     }
 
     EnsureWorkersStarted();
-    PortAddRef(st->queue->work_port);
+    PortAddRef(queue->work_port);
     {
         std::lock_guard<std::mutex> lock(g_engine.timer_mutex);
         g_engine.timers.push_back(DelayedWork{
             std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms),
-            st->queue->work_port,
+            queue->work_port,
             std::move(work_fn),
         });
     }
     g_engine.timer_cv.notify_one();
+    QueueRelease(queue);
     return S_OK;
 }
 
@@ -1022,8 +1060,11 @@ HRESULT TaskQueueEngine::AsyncGetResult(XAsyncBlock* async,
         return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
     }
 
+    TraceAsync("result", *st, status_copy);
     HRESULT final_hr = status_copy;
-    if (st->has_payload) {
+    if (FAILED(status_copy)) {
+        if (buffer_used_out) *buffer_used_out = 0;
+    } else if (st->has_payload) {
         if (req_size > 0 && buffer) {
             std::memcpy(buffer, st->payload.data(), req_size);
         }
@@ -1110,7 +1151,19 @@ HRESULT TaskQueueEngine::CompleteWithFn(XAsyncBlock* async,
                                         const void* identity,
                                         const char* identity_name,
                                         std::function<HRESULT(std::vector<std::uint8_t>& out_buf)> fn) {
-    if (!async || !fn) return E_INVALIDARG;
+    if (!fn) return E_INVALIDARG;
+    return StartWork(async, identity, identity_name,
+        [fn = std::move(fn)](auto& out, const auto&) { return fn(out); }, false);
+}
+
+HRESULT TaskQueueEngine::RunDialog(XAsyncBlock* async, const void* identity, const char* name,
+                                   HRESULT (*dialog)(const std::atomic<bool>&)) {
+    return StartWork(async, identity, name, [dialog](auto&, const auto& cancel) { return dialog(cancel); }, true);
+}
+
+HRESULT TaskQueueEngine::StartWork(XAsyncBlock* async, const void* identity, const char* identity_name,
+                                   AsyncWorkFn fn, bool separate_thread) {
+    if (!async) return E_INVALIDARG;
     auto st = std::make_shared<AsyncState>();
     st->async = async;
     st->identity = identity;
@@ -1134,20 +1187,35 @@ HRESULT TaskQueueEngine::CompleteWithFn(XAsyncBlock* async,
     bi.state_ptr = st.get();
     std::memcpy(async->internal, &bi, sizeof(bi));
 
-    EnqueueToPort(st->queue, st->queue->work_port, XTaskQueuePort::Work, [st, fn = std::move(fn)](bool canceled) {
+    auto run = [st, fn = std::move(fn)](bool canceled) {
         if (canceled || st->cancelled) {
             FinalizeCompletionOnQueue(st, E_ABORT, 0);
             return;
         }
         std::vector<std::uint8_t> out;
-        const HRESULT hr = fn(out);
+        const HRESULT hr = fn(out, st->cancelled);
         const std::size_t sz = SUCCEEDED(hr) ? out.size() : 0;
         {
             std::lock_guard<std::mutex> lock(st->mutex);
             st->payload = std::move(out);
         }
         FinalizeCompletionOnQueue(st, hr, sz);
-    });
+    };
+    if (!separate_thread) {
+        EnqueueToPort(st->queue, st->queue->work_port, XTaskQueuePort::Work, std::move(run));
+    } else {
+        using Work = decltype(run);
+        auto* work = new Work(std::move(run));
+        if (!TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE instance, void* context) {
+            std::unique_ptr<Work> owned(static_cast<Work*>(context));
+            CallbackMayRunLong(instance);
+            (*owned)(false);
+        }, work, nullptr)) {
+            const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+            delete work;
+            FinalizeCompletionOnQueue(st, hr, 0);
+        }
+    }
     return S_OK;
 }
 

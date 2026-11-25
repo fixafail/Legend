@@ -16,6 +16,7 @@ inline constexpr std::uint32_t kMaxTrackedRootParams = 64u;
 struct RootParamSummary {
     D3D12_ROOT_PARAMETER_TYPE type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     bool is_sampler_table = false;
+    std::uint32_t table_size = 0;
     std::uint16_t num_32bit_values = 0;
     std::uint32_t shader_register = 0;
     std::uint32_t register_space = 0;

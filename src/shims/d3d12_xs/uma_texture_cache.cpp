@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 
@@ -35,6 +36,19 @@ struct RegisteredTexEntry {
     ResourceDataOrigin origin = ResourceDataOrigin::Unknown;
 };
 
+std::uint64_t CurrentUmaEpoch() noexcept {
+    using QueryEpoch = std::uint64_t(WINAPI*)();
+    static std::atomic<QueryEpoch> cached{nullptr};
+    auto query = cached.load(std::memory_order_acquire);
+    if (!query) {
+        const auto module = GetModuleHandleW(L"xmem.dll");
+        if (!module) return 0;
+        query = reinterpret_cast<QueryEpoch>(GetProcAddress(module, "XMemGetUmaEpoch"));
+        if (query) cached.store(query, std::memory_order_release);
+    }
+    return query ? query() : 0;
+}
+
 std::mutex g_tex_va_mutex;
 std::vector<RegisteredTexEntry> g_tex_va_entries;
 
@@ -61,23 +75,20 @@ std::uint64_t ComputeSpotHash64(const void* data, std::size_t byte_len) noexcept
     if (!data || byte_len == 0u) return 0ULL;
     const auto* bytes = static_cast<const std::uint8_t*>(data);
     std::uint64_t h = 0xCBF29CE484222325ULL;
-    const std::size_t head_n = (std::min<std::size_t>)(64u, byte_len);
-    for (std::size_t i = 0u; i < head_n; ++i) {
-        h ^= bytes[i];
-        h *= 0x100000001B3ULL;
-    }
-    if (byte_len > 128u) {
-        const std::size_t mid = byte_len / 2u;
-        for (std::size_t i = 0u; i < 32u; ++i) {
-            h ^= bytes[mid + i];
+    const auto sample = [&](std::size_t offset, std::size_t count) {
+        std::uint8_t sample_bytes[64];
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), bytes + offset, sample_bytes, count, &got) || got != count)
+            return false;
+        for (std::size_t i = 0; i < count; ++i) {
+            h ^= sample_bytes[i];
             h *= 0x100000001B3ULL;
         }
-        const std::size_t tail = byte_len - 64u;
-        for (std::size_t i = 0u; i < 64u; ++i) {
-            h ^= bytes[tail + i];
-            h *= 0x100000001B3ULL;
-        }
-    }
+        return true;
+    };
+    if (!sample(0, (std::min<std::size_t>)(64, byte_len))) return 0;
+    if (byte_len > 64 && !sample(byte_len - 64, 64)) return 0;
+    if (byte_len > 128 && !sample(byte_len / 2, 32)) return 0;
     return (h == 0ULL) ? 1ULL : h;
 }
 
@@ -187,7 +198,7 @@ void MarkTextureGpuAuthoritative(const void* owner_tag,
 }
 
 bool LookupPlacedTextureByVa(std::uint64_t image_base_va,
-                             ID3D12Resource** out_native_res,
+                             Microsoft::WRL::ComPtr<ID3D12Resource>* out_native_res,
                              ResourceDataOrigin* out_origin,
                              D3D12_RESOURCE_FLAGS* out_guest_flags) noexcept {
     if (out_native_res) *out_native_res = nullptr;
@@ -239,6 +250,10 @@ void UmaTextureCache::Shutdown() noexcept {
         }
     }
     entries_.clear();
+    last_refresh_epoch_ = 0;
+    all_bindings_tracked_ = true;
+    bound_images_.clear();
+    has_bound_images_.store(false, std::memory_order_relaxed);
     for (auto& [tex, fr] : retired_textures_) {
         (void)fr;
         if (tex) tex->Release();
@@ -264,14 +279,45 @@ void UmaTextureCache::AdvanceFrame(std::uint64_t frame_index) noexcept {
 
 void UmaTextureCache::OnPlacedHeapUnregistered(const void* heap_owner) noexcept {
     if (!heap_owner) return;
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& [k, e] : entries_) {
-        (void)k;
-        e.bound_slots.erase(
-            std::remove_if(e.bound_slots.begin(), e.bound_slots.end(),
-                           [heap_owner](const BoundSlot& b) { return b.heap_owner == heap_owner; }),
-            e.bound_slots.end());
+    std::lock_guard lock(mutex_);
+    for (auto& item : entries_) {
+        std::erase_if(item.second.bound_slots, [&](const BoundSlot& slot) {
+            if (slot.heap_owner != heap_owner) return false;
+            bound_images_.erase(slot.native_cpu_handle);
+            return true;
+        });
     }
+    has_bound_images_.store(!bound_images_.empty(), std::memory_order_release);
+}
+
+bool UmaTextureCache::ForgetDescriptor(std::uint64_t handle, ID3D12Device* write_null) noexcept {
+    if (!has_bound_images_.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(mutex_);
+    auto binding = bound_images_.find(handle);
+    if (binding == bound_images_.end()) return false;
+    auto entry = entries_.find(binding->second);
+    if (entry != entries_.end()) {
+        std::erase_if(entry->second.bound_slots, [&](const auto& slot) {
+            if (slot.native_cpu_handle != handle) return false;
+            if (write_null) {
+                auto desc = slot.dimg.srv_desc;
+                desc.Format = SanitizeSrvFormatForTypeless(desc.Format, entry->second.key.typeless_format);
+                write_null->CreateShaderResourceView(nullptr, &desc, {static_cast<SIZE_T>(handle)});
+            }
+            return true;
+        });
+    }
+    bound_images_.erase(binding);
+    has_bound_images_.store(!bound_images_.empty(), std::memory_order_release);
+    return true;
+}
+
+void UmaTextureCache::RememberBindingLocked(UmaTextureEntry& entry, const BoundSlot& slot) {
+    if (!slot.heap_owner) return;
+    if (!entry.xmem_tracked) all_bindings_tracked_ = false;
+    bound_images_.insert_or_assign(slot.native_cpu_handle, entry.key);
+    entry.bound_slots.push_back(slot);
+    has_bound_images_.store(true, std::memory_order_release);
 }
 
 void UmaTextureCache::EvictOverBudgetLocked() noexcept {
@@ -286,7 +332,7 @@ void UmaTextureCache::EvictOverBudgetLocked() noexcept {
     while (total_vram_bytes_ > budget_bytes_ && !entries_.empty()) {
         auto oldest_it = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (it->second.last_used_frame + 60ULL >= current_frame_) continue;
+            if (!it->second.bound_slots.empty() || it->second.last_used_frame + 60ULL >= current_frame_) continue;
             if (oldest_it == entries_.end() || it->second.last_used_frame < oldest_it->second.last_used_frame) {
                 oldest_it = it;
             }
@@ -316,14 +362,36 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
     const std::uint64_t base_va = entry.key.image_base_va;
     const std::uint64_t total_bytes = entry.layout.total_byte_size;
     if (total_bytes == 0ULL) return false;
+    const auto global_epoch = CurrentUmaEpoch();
+    const auto mip_hash = [&](const Gfx10MipLevelLayout& mip) {
+        std::uint64_t combined = 0;
+        for (unsigned slice = 0; slice < entry.layout.array_slices; ++slice) {
+            const auto at = base_va + slice * entry.layout.slice_byte_size + mip.macro_block_offset;
+            const auto hash = ComputeSpotHash64(reinterpret_cast<const void*>(at), static_cast<size_t>(mip.mip_byte_size));
+            if (!slice && !hash) return std::uint64_t{0};
+            combined = combined * 0x100000001B3ULL + hash;
+        }
+        return combined;
+    };
+    if (global_epoch && entry.xmem_tracked && entry.valid_mip_mask && global_epoch == entry.last_validated_epoch) {
+        bool unchanged = true;
+        for (UINT m = 0; m < entry.layout.total_mips && unchanged; ++m) {
+            if (!(entry.valid_mip_mask & (1u << m))) continue;
+            const auto hash = mip_hash(entry.layout.mips[m]);
+            unchanged = hash && hash == entry.mip_spot_hashes[m];
+        }
+        if (unchanged) return true;
+    }
 
-    constexpr std::size_t kMaxPageQwords = 64u; // 64 * 64 * 64 KiB = bis zu 256 MiB pro Textur-Bitmaske
-    std::uint64_t page_bits[kMaxPageQwords]{};
+    decltype(entry.resident_pages) page_bits{};
     std::uint64_t range_epoch = 0ULL;
     bool used_xmem = false;
     if (PfnXMemQueryUmaRangeState fn_q = ResolveXMemQueryUmaRangeState()) {
-        used_xmem = (fn_q(base_va, total_bytes, page_bits, kMaxPageQwords, &range_epoch) != FALSE);
+        used_xmem = (fn_q(base_va, total_bytes, page_bits.data(), page_bits.size(), &range_epoch) != FALSE);
     }
+    const bool mapping_changed = entry.xmem_tracked != used_xmem || page_bits != entry.resident_pages;
+    entry.xmem_tracked = used_xmem;
+    entry.resident_pages = page_bits;
 
     const std::uint64_t first_page = base_va & ~0xFFFFULL;
     auto is_subrange_resident = [&](std::uint64_t rel_off, std::uint64_t sub_size) -> bool {
@@ -333,12 +401,8 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
         if (used_xmem) {
             const std::size_t p_beg = static_cast<std::size_t>((abs_beg - first_page) >> 16);
             const std::size_t p_end = static_cast<std::size_t>((abs_end - first_page + 0xFFFFULL) >> 16);
-            if ((p_end >> 6) < kMaxPageQwords) {
-                for (std::size_t p = p_beg; p < p_end; ++p) {
-                    if ((page_bits[p >> 6] & (1ULL << (p & 63u))) == 0ULL) {
-                        return false;
-                    }
-                }
+            for (std::size_t p = p_beg; p < (std::min)(p_end, page_bits.size() * 64); ++p) {
+                if (!(page_bits[p >> 6] & (1ULL << (p & 63u)))) return false;
             }
         }
         return IsReadableMemoryRange(abs_beg, static_cast<std::size_t>(sub_size));
@@ -355,17 +419,16 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
         if (!slice0_ok) {
             continue;
         }
-        new_valid_mask |= static_cast<std::uint16_t>(1u << m);
-
-        const void* slice0_ptr = reinterpret_cast<const void*>(base_va + ml.macro_block_offset);
-        const std::uint64_t spot_h = ComputeSpotHash64(slice0_ptr, static_cast<std::size_t>(ml.mip_byte_size));
+        const std::uint64_t spot_h = mip_hash(ml);
         const bool already_valid = (prev_mask & (1u << m)) != 0u;
-        const bool epoch_dirty = (range_epoch > entry.mip_synced_epoch[m]);
+        const bool epoch_dirty = mapping_changed || range_epoch != entry.mip_synced_epoch[m];
         const bool spot_dirty = (spot_h != entry.mip_spot_hashes[m]);
         if (already_valid && !epoch_dirty && !spot_dirty) {
+            new_valid_mask |= static_cast<std::uint16_t>(1u << m);
             continue;
         }
 
+        bool uploaded = true;
         for (std::uint32_t s = 0u; s < entry.layout.array_slices; ++s) {
             const std::uint64_t slice_off = static_cast<std::uint64_t>(s) * entry.layout.slice_byte_size + ml.macro_block_offset;
             if (!is_subrange_resident(slice_off, ml.mip_byte_size)) {
@@ -378,6 +441,7 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
             jd.dst_subresource = m + s * entry.layout.total_mips;
             jd.texel_width = ml.texel_width;
             jd.texel_height = ml.texel_height;
+            jd.texel_depth = ml.texel_depth;
             jd.elem_width = ml.elem_width;
             jd.elem_height = ml.elem_height;
             jd.bytes_per_element = entry.layout.fmt_info.bytes_per_element;
@@ -401,19 +465,16 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
 
             if (SUCCEEDED(detiler->EnqueueMipDetileJob(native_dev, jd))) {
                 stat_mips_detiled_.fetch_add(1u, std::memory_order_relaxed);
-            }
+            } else uploaded = false;
         }
-
+        if (!uploaded) continue;
+        new_valid_mask |= static_cast<std::uint16_t>(1u << m);
         entry.mip_synced_epoch[m] = range_epoch;
         entry.mip_spot_hashes[m] = spot_h;
     }
 
-    if (new_valid_mask == 0u) {
-        return false;
-    }
-
     entry.valid_mip_mask = new_valid_mask;
-    entry.last_range_epoch = range_epoch;
+    entry.last_validated_epoch = global_epoch;
     std::uint8_t first_m = 0u;
     for (std::uint8_t m = 0u; m < entry.layout.total_mips; ++m) {
         if ((new_valid_mask & (1u << m)) != 0u) {
@@ -425,7 +486,7 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
     if (out_residency_changed && (prev_mask != new_valid_mask || prev_first != first_m)) {
         *out_residency_changed = true;
     }
-    return true;
+    return new_valid_mask != 0;
 }
 
 void UmaTextureCache::WriteClampedSrvLocked(ID3D12Device* native_dev,
@@ -435,6 +496,10 @@ void UmaTextureCache::WriteClampedSrvLocked(ID3D12Device* native_dev,
     if (!native_dev || !entry.native_tex || native_cpu_handle == 0ULL) return;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv = dimg.srv_desc;
     srv.Format = SanitizeSrvFormatForTypeless(srv.Format, entry.key.typeless_format);
+    if (!entry.valid_mip_mask) {
+        native_dev->CreateShaderResourceView(nullptr, &srv, {static_cast<SIZE_T>(native_cpu_handle)});
+        return;
+    }
 
     const UINT clamped_base = (std::max<UINT>)(dimg.base_level, entry.first_valid_mip);
     if (clamped_base > dimg.base_level) {
@@ -477,6 +542,10 @@ void UmaTextureCache::WriteClampedSrvLocked(ID3D12Device* native_dev,
                 srv.TextureCube.MipLevels = final_mips;
             }
             break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+            srv.TextureCubeArray.MostDetailedMip = final_base;
+            srv.TextureCubeArray.MipLevels = final_mips;
+            break;
         case D3D12_SRV_DIMENSION_TEXTURE3D:
             srv.Texture3D.MostDetailedMip = final_base;
             srv.Texture3D.MipLevels = final_mips;
@@ -494,38 +563,41 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
                                                 const xsx::shader::DecodedGfx10ImageDesc& dimg,
                                                 std::uint64_t native_cpu_handle,
                                                 const void* heap_owner,
-                                                std::uint32_t heap_slot) noexcept {
+                                                std::uint32_t heap_slot,
+                                                Microsoft::WRL::ComPtr<ID3D12Resource>* resident) noexcept {
+    if (resident) resident->Reset();
     if (!native_dev || native_cpu_handle == 0ULL || dimg.image_base_va == 0ULL) {
         return false;
     }
 
     // 1. Pruefe GlobalTextureVaRegistry (RenderTargets, Depth, UAVs, Copy-Ziele -> GpuAuthoritative!)
-    ID3D12Resource* placed_nat = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> placed_nat;
     ResourceDataOrigin origin = ResourceDataOrigin::Unknown;
-    const bool has_placed = LookupPlacedTextureByVa(dimg.image_base_va, &placed_nat, &origin);
+    const bool has_placed = LookupPlacedTextureByVa(dimg.image_base_va, std::addressof(placed_nat), &origin);
+    ForgetDescriptor(native_cpu_handle);
+    const auto use_placed = [&] {
+        CreateDirectNativeSrv(native_dev, placed_nat.Get(), dimg, native_cpu_handle);
+        if (resident) *resident = placed_nat;
+    };
     if (has_placed && placed_nat && (origin == ResourceDataOrigin::GpuAuthoritative || dimg.compression_en)) {
-        CreateDirectNativeSrv(native_dev, placed_nat, dimg, native_cpu_handle);
+        use_placed();
         stat_gpu_auth_binds_.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
     if (dimg.sample_count > 1u) {
         if (has_placed && placed_nat) {
-            CreateDirectNativeSrv(native_dev, placed_nat, dimg, native_cpu_handle);
+            use_placed();
             stat_gpu_auth_binds_.fetch_add(1u, std::memory_order_relaxed);
             return true;
         }
         return false;
     }
 
-    // 2. Klassifiziere Format und berechne gfx10-Layout
     const Gfx10FormatInfo fi = ClassifyGfx10Format(dimg.format);
     const bool is_3d = (dimg.resource_dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
-    Gfx10SurfaceLayout layout{};
-    if (!fi.valid || !ComputeGfx10SurfaceLayout(dimg.width, dimg.height, dimg.depth_or_array,
-                                                dimg.total_resource_mips, is_3d, dimg.format,
-                                                dimg.swizzle_mode, layout)) {
+    if (!fi.valid) {
         if (has_placed && placed_nat) {
-            CreateDirectNativeSrv(native_dev, placed_nat, dimg, native_cpu_handle);
+            use_placed();
             return true;
         }
         return false;
@@ -538,7 +610,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     key.width0 = dimg.width;
     key.height0 = dimg.height;
     key.depth_or_array = static_cast<std::uint16_t>((std::min<std::uint32_t>)(65535u, (std::max)(1u, dimg.depth_or_array)));
-    key.total_mips = static_cast<std::uint8_t>((std::min<std::uint32_t>)(16u, layout.total_mips));
+    key.total_mips = static_cast<std::uint8_t>(std::clamp<std::uint32_t>(dimg.total_resource_mips, 1u, 16u));
     key.dimension = static_cast<std::uint8_t>(dimg.resource_dimension);
     key.swizzle_mode = static_cast<std::uint8_t>(dimg.swizzle_mode & 0x1Fu);
     key.pipe_bank_xor = dimg.pipe_bank_xor;
@@ -551,29 +623,29 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
         bool res_changed = false;
         if (!SyncEntryMipsLocked(native_dev, detiler, entry, &res_changed)) {
             if (has_placed && placed_nat) {
-                CreateDirectNativeSrv(native_dev, placed_nat, dimg, native_cpu_handle);
+                use_placed();
                 return true;
             }
-            return false;
+            WriteClampedSrvLocked(native_dev, entry, dimg, native_cpu_handle);
+            RememberBindingLocked(entry, {heap_owner, heap_slot, native_cpu_handle, dimg});
+            return true;
         }
         if (!res_changed) {
             stat_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
         }
         WriteClampedSrvLocked(native_dev, entry, dimg, native_cpu_handle);
-        auto b_it = std::find_if(entry.bound_slots.begin(), entry.bound_slots.end(),
-                                 [native_cpu_handle](const BoundSlot& b) {
-                                     return b.native_cpu_handle == native_cpu_handle;
-                                 });
-        if (b_it != entry.bound_slots.end()) {
-            b_it->dimg = dimg;
-            b_it->heap_owner = heap_owner;
-            b_it->heap_slot = heap_slot;
-        } else if (entry.bound_slots.size() < 16u) {
-            entry.bound_slots.push_back(BoundSlot{heap_owner, heap_slot, native_cpu_handle, dimg});
-        }
+        RememberBindingLocked(entry, {heap_owner, heap_slot, native_cpu_handle, dimg});
+        if (resident) *resident = entry.native_tex;
         return true;
     }
 
+    Gfx10SurfaceLayout layout{};
+    if (!ComputeGfx10SurfaceLayout(dimg.width, dimg.height, dimg.depth_or_array, dimg.total_resource_mips,
+                                   is_3d, dimg.format, dimg.swizzle_mode, layout)) {
+        if (!has_placed || !placed_nat) return false;
+        use_placed();
+        return true;
+    }
     // Pruefe vor Allokation einer DEFAULT-Textur, ob mindestens 1 Mip-Level im UMA-Speicher lesbar ist
     bool any_mip_readable = false;
     for (std::uint32_t m = 0u; m < layout.total_mips; ++m) {
@@ -585,7 +657,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     }
     if (!any_mip_readable) {
         if (has_placed && placed_nat) {
-            CreateDirectNativeSrv(native_dev, placed_nat, dimg, native_cpu_handle);
+            use_placed();
             return true;
         }
         return false;
@@ -615,7 +687,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
                                                    IID_PPV_ARGS(&nat_tex))) ||
         !nat_tex) {
         if (has_placed && placed_nat) {
-            CreateDirectNativeSrv(native_dev, placed_nat, dimg, native_cpu_handle);
+            use_placed();
             return true;
         }
         return false;
@@ -631,7 +703,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     if (!SyncEntryMipsLocked(native_dev, detiler, new_ent, nullptr)) {
         nat_tex->Release();
         if (has_placed && placed_nat) {
-            CreateDirectNativeSrv(native_dev, placed_nat, dimg, native_cpu_handle);
+            use_placed();
             return true;
         }
         return false;
@@ -639,7 +711,8 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
 
     total_vram_bytes_ += new_ent.vram_bytes;
     stat_cached_.fetch_add(1u, std::memory_order_relaxed);
-    new_ent.bound_slots.push_back(BoundSlot{heap_owner, heap_slot, native_cpu_handle, dimg});
+    RememberBindingLocked(new_ent, {heap_owner, heap_slot, native_cpu_handle, dimg});
+    if (resident) *resident = nat_tex;
     WriteClampedSrvLocked(native_dev, new_ent, dimg, native_cpu_handle);
     entries_.emplace(key, std::move(new_ent));
     EvictOverBudgetLocked();
@@ -652,26 +725,23 @@ void UmaTextureCache::RefreshDirtyBoundDescriptors(ID3D12Device* native_dev,
     std::lock_guard<std::mutex> lock(mutex_);
     if (entries_.empty()) return;
 
-    PfnXMemQueryUmaRangeState fn_q = ResolveXMemQueryUmaRangeState();
+    const auto epoch = CurrentUmaEpoch();
+    if (epoch && epoch == last_refresh_epoch_ && all_bindings_tracked_) return;
+    last_refresh_epoch_ = epoch;
+    all_bindings_tracked_ = true;
     for (auto& [k, entry] : entries_) {
         (void)k;
         if (entry.bound_slots.empty() || !entry.native_tex) continue;
 
-        // Falls XMem verfuegbar und Epoche unveraendert, ueberspringe ohne teure Speicherpruefung
-        if (fn_q) {
-            std::uint64_t cur_ep = 0ULL;
-            if (fn_q(entry.key.image_base_va, entry.layout.total_byte_size, nullptr, 0u, &cur_ep) != FALSE &&
-                cur_ep == entry.last_range_epoch) {
-                continue;
-            }
-        }
-
+        // Unmapping a single page can leave the maximum epoch of the remaining pages unchanged.
         bool res_changed = false;
-        if (SyncEntryMipsLocked(native_dev, detiler, entry, &res_changed) && res_changed) {
+        SyncEntryMipsLocked(native_dev, detiler, entry, &res_changed);
+        if (res_changed) {
             for (const BoundSlot& bs : entry.bound_slots) {
                 WriteClampedSrvLocked(native_dev, entry, bs.dimg, bs.native_cpu_handle);
             }
         }
+        if (!entry.xmem_tracked) all_bindings_tracked_ = false;
     }
 }
 

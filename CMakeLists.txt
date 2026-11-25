@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(xsx_emulator LANGUAGES CXX)
+project(xsx_emulator LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,7 +10,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 if(MSVC)
-    add_compile_options(/W4 /permissive- /EHsc /utf-8)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/EHsc;/utf-8>")
     add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00 _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
 endif()
 
@@ -138,6 +138,8 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_placed_heap_watch.cpp
     src/shims/d3d12_xs/d3d12_pso_allowlist.cpp
     src/shims/d3d12_xs/d3d12_pso_library.cpp
+    src/shims/d3d12_xs/d3d12_input_upload.cpp
+    src/shims/d3d12_xs/d3d12_guest_views.cpp
     src/shims/d3d12_xs/d3d12_rectlist_expander.cpp
     src/shims/d3d12_xs/d3d12_backbuffer_capture.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
@@ -162,6 +164,9 @@ add_xsx_shim(shim_gameinput GameInput src/shims/gameinput/gameinput.def
     src/shims/gameinput/gameinput_shim.cpp
 )
 target_include_directories(shim_gameinput PRIVATE "${XSX_WINSDK_INCLUDE_DXC}")
+add_custom_command(TARGET shim_gameinput POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:shim_gameinput>" "$<TARGET_FILE_DIR:shim_gameinput>/xsx_gi.dll")
 add_xsx_shim(shim_chad chad src/shims/audio/chad.def
     src/shims/audio/chad_shim.cpp
 )
@@ -176,7 +181,10 @@ add_xsx_shim(shim_xgameruntime xgameruntime src/shims/xgameruntime/xgameruntime.
     src/shims/xgameruntime/task_queue.cpp
     src/shims/xgameruntime/gamesave_provider.cpp
     src/shims/xgameruntime/providers.cpp
+    src/shims/xgameruntime/profile_picker.cpp
+    src/shims/xgameruntime/profile_picker.rc
 )
+target_link_libraries(shim_xgameruntime PRIVATE Xinput9_1_0)
 
 add_xsx_shim(shim_httpclient libHttpClient.GDK src/shims/network/libHttpClient.GDK.def
     src/shims/network/httpclient_shim.cpp

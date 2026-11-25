@@ -50,6 +50,7 @@ struct Gfx10MipDetileJobDesc {
     std::uint32_t dst_subresource = 0u;
     std::uint32_t texel_width = 1u;
     std::uint32_t texel_height = 1u;
+    std::uint32_t texel_depth = 1u;
     std::uint32_t elem_width = 1u;
     std::uint32_t elem_height = 1u;
     std::uint32_t bytes_per_element = 4u;

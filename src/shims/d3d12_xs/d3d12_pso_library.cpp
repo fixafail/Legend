@@ -185,8 +185,8 @@ std::wstring D3D12PsoLibrary::BuildPsoKeyName(std::uint64_t hash_lo, std::uint64
 
 ID3D12PipelineState* D3D12PsoLibrary::TryLoadGraphics(const std::wstring& key_name,
                                                       const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept {
-    std::shared_lock<std::shared_mutex> lk(rw_mutex_);
-    if (!plib_) return nullptr;
+    std::unique_lock<std::shared_mutex> lk(rw_mutex_);
+    if (!plib_ || (backing_blob_.empty() && !stored_keys_.contains(key_name))) return nullptr;
     ID3D12PipelineState* pso = nullptr;
     const HRESULT hr = plib_->LoadGraphicsPipeline(
         key_name.c_str(), &desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso));
@@ -200,8 +200,8 @@ ID3D12PipelineState* D3D12PsoLibrary::TryLoadGraphics(const std::wstring& key_na
 
 ID3D12PipelineState* D3D12PsoLibrary::TryLoadCompute(const std::wstring& key_name,
                                                      const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) noexcept {
-    std::shared_lock<std::shared_mutex> lk(rw_mutex_);
-    if (!plib_) return nullptr;
+    std::unique_lock<std::shared_mutex> lk(rw_mutex_);
+    if (!plib_ || (backing_blob_.empty() && !stored_keys_.contains(key_name))) return nullptr;
     ID3D12PipelineState* pso = nullptr;
     const HRESULT hr = plib_->LoadComputePipeline(
         key_name.c_str(), &desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso));
@@ -215,8 +215,8 @@ ID3D12PipelineState* D3D12PsoLibrary::TryLoadCompute(const std::wstring& key_nam
 
 ID3D12PipelineState* D3D12PsoLibrary::TryLoadStream(const std::wstring& key_name,
                                                     const D3D12_PIPELINE_STATE_STREAM_DESC& desc) noexcept {
-    std::shared_lock<std::shared_mutex> lk(rw_mutex_);
-    if (!plib_) return nullptr;
+    std::unique_lock<std::shared_mutex> lk(rw_mutex_);
+    if (!plib_ || (backing_blob_.empty() && !stored_keys_.contains(key_name))) return nullptr;
     ID3D12PipelineState* pso = nullptr;
     const HRESULT hr = plib_->LoadPipeline(
         key_name.c_str(), &desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso));

@@ -2,6 +2,7 @@
 
 #include "shims/xgameruntime/xgr_types.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -93,7 +94,13 @@ public:
                            const char* identity_name,
                            std::function<HRESULT(std::vector<std::uint8_t>& out_buf)> fn);
 
+    // Native modal UI needs its own message pump even on a manual or immediate game queue.
+    HRESULT RunDialog(XAsyncBlock* async, const void* identity, const char* name,
+                      HRESULT (*dialog)(const std::atomic<bool>&));
+
 private:
+    using AsyncWorkFn = std::function<HRESULT(std::vector<std::uint8_t>&, const std::atomic<bool>&)>;
+    HRESULT StartWork(XAsyncBlock* async, const void* identity, const char* name, AsyncWorkFn work, bool separate_thread);
     TaskQueueEngine() = default;
     ~TaskQueueEngine() = default;
     TaskQueueEngine(const TaskQueueEngine&) = delete;

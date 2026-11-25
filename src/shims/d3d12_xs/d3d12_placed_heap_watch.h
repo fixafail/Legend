@@ -9,6 +9,8 @@
 
 namespace xsx::d3d {
 
+struct GuestView;
+
 struct PlacedHeapWatchStats {
     std::uint64_t registered_heaps = 0;
     std::uint64_t write_watch_capable_heaps = 0;
@@ -22,6 +24,8 @@ struct PlacedHeapWatchStats {
 struct PlacedMaterializeCallbacks {
     void* user_ctx = nullptr;
     ID3D12Device* native_dev = nullptr;
+    void (*forget_descriptor)(void* user_ctx, std::uint64_t handle, bool cleared) noexcept = nullptr;
+    void (*write_portable_view)(void* ctx, SIZE_T dest, const GuestView& view) = nullptr;
     ID3D12Resource* (*resolve_resource)(std::uint64_t gpu_va, std::uint64_t* byte_offset_out) noexcept = nullptr;
     void (*create_srv)(void* user_ctx,
                        ID3D12Resource* nat_res,
@@ -58,6 +62,10 @@ bool LookupPlacedHeapGpuTranslation(const void* owner,
 void SyncPlacedDescriptorHeapWatched(const void* owner,
                                      D3D12_DESCRIPTOR_HEAP_TYPE heap_type,
                                      const PlacedMaterializeCallbacks& cb) noexcept;
+
+bool UseTableRangeSync(const void* owner) noexcept;
+void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb, UINT slot,
+                        SIZE_T dest, const std::uint32_t* words) noexcept;
 
 PlacedHeapWatchStats GetPlacedHeapWatchStats() noexcept;
 void ResetPlacedHeapWatchStats() noexcept;

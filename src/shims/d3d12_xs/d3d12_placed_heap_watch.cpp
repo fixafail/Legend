@@ -1,4 +1,5 @@
 #include "shims/d3d12_xs/d3d12_placed_heap_watch.h"
+#include "shims/d3d12_xs/d3d12_guest_views.h"
 #include "shader/scarlett_root_abi.h"
 
 #include <windows.h>
@@ -111,7 +112,8 @@ void InspectSlotRangeAvx2Locked(WatchedHeapEntry& ent,
                 continue;
             }
             _mm256_storeu_si256(shd_ptr, cur_v);
-            if (ent.api_written[i] != 0u || _mm256_testz_si256(cur_v, cur_v) != 0) {
+            if (ent.api_written[i] != 0u || (ent.heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER &&
+                                             _mm256_testz_si256(cur_v, cur_v) != 0)) {
                 continue;
             }
             PendingSlot ps{};
@@ -139,7 +141,7 @@ void InspectSlotRangeAvx2Locked(WatchedHeapEntry& ent,
                 break;
             }
         }
-        if (!non_zero) continue;
+        if (!non_zero && ent.heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) continue;
         PendingSlot ps{};
         ps.slot_index = static_cast<std::uint32_t>(i);
         ps.native_cpu_handle = ent.native_base + static_cast<std::uint64_t>(i) * ent.native_incr;
@@ -293,7 +295,7 @@ std::uint64_t TranslatePlacedDescCpuHandle(std::uint64_t handle_or_va, bool mark
             if (e.native_slot_count > 0u && slot >= e.native_slot_count) {
                 slot %= e.native_slot_count;
             }
-            if (mark_api_written && slot < e.api_written.size()) {
+            if (mark_api_written && e.heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && slot < e.api_written.size()) {
                 e.api_written[slot] = 1u;
             }
             return e.native_base + static_cast<std::uint64_t>(slot) * e.native_incr;
@@ -424,39 +426,65 @@ void SyncPlacedDescriptorHeapWatched(const void* owner,
             continue;
         }
 
-        xsx::shader::DecodedGfx10ImageDesc dimg{};
-        if (xsx::shader::DecodeGfx10TSharp(ps.words, dimg)) {
-            if (cb.resolve_tsharp_srv &&
-                cb.resolve_tsharp_srv(cb.user_ctx, dimg, ps.native_cpu_handle, owner, ps.slot_index)) {
-                continue;
-            }
-            if (cb.resolve_resource && cb.create_srv) {
-                if (ID3D12Resource* nat_res = cb.resolve_resource(dimg.gpu_va, nullptr)) {
-                    cb.create_srv(cb.user_ctx, nat_res, &dimg.srv_desc, ps.native_cpu_handle);
-                }
-            }
-            continue;
-        }
+        MaterializeRawView(owner, cb, ps.slot_index, ps.native_cpu_handle, ps.words);
+    }
+}
 
-        xsx::shader::DecodedGfx10BufferDesc dbuf{};
-        if (xsx::shader::DecodeGfx10VSharp(ps.words, dbuf)) {
-            if (cb.resolve_resource && cb.create_srv) {
-                std::uint64_t byte_off = 0ULL;
-                if (ID3D12Resource* nat_res = cb.resolve_resource(dbuf.gpu_va, &byte_off)) {
-                    D3D12_SHADER_RESOURCE_VIEW_DESC srv = dbuf.srv_desc;
-                    if (dbuf.is_structured && (dbuf.stride & 3u) == 0u && (byte_off & 3ULL) == 0ULL) {
-                        srv.Format = DXGI_FORMAT_R32_TYPELESS;
-                        srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                        srv.Buffer.StructureByteStride = 0u;
-                        srv.Buffer.FirstElement = byte_off / 4ULL;
-                        srv.Buffer.NumElements =
-                            static_cast<UINT>((std::max<std::uint64_t>)(1ULL, (dbuf.byte_size + 3ULL) / 4ULL));
-                    } else {
-                        const std::uint64_t elem_sz = dbuf.is_structured ? (std::max)(1u, dbuf.stride) : 4u;
-                        srv.Buffer.FirstElement = byte_off / elem_sz;
-                    }
-                    cb.create_srv(cb.user_ctx, nat_res, &srv, ps.native_cpu_handle);
+// Placed, file-backed allocations do not support GetWriteWatch. For large
+// heaps a translated shader with fixed table bindings can materialize each
+// referenced descriptor at bind time. Directly indexed heaps keep the full scan.
+bool UseTableRangeSync(const void* owner) noexcept {
+    std::lock_guard lock(g_watch_mutex);
+    for (const auto& ent : g_watched_heaps) {
+        if (ent.owner == owner)
+            return !ent.supports_write_watch && ent.native_slot_count >= 32768;
+    }
+    return false;
+}
+
+void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb, UINT slot,
+                        SIZE_T dest, const std::uint32_t* words) noexcept {
+    xsx::shader::DecodedGfx10ImageDesc dimg{};
+    GuestView token;
+    std::memcpy(&token, words, sizeof(token));
+    if (token.Valid()) {
+        if (cb.write_portable_view) cb.write_portable_view(cb.user_ctx, dest, token);
+        return;
+    }
+    const bool cleared = std::all_of(words, words + 8, [](auto w) { return w == 0; });
+    if (cb.forget_descriptor) cb.forget_descriptor(cb.user_ctx, dest, cleared);
+    if (cleared) return;
+    if (xsx::shader::DecodeGfx10TSharp(words, dimg)) {
+        if (cb.resolve_tsharp_srv &&
+            cb.resolve_tsharp_srv(cb.user_ctx, dimg, dest, owner, slot)) {
+            return;
+        }
+        if (cb.resolve_resource && cb.create_srv) {
+            if (ID3D12Resource* nat_res = cb.resolve_resource(dimg.gpu_va, nullptr)) {
+                cb.create_srv(cb.user_ctx, nat_res, &dimg.srv_desc, dest);
+            }
+        }
+        return;
+    }
+
+    xsx::shader::DecodedGfx10BufferDesc dbuf{};
+    if (xsx::shader::DecodeGfx10VSharp(words, dbuf)) {
+        if (cb.resolve_resource && cb.create_srv) {
+            std::uint64_t byte_off = 0ULL;
+            if (ID3D12Resource* nat_res = cb.resolve_resource(dbuf.gpu_va, &byte_off)) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv = dbuf.srv_desc;
+                if (dbuf.is_structured && (dbuf.stride & 3u) == 0u && (byte_off & 3ULL) == 0ULL) {
+                    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+                    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    srv.Buffer.StructureByteStride = 0u;
+                    srv.Buffer.FirstElement = byte_off / 4ULL;
+                    srv.Buffer.NumElements =
+                        static_cast<UINT>((std::max<std::uint64_t>)(1ULL, (dbuf.byte_size + 3ULL) / 4ULL));
+                } else {
+                    const std::uint64_t elem_sz = dbuf.is_structured ? (std::max)(1u, dbuf.stride) : 4u;
+                    srv.Buffer.FirstElement = byte_off / elem_sz;
                 }
+                cb.create_srv(cb.user_ctx, nat_res, &srv, dest);
             }
         }
     }

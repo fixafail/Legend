@@ -51,6 +51,10 @@ public:
     bool TransferMemory(std::uint32_t flags, std::size_t size_bytes);
 
     void NotifyUmaWrite(const void* va, std::size_t byte_count) noexcept;
+    std::uint64_t UmaEpoch() const noexcept {
+        std::shared_lock lock(mutex_);
+        return global_uma_epoch_.load(std::memory_order_relaxed);
+    }
     bool QueryUmaRangeState(std::uint64_t base_va,
                             std::uint64_t size_bytes,
                             std::uint64_t* page_resident_bits_out,

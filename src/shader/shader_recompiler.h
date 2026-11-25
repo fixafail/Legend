@@ -31,6 +31,8 @@ struct RecompileResult {
     std::vector<std::uint8_t> dxil_bytecode;
     std::vector<std::uint8_t> embedded_rts0;
     std::vector<SignatureElement> output_signature;
+    bool bounded_resource_tables = false;
+    std::vector<std::uint32_t> table_slots;
     std::string debug_entry_name;
     std::string hlsl_source;
     std::string cache_key_hex;
@@ -44,6 +46,8 @@ struct QuickShaderMetadata {
     std::uint32_t ps_flat_input_reg_mask = 0;
     std::vector<std::uint8_t> embedded_rts0;
     std::vector<SignatureElement> output_signature;
+    bool bounded_resource_tables = false;
+    std::vector<std::uint32_t> table_slots;
     std::string debug_entry_name;
     std::string cache_key_hex;
 };

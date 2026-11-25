@@ -2,11 +2,14 @@
 #include "common/logger.h"
 
 #include <xinput.h>
+#include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -17,6 +20,13 @@ namespace {
 static_assert(offsetof(GameInputDeviceInfo, deviceId) == 0x20u, "APP_LOCAL_DEVICE_ID must sit at +0x20");
 static_assert(sizeof(GameInputKeyState) == 12u, "GameInputKeyState must be 12 bytes");
 static_assert(sizeof(GameInputGamepadState) == 28u, "GameInputGamepadState must be 28 bytes");
+
+std::atomic<std::uint32_t> g_window_buttons{0};
+
+bool TraceInput() noexcept {
+    static const bool enabled = GetEnvironmentVariableW(L"XSX_TRACE_INPUT", nullptr, 0) != 0;
+    return enabled;
+}
 
 using PfnXInputGetState = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 using PfnXInputSetState = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
@@ -40,6 +50,20 @@ struct ReadingSnapshot {
     std::vector<GameInputKeyState> keys;
     GameInputMouseState mouse{};
 };
+
+bool SameInput(const ReadingSnapshot& a, const ReadingSnapshot& b) {
+    if (a.kind != b.kind) return false;
+    if (a.kind & GameInputKindGamepad)
+        return std::memcmp(&a.gamepad, &b.gamepad, sizeof(a.gamepad)) == 0;
+    if (a.kind & GameInputKindMouse)
+        return a.mouse.buttons == b.mouse.buttons && a.mouse.positionX == b.mouse.positionX &&
+               a.mouse.positionY == b.mouse.positionY && a.mouse.wheelX == b.mouse.wheelX &&
+               a.mouse.wheelY == b.mouse.wheelY;
+    return std::equal(a.keys.begin(), a.keys.end(), b.keys.begin(), b.keys.end(), [](const auto& x, const auto& y) {
+        return x.scanCode == y.scanCode && x.codePoint == y.codePoint && x.virtualKey == y.virtualKey &&
+               x.isDeadKey == y.isDeadKey;
+    });
+}
 
 class GameInputImpl;
 
@@ -94,7 +118,11 @@ public:
     }
 
     const GameInputDeviceInfo* STDMETHODCALLTYPE GetDeviceInfo() override { return &info_; }
-    GameInputDeviceStatus STDMETHODCALLTYPE GetDeviceStatus() override { return GameInputDeviceConnected; }
+    GameInputDeviceStatus STDMETHODCALLTYPE GetDeviceStatus() override {
+        auto status = GameInputDeviceConnected | GameInputDeviceInputEnabled;
+        if (set_rumble_fn_) status |= GameInputDeviceOutputEnabled;
+        return status;
+    }
     void STDMETHODCALLTYPE GetBatteryState(GameInputBatteryState* state) override {
         if (state) {
             std::memset(state, 0, sizeof(*state));
@@ -242,6 +270,12 @@ public:
     bool STDMETHODCALLTYPE GetGamepadState(GameInputGamepadState* state) override {
         if (!state || !(snap_.kind & (GameInputKindGamepad | GameInputKindUiNavigation))) return false;
         *state = snap_.gamepad;
+        if (TraceInput()) {
+            static std::atomic<unsigned> last{};
+            const auto buttons = static_cast<unsigned>(state->buttons);
+            if (last.exchange(buttons) != buttons)
+                XSX_LOG_INFO("GameInput.dll", "Game read gamepad buttons=" + std::to_string(buttons));
+        }
         return true;
     }
     bool STDMETHODCALLTYPE GetRacingWheelState(GameInputRacingWheelState* s) override {
@@ -249,13 +283,35 @@ public:
         return false;
     }
     bool STDMETHODCALLTYPE GetUiNavigationState(GameInputUiNavigationState* s) override {
-        if (!s) return false;
-        std::memset(s, 0, sizeof(*s));
-        if (snap_.gamepad.buttons & GameInputGamepadA) s->buttons = static_cast<GameInputUiNavigationButtons>(s->buttons | GameInputUiNavigationAccept);
-        if (snap_.gamepad.buttons & GameInputGamepadB) s->buttons = static_cast<GameInputUiNavigationButtons>(s->buttons | GameInputUiNavigationCancel);
+        if (!s || !(snap_.kind & (GameInputKindGamepad | GameInputKindUiNavigation))) return false;
+        static constexpr struct { GameInputGamepadButtons pad; GameInputUiNavigationButtons ui; } mapping[]{
+            {GameInputGamepadA, GameInputUiNavigationAccept}, {GameInputGamepadB, GameInputUiNavigationCancel},
+            {GameInputGamepadX, GameInputUiNavigationContext1}, {GameInputGamepadY, GameInputUiNavigationContext2},
+            {GameInputGamepadMenu, GameInputUiNavigationMenu}, {GameInputGamepadView, GameInputUiNavigationView},
+            {GameInputGamepadDPadUp, GameInputUiNavigationUp}, {GameInputGamepadDPadDown, GameInputUiNavigationDown},
+            {GameInputGamepadDPadLeft, GameInputUiNavigationLeft}, {GameInputGamepadDPadRight, GameInputUiNavigationRight},
+            {GameInputGamepadLeftShoulder, GameInputUiNavigationPageLeft}, {GameInputGamepadRightShoulder, GameInputUiNavigationPageRight},
+            {GameInputGamepadLeftThumbstick, GameInputUiNavigationContext3}, {GameInputGamepadRightThumbstick, GameInputUiNavigationContext4}
+        };
+        const auto& pad = snap_.gamepad;
+        s->buttons = GameInputUiNavigationNone;
+        for (const auto& button : mapping)
+            if (pad.buttons & button.pad) s->buttons |= button.ui;
+        constexpr float threshold = 0.5f;
+        if (pad.leftThumbstickX < -threshold) s->buttons |= GameInputUiNavigationLeft;
+        if (pad.leftThumbstickX > threshold) s->buttons |= GameInputUiNavigationRight;
+        if (pad.leftThumbstickY < -threshold) s->buttons |= GameInputUiNavigationDown;
+        if (pad.leftThumbstickY > threshold) s->buttons |= GameInputUiNavigationUp;
+        if (pad.rightThumbstickX < -threshold) s->buttons |= GameInputUiNavigationScrollLeft;
+        if (pad.rightThumbstickX > threshold) s->buttons |= GameInputUiNavigationScrollRight;
+        if (pad.rightThumbstickY < -threshold) s->buttons |= GameInputUiNavigationScrollDown;
+        if (pad.rightThumbstickY > threshold) s->buttons |= GameInputUiNavigationScrollUp;
+        if (pad.leftTrigger > threshold) s->buttons |= GameInputUiNavigationPageUp;
+        if (pad.rightTrigger > threshold) s->buttons |= GameInputUiNavigationPageDown;
         return true;
     }
 
+    IGameInputDevice* Device() const noexcept { return dev_; }
     const ReadingSnapshot& Snapshot() const noexcept { return snap_; }
 
 private:
@@ -352,60 +408,43 @@ public:
         if (!reading) return E_POINTER;
         *reading = nullptr;
 
-        ReadingSnapshot snap = CaptureSnapshot(inputKind, device);
-        std::lock_guard<std::mutex> lock(mutex_);
-        snap.seq = ++next_seq_;
-        snap.timestamp = NowMicroseconds();
-        history_.push_back(snap);
-        if (history_.size() > 64u) history_.pop_front();
-
-        GameInputDeviceImpl* target_dev = PickDevice(snap.kind, device);
-        auto* impl = new GameInputReadingImpl(std::move(snap), target_dev);
-        *reading = impl;
-        readings_created_.fetch_add(1u, std::memory_order_relaxed);
+        std::lock_guard lock(mutex_);
+        auto* latest = PollDevicesLocked(inputKind, device);
+        if (!latest) return GAMEINPUT_E_READING_NOT_FOUND;
+        latest->AddRef();
+        *reading = latest;
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE GetNextReading(IGameInputReading* referenceReading,
-                                             GameInputKind inputKind,
-                                             IGameInputDevice* device,
-                                             IGameInputReading** reading) override {
+    HRESULT STDMETHODCALLTYPE GetNextReading(IGameInputReading* referenceReading, GameInputKind inputKind,
+                                             IGameInputDevice* device, IGameInputReading** reading) override {
         if (!reading) return E_POINTER;
         *reading = nullptr;
         if (!referenceReading) return E_INVALIDARG;
-
-        const uint64_t ref_seq = referenceReading->GetSequenceNumber(inputKind);
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& s : history_) {
-            GameInputDeviceImpl* snap_dev = PickDevice(s.kind, nullptr);
-            if (s.seq > ref_seq &&
-                (inputKind == GameInputKindUnknown || (s.kind & inputKind) != 0) &&
-                (!device || snap_dev == device)) {
-                *reading = new GameInputReadingImpl(s, PickDevice(s.kind, device));
-                readings_created_.fetch_add(1u, std::memory_order_relaxed);
+        const auto seq = referenceReading->GetSequenceNumber(inputKind);
+        std::lock_guard lock(mutex_);
+        PollDevicesLocked(inputKind, device);
+        for (const auto& record : history_) {
+            if (record->Snapshot().seq > seq && Matches(record.Get(), inputKind, device)) {
+                record->AddRef();
+                *reading = record.Get();
                 return S_OK;
             }
         }
         return GAMEINPUT_E_READING_NOT_FOUND;
     }
 
-    HRESULT STDMETHODCALLTYPE GetPreviousReading(IGameInputReading* referenceReading,
-                                                 GameInputKind inputKind,
-                                                 IGameInputDevice* device,
-                                                 IGameInputReading** reading) override {
+    HRESULT STDMETHODCALLTYPE GetPreviousReading(IGameInputReading* referenceReading, GameInputKind inputKind,
+                                                 IGameInputDevice* device, IGameInputReading** reading) override {
         if (!reading) return E_POINTER;
         *reading = nullptr;
         if (!referenceReading) return E_INVALIDARG;
-
-        const uint64_t ref_seq = referenceReading->GetSequenceNumber(inputKind);
-        std::lock_guard<std::mutex> lock(mutex_);
+        const auto seq = referenceReading->GetSequenceNumber(inputKind);
+        std::lock_guard lock(mutex_);
         for (auto it = history_.rbegin(); it != history_.rend(); ++it) {
-            GameInputDeviceImpl* snap_dev = PickDevice(it->kind, nullptr);
-            if (it->seq < ref_seq &&
-                (inputKind == GameInputKindUnknown || (it->kind & inputKind) != 0) &&
-                (!device || snap_dev == device)) {
-                *reading = new GameInputReadingImpl(*it, PickDevice(it->kind, device));
-                readings_created_.fetch_add(1u, std::memory_order_relaxed);
+            if ((*it)->Snapshot().seq < seq && Matches(it->Get(), inputKind, device)) {
+                (*it)->AddRef();
+                *reading = it->Get();
                 return S_OK;
             }
         }
@@ -425,6 +464,8 @@ public:
                                                       void*,
                                                       GameInputReadingCallback,
                                                       GameInputCallbackToken* callbackToken) override {
+        static std::atomic_flag seen{};
+        if (TraceInput() && !seen.test_and_set()) XSX_LOG_INFO("GameInput.dll", "RegisterReadingCallback called");
         const auto tok = next_token_.fetch_add(1u, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -448,16 +489,15 @@ public:
         }
         if (callbackToken) *callbackToken = tok;
 
-        if (callbackFunc && enumerationKind != GameInputNoEnumeration &&
-            (statusFilter & GameInputDeviceConnected) != 0) {
+        if (callbackFunc && enumerationKind != GameInputNoEnumeration) {
             GameInputDeviceImpl* candidates[3] = {gamepad_dev_, keyboard_dev_, mouse_dev_};
             const uint64_t ts = NowMicroseconds();
             for (GameInputDeviceImpl* dev : candidates) {
                 if (!dev) continue;
-                if (device && device != dev) continue;
+                if ((dev->GetDeviceStatus() & statusFilter) == 0 || (device && device != dev)) continue;
                 if (inputKind != GameInputKindUnknown && (dev->Kind() & inputKind) == 0) continue;
                 device_callbacks_fired_.fetch_add(1u, std::memory_order_relaxed);
-                callbackFunc(tok, context, dev, ts, GameInputDeviceConnected, GameInputDeviceNoStatus);
+                callbackFunc(tok, context, dev, ts, dev->GetDeviceStatus(), GameInputDeviceNoStatus);
             }
         }
         return S_OK;
@@ -613,21 +653,43 @@ private:
         return gamepad_dev_;
     }
 
-    ReadingSnapshot CaptureSnapshot(GameInputKind req_kind, IGameInputDevice* dev) noexcept {
-        ReadingSnapshot snap{};
-        GameInputKind eff = req_kind;
-        if (eff == GameInputKindUnknown || static_cast<std::uint32_t>(eff) == 0x0FFFFFFFu) {
-            eff = dev ? static_cast<GameInputDeviceImpl*>(dev)->Kind() : GameInputKindGamepad;
-        }
-        snap.kind = eff;
+    static bool Matches(GameInputReadingImpl* record, GameInputKind kind, IGameInputDevice* device) {
+        return (!device || record->Device() == device) &&
+               (kind == GameInputKindUnknown || (kind & record->Snapshot().kind) != 0);
+    }
 
-        bool use_syn_gp = false, use_syn_kb = false, use_syn_ms = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (has_syn_gamepad_) { use_syn_gp = true; snap.gamepad = syn_gamepad_; }
-            if (has_syn_keys_) { use_syn_kb = true; snap.keys = syn_keys_; }
-            if (has_syn_mouse_) { use_syn_ms = true; snap.mouse = syn_mouse_; }
+    GameInputReadingImpl* PollDevicesLocked(GameInputKind filter, IGameInputDevice* device) {
+        GameInputReadingImpl* newest = nullptr;
+        const std::array devices{keyboard_dev_, mouse_dev_, gamepad_dev_};
+        for (size_t i = 0; i < devices.size(); ++i) {
+            const auto* source = devices[i];
+            const auto kind = source->Kind();
+            if ((device && device != source) || (filter != GameInputKindUnknown && !(kind & filter))) continue;
+            auto snap = CaptureSnapshotLocked(kind);
+            auto& latest = latest_[i];
+            if (!latest || !SameInput(latest->Snapshot(), snap)) {
+                snap.seq = ++next_seq_;
+                snap.timestamp = NowMicroseconds();
+                while (!history_.empty() && snap.timestamp - history_.front()->Snapshot().timestamp > 500000)
+                    history_.pop_front();
+                latest.Attach(new GameInputReadingImpl(std::move(snap), devices[i]));
+                history_.push_back(latest);
+                readings_created_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            if (!newest || latest->Snapshot().seq > newest->Snapshot().seq) newest = latest.Get();
         }
+        return newest;
+    }
+
+    ReadingSnapshot CaptureSnapshotLocked(GameInputKind eff) noexcept {
+        ReadingSnapshot snap{};
+        snap.kind = eff;
+        const bool use_syn_gp = has_syn_gamepad_;
+        const bool use_syn_kb = has_syn_keys_;
+        const bool use_syn_ms = has_syn_mouse_;
+        if ((eff & GameInputKindGamepad) && use_syn_gp) snap.gamepad = syn_gamepad_;
+        if ((eff & GameInputKindKeyboard) && use_syn_kb) snap.keys = syn_keys_;
+        if ((eff & GameInputKindMouse) && use_syn_ms) snap.mouse = syn_mouse_;
 
         if (!use_syn_gp && (eff & (GameInputKindGamepad | GameInputKindUiNavigation)) && xinput_get_) {
             XINPUT_STATE xs{};
@@ -657,6 +719,11 @@ private:
                 snap.gamepad.rightThumbstickX = norm_axis(xs.Gamepad.sThumbRX);
                 snap.gamepad.rightThumbstickY = norm_axis(xs.Gamepad.sThumbRY);
             }
+        }
+
+        if (!use_syn_gp && (eff & (GameInputKindGamepad | GameInputKindUiNavigation))) {
+            snap.gamepad.buttons = static_cast<GameInputGamepadButtons>(
+                snap.gamepad.buttons | g_window_buttons.load(std::memory_order_relaxed));
         }
 
         if (!use_syn_kb && (eff & GameInputKindKeyboard)) {
@@ -697,7 +764,8 @@ private:
 
     std::mutex mutex_;
     std::uint64_t next_seq_ = 0u;
-    std::deque<ReadingSnapshot> history_;
+    std::array<Microsoft::WRL::ComPtr<GameInputReadingImpl>, 3> latest_{};
+    std::deque<Microsoft::WRL::ComPtr<GameInputReadingImpl>> history_;
     std::vector<GameInputCallbackToken> active_tokens_;
 
     bool has_syn_gamepad_ = false;
@@ -716,6 +784,37 @@ private:
 };
 
 } // namespace
+
+// Only the emulated title window forwards these messages. A foreground change
+// clears its held keys, independently of the physical XInput controller.
+extern "C" void WINAPI XsxWindowGamepadMessage(UINT message, WPARAM key) {
+    if (message == WM_KILLFOCUS || message == WM_DESTROY) {
+        g_window_buttons.store(0, std::memory_order_relaxed);
+        return;
+    }
+    if (message != WM_KEYDOWN && message != WM_KEYUP) return;
+    std::uint32_t bit = 0;
+    switch (key) {
+        case VK_RETURN: bit = GameInputGamepadA; break;
+        case VK_ESCAPE: bit = GameInputGamepadB; break;
+        case 'X': bit = GameInputGamepadX; break;
+        case 'Y': bit = GameInputGamepadY; break;
+        case VK_TAB: bit = GameInputGamepadView; break;
+        case VK_SPACE: bit = GameInputGamepadMenu; break;
+        case VK_UP: bit = GameInputGamepadDPadUp; break;
+        case VK_DOWN: bit = GameInputGamepadDPadDown; break;
+        case VK_LEFT: bit = GameInputGamepadDPadLeft; break;
+        case VK_RIGHT: bit = GameInputGamepadDPadRight; break;
+        default: return;
+    }
+    if (TraceInput()) {
+        char msg[96]{};
+        std::snprintf(msg, sizeof(msg), "Window gamepad button 0x%x %s", bit, message == WM_KEYDOWN ? "down" : "up");
+        XSX_LOG_INFO("GameInput.dll", msg);
+    }
+    if (message == WM_KEYDOWN) g_window_buttons.fetch_or(bit, std::memory_order_relaxed);
+    else g_window_buttons.fetch_and(~bit, std::memory_order_relaxed);
+}
 
 extern "C" HRESULT STDAPICALLTYPE GameInputCreate(IGameInput** game_input_out) {
     if (!game_input_out) return E_POINTER;

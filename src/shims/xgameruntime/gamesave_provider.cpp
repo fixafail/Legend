@@ -312,6 +312,14 @@ HRESULT PackReadBlobsToBuffer(const std::filesystem::path& dir,
 
 // ---------- Vtable Functions for 704C3F58-E629-4CC2-B197-30511B996FE2 ----------
 
+void TraceSaveCall(const char* operation) {
+    static const bool enabled = GetEnvironmentVariableW(L"XSX_TRACE_TASKS", nullptr, 0) != 0;
+    if (!enabled) return;
+    static std::atomic<unsigned> calls{};
+    if (calls.fetch_add(1, std::memory_order_relaxed) < 192)
+        XSX_LOG_INFO("XGameSave", operation);
+}
+
 HRESULT WINAPI GsInitializeProvider(void* /*self*/,
                                     XUserHandle /*user*/,
                                     const char* /*scid*/,
@@ -349,12 +357,14 @@ HRESULT WINAPI GsInitializeProviderResult(void* /*self*/,
 }
 
 void WINAPI GsCloseProvider(void* /*self*/, XGameSaveProviderHandle provider) {
+    TraceSaveCall("GsCloseProvider");
     ProviderRelease(provider);
 }
 
 HRESULT WINAPI GsGetRemainingQuota(void* /*self*/,
                                    XGameSaveProviderHandle provider,
                                    std::int64_t* remaining_out) {
+    TraceSaveCall("GsGetRemainingQuota");
     if (!provider || !remaining_out) return E_INVALIDARG;
     std::lock_guard<std::mutex> lock(g_save_io_mutex);
     const std::int64_t used = ComputeUsedBytesLocked(provider->root_dir);
@@ -365,6 +375,7 @@ HRESULT WINAPI GsGetRemainingQuota(void* /*self*/,
 HRESULT WINAPI GsGetRemainingQuotaAsync(void* self,
                                         XGameSaveProviderHandle provider,
                                         XAsyncBlock* async) {
+    TraceSaveCall("GsGetRemainingQuotaAsync");
     if (!async || !provider) return E_INVALIDARG;
     std::int64_t rem = 0;
     const HRESULT hr = GsGetRemainingQuota(self, provider, &rem);
@@ -375,6 +386,7 @@ HRESULT WINAPI GsGetRemainingQuotaAsync(void* self,
 HRESULT WINAPI GsGetRemainingQuotaResult(void* /*self*/,
                                          XAsyncBlock* async,
                                          std::int64_t* remaining_out) {
+    TraceSaveCall("GsGetRemainingQuotaResult");
     if (!remaining_out) return E_POINTER;
     std::size_t used = 0;
     return TaskQueueEngine::Instance().AsyncGetResult(
@@ -420,6 +432,7 @@ HRESULT WINAPI GsGetContainerInfo(void* /*self*/,
                                   const char* container_name,
                                   void* context,
                                   ContainerInfoCallback callback) {
+    TraceSaveCall("GsGetContainerInfo");
     if (!provider || !IsSafeSaveComponentName(container_name) || !callback) {
         return E_INVALIDARG;
     }
@@ -446,6 +459,7 @@ HRESULT WINAPI GsEnumerateContainerInfoByName(void* /*self*/,
                                               const char* prefix,
                                               void* context,
                                               ContainerInfoCallback callback) {
+    TraceSaveCall("GsEnumerateContainerInfoByName");
     if (!provider || !callback) return E_INVALIDARG;
     std::vector<ContainerDiskStats> list;
     {
@@ -463,6 +477,8 @@ HRESULT WINAPI GsEnumerateContainerInfoByName(void* /*self*/,
             }
         }
     }
+    if (GetEnvironmentVariableW(L"XSX_TRACE_TASKS", nullptr, 0))
+        XSX_LOG_INFO("XGameSave", "Enumerated " + std::to_string(list.size()) + " local save containers");
     for (const auto& st : list) {
         XGameSaveContainerInfo ci{};
         ci.name = st.name.c_str();
@@ -480,6 +496,7 @@ HRESULT WINAPI GsEnumerateContainerInfo(void* self,
                                         XGameSaveProviderHandle provider,
                                         void* context,
                                         ContainerInfoCallback callback) {
+    TraceSaveCall("GsEnumerateContainerInfo");
     return GsEnumerateContainerInfoByName(self, provider, nullptr, context, callback);
 }
 
@@ -487,6 +504,7 @@ HRESULT WINAPI GsCreateContainer(void* /*self*/,
                                  XGameSaveProviderHandle provider,
                                  const char* container_name,
                                  XGameSaveContainerHandle* container_out) {
+    TraceSaveCall("GsCreateContainer");
     if (!provider || !container_out) return E_INVALIDARG;
     if (!IsSafeSaveComponentName(container_name)) {
         XSX_LOG_WARN("XGameSave", "Rejected unsafe container name");
@@ -507,6 +525,7 @@ HRESULT WINAPI GsCreateContainer(void* /*self*/,
 }
 
 void WINAPI GsCloseContainer(void* /*self*/, XGameSaveContainerHandle container) {
+    TraceSaveCall("GsCloseContainer");
     ContainerRelease(container);
 }
 
@@ -515,6 +534,7 @@ HRESULT WINAPI GsEnumerateBlobInfoByName(void* /*self*/,
                                          const char* prefix,
                                          void* context,
                                          BlobInfoCallback callback) {
+    TraceSaveCall("GsEnumerateBlobInfoByName");
     if (!container || !callback) return E_INVALIDARG;
     std::vector<std::pair<std::string, std::uint32_t>> blobs;
     {
@@ -545,6 +565,7 @@ HRESULT WINAPI GsEnumerateBlobInfo(void* self,
                                    XGameSaveContainerHandle container,
                                    void* context,
                                    BlobInfoCallback callback) {
+    TraceSaveCall("GsEnumerateBlobInfo");
     return GsEnumerateBlobInfoByName(self, container, nullptr, context, callback);
 }
 
@@ -554,6 +575,7 @@ HRESULT WINAPI GsReadBlobData(void* /*self*/,
                               std::uint32_t* count_of_blobs,
                               std::size_t blobs_size,
                               XGameSaveBlob* blob_data) {
+    TraceSaveCall("GsReadBlobData");
     if (!container || !blob_names || !count_of_blobs) return E_INVALIDARG;
     const std::uint32_t cnt = *count_of_blobs;
     std::vector<std::string> names;
@@ -578,6 +600,7 @@ HRESULT WINAPI GsReadBlobDataAsync(void* /*self*/,
                                    const char** blob_names,
                                    std::uint32_t count_of_blobs,
                                    XAsyncBlock* async) {
+    TraceSaveCall("GsReadBlobDataAsync");
     if (!container || !blob_names || !async) return E_INVALIDARG;
     ReadAsyncRequest req;
     req.dir = container->dir;
@@ -603,6 +626,7 @@ HRESULT WINAPI GsReadBlobDataResult(void* /*self*/,
                                     std::size_t blobs_size,
                                     XGameSaveBlob* blob_data,
                                     std::uint32_t* count_of_blobs) {
+    TraceSaveCall("GsReadBlobDataResult");
     ReadAsyncRequest req;
     {
         std::lock_guard<std::mutex> lock(g_read_async_mutex);
@@ -621,6 +645,7 @@ HRESULT WINAPI GsCreateUpdate(void* /*self*/,
                               XGameSaveContainerHandle container,
                               const char* display_name,
                               XGameSaveUpdateHandle* update_out) {
+    TraceSaveCall("GsCreateUpdate");
     if (!container || !update_out) return E_INVALIDARG;
     container->ref_count.fetch_add(1, std::memory_order_relaxed);
     auto* u = new XGameSaveUpdateObject();
@@ -631,6 +656,7 @@ HRESULT WINAPI GsCreateUpdate(void* /*self*/,
 }
 
 void WINAPI GsCloseUpdate(void* /*self*/, XGameSaveUpdateHandle update) {
+    TraceSaveCall("GsCloseUpdate");
     UpdateRelease(update);
 }
 
@@ -639,6 +665,7 @@ HRESULT WINAPI GsSubmitBlobWrite(void* /*self*/,
                                  const char* blob_name,
                                  const std::uint8_t* data,
                                  std::size_t size) {
+    TraceSaveCall("GsSubmitBlobWrite");
     if (!update || !IsSafeSaveComponentName(blob_name)) return E_INVALIDARG;
     if (size > 0 && !data) return E_INVALIDARG;
     XGameSaveUpdateObject::PendingOp op;
@@ -655,6 +682,7 @@ HRESULT WINAPI GsSubmitBlobWrite(void* /*self*/,
 HRESULT WINAPI GsSubmitBlobDelete(void* /*self*/,
                                   XGameSaveUpdateHandle update,
                                   const char* blob_name) {
+    TraceSaveCall("GsSubmitBlobDelete");
     if (!update || !IsSafeSaveComponentName(blob_name)) return E_INVALIDARG;
     XGameSaveUpdateObject::PendingOp op;
     op.is_delete = true;
@@ -665,12 +693,14 @@ HRESULT WINAPI GsSubmitBlobDelete(void* /*self*/,
 }
 
 HRESULT WINAPI GsSubmitUpdate(void* /*self*/, XGameSaveUpdateHandle update) {
+    TraceSaveCall("GsSubmitUpdate");
     return ExecuteSubmitUpdate(update);
 }
 
 HRESULT WINAPI GsSubmitUpdateAsync(void* /*self*/,
                                    XGameSaveUpdateHandle update,
                                    XAsyncBlock* async) {
+    TraceSaveCall("GsSubmitUpdateAsync");
     if (!update || !async) return E_INVALIDARG;
     update->ref_count.fetch_add(1, std::memory_order_relaxed);
     return TaskQueueEngine::Instance().CompleteWithFn(
@@ -683,6 +713,7 @@ HRESULT WINAPI GsSubmitUpdateAsync(void* /*self*/,
 }
 
 HRESULT WINAPI GsSubmitUpdateResult(void* /*self*/, XAsyncBlock* async) {
+    TraceSaveCall("GsSubmitUpdateResult");
     return TaskQueueEngine::Instance().AsyncGetResult(
         async, &GsSubmitUpdateAsync, 0, nullptr, nullptr);
 }

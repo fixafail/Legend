@@ -89,8 +89,8 @@ void* UnifiedMemoryManager::Alloc(std::size_t size, std::uint64_t attributes) {
     }
 
     if (ptr) {
-        const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
         std::unique_lock lock(mutex_);
+        const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
         const std::size_t tracked = used_virtual ? AlignUp(alloc_size, kPageSize64K) : alloc_size;
         live_allocations_[reinterpret_cast<std::uintptr_t>(ptr)] = AllocationRecord{tracked, used_virtual, ep};
         total_heap_and_virtual_bytes_ += tracked;
@@ -677,8 +677,8 @@ void UnifiedMemoryManager::NotifyUmaWrite(const void* va, std::size_t byte_count
         return;
     }
 
-    const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::unique_lock lock(mutex_);
+    const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
 
     const std::uintptr_t first_slot = start_va & ~(static_cast<std::uintptr_t>(kPageSize64K) - 1u);
     for (std::uintptr_t slot = first_slot; slot < end_va; slot += kPageSize64K) {

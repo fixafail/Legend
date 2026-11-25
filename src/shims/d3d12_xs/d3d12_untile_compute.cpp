@@ -1,4 +1,5 @@
 #include "shims/d3d12_xs/d3d12_untile_compute.h"
+#include "shims/d3d12_xs/gfx10_surface_layout.h"
 #include "common/logger.h"
 
 #include <d3dcompiler.h>
@@ -782,7 +783,8 @@ bool D3D12Gfx10Detiler::HasPendingJobs() const noexcept {
 HRESULT D3D12Gfx10Detiler::EnqueueMipDetileJob(ID3D12Device* native_device,
                                                const Gfx10MipDetileJobDesc& desc) noexcept {
     if (!native_device || !desc.dst_texture || !desc.tiled_src_data || desc.tiled_src_size == 0u ||
-        desc.elem_width == 0u || desc.elem_height == 0u) {
+        desc.elem_width == 0u || desc.elem_height == 0u || desc.texel_depth == 0u ||
+        (desc.texel_depth > 1u && desc.swizzle_mode != kGfx10SwLinear)) {
         return E_INVALIDARG;
     }
     HRESULT hr = Initialize(native_device);
@@ -802,7 +804,8 @@ HRESULT D3D12Gfx10Detiler::EnqueueMipDetileJob(ID3D12Device* native_device,
     const std::uint32_t fp_elems_x = desc.is_block_compressed ? (job.footprint_width / 4u) : job.footprint_width;
     const std::uint32_t fp_elems_y = desc.is_block_compressed ? (job.footprint_height / 4u) : job.footprint_height;
     job.dst_row_pitch = AlignUpU32(fp_elems_x * desc.bytes_per_element, 256u);
-    const std::uint64_t dst_bytes = AlignUpU64(static_cast<std::uint64_t>(job.dst_row_pitch) * fp_elems_y, 512ULL);
+    const std::uint64_t dst_rows = static_cast<std::uint64_t>(fp_elems_y) * desc.texel_depth;
+    const std::uint64_t dst_bytes = AlignUpU64(static_cast<std::uint64_t>(job.dst_row_pitch) * dst_rows, 512ULL);
 
     if (desc.swizzle_mode == 0u) {
         // Linearer 256B-Pitch-Upload direkt in Upload-Puffer -> CopyTextureRegion ohne Compute-Dispatch
@@ -837,7 +840,7 @@ HRESULT D3D12Gfx10Detiler::EnqueueMipDetileJob(ID3D12Device* native_device,
                                           : static_cast<std::size_t>(AlignUpU32(desc.elem_width * desc.bytes_per_element, 256u));
         const std::size_t copy_row_bytes = static_cast<std::size_t>(desc.elem_width) * desc.bytes_per_element;
         const auto* src_base = static_cast<const std::uint8_t*>(desc.tiled_src_data) + desc.slice_base_offset;
-        for (std::uint32_t y = 0u; y < desc.elem_height; ++y) {
+        for (std::uint64_t y = 0; y < dst_rows; ++y) {
             if (desc.slice_base_offset + static_cast<std::size_t>(y) * src_pitch + copy_row_bytes <= desc.tiled_src_size) {
                 std::memcpy(up_dst + static_cast<std::size_t>(y) * job.dst_row_pitch,
                             src_base + static_cast<std::size_t>(y) * src_pitch,
@@ -1064,7 +1067,7 @@ ID3D12GraphicsCommandList* D3D12Gfx10Detiler::FlushPendingJobsToCommandList(
         src_loc.PlacedFootprint.Footprint.Format = job.desc.copy_footprint_format;
         src_loc.PlacedFootprint.Footprint.Width = job.footprint_width;
         src_loc.PlacedFootprint.Footprint.Height = job.footprint_height;
-        src_loc.PlacedFootprint.Footprint.Depth = 1u;
+        src_loc.PlacedFootprint.Footprint.Depth = job.desc.texel_depth;
         src_loc.PlacedFootprint.Footprint.RowPitch = job.dst_row_pitch;
 
         cl->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);

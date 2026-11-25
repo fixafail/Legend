@@ -591,6 +591,17 @@ int main() {
         D3D12_CONSTANT_BUFFER_VIEW_DESC cbv2{0x77770000ULL, 64u}; // Unaufgeloeste VA -> Null-CBV-Fallback
         Slot<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, std::uint64_t)>(dev, 0x88)(dev, &cbv1, cbv_cpu);
         Slot<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, std::uint64_t)>(dev, 0x88)(dev, &cbv2, cbv_cpu + cbv_inc);
+        D3D12_SHADER_RESOURCE_VIEW_DESC raw_view{};
+        raw_view.Format = DXGI_FORMAT_R32_TYPELESS;
+        raw_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        raw_view.Shader4ComponentMapping = 0x1918u; // V# selectors seen on the boot buffer
+        raw_view.Buffer.FirstElement = 16u;
+        raw_view.Buffer.NumElements = 24u;
+        raw_view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        Slot<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, std::uint64_t)>(dev, 0x90)(
+            dev, cb_res, &raw_view, cbv_cpu + 2u * cbv_inc);
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(dev, 0x128)(dev)),
+                   "Live V# component selectors on a RAW buffer SRV removed the device")) return 1;
         if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(dev, 0x128)(dev)),
                    "Device was removed after Dev_CreateCBV unified-memory VA translation / fallback")) {
             DestroyWindow(hwnd);

@@ -270,6 +270,10 @@ void WINAPI XMemNotifyUmaWrite(const void* va, std::size_t byte_count) {
     xsx::mem::UnifiedMemoryManager::Instance().NotifyUmaWrite(va, byte_count);
 }
 
+std::uint64_t WINAPI XMemGetUmaEpoch() {
+    return xsx::mem::UnifiedMemoryManager::Instance().UmaEpoch();
+}
+
 BOOL WINAPI XMemQueryUmaRangeState(std::uint64_t base_va,
                                    std::uint64_t size_bytes,
                                    std::uint64_t* page_resident_bits_out,

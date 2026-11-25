@@ -1,0 +1,12 @@
+#pragma code_page(65001)
+#include <windows.h>
+
+LOCAL_PROFILE DIALOGEX 0, 0, 197, 64
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Lokales Spielerprofil"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Profil für diese Spielsitzung auswählen", -1, 9, 10, 180, 12
+    DEFPUSHBUTTON "PlayerOne", IDOK, 9, 34, 87, 19
+    PUSHBUTTON "Abbrechen", IDCANCEL, 101, 34, 87, 19
+END

@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -714,9 +715,10 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
         dev, &rb_hp, D3D12_HEAP_FLAG_NONE, &rb_rd, D3D12_RESOURCE_STATE_COPY_DEST,
         nullptr, xsx::d3d::kIidID3D12Resource, &rb_buf);
 
-    auto sample_slot_uv = [&](std::uint32_t slot_idx, float u, float v, std::uint8_t rgba_out[4]) -> bool {
+    auto sample_slot_uv = [&](std::uint32_t slot_idx, float u, float v, std::uint8_t rgba_out[4],
+                              void* pipeline = nullptr) -> bool {
         Vtbl<HRESULT(WINAPI*)(void*)>(alloc, 0x40)(alloc);
-        Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, gpso, 0u);
+        Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, pipeline ? pipeline : gpso, 0u);
         void* heaps[2] = {cbv_heap, samp_heap};
         Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(cl, 0x100)(cl, 2u, heaps);
         Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl, 0x110)(cl, game_rs);
@@ -825,6 +827,87 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
     }
 
     // =======================================================================
+    // An API-created texture view can be copied by value to the same active slot.
+    // Two guest addresses with identical shapes must still return independent texels.
+    auto* linear = static_cast<std::uint8_t*>(XMemVirtualAlloc(nullptr, 2 * 65536,
+        MEM_RESERVE | MEM_COMMIT, 0u, PAGE_READWRITE));
+    if (!linear) return false;
+    D3D12_RESOURCE_DESC linear_desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 2, 1, 1,
+        DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    struct PlacedView { D3D12_SHADER_RESOURCE_VIEW_DESC srv; UINT64 va; } linear_view{};
+    linear_view.srv.Format = linear_desc.Format;
+    linear_view.srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    linear_view.srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    linear_view.srv.Texture2D.MipLevels = 1;
+    const auto make_placed = Vtbl<void(WINAPI*)(void*, const D3D12_RESOURCE_DESC*, const PlacedView*, SIZE_T)>(dev, 0x230);
+    for (UINT index = 0; index < 2; ++index) {
+        auto* data = linear + index * 65536;
+        const std::uint8_t color[4]{static_cast<std::uint8_t>(30 + index * 100), 219, 47, 255};
+        for (UINT x = 0; x < 4; ++x) std::memcpy(data + 256 + 4 * x, color, 4);
+        linear_view.va = reinterpret_cast<UINT64>(data);
+        std::uint32_t temporary[8]{};
+        make_placed(dev, &linear_desc, &linear_view, reinterpret_cast<SIZE_T>(temporary));
+        std::memcpy(static_cast<std::uint8_t*>(placed_heap_mem) + 20003u * 32u, temporary, sizeof(temporary));
+        std::uint8_t actual[4]{};
+        if (!sample_slot_uv(20003u, 0.5f, 0.75f, actual) || std::memcmp(actual, color, 4) != 0) {
+            std::fprintf(stderr, "[FAIL] Placed SRV %u returned (%u,%u,%u,%u)\n",
+                         index, actual[0], actual[1], actual[2], actual[3]);
+            return false;
+        }
+    }
+    std::printf("[PASS] API-created linear SRVs retain both guest addresses across a by-value slot overwrite\n");
+    std::memset(static_cast<std::uint8_t*>(placed_heap_mem) + 20003u * 32u, 0, 32);
+    std::array<std::uint8_t, 4> cleared_pixel{};
+    if (!sample_slot_uv(20003u, 0.5f, 0.75f, cleared_pixel.data()) ||
+        cleared_pixel != std::array<std::uint8_t, 4>{}) {
+        std::fprintf(stderr, "[FAIL] Cleared guest descriptor still sampled (%u,%u,%u,%u)\n",
+                     cleared_pixel[0], cleared_pixel[1], cleared_pixel[2], cleared_pixel[3]);
+        return false;
+    }
+    std::printf("[PASS] Clearing a copied image descriptor removed the prior GPU binding\n");
+
+    // Sample two Z slices of one 4 x 2 x 2 texture using the same guest API.
+    auto volume_isa = ps_isa;
+    auto sample = std::find(volume_isa.begin(), volume_isa.end(), EncMimg0(39u, 0xfu, 1u));
+    if (sample == volume_isa.end()) return false;
+    *sample = EncMimg0(39u, 0xfu, 2u);
+    volume_isa.insert(sample, EncVop1(1u, 6u, 10u)); // W = U
+    auto volume_bindings = ps_psv;
+    volume_bindings[1].res_kind = 4; // PSV ResourceKind::Texture3D
+    const auto volume_shader = BuildFssmDxbc(ShaderStage::Pixel, 5, 0u, {pos_el}, {rt_el},
+                                             volume_bindings, ps_rsrc, ps_meta, volume_isa);
+    auto volume_pso_desc = gpso_desc;
+    volume_pso_desc.PS = {volume_shader.data(), volume_shader.size()};
+    void* volume_pso = nullptr;
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**)>(dev, 0x50)(
+            dev, &volume_pso_desc, xsx::d3d::kIidID3D12PipelineState, &volume_pso)) || !volume_pso) return false;
+    auto volume_desc = linear_desc;
+    volume_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    volume_desc.DepthOrArraySize = 2;
+    PlacedView volume_view{};
+    volume_view.va = reinterpret_cast<UINT64>(linear);
+    volume_view.srv.Format = volume_desc.Format;
+    volume_view.srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+    volume_view.srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    volume_view.srv.Texture3D.MipLevels = 1;
+    for (unsigned z = 0; z < 2; ++z) {
+        const std::array<std::uint8_t, 4> color{201, static_cast<std::uint8_t>(35 + z * 170), 92, 255};
+        for (unsigned y = 0; y < 2; ++y)
+            for (unsigned x = 0; x < 4; ++x) std::memcpy(linear + (z * 2 + y) * 256 + 4 * x, color.data(), 4);
+    }
+    make_placed(dev, &volume_desc, &volume_view, reinterpret_cast<SIZE_T>(placed_heap_mem) + 20004u * 32u);
+    for (unsigned z = 0; z < 2; ++z) {
+        std::array<std::uint8_t, 4> actual{};
+        if (!sample_slot_uv(20004u, z ? 0.75f : 0.25f, 0.75f, actual.data(), volume_pso) ||
+            actual != std::array<std::uint8_t, 4>{201, static_cast<std::uint8_t>(35 + z * 170), 92, 255}) {
+            std::fprintf(stderr, "[FAIL] Placed volume slice %u returned (%u,%u,%u,%u)\n",
+                         z, actual[0], actual[1], actual[2], actual[3]);
+            return false;
+        }
+    }
+    Vtbl<ULONG(WINAPI*)(void*)>(volume_pso, 0x10)(volume_pso);
+    std::printf("[PASS] Both depth slices of a linear placed volume returned their expected GPU texels\n");
+
     // Subtest 3: GpuAuthoritative-Schutz fuer implizites Placed-RenderTarget
     // =======================================================================
     void* rt_uma = XMemVirtualAlloc(nullptr, 65536u, MEM_RESERVE | MEM_COMMIT, 0u, PAGE_READWRITE);
@@ -949,6 +1032,23 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
         return false;
     }
 
+    // Remove a middle page of mip 0 while a newer page is still mapped. The
+    // maximum range epoch is unchanged, but the existing SRV must now sample mip 1.
+    std::uintptr_t zero_pfns[6]{};
+    if (!XMemMapPhysicalPagesScatter(hi_va_arr + 1, 1, zero_pfns)) return false;
+    auto expect_sfs = [&](std::array<std::uint8_t, 4> expected) {
+        std::array<std::uint8_t, 4> actual{};
+        if (sample_slot_uv(20010u, 0.5f, 0.5f, actual.data()) && actual == expected) return true;
+        std::fprintf(stderr, "[FAIL] Changed SFS mapping returned (%u,%u,%u,%u) expected (%u,%u,%u,%u)\n",
+                     actual[0], actual[1], actual[2], actual[3], expected[0], expected[1], expected[2], expected[3]);
+        return false;
+    };
+    if (!expect_sfs({255, 128, 0, 255})) return false;
+    void* all_sfs_vas[6] = {sfs_aperture, hi_va_arr[0], hi_va_arr[1], hi_va_arr[2], hi_va_arr[3], hi_va_arr[4]};
+    if (!XMemMapPhysicalPagesScatter(all_sfs_vas, 6, zero_pfns) || !expect_sfs({0, 0, 0, 0})) return false;
+    if (!XMemMapPhysicalPagesScatter(tail_va_arr, 1, sfs_pfns) || !expect_sfs({0, 128, 255, 255})) return false;
+    std::printf("[PASS] Existing SRV tracks partial unmap, full unmap, and remap\n");
+
     const auto& tel = xsx::GlobalTelemetry();
     const std::uint64_t uma_cached = tel.uma_textures_cached.load(std::memory_order_relaxed);
     const std::uint64_t uma_detiled = tel.uma_mips_detiled.load(std::memory_order_relaxed);
@@ -956,14 +1056,11 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
     const std::uint64_t uma_clamp = tel.uma_sfs_clamped_views.load(std::memory_order_relaxed);
 
     // Cleanup
-    std::uintptr_t zero_pfns[6]{};
-    void* all_sfs_vas[6] = {
-        sfs_aperture, hi_va_arr[0], hi_va_arr[1], hi_va_arr[2], hi_va_arr[3], hi_va_arr[4]
-    };
-    XMemMapPhysicalPagesScatter(all_sfs_vas, 6u, zero_pfns);
+    XMemMapPhysicalPagesScatter(tail_va_arr, 1u, zero_pfns);
     XMemFreePhysicalPages(6u, sfs_pfns);
     XMemFree(rt_uma, 0ULL);
     XMemFree(bc7_uma, 0ULL);
+    XMemFree(linear, 0ULL);
     XMemFree(samp_mem, 0ULL);
 
     Vtbl<ULONG(WINAPI*)(void*)>(placed_rt, 0x10)(placed_rt);

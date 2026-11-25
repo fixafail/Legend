@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -106,6 +107,10 @@ std::vector<wchar_t> BuildChildEnvironment(const std::filesystem::path& bin_dir,
         UpsertEnvEntry(entries, L"XSX_SHIM_DIR", bin_dir.wstring());
         UpsertEnvEntry(entries, L"XSX_SANDBOX_DIR", sandbox_dir.wstring());
         UpsertEnvEntry(entries, L"XSX_AUTO_BIND_HWND", L"1");
+        if (!GetEnvironmentVariableW(L"XSX_PSO_ALLOW_STAGE", nullptr, 0) &&
+            !GetEnvironmentVariableW(L"XSX_PSO_ALLOW_HASHES", nullptr, 0)) {
+            UpsertEnvEntry(entries, L"XSX_PSO_ALLOW_STAGE", L"3");
+        }
     }
 
     std::vector<wchar_t> block;
@@ -200,6 +205,7 @@ void ApplyInRamImportOverrides(HANDLE proc,
         {"amd_fidelityfx_loader_xbox.dll", "xsx_ffx.dll",  true},
         {"amd_fidelityfx_upscaler_xbox.dll","xsx_ffx.dll", true},
         {"libhttpclient.gdk.dll",          "xsx_http.dll", true},
+        {"gameinput.dll",                  "xsx_gi.dll",   true},
         {"winhttp.dll",                    "xsx_whp.dll",  true},
         {"ws2_32.dll",                     "xsx_ws.dll",   true},
     };
@@ -458,6 +464,48 @@ void DumpCppExceptionInfo(HANDLE proc, const EXCEPTION_RECORD& rec) {
 
 namespace {
 
+// One opt-in startup sample. Capture only call stacks from the controlled child.
+void SampleTitleThreads(HANDLE process, const std::vector<DWORD>& tids,
+                        const std::vector<LoadedModuleInfo>& modules) {
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS);
+    if (!SymRefreshModuleList(process) && !SymInitializeW(process, nullptr, TRUE)) return;
+    for (DWORD id : tids) {
+        HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, id);
+        if (!thread) continue;
+        PWSTR description = nullptr;
+        GetThreadDescription(thread, &description);
+        std::string name;
+        if (description) {
+            char utf8[320]{};
+            WideCharToMultiByte(CP_UTF8, 0, description, -1, utf8, sizeof(utf8), nullptr, nullptr);
+            name = utf8;
+            LocalFree(description);
+        }
+        DWORD64 frames[16]{};
+        unsigned count = 0;
+        if (SuspendThread(thread) != DWORD(-1)) {
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_FULL;
+            if (GetThreadContext(thread, &ctx)) {
+                STACKFRAME64 frame{};
+                frame.AddrPC = {ctx.Rip, 0, AddrModeFlat};
+                frame.AddrFrame = {ctx.Rbp, 0, AddrModeFlat};
+                frame.AddrStack = {ctx.Rsp, 0, AddrModeFlat};
+                frames[count++] = ctx.Rip;
+                while (count < std::size(frames) &&
+                       StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, thread, &frame, &ctx,
+                                   nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr) &&
+                       frame.AddrPC.Offset) frames[count++] = frame.AddrPC.Offset;
+            }
+            ResumeThread(thread);
+        }
+        CloseHandle(thread);
+        std::string line = "T" + std::to_string(id) + " [" + name + "]";
+        for (unsigned i = 0; i < count; ++i) line += " | " + FormatRemoteAddress(modules, frames[i]);
+        XSX_LOG_INFO("THREAD_SAMPLE", line);
+    }
+}
+
 // Symbolisierter Stack-Scan des aktuell (im Debug-Event) angehaltenen Threads.
 void DumpSymbolizedStackScan(HANDLE proc, DWORD tid, const std::vector<LoadedModuleInfo>& mods, const char* reason) {
     static bool sym_ready = false;
@@ -618,10 +666,17 @@ int RunControlled(const std::filesystem::path& exe_path,
     std::uint64_t fc_cpp_exceptions = 0u;
     WatchObjConfig watch_cfg = ParseWatchObjEnv();
     std::vector<DWORD> live_tids{pi.dwThreadId};
+    char sample_at[24]{};
+    GetEnvironmentVariableA("XSX_SAMPLE_THREADS_MS", sample_at, sizeof(sample_at));
+    auto sample_after_ms = std::strtoll(sample_at, nullptr, 10);
 
     while (running) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start_time).count();
+        if (sample_after_ms > 0 && elapsed >= sample_after_ms) {
+            sample_after_ms = 0;
+            SampleTitleThreads(pi.hProcess, live_tids, mods);
+        }
         if (timeout_ms > 0 && elapsed >= static_cast<long long>(timeout_ms)) {
             timed_out = true;
             XSX_LOG_WARN("LIVE", "Controlled execution timeout reached; terminating child process");

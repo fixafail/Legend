@@ -141,7 +141,7 @@ int main() {
     pQuery(&kAllProviders[0], kAllProviders[0], &tq_obj);
     xsx::xgr::XTaskQueueHandle manual_q = nullptr;
     if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XTaskQueueDispatchMode, xsx::xgr::XTaskQueueDispatchMode, xsx::xgr::XTaskQueueHandle*)>(tq_obj, 0x60)(
-            tq_obj, xsx::xgr::XTaskQueueDispatchMode::Manual, xsx::xgr::XTaskQueueDispatchMode::Manual, &manual_q)),
+            tq_obj, static_cast<xsx::xgr::XTaskQueueDispatchMode>(0), static_cast<xsx::xgr::XTaskQueueDispatchMode>(0), &manual_q)),
             "XTaskQueueCreate failed")) return 1;
 
     std::atomic<int> work_ran{0};
@@ -155,6 +155,7 @@ int main() {
                 return S_OK;
             })), "XAsyncRun failed")) return 1;
 
+    if (!Check(work_ran.load() == 0, "GDK dispatch mode 0 ran work before manual dispatch")) return 1;
     // Pump manual Work then Completion
     if (!Check(Slot<bool(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, xsx::xgr::XTaskQueuePort, std::uint32_t)>(tq_obj, 0x80)(
             tq_obj, manual_q, xsx::xgr::XTaskQueuePort::Work, 100), "Manual Work dispatch failed")) return 1;
@@ -220,7 +221,10 @@ int main() {
         std::memset(hdr_info, 0xAA, sizeof(hdr_info));
         const std::uint32_t hdr_rc = Slot<std::uint32_t(WINAPI*)(void*, std::uint32_t, void*)>(disp_obj, 0x20)(disp_obj, 0u, hdr_info);
         Slot<ULONG(WINAPI*)(void*)>(disp_obj, 0x10)(disp_obj);
-        if (!Check(hdr_rc == 1u && hdr_info[0] == 0u, "XDisplay+0x20 TryEnableHdrMode failed")) return 1;
+        std::uint8_t expected_hdr[24]{};
+        std::memset(expected_hdr + 12, 0xAA, 12);
+        if (!Check(hdr_rc == 2u && std::memcmp(hdr_info, expected_hdr, sizeof(hdr_info)) == 0,
+                   "XDisplay must return Disabled and write exactly three floats")) return 1;
         void* sys_obj = nullptr;
         pQuery(&kAllProviders[5], kAllProviders[5], &sys_obj);
         char cid[64]{};

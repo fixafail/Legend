@@ -272,12 +272,32 @@ int main() {
         return 1;
     }
     IGameInputReading* next_read = nullptr;
+    IGameInputReading* unchanged = nullptr;
+    if (FAILED(gi->GetCurrentReading(GameInputKindUiNavigation, cb_cap.last_dev, &unchanged)) ||
+        unchanged != gp_read) {
+        std::fprintf(stderr, "[FAIL] Gamepad and UI filters returned different readings for the same input\n");
+        return 1;
+    }
+    unchanged->Release();
     const HRESULT hr_next = gi->GetNextReading(gp_read, GameInputKindGamepad, nullptr, &next_read);
     if (hr_next != GAMEINPUT_E_READING_NOT_FOUND || next_read != nullptr) {
         std::fprintf(stderr, "[FAIL] GetNextReading expected GAMEINPUT_E_READING_NOT_FOUND, got 0x%08X\n",
                      static_cast<unsigned>(hr_next));
         return 1;
     }
+
+    inj_gp.buttons = GameInputGamepadY | GameInputGamepadDPadLeft;
+    ctrl->InjectGamepadState(&inj_gp);
+    GameInputUiNavigationState nav{};
+    if (FAILED(gi->GetNextReading(gp_read, GameInputKindUiNavigation, cb_cap.last_dev, &next_read)) ||
+        !next_read || !next_read->GetGamepadState(&out_gp) || out_gp.buttons != inj_gp.buttons ||
+        !next_read->GetUiNavigationState(&nav) || !(nav.buttons & GameInputUiNavigationContext2) ||
+        !(nav.buttons & GameInputUiNavigationLeft)) {
+        std::fprintf(stderr, "[FAIL] NextReading missed a new input or its UI navigation action\n");
+        return 1;
+    }
+    next_read->Release();
+    next_read = nullptr;
 
     IGameInputReading* kb_read = nullptr;
     if (FAILED(gi->GetCurrentReading(GameInputKindKeyboard, nullptr, &kb_read)) || !kb_read || kb_read->GetKeyCount() != 2u) {

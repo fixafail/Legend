@@ -119,6 +119,17 @@ void ShaderRecompiler::RecordUniqueDropTelemetry(const std::string& key_hex,
     }
 }
 
+static std::vector<std::uint32_t> DescriptorTableSizes(const ScarlettRootAbi& abi) {
+    std::vector<std::uint32_t> sizes;
+    for (const auto& binding : abi.table_bindings) {
+        if (binding.root_param_index >= 64) continue;
+        if (sizes.size() <= binding.root_param_index) sizes.resize(binding.root_param_index + 1);
+        auto& span = sizes[binding.root_param_index];
+        span = (std::max)(span, binding.table_dword_offset / 8 + 1);
+    }
+    return sizes;
+}
+
 bool ShaderRecompiler::ExtractQuickMetadata(const void* bytecode,
                                             std::size_t bytecode_size,
                                             ShaderStage expected_stage,
@@ -133,6 +144,8 @@ bool ShaderRecompiler::ExtractQuickMetadata(const void* bytecode,
     out_meta.stage = (parsed.stage != ShaderStage::Unknown) ? parsed.stage : expected_stage;
     out_meta.embedded_rts0 = std::move(parsed.rts0_bytes);
     out_meta.output_signature = std::move(parsed.outputs);
+    out_meta.bounded_resource_tables = parsed.root_abi.has_fssm_abi && parsed.root_abi.bindless_res_heap_sgpr < 0;
+    out_meta.table_slots = DescriptorTableSizes(parsed.root_abi);
     out_meta.debug_entry_name = std::move(parsed.root_abi.debug_entry_name);
     if (out_meta.stage == ShaderStage::Pixel) {
         out_meta.ps_flat_input_reg_mask = ComputePsFlatMaskHelper(parsed, 0u);
@@ -207,6 +220,8 @@ bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
     built.dxil_bytecode = std::move(dxil);
     built.embedded_rts0 = std::move(parsed.rts0_bytes);
     built.output_signature = std::move(parsed.outputs);
+    built.bounded_resource_tables = parsed.root_abi.has_fssm_abi && parsed.root_abi.bindless_res_heap_sgpr < 0;
+    built.table_slots = DescriptorTableSizes(parsed.root_abi);
     built.debug_entry_name = std::move(parsed.root_abi.debug_entry_name);
     built.cache_key_hex = key_hex;
     built.diagnostic = "Shader-Cache Treffer (" + key_hex.substr(0, 12) + ")";
@@ -276,6 +291,8 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     out.stage = (parsed.stage != ShaderStage::Unknown) ? parsed.stage : expected_stage;
     out.embedded_rts0 = parsed.rts0_bytes;
     out.output_signature = parsed.outputs;
+    out.bounded_resource_tables = parsed.root_abi.has_fssm_abi && parsed.root_abi.bindless_res_heap_sgpr < 0;
+    out.table_slots = DescriptorTableSizes(parsed.root_abi);
     out.debug_entry_name = parsed.root_abi.debug_entry_name;
     if (out.stage == ShaderStage::Pixel) {
         out.ps_flat_input_reg_mask = ComputePsFlatMaskHelper(parsed, 0u);
