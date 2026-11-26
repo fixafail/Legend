@@ -16,6 +16,37 @@ u.GetDlgItem.argtypes = [w.HWND, c.c_int]
 u.GetDlgItem.restype = w.HWND
 u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 enum = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+u.GetForegroundWindow.restype = w.HWND
+u.SetForegroundWindow.argtypes = [w.HWND]
+u.ShowWindow.argtypes = [w.HWND, c.c_int]
+u.IsIconic.argtypes = [w.HWND]
+u.IsWindowVisible.argtypes = [w.HWND]
+
+def foreground_pid():
+    owner = w.DWORD()
+    hwnd = u.GetForegroundWindow()
+    if hwnd:
+        u.GetWindowThreadProcessId(hwnd, c.byref(owner))
+    return owner.value
+
+def ensure_foreground(hwnd, stage):
+    """Restore the render window of the controlled PID and verify that it owns the foreground."""
+    if u.IsIconic(hwnd):
+        u.ShowWindow(hwnd, 9)  # SW_RESTORE
+    if foreground_pid() != pid:
+        u.ShowWindow(hwnd, 5)  # SW_SHOW
+        if not u.SetForegroundWindow(hwnd):
+            # The foreground lock admits a switch after a user-level key event; tap ALT once.
+            u.keybd_event(0x12, 0, 0, 0)
+            u.keybd_event(0x12, 0, 2, 0)
+            u.SetForegroundWindow(hwnd)
+        time.sleep(0.25)
+    visible = bool(u.IsWindowVisible(hwnd)) and not u.IsIconic(hwnd)
+    owner = foreground_pid()
+    ok = visible and owner == pid
+    print(f'Foreground check {stage}: hwnd=0x{int(hwnd or 0):x} visible={int(visible)} '
+          f'foreground_pid={owner} title_pid={pid} ok={int(ok)}', flush=True)
+    return ok
 
 def windows():
     result = []
@@ -56,6 +87,7 @@ warmup_deadline = time.monotonic() + warmup_limit if warmup_limit >= 0 else None
 deadline = launch_deadline
 quiet = None
 previous = None
+checked_start = False
 families = [name for name in os.environ.get('XSX_REQUIRED_PSO_PROGRAM', '').split(',') if name]
 required = PipelineWarmup(families) if families else None
 while time.monotonic() < deadline:
@@ -65,6 +97,8 @@ while time.monotonic() < deadline:
     counts = re.findall(rb'\basync=(\d+)/(\d+)', data)
     app = next((h for h, t, k in windows() if (t == 'Americas' and k == 'sgaWindowClass') or
                 'XSX' in t or 'Scarlett' in t or 'XSX' in k or 'RAGE' in k), None)
+    if app and not checked_start:
+        checked_start = ensure_foreground(app, 'start') or True
     if counts and app:
         done, queued = map(int, counts[-1])
         exact = re.findall(rb'Previously bound pipeline jobs (\d+)/(\d+)', data)
@@ -118,3 +152,23 @@ if not u.PostMessageW(picker, 0x111, 1, accept): raise SystemExit('Profile comma
 time.sleep(1.25)
 key(app, 13)
 print('PlayerOne selected in controlled title', flush=True)
+ensure_foreground(app, 'after-profile')
+
+# Keep the single controlled instance visible through loading and the world transition.
+world = None
+last_ok = None
+while True:
+    try:
+        data = tail()
+    except SystemExit:
+        break
+    if world is None and re.search(rb'First bind waiting [^\n]*MS_VS_Transform|Controlled checkpoint before native submission', data):
+        world = ensure_foreground(app, 'world-transition')
+    ok = foreground_pid() == pid and u.IsWindowVisible(app) and not u.IsIconic(app)
+    if ok != last_ok:
+        if not ok:
+            ok = ensure_foreground(app, 'restore')
+        else:
+            print('Foreground held by controlled title', flush=True)
+        last_ok = ok
+    time.sleep(2)

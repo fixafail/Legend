@@ -640,6 +640,25 @@ void ProducerUavProbe::Report(const std::string& label, ID3D12Fence* fence, UINT
                             detail << " guest_submit_vsharp_va=0x" << std::hex << buffer.gpu_va << std::dec
                                    << " guest_submit_vsharp_bytes=" << buffer.byte_size;
                         if (table.guest_read & (1u << i)) detail << " guest_changed=" << (words != table.guest_words[i]);
+                        // Before submission, small guest constant and address views are still CPU-visible.
+                        // Record their head and tail words so loop bounds and indices can be checked.
+                        const UINT64 view_bytes = wanted.Valid() && wanted.kind != GuestView::view &&
+                            wanted.kind != GuestView::image ? wanted.SubmittedBytes() : 0;
+                        if (!fence && view_bytes >= sizeof(UINT) && view_bytes <= 4096) {
+                            std::vector<UINT> contents(static_cast<size_t>(view_bytes / sizeof(UINT)));
+                            if (ReadGuestForProbe(wanted.value, 0, contents.data(), contents.size() * sizeof(UINT))) {
+                                const size_t head = (std::min)(contents.size(), size_t{8});
+                                const size_t tail_start = contents.size() > 12 ? contents.size() - 4 : head;
+                                detail << " guest_view_dwords=" << contents.size() << " head=" << std::hex;
+                                for (size_t wi = 0; wi < head; ++wi) detail << (wi ? "," : "") << contents[wi];
+                                detail << " tail@" << std::dec << tail_start << '=' << std::hex;
+                                for (size_t wi = tail_start; wi < contents.size(); ++wi)
+                                    detail << (wi != tail_start ? "," : "") << contents[wi];
+                                detail << std::dec;
+                            } else {
+                                detail << " guest_view_dwords=unreadable";
+                            }
+                        }
                     } else detail << " guest_submit_words=unknown";
                     if (ProducerUavRegistry::TracePlacedCalls())
                         registry->ReportPlaced(detail, table.guest_address + UINT64(i) * table.guest_stride,
@@ -675,6 +694,10 @@ void ProducerUavProbe::Report(const std::string& label, ID3D12Fence* fence, UINT
     }
 }
 
+
+void ReportGuestIndirectArguments(const DrawProbe& probe) {
+    if (probe.indirect) ReportCpuArguments(probe);
+}
 
 void TrackDrawProbes(ID3D12Fence* fence, UINT64 target, DrawProbes probes) {
     if (probes.empty() || !fence) return;

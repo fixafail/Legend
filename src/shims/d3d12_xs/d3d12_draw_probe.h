@@ -91,6 +91,8 @@ struct DrawProbe {
 
 using DrawProbes = std::vector<std::shared_ptr<DrawProbe>>;
 void TrackDrawProbes(ID3D12Fence* fence, UINT64 target, DrawProbes probes);
+// Logs the CPU-visible guest bytes of a probe's indirect records without a GPU readback.
+void ReportGuestIndirectArguments(const DrawProbe& probe);
 void PollDrawProbes();
 bool WorldDrawImagePending() noexcept;
 

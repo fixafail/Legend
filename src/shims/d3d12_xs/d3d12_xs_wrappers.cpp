@@ -7914,6 +7914,7 @@ struct XboxCommandQueue {
                              << " fields=" << indirect.layout.fields << " terminal=" << UINT(indirect.layout.terminal)
                              << " count_resource=" << indirect.count.Get() << " count_offset=" << indirect.count_offset;
                         XSX_LOG_INFO("D3D12", info.str());
+                        ReportGuestIndirectArguments(*probe);
                     }
                     if (probe->producer_uavs) probe->producer_uavs->Report(probe->ps, nullptr, 0);
                 }
