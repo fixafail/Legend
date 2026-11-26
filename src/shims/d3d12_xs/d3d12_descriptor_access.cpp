@@ -340,7 +340,7 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
         if (kind >= 10 || old->kind >= 10) {
             return old->kind == kind && old->writable == writable;
         }
-        return true;
+        return old->writable == writable;
     };
 
     for (const auto& ann : annotations) {

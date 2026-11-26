@@ -155,10 +155,14 @@ struct SgprProvenance {
     // Unlike the weak layout hints below, accept it only when all reachable
     // predecessors agree. Values 1..128 identify the original root table SGPR.
     static constexpr std::uint8_t raw_uav = 129;
+    static constexpr std::uint8_t image_uav = 130;
     std::array<std::uint8_t, 128> raw_sources{};
     bool has_raw_sources = false;
     bool IsRawUav(unsigned reg) const noexcept {
         return has_raw_sources && reg < raw_sources.size() && raw_sources[reg] == raw_uav;
+    }
+    bool IsImageUav(unsigned reg) const noexcept {
+        return has_raw_sources && reg < raw_sources.size() && raw_sources[reg] == image_uav;
     }
     std::array<int, 128> table_base_sgpr{};
     std::array<int, 128> loaded_rsrc_idx{};
@@ -273,14 +277,18 @@ void StepProvenanceForInst(const Rdna2Instruction& ins,
             value[0] = prov.raw_sources[src];
             if (count == 2 && src < 127) value[1] = prov.raw_sources[src + 1];
         } else if (ins.encoding == InstEncoding::Smem && (ins.opcode == 2 || ins.opcode == 3) &&
-                   ins.smem_soffset == 0x7d && ins.smem_offset_signed >= 0 && !(ins.smem_imm_offset % 32) &&
+                   (ins.smem_soffset == 0x7c || ins.smem_soffset == 0x7d) &&
+                   ins.smem_offset_signed >= 0 && !(ins.smem_imm_offset % 32) &&
                    ins.mem_srsrc < prov.raw_sources.size()) {
             const auto table = prov.raw_sources[ins.mem_srsrc];
             if (table && table <= 128) {
                 const auto* binding = container.root_abi.FindTableBinding(table - 1u, ins.smem_imm_offset / 4u);
-                if (binding && binding->rsrc_class == 0x303u &&
-                    (binding->psv_res_kind == 11u || binding->psv_res_kind == 12u))
-                    value[0] = SgprProvenance::raw_uav;
+                if (binding && binding->rsrc_class == 0x303u) {
+                    if (binding->psv_res_kind == 11u || binding->psv_res_kind == 12u)
+                        value[0] = SgprProvenance::raw_uav;
+                    else if (binding->psv_res_kind >= 1u && binding->psv_res_kind <= 9u)
+                        value[0] = SgprProvenance::image_uav;
+                }
             }
         }
         std::fill_n(prov.raw_sources.begin() + dest, count, std::uint8_t{});
@@ -977,7 +985,8 @@ bool EmitMimgAccess(std::ostringstream& os,
                     const std::string& samp_expr,
                     const std::string& cmp_samp_expr,
                     bool inside_varying,
-                    DropTracker& dt) {
+                    DropTracker& dt,
+                    bool is_uav_tex = false) {
     if (ins.mem_vdata >= ctx.max_v) {
         dt.Drop(ins, "MIMG vdata out of range");
         return false;
@@ -995,17 +1004,27 @@ bool EmitMimgAccess(std::ostringstream& os,
     };
 
     if (ins.mnemonic == "image_get_resinfo") {
-        const std::string mip_e = "uint(" + coord_int(0) + ")";
         os << "{ uint _tw = 0u, _th = 1u, _td = 1u, _tl = 1u; ";
-        if (res_kind == 1u) os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _tl);";
-        else if (res_kind == 3u) os << tex_expr << ".GetDimensions(_tw, _th, _td);";
-        else if (res_kind == 8u) os << "uint _ts = 1u; " << tex_expr << ".GetDimensions(_tw, _th, _td, _ts);";
-        else if (res_kind == 4u || res_kind == 7u || res_kind == 9u) {
-            os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _th, _td, _tl);";
-        } else if (res_kind == 6u) {
-            os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _td, _tl);";
+        if (is_uav_tex) {
+            if (res_kind == 1u) os << tex_expr << ".GetDimensions(_tw);";
+            else if (res_kind == 6u) os << tex_expr << ".GetDimensions(_tw, _td);";
+            else if (res_kind == 4u || res_kind == 7u || res_kind == 5u || res_kind == 9u) {
+                os << tex_expr << ".GetDimensions(_tw, _th, _td);";
+            } else {
+                os << tex_expr << ".GetDimensions(_tw, _th);";
+            }
         } else {
-            os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _th, _tl);";
+            const std::string mip_e = "uint(" + coord_int(0) + ")";
+            if (res_kind == 1u) os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _tl);";
+            else if (res_kind == 3u) os << tex_expr << ".GetDimensions(_tw, _th, _td);";
+            else if (res_kind == 8u) os << "uint _ts = 1u; " << tex_expr << ".GetDimensions(_tw, _th, _td, _ts);";
+            else if (res_kind == 4u || res_kind == 7u || res_kind == 9u) {
+                os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _th, _td, _tl);";
+            } else if (res_kind == 6u) {
+                os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _td, _tl);";
+            } else {
+                os << tex_expr << ".GetDimensions(" << mip_e << ", _tw, _th, _tl);";
+            }
         }
         os << " float4 _ri = asfloat(uint4(_tw, _th, _td, _tl));";
         EmitMimgResultCommit(os, ctx, ins, "_ri");
@@ -1016,7 +1035,18 @@ bool EmitMimgAccess(std::ostringstream& os,
     if (ins.mnemonic == "image_load" || ins.mnemonic == "image_load_mip") {
         const bool has_mip = (ins.mnemonic == "image_load_mip");
         os << "{ float4 _img = float4(0.0f, 0.0f, 0.0f, 0.0f); ";
-        if (res_kind == 1u) {
+        if (is_uav_tex) {
+            if (res_kind == 1u) {
+                os << "_img = " << tex_expr << ".Load(int(" << coord_int(0) << "));";
+            } else if (res_kind == 6u) {
+                os << "_img = " << tex_expr << ".Load(int2(" << coord_int(0) << ", " << coord_int(1) << "));";
+            } else if (res_kind == 4u || res_kind == 7u || res_kind == 5u || res_kind == 9u) {
+                os << "_img = " << tex_expr << ".Load(int3(" << coord_int(0) << ", " << coord_int(1)
+                   << ", " << coord_int(2) << "));";
+            } else {
+                os << "_img = " << tex_expr << ".Load(int2(" << coord_int(0) << ", " << coord_int(1) << "));";
+            }
+        } else if (res_kind == 1u) {
             const std::string mp = has_mip ? coord_int(1) : "0";
             os << "_img = " << tex_expr << ".Load(int2(" << coord_int(0) << ", " << mp << "));";
         } else if (res_kind == 3u) {
@@ -2632,18 +2662,23 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             std::string use_tex;
             std::uint32_t use_kind = ctx.default_tex_kind;
             const bool atomic = UnsignedImageAtomic(m) != nullptr;
-            const bool is_uav_op = (m == "image_store" || atomic);
+            const bool is_store_op = (m == "image_store" || m == "image_store_mip");
+            const bool is_uav_only_op = (is_store_op || atomic);
+            const bool is_load_or_resinfo = (m == "image_load" || m == "image_load_mip" || m == "image_get_resinfo");
+            bool bound_is_uav = is_uav_only_op;
             if (ins.mem_srsrc < 128u && pre_prov.loaded_rsrc_idx[ins.mem_srsrc] >= 0) {
                 const auto& rinfo = (*ctx.decl_resources)[static_cast<std::size_t>(pre_prov.loaded_rsrc_idx[ins.mem_srsrc])];
-                if (is_uav_op && rinfo.res_type == PsvResourceType::UavTyped && rinfo.res_kind != 10u) {
+                if ((is_uav_only_op || is_load_or_resinfo) && rinfo.res_type == PsvResourceType::UavTyped && rinfo.res_kind != 10u) {
                     use_tex = rinfo.hlsl_name;
                     use_kind = rinfo.res_kind;
-                } else if (!is_uav_op && rinfo.res_type == PsvResourceType::SrvTyped && rinfo.res_kind != 10u) {
+                    bound_is_uav = true;
+                } else if (!is_uav_only_op && rinfo.res_type == PsvResourceType::SrvTyped && rinfo.res_kind != 10u) {
                     use_tex = rinfo.hlsl_name;
                     use_kind = rinfo.res_kind;
+                    bound_is_uav = false;
                 }
             }
-            if (use_tex.empty() && !is_uav_op && !ctx.container->root_abi.has_fssm_abi) {
+            if (use_tex.empty() && !is_uav_only_op && !ctx.container->root_abi.has_fssm_abi) {
                 use_tex = ctx.default_tex_name;
             }
 
@@ -2676,7 +2711,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 const std::string eff_smp = synth_std ? "_bsmp" : ctx.samp_name;
                 const std::string eff_csmp = synth_cmp ? "_bcsmp" : ctx.cmp_samp_name;
                 std::ostringstream bound_os;
-                if (EmitMimgAccess(bound_os, ctx, ins, use_tex, use_kind, eff_smp, eff_csmp, inside_varying, dt)) {
+                if (EmitMimgAccess(bound_os, ctx, ins, use_tex, use_kind, eff_smp, eff_csmp, inside_varying, dt, bound_is_uav)) {
                     if (synth_std || synth_cmp) {
                         os << "{ ";
                         if (synth_std) os << "SamplerState _bsmp = SamplerDescriptorHeap[" << samp_idx_expr << "]; ";
@@ -2707,11 +2742,12 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 const bool synth_cmp = needs_cmp_samp && (has_dyn_samp || ctx.cmp_samp_name.empty());
                 const std::string bsmp = synth_std ? "_bsmp" : ctx.samp_name;
                 const std::string bcsmp = synth_cmp ? "_bcsmp" : ctx.cmp_samp_name;
-                if (EmitMimgAccess(sub_os, ctx, ins, "_btex", b_kind, bsmp, bcsmp, inside_varying, dt)) {
+                const bool heap_uav_tex = is_uav_only_op || (is_load_or_resinfo && pre_prov.IsImageUav(ins.mem_srsrc));
+                if (EmitMimgAccess(sub_os, ctx, ins, "_btex", b_kind, bsmp, bcsmp, inside_varying, dt, heap_uav_tex)) {
                     std::string bty = "Texture2D<float4>";
                     if (atomic) bty = std::string(AtomicImageType(b_kind)) +
                         (ins.mimg_raw_dmask == 3u ? "<uint64_t>" : "<uint>");
-                    else if (is_uav_op) {
+                    else if (heap_uav_tex) {
                         if (b_kind == 1u) bty = "RWTexture1D<float4>";
                         else if (b_kind == 4u) bty = "RWTexture3D<float4>";
                         else if (b_kind == 6u) bty = "RWTexture1DArray<float4>";
@@ -3767,7 +3803,9 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     SgprProvenance init_prov{};
     init_prov.has_raw_sources = max_sm_minor >= 6 && std::any_of(container.root_abi.table_bindings.begin(),
         container.root_abi.table_bindings.end(), [](const auto& b) {
-            return b.rsrc_class == 0x303u && (b.psv_res_kind == 11u || b.psv_res_kind == 12u);
+            return b.rsrc_class == 0x303u &&
+                   ((b.psv_res_kind >= 1u && b.psv_res_kind <= 9u) ||
+                    b.psv_res_kind == 11u || b.psv_res_kind == 12u);
         });
     for (const auto& tb : container.root_abi.table_bindings) {
         if (tb.table_ptr_sgpr < 128u) {
@@ -3807,7 +3845,8 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     if (!ssa.blocks.empty()) {
         entry_provs[0] = init_prov;
         bool p_changed = true;
-        for (int iter = 0; iter < 8 && p_changed; ++iter) {
+        const int max_prov_iters = (std::max)(32, static_cast<int>(ssa.blocks.size()) + 4);
+        for (int iter = 0; iter < max_prov_iters && p_changed; ++iter) {
             p_changed = false;
             for (const std::int32_t b_id : ssa.topo_order) {
                 const auto b_idx = static_cast<std::size_t>(b_id);

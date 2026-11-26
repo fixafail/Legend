@@ -459,6 +459,55 @@ bool TestRawUavLoadClass() {
     return true;
 }
 
+bool TestImageUavLoadClass() {
+    // Load a portable table containing SRV Texture2D at slot 0 (s[0:7]) and UAV RWTexture2D at slot 1 (s[16:23]).
+    // Verify image_get_resinfo + image_load + image_store on s16 use RWTexture2D (2D Load / 2-arg GetDimensions),
+    // while SRV s0 and merged SRV/UAV branch s24 use Texture2D (3D Load with mip).
+    const std::vector<std::uint32_t> isa{
+        EncVop1(1u, 0u, 128u),
+        EncVop1(1u, 1u, 128u),
+        EncSmem0(3u, 0u, 8u), EncSmem1(125u, 0u),     // s_load_dwordx8 s[0:7], s[8:9], 0 (SRV Texture2D)
+        EncSmem0(3u, 16u, 8u), EncSmem1(124u, 32u),   // s_load_dwordx8 s[16:23], s[8:9], 32 (UAV RWTexture2D, soffset=0x7c)
+        EncMimg0(14u, 0xFu, 1u), EncMimg1(0u, 2u, 4u, 0u), // image_get_resinfo v[2:5], v0, s[16:23]
+        EncMimg0(0u, 0xFu, 1u), EncMimg1(0u, 6u, 4u, 0u),  // image_load v[6:9], v[0:1], s[16:23]
+        EncMimg0(0u, 0xFu, 1u), EncMimg1(0u, 10u, 0u, 0u), // image_load v[10:13], v[0:1], s[0:7]
+        EncMimg0(8u, 0xFu, 1u), EncMimg1(0u, 6u, 4u, 0u),  // image_store v[6:9], v[0:1], s[16:23]
+        EncSopp(4u, 2), EncSop1(3u, 24u, 16u), EncSopp(2u, 1), EncSop1(3u, 24u, 0u),
+        EncMimg0(0u, 0xFu, 1u), EncMimg1(0u, 14u, 6u, 0u), // image_load v[14:17], v[0:1], s[24:31] (merged SRV/UAV -> Texture2D)
+        EncSopp(1u, 0)
+    };
+    for (const auto stage : {ShaderStage::Compute, ShaderStage::Pixel}) {
+        const auto blob = BuildFssmDxbc(stage, stage == ShaderStage::Compute ? 11 : 5, (12u << 16) | 0x20u,
+            {}, {}, {{3u, 1u, 0u, 2u}, {6u, 1u, 1u, 2u}},
+            {{0x300u, 0u, 0u, 4u, 0u, 8u, 8u}, {0x303u, 8u, 1u, 4u, 0u, 8u, 8u}},
+            {{3u, 0u, 1u, 0u, 0x0008u}, {3u, 8u, 1u, 1u, 0x0008u}}, isa, 1u);
+        ParsedShaderContainer container{};
+        if (!ParseShaderContainer(blob.data(), blob.size(), stage, container)) return false;
+        const auto code = DecodeRdna2Program(container.rdna2_words, container.is_wave32);
+        const auto result = EmitHlslFromSsa(container, BuildSsaProgram(stage, code), 6);
+        const auto& source = result.source;
+        const auto has = [&](const char* snippet) { return source.find(snippet) != std::string::npos; };
+        if (result.dropped_instructions ||
+            !has("{ RWTexture2D<float4> _btex = ResourceDescriptorHeap[NonUniformResourceIndex(s16)]; { uint _tw = 0u, _th = 1u, _td = 1u, _tl = 1u; _btex.GetDimensions(_tw, _th);") ||
+            !has("{ RWTexture2D<float4> _btex = ResourceDescriptorHeap[NonUniformResourceIndex(s16)]; { float4 _img = float4(0.0f, 0.0f, 0.0f, 0.0f); _img = _btex.Load(int2(") ||
+            !has("{ Texture2D<float4> _btex = ResourceDescriptorHeap[NonUniformResourceIndex(s0)]; { float4 _img = float4(0.0f, 0.0f, 0.0f, 0.0f); _img = _btex.Load(int3(") ||
+            !has("{ Texture2D<float4> _btex = ResourceDescriptorHeap[NonUniformResourceIndex(s24)]; { float4 _img = float4(0.0f, 0.0f, 0.0f, 0.0f); _img = _btex.Load(int3(")) {
+            std::fprintf(stderr, "[FAIL] Image UAV handle class / Load / GetDimensions mismatch (stage %u)\n%s\n",
+                         UINT(stage), source.c_str());
+            return false;
+        }
+        if (stage == ShaderStage::Compute) {
+            ShaderRecompiler recompiler;
+            const auto compiled = recompiler.Recompile(blob.data(), blob.size(), ShaderStage::Compute);
+            if (!compiled.success || compiled.dxil_bytecode.empty()) {
+                std::fprintf(stderr, "[FAIL] Image UAV Compute DXIL compile failed: %s\n", compiled.diagnostic.c_str());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool TestPlacedBufferAddresses(PlacedBufferFixture f) {
     const auto guest_heap = f.heap;
     const auto guest_table = f.table;
@@ -1044,7 +1093,7 @@ bool TestMrtArraySlices(void* device, xsx::d3d::IXsxD3D12Diagnostics* diag,
 } // namespace
 
 bool TestPkt19DescriptorIndexAndWriteWatch() {
-    if (!TestRawUavLoadClass()) return false;
+    if (!TestRawUavLoadClass() || !TestImageUavLoadClass()) return false;
     xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS dp{};
     dp.version = 0x20004u;
     dp.graphics_command_queue_ring_sz = 0x100000u;
@@ -2120,6 +2169,275 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                 if (cpu_null_heap) Vtbl<ULONG(WINAPI*)(void*)>(cpu_null_heap, 0x10)(cpu_null_heap);
                 if (null_cpso) Vtbl<ULONG(WINAPI*)(void*)>(null_cpso, 0x10)(null_cpso);
                 if (!null_srv_alias_ok) ring_alias_ok = false;
+            }
+
+            // RWTexture2D read-modify-write via portable table in ExecuteIndirect (reproducing step3l
+            // CS_ResolveToGBufferTiled_7 / CS_ProjDecalResolve): image_get_resinfo + image_load + image_store
+            // on a UAV Texture2D slot alongside an aliased buffer UAV must pass PlanComputeAliases, execute
+            // accurately on GPU/WARP, and reject an SRV descriptor bound to the UAV texture slot.
+            if (ring_alias_ok) {
+                D3D12_DESCRIPTOR_RANGE1 rwtex_ranges[2]{
+                    {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 1u, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 0u},
+                    {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 1u, 1u, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 1u},
+                };
+                D3D12_ROOT_PARAMETER1 rwtex_param{};
+                rwtex_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                rwtex_param.DescriptorTable = {2u, rwtex_ranges};
+                rwtex_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                D3D12_VERSIONED_ROOT_SIGNATURE_DESC rwtex_vrs{};
+                rwtex_vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+                rwtex_vrs.Desc_1_1 = {1u, &rwtex_param};
+                Microsoft::WRL::ComPtr<ID3DBlob> rwtex_rsb;
+                Microsoft::WRL::ComPtr<ID3D12RootSignature> rwtex_rs;
+                bool rwtex_ok =
+                    SUCCEEDED(D3D12SerializeVersionedRootSignature(&rwtex_vrs, &rwtex_rsb, nullptr)) &&
+                    SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+                        dev, 0u, rwtex_rsb->GetBufferPointer(), rwtex_rsb->GetBufferSize(), IID_PPV_ARGS(&rwtex_rs))) &&
+                    rwtex_rs;
+
+                const std::vector<std::uint32_t> rwtex_isa{
+                    EncVop1(1u, 0u, 128u),
+                    EncVop1(1u, 1u, 128u),
+                    EncSmem0(3u, 16u, 8u), EncSmem1(125u, 0u),     // s_load_dwordx8 s[16:23], s[8:9], 0 (u0 RWTexture2D)
+                    EncSmem0(2u, 0u, 8u), EncSmem1(125u, 32u),     // s_load_dwordx4 s[0:3], s[8:9], 32 (u1 RWByteAddressBuffer)
+                    EncMimg0(14u, 0xFu, 1u), EncMimg1(0u, 2u, 4u, 0u), // image_get_resinfo v[2:5], v0, s[16:23] -> (4, 2)
+                    EncMimg0(0u, 0xFu, 1u), EncMimg1(0u, 6u, 4u, 0u),  // image_load v[6:9], v[0:1], s[16:23] at (0,0)
+                    EncVop1(1u, 8u, 256u + 2u),                        // v_mov_b32 v8, v2 (width = 4)
+                    EncVop1(1u, 9u, 256u + 3u),                        // v_mov_b32 v9, v3 (height = 2)
+                    EncVop1(1u, 0u, 129u),                             // v_mov_b32 v0, 1 -> store at (1,0)
+                    EncMimg0(8u, 0xFu, 1u), EncMimg1(0u, 6u, 4u, 0u),  // image_store v[6:9], v[0:1], s[16:23]
+                    EncMubuf0(28u, false, false, 0u), EncMubuf1(0u, 6u, 0u), // u1.Store(0, v6 = 0x41200000)
+                    EncMubuf0(28u, false, false, 4u), EncMubuf1(0u, 2u, 0u), // u1.Store(4, v2 = 4)
+                    EncSopp(1u, 0)
+                };
+                const auto rwtex_dxbc = BuildFssmDxbc(
+                    ShaderStage::Compute, 11, (12u << 16) | 0x20u, {}, {},
+                    {{6u, 1u, 0u, 2u}, {7u, 1u, 1u, 11u}},
+                    {{0x303u, 0u, 0u, 4u, 0u, 8u, 8u}, {0x303u, 8u, 1u, 4u, 0u, 8u, 4u}},
+                    {{3u, 0u, 1u, 0u, 0x0008u}, {3u, 8u, 1u, 1u, 0x0008u}}, rwtex_isa, 1u);
+                D3D12_COMPUTE_PIPELINE_STATE_DESC rwtex_cpso_desc{};
+                rwtex_cpso_desc.pRootSignature = rwtex_rs.Get();
+                rwtex_cpso_desc.CS = {rwtex_dxbc.data(), rwtex_dxbc.size()};
+                void* rwtex_cpso = nullptr;
+                if (rwtex_ok) {
+                    rwtex_ok =
+                        SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(
+                            dev, 0x58)(dev, &rwtex_cpso_desc, xsx::d3d::kIidID3D12PipelineState, &rwtex_cpso)) &&
+                        rwtex_cpso;
+                }
+
+                D3D12_RESOURCE_DESC uav_tex_rd{};
+                uav_tex_rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                uav_tex_rd.Width = 4u;
+                uav_tex_rd.Height = 2u;
+                uav_tex_rd.DepthOrArraySize = 1u;
+                uav_tex_rd.MipLevels = 1u;
+                uav_tex_rd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                uav_tex_rd.SampleDesc.Count = 1u;
+                uav_tex_rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                uav_tex_rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                void* uav_tex_res = nullptr;
+                if (rwtex_ok) {
+                    rwtex_ok =
+                        SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                                        const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+                            dev, &def_hp, D3D12_HEAP_FLAG_NONE, &uav_tex_rd, D3D12_RESOURCE_STATE_COMMON,
+                            nullptr, xsx::d3d::kIidID3D12Resource, &uav_tex_res)) &&
+                        uav_tex_res;
+                }
+
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT tex_fp{};
+                UINT64 tex_total_bytes = 0ULL;
+                diag->GetNativeDevice()->GetCopyableFootprints(&uav_tex_rd, 0u, 1u, 0ULL, &tex_fp, nullptr, nullptr, &tex_total_bytes);
+                D3D12_RESOURCE_DESC tex_stage_rd = sb_rd;
+                tex_stage_rd.Width = (std::max<UINT64>)(tex_total_bytes, 512ULL);
+                void* tex_up = nullptr;
+                void* tex_rb = nullptr;
+                if (rwtex_ok) {
+                    rwtex_ok =
+                        SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                                        const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+                            dev, &up_hp, D3D12_HEAP_FLAG_NONE, &tex_stage_rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                            nullptr, xsx::d3d::kIidID3D12Resource, &tex_up)) &&
+                        SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                        const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                                        const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+                            dev, &rb_hp, D3D12_HEAP_FLAG_NONE, &tex_stage_rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                            nullptr, xsx::d3d::kIidID3D12Resource, &tex_rb)) &&
+                        tex_up && tex_rb;
+                }
+
+                D3D12_DESCRIPTOR_HEAP_DESC cpu_rwtex_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4u,
+                                                        D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+                void* cpu_rwtex_heap = nullptr;
+                if (rwtex_ok) {
+                    rwtex_ok =
+                        SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(
+                            dev, 0x70)(dev, &cpu_rwtex_hd, xsx::d3d::kIidID3D12DescriptorHeap, &cpu_rwtex_heap)) &&
+                        cpu_rwtex_heap;
+                }
+
+                if (rwtex_ok) {
+                    std::uint8_t* up_bytes = nullptr;
+                    if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(tex_up, 0x40)(
+                            tex_up, 0u, nullptr, reinterpret_cast<void**>(&up_bytes))) && up_bytes) {
+                        std::memset(up_bytes, 0, static_cast<std::size_t>(tex_stage_rd.Width));
+                        const float p00[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+                        std::memcpy(up_bytes + tex_fp.Offset, p00, sizeof(p00));
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(tex_up, 0x48)(tex_up, 0u, nullptr);
+                    }
+
+                    Vtbl<HRESULT(WINAPI*)(void*)>(alloc, 0x40)(alloc);
+                    Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, nullptr, 0u);
+                    D3D12_RESOURCE_BARRIER to_cd{};
+                    to_cd.Transition = {static_cast<ID3D12Resource*>(uav_tex_res), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+                    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(cl, 0xD0)(cl, 1u, &to_cd);
+                    D3D12_TEXTURE_COPY_LOCATION dst_loc{}, src_loc{};
+                    dst_loc.pResource = static_cast<ID3D12Resource*>(uav_tex_res);
+                    dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    dst_loc.SubresourceIndex = 0u;
+                    src_loc.pResource = static_cast<ID3D12Resource*>(tex_up);
+                    src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    src_loc.PlacedFootprint = tex_fp;
+                    Vtbl<void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                                       const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*)>(cl, 0x80)(
+                        cl, &dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
+                    D3D12_RESOURCE_BARRIER to_uav{};
+                    to_uav.Transition = {static_cast<ID3D12Resource*>(uav_tex_res), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+                    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(cl, 0xD0)(cl, 1u, &to_uav);
+                    Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+                    void* init_lists[1] = {cl};
+                    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, init_lists);
+                    WaitQueueIdle(q, dev);
+
+                    const UINT64 rwtex_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 28u) * cbv_incr;
+                    const UINT64 cpu_rwtex_base = Vtbl<UINT64(WINAPI*)(void*)>(cpu_rwtex_heap, 0x48)(cpu_rwtex_heap);
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC tex_uav_desc{};
+                    tex_uav_desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                    tex_uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
+                        dev, uav_tex_res, nullptr, &tex_uav_desc, cpu_rwtex_base);
+                    Vtbl<void(WINAPI*)(void*, UINT, UINT64, UINT64, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0xC0)(
+                        dev, 1u, rwtex_table, cpu_rwtex_base, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
+                        dev, ring_buf, nullptr, &ring_uav, rwtex_table + cbv_incr);
+
+                    Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
+                    Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, rwtex_cpso, 0u);
+                    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl, 0x100)(worker_cl, 1u, wh);
+                    Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl, 0x108)(worker_cl, rwtex_rs.Get());
+                    Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, rwtex_table);
+                    D3D12_RESOURCE_BARRIER src_to_ind{};
+                    src_to_ind.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                             D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+                    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &src_to_ind);
+                    Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(worker_cl, 0x1E8)(
+                        worker_cl, disp_sig.Get(), 1u, ring_buf, 512ULL, nullptr, 0ULL);
+                    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &uav_to_src);
+                    Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(worker_cl, 0x78)(
+                        worker_cl, rb_buf, 0ULL, ring_buf, 1024ULL, 8ULL);
+                    D3D12_RESOURCE_BARRIER uav_to_cs{};
+                    uav_to_cs.Transition = {static_cast<ID3D12Resource*>(uav_tex_res), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &uav_to_cs);
+                    D3D12_TEXTURE_COPY_LOCATION rb_dst{}, rb_src{};
+                    rb_dst.pResource = static_cast<ID3D12Resource*>(tex_rb);
+                    rb_dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    rb_dst.PlacedFootprint = tex_fp;
+                    rb_src.pResource = static_cast<ID3D12Resource*>(uav_tex_res);
+                    rb_src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    rb_src.SubresourceIndex = 0u;
+                    Vtbl<void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                                       const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*)>(worker_cl, 0x80)(
+                        worker_cl, &rb_dst, 0u, 0u, 0u, &rb_src, nullptr);
+                    Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
+
+                    void* exec_one[1] = {worker_cl};
+                    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, exec_one);
+                    rwtex_ok = WaitQueueIdle(q, dev);
+
+                    std::uint32_t out_w0 = 0u, out_w1 = 0u;
+                    if (rwtex_ok && SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
+                            rb_buf, 0u, nullptr, reinterpret_cast<void**>(&rb_words))) && rb_words) {
+                        out_w0 = rb_words[0];
+                        out_w1 = rb_words[1];
+                        rb_words[0] = 0xCAFE2222u;
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+                    }
+                    std::uint32_t tex_p10[4]{};
+                    std::uint8_t* rb_tex_bytes = nullptr;
+                    if (rwtex_ok && SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(tex_rb, 0x40)(
+                            tex_rb, 0u, nullptr, reinterpret_cast<void**>(&rb_tex_bytes))) && rb_tex_bytes) {
+                        std::memcpy(tex_p10, rb_tex_bytes + tex_fp.Offset + 16u, sizeof(tex_p10));
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(tex_rb, 0x48)(tex_rb, 0u, nullptr);
+                    }
+                    if (!rwtex_ok || out_w0 != BitsF32(10.0f) || out_w1 != 4u ||
+                        tex_p10[0] != BitsF32(10.0f) || tex_p10[1] != BitsF32(20.0f) ||
+                        tex_p10[2] != 4u || tex_p10[3] != 2u) {
+                        std::fprintf(stderr,
+                                     "[FAIL] Indirect RWTexture2D read-modify-write failed: buf=(0x%08x,%u) tex10=(0x%08x,0x%08x,%u,%u)\n",
+                                     out_w0, out_w1, tex_p10[0], tex_p10[1], tex_p10[2], tex_p10[3]);
+                        rwtex_ok = false;
+                    }
+
+                    // Counter-probe: binding an SRV Texture2D (writable=false) into u0 (expected_writable=true)
+                    // MUST be rejected by PlanComputeAliases before submission when XSX_STOP_BEFORE_TRACED_SUBMIT=1.
+                    if (rwtex_ok &&
+                        GetEnvironmentVariableA("XSX_COMPUTE_BUFFER_ALIASES", alias_env, sizeof(alias_env)) > 0 &&
+                        (!std::strcmp(alias_env, "auto") || !std::strcmp(alias_env, "snapshot")) &&
+                        GetEnvironmentVariableA("XSX_STOP_BEFORE_TRACED_SUBMIT", stop_env, sizeof(stop_env)) > 0 &&
+                        stop_env[0] == '1') {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC tex_srv_desc{};
+                        tex_srv_desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                        tex_srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        tex_srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        tex_srv_desc.Texture2D.MipLevels = 1u;
+                        const UINT64 bad_tex_src = cpu_rwtex_base + cbv_incr;
+                        Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, UINT64)>(dev, 0x90)(
+                            dev, uav_tex_res, &tex_srv_desc, bad_tex_src);
+                        Vtbl<void(WINAPI*)(void*, UINT, UINT64, UINT64, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0xC0)(
+                            dev, 1u, rwtex_table, bad_tex_src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+                        Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
+                        Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, rwtex_cpso, 0u);
+                        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl, 0x100)(worker_cl, 1u, wh);
+                        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl, 0x108)(worker_cl, rwtex_rs.Get());
+                        Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, rwtex_table);
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &src_to_ind);
+                        Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(worker_cl, 0x1E8)(
+                            worker_cl, disp_sig.Get(), 1u, ring_buf, 512ULL, nullptr, 0ULL);
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &uav_to_src);
+                        Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(worker_cl, 0x78)(
+                            worker_cl, rb_buf, 0ULL, ring_buf, 1024ULL, sizeof(std::uint32_t));
+                        Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
+
+                        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, exec_one);
+                        WaitQueueIdle(q, dev);
+
+                        std::uint32_t after_bad_tex = 0u;
+                        if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
+                                rb_buf, 0u, nullptr, reinterpret_cast<void**>(&rb_words))) && rb_words) {
+                            after_bad_tex = rb_words[0];
+                            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+                        }
+                        if (after_bad_tex != 0xCAFE2222u) {
+                            std::fprintf(stderr,
+                                         "[FAIL] SRV bound to RWTexture2D slot was NOT rejected by PlanComputeAliases (got=0x%08x)\n",
+                                         after_bad_tex);
+                            rwtex_ok = false;
+                        }
+                    }
+                }
+                if (cpu_rwtex_heap) Vtbl<ULONG(WINAPI*)(void*)>(cpu_rwtex_heap, 0x10)(cpu_rwtex_heap);
+                if (tex_rb) Vtbl<ULONG(WINAPI*)(void*)>(tex_rb, 0x10)(tex_rb);
+                if (tex_up) Vtbl<ULONG(WINAPI*)(void*)>(tex_up, 0x10)(tex_up);
+                if (uav_tex_res) Vtbl<ULONG(WINAPI*)(void*)>(uav_tex_res, 0x10)(uav_tex_res);
+                if (rwtex_cpso) Vtbl<ULONG(WINAPI*)(void*)>(rwtex_cpso, 0x10)(rwtex_cpso);
+                if (!rwtex_ok) ring_alias_ok = false;
             }
         }
 
