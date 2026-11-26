@@ -1,4 +1,5 @@
 #include "shims/d3d12_xs/d3d12_input_upload.h"
+#include "shims/d3d12_xs/d3d12_readable_region.h"
 #include "shims/d3d12_xs/d3d12_allocation_trace.h"
 
 #include <algorithm>
@@ -14,20 +15,7 @@ constexpr std::uint64_t kPlacement = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 }
 
 std::uint64_t ReadableInputBytes(std::uint64_t address, std::uint64_t requested) noexcept {
-    if (address < 0x10000 || address > UINT64_MAX - requested) return 0;
-    const auto end = address + requested;
-    auto cursor = address;
-    while (cursor < end) {
-        MEMORY_BASIC_INFORMATION region{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &region, sizeof(region)) ||
-            region.State != MEM_COMMIT || (region.Protect & PAGE_GUARD) ||
-            !(region.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                                PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) break;
-        const auto next = reinterpret_cast<std::uint64_t>(region.BaseAddress) + region.RegionSize;
-        if (next <= cursor) break;
-        cursor = (std::min)(next, end);
-    }
-    return cursor - address;
+    return ReadableInputRegion{}.ReadableBytes(address, requested);
 }
 
 InputUploadPool::ReuseWindow::ReuseWindow(InputUploadPool& pool) noexcept : pool_(pool) {
@@ -267,6 +255,7 @@ void InputUploadBatch::PrepareAddressViews(ID3D12Device* device, std::span<const
     using Pending = decltype(address_views_)::iterator;
     std::vector<Pending> pending;
     std::uint64_t group_bytes = 0;
+    ReadableInputRegion readable;
     auto upload_group = [&] {
         if (pack && pending.size() > 1 &&
             (pages_.empty() || group_bytes > pages_.back().capacity - pages_.back().used)) {
@@ -292,6 +281,8 @@ void InputUploadBatch::PrepareAddressViews(ID3D12Device* device, std::span<const
         }
         pending.clear();
         group_bytes = 0;
+        region_queries_ += readable.Queries();
+        readable = {};
     };
     for (auto range : ranges) {
         auto [it, fresh] = address_views_.try_emplace(range);
@@ -300,7 +291,7 @@ void InputUploadBatch::PrepareAddressViews(ID3D12Device* device, std::span<const
             const auto found = constants.find(range);
             if (found == constants.end() || !found->second) continue;
             it->second.constant_bytes = found->second;
-        } else if (ReadableInputBytes(range.address, range.bytes) != range.bytes) continue;
+        } else if (readable.ReadableBytes(range.address, range.bytes) != range.bytes) continue;
         const auto padded = (range.bytes + alignment - 1) & ~(alignment - 1);
         if (group_bytes && padded > limit - group_bytes) upload_group();
         pending.push_back(it);

@@ -116,6 +116,7 @@ public:
     void PrepareAddressViews(ID3D12Device* device, std::span<const AddressRange> ranges, const Constants& constants);
     AddressView FindAddressView(AddressRange range) const;
     std::uint64_t CopiedAddressBytes() const { return copied_bytes_; }
+    std::uint64_t AddressRegionQueries() const noexcept { return region_queries_; }
     std::uint64_t DistinctSourceBytes() const noexcept;
     size_t CopiedAddressCount() const { return copied_count_; }
 private:
@@ -135,6 +136,7 @@ private:
     std::map<AddressRange, RootSnapshot> root_snapshots_;
     std::vector<std::uint8_t> root_scratch_;
     std::uint64_t copied_bytes_{};
+    std::uint64_t region_queries_{};
     size_t copied_count_{};
 };
 

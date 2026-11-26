@@ -7934,6 +7934,8 @@ struct XboxCommandQueue {
 #else
             if (alias_failed) {
                 XSX_LOG_ERROR("D3D12", "Compute alias bindings could not be synchronized at submission");
+                if (IsDebuggerPresent() && xsx::TracedSubmitCheckpointEnabled())
+                    OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
                 return;
             }
 #endif
@@ -11379,12 +11381,12 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<std::sha
         const auto elapsed = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start);
         if (n <= 128 || std::has_single_bit(n) || elapsed >= 25'000'000) {
             char msg[256]{};
-            std::snprintf(msg, sizeof(msg), "Address SRV submit %llu scoped=%u broad=%u unique=%zu bytes=%llu us=%.1f source_union=%llu constants=%llu",
+            std::snprintf(msg, sizeof(msg), "Address SRV submit %llu scoped=%u broad=%u unique=%zu bytes=%llu us=%.1f source_union=%llu constants=%llu region_queries=%llu",
                 n, scoped_heaps, full_heaps, (batch ? batch->CopiedAddressCount() : 0) +
                     (constant_batch ? constant_batch->CopiedAddressCount() : 0),
                 (batch ? batch->CopiedAddressBytes() : 0) + (constant_batch ? constant_batch->CopiedAddressBytes() : 0),
                 elapsed / 1000.0, batch ? batch->DistinctSourceBytes() : 0ULL,
-                constant_batch ? constant_batch->CopiedAddressBytes() : 0ULL);
+                constant_batch ? constant_batch->CopiedAddressBytes() : 0ULL, batch ? batch->AddressRegionQueries() : 0ULL);
             if (first_broad) XSX_LOG_INFO("D3D12", std::string(msg) + " first_broad={" + first_broad + "}");
             else XSX_LOG_INFO("D3D12", msg);
         }

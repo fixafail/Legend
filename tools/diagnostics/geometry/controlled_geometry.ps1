@@ -6,13 +6,15 @@ param(
     [string]$ShaderCacheDirectory='logs/audit_pkt25_shaderprep/geometry_cache_cfa728081f730122/cache',
     [switch]$ExecuteCapturedDraw,
     [switch]$ApplyPlacedViews,
+    [switch]$StandardRuntime,
     [ValidateRange(1000,2147483647)][int]$TimeoutMs=720000,
     [ValidateRange(-1,720)][int]$ProfileWarmupSeconds=-1,
     [string]$RequiredWarmupPrograms=''
 )
 $ErrorActionPreference='Stop'
 $rootDir=(Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../..')).FullName
-$runtimeDir=(Get-Item -LiteralPath (Join-Path $rootDir 'logs/audit_pkt25_shaderprep/qa/bin')).FullName
+$runtimePath=if ($StandardRuntime) { 'build/bin' } else { 'logs/audit_pkt25_shaderprep/qa/bin' }
+$runtimeDir=(Get-Item -LiteralPath (Join-Path $rootDir $runtimePath)).FullName
 $saveCopy=(Get-Item -LiteralPath (Join-Path $rootDir 'logs/pkt24-save-reload-1795575012662')).FullName
 $cacheDir=(Get-Item -LiteralPath (Join-Path $rootDir $ShaderCacheDirectory)).FullName
 $titlePath=(Get-Item -LiteralPath (Join-Path $rootDir '../GTA6/game_scarlett_master.exe')).FullName

@@ -17,7 +17,11 @@ struct NativeRootCapture {
     inline static constexpr GUID indirect_mask_key{0x852dda28, 0x32c0, 0x4144, {0xba,0xa2,0x16,0xfe,0x9b,0xfd,0x46,0xf9}};
     static bool MeshSrvProbeEnabled() noexcept {
 #ifdef XSX_ENABLE_TRACE_OP
-        static const bool enabled = GetEnvironmentVariableW(L"XSX_PROBE_MESH_ROOT_SRV", nullptr, 0) != 0;
+        static const bool enabled = [] {
+            wchar_t value[2]{};
+            const auto length = GetEnvironmentVariableW(L"XSX_PROBE_MESH_ROOT_SRV", value, 2);
+            return length != 0 && (length != 1 || value[0] != L'0');
+        }();
         return enabled;
 #else
         return false;

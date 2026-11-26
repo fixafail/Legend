@@ -3,6 +3,7 @@
 #include "shims/d3d12_xs/d3d12_page_pool.h"
 #include "shims/d3d12_xs/d3d12_gpu_va_index.h"
 #include "shims/d3d12_xs/d3d12_indirect_layout.h"
+#include "shims/d3d12_xs/d3d12_readable_region.h"
 #include "shims/xg_xs/xg_types.h"
 
 #include <d3d12.h>
@@ -93,6 +94,39 @@ bool TestIndirectBindingInheritance() {
     return ok;
 }
 
+bool TestReadableInputRegion() {
+    using xsx::d3d::ReadableInputRegion;
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const auto page = system.dwPageSize;
+    auto* allocation = static_cast<BYTE*>(VirtualAlloc(nullptr, 5ULL * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!Check(allocation != nullptr, "Allocate protected input regions")) return false;
+    DWORD old{};
+    bool ok = VirtualProtect(allocation + 2 * page, page, PAGE_READONLY, &old) &&
+              VirtualProtect(allocation + 3 * page, page, PAGE_NOACCESS, &old) &&
+              VirtualProtect(allocation + 4 * page, page, PAGE_READWRITE | PAGE_GUARD, &old);
+    if (ok) {
+        const auto base = reinterpret_cast<UINT64>(allocation);
+        ReadableInputRegion group;
+        ok &= Check(group.ReadableBytes(base, 32) == 32 && group.ReadableBytes(base + page, 16) == 16 &&
+                    group.Queries() == 1, "Same readable mapping was queried again");
+        ok &= Check(group.ReadableBytes(base + 2 * page - 8, 32) == 32, "Crossing two readable protections");
+        ok &= Check(group.ReadableBytes(base + 3 * page - 8, 16) == 8, "Input crosses PAGE_NOACCESS");
+        ok &= Check(!group.ReadableBytes(base + 4 * page, 1), "Guard page entered readable span");
+        ok &= Check(!group.ReadableBytes(UINT64_MAX - 1, 4), "Input span wrapped");
+        ok &= Check(group.ReadableBytes(base, 4) == 4, "Warm a valid source before its mapping changes");
+        ok &= VirtualProtect(allocation, page, PAGE_NOACCESS, &old) != 0;
+        BYTE copied{};
+        SIZE_T count{};
+        ok &= Check(!ReadProcessMemory(GetCurrentProcess(), allocation, &copied, 1, &count) && !count,
+                    "Inaccessible source was accepted by the final upload read");
+        ok &= VirtualProtect(allocation + page, page, PAGE_EXECUTE, &old) != 0;
+        ok &= Check(!ReadableInputRegion{}.ReadableBytes(base + page, 4), "Fresh group reused obsolete protection");
+    }
+    VirtualFree(allocation, 0, MEM_RELEASE);
+    return ok;
+}
+
 template <typename Fn>
 Fn Slot(void* obj, std::size_t byte_offset) {
     void** vt = *reinterpret_cast<void***>(obj);
@@ -108,7 +142,7 @@ HWND CreateHiddenTestWindow(UINT w, UINT h) {
 } // namespace
 
 int main() {
-    if (!TestGpuVaIndex() || !TestIndirectBindingInheritance()) return 1;
+    if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion()) return 1;
     // 1. VirtualMemoryX & D3D12XboxCreateDevice (IID_ID3D12Device11)
     if (!Check(D3D12ConfigureVirtualMemoryX(nullptr) == E_INVALIDARG,
                "D3D12ConfigureVirtualMemoryX(nullptr) must return E_INVALIDARG")) {
