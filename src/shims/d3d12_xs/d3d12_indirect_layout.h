@@ -44,4 +44,23 @@ inline IndirectProbeLayout DescribeIndirectProbeLayout(const D3D12_COMMAND_SIGNA
     return layout;
 }
 
+// A pure terminal consumes the already-bound inputs. Only trust matching guest
+// and native layouts, since the compatibility path can also synthesize a terminal.
+inline bool IndirectInheritsBindings(const D3D12_COMMAND_SIGNATURE_DESC& guest,
+                                     const IndirectProbeLayout& native) noexcept {
+    if (!guest.pArgumentDescs || guest.NumArgumentDescs != 1 || native.fields != 1 ||
+        guest.pArgumentDescs->Type != native.terminal || native.terminal_offset != 0 ||
+        guest.ByteStride != native.stride || native.stride % sizeof(UINT) != 0) return false;
+    switch (native.terminal) {
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
+        return native.payload != 0 && native.payload == IndirectArgumentBytes(*guest.pArgumentDescs) &&
+               native.payload <= native.stride;
+    default:
+        return false;
+    }
+}
+
 } // namespace xsx::d3d

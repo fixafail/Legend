@@ -71,6 +71,7 @@ struct IndirectAction {
     D3D12_INDIRECT_ARGUMENT_TYPE type{};
     UINT guest_type = 0;
     IndirectProbeLayout probe_layout{};
+    bool inherits_bindings{};
 };
 
 std::mutex g_vm_cfg_mutex;
@@ -6579,9 +6580,9 @@ struct XboxCommandList {
         RecordIndirectTelemetry(exec);
         if (exec) {
             IndirectAction action{};
-            InvalidateAddressBases(s, "indirect action");
             UINT bytes = sizeof(action);
             const bool known = SUCCEEDED(cs->GetPrivateData(kIndirectActionKey, &bytes, &action)) && bytes == sizeof(action);
+            if (!known || !action.inherits_bindings) InvalidateAddressBases(s, "indirect action");
             // Indirect draw, mesh and compute actions inherit the current PSO
             // and descriptor tables, including any dynamic indexing in its DXIL.
             PrepareResourceHeap(s, "ExecuteIndirect", !known || action.type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS);
@@ -11372,13 +11373,15 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<std::sha
     if (profile) {
         static std::atomic<UINT64> submissions{};
         const auto n = 1 + submissions.fetch_add(1, std::memory_order_relaxed);
-        if (n <= 128 || std::has_single_bit(n)) {
-            char msg[192]{};
-            std::snprintf(msg, sizeof(msg), "Address SRV submit %llu scoped=%u broad=%u unique=%zu bytes=%llu us=%.1f",
+        const auto elapsed = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start);
+        if (n <= 128 || std::has_single_bit(n) || elapsed >= 25'000'000) {
+            char msg[256]{};
+            std::snprintf(msg, sizeof(msg), "Address SRV submit %llu scoped=%u broad=%u unique=%zu bytes=%llu us=%.1f source_union=%llu constants=%llu",
                 n, scoped_heaps, full_heaps, (batch ? batch->CopiedAddressCount() : 0) +
                     (constant_batch ? constant_batch->CopiedAddressCount() : 0),
                 (batch ? batch->CopiedAddressBytes() : 0) + (constant_batch ? constant_batch->CopiedAddressBytes() : 0),
-                xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start) / 1000.0);
+                elapsed / 1000.0, batch ? batch->DistinctSourceBytes() : 0ULL,
+                constant_batch ? constant_batch->CopiedAddressBytes() : 0ULL);
             if (first_broad) XSX_LOG_INFO("D3D12", std::string(msg) + " first_broad={" + first_broad + "}");
             else XSX_LOG_INFO("D3D12", msg);
         }
@@ -12444,13 +12447,14 @@ HRESULT WINAPI Dev_CreateCommandSignature(XboxDevice* d, const D3D12_COMMAND_SIG
     }
 
     if (!clean_args.empty()) {
-        const auto remember_action = [&](const D3D12_COMMAND_SIGNATURE_DESC& native_signature) {
+        const auto remember_action = [&](const D3D12_COMMAND_SIGNATURE_DESC& native_signature, bool used_fallback) {
             if (!*ppv) return;
             Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
             if (SUCCEEDED(static_cast<IUnknown*>(*ppv)->QueryInterface(IID_PPV_ARGS(&signature)))) {
                 IndirectAction action{native_signature.pArgumentDescs[native_signature.NumArgumentDescs - 1].Type,
                     UINT(desc->pArgumentDescs[desc->NumArgumentDescs - 1].Type)};
                 action.probe_layout = DescribeIndirectProbeLayout(native_signature);
+                action.inherits_bindings = !used_fallback && IndirectInheritsBindings(*desc, action.probe_layout);
                 signature->SetPrivateData(kIndirectActionKey, sizeof(action), &action);
                 if (NativeRootCapture::Enabled()) {
                     const auto mask = NativeRootCapture::IndirectRootMask(native_signature);
@@ -12466,7 +12470,7 @@ HRESULT WINAPI Dev_CreateCommandSignature(XboxDevice* d, const D3D12_COMMAND_SIG
 
         HRESULT hr = d->native->CreateCommandSignature(&clean_desc, needs_root_sig ? nat_rs : nullptr, riid, ppv);
         if (SUCCEEDED(hr)) {
-            remember_action(clean_desc);
+            remember_action(clean_desc, false);
             return hr;
         }
 
@@ -12484,7 +12488,7 @@ HRESULT WINAPI Dev_CreateCommandSignature(XboxDevice* d, const D3D12_COMMAND_SIG
         fb.pArgumentDescs = &term;
         fb.NodeMask = desc->NodeMask;
         const HRESULT fb_hr = d->native->CreateCommandSignature(&fb, nullptr, riid, ppv);
-        if (SUCCEEDED(fb_hr)) remember_action(fb);
+        if (SUCCEEDED(fb_hr)) remember_action(fb, true);
         static std::atomic<int> log_cnt{0};
         if (log_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
             char msg[160]{};

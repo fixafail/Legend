@@ -2,6 +2,7 @@
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 #include "shims/d3d12_xs/d3d12_page_pool.h"
 #include "shims/d3d12_xs/d3d12_gpu_va_index.h"
+#include "shims/d3d12_xs/d3d12_indirect_layout.h"
 #include "shims/xg_xs/xg_types.h"
 
 #include <d3d12.h>
@@ -62,6 +63,36 @@ bool TestGpuVaIndex() {
     return ok;
 }
 
+bool TestIndirectBindingInheritance() {
+    using namespace xsx::d3d;
+    D3D12_INDIRECT_ARGUMENT_DESC args[2]{};
+    D3D12_COMMAND_SIGNATURE_DESC guest{32, 1, args, 0};
+    for (const auto type : {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+                            D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH}) {
+        args[0].Type = type;
+        if (!Check(IndirectInheritsBindings(guest, DescribeIndirectProbeLayout(guest)), "Pure indirect action with padding")) return false;
+    }
+    const auto pure = DescribeIndirectProbeLayout(guest);
+    args[1] = args[0];
+    args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    args[0].Constant.Num32BitValuesToSet = 1;
+    guest.NumArgumentDescs = 2;
+    bool ok = Check(!IndirectInheritsBindings(guest, DescribeIndirectProbeLayout(guest)), "Indirect root write must invalidate bindings");
+    ok &= Check(!IndirectInheritsBindings(guest, pure), "Guest root write stripped by native fallback");
+    guest.NumArgumentDescs = 1;
+    args[0].Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(105);
+    ok &= Check(!IndirectInheritsBindings(guest, pure), "Unknown guest action translated to native terminal");
+    args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
+    guest.ByteStride = sizeof(D3D12_DISPATCH_RAYS_DESC);
+    ok &= Check(!IndirectInheritsBindings(guest, DescribeIndirectProbeLayout(guest)), "Ray dispatch contains GPU addresses");
+    args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    for (const UINT invalid_stride : {8u, 13u}) {
+        guest.ByteStride = invalid_stride;
+        ok &= Check(!IndirectInheritsBindings(guest, DescribeIndirectProbeLayout(guest)), "Invalid indirect stride");
+    }
+    return ok;
+}
+
 template <typename Fn>
 Fn Slot(void* obj, std::size_t byte_offset) {
     void** vt = *reinterpret_cast<void***>(obj);
@@ -77,7 +108,7 @@ HWND CreateHiddenTestWindow(UINT w, UINT h) {
 } // namespace
 
 int main() {
-    if (!TestGpuVaIndex()) return 1;
+    if (!TestGpuVaIndex() || !TestIndirectBindingInheritance()) return 1;
     // 1. VirtualMemoryX & D3D12XboxCreateDevice (IID_ID3D12Device11)
     if (!Check(D3D12ConfigureVirtualMemoryX(nullptr) == E_INVALIDARG,
                "D3D12ConfigureVirtualMemoryX(nullptr) must return E_INVALIDARG")) {

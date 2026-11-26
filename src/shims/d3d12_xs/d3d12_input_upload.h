@@ -116,6 +116,7 @@ public:
     void PrepareAddressViews(ID3D12Device* device, std::span<const AddressRange> ranges, const Constants& constants);
     AddressView FindAddressView(AddressRange range) const;
     std::uint64_t CopiedAddressBytes() const { return copied_bytes_; }
+    std::uint64_t DistinctSourceBytes() const noexcept;
     size_t CopiedAddressCount() const { return copied_count_; }
 private:
     struct AddressUpload {

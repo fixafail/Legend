@@ -315,4 +315,17 @@ InputUploadBatch::AddressView InputUploadBatch::FindAddressView(AddressRange ran
     return it != address_views_.end() ? it->second : AddressView{};
 }
 
+std::uint64_t InputUploadBatch::DistinctSourceBytes() const noexcept {
+    std::uint64_t end = 0, bytes = 0;
+    for (const auto& [range, view] : address_views_) {
+        if (!view.resource) continue;
+        const auto next = range.address + range.bytes;
+        if (next > end) {
+            bytes += next - (std::max)(end, range.address);
+            end = next;
+        }
+    }
+    return bytes;
+}
+
 } // namespace xsx::d3d
