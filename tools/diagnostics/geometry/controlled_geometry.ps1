@@ -6,8 +6,9 @@ param(
     [string]$ShaderCacheDirectory='logs/audit_pkt25_shaderprep/geometry_cache_cfa728081f730122/cache',
     [switch]$ExecuteCapturedDraw,
     [switch]$ApplyPlacedViews,
-    [ValidateRange(1000,720000)][int]$TimeoutMs=720000,
-    [ValidateRange(-1,720)][int]$ProfileWarmupSeconds=-1
+    [ValidateRange(1000,2147483647)][int]$TimeoutMs=720000,
+    [ValidateRange(-1,720)][int]$ProfileWarmupSeconds=-1,
+    [string]$RequiredWarmupPrograms=''
 )
 $ErrorActionPreference='Stop'
 $rootDir=(Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../..')).FullName
@@ -21,6 +22,7 @@ $busy=Get-CimInstance Win32_Process -Filter "Name='game_scarlett_master.exe' OR 
     Where-Object { $_.Name -eq 'game_scarlett_master.exe' -or $_.CommandLine -like '*game_scarlett_master.exe*' }
 if ($busy) { $busy | Select-Object Name,ProcessId; exit 183 }
 $env:XSX_SHADER_CACHE_DIR=$cacheDir
+$env:XSX_REQUIRED_PSO_PROGRAM=$RequiredWarmupPrograms
 $env:XSX_SAVE_ROOT="${logBase}_save"
 Copy-Item -LiteralPath $saveCopy -Destination $env:XSX_SAVE_ROOT -Recurse -ErrorAction Stop
 $env:XSX_USE_PREPARED_PIXELS='1'
@@ -47,7 +49,7 @@ $env:XSX_DRAW_CAPTURE_GPU='1'
 $env:XSX_DRAW_CAPTURE_BYTES='1048576'
 $env:XSX_DRAW_CAPTURE_DIR="${logBase}_draws"
 $env:XSX_SCREENSHOT_DIR="${logBase}_frames"
-$env:XSX_SCREENSHOT_INTERVAL_MS='10000'
+if (!$env:XSX_SCREENSHOT_INTERVAL_MS) { $env:XSX_SCREENSHOT_INTERVAL_MS='10000' }
 $env:XSX_TRACE_INPUT='1'
 $env:XSX_TRACE_PROFILE='1'
 $env:XSX_TRACE_COLD_BINDS='1'

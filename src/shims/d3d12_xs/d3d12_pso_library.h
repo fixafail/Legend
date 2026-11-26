@@ -31,7 +31,7 @@ struct D3D12PsoLibraryStats {
     std::uint64_t corrupt_resets = 0;
 };
 
-enum class PsoWarmup { None, Observed, Sibling, CostlyObserved, CostlySibling, PreviouslyBound };
+enum class PsoWarmup { None, Observed, Sibling, CostlyObserved, CostlySibling, PreviouslyBound, Requested };
 
 // Persistente ID3D12PipelineLibrary1 mit Adapter-LUID-/Compiler-Hash-Pruefung und atomarem Disk-Flush.
 class D3D12PsoLibrary {

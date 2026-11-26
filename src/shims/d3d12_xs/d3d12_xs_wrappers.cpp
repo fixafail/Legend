@@ -10208,7 +10208,8 @@ bool MatchesProgram(const PsoClassification& c, const std::string& filter) noexc
 
 bool TraceProgramSchedule(const PsoClassification& c) noexcept {
     static const auto filter = ReadProgramFilter("XSX_TRACE_PSO_PROGRAM");
-    return MatchesProgram(c, filter);
+    static const auto required = ReadProgramFilter("XSX_REQUIRED_PSO_PROGRAM");
+    return MatchesProgram(c, filter) || MatchesProgram(c, required);
 }
 
 void SchedulePipelineWarmup(XboxDevice* device, XboxPipelineState* pso) noexcept {
@@ -10220,6 +10221,8 @@ void SchedulePipelineWarmup(XboxDevice* device, XboxPipelineState* pso) noexcept
     if (!c.program_hash || !IsPsoAllowedForExecution(c)) return;
     BuildDeterministicPsoKey(*pso, &pso->warm_variant);
     auto warmup = device->pso_library.TakeWarmup(c, pso->warm_variant);
+    static const auto required = ReadProgramFilter("XSX_REQUIRED_PSO_PROGRAM");
+    if (MatchesProgram(c, required) && warmup != PsoWarmup::PreviouslyBound) warmup = PsoWarmup::Requested;
     static const auto prepare_all_variants = ReadProgramFilter("XSX_PREWARM_PSO_PROGRAM");
     if (warmup == PsoWarmup::None && MatchesProgram(c, prepare_all_variants)) warmup = PsoWarmup::Sibling;
     if (TraceProgramSchedule(c)) {
@@ -12881,11 +12884,14 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
         return;
     }
     AsyncPsoPriority prio = AsyncPsoPriority::Graphics;
-    const bool speculative = warmup == PsoWarmup::Sibling || warmup == PsoWarmup::CostlySibling;
+    const bool speculative = warmup == PsoWarmup::Sibling || warmup == PsoWarmup::CostlySibling ||
+                             warmup == PsoWarmup::Requested;
     if (warmup == PsoWarmup::Sibling || !IsPsoAllowedForExecution(xpso->classification)) {
         prio = AsyncPsoPriority::Prewarm;
     } else if (warmup == PsoWarmup::PreviouslyBound) {
         prio = AsyncPsoPriority::PreviouslyBound;
+    } else if (warmup == PsoWarmup::Requested) {
+        prio = AsyncPsoPriority::CriticalProgram;
     } else if (!speculative && (warmup == PsoWarmup::CostlyObserved || xpso->is_compute_pso ||
                xpso->classification.category == PsoCategory::UiBlitClear ||
                xpso->classification.category == PsoCategory::ExternalOrNonGame)) {

@@ -1,5 +1,5 @@
 param([Parameter(Mandatory)][string]$RunTag, [Parameter(Mandatory)][int]$LimitMiB,
-      [ValidateRange(1, 900)][int]$DurationSeconds=300)
+      [ValidateRange(1, 2147483)][int]$DurationSeconds=300)
 $ErrorActionPreference='Stop'
 $project=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $csv=Join-Path $project "logs/${RunTag}_budget.csv"

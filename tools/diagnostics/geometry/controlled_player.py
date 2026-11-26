@@ -2,9 +2,11 @@
 import ctypes as c
 from ctypes import wintypes as w
 from pathlib import Path
+import os
 import re
 import sys
 import time
+from pipeline_warmup import PipelineWarmup
 
 pid = int(sys.argv[1])
 log = Path(sys.argv[2])
@@ -54,8 +56,12 @@ warmup_deadline = time.monotonic() + warmup_limit if warmup_limit >= 0 else None
 deadline = launch_deadline
 quiet = None
 previous = None
+families = [name for name in os.environ.get('XSX_REQUIRED_PSO_PROGRAM', '').split(',') if name]
+required = PipelineWarmup(families) if families else None
 while time.monotonic() < deadline:
     data = tail()
+    if required:
+        required.observe(log)
     counts = re.findall(rb'\basync=(\d+)/(\d+)', data)
     app = next((h for h, t, k in windows() if (t == 'Americas' and k == 'sgaWindowClass') or
                 'XSX' in t or 'Scarlett' in t or 'XSX' in k or 'RAGE' in k), None)
@@ -66,17 +72,31 @@ while time.monotonic() < deadline:
         # A cold cache can present the account menu with no pipeline prewarm jobs.
         # Require a progressing presentation loop as well as completed warmup.
         presenting = re.search(rb'\[1Hz t=[^\]]+\] frames=\d+ \(\+[1-9]\d*,', data)
-        if presenting and warmup_deadline is not None and time.monotonic() >= warmup_deadline:
+        if required and not required.complete():
+            quiet = None
+            time.sleep(0.4)
+            continue
+        bounded = warmup_deadline is not None and time.monotonic() >= warmup_deadline
+        if presenting and bounded and not required:
             print(f'Continuing at the profile menu after bounded prewarm ({warm}/{total} exact pipelines)', flush=True)
             break
-        if presenting and (done == queued or (total and warm == total)):
-            if previous != (queued, total) or quiet is None: quiet = time.monotonic()
+        progress = (queued, total, required.counts() if required else ())
+        pool_ready = done == queued or (not required and total and warm == total)
+        if presenting and (bounded or pool_ready):
+            if previous != progress or quiet is None: quiet = time.monotonic()
             if time.monotonic() - quiet >= 15: break
         else: quiet = None
-        previous = queued, total
+        previous = progress
     time.sleep(0.4)
 else:
+    if required:
+        for name, variants in required.families.items():
+            print(f'{name.decode()}: {len(variants & required.ready)}/{len(variants)} native variants ready', flush=True)
     raise SystemExit('Title window or pipeline warmup pending')
+
+if required:
+    ready, declared = required.counts()
+    print(f'Required native pipelines ready {ready}/{declared} before profile selection', flush=True)
 
 deadline = min(launch_deadline, time.monotonic() + 90)
 next_y = 0
