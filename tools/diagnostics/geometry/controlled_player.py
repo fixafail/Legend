@@ -49,6 +49,8 @@ def key(hwnd, vk):
         raise RuntimeError('Test window rejected key release')
 
 launch_deadline = time.monotonic() + (int(sys.argv[3]) / 1000 if len(sys.argv) > 3 else 470)
+warmup_limit = int(sys.argv[4]) if len(sys.argv) > 4 else -1
+warmup_deadline = time.monotonic() + warmup_limit if warmup_limit >= 0 else None
 deadline = launch_deadline
 quiet = None
 previous = None
@@ -64,6 +66,9 @@ while time.monotonic() < deadline:
         # A cold cache can present the account menu with no pipeline prewarm jobs.
         # Require a progressing presentation loop as well as completed warmup.
         presenting = re.search(rb'\[1Hz t=[^\]]+\] frames=\d+ \(\+[1-9]\d*,', data)
+        if presenting and warmup_deadline is not None and time.monotonic() >= warmup_deadline:
+            print(f'Continuing at the profile menu after bounded prewarm ({warm}/{total} exact pipelines)', flush=True)
+            break
         if presenting and (done == queued or (total and warm == total)):
             if previous != (queued, total) or quiet is None: quiet = time.monotonic()
             if time.monotonic() - quiet >= 15: break

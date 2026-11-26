@@ -6,7 +6,8 @@ param(
     [string]$ShaderCacheDirectory='logs/audit_pkt25_shaderprep/geometry_cache_cfa728081f730122/cache',
     [switch]$ExecuteCapturedDraw,
     [switch]$ApplyPlacedViews,
-    [ValidateRange(1000,720000)][int]$TimeoutMs=720000
+    [ValidateRange(1000,720000)][int]$TimeoutMs=720000,
+    [ValidateRange(-1,720)][int]$ProfileWarmupSeconds=-1
 )
 $ErrorActionPreference='Stop'
 $rootDir=(Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../..')).FullName
@@ -64,7 +65,7 @@ $childId=[string]$child.ProcessId
 Write-Output "Controlled title PID $childId"
 $pythonExe=(Get-Command python).Source
 Start-Process -FilePath $pythonExe -ArgumentList @('tools/gpu_memory_trace.py',$childId,"logs/${RunTag}_budget.csv",'--interval-ms','300') -WorkingDirectory $rootDir -WindowStyle Hidden
-& $pythonExe (Join-Path $PSScriptRoot 'controlled_player.py') $childId "$logBase.log" $TimeoutMs
+& $pythonExe (Join-Path $PSScriptRoot 'controlled_player.py') $childId "$logBase.log" $TimeoutMs $ProfileWarmupSeconds
 $profileExit=$LASTEXITCODE
 $childLauncher.WaitForExit()
 Write-Output "Controlled launcher exit $($childLauncher.ExitCode)"
