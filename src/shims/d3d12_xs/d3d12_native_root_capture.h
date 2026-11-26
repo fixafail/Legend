@@ -15,10 +15,18 @@ namespace xsx::d3d {
 // a value has not been observed or can no longer be inferred.
 struct NativeRootCapture {
     inline static constexpr GUID indirect_mask_key{0x852dda28, 0x32c0, 0x4144, {0xba,0xa2,0x16,0xfe,0x9b,0xfd,0x46,0xf9}};
+    static bool MeshSrvProbeEnabled() noexcept {
+#ifdef XSX_ENABLE_TRACE_OP
+        static const bool enabled = GetEnvironmentVariableW(L"XSX_PROBE_MESH_ROOT_SRV", nullptr, 0) != 0;
+        return enabled;
+#else
+        return false;
+#endif
+    }
     static bool Enabled() noexcept {
         static const bool enabled = GetEnvironmentVariableW(L"XSX_CAPTURE_DRAW_PROGRAM", nullptr, 0) != 0 ||
             GetEnvironmentVariableW(L"XSX_CAPTURE_PRODUCER_UAVS", nullptr, 0) != 0;
-        return enabled || ControlledComputeAliasMode() != ComputeAliasMode::disabled;
+        return enabled || MeshSrvProbeEnabled() || ControlledComputeAliasMode() != ComputeAliasMode::disabled;
     }
     static UINT64 IndirectRootMask(const D3D12_COMMAND_SIGNATURE_DESC& desc) noexcept {
         UINT64 mask{};
@@ -52,7 +60,17 @@ struct NativeRootCapture {
         Value metadata{};
         std::array<RootUav, 64> direct_uavs{};
         UINT64 direct_uav_mask = 0;
-        void ForgetUav(UINT index) noexcept {
+#ifdef XSX_ENABLE_TRACE_OP
+        struct LastSrv {
+            UINT index = UINT_MAX, staged_bytes = 0;
+            UINT64 guest = 0, native = 0;
+            std::array<UINT, 32> staged_header{};
+        } last_srv;
+#endif
+        void ForgetDirectView(UINT index) noexcept {
+#ifdef XSX_ENABLE_TRACE_OP
+            if (last_srv.index == index) last_srv = {};
+#endif
             if (index >= direct_uavs.size() || !(direct_uav_mask & (UINT64{1} << index))) return;
             direct_uavs[index] = {};
             direct_uav_mask &= ~(UINT64{1} << index);
@@ -106,7 +124,7 @@ struct NativeRootCapture {
     void Table(bool cs, UINT index, UINT64 handle) noexcept {
         auto& s = Pipeline(cs);
         ForgetViewConstants(cs, index);
-        s.ForgetUav(index);
+        s.ForgetDirectView(index);
         if (index == s.metadata_parameter) s.metadata = {};
         if (index == s.bases_parameter) s.bases = {};
         if (index < s.tables.size()) s.tables[index] = {handle, ++sequence};
@@ -114,7 +132,7 @@ struct NativeRootCapture {
     void Constants(bool cs, UINT index, UINT offset, UINT count, const void* values, bool guest_write = false) noexcept {
         if (!count || !values) return;
         auto& s = Pipeline(cs);
-        s.ForgetUav(index);
+        s.ForgetDirectView(index);
         if (index == s.metadata_parameter) s.metadata = {};
         if (cs && index < compute_constants.size()) {
             auto& words = compute_constants[index];
@@ -144,14 +162,14 @@ struct NativeRootCapture {
     void Srv(bool cs, UINT index, UINT64 address) noexcept {
         auto& s = Pipeline(cs);
         ForgetViewConstants(cs, index);
-        s.ForgetUav(index);
+        s.ForgetDirectView(index);
         if (index == s.bases_parameter) s.bases = {};
         if (index == s.metadata_parameter) s.metadata = {address, ++sequence};
     }
     void OtherRootView(bool cs, UINT index) noexcept {
         auto& s = Pipeline(cs);
         ForgetViewConstants(cs, index);
-        s.ForgetUav(index);
+        s.ForgetDirectView(index);
         if (index == s.metadata_parameter) s.metadata = {};
         if (index == s.bases_parameter) s.bases = {};
     }
@@ -172,8 +190,11 @@ struct NativeRootCapture {
         const auto affected = [mask](UINT i) { return i < 64 && (mask & (UINT64{1} << i)); };
         if (affected(s.bases_parameter)) s.bases = {};
         if (affected(s.metadata_parameter)) s.metadata = {};
+#ifdef XSX_ENABLE_TRACE_OP
+        if (affected(s.last_srv.index)) s.last_srv = {};
+#endif
         for (UINT64 touched = s.direct_uav_mask & mask; touched; touched &= touched - 1)
-            s.ForgetUav(std::countr_zero(touched));
+            s.ForgetDirectView(std::countr_zero(touched));
         indirect = ++sequence;
     }
     void OpaqueBundle() noexcept {

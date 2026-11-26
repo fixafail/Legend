@@ -3519,6 +3519,40 @@ struct XboxCommandList {
         p.program = stages.cs_entry + " " + stages.ms_entry + " " + stages.vs_entry + " " + stages.ps_entry;
         p.predicate_bound = probe_predicate != nullptr;
         p.native_exposed = native_recording_exposed.load(std::memory_order_relaxed);
+        if (NativeRootCapture::MeshSrvProbeEnabled() && !stages.ms_entry.empty()) {
+            std::ostringstream info;
+            info << "Mesh root SRV at record " << p.ps << " list=" << native << " scope=last_guest_srv";
+            const auto* root = bound_graphics_xrs;
+            if (p.native_exposed || !native_root_capture || !root || !root->native ||
+                root->native != native_root_capture->graphics.root || root->native != bound_xpso->cached_owned_rs) {
+                info << " status=unverified_root";
+            } else {
+                const auto& srv = native_root_capture->graphics.last_srv;
+                UINT64 mask{};
+                UINT bytes = sizeof(mask);
+                if (srv.index >= root->num_game_params || srv.index >= root->params.size() ||
+                    root->params[srv.index].type != D3D12_ROOT_PARAMETER_TYPE_SRV) {
+                    info << " status=no_observed_guest_srv";
+                } else if (indirect && (FAILED(indirect->GetPrivateData(NativeRootCapture::indirect_mask_key, &bytes, &mask)) ||
+                           bytes != sizeof(mask) || (mask & (UINT64{1} << srv.index)))) {
+                    info << " status=indirect_unknown_or_overridden";
+                } else {
+                    const auto& param = root->params[srv.index];
+                    info << " status=recorded root=" << srv.index << " reg=t" << param.shader_register
+                         << " space=" << param.register_space << " guest=0x" << std::hex << srv.guest
+                         << " native=0x" << srv.native << std::dec << " path=" << (srv.staged_bytes ? "upload" : "direct_va")
+                         << " staged_bytes=" << srv.staged_bytes;
+                    if (srv.staged_bytes) {
+                        const auto words = (std::min)(srv.staged_header.size(), size_t(srv.staged_bytes / sizeof(UINT)));
+                        info << " staged_header_dwords=" << words << std::hex;
+                        for (size_t i = 0; i < words; ++i) info << (i ? "," : " ") << srv.staged_header[i];
+                        info << std::dec;
+                    }
+                    info << " pso=" << std::filesystem::path(bound_xpso->plib_key_name).string();
+                }
+            }
+            XSX_LOG_INFO("D3D12", info.str());
+        }
         // Conditional copies may produce no bytes at all. Preserve the original predicate.
         if (p.predicate_bound) p.take_image = false;
         if (type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
@@ -5610,8 +5644,11 @@ struct XboxCommandList {
     }
     static D3D12_GPU_VIRTUAL_ADDRESS TranslateOrStageBufferVa(XboxCommandList* s,
                                                               D3D12_GPU_VIRTUAL_ADDRESS va,
-                                                              UINT size, bool explicit_size = true) noexcept {
+                                                              UINT size, bool explicit_size = true, UINT* staged_bytes = nullptr,
+                                                              const std::uint8_t** staged_data = nullptr) noexcept {
         GraphicsCpuTimer timer(TimedPath::Stage);
+        if (staged_bytes) *staged_bytes = 0;
+        if (staged_data) *staged_data = nullptr;
         if (va == 0ULL) return 0ULL;
         // The guest uses the placed descriptor heap and the command-data ring in the same UMA
         // allocation. Its CPU-written vertices/indices are absent from the separate DEFAULT buffer.
@@ -5623,10 +5660,17 @@ struct XboxCommandList {
             if (translated) return translated;
         }
         if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
-        const auto gpu_va = s->input_upload->Copy(s->owner->native, va, size);
-        if (gpu_va || explicit_size) return gpu_va;
+        const auto gpu_va = s->input_upload->Copy(s->owner->native, va, size, nullptr, staged_data);
+        if (gpu_va) {
+            if (staged_bytes) *staged_bytes = size;
+            return gpu_va;
+        }
+        if (explicit_size) return 0;
         const auto readable = static_cast<UINT>(ReadableInputBytes(va, size));
-        return readable && readable < size ? s->input_upload->Copy(s->owner->native, va, readable) : 0;
+        if (!readable || readable >= size) return 0;
+        const auto partial = s->input_upload->Copy(s->owner->native, va, readable, nullptr, staged_data);
+        if (staged_bytes && partial) *staged_bytes = readable;
+        return partial;
     }
     static void BindRawOffsets(XboxCommandList* s, const XboxRootSignature* rs, bool compute) {
         if (!rs || rs->raw_offsets_root_param == UINT_MAX || !s->bound_cbv_xh ||
@@ -6028,10 +6072,24 @@ struct XboxCommandList {
     }
     static void WINAPI SetGraphicsRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetGraphicsRootSRV")) return;
-        const auto tr = TranslateOrStageBufferVa(s, va & ~0x3ULL, 4096u, false);
+        UINT staged_bytes{};
+        const std::uint8_t* staged_data{};
+        const bool probe = NativeRootCapture::MeshSrvProbeEnabled();
+        const auto tr = TranslateOrStageBufferVa(s, va & ~0x3ULL, 4096u, false,
+            probe ? &staged_bytes : nullptr, probe ? &staged_data : nullptr);
         if (s->has_graphics_rs && tr != 0ULL && (!s->graphics_rs_is_fallback || idx == 1u)) {
             s->native->SetGraphicsRootShaderResourceView(idx, tr);
-            if (s->native_root_capture) s->native_root_capture->Srv(false, idx, tr);
+            if (s->native_root_capture) {
+                s->native_root_capture->Srv(false, idx, tr);
+#ifdef XSX_ENABLE_TRACE_OP
+                if (probe && idx < 64) {
+                    auto& srv = s->native_root_capture->graphics.last_srv;
+                    srv = {idx, staged_bytes, va & ~0x3ULL, tr};
+                    if (staged_data)
+                        std::memcpy(srv.staged_header.data(), staged_data, (std::min)(sizeof(srv.staged_header), size_t(staged_bytes)));
+                }
+#endif
+            }
         }
     }
     static void WINAPI SetComputeRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
