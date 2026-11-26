@@ -601,6 +601,34 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
     bool ok = TestSerialWaveEligibility();
     if (!ok) std::fprintf(stderr, "[FAIL] Independent Wave64 eligibility\n");
 
+    {
+        const std::vector<std::uint32_t> arithmetic{
+            EncVop1(1, 2, 255), 0x00010010u,       // low shift 16 wraps to 0, high shift is 1
+            EncVop1(1, 3, 255), 0x80000000u,
+            EncVop1(1, 10, 255), 0x12345678u,
+            EncVop1(1, 11, 255), 0x12345678u,
+            EncVop3A0(775, 10), EncVop3A1(258, 257, 128),
+            EncVop3A0(775, 11, 0, 11), EncVop3A1(258, 257, 128),
+            EncVop3A0(364, 12), EncVop3A1(257, 130, 128),
+            EncVop3A0(364, 13), EncVop3A1(257, 259, 128)
+        };
+        auto fixed = arithmetic;
+        fixed.push_back(EncSopp(1, 0));
+        Rdna2WaveState cpu{};
+        cpu.InitializeComputeWave(false, 64);
+        cpu.vgpr[0][1] = 0x80010001u;
+        const bool exact = ExecuteRdna2Wave(fixed, cpu) &&
+            cpu.vgpr[0][10] == 0x12340001u && cpu.vgpr[0][11] == 0x40005678u &&
+            cpu.vgpr[0][12] == 0xffffffffu && cpu.vgpr[0][13] == 0x3fff7fffu;
+        if (!exact) std::fprintf(stderr, "[FAIL] RDNA2 halfword shift or signed high multiply\n");
+        ok &= exact;
+        std::vector<std::uint32_t> kernel{EncMubuf0(12, false, true), EncMubuf1(0, 1)};
+        kernel.insert(kernel.end(), arithmetic.begin(), arithmetic.end());
+        kernel.insert(kernel.end(), {EncVop2(26, 20, 0, 132), EncMubuf0(30, true, false, 0),
+                                     EncMubuf1(20, 10), EncSopp(1, 0)});
+        ok &= h.RunBatchAndCompare("SignedHighMultiplyAndHalfwordShift", 64, false, kernel, rand_inputs, 4, 0.0f);
+    }
+
     // =========================================================================
     // Kernel 1: Divergentes if/else + Skalar-/Vektor-Schleifen + Inaktiv-Lane-Schutz
     // =========================================================================

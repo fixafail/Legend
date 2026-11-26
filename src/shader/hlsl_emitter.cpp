@@ -2198,6 +2198,17 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(" + s0u + ") * (" + s1u + ")", dt) << "\n";
                 } else if (m == "v_mul_hi_u32") {
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "uint((uint64_t(" + s0u + ") * uint64_t(" + s1u + ")) >> 32)", dt) << "\n";
+                } else if (m == "v_mul_hi_i32") {
+                    const auto product = "int64_t(asint(" + s0u + ")) * int64_t(asint(" + s1u + "))";
+                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "asuint(int((" + product + ") >> 32))", dt) << "\n";
+                } else if (m == "v_lshrrev_b16") {
+                    const auto count = (ins.vop3_opsel & 1u) ? "((" + s0u + ") >> 16)" : "(" + s0u + ")";
+                    const auto source = (ins.vop3_opsel & 2u) ? "((" + s1u + ") >> 16)" : "((" + s1u + ") & 0xffffu)";
+                    const auto half = "(" + source + " >> (" + count + " & 15u))";
+                    const auto previous = VgprName(static_cast<UINT>(ins.dst.reg_index), ctx.max_v);
+                    const auto merged = (ins.vop3_opsel & 8u) ? "(" + previous + " & 0xffffu) | (" + half + " << 16)"
+                                                               : "(" + previous + " & 0xffff0000u) | " + half;
+                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, merged, dt) << "\n";
                 } else if (m == "v_add3_u32") {
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(" + s0u + ") + (" + s1u + ") + (" + s2u + ")", dt) << "\n";
                 } else if (m == "v_or3_b32") {

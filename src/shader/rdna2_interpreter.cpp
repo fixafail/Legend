@@ -1094,6 +1094,16 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     else if (m == "v_mul_hi_u32_u24") res_u = static_cast<std::uint32_t>((static_cast<std::uint64_t>(u0 & 0xFFFFFFu) * (u1 & 0xFFFFFFu)) >> 32);
                     else if (m == "v_mul_lo_u32") res_u = u0 * u1;
                     else if (m == "v_mul_hi_u32") res_u = static_cast<std::uint32_t>((static_cast<std::uint64_t>(u0) * u1) >> 32);
+                    else if (m == "v_mul_hi_i32") {
+                        const std::int64_t product = static_cast<std::int64_t>(static_cast<std::int32_t>(u0)) *
+                                                     static_cast<std::int32_t>(u1);
+                        res_u = static_cast<std::uint32_t>(static_cast<std::uint64_t>(product) >> 32);
+                    } else if (m == "v_lshrrev_b16") {
+                        const unsigned count = (u0 >> ((ins.vop3_opsel & 1u) ? 16 : 0)) & 15u;
+                        const auto source = static_cast<std::uint16_t>(u1 >> ((ins.vop3_opsel & 2u) ? 16 : 0));
+                        const unsigned shift = (ins.vop3_opsel & 8u) ? 16 : 0;
+                        res_u = (state.vgpr[l][vd] & ~(0xffffu << shift)) | ((std::uint32_t(source) >> count) << shift);
+                    }
                     else if (m == "v_cvt_pkrtz_f16_f32") {
                         res_u = static_cast<std::uint32_t>(FloatToHalfBits(f0)) |
                                 (static_cast<std::uint32_t>(FloatToHalfBits(f1)) << 16);
