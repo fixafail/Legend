@@ -198,13 +198,19 @@ Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& conta
         const std::uint32_t rounded_t = (total_t + 63u) & ~63u;
         out.serial_independent_waves = independent;
         out.virtual_wave64_count = (std::max<std::uint32_t>)(1u, rounded_t / 64u);
-        if (rounded_t != total_t) {
+        if (rounded_t != total_t || out.orig_threads[1] > 1u || out.orig_threads[2] > 1u) {
             out.emitted_threads[0] = rounded_t;
             out.emitted_threads[1] = 1u;
             out.emitted_threads[2] = 1u;
         }
     } else if (uses_subwarp_ops || out.container_is_native_wave32) {
         out.dep_class = Wave64DependencyClass::SubWarp32Native;
+        if (stage == ShaderStage::Compute && uses_subwarp_ops &&
+            (out.orig_threads[1] > 1u || out.orig_threads[2] > 1u)) {
+            out.emitted_threads[0] = out.orig_threads[0] * out.orig_threads[1] * out.orig_threads[2];
+            out.emitted_threads[1] = 1u;
+            out.emitted_threads[2] = 1u;
+        }
     } else {
         out.dep_class = Wave64DependencyClass::WaveSizeIndependent;
     }

@@ -1162,6 +1162,176 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
         }
         ok &= h.RunBatchAndCompare("K7_OutOfLineUnbarrieredLdsLockstep64", 64u, false, k7, rand_inputs, 1u, 0.0f);
     }
+
+    // =========================================================================
+    // Kernel 8 & 9: 2D-Threadgruppen (8x8x1) Klasse C & Klasse B (SubWarp32)
+    //   Auf RDNA2 sind Wave-Lanes zeilenweise linear ueber SV_GroupIndex belegt,
+    //   waehrend D3D12 2D/3D-[numthreads(X,Y,Z)] in 2x2-Quads umsortiert
+    //   (CS_InitDepthPyramidWithCpuOcclusion3x3_ / CS_DepthPyramid4_ / CS_DepthPyramid2_).
+    // =========================================================================
+    {
+        const OracleDispatch disp_8x8{8u, 1u, {2u, 2u, 1u}, false, false};
+        const std::vector<std::uint32_t> k8 = {
+            EncVop2(26u, 3u, 1u, 132u),                                             // 0:      v3 = v1 << 4
+            EncVop2(37u, 3u, 0u, 256u + 3u),                                        // 1:      v3 = v3 + v0 (dtid.y*16 + dtid.x)
+            EncVop2(27u, 6u, 3u, 128u + 63u),                                       // 2:      v6 = v3 & 63
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(6u, 4u, 0u),                 // 3..4:   v4 = srv[v6]
+            EncVop2(27u, 5u, 1u, 129u),                                             // 5:      v5 = v1 & 1 (ungerade Zeilen iterieren)
+            EncSopk(0u, 6u, 4),                                                     // 6:      s6 = 4 (Endlichkeitswaechter fuer Gegenprobe)
+            EncVopc(0xC1u, 5u, 128u),                                               // 7:      loop: v_cmp_lt_u32 vcc, 0, v5 (W64_Ballot!)
+            EncSop2(15u, 126u, 106u, 126u),                                         // 8:      s_and_b64 exec, exec, vcc
+            EncSopp(8u, 6),                                                         // 9:      s_cbranch_execz -> dw 16
+            EncVop2(37u, 4u, 4u, 255u), 0x11111111u,                                // 10..11: v4 += 0x11111111
+            EncVop2(39u, 5u, 5u, 129u),                                             // 12:     v5 -= 1
+            EncSopk(15u, 6u, -1),                                                   // 13:     s6 -= 1
+            EncSopk(5u, 6u, 0),                                                     // 14:     s_cmpk_gt_i32 s6, 0
+            EncSopp(5u, -9),                                                        // 15:     s_cbranch_scc1 -> dw 7
+            EncSop1(4u, 126u, 193u),                                                // 16:     after: s_mov_b64 exec, -1
+            EncDs0(53u, 8223u), EncDs1(4u, 0u, 7u),                                 // 17..18: ds_swizzle_b32 v7, v4 (xor 8 = Nachbarzeile)
+            EncVop2(29u, 4u, 7u, 256u + 4u),                                        // 19:     v4 ^= v7
+            EncDs0(53u, 1055u), EncDs1(4u, 0u, 8u),                                 // 20..21: ds_swizzle_b32 v8, v4 (xor 1 = Nachbarspalte)
+            EncVop2(37u, 4u, 8u, 256u + 4u),                                        // 22:     v4 += v8
+            EncVop3A0(864u, 8u), EncVop3A1(256u + 4u, 128u + 32u, 128u),            // 23..24: v_readlane_b32 s8, v4, 32 (erzwingt Klasse C)
+            EncVop2(37u, 4u, 4u, 8u),                                               // 25:     v4 += s8
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(3u, 4u, 0u),                 // 26..27: uav[v3] = v4
+            EncSopp(1u, 0)                                                          // 28:     s_endpgm
+        };
+        const auto k8_dxbc = BuildComputeFspxContainer(8u, false, k8, disp_8x8);
+        ParsedShaderContainer k8_parsed{};
+        ParseShaderContainer(k8_dxbc.data(), k8_dxbc.size(), ShaderStage::Compute, k8_parsed);
+        const auto k8_insts = DecodeRdna2Program(k8_parsed.rdna2_words, false);
+        const auto k8_ssa = BuildSsaProgram(ShaderStage::Compute, k8_insts);
+        const auto k8_w64 = ClassifyWave64Dependency(k8_parsed, k8_ssa);
+        const auto k8_hlsl = EmitHlslFromSsa(k8_parsed, k8_ssa, 6u);
+        if (k8_w64.dep_class != Wave64DependencyClass::RequiresDualWarpBridge ||
+            k8_w64.emitted_threads[0] != 64u || k8_w64.emitted_threads[1] != 1u || k8_w64.emitted_threads[2] != 1u ||
+            k8_hlsl.source.find("[numthreads(64, 1, 1)]") == std::string::npos ||
+            k8_hlsl.source.find("_odtid") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] K8 2D Class-C shader did not linearize: class=%u orig=(%u,%u,%u) emit=(%u,%u,%u) serial=%d\n",
+                         static_cast<unsigned>(k8_w64.dep_class),
+                         k8_w64.orig_threads[0], k8_w64.orig_threads[1], k8_w64.orig_threads[2],
+                         k8_w64.emitted_threads[0], k8_w64.emitted_threads[1], k8_w64.emitted_threads[2],
+                         static_cast<int>(k8_w64.serial_independent_waves));
+            ok = false;
+        }
+        ok &= h.RunBatchAndCompare("K8_2D_ClassC_LinearWave64LoopAndDsSwizzle_8x8", 8u, false, k8, rand_inputs, 1u, 0.0f,
+                                   GpuDiffHarness::NativeCompute::Default, disp_8x8);
+        ok &= h.RunBatchAndCompare("K8_2D_ClassC_LinearWave64AfterPasses_8x8", 8u, false, k8, rand_inputs, 1u, 0.0f,
+                                   GpuDiffHarness::NativeCompute::AfterPasses, disp_8x8);
+
+        // Gegenprobe auf echtem D3D12-Geraet (RTX 4080 & WARP):
+        // Wird [numthreads(64, 1, 1)] wieder auf das ungeflattete [numthreads(8, 8, 1)] mit rohem dtid
+        // zurueckgesetzt, vertauscht die 2D-Quad-Wave-Belegung von D3D12 die Lanes in W64_Ballot & ds_swizzle_b32.
+        {
+            std::string broken_hlsl = k8_hlsl.source;
+            const auto nt_pos = broken_hlsl.find("[numthreads(64, 1, 1)]");
+            const auto od_pos = broken_hlsl.find("v0 = _odtid.x; v1 = _odtid.y; v2 = _odtid.z;");
+            if (nt_pos == std::string::npos || od_pos == std::string::npos) {
+                std::fprintf(stderr, "[FAIL] K8 counter-proof failed to locate flattened HLSL markers\n");
+                ok = false;
+            } else {
+                broken_hlsl.replace(nt_pos, std::strlen("[numthreads(64, 1, 1)]"), "[numthreads(8, 8, 1)]");
+                const auto od_pos2 = broken_hlsl.find("v0 = _odtid.x; v1 = _odtid.y; v2 = _odtid.z;");
+                broken_hlsl.replace(od_pos2, std::strlen("v0 = _odtid.x; v1 = _odtid.y; v2 = _odtid.z;"),
+                                    "v0 = dtid.x; v1 = dtid.y; v2 = dtid.z;");
+                const auto broken_dxil = CompileHlslToSignedDxil(broken_hlsl, "CSMain", ShaderStage::Compute, 6u);
+                D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{h.rs, {broken_dxil.bytecode.data(), broken_dxil.bytecode.size()}};
+                Microsoft::WRL::ComPtr<ID3D12PipelineState> broken_pso;
+                if (!broken_dxil.success || FAILED(h.nat_dev->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&broken_pso)))) {
+                    std::fprintf(stderr, "[FAIL] K8 counter-proof failed to compile/create unflattened PSO\n");
+                    ok = false;
+                } else {
+                    D3D12_HEAP_PROPERTIES hp_up{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                    D3D12_HEAP_PROPERTIES hp_def{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                    D3D12_HEAP_PROPERTIES hp_rb{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                    D3D12_RESOURCE_DESC rd_srv{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 512u, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+                    D3D12_RESOURCE_DESC rd_uav{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 1024u, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+                    Microsoft::WRL::ComPtr<ID3D12Resource> b_srv, b_uav, b_rb;
+                    h.nat_dev->CreateCommittedResource(&hp_up, D3D12_HEAP_FLAG_NONE, &rd_srv, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&b_srv));
+                    h.nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &rd_uav, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&b_uav));
+                    h.nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rd_srv, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&b_rb));
+                    // Resize b_rb to 1024B
+                    b_rb.Reset();
+                    D3D12_RESOURCE_DESC rd_rb = rd_srv;
+                    rd_rb.Width = 1024u;
+                    h.nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rd_rb, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&b_rb));
+                    void* mp = nullptr;
+                    b_srv->Map(0u, nullptr, &mp);
+                    std::memcpy(mp, rand_inputs[0].data(), 256u);
+                    b_srv->Unmap(0u, nullptr);
+
+                    h.alloc->Reset();
+                    h.cl->Reset(h.alloc, broken_pso.Get());
+                    h.cl->SetComputeRootSignature(h.rs);
+                    h.cl->SetComputeRootShaderResourceView(0u, b_srv->GetGPUVirtualAddress());
+                    h.cl->SetComputeRootUnorderedAccessView(1u, b_uav->GetGPUVirtualAddress());
+                    h.cl->Dispatch(2u, 2u, 1u);
+                    D3D12_RESOURCE_BARRIER br{};
+                    br.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    br.Transition = {b_uav.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                    h.cl->ResourceBarrier(1u, &br);
+                    h.cl->CopyBufferRegion(b_rb.Get(), 0u, b_uav.Get(), 0u, 1024u);
+                    h.cl->Close();
+                    ID3D12CommandList* cls[1] = {h.cl};
+                    h.queue->ExecuteCommandLists(1u, cls);
+                    ++h.fence_val;
+                    h.queue->Signal(h.fence, h.fence_val);
+                    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    h.fence->SetEventOnCompletion(h.fence_val, ev);
+                    WaitForSingleObject(ev, 5000u);
+                    CloseHandle(ev);
+
+                    Rdna2WaveState ref{};
+                    ref.srv0_bytes.assign(512u, 0u);
+                    std::memcpy(ref.srv0_bytes.data(), rand_inputs[0].data(), 256u);
+                    ref.uav0_bytes.assign(1024u, 0u);
+                    for (std::uint32_t g = 0u; g < 4u; ++g) {
+                        const std::uint32_t gx = g & 1u, gy = g >> 1u;
+                        ref.InitializeComputeWave(false, 64u, gx);
+                        ref.sgpr[1] = gy;
+                        ref.sgpr[2] = 0u;
+                        for (std::uint32_t l = 0u; l < 64u; ++l) {
+                            ref.vgpr[l][0] = gx * 8u + (l % 8u);
+                            ref.vgpr[l][1] = gy * 8u + (l / 8u);
+                            ref.vgpr[l][2] = 0u;
+                        }
+                        ExecuteRdna2Wave(k8, ref, 200000u, nullptr);
+                    }
+                    const std::uint32_t* broken_dw = nullptr;
+                    b_rb->Map(0u, nullptr, reinterpret_cast<void**>(const_cast<std::uint32_t**>(&broken_dw)));
+                    const auto* ref_dw = reinterpret_cast<const std::uint32_t*>(ref.uav0_bytes.data());
+                    bool saw_quad_swizzle_corruption = false;
+                    for (std::uint32_t i = 0u; i < 256u; ++i) {
+                        if (broken_dw[i] != ref_dw[i]) {
+                            saw_quad_swizzle_corruption = true;
+                            break;
+                        }
+                    }
+                    b_rb->Unmap(0u, nullptr);
+                    if (!saw_quad_swizzle_corruption) {
+                        std::fprintf(stderr, "[FAIL] K8 counter-proof did NOT detect D3D12 2D quad-swizzle corruption on unflattened [numthreads(8,8,1)]\n");
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        // Kernel 9: 2D SubWarp32 (ds_swizzle_b32 + dpp16 row_mirror) in Wave32 & Wave64 ohne Cross-Half-Ops
+        const std::vector<std::uint32_t> k9 = {
+            EncVop2(26u, 3u, 1u, 132u),                                             // 0:    v3 = v1 << 4
+            EncVop2(37u, 3u, 0u, 256u + 3u),                                        // 1:    v3 = v3 + v0
+            EncVop2(27u, 6u, 3u, 128u + 63u),                                       // 2:    v6 = v3 & 63
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(6u, 4u, 0u),                 // 3..4: v4 = srv[v6]
+            EncDs0(53u, 8223u), EncDs1(4u, 0u, 7u),                                 // 5..6: ds_swizzle_b32 v7, v4 (xor 8)
+            EncVop2(37u, 4u, 7u, 0xFAu), EncDpp16W1(4u, 0x140u, true),              // 7..8: v4 = dpp16_row_mirror(v4) + v7
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(3u, 4u, 0u),                 // 9..10: uav[v3] = v4
+            EncSopp(1u, 0)                                                          // 11:   s_endpgm
+        };
+        ok &= h.RunBatchAndCompare("K9a_2D_SubWarp32_Wave32_DsSwizzleDpp_8x8", 8u, true, k9, rand_inputs, 1u, 0.0f,
+                                   GpuDiffHarness::NativeCompute::Default, disp_8x8);
+        ok &= h.RunBatchAndCompare("K9b_2D_SubWarp32_Wave64_DsSwizzleDpp_8x8", 8u, false, k9, rand_inputs, 1u, 0.0f,
+                                   GpuDiffHarness::NativeCompute::Default, disp_8x8);
+    }
     return ok;
 }
 

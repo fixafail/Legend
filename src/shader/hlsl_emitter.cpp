@@ -3638,7 +3638,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     }
 
     if (res.stage == ShaderStage::Compute) {
-        if (ctx.is_class_c && !(w64.serial_independent_waves && max_sm_minor >= 6u) &&
+        if (!(w64.serial_independent_waves && max_sm_minor >= 6u) &&
             (w64.emitted_threads[0] != w64.orig_threads[0] ||
              w64.emitted_threads[1] != w64.orig_threads[1] ||
              w64.emitted_threads[2] != w64.orig_threads[2])) {
