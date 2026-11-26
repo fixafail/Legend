@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 
 namespace xsx::d3d {
 
@@ -221,6 +222,37 @@ InputUploadBatch::ConstantBytes InputUploadBatch::ReadConstant(AddressRange rang
     if (!range.bytes || range.bytes > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16ULL) return {};
     auto bytes = std::make_shared<std::vector<std::uint8_t>>(static_cast<size_t>(range.bytes));
     return ReadAddress(range.address, bytes->data(), bytes->size()) ? bytes : nullptr;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS InputUploadBatch::CopyMappedRoot(ID3D12Device* device, UINT64 guest, UINT64 begin,
+                                                            UINT64 end, const std::uint8_t** mapped_out) noexcept {
+    if (mapped_out) *mapped_out = nullptr;
+    if (!begin || guest < begin || guest >= end) return 0;
+    const auto bytes = end - begin;
+    const auto offset = guest - begin;
+    try {
+        auto& snapshot = root_snapshots_[{begin, bytes}];
+        root_scratch_.resize(bytes);
+        if (!ReadAddress(begin, root_scratch_.data(), bytes)) return 0;
+        if (snapshot.bytes != root_scratch_) {
+            AddressUpload upload{};
+            if (!Reserve(device, bytes, upload)) return 0;
+            std::memcpy(upload.mapped, root_scratch_.data(), bytes);
+            snapshot.upload = upload;
+            snapshot.bytes.swap(root_scratch_);
+        }
+        if (mapped_out) *mapped_out = snapshot.bytes.data() + offset;
+        return snapshot.upload.gpu + offset;
+    } catch (const std::bad_alloc&) {
+        return 0;
+    } catch (const std::length_error&) {
+        return 0;
+    }
+}
+
+void InputUploadBatch::FinishRootRecording() noexcept {
+    root_snapshots_.clear();
+    std::vector<std::uint8_t>().swap(root_scratch_);
 }
 
 void InputUploadBatch::PrepareAddressViews(ID3D12Device* device, std::span<const AddressRange> ranges, const Constants& constants) {

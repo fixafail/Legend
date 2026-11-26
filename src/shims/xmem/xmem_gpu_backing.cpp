@@ -6,6 +6,39 @@
 
 namespace xsx::mem {
 
+bool UnifiedMemoryManager::QueryMappedRun(std::uintptr_t address, XMemMappedRun* run) const noexcept {
+    if (!run) return false;
+    *run = {};
+    const auto slot = address & ~(kPageSize64K - 1);
+    std::shared_lock lock(mutex_);
+    const auto first = mapped_slots_.find(slot);
+    if (first == mapped_slots_.end()) return false;
+    const auto aperture = first->second.aperture;
+    const auto& page = physical_pages_[first->second.pfn >> 4];
+    *run = {slot, slot + kPageSize64K, slot, slot + kPageSize64K, page.section_index, page.section_offset};
+    while (run->guest_begin >= kPageSize64K) {
+        const auto prev = mapped_slots_.find(run->guest_begin - kPageSize64K);
+        if (prev == mapped_slots_.end() || prev->second.aperture != aperture) break;
+        const auto& backing = physical_pages_[prev->second.pfn >> 4];
+        if (run->guest_begin == run->linear_begin && backing.section_index == run->section &&
+            backing.section_offset + kPageSize64K == run->section_offset) {
+            run->linear_begin -= kPageSize64K;
+            run->section_offset = backing.section_offset;
+        }
+        run->guest_begin -= kPageSize64K;
+    }
+    while (run->guest_end <= UINTPTR_MAX - kPageSize64K) {
+        const auto next = mapped_slots_.find(run->guest_end);
+        if (next == mapped_slots_.end() || next->second.aperture != aperture) break;
+        const auto& backing = physical_pages_[next->second.pfn >> 4];
+        if (run->guest_end == run->linear_end && backing.section_index == run->section &&
+            backing.section_offset == run->section_offset + (run->linear_end - run->linear_begin))
+            run->linear_end += kPageSize64K;
+        run->guest_end += kPageSize64K;
+    }
+    return true;
+}
+
 UnifiedMemoryManager::GpuBacking::~GpuBacking() {
     if (stable) UnmapViewOfFile(stable);
     if (section) CloseHandle(section);

@@ -29,6 +29,7 @@ HRESULT WINAPI XMemAcquireGpuBacking(std::uintptr_t guest, std::size_t bytes, vo
                                      void** stable_address, std::size_t* mapped_bytes);
 void WINAPI XMemReleaseGpuBacking(void* lease);
 BOOL WINAPI XMemGpuBackingsCurrent();
+BOOL WINAPI XMemQueryMappedRun(std::uintptr_t address, xsx::mem::XMemMappedRun* run);
 BOOL WINAPI XMemVirtualQuery(HANDLE process, const void* address, xsx::mem::XMemMemoryBasicInformation* info_out);
 BOOL WINAPI XMemGetWorkingSetStatistics(std::uint32_t pool_flags, xsx::mem::XMemWorkingSetStatistics* stats_out);
 BOOL WINAPI XMemTransferMemory(std::uint32_t flags, std::size_t size_bytes);
@@ -303,6 +304,17 @@ int main() {
     }
 
     // 5. Interior split + Zero-Copy Aliasing via XMemMapPhysicalPagesScatter
+    xsx::mem::XMemMappedRun run{};
+    const auto mapped_base = reinterpret_cast<std::uintptr_t>(base_bytes);
+    constexpr auto slot_size = xsx::mem::kPageSize64K;
+    const auto inside = mapped_base + slot_size + 17;
+    ok &= AssertTrue(XMemQueryMappedRun(inside, &run) && run.guest_begin == mapped_base &&
+                     run.guest_end == mapped_base + 4 * slot_size &&
+                     run.linear_begin <= inside && run.linear_end > inside &&
+                     run.linear_begin >= run.guest_begin && run.linear_end <= run.guest_end,
+                     "Mapped-run query must stay inside the four mapped slots");
+    ok &= AssertTrue(!XMemQueryMappedRun(mapped_base + 4 * slot_size, &run) && !run.guest_end,
+                     "An unmapped neighbor must not inherit the previous run");
     void* scatter_addrs[2] = {
         base_bytes + 10 * xsx::mem::kPageSize64K,
         base_bytes + 20 * xsx::mem::kPageSize64K

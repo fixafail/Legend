@@ -18,6 +18,10 @@
 #include <vector>
 
 extern "C" {
+BOOL WINAPI XMemAllocatePhysicalPages(std::uint32_t, std::uintptr_t*, std::uintptr_t*);
+void* WINAPI XMemMapPhysicalPages(void*, std::uintptr_t, const std::uintptr_t*);
+BOOL WINAPI XMemFreePhysicalPages(std::uintptr_t, const std::uintptr_t*);
+void WINAPI XMemFree(void*, std::uint64_t);
 HRESULT WINAPI D3D12XboxCreateDevice(
     void*, const xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS*, REFIID, void**);
 HRESULT WINAPI D3D12SerializeVersionedRootSignature(
@@ -765,8 +769,37 @@ bool TestPkt20AllowlistRectListAndUnmap(const std::filesystem::path& bin_dir) {
     Vtbl<void(WINAPI*)(void*, std::uint64_t, const FLOAT[4], UINT, const D3D12_RECT*)>(cl_raw, 0x1A0)(
         cl_raw, static_cast<std::uint64_t>(rtv_h.ptr), zero_rgba, 0u, nullptr);
     Vtbl<void(WINAPI*)(void*, void*)>(cl_raw, 0x110)(cl_raw, game_rs);
-    Vtbl<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl_raw, 0x160)(
-        cl_raw, 0u, reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(clear_corners));
+    const auto set_root_srv = Vtbl<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl_raw, 0x160);
+    wchar_t compare[4]{};
+    const bool mapped_root = GetEnvironmentVariableW(L"XSX_MAPPED_ROOT_SRV", compare, 4) == 1 && compare[0] == L'1';
+    void* mapped_pso = nullptr;
+    std::uintptr_t pfns[2]{}, pages = 2;
+    void* aperture = nullptr;
+    if (mapped_root) {
+        auto far_isa = clear_vs_isa;
+        far_isa.insert(far_isa.begin() + 1, {EncVop2(37u, 1u, 1u, 255u), 65536u});
+        const auto far_shader = BuildXdatFssmDxbcWithName(ShaderStage::Vertex, "VS_Clear_MappedSpan",
+            clear_vs_in, clear_vs_out, clear_vs_res, clear_vs_meta, far_isa);
+        auto far_stream = clr_st;
+        far_stream.vs.inner = {far_shader.data(), far_shader.size()};
+        D3D12_PIPELINE_STATE_STREAM_DESC far_sd{sizeof(far_stream), &far_stream};
+        if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**)>(
+                dev_raw, 0x2B0)(dev_raw, &far_sd, xsx::d3d::kIidID3D12PipelineState, &mapped_pso)) || !mapped_pso)
+            return false;
+        Vtbl<void(WINAPI*)(void*, void*)>(cl_raw, 0xC8)(cl_raw, mapped_pso);
+        if (!XMemAllocatePhysicalPages(0, &pages, pfns) || pages != 2) return false;
+        aperture = XMemMapPhysicalPages(nullptr, pages, pfns);
+        if (!aperture) return false;
+        auto* begin = static_cast<std::uint8_t*>(aperture);
+        std::memset(begin, 0, 2 * 65536);
+        set_root_srv(cl_raw, 0, reinterpret_cast<UINT64>(begin + 128));
+        std::memcpy(begin + 144 + 65536, clear_corners, sizeof(clear_corners));
+        set_root_srv(cl_raw, 0, reinterpret_cast<UINT64>(begin + 128));
+        // Same two pages, new binding address, identical bytes.
+        set_root_srv(cl_raw, 0, reinterpret_cast<UINT64>(begin + 144));
+    } else {
+        set_root_srv(cl_raw, 0, reinterpret_cast<UINT64>(clear_corners));
+    }
     Vtbl<void(WINAPI*)(void*, D3D12_PRIMITIVE_TOPOLOGY)>(cl_raw, 0xA0)(
         cl_raw, static_cast<D3D12_PRIMITIVE_TOPOLOGY>(0x11u));
     D3D12_VIEWPORT vp{0.0f, 0.0f, 32.0f, 32.0f, 0.0f, 1.0f};
@@ -802,6 +835,12 @@ bool TestPkt20AllowlistRectListAndUnmap(const std::filesystem::path& bin_dir) {
             std::fprintf(stderr, "[FAIL] PKT-20 VS_Clear SV_VertexID+RootSRV RectList covered=%d/256\n", covered);
             return false;
         }
+    }
+    if (aperture) {
+        Vtbl<ULONG(WINAPI*)(void*)>(mapped_pso, 0x10)(mapped_pso);
+        XMemFree(aperture, 0);
+        if (!XMemFreePhysicalPages(pages, pfns)) return false;
+        std::printf("[PASS] mapped root SRV reads changed vertex bytes across 64 KiB, 256/256 pixels\n");
     }
     std::printf("[PASS] PKT-20: DI_PT_RECTLIST (0x11) gs_6_6 expander verified (3 corner perms, flat v0=191, SV_VertexID RootSRV 256/256 px, topo_approx=0)\n");
 

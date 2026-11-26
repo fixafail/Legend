@@ -25,6 +25,7 @@ Copy-Item -LiteralPath $saveCopy -Destination $env:XSX_SAVE_ROOT -Recurse -Error
 $env:XSX_USE_PREPARED_PIXELS='1'
 $env:XSX_LINEAR_PLACED_BUFFERS='1'
 $env:XSX_SHARED_BUFFER_MIN_BYTES='104857600'
+if (-not $env:XSX_MAPPED_ROOT_SRV) { $env:XSX_MAPPED_ROOT_SRV='1' }
 $env:XSX_CAPTURE_PRODUCER_UAVS='1'
 $env:XSX_CAPTURE_PLACED_UAV_ORIGINS='1'
 $env:XSX_APPLY_PLACED_UAVS=if($ApplyPlacedViews){'1'}else{'0'}

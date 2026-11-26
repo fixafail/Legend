@@ -13,6 +13,8 @@
 #ifdef XSX_ENABLE_TRACE_OP
 #include "shims/d3d12_xs/d3d12_draw_probe.h"
 #endif
+#include "shims/xmem/xmem_types.h"
+extern "C" BOOL WINAPI XMemQueryMappedRun(std::uintptr_t address, xsx::mem::XMemMappedRun* run);
 #include "shims/d3d12_xs/d3d12_untile_compute.h"
 #include "shims/d3d12_xs/uma_texture_cache.h"
 #include "shims/d3d12_xs/d3d12_pso_library.h"
@@ -3543,6 +3545,17 @@ struct XboxCommandList {
                          << " native=0x" << srv.native << std::dec << " path=" << (srv.staged_bytes ? "upload" : "direct_va")
                          << " staged_bytes=" << srv.staged_bytes;
                     if (srv.staged_bytes) {
+                        xsx::mem::XMemMappedRun run{};
+                        if (XMemQueryMappedRun(srv.guest, &run)) {
+                            info << std::hex << " mapped_begin=0x" << run.guest_begin << " mapped_end=0x" << run.guest_end
+                                 << " linear_begin=0x" << run.linear_begin << " linear_end=0x" << run.linear_end
+                                 << std::dec << " section=" << run.section << " section_offset=" << run.section_offset;
+                        } else {
+                            MEMORY_BASIC_INFORMATION region{};
+                            if (VirtualQuery(reinterpret_cast<const void*>(srv.guest), &region, sizeof(region)))
+                                info << " host_region=" << region.BaseAddress << " host_bytes=" << region.RegionSize
+                                     << " host_type=" << region.Type;
+                        }
                         const auto words = (std::min)(srv.staged_header.size(), size_t(srv.staged_bytes / sizeof(UINT)));
                         info << " staged_header_dwords=" << words << std::hex;
                         for (size_t i = 0; i < words; ++i) info << (i ? "," : " ") << srv.staged_header[i];
@@ -4155,6 +4168,7 @@ struct XboxCommandList {
         if (TraceOp(s, "Close")) return S_OK;
         std::lock_guard<std::mutex> lock(s->state_mutex);
         if (!s->is_open) return S_OK;
+        if (s->input_upload) s->input_upload->FinishRootRecording();
 #ifdef XSX_ENABLE_TRACE_OP
         s->FlushWorldPassCapture(true);
         s->world_pass_rtv = nullptr;
@@ -5645,7 +5659,8 @@ struct XboxCommandList {
     static D3D12_GPU_VIRTUAL_ADDRESS TranslateOrStageBufferVa(XboxCommandList* s,
                                                               D3D12_GPU_VIRTUAL_ADDRESS va,
                                                               UINT size, bool explicit_size = true, UINT* staged_bytes = nullptr,
-                                                              const std::uint8_t** staged_data = nullptr) noexcept {
+                                                              const std::uint8_t** staged_data = nullptr,
+                                                              bool graphics_root_srv = false) noexcept {
         GraphicsCpuTimer timer(TimedPath::Stage);
         if (staged_bytes) *staged_bytes = 0;
         if (staged_data) *staged_data = nullptr;
@@ -5660,6 +5675,19 @@ struct XboxCommandList {
             if (translated) return translated;
         }
         if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
+        static const bool compare_root_spans = [] {
+            wchar_t flag[4]{};
+            return GetEnvironmentVariableW(L"XSX_MAPPED_ROOT_SRV", flag, 4) == 1 && flag[0] == L'1';
+        }();
+        if (graphics_root_srv && compare_root_spans && !in_guest_ring) {
+            xsx::mem::XMemMappedRun run{};
+            if (XMemQueryMappedRun(va, &run)) {
+                const auto result = s->input_upload->CopyMappedRoot(s->owner->native, va, run.guest_begin, run.guest_end, staged_data);
+                if (result && staged_bytes) *staged_bytes = static_cast<UINT>((std::min<UINT64>)(UINT_MAX, run.guest_end - va));
+                if (!result) XSX_LOG_ERROR("D3D12", "Failed to snapshot a mapped graphics root SRV");
+                return result;
+            }
+        }
         const auto gpu_va = s->input_upload->Copy(s->owner->native, va, size, nullptr, staged_data);
         if (gpu_va) {
             if (staged_bytes) *staged_bytes = size;
@@ -6076,7 +6104,7 @@ struct XboxCommandList {
         const std::uint8_t* staged_data{};
         const bool probe = NativeRootCapture::MeshSrvProbeEnabled();
         const auto tr = TranslateOrStageBufferVa(s, va & ~0x3ULL, 4096u, false,
-            probe ? &staged_bytes : nullptr, probe ? &staged_data : nullptr);
+            probe ? &staged_bytes : nullptr, probe ? &staged_data : nullptr, true);
         if (s->has_graphics_rs && tr != 0ULL && (!s->graphics_rs_is_fallback || idx == 1u)) {
             s->native->SetGraphicsRootShaderResourceView(idx, tr);
             if (s->native_root_capture) {

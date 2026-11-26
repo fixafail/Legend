@@ -67,6 +67,15 @@ struct XMemWorkingSetStatistics {
 };
 static_assert(sizeof(XMemWorkingSetStatistics) == 120, "XMemWorkingSetStatistics must be 120 bytes");
 
+// Snapshot of the mapped guest run and the subrange backed by consecutive
+// bytes of one host section. Neither range is an asset length or a lease.
+struct XMemMappedRun {
+    std::uintptr_t guest_begin, guest_end;
+    std::uintptr_t linear_begin, linear_end;
+    std::size_t section;
+    std::uint64_t section_offset; // file offset corresponding to linear_begin
+};
+
 constexpr std::size_t kPageSize64K = 65536;
 constexpr std::size_t kPageSize4M = 4u * 1024u * 1024u;
 constexpr std::uint64_t kTitleMemoryBudgetBytes = 14495514624ULL; // 13.5 GiB (Series X retail)

@@ -43,6 +43,7 @@ public:
                                  std::uintptr_t num_pages,
                                  const std::uintptr_t* page_array);
     bool GetMappedPhysicalPages(std::uintptr_t base, std::size_t count, std::uintptr_t* pfns) const;
+    bool QueryMappedRun(std::uintptr_t address, XMemMappedRun* run) const noexcept;
     HRESULT AcquireGpuBacking(std::uintptr_t guest, std::size_t bytes, void** lease,
                               void** stable_address, std::size_t* mapped_bytes) noexcept;
     void ReleaseGpuBacking(void* lease) noexcept;

@@ -284,6 +284,10 @@ BOOL WINAPI XMemGpuBackingsCurrent() {
     return xsx::mem::UnifiedMemoryManager::Instance().GpuBackingsCurrent() ? TRUE : FALSE;
 }
 
+BOOL WINAPI XMemQueryMappedRun(std::uintptr_t address, xsx::mem::XMemMappedRun* run) {
+    return xsx::mem::UnifiedMemoryManager::Instance().QueryMappedRun(address, run);
+}
+
 BOOL WINAPI XMemWritePhysicalPages(const std::uintptr_t* page_array,
                                    std::uint16_t page_offset,
                                    const void* src_data,

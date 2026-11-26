@@ -100,6 +100,11 @@ public:
         bool constant = false;
         auto operator<=>(const AddressRange&) const = default;
     };
+    // Snapshot a mapped root SRV at bind time, like Copy. Repeated and interior
+    // bindings share the native upload only if the CPU bytes still match.
+    D3D12_GPU_VIRTUAL_ADDRESS CopyMappedRoot(ID3D12Device* device, UINT64 guest, UINT64 begin, UINT64 end,
+                                            const std::uint8_t** mapped_out) noexcept;
+    void FinishRootRecording() noexcept;
     using ConstantBytes = std::shared_ptr<const std::vector<std::uint8_t>>;
     using Constants = std::map<AddressRange, ConstantBytes>;
     static ConstantBytes ReadConstant(AddressRange range);
@@ -122,6 +127,12 @@ private:
     std::shared_ptr<InputUploadPool> pool_;
     std::vector<InputUploadPool::Page> pages_;
     std::map<AddressRange, AddressView> address_views_;
+    struct RootSnapshot {
+        std::vector<std::uint8_t> bytes;
+        AddressUpload upload{};
+    };
+    std::map<AddressRange, RootSnapshot> root_snapshots_;
+    std::vector<std::uint8_t> root_scratch_;
     std::uint64_t copied_bytes_{};
     size_t copied_count_{};
 };

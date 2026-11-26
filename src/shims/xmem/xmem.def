@@ -21,3 +21,4 @@ EXPORTS
     XMemAcquireGpuBacking @19
     XMemReleaseGpuBacking @20
     XMemGpuBackingsCurrent @21
+    XMemQueryMappedRun @22
