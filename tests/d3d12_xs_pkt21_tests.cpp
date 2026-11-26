@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 extern "C" {
@@ -2567,6 +2568,80 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
         std::printf("[PASS] L7: Texture2DArray (slice 0 missing, slice 1 valid) verified across SRV, copy-source, and partial writes byte-for-byte\n");
 
         std::memset(static_cast<std::uint8_t*>(placed_heap_mem) + 20200u * 32u, 0, 20u * 32u);
+        // Run against two isolated copies of the DLL and its real xsx.ini.
+        // Distinct slice/mip colors catch both stale slice stride and excess LOD bias.
+        wchar_t expected_limit[16]{};
+        if (GetEnvironmentVariableW(L"XSX_TEST_TEXTURE_LIMIT", expected_limit, 16)) {
+            const bool capped = std::wstring_view(expected_limit) == L"2048";
+            if (!capped && std::wstring_view(expected_limit) != L"0") return false;
+            constexpr unsigned width = 4096, height = 256, levels = 3, slices = 2;
+            xsx::d3d::Gfx10SurfaceLayout layout{};
+            constexpr auto swizzle = xsx::d3d::kGfx10Sw64KB_S_X;
+            if (!xsx::d3d::ComputeGfx10SurfaceLayout(width, height, slices, levels, false,
+                DXGI_FORMAT_BC7_UNORM, swizzle, layout)) return false;
+            constexpr size_t page_size = 65536;
+            std::uintptr_t page_count = (layout.total_byte_size + page_size - 1) / page_size;
+            std::vector<std::uintptr_t> physical(page_count);
+            if (!XMemAllocatePhysicalPages(0, &page_count, physical.data())) return false;
+            void* source = XMemMapPhysicalPages(nullptr, page_count, physical.data());
+            if (!source) return false;
+            const auto addr = reinterpret_cast<UINT64>(source);
+            for (unsigned s = 0; s < slices; ++s) {
+                auto* destination = static_cast<BYTE*>(source) + s * layout.slice_byte_size;
+                for (unsigned m = 0; m < levels; ++m) {
+                    const auto& level = layout.mips[m];
+                    std::array<BYTE, 16> block{};
+                    EncodeSolidBc7Mode6Block(BYTE(32 + 96 * s), BYTE(32 + 64 * m), 192, 255, block.data());
+                    std::vector<std::array<BYTE, 16>> blocks(size_t(level.elem_width) * level.elem_height, block);
+                    xsx::d3d::SwizzleLinearToGfx10Cpu(layout, m, s, 0, blocks.data(), level.elem_width * 16,
+                                                       destination, layout.slice_byte_size);
+                }
+            }
+            for (unsigned base : {0u, 1u, 2u}) {
+                constexpr UINT slot = 20218;
+                UINT words[8]{};
+                EncodeGfx10TSharp2D(addr, width, height, slices, base, levels - base, DXGI_FORMAT_BC7_UNORM,
+                                    swizzle, false, words, 0, levels);
+                auto* target = static_cast<BYTE*>(placed_heap_mem) + slot * 32;
+                std::memcpy(target, words, sizeof(words));
+                std::array<BYTE, 4> px{};
+                const auto mip = (std::max)(base, capped ? 1u : 0u);
+                if (!sample_slot_uv(slot, 0.5f, 0.5f, px.data(), arr_pso) || std::abs(int(px[0]) - 128) > 2 ||
+                    std::abs(int(px[1]) - int(32 + mip * 64)) > 2 || std::abs(int(px[2]) - 192) > 2) {
+                    std::fprintf(stderr, "[FAIL] material mip limit=%ls base=%u rgba=%u,%u,%u,%u\n",
+                                 expected_limit, base, px[0], px[1], px[2], px[3]);
+                    return false;
+                }
+                std::memset(target, 0, sizeof(words));
+            }
+            // Mip 0 of slice 1 survives while all of that slice's coarse
+            // levels disappear. Slice 0 still has its entire chain.
+            for (unsigned m = 1; m < levels; ++m) {
+                const auto& mip = layout.mips[m];
+                const auto& fine = layout.mips[0];
+                if (mip.macro_block_offset % page_size || mip.mip_byte_size % page_size ||
+                    (mip.macro_block_offset < fine.macro_block_offset + fine.mip_byte_size &&
+                     fine.macro_block_offset < mip.macro_block_offset + mip.mip_byte_size))
+                    return false;
+                auto* region = static_cast<BYTE*>(source) + layout.slice_byte_size + mip.macro_block_offset;
+                if (XMemMapPhysicalPages(region, mip.mip_byte_size / page_size, nullptr) != region) return false;
+            }
+            UINT full_view[8]{};
+            EncodeGfx10TSharp2D(addr, width, height, slices, 0, levels, DXGI_FORMAT_BC7_UNORM, swizzle, false, full_view, 0, levels);
+            auto* image_slot = static_cast<BYTE*>(placed_heap_mem) + 20218 * 32;
+            std::memcpy(image_slot, full_view, sizeof(full_view));
+            std::array<BYTE, 4> sparse_px{};
+            if (!sample_slot_uv(20218, 0.5f, 0.5f, sparse_px.data(), arr_pso) ||
+                std::abs(int(sparse_px[0]) - 128) > 2 || std::abs(int(sparse_px[1]) - 32) > 2) {
+                std::fprintf(stderr, "[FAIL] sparse material lost its only resident mip, rgba=%u,%u,%u,%u\n",
+                    sparse_px[0], sparse_px[1], sparse_px[2], sparse_px[3]);
+                return false;
+            }
+            std::memset(image_slot, 0, sizeof(full_view));
+            std::printf("[PASS] BC7 material mip limit=%ls source=0x%llx sampled slice 1, all three views, sparse fallback\n", expected_limit, addr);
+            XMemFree(source, 0);
+            if (!XMemFreePhysicalPages(page_count, physical.data())) return false;
+        }
         Vtbl<ULONG(WINAPI*)(void*)>(arr_pso, 0x10)(arr_pso);
         Vtbl<ULONG(WINAPI*)(void*)>(l7_tex, 0x10)(l7_tex);
         Vtbl<ULONG(WINAPI*)(void*)>(l6_tex, 0x10)(l6_tex);

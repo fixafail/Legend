@@ -121,6 +121,7 @@ public:
 
 private:
     const bool typed_color_casts_;
+    const std::uint32_t max_texture_dimension_;
     std::mutex linear_binding_mutex_;
     std::map<UINT64, LinearTextureRead> linear_bindings_;
     std::atomic<bool> has_linear_bindings_{};
@@ -152,7 +153,12 @@ private:
     struct UmaTextureEntry {
         UmaTextureKey key{};
         Gfx10SurfaceLayout layout{};
+        UINT first_stored_mip = 0; // guest mip represented by native mip 0
         ID3D12Resource* native_tex = nullptr;
+        Microsoft::WRL::ComPtr<ID3D12Resource> sparse_full_texture;
+        ID3D12Resource* SampledTexture() const noexcept {
+            return sparse_full_texture ? sparse_full_texture.Get() : native_tex;
+        }
         bool needs_activation = false;
         std::uint16_t valid_mip_mask = 0u;
         std::uint8_t first_valid_mip = 0u;
@@ -183,6 +189,7 @@ private:
                              UmaTextureEntry& entry,
                              bool* out_residency_changed,
                              std::uint64_t submission_epoch = 0) noexcept;
+    bool ExpandSparseTextureLocked(ID3D12Device* device, UmaTextureEntry& entry) noexcept;
 
     void WriteClampedSrvLocked(ID3D12Device* native_dev,
                                const UmaTextureEntry& entry,
@@ -191,7 +198,7 @@ private:
 
     void EvictOverBudgetLocked() noexcept;
     Microsoft::WRL::ComPtr<ID3D12Resource> PlaceSmallTextureLocked(ID3D12Device* device,
-        D3D12_RESOURCE_DESC desc, const Gfx10SurfaceLayout& layout, UINT64& allocation_size) noexcept;
+        D3D12_RESOURCE_DESC desc, const Gfx10SurfaceLayout& layout, UINT first_mip, UINT64& allocation_size) noexcept;
     void TouchUnboundLocked(UmaTextureEntry& entry);
     void RememberBindingLocked(UmaTextureEntry& entry, const BoundSlot& slot);
 

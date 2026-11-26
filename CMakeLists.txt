@@ -9,6 +9,10 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
+if(NOT EXISTS "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/xsx.ini")
+    configure_file(xsx.ini "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/xsx.ini" COPYONLY)
+endif()
+
 if(MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/EHsc;/utf-8>")
     add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00 _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
@@ -178,6 +182,7 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/draw_input_capture.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
     src/shims/d3d12_xs/uma_texture_cache.cpp
+    src/shims/d3d12_xs/texture_upload_config.cpp
     src/shims/d3d12_xs/linear_texture_input.cpp
     src/shims/d3d12_xs/d3d12_gpu_backing.cpp
     src/shims/d3d12_xs/d3d12_xs_wrappers.cpp
