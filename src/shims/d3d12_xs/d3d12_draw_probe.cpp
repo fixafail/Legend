@@ -765,6 +765,38 @@ void TrackDrawProbes(ID3D12Fence* fence, UINT64 target, DrawProbes probes) {
     has_pending.store(true, std::memory_order_release);
 }
 
+void FlushDrawProbes(DWORD timeout_ms) {
+    if (!has_pending.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(probe_mutex);
+    const auto deadline = GetTickCount64() + timeout_ms;
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    for (const auto& entry : pending) {
+        auto completed = entry.fence->GetCompletedValue();
+        if (completed < entry.target && event && SUCCEEDED(entry.fence->SetEventOnCompletion(entry.target, event))) {
+            const auto now = GetTickCount64();
+            if (now < deadline) WaitForSingleObject(event, static_cast<DWORD>(deadline - now));
+            completed = entry.fence->GetCompletedValue();
+        }
+        const bool retired = completed >= entry.target && completed != UINT64_MAX;
+        for (const auto& probe : entry.probes) {
+            if (probe->submissions != 1) continue;
+            if (retired) {
+                Report(*probe);
+                continue;
+            }
+            std::ostringstream out;
+            out << "Probe unretired at controlled stop " << probe->ps << " list=" << probe->list
+                << " fence_completed=" << completed << " target=" << entry.target << " waited_ms=" << timeout_ms;
+            XSX_LOG_WARN("d3d12_xs.dll", out.str());
+            if (probe->indirect && probe->indirect->mapped) ReportIndirect(*probe);
+            ReportConstantSamples(*probe, "unretired");
+        }
+    }
+    if (event) CloseHandle(event);
+    pending.clear();
+    has_pending.store(false, std::memory_order_release);
+}
+
 void PollDrawProbes() {
     if (!has_pending.load(std::memory_order_acquire)) return;
     // A replay can overwrite this recording's readback. Register each use

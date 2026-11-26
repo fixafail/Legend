@@ -7939,6 +7939,7 @@ struct XboxCommandQueue {
             if (alias_failed) {
                 XSX_LOG_WARN("GPU_QUEUE",
                              "Controlled checkpoint: mixed compute-buffer views changed or could not be synchronized");
+                FlushDrawProbes(3000);
                 if (failed_submit_plan || (checkpoint_program.empty() && !ProveAliasCheckpointOnGpu())) {
                     OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
                     return;
@@ -7977,6 +7978,7 @@ struct XboxCommandQueue {
                         return !ambiguous && match.resource == view.resource && !match.offset ? guest : 0;
                     });
                 }
+                FlushDrawProbes(3000);
                 XSX_LOG_INFO("GPU_QUEUE", "Controlled checkpoint before native submission of " + checkpoint_program);
                 OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
                 return;

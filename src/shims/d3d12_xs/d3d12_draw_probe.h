@@ -103,6 +103,9 @@ void TrackDrawProbes(ID3D12Fence* fence, UINT64 target, DrawProbes probes);
 // Logs the CPU-visible guest bytes of a probe's indirect records without a GPU readback.
 void ReportGuestIndirectArguments(const DrawProbe& probe);
 void PollDrawProbes();
+// Before a controlled stop: wait up to timeout_ms for pending probe fences, report retired probes and
+// label the rest as unretired (their readbacks may hold copies recorded before a stalled command).
+void FlushDrawProbes(DWORD timeout_ms);
 bool WorldDrawImagePending() noexcept;
 
 } // namespace xsx::d3d
