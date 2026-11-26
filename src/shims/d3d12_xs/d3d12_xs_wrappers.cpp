@@ -10124,7 +10124,9 @@ void SchedulePipelineWarmup(XboxDevice* device, XboxPipelineState* pso) noexcept
 }
 
 void RecordUsedPipeline(XboxDevice* device, XboxPipelineState* pso) noexcept {
-    const auto& trace_program = QueueTraceProgram();
+    // A fence observation can cover a draw without asking the controlled launcher to stop there.
+    static const auto observer = ReadProgramFilter("XSX_OBSERVE_QUEUE_PROGRAM");
+    const auto& trace_program = observer.empty() ? QueueTraceProgram() : observer;
     ULONGLONG inactive = 0;
     if (pso && !trace_program.empty() && !g_queue_trace_until.load(std::memory_order_relaxed) &&
         (trace_program == "*" || MatchesProgram(pso->classification, trace_program)) &&
