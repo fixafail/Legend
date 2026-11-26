@@ -67,10 +67,15 @@ public:
     bool SameLiveBytes(ID3D12Resource* res_a, std::uint64_t first_a,
                        ID3D12Resource* res_b, std::uint64_t first_b,
                        std::uint64_t bytes) noexcept;
+    // Copy the current guest bytes into a live staged range at submission. The GPU reads guest constant
+    // memory when a command executes, so a copy taken while recording can precede the guest's writes.
+    // The range keeps its resource and offset; `changed` reports whether its bytes differed.
+    bool RefreshLiveBytes(ID3D12Resource* resource, std::uint64_t first, std::uint64_t guest_va,
+                          std::uint64_t bytes, bool& changed) noexcept;
 private:
     struct LivePageInfo {
         D3D12_GPU_VIRTUAL_ADDRESS gpu_va = 0;
-        const std::uint8_t* mapped = nullptr;
+        std::uint8_t* mapped = nullptr;
         std::uint64_t capacity = 0;
     };
     static bool Take(std::vector<Page>& pages, std::uint64_t& bytes, std::uint64_t size, Page& out) noexcept;

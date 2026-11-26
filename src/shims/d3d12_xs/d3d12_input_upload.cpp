@@ -52,6 +52,30 @@ Microsoft::WRL::ComPtr<ID3D12Resource> InputUploadPool::FindLiveResource(
     return candidate;
 }
 
+bool InputUploadPool::RefreshLiveBytes(ID3D12Resource* resource, std::uint64_t first, std::uint64_t guest_va,
+                                       std::uint64_t bytes, bool& changed) noexcept {
+    changed = false;
+    constexpr std::uint64_t max_bytes = 65536;
+    if (!resource || !guest_va || !bytes || bytes > max_bytes) return false;
+    // Guest submission threads can run on small stacks.
+    thread_local std::vector<std::uint8_t> scratch;
+    scratch.resize(static_cast<size_t>(bytes));
+    auto* current = scratch.data();
+    SIZE_T read = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(guest_va), current,
+                           static_cast<SIZE_T>(bytes), &read) || read != bytes) return false;
+    std::lock_guard lock(mutex_);
+    const auto it = live_pages_.find(resource);
+    if (it == live_pages_.end() || !it->second.mapped) return false;
+    const auto& page = it->second;
+    if (first > page.capacity || bytes > page.capacity - first) return false;
+    auto* target = page.mapped + first;
+    if (std::memcmp(target, current, static_cast<size_t>(bytes)) == 0) return true;
+    std::memcpy(target, current, static_cast<size_t>(bytes));
+    changed = true;
+    return true;
+}
+
 bool InputUploadPool::SameLiveBytes(ID3D12Resource* res_a, std::uint64_t first_a,
                                     ID3D12Resource* res_b, std::uint64_t first_b,
                                     std::uint64_t bytes) noexcept {

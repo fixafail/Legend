@@ -1819,6 +1819,8 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
 
         std::uint32_t got_ring_word = 0u;
         constexpr std::uint32_t kExpectedRingWord = 0x778899AAu;
+        // The GPU reads ring constants at execution; the write after recording must be visible.
+        constexpr std::uint32_t kSubmittedRingWord = 0xDEAD0BADu;
         if (ring_alias_ok) {
             // Seed GPU ring_buf: byte 28 = 0 (so GPU buffer differs from CPU ring), byte 512 = Dispatch(1,1,1), byte 1024 = 0
             std::uint8_t* up_ptr = nullptr;
@@ -1899,7 +1901,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             // Mutate CPU ring constant after recording, populate colliding preimage at slot 500,016,
             // and submit BOTH an unbounded table below 500,016 AND an explicit table at 500,016
             // before submitting worker_cl (exact step3h CS_Prop_BatchCull + folded collision repro).
-            cpu_ring_words[7] = 0xDEAD0BADu;
+            cpu_ring_words[7] = kSubmittedRingWord;
             const UINT64 colliding_preimage = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap / 2u + 16u) * guest_descriptor_stride;
             std::memcpy(reinterpret_cast<void*>(colliding_preimage), t_c, sizeof(t_c));
             std::memcpy(reinterpret_cast<void*>(colliding_preimage + guest_descriptor_stride), t_b, sizeof(t_b));
@@ -1934,7 +1936,8 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             WaitQueueIdle(q, dev);
 
             // Submit worker lists together: worker_cl_2 leaves its offset=256 upload in slot 500,016 while
-            // worker_cl recorded offset=0; both hold 0x778899AA and must pass SameLiveBytes + GPU execution!
+            // worker_cl recorded offset=0. Both recorded 0x778899AA; submission refreshes both copies to
+            // 0xDEAD0BAD, so they pass SameLiveBytes and the GPU reads the submitted value.
             void* wlists[2] = {worker_cl, worker_cl_2};
             Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 2u, wlists);
             WaitQueueIdle(q, dev);
@@ -1948,8 +1951,8 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             }
 
             // Counter-probe: when XSX_COMPUTE_BUFFER_ALIASES is active with XSX_STOP_BEFORE_TRACED_SUBMIT=1,
-            // two lists staging genuinely DIFFERENT bytes into the same slot in one submit batch MUST fail
-            // SameLiveBytes and abort submission before executing on GPU.
+            // two lists that recorded DIFFERENT bytes for the same guest constant are refreshed to the bytes
+            // present at submission. Both copies then agree, and the GPU reads the submitted value.
             char alias_env[16]{};
             char stop_env[16]{};
             if (GetEnvironmentVariableA("XSX_COMPUTE_BUFFER_ALIASES", alias_env, sizeof(alias_env)) > 0 &&
@@ -1991,8 +1994,8 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                     probe_after = rb_words[0];
                     Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
                 }
-                if (probe_after != 0xCAFE0000u) {
-                    std::fprintf(stderr, "[FAIL] Counter-probe failed: differing staged ring bytes were NOT rejected (got=0x%08x)\n",
+                if (probe_after != 0x33334444u) {
+                    std::fprintf(stderr, "[FAIL] Counter-probe failed: submitted ring bytes not executed (got=0x%08x)\n",
                                  probe_after);
                     ring_alias_ok = false;
                 }
@@ -2704,10 +2707,10 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
         if (ind_up) Vtbl<ULONG(WINAPI*)(void*)>(ind_up, 0x10)(ind_up);
         if (ring_buf) Vtbl<ULONG(WINAPI*)(void*)>(ring_buf, 0x10)(ring_buf);
 
-        if (!ring_alias_ok || got_ring_word != kExpectedRingWord) {
+        if (!ring_alias_ok || got_ring_word != kSubmittedRingWord) {
             std::fprintf(stderr,
                          "[FAIL] Folded >1M indirect compute / in-ring constant staging failed: ok=%d got=0x%08x expected=0x%08x\n",
-                         ring_alias_ok ? 1 : 0, got_ring_word, kExpectedRingWord);
+                         ring_alias_ok ? 1 : 0, got_ring_word, kSubmittedRingWord);
             Vtbl<ULONG(WINAPI*)(void*)>(folded_heap, 0x10)(folded_heap);
             UnmapViewOfFile(mapped);
             return false;

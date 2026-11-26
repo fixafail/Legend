@@ -7736,6 +7736,22 @@ struct XboxCommandQueue {
                                 &cur_tok, sizeof(cur_tok), &copied) || copied != sizeof(cur_tok)) continue;
                         if (cur_tok.kind != sc.expected_token.kind || cur_tok.value != sc.expected_token.value ||
                             cur_tok.size != sc.expected_token.size) continue;
+                        // The guest GPU reads this constant when the command executes. Guests fill ring
+                        // constants after binding them, so refresh the recorded copy with the bytes present
+                        // at submission. Resource and offset stay unchanged for recorded alias plans.
+                        bool ring_changed = false;
+                        if (s->owner->input_pool->RefreshLiveBytes(sc.backing.Get(), sc.byte_offset, sc.expected_token.value,
+                                (std::min)(65536u, sc.expected_token.size), ring_changed) && ring_changed) {
+                            static std::atomic<UINT64> refreshed{};
+                            const auto n = refreshed.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if (n <= 16 || std::has_single_bit(n)) {
+                                char msg[160]{};
+                                std::snprintf(msg, sizeof(msg), "Ring constant refreshed at submission guest=0x%llx bytes=%u count=%llu",
+                                              static_cast<unsigned long long>(sc.expected_token.value),
+                                              (std::min)(65536u, sc.expected_token.size), static_cast<unsigned long long>(n));
+                                XSX_LOG_INFO("D3D12", msg);
+                            }
+                        }
                         std::lock_guard hlock(sc.heap->sync_mutex);
                         const D3D12_CPU_DESCRIPTOR_HANDLE dest{
                             sc.heap->native->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(sc.native_slot) * cbv_stride};
