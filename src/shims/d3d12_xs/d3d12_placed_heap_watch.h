@@ -4,6 +4,7 @@
 
 #include <d3d12.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -11,6 +12,50 @@ namespace xsx::d3d {
 
 struct GuestView;
 struct TextureDescriptorUses;
+
+inline std::uint32_t FoldPlacedDescriptorSlot(std::uint64_t logical_slot,
+                                              std::uint64_t native_count) noexcept {
+    if (native_count == 0ULL) return 0u;
+    if (logical_slot < native_count) return static_cast<std::uint32_t>(logical_slot);
+    // Preserve the lower half [0, keep) strictly 1:1 for persistent bindless descriptors;
+    // fold transient upper ring slots [native_count, ...) into [keep, native_count).
+    const std::uint64_t keep = native_count / 2ULL;
+    const std::uint64_t window = native_count - keep;
+    if (window == 0ULL) return 0u;
+    return static_cast<std::uint32_t>(keep + ((logical_slot - keep) % window));
+}
+
+template <typename Fn>
+inline void ForEachFoldedNativeRange(std::uint64_t logical_begin,
+                                     std::uint64_t logical_end,
+                                     std::uint64_t native_count,
+                                     Fn&& fn) {
+    if (native_count == 0ULL || logical_begin >= logical_end) return;
+    if (logical_begin < native_count) {
+        const std::uint64_t direct_end = (std::min)(logical_end, native_count);
+        fn(logical_begin, direct_end);
+        logical_begin = direct_end;
+        if (logical_begin >= logical_end) return;
+    }
+    const std::uint64_t keep = native_count / 2ULL;
+    const std::uint64_t window = native_count - keep;
+    if (window == 0ULL) {
+        fn(0ULL, native_count);
+        return;
+    }
+    const std::uint64_t len = logical_end - logical_begin;
+    if (len >= window) {
+        fn(keep, native_count);
+        return;
+    }
+    const std::uint64_t off = (logical_begin - keep) % window;
+    const std::uint64_t first = keep + off;
+    const std::uint64_t first_end = (std::min)(native_count, first + len);
+    fn(first, first_end);
+    if (off + len > window) {
+        fn(keep, keep + (off + len - window));
+    }
+}
 
 struct PlacedHeapWatchStats {
     std::uint64_t registered_heaps = 0;
@@ -72,7 +117,7 @@ struct PlacedMirrorSpan { UINT64 address{}; UINT stride{}, count{}; };
 PlacedMirrorSpan UniquePlacedMirror(const void* owner, UINT64 native_cpu_base, UINT native_count,
                                   UINT physical, UINT requested) noexcept;
 #endif
-void RememberPlacedTableBytes(const void* owner, UINT native_slot, UINT count,
+void RememberPlacedTableBytes(const void* owner, std::uint64_t logical_slot, UINT native_slot, UINT count,
                               const std::uint8_t* bytes) noexcept;
 void SyncPlacedTableRanges(const void* owner, const TextureDescriptorUses& logical_slots, UINT covered_slots,
                            const PlacedMaterializeCallbacks& cb) noexcept;

@@ -365,6 +365,39 @@ struct ComputeAliasPlan {
                 return false;
         return true;
     }
+    std::string DescribeMismatch(XboxDevice* device) const {
+        ComputeAliasPlan current;
+        current.inputs = inputs;
+        current.has_dynamic_readonly_buffer_srv = has_dynamic_readonly_buffer_srv;
+        current.has_dynamic_texture_handle = has_dynamic_texture_handle;
+        for (const auto& b : bindings)
+            current.bindings.push_back(Observe(device, heap, b.table, b.offset, b.slot, b.is_buffer,
+                                               b.expected_writable, b.expected_kind, b.guest_slot_va));
+        current.Classify();
+        std::ostringstream oss;
+        oss << "rec_inv=" << invalid << " cur_inv=" << current.invalid
+            << " rec_inc=" << incomplete << " cur_inc=" << current.incomplete
+            << " rec_grp=" << groups.size() << " cur_grp=" << current.groups.size();
+        for (size_t i = 0; i < bindings.size() && i < current.bindings.size(); ++i) {
+            if (!bindings[i].SameAccess(current.bindings[i])) {
+                const auto& r = bindings[i];
+                const auto& c = current.bindings[i];
+                oss << " diff[" << i << ":t" << r.table << "s" << r.offset << "@slot=" << r.slot
+                    << " va=0x" << std::hex << r.guest_slot_va << std::dec
+                    << " rec{buf=" << r.is_buffer << ",def=" << r.deferred_upload
+                    << ",null=" << r.null_zero_descriptor << ",known=" << r.observation.known
+                    << ",dir=" << r.observation.direct << ",tok=0x" << std::hex << r.observation.token
+                    << ",res=" << r.observation.view.resource << ",meta=0x" << r.metadata << std::dec
+                    << ",first=" << r.observation.view.first << ",ext=" << r.observation.view.extent << "}"
+                    << " cur{buf=" << c.is_buffer << ",def=" << c.deferred_upload
+                    << ",null=" << c.null_zero_descriptor << ",known=" << c.observation.known
+                    << ",dir=" << c.observation.direct << ",tok=0x" << std::hex << c.observation.token
+                    << ",res=" << c.observation.view.resource << ",meta=0x" << c.metadata << std::dec
+                    << ",first=" << c.observation.view.first << ",ext=" << c.observation.view.extent << "}]";
+            }
+        }
+        return oss.str();
+    }
     static void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RESOURCE_STATES from,
                            D3D12_RESOURCE_STATES to) {
         if (from == to)

@@ -1,4 +1,5 @@
 #include "shims/d3d12_xs/d3d12_guest_views.h"
+#include "shims/d3d12_xs/d3d12_placed_heap_watch.h"
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
 
 #include <algorithm>
@@ -43,8 +44,9 @@ GuestViewStore::Address GuestViewStore::Resolve(std::uint64_t handle) const {
     std::lock_guard lock(mutex_);
     for (const auto& h : heaps_) {
         if (h.guest && handle >= h.guest && handle - h.guest < h.guest_size) {
-            const auto slot = ((handle - h.guest) / h.guest_stride) % h.count;
-            return {h.native + slot * h.stride, true, h.owner, static_cast<UINT>(slot), h.shader_visible};
+            const auto raw_slot = (handle - h.guest) / h.guest_stride;
+            const auto slot = FoldPlacedDescriptorSlot(raw_slot, h.count);
+            return {h.native + SIZE_T(slot) * h.stride, true, h.owner, slot, h.shader_visible};
         }
         if (handle >= h.native && handle - h.native < std::uint64_t(h.count) * h.stride)
             return {static_cast<SIZE_T>(handle), false, h.owner, static_cast<UINT>((handle - h.native) / h.stride), h.shader_visible};

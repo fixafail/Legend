@@ -1614,7 +1614,8 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     std::memcpy(samp_mem + 3u * kXboxSampStride, s_lin, sizeof(s_lin));
 
     // A pagefile mapping cannot report WriteWatch pages. Its logical tail projects
-    // into the native heap; sample a late update there, including its reverse change.
+    // into the upper half of the native heap without disturbing persistent lower
+    // bindless slots or clobbering recorded in-ring staged constants / alias plans.
     constexpr UINT native_cap = 1000000;
     constexpr UINT tail = native_cap + 3;
     auto mapped_desc = cbv_hd;
@@ -1627,21 +1628,234 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     if (!mapped) return false;
     mapped_desc.placed_va = reinterpret_cast<UINT64>(mapped);
     mapped_desc.placed_bytes = mapped_bytes;
+    char prev_max_cbv[32]{};
+    const bool had_max_cbv = GetEnvironmentVariableA("XSX_MAX_CBV_HEAP_DESCRIPTORS", prev_max_cbv, sizeof(prev_max_cbv)) > 0;
+    if (!had_max_cbv) SetEnvironmentVariableA("XSX_MAX_CBV_HEAP_DESCRIPTORS", "1000000");
     void* folded_heap = nullptr;
     const auto heap_hr = Vtbl<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
         dev, &mapped_desc.base, xsx::d3d::kIidID3D12DescriptorHeap, &folded_heap);
-    if (FAILED(heap_hr)) { UnmapViewOfFile(mapped); return false; }
+    if (!had_max_cbv) SetEnvironmentVariableA("XSX_MAX_CBV_HEAP_DESCRIPTORS", nullptr);
+    if (FAILED(heap_hr) || !folded_heap) { UnmapViewOfFile(mapped); return false; }
+
+    // Populate persistent lower slots [3..8] (which previously aliased with tail = 1,000,003 under % 1,000,000)
+    auto* low_bytes = mapped + SIZE_T(3) * cbv_incr;
+    std::memcpy(low_bytes, t_a, sizeof(t_a));
+    std::memcpy(low_bytes + 2 * cbv_incr, v_sb, sizeof(v_sb));
+    std::memcpy(low_bytes + 5 * cbv_incr, t_c, sizeof(t_c)); // Blue in persistent lower slot 8
+
     auto* tail_bytes = mapped + SIZE_T(tail) * cbv_incr;
     std::memcpy(tail_bytes, t_a, sizeof(t_a));
     std::memcpy(tail_bytes + 2 * cbv_incr, v_sb, sizeof(v_sb));
-    std::memcpy(tail_bytes + 5 * cbv_incr, t_b, sizeof(t_b));
+    std::memcpy(tail_bytes + 5 * cbv_incr, t_b, sizeof(t_b)); // Green in folded slot 1,000,008
+    const DrawTable low_table{folded_heap, reinterpret_cast<UINT64>(low_bytes)};
     const DrawTable folded_table{folded_heap, reinterpret_cast<UINT64>(tail_bytes)};
-    std::uint32_t folded_blue = 0, folded_green = 0;
+    std::uint32_t low_preserved = 0, folded_initial_green = 0, folded_blue = 0, folded_green = 0;
     diag->ResetPlacedHeapWatchTelemetry();
-    const bool folded_ok = run_draw_and_read(3, 5, folded_blue,
-        [&] { std::memcpy(tail_bytes + 5 * cbv_incr, t_c, sizeof(t_c)); }, nullptr, &folded_table)
+    bool folded_ok = run_draw_and_read(3, 5, folded_initial_green, {}, nullptr, &folded_table)
+        && run_draw_and_read(3, 5, low_preserved, {}, nullptr, &low_table)
+        && run_draw_and_read(3, 5, folded_blue,
+            [&] { std::memcpy(tail_bytes + 5 * cbv_incr, t_c, sizeof(t_c)); }, nullptr, &folded_table)
         && run_draw_and_read(3, 5, folded_green,
-        [&] { std::memcpy(tail_bytes + 5 * cbv_incr, t_b, sizeof(t_b)); }, nullptr, &folded_table);
+            [&] { std::memcpy(tail_bytes + 5 * cbv_incr, t_b, sizeof(t_b)); }, nullptr, &folded_table);
+    if (!folded_ok || folded_initial_green != px1 || low_preserved != px2 ||
+        folded_blue != px2 || folded_green != px1) {
+        std::fprintf(stderr,
+                     "[FAIL] Folded heap prefix/tail isolation: init_green=%08x low_blue=%08x blue=%08x green=%08x\n",
+                     folded_initial_green, low_preserved, folded_blue, folded_green);
+        Vtbl<ULONG(WINAPI*)(void*)>(folded_heap, 0x10)(folded_heap);
+        UnmapViewOfFile(mapped);
+        return false;
+    }
+
+    // Verify in-ring staged constant + ExecuteIndirect ComputeAliasPlan::Current() at slot >= 1,000,000
+    // across an intervening full-heap sync (reproducing step3g CS_BatchCullBatchCSMeshlets submit).
+    {
+        constexpr UINT64 kRingOffsetBytes = 0x1E00000ULL; // 983,040 * 32B (64-KiB aligned inside mapped)
+        const UINT64 ring_buf_va = reinterpret_cast<UINT64>(mapped) + kRingOffsetBytes;
+        D3D12_RESOURCE_DESC1 ring_d1{};
+        ring_d1.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        ring_d1.Width = 65536ULL;
+        ring_d1.Height = 1u;
+        ring_d1.DepthOrArraySize = 1u;
+        ring_d1.MipLevels = 1u;
+        ring_d1.SampleDesc = {1u, 0u};
+        ring_d1.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ring_d1.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        void* ring_buf = nullptr;
+        bool ring_alias_ok = SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT64, const D3D12_RESOURCE_DESC1*, UINT,
+                                                             const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0x428)(
+            dev, ring_buf_va, &ring_d1, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &ring_buf)) && ring_buf;
+
+        D3D12_RESOURCE_DESC up_rd = rb_rd;
+        up_rd.Width = 1024u;
+        void* ind_up = nullptr;
+        if (ring_alias_ok) {
+            ring_alias_ok = SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                            const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                                            const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+                dev, &up_hp, D3D12_HEAP_FLAG_NONE, &up_rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                nullptr, xsx::d3d::kIidID3D12Resource, &ind_up)) && ind_up;
+        }
+
+        // Compute shader: reads scalar dword[7] from CBV at table 0 slot 0, writes to Raw UAV at table 0 slot 1
+        D3D12_DESCRIPTOR_RANGE1 ind_ranges[2]{
+            {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1u, 0u, 1u, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 0u},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 1u, 1u, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 1u},
+        };
+        D3D12_ROOT_PARAMETER1 ind_param{};
+        ind_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        ind_param.DescriptorTable = {2u, ind_ranges};
+        ind_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC ind_vrs{};
+        ind_vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        ind_vrs.Desc_1_1 = {1u, &ind_param};
+        Microsoft::WRL::ComPtr<ID3DBlob> ind_rsb;
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> ind_rs;
+        if (ring_alias_ok) {
+            ring_alias_ok = SUCCEEDED(D3D12SerializeVersionedRootSignature(&ind_vrs, &ind_rsb, nullptr)) &&
+                SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+                    dev, 0u, ind_rsb->GetBufferPointer(), ind_rsb->GetBufferSize(), IID_PPV_ARGS(&ind_rs))) && ind_rs;
+        }
+        const std::vector<std::uint32_t> ind_cs_isa{
+            EncSmem0(2u, 0u, 8u), EncSmem1(125u, 0u),
+            EncSmem0(2u, 4u, 8u), EncSmem1(125u, 32u),
+            EncSmem0(8u, 12u, 0u), EncSmem1(125u, 28u),
+            EncVop1(1u, 1u, 12u),
+            EncMubuf0(28u, false, false), EncMubuf1(0u, 1u, 1u),
+            EncSopp(1u, 0)
+        };
+        const auto ind_cs_dxbc = BuildFssmDxbc(
+            ShaderStage::Compute, 11, (10u << 16) | 0x20u, {}, {},
+            {{2u, 1u, 0u, 13u}, {7u, 1u, 1u, 11u}},
+            {{0x302u, 0u, 0u, 4u, 0u, 8u, 4u}, {0x303u, 8u, 1u, 4u, 0u, 8u, 4u}},
+            {{3u, 0u, 1u, 0u, 8u}, {3u, 8u, 1u, 1u, 8u}}, ind_cs_isa, 1u);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC ind_cpso_desc{};
+        ind_cpso_desc.pRootSignature = ind_rs.Get();
+        ind_cpso_desc.CS = {ind_cs_dxbc.data(), ind_cs_dxbc.size()};
+        void* ind_cpso = nullptr;
+        if (ring_alias_ok) {
+            ring_alias_ok = SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(
+                dev, 0x58)(dev, &ind_cpso_desc, xsx::d3d::kIidID3D12PipelineState, &ind_cpso)) && ind_cpso;
+        }
+        D3D12_INDIRECT_ARGUMENT_DESC disp_arg{};
+        disp_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC sig_desc{sizeof(D3D12_DISPATCH_ARGUMENTS), 1u, &disp_arg, 0u};
+        Microsoft::WRL::ComPtr<ID3D12CommandSignature> disp_sig;
+        if (ring_alias_ok) {
+            ring_alias_ok = SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_SIGNATURE_DESC*,
+                                                            ID3D12RootSignature*, REFIID, void**)>(dev, 0x148)(
+                dev, &sig_desc, nullptr, IID_PPV_ARGS(&disp_sig))) && disp_sig;
+        }
+
+        void* worker_alloc = nullptr;
+        void* worker_cl = nullptr;
+        if (ring_alias_ok) {
+            ring_alias_ok =
+                SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+                    dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &worker_alloc)) &&
+                SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+                    dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, worker_alloc, nullptr,
+                    xsx::d3d::kIidID3D12GraphicsCommandList, &worker_cl)) &&
+                SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl));
+        }
+
+        std::uint32_t got_ring_word = 0u;
+        constexpr std::uint32_t kExpectedRingWord = 0x778899AAu;
+        if (ring_alias_ok) {
+            // Seed GPU ring_buf: byte 28 = 0 (so GPU buffer differs from CPU ring), byte 512 = Dispatch(1,1,1), byte 1024 = 0
+            std::uint8_t* up_ptr = nullptr;
+            Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(ind_up, 0x40)(
+                ind_up, 0u, nullptr, reinterpret_cast<void**>(&up_ptr));
+            std::memset(up_ptr, 0, 1024u);
+            const D3D12_DISPATCH_ARGUMENTS dargs{1u, 1u, 1u};
+            std::memcpy(up_ptr + 512u, &dargs, sizeof(dargs));
+            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(ind_up, 0x48)(ind_up, 0u, nullptr);
+
+            Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, nullptr, 0u);
+            Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(cl, 0x78)(
+                cl, ring_buf, 0ULL, ind_up, 0ULL, 1024ULL);
+            D3D12_RESOURCE_BARRIER to_ind{};
+            to_ind.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(cl, 0xD0)(cl, 1u, &to_ind);
+            Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+            void* seed_lists[1] = {cl};
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, seed_lists);
+            WaitQueueIdle(q, dev);
+
+            // Populate folded table at slot 1,000,016 (above 1M!)
+            const UINT64 tail_cs_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 16u) * cbv_incr;
+            auto* cpu_ring_words = reinterpret_cast<std::uint32_t*>(mapped + kRingOffsetBytes);
+            std::memset(cpu_ring_words, 0, 256u);
+            cpu_ring_words[7] = kExpectedRingWord;
+
+            const D3D12_CONSTANT_BUFFER_VIEW_DESC ring_cbv{ring_buf_va, 256u};
+            Vtbl<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, UINT64)>(dev, 0x88)(
+                dev, &ring_cbv, tail_cs_table);
+
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ring_uav{};
+            ring_uav.Format = DXGI_FORMAT_R32_TYPELESS;
+            ring_uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            ring_uav.Buffer.FirstElement = 1024u / 4u;
+            ring_uav.Buffer.NumElements = 16u;
+            ring_uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
+                dev, ring_buf, nullptr, &ring_uav, tail_cs_table + cbv_incr);
+
+            // Record worker list before intervening heap sync
+            Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
+            Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, ind_cpso, 0u);
+            void* wh[1] = {folded_heap};
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl, 0x100)(worker_cl, 1u, wh);
+            Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl, 0x108)(worker_cl, ind_rs.Get());
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, tail_cs_table);
+            Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(worker_cl, 0x1E8)(
+                worker_cl, disp_sig.Get(), 1u, ring_buf, 512ULL, nullptr, 0ULL);
+            D3D12_RESOURCE_BARRIER uav_to_src{};
+            uav_to_src.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &uav_to_src);
+            Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(worker_cl, 0x78)(
+                worker_cl, rb_buf, 0ULL, ring_buf, 1024ULL, sizeof(std::uint32_t));
+            Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
+
+            // Mutate CPU ring constant after recording and submit an intervening list with SetDescriptorHeaps(folded_heap)
+            cpu_ring_words[7] = 0xDEAD0BADu;
+            Vtbl<HRESULT(WINAPI*)(void*)>(alloc, 0x40)(alloc);
+            Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, nullptr, 0u);
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(cl, 0x100)(cl, 1u, wh);
+            Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, seed_lists);
+            WaitQueueIdle(q, dev);
+
+            // Submit worker list: must preserve recorded upload (0x778899AA) and pass ComputeAliasPlan::Current()
+            void* wlists[1] = {worker_cl};
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, wlists);
+            WaitQueueIdle(q, dev);
+
+            std::uint32_t* rb_words = nullptr;
+            if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
+                    rb_buf, 0u, nullptr, reinterpret_cast<void**>(&rb_words))) && rb_words) {
+                got_ring_word = rb_words[0];
+                Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+            }
+        }
+
+        if (worker_cl) Vtbl<ULONG(WINAPI*)(void*)>(worker_cl, 0x10)(worker_cl);
+        if (worker_alloc) Vtbl<ULONG(WINAPI*)(void*)>(worker_alloc, 0x10)(worker_alloc);
+        if (ind_cpso) Vtbl<ULONG(WINAPI*)(void*)>(ind_cpso, 0x10)(ind_cpso);
+        if (ind_up) Vtbl<ULONG(WINAPI*)(void*)>(ind_up, 0x10)(ind_up);
+        if (ring_buf) Vtbl<ULONG(WINAPI*)(void*)>(ring_buf, 0x10)(ring_buf);
+
+        if (!ring_alias_ok || got_ring_word != kExpectedRingWord) {
+            std::fprintf(stderr,
+                         "[FAIL] Folded >1M indirect compute / in-ring constant staging failed: ok=%d got=0x%08x expected=0x%08x\n",
+                         ring_alias_ok ? 1 : 0, got_ring_word, kExpectedRingWord);
+            Vtbl<ULONG(WINAPI*)(void*)>(folded_heap, 0x10)(folded_heap);
+            UnmapViewOfFile(mapped);
+            return false;
+        }
+    }
     Vtbl<ULONG(WINAPI*)(void*)>(folded_heap, 0x10)(folded_heap);
     UnmapViewOfFile(mapped);
     xsx::d3d::XsxPlacedHeapWatchTelemetry folded_stats{};

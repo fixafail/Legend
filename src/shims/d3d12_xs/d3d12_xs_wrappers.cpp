@@ -1854,7 +1854,11 @@ struct PlacedHeapUses {
             const bool whole = entry.whole && !verified;
             if (whole) SyncPlacedDescriptorHeap(device, heap, entry.type);
             if (ranges.ranges.empty()) continue;
-            const auto covered = whole ? heap->native->GetDesc().NumDescriptors : 0;
+            const auto native_num = heap->native->GetDesc().NumDescriptors;
+            const auto covered = whole
+                ? (heap->logical_num_descriptors > native_num ? native_num / 2u
+                                                              : (std::max)(native_num, heap->logical_num_descriptors))
+                : 0u;
             ranges.MergeRanges();
             const auto cb = HeapMaterializeCallbacks(device);
             std::lock_guard lock(heap->sync_mutex);
@@ -3816,7 +3820,10 @@ struct XboxCommandList {
                 if (binding.handle < base || binding.handle - base >= bytes || (binding.handle - base) % s->bound_cbv_incr)
                     return false;
                 const UINT64 logical = (binding.handle - base) / s->bound_cbv_incr;
-                if (logical % capacity != binding.slot || logical + slot >= bytes / s->bound_cbv_incr) return false;
+                if (FoldPlacedDescriptorSlot(logical, capacity) != binding.slot ||
+                    FoldPlacedDescriptorSlot(logical + slot, capacity) != binding.slot + slot ||
+                    logical + slot >= bytes / s->bound_cbv_incr)
+                    return false;
                 use->verified_slots.Include(logical + slot, logical + slot + 1);
             }
             if (pso->may_access_textures)
@@ -5573,7 +5580,8 @@ struct XboxCommandList {
                 if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va + i * stride),
                                        snapshot.data(), bytes, &copied) || copied != bytes) return;
                 if (mirror_table)
-                    RememberPlacedTableBytes(&heap, native_slot + static_cast<UINT>(i), static_cast<UINT>(batch_end - i), snapshot.data());
+                    RememberPlacedTableBytes(&heap, logical_slot + i, native_slot + static_cast<UINT>(i),
+                                             static_cast<UINT>(batch_end - i), snapshot.data());
             }
             const auto* descriptor = snapshot.data() + (i - batch_begin) * stride;
             GuestView token;
@@ -7439,7 +7447,8 @@ struct XboxCommandQueue {
                     std::ostringstream fp;
                     fp << "Alias Current() failed at submit: bindings=" << failed_submit_plan->bindings.size()
                        << " arg_source=" << failed_submit_plan->inputs[0].source.Get()
-                       << " arg_offset=" << failed_submit_plan->inputs[0].offset;
+                       << " arg_offset=" << failed_submit_plan->inputs[0].offset
+                       << " " << failed_submit_plan->DescribeMismatch(s->owner);
                     XSX_LOG_WARN("GPU_QUEUE", fp.str());
                 }
                 for (std::size_t li = 0; li < submitted_xcls.size(); ++li) {
@@ -10023,13 +10032,21 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
         ((clean.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0);
     if ((clean.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0) {
         if (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-            hw_max = (std::min)(raw_num, 1000000u);
+            char env_cap[32]{};
+            if (GetEnvironmentVariableA("XSX_MAX_CBV_HEAP_DESCRIPTORS", env_cap, sizeof(env_cap)) > 0) {
+                const unsigned long req_cap = std::strtoul(env_cap, nullptr, 0);
+                if (req_cap >= 64ul) hw_max = (std::min)(raw_num, static_cast<UINT>(req_cap));
+            }
         } else if (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
             hw_max = 2048u; // Reserviere Slots 2040..2047 fuer Inline-S#-StaticSampler-Presets
         }
     }
+    const bool is_shader_vis_cbv =
+        (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) &&
+        ((clean.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0);
     const UINT caps[] = {
         hw_max,
+        is_shader_vis_cbv ? (std::min)(hw_max, 1000000u) : hw_max,
         (std::min)(hw_max, 524288u),
         (std::min)(hw_max, 262144u),
         (std::min)(hw_max, 65536u),
@@ -10038,8 +10055,11 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
     ID3D12DescriptorHeap* nat = nullptr;
     HRESULT hr = E_FAIL;
     UINT used_num = raw_num;
+    UINT last_tried_cap = 0u;
     for (UINT cap : caps) {
         if (cap == 0u) cap = 1u;
+        if (cap == last_tried_cap) continue;
+        last_tried_cap = cap;
         clean.NumDescriptors = cap;
         hr = d->native->CreateDescriptorHeap(&clean, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&nat));
         if (SUCCEEDED(hr) && nat) {
@@ -10804,11 +10824,15 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<std::sha
         auto& slots = scoped ? entry.address_slots : entry.logical_slots;
         slots.MergeRanges();
         for (const auto& range : slots.ranges) {
-            const auto length = (std::min<UINT64>)(range.end - range.begin, capacity);
-            const auto first = range.begin % capacity;
-            const auto end = first + length;
-            refresh(first, (std::min<UINT64>)(end, capacity));
-            if (end > capacity) refresh(0, end - capacity);
+            if (scoped) {
+                const auto length = (std::min<UINT64>)(range.end - range.begin, capacity);
+                const auto first = range.begin % capacity;
+                const auto end = first + length;
+                refresh(first, (std::min<UINT64>)(end, capacity));
+                if (end > capacity) refresh(0, end - capacity);
+            } else {
+                ForEachFoldedNativeRange(range.begin, range.end, capacity, refresh);
+            }
         }
     }
     if (profile) {
