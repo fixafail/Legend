@@ -1819,11 +1819,39 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                 worker_cl, rb_buf, 0ULL, ring_buf, 1024ULL, sizeof(std::uint32_t));
             Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
 
-            // Mutate CPU ring constant after recording and submit an intervening list with SetDescriptorHeaps(folded_heap)
+            // Mutate CPU ring constant after recording, populate colliding preimage at slot 500,016,
+            // and submit BOTH an unbounded table below 500,016 AND an explicit table at 500,016
+            // before submitting worker_cl (exact step3h CS_Prop_BatchCull + folded collision repro).
             cpu_ring_words[7] = 0xDEAD0BADu;
+            const UINT64 colliding_preimage = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap / 2u + 16u) * cbv_incr;
+            std::memcpy(reinterpret_cast<void*>(colliding_preimage), t_c, sizeof(t_c));
+            std::memcpy(reinterpret_cast<void*>(colliding_preimage + cbv_incr), t_b, sizeof(t_b));
+
+            D3D12_DESCRIPTOR_RANGE1 unb_rng{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0u, 1u,
+                                            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 0u};
+            D3D12_ROOT_PARAMETER1 unb_param{};
+            unb_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            unb_param.DescriptorTable = {1u, &unb_rng};
+            unb_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC unb_vrs{};
+            unb_vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            unb_vrs.Desc_1_1 = {1u, &unb_param};
+            Microsoft::WRL::ComPtr<ID3DBlob> unb_rsb;
+            Microsoft::WRL::ComPtr<ID3D12RootSignature> unb_rs;
+            if (SUCCEEDED(D3D12SerializeVersionedRootSignature(&unb_vrs, &unb_rsb, nullptr))) {
+                Vtbl<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+                    dev, 0u, unb_rsb->GetBufferPointer(), unb_rsb->GetBufferSize(), IID_PPV_ARGS(&unb_rs));
+            }
             Vtbl<HRESULT(WINAPI*)(void*)>(alloc, 0x40)(alloc);
-            Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, nullptr, 0u);
+            Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, ind_cpso, 0u);
             Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(cl, 0x100)(cl, 1u, wh);
+            if (unb_rs) {
+                Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl, 0x108)(cl, unb_rs.Get());
+                Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(cl, 0x118)(
+                    cl, 0u, reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap / 2u - 64u) * cbv_incr);
+            }
+            Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl, 0x108)(cl, ind_rs.Get());
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(cl, 0x118)(cl, 0u, colliding_preimage);
             Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
             Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, seed_lists);
             WaitQueueIdle(q, dev);

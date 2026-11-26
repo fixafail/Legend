@@ -604,8 +604,21 @@ void RememberPlacedTableBytes(const void* owner, std::uint64_t logical_slot, UIN
     }
 }
 
+void NotePlacedSlotResident(const void* owner, std::uint64_t logical_slot, UINT native_slot) noexcept {
+    std::lock_guard lock(g_watch_mutex);
+    for (auto& ent : g_watched_heaps) {
+        if (ent.owner != owner) continue;
+        if (!ent.resident_logical_slot.empty() &&
+            native_slot < ent.resident_logical_slot.size() &&
+            logical_slot < ent.logical_slot_count) {
+            ent.resident_logical_slot[native_slot] = static_cast<std::uint32_t>(logical_slot);
+        }
+        return;
+    }
+}
+
 void SyncPlacedTableRanges(const void* owner, const TextureDescriptorUses& logical_slots, UINT covered_slots,
-                           const PlacedMaterializeCallbacks& cb) noexcept {
+                           const PlacedMaterializeCallbacks& cb, bool force_evicted_resident) noexcept {
     std::vector<PendingSlot> pending;
     {
         std::lock_guard lock(g_watch_mutex);
@@ -634,7 +647,8 @@ void SyncPlacedTableRanges(const void* owner, const TextureDescriptorUses& logic
                         InspectSlotRangeAvx2Locked(ent, static_cast<std::size_t>(logical),
                                                    static_cast<std::size_t>(logical + slots),
                                                    (std::min)(32u, ent.placed_stride), &pending,
-                                                   reinterpret_cast<const std::uint8_t*>(address), true);
+                                                   reinterpret_cast<const std::uint8_t*>(address),
+                                                   force_evicted_resident);
                     logical += slots;
                 }
             }

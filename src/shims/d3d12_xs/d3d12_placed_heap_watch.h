@@ -119,8 +119,9 @@ PlacedMirrorSpan UniquePlacedMirror(const void* owner, UINT64 native_cpu_base, U
 #endif
 void RememberPlacedTableBytes(const void* owner, std::uint64_t logical_slot, UINT native_slot, UINT count,
                               const std::uint8_t* bytes) noexcept;
+void NotePlacedSlotResident(const void* owner, std::uint64_t logical_slot, UINT native_slot) noexcept;
 void SyncPlacedTableRanges(const void* owner, const TextureDescriptorUses& logical_slots, UINT covered_slots,
-                           const PlacedMaterializeCallbacks& cb) noexcept;
+                           const PlacedMaterializeCallbacks& cb, bool force_evicted_resident = false) noexcept;
 void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb, UINT slot,
                         SIZE_T dest, const std::uint32_t* words) noexcept;
 

@@ -1813,6 +1813,7 @@ struct PlacedHeapUses {
         D3D12_DESCRIPTOR_HEAP_TYPE type;
         bool whole = false;
         TextureDescriptorUses logical_slots;
+        TextureDescriptorUses explicit_slots;
         bool verified_consumer = false;
         bool unverified_consumer = false;
         TextureDescriptorUses verified_slots;
@@ -1834,6 +1835,7 @@ struct PlacedHeapUses {
             auto& dest = Include(source.heap, source.type);
             dest.whole |= source.whole;
             dest.logical_slots.Include(source.logical_slots);
+            dest.explicit_slots.Include(source.explicit_slots);
             dest.verified_consumer |= source.verified_consumer;
             dest.unverified_consumer |= source.unverified_consumer || opaque_addresses;
             dest.verified_slots.Include(source.verified_slots);
@@ -1853,16 +1855,21 @@ struct PlacedHeapUses {
             auto& ranges = verified ? entry.verified_slots : entry.logical_slots;
             const bool whole = entry.whole && !verified;
             if (whole) SyncPlacedDescriptorHeap(device, heap, entry.type);
-            if (ranges.ranges.empty()) continue;
             const auto native_num = heap->native->GetDesc().NumDescriptors;
-            const auto covered = whole
-                ? (heap->logical_num_descriptors > native_num ? native_num / 2u
-                                                              : (std::max)(native_num, heap->logical_num_descriptors))
-                : 0u;
-            ranges.MergeRanges();
             const auto cb = HeapMaterializeCallbacks(device);
-            std::lock_guard lock(heap->sync_mutex);
-            SyncPlacedTableRanges(heap, ranges, covered, cb);
+            if (!whole && !ranges.ranges.empty()) {
+                ranges.MergeRanges();
+                std::lock_guard lock(heap->sync_mutex);
+                SyncPlacedTableRanges(heap, ranges, 0u, cb, false);
+            }
+            if (heap->logical_num_descriptors > native_num) {
+                auto& explicit_ranges = verified ? entry.verified_slots : entry.explicit_slots;
+                if (!explicit_ranges.ranges.empty()) {
+                    explicit_ranges.MergeRanges();
+                    std::lock_guard lock(heap->sync_mutex);
+                    SyncPlacedTableRanges(heap, explicit_ranges, native_num / 2u, cb, true);
+                }
+            }
         }
     }
 };
@@ -2853,7 +2860,18 @@ struct XboxCommandList {
     std::uint64_t bound_samp_placed_size = 0;
     std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> local_states;
     std::vector<ID3D12Resource*> kept_resources;
+    struct StagedRingConstant {
+        XboxDescriptorHeap* heap{};
+        Microsoft::WRL::ComPtr<IUnknown> heap_lifetime;
+        UINT64 logical_slot{};
+        UINT native_slot{};
+        GuestView expected_token{};
+        Microsoft::WRL::ComPtr<ID3D12Resource> backing;
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        UINT displacement{};
+    };
     std::shared_ptr<InputUploadBatch> input_upload;
+    std::vector<StagedRingConstant> staged_ring_constants;
     std::vector<std::shared_ptr<InputUploadBatch>> bundle_uploads;
     D3D12_INDEX_BUFFER_VIEW cpu_indices{};
     std::vector<std::uint8_t> index_scratch;
@@ -3566,6 +3584,7 @@ struct XboxCommandList {
         world_pass_captures.clear();
 #endif
         input_upload.reset();
+        staged_ring_constants.clear();
         bundle_uploads.clear();
         lazy_texture_seeds.clear();
         linear_reads.clear();
@@ -3616,6 +3635,7 @@ struct XboxCommandList {
             s->dred_shader_markers.clear();
             s->traced_stage.clear();
             s->input_upload.reset();
+            s->staged_ring_constants.clear();
             s->pipe_markers.clear();
             s->bundle_uploads.clear();
             s->lazy_texture_seeds.clear();
@@ -4137,6 +4157,7 @@ struct XboxCommandList {
             s->traced_stage.clear();
             if (nat_pso) s->MarkDredPipeline(init_xpso);
             s->input_upload.reset();
+            s->staged_ring_constants.clear();
             s->pipe_markers.clear();
             s->bundle_uploads.clear();
             s->lazy_texture_seeds.clear();
@@ -5216,6 +5237,10 @@ struct XboxCommandList {
             BindDrawInputs(s, true, 0, 0, 0, 0, 0, true);
             auto* xb = static_cast<XboxCommandList*>(bundle);
             if (xb->vtable == kCmdListVtable && xb->input_upload) s->bundle_uploads.push_back(xb->input_upload);
+            if (xb->vtable == kCmdListVtable && !xb->staged_ring_constants.empty())
+                s->staged_ring_constants.insert(s->staged_ring_constants.end(),
+                                                xb->staged_ring_constants.begin(),
+                                                xb->staged_ring_constants.end());
             if (xb->vtable == kCmdListVtable)
                 s->pipe_markers.insert(s->pipe_markers.end(), xb->pipe_markers.begin(), xb->pipe_markers.end());
             if (xb->vtable != kCmdListVtable || xb->native_recording_exposed.load(std::memory_order_relaxed))
@@ -5534,9 +5559,11 @@ struct XboxCommandList {
         if (mirror_table) {
             // Even a shader with no direct heap indexing may index an unbounded
             // root range dynamically. Its native table can reach the rest of this heap.
+            auto& heap_use = s->placed_heap_uses.Include(s->bound_cbv_xh, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             const auto reach = root_span == UINT_MAX ? available : n;
-            s->placed_heap_uses.Include(s->bound_cbv_xh, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                .logical_slots.Include(logical_slot, logical_slot + reach);
+            heap_use.logical_slots.Include(logical_slot, logical_slot + reach);
+            if (n > 0)
+                heap_use.explicit_slots.Include(logical_slot, logical_slot + n);
         }
         if (n == 0 || stride < sizeof(GuestView)) return;
         static const auto capture_constants = GetEnvironmentVariableW(L"XSX_DRAW_CAPTURE_GPU", nullptr, 0)
@@ -5649,6 +5676,7 @@ struct XboxCommandList {
                 }
                 s->owner->guest_views->ForgetAddressSrv(dest.ptr);
                 const bool in_ring = token.value >= heap.placed_cpu_base && token.value - heap.placed_cpu_base < heap.placed_byte_size;
+                bool staged_in_ring = false;
                 if (in_ring && backing) {
                     if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
                     ID3D12Resource* staged = nullptr;
@@ -5656,6 +5684,7 @@ struct XboxCommandList {
                     if (gpu_va && staged) {
                         backing = staged;
                         offset = gpu_va - backing->GetGPUVirtualAddress();
+                        staged_in_ring = true;
                     }
                 }
                 D3D12_SHADER_RESOURCE_VIEW_DESC view{};
@@ -5675,6 +5704,14 @@ struct XboxCommandList {
 #ifdef XSX_ENABLE_TRACE_OP
                 heap.raw_offsets.ObserveSrv(slot, backing, view, displacement);
 #endif
+                if (staged_in_ring && backing) {
+                    StagedRingConstant sc{s->bound_cbv_xh, reinterpret_cast<IUnknown*>(s->bound_cbv_xh),
+                                          logical_slot + i, slot, token, backing, view, displacement};
+                    auto ex = std::find_if(s->staged_ring_constants.begin(), s->staged_ring_constants.end(),
+                        [&](const StagedRingConstant& e) { return e.heap == sc.heap && e.native_slot == sc.native_slot; });
+                    if (ex != s->staged_ring_constants.end()) *ex = std::move(sc);
+                    else s->staged_ring_constants.push_back(std::move(sc));
+                }
                 if (needs_state && backing) record_table_resource(backing, false);
                 if (watch_constants && backing) {
                     const auto extent = (std::min<UINT64>)(bytes, UINT64(view.Buffer.NumElements) * 4 - displacement);
@@ -7189,6 +7226,7 @@ struct XboxCommandQueue {
         bool alias_failed{};
 #endif
         std::vector<std::shared_ptr<InputUploadBatch>> uploads;
+        std::vector<XboxCommandList::StagedRingConstant> staged_ring_constants;
 #ifdef XSX_ENABLE_TRACE_OP
         DrawProbes probes;
         std::vector<std::pair<std::string, ProducerUavProbe>> checkpoint_compute_views;
@@ -7285,6 +7323,10 @@ struct XboxCommandQueue {
 #endif
                 if (xcl->vtable == kCmdListVtable && xcl->input_upload)
                     uploads.push_back(xcl->input_upload);
+                if (xcl->vtable == kCmdListVtable && !xcl->staged_ring_constants.empty())
+                    staged_ring_constants.insert(staged_ring_constants.end(),
+                                                 xcl->staged_ring_constants.begin(),
+                                                 xcl->staged_ring_constants.end());
                 if (xcl->vtable == kCmdListVtable)
                     uploads.insert(uploads.end(), xcl->bundle_uploads.begin(), xcl->bundle_uploads.end());
                 if (xa_ptr && na_ptr) sub_allocs.emplace_back(xa_ptr, na_ptr);
@@ -7328,6 +7370,34 @@ struct XboxCommandQueue {
             if (s->owner && s->owner->native &&
                 (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT || q_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
                 placed_heap_uses.Refresh(s->owner);
+                if (!staged_ring_constants.empty()) {
+                    const auto cbv_stride = s->owner->native->GetDescriptorHandleIncrementSize(
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    for (const auto& sc : staged_ring_constants) {
+                        if (!sc.heap || !sc.heap->native || !sc.heap->placed_cpu_base || !sc.backing || !cbv_stride)
+                            continue;
+                        const auto cap = sc.heap->native->GetDesc().NumDescriptors;
+                        if (sc.native_slot >= cap) continue;
+                        if (sc.logical_slot >= sc.heap->placed_byte_size / cbv_stride) continue;
+                        GuestView cur_tok{};
+                        SIZE_T copied = 0;
+                        if (!ReadProcessMemory(GetCurrentProcess(),
+                                reinterpret_cast<const void*>(sc.heap->placed_cpu_base + sc.logical_slot * cbv_stride),
+                                &cur_tok, sizeof(cur_tok), &copied) || copied != sizeof(cur_tok)) continue;
+                        if (cur_tok.kind != sc.expected_token.kind || cur_tok.value != sc.expected_token.value ||
+                            cur_tok.size != sc.expected_token.size) continue;
+                        std::lock_guard hlock(sc.heap->sync_mutex);
+                        const D3D12_CPU_DESCRIPTOR_HANDLE dest{
+                            sc.heap->native->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(sc.native_slot) * cbv_stride};
+                        s->owner->guest_views->ForgetAddressSrv(dest.ptr);
+                        sc.heap->raw_offsets.Set(sc.native_slot, sc.displacement);
+                        s->owner->native->CreateShaderResourceView(sc.backing.Get(), &sc.view, dest);
+#ifdef XSX_ENABLE_TRACE_OP
+                        sc.heap->raw_offsets.ObserveSrv(sc.native_slot, sc.backing.Get(), sc.view, sc.displacement);
+#endif
+                        NotePlacedSlotResident(sc.heap, sc.logical_slot, sc.native_slot);
+                    }
+                }
                 for (auto& entry : placed_heap_uses.heaps)
                     in_flight_heaps.push_back(std::move(entry.lifetime));
                 {
