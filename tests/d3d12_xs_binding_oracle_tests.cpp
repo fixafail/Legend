@@ -1749,6 +1749,8 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
 
         void* worker_alloc = nullptr;
         void* worker_cl = nullptr;
+        void* worker_alloc_2 = nullptr;
+        void* worker_cl_2 = nullptr;
         if (ring_alias_ok) {
             ring_alias_ok =
                 SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
@@ -1756,7 +1758,13 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                 SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
                     dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, worker_alloc, nullptr,
                     xsx::d3d::kIidID3D12GraphicsCommandList, &worker_cl)) &&
-                SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl));
+                SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl)) &&
+                SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+                    dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &worker_alloc_2)) &&
+                SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+                    dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, worker_alloc_2, nullptr,
+                    xsx::d3d::kIidID3D12GraphicsCommandList, &worker_cl_2)) &&
+                SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl_2, 0x48)(worker_cl_2));
         }
 
         std::uint32_t got_ring_word = 0u;
@@ -1792,6 +1800,9 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             const D3D12_CONSTANT_BUFFER_VIEW_DESC ring_cbv{ring_buf_va, 256u};
             Vtbl<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, UINT64)>(dev, 0x88)(
                 dev, &ring_cbv, tail_cs_table);
+            const D3D12_CONSTANT_BUFFER_VIEW_DESC neighbor_cbv{ring_buf_va + 256u, 256u};
+            Vtbl<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, UINT64)>(dev, 0x88)(
+                dev, &neighbor_cbv, tail_cs_table + 2u * cbv_incr);
 
             D3D12_UNORDERED_ACCESS_VIEW_DESC ring_uav{};
             ring_uav.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -1801,8 +1812,12 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             ring_uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
                 dev, ring_buf, nullptr, &ring_uav, tail_cs_table + cbv_incr);
+            Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
+                dev, ring_buf, nullptr, &ring_uav, tail_cs_table + 3u * cbv_incr);
 
-            // Record worker list before intervening heap sync
+            // Record worker list before intervening heap sync, including a subsequent table bind + re-bind
+            // on the same command list (step3i L3175 repro) AND a second concurrent worker list staging
+            // the same constant at a different upload offset in the same ExecuteCommandLists batch.
             Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
             Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, ind_cpso, 0u);
             void* wh[1] = {folded_heap};
@@ -1811,6 +1826,8 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, tail_cs_table);
             Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(worker_cl, 0x1E8)(
                 worker_cl, disp_sig.Get(), 1u, ring_buf, 512ULL, nullptr, 0ULL);
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, tail_cs_table + 2u * cbv_incr);
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, tail_cs_table);
             D3D12_RESOURCE_BARRIER uav_to_src{};
             uav_to_src.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -1818,6 +1835,14 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(worker_cl, 0x78)(
                 worker_cl, rb_buf, 0ULL, ring_buf, 1024ULL, sizeof(std::uint32_t));
             Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
+
+            Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc_2, 0x40)(worker_alloc_2);
+            Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl_2, 0x458)(worker_cl_2, worker_alloc_2, ind_cpso, 0u);
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl_2, 0x100)(worker_cl_2, 1u, wh);
+            Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl_2, 0x108)(worker_cl_2, ind_rs.Get());
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl_2, 0x118)(worker_cl_2, 0u, tail_cs_table + 2u * cbv_incr);
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl_2, 0x118)(worker_cl_2, 0u, tail_cs_table);
+            Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl_2, 0x48)(worker_cl_2);
 
             // Mutate CPU ring constant after recording, populate colliding preimage at slot 500,016,
             // and submit BOTH an unbounded table below 500,016 AND an explicit table at 500,016
@@ -1856,19 +1881,74 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, seed_lists);
             WaitQueueIdle(q, dev);
 
-            // Submit worker list: must preserve recorded upload (0x778899AA) and pass ComputeAliasPlan::Current()
-            void* wlists[1] = {worker_cl};
-            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, wlists);
+            // Submit worker lists together: worker_cl_2 leaves its offset=256 upload in slot 500,016 while
+            // worker_cl recorded offset=0; both hold 0x778899AA and must pass SameLiveBytes + GPU execution!
+            void* wlists[2] = {worker_cl, worker_cl_2};
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 2u, wlists);
             WaitQueueIdle(q, dev);
 
             std::uint32_t* rb_words = nullptr;
             if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
                     rb_buf, 0u, nullptr, reinterpret_cast<void**>(&rb_words))) && rb_words) {
                 got_ring_word = rb_words[0];
+                rb_words[0] = 0xCAFE0000u;
                 Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+            }
+
+            // Counter-probe: when XSX_COMPUTE_BUFFER_ALIASES is active with XSX_STOP_BEFORE_TRACED_SUBMIT=1,
+            // two lists staging genuinely DIFFERENT bytes into the same slot in one submit batch MUST fail
+            // SameLiveBytes and abort submission before executing on GPU.
+            char alias_env[16]{};
+            char stop_env[16]{};
+            if (GetEnvironmentVariableA("XSX_COMPUTE_BUFFER_ALIASES", alias_env, sizeof(alias_env)) > 0 &&
+                (!std::strcmp(alias_env, "auto") || !std::strcmp(alias_env, "snapshot")) &&
+                GetEnvironmentVariableA("XSX_STOP_BEFORE_TRACED_SUBMIT", stop_env, sizeof(stop_env)) > 0 &&
+                stop_env[0] == '1') {
+                cpu_ring_words[7] = 0x11112222u;
+                Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
+                Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, ind_cpso, 0u);
+                Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl, 0x100)(worker_cl, 1u, wh);
+                Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl, 0x108)(worker_cl, ind_rs.Get());
+                Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, tail_cs_table);
+                D3D12_RESOURCE_BARRIER src_to_ind{};
+                src_to_ind.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                         D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+                Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &src_to_ind);
+                Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(worker_cl, 0x1E8)(
+                    worker_cl, disp_sig.Get(), 1u, ring_buf, 512ULL, nullptr, 0ULL);
+                Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &uav_to_src);
+                Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(worker_cl, 0x78)(
+                    worker_cl, rb_buf, 0ULL, ring_buf, 1024ULL, sizeof(std::uint32_t));
+                Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
+
+                cpu_ring_words[7] = 0x33334444u;
+                Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc_2, 0x40)(worker_alloc_2);
+                Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl_2, 0x458)(worker_cl_2, worker_alloc_2, ind_cpso, 0u);
+                Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl_2, 0x100)(worker_cl_2, 1u, wh);
+                Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl_2, 0x108)(worker_cl_2, ind_rs.Get());
+                Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl_2, 0x118)(worker_cl_2, 0u, tail_cs_table);
+                Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl_2, 0x48)(worker_cl_2);
+
+                void* bad_lists[2] = {worker_cl, worker_cl_2};
+                Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 2u, bad_lists);
+                WaitQueueIdle(q, dev);
+
+                std::uint32_t probe_after = 0u;
+                if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
+                        rb_buf, 0u, nullptr, reinterpret_cast<void**>(&rb_words))) && rb_words) {
+                    probe_after = rb_words[0];
+                    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+                }
+                if (probe_after != 0xCAFE0000u) {
+                    std::fprintf(stderr, "[FAIL] Counter-probe failed: differing staged ring bytes were NOT rejected (got=0x%08x)\n",
+                                 probe_after);
+                    ring_alias_ok = false;
+                }
             }
         }
 
+        if (worker_cl_2) Vtbl<ULONG(WINAPI*)(void*)>(worker_cl_2, 0x10)(worker_cl_2);
+        if (worker_alloc_2) Vtbl<ULONG(WINAPI*)(void*)>(worker_alloc_2, 0x10)(worker_alloc_2);
         if (worker_cl) Vtbl<ULONG(WINAPI*)(void*)>(worker_cl, 0x10)(worker_cl);
         if (worker_alloc) Vtbl<ULONG(WINAPI*)(void*)>(worker_alloc, 0x10)(worker_alloc);
         if (ind_cpso) Vtbl<ULONG(WINAPI*)(void*)>(ind_cpso, 0x10)(ind_cpso);

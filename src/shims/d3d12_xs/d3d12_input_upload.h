@@ -64,13 +64,21 @@ public:
     };
     Microsoft::WRL::ComPtr<ID3D12Resource> FindLiveResource(
         ID3D12Resource* candidate, D3D12_GPU_VIRTUAL_ADDRESS expected_va) noexcept;
+    bool SameLiveBytes(ID3D12Resource* res_a, std::uint64_t first_a,
+                       ID3D12Resource* res_b, std::uint64_t first_b,
+                       std::uint64_t bytes) noexcept;
 private:
+    struct LivePageInfo {
+        D3D12_GPU_VIRTUAL_ADDRESS gpu_va = 0;
+        const std::uint8_t* mapped = nullptr;
+        std::uint64_t capacity = 0;
+    };
     static bool Take(std::vector<Page>& pages, std::uint64_t& bytes, std::uint64_t size, Page& out) noexcept;
     static bool Store(std::vector<Page>& pages, std::uint64_t& bytes, Page& page) noexcept;
     bool Acquire(ID3D12Device* device, std::uint64_t bytes, Page& page) noexcept;
     void Recycle(std::vector<Page>& pages) noexcept;
     std::mutex mutex_;
-    std::unordered_map<ID3D12Resource*, D3D12_GPU_VIRTUAL_ADDRESS> live_pages_;
+    std::unordered_map<ID3D12Resource*, LivePageInfo> live_pages_;
     // Ordered by physical allocation size. Only pages whose submission has
     // retired can enter this vector.
     std::vector<Page> free_pages_;
@@ -85,7 +93,8 @@ public:
     explicit InputUploadBatch(std::shared_ptr<InputUploadPool> pool) : pool_(std::move(pool)) {}
     ~InputUploadBatch() { pool_->Recycle(pages_); }
     D3D12_GPU_VIRTUAL_ADDRESS Copy(ID3D12Device* device, std::uint64_t guest_va,
-                                   UINT size, ID3D12Resource** resource = nullptr) noexcept;
+                                   UINT size, ID3D12Resource** resource = nullptr,
+                                   const std::uint8_t** mapped_out = nullptr) noexcept;
     struct AddressRange {
         std::uint64_t address, bytes;
         bool constant = false;

@@ -20,6 +20,7 @@ struct ComputeAliasBinding {
     bool expected_writable{};
     bool is_buffer = true;
     bool deferred_upload = false;
+    bool staged_input_upload = false;
     bool null_zero_descriptor = false;
     UINT64 guest_slot_va{};
     UINT64 deferred_guest_va{}, deferred_bytes{};
@@ -27,8 +28,9 @@ struct ComputeAliasBinding {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     SIZE_T canonical{};
-    bool SameAccess(const ComputeAliasBinding& other) const noexcept {
+    bool SameAccess(const ComputeAliasBinding& other, InputUploadPool* input_pool = nullptr) const noexcept {
         if (is_buffer != other.is_buffer || deferred_upload != other.deferred_upload ||
+            staged_input_upload != other.staged_input_upload ||
             null_zero_descriptor != other.null_zero_descriptor)
             return false;
         if (!is_buffer)
@@ -49,6 +51,16 @@ struct ComputeAliasBinding {
                    (metadata & ~0x3fffffffu) == 0 && (other.metadata & ~0x3fffffffu) == 0;
         const auto& a = observation.view;
         const auto& b = other.observation.view;
+        if (staged_input_upload && input_pool) {
+            return observation.known && other.observation.known &&
+                   observation.direct && other.observation.direct &&
+                   observation.token == 0 && other.observation.token == 0 &&
+                   !a.writable && !b.writable && !a.counter && !b.counter &&
+                   a.extent == b.extent && a.format == b.format &&
+                   a.flags == b.flags && a.stride == b.stride &&
+                   metadata == other.metadata &&
+                   input_pool->SameLiveBytes(a.resource, a.first, b.resource, b.first, a.extent);
+        }
         return observation.known == other.observation.known && observation.direct == other.observation.direct &&
                observation.token == other.observation.token &&
                observation.has_vsharp == other.observation.has_vsharp &&
@@ -110,6 +122,7 @@ struct ComputeAliasPlan {
     Native metadata;
     bool incomplete{}, invalid{}, inferred_alias{};
     bool has_dynamic_readonly_buffer_srv{}, has_dynamic_texture_handle{};
+    std::string debug_program;
     static ComputeAliasBinding Observe(XboxDevice* device, XboxDescriptorHeap* heap, UINT table, UINT offset,
                                        UINT slot, bool expect_buffer = true, bool expect_writable = false,
                                        UINT expect_kind = 11, UINT64 guest_slot_va = 0) {
@@ -242,6 +255,7 @@ struct ComputeAliasPlan {
             if (!resolved_va && !obs.view.writable && device->input_pool) {
                 if (auto staged = device->input_pool->FindLiveResource(obs.view.resource, obs.view.address)) {
                     result.resource = std::move(staged);
+                    result.staged_input_upload = true;
                     resolved_va = true;
                 }
             }
@@ -360,8 +374,9 @@ struct ComputeAliasPlan {
         if (invalid || current.invalid || incomplete || current.incomplete ||
             groups.size() != current.groups.size())
             return false;
+        auto* pool = device ? device->input_pool.get() : nullptr;
         for (size_t i = 0; i < bindings.size(); ++i)
-            if (!bindings[i].SameAccess(current.bindings[i]))
+            if (!bindings[i].SameAccess(current.bindings[i], pool))
                 return false;
         return true;
     }
@@ -374,12 +389,14 @@ struct ComputeAliasPlan {
             current.bindings.push_back(Observe(device, heap, b.table, b.offset, b.slot, b.is_buffer,
                                                b.expected_writable, b.expected_kind, b.guest_slot_va));
         current.Classify();
+        auto* pool = device ? device->input_pool.get() : nullptr;
         std::ostringstream oss;
-        oss << "rec_inv=" << invalid << " cur_inv=" << current.invalid
+        oss << "prog=" << (debug_program.empty() ? "?" : debug_program)
+            << " rec_inv=" << invalid << " cur_inv=" << current.invalid
             << " rec_inc=" << incomplete << " cur_inc=" << current.incomplete
             << " rec_grp=" << groups.size() << " cur_grp=" << current.groups.size();
         for (size_t i = 0; i < bindings.size() && i < current.bindings.size(); ++i) {
-            if (!bindings[i].SameAccess(current.bindings[i])) {
+            if (!bindings[i].SameAccess(current.bindings[i], pool)) {
                 const auto& r = bindings[i];
                 const auto& c = current.bindings[i];
                 oss << " diff[" << i << ":t" << r.table << "s" << r.offset << "@slot=" << r.slot

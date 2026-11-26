@@ -59,8 +59,26 @@ Microsoft::WRL::ComPtr<ID3D12Resource> InputUploadPool::FindLiveResource(
     if (!candidate || !expected_va) return {};
     std::lock_guard lock(mutex_);
     const auto it = live_pages_.find(candidate);
-    if (it == live_pages_.end() || it->second != expected_va) return {};
+    if (it == live_pages_.end() || it->second.gpu_va != expected_va) return {};
     return candidate;
+}
+
+bool InputUploadPool::SameLiveBytes(ID3D12Resource* res_a, std::uint64_t first_a,
+                                    ID3D12Resource* res_b, std::uint64_t first_b,
+                                    std::uint64_t bytes) noexcept {
+    if (!res_a || !res_b) return false;
+    if (!bytes) return true;
+    std::lock_guard lock(mutex_);
+    const auto it_a = live_pages_.find(res_a);
+    const auto it_b = live_pages_.find(res_b);
+    if (it_a == live_pages_.end() || it_b == live_pages_.end()) return false;
+    const auto& a = it_a->second;
+    const auto& b = it_b->second;
+    if (!a.mapped || !b.mapped) return false;
+    if (first_a > a.capacity || bytes > a.capacity - first_a) return false;
+    if (first_b > b.capacity || bytes > b.capacity - first_b) return false;
+    if (res_a == res_b && first_a == first_b) return true;
+    return std::memcmp(a.mapped + first_a, b.mapped + first_b, static_cast<std::size_t>(bytes)) == 0;
 }
 
 bool InputUploadPool::Take(std::vector<Page>& pages, std::uint64_t& bytes, std::uint64_t size, Page& out) noexcept {
@@ -119,7 +137,7 @@ bool InputUploadPool::Acquire(ID3D12Device* device, std::uint64_t bytes, Page& p
     {
         std::lock_guard lock(mutex_);
         try {
-            live_pages_[page.resource.Get()] = page.resource->GetGPUVirtualAddress();
+            live_pages_[page.resource.Get()] = {page.resource->GetGPUVirtualAddress(), page.mapped, page.capacity};
             page.owner = this;
         } catch (const std::bad_alloc&) {
             return false;
@@ -182,8 +200,10 @@ static bool ReadAddress(std::uint64_t address, void* destination, SIZE_T bytes) 
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS InputUploadBatch::Copy(ID3D12Device* device, std::uint64_t guest_va,
-                                                 UINT size, ID3D12Resource** resource) noexcept {
+                                                 UINT size, ID3D12Resource** resource,
+                                                 const std::uint8_t** mapped_out) noexcept {
     if (resource) *resource = nullptr;
+    if (mapped_out) *mapped_out = nullptr;
     AddressUpload upload{};
     if (!guest_va || !Reserve(device, size, upload)) return 0;
     // Validate and copy exactly the referenced bytes. On large, uniformly mapped
@@ -193,6 +213,7 @@ D3D12_GPU_VIRTUAL_ADDRESS InputUploadBatch::Copy(ID3D12Device* device, std::uint
         return 0;
     }
     if (resource) *resource = upload.resource;
+    if (mapped_out) *mapped_out = upload.mapped;
     return upload.gpu;
 }
 

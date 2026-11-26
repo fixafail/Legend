@@ -2867,6 +2867,8 @@ struct XboxCommandList {
         UINT native_slot{};
         GuestView expected_token{};
         Microsoft::WRL::ComPtr<ID3D12Resource> backing;
+        UINT64 byte_offset{};
+        const std::uint8_t* mapped{};
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         UINT displacement{};
     };
@@ -3021,6 +3023,7 @@ struct XboxCommandList {
         if (!has_dyn_srv && !has_dyn_tex && slots_needed < (indirect ? 1u : 2u))
             return nullptr;
         auto plan = std::make_shared<ComputeAliasPlan>();
+        plan->debug_program = pso->classification.cs_entry;
         if (indirect) {
             plan->inputs = *indirect;
             plan->has_dynamic_readonly_buffer_srv = has_dyn_srv;
@@ -5677,14 +5680,48 @@ struct XboxCommandList {
                 s->owner->guest_views->ForgetAddressSrv(dest.ptr);
                 const bool in_ring = token.value >= heap.placed_cpu_base && token.value - heap.placed_cpu_base < heap.placed_byte_size;
                 bool staged_in_ring = false;
+                const std::uint8_t* staged_mapped = nullptr;
                 if (in_ring && backing) {
-                    if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
-                    ID3D12Resource* staged = nullptr;
-                    const auto gpu_va = s->input_upload->Copy(s->owner->native, token.value, bytes, &staged);
-                    if (gpu_va && staged) {
-                        backing = staged;
-                        offset = gpu_va - backing->GetGPUVirtualAddress();
-                        staged_in_ring = true;
+                    auto prev = std::find_if(s->staged_ring_constants.begin(), s->staged_ring_constants.end(),
+                        [&](const StagedRingConstant& e) {
+                            return e.heap == s->bound_cbv_xh && e.logical_slot == logical_slot + i &&
+                                   e.native_slot == slot && e.expected_token.kind == token.kind &&
+                                   e.expected_token.value == token.value && e.expected_token.size == token.size &&
+                                   e.backing && e.mapped;
+                        });
+                    if (prev != s->staged_ring_constants.end() && bytes > 0) {
+                        std::array<std::uint8_t, 1024> chunk;
+                        UINT pos = 0;
+                        bool same = true;
+                        while (pos < bytes) {
+                            const UINT step = (std::min<UINT>)(static_cast<UINT>(chunk.size()), bytes - pos);
+                            SIZE_T copied = 0;
+                            if (!ReadProcessMemory(GetCurrentProcess(),
+                                                   reinterpret_cast<const void*>(token.value + pos),
+                                                   chunk.data(), step, &copied) ||
+                                copied != step || std::memcmp(chunk.data(), prev->mapped + pos, step) != 0) {
+                                same = false;
+                                break;
+                            }
+                            pos += step;
+                        }
+                        if (same) {
+                            backing = prev->backing.Get();
+                            offset = prev->byte_offset;
+                            staged_mapped = prev->mapped;
+                            staged_in_ring = true;
+                        }
+                    }
+                    if (!staged_in_ring) {
+                        if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
+                        ID3D12Resource* staged = nullptr;
+                        const auto gpu_va = s->input_upload->Copy(
+                            s->owner->native, token.value, bytes, &staged, &staged_mapped);
+                        if (gpu_va && staged) {
+                            backing = staged;
+                            offset = gpu_va - backing->GetGPUVirtualAddress();
+                            staged_in_ring = true;
+                        }
                     }
                 }
                 D3D12_SHADER_RESOURCE_VIEW_DESC view{};
@@ -5706,7 +5743,7 @@ struct XboxCommandList {
 #endif
                 if (staged_in_ring && backing) {
                     StagedRingConstant sc{s->bound_cbv_xh, reinterpret_cast<IUnknown*>(s->bound_cbv_xh),
-                                          logical_slot + i, slot, token, backing, view, displacement};
+                                          logical_slot + i, slot, token, backing, offset, staged_mapped, view, displacement};
                     auto ex = std::find_if(s->staged_ring_constants.begin(), s->staged_ring_constants.end(),
                         [&](const StagedRingConstant& e) { return e.heap == sc.heap && e.native_slot == sc.native_slot; });
                     if (ex != s->staged_ring_constants.end()) *ex = std::move(sc);
