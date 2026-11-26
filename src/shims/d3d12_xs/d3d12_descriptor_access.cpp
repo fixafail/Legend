@@ -210,6 +210,29 @@ bool IsControlFlowPhiIndex(const HeapIndexToken& tok, const std::map<UINT, Text>
     return false;
 }
 
+bool IsReadOnlyDxilHandleOp(Text op) {
+    return op.starts_with("rawBufferLoad.") ||
+           op.starts_with("bufferLoad.") ||
+           op.starts_with("cbufferLoadLegacy.") ||
+           op.starts_with("cbufferLoad.") ||
+           op.starts_with("getDimensions(") ||
+           op.starts_with("textureLoad.") ||
+           op.starts_with("texture2DMSGetSamplePosition(") ||
+           op.starts_with("sample.") ||
+           op.starts_with("sampleBias.") ||
+           op.starts_with("sampleLevel.") ||
+           op.starts_with("sampleGrad.") ||
+           op.starts_with("sampleCmp.") ||
+           op.starts_with("sampleCmpLevelZero.") ||
+           op.starts_with("sampleCmpLevel.") ||
+           op.starts_with("sampleCmpGrad.") ||
+           op.starts_with("sampleCmpBias.") ||
+           op.starts_with("textureGather.") ||
+           op.starts_with("textureGatherCmp.") ||
+           op.starts_with("textureGatherRaw.") ||
+           op.starts_with("calculateLOD(");
+}
+
 // DXC's numbered SSA disassembly provides a cheap, conservative grammar for
 // the bridge's table-base + constant index. Unrecognized consumers, alternate
 // resource bindings, or unproven dynamic resource writes leave the guard active.
@@ -218,8 +241,9 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
     std::map<UINT, Value> known;
     std::map<UINT, Text> defs;
     std::vector<std::pair<UINT, HeapIndexToken>> heap_handles;
-    struct RawAnnotation { UINT src, properties, secondary; };
+    struct RawAnnotation { UINT out, src, properties, secondary; };
     std::vector<RawAnnotation> annotations;
+    std::set<UINT> mutated_handles;
 
     bool in_function = false, saw_return = false;
     UINT functions = 0;
@@ -252,6 +276,22 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
         if (line.find("@dx.op.createHandle") != Text::npos && !line.starts_with("call %dx.types.Handle @dx.op.")) return {};
         if (line.find("@dx.op.callShader") != Text::npos || line.find("@dx.op.traceRay") != Text::npos) return {};
         if (line.find("%dx.types.Handle") != Text::npos && !line.starts_with("call ")) return {};
+        if (compute && !line.starts_with("call %dx.types.Handle @dx.op.") &&
+            line.find("%dx.types.Handle") != Text::npos) {
+            const auto dxop_pos = line.find(" @dx.op.");
+            if (dxop_pos == Text::npos) return {};
+            const Text op = line.substr(dxop_pos + 8);
+            if (!IsReadOnlyDxilHandleOp(op)) {
+                constexpr Text kHandleTy = "%dx.types.Handle";
+                for (std::size_t hpos = op.find(kHandleTy); hpos != Text::npos;
+                     hpos = op.find(kHandleTy, hpos + kHandleTy.size())) {
+                    Text arg = op.substr(hpos + kHandleTy.size());
+                    UINT hid{};
+                    if (!Take(arg, " ") || !Operand(arg, hid)) return {};
+                    mutated_handles.insert(hid);
+                }
+            }
+        }
         if (Take(line, "call %dx.types.Handle @dx.op.")) {
             if (!assigned) return {};
             if (Take(line, "createHandleFromBinding(i32 217, %dx.types.ResBind { i32 999, i32 999, i32 31, i8 ")) {
@@ -271,7 +311,7 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
                 if (found != known.end() && found->second.kind == ValueKind::TableCBuffer)
                     known.emplace(out, found->second);
                 else if (compute)
-                    annotations.push_back({src, properties, secondary});
+                    annotations.push_back({out, src, properties, secondary});
             } else if (Take(line, "createHandleFromHeap(i32 218, i32 ")) {
                 HeapIndexToken tok{};
                 if (!ParseHeapIndexToken(line, tok)) return {};
@@ -325,22 +365,26 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
     }
 
     std::map<UINT, std::pair<bool, bool>> classified_handles; // hid -> (is_buffer, writable)
-    auto upsert_slot = [&](UINT table, UINT offset, UINT kind, bool writable) -> bool {
+    auto upsert_slot = [&](UINT table, UINT offset, UINT kind, bool writable, bool mutates) -> bool {
         const auto old = std::find_if(compute->slots.begin(), compute->slots.end(), [&](const auto& s) {
             return s.table == table && s.offset == offset;
         });
         if (old == compute->slots.end()) {
             if (compute->slots.size() >= 512) return false;
-            compute->slots.push_back({table, offset, kind, writable});
+            compute->slots.push_back({table, offset, kind, writable, mutates});
             const DescriptorAccess access{table, offset};
             if (std::find(reads.begin(), reads.end(), access) == reads.end())
                 reads.push_back(access);
             return true;
         }
         if (kind >= 10 || old->kind >= 10) {
-            return old->kind == kind && old->writable == writable;
+            if (old->kind != kind || old->writable != writable) return false;
+            old->mutates = old->mutates || mutates;
+            return true;
         }
-        return old->writable == writable;
+        if (old->writable != writable) return false;
+        old->mutates = old->mutates || mutates;
+        return true;
     };
 
     for (const auto& ann : annotations) {
@@ -348,6 +392,7 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
         if (hm == handle_map.end()) continue;
         const auto kind = ann.properties & 0xffu;
         const bool writable = (ann.properties & 0x1000u) != 0;
+        const bool mutates = writable && mutated_handles.contains(ann.out);
         const auto flags = ann.properties & ~0x10ffu;
         if (flags != 0 || kind < 1 || kind > 12) return {};
         const bool is_buffer = kind >= 10 && kind <= 12;
@@ -366,12 +411,12 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
                 if (resolved.static_slots.empty() || resolved.has_unbounded || !resolved.all_bounded)
                     return {};
                 for (const auto& acc : resolved.static_slots) {
-                    if (!upsert_slot(acc.table, acc.slot, kind, true)) return {};
+                    if (!upsert_slot(acc.table, acc.slot, kind, true, mutates)) return {};
                 }
             } else {
                 if (single_static) {
                     const auto acc = resolved.static_slots.front();
-                    if (!upsert_slot(acc.table, acc.slot, kind, false)) return {};
+                    if (!upsert_slot(acc.table, acc.slot, kind, false, false)) return {};
                 } else if ((!resolved.has_unbounded && resolved.all_bounded) || IsControlFlowPhiIndex(tok, defs)) {
                     compute->has_dynamic_readonly_buffer_srv = true;
                 } else {
@@ -381,7 +426,7 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
         } else {
             if (single_static) {
                 const auto acc = resolved.static_slots.front();
-                if (!upsert_slot(acc.table, acc.slot, kind, writable)) return {};
+                if (!upsert_slot(acc.table, acc.slot, kind, writable, mutates)) return {};
             } else {
                 compute->has_dynamic_texture_handle = true;
             }

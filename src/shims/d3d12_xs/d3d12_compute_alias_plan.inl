@@ -18,6 +18,7 @@ struct ComputeAliasBinding {
     UINT table{}, offset{}, slot{}, metadata{};
     UINT expected_kind{};
     bool expected_writable{};
+    bool shader_writes = true;
     bool is_buffer = true;
     bool deferred_upload = false;
     bool staged_input_upload = false;
@@ -29,7 +30,8 @@ struct ComputeAliasBinding {
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     SIZE_T canonical{};
     bool SameAccess(const ComputeAliasBinding& other, InputUploadPool* input_pool = nullptr) const noexcept {
-        if (is_buffer != other.is_buffer || deferred_upload != other.deferred_upload ||
+        if (is_buffer != other.is_buffer || shader_writes != other.shader_writes ||
+            deferred_upload != other.deferred_upload ||
             staged_input_upload != other.staged_input_upload ||
             null_zero_descriptor != other.null_zero_descriptor)
             return false;
@@ -125,13 +127,15 @@ struct ComputeAliasPlan {
     std::string debug_program;
     static ComputeAliasBinding Observe(XboxDevice* device, XboxDescriptorHeap* heap, UINT table, UINT offset,
                                        UINT slot, bool expect_buffer = true, bool expect_writable = false,
-                                       UINT expect_kind = 11, UINT64 guest_slot_va = 0) {
+                                       UINT expect_kind = 11, UINT64 guest_slot_va = 0,
+                                       bool shader_writes = true) {
         ComputeAliasBinding result;
         result.table = table;
         result.offset = offset;
         result.slot = slot;
         result.expected_kind = expect_kind;
         result.expected_writable = expect_writable;
+        result.shader_writes = shader_writes;
         result.is_buffer = expect_buffer;
         result.guest_slot_va = guest_slot_va;
         auto& offsets = heap->raw_offsets;
@@ -324,7 +328,8 @@ struct ComputeAliasPlan {
                 const auto& view = b.observation.view;
                 if (view.resource != input.source.Get()) continue;
                 input.shared = inferred_alias = true;
-                if (!b.resource || !input.Valid() || (view.writable && input.Intersects(view.first, view.extent)))
+                if (!b.resource || !input.Valid() ||
+                    (view.writable && b.shader_writes && input.Intersects(view.first, view.extent)))
                     invalid = true;
                 if (std::none_of(groups.begin(), groups.end(), [&](const Group& g) { return g.data == input.source; }))
                     groups.push_back({input.source});
@@ -351,7 +356,7 @@ struct ComputeAliasPlan {
                         continue;
                     const auto& av = a.observation.view;
                     const auto& bv = b.observation.view;
-                    if (!(av.writable || bv.writable))
+                    if (!((av.writable && a.shader_writes) || (bv.writable && b.shader_writes)))
                         continue;
                     if (av.first <= bv.first ? bv.first - av.first < av.extent
                                              : av.first - bv.first < bv.extent)
@@ -366,7 +371,8 @@ struct ComputeAliasPlan {
         current.has_dynamic_texture_handle = has_dynamic_texture_handle;
         for (const auto& b : bindings)
             current.bindings.push_back(Observe(device, heap, b.table, b.offset, b.slot, b.is_buffer,
-                                               b.expected_writable, b.expected_kind, b.guest_slot_va));
+                                               b.expected_writable, b.expected_kind, b.guest_slot_va,
+                                               b.shader_writes));
         current.Classify();
         if (inputs[0].source && current.incomplete) return false;
         if (!inputs[0].source && !inferred_alias && !current.inferred_alias)
@@ -387,7 +393,8 @@ struct ComputeAliasPlan {
         current.has_dynamic_texture_handle = has_dynamic_texture_handle;
         for (const auto& b : bindings)
             current.bindings.push_back(Observe(device, heap, b.table, b.offset, b.slot, b.is_buffer,
-                                               b.expected_writable, b.expected_kind, b.guest_slot_va));
+                                               b.expected_writable, b.expected_kind, b.guest_slot_va,
+                                               b.shader_writes));
         current.Classify();
         auto* pool = device ? device->input_pool.get() : nullptr;
         std::ostringstream oss;

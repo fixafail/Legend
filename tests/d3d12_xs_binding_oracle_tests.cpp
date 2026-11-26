@@ -2439,6 +2439,223 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                 if (rwtex_cpso) Vtbl<ULONG(WINAPI*)(void*)>(rwtex_cpso, 0x10)(rwtex_cpso);
                 if (!rwtex_ok) ring_alias_ok = false;
             }
+
+            // Read-only RWByteAddressBuffer UAV sub-range overlapping a whole-arena ByteAddressBuffer SRV
+            // on the same placed buffer (reproducing step3m CS_ResolveToGBufferTiled_7 t0s22 [0..174MiB) SRV +
+            // t0s34 sub-range UAV executing only rawBufferLoad): must pass PlanComputeAliases without false
+            // rec_inv=1 overlap invalidation, execute cleanly on GPU/WARP, and still reject genuine UAV writes
+            // overlapping the SRV range!
+            if (ring_alias_ok) {
+                D3D12_DESCRIPTOR_RANGE1 ro_uav_ranges[3]{
+                    {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 1u, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 0u},
+                    {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 1u, 1u, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 1u},
+                    {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 2u, 1u, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 2u},
+                };
+                D3D12_ROOT_PARAMETER1 ro_uav_param{};
+                ro_uav_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                ro_uav_param.DescriptorTable = {3u, ro_uav_ranges};
+                ro_uav_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                D3D12_VERSIONED_ROOT_SIGNATURE_DESC ro_uav_vrs{};
+                ro_uav_vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+                ro_uav_vrs.Desc_1_1 = {1u, &ro_uav_param};
+                Microsoft::WRL::ComPtr<ID3DBlob> ro_uav_rsb;
+                Microsoft::WRL::ComPtr<ID3D12RootSignature> ro_uav_rs;
+                bool ro_uav_ok =
+                    SUCCEEDED(D3D12SerializeVersionedRootSignature(&ro_uav_vrs, &ro_uav_rsb, nullptr)) &&
+                    SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+                        dev, 0u, ro_uav_rsb->GetBufferPointer(), ro_uav_rsb->GetBufferSize(), IID_PPV_ARGS(&ro_uav_rs))) &&
+                    ro_uav_rs;
+
+                // Shader 1: u1 (s[4:7]) is RWByteAddressBuffer overlapping t0 (s[0:3]), but ONLY executes buffer_load_dword;
+                // output goes to non-overlapping u2 (s[16:19]).
+                const std::vector<std::uint32_t> ro_uav_isa{
+                    EncSmem0(2u, 0u, 8u), EncSmem1(125u, 0u),       // s[0:3]   = t0 ([0..2048) SRV)
+                    EncSmem0(2u, 4u, 8u), EncSmem1(125u, 32u),      // s[4:7]   = u1 ([768..832) read-only UAV)
+                    EncSmem0(2u, 16u, 8u), EncSmem1(125u, 64u),     // s[16:19] = u2 ([4096..4160) output UAV)
+                    EncVop1(1u, 0u, 128u),                          // v0 = 0
+                    EncMubuf0(12u, true, false, 256u), EncMubuf1(0u, 1u, 0u), // v1 = t0.Load(256)
+                    EncMubuf0(12u, true, false, 0u), EncMubuf1(0u, 2u, 1u),   // v2 = u1.Load(0)
+                    EncVop2(37u, 3u, 1u, 256u + 2u),                // v3 = v1 + v2
+                    EncMubuf0(28u, true, false, 0u), EncMubuf1(0u, 3u, 4u),   // u2.Store(0, v3)
+                    EncSopp(1u, 0)
+                };
+                const auto ro_uav_dxbc = BuildFssmDxbc(
+                    ShaderStage::Compute, 11, (20u << 16) | 0x20u, {}, {},
+                    {{5u, 1u, 0u, 12u}, {7u, 1u, 1u, 11u}, {7u, 1u, 2u, 11u}},
+                    {{0x300u, 0u, 0u, 4u, 0u, 8u, 4u},
+                     {0x303u, 8u, 1u, 4u, 0u, 8u, 4u},
+                     {0x303u, 16u, 2u, 4u, 0u, 8u, 4u}},
+                    {{3u, 0u, 1u, 0u, 8u}, {3u, 8u, 1u, 1u, 8u}, {3u, 16u, 1u, 2u, 8u}}, ro_uav_isa, 1u);
+
+                // Shader 2 (Counter-probe): u1 ALSO executes buffer_store_dword, genuinely mutating bytes overlapping t0!
+                const std::vector<std::uint32_t> mut_uav_isa{
+                    EncSmem0(2u, 0u, 8u), EncSmem1(125u, 0u),
+                    EncSmem0(2u, 4u, 8u), EncSmem1(125u, 32u),
+                    EncSmem0(2u, 16u, 8u), EncSmem1(125u, 64u),
+                    EncVop1(1u, 0u, 128u),
+                    EncMubuf0(12u, true, false, 256u), EncMubuf1(0u, 1u, 0u),
+                    EncMubuf0(28u, true, false, 0u), EncMubuf1(0u, 1u, 1u),   // u1.Store(0, v1) -> mutates=true!
+                    EncMubuf0(28u, true, false, 0u), EncMubuf1(0u, 1u, 4u),
+                    EncSopp(1u, 0)
+                };
+                const auto mut_uav_dxbc = BuildFssmDxbc(
+                    ShaderStage::Compute, 11, (20u << 16) | 0x20u, {}, {},
+                    {{5u, 1u, 0u, 12u}, {7u, 1u, 1u, 11u}, {7u, 1u, 2u, 11u}},
+                    {{0x300u, 0u, 0u, 4u, 0u, 8u, 4u},
+                     {0x303u, 8u, 1u, 4u, 0u, 8u, 4u},
+                     {0x303u, 16u, 2u, 4u, 0u, 8u, 4u}},
+                    {{3u, 0u, 1u, 0u, 8u}, {3u, 8u, 1u, 1u, 8u}, {3u, 16u, 1u, 2u, 8u}}, mut_uav_isa, 1u);
+
+                D3D12_COMPUTE_PIPELINE_STATE_DESC ro_uav_cpso_desc{};
+                ro_uav_cpso_desc.pRootSignature = ro_uav_rs.Get();
+                ro_uav_cpso_desc.CS = {ro_uav_dxbc.data(), ro_uav_dxbc.size()};
+                void* ro_uav_cpso = nullptr;
+                D3D12_COMPUTE_PIPELINE_STATE_DESC mut_uav_cpso_desc{};
+                mut_uav_cpso_desc.pRootSignature = ro_uav_rs.Get();
+                mut_uav_cpso_desc.CS = {mut_uav_dxbc.data(), mut_uav_dxbc.size()};
+                void* mut_uav_cpso = nullptr;
+                if (ro_uav_ok) {
+                    ro_uav_ok =
+                        SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(
+                            dev, 0x58)(dev, &ro_uav_cpso_desc, xsx::d3d::kIidID3D12PipelineState, &ro_uav_cpso)) &&
+                        SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(
+                            dev, 0x58)(dev, &mut_uav_cpso_desc, xsx::d3d::kIidID3D12PipelineState, &mut_uav_cpso)) &&
+                        ro_uav_cpso && mut_uav_cpso;
+                }
+
+                if (ro_uav_ok) {
+                    std::uint8_t* seed_ptr = nullptr;
+                    if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(ind_up, 0x40)(
+                            ind_up, 0u, nullptr, reinterpret_cast<void**>(&seed_ptr))) && seed_ptr) {
+                        std::memset(seed_ptr, 0, 1024u);
+                        const std::uint32_t w256 = 0x12340000u;
+                        const std::uint32_t w768 = 0x00005678u;
+                        const D3D12_DISPATCH_ARGUMENTS dargs_ro{1u, 1u, 1u};
+                        std::memcpy(seed_ptr + 256u, &w256, sizeof(w256));
+                        std::memcpy(seed_ptr + 512u, &dargs_ro, sizeof(dargs_ro));
+                        std::memcpy(seed_ptr + 768u, &w768, sizeof(w768));
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(ind_up, 0x48)(ind_up, 0u, nullptr);
+                    }
+                    Vtbl<HRESULT(WINAPI*)(void*)>(alloc, 0x40)(alloc);
+                    Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, nullptr, 0u);
+                    D3D12_RESOURCE_BARRIER cs_to_cd{};
+                    cs_to_cd.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                           D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+                    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(cl, 0xD0)(cl, 1u, &cs_to_cd);
+                    Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(cl, 0x78)(
+                        cl, ring_buf, 0ULL, ind_up, 0ULL, 1024ULL);
+                    D3D12_RESOURCE_BARRIER cd_to_ind{};
+                    cd_to_ind.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+                    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(cl, 0xD0)(cl, 1u, &cd_to_ind);
+                    Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+                    void* seed_ro[1] = {cl};
+                    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, seed_ro);
+                    WaitQueueIdle(q, dev);
+
+                    const UINT64 ro_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 32u) * cbv_incr;
+                    D3D12_SHADER_RESOURCE_VIEW_DESC arena_srv{};
+                    arena_srv.Format = DXGI_FORMAT_R32_TYPELESS;
+                    arena_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    arena_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    arena_srv.Buffer.FirstElement = 0u;
+                    arena_srv.Buffer.NumElements = 512u; // [0..2048)
+                    arena_srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, UINT64)>(dev, 0x90)(
+                        dev, ring_buf, &arena_srv, ro_table);
+
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC overlap_ro_uav{};
+                    overlap_ro_uav.Format = DXGI_FORMAT_R32_TYPELESS;
+                    overlap_ro_uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    overlap_ro_uav.Buffer.FirstElement = 768u / 4u; // [768..832), inside [0..2048)!
+                    overlap_ro_uav.Buffer.NumElements = 16u;
+                    overlap_ro_uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                    Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
+                        dev, ring_buf, nullptr, &overlap_ro_uav, ro_table + cbv_incr);
+
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC out_uav{};
+                    out_uav.Format = DXGI_FORMAT_R32_TYPELESS;
+                    out_uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    out_uav.Buffer.FirstElement = 4096u / 4u; // [4096..4160), disjoint from [0..2048)
+                    out_uav.Buffer.NumElements = 16u;
+                    out_uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                    Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
+                        dev, ring_buf, nullptr, &out_uav, ro_table + 2u * cbv_incr);
+
+                    Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
+                    Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, ro_uav_cpso, 0u);
+                    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl, 0x100)(worker_cl, 1u, wh);
+                    Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl, 0x108)(worker_cl, ro_uav_rs.Get());
+                    Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, ro_table);
+                    Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(worker_cl, 0x1E8)(
+                        worker_cl, disp_sig.Get(), 1u, ring_buf, 512ULL, nullptr, 0ULL);
+                    Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &uav_to_src);
+                    Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(worker_cl, 0x78)(
+                        worker_cl, rb_buf, 0ULL, ring_buf, 4096ULL, sizeof(std::uint32_t));
+                    Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
+
+                    void* exec_ro[1] = {worker_cl};
+                    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, exec_ro);
+                    ro_uav_ok = WaitQueueIdle(q, dev);
+
+                    std::uint32_t got_ro_sum = 0u;
+                    if (ro_uav_ok && SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
+                            rb_buf, 0u, nullptr, reinterpret_cast<void**>(&rb_words))) && rb_words) {
+                        got_ro_sum = rb_words[0];
+                        rb_words[0] = 0xCAFE3333u;
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+                    }
+                    if (!ro_uav_ok || got_ro_sum != 0x12345678u) {
+                        std::fprintf(stderr,
+                                     "[FAIL] Read-only RWByteAddressBuffer overlapping whole-arena SRV failed: ok=%d got=0x%08x\n",
+                                     ro_uav_ok ? 1 : 0, got_ro_sum);
+                        ro_uav_ok = false;
+                    }
+
+                    // Counter-probe: mut_uav_cpso writes to u1 ([768..832)), overlapping t0 ([0..2048))!
+                    // PlanComputeAliases MUST set invalid=true and abort submission under XSX_STOP_BEFORE_TRACED_SUBMIT=1.
+                    if (ro_uav_ok &&
+                        GetEnvironmentVariableA("XSX_COMPUTE_BUFFER_ALIASES", alias_env, sizeof(alias_env)) > 0 &&
+                        (!std::strcmp(alias_env, "auto") || !std::strcmp(alias_env, "snapshot")) &&
+                        GetEnvironmentVariableA("XSX_STOP_BEFORE_TRACED_SUBMIT", stop_env, sizeof(stop_env)) > 0 &&
+                        stop_env[0] == '1') {
+                        D3D12_RESOURCE_BARRIER src_to_ind{};
+                        src_to_ind.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                 D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+                        Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
+                        Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, mut_uav_cpso, 0u);
+                        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl, 0x100)(worker_cl, 1u, wh);
+                        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl, 0x108)(worker_cl, ro_uav_rs.Get());
+                        Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, ro_table);
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &src_to_ind);
+                        Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(worker_cl, 0x1E8)(
+                            worker_cl, disp_sig.Get(), 1u, ring_buf, 512ULL, nullptr, 0ULL);
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &uav_to_src);
+                        Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(worker_cl, 0x78)(
+                            worker_cl, rb_buf, 0ULL, ring_buf, 4096ULL, sizeof(std::uint32_t));
+                        Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
+
+                        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, exec_ro);
+                        WaitQueueIdle(q, dev);
+
+                        std::uint32_t after_mut_overlap = 0u;
+                        if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
+                                rb_buf, 0u, nullptr, reinterpret_cast<void**>(&rb_words))) && rb_words) {
+                            after_mut_overlap = rb_words[0];
+                            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+                        }
+                        if (after_mut_overlap != 0xCAFE3333u) {
+                            std::fprintf(stderr,
+                                         "[FAIL] Mutating RWByteAddressBuffer overlapping SRV was NOT rejected by PlanComputeAliases (got=0x%08x)\n",
+                                         after_mut_overlap);
+                            ro_uav_ok = false;
+                        }
+                    }
+                }
+                if (mut_uav_cpso) Vtbl<ULONG(WINAPI*)(void*)>(mut_uav_cpso, 0x10)(mut_uav_cpso);
+                if (ro_uav_cpso) Vtbl<ULONG(WINAPI*)(void*)>(ro_uav_cpso, 0x10)(ro_uav_cpso);
+                if (!ro_uav_ok) ring_alias_ok = false;
+            }
         }
 
         if (worker_cl_2) Vtbl<ULONG(WINAPI*)(void*)>(worker_cl_2, 0x10)(worker_cl_2);

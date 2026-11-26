@@ -3059,7 +3059,7 @@ struct XboxCommandList {
                 }
                 plan->bindings.push_back(ComputeAliasPlan::Observe(
                     owner, heap, slot.table, slot.offset, plan->bases[slot.table] + slot.offset,
-                    expect_buffer, slot.writable, slot.kind, guest_slot_va));
+                    expect_buffer, slot.writable, slot.kind, guest_slot_va, slot.mutates));
             }
             for (const auto& b : plan->bindings) {
                 const auto& expected = pso->signed_compute_buffers->slots;
@@ -6396,7 +6396,7 @@ struct XboxCommandList {
                         for (UINT t = 0; t < s->bound_xpso->table_slots.size() && t < root.bases.size(); ++t) {
                             if (!s->bound_xpso->table_slots[t] || !root.bases[t].sequence) continue;
                             const UINT base = static_cast<UINT>(root.bases[t].value);
-                            const UINT span = (std::min)(s->bound_xpso->table_slots[t], 32u);
+                            const UINT span = (std::min)(s->bound_xpso->table_slots[t], 64u);
                             for (UINT k = 0; k < span && base + k < pslots.count; ++k) {
                                 AliasSlotDiagnostic sd{t, k, base + k};
                                 sd.obs = pslots.Read(base + k, *s->owner->producer_uavs);
