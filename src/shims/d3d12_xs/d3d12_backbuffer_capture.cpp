@@ -68,10 +68,18 @@ bool ExecuteAndWait(ID3D12Device* dev, ID3D12CommandQueue* q, ID3D12CommandList*
         Sleep(1);
         hr = q->Signal(fence, 1);
     }
-    if (SUCCEEDED(hr) && fence->GetCompletedValue() < 1 && FAILED(fence->SetEventOnCompletion(1, nullptr))) {
-        while (fence->GetCompletedValue() < 1 && SUCCEEDED(dev->GetDeviceRemovedReason())) Sleep(1);
+    if (SUCCEEDED(hr) && fence->GetCompletedValue() < 1) {
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!ev || FAILED(fence->SetEventOnCompletion(1, ev)) ||
+            WaitForSingleObject(ev, 10000u) != WAIT_OBJECT_0) {
+            if (ev) CloseHandle(ev);
+            fence->Release();
+            return false;
+        }
+        CloseHandle(ev);
     }
-    const bool ok = SUCCEEDED(hr) && fence->GetCompletedValue() == 1;
+    const std::uint64_t done = fence->GetCompletedValue();
+    const bool ok = SUCCEEDED(hr) && done == 1ULL && SUCCEEDED(dev->GetDeviceRemovedReason());
     fence->Release();
     return ok;
 }

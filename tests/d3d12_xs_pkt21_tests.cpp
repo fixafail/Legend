@@ -605,7 +605,7 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
         dev, &shd.base, xsx::d3d::kIidID3D12DescriptorHeap, &samp_heap);
 
     // 2. Game RootSignature: Param 0 = SRV Table (t0, space1), Param 1 = 3x 32BitConstants (b500: slot, u_f32, v_f32)
-    D3D12_DESCRIPTOR_RANGE1 srv_rng{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 1u,
+    D3D12_DESCRIPTOR_RANGE1 srv_rng{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0u, 1u,
                                     D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 0u};
     D3D12_ROOT_PARAMETER1 rps[2]{};
     rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -844,8 +844,10 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
                         bc7_tsharp, 0x5Au, 9u);
     std::memcpy(static_cast<std::uint8_t*>(placed_heap_mem) + 20000u * 32u, bc7_tsharp, 32u);
 
+    wchar_t warp_env[8]{};
+    const bool force_warp = (GetEnvironmentVariableW(L"XSX_FORCE_WARP", warp_env, 8u) == 1u && warp_env[0] == L'1');
     std::uint8_t px_left[4]{}, px_right[4]{};
-    if (!sample_slot_uv(20000u, 0.25f, 0.5f, px_left, nullptr, true) ||
+    if (!sample_slot_uv(20000u, 0.25f, 0.5f, px_left, nullptr, !force_warp) ||
         !sample_slot_uv(20000u, 0.75f, 0.5f, px_right)) {
         std::fprintf(stderr, "[FAIL] PKT-21: BC7 sample execution failed\n");
         return false;
@@ -1721,6 +1723,8 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
         }
 
         // CPU-only Staging-Heap: Dev_CreateSRV darf weder l1_tex noch UmaTextureCache sofort materialisieren!
+        const UINT cpu_srv_incr = Vtbl<UINT(WINAPI*)(void*, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0x78)(
+            dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         D3D12_DESCRIPTOR_HEAP_DESC cpu_srv_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
         void* cpu_srv_heap = nullptr;
         if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
@@ -1901,9 +1905,9 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
 
         // Binde direkte SRV VOR dem Teil-Schreibzugriff in Slot 20205 und sample einmal (belegt UmaTextureCache-Bindung!)
         Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, std::uint64_t)>(dev, 0x90)(
-            dev, l3_tex, nullptr, cpu_srv_base + 32u);
+            dev, l3_tex, nullptr, cpu_srv_base + 1u * cpu_srv_incr);
         Vtbl<void(WINAPI*)(void*, UINT, std::uint64_t, std::uint64_t, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0xC0)(
-            dev, 1u, gpu_placed_base + 20205u * 32u, cpu_srv_base + 32u, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            dev, 1u, gpu_placed_base + 20205u * 32u, cpu_srv_base + 1u * cpu_srv_incr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         {
             std::array<BYTE, 4> pre_px{};
             if (!sample_slot_uv(20205u, 64.5f / 256.0f, 80.5f / 256.0f, pre_px.data()) ||
@@ -2058,9 +2062,9 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
         }
         // CreateSRV(l4_tex_b) @ 20208, CreatePlacedSrv(l3_va) @ 20209, roher T# @ 20210
         Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, std::uint64_t)>(dev, 0x90)(
-            dev, l4_tex_b, nullptr, cpu_srv_base + 64u);
+            dev, l4_tex_b, nullptr, cpu_srv_base + 2u * cpu_srv_incr);
         Vtbl<void(WINAPI*)(void*, UINT, std::uint64_t, std::uint64_t, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0xC0)(
-            dev, 1u, gpu_placed_base + 20208u * 32u, cpu_srv_base + 64u, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            dev, 1u, gpu_placed_base + 20208u * 32u, cpu_srv_base + 2u * cpu_srv_incr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         make_placed(dev, &bc7_rd0, &l3_pv, static_cast<SIZE_T>(gpu_placed_base + 20209u * 32u));
         std::memcpy(static_cast<std::uint8_t*>(placed_heap_mem) + 20210u * 32u, l3_tsharp, 32u);
 
@@ -2202,7 +2206,374 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
         }
         std::printf("[PASS] L5: Native fallbacks (BC+UAV, 0x100 linear) and 4KB small-console BC1 array verified\n");
 
-        std::memset(static_cast<std::uint8_t*>(placed_heap_mem) + 20200u * 32u, 0, 12u * 32u);
+        // --- (L6) Gegenprobe: Abgewiesener Schreibzugriff darf NICHT auf GpuAuthoritative wechseln ---
+        void* l6_uma = XMemVirtualAlloc(nullptr, static_cast<SIZE_T>(lazy_bc7_lay.total_byte_size),
+                                        MEM_RESERVE | MEM_COMMIT, 0u, PAGE_READWRITE);
+        const std::uint8_t kPbL6 = 0x45u;
+        const std::uint64_t l6_base = reinterpret_cast<std::uint64_t>(l6_uma);
+        const std::uint64_t l6_va = l6_base | (static_cast<std::uint64_t>(kPbL6) << 8);
+        std::vector<std::vector<std::uint8_t>> l6_ref_mips;
+        populate_bc7_mips(lazy_bc7_lay, kPbL6, l6_uma, l6_ref_mips, 601u);
+        {
+            std::uint8_t l6_c0[16]{};
+            EncodeSolidBc7Mode6Block(212u, 52u, 96u, 255u, l6_c0);
+            std::memcpy(l6_ref_mips[0].data() + (32u * 64u + 32u) * 16u, l6_c0, 16u);
+            xsx::d3d::SwizzleLinearToGfx10Cpu(lazy_bc7_lay, 0u, 0u, kPbL6, l6_ref_mips[0].data(), 64u * 16u,
+                                              l6_uma, static_cast<std::size_t>(lazy_bc7_lay.total_byte_size));
+        }
+        void* l6_tex = nullptr;
+        if (FAILED(create_placed_x(l6_va, bc7_desc1, nullptr, &l6_tex)) || !l6_tex ||
+            diag->UnwrapResourceNative(l6_tex) != nullptr) {
+            std::fprintf(stderr, "[FAIL] L6 lazy BC7 creation failed\n");
+            return false;
+        }
+        Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, std::uint64_t)>(dev, 0x90)(
+            dev, l6_tex, nullptr, cpu_srv_base + 3u * cpu_srv_incr);
+        Vtbl<void(WINAPI*)(void*, UINT, std::uint64_t, std::uint64_t, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0xC0)(
+            dev, 1u, gpu_placed_base + 20212u * 32u, cpu_srv_base + 3u * cpu_srv_incr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        PlacedView l6_pv = l1_pv;
+        l6_pv.va = l6_va;
+        make_placed(dev, &bc7_rd0, &l6_pv, static_cast<SIZE_T>(gpu_placed_base + 20213u * 32u));
+        std::uint32_t l6_tsharp[8]{};
+        EncodeGfx10TSharp2D(l6_base, 256u, 256u, 1u, 0u, 9u,
+                            DXGI_FORMAT_BC7_UNORM, xsx::d3d::kGfx10Sw64KB_S_X, false, l6_tsharp, kPbL6, 9u);
+        std::memcpy(static_cast<std::uint8_t*>(placed_heap_mem) + 20214u * 32u, l6_tsharp, 32u);
+        for (UINT sl : {20212u, 20213u, 20214u}) {
+            std::array<BYTE, 4> px{};
+            if (!sample_slot_uv(sl, center_uv, center_uv, px.data()) ||
+                std::abs(int(px[0]) - 212) > 2 || std::abs(int(px[1]) - 52) > 2 || std::abs(int(px[2]) - 96) > 2) {
+                std::fprintf(stderr, "[FAIL] L6 initial SRV sample @ slot %u got (%u,%u,%u,%u)\n",
+                             sl, px[0], px[1], px[2], px[3]);
+                return false;
+            }
+        }
+        // Abgewiesene CPU- und GPU-Schreibversuche (unausgerichtete BC7-Box, ungueltige Subressource, nullptr, dx=2)
+        {
+            std::vector<std::uint8_t> dummy_blk(16u * 16u, 0xFFu);
+            const D3D12_BOX bad_bc_box{2u, 0u, 0u, 18u, 16u, 1u};
+            const HRESULT hr_unaligned = Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_BOX*, const void*, UINT, UINT)>(
+                l6_tex, 0x60)(l6_tex, 0u, &bad_bc_box, dummy_blk.data(), 4u * 16u, 16u * 16u);
+            const HRESULT hr_bad_sub = Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_BOX*, const void*, UINT, UINT)>(
+                l6_tex, 0x60)(l6_tex, 9u, nullptr, dummy_blk.data(), 16u, 16u);
+            const HRESULT hr_null_src = Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_BOX*, const void*, UINT, UINT)>(
+                l6_tex, 0x60)(l6_tex, 0u, nullptr, nullptr, 64u * 16u, 64u * 64u * 16u);
+            if (hr_unaligned != E_INVALIDARG || hr_bad_sub != E_INVALIDARG || hr_null_src != E_INVALIDARG ||
+                diag->UnwrapResourceNative(l6_tex) != nullptr) {
+                std::fprintf(stderr,
+                             "[FAIL] L6 rejected WriteToSubresource unexpected hr=(0x%08lX,0x%08lX,0x%08lX) nat=%p\n",
+                             static_cast<unsigned long>(hr_unaligned),
+                             static_cast<unsigned long>(hr_bad_sub),
+                             static_cast<unsigned long>(hr_null_src),
+                             diag->UnwrapResourceNative(l6_tex));
+                return false;
+            }
+            // Abgewiesenes CopyTextureRegion mit unausgerichtetem BC-Zieloffset dx=2
+            Vtbl<HRESULT(WINAPI*)(void*)>(alloc, 0x40)(alloc);
+            Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, nullptr, 0u);
+            D3D12_TEXTURE_COPY_LOCATION dst_bad{};
+            dst_bad.pResource = static_cast<ID3D12Resource*>(l6_tex);
+            dst_bad.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst_bad.SubresourceIndex = 0u;
+            D3D12_TEXTURE_COPY_LOCATION src_bad{};
+            src_bad.pResource = static_cast<ID3D12Resource*>(patch_up);
+            src_bad.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src_bad.PlacedFootprint.Footprint = {DXGI_FORMAT_BC7_UNORM, 16u, 16u, 1u, 256u};
+            const D3D12_BOX box_16{0u, 0u, 0u, 16u, 16u, 1u};
+            Vtbl<void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                               const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*)>(cl, 0x80)(
+                cl, &dst_bad, 2u, 0u, 0u, &src_bad, &box_16);
+            Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+            void* cls_arr[1] = {cl};
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, cls_arr);
+            if (!WaitQueueIdle(nat_dev, q) || diag->UnwrapResourceNative(l6_tex) != nullptr) {
+                std::fprintf(stderr, "[FAIL] L6 rejected CopyTextureRegion materialized or broke queue\n");
+                return false;
+            }
+        }
+        // Alle urspruenglichen Bytes und unberuehrten Mips 0..8 muessen bytegenau erhalten sein
+        for (UINT m = 0u; m < 9u; ++m) {
+            std::vector<std::uint8_t> got;
+            const auto& ml = lazy_bc7_lay.mips[m];
+            if (!readback_bc_mip_exact(l6_tex, m, bc7_nat_rd, ml.elem_width, ml.elem_height, 16u,
+                                       q, alloc, cl, got) ||
+                got.size() != l6_ref_mips[m].size() ||
+                std::memcmp(got.data(), l6_ref_mips[m].data(), got.size()) != 0) {
+                std::fprintf(stderr, "[FAIL] L6 post-rejection mip %u byte mismatch\n", m);
+                return false;
+            }
+        }
+        // Auch NACH erfolgter Materialisierung darf ein abgewiesener WriteToSubresource-Aufruf NICHT GpuAuthoritative setzen
+        {
+            std::vector<std::uint8_t> dummy_blk(16u * 16u, 0xAAu);
+            const D3D12_BOX bad_bc_box{2u, 0u, 0u, 18u, 16u, 1u};
+            if (Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_BOX*, const void*, UINT, UINT)>(l6_tex, 0x60)(
+                    l6_tex, 0u, &bad_bc_box, dummy_blk.data(), 4u * 16u, 16u * 16u) != E_INVALIDARG) {
+                std::fprintf(stderr, "[FAIL] L6 post-materialize rejected write did not return E_INVALIDARG\n");
+                return false;
+            }
+        }
+        // Gegenprobe auf verbleibende UMA-Autoritaet: UMA-Update in l6_uma muss weiterhin in SRVs & Copy-Readback sichtbar sein!
+        std::vector<std::vector<std::uint8_t>> l6_upd_mips = l6_ref_mips;
+        {
+            for (std::uint32_t by = 0u; by < 64u; ++by) {
+                for (std::uint32_t bx = 0u; bx < 64u; ++bx) {
+                    make_unique_bc7_block(602u, 0u, bx, by, l6_upd_mips[0].data() + (by * 64u + bx) * 16u);
+                }
+            }
+            std::uint8_t l6_c1[16]{};
+            EncodeSolidBc7Mode6Block(36u, 224u, 108u, 255u, l6_c1);
+            std::memcpy(l6_upd_mips[0].data() + (32u * 64u + 32u) * 16u, l6_c1, 16u);
+            xsx::d3d::SwizzleLinearToGfx10Cpu(lazy_bc7_lay, 0u, 0u, kPbL6, l6_upd_mips[0].data(), 64u * 16u,
+                                              l6_uma, static_cast<std::size_t>(lazy_bc7_lay.total_byte_size));
+        }
+        for (UINT sl : {20212u, 20213u, 20214u}) {
+            std::array<BYTE, 4> px{};
+            if (!sample_slot_uv(sl, center_uv, center_uv, px.data()) ||
+                std::abs(int(px[0]) - 36) > 2 || std::abs(int(px[1]) - 224) > 2 || std::abs(int(px[2]) - 108) > 2) {
+                std::fprintf(stderr, "[FAIL] L6 UMA authority lost after rejected write @ slot %u: (%u,%u,%u,%u)\n",
+                             sl, px[0], px[1], px[2], px[3]);
+                return false;
+            }
+        }
+        for (UINT m = 0u; m < 9u; ++m) {
+            std::vector<std::uint8_t> got;
+            const auto& ml = lazy_bc7_lay.mips[m];
+            if (!readback_bc_mip_exact(l6_tex, m, bc7_nat_rd, ml.elem_width, ml.elem_height, 16u,
+                                       q, alloc, cl, got) ||
+                std::memcmp(got.data(), l6_upd_mips[m].data(), got.size()) != 0) {
+                std::fprintf(stderr, "[FAIL] L6 updated UMA copy-source mip %u byte mismatch\n", m);
+                return false;
+            }
+        }
+        std::printf("[PASS] L6: Rejected writes preserved UMA authority and all 9 mips byte-for-byte\n");
+
+        // --- (L7) Gegenprobe: Texture2DArray mit fehlender Schicht 0 und gueltigen Daten in Schicht 1 ---
+        xsx::d3d::Gfx10SurfaceLayout arr_bc7_lay{};
+        xsx::d3d::ComputeGfx10SurfaceLayout(256u, 256u, 2u, 9u, false,
+                                            DXGI_FORMAT_BC7_UNORM, xsx::d3d::kGfx10Sw64KB_S_X, arr_bc7_lay);
+        if (!arr_bc7_lay.valid || arr_bc7_lay.array_slices != 2u ||
+            arr_bc7_lay.slice_byte_size != 131072ULL || arr_bc7_lay.total_byte_size != 262144ULL) {
+            std::fprintf(stderr, "[FAIL] L7 unexpected 2-slice BC7 array layout\n");
+            return false;
+        }
+        void* l7_ap = XMemVirtualAlloc(nullptr, static_cast<SIZE_T>(arr_bc7_lay.total_byte_size),
+                                       MEM_RESERVE, 0u, PAGE_NOACCESS);
+        std::uintptr_t l7_pages = 2u;
+        std::uintptr_t l7_pfns[2]{};
+        if (!l7_ap || !XMemAllocatePhysicalPages(0u, &l7_pages, l7_pfns)) {
+            std::fprintf(stderr, "[FAIL] L7 XMem reserve/alloc failed\n");
+            return false;
+        }
+        const std::uint64_t l7_base = reinterpret_cast<std::uint64_t>(l7_ap);
+        const std::uint8_t kPbL7 = 0x3Au;
+        const std::uint64_t l7_va = l7_base | (static_cast<std::uint64_t>(kPbL7) << 8);
+        // Mappe physische Seiten NUR fuer Schicht 1 (+0x20000, +0x30000); Schicht 0 (+0x00000..+0x1FFFF) bleibt ungemappt!
+        void* l7_s1_vas[2] = {
+            reinterpret_cast<void*>(l7_base + 0x20000ULL),
+            reinterpret_cast<void*>(l7_base + 0x30000ULL),
+        };
+        if (!XMemMapPhysicalPagesScatter(l7_s1_vas, 2u, l7_pfns)) {
+            std::fprintf(stderr, "[FAIL] L7 XMemMapPhysicalPagesScatter for slice 1 failed\n");
+            return false;
+        }
+        auto* l7_s1_ptr = static_cast<std::uint8_t*>(l7_ap) + static_cast<std::size_t>(arr_bc7_lay.slice_byte_size);
+        std::memset(l7_s1_ptr, 0, static_cast<std::size_t>(arr_bc7_lay.slice_byte_size));
+        std::vector<std::vector<std::uint8_t>> l7_s1_expected(9u);
+        for (std::uint32_t m = 0u; m < 9u; ++m) {
+            const auto& ml = arr_bc7_lay.mips[m];
+            auto& lin = l7_s1_expected[m];
+            lin.resize(std::size_t(ml.elem_width) * ml.elem_height * 16u);
+            for (std::uint32_t by = 0u; by < ml.elem_height; ++by) {
+                for (std::uint32_t bx = 0u; bx < ml.elem_width; ++bx) {
+                    make_unique_bc7_block(709u, m, bx, by, lin.data() + (std::size_t(by) * ml.elem_width + bx) * 16u);
+                }
+            }
+            if (m == 0u) {
+                std::uint8_t s1_orig_blk[16]{};
+                EncodeSolidBc7Mode6Block(28u, 196u, 244u, 255u, s1_orig_blk);
+                std::memcpy(lin.data() + (16u * 64u + 16u) * 16u, s1_orig_blk, 16u);
+            }
+            xsx::d3d::SwizzleLinearToGfx10Cpu(arr_bc7_lay, m, 1u, kPbL7, lin.data(), ml.elem_width * 16u,
+                                              l7_s1_ptr, static_cast<std::size_t>(arr_bc7_lay.slice_byte_size));
+        }
+
+        D3D12_RESOURCE_DESC1 arr_bc7_d1 = bc7_desc1;
+        arr_bc7_d1.DepthOrArraySize = 2u;
+        void* l7_tex = nullptr;
+        if (FAILED(create_placed_x(l7_va, arr_bc7_d1, nullptr, &l7_tex)) || !l7_tex ||
+            diag->UnwrapResourceNative(l7_tex) != nullptr) {
+            std::fprintf(stderr, "[FAIL] L7 lazy 2-slice BC7 array creation failed\n");
+            return false;
+        }
+
+        // Baue Texture2DArray-PSO (MIMG dim=5 = 2D_ARRAY, v6 = 1.0f -> Schicht 1, PSV ResourceKind=7 = Texture2DArray)
+        auto arr_isa = ps_isa;
+        auto arr_samp_it = std::find(arr_isa.begin(), arr_isa.end(), EncMimg0(39u, 0xFu, 1u));
+        if (arr_samp_it == arr_isa.end()) return false;
+        *arr_samp_it = EncMimg0(39u, 0xFu, 5u);
+        arr_isa.insert(arr_samp_it, EncVop1(1u, 6u, 242u)); // v6 = 1.0f (Slice 1)
+        auto arr_bindings = ps_psv;
+        arr_bindings[1].res_kind = 7u; // DXIL ResourceKind::Texture2DArray
+        const auto arr_ps_dxbc = BuildFssmDxbc(ShaderStage::Pixel, 5, 0u, {pos_el}, {rt_el},
+                                               arr_bindings, ps_rsrc, ps_meta, arr_isa);
+        auto arr_pso_desc = gpso_desc;
+        arr_pso_desc.PS = {arr_ps_dxbc.data(), arr_ps_dxbc.size()};
+        void* arr_pso = nullptr;
+        if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**)>(dev, 0x50)(
+                dev, &arr_pso_desc, xsx::d3d::kIidID3D12PipelineState, &arr_pso)) || !arr_pso) {
+            std::fprintf(stderr, "[FAIL] L7 Texture2DArray PSO creation failed\n");
+            return false;
+        }
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC arr_srv{};
+        arr_srv.Format = DXGI_FORMAT_BC7_UNORM;
+        arr_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        arr_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        arr_srv.Texture2DArray.MostDetailedMip = 0u;
+        arr_srv.Texture2DArray.MipLevels = 9u;
+        arr_srv.Texture2DArray.FirstArraySlice = 0u;
+        arr_srv.Texture2DArray.ArraySize = 2u;
+
+        Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, std::uint64_t)>(dev, 0x90)(
+            dev, l7_tex, &arr_srv, cpu_srv_base + 4u * cpu_srv_incr);
+        Vtbl<void(WINAPI*)(void*, UINT, std::uint64_t, std::uint64_t, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0xC0)(
+            dev, 1u, gpu_placed_base + 20215u * 32u, cpu_srv_base + 4u * cpu_srv_incr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        D3D12_RESOURCE_DESC arr_bc7_rd0 = bc7_rd0;
+        arr_bc7_rd0.DepthOrArraySize = 2u;
+        PlacedView l7_pv{};
+        l7_pv.va = l7_va;
+        l7_pv.srv = arr_srv;
+        make_placed(dev, &arr_bc7_rd0, &l7_pv, static_cast<SIZE_T>(gpu_placed_base + 20216u * 32u));
+
+        std::uint32_t l7_tsharp[8]{};
+        EncodeGfx10TSharp2D(l7_base, 256u, 256u, 2u, 0u, 9u,
+                            DXGI_FORMAT_BC7_UNORM, xsx::d3d::kGfx10Sw64KB_S_X, false, l7_tsharp, kPbL7, 9u);
+        std::memcpy(static_cast<std::uint8_t*>(placed_heap_mem) + 20217u * 32u, l7_tsharp, 32u);
+
+        const float s1_orig_uv = float(16u * 4u + 2u) / 256.0f;
+        for (UINT sl : {20215u, 20216u, 20217u}) {
+            std::array<BYTE, 4> px{};
+            if (!sample_slot_uv(sl, s1_orig_uv, s1_orig_uv, px.data(), arr_pso) ||
+                std::abs(int(px[0]) - 28) > 2 || std::abs(int(px[1]) - 196) > 2 || std::abs(int(px[2]) - 244) > 2) {
+                std::fprintf(stderr,
+                             "[FAIL] L7 UmaTextureCache slice 1 SRV sample (slice 0 missing) @ slot %u got (%u,%u,%u,%u)\n",
+                             sl, px[0], px[1], px[2], px[3]);
+                return false;
+            }
+        }
+        if (diag->UnwrapResourceNative(l7_tex) != nullptr) {
+            std::fprintf(stderr, "[FAIL] L7 SRV sampling materialized lazy array prematurely\n");
+            return false;
+        }
+
+        // Erster GPU-Zugriff als Kopierquelle: vergleiche alle 9 Mips von Schicht 1 (Subressourcen 9..17) bytegenau!
+        D3D12_RESOURCE_DESC arr_nat_rd = bc7_nat_rd;
+        arr_nat_rd.DepthOrArraySize = 2u;
+        for (UINT m = 0u; m < 9u; ++m) {
+            std::vector<std::uint8_t> got;
+            const auto& ml = arr_bc7_lay.mips[m];
+            if (!readback_bc_mip_exact(l7_tex, 9u + m, arr_nat_rd, ml.elem_width, ml.elem_height, 16u,
+                                       copy_q, copy_ca, copy_cl, got) ||
+                got.size() != l7_s1_expected[m].size() ||
+                std::memcmp(got.data(), l7_s1_expected[m].data(), got.size()) != 0) {
+                std::fprintf(stderr, "[FAIL] L7 slice 1 initial copy-source mip %u byte mismatch\n", m);
+                return false;
+            }
+        }
+
+        // Partieller Schreibzugriff auf Schicht 1 Mip 0 (WriteToSubresource) und Mip 1 (CopyTextureRegion)
+        {
+            std::vector<std::uint8_t> s1_m0_patch(8u * 8u * 16u);
+            std::uint8_t s1_patch_solid[16]{};
+            EncodeSolidBc7Mode6Block(244u, 148u, 36u, 255u, s1_patch_solid);
+            for (UINT py = 0u; py < 8u; ++py) {
+                for (UINT px = 0u; px < 8u; ++px) {
+                    std::uint8_t blk[16]{};
+                    if (px == 4u && py == 4u) {
+                        std::memcpy(blk, s1_patch_solid, 16u);
+                    } else {
+                        make_unique_bc7_block(881u, 0u, px, py, blk);
+                    }
+                    std::memcpy(s1_m0_patch.data() + (py * 8u + px) * 16u, blk, 16u);
+                    std::memcpy(l7_s1_expected[0].data() + ((8u + py) * 64u + (8u + px)) * 16u, blk, 16u);
+                }
+            }
+            const D3D12_BOX s1_m0_box{32u, 32u, 0u, 64u, 64u, 1u};
+            if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_BOX*, const void*, UINT, UINT)>(l7_tex, 0x60)(
+                    l7_tex, 9u, &s1_m0_box, s1_m0_patch.data(), 8u * 16u, 8u * 8u * 16u))) {
+                std::fprintf(stderr, "[FAIL] L7 WriteToSubresource on slice 1 mip 0 failed\n");
+                return false;
+            }
+
+            // CopyTextureRegion Sub-Box [16..32, 16..32) (= 4x4 Bloecke) auf Schicht 1 Mip 1 (Subressource 10)
+            std::uint8_t* p_up = nullptr;
+            Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(patch_up, 0x40)(
+                patch_up, 0u, nullptr, reinterpret_cast<void**>(&p_up));
+            for (UINT py = 0u; py < 4u; ++py) {
+                for (UINT px = 0u; px < 4u; ++px) {
+                    std::uint8_t blk[16]{};
+                    make_unique_bc7_block(883u, 1u, px, py, blk);
+                    std::memcpy(p_up + py * 256u + px * 16u, blk, 16u);
+                    std::memcpy(l7_s1_expected[1].data() + ((4u + py) * 32u + (4u + px)) * 16u, blk, 16u);
+                }
+            }
+            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(patch_up, 0x48)(patch_up, 0u, nullptr);
+
+            Vtbl<HRESULT(WINAPI*)(void*)>(alloc, 0x40)(alloc);
+            Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, nullptr, 0u);
+            D3D12_TEXTURE_COPY_LOCATION dst_s1m1{};
+            dst_s1m1.pResource = static_cast<ID3D12Resource*>(l7_tex);
+            dst_s1m1.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst_s1m1.SubresourceIndex = 10u; // Slice 1, Mip 1
+            D3D12_TEXTURE_COPY_LOCATION src_s1m1{};
+            src_s1m1.pResource = static_cast<ID3D12Resource*>(patch_up);
+            src_s1m1.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src_s1m1.PlacedFootprint.Footprint = {DXGI_FORMAT_BC7_UNORM, 16u, 16u, 1u, 256u};
+            const D3D12_BOX box_s1m1{0u, 0u, 0u, 16u, 16u, 1u};
+            Vtbl<void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                               const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*)>(cl, 0x80)(
+                cl, &dst_s1m1, 16u, 16u, 0u, &src_s1m1, &box_s1m1);
+            Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+            void* cls_arr[1] = {cl};
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, cls_arr);
+            if (!WaitQueueIdle(nat_dev, q)) return false;
+
+            const float s1_patch_uv = float(12u * 4u + 2u) / 256.0f;
+            for (UINT sl : {20215u, 20216u, 20217u}) {
+                std::array<BYTE, 4> p_in{}, p_orig{};
+                if (!sample_slot_uv(sl, s1_patch_uv, s1_patch_uv, p_in.data(), arr_pso) ||
+                    !sample_slot_uv(sl, s1_orig_uv, s1_orig_uv, p_orig.data(), arr_pso) ||
+                    std::abs(int(p_in[0]) - 244) > 2 || std::abs(int(p_in[1]) - 148) > 2 || std::abs(int(p_in[2]) - 36) > 2 ||
+                    std::abs(int(p_orig[0]) - 28) > 2 || std::abs(int(p_orig[1]) - 196) > 2 || std::abs(int(p_orig[2]) - 244) > 2) {
+                    std::fprintf(stderr,
+                                 "[FAIL] L7 rebound Texture2DArray SRV @ slot %u: patch=(%u,%u,%u) orig=(%u,%u,%u)\n",
+                                 sl, p_in[0], p_in[1], p_in[2], p_orig[0], p_orig[1], p_orig[2]);
+                    return false;
+                }
+            }
+            for (UINT m = 0u; m < 9u; ++m) {
+                std::vector<std::uint8_t> got;
+                const auto& ml = arr_bc7_lay.mips[m];
+                if (!readback_bc_mip_exact(l7_tex, 9u + m, arr_nat_rd, ml.elem_width, ml.elem_height, 16u,
+                                           q, alloc, cl, got) ||
+                    got.size() != l7_s1_expected[m].size() ||
+                    std::memcmp(got.data(), l7_s1_expected[m].data(), got.size()) != 0) {
+                    std::fprintf(stderr, "[FAIL] L7 slice 1 post-partial-write mip %u byte mismatch\n", m);
+                    return false;
+                }
+            }
+        }
+        std::printf("[PASS] L7: Texture2DArray (slice 0 missing, slice 1 valid) verified across SRV, copy-source, and partial writes byte-for-byte\n");
+
+        std::memset(static_cast<std::uint8_t*>(placed_heap_mem) + 20200u * 32u, 0, 20u * 32u);
+        Vtbl<ULONG(WINAPI*)(void*)>(arr_pso, 0x10)(arr_pso);
+        Vtbl<ULONG(WINAPI*)(void*)>(l7_tex, 0x10)(l7_tex);
+        Vtbl<ULONG(WINAPI*)(void*)>(l6_tex, 0x10)(l6_tex);
+        XMemMapPhysicalPagesScatter(l7_s1_vas, 2u, zero_pfns);
+        XMemFreePhysicalPages(2u, l7_pfns);
+        XMemFree(l7_ap, 0ULL);
+        XMemFree(l6_uma, 0ULL);
         void* l1_all_vas[6] = {
             sfs_bc_ap,
             l1_m1_va[0],

@@ -559,8 +559,8 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
             const auto size = ReadTextureSample(reinterpret_cast<const void*>(at),
                 static_cast<std::size_t>(mip.mip_byte_size), readable, probe);
             auto& saved = entry.samples[region + slice];
-            if (saved.readable != (size != 0) || (size && std::memcmp(probe.data(), saved.bytes.data(), size)) ||
-                (!size && !slice)) match = false;
+            if (saved.readable != (size != 0) || (size && std::memcmp(probe.data(), saved.bytes.data(), size)))
+                match = false;
             if (!record && !match) return false;
             if (record) {
                 saved.readable = size != 0;
@@ -626,9 +626,16 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
 
     for (std::uint32_t m = 0u; m < entry.layout.total_mips; ++m) {
         const Gfx10MipLevelLayout& ml = entry.layout.mips[m];
-        // Pruefe zumindest Slice 0 (und alle weiteren residenten Slices)
-        bool slice0_ok = is_subrange_resident(ml.macro_block_offset, ml.mip_byte_size);
-        if (!slice0_ok) {
+        bool any_slice_ok = false;
+        for (std::uint32_t s = 0u; s < entry.layout.array_slices; ++s) {
+            const std::uint64_t slice_off =
+                static_cast<std::uint64_t>(s) * entry.layout.slice_byte_size + ml.macro_block_offset;
+            if (is_subrange_resident(slice_off, ml.mip_byte_size)) {
+                any_slice_ok = true;
+                break;
+            }
+        }
+        if (!any_slice_ok) {
             continue;
         }
         const auto region_bit = 1u << MipSourceRegion(entry.layout, m);
@@ -938,11 +945,15 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     }
     // Pruefe vor Allokation einer DEFAULT-Textur, ob mindestens 1 Mip-Level im UMA-Speicher lesbar ist
     bool any_mip_readable = false;
-    for (std::uint32_t m = 0u; m < layout.total_mips; ++m) {
-        if (IsReadableMemoryRange(dimg.image_base_va + layout.mips[m].macro_block_offset,
-                                  static_cast<std::size_t>(layout.mips[m].mip_byte_size))) {
-            any_mip_readable = true;
-            break;
+    for (std::uint32_t m = 0u; m < layout.total_mips && !any_mip_readable; ++m) {
+        for (std::uint32_t s = 0u; s < layout.array_slices; ++s) {
+            const std::uint64_t slice_off =
+                static_cast<std::uint64_t>(s) * layout.slice_byte_size + layout.mips[m].macro_block_offset;
+            if (IsReadableMemoryRange(dimg.image_base_va + slice_off,
+                                      static_cast<std::size_t>(layout.mips[m].mip_byte_size))) {
+                any_mip_readable = true;
+                break;
+            }
         }
     }
     if (!any_mip_readable) {

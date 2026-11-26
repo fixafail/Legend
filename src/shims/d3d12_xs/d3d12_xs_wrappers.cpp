@@ -679,7 +679,11 @@ void ReleaseXboxDevice(XboxDevice* d) noexcept;
 ID3D12PipelineState* EnsurePsoMaterialized(XboxDevice* d, XboxPipelineState* xpso, bool prewarm_only = false) noexcept;
 ID3D12PipelineState* EnsureRectListPsoMaterialized(XboxDevice* d, XboxPipelineState* xpso) noexcept;
 void CaptureNativePipeline(const XboxPipelineState& pso, bool include_state = false) noexcept;
-void UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE* written) noexcept;
+HRESULT WaitFenceValueStrict(ID3D12Device* native_dev,
+                             ID3D12Fence* fence,
+                             std::uint64_t target_val,
+                             DWORD timeout_ms = 10000u) noexcept;
+HRESULT UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE* written) noexcept;
 std::string ReadProgramFilter(const char* variable);
 bool MatchesProgram(const PsoClassification& c, const std::string& filter) noexcept;
 const std::string& QueueTraceProgram() {
@@ -1074,11 +1078,17 @@ struct LazyPlacedTextureState {
 };
 
 ID3D12Resource* MaterializeLazyPlacedTexture(XboxResource* xr) noexcept;
-bool EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
-                                  D3D12Gfx10Detiler& detiler,
-                                  LazyPlacedTextureState& st,
-                                  std::uint64_t snapshot) noexcept;
-ID3D12Resource* SeedLazyPlacedTextureImmediate(XboxResource* xr, bool mark_gpu_auth) noexcept;
+void InvalidateLazyPlacedTextureSeedState(LazyPlacedTextureState& st) noexcept;
+HRESULT EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
+                                     D3D12Gfx10Detiler& detiler,
+                                     LazyPlacedTextureState& st,
+                                     std::uint64_t snapshot,
+                                     bool* out_enqueued_any = nullptr) noexcept;
+HRESULT SeedLazyPlacedTextureImmediate(XboxResource* xr) noexcept;
+HRESULT ValidateTextureSubresourceWrite(const D3D12_RESOURCE_DESC& rd,
+                                        UINT dst_sub,
+                                        const D3D12_BOX* box,
+                                        const void* src_data) noexcept;
 HRESULT WriteBoxToDefaultTexture(XboxResource* s, UINT dst_sub, const D3D12_BOX* box,
                                  const void* src_data, UINT src_row_pitch, UINT src_depth_pitch) noexcept;
 void PublishLazyTextureWriteFromCpu(XboxResource* s) noexcept;
@@ -1178,7 +1188,10 @@ struct XboxResource {
     static HRESULT WINAPI GetDevice(XboxResource* s, REFIID riid, void** ppv);
     static HRESULT WINAPI Map(XboxResource* s, UINT sub, const D3D12_RANGE* r, void** pp) {
         if (!s) return E_INVALIDARG;
-        if (s->lazy_tex && !s->native) (void)SeedLazyPlacedTextureImmediate(s, false);
+        if (s->lazy_tex) {
+            const HRESULT shr = SeedLazyPlacedTextureImmediate(s);
+            if (FAILED(shr)) return shr;
+        }
         if (!s->native) return E_INVALIDARG;
         const HRESULT hr = s->native->Map(sub, r, pp);
         if (SUCCEEDED(hr)) {
@@ -1226,8 +1239,10 @@ struct XboxResource {
     static void WINAPI Unmap(XboxResource* s, UINT sub, const D3D12_RANGE* w) {
         if (!s || !s->native) return;
         if (s->used_unified_map.load(std::memory_order_acquire)) {
-            UploadResourceUnifiedSlice(s, sub, w);
-            if (!w || w->End > w->Begin) PublishLazyTextureWriteFromCpu(s);
+            const HRESULT uhr = UploadResourceUnifiedSlice(s, sub, w);
+            if ((!w || w->End > w->Begin) && SUCCEEDED(uhr)) {
+                PublishLazyTextureWriteFromCpu(s);
+            }
             return;
         }
         s->native->Unmap(sub, w);
@@ -1284,7 +1299,20 @@ struct XboxResource {
     }
     static HRESULT WINAPI WriteToSubresource(XboxResource* s, UINT dst, const D3D12_BOX* b, const void* src, UINT rp, UINT dp) {
         if (!s || !src) return E_INVALIDARG;
-        if (s->lazy_tex) (void)SeedLazyPlacedTextureImmediate(s, true);
+        D3D12_RESOURCE_DESC check_rd{};
+        if (s->native) {
+            check_rd = s->native->GetDesc();
+        } else if (s->lazy_tex) {
+            check_rd = s->lazy_tex->clean_desc;
+        } else {
+            return E_INVALIDARG;
+        }
+        const HRESULT vhr = ValidateTextureSubresourceWrite(check_rd, dst, b, src);
+        if (FAILED(vhr)) return vhr;
+        if (s->lazy_tex) {
+            const HRESULT shr = SeedLazyPlacedTextureImmediate(s);
+            if (FAILED(shr)) return shr;
+        }
         if (!s->native) return E_INVALIDARG;
         const HRESULT hr = s->native->WriteToSubresource(dst, b, src, rp, dp);
         if (SUCCEEDED(hr)) {
@@ -1295,7 +1323,10 @@ struct XboxResource {
     }
     static HRESULT WINAPI ReadFromSubresource(XboxResource* s, void* dst, UINT rp, UINT dp, UINT src, const D3D12_BOX* b) {
         if (!s) return E_INVALIDARG;
-        if (s->lazy_tex && !s->native) (void)SeedLazyPlacedTextureImmediate(s, false);
+        if (s->lazy_tex) {
+            const HRESULT shr = SeedLazyPlacedTextureImmediate(s);
+            if (FAILED(shr)) return shr;
+        }
         return s->native ? s->native->ReadFromSubresource(dst, rp, dp, src, b) : E_INVALIDARG;
     }
     static HRESULT WINAPI GetHeapProperties(XboxResource* s, D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS* f) {
@@ -1697,6 +1728,7 @@ struct XboxDescriptorHeap {
     ID3D12DescriptorHeap* native = nullptr;
     std::uint64_t placed_cpu_base = 0;
     std::uint64_t placed_byte_size = 0;
+    std::uint32_t placed_stride = 32u;
     UINT logical_num_descriptors = 0;
 
     std::uint64_t native_images_begin = 0, native_images_end = 0;
@@ -4450,51 +4482,140 @@ struct XboxCommandList {
         }
         MarkTextureGpuAuthoritative(guest, native);
     }
+    static bool PeekResourceDesc(const void* guest_or_nat, D3D12_RESOURCE_DESC& out_rd) noexcept {
+        if (!guest_or_nat) return false;
+        const auto* xr = static_cast<const XboxResource*>(guest_or_nat);
+        if (xr->vtable == kResourceVtable) {
+            if (xr->native) {
+                out_rd = xr->native->GetDesc();
+                return true;
+            }
+            if (xr->lazy_tex) {
+                out_rd = xr->lazy_tex->clean_desc;
+                return true;
+            }
+            return false;
+        }
+        out_rd = static_cast<ID3D12Resource*>(const_cast<void*>(guest_or_nat))->GetDesc();
+        return true;
+    }
     static void WINAPI CopyTextureRegion(XboxCommandList* s,
                                          const D3D12_TEXTURE_COPY_LOCATION* dst,
                                          UINT dx, UINT dy, UINT dz,
                                          const D3D12_TEXTURE_COPY_LOCATION* src,
                                          const D3D12_BOX* box) {
-        if (!dst || !src || !EnsureOpen(s)) return;
+        if (!dst || !src || !dst->pResource || !src->pResource || !EnsureOpen(s)) return;
+        D3D12_RESOURCE_DESC dst_rd{}, src_rd{};
+        if (!PeekResourceDesc(dst->pResource, dst_rd) || !PeekResourceDesc(src->pResource, src_rd)) return;
+
+        const auto loc_dims = [](const D3D12_TEXTURE_COPY_LOCATION& loc, const D3D12_RESOURCE_DESC& rd,
+                                 UINT& w, UINT& h, UINT& d_out, DXGI_FORMAT& fmt) noexcept -> bool {
+            if (loc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+                if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+                const std::uint64_t row_pitch = loc.PlacedFootprint.Footprint.RowPitch;
+                if (row_pitch == 0ULL || (row_pitch & 0xFFULL) != 0ULL) return false;
+                if (loc.PlacedFootprint.Offset >= rd.Width) return false;
+                w = loc.PlacedFootprint.Footprint.Width;
+                h = loc.PlacedFootprint.Footprint.Height;
+                d_out = loc.PlacedFootprint.Footprint.Depth;
+                fmt = loc.PlacedFootprint.Footprint.Format;
+                return w > 0u && h > 0u && d_out > 0u;
+            }
+            if (loc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+                if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+                const UINT planes = (rd.Format == DXGI_FORMAT_R24G8_TYPELESS || rd.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                                     rd.Format == DXGI_FORMAT_R32G8X24_TYPELESS || rd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+                                        ? 2u : 1u;
+                const bool vol = (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+                const UINT mips = (std::max<UINT>)(1u, rd.MipLevels);
+                const UINT arr = vol ? 1u : (std::max<UINT>)(1u, rd.DepthOrArraySize);
+                if (loc.SubresourceIndex >= mips * arr * planes) return false;
+                const UINT mip = loc.SubresourceIndex % mips;
+                w = static_cast<UINT>((std::max<UINT64>)(1ULL, rd.Width >> mip));
+                h = (std::max<UINT>)(1u, rd.Height >> mip);
+                d_out = vol ? (std::max<UINT>)(1u, static_cast<UINT>(rd.DepthOrArraySize) >> mip) : 1u;
+                fmt = rd.Format;
+                return true;
+            }
+            return false;
+        };
+
+        UINT dst_w = 0u, dst_h = 0u, dst_d = 0u, src_w = 0u, src_h = 0u, src_d = 0u;
+        DXGI_FORMAT dst_fmt = DXGI_FORMAT_UNKNOWN, src_fmt = DXGI_FORMAT_UNKNOWN;
+        if (!loc_dims(*dst, dst_rd, dst_w, dst_h, dst_d, dst_fmt) ||
+            !loc_dims(*src, src_rd, src_w, src_h, src_d, src_fmt)) {
+            return;
+        }
+
+        const Gfx10FormatInfo sfi = ClassifyGfx10Format(src_fmt);
+        const Gfx10FormatInfo dfi = ClassifyGfx10Format(dst_fmt);
+        const bool src_bc = sfi.valid && sfi.is_block_compressed;
+        const bool dst_bc = dfi.valid && dfi.is_block_compressed;
+        const UINT src_phys_w = src_bc ? (std::max<UINT>)(4u, (src_w + 3u) & ~3u) : src_w;
+        const UINT src_phys_h = src_bc ? (std::max<UINT>)(4u, (src_h + 3u) & ~3u) : src_h;
+        const UINT dst_phys_w = dst_bc ? (std::max<UINT>)(4u, (dst_w + 3u) & ~3u) : dst_w;
+        const UINT dst_phys_h = dst_bc ? (std::max<UINT>)(4u, (dst_h + 3u) & ~3u) : dst_h;
+
+        const UINT sx0 = box ? box->left : 0u;
+        const UINT sy0 = box ? box->top : 0u;
+        const UINT sz0 = box ? box->front : 0u;
+        const UINT sx1 = box ? box->right : src_w;
+        const UINT sy1 = box ? box->bottom : src_h;
+        const UINT sz1 = box ? box->back : src_d;
+        if (sx0 >= sx1 || sy0 >= sy1 || sz0 >= sz1 ||
+            sx1 > src_phys_w || sy1 > src_phys_h || sz1 > src_d) {
+            return;
+        }
+        if (src_bc && ((sx0 & 3u) != 0u || (sy0 & 3u) != 0u ||
+                       ((sx1 & 3u) != 0u && sx1 != src_w) || ((sy1 & 3u) != 0u && sy1 != src_h))) {
+            return;
+        }
+        if (dst_bc && ((dx & 3u) != 0u || (dy & 3u) != 0u)) {
+            return;
+        }
+        UINT cw = sx1 - sx0;
+        UINT ch = sy1 - sy0;
+        const UINT cd = sz1 - sz0;
+        if (src_bc && !dst_bc) {
+            cw = (cw + 3u) >> 2;
+            ch = (ch + 3u) >> 2;
+        } else if (!src_bc && dst_bc) {
+            cw *= 4u;
+            ch *= 4u;
+        }
+        if (dx + cw > dst_phys_w || dy + ch > dst_phys_h || dz + cd > dst_d) {
+            return;
+        }
+
         D3D12_TEXTURE_COPY_LOCATION d = *dst;
         D3D12_TEXTURE_COPY_LOCATION sr = *src;
         std::shared_ptr<LazyPlacedTextureState> dst_lazy, src_lazy;
         d.pResource = MaterializeForCmdList(d.pResource, &dst_lazy);
         sr.pResource = MaterializeForCmdList(sr.pResource, &src_lazy);
         if (!d.pResource || !sr.pResource) return;
-        const auto valid_loc = [](const D3D12_TEXTURE_COPY_LOCATION& loc) noexcept -> bool {
-            const auto rd = loc.pResource->GetDesc();
-            if (loc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
-                if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
-                const std::uint64_t row_pitch = loc.PlacedFootprint.Footprint.RowPitch;
-                if (row_pitch == 0ULL || (row_pitch & 0xFFULL) != 0ULL) return false;
-                return loc.PlacedFootprint.Offset < rd.Width;
-            }
-            if (loc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
-                const UINT planes = (rd.Format == DXGI_FORMAT_R24G8_TYPELESS || rd.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
-                                     rd.Format == DXGI_FORMAT_R32G8X24_TYPELESS || rd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
-                                        ? 2u : 1u;
-                const UINT arr = (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1u : (std::max<UINT>)(1u, rd.DepthOrArraySize);
-                const UINT total_sub = (std::max<UINT>)(1u, rd.MipLevels) * arr * planes;
-                return loc.SubresourceIndex < total_sub;
-            }
-            return false;
-        };
-        if (valid_loc(d) && valid_loc(sr)) {
-            if (src_lazy || dst_lazy) {
-                std::lock_guard<std::mutex> lock(s->state_mutex);
-                if (src_lazy) AddLazySeedReq(s->lazy_texture_seeds, src_lazy, false, true);
-                if (dst_lazy) AddLazySeedReq(s->lazy_texture_seeds, dst_lazy, true, true);
-            }
-            RecordTextureWrite(s, dst->pResource, d.pResource);
-            TransitionWrappedResource(s, dst->pResource, D3D12_RESOURCE_STATE_COPY_DEST);
-            TransitionWrappedResource(s, src->pResource, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            s->native->CopyTextureRegion(&d, dx, dy, dz, &sr, box);
+        if (src_lazy || dst_lazy) {
+            std::lock_guard<std::mutex> lock(s->state_mutex);
+            if (src_lazy) AddLazySeedReq(s->lazy_texture_seeds, src_lazy, false, true);
+            if (dst_lazy) AddLazySeedReq(s->lazy_texture_seeds, dst_lazy, true, true);
         }
+        RecordTextureWrite(s, dst->pResource, d.pResource);
+        TransitionWrappedResource(s, dst->pResource, D3D12_RESOURCE_STATE_COPY_DEST);
+        TransitionWrappedResource(s, src->pResource, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        s->native->CopyTextureRegion(&d, dx, dy, dz, &sr, box);
     }
     static void WINAPI CopyResource(XboxCommandList* s, void* dst, void* src) {
         if (TraceOp(s, "CopyResource")) return;
-        if (!EnsureOpen(s)) return;
+        if (!dst || !src || !EnsureOpen(s)) return;
+        D3D12_RESOURCE_DESC pre_dd{}, pre_sd{};
+        if (!PeekResourceDesc(dst, pre_dd) || !PeekResourceDesc(src, pre_sd) || pre_dd.Dimension != pre_sd.Dimension) {
+            return;
+        }
+        if (pre_dd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            if (pre_dd.Width != pre_sd.Width) return;
+        } else if (pre_dd.Width != pre_sd.Width || pre_dd.Height != pre_sd.Height ||
+                   pre_dd.DepthOrArraySize != pre_sd.DepthOrArraySize || pre_dd.MipLevels != pre_sd.MipLevels) {
+            return;
+        }
         std::shared_ptr<LazyPlacedTextureState> dst_lazy, src_lazy;
         auto* nd = MaterializeForCmdList(dst, &dst_lazy);
         auto* ns = MaterializeForCmdList(src, &src_lazy);
@@ -5551,10 +5672,12 @@ struct XboxCommandList {
             return;
         }
         const auto& heap = *s->bound_cbv_xh;
-        const auto logical_slot = (h >= s->bound_cbv_gpu_begin && h - s->bound_cbv_gpu_begin < heap.placed_byte_size)
-            ? (h - s->bound_cbv_gpu_begin) / stride : (h - heap.placed_cpu_base) / stride;
-        if (logical_slot >= heap.placed_byte_size / stride) return;
-        const auto available = (std::min)(count - native_slot, heap.placed_byte_size / stride - logical_slot);
+        const UINT guest_stride = heap.placed_stride ? heap.placed_stride : stride;
+        const auto gpu_span_bytes = s->bound_cbv_gpu_end - s->bound_cbv_gpu_begin;
+        const auto logical_slot = (h >= s->bound_cbv_gpu_begin && h - s->bound_cbv_gpu_begin < gpu_span_bytes)
+            ? (h - s->bound_cbv_gpu_begin) / stride : (h - heap.placed_cpu_base) / guest_stride;
+        if (logical_slot >= heap.placed_byte_size / guest_stride) return;
+        const auto available = (std::min)(count - native_slot, heap.placed_byte_size / guest_stride - logical_slot);
         const auto n = (std::min)(accessible, available);
         const auto state_slots = fixed ? fixed->Mask(idx) : ~std::uint64_t{0};
         const auto state_limit = fixed ? fixed->SlotLimit(idx) : UINT_MAX;
@@ -5570,21 +5693,21 @@ struct XboxCommandList {
             if (n > 0)
                 heap_use.explicit_slots.Include(logical_slot, logical_slot + n);
         }
-        if (n == 0 || stride < sizeof(GuestView)) return;
+        if (n == 0 || guest_stride < sizeof(GuestView)) return;
         static const auto capture_constants = GetEnvironmentVariableW(L"XSX_DRAW_CAPTURE_GPU", nullptr, 0)
             ? ReadProgramFilter("XSX_CAPTURE_DRAW_PROGRAM") : std::string{};
         const bool watch_constants = !compute && !capture_constants.empty() && pso &&
             MatchesProgram(pso->classification, capture_constants);
         if (watch_constants) std::erase_if(s->draw_constants, [idx](const DrawConstant& c) { return c.table == idx; });
         if (mirror_table) table_lock.lock();
-        const auto va = heap.placed_cpu_base + logical_slot * stride;
+        const auto va = heap.placed_cpu_base + logical_slot * guest_stride;
         // A descriptor is read-only from our perspective. Copy only the referenced
         // slots, since VirtualQuery can walk far beyond a small table in a large UMA mapping.
         std::array<std::uint8_t, 1024> snapshot;
         const auto address_srvs = s->owner->guest_views->AddressSrvs(base, base + n * stride);
         auto existing_address = address_srvs.begin();
-        const auto slots_per_batch = (std::max<std::uint64_t>)(1, snapshot.size() / stride);
-        const auto slot_bytes = (std::min<UINT>)(stride, 32);
+        const auto slots_per_batch = (std::max<std::uint64_t>)(1, snapshot.size() / guest_stride);
+        const auto slot_bytes = (std::min<UINT>)(guest_stride, 32);
         const D3D12_RESOURCE_STATES sampled_state = compute
             ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             : (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -5607,15 +5730,15 @@ struct XboxCommandList {
             if (i == batch_end) {
                 batch_begin = i;
                 batch_end = i + (std::min)(slots_per_batch, n - i);
-                const SIZE_T bytes = static_cast<SIZE_T>((batch_end - i - 1) * stride + slot_bytes);
+                const SIZE_T bytes = static_cast<SIZE_T>((batch_end - i - 1) * guest_stride + slot_bytes);
                 SIZE_T copied = 0;
-                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va + i * stride),
+                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va + i * guest_stride),
                                        snapshot.data(), bytes, &copied) || copied != bytes) return;
                 if (mirror_table)
                     RememberPlacedTableBytes(&heap, logical_slot + i, native_slot + static_cast<UINT>(i),
                                              static_cast<UINT>(batch_end - i), snapshot.data());
             }
-            const auto* descriptor = snapshot.data() + (i - batch_begin) * stride;
+            const auto* descriptor = snapshot.data() + (i - batch_begin) * guest_stride;
             GuestView token;
             std::memcpy(&token, descriptor, sizeof(token));
             const D3D12_CPU_DESCRIPTOR_HANDLE dest{base + i * stride};
@@ -5757,7 +5880,7 @@ struct XboxCommandList {
                     s->draw_constants.push_back({idx, dest.ptr, token.value, token.size,
                         view.Buffer.FirstElement * 4 + displacement, extent, backing});
                 }
-            } else if (mirror_table && stride >= 32) {
+            } else if (mirror_table && guest_stride >= 32) {
                 std::uint32_t words[8];
                 std::memcpy(words, descriptor, sizeof(words));
                 MaterializeRawView(&heap, HeapMaterializeCallbacks(s->owner),
@@ -7382,27 +7505,39 @@ struct XboxCommandQueue {
                 }
             }
             bool enqueued_lazy_seeds = false;
+            bool lazy_seed_failed = false;
+            std::vector<std::shared_ptr<LazyPlacedTextureState>> seeded_lazy_states;
+            struct PendingLazyWrite {
+                std::shared_ptr<LazyPlacedTextureState> state;
+                ID3D12Resource* nat_tex = nullptr;
+            };
+            std::vector<PendingLazyWrite> pending_lazy_writes;
             if (s->owner && s->owner->native && !lazy_seeds.empty()) {
                 const std::uint64_t snap = s->owner->lazy_seed_snapshot.fetch_add(1ULL, std::memory_order_relaxed);
                 for (const auto& req : lazy_seeds) {
                     if (!req.state) continue;
                     ID3D12Resource* nat_tex = req.state->ready_native.load(std::memory_order_acquire);
-                    if (!nat_tex) continue;
+                    if (!nat_tex) {
+                        lazy_seed_failed = true;
+                        continue;
+                    }
                     in_flight_heaps.emplace_back(nat_tex);
                     if (req.needs_seed) {
-                        enqueued_lazy_seeds |= EnqueueLazyPlacedTextureSeed(
-                            s->owner->native, s->owner->gfx10_detiler, *req.state, snap);
+                        bool req_enqueued = false;
+                        const HRESULT shr = EnqueueLazyPlacedTextureSeed(
+                            s->owner->native, s->owner->gfx10_detiler, *req.state, snap, &req_enqueued);
+                        if (FAILED(shr)) {
+                            InvalidateLazyPlacedTextureSeedState(*req.state);
+                            lazy_seed_failed = true;
+                            continue;
+                        }
+                        if (req_enqueued) {
+                            enqueued_lazy_seeds = true;
+                            seeded_lazy_states.push_back(req.state);
+                        }
                     }
                     if (req.for_write) {
-                        req.state->write_submitted.store(true, std::memory_order_release);
-                        const void* tag = nullptr;
-                        {
-                            std::lock_guard<std::mutex> llock(req.state->mutex);
-                            tag = req.state->owner_tag;
-                        }
-                        MarkTextureGpuAuthoritative(tag, nat_tex);
-                        s->owner->uma_tex_cache->RebindPlacedGpuAuthoritative(
-                            s->owner->native, req.state->clean_va, nat_tex);
+                        pending_lazy_writes.push_back({req.state, nat_tex});
                     }
                 }
             }
@@ -7673,6 +7808,10 @@ struct XboxCommandQueue {
                     GraphicsCpuTimer detile(TimedPath::Detile);
                     const auto hr = s->owner->gfx10_detiler.SubmitPendingJobs(s->owner->native, s->native, s->ActiveTrace());
                     if (FAILED(hr)) {
+                        for (const auto& st : seeded_lazy_states) {
+                            if (st) InvalidateLazyPlacedTextureSeedState(*st);
+                        }
+                        lazy_seed_failed = true;
                         XSX_LOG_ERROR("D3D12", "GPU texture upload submission failed: " + std::to_string(hr));
                         PollDeviceRemovedTelemetry(s->owner->native);
                     }
@@ -7694,10 +7833,18 @@ struct XboxCommandQueue {
                         hr = s->owner->gfx10_detiler.WaitForLastUpload(s->native, s->ActiveTrace());
                     }
                     if (FAILED(hr)) {
+                        for (const auto& st : seeded_lazy_states) {
+                            if (st) InvalidateLazyPlacedTextureSeedState(*st);
+                        }
+                        lazy_seed_failed = true;
                         XSX_LOG_ERROR("D3D12", "GPU COPY-queue lazy texture seed failed: " + std::to_string(hr));
                         PollDeviceRemovedTelemetry(s->owner->native);
                     }
                 }
+            }
+            if (lazy_seed_failed && !pending_lazy_writes.empty()) {
+                XSX_LOG_ERROR("D3D12", "Aborting lazy placed texture GPU write after seed failure");
+                return;
             }
             if (!GpuBackingsReadyToSubmit()) return;
             if (LinearTextureInputsEnabled())
@@ -7733,7 +7880,7 @@ struct XboxCommandQueue {
 #else
             constexpr bool sync_gpu_proof = false;
 #endif
-            if (s->submit_fence && (sync_gpu_proof || trace || signal_for_probe || !linear_reads.empty() || !sub_allocs.empty() || !uploads.empty() || !in_flight_heaps.empty())) {
+            if (s->submit_fence && (sync_gpu_proof || trace || signal_for_probe || !pending_lazy_writes.empty() || !linear_reads.empty() || !sub_allocs.empty() || !uploads.empty() || !in_flight_heaps.empty())) {
                 const std::uint64_t fv = ++s->submit_fence_val;
                 const auto hr = s->native->Signal(s->submit_fence, fv);
                 if (trace) s->TraceFence("submit", s->submit_fence, fv, hr, trace_lists);
@@ -7746,6 +7893,37 @@ struct XboxCommandQueue {
                     for (const auto& pr : sub_allocs) {
                         TagSubmittedAllocInFlight(pr.first, pr.second, s->submit_fence, fv);
                     }
+                    if (!pending_lazy_writes.empty() && s->owner && s->owner->native) {
+                        const HRESULT whr = WaitFenceValueStrict(s->owner->native, s->submit_fence, fv, 10000u);
+                        if (SUCCEEDED(whr)) {
+                            for (const auto& pw : pending_lazy_writes) {
+                                if (!pw.state || !pw.nat_tex) continue;
+                                pw.state->write_submitted.store(true, std::memory_order_release);
+                                const void* tag = nullptr;
+                                {
+                                    std::lock_guard<std::mutex> llock(pw.state->mutex);
+                                    tag = pw.state->owner_tag;
+                                }
+                                MarkTextureGpuAuthoritative(tag, pw.nat_tex);
+                                s->owner->uma_tex_cache->RebindPlacedGpuAuthoritative(
+                                    s->owner->native, pw.state->clean_va, pw.nat_tex);
+                            }
+                        } else {
+                            for (const auto& pw : pending_lazy_writes) {
+                                if (pw.state) InvalidateLazyPlacedTextureSeedState(*pw.state);
+                            }
+                            XSX_LOG_ERROR("D3D12", "Lazy placed texture GPU write fence wait failed: " + std::to_string(whr));
+                            PollDeviceRemovedTelemetry(s->owner->native);
+                        }
+                    }
+                } else if (!pending_lazy_writes.empty()) {
+                    for (const auto& pw : pending_lazy_writes) {
+                        if (pw.state) InvalidateLazyPlacedTextureSeedState(*pw.state);
+                    }
+                }
+            } else if (!pending_lazy_writes.empty()) {
+                for (const auto& pw : pending_lazy_writes) {
+                    if (pw.state) InvalidateLazyPlacedTextureSeedState(*pw.state);
                 }
             }
             // If the signal failed, the next successful signal on this queue also covers these uploads.
@@ -8571,7 +8749,10 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::CaptureTextureToBmp(void* xbox_or_n
     if (!dev || !dev->native || !xbox_or_native_tex || !bmp_path) return E_INVALIDARG;
     auto* xr = static_cast<XboxResource*>(xbox_or_native_tex);
     const bool is_wrapped = (xr->vtable == kResourceVtable);
-    if (is_wrapped && xr->lazy_tex && !xr->native) (void)SeedLazyPlacedTextureImmediate(xr, false);
+    if (is_wrapped && xr->lazy_tex) {
+        const HRESULT shr = SeedLazyPlacedTextureImmediate(xr);
+        if (FAILED(shr)) return shr;
+    }
     ID3D12Resource* nat_tex = is_wrapped ? xr->native : static_cast<ID3D12Resource*>(xbox_or_native_tex);
     if (!nat_tex) return E_INVALIDARG;
 
@@ -8634,11 +8815,45 @@ void STDMETHODCALLTYPE DiagnosticsBridge::ResetDetilerScratchPeakTelemetry() {
     if (dev) dev->gfx10_detiler.ResetScratchPeakTelemetry();
 }
 
-void UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE* written) noexcept {
+HRESULT WaitFenceValueStrict(ID3D12Device* native_dev,
+                             ID3D12Fence* fence,
+                             std::uint64_t target_val,
+                             DWORD timeout_ms) noexcept {
+    if (!native_dev || !fence) return E_INVALIDARG;
+    std::uint64_t done = fence->GetCompletedValue();
+    if (done == UINT64_MAX) {
+        const HRESULT rem = native_dev->GetDeviceRemovedReason();
+        return FAILED(rem) ? rem : DXGI_ERROR_DEVICE_REMOVED;
+    }
+    if (done < target_val) {
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!ev) return HRESULT_FROM_WIN32(GetLastError());
+        const HRESULT ehr = fence->SetEventOnCompletion(target_val, ev);
+        if (FAILED(ehr)) {
+            CloseHandle(ev);
+            return ehr;
+        }
+        const DWORD wr = WaitForSingleObject(ev, timeout_ms);
+        CloseHandle(ev);
+        if (wr != WAIT_OBJECT_0) {
+            return (wr == WAIT_TIMEOUT) ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : E_FAIL;
+        }
+        done = fence->GetCompletedValue();
+    }
+    if (done == UINT64_MAX || done < target_val) {
+        const HRESULT rem = native_dev->GetDeviceRemovedReason();
+        return FAILED(rem) ? rem : E_FAIL;
+    }
+    const HRESULT rem = native_dev->GetDeviceRemovedReason();
+    if (FAILED(rem)) return rem;
+    return S_OK;
+}
+
+HRESULT UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE* written) noexcept {
     GraphicsCpuTimer timer(TimedPath::Upload);
-    if (!s || !s->native || s->heap_type != D3D12_HEAP_TYPE_DEFAULT) return;
+    if (!s || !s->native || s->heap_type != D3D12_HEAP_TYPE_DEFAULT) return E_INVALIDARG;
     XboxDevice* dev = s->owner;
-    if (!dev || !dev->native) return;
+    if (!dev || !dev->native) return E_INVALIDARG;
 
     const D3D12_RESOURCE_DESC rd = s->native->GetDesc();
     // The upload consumes tight rows from one subresource. An early mip or
@@ -8650,7 +8865,7 @@ void UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE* wr
         UINT rows{};
         UINT64 row_bytes{}, native_bytes{};
         dev->native->GetCopyableFootprints(&rd, sub, 1, 0, &fp, &rows, &row_bytes, &native_bytes);
-        if (!native_bytes || native_bytes == UINT64_MAX || !rows || !fp.Footprint.Depth || !row_bytes) return;
+        if (!native_bytes || native_bytes == UINT64_MAX || !rows || !fp.Footprint.Depth || !row_bytes) return E_INVALIDARG;
         required = UINT64(rows) * fp.Footprint.Depth * row_bytes;
     }
     std::size_t sub_off = 0u;
@@ -8664,13 +8879,13 @@ void UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE* wr
         const std::uint8_t* base = nullptr;
         std::size_t total_sz = 0u;
         if (buffer) {
-            if (sub != 0 || !s->buffer_map_count) return;
+            if (sub != 0 || !s->buffer_map_count) return E_INVALIDARG;
             base = s->mapped_buffer;
             if (--s->buffer_map_count == 0) s->mapped_buffer = nullptr;
             total_sz = static_cast<std::size_t>(rd.Width);
             if (written) {
                 const auto end = (std::min)(written->End, total_sz);
-                if (written->Begin >= end) return;
+                if (written->Begin >= end) return S_FALSE;
                 dst_buffer_offset = sub_off = written->Begin;
                 required = end - sub_off;
             }
@@ -8681,26 +8896,25 @@ void UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE* wr
             base = static_cast<const std::uint8_t*>(s->cpu_shadow_ptr);
             total_sz = s->cpu_shadow_size;
         }
-        if (!base || sub_off >= total_sz) return;
+        if (!base || sub_off >= total_sz) return E_FAIL;
         const auto bytes = (std::min<UINT64>)(total_sz - sub_off, required);
         if (buffer && base != s->cpu_shadow_ptr) {
             local_copy.resize(bytes);
             SIZE_T copied = 0;
             if (!ReadProcessMemory(GetCurrentProcess(), base + sub_off, local_copy.data(), bytes, &copied)
-                || copied != bytes) return;
+                || copied != bytes) return E_FAIL;
         } else {
             local_copy.assign(base + sub_off, base + sub_off + bytes);
         }
     }
 
     auto xq = AcquireDirectQueue(dev);
-    if (xq && xq->native) {
-        (void)UploadUnifiedCpuSubresourceToGpu(dev->native, xq->native, s->native, sub,
-                                               local_copy.data(), local_copy.size(), &xq->present_mutex, dst_buffer_offset);
-    } else {
-        (void)UploadUnifiedCpuSubresourceToGpu(dev->native, nullptr, s->native, sub,
-                                               local_copy.data(), local_copy.size(), nullptr, dst_buffer_offset);
-    }
+    const bool ok = (xq && xq->native)
+                        ? UploadUnifiedCpuSubresourceToGpu(dev->native, xq->native, s->native, sub,
+                                                           local_copy.data(), local_copy.size(), &xq->present_mutex, dst_buffer_offset)
+                        : UploadUnifiedCpuSubresourceToGpu(dev->native, nullptr, s->native, sub,
+                                                           local_copy.data(), local_copy.size(), nullptr, dst_buffer_offset);
+    return ok ? S_OK : E_FAIL;
 }
 
 // ---------------------------------------------------------------------------
@@ -8820,19 +9034,36 @@ ID3D12Resource* MaterializeLazyPlacedTexture(XboxResource* xr) noexcept {
     return nat;
 }
 
-bool EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
-                                  D3D12Gfx10Detiler& detiler,
-                                  LazyPlacedTextureState& st,
-                                  std::uint64_t snapshot) noexcept {
-    if (!native_dev) return false;
+void InvalidateLazyPlacedTextureSeedState(LazyPlacedTextureState& st) noexcept {
     std::lock_guard<std::mutex> lock(st.mutex);
-    if (st.write_submitted.load(std::memory_order_acquire)) return false;
+    st.valid_mip_mask = 0u;
+    st.xmem_tracked = false;
+    st.resident_pages.fill(0ULL);
+    std::fill(std::begin(st.mip_synced_epoch), std::end(st.mip_synced_epoch), 0ULL);
+    for (auto& smp : st.samples) {
+        smp.readable = false;
+        smp.bytes.fill(0u);
+    }
+}
+
+HRESULT EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
+                                     D3D12Gfx10Detiler& detiler,
+                                     LazyPlacedTextureState& st,
+                                     std::uint64_t snapshot,
+                                     bool* out_enqueued_any) noexcept {
+    if (out_enqueued_any) *out_enqueued_any = false;
+    if (!native_dev) return E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.write_submitted.load(std::memory_order_acquire)) return S_OK;
     ID3D12Resource* nat = st.ready_native.load(std::memory_order_acquire);
-    if (!nat || !st.layout.valid || st.clean_va < 0x10000ULL || st.layout.total_byte_size == 0ULL) return false;
+    if (!nat || !st.layout.valid || st.clean_va < 0x10000ULL || st.layout.total_byte_size == 0ULL) return E_FAIL;
 
     const D3D12_RESOURCE_DESC nat_desc = nat->GetDesc();
     const Gfx10FormatInfo nat_fi = ClassifyGfx10Format(nat_desc.Format);
-    if (!nat_fi.valid || nat_fi.typeless_format != st.layout.fmt_info.typeless_format) return false;
+    if (!nat_fi.valid || nat_fi.typeless_format != st.layout.fmt_info.typeless_format ||
+        nat_desc.MipLevels < st.layout.total_mips || nat_desc.DepthOrArraySize < st.layout.array_slices) {
+        return E_FAIL;
+    }
 
     const std::uint64_t base_va = st.clean_va;
     const std::uint64_t total_bytes = st.layout.total_byte_size;
@@ -8868,7 +9099,16 @@ bool EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
 
     for (std::uint32_t m = 0u; m < max_mips; ++m) {
         const Gfx10MipLevelLayout& ml = st.layout.mips[m];
-        if (!is_subrange_resident(ml.macro_block_offset, ml.mip_byte_size)) continue;
+        bool any_slice_resident = false;
+        for (std::uint32_t s = 0u; s < st.layout.array_slices; ++s) {
+            const std::uint64_t slice_off =
+                static_cast<std::uint64_t>(s) * st.layout.slice_byte_size + ml.macro_block_offset;
+            if (is_subrange_resident(slice_off, ml.mip_byte_size)) {
+                any_slice_resident = true;
+                break;
+            }
+        }
+        if (!any_slice_resident) continue;
 
         const UINT region_idx = LazyMipSourceRegion(st.layout, m);
         const UINT region_bit = 1u << region_idx;
@@ -8880,8 +9120,7 @@ bool EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
                 const auto sz = ReadLazyTexSample(reinterpret_cast<const void*>(at),
                                                   static_cast<std::size_t>(ml.mip_byte_size), probe);
                 auto& saved = st.samples[std::size_t(region_idx) * st.layout.array_slices + slice];
-                if (saved.readable != (sz != 0) || (sz && std::memcmp(probe.data(), saved.bytes.data(), sz)) ||
-                    (!sz && !slice)) {
+                if (saved.readable != (sz != 0) || (sz && std::memcmp(probe.data(), saved.bytes.data(), sz))) {
                     match = false;
                 }
                 saved.readable = (sz != 0);
@@ -8896,7 +9135,6 @@ bool EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
         const bool spot_dirty = (changed & region_bit) != 0u;
         if (already_valid && !epoch_dirty && !spot_dirty) continue;
 
-        bool uploaded_all_slices = true;
         for (std::uint32_t s = 0u; s < st.layout.array_slices; ++s) {
             const std::uint64_t slice_off = static_cast<std::uint64_t>(s) * st.layout.slice_byte_size + ml.macro_block_offset;
             if (!is_subrange_resident(slice_off, ml.mip_byte_size)) continue;
@@ -8934,18 +9172,17 @@ bool EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
             jd.tiled_src_size = static_cast<std::size_t>(ml.mip_byte_size);
             jd.snapshot = snapshot;
 
-            if (SUCCEEDED(detiler.EnqueueMipDetileJob(native_dev, jd))) {
-                enqueued_any = true;
-            } else {
-                uploaded_all_slices = false;
+            const HRESULT jhr = detiler.EnqueueMipDetileJob(native_dev, jd);
+            if (FAILED(jhr)) {
+                return jhr;
             }
+            enqueued_any = true;
         }
-        if (uploaded_all_slices) {
-            st.valid_mip_mask |= static_cast<std::uint16_t>(1u << m);
-            st.mip_synced_epoch[m] = range_epoch;
-        }
+        st.valid_mip_mask |= static_cast<std::uint16_t>(1u << m);
+        st.mip_synced_epoch[m] = range_epoch;
     }
-    return enqueued_any;
+    if (out_enqueued_any) *out_enqueued_any = enqueued_any;
+    return S_OK;
 }
 
 void PublishLazyTextureWriteFromCpu(XboxResource* s) noexcept {
@@ -8958,39 +9195,70 @@ void PublishLazyTextureWriteFromCpu(XboxResource* s) noexcept {
     }
 }
 
-ID3D12Resource* SeedLazyPlacedTextureImmediate(XboxResource* xr, bool mark_gpu_auth) noexcept {
+HRESULT SeedLazyPlacedTextureImmediate(XboxResource* xr) noexcept {
+    if (!xr) return E_INVALIDARG;
+    if (xr->vtable != kResourceVtable || !xr->lazy_tex) {
+        return xr->native ? S_OK : E_INVALIDARG;
+    }
+    if (!xr->owner || !xr->owner->native) return E_INVALIDARG;
     ID3D12Resource* nat = MaterializeLazyPlacedTexture(xr);
-    if (!nat || !xr || xr->vtable != kResourceVtable || !xr->lazy_tex || !xr->owner || !xr->owner->native) return nat;
+    if (!nat) return E_OUTOFMEMORY;
+
     XboxDevice* d = xr->owner;
     const std::uint64_t snap = d->lazy_seed_snapshot.fetch_add(1ULL, std::memory_order_relaxed);
-    if (EnqueueLazyPlacedTextureSeed(d->native, d->gfx10_detiler, *xr->lazy_tex, snap)) {
+    bool enqueued_any = false;
+    const HRESULT ehr = EnqueueLazyPlacedTextureSeed(d->native, d->gfx10_detiler, *xr->lazy_tex, snap, &enqueued_any);
+    if (FAILED(ehr)) {
+        InvalidateLazyPlacedTextureSeedState(*xr->lazy_tex);
+        return ehr;
+    }
+    if (enqueued_any) {
         std::lock_guard<std::mutex> cqlock(d->lazy_seed_queue_mutex);
         if (!d->lazy_seed_compute_queue) {
             D3D12_COMMAND_QUEUE_DESC cqd{D3D12_COMMAND_LIST_TYPE_COMPUTE, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
-            (void)d->native->CreateCommandQueue(&cqd, IID_PPV_ARGS(&d->lazy_seed_compute_queue));
-        }
-        if (d->lazy_seed_compute_queue &&
-            SUCCEEDED(d->gfx10_detiler.SubmitPendingJobs(d->native, d->lazy_seed_compute_queue.Get(), nullptr))) {
-            Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-            if (SUCCEEDED(d->native->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
-                SUCCEEDED(d->lazy_seed_compute_queue->Signal(fence.Get(), 1ULL)) &&
-                fence->GetCompletedValue() < 1ULL) {
-                HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                if (ev && SUCCEEDED(fence->SetEventOnCompletion(1ULL, ev))) (void)WaitForSingleObject(ev, 5000u);
-                if (ev) CloseHandle(ev);
+            const HRESULT qhr = d->native->CreateCommandQueue(&cqd, IID_PPV_ARGS(&d->lazy_seed_compute_queue));
+            if (FAILED(qhr) || !d->lazy_seed_compute_queue) {
+                InvalidateLazyPlacedTextureSeedState(*xr->lazy_tex);
+                return FAILED(qhr) ? qhr : E_FAIL;
             }
         }
+        HRESULT shr = d->gfx10_detiler.SubmitPendingJobs(d->native, d->lazy_seed_compute_queue.Get(), nullptr);
+        if (SUCCEEDED(shr)) {
+            Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+            shr = d->native->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+            if (SUCCEEDED(shr)) {
+                shr = d->lazy_seed_compute_queue->Signal(fence.Get(), 1ULL);
+            }
+            if (SUCCEEDED(shr)) {
+                shr = WaitFenceValueStrict(d->native, fence.Get(), 1ULL, 10000u);
+            }
+        }
+        if (FAILED(shr)) {
+            InvalidateLazyPlacedTextureSeedState(*xr->lazy_tex);
+            return shr;
+        }
     }
-    if (mark_gpu_auth) PublishLazyTextureWriteFromCpu(xr);
-    return nat;
+    return S_OK;
 }
 
-HRESULT WriteBoxToDefaultTexture(XboxResource* s, UINT dst_sub, const D3D12_BOX* box,
-                                 const void* src_data, UINT src_row_pitch, UINT src_depth_pitch) noexcept {
-    if (!s || !s->native || !s->owner || !s->owner->native || !src_data) return E_INVALIDARG;
-    XboxDevice* d = s->owner;
-    const D3D12_RESOURCE_DESC rd = s->native->GetDesc();
-    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return E_INVALIDARG;
+HRESULT ValidateTextureSubresourceWrite(const D3D12_RESOURCE_DESC& rd,
+                                        UINT dst_sub,
+                                        const D3D12_BOX* box,
+                                        const void* src_data) noexcept {
+    if (!src_data) return E_INVALIDARG;
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (dst_sub != 0u) return E_INVALIDARG;
+        const UINT64 x0 = box ? box->left : 0ULL;
+        const UINT64 y0 = box ? box->top : 0ULL;
+        const UINT64 z0 = box ? box->front : 0ULL;
+        const UINT64 x1 = box ? box->right : rd.Width;
+        const UINT64 y1 = box ? box->bottom : 1ULL;
+        const UINT64 z1 = box ? box->back : 1ULL;
+        if (x0 >= x1 || x1 > rd.Width || y0 != 0ULL || y1 != 1ULL || z0 != 0ULL || z1 != 1ULL) {
+            return E_INVALIDARG;
+        }
+        return S_OK;
+    }
 
     const bool volume = (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
     const UINT mips = (std::max<UINT>)(1u, rd.MipLevels);
@@ -9017,6 +9285,31 @@ HRESULT WriteBoxToDefaultTexture(XboxResource* s, UINT dst_sub, const D3D12_BOX*
             return E_INVALIDARG;
         }
     }
+    return S_OK;
+}
+
+HRESULT WriteBoxToDefaultTexture(XboxResource* s, UINT dst_sub, const D3D12_BOX* box,
+                                 const void* src_data, UINT src_row_pitch, UINT src_depth_pitch) noexcept {
+    if (!s || !s->native || !s->owner || !s->owner->native || !src_data) return E_INVALIDARG;
+    XboxDevice* d = s->owner;
+    const D3D12_RESOURCE_DESC rd = s->native->GetDesc();
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return E_INVALIDARG;
+    const HRESULT vhr = ValidateTextureSubresourceWrite(rd, dst_sub, box, src_data);
+    if (FAILED(vhr)) return vhr;
+
+    const bool volume = (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+    const UINT mips = (std::max<UINT>)(1u, rd.MipLevels);
+    const UINT mip = dst_sub % mips;
+    const UINT sub_w = static_cast<UINT>((std::max<UINT64>)(1ULL, rd.Width >> mip));
+    const UINT sub_h = (std::max<UINT>)(1u, rd.Height >> mip);
+    const UINT sub_d = volume ? (std::max<UINT>)(1u, static_cast<UINT>(rd.DepthOrArraySize) >> mip) : 1u;
+
+    const UINT x0 = box ? box->left : 0u;
+    const UINT y0 = box ? box->top : 0u;
+    const UINT z0 = box ? box->front : 0u;
+    const UINT x1 = box ? box->right : sub_w;
+    const UINT y1 = box ? box->bottom : sub_h;
+    const UINT z1 = box ? box->back : sub_d;
 
     D3D12_RESOURCE_DESC box_rd = rd;
     box_rd.Alignment = 0ULL;
@@ -9100,12 +9393,7 @@ HRESULT WriteBoxToDefaultTexture(XboxResource* s, UINT dst_sub, const D3D12_BOX*
         q->ExecuteCommandLists(1u, lists);
         const HRESULT shr = q->Signal(fence.Get(), 1ULL);
         if (FAILED(shr)) return shr;
-        if (fence->GetCompletedValue() < 1ULL) {
-            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (ev && SUCCEEDED(fence->SetEventOnCompletion(1ULL, ev))) (void)WaitForSingleObject(ev, 5000u);
-            if (ev) CloseHandle(ev);
-        }
-        return S_OK;
+        return WaitFenceValueStrict(d->native, fence.Get(), 1ULL, 10000u);
     };
     HRESULT submit_hr = S_OK;
     if (xq) {
@@ -10123,13 +10411,14 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
         const std::uint64_t raw_n = (std::max)(1u, clean.NumDescriptors);
         const bool match_native = (cand_sz == raw_n * incr);
         const bool match_samp16 = (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && cand_sz == raw_n * 16ULL);
-        if (cand_ptr != 0ULL && (match_native || match_samp16) && (cand_ptr & 0xFULL) == 0ULL) {
+        const bool match_cbv32 = (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && cand_sz == raw_n * 32ULL);
+        if (cand_ptr != 0ULL && (match_native || match_samp16 || match_cbv32) && (cand_ptr & 0xFULL) == 0ULL) {
             MEMORY_BASIC_INFORMATION mbi_p{};
             if (VirtualQuery(reinterpret_cast<LPCVOID>(cand_ptr), &mbi_p, sizeof(mbi_p)) != 0 &&
                 mbi_p.State == MEM_COMMIT && (mbi_p.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0) {
                 placed_ptr = cand_ptr;
                 placed_sz = cand_sz;
-                placed_stride = match_samp16 ? 16u : incr;
+                placed_stride = match_samp16 ? 16u : (match_cbv32 ? 32u : incr);
             }
         }
     }
@@ -10226,6 +10515,7 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
     xh->native = nat;
     xh->placed_cpu_base = placed_ptr;
     xh->placed_byte_size = placed_sz;
+    xh->placed_stride = placed_stride;
     xh->logical_num_descriptors = raw_num;
     if (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         if (clean.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
@@ -10245,6 +10535,7 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
             }
             xh->placed_cpu_base = reinterpret_cast<std::uint64_t>(xh->owned_cpu_descriptors);
             xh->placed_byte_size = native_cpu_bytes;
+            xh->placed_stride = incr;
         }
         xh->texture_cache = d->uma_tex_cache;
         xh->native_images_begin = native_cpu_base;
@@ -11086,7 +11377,7 @@ void WINAPI Dev_CreateSRV(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_
                     }
                 }
             }
-            (void)SeedLazyPlacedTextureImmediate(xr, false);
+            if (FAILED(SeedLazyPlacedTextureImmediate(xr))) return;
         }
     }
     const auto token = WriteResourceSrv(d, res, desc, dest);
@@ -11538,8 +11829,14 @@ void WINAPI Dev_CopyDescriptors(XboxDevice* d, UINT nd, const D3D12_CPU_DESCRIPT
         while (di < nd && si < ns) {
             if (doff >= (ds ? ds[di] : 1)) { ++di; doff = 0; continue; }
             if (soff >= (ss ? ss[si] : 1)) { ++si; soff = 0; continue; }
-            const auto src = sh[si].ptr + SIZE_T(soff++) * stride;
-            const auto dst = dh[di].ptr + SIZE_T(doff++) * stride;
+            const auto src0 = d->guest_views->Resolve(sh[si].ptr);
+            const auto dst0 = d->guest_views->Resolve(dh[di].ptr);
+            const auto src_stride = (src0.guest && src0.owner)
+                ? static_cast<const XboxDescriptorHeap*>(src0.owner)->placed_stride : stride;
+            const auto dst_stride = (dst0.guest && dst0.owner)
+                ? static_cast<const XboxDescriptorHeap*>(dst0.owner)->placed_stride : stride;
+            const auto src = sh[si].ptr + SIZE_T(soff++) * src_stride;
+            const auto dst = dh[di].ptr + SIZE_T(doff++) * dst_stride;
             const auto token = ReadGuestView(d, src);
             if (token.Valid()) WriteGuestView(d, dst, token, src);
             else {
@@ -11550,11 +11847,14 @@ void WINAPI Dev_CopyDescriptors(XboxDevice* d, UINT nd, const D3D12_CPU_DESCRIPT
 #ifdef XSX_ENABLE_TRACE_OP
                     if (d->producer_uavs) ForgetProducerUav(target);
 #endif
-                } else if (source.guest && target.guest && IsWritableCpuRange(src, stride) && IsWritableCpuRange(dst, stride)) {
-                    std::memmove(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), stride);
+                } else if (source.guest && target.guest) {
+                    const auto copy_sz = (std::min)(src_stride, dst_stride);
+                    if (IsWritableCpuRange(src, copy_sz) && IsWritableCpuRange(dst, copy_sz)) {
+                        std::memmove(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), copy_sz);
 #ifdef XSX_ENABLE_TRACE_OP
-                    if (d->producer_uavs && ProducerUavRegistry::TracePlacedCalls()) d->producer_uavs->PlacedCopy(dst, src);
+                        if (d->producer_uavs && ProducerUavRegistry::TracePlacedCalls()) d->producer_uavs->PlacedCopy(dst, src);
 #endif
+                    }
                 }
             }
         }
