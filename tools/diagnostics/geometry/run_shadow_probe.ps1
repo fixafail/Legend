@@ -1,5 +1,8 @@
 param(
-    [string]$Suffix = 'shadowgpu',
+    # ShadowProbe: diagnostic build with shadow-pass probes. World: release build, no probes, frequent
+    # window captures and present timing for the first world frame and its frame rate.
+    [ValidateSet('ShadowProbe', 'World')][string]$Mode = 'ShadowProbe',
+    [string]$Suffix = '',
     [ValidateRange(60000, 2147483647)][int]$TimeoutMs = 960000
 )
 # Visible diagnostic run of the paraboloid shadow pass. The title starts on the desktop of this
@@ -31,13 +34,19 @@ if ($busy) {
 }
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../..')).FullName
 Set-Location $repo
+if (-not $Suffix) { $Suffix = if ($Mode -eq 'World') { 'world' } else { 'shadowgpu' } }
 $tag = "audit_pkt25_${Suffix}_" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-Write-Output "Desktop $own, RunTag $tag"
+Write-Output "Desktop $own, Mode $Mode, RunTag $tag"
 $shader = 'CS_BatchCullPreSkinnedMeshlets_ParaboloidShadows_b589f3cd_Wrapped'
 $families = 'CS_RaytracingResolve_,CS_GatherRaymarchedLocalLightsClassified,CS_DummyResolve_,CS_GenerateShadowMasks_,CS_ResolveScreenSpace_,CS_RayMiss_,VS_TiledLighting_'
-$env:XSX_COMPUTE_BUFFER_ALIASES = 'auto'
+if ($Mode -eq 'World') {
+    Remove-Item Env:XSX_COMPUTE_BUFFER_ALIASES -ErrorAction SilentlyContinue
+    $env:XSX_SCREENSHOT_INTERVAL_MS = '5000'
+} else {
+    $env:XSX_COMPUTE_BUFFER_ALIASES = 'auto'
+    $env:XSX_SCREENSHOT_INTERVAL_MS = '60000'
+}
 $env:XSX_CAPTURE_WORLD_FRAME = '0'
-$env:XSX_SCREENSHOT_INTERVAL_MS = '60000'
 $env:XSX_CAPTURE_FRAME_PROGRAM = 'MS_VS_TransformTerrainNormalTint_,MS_VS_TransformD_,CS_HorizonVehicleLightCulling_'
 $env:XSX_CAPTURE_COMPILING_PSO_PROGRAM = 'CS_HorizonVehicleLightCulling_'
 $env:XSX_CAPTURE_WORLD_DRAW_PROGRAM = 'MS_VS_TransformD_c5fd36bb_Wrapped'
@@ -57,11 +66,12 @@ try {
         RunTag = $tag
         ShaderCacheDirectory = 'logs/orchestrator_runtime_cache_c4070343b87596ea'
         StopPrograms = ''
-        ProbePrograms = $shader
+        ProbePrograms = if ($Mode -eq 'World') { '' } else { $shader }
         CaptureDrawProgram = ''
         ExecuteCapturedDraw = $true
         ApplyPlacedViews = $true
         TimeoutMs = $TimeoutMs
+        StandardRuntime = ($Mode -eq 'World')
         RequiredWarmupPrograms = $families
     }
     & (Join-Path $root 'controlled_geometry.ps1') @argsForRun
