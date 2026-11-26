@@ -38,12 +38,28 @@ struct ComputeViewSample {
     UINT64 guest_base{};
     std::vector<std::byte> guest_at_submit;
     UINT physical{}, table{}, slot{}, displacement{};
-    bool writable{}, binding_matched{};
+    bool writable{}, direct_write{}, binding_matched{};
 };
 bool StartComputeViewSample(ID3D12Device*, ID3D12GraphicsCommandList*, ComputeViewSample&);
 void EndComputeViewSample(ID3D12GraphicsCommandList*, const ComputeViewSample&);
 
+struct WorldPassCapture {
+    const void* list = nullptr;
+    ID3D12Resource* target = nullptr;
+    UINT subresource = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT64 width = 0;
+    UINT height = 0;
+    UINT draw_count = 0;
+    UINT mesh_draw_count = 0;
+    bool had_depth = false;
+    std::string first_program;
+    std::string last_program;
+    TextureReadback color;
+};
+
 struct DrawProbe {
+    const void* list{};
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> query;
     Microsoft::WRL::ComPtr<ID3D12Resource> readback, target, depth_source;
     TextureReadback color, depth;

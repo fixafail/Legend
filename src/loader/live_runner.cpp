@@ -1165,9 +1165,11 @@ int RunControlled(const std::filesystem::path& exe_path,
                         DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods, "C++ exception");
                     }
                 }
-                if (code == EXCEPTION_ACCESS_VIOLATION && ex.dwFirstChance != 0 && av_stack_scans < 2) {
+                if ((code == EXCEPTION_ACCESS_VIOLATION || code == 0xC0000374u) &&
+                    ex.dwFirstChance != 0 && av_stack_scans < 2) {
                     ++av_stack_scans;
-                    DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods, "first-chance access violation");
+                    DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods,
+                                            code == 0xC0000374u ? "heap corruption" : "first-chance access violation");
                 }
                 cont_status = DBG_EXCEPTION_NOT_HANDLED;
                 break;

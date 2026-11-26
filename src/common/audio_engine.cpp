@@ -13,6 +13,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 
 namespace xsx::audio {
@@ -37,12 +38,27 @@ struct XApuInstance {
     ~XApuInstance() { ApuHeapFree(shared_memory); }
 };
 
+struct XDspInstance;
+
+struct XDspStream {
+    alignas(16) XDspStreamStatus status{};
+    XDspInstance* owner = nullptr;
+    std::uint32_t next_cmd_id = 0u;
+    std::uint8_t activate_config[32]{};
+};
+
 struct XDspInstance {
     std::uint32_t max_streams = 128u;
     bool active = false;
+    XDspStream legacy_stream{};
+    std::vector<std::unique_ptr<XDspStream>> streams;
 };
 
 struct AudioState {
+    std::mutex dsp_mutex;
+    std::unordered_set<XDspInstance*> dsp_engines;
+    std::unordered_set<XDspStream*> dsp_streams;
+
     std::mutex apu_mutex;
     std::uint8_t* apu_base = nullptr;
     std::vector<ApuBlock> apu_blocks;
@@ -575,34 +591,239 @@ HRESULT XApuEngineDequeue(void* handle, XApuPacket64* out_result) noexcept {
     return S_OK;
 }
 
+namespace {
+
+constexpr std::size_t kXDspBlockBytes = 0x1000u;
+constexpr std::size_t kXDspBlockFloats = kXDspBlockBytes / sizeof(float);
+
+bool IsReadableDspBuffer(const void* ptr, std::size_t bytes) noexcept {
+    if (!ptr || bytes == 0u) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(ptr);
+    if (bytes > UINTPTR_MAX - start) return false;
+    const auto end = start + bytes;
+    for (std::uintptr_t cur = start; cur < end;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0u ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u ||
+            (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0u) {
+            return false;
+        }
+        const auto region_base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+        if (mbi.RegionSize > UINTPTR_MAX - region_base || region_base + mbi.RegionSize <= cur) {
+            return false;
+        }
+        cur = region_base + mbi.RegionSize;
+    }
+    return true;
+}
+
+bool IsWritableDspBuffer(void* ptr, std::size_t bytes) noexcept {
+    if (!ptr || bytes == 0u) return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(ptr);
+    if (bytes > UINTPTR_MAX - start) return false;
+    const auto end = start + bytes;
+    for (std::uintptr_t cur = start; cur < end;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0u ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u ||
+            (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0u) {
+            return false;
+        }
+        const auto region_base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+        if (mbi.RegionSize > UINTPTR_MAX - region_base || region_base + mbi.RegionSize <= cur) {
+            return false;
+        }
+        cur = region_base + mbi.RegionSize;
+    }
+    return true;
+}
+
+bool ProcessDspCommandBlock(const XDspCommand& dsp_cmd) noexcept {
+    if (dsp_cmd.reserved != 0ULL) return false;
+    if (!dsp_cmd.input_buffer && !dsp_cmd.output_buffer) return true;
+    if (!dsp_cmd.input_buffer || !dsp_cmd.output_buffer ||
+        !IsReadableDspBuffer(dsp_cmd.input_buffer, kXDspBlockBytes) ||
+        !IsWritableDspBuffer(dsp_cmd.output_buffer, kXDspBlockBytes)) {
+        return false;
+    }
+    const auto* src = static_cast<const float*>(dsp_cmd.input_buffer);
+    auto* dst = static_cast<float*>(dsp_cmd.output_buffer);
+    const float g0 = std::isfinite(dsp_cmd.params[0]) ? dsp_cmd.params[0] : 1.0f;
+    const float g1 = std::isfinite(dsp_cmd.params[1]) ? dsp_cmd.params[1] : g0;
+    const std::size_t half = kXDspBlockFloats / 2u;
+    for (std::size_t i = 0u; i < kXDspBlockFloats; ++i) {
+        const float sample = src[i];
+        const float gain = (i < half) ? g0 : g1;
+        const float scaled = std::isfinite(sample) ? (sample * gain) : 0.0f;
+        dst[i] = std::isfinite(scaled) ? scaled : 0.0f;
+    }
+    return true;
+}
+
+void PublishCompletedDspCommand(XDspStream& stream, std::uint32_t* out_cmd_id) noexcept {
+    std::uint32_t id = ++stream.next_cmd_id;
+    if (id == 0u) id = ++stream.next_cmd_id;
+    stream.status.submitted_cmd_id = id;
+    stream.status.active_flags = 0u;
+    stream.status.error_code = 0;
+    std::atomic_ref<std::uint32_t>(stream.status.completed_cmd_id).store(id, std::memory_order_release);
+    if (out_cmd_id) *out_cmd_id = id;
+}
+
+} // namespace
+
 HRESULT XDspEngineConnect(std::uint32_t max_streams, void** handle_out) noexcept {
+    if (!handle_out) return E_INVALIDARG;
+    *handle_out = nullptr;
     AudioEnsureStarted();
-    auto* inst = new XDspInstance();
+    std::unique_ptr<XDspInstance> inst;
+    try {
+        inst = std::make_unique<XDspInstance>();
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
     inst->max_streams = max_streams ? max_streams : 128u;
-    if (handle_out) *handle_out = inst;
+    inst->legacy_stream.owner = inst.get();
+    auto* raw = inst.release();
+    {
+        auto& s = GetState();
+        std::lock_guard<std::mutex> lock(s.dsp_mutex);
+        s.dsp_engines.insert(raw);
+    }
+    *handle_out = raw;
     return S_OK;
 }
 
 HRESULT XDspEngineDisconnect(void* handle) noexcept {
-    if (handle && handle != reinterpret_cast<void*>(0x43484144ULL)) {
-        delete static_cast<XDspInstance*>(handle);
+    if (!handle) return E_INVALIDARG;
+    if (handle == reinterpret_cast<void*>(0x43484144ULL)) return S_OK;
+    std::unique_ptr<XDspInstance> owned;
+    {
+        auto& s = GetState();
+        std::lock_guard<std::mutex> lock(s.dsp_mutex);
+        auto* inst = static_cast<XDspInstance*>(handle);
+        const auto it = s.dsp_engines.find(inst);
+        if (it == s.dsp_engines.end()) return E_INVALIDARG;
+        for (const auto& stream : inst->streams) {
+            s.dsp_streams.erase(stream.get());
+        }
+        s.dsp_engines.erase(it);
+        owned.reset(inst);
     }
     return S_OK;
 }
 
 HRESULT XDspEngineActivate(void* handle, bool active) noexcept {
-    AudioEnsureStarted();
-    if (auto* inst = static_cast<XDspInstance*>(handle)) {
-        inst->active = active;
+    if (!active) {
+        return XDspEngineDeactivateStream(handle);
     }
+    return XDspEngineActivateStream(handle, nullptr, nullptr, nullptr);
+}
+
+HRESULT XDspEngineActivateStream(void* engine_handle,
+                                 const void* config,
+                                 XDspStreamStatus** status_out,
+                                 void** stream_handle_out) noexcept {
+    if (status_out) *status_out = nullptr;
+    if (stream_handle_out) *stream_handle_out = nullptr;
+    if (!engine_handle) return E_INVALIDARG;
+    AudioEnsureStarted();
+
+    auto& s = GetState();
+    std::lock_guard<std::mutex> lock(s.dsp_mutex);
+    auto* inst = static_cast<XDspInstance*>(engine_handle);
+    if (s.dsp_engines.find(inst) == s.dsp_engines.end()) {
+        return E_INVALIDARG;
+    }
+    if (!status_out && !stream_handle_out) {
+        inst->active = true;
+        return S_OK;
+    }
+    if (inst->streams.size() >= inst->max_streams) {
+        return E_OUTOFMEMORY;
+    }
+    std::unique_ptr<XDspStream> stream;
+    try {
+        stream = std::make_unique<XDspStream>();
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    stream->owner = inst;
+    if (config) {
+        std::memcpy(stream->activate_config, config, 28u);
+    }
+    auto* raw = stream.get();
+    inst->streams.push_back(std::move(stream));
+    s.dsp_streams.insert(raw);
+    inst->active = true;
+    if (status_out) *status_out = &raw->status;
+    if (stream_handle_out) *stream_handle_out = raw;
     return S_OK;
 }
 
-HRESULT XDspEngineSubmit(void* handle, const void* cmd) noexcept {
-    (void)handle;
-    (void)cmd;
+HRESULT XDspEngineDeactivateStream(void* stream_or_engine_handle) noexcept {
+    if (!stream_or_engine_handle) return E_INVALIDARG;
+    std::unique_ptr<XDspStream> retired;
+    {
+        auto& s = GetState();
+        std::lock_guard<std::mutex> lock(s.dsp_mutex);
+        auto* stream = static_cast<XDspStream*>(stream_or_engine_handle);
+        const auto sit = s.dsp_streams.find(stream);
+        if (sit != s.dsp_streams.end()) {
+            s.dsp_streams.erase(sit);
+            if (XDspInstance* owner = stream->owner) {
+                auto& vec = owner->streams;
+                for (auto it = vec.begin(); it != vec.end(); ++it) {
+                    if (it->get() == stream) {
+                        retired = std::move(*it);
+                        vec.erase(it);
+                        break;
+                    }
+                }
+                if (vec.empty()) owner->active = false;
+            }
+            return S_OK;
+        }
+        auto* inst = static_cast<XDspInstance*>(stream_or_engine_handle);
+        if (s.dsp_engines.find(inst) != s.dsp_engines.end()) {
+            inst->active = false;
+            return S_OK;
+        }
+    }
+    return E_INVALIDARG;
+}
+
+HRESULT XDspEngineSubmit(void* stream_or_engine_handle,
+                         const void* cmd,
+                         std::uint32_t* out_cmd_id) noexcept {
+    if (out_cmd_id) *out_cmd_id = 0u;
+    if (!stream_or_engine_handle || !cmd) return E_INVALIDARG;
     AudioEnsureStarted();
-    GetState().xdsp_commands_submitted.fetch_add(1, std::memory_order_relaxed);
+
+    const auto* dsp_cmd = static_cast<const XDspCommand*>(cmd);
+    {
+        auto& s = GetState();
+        std::lock_guard<std::mutex> lock(s.dsp_mutex);
+        XDspStream* target_stream = nullptr;
+        auto* stream = static_cast<XDspStream*>(stream_or_engine_handle);
+        if (s.dsp_streams.find(stream) != s.dsp_streams.end()) {
+            target_stream = stream;
+        } else {
+            auto* inst = static_cast<XDspInstance*>(stream_or_engine_handle);
+            if (s.dsp_engines.find(inst) == s.dsp_engines.end() || !inst->active) {
+                return E_INVALIDARG;
+            }
+            target_stream = &inst->legacy_stream;
+        }
+        if (!ProcessDspCommandBlock(*dsp_cmd)) {
+            return E_INVALIDARG;
+        }
+        PublishCompletedDspCommand(*target_stream, out_cmd_id);
+        s.xdsp_commands_submitted.fetch_add(1, std::memory_order_relaxed);
+    }
     return S_OK;
 }
 

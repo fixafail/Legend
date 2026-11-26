@@ -7,8 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <vector>
 #include <unordered_set>
+#include <vector>
 
 namespace xsx::d3d {
 
@@ -86,10 +86,15 @@ struct Gfx10MipDetileJobDesc {
 };
 
 // Asynchroner, atomics-freier AMD-gfx10-F2-Compute-Detiler (ARCH-4C / PKT-21)
-// Nutzt D3D12_HEAP_TYPE_GPU_UPLOAD (ReBAR / Agility SDK 614) mit nahtlosem UPLOAD-Fallback.
+// Nutzt D3D12_HEAP_TYPE_GPU_UPLOAD (ReBAR / Agility SDK 614) mit nahtlosem UPLOAD-Fallback
+// und wiederverwendet gebundene DEFAULT-Scratch-Fenster pro Copy-Gruppe in SubmitPendingJobs.
 class D3D12Gfx10Detiler {
 public:
+    static constexpr std::uint64_t kDefaultScratchWindowBytes = 8ULL << 20;
+
     D3D12Gfx10Detiler() = default;
+    explicit D3D12Gfx10Detiler(std::uint64_t scratch_window_bytes) noexcept
+        : scratch_window_bytes_(scratch_window_bytes ? scratch_window_bytes : kDefaultScratchWindowBytes) {}
     ~D3D12Gfx10Detiler();
 
     D3D12Gfx10Detiler(const D3D12Gfx10Detiler&) = delete;
@@ -106,6 +111,17 @@ public:
 
     void DiscardUnsubmittedJobs() noexcept;
     HRESULT SubmitPendingJobs(ID3D12Device* device, ID3D12CommandQueue* queue, QueueFenceTrace* trace = nullptr) noexcept;
+    HRESULT WaitForLastUpload(ID3D12CommandQueue* consumer_queue, QueueFenceTrace* trace = nullptr) noexcept;
+
+    struct ScratchTelemetry {
+        std::uint64_t live_bytes = 0;
+        std::uint64_t peak_live_bytes = 0;
+        std::uint64_t live_pages = 0;
+        std::uint64_t peak_live_pages = 0;
+        std::uint64_t created_pages = 0;
+    };
+    ScratchTelemetry GetScratchTelemetry() noexcept;
+    void ResetScratchPeakTelemetry() noexcept;
 
 private:
     struct QueuedJob {
@@ -114,6 +130,7 @@ private:
         std::uint64_t src_offset = 0ULL;
         ID3D12Resource* scratch_buf = nullptr;
         std::uint64_t scratch_offset = 0ULL;
+        std::uint64_t dst_bytes = 0ULL;
         std::uint32_t footprint_width = 1u;
         std::uint32_t footprint_height = 1u;
         std::uint32_t dst_row_pitch = 256u;
@@ -138,18 +155,26 @@ private:
         Textures destinations;
     };
 
-    StagingPage* ReserveLocked(ID3D12Device* device, bool upload, std::uint64_t size,
-                               std::uint64_t& offset) noexcept;
+    void RecyclePagesLocked(Pages& used, Pages& free) noexcept;
+    void RecycleScratchPagesLocked(Pages& used) noexcept;
+    void MeasureScratchLiveLocked(const Pages* building, std::uint64_t& out_bytes, std::uint64_t& out_pages) const noexcept;
+    void UpdateScratchPeakLocked(const Pages* building = nullptr) noexcept;
+    StagingPage* ReserveUploadLocked(ID3D12Device* device, std::uint64_t size,
+                                     std::uint64_t& offset) noexcept;
     void ReclaimCompletedLocked() noexcept;
     HRESULT AcquireContextLocked(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, CmdContext*& result) noexcept;
     static void RecordTextureCopy(ID3D12GraphicsCommandList* list, const QueuedJob& job) noexcept;
     void DiagnoseRecordingFailure(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type) const noexcept;
 
     mutable std::mutex mutex_;
+    std::uint64_t scratch_window_bytes_ = kDefaultScratchWindowBytes;
     ID3D12RootSignature* root_sig_ = nullptr;
     ID3D12PipelineState* pso_ = nullptr;
-    Pages pending_uploads_, pending_scratch_, free_uploads_, free_scratch_;
+    Pages pending_uploads_, free_uploads_, free_scratch_;
     std::uint64_t local_upload_bytes_ = 0;
+    std::uint64_t peak_scratch_bytes_ = 0;
+    std::uint64_t peak_scratch_pages_ = 0;
+    std::uint64_t created_scratch_pages_ = 0;
     Textures destinations_;
     std::unordered_set<ID3D12Resource*> destination_set_;
     std::vector<CmdContext> contexts_;

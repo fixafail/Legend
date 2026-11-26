@@ -8,8 +8,8 @@
 #include "shims/d3d12_xs/d3d12_backbuffer_capture.h"
 #include "shims/d3d12_xs/draw_input_capture.h"
 #include "shims/d3d12_xs/d3d12_native_root_capture.h"
-#ifdef XSX_ENABLE_TRACE_OP
 #include "common/capture_checkpoint.h"
+#ifdef XSX_ENABLE_TRACE_OP
 #include "shims/d3d12_xs/d3d12_draw_probe.h"
 #endif
 #include "shims/d3d12_xs/d3d12_untile_compute.h"
@@ -998,10 +998,96 @@ void UnregisterViewResourcesForNative(ID3D12Resource* nat) noexcept;
 void RetireNativeResource(ID3D12Resource* nat) noexcept;
 void AdvanceRetireEpochAndCollect(bool flush_all = false) noexcept;
 
+void SplitGfx10SwizzledVa(std::uint64_t va,
+                          std::uint32_t sw_mode,
+                          bool explicit_swizzle,
+                          std::uint64_t& out_clean_va,
+                          std::uint8_t& out_pb_xor) noexcept {
+    out_clean_va = va;
+    out_pb_xor = 0u;
+    if (!explicit_swizzle) {
+        out_clean_va = va & ~0xFFFFULL;
+        return;
+    }
+    sw_mode &= 0x1Fu;
+    const bool is_64k_sw = (sw_mode >= 8u && sw_mode <= 11u) || (sw_mode >= 16u && sw_mode <= 19u) ||
+                           (sw_mode >= 24u && sw_mode <= 27u);
+    const bool is_4k_sw = (sw_mode >= 4u && sw_mode <= 7u) || (sw_mode >= 20u && sw_mode <= 23u);
+    if (is_64k_sw) {
+        out_clean_va = va & ~0xFFFFULL;
+        if (sw_mode >= 24u && sw_mode <= 27u) out_pb_xor = static_cast<std::uint8_t>((va >> 8) & 0xFFu);
+    } else if (is_4k_sw) {
+        out_clean_va = va & ~0xFFFULL;
+        if (sw_mode >= 20u && sw_mode <= 23u) out_pb_xor = static_cast<std::uint8_t>((va >> 8) & 0x0Fu);
+    }
+}
+
+bool ExtractGuestTextureSwizzle(const D3D12_RESOURCE_DESC& desc, std::uint32_t& out_sw_mode) noexcept {
+    out_sw_mode = 0u;
+    const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    if (!volume && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return false;
+    const UINT layout = static_cast<UINT>(desc.Layout);
+    const bool explicit_mode = (layout & ~31u) == 0x100u;
+    const bool direct_mode = (layout >= 4u && layout <= 31u);
+    const bool small_console_texture = !volume && layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+        desc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT && (static_cast<UINT>(desc.Flags) & ~0x7fu);
+    if (explicit_mode || direct_mode) {
+        out_sw_mode = layout & 31u;
+        return IsSupportedGfx10SwizzleMode(out_sw_mode);
+    }
+    if (small_console_texture) {
+        out_sw_mode = UINT(kGfx10Sw4KB_D);
+        return true;
+    }
+    return false;
+}
+
+inline UINT LazyMipSourceRegion(const Gfx10SurfaceLayout& layout, UINT mip) noexcept {
+    return layout.volume ? mip : (std::min)(mip, layout.first_mip_in_tail);
+}
+
+struct LazyPlacedTextureState {
+    std::mutex mutex;
+    XboxDevice* owner = nullptr;
+    const void* owner_tag = nullptr;
+    std::uint64_t xbox_va = 0ULL;
+    std::uint64_t clean_va = 0ULL;
+    std::uint8_t pipe_bank_xor = 0u;
+    std::uint32_t swizzle_mode = 0u;
+    std::uint64_t guest_extent = 0ULL;
+    D3D12_RESOURCE_DESC clean_desc{};
+    D3D12_RESOURCE_DESC guest_desc{};
+    Gfx10SurfaceLayout layout{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> native_hold;
+    std::atomic<ID3D12Resource*> ready_native{nullptr};
+    std::atomic<bool> write_submitted{false};
+    std::uint16_t valid_mip_mask = 0u;
+    std::uint64_t mip_synced_epoch[16]{};
+    std::array<std::uint64_t, 64> resident_pages{};
+    bool xmem_tracked = false;
+    struct Sample {
+        std::array<std::uint8_t, 160> bytes{};
+        bool readable = false;
+    };
+    std::vector<Sample> samples;
+    std::wstring debug_name;
+};
+
+ID3D12Resource* MaterializeLazyPlacedTexture(XboxResource* xr) noexcept;
+bool EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
+                                  D3D12Gfx10Detiler& detiler,
+                                  LazyPlacedTextureState& st,
+                                  std::uint64_t snapshot) noexcept;
+ID3D12Resource* SeedLazyPlacedTextureImmediate(XboxResource* xr, bool mark_gpu_auth) noexcept;
+HRESULT WriteBoxToDefaultTexture(XboxResource* s, UINT dst_sub, const D3D12_BOX* box,
+                                 const void* src_data, UINT src_row_pitch, UINT src_depth_pitch) noexcept;
+void PublishLazyTextureWriteFromCpu(XboxResource* s) noexcept;
+
 struct XboxResource {
     const void* const* vtable = kResourceVtable;
     std::atomic<ULONG> ref_count{1};
     ID3D12Resource* native = nullptr;
+    std::shared_ptr<LazyPlacedTextureState> lazy_tex;
     D3D12_GPU_VIRTUAL_ADDRESS xbox_va = 0;
     D3D12_HEAP_TYPE heap_type = D3D12_HEAP_TYPE_DEFAULT;
     std::atomic<std::uint32_t> tracked_state{D3D12_RESOURCE_STATE_COMMON};
@@ -1020,8 +1106,15 @@ struct XboxResource {
     XboxDevice* owner = nullptr;
 
     ~XboxResource() {
-        TraceGuestResourceRelease(native);
-        if (auto store = view_store.lock()) store->Forget(native);
+        if (lazy_tex) {
+            std::lock_guard<std::mutex> llock(lazy_tex->mutex);
+            lazy_tex->owner_tag = nullptr;
+            lazy_tex->owner = nullptr;
+        }
+        if (native) {
+            TraceGuestResourceRelease(native);
+            if (auto store = view_store.lock()) store->Forget(native);
+        }
         UnregisterPlacedTextureVa(this);
         UnregisterResourceVa(this);
         if (cpu_shadow_ptr) {
@@ -1034,6 +1127,7 @@ struct XboxResource {
             RetireNativeResource(native);
             native = nullptr;
         }
+        lazy_tex.reset();
         ReleaseXboxDevice(owner);
     }
 
@@ -1058,20 +1152,34 @@ struct XboxResource {
         return r;
     }
     static HRESULT WINAPI GetPrivateData(XboxResource* s, REFGUID g, UINT* sz, void* d) {
+        if (!s) return E_INVALIDARG;
+        if (!s->native) {
+            if (sz) *sz = 0u;
+            return static_cast<HRESULT>(0x887A0002L); // DXGI_ERROR_NOT_FOUND
+        }
         return s->native->GetPrivateData(g, sz, d);
     }
     static HRESULT WINAPI SetPrivateData(XboxResource* s, REFGUID g, UINT sz, const void* d) {
-        return s->native->SetPrivateData(g, sz, d);
+        if (!s) return E_INVALIDARG;
+        return s->native ? s->native->SetPrivateData(g, sz, d) : S_OK;
     }
     static HRESULT WINAPI SetPrivateDataInterface(XboxResource* s, REFGUID g, const IUnknown* d) {
-        return s->native->SetPrivateDataInterface(g, d);
+        if (!s) return E_INVALIDARG;
+        return s->native ? s->native->SetPrivateDataInterface(g, d) : S_OK;
     }
     static HRESULT WINAPI SetName(XboxResource* s, LPCWSTR name) {
-        return s->native->SetName(name);
+        if (!s) return E_INVALIDARG;
+        if (s->lazy_tex && name) {
+            std::lock_guard<std::mutex> llock(s->lazy_tex->mutex);
+            s->lazy_tex->debug_name = name;
+        }
+        return s->native ? s->native->SetName(name) : S_OK;
     }
     static HRESULT WINAPI GetDevice(XboxResource* s, REFIID riid, void** ppv);
     static HRESULT WINAPI Map(XboxResource* s, UINT sub, const D3D12_RANGE* r, void** pp) {
-        if (!s || !s->native) return E_INVALIDARG;
+        if (!s) return E_INVALIDARG;
+        if (s->lazy_tex && !s->native) (void)SeedLazyPlacedTextureImmediate(s, false);
+        if (!s->native) return E_INVALIDARG;
         const HRESULT hr = s->native->Map(sub, r, pp);
         if (SUCCEEDED(hr)) {
             s->native_mapped.store(true, std::memory_order_release);
@@ -1119,6 +1227,7 @@ struct XboxResource {
         if (!s || !s->native) return;
         if (s->used_unified_map.load(std::memory_order_acquire)) {
             UploadResourceUnifiedSlice(s, sub, w);
+            if (!w || w->End > w->Begin) PublishLazyTextureWriteFromCpu(s);
             return;
         }
         s->native->Unmap(sub, w);
@@ -1138,6 +1247,8 @@ struct XboxResource {
             if (s && s->native) {
                 *out_desc = s->native->GetDesc();
                 if (s->imported_backing) out_desc->Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+            } else if (s && s->lazy_tex) {
+                *out_desc = s->lazy_tex->clean_desc;
             } else {
                 std::memset(out_desc, 0, sizeof(*out_desc));
             }
@@ -1160,20 +1271,47 @@ struct XboxResource {
                 const D3D12_RESOURCE_DESC d0 = s->native->GetDesc();
                 std::memcpy(out_desc, &d0, sizeof(d0));
                 if (s->imported_backing) out_desc->Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+            } else if (s && s->lazy_tex) {
+                std::memcpy(out_desc, &s->lazy_tex->clean_desc, sizeof(D3D12_RESOURCE_DESC));
             }
         }
         return out_desc;
     }
     static D3D12_GPU_VIRTUAL_ADDRESS WINAPI GetGPUVirtualAddress(XboxResource* s) {
-        return s->xbox_va ? s->xbox_va : s->native->GetGPUVirtualAddress();
+        if (!s) return 0ULL;
+        if (s->xbox_va) return s->xbox_va;
+        return s->native ? s->native->GetGPUVirtualAddress() : 0ULL;
     }
     static HRESULT WINAPI WriteToSubresource(XboxResource* s, UINT dst, const D3D12_BOX* b, const void* src, UINT rp, UINT dp) {
-        return s->native->WriteToSubresource(dst, b, src, rp, dp);
+        if (!s || !src) return E_INVALIDARG;
+        if (s->lazy_tex) (void)SeedLazyPlacedTextureImmediate(s, true);
+        if (!s->native) return E_INVALIDARG;
+        const HRESULT hr = s->native->WriteToSubresource(dst, b, src, rp, dp);
+        if (SUCCEEDED(hr)) {
+            PublishLazyTextureWriteFromCpu(s);
+            return hr;
+        }
+        return WriteBoxToDefaultTexture(s, dst, b, src, rp, dp);
     }
     static HRESULT WINAPI ReadFromSubresource(XboxResource* s, void* dst, UINT rp, UINT dp, UINT src, const D3D12_BOX* b) {
-        return s->native->ReadFromSubresource(dst, rp, dp, src, b);
+        if (!s) return E_INVALIDARG;
+        if (s->lazy_tex && !s->native) (void)SeedLazyPlacedTextureImmediate(s, false);
+        return s->native ? s->native->ReadFromSubresource(dst, rp, dp, src, b) : E_INVALIDARG;
     }
     static HRESULT WINAPI GetHeapProperties(XboxResource* s, D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS* f) {
+        if (!s) return E_INVALIDARG;
+        if (!s->native && s->lazy_tex) {
+            if (p) {
+                p->Type = s->heap_type;
+                p->CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+                p->MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+                p->CreationNodeMask = 1u;
+                p->VisibleNodeMask = 1u;
+            }
+            if (f) *f = D3D12_HEAP_FLAG_NONE;
+            return S_OK;
+        }
+        if (!s->native) return E_INVALIDARG;
         const auto hr = s->native->GetHeapProperties(p, f);
         if (SUCCEEDED(hr) && s->imported_backing) {
             if (f) *f = D3D12_HEAP_FLAG_NONE;
@@ -1761,9 +1899,35 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     void STDMETHODCALLTYPE WaitForAsyncPsoIdle() override;
     BOOL STDMETHODCALLTYPE FlushPipelineLibrary() override;
     HRESULT STDMETHODCALLTYPE GetAsyncPsoTelemetry(XsxAsyncPsoTelemetry* out) override;
+    HRESULT STDMETHODCALLTYPE GetDetilerScratchTelemetry(XsxDetilerScratchTelemetry* out) override;
+    void STDMETHODCALLTYPE ResetDetilerScratchPeakTelemetry() override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
+
+#ifdef XSX_ENABLE_TRACE_OP
+struct XboxCommandList;
+inline bool ProveAliasCheckpointOnGpu() noexcept {
+    static const bool enabled = GetEnvironmentVariableW(L"XSX_PROVE_ALIAS_CHECKPOINT_ON_GPU", nullptr, 0) > 0;
+    return enabled;
+}
+struct RecordedBufferWrite {
+    UINT cmd_seq{};
+    D3D12_COMMAND_LIST_TYPE list_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    const XboxCommandList* xcl{};
+    ID3D12GraphicsCommandList* native_list{};
+    std::string op;
+    std::string program;
+    ID3D12Resource* resource{};
+    UINT64 first{};
+    UINT64 extent{};
+    UINT64 submit_order{};
+    bool Overlaps(UINT64 q_first, UINT64 q_extent) const noexcept {
+        if (!extent || !q_extent) return false;
+        return first <= q_first ? (q_first - first < extent) : (first - q_first < q_extent);
+    }
+};
+#endif
 
 struct XboxDevice {
     explicit XboxDevice(ID3D12Device* device = nullptr) : native(device) {
@@ -1784,11 +1948,23 @@ struct XboxDevice {
     RegisteredPagePools page_pools;
     std::shared_ptr<InputUploadPool> input_pool = std::make_shared<InputUploadPool>();
     std::shared_ptr<GuestViewStore> guest_views = std::make_shared<GuestViewStore>();
-#ifdef XSX_ENABLE_TRACE_OP
     std::once_flag alias_feature_once;
     bool alias_enhanced{};
+    bool SupportsEnhancedBufferBarriers() noexcept {
+        std::call_once(alias_feature_once, [&] {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS12 o12{};
+            alias_enhanced = native &&
+                             SUCCEEDED(native->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o12, sizeof(o12))) &&
+                             o12.EnhancedBarriersSupported != FALSE;
+        });
+        return alias_enhanced;
+    }
+#ifdef XSX_ENABLE_TRACE_OP
     std::shared_ptr<ProducerUavRegistry> producer_uavs =
         ProducerUavProbeEnabled() ? std::make_shared<ProducerUavRegistry>() : nullptr;
+    std::mutex write_history_mutex;
+    UINT64 next_submit_order = 0;
+    std::unordered_map<ID3D12Resource*, std::vector<RecordedBufferWrite>> submitted_buffer_writes;
 #endif
     std::mutex view_create_mutex;
     D3D12PsoLibrary pso_library;
@@ -1813,6 +1989,20 @@ struct XboxDevice {
     ID3D12DescriptorHeap* fallback_sampler_heap = nullptr;
     std::mutex direct_queues_mutex;
     std::vector<XboxCommandQueue*> direct_queues;
+    std::mutex all_queues_mutex;
+    std::vector<XboxCommandQueue*> all_queues;
+    std::mutex lazy_seed_queue_mutex;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> lazy_seed_compute_queue;
+    std::atomic<std::uint64_t> lazy_seed_snapshot{1ULL};
+    struct PendingUnboundFence {
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        std::uint64_t target = 0ULL;
+    };
+    std::mutex unbound_tel_mutex;
+    std::uint64_t pending_unbound_gen = 0ULL;
+    std::vector<PendingUnboundFence> pending_unbound_fences;
+    ULONGLONG last_unbound_tel_ms = 0ULL;
+    void PollUnboundTextureTelemetry() noexcept;
 
     D3D12_RAYTRACING_TIER dxr_tier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
     D3D12_VARIABLE_SHADING_RATE_TIER vrs_tier = D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
@@ -1839,9 +2029,23 @@ struct XboxDevice {
     ~XboxDevice() {
         async_pso_pool.Shutdown();
         pso_library.Shutdown();
-        uma_tex_cache->Shutdown();
+        pending_unbound_fences.clear();
+        if (uma_tex_cache) {
+            uma_tex_cache->Shutdown();
+            uma_tex_cache.reset();
+        }
         gfx10_detiler.Shutdown();
+        lazy_seed_compute_queue.Reset();
         untiler.Shutdown();
+        if (guest_views) {
+            guest_views->Shutdown();
+            guest_views.reset();
+        }
+        input_pool.reset();
+#ifdef XSX_ENABLE_TRACE_OP
+        submitted_buffer_writes.clear();
+        producer_uavs.reset();
+#endif
         ShutdownShadowViewPool(native);
         AdvanceRetireEpochAndCollect(true);
         if (fallback_sampler_heap) {
@@ -2506,6 +2710,7 @@ FiniteDescriptorAccess PipelineDescriptorAccess(XboxDevice& device, const XboxPi
     return union_reads;
 }
 
+Microsoft::WRL::ComPtr<ID3D12Resource> LateAddressBacking(GuestView token, UINT64& offset);
 #ifdef XSX_ENABLE_TRACE_OP
 #include "shims/d3d12_xs/d3d12_compute_alias_plan.inl"
 #endif
@@ -2566,17 +2771,66 @@ struct XboxCommandList {
     const char* opaque_address_reason = nullptr;
     struct ResourceTables {
         struct Binding { UINT64 handle; UINT slot; };
+        struct ResourceUse {
+            ID3D12Resource* resource{};
+            bool writes{};
+            bool reads{};
+            D3D12_RESOURCE_STATES read_state{};
+        };
         std::array<Binding, 64> bindings{};
+        std::array<std::vector<ResourceUse>, 64> resources{};
         UINT64 used = 0, dirty = 0;
         bool address_reads_dirty = true;
         bool texture_reads_dirty = true;
         void InvalidateReads() { address_reads_dirty = texture_reads_dirty = true; }
-        void Clear() { used = dirty = 0; InvalidateReads(); }
+        void Clear() {
+            used = dirty = 0;
+            for (auto& list : resources) list.clear();
+            InvalidateReads();
+        }
     };
     ResourceTables graphics_tables, compute_tables;
+    struct ComputeUavBufferUse {
+        ID3D12Resource* resource{};
+        D3D12_RESOURCE_STATES prev_state{};
+        bool reads{};
+    };
+    std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> mixed_compute_buffers;
+    std::vector<ComputeUavBufferUse> uav_compute_buffers;
     std::unique_ptr<NativeRootCapture> native_root_capture = [] {
         return NativeRootCapture::Enabled() ? std::make_unique<NativeRootCapture>() : nullptr;
     }();
+    struct LazyTextureSeedReq {
+        std::shared_ptr<LazyPlacedTextureState> state;
+        bool for_write = false;
+        bool needs_seed = true;
+    };
+    std::vector<LazyTextureSeedReq> lazy_texture_seeds;
+    static void AddLazySeedReq(std::vector<LazyTextureSeedReq>& list,
+                               const std::shared_ptr<LazyPlacedTextureState>& st,
+                               bool for_write,
+                               bool needs_seed = true) {
+        if (!st) return;
+        for (auto& existing : list) {
+            if (existing.state.get() == st.get()) {
+                existing.for_write |= for_write;
+                return;
+            }
+        }
+        list.push_back({st, for_write, needs_seed});
+    }
+    static ID3D12Resource* MaterializeForCmdList(void* raw_res,
+                                                 std::shared_ptr<LazyPlacedTextureState>* out_lazy = nullptr) noexcept {
+        if (out_lazy) out_lazy->reset();
+        if (!raw_res) return nullptr;
+        auto* xr = static_cast<XboxResource*>(raw_res);
+        if (xr->vtable != kResourceVtable) return static_cast<ID3D12Resource*>(raw_res);
+        if (xr->lazy_tex) {
+            if (out_lazy) *out_lazy = xr->lazy_tex;
+            return MaterializeLazyPlacedTexture(xr);
+        }
+        return xr->native;
+    }
     TextureDescriptorUses texture_uses;
     LinearTextureUses linear_reads;
     std::vector<LinearTextureRead> linear_targets;
@@ -2602,6 +2856,69 @@ struct XboxCommandList {
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> cpu_vertices{};
     UINT cpu_vertex_mask = 0;
 #ifdef XSX_ENABLE_TRACE_OP
+    struct AliasSlotDiagnostic {
+        UINT table{}, offset{}, heap_slot{}, guest_kind{}, guest_size{};
+        UINT64 guest_value{};
+        ProducerUavSlots::Observation obs{};
+    };
+    struct AliasFailureRecord {
+        UINT cmd_seq{};
+        UINT guest_indirect_type{}, native_indirect_type{};
+        std::string cs_entry;
+        UINT64 pso_hash{};
+        std::string reason;
+        ID3D12Resource* arg_resource{};
+        UINT64 arg_guest_base{}, arg_offset{};
+        UINT arg_maxc{}, arg_stride{}, arg_payload{};
+        ID3D12Resource* cnt_resource{};
+        UINT64 cnt_guest_base{}, cnt_offset{};
+        std::vector<AliasSlotDiagnostic> slots;
+    };
+    UINT cmd_seq = 0;
+    std::vector<RecordedBufferWrite> buffer_writes;
+    std::vector<AliasFailureRecord> alias_failures;
+    std::string last_alias_failure_reason;
+    bool has_alias_gpu_proof = false;
+    bool force_next_probe = false;
+    void NoteBufferWrite(UINT seq, const char* op, const std::string& prog, ID3D12Resource* res, UINT64 first, UINT64 extent) {
+        if (!res || !extent || !native) return;
+        if (ControlledComputeAliasMode() == ComputeAliasMode::disabled && !ProducerUavProbeEnabled()) return;
+        buffer_writes.push_back({seq, native->GetType(), this, native, op, prog, res, first, extent, 0});
+    }
+    void RecordComputeWrites(UINT seq, const char* op_prefix, const std::string& suffix) {
+        if (ControlledComputeAliasMode() == ComputeAliasMode::disabled && !ProducerUavProbeEnabled()) return;
+        if (!bound_xpso || !bound_xpso->is_compute_pso || !owner || !owner->producer_uavs || !native_root_capture) return;
+        const std::string base_prog = bound_xpso->classification.cs_entry + suffix;
+        const auto& root = native_root_capture->compute;
+        for (auto mask = root.direct_uav_mask; mask; mask &= mask - 1) {
+            const auto index = static_cast<UINT>(std::countr_zero(mask));
+            const auto& uav = root.direct_uavs[index];
+            std::shared_lock va_lock(g_va_mutex);
+            const auto hit = g_va_mappings.Find(uav.native, D3D12_RESOURCE_DIMENSION_BUFFER, true);
+            if (hit.resource && hit.resource->GetGPUVirtualAddress() + hit.offset == uav.native) {
+                const auto w = hit.resource->GetDesc().Width;
+                if (hit.offset < w)
+                    NoteBufferWrite(seq, (std::string(op_prefix) + ":RootUAV").c_str(),
+                                    base_prog + "[root=" + std::to_string(index) + "]", hit.resource, hit.offset, w - hit.offset);
+            }
+        }
+        if (!bound_cbv_xh || !bound_cbv_xh->raw_offsets.probe_slots) return;
+        auto& probe_slots = *bound_cbv_xh->raw_offsets.probe_slots;
+        for (UINT t = 0; t < bound_xpso->table_slots.size() && t < root.bases.size(); ++t) {
+            if (!bound_xpso->table_slots[t] || !root.bases[t].sequence || !root.direct) continue;
+            const UINT base = static_cast<UINT>(root.bases[t].value);
+            const UINT span = (std::min)(bound_xpso->table_slots[t], 256u);
+            for (UINT k = 0; k < span && base + k < probe_slots.count; ++k) {
+                if (bound_xpso->fixed_table_access.proven && !bound_xpso->fixed_table_access.MayUse(t, k)) continue;
+                const auto obs = probe_slots.Read(base + k, *owner->producer_uavs);
+                if (obs.known && obs.view.writable && obs.view.resource && obs.view.extent) {
+                    NoteBufferWrite(seq, (std::string(op_prefix) + ":TableUAV").c_str(),
+                                    base_prog + "[t" + std::to_string(t) + "s" + std::to_string(k) + "]",
+                                    obs.view.resource, obs.view.first, obs.view.extent);
+                }
+            }
+        }
+    }
     std::vector<std::shared_ptr<ComputeAliasPlan>> compute_alias_plans;
     bool prepare_failed_aliases{};
     ComputeAliasPlan* PlanComputeAliases(const ComputeAliasPlan::Inputs* indirect = nullptr,
@@ -2610,35 +2927,37 @@ struct XboxCommandList {
         auto* rs = bound_compute_xrs;
         auto* pso = bound_xpso;
         auto* heap = bound_cbv_xh;
-        // A directly indexed shader may address the whole native heap. A finite declared
-        // root table does not bound createHandleFromHeap. Guard a controlled indirect
-        // submission if either the effective signature or the active access set is unknown.
-        auto unverified = [&]() -> ComputeAliasPlan* {
-            if (indirect && mode != ComputeAliasMode::disabled) prepare_failed_aliases = true;
+        last_alias_failure_reason.clear();
+        auto unverified = [&](const char* why = "unverified") -> ComputeAliasPlan* {
+            if (indirect && mode != ComputeAliasMode::disabled) {
+                prepare_failed_aliases = true;
+                if (last_alias_failure_reason.empty()) last_alias_failure_reason = why;
+            }
             return nullptr;
         };
         if (mode == ComputeAliasMode::disabled || !pso || !pso->is_compute_pso || !rs || !heap ||
             !heap->raw_offsets.probe_slots || !owner || !owner->producer_uavs || !native_root_capture ||
             native_recording_exposed.load(std::memory_order_relaxed))
-            return unverified();
+            return unverified("missing_context_or_probe_slots_or_exposed");
         if (indirect) {
-            if (!signature_proven || !pso->ready_native.load(std::memory_order_acquire)) return unverified();
+            if (!signature_proven || !pso->ready_native.load(std::memory_order_acquire)) return unverified("signature_not_proven_or_pso_not_ready");
             std::call_once(pso->inspect_compute_buffers, [&] {
                 ComputeBufferAccess result;
                 if (!PipelineDescriptorAccess(*owner, *pso, &result)) return;
                 shader::FixedTableAccess footprint;
                 for (const auto& slot : result.slots) {
-                    if (slot.table >= 2 || slot.offset >= 64) return;
+                    if (slot.table >= 2 || slot.offset >= 512) return;
                     if (footprint.tables.size() <= slot.table) footprint.tables.resize(slot.table + 1);
                     auto& table = footprint.tables[slot.table];
-                    table.low_mask |= UINT64{1} << slot.offset;
+                    if (slot.offset < 64)
+                        table.low_mask |= UINT64{1} << slot.offset;
                     table.limit = (std::max)(table.limit, slot.offset + 1);
                 }
                 footprint.proven = true;
                 pso->signed_buffer_tables = std::move(footprint);
                 pso->signed_compute_buffers = std::move(result);
             });
-            if (!pso->signed_compute_buffers) return unverified();
+            if (!pso->signed_compute_buffers) return unverified("PipelineDescriptorAccess_unproven_or_slot_ge_512");
             for (const auto& constant : pso->signed_compute_buffers->constants) {
                 bool found{};
                 for (UINT i = 0; i < rs->num_game_params && i < rs->params.size(); ++i) {
@@ -2646,7 +2965,7 @@ struct XboxCommandList {
                     found |= p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
                              p.shader_register == constant.reg && p.register_space == constant.space;
                 }
-                if (!found) return unverified();
+                if (!found) return unverified("unmatched_32bit_root_constant");
             }
         }
         const auto& access = indirect ? pso->signed_buffer_tables : pso->fixed_table_access;
@@ -2655,26 +2974,36 @@ struct XboxCommandList {
         if (!signature_proven || !access.proven || !cs.direct || !cs.root || cs.root != rs->native ||
             roots.resources != heap->native || !cs.root_heap_sequence ||
             cs.root_heap_sequence != roots.heap_changed)
-            return unverified();
+            return unverified("root_or_heap_sequence_unproven");
         if (indirect && (cs.direct_uav_mask || !cs.metadata.sequence || cs.metadata.value != heap->raw_offsets.Address() ||
                          cs.metadata_parameter != rs->raw_offsets_root_param || cs.bases_parameter != rs->table_base_root_param_idx ||
                          !pso->has_xbox_game_rs || pso->cached_owned_rs != rs->native || !rs->has_directly_indexed_heaps))
-            return unverified();
+            return unverified("indirect_root_abi_or_direct_uav_mismatch");
         UINT slots_needed{};
+        const UINT max_table_span = indirect ? 512u : 64u;
         for (UINT t = 0; t < access.tables.size(); ++t) {
             const auto n = access.SlotLimit(t);
             if (!n)
                 continue;
-            if (t >= cs.bases.size() || n > 64 || !cs.bases[t].sequence ||
+            if (t >= cs.bases.size() || n > max_table_span || !cs.bases[t].sequence ||
                 cs.bases[t].value > heap->raw_offsets.probe_slots->count ||
                 n > heap->raw_offsets.probe_slots->count - cs.bases[t].value)
-                return unverified();
-            slots_needed += std::popcount(access.Mask(t));
+                return unverified("table_base_or_span_out_of_bounds");
+            if (!indirect)
+                slots_needed += std::popcount(access.Mask(t));
         }
-        if (slots_needed < (indirect ? 1u : 2u))
+        if (indirect)
+            slots_needed = static_cast<UINT>(pso->signed_compute_buffers->slots.size());
+        const bool has_dyn_srv = indirect && pso->signed_compute_buffers->has_dynamic_readonly_buffer_srv;
+        const bool has_dyn_tex = indirect && pso->signed_compute_buffers->has_dynamic_texture_handle;
+        if (!has_dyn_srv && !has_dyn_tex && slots_needed < (indirect ? 1u : 2u))
             return nullptr;
         auto plan = std::make_shared<ComputeAliasPlan>();
-        if (indirect) plan->inputs = *indirect;
+        if (indirect) {
+            plan->inputs = *indirect;
+            plan->has_dynamic_readonly_buffer_srv = has_dyn_srv;
+            plan->has_dynamic_texture_handle = has_dyn_tex;
+        }
         plan->bindings.reserve(slots_needed);
         plan->heap = heap;
         plan->heap_lifetime = reinterpret_cast<IUnknown*>(heap);
@@ -2684,27 +3013,57 @@ struct XboxCommandList {
                 continue;
             plan->bases[t] = static_cast<UINT>(cs.bases[t].value);
             plan->limits[t] = n;
-            for (auto mask = access.Mask(t); mask; mask &= mask - 1) {
-                const UINT offset = std::countr_zero(mask);
-                plan->bindings.push_back(
-                    ComputeAliasPlan::Observe(owner, heap, t, offset, plan->bases[t] + offset));
+            if (!indirect) {
+                for (auto mask = access.Mask(t); mask; mask &= mask - 1) {
+                    const UINT offset = std::countr_zero(mask);
+                    plan->bindings.push_back(
+                        ComputeAliasPlan::Observe(owner, heap, t, offset, plan->bases[t] + offset, true));
+                }
             }
         }
         if (indirect) {
+            for (const auto& slot : pso->signed_compute_buffers->slots) {
+                const bool expect_buffer = slot.kind >= 10;
+                UINT64 guest_slot_va = 0;
+                if (bound_cbv_placed_base && (compute_tables.used & (UINT64{1} << slot.table))) {
+                    const auto h = compute_tables.bindings[slot.table].handle;
+                    const UINT64 hbeg = (h >= bound_cbv_gpu_begin && h - bound_cbv_gpu_begin < bound_cbv_placed_size)
+                        ? bound_cbv_gpu_begin : bound_cbv_placed_base;
+                    if (h >= hbeg && h - hbeg + (UINT64(slot.offset) + 1) * bound_cbv_incr <= bound_cbv_placed_size)
+                        guest_slot_va = bound_cbv_placed_base + (h - hbeg) + UINT64(slot.offset) * bound_cbv_incr;
+                }
+                plan->bindings.push_back(ComputeAliasPlan::Observe(
+                    owner, heap, slot.table, slot.offset, plan->bases[slot.table] + slot.offset,
+                    expect_buffer, slot.writable, slot.kind, guest_slot_va));
+            }
             for (const auto& b : plan->bindings) {
                 const auto& expected = pso->signed_compute_buffers->slots;
                 const auto it = std::find_if(expected.begin(), expected.end(), [&](const auto& slot) {
                     return slot.table == b.table && slot.offset == b.offset;
                 });
-                const auto& view = b.observation.view;
-                const UINT kind = (view.flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 11u :
-                    view.format == DXGI_FORMAT_UNKNOWN ? 12u : 10u;
-                if (it == expected.end() || it->writable != view.writable || it->kind != kind)
+                if (it == expected.end())
                     return unverified();
+                const bool expect_buffer = it->kind >= 10;
+                if (expect_buffer) {
+                    const auto& view = b.observation.view;
+                    const UINT kind = (view.flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 11u :
+                        view.format == DXGI_FORMAT_UNKNOWN ? 12u : 10u;
+                    if (!b.is_buffer || !b.observation.known || it->writable != view.writable || it->kind != kind) {
+                        std::ostringstream oss;
+                        oss << "slot_kind_or_observation_mismatch(table=" << b.table << ",offset=" << b.offset
+                            << ",heap_slot=" << b.slot << ",obs_known=" << b.observation.known
+                            << ",expected_kind=" << it->kind << ",expected_uav=" << it->writable
+                            << ",observed_kind=" << kind << ",observed_uav=" << view.writable << ")";
+                        last_alias_failure_reason = oss.str();
+                        return unverified();
+                    }
+                } else if (b.is_buffer || b.observation.known) {
+                    return unverified("non_buffer_slot_unexpectedly_buffer_or_invalid");
+                }
             }
         }
         plan->Classify();
-        if (indirect && plan->incomplete) return unverified();
+        if (indirect && plan->incomplete) return unverified("plan_classify_incomplete");
         compute_alias_plans.push_back(plan);
         if (!plan->inferred_alias)
             return nullptr;
@@ -2725,6 +3084,19 @@ struct XboxCommandList {
             if (param.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && param.is_sampler_table)
                 plan->sampler_tables |= UINT64{1} << i;
         }
+        if (bound_cbv_placed_base != 0ULL) {
+            for (auto& g : plan->groups) {
+                if (!g.data) continue;
+                bool needs_init = false;
+                {
+                    std::lock_guard lock(state_mutex);
+                    const auto i = local_states.find(g.data.Get());
+                    needs_init = (i == local_states.end() || i->second == D3D12_RESOURCE_STATE_COMMON);
+                }
+                if (needs_init)
+                    TransitionNativeDefaultResource(this, g.data.Get(), g.ShaderState());
+            }
+        }
         {
             std::lock_guard lock(state_mutex);
             for (auto& g : plan->groups) {
@@ -2740,14 +3112,13 @@ struct XboxCommandList {
             }
         }
         if (!plan->incomplete && !plan->invalid && mode == ComputeAliasMode::automatic) {
-            std::call_once(owner->alias_feature_once, [&] {
-                D3D12_FEATURE_DATA_D3D12_OPTIONS12 opt{};
-                owner->alias_enhanced = SUCCEEDED(owner->native->CheckFeatureSupport(
-                                            D3D12_FEATURE_D3D12_OPTIONS12, &opt, sizeof(opt))) &&
-                                        opt.EnhancedBarriersSupported;
-            });
-            if (owner->alias_enhanced)
+            if (owner->SupportsEnhancedBufferBarriers())
                 native->QueryInterface(IID_PPV_ARGS(&plan->enhanced));
+        }
+        if ((plan->has_dynamic_readonly_buffer_srv || plan->has_dynamic_texture_handle) && !plan->enhanced) {
+            plan->incomplete = true;
+            if (last_alias_failure_reason.empty())
+                last_alias_failure_reason = "dynamic_heap_requires_enhanced_barriers";
         }
         if (!plan->incomplete && !plan->invalid && !plan->enhanced) {
             plan->descriptor_increment =
@@ -2755,7 +3126,8 @@ struct XboxCommandList {
             plan->private_width = plan->limits;
             UINT64 private_size{};
             for (UINT i = 0; i < plan->private_width.size(); ++i) {
-                if (plan->limits[i] && i < rs->num_game_params &&
+                const bool bound_table = i < cs.tables.size() && cs.tables[i].sequence != 0;
+                if ((plan->limits[i] || bound_table) && i < rs->num_game_params &&
                     rs->params[i].type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE &&
                     !rs->params[i].is_sampler_table && rs->params[i].table_size != UINT_MAX)
                     plan->private_width[i] = (std::max)(plan->private_width[i], rs->params[i].table_size);
@@ -2765,22 +3137,142 @@ struct XboxCommandList {
                 plan->incomplete = true;
             for (UINT i = 0; i < cs.tables.size(); ++i)
                 if (cs.tables[i].sequence && !(plan->sampler_tables & (UINT64{1} << i)) &&
-                    (i >= plan->limits.size() || !plan->limits[i]))
+                    i >= plan->limits.size())
                     plan->incomplete = true;
             if (!plan->incomplete && !plan->MakeSnapshot(owner->native))
                 plan->invalid = true;
         }
         if (plan->incomplete || plan->invalid) {
+            if (last_alias_failure_reason.empty())
+                last_alias_failure_reason = plan->invalid ? "plan_invalid_overlap" : "plan_incomplete_after_state_check";
             prepare_failed_aliases = true;
             return nullptr;
         }
         return plan.get();
+    }
+    struct WorldFrameCaptureTracker {
+        std::mutex mutex;
+        std::atomic<bool> world_activity_seen{false};
+        std::atomic<bool> color_captured{false};
+        std::atomic<UINT> frame_pass_budget{0};
+        std::atomic<UINT> black_frames_logged{0};
+        UINT submitted_mesh_draws = 0;
+        std::vector<WorldPassCapture> submitted_passes;
+    };
+    static WorldFrameCaptureTracker& WorldFrameTracker() noexcept {
+        static WorldFrameCaptureTracker t;
+        return t;
+    }
+    static bool CaptureWorldFrameEnabled() noexcept {
+        static const bool enabled = []() {
+            wchar_t buf[16]{};
+            const DWORD n = GetEnvironmentVariableW(L"XSX_CAPTURE_WORLD_FRAME", buf, 16u);
+            return n > 0u && buf[0] != L'0';
+        }();
+        return enabled;
     }
     DrawProbes probes;
     std::vector<std::pair<std::string, ProducerUavProbe>> checkpoint_compute_views;
     ID3D12Resource* probe_target = nullptr;
     ID3D12Resource* probe_depth = nullptr;
     ID3D12Resource* probe_predicate = nullptr;
+    ID3D12Resource* world_pass_rtv = nullptr;
+    UINT world_pass_subresource = 0;
+    UINT world_pass_draws = 0;
+    UINT world_pass_mesh_draws = 0;
+    bool world_pass_had_depth = false;
+    std::string world_pass_first_prog;
+    std::string world_pass_last_prog;
+    UINT list_mesh_draws = 0;
+    std::vector<WorldPassCapture> world_pass_captures;
+
+    void ResetWorldPassState() noexcept {
+        world_pass_rtv = nullptr;
+        world_pass_subresource = 0;
+        world_pass_draws = 0;
+        world_pass_mesh_draws = 0;
+        world_pass_had_depth = false;
+        world_pass_first_prog.clear();
+        world_pass_last_prog.clear();
+        list_mesh_draws = 0;
+        world_pass_captures.clear();
+    }
+
+    void NoteWorldComputeActivity() noexcept {
+        if (!bound_xpso || !bound_xpso->is_compute_pso) return;
+        const auto& cs = bound_xpso->classification.cs_entry;
+        if (cs.find("CS_PackInstances_") != std::string::npos) {
+            WorldFrameTracker().world_activity_seen.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    void NoteWorldPassDraw(bool force_mesh = false) {
+        if (!bound_xpso || !native || native->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+        const auto& st = bound_xpso->classification;
+        const bool is_mesh = force_mesh || !st.ms_entry.empty();
+        if (is_mesh) {
+            ++list_mesh_draws;
+            WorldFrameTracker().world_activity_seen.store(true, std::memory_order_relaxed);
+        }
+        if (!CaptureWorldFrameEnabled() || WorldFrameTracker().color_captured.load(std::memory_order_relaxed)) return;
+        if (!is_mesh && !WorldFrameTracker().world_activity_seen.load(std::memory_order_relaxed)) return;
+        if (!world_pass_rtv || world_pass_rtv != probe_target) return;
+        const auto rd = world_pass_rtv->GetDesc();
+        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.Width < 320 || rd.Height < 180) return;
+        ++world_pass_draws;
+        if (is_mesh) ++world_pass_mesh_draws;
+        if (probe_depth != nullptr) world_pass_had_depth = true;
+        std::string prog = (!st.ms_entry.empty() ? st.ms_entry : st.vs_entry) + "+" + st.ps_entry;
+        if (world_pass_first_prog.empty()) world_pass_first_prog = prog;
+        world_pass_last_prog = std::move(prog);
+    }
+
+    void FlushWorldPassCapture(bool state_already_locked) {
+        if (CaptureWorldFrameEnabled() &&
+            !WorldFrameTracker().color_captured.load(std::memory_order_relaxed) &&
+            owner && owner->native && native &&
+            native->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+            world_pass_rtv && world_pass_draws > 0 && !probe_predicate &&
+            world_pass_captures.size() < 12) {
+            if (WorldFrameTracker().frame_pass_budget.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                D3D12_RESOURCE_STATES st{};
+                bool have_state = false;
+                if (state_already_locked) {
+                    const auto it = local_states.find(world_pass_rtv);
+                    if (it != local_states.end()) { st = it->second; have_state = true; }
+                } else {
+                    std::lock_guard<std::mutex> lock(state_mutex);
+                    const auto it = local_states.find(world_pass_rtv);
+                    if (it != local_states.end()) { st = it->second; have_state = true; }
+                }
+                if (have_state) {
+                    auto rb = RecordTextureReadback(owner->native, native, world_pass_rtv, st, world_pass_subresource);
+                    if (rb.buffer) {
+                        const auto rd = world_pass_rtv->GetDesc();
+                        WorldPassCapture cap{};
+                        cap.list = native;
+                        cap.target = world_pass_rtv;
+                        cap.subresource = world_pass_subresource;
+                        cap.format = rd.Format;
+                        cap.width = rd.Width;
+                        cap.height = rd.Height;
+                        cap.draw_count = world_pass_draws;
+                        cap.mesh_draw_count = world_pass_mesh_draws;
+                        cap.had_depth = world_pass_had_depth;
+                        cap.first_program = world_pass_first_prog;
+                        cap.last_program = world_pass_last_prog;
+                        cap.color = std::move(rb);
+                        world_pass_captures.push_back(std::move(cap));
+                    }
+                }
+            }
+        }
+        world_pass_draws = 0;
+        world_pass_mesh_draws = 0;
+        world_pass_had_depth = false;
+        world_pass_first_prog.clear();
+        world_pass_last_prog.clear();
+    }
     bool BeginProbe(UINT vertices, ID3D12CommandSignature* indirect = nullptr, bool checkpoint_only = false) {
         static const bool enabled = GetEnvironmentVariableW(L"XSX_D3D12_GPU_PROBE", nullptr, 0) > 0;
         if (!enabled || !bound_xpso) return false;
@@ -2794,10 +3286,12 @@ struct XboxCommandList {
                 if (!token.empty()) names.push_back(std::move(token));
             return names;
         }();
+        const bool forced = force_next_probe;
+        force_next_probe = false;
         const auto& stages = bound_xpso->classification;
-        if (filters.empty() && (!probe_target || bound_xpso->is_compute_pso)) return false;
+        if (!forced && filters.empty() && (!probe_target || bound_xpso->is_compute_pso)) return false;
         const auto match = std::find_if(filters.begin(), filters.end(), [&](const auto& f) { return MatchesProgram(stages, f); });
-        if (!filters.empty() && match == filters.end()) return false;
+        if (!forced && !filters.empty() && match == filters.end()) return false;
         static std::mutex mutex;
         static std::unordered_set<std::uint64_t> seen;
         static std::vector<UINT64> occurrences(filters.size());
@@ -2806,6 +3300,7 @@ struct XboxCommandList {
         static const auto first = GetTickCount64();
         const auto phase = (GetTickCount64() - first) / 20000;
         DrawProbe p;
+        p.list = native;
         bool cpu_only = false;
         bool checkpoint_sample = false;
         if (filters.empty()) {
@@ -2813,21 +3308,24 @@ struct XboxCommandList {
                 !seen.insert(stages.pso_hash ^ (phase << 56) ^ (UINT64(vertices) << 29)).second) return false;
             p.take_image = true;
             p.ps = stages.ps_entry + "_" + std::to_string(phase) + "_" + std::to_string(vertices);
+        } else if (forced && match == filters.end()) {
+            ++selected;
+            p.sample_views = true;
+            p.ps = stages.cs_entry + "_proof_" + std::to_string(selected);
         } else {
             const UINT64 index = ++occurrences[match - filters.begin()];
-            // Sample early and later calls to the same material without filling
-            // system memory with repeated full-resolution attachments.
-            cpu_only = checkpoint_only || selected >= 80 || index > 128 || !std::has_single_bit(index);
+            cpu_only = !forced && (checkpoint_only || selected >= 512 || index > 512 || (index > 64 && !std::has_single_bit(index)));
             checkpoint_sample = StopBeforeTracedSubmit() && bound_xpso->is_compute_pso &&
                 MatchesProgram(stages, QueueTraceProgram()) &&
                 std::none_of(checkpoint_compute_views.begin(), checkpoint_compute_views.end(),
                     [&](const auto& sample) { return sample.first == stages.cs_entry; });
             if (cpu_only && !checkpoint_sample) return false;
             if (!cpu_only) ++selected;
-            p.take_image = index == 1 || index == 16;
+            p.take_image = !forced && (index <= 4 || index == 16);
             static const auto compute_filter = ReadProgramFilter("XSX_CAPTURE_COMPUTE_VIEWS");
-            p.sample_views = (index <= 2 || index == 16) && !compute_filter.empty() && MatchesProgram(stages, compute_filter);
-            p.ps = *match + "_" + std::to_string(index) + "_" + std::to_string(selected);
+            p.sample_views = forced || (index <= 24 && !compute_filter.empty() && MatchesProgram(stages, compute_filter));
+            std::string tag = (*match == "@ms" && !stages.ms_entry.empty()) ? stages.ms_entry : *match;
+            p.ps = tag + "_" + std::to_string(index) + "_" + std::to_string(selected);
         }
         if (bound_xpso->is_compute_pso && owner->producer_uavs && native_root_capture) {
             auto& observation = p.producer_uavs.emplace();
@@ -2954,21 +3452,24 @@ struct XboxCommandList {
             !p.producer_uavs->matched_heap || !p.producer_uavs->slots) return;
         const auto& obs = *p.producer_uavs;
         for (const auto& table : obs.tables) {
-            for (UINT slot = 0; slot < (std::min)(3u, table.count); ++slot) {
+            for (UINT slot = 0; slot < (std::min)(16u, table.count); ++slot) {
                 const auto physical = table.base + slot;
                 if (physical >= obs.slots->count) break;
-                const auto token = obs.slots->tokens[physical].load(std::memory_order_acquire);
-                if (!token) continue;
-                ProducerUavRegistry::View view{};
-                {
-                    std::lock_guard view_lock(obs.registry->mutex);
-                    const auto it = obs.registry->by_slot.find(static_cast<UINT>(token));
-                    if (it == obs.registry->by_slot.end() || it->second.token != token) continue;
-                    view = it->second;
-                }
+                const auto slot_obs = obs.slots->Read(static_cast<UINT>(physical), *obs.registry);
+                if (!slot_obs.known || !slot_obs.view.resource || !slot_obs.view.extent) continue;
+                const auto& view = slot_obs.view;
+                const auto token = slot_obs.token;
                 ComputeViewSample sample;
-                if (!owner->guest_views->Source({token, 0, GuestView::view}, &sample.source) ||
-                    !sample.source || view.resource != sample.source.Get()) continue;
+                if (token) {
+                    if (!owner->guest_views->Source({token, 0, GuestView::view}, &sample.source) ||
+                        !sample.source || view.resource != sample.source.Get()) continue;
+                } else if (slot_obs.direct) {
+                    std::shared_lock va_lock(g_va_mutex);
+                    const auto hit = g_va_mappings.Find(view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true);
+                    if (!hit.resource || hit.offset || hit.resource != view.resource) continue;
+                    sample.source = hit.resource;
+                    sample.direct_write = true;
+                } else continue;
                 {
                     std::lock_guard state_lock(state_mutex);
                     const auto state = local_states.find(view.resource);
@@ -3008,11 +3509,10 @@ struct XboxCommandList {
         native->EndQuery(p.query.Get(), p.query_type, 0);
         native->ResolveQueryData(p.query.Get(), p.query_type, 0, 1, p.readback.Get(), 0);
         if (!p.take_image || !GetEnvironmentVariableW(L"XSX_SCREENSHOT_DIR", nullptr, 0)) return;
-        const auto capture_attachment = [&](ID3D12Resource* source) -> TextureReadback {
+        const auto capture_attachment = [&](ID3D12Resource* source, UINT subresource) -> TextureReadback {
             if (!source) return {};
             const auto rd = source->GetDesc();
-            // A multi-mip or array view needs its actual selected subresource.
-            if (rd.DepthOrArraySize != 1 || rd.MipLevels != 1) return {};
+            if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return {};
             D3D12_RESOURCE_STATES state{};
             {
                 std::lock_guard lock(state_mutex);
@@ -3020,10 +3520,11 @@ struct XboxCommandList {
                 if (it == local_states.end()) return {};
                 state = it->second;
             }
-            return RecordTextureReadback(owner->native, native, source, state);
+            return RecordTextureReadback(owner->native, native, source, state, subresource);
         };
-        p.color = capture_attachment(p.target.Get());
-        p.depth = capture_attachment(p.depth_source.Get());
+        const UINT color_sub = (p.target.Get() == world_pass_rtv) ? world_pass_subresource : 0u;
+        p.color = capture_attachment(p.target.Get(), color_sub);
+        p.depth = capture_attachment(p.depth_source.Get(), 0u);
     }
 #endif
 
@@ -3054,6 +3555,18 @@ struct XboxCommandList {
         }
         bound_xbox_alloc = nullptr;
         bound_nat_alloc = nullptr;
+#ifdef XSX_ENABLE_TRACE_OP
+        probes.clear();
+        checkpoint_compute_views.clear();
+        compute_alias_plans.clear();
+        world_pass_captures.clear();
+#endif
+        input_upload.reset();
+        bundle_uploads.clear();
+        lazy_texture_seeds.clear();
+        linear_reads.clear();
+        linear_targets.clear();
+        placed_heap_uses.heaps.clear();
         ReleaseKeptResources();
         if (native) {
             native->Release();
@@ -3086,6 +3599,13 @@ struct XboxCommandList {
             s->checkpoint_compute_views.clear();
             s->compute_alias_plans.clear();
             s->prepare_failed_aliases=false;
+            s->cmd_seq = 0;
+            s->buffer_writes.clear();
+            s->alias_failures.clear();
+            s->last_alias_failure_reason.clear();
+            s->has_alias_gpu_proof = false;
+            s->force_next_probe = false;
+            s->ResetWorldPassState();
 #endif
             s->draw_constants.clear();
             s->ResetCaptureState();
@@ -3094,6 +3614,7 @@ struct XboxCommandList {
             s->input_upload.reset();
             s->pipe_markers.clear();
             s->bundle_uploads.clear();
+            s->lazy_texture_seeds.clear();
             s->texture_uses.Clear();
             s->linear_reads.clear();
             s->linear_targets.clear();
@@ -3364,6 +3885,65 @@ struct XboxCommandList {
             BindGuestTable(s, rs, idx, entry.handle, entry.slot, compute, unknown_access);
         }
         if (restore_all) tables.dirty |= tables.used;
+        s->mixed_compute_buffers.clear();
+        s->uav_compute_buffers.clear();
+        const bool fallback = compute ? s->compute_rs_is_fallback : s->graphics_rs_is_fallback;
+        if (s->bound_cbv_xh && !fallback && rs && tables.used) {
+            std::vector<ResourceTables::ResourceUse> merged;
+            auto used_mask = tables.used;
+            while (used_mask) {
+                const auto idx = static_cast<UINT>(std::countr_zero(used_mask));
+                used_mask &= used_mask - 1;
+                for (const auto& u : tables.resources[idx]) {
+                    auto it = std::find_if(merged.begin(), merged.end(),
+                                           [&](const ResourceTables::ResourceUse& m) { return m.resource == u.resource; });
+                    if (it == merged.end()) {
+                        merged.push_back(u);
+                    } else {
+                        it->writes |= u.writes;
+                        it->reads |= u.reads;
+                        it->read_state |= u.read_state;
+                    }
+                }
+            }
+            for (const auto& m : merged) {
+                if (!m.resource) continue;
+                if (m.writes) {
+                    TransitionNativeDefaultResource(s, m.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    if (compute) {
+                        const auto rd = m.resource->GetDesc();
+                        D3D12_HEAP_PROPERTIES hp{};
+                        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                            (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+                            SUCCEEDED(m.resource->GetHeapProperties(&hp, nullptr)) &&
+                            UsesDefaultBufferStates(m.resource, hp.Type)) {
+                            D3D12_RESOURCE_STATES cur = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                            {
+                                std::lock_guard<std::mutex> lock(s->state_mutex);
+                                const auto st = s->local_states.find(m.resource);
+                                if (st != s->local_states.end()) cur = st->second;
+                            }
+                            s->uav_compute_buffers.push_back({m.resource, cur, m.reads});
+                            if (m.reads)
+                                s->mixed_compute_buffers.emplace_back(m.resource, cur);
+                        }
+                    }
+                } else if (m.reads) {
+                    D3D12_RESOURCE_STATES want = m.read_state;
+                    if (m.resource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                        std::lock_guard<std::mutex> lock(s->state_mutex);
+                        const auto st = s->local_states.find(m.resource);
+                        if (st != s->local_states.end()) {
+                            want |= st->second & (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+                                                  D3D12_RESOURCE_STATE_INDEX_BUFFER |
+                                                  D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+                                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        }
+                    }
+                    TransitionNativeDefaultResource(s, m.resource, want);
+                }
+            }
+        }
         if (s->pending_full_heap_sync && (unknown_access || !rs || !s->bound_xpso || !s->bound_xpso->bounded_resource_tables))
             s->placed_heap_uses.Include(s->bound_cbv_xh, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV).whole = true;
         if (s->bound_cbv_xh && !s->bound_cbv_placed_base &&
@@ -3437,6 +4017,11 @@ struct XboxCommandList {
         if (TraceOp(s, "Close")) return S_OK;
         std::lock_guard<std::mutex> lock(s->state_mutex);
         if (!s->is_open) return S_OK;
+#ifdef XSX_ENABLE_TRACE_OP
+        s->FlushWorldPassCapture(true);
+        s->world_pass_rtv = nullptr;
+        s->world_pass_subresource = 0;
+#endif
         if (!s->local_states.empty()) {
             std::vector<D3D12_RESOURCE_BARRIER> restore;
             restore.reserve(s->local_states.size());
@@ -3531,6 +4116,13 @@ struct XboxCommandList {
             s->checkpoint_compute_views.clear();
             s->compute_alias_plans.clear();
             s->prepare_failed_aliases=false;
+            s->cmd_seq = 0;
+            s->buffer_writes.clear();
+            s->alias_failures.clear();
+            s->last_alias_failure_reason.clear();
+            s->has_alias_gpu_proof = false;
+            s->force_next_probe = false;
+            s->ResetWorldPassState();
 #endif
             s->draw_constants.clear();
             s->ResetCaptureState();
@@ -3540,6 +4132,7 @@ struct XboxCommandList {
             s->input_upload.reset();
             s->pipe_markers.clear();
             s->bundle_uploads.clear();
+            s->lazy_texture_seeds.clear();
             s->texture_uses.Clear();
             s->linear_reads.clear();
             s->linear_targets.clear();
@@ -3600,6 +4193,11 @@ struct XboxCommandList {
         auto* nat_pso = ResolveBoundPso(s->owner, pso, init_xpso, init_allowed);
         s->cpu_vertex_mask = 0;
         s->cpu_indices = {};
+#ifdef XSX_ENABLE_TRACE_OP
+        s->FlushWorldPassCapture(false);
+        s->world_pass_rtv = nullptr;
+        s->world_pass_subresource = 0;
+#endif
         s->ResetCaptureState();
         s->opaque_address_reason = nullptr;
         s->graphics_tables.Clear();
@@ -3640,6 +4238,7 @@ struct XboxCommandList {
             if (s->WantsDrawCapture()) s->CaptureDraw(false, vc, ic, sv, 0, si, 0, {});
             s->native->DrawInstanced(vc, ic, sv, si);
 #ifdef XSX_ENABLE_TRACE_OP
+            s->NoteWorldPassDraw();
             if (probe) s->EndProbe();
 #endif
         }
@@ -3669,10 +4268,67 @@ struct XboxCommandList {
             if (selected) s->CaptureDraw(true, idx, ic, start_index, bv, inst, si, staged_indices);
             s->native->DrawIndexedInstanced(idx, ic, start_index, bv, inst);
 #ifdef XSX_ENABLE_TRACE_OP
+            s->NoteWorldPassDraw();
             if (probe) s->EndProbe();
 #endif
         }
     }
+    static void BeginMixedComputeBarriers(XboxCommandList* s, ID3D12GraphicsCommandList7* cl7) {
+        if (!cl7 || s->mixed_compute_buffers.empty()) return;
+        std::vector<D3D12_RESOURCE_BARRIER> legacy;
+        std::vector<D3D12_BUFFER_BARRIER> enhanced;
+        legacy.reserve(s->mixed_compute_buffers.size());
+        enhanced.reserve(s->mixed_compute_buffers.size());
+        constexpr auto kComputeSync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        constexpr auto kMixedAccess =
+            D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+        for (const auto& [res, prev] : s->mixed_compute_buffers) {
+            if (prev != D3D12_RESOURCE_STATE_COMMON) {
+                D3D12_RESOURCE_BARRIER b{};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, prev, D3D12_RESOURCE_STATE_COMMON};
+                legacy.push_back(b);
+            }
+            const D3D12_BARRIER_ACCESS before_access =
+                prev == D3D12_RESOURCE_STATE_UNORDERED_ACCESS ? D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                                              : D3D12_BARRIER_ACCESS_COMMON;
+            enhanced.push_back({D3D12_BARRIER_SYNC_ALL, kComputeSync, before_access, kMixedAccess, res, 0, UINT64_MAX});
+        }
+        if (!legacy.empty()) s->native->ResourceBarrier(static_cast<UINT>(legacy.size()), legacy.data());
+        D3D12_BARRIER_GROUP group{};
+        group.Type = D3D12_BARRIER_TYPE_BUFFER;
+        group.NumBarriers = static_cast<UINT>(enhanced.size());
+        group.pBufferBarriers = enhanced.data();
+        cl7->Barrier(1, &group);
+    }
+
+    static void EndMixedComputeBarriers(XboxCommandList* s, ID3D12GraphicsCommandList7* cl7) {
+        if (!cl7 || s->mixed_compute_buffers.empty()) return;
+        std::vector<D3D12_BUFFER_BARRIER> enhanced;
+        std::vector<D3D12_RESOURCE_BARRIER> legacy;
+        enhanced.reserve(s->mixed_compute_buffers.size());
+        legacy.reserve(s->mixed_compute_buffers.size());
+        constexpr auto kComputeSync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        constexpr auto kMixedAccess =
+            D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+        for (const auto& [res, prev] : s->mixed_compute_buffers) {
+            enhanced.push_back(
+                {kComputeSync, D3D12_BARRIER_SYNC_ALL, kMixedAccess, D3D12_BARRIER_ACCESS_COMMON, res, 0, UINT64_MAX});
+            if (prev != D3D12_RESOURCE_STATE_COMMON) {
+                D3D12_RESOURCE_BARRIER b{};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, prev};
+                legacy.push_back(b);
+            }
+        }
+        D3D12_BARRIER_GROUP group{};
+        group.Type = D3D12_BARRIER_TYPE_BUFFER;
+        group.NumBarriers = static_cast<UINT>(enhanced.size());
+        group.pBufferBarriers = enhanced.data();
+        cl7->Barrier(1, &group);
+        if (!legacy.empty()) s->native->ResourceBarrier(static_cast<UINT>(legacy.size()), legacy.data());
+    }
+
     static void WINAPI Dispatch(XboxCommandList* s, UINT x, UINT y, UINT z) {
         if (TraceOp(s, "Dispatch")) return;
         const bool open_ok = EnsureOpen(s);
@@ -3683,22 +4339,44 @@ struct XboxCommandList {
         if (exec) {
             PrepareResourceHeap(s, "Dispatch");
 #ifdef XSX_ENABLE_TRACE_OP
+            s->NoteWorldComputeActivity();
             const bool probe = s->BeginProbe(x);
             if (probe) {
                 s->probes.back()->direct_groups = D3D12_DISPATCH_ARGUMENTS{x, y, z};
                 s->BeginComputeViewSamples(*s->probes.back());
             }
 #endif
+            bool alias_handled = false;
+            bool allow_mixed_enhanced = true;
 #ifdef XSX_ENABLE_TRACE_OP
-            auto* alias=s->PlanComputeAliases();
-            if(alias)alias->Begin(s->native,*s->native_root_capture);
+            auto* alias = s->PlanComputeAliases();
+            if (alias) {
+                alias->Begin(s->native, *s->native_root_capture);
+                alias_handled = true;
+            }
+            allow_mixed_enhanced = ControlledComputeAliasMode() != ComputeAliasMode::snapshot;
 #endif
+            Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList7> mixed_cl7;
+            if (!alias_handled && allow_mixed_enhanced && !s->mixed_compute_buffers.empty() &&
+                s->owner && s->owner->SupportsEnhancedBufferBarriers()
 #ifdef XSX_ENABLE_TRACE_OP
+                && !s->prepare_failed_aliases
+#endif
+            ) {
+                if (SUCCEEDED(s->native->QueryInterface(IID_PPV_ARGS(&mixed_cl7))) && mixed_cl7) {
+                    BeginMixedComputeBarriers(s, mixed_cl7.Get());
+                }
+            }
+#ifdef XSX_ENABLE_TRACE_OP
+            const UINT disp_seq = ++s->cmd_seq;
+            s->RecordComputeWrites(disp_seq, "Dispatch",
+                "(" + std::to_string(x) + "," + std::to_string(y) + "," + std::to_string(z) + ")");
             if (!s->prepare_failed_aliases)
 #endif
             s->native->Dispatch(x, y, z);
+            if (mixed_cl7) EndMixedComputeBarriers(s, mixed_cl7.Get());
 #ifdef XSX_ENABLE_TRACE_OP
-            if(alias)alias->End(s->native,*s->native_root_capture);
+            if (alias) alias->End(s->native, *s->native_root_capture);
 #endif
 #ifdef XSX_ENABLE_TRACE_OP
             if (probe) s->EndProbe();
@@ -3715,6 +4393,9 @@ struct XboxCommandList {
         const auto sd = ns->GetDesc();
         if (dd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && sd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
             doff <= dd.Width && bytes <= dd.Width - doff && soff <= sd.Width && bytes <= sd.Width - soff) {
+#ifdef XSX_ENABLE_TRACE_OP
+            s->NoteBufferWrite(++s->cmd_seq, "CopyBufferRegion", "", nd, doff, bytes);
+#endif
             TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_COPY_DEST);
             TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
             s->native->CopyBufferRegion(nd, doff, ns, soff, bytes);
@@ -3727,6 +4408,13 @@ struct XboxCommandList {
                 return;
             }
         }
+        if (guest) {
+            auto* xr = static_cast<XboxResource*>(guest);
+            if (xr->vtable == kResourceVtable && xr->lazy_tex &&
+                !xr->lazy_tex->write_submitted.load(std::memory_order_acquire)) {
+                return; // Authority published at submission alongside detiler seeding.
+            }
+        }
         MarkTextureGpuAuthoritative(guest, native);
     }
     static void WINAPI CopyTextureRegion(XboxCommandList* s,
@@ -3737,8 +4425,9 @@ struct XboxCommandList {
         if (!dst || !src || !EnsureOpen(s)) return;
         D3D12_TEXTURE_COPY_LOCATION d = *dst;
         D3D12_TEXTURE_COPY_LOCATION sr = *src;
-        d.pResource = UnwrapResource(d.pResource);
-        sr.pResource = UnwrapResource(sr.pResource);
+        std::shared_ptr<LazyPlacedTextureState> dst_lazy, src_lazy;
+        d.pResource = MaterializeForCmdList(d.pResource, &dst_lazy);
+        sr.pResource = MaterializeForCmdList(sr.pResource, &src_lazy);
         if (!d.pResource || !sr.pResource) return;
         const auto valid_loc = [](const D3D12_TEXTURE_COPY_LOCATION& loc) noexcept -> bool {
             const auto rd = loc.pResource->GetDesc();
@@ -3759,6 +4448,11 @@ struct XboxCommandList {
             return false;
         };
         if (valid_loc(d) && valid_loc(sr)) {
+            if (src_lazy || dst_lazy) {
+                std::lock_guard<std::mutex> lock(s->state_mutex);
+                if (src_lazy) AddLazySeedReq(s->lazy_texture_seeds, src_lazy, false, true);
+                if (dst_lazy) AddLazySeedReq(s->lazy_texture_seeds, dst_lazy, true, true);
+            }
             RecordTextureWrite(s, dst->pResource, d.pResource);
             TransitionWrappedResource(s, dst->pResource, D3D12_RESOURCE_STATE_COPY_DEST);
             TransitionWrappedResource(s, src->pResource, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -3768,9 +4462,25 @@ struct XboxCommandList {
     static void WINAPI CopyResource(XboxCommandList* s, void* dst, void* src) {
         if (TraceOp(s, "CopyResource")) return;
         if (!EnsureOpen(s)) return;
-        auto* nd = UnwrapResource(dst);
-        auto* ns = UnwrapResource(src);
+        std::shared_ptr<LazyPlacedTextureState> dst_lazy, src_lazy;
+        auto* nd = MaterializeForCmdList(dst, &dst_lazy);
+        auto* ns = MaterializeForCmdList(src, &src_lazy);
         if (nd && ns) {
+            const auto dd = nd->GetDesc();
+            const auto sd = ns->GetDesc();
+            const bool full_tex_match = (dd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+                                         dd.Dimension == sd.Dimension && dd.Width == sd.Width &&
+                                         dd.Height == sd.Height && dd.DepthOrArraySize == sd.DepthOrArraySize &&
+                                         dd.MipLevels == sd.MipLevels);
+            if (src_lazy || dst_lazy) {
+                std::lock_guard<std::mutex> lock(s->state_mutex);
+                if (src_lazy) AddLazySeedReq(s->lazy_texture_seeds, src_lazy, false, true);
+                if (dst_lazy) AddLazySeedReq(s->lazy_texture_seeds, dst_lazy, true, !full_tex_match);
+            }
+#ifdef XSX_ENABLE_TRACE_OP
+            if (dd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+                s->NoteBufferWrite(++s->cmd_seq, "CopyResource", "", nd, 0, dd.Width);
+#endif
             RecordTextureWrite(s, dst, nd);
             TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_COPY_DEST);
             TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -3780,16 +4490,30 @@ struct XboxCommandList {
     static void WINAPI CopyTiles(XboxCommandList* s, void* res, const D3D12_TILED_RESOURCE_COORDINATE* c,
                                  const D3D12_TILE_REGION_SIZE* sz, void* buf, UINT64 off, D3D12_TILE_COPY_FLAGS f) {
         if (!EnsureOpen(s)) return;
-        auto* nr = UnwrapResource(res);
+        std::shared_ptr<LazyPlacedTextureState> res_lazy;
+        auto* nr = MaterializeForCmdList(res, &res_lazy);
         auto* nb = UnwrapResource(buf);
-        if (nr && nb) s->native->CopyTiles(nr, c, sz, nb, off, f);
+        if (nr && nb) {
+            if (res_lazy) {
+                const bool writes_tex = (f & D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER) == 0;
+                std::lock_guard<std::mutex> lock(s->state_mutex);
+                AddLazySeedReq(s->lazy_texture_seeds, res_lazy, writes_tex, true);
+            }
+            s->native->CopyTiles(nr, c, sz, nb, off, f);
+        }
     }
     static void WINAPI ResolveSubresource(XboxCommandList* s, void* dst, UINT ds, void* src, UINT ss, DXGI_FORMAT fmt) {
         if (TraceOp(s, "ResolveSubresource")) return;
         if (!EnsureOpen(s)) return;
-        auto* nd = UnwrapResource(dst);
-        auto* ns = UnwrapResource(src);
+        std::shared_ptr<LazyPlacedTextureState> dst_lazy, src_lazy;
+        auto* nd = MaterializeForCmdList(dst, &dst_lazy);
+        auto* ns = MaterializeForCmdList(src, &src_lazy);
         if (nd && ns) {
+            if (src_lazy || dst_lazy) {
+                std::lock_guard<std::mutex> lock(s->state_mutex);
+                if (src_lazy) AddLazySeedReq(s->lazy_texture_seeds, src_lazy, false, true);
+                if (dst_lazy) AddLazySeedReq(s->lazy_texture_seeds, dst_lazy, true, true);
+            }
             RecordTextureWrite(s, dst, nd);
             TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_RESOLVE_DEST);
             TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
@@ -4318,6 +5042,38 @@ struct XboxCommandList {
         }
     }
 
+    static constexpr D3D12_RESOURCE_STATES kCombinableBufferReadStates =
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+        D3D12_RESOURCE_STATE_INDEX_BUFFER |
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+        D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+    static void TransitionBufferReadBit(XboxCommandList* s, ID3D12Resource* nat_res, D3D12_RESOURCE_STATES add_bit) {
+        if (!s || !nat_res) return;
+        const auto rd = nat_res->GetDesc();
+        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return;
+        D3D12_RESOURCE_STATES want = add_bit;
+        {
+            std::lock_guard<std::mutex> lock(s->state_mutex);
+            const auto it = s->local_states.find(nat_res);
+            if (it != s->local_states.end()) want |= (it->second & kCombinableBufferReadStates);
+        }
+        TransitionNativeDefaultResource(s, nat_res, want);
+    }
+
+    static void TransitionIndirectArgumentResource(XboxCommandList* s, void* raw_res) {
+        if (!s || !raw_res) return;
+        auto* xr = static_cast<XboxResource*>(raw_res);
+        if (xr->vtable != kResourceVtable || xr->heap_type != D3D12_HEAP_TYPE_DEFAULT || !xr->native) return;
+        if (xr->tracked_state.load(std::memory_order_relaxed) ==
+            static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)) {
+            return;
+        }
+        TransitionBufferReadBit(s, xr->native, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    }
+
     static void TransitionWrappedResource(XboxCommandList* s, void* raw_res, D3D12_RESOURCE_STATES raw_want) {
         if (!s || !raw_res) return;
         auto* xr = static_cast<XboxResource*>(raw_res);
@@ -4347,7 +5103,13 @@ struct XboxCommandList {
                 auto* as_x = raw_res ? static_cast<XboxResource*>(raw_res) : nullptr;
                 const bool is_wrapped = (as_x && as_x->vtable == kResourceVtable);
                 ID3D12Resource* nat_res = is_wrapped ? as_x->native : static_cast<ID3D12Resource*>(raw_res);
-                if (!nat_res) continue;
+                if (!nat_res) {
+                    if (is_wrapped && as_x->lazy_tex && as_x->heap_type == D3D12_HEAP_TYPE_DEFAULT) {
+                        as_x->tracked_state.store(static_cast<std::uint32_t>(b.Transition.StateAfter) & 0x01403FFFu,
+                                                  std::memory_order_relaxed);
+                    }
+                    continue;
+                }
 
                 const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
                 s->KeepResourceAliveLocked(nat_res);
@@ -4386,6 +5148,24 @@ struct XboxCommandList {
                     if (b.Transition.StateBefore == b.Transition.StateAfter) continue;
                 }
             } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+                if (b.Aliasing.pResourceAfter) {
+                    auto* after_xr = reinterpret_cast<XboxResource*>(b.Aliasing.pResourceAfter);
+                    if (after_xr->vtable == kResourceVtable && after_xr->xbox_va != 0ULL) {
+                        if (after_xr->lazy_tex) {
+                            const auto orig = after_xr->lazy_tex->write_submitted.load(std::memory_order_acquire)
+                                                  ? ResourceDataOrigin::GpuAuthoritative
+                                                  : ResourceDataOrigin::UmaCpuOrStreamed;
+                            ActivatePlacedTextureOwner(after_xr, orig);
+                            if (s->owner && orig == ResourceDataOrigin::UmaCpuOrStreamed) {
+                                s->owner->uma_tex_cache->InvalidateUmaRange(
+                                    after_xr->lazy_tex->clean_va, after_xr->lazy_tex->layout.total_byte_size);
+                            }
+                        } else if (after_xr->native &&
+                                   after_xr->native->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                            ActivatePlacedTextureOwner(after_xr, ResourceDataOrigin::Unknown);
+                        }
+                    }
+                }
                 if (GpuAllocationTraceEnabled())
                     TraceGuestAliasingBarrier(UnwrapResource(b.Aliasing.pResourceBefore), UnwrapResource(b.Aliasing.pResourceAfter));
                 if (cl_type == D3D12_COMMAND_LIST_TYPE_COPY) continue;
@@ -4435,6 +5215,11 @@ struct XboxCommandList {
                 s->texture_uses.unrestricted = true;
             if (xb->vtable == kCmdListVtable) {
                 if (!xb->traced_stage.empty()) s->traced_stage = xb->traced_stage;
+                {
+                    std::lock_guard<std::mutex> lock(s->state_mutex);
+                    for (const auto& req : xb->lazy_texture_seeds)
+                        AddLazySeedReq(s->lazy_texture_seeds, req.state, req.for_write, req.needs_seed);
+                }
                 s->texture_uses.Include(xb->texture_uses);
                 for (const auto& [_, use] : xb->linear_reads) IncludeLinearTexture(s->linear_reads, use);
                 s->placed_heap_uses.Include(xb->placed_heap_uses, true);
@@ -4761,6 +5546,23 @@ struct XboxCommandList {
         auto existing_address = address_srvs.begin();
         const auto slots_per_batch = (std::max<std::uint64_t>)(1, snapshot.size() / stride);
         const auto slot_bytes = (std::min<UINT>)(stride, 32);
+        const D3D12_RESOURCE_STATES sampled_state = compute
+            ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            : (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        auto& table_resources = (compute ? s->compute_tables : s->graphics_tables).resources[idx];
+        table_resources.clear();
+        const auto record_table_resource = [&](ID3D12Resource* res, bool is_uav) {
+            if (!res) return;
+            auto it = std::find_if(table_resources.begin(), table_resources.end(),
+                                   [res](const ResourceTables::ResourceUse& u) { return u.resource == res; });
+            if (it == table_resources.end()) {
+                table_resources.push_back({res, is_uav, !is_uav, is_uav ? D3D12_RESOURCE_STATE_COMMON : sampled_state});
+            } else {
+                it->writes |= is_uav;
+                it->reads |= !is_uav;
+                if (!is_uav) it->read_state |= sampled_state;
+            }
+        };
         std::uint64_t batch_begin = 0, batch_end = 0;
         for (std::uint64_t i = 0; i < n; ++i) {
             if (i == batch_end) {
@@ -4790,8 +5592,7 @@ struct XboxCommandList {
                 Microsoft::WRL::ComPtr<ID3D12Resource> resident;
                 MaterializePlacedImage(s->owner, token, dest.ptr, &heap, static_cast<UINT>(native_slot + i), resident);
                 if (LinearTextureInputsEnabled()) s->owner->uma_tex_cache->BindLinearDescriptor(dest.ptr, resident.Get());
-                if (resident && needs_state) TransitionNativeDefaultResource(s, resident.Get(), compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE :
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                if (resident && needs_state) record_table_resource(resident.Get(), false);
                 continue;
             }
             if (token.Valid()) s->owner->uma_tex_cache->ForgetDescriptor(dest.ptr);
@@ -4803,9 +5604,7 @@ struct XboxCommandList {
                     s->owner->native->CopyDescriptorsSimple(1, dest, {src}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                     heap.raw_offsets.Set(slot, token.size, token.value);
                     if (resource && needs_state) {
-                        const auto sampled = compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE :
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-                        TransitionNativeDefaultResource(s, resource.Get(), uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : sampled);
+                        record_table_resource(resource.Get(), uav);
 #ifdef XSX_ENABLE_TRACE_OP
                         if (BisectFlags() & kBisectTraceOps) {
                             static std::atomic<unsigned> issued{};
@@ -4827,8 +5626,7 @@ struct XboxCommandList {
                 if (needs_state) {
                     UINT64 offset = 0;
                     if (const auto late = LateAddressBacking(token, offset))
-                        TransitionNativeDefaultResource(s, late.Get(), compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE :
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        record_table_resource(late.Get(), false);
                 }
             } else if (token.kind == GuestView::constant) {
                 std::uint64_t offset = 0;
@@ -4869,6 +5667,7 @@ struct XboxCommandList {
 #ifdef XSX_ENABLE_TRACE_OP
                 heap.raw_offsets.ObserveSrv(slot, backing, view, displacement);
 #endif
+                if (needs_state && backing) record_table_resource(backing, false);
                 if (watch_constants && backing) {
                     const auto extent = (std::min<UINT64>)(bytes, UINT64(view.Buffer.NumElements) * 4 - displacement);
                     s->draw_constants.push_back({idx, dest.ptr, token.value, token.size,
@@ -5044,6 +5843,9 @@ struct XboxCommandList {
         s->cpu_indices = {};
         if (!v) { s->native->IASetIndexBuffer(nullptr); return; }
         if (IsCpuInput(s, v->BufferLocation)) { s->cpu_indices = *v; return; }
+        if (ID3D12Resource* backing = ResolveResourceGlobal(v->BufferLocation, nullptr)) {
+            TransitionBufferReadBit(s, backing, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        }
         auto view = *v;
         view.BufferLocation = TranslateSafeGpuVa(view.BufferLocation);
         s->native->IASetIndexBuffer(&view);
@@ -5059,6 +5861,11 @@ struct XboxCommandList {
                 s->cpu_vertex_mask |= mask;
             } else {
                 s->cpu_vertex_mask &= ~mask;
+                if (v && v[i].BufferLocation != 0ULL) {
+                    if (ID3D12Resource* backing = ResolveResourceGlobal(v[i].BufferLocation, nullptr)) {
+                        TransitionBufferReadBit(s, backing, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+                    }
+                }
                 auto view = v ? v[i] : D3D12_VERTEX_BUFFER_VIEW{};
                 view.BufferLocation = TranslateSafeGpuVa(view.BufferLocation);
                 s->native->IASetVertexBuffers(slot, 1, &view);
@@ -5235,6 +6042,17 @@ struct XboxCommandList {
         }
 #endif
 #ifdef XSX_ENABLE_TRACE_OP
+        UINT new_sub0 = 0u;
+        if (bound_rts[0]) {
+            const auto rtd0 = bound_rts[0]->GetDesc();
+            const UINT mips0 = (std::max<UINT>)(1u, rtd0.MipLevels);
+            new_sub0 = bound_subresources[0].mip + bound_subresources[0].first_slice * mips0;
+        }
+        if (s->world_pass_rtv != bound_rts[0] || s->world_pass_subresource != new_sub0) {
+            s->FlushWorldPassCapture(false);
+            s->world_pass_rtv = bound_rts[0];
+            s->world_pass_subresource = new_sub0;
+        }
         s->probe_target = bound_rts[0];
 #endif
         if (native_rtv_count != valid_rtv_cnt) {
@@ -5334,6 +6152,10 @@ struct XboxCommandList {
         const std::uint64_t tgh = TranslateBoundGpuDescHandle(s, gh);
         const std::uint64_t tch = TranslateDescCpuHandle(ch);
         if (nr_res && tgh != 0ULL && tch != 0ULL && vals) {
+#ifdef XSX_ENABLE_TRACE_OP
+            if (nr_res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+                s->NoteBufferWrite(++s->cmd_seq, "ClearUavUint", "", nr_res, 0, nr_res->GetDesc().Width);
+#endif
             RecordTextureWrite(s, res, nr_res);
             SyncFullResourceHeap(s);
             s->native->ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE{tgh}, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(tch)},
@@ -5438,6 +6260,9 @@ struct XboxCommandList {
             }
             auto* nat_count = UnwrapResource(cnt);
 #ifdef XSX_ENABLE_TRACE_OP
+            if (s->prepare_failed_aliases) return;
+            const UINT ind_seq = ++s->cmd_seq;
+            bool skip_unsynced_consumer_exec = false;
             ComputeAliasPlan* alias{};
             if (known && is_comp && action.type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH &&
                 ControlledComputeAliasMode() != ComputeAliasMode::disabled) {
@@ -5451,43 +6276,157 @@ struct XboxCommandList {
                 ComputeAliasPlan::Inputs inputs{};
                 inputs[0] = {nat_arg, aoff, maxc, layout.stride, layout.payload};
                 if (nat_count) inputs[1] = {nat_count, coff, 1, sizeof(UINT), sizeof(UINT)};
-                if (!inputs[0].Valid() || !inputs[1].Valid()) s->prepare_failed_aliases = true;
-                else alias = s->PlanComputeAliases(&inputs, signature_proven);
-                if (s->prepare_failed_aliases) {
-                    if (StopBeforeTracedSubmit()) {
-                        const auto before = s->checkpoint_compute_views.size();
-                        (void)s->BeginProbe(maxc, cs, true);
-                        if (s->checkpoint_compute_views.size() > before) {
-                            auto& observation = s->checkpoint_compute_views.back().second;
-                            observation.indirect_max = maxc;
-                            observation.indirect_stride = layout.stride;
-                            observation.indirect_payload = layout.payload;
-                            const auto describe = [](ID3D12Resource* resource, UINT64 offset, UINT bytes) {
-                                ProducerUavRegistry::View v{};
-                                if (resource) {
-                                    v.resource = resource;
-                                    v.address = resource->GetGPUVirtualAddress();
-                                    v.width = resource->GetDesc().Width;
-                                    v.first = offset;
-                                    v.extent = bytes;
+                const bool was_failed = s->prepare_failed_aliases;
+                if (!inputs[0].Valid() || !inputs[1].Valid()) {
+                    s->prepare_failed_aliases = true;
+                    s->last_alias_failure_reason = "invalid_indirect_argument_or_count_range";
+                } else {
+                    alias = s->PlanComputeAliases(&inputs, signature_proven);
+                }
+                const bool want_gpu_proof = ProveAliasCheckpointOnGpu();
+                if ((s->prepare_failed_aliases && (!was_failed || !s->last_alias_failure_reason.empty())) || want_gpu_proof) {
+                    AliasFailureRecord rec{};
+                    rec.cmd_seq = ind_seq;
+                    rec.guest_indirect_type = action.guest_type;
+                    rec.native_indirect_type = static_cast<UINT>(action.type);
+                    rec.cs_entry = s->bound_xpso ? s->bound_xpso->classification.cs_entry : std::string();
+                    rec.pso_hash = s->bound_xpso ? s->bound_xpso->classification.pso_hash : 0;
+                    rec.reason = s->prepare_failed_aliases
+                        ? (s->last_alias_failure_reason.empty() ? "prior_list_alias_failure" : s->last_alias_failure_reason)
+                        : std::string("VERIFIED_INDIRECT_COMPUTE_PROOF");
+                    rec.arg_resource = nat_arg;
+                    auto* xarg = static_cast<XboxResource*>(arg);
+                    if (xarg && xarg->vtable == kResourceVtable && xarg->native == nat_arg) rec.arg_guest_base = xarg->xbox_va;
+                    rec.arg_offset = aoff;
+                    rec.arg_maxc = maxc;
+                    rec.arg_stride = layout.stride;
+                    rec.arg_payload = layout.payload;
+                    rec.cnt_resource = nat_count;
+                    auto* xcnt = static_cast<XboxResource*>(cnt);
+                    if (xcnt && xcnt->vtable == kResourceVtable && xcnt->native == nat_count) rec.cnt_guest_base = xcnt->xbox_va;
+                    rec.cnt_offset = coff;
+                    if (s->bound_xpso && s->bound_cbv_xh && s->bound_cbv_xh->raw_offsets.probe_slots &&
+                        s->owner && s->owner->producer_uavs && s->native_root_capture) {
+                        const auto& root = s->native_root_capture->compute;
+                        auto& pslots = *s->bound_cbv_xh->raw_offsets.probe_slots;
+                        for (UINT t = 0; t < s->bound_xpso->table_slots.size() && t < root.bases.size(); ++t) {
+                            if (!s->bound_xpso->table_slots[t] || !root.bases[t].sequence) continue;
+                            const UINT base = static_cast<UINT>(root.bases[t].value);
+                            const UINT span = (std::min)(s->bound_xpso->table_slots[t], 32u);
+                            for (UINT k = 0; k < span && base + k < pslots.count; ++k) {
+                                AliasSlotDiagnostic sd{t, k, base + k};
+                                sd.obs = pslots.Read(base + k, *s->owner->producer_uavs);
+                                if (s->bound_cbv_placed_base && (s->compute_tables.used & (UINT64{1} << t))) {
+                                    const auto h = s->compute_tables.bindings[t].handle;
+                                    const UINT64 hbeg = (h >= s->bound_cbv_gpu_begin && h - s->bound_cbv_gpu_begin < s->bound_cbv_placed_size)
+                                        ? s->bound_cbv_gpu_begin : s->bound_cbv_placed_base;
+                                    if (h >= hbeg && h - hbeg + (k + 1) * s->bound_cbv_incr <= s->bound_cbv_placed_size) {
+                                        GuestView gv{};
+                                        SIZE_T copied = 0;
+                                        if (ReadProcessMemory(GetCurrentProcess(),
+                                                reinterpret_cast<const void*>(s->bound_cbv_placed_base + (h - hbeg) + k * s->bound_cbv_incr),
+                                                &gv, sizeof(gv), &copied) && copied == sizeof(gv)) {
+                                            sd.guest_kind = gv.kind;
+                                            sd.guest_size = gv.size;
+                                            sd.guest_value = gv.value;
+                                        }
+                                    }
                                 }
-                                return v;
-                            };
-                            observation.indirect_buffers[0] = describe(nat_arg, aoff, layout.payload);
-                            observation.indirect_buffers[1] = describe(nat_count, coff, sizeof(UINT));
+                                rec.slots.push_back(sd);
+                            }
                         }
                     }
-                    return;
+                    if (s->alias_failures.size() < 16) s->alias_failures.push_back(std::move(rec));
+                    if (want_gpu_proof) {
+                        s->has_alias_gpu_proof = true;
+                        s->force_next_probe = true;
+                    }
+                }
+                if (s->prepare_failed_aliases) {
+                    if (want_gpu_proof) {
+                        skip_unsynced_consumer_exec = true;
+                        if (s->traced_stage.empty() && s->bound_xpso)
+                            s->traced_stage = s->bound_xpso->classification.cs_entry;
+                    } else {
+                        if (StopBeforeTracedSubmit()) {
+                            const auto before = s->checkpoint_compute_views.size();
+                            (void)s->BeginProbe(maxc, cs, true);
+                            if (s->checkpoint_compute_views.size() > before) {
+                                auto& observation = s->checkpoint_compute_views.back().second;
+                                observation.indirect_max = maxc;
+                                observation.indirect_stride = layout.stride;
+                                observation.indirect_payload = layout.payload;
+                                const auto describe = [](ID3D12Resource* resource, UINT64 offset, UINT bytes) {
+                                    ProducerUavRegistry::View v{};
+                                    if (resource) {
+                                        v.resource = resource;
+                                        v.address = resource->GetGPUVirtualAddress();
+                                        v.width = resource->GetDesc().Width;
+                                        v.first = offset;
+                                        v.extent = bytes;
+                                    }
+                                    return v;
+                                };
+                                observation.indirect_buffers[0] = describe(nat_arg, aoff, layout.payload);
+                                observation.indirect_buffers[1] = describe(nat_count, coff, sizeof(UINT));
+                            }
+                        }
+                        return;
+                    }
                 }
             }
-            if (!alias || !alias->inputs[0].shared)
+            if (is_comp && !skip_unsynced_consumer_exec)
+                s->RecordComputeWrites(ind_seq, "ExecuteIndirect", "(max=" + std::to_string(maxc) + ")");
+            const bool alias_handled = (alias != nullptr);
+            const bool allow_indirect_enhanced = (ControlledComputeAliasMode() == ComputeAliasMode::disabled);
+#else
+            constexpr bool alias_handled = false;
+            constexpr bool allow_indirect_enhanced = true;
 #endif
-                TransitionWrappedResource(s, arg, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-            if (cnt
+            struct IndirectEnhancedBuffer {
+                ID3D12Resource* resource{};
+                D3D12_RESOURCE_STATES prev{};
+                D3D12_BARRIER_SYNC sync{};
+                D3D12_BARRIER_ACCESS access{};
+            };
+            Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList7> indirect_cl7;
+            std::vector<IndirectEnhancedBuffer> indirect_enhanced;
+            bool arg_shared_enhanced = false;
+            bool cnt_shared_enhanced = false;
+            if (!alias_handled && allow_indirect_enhanced && known && is_comp &&
+                action.type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH &&
+                !s->uav_compute_buffers.empty() && s->owner && s->owner->SupportsEnhancedBufferBarriers() &&
+                SUCCEEDED(s->native->QueryInterface(IID_PPV_ARGS(&indirect_cl7))) && indirect_cl7) {
+                const bool may_read_heap_dynamically = !s->bound_xpso || !s->bound_xpso->fixed_table_access.proven;
+                for (const auto& u : s->uav_compute_buffers) {
+                    const bool is_arg = (u.resource == nat_arg);
+                    const bool is_cnt = (nat_count && u.resource == nat_count);
+                    const bool is_ind = is_arg || is_cnt;
+                    const bool needs_srv = u.reads || may_read_heap_dynamically;
+                    if (!needs_srv && !is_ind) continue;
+                    D3D12_BARRIER_SYNC sync = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+                    D3D12_BARRIER_ACCESS acc = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+                    if (needs_srv) acc |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+                    if (is_ind) {
+                        sync |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT;
+                        acc |= D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
+                    }
+                    indirect_enhanced.push_back({u.resource, u.prev_state, sync, acc});
+                    arg_shared_enhanced |= is_arg;
+                    cnt_shared_enhanced |= is_cnt;
+                }
+                if (indirect_enhanced.empty()) indirect_cl7.Reset();
+            }
+            if (!arg_shared_enhanced
+#ifdef XSX_ENABLE_TRACE_OP
+                && (!alias || !alias->inputs[0].shared)
+#endif
+            ) TransitionIndirectArgumentResource(s, arg);
+            if (cnt && !cnt_shared_enhanced
 #ifdef XSX_ENABLE_TRACE_OP
                 && (!alias || !alias->inputs[1].shared)
 #endif
-            ) TransitionWrappedResource(s, cnt, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            ) TransitionIndirectArgumentResource(s, cnt);
 #ifdef XSX_ENABLE_TRACE_OP
             const bool probe = s->BeginProbe(maxc, cs);
             if (probe) s->BeginComputeViewSamples(*s->probes.back());
@@ -5518,7 +6457,63 @@ struct XboxCommandList {
                 if (const auto& copy = alias->inputs[1].copy) { nat_count = copy.Get(); coff = 0; }
             }
 #endif
-            s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
+            if (indirect_cl7) {
+                std::vector<D3D12_RESOURCE_BARRIER> legacy;
+                std::vector<D3D12_BUFFER_BARRIER> enhanced;
+                legacy.reserve(indirect_enhanced.size());
+                enhanced.reserve(indirect_enhanced.size());
+                for (const auto& eb : indirect_enhanced) {
+                    if (eb.prev != D3D12_RESOURCE_STATE_COMMON) {
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        b.Transition = {eb.resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, eb.prev, D3D12_RESOURCE_STATE_COMMON};
+                        legacy.push_back(b);
+                    }
+                    const D3D12_BARRIER_ACCESS before_acc =
+                        eb.prev == D3D12_RESOURCE_STATE_UNORDERED_ACCESS ? D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                                                         : D3D12_BARRIER_ACCESS_COMMON;
+                    enhanced.push_back({D3D12_BARRIER_SYNC_ALL, eb.sync, before_acc, eb.access, eb.resource, 0, UINT64_MAX});
+                }
+                if (!legacy.empty()) s->native->ResourceBarrier(static_cast<UINT>(legacy.size()), legacy.data());
+                D3D12_BARRIER_GROUP group{};
+                group.Type = D3D12_BARRIER_TYPE_BUFFER;
+                group.NumBarriers = static_cast<UINT>(enhanced.size());
+                group.pBufferBarriers = enhanced.data();
+                indirect_cl7->Barrier(1, &group);
+            }
+#ifdef XSX_ENABLE_TRACE_OP
+            if (!skip_unsynced_consumer_exec) {
+                s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
+                if (s->bound_xpso && s->bound_xpso->is_compute_pso) {
+                    s->NoteWorldComputeActivity();
+                } else {
+                    s->NoteWorldPassDraw(known && action.type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH);
+                }
+            }
+#else
+                s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
+#endif
+            if (indirect_cl7) {
+                std::vector<D3D12_BUFFER_BARRIER> enhanced;
+                std::vector<D3D12_RESOURCE_BARRIER> legacy;
+                enhanced.reserve(indirect_enhanced.size());
+                legacy.reserve(indirect_enhanced.size());
+                for (const auto& eb : indirect_enhanced) {
+                    enhanced.push_back({eb.sync, D3D12_BARRIER_SYNC_ALL, eb.access, D3D12_BARRIER_ACCESS_COMMON, eb.resource, 0, UINT64_MAX});
+                    if (eb.prev != D3D12_RESOURCE_STATE_COMMON) {
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        b.Transition = {eb.resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, eb.prev};
+                        legacy.push_back(b);
+                    }
+                }
+                D3D12_BARRIER_GROUP group{};
+                group.Type = D3D12_BARRIER_TYPE_BUFFER;
+                group.NumBarriers = static_cast<UINT>(enhanced.size());
+                group.pBufferBarriers = enhanced.data();
+                indirect_cl7->Barrier(1, &group);
+                if (!legacy.empty()) s->native->ResourceBarrier(static_cast<UINT>(legacy.size()), legacy.data());
+            }
 #ifdef XSX_ENABLE_TRACE_OP
             if (alias) alias->End(s->native, *s->native_root_capture);
 #endif
@@ -5603,9 +6598,23 @@ struct XboxCommandList {
     }
     static void WINAPI ResolveSubresourceRegion(XboxCommandList* s, void* dst, UINT ds, UINT dx, UINT dy, void* src, UINT ss, D3D12_RECT* rect, DXGI_FORMAT fmt, D3D12_RESOLVE_MODE mode) {
         if (TraceOp(s, "ResolveSubresourceRegion")) return;
+        if (!EnsureOpen(s)) return;
+        std::shared_ptr<LazyPlacedTextureState> dst_lazy, src_lazy;
+        auto* nd = MaterializeForCmdList(dst, &dst_lazy);
+        auto* ns = MaterializeForCmdList(src, &src_lazy);
         ID3D12GraphicsCommandList1* cl1 = nullptr;
-        if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList1), reinterpret_cast<void**>(&cl1))) && cl1) {
-            cl1->ResolveSubresourceRegion(UnwrapResource(dst), ds, dx, dy, UnwrapResource(src), ss, rect, fmt, mode);
+        if (nd && ns && SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList1), reinterpret_cast<void**>(&cl1))) && cl1) {
+            if (src_lazy || dst_lazy) {
+                std::lock_guard<std::mutex> lock(s->state_mutex);
+                if (src_lazy) AddLazySeedReq(s->lazy_texture_seeds, src_lazy, false, true);
+                if (dst_lazy) AddLazySeedReq(s->lazy_texture_seeds, dst_lazy, true, true);
+            }
+            RecordTextureWrite(s, dst, nd);
+            TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+            TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+            cl1->ResolveSubresourceRegion(nd, ds, dx, dy, ns, ss, rect, fmt, mode);
+            cl1->Release();
+        } else if (cl1) {
             cl1->Release();
         }
     }
@@ -5797,6 +6806,7 @@ struct XboxCommandList {
 #endif
             cl6->DispatchMesh(x, y, z);
 #ifdef XSX_ENABLE_TRACE_OP
+            s->NoteWorldPassDraw(true);
             if (probe) s->EndProbe();
 #endif
             cl6->Release();
@@ -6064,6 +7074,9 @@ struct XboxCommandQueue {
 #ifdef XSX_ENABLE_TRACE_OP
         PollDrawProbes();
 #endif
+        submitted_inputs.clear();
+        linear_uploader.Shutdown();
+        fence_trace.reset();
         if (submit_fence) { submit_fence->Release(); submit_fence = nullptr; }
         (void)WaitForPresentCopy(copy_fence_val);
         present_slots = {};
@@ -6093,9 +7106,15 @@ struct XboxCommandQueue {
     static ULONG WINAPI Release(XboxCommandQueue* self) {
         const ULONG r = self->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (r == 0) {
-            {
-                std::lock_guard lock(self->owner->direct_queues_mutex);
-                std::erase(self->owner->direct_queues, self);
+            if (self->owner) {
+                {
+                    std::lock_guard lock(self->owner->direct_queues_mutex);
+                    std::erase(self->owner->direct_queues, self);
+                }
+                {
+                    std::lock_guard lock(self->owner->all_queues_mutex);
+                    std::erase(self->owner->all_queues, self);
+                }
             }
             delete self;
         }
@@ -6148,6 +7167,7 @@ struct XboxCommandQueue {
         std::vector<ID3D12CommandList*> nat;
         struct MarkedList { std::size_t end; std::vector<PipeMarker> marks; };
         std::vector<MarkedList> marked_lists;
+        std::vector<XboxCommandList::LazyTextureSeedReq> lazy_seeds;
         TextureDescriptorUses texture_uses;
         LinearTextureUses linear_reads;
         PlacedHeapUses placed_heap_uses;
@@ -6156,6 +7176,8 @@ struct XboxCommandQueue {
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> in_flight_heaps;
 #ifdef XSX_ENABLE_TRACE_OP
         std::vector<std::shared_ptr<ComputeAliasPlan>> alias_plans;
+        std::vector<XboxCommandList*> submitted_xcls;
+        bool has_gpu_alias_proof = false;
         bool alias_failed{};
 #endif
         std::vector<std::shared_ptr<InputUploadBatch>> uploads;
@@ -6211,6 +7233,8 @@ struct XboxCommandQueue {
                     }
                 }
                 if (xcl->vtable == kCmdListVtable) {
+                    for (const auto& req : xcl->lazy_texture_seeds)
+                        XboxCommandList::AddLazySeedReq(lazy_seeds, req.state, req.for_write, req.needs_seed);
                     texture_uses.Include(xcl->texture_uses);
                     for (const auto& [_, use] : xcl->linear_reads) IncludeLinearTexture(linear_reads, use);
                     // An externally exposed native list can bind arbitrary heaps.
@@ -6230,14 +7254,25 @@ struct XboxCommandQueue {
                     marked_lists.push_back({nat.size(), xcl->pipe_markers});
 #ifdef XSX_ENABLE_TRACE_OP
                 if (xcl->vtable == kCmdListVtable) {
-                    // A closed list can execute again, and can be reset while an
-                    // earlier submission is still queued. Both need ownership.
+                    submitted_xcls.push_back(xcl);
+                    has_gpu_alias_proof |= xcl->has_alias_gpu_proof;
                     probes.insert(probes.end(), xcl->probes.begin(), xcl->probes.end());
                     checkpoint_compute_views.insert(checkpoint_compute_views.end(), xcl->checkpoint_compute_views.begin(),
                                                     xcl->checkpoint_compute_views.end());
                     alias_failed |= xcl->prepare_failed_aliases ||
                         (!xcl->compute_alias_plans.empty() && xcl->native_recording_exposed.load(std::memory_order_relaxed));
                     alias_plans.insert(alias_plans.end(),xcl->compute_alias_plans.begin(),xcl->compute_alias_plans.end());
+                    if (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+                        (xcl->list_mesh_draws > 0 || !xcl->world_pass_captures.empty())) {
+                        auto& wf = XboxCommandList::WorldFrameTracker();
+                        std::lock_guard<std::mutex> wflock(wf.mutex);
+                        wf.submitted_mesh_draws += xcl->list_mesh_draws;
+                        for (auto& cap : xcl->world_pass_captures) {
+                            wf.submitted_passes.push_back(std::move(cap));
+                        }
+                        xcl->world_pass_captures.clear();
+                        xcl->list_mesh_draws = 0;
+                    }
                 }
 #endif
                 if (xcl->vtable == kCmdListVtable && xcl->input_upload)
@@ -6255,6 +7290,31 @@ struct XboxCommandQueue {
                     entry.address_slots.unrestricted = true;
                     if (!entry.address_reason && ProfileSubmittedAddressSrvs())
                         entry.address_reason = std::make_shared<const std::string>("external native command list");
+                }
+            }
+            bool enqueued_lazy_seeds = false;
+            if (s->owner && s->owner->native && !lazy_seeds.empty()) {
+                const std::uint64_t snap = s->owner->lazy_seed_snapshot.fetch_add(1ULL, std::memory_order_relaxed);
+                for (const auto& req : lazy_seeds) {
+                    if (!req.state) continue;
+                    ID3D12Resource* nat_tex = req.state->ready_native.load(std::memory_order_acquire);
+                    if (!nat_tex) continue;
+                    in_flight_heaps.emplace_back(nat_tex);
+                    if (req.needs_seed) {
+                        enqueued_lazy_seeds |= EnqueueLazyPlacedTextureSeed(
+                            s->owner->native, s->owner->gfx10_detiler, *req.state, snap);
+                    }
+                    if (req.for_write) {
+                        req.state->write_submitted.store(true, std::memory_order_release);
+                        const void* tag = nullptr;
+                        {
+                            std::lock_guard<std::mutex> llock(req.state->mutex);
+                            tag = req.state->owner_tag;
+                        }
+                        MarkTextureGpuAuthoritative(tag, nat_tex);
+                        s->owner->uma_tex_cache->RebindPlacedGpuAuthoritative(
+                            s->owner->native, req.state->clean_va, nat_tex);
+                    }
                 }
             }
             if (s->owner && s->owner->native &&
@@ -6297,9 +7357,12 @@ struct XboxCommandQueue {
 #ifdef XSX_ENABLE_TRACE_OP
             size_t verified_enhanced{}, verified_snapshot{};
             UINT64 snapshot_bytes{};
+            const ComputeAliasPlan* failed_submit_plan = nullptr;
             for (const auto& plan : alias_plans) {
                 if (!plan->Current(s->owner)) {
-                    alias_failed = true;
+                    if (!ProveAliasCheckpointOnGpu()) alias_failed = true;
+                    else has_gpu_alias_proof = true;
+                    failed_submit_plan = plan.get();
                     break;
                 }
                 if (!plan->groups.empty()) {
@@ -6327,10 +7390,122 @@ struct XboxCommandQueue {
                     if (scratch)
                         in_flight_heaps.emplace_back(scratch);
             }
+            auto describe_last_writer = [&](std::size_t list_idx, UINT consumer_seq, ID3D12Resource* res, UINT64 first, UINT64 extent) -> std::string {
+                if (!res || !extent) return "none";
+                if (list_idx < submitted_xcls.size()) {
+                    const auto& wlist = submitted_xcls[list_idx]->buffer_writes;
+                    for (auto it = wlist.rbegin(); it != wlist.rend(); ++it) {
+                        if (it->cmd_seq < consumer_seq && it->resource == res && it->Overlaps(first, extent)) {
+                            std::ostringstream oss;
+                            oss << "SAME_LIST(cmd_seq=" << it->cmd_seq << ",native_list=" << it->native_list
+                                << ",op=" << it->op << ",prog=" << it->program
+                                << ",range=[" << it->first << ".." << (it->first + it->extent) << "))";
+                            return oss.str();
+                        }
+                    }
+                }
+                for (std::size_t p_idx = list_idx; p_idx > 0; --p_idx) {
+                    const auto& wlist = submitted_xcls[p_idx - 1]->buffer_writes;
+                    for (auto it = wlist.rbegin(); it != wlist.rend(); ++it) {
+                        if (it->resource == res && it->Overlaps(first, extent)) {
+                            std::ostringstream oss;
+                            oss << "EARLIER_LIST_SAME_SUBMIT(list_idx=" << (p_idx - 1) << ",cmd_seq=" << it->cmd_seq
+                                << ",native_list=" << it->native_list << ",op=" << it->op << ",prog=" << it->program
+                                << ",range=[" << it->first << ".." << (it->first + it->extent) << "))";
+                            return oss.str();
+                        }
+                    }
+                }
+                if (s->owner) {
+                    std::lock_guard wlock(s->owner->write_history_mutex);
+                    const auto found = s->owner->submitted_buffer_writes.find(res);
+                    if (found != s->owner->submitted_buffer_writes.end()) {
+                        for (auto it = found->second.rbegin(); it != found->second.rend(); ++it) {
+                            if (it->Overlaps(first, extent)) {
+                                std::ostringstream oss;
+                                oss << "PRIOR_SUBMIT(submit_order=" << it->submit_order << ",list_type=" << UINT(it->list_type)
+                                    << ",native_list=" << it->native_list << ",cmd_seq=" << it->cmd_seq
+                                    << ",op=" << it->op << ",prog=" << it->program
+                                    << ",range=[" << it->first << ".." << (it->first + it->extent) << "))";
+                                return oss.str();
+                            }
+                        }
+                    }
+                }
+                return "NO_PRIOR_GPU_WRITE_RECORDED(CPU_or_initial_contents)";
+            };
+            if (alias_failed || has_gpu_alias_proof || !checkpoint_program.empty()) {
+                if (failed_submit_plan) {
+                    std::ostringstream fp;
+                    fp << "Alias Current() failed at submit: bindings=" << failed_submit_plan->bindings.size()
+                       << " arg_source=" << failed_submit_plan->inputs[0].source.Get()
+                       << " arg_offset=" << failed_submit_plan->inputs[0].offset;
+                    XSX_LOG_WARN("GPU_QUEUE", fp.str());
+                }
+                for (std::size_t li = 0; li < submitted_xcls.size(); ++li) {
+                    auto* xcl = submitted_xcls[li];
+                    for (const auto& rec : xcl->alias_failures) {
+                        const UINT64 arg_bytes = UINT64(rec.arg_maxc) * (rec.arg_maxc > 1 ? rec.arg_stride : rec.arg_payload);
+                        std::ostringstream hdr;
+                        hdr << "Indirect compute diagnostic list[" << li << "/" << submitted_xcls.size() << "] xcl=" << xcl
+                            << " native_list=" << xcl->native << " q_type=" << UINT(q_type)
+                            << " cmd_seq=" << rec.cmd_seq << " cs=" << rec.cs_entry
+                            << " pso=0x" << std::hex << rec.pso_hash << std::dec
+                            << " guest_ind=" << rec.guest_indirect_type << " native_ind=" << rec.native_indirect_type
+                            << " status=" << rec.reason;
+                        if (!xcl->dred_shader_markers.empty()) {
+                            hdr << " list_programs=[";
+                            for (std::size_t mi = 0; mi < xcl->dred_shader_markers.size() && mi < 16; ++mi) {
+                                if (mi) hdr << " -> ";
+                                hdr << xcl->dred_shader_markers[mi];
+                            }
+                            hdr << "]";
+                        }
+                        XSX_LOG_WARN("GPU_QUEUE", hdr.str());
+                        if (rec.arg_resource) {
+                            std::ostringstream arg_ss;
+                            arg_ss << "  IndirectArg resource=" << rec.arg_resource
+                                   << " width=" << rec.arg_resource->GetDesc().Width
+                                   << " gpu_va=0x" << std::hex << rec.arg_resource->GetGPUVirtualAddress()
+                                   << " guest_base=0x" << rec.arg_guest_base << std::dec
+                                   << " range=[" << rec.arg_offset << ".." << (rec.arg_offset + arg_bytes) << ")"
+                                   << " max=" << rec.arg_maxc << " stride=" << rec.arg_stride << " payload=" << rec.arg_payload
+                                   << " last_writer=" << describe_last_writer(li, rec.cmd_seq, rec.arg_resource, rec.arg_offset, arg_bytes);
+                            XSX_LOG_WARN("GPU_QUEUE", arg_ss.str());
+                        }
+                        for (const auto& sd : rec.slots) {
+                            const auto& v = sd.obs.view;
+                            if (!sd.obs.known && !sd.guest_kind) continue;
+                            std::ostringstream sl_ss;
+                            sl_ss << "  Slot t" << sd.table << "s" << sd.offset << " (heap_slot=" << sd.heap_slot << ")"
+                                  << " guest_kind=0x" << std::hex << sd.guest_kind << " guest_val=0x" << sd.guest_value << std::dec
+                                  << " guest_size=" << sd.guest_size << " obs_known=" << sd.obs.known
+                                  << " uav=" << v.writable << " res=" << v.resource
+                                  << " range=[" << v.first << ".." << (v.first + v.extent) << ")";
+                            if (sd.guest_kind == GuestView::constant && sd.guest_value && sd.guest_size >= 4) {
+                                sl_ss << " deferred_cbv=1(SubmitAddressSrvs)";
+                                std::array<UINT, 4> cb_words{};
+                                SIZE_T cb_read{};
+                                const SIZE_T cb_want = (std::min<SIZE_T>)(sizeof(cb_words), sd.guest_size);
+                                if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(sd.guest_value),
+                                                      cb_words.data(), cb_want, &cb_read) && cb_read >= 4) {
+                                    sl_ss << " cbv_cpu_dwords=" << std::hex;
+                                    for (SIZE_T wi = 0; wi < cb_read / 4; ++wi)
+                                        sl_ss << (wi ? ",0x" : "0x") << cb_words[wi];
+                                    sl_ss << std::dec;
+                                }
+                            }
+                            if (v.resource && v.extent)
+                                sl_ss << " last_writer=" << describe_last_writer(li, rec.cmd_seq, v.resource, v.first, v.extent);
+                            XSX_LOG_WARN("GPU_QUEUE", sl_ss.str());
+                        }
+                    }
+                }
+            }
             if (alias_failed) {
                 XSX_LOG_WARN("GPU_QUEUE",
                              "Controlled checkpoint: mixed compute-buffer views changed or could not be synchronized");
-                if (checkpoint_program.empty()) {
+                if (checkpoint_program.empty() && !ProveAliasCheckpointOnGpu()) {
                     OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
                     return;
                 }
@@ -6341,7 +7516,7 @@ struct XboxCommandQueue {
                     << " private_snapshot=" << verified_snapshot << " GPU_copy_bytes=" << snapshot_bytes;
                 XSX_LOG_INFO("GPU_QUEUE", out.str());
             }
-            if (!checkpoint_program.empty()) {
+            if (!checkpoint_program.empty() && !ProveAliasCheckpointOnGpu()) {
                 // Inline guest writes can change a closed list's descriptors.
                 // Inspect the refreshed heap without queuing a GPU readback or fence.
                 for (const auto& probe : probes) {
@@ -6375,18 +7550,38 @@ struct XboxCommandQueue {
             // Uploads target private textures exposed only through SRVs. Waiting
             // on their producer from an unrelated queue can block the guest
             // signal that the producer itself needs in order to make progress.
-            if (s->owner && (texture_uses.may_sample || texture_uses.unrestricted) &&
-                (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT || q_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
-                GraphicsCpuTimer detile(TimedPath::Detile);
-                const auto hr = s->owner->gfx10_detiler.SubmitPendingJobs(s->owner->native, s->native, s->ActiveTrace());
-                if (FAILED(hr)) {
-                    XSX_LOG_ERROR("D3D12", "GPU texture upload submission failed: " + std::to_string(hr));
-                    PollDeviceRemovedTelemetry(s->owner->native);
+            if (s->owner && (texture_uses.may_sample || texture_uses.unrestricted || enqueued_lazy_seeds)) {
+                if (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT || q_type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                    GraphicsCpuTimer detile(TimedPath::Detile);
+                    const auto hr = s->owner->gfx10_detiler.SubmitPendingJobs(s->owner->native, s->native, s->ActiveTrace());
+                    if (FAILED(hr)) {
+                        XSX_LOG_ERROR("D3D12", "GPU texture upload submission failed: " + std::to_string(hr));
+                        PollDeviceRemovedTelemetry(s->owner->native);
+                    }
+                } else if (enqueued_lazy_seeds) {
+                    GraphicsCpuTimer detile(TimedPath::Detile);
+                    HRESULT hr = E_FAIL;
+                    {
+                        std::lock_guard<std::mutex> cqlock(s->owner->lazy_seed_queue_mutex);
+                        if (!s->owner->lazy_seed_compute_queue) {
+                            D3D12_COMMAND_QUEUE_DESC cqd{D3D12_COMMAND_LIST_TYPE_COMPUTE, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+                            (void)s->owner->native->CreateCommandQueue(&cqd, IID_PPV_ARGS(&s->owner->lazy_seed_compute_queue));
+                        }
+                        if (s->owner->lazy_seed_compute_queue) {
+                            hr = s->owner->gfx10_detiler.SubmitPendingJobs(
+                                s->owner->native, s->owner->lazy_seed_compute_queue.Get(), nullptr);
+                        }
+                    }
+                    if (SUCCEEDED(hr)) {
+                        hr = s->owner->gfx10_detiler.WaitForLastUpload(s->native, s->ActiveTrace());
+                    }
+                    if (FAILED(hr)) {
+                        XSX_LOG_ERROR("D3D12", "GPU COPY-queue lazy texture seed failed: " + std::to_string(hr));
+                        PollDeviceRemovedTelemetry(s->owner->native);
+                    }
                 }
             }
-#ifdef XSX_ENABLE_TRACE_OP
             if (!GpuBackingsReadyToSubmit()) return;
-#endif
             if (LinearTextureInputsEnabled())
                 s->owner->uma_tex_cache->CollectLinearDescriptors(texture_uses, linear_reads);
             std::unique_lock<std::mutex> linear_lock;
@@ -6415,7 +7610,12 @@ struct XboxCommandQueue {
             }
             if (submitted < nat.size())
                 s->native->ExecuteCommandLists(static_cast<UINT>(nat.size() - submitted), nat.data() + submitted);
-            if (s->submit_fence && (trace || signal_for_probe || !linear_reads.empty() || !sub_allocs.empty() || !uploads.empty() || !in_flight_heaps.empty())) {
+#ifdef XSX_ENABLE_TRACE_OP
+            const bool sync_gpu_proof = ProveAliasCheckpointOnGpu() && (has_gpu_alias_proof || !checkpoint_program.empty());
+#else
+            constexpr bool sync_gpu_proof = false;
+#endif
+            if (s->submit_fence && (sync_gpu_proof || trace || signal_for_probe || !linear_reads.empty() || !sub_allocs.empty() || !uploads.empty() || !in_flight_heaps.empty())) {
                 const std::uint64_t fv = ++s->submit_fence_val;
                 const auto hr = s->native->Signal(s->submit_fence, fv);
                 if (trace) s->TraceFence("submit", s->submit_fence, fv, hr, trace_lists);
@@ -6433,6 +7633,41 @@ struct XboxCommandQueue {
             // If the signal failed, the next successful signal on this queue also covers these uploads.
             if (!uploads.empty() || !in_flight_heaps.empty())
                 s->submitted_inputs.push_back({s->submit_fence_val + 1, std::move(uploads), std::move(in_flight_heaps)});
+#ifdef XSX_ENABLE_TRACE_OP
+            if (s->owner && !submitted_xcls.empty()) {
+                std::lock_guard wlock(s->owner->write_history_mutex);
+                const UINT64 sub_ord = ++s->owner->next_submit_order;
+                for (auto* xcl : submitted_xcls) {
+                    for (auto w : xcl->buffer_writes) {
+                        w.submit_order = sub_ord;
+                        auto& vec = s->owner->submitted_buffer_writes[w.resource];
+                        if (vec.size() >= 32) vec.erase(vec.begin());
+                        vec.push_back(std::move(w));
+                    }
+                }
+            }
+            if (sync_gpu_proof && s->submit_fence) {
+                const UINT64 wait_val = s->submit_fence_val;
+                if (s->submit_fence->GetCompletedValue() < wait_val) {
+                    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                    if (ev && SUCCEEDED(s->submit_fence->SetEventOnCompletion(wait_val, ev))) {
+                        (void)WaitForSingleObject(ev, 5000u);
+                    }
+                    if (ev) CloseHandle(ev);
+                }
+                PollDrawProbes();
+                for (const auto& [program, views] : checkpoint_compute_views) {
+                    views.Report(program, s->submit_fence, wait_val);
+                }
+                if (alias_failed || !checkpoint_program.empty()) {
+                    XSX_LOG_INFO("GPU_QUEUE", "Controlled checkpoint after GPU proof of " +
+                        (checkpoint_program.empty() ? std::string("alias_failure") : checkpoint_program));
+                    OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
+                    return;
+                }
+            }
+#endif
+            if (s->owner) s->owner->PollUnboundTextureTelemetry();
             if ((BisectFlags() & kBisectSyncSubmit) != 0u && s->submit_fence) {
                 const std::uint64_t sv = ++s->submit_fence_val;
                 if (SUCCEEDED(s->native->Signal(s->submit_fence, sv)) && s->submit_fence->GetCompletedValue() < sv) {
@@ -6449,6 +7684,9 @@ struct XboxCommandQueue {
                 }
             }
         }
+#ifdef XSX_ENABLE_TRACE_OP
+        PollDrawProbes();
+#endif
         s->owner->execute_count.fetch_add(1, std::memory_order_relaxed);
     }
     static void WINAPI SetMarker(XboxCommandQueue* s, UINT meta, const void* d, UINT sz) { s->native->SetMarker(meta, d, sz); }
@@ -6863,6 +8101,138 @@ struct XboxCommandQueue {
         s->TraceFence("present-copy", s->copy_fence, value, hr);
         if (FAILED(hr)) return hr;
         s->copy_fence_val = slot.done = value;
+#ifdef XSX_ENABLE_TRACE_OP
+        if (XboxCommandList::CaptureWorldFrameEnabled()) {
+            auto& wf = XboxCommandList::WorldFrameTracker();
+            UINT frame_mesh_draws = 0;
+            std::vector<WorldPassCapture> frame_passes;
+            {
+                std::lock_guard<std::mutex> wflock(wf.mutex);
+                frame_mesh_draws = wf.submitted_mesh_draws;
+                wf.submitted_mesh_draws = 0;
+                frame_passes.swap(wf.submitted_passes);
+            }
+            wf.frame_pass_budget.store(0u, std::memory_order_relaxed);
+            if (!wf.color_captured.load(std::memory_order_relaxed) &&
+                (frame_mesh_draws > 0 || !frame_passes.empty())) {
+                (void)s->WaitForPresentCopy(value);
+                char dir_buf[MAX_PATH]{};
+                const DWORD dir_len = GetEnvironmentVariableA("XSX_SCREENSHOT_DIR", dir_buf, sizeof(dir_buf));
+                std::filesystem::path shot_dir = (dir_len > 0 && dir_len < sizeof(dir_buf))
+                    ? std::filesystem::path(std::string(dir_buf, dir_len))
+                    : std::filesystem::path(".");
+                std::error_code ec;
+                std::filesystem::create_directories(shot_dir, ec);
+
+                std::vector<BackbufferCaptureStats> pass_stats(frame_passes.size());
+                std::size_t first_3d_idx = SIZE_MAX;
+                std::size_t chosen_idx = SIZE_MAX;
+                for (std::size_t pi = 0; pi < frame_passes.size(); ++pi) {
+                    const auto& p = frame_passes[pi];
+                    (void)WriteColorReadback(p.color, "", &pass_stats[pi]);
+                    const auto& pst = pass_stats[pi];
+                    if ((p.mesh_draw_count > 0 || p.had_depth) && first_3d_idx == SIZE_MAX) {
+                        first_3d_idx = pi;
+                    }
+                    char pmsg[440]{};
+                    std::snprintf(pmsg, sizeof(pmsg),
+                        "World frame pass check frame=%llu mesh_draws_in_frame=%u pass=%zu/%zu list=%p target=%p sub=%u fmt=%u (%llux%u) draws=%u mesh_draws=%u depth=%u first=%s last=%s non_black=%llu/%llu uniq_cols=%u max_rgb=(%u,%u,%u)",
+                        static_cast<unsigned long long>(cur_frame), frame_mesh_draws,
+                        pi, frame_passes.size(), p.list, static_cast<void*>(p.target), p.subresource,
+                        static_cast<unsigned>(p.format), static_cast<unsigned long long>(p.width), p.height,
+                        p.draw_count, p.mesh_draw_count, static_cast<unsigned>(p.had_depth),
+                        p.first_program.c_str(), p.last_program.c_str(),
+                        static_cast<unsigned long long>(pst.non_black_pixels),
+                        static_cast<unsigned long long>(pst.total_pixels),
+                        pst.unique_sampled_colors,
+                        static_cast<unsigned>(pst.max_r), static_cast<unsigned>(pst.max_g), static_cast<unsigned>(pst.max_b));
+                    XSX_LOG_INFO("d3d12_xs.dll", pmsg);
+                }
+                if (frame_mesh_draws > 0 || first_3d_idx != SIZE_MAX) {
+                    for (std::size_t pi = 0; pi < frame_passes.size(); ++pi) {
+                        const auto& p = frame_passes[pi];
+                        if ((p.mesh_draw_count > 0 || p.had_depth) && pass_stats[pi].non_black_pixels > 0) {
+                            chosen_idx = pi;
+                            break;
+                        }
+                    }
+                    if (chosen_idx == SIZE_MAX && first_3d_idx != SIZE_MAX) {
+                        for (std::size_t pi = first_3d_idx; pi < frame_passes.size(); ++pi) {
+                            if (pass_stats[pi].non_black_pixels > 0) {
+                                chosen_idx = pi;
+                                break;
+                            }
+                        }
+                    }
+                    if (chosen_idx != SIZE_MAX) {
+                        char rtv_name[96]{};
+                        std::snprintf(rtv_name, sizeof(rtv_name), "world_frame_%05llu_rtv_pass%zu.bmp",
+                                      static_cast<unsigned long long>(cur_frame), chosen_idx);
+                        char pre_name[96]{};
+                        std::snprintf(pre_name, sizeof(pre_name), "world_frame_%05llu_pre_present.bmp",
+                                      static_cast<unsigned long long>(cur_frame));
+                        const auto rtv_path = (shot_dir / rtv_name).string();
+                        const auto pre_path = (shot_dir / pre_name).string();
+                        BackbufferCaptureStats rtv_st{};
+                        BackbufferCaptureStats pre_st{};
+                        const bool ok_rtv = WriteColorReadback(frame_passes[chosen_idx].color, rtv_path, &rtv_st);
+                        const bool ok_pre = CaptureTexture2DToBmpFile(
+                            s->owner->native, s->native, backbuffer.Get(), D3D12_RESOURCE_STATE_COMMON, pre_path, &pre_st);
+                        char cmsg[512]{};
+                        std::snprintf(cmsg, sizeof(cmsg),
+                            "World frame paired capture frame=%llu pass=%zu ok_rtv=%u rtv='%s' (%ux%u fmt=%u non_black=%llu/%llu uniq=%u max_rgb=%u,%u,%u) | ok_pre=%u pre_present='%s' (%ux%u fmt=%u non_black=%llu/%llu uniq=%u max_rgb=%u,%u,%u)",
+                            static_cast<unsigned long long>(cur_frame), chosen_idx,
+                            static_cast<unsigned>(ok_rtv), rtv_path.c_str(), rtv_st.width, rtv_st.height,
+                            static_cast<unsigned>(frame_passes[chosen_idx].format),
+                            static_cast<unsigned long long>(rtv_st.non_black_pixels),
+                            static_cast<unsigned long long>(rtv_st.total_pixels),
+                            rtv_st.unique_sampled_colors,
+                            static_cast<unsigned>(rtv_st.max_r), static_cast<unsigned>(rtv_st.max_g), static_cast<unsigned>(rtv_st.max_b),
+                            static_cast<unsigned>(ok_pre), pre_path.c_str(), pre_st.width, pre_st.height,
+                            static_cast<unsigned>(backbuffer->GetDesc().Format),
+                            static_cast<unsigned long long>(pre_st.non_black_pixels),
+                            static_cast<unsigned long long>(pre_st.total_pixels),
+                            pre_st.unique_sampled_colors,
+                            static_cast<unsigned>(pre_st.max_r), static_cast<unsigned>(pre_st.max_g), static_cast<unsigned>(pre_st.max_b));
+                        XSX_LOG_INFO("d3d12_xs.dll", cmsg);
+                        wf.color_captured.store(true, std::memory_order_relaxed);
+                    } else if (frame_mesh_draws > 0) {
+                        const UINT blk_idx = wf.black_frames_logged.fetch_add(1u, std::memory_order_relaxed);
+                        if (blk_idx == 0u) {
+                            const std::size_t fallback_pi = (first_3d_idx != SIZE_MAX) ? first_3d_idx : 0u;
+                            std::string rtv_path;
+                            BackbufferCaptureStats rtv_st{};
+                            bool ok_rtv = false;
+                            if (fallback_pi < frame_passes.size()) {
+                                char rtv_name[112]{};
+                                std::snprintf(rtv_name, sizeof(rtv_name), "world_frame_%05llu_first_mesh_attempt_rtv.bmp",
+                                              static_cast<unsigned long long>(cur_frame));
+                                rtv_path = (shot_dir / rtv_name).string();
+                                ok_rtv = WriteColorReadback(frame_passes[fallback_pi].color, rtv_path, &rtv_st);
+                            }
+                            char pre_name[112]{};
+                            std::snprintf(pre_name, sizeof(pre_name), "world_frame_%05llu_first_mesh_attempt_pre_present.bmp",
+                                          static_cast<unsigned long long>(cur_frame));
+                            const auto pre_path = (shot_dir / pre_name).string();
+                            BackbufferCaptureStats pre_st{};
+                            const bool ok_pre = CaptureTexture2DToBmpFile(
+                                s->owner->native, s->native, backbuffer.Get(), D3D12_RESOURCE_STATE_COMMON, pre_path, &pre_st);
+                            char bmsg[440]{};
+                            std::snprintf(bmsg, sizeof(bmsg),
+                                "World frame initial mesh attempt all-black frame=%llu passes=%zu ok_rtv=%u rtv_non_black=%llu ok_pre=%u pre_non_black=%llu/%llu (continuing watch for first non-black world pass)",
+                                static_cast<unsigned long long>(cur_frame), frame_passes.size(),
+                                static_cast<unsigned>(ok_rtv), static_cast<unsigned long long>(rtv_st.non_black_pixels),
+                                static_cast<unsigned>(ok_pre), static_cast<unsigned long long>(pre_st.non_black_pixels),
+                                static_cast<unsigned long long>(pre_st.total_pixels));
+                            XSX_LOG_INFO("d3d12_xs.dll", bmsg);
+                        } else if (blk_idx >= 16u) {
+                            wf.color_captured.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        }
+#endif
         const bool captured = MaybeCapturePresentBackbufferBmp(s->owner->native, s->native, backbuffer.Get(), true, cur_frame);
         if (ColorTraceEnabled()) {
             // All fields describe the same backbuffer acquisition under present_mutex.
@@ -6911,6 +8281,7 @@ struct XboxCommandQueue {
         if (SUCCEEDED(hr)) {
             AdvanceRetireEpochAndCollect(false);
             s->owner->uma_tex_cache->AdvanceFrame(cur_frame);
+            s->owner->PollUnboundTextureTelemetry();
         }
         return hr;
     }
@@ -7082,6 +8453,7 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::CaptureTextureToBmp(void* xbox_or_n
     if (!dev || !dev->native || !xbox_or_native_tex || !bmp_path) return E_INVALIDARG;
     auto* xr = static_cast<XboxResource*>(xbox_or_native_tex);
     const bool is_wrapped = (xr->vtable == kResourceVtable);
+    if (is_wrapped && xr->lazy_tex && !xr->native) (void)SeedLazyPlacedTextureImmediate(xr, false);
     ID3D12Resource* nat_tex = is_wrapped ? xr->native : static_cast<ID3D12Resource*>(xbox_or_native_tex);
     if (!nat_tex) return E_INVALIDARG;
 
@@ -7129,6 +8501,19 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetAsyncPsoTelemetry(XsxAsyncPsoTel
     out->async_completed = dev->async_pso_pool.GetCompletedCount();
     out->single_flight_hits = rtel.single_flight_hits;
     return S_OK;
+}
+HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetDetilerScratchTelemetry(XsxDetilerScratchTelemetry* out) {
+    if (!out || !dev) return E_INVALIDARG;
+    const auto st = dev->gfx10_detiler.GetScratchTelemetry();
+    out->live_bytes = st.live_bytes;
+    out->peak_live_bytes = st.peak_live_bytes;
+    out->live_pages = st.live_pages;
+    out->peak_live_pages = st.peak_live_pages;
+    out->created_pages = st.created_pages;
+    return S_OK;
+}
+void STDMETHODCALLTYPE DiagnosticsBridge::ResetDetilerScratchPeakTelemetry() {
+    if (dev) dev->gfx10_detiler.ResetScratchPeakTelemetry();
 }
 
 void UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE* written) noexcept {
@@ -7203,9 +8588,455 @@ void UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE* wr
 // ---------------------------------------------------------------------------
 // XboxDevice Method-Implementierungen ([3..139])
 // ---------------------------------------------------------------------------
+bool LazyPlacedBcEnabled() noexcept {
+    static const bool enabled = []() {
+        wchar_t buf[8]{};
+        const DWORD n = GetEnvironmentVariableW(L"XSX_LAZY_PLACED_BC", buf, 8u);
+        return n == 0u || buf[0] != L'0';
+    }();
+    return enabled;
+}
+
+using PfnLazyXMemQueryUmaRangeState = BOOL(WINAPI*)(std::uint64_t base_va,
+                                                    std::uint64_t size_bytes,
+                                                    std::uint64_t* page_resident_bits_out,
+                                                    std::size_t max_bit_qwords,
+                                                    std::uint64_t* max_epoch_out);
+
+PfnLazyXMemQueryUmaRangeState ResolveLazyXMemQueryUmaRangeState() noexcept {
+    static std::atomic<PfnLazyXMemQueryUmaRangeState> s_cached{nullptr};
+    PfnLazyXMemQueryUmaRangeState fn = s_cached.load(std::memory_order_acquire);
+    if (fn) return fn;
+    HMODULE h_xmem = GetModuleHandleW(L"xmem.dll");
+    if (!h_xmem) return nullptr;
+    fn = reinterpret_cast<PfnLazyXMemQueryUmaRangeState>(GetProcAddress(h_xmem, "XMemQueryUmaRangeState"));
+    if (fn) s_cached.store(fn, std::memory_order_release);
+    return fn;
+}
+
+bool IsReadableGuestRange(std::uint64_t va, std::size_t len) noexcept {
+    if (va < 0x10000ULL || len == 0u) return false;
+    std::uintptr_t cur = static_cast<std::uintptr_t>(va);
+    const std::uintptr_t end = cur + len;
+    if (end <= cur) return false;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0 ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u) {
+            return false;
+        }
+        const std::uintptr_t reg_end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (reg_end <= cur) return false;
+        cur = reg_end;
+    }
+    return true;
+}
+
+std::size_t ReadLazyTexSample(const void* data, std::size_t byte_len,
+                              std::array<std::uint8_t, 160>& sample) noexcept {
+    if (!data || !byte_len) return 0;
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    std::size_t size = 0;
+    const auto copy = [&](std::size_t offset, std::size_t count) {
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), bytes + offset, sample.data() + size, count, &got) || got != count)
+            return false;
+        size += count;
+        return true;
+    };
+    if (!copy(0, (std::min<std::size_t>)(64, byte_len))) return 0;
+    if (byte_len > 64 && !copy(byte_len - 64, 64)) return 0;
+    if (byte_len > 128 && !copy(byte_len / 2, 32)) return 0;
+    return size;
+}
+
+ID3D12Resource* MaterializeLazyPlacedTexture(XboxResource* xr) noexcept {
+    if (!xr) return nullptr;
+    if (xr->vtable != kResourceVtable) return reinterpret_cast<ID3D12Resource*>(xr);
+    if (!xr->lazy_tex) return xr->native;
+    if (ID3D12Resource* ready = xr->lazy_tex->ready_native.load(std::memory_order_acquire)) return ready;
+
+    std::lock_guard<std::mutex> lock(xr->lazy_tex->mutex);
+    if (ID3D12Resource* ready = xr->lazy_tex->ready_native.load(std::memory_order_relaxed)) return ready;
+    XboxDevice* d = xr->owner;
+    if (!d || !d->native) return nullptr;
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    hp.CreationNodeMask = 1u;
+    hp.VisibleNodeMask = 1u;
+
+    D3D12_RESOURCE_DESC try_desc = xr->lazy_tex->clean_desc;
+    const D3D12_RESOURCE_STATES init_st = D3D12_RESOURCE_STATE_COMMON;
+    ID3D12Resource* nat = nullptr;
+    HRESULT hr = d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &try_desc, init_st, nullptr, IID_PPV_ARGS(&nat));
+    if (FAILED(hr)) {
+        try_desc.MipLevels = 1u;
+        try_desc.SampleDesc = {1u, 0u};
+        try_desc.Alignment = 0ULL;
+        hr = d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &try_desc, init_st, nullptr,
+                                                __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+        if (FAILED(hr)) {
+            try_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            try_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(try_desc.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+            hr = d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &try_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&nat));
+        }
+    }
+    if (hr == DXGI_ERROR_DEVICE_REMOVED) LogDredReportOnce(d->native);
+    if (FAILED(hr) || !nat) return nullptr;
+
+    if (!xr->lazy_tex->debug_name.empty()) {
+        (void)nat->SetName(xr->lazy_tex->debug_name.c_str());
+    }
+    if (GpuAllocationTraceEnabled()) {
+        TraceGpuResource(d->native, nat, "guest.placed_x", AllocationStorage::Committed,
+                         xr->xbox_va, xr->lazy_tex->guest_extent, nullptr, 0, &xr->lazy_tex->guest_desc);
+    }
+    xr->native = nat;
+    xr->lazy_tex->native_hold = nat;
+    AttachPlacedTextureNative(xr, nat);
+    RegisterResourceVa(xr, xr->xbox_va, nat);
+    xr->lazy_tex->ready_native.store(nat, std::memory_order_release);
+    return nat;
+}
+
+bool EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
+                                  D3D12Gfx10Detiler& detiler,
+                                  LazyPlacedTextureState& st,
+                                  std::uint64_t snapshot) noexcept {
+    if (!native_dev) return false;
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.write_submitted.load(std::memory_order_acquire)) return false;
+    ID3D12Resource* nat = st.ready_native.load(std::memory_order_acquire);
+    if (!nat || !st.layout.valid || st.clean_va < 0x10000ULL || st.layout.total_byte_size == 0ULL) return false;
+
+    const D3D12_RESOURCE_DESC nat_desc = nat->GetDesc();
+    const Gfx10FormatInfo nat_fi = ClassifyGfx10Format(nat_desc.Format);
+    if (!nat_fi.valid || nat_fi.typeless_format != st.layout.fmt_info.typeless_format) return false;
+
+    const std::uint64_t base_va = st.clean_va;
+    const std::uint64_t total_bytes = st.layout.total_byte_size;
+    decltype(st.resident_pages) page_bits{};
+    std::uint64_t range_epoch = 0ULL;
+    bool used_xmem = false;
+    if (PfnLazyXMemQueryUmaRangeState fn_q = ResolveLazyXMemQueryUmaRangeState()) {
+        used_xmem = (fn_q(base_va, total_bytes, page_bits.data(), page_bits.size(), &range_epoch) != FALSE);
+    }
+    const bool mapping_changed = st.xmem_tracked != used_xmem || page_bits != st.resident_pages;
+    st.xmem_tracked = used_xmem;
+    st.resident_pages = page_bits;
+
+    const bool whole_readable = IsReadableGuestRange(base_va, static_cast<std::size_t>(total_bytes));
+    const std::uint64_t first_page = base_va & ~0xFFFFULL;
+    auto is_subrange_resident = [&](std::uint64_t rel_off, std::uint64_t sub_size) -> bool {
+        if (sub_size == 0ULL) return false;
+        const std::uint64_t abs_beg = base_va + rel_off;
+        const std::uint64_t abs_end = abs_beg + sub_size;
+        if (used_xmem) {
+            const std::size_t p_beg = static_cast<std::size_t>((abs_beg - first_page) >> 16);
+            const std::size_t p_end = static_cast<std::size_t>((abs_end - first_page + 0xFFFFULL) >> 16);
+            for (std::size_t p = p_beg; p < (std::min)(p_end, page_bits.size() * 64u); ++p) {
+                if (!(page_bits[p >> 6] & (1ULL << (p & 63u)))) return false;
+            }
+        }
+        return whole_readable || IsReadableGuestRange(abs_beg, static_cast<std::size_t>(sub_size));
+    };
+
+    const std::uint32_t max_mips = (std::min<std::uint32_t>)(st.layout.total_mips, nat_desc.MipLevels);
+    UINT sampled = 0u, changed = 0u;
+    bool enqueued_any = false;
+
+    for (std::uint32_t m = 0u; m < max_mips; ++m) {
+        const Gfx10MipLevelLayout& ml = st.layout.mips[m];
+        if (!is_subrange_resident(ml.macro_block_offset, ml.mip_byte_size)) continue;
+
+        const UINT region_idx = LazyMipSourceRegion(st.layout, m);
+        const UINT region_bit = 1u << region_idx;
+        if (!(sampled & region_bit)) {
+            bool match = true;
+            std::array<std::uint8_t, 160> probe{};
+            for (unsigned slice = 0u; slice < st.layout.array_slices; ++slice) {
+                const auto at = base_va + slice * st.layout.slice_byte_size + ml.macro_block_offset;
+                const auto sz = ReadLazyTexSample(reinterpret_cast<const void*>(at),
+                                                  static_cast<std::size_t>(ml.mip_byte_size), probe);
+                auto& saved = st.samples[std::size_t(region_idx) * st.layout.array_slices + slice];
+                if (saved.readable != (sz != 0) || (sz && std::memcmp(probe.data(), saved.bytes.data(), sz)) ||
+                    (!sz && !slice)) {
+                    match = false;
+                }
+                saved.readable = (sz != 0);
+                if (sz) std::memcpy(saved.bytes.data(), probe.data(), sz);
+            }
+            if (!match) changed |= region_bit;
+            sampled |= region_bit;
+        }
+
+        const bool already_valid = (st.valid_mip_mask & (1u << m)) != 0u;
+        const bool epoch_dirty = mapping_changed || range_epoch != st.mip_synced_epoch[m];
+        const bool spot_dirty = (changed & region_bit) != 0u;
+        if (already_valid && !epoch_dirty && !spot_dirty) continue;
+
+        bool uploaded_all_slices = true;
+        for (std::uint32_t s = 0u; s < st.layout.array_slices; ++s) {
+            const std::uint64_t slice_off = static_cast<std::uint64_t>(s) * st.layout.slice_byte_size + ml.macro_block_offset;
+            if (!is_subrange_resident(slice_off, ml.mip_byte_size)) continue;
+
+            Gfx10MipDetileJobDesc jd{};
+            jd.dst_texture = nat;
+            jd.activate_destination = false;
+            jd.copy_footprint_format = st.layout.fmt_info.copy_footprint_format;
+            jd.dst_subresource = m + s * nat_desc.MipLevels;
+            jd.texel_width = ml.texel_width;
+            jd.texel_height = ml.texel_height;
+            jd.texel_depth = ml.texel_depth;
+            jd.elem_width = ml.elem_width;
+            jd.elem_height = ml.elem_height;
+            jd.bytes_per_element = st.layout.fmt_info.bytes_per_element;
+            jd.is_block_compressed = st.layout.fmt_info.is_block_compressed;
+            jd.swizzle_mode = st.layout.swizzle_mode;
+            jd.linear_src_row_pitch = ml.pitch_in_elements * st.layout.fmt_info.bytes_per_element;
+            jd.blk_width_log2 = st.layout.blk_width_log2;
+            jd.blk_height_log2 = st.layout.blk_height_log2;
+            jd.blk_size_log2 = st.layout.block_size_log2;
+            jd.blocks_per_row = (st.layout.blk_width_log2 < 32u)
+                                    ? (ml.pitch_in_elements >> st.layout.blk_width_log2)
+                                    : 1u;
+            jd.mip_tail_coord_x = ml.mip_tail_coord_x;
+            jd.mip_tail_coord_y = ml.mip_tail_coord_y;
+            jd.slice_base_offset = 0u;
+            jd.slice_xor = ComputeGfx10SliceXor(st.layout, s, st.pipe_bank_xor);
+            jd.blk_depth_log2 = st.layout.blk_depth_log2;
+            jd.depth_group_stride = st.layout.volume ? st.layout.slice_byte_size : 0;
+            std::memcpy(jd.packed_mask_x, st.layout.packed_mask_x, sizeof(jd.packed_mask_x));
+            std::memcpy(jd.packed_mask_y, st.layout.packed_mask_y, sizeof(jd.packed_mask_y));
+            std::memcpy(jd.packed_mask_z, st.layout.packed_mask_z, sizeof(jd.packed_mask_z));
+            jd.tiled_src_data = reinterpret_cast<const void*>(base_va + slice_off);
+            jd.tiled_src_size = static_cast<std::size_t>(ml.mip_byte_size);
+            jd.snapshot = snapshot;
+
+            if (SUCCEEDED(detiler.EnqueueMipDetileJob(native_dev, jd))) {
+                enqueued_any = true;
+            } else {
+                uploaded_all_slices = false;
+            }
+        }
+        if (uploaded_all_slices) {
+            st.valid_mip_mask |= static_cast<std::uint16_t>(1u << m);
+            st.mip_synced_epoch[m] = range_epoch;
+        }
+    }
+    return enqueued_any;
+}
+
+void PublishLazyTextureWriteFromCpu(XboxResource* s) noexcept {
+    if (!s || !s->native) return;
+    if (s->lazy_tex) s->lazy_tex->write_submitted.store(true, std::memory_order_release);
+    MarkTextureGpuAuthoritative(s, s->native);
+    if (s->owner && s->lazy_tex) {
+        s->owner->uma_tex_cache->RebindPlacedGpuAuthoritative(
+            s->owner->native, s->lazy_tex->clean_va, s->native);
+    }
+}
+
+ID3D12Resource* SeedLazyPlacedTextureImmediate(XboxResource* xr, bool mark_gpu_auth) noexcept {
+    ID3D12Resource* nat = MaterializeLazyPlacedTexture(xr);
+    if (!nat || !xr || xr->vtable != kResourceVtable || !xr->lazy_tex || !xr->owner || !xr->owner->native) return nat;
+    XboxDevice* d = xr->owner;
+    const std::uint64_t snap = d->lazy_seed_snapshot.fetch_add(1ULL, std::memory_order_relaxed);
+    if (EnqueueLazyPlacedTextureSeed(d->native, d->gfx10_detiler, *xr->lazy_tex, snap)) {
+        std::lock_guard<std::mutex> cqlock(d->lazy_seed_queue_mutex);
+        if (!d->lazy_seed_compute_queue) {
+            D3D12_COMMAND_QUEUE_DESC cqd{D3D12_COMMAND_LIST_TYPE_COMPUTE, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+            (void)d->native->CreateCommandQueue(&cqd, IID_PPV_ARGS(&d->lazy_seed_compute_queue));
+        }
+        if (d->lazy_seed_compute_queue &&
+            SUCCEEDED(d->gfx10_detiler.SubmitPendingJobs(d->native, d->lazy_seed_compute_queue.Get(), nullptr))) {
+            Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+            if (SUCCEEDED(d->native->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
+                SUCCEEDED(d->lazy_seed_compute_queue->Signal(fence.Get(), 1ULL)) &&
+                fence->GetCompletedValue() < 1ULL) {
+                HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (ev && SUCCEEDED(fence->SetEventOnCompletion(1ULL, ev))) (void)WaitForSingleObject(ev, 5000u);
+                if (ev) CloseHandle(ev);
+            }
+        }
+    }
+    if (mark_gpu_auth) PublishLazyTextureWriteFromCpu(xr);
+    return nat;
+}
+
+HRESULT WriteBoxToDefaultTexture(XboxResource* s, UINT dst_sub, const D3D12_BOX* box,
+                                 const void* src_data, UINT src_row_pitch, UINT src_depth_pitch) noexcept {
+    if (!s || !s->native || !s->owner || !s->owner->native || !src_data) return E_INVALIDARG;
+    XboxDevice* d = s->owner;
+    const D3D12_RESOURCE_DESC rd = s->native->GetDesc();
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return E_INVALIDARG;
+
+    const bool volume = (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+    const UINT mips = (std::max<UINT>)(1u, rd.MipLevels);
+    const UINT arr = volume ? 1u : (std::max<UINT>)(1u, rd.DepthOrArraySize);
+    if (dst_sub >= mips * arr) return E_INVALIDARG;
+
+    const UINT mip = dst_sub % mips;
+    const UINT sub_w = static_cast<UINT>((std::max<UINT64>)(1ULL, rd.Width >> mip));
+    const UINT sub_h = (std::max<UINT>)(1u, rd.Height >> mip);
+    const UINT sub_d = volume ? (std::max<UINT>)(1u, static_cast<UINT>(rd.DepthOrArraySize) >> mip) : 1u;
+
+    const UINT x0 = box ? box->left : 0u;
+    const UINT y0 = box ? box->top : 0u;
+    const UINT z0 = box ? box->front : 0u;
+    const UINT x1 = box ? box->right : sub_w;
+    const UINT y1 = box ? box->bottom : sub_h;
+    const UINT z1 = box ? box->back : sub_d;
+    if (x0 >= x1 || y0 >= y1 || z0 >= z1 || x1 > sub_w || y1 > sub_h || z1 > sub_d) return E_INVALIDARG;
+
+    const Gfx10FormatInfo fi = ClassifyGfx10Format(rd.Format);
+    if (fi.valid && fi.is_block_compressed) {
+        if ((x0 & 3u) != 0u || (y0 & 3u) != 0u ||
+            ((x1 & 3u) != 0u && x1 != sub_w) || ((y1 & 3u) != 0u && y1 != sub_h)) {
+            return E_INVALIDARG;
+        }
+    }
+
+    D3D12_RESOURCE_DESC box_rd = rd;
+    box_rd.Alignment = 0ULL;
+    box_rd.Width = x1 - x0;
+    box_rd.Height = y1 - y0;
+    box_rd.DepthOrArraySize = static_cast<UINT16>(z1 - z0);
+    box_rd.MipLevels = 1u;
+    box_rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT num_rows = 0u;
+    UINT64 row_bytes = 0ULL, total_bytes = 0ULL;
+    d->native->GetCopyableFootprints(&box_rd, 0u, 1u, 0ULL, &fp, &num_rows, &row_bytes, &total_bytes);
+    if (!total_bytes || total_bytes == UINT64_MAX || !num_rows || !row_bytes) return E_INVALIDARG;
+
+    D3D12_HEAP_PROPERTIES up_hp{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC up_rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL, AlignUp64(total_bytes, 256ULL), 1u, 1u, 1u,
+                              DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    Microsoft::WRL::ComPtr<ID3D12Resource> upload_buf;
+    if (FAILED(d->native->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &up_rd,
+                                                  D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload_buf)))) {
+        return E_OUTOFMEMORY;
+    }
+
+    std::uint8_t* mapped = nullptr;
+    if (FAILED(upload_buf->Map(0u, nullptr, reinterpret_cast<void**>(&mapped))) || !mapped) return E_FAIL;
+    const auto* src_bytes = static_cast<const std::uint8_t*>(src_data);
+    const std::size_t eff_rp = src_row_pitch ? src_row_pitch : static_cast<std::size_t>(row_bytes);
+    const std::size_t eff_dp = src_depth_pitch ? src_depth_pitch : (eff_rp * num_rows);
+    for (UINT z = 0u; z < fp.Footprint.Depth; ++z) {
+        const auto* src_slice = src_bytes + std::size_t(z) * eff_dp;
+        auto* dst_slice = mapped + fp.Offset + std::size_t(z) * fp.Footprint.RowPitch * num_rows;
+        for (UINT r = 0u; r < num_rows; ++r) {
+            std::memcpy(dst_slice + std::size_t(r) * fp.Footprint.RowPitch,
+                        src_slice + std::size_t(r) * eff_rp,
+                        static_cast<std::size_t>(row_bytes));
+        }
+    }
+    upload_buf->Unmap(0u, nullptr);
+
+    auto xq = AcquireDirectQueue(d);
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> temp_q;
+    ID3D12CommandQueue* q = xq ? xq->native : nullptr;
+    if (!q) {
+        D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+        if (FAILED(d->native->CreateCommandQueue(&qd, IID_PPV_ARGS(&temp_q))) || !temp_q) return E_FAIL;
+        q = temp_q.Get();
+    }
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> ca;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cl;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    if (FAILED(d->native->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca))) ||
+        FAILED(d->native->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, ca.Get(), nullptr, IID_PPV_ARGS(&cl))) ||
+        FAILED(d->native->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        return E_FAIL;
+    }
+
+    D3D12_RESOURCE_BARRIER b0{};
+    b0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b0.Transition = {s->native, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+    cl->ResourceBarrier(1u, &b0);
+
+    D3D12_TEXTURE_COPY_LOCATION dst_loc{};
+    dst_loc.pResource = s->native;
+    dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst_loc.SubresourceIndex = dst_sub;
+    D3D12_TEXTURE_COPY_LOCATION src_loc{};
+    src_loc.pResource = upload_buf.Get();
+    src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src_loc.PlacedFootprint = fp;
+    cl->CopyTextureRegion(&dst_loc, x0, y0, z0, &src_loc, nullptr);
+
+    D3D12_RESOURCE_BARRIER b1 = b0;
+    b1.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b1.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    cl->ResourceBarrier(1u, &b1);
+    if (FAILED(cl->Close())) return E_FAIL;
+
+    auto submit_and_wait = [&]() -> HRESULT {
+        ID3D12CommandList* lists[1] = {cl.Get()};
+        q->ExecuteCommandLists(1u, lists);
+        const HRESULT shr = q->Signal(fence.Get(), 1ULL);
+        if (FAILED(shr)) return shr;
+        if (fence->GetCompletedValue() < 1ULL) {
+            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (ev && SUCCEEDED(fence->SetEventOnCompletion(1ULL, ev))) (void)WaitForSingleObject(ev, 5000u);
+            if (ev) CloseHandle(ev);
+        }
+        return S_OK;
+    };
+    HRESULT submit_hr = S_OK;
+    if (xq) {
+        std::lock_guard<std::mutex> qlock(xq->present_mutex);
+        submit_hr = submit_and_wait();
+    } else {
+        submit_hr = submit_and_wait();
+    }
+    if (FAILED(submit_hr)) return submit_hr;
+    PublishLazyTextureWriteFromCpu(s);
+    return S_OK;
+}
+
+void XboxDevice::PollUnboundTextureTelemetry() noexcept {
+    if (!uma_tex_cache) return;
+    const ULONGLONG now = GetTickCount64();
+    std::unique_lock<std::mutex> lock(unbound_tel_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    if (now - last_unbound_tel_ms < 2500ULL) return;
+    last_unbound_tel_ms = now;
+
+    bool all_done = true;
+    for (const auto& pf : pending_unbound_fences) {
+        if (pf.fence && pf.fence->GetCompletedValue() < pf.target) {
+            all_done = false;
+            break;
+        }
+    }
+    std::uint64_t completed_gen = 0ULL;
+    if (all_done) {
+        completed_gen = pending_unbound_gen;
+        pending_unbound_fences.clear();
+        {
+            std::lock_guard<std::mutex> ql(all_queues_mutex);
+            pending_unbound_fences.reserve(all_queues.size());
+            for (XboxCommandQueue* q : all_queues) {
+                if (q && q->submit_fence && q->submit_fence_val > 0ULL) {
+                    pending_unbound_fences.push_back({q->submit_fence, q->submit_fence_val});
+                }
+            }
+        }
+        pending_unbound_gen = uma_tex_cache->NextUnboundGen();
+    }
+    uma_tex_cache->ReportGpuCompletedUnboundGen(completed_gen, true);
+}
+
 HRESULT WINAPI XboxResource::GetDevice(XboxResource* s, REFIID riid, void** ppv) {
     if (s->owner && SUCCEEDED(XboxDevice::Qi(s->owner, riid, ppv))) return S_OK;
-    return s->native->GetDevice(riid, ppv);
+    return s->native ? s->native->GetDevice(riid, ppv) : E_NOINTERFACE;
 }
 
 HRESULT WrapResource(XboxDevice* dev, ID3D12Resource* nat,
@@ -7257,9 +9088,17 @@ HRESULT WrapResource(XboxDevice* dev, ID3D12Resource* nat,
             ((guest_orig_flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                                   D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0);
+        D3D12_RESOURCE_DESC sw_probe = ndesc;
+        sw_probe.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(guest_swizzle_mode);
+        std::uint32_t sw_mode = 0u;
+        const bool has_sw = ExtractGuestTextureSwizzle(sw_probe, sw_mode);
+        std::uint64_t clean_va = xbox_va & ~0xFFFFULL;
+        std::uint8_t unused_pb = 0u;
+        SplitGfx10SwizzledVa(xbox_va, sw_mode, has_sw, clean_va, unused_pb);
+
         PlacedTextureRegistration preg{};
         preg.owner_tag = xr;
-        preg.base_va = xbox_va & ~0xFFFFULL;
+        preg.base_va = clean_va;
         preg.exact_va = xbox_va;
         preg.byte_size = 0x10000ULL;
         preg.native_res = nat;
@@ -7283,6 +9122,10 @@ HRESULT WrapQueue(XboxDevice* dev, ID3D12CommandQueue* nat, REFIID riid, void** 
     XboxDevice::AddRef(dev);
     xq->owner = dev;
     xq->native = nat;
+    {
+        std::lock_guard lock(dev->all_queues_mutex);
+        dev->all_queues.push_back(xq);
+    }
     if (nat->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         std::lock_guard lock(dev->direct_queues_mutex);
         dev->direct_queues.push_back(xq);
@@ -7786,6 +9629,10 @@ std::string ReadProgramFilter(const char* variable) {
 }
 
 bool MatchesProgram(const PsoClassification& c, const std::string& filter) noexcept {
+    if (!c.ms_entry.empty() &&
+        (filter == "@ms" || filter.find("@ms,") != std::string::npos || filter.find(",@ms") != std::string::npos)) {
+        return true;
+    }
     std::string_view remaining(filter);
     while (!remaining.empty()) {
         const auto comma = remaining.find(',');
@@ -9000,7 +10847,10 @@ void WriteGuestView(XboxDevice* d, std::uint64_t dest, GuestView token, [[maybe_
     if (token.kind == GuestView::image) {
         SetHeapRawOffset(out, 0);
         // CPU descriptor heaps and temporary command memory carry the view by value.
-        if (out.guest && !out.shader_visible) return;
+        if (!out.shader_visible) {
+            if (!out.guest) d->guest_views->Remember(out.native, token);
+            return;
+        }
         Microsoft::WRL::ComPtr<ID3D12Resource> resident;
         MaterializePlacedImage(d, token, out.native, out.owner, out.slot, resident);
         if (out.shader_visible && LinearTextureInputsEnabled()) d->uma_tex_cache->BindLinearDescriptor(out.native, resident.Get());
@@ -9090,6 +10940,22 @@ static void TraceBufferSrv(const char* source, const D3D12_SHADER_RESOURCE_VIEW_
 
 void WINAPI Dev_CreateSRV(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, std::uint64_t dest) {
     if (!d || !dest || (!res && !desc)) return;
+    if (res) {
+        auto* xr = static_cast<XboxResource*>(res);
+        if (xr->vtable == kResourceVtable && xr->lazy_tex) {
+            if (!xr->lazy_tex->write_submitted.load(std::memory_order_acquire)) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC clean_srv{};
+                if (BuildTextureSrv(d->native, xr->lazy_tex->clean_desc, desc, clean_srv, d->typed_color_casts)) {
+                    const auto img_tok = d->guest_views->InternImage(xr->xbox_va, xr->lazy_tex->guest_desc, clean_srv);
+                    if (img_tok.Valid()) {
+                        WriteGuestView(d, dest, img_tok);
+                        return;
+                    }
+                }
+            }
+            (void)SeedLazyPlacedTextureImmediate(xr, false);
+        }
+    }
     const auto token = WriteResourceSrv(d, res, desc, dest);
     TraceBufferSrv(res ? "CreateSRV.resource" : "CreateSRV.null", desc, 0, UnwrapResource(res), 0, dest, token);
 }
@@ -9102,7 +10968,6 @@ struct PlacedSrvDesc {
 };
 static_assert(offsetof(PlacedSrvDesc, address) == 0x28);
 
-#ifdef XSX_ENABLE_TRACE_OP
 struct PlacedUavDesc {
     D3D12_UNORDERED_ACCESS_VIEW_DESC view;
     UINT64 address;
@@ -9244,47 +11109,61 @@ HRESULT MaterializePlacedUav(XboxDevice* d, const D3D12_RESOURCE_DESC& guest, co
 
 HRESULT WINAPI DevX_ObservePlacedUav(XboxDevice* d, const D3D12_RESOURCE_DESC* resource_desc,
                                      const PlacedUavDesc* placed, UINT64 dest) {
-    if (!d || !d->producer_uavs || !ProducerUavRegistry::TracePlacedCalls()) return S_OK;
+    if (!d) return S_OK;
     static const bool apply = [] {
         wchar_t value[2]{};
         return GetEnvironmentVariableW(L"XSX_APPLY_PLACED_UAVS", value, 2) == 1 && value[0] == L'1';
     }();
-    ProducerUavRegistry::PlacedCall call{};
+    bool trace = false;
+#ifdef XSX_ENABLE_TRACE_OP
+    trace = d->producer_uavs && ProducerUavRegistry::TracePlacedCalls();
+#endif
+    if (!apply && !trace) return S_OK;
     D3D12_RESOURCE_DESC resource{};
     PlacedUavDesc extended{};
     SIZE_T read{};
-    if (ReadProcessMemory(GetCurrentProcess(), placed, &extended, sizeof(extended), &read) && read == sizeof(extended) &&
-        ReadProcessMemory(GetCurrentProcess(), resource_desc, &resource, sizeof(resource), &read) && read == sizeof(resource)) {
-        call.view = extended.view;
-        call.address = extended.address;
-        call.counter_address = extended.counter_address;
-        call.resource_width = resource.Width;
-        call.resource_dimension = resource.Dimension;
-        call.readable = true;
-    }
+    const bool readable =
+        ReadProcessMemory(GetCurrentProcess(), placed, &extended, sizeof(extended), &read) && read == sizeof(extended) &&
+        ReadProcessMemory(GetCurrentProcess(), resource_desc, &resource, sizeof(resource), &read) && read == sizeof(resource);
+    HRESULT materialized = S_FALSE;
+    GuestView token{};
     if (apply) {
-        GuestView token{};
-        call.materialized = call.readable ? MaterializePlacedUav(d, resource, extended, dest, token) : E_INVALIDARG;
-        if (SUCCEEDED(call.materialized)) {
+        materialized = readable ? MaterializePlacedUav(d, resource, extended, dest, token) : E_INVALIDARG;
+    }
+#ifdef XSX_ENABLE_TRACE_OP
+    if (trace) {
+        ProducerUavRegistry::PlacedCall call{};
+        call.readable = readable;
+        call.materialized = materialized;
+        if (readable) {
+            call.view = extended.view;
+            call.address = extended.address;
+            call.counter_address = extended.counter_address;
+            call.resource_width = resource.Width;
+            call.resource_dimension = resource.Dimension;
+        }
+        if (apply && SUCCEEDED(materialized)) {
             call.published_token = token.value;
             call.metadata = token.size;
         }
+        d->producer_uavs->Placed(dest, call);
     }
-    d->producer_uavs->Placed(dest, call);
-    if (FAILED(call.materialized)) {
+#endif
+    if (FAILED(materialized)) {
         std::ostringstream detail;
-        detail << "Unresolved placed UAV hr=0x" << std::hex << static_cast<UINT>(call.materialized);
-        d->producer_uavs->ReportPlaced(detail, dest);
+        detail << "Unresolved placed UAV hr=0x" << std::hex << static_cast<UINT>(materialized);
+#ifdef XSX_ENABLE_TRACE_OP
+        if (trace) d->producer_uavs->ReportPlaced(detail, dest);
+#endif
         XSX_LOG_WARN("D3D12", detail.str());
         if (IsDebuggerPresent()) {
             if (xsx::TracedSubmitCheckpointEnabled()) OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
             else if (xsx::StopBeforeCapturedDraw()) OutputDebugStringA(xsx::kDrawSubmitCheckpoint);
         }
-        return call.materialized;
+        return materialized;
     }
     return S_OK;
 }
-#endif
 
 void WINAPI DevX_CreatePlacedSrv(XboxDevice* d, const D3D12_RESOURCE_DESC* resource_desc,
                                  const PlacedSrvDesc* placed, UINT64 dest) {
@@ -9358,11 +11237,43 @@ void WINAPI DevX_CreatePlacedSrv(XboxDevice* d, const D3D12_RESOURCE_DESC* resou
         }
     }
 #endif
-    if (!resource && resource_desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-        const auto token = d->guest_views->InternImage(va, *resource_desc, view);
-        if (token.Valid()) {
-            WriteGuestView(d, dest, token);
-            return;
+    if (resource_desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        view.ViewDimension != D3D12_SRV_DIMENSION_BUFFER &&
+        view.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        std::uint32_t sw_mode = 0u;
+        const bool has_sw = ExtractGuestTextureSwizzle(*resource_desc, sw_mode);
+        std::uint64_t clean_va = va & ~0xFFFFULL;
+        std::uint8_t unused_pb = 0u;
+        SplitGfx10SwizzledVa(va, sw_mode, has_sw, clean_va, unused_pb);
+
+        Microsoft::WRL::ComPtr<ID3D12Resource> placed_nat;
+        ResourceDataOrigin placed_origin = ResourceDataOrigin::Unknown;
+        bool found_placed = LookupPlacedTextureByVa(va, std::addressof(placed_nat), &placed_origin);
+        if (!found_placed && clean_va != va) {
+            found_placed = LookupPlacedTextureByVa(clean_va, std::addressof(placed_nat), &placed_origin);
+        }
+        const bool use_direct_placed =
+            found_placed && placed_nat &&
+            (placed_origin == ResourceDataOrigin::GpuAuthoritative ||
+             (LinearTextureInputsEnabled() && LookupLinearTextureInput(placed_nat.Get()) != nullptr));
+        if (use_direct_placed) {
+            resource = placed_nat;
+        } else {
+            D3D12_SHADER_RESOURCE_VIEW_DESC clean_srv = view;
+            D3D12_RESOURCE_DESC san_rd = SanitizeResourceDesc(*resource_desc);
+            if (BuildTextureSrv(d->native, san_rd, &view, clean_srv, d->typed_color_casts)) {
+                const auto img_tok = d->guest_views->InternImage(va, *resource_desc, clean_srv);
+                if (img_tok.Valid()) {
+                    WriteGuestView(d, dest, img_tok);
+                    return;
+                }
+            }
+            const auto img_tok = d->guest_views->InternImage(va, *resource_desc, view);
+            if (img_tok.Valid()) {
+                WriteGuestView(d, dest, img_tok);
+                return;
+            }
+            if (found_placed) resource = placed_nat;
         }
     }
     const auto token = WriteResourceSrv(d, resource.Get(), &view, dest);
@@ -11661,6 +13572,87 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
         initial_layout == static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)) {
         init_st = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     }
+    if (clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && gpu_va >= 0x10000ULL) {
+        const D3D12_RESOURCE_DESC guest_desc = ResourceDescFromDesc1(*desc1);
+        std::uint32_t sw_mode = 0u;
+        const bool has_sw = ExtractGuestTextureSwizzle(guest_desc, sw_mode);
+        std::uint64_t clean_va = gpu_va & ~0xFFFFULL;
+        std::uint8_t pb_xor = 0u;
+        SplitGfx10SwizzledVa(gpu_va, sw_mode, has_sw, clean_va, pb_xor);
+        const auto guest_alloc = GuestResourceAllocation(d, 0, guest_desc);
+        const std::uint64_t inv_extent = (guest_alloc.SizeInBytes != UINT64_MAX && guest_alloc.SizeInBytes > 0ULL)
+                                             ? guest_alloc.SizeInBytes
+                                             : 0x10000ULL;
+        d->uma_tex_cache->InvalidateUmaRange(clean_va, inv_extent);
+
+        const Gfx10FormatInfo bc_fi = ClassifyGfx10Format(clean.Format);
+        const bool is_2d_or_3d = (clean.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                                  clean.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+        const bool bc_dims_aligned = ((clean.Width & 3ULL) == 0ULL && (clean.Height & 3u) == 0u);
+        if (LazyPlacedBcEnabled() && !cv && guest_orig_flags == D3D12_RESOURCE_FLAG_NONE &&
+            clean.Flags == D3D12_RESOURCE_FLAG_NONE && is_2d_or_3d && clean.SampleDesc.Count == 1u &&
+            bc_fi.valid && bc_fi.is_block_compressed && bc_dims_aligned &&
+            has_sw && sw_mode != kGfx10SwLinear && clean_va >= 0x10000ULL &&
+            !MakeLinearTextureSource(gpu_va, clean, guest_swizzle, guest_orig_flags)) {
+            const bool volume = (clean.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+            const std::uint32_t max_dim = (std::max)({static_cast<std::uint32_t>(clean.Width), clean.Height,
+                                                      volume ? static_cast<std::uint32_t>(clean.DepthOrArraySize) : 1u});
+            const std::uint32_t max_mips = (std::min<std::uint32_t>)(D3D12_REQ_MIP_LEVELS, std::bit_width(max_dim));
+            const std::uint32_t mip_count = clean.MipLevels
+                                                ? (std::min<std::uint32_t>)(clean.MipLevels, max_mips)
+                                                : max_mips;
+            Gfx10SurfaceLayout surf{};
+            if (mip_count > 0u &&
+                ComputeGfx10SurfaceLayout(static_cast<std::uint32_t>(clean.Width), clean.Height,
+                                          clean.DepthOrArraySize, mip_count, volume, clean.Format, sw_mode, surf)) {
+                clean.MipLevels = static_cast<UINT16>(surf.total_mips);
+                auto st = std::make_shared<LazyPlacedTextureState>();
+                st->owner = d;
+                st->xbox_va = gpu_va;
+                st->clean_va = clean_va;
+                st->pipe_bank_xor = pb_xor;
+                st->swizzle_mode = sw_mode;
+                st->guest_extent = (guest_alloc.SizeInBytes != UINT64_MAX && guest_alloc.SizeInBytes > 0ULL)
+                                       ? guest_alloc.SizeInBytes
+                                       : surf.total_byte_size;
+                st->clean_desc = clean;
+                st->guest_desc = guest_desc;
+                st->guest_desc.MipLevels = static_cast<UINT16>(surf.total_mips);
+                st->guest_desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | sw_mode);
+                st->layout = surf;
+                const auto regions = LazyMipSourceRegion(surf, surf.total_mips - 1u) + 1u;
+                st->samples.resize(std::size_t(regions) * surf.array_slices);
+
+                auto* xr = new XboxResource();
+                st->owner_tag = xr;
+                xr->native = nullptr;
+                xr->lazy_tex = std::move(st);
+                XboxDevice::AddRef(d);
+                xr->owner = d;
+                xr->view_store = d->guest_views;
+                xr->xbox_va = gpu_va;
+                xr->heap_type = D3D12_HEAP_TYPE_DEFAULT;
+                xr->guest_orig_flags = guest_orig_flags;
+                xr->guest_swizzle_mode = guest_swizzle;
+                xr->tracked_state.store(static_cast<std::uint32_t>(init_st), std::memory_order_relaxed);
+
+                PlacedTextureRegistration preg{};
+                preg.owner_tag = xr;
+                preg.base_va = clean_va;
+                preg.exact_va = gpu_va;
+                preg.byte_size = xr->lazy_tex->guest_extent;
+                preg.native_res = nullptr;
+                preg.guest_orig_flags = guest_orig_flags;
+                preg.guest_swizzle_mode = guest_swizzle;
+                RegisterPlacedTextureVa(preg, ResourceDataOrigin::UmaCpuOrStreamed);
+
+                d->uma_tex_cache->InvalidateUmaRange(clean_va, surf.total_byte_size);
+                const HRESULT qhr = XboxResource::Qi(xr, riid, ppv);
+                XboxResource::Release(xr);
+                return qhr;
+            }
+        }
+    }
     D3D12_CLEAR_VALUE sanitized_cv{};
     const D3D12_CLEAR_VALUE* use_cv = nullptr;
     if (cv && clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -11677,7 +13669,6 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
     ID3D12Resource* nat = nullptr;
     bool imported = false;
     HRESULT hr = S_OK;
-#ifdef XSX_ENABLE_TRACE_OP
     const auto minimum = GpuBackingProbeMinimum();
     if (minimum && clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && clean.Width >= minimum &&
         clean.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS && init_st == D3D12_RESOURCE_STATE_COMMON &&
@@ -11690,7 +13681,6 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
                       unsigned(imported), static_cast<unsigned long>(hr));
         XSX_LOG_INFO("D3D12", message);
     }
-#endif
     if (!imported)
         hr = d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &clean, init_st, use_cv,
                                                 IID_PPV_ARGS(&nat));
@@ -11971,11 +13961,7 @@ const void* const kDeviceVtable[192] = {
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 68  +0x220
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 69  +0x228
     reinterpret_cast<const void*>(&DevX_CreatePlacedSrv),              // 70  +0x230 Create SRV from resource description and guest VA
-#ifdef XSX_ENABLE_TRACE_OP
     reinterpret_cast<const void*>(&DevX_ObservePlacedUav),             // 71  +0x238
-#else
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 71  +0x238
-#endif
     reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 72  +0x240
     reinterpret_cast<const void*>(&DevX_CreateCommandListX),           // 73  +0x248
     reinterpret_cast<const void*>(&DevX_RegisterPagePoolX),              // 74  +0x250

@@ -59,43 +59,85 @@ UINT64 SourceBytes(IndirectProbeSource& source) {
 void ReportIndirect(const DrawProbe& probe) {
     const auto& sample = *probe.indirect;
     const UINT64 packed = UINT64(sample.layout.payload) * sample.records;
-    const D3D12_RANGE range{0, static_cast<SIZE_T>(packed + (sample.count_copied ? sizeof(UINT) : 0))};
+    const UINT64 total_readback_bytes = packed + (sample.count_copied ? sizeof(UINT) : 0);
+    const D3D12_RANGE range{0, static_cast<SIZE_T>(total_readback_bytes)};
     const UINT* words{};
     void* mapped{};
     if (sample.readback && SUCCEEDED(sample.readback->Map(0, &range, &mapped)))
         words = static_cast<const UINT*>(mapped);
     const auto& layout = sample.layout;
+    std::optional<UINT> effective;
+    if (!sample.has_count) {
+        effective = sample.maximum;
+    } else if (words && sample.count_copied) {
+        const auto count = words[packed / sizeof(UINT)];
+        effective = (std::min)(count, sample.maximum);
+    }
+    UINT active_records = 0;
+    UINT64 total_groups_x = 0;
+    const bool is_dispatch_like =
+        layout.terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ||
+        layout.terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+    if (words && is_dispatch_like && layout.payload >= layout.terminal_offset + 3 * sizeof(UINT)) {
+        const UINT inspect_lim = effective ? (std::min)(sample.records, *effective) : sample.records;
+        for (UINT i = 0; i < inspect_lim; ++i) {
+            const auto* record = words + i * (layout.payload / sizeof(UINT));
+            const auto* terminal = record + layout.terminal_offset / sizeof(UINT);
+            if (terminal[0] > 0 && terminal[1] > 0 && terminal[2] > 0) {
+                ++active_records;
+                total_groups_x += terminal[0];
+            }
+        }
+    }
+    const UINT64 span_bytes = sample.maximum > 1
+        ? UINT64(sample.maximum - 1) * layout.stride + layout.payload
+        : UINT64(sample.maximum) * layout.payload;
     std::ostringstream summary;
-    summary << "GPU indirect " << probe.ps << " max=" << sample.maximum << " stride=" << layout.stride
+    summary << "GPU indirect " << probe.ps << " list=" << probe.list << " max=" << sample.maximum << " stride=" << layout.stride
         << " fields=" << layout.fields << " terminal=";
     if (layout.fields) summary << UINT(layout.terminal);
     else summary << "unknown";
     summary << " terminal_offset=" << layout.terminal_offset
         << " packed_record_bytes=" << layout.payload << " arguments=" << sample.arguments.Get()
-        << " arg_offset=" << sample.argument_offset << " count_buffer=" << sample.count.Get() << " count_offset=" << sample.count_offset;
-    std::optional<UINT> effective;
+        << " arg_offset=" << sample.argument_offset
+        << " arg_range=[" << sample.argument_offset << ".." << (sample.argument_offset + span_bytes) << ")"
+        << " count_buffer=" << sample.count.Get() << " count_offset=" << sample.count_offset;
     if (!sample.has_count) {
-        effective = sample.maximum;
         summary << " count=absent";
     } else if (words && sample.count_copied) {
-        const auto count = words[packed / sizeof(UINT)];
-        effective = (std::min)(count, sample.maximum);
-        summary << " count=" << count;
+        summary << " count=" << words[packed / sizeof(UINT)];
     } else {
         summary << " count=unavailable";
     }
     if (effective) summary << " effective=" << *effective;
     summary << " captured_records=" << (words ? sample.records : 0);
+    if (is_dispatch_like) {
+        summary << " active_records=" << active_records << " total_groups_x=" << total_groups_x;
+    }
     XSX_LOG_INFO("d3d12_xs.dll", summary.str());
     if (!words) return;
+    char dir[MAX_PATH]{};
+    const auto dir_n = GetEnvironmentVariableA("XSX_SCREENSHOT_DIR", dir, MAX_PATH);
+    if (dir_n && dir_n < MAX_PATH && total_readback_bytes > 0) {
+        auto safe_name = probe.ps;
+        std::replace_if(safe_name.begin(), safe_name.end(),
+                        [](unsigned char c) { return !std::isalnum(c) && c != '_'; }, '_');
+        const auto bin_path = std::filesystem::path(dir) / ("indirect_" + safe_name + ".bin");
+        std::ofstream(bin_path, std::ios::binary)
+            .write(static_cast<const char*>(mapped), static_cast<std::streamsize>(total_readback_bytes));
+    }
+    UINT logged_nonzero = 0;
     for (UINT i = 0; i < sample.records; ++i) {
         const auto* record = words + i * (layout.payload / sizeof(UINT));
         const auto* terminal = record + layout.terminal_offset / sizeof(UINT);
+        const bool is_nonzero = is_dispatch_like && terminal[0] > 0 && terminal[1] > 0 && terminal[2] > 0;
+        if (i >= 4 && (!is_nonzero || logged_nonzero >= 32)) continue;
+        if (is_nonzero) ++logged_nonzero;
         std::ostringstream detail;
-        detail << "GPU indirect record " << probe.ps << " index=" << i << " source_offset="
+        detail << "GPU indirect record " << probe.ps << " list=" << probe.list << " index=" << i << " source_offset="
             << sample.argument_offset + UINT64(i) * layout.stride;
         if (effective) detail << " selected=" << (i < *effective);
-        if (layout.terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH || layout.terminal == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)
+        if (is_dispatch_like)
             detail << " groups=" << terminal[0] << ',' << terminal[1] << ',' << terminal[2];
         detail << " raw_dwords=" << std::hex;
         for (UINT j = 0; j < layout.payload / sizeof(UINT); ++j) detail << (j ? ",0x" : "0x") << record[j];
@@ -141,7 +183,7 @@ void ReportCpuArguments(const DrawProbe& probe) {
         }
         XSX_LOG_INFO("d3d12_xs.dll", out.str());
     };
-    for (UINT i = 0; i < sample.records; ++i)
+    for (UINT i = 0; i < (std::min)(sample.records, 4u); ++i)
         report(sample.guest_arguments, sample.argument_offset + UINT64(i) * layout.stride, layout.payload, "record");
     if (sample.count_copied) report(sample.guest_count, sample.count_offset, sizeof(UINT), "count");
 }
@@ -168,7 +210,7 @@ void WriteDepth(const DrawProbe& probe, const std::filesystem::path& base) {
 void Report(const DrawProbe& probe) {
     if (!probe.program.empty()) {
         std::ostringstream info;
-        info << "GPU program " << probe.ps << " stages=" << probe.program
+        info << "GPU program " << probe.ps << " list=" << probe.list << " stages=" << probe.program
              << " predicate_bound=" << probe.predicate_bound << " native_exposed=" << probe.native_exposed;
         if (probe.direct_groups) {
             const auto g = *probe.direct_groups;
@@ -183,24 +225,60 @@ void Report(const DrawProbe& probe) {
         auto name = probe.ps;
         std::replace_if(name.begin(), name.end(), [](unsigned char c) { return !std::isalnum(c) && c != '_'; }, '_');
         for (const auto& view : probe.views) {
-            std::ostringstream out;
-            out << "GPU compute view " << name << " table=" << view.table << " slot=" << view.slot
-                << " resource=" << view.source.Get() << " native_first=" << view.first << " bytes=" << view.bytes
-                << " record_displacement=" << view.displacement << " uav=" << view.writable
-                << " submit_binding_matched=" << view.binding_matched << " guest_base=0x" << std::hex << view.guest_base
-                << std::dec << " submit_cpu_bytes=" << view.guest_at_submit.size();
-            XSX_LOG_INFO("d3d12_xs.dll", out.str());
             const D3D12_RANGE read{0, static_cast<SIZE_T>(view.bytes * 2)};
             void* mapped{};
-            if (!view.binding_matched || !n || n >= MAX_PATH || FAILED(view.readback->Map(0, &read, &mapped))) continue;
-            const auto stem = std::filesystem::path(dir) /
-                ("compute_" + name + "_t" + std::to_string(view.table) + "_s" + std::to_string(view.slot));
-            if (!view.guest_at_submit.empty())
-                std::ofstream(stem.string() + ".guest-submit.bin", std::ios::binary)
-                    .write(reinterpret_cast<const char*>(view.guest_at_submit.data()), static_cast<std::streamsize>(view.guest_at_submit.size()));
-            for (UINT i = 0; i < 2; ++i)
-                std::ofstream(stem.string() + (i ? ".after.bin" : ".before.bin"), std::ios::binary)
-                    .write(static_cast<const char*>(mapped) + i * view.bytes, static_cast<std::streamsize>(view.bytes));
+            const bool mapped_ok = view.binding_matched && view.readback && SUCCEEDED(view.readback->Map(0, &read, &mapped)) && mapped;
+            const auto append_dwords = [](std::ostream& s, const char* tag, const std::uint8_t* data, UINT64 total, UINT64 disp) {
+                s << ' ' << tag << '=';
+                if (!data || disp >= total) {
+                    s << "empty";
+                    return;
+                }
+                const UINT64 avail = total - disp;
+                const UINT count = static_cast<UINT>((std::min<UINT64>)(8u, avail / sizeof(UINT)));
+                if (!count) {
+                    s << "sub_dword";
+                    return;
+                }
+                s << std::hex;
+                for (UINT k = 0; k < count; ++k) {
+                    UINT word{};
+                    std::memcpy(&word, data + disp + UINT64(k) * sizeof(UINT), sizeof(UINT));
+                    s << (k ? ",0x" : "0x") << word;
+                }
+                s << std::dec;
+            };
+            std::ostringstream out;
+            out << "GPU compute view " << name << " list=" << probe.list << " table=" << view.table << " slot=" << view.slot
+                << " resource=" << view.source.Get() << " native_first=" << view.first << " bytes=" << view.bytes
+                << " native_range=[" << view.first << ".." << (view.first + view.bytes) << ")" 
+                << " record_displacement=" << view.displacement << " shader_first=" << (view.first + view.displacement)
+                << " uav=" << view.writable << " direct=" << view.direct_write
+                << " submit_binding_matched=" << view.binding_matched << " guest_base=0x" << std::hex << view.guest_base
+                << std::dec << " submit_cpu_bytes=" << view.guest_at_submit.size();
+            const UINT64 disp = (std::min<UINT64>)(view.displacement, view.bytes);
+            if (!view.guest_at_submit.empty()) {
+                append_dwords(out, "cpu_submit_dwords",
+                              reinterpret_cast<const std::uint8_t*>(view.guest_at_submit.data()),
+                              view.guest_at_submit.size(), disp);
+            }
+            if (mapped_ok) {
+                const auto* base_bytes = static_cast<const std::uint8_t*>(mapped);
+                append_dwords(out, "gpu_before_dwords", base_bytes, view.bytes, disp);
+                append_dwords(out, "gpu_after_dwords", base_bytes + view.bytes, view.bytes, disp);
+            }
+            XSX_LOG_INFO("d3d12_xs.dll", out.str());
+            if (!mapped_ok) continue;
+            if (n && n < MAX_PATH) {
+                const auto stem = std::filesystem::path(dir) /
+                    ("compute_" + name + "_t" + std::to_string(view.table) + "_s" + std::to_string(view.slot));
+                if (!view.guest_at_submit.empty())
+                    std::ofstream(stem.string() + ".guest-submit.bin", std::ios::binary)
+                        .write(reinterpret_cast<const char*>(view.guest_at_submit.data()), static_cast<std::streamsize>(view.guest_at_submit.size()));
+                for (UINT i = 0; i < 2; ++i)
+                    std::ofstream(stem.string() + (i ? ".after.bin" : ".before.bin"), std::ios::binary)
+                        .write(static_cast<const char*>(mapped) + i * view.bytes, static_cast<std::streamsize>(view.bytes));
+            }
             const D3D12_RANGE no_writes{};
             view.readback->Unmap(0, &no_writes);
         }
@@ -209,13 +287,13 @@ void Report(const DrawProbe& probe) {
     D3D12_QUERY_DATA_PIPELINE_STATISTICS1* stats{};
     char msg[380]{};
     if (SUCCEEDED(probe.readback->Map(0, nullptr, reinterpret_cast<void**>(&stats)))) {
-        std::snprintf(msg, sizeof(msg), "GPU draw %s: IA=%llu VS=%llu GSPrims=%llu Clipped=%llu PS=%llu CS=%llu",
-            probe.ps.c_str(), stats->IAVertices, stats->VSInvocations, stats->GSPrimitives,
+        std::snprintf(msg, sizeof(msg), "GPU draw %s list=%p: IA=%llu VS=%llu GSPrims=%llu Clipped=%llu PS=%llu CS=%llu",
+            probe.ps.c_str(), probe.list, stats->IAVertices, stats->VSInvocations, stats->GSPrimitives,
             stats->CPrimitives, stats->PSInvocations, stats->CSInvocations);
         XSX_LOG_INFO("d3d12_xs.dll", msg);
         if (probe.query_type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1) {
-            std::snprintf(msg, sizeof(msg), "GPU mesh %s: AS=%llu MS=%llu MSPrimitives=%llu",
-                probe.ps.c_str(), stats->ASInvocations, stats->MSInvocations, stats->MSPrimitives);
+            std::snprintf(msg, sizeof(msg), "GPU mesh %s list=%p: AS=%llu MS=%llu MSPrimitives=%llu",
+                probe.ps.c_str(), probe.list, stats->ASInvocations, stats->MSInvocations, stats->MSPrimitives);
             XSX_LOG_INFO("d3d12_xs.dll", msg);
         }
         const D3D12_RANGE no_writes{};
@@ -232,8 +310,8 @@ void Report(const DrawProbe& probe) {
     const auto path = base.string() + ".bmp";
     BackbufferCaptureStats result{};
     if (WriteColorReadback(probe.color, path, &result)) {
-        std::snprintf(msg, sizeof(msg), "GPU pass %s target=%p format=%u non_black=%llu/%llu", name.c_str(),
-            probe.target.Get(), UINT(probe.color.layout.Footprint.Format), result.non_black_pixels, result.total_pixels);
+        std::snprintf(msg, sizeof(msg), "GPU pass %s list=%p target=%p format=%u non_black=%llu/%llu", name.c_str(),
+            probe.list, probe.target.Get(), UINT(probe.color.layout.Footprint.Format), result.non_black_pixels, result.total_pixels);
         XSX_LOG_INFO("d3d12_xs.dll", msg);
     }
 }
@@ -307,8 +385,10 @@ IndirectProbe RecordIndirectProbe(ID3D12Device* device, ID3D12GraphicsCommandLis
     const UINT64 arg_bytes = SourceBytes(args);
     const UINT64 count_bytes = SourceBytes(count);
     if (layout.payload && layout.stride >= layout.payload && arg_bytes >= layout.payload) {
-        constexpr UINT max_records = 4;
-        sample.records = static_cast<UINT>((std::min<UINT64>)({maximum, max_records, 1 + (arg_bytes - layout.payload) / layout.stride}));
+        constexpr UINT max_records = 2048;
+        const UINT64 max_by_budget = (std::max<UINT64>)(1u, 131072u / layout.payload);
+        sample.records = static_cast<UINT>((std::min<UINT64>)({maximum, max_records, max_by_budget,
+            1 + (arg_bytes - layout.payload) / layout.stride}));
     }
     sample.count_copied = count_bytes >= sizeof(UINT);
     const UINT64 packed = UINT64(sample.records) * layout.payload;
@@ -717,8 +797,18 @@ void TrackDrawProbes(ID3D12Fence* fence, UINT64 target, DrawProbes probes) {
         if (!probe->producer_uavs || !probe->producer_uavs->slots) continue;
         const auto& slots = *probe->producer_uavs->slots;
         for (auto& view : probe->views) {
-            view.binding_matched = view.physical < slots.count &&
-                slots.tokens[view.physical].load(std::memory_order_acquire) == view.token;
+            if (view.direct_write) {
+                if (view.physical < slots.count && probe->producer_uavs->registry) {
+                    const auto cur = slots.Read(view.physical, *probe->producer_uavs->registry);
+                    view.binding_matched = cur.direct && cur.view.resource == view.source.Get() &&
+                                           cur.view.first == view.first;
+                } else {
+                    view.binding_matched = false;
+                }
+            } else {
+                view.binding_matched = view.physical < slots.count &&
+                    slots.tokens[view.physical].load(std::memory_order_acquire) == view.token;
+            }
             if (!view.binding_matched || !view.guest_base || probe->submissions != 1) continue;
             view.guest_at_submit.resize(static_cast<size_t>(view.bytes));
             if (!ReadGuestForProbe(view.guest_base, view.first, view.guest_at_submit.data(), view.guest_at_submit.size()))

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -69,7 +70,7 @@ void RemoveTextureIndexes(RegisteredTexEntry& entry) {
     };
     erase(g_textures_by_va, entry.reg.exact_va);
     if (entry.reg.base_va != entry.reg.exact_va) erase(g_textures_by_va, entry.reg.base_va);
-    erase(g_textures_by_resource, entry.reg.native_res);
+    if (entry.reg.native_res) erase(g_textures_by_resource, entry.reg.native_res);
 }
 
 bool IsReadableMemoryRange(std::uint64_t va, std::size_t len) noexcept {
@@ -131,21 +132,20 @@ bool CreateDirectNativeSrv(ID3D12Device* dev, ID3D12Resource* resource,
 // ===========================================================================
 void RegisterPlacedTextureVa(const PlacedTextureRegistration& reg,
                              ResourceDataOrigin initial_origin) noexcept {
-    if (!reg.owner_tag || !reg.native_res || reg.exact_va == 0ULL) return;
+    if (!reg.owner_tag || reg.exact_va == 0ULL) return;
+    if (!reg.native_res && initial_origin == ResourceDataOrigin::GpuAuthoritative) return;
     std::unique_lock lock(g_tex_va_mutex);
     const auto [it, inserted] = g_textures_by_owner.try_emplace(reg.owner_tag);
     auto& entry = it->second;
-    if (inserted) {
-        entry.order = ++g_texture_order;
-        entry.origin = initial_origin;
-    } else {
+    if (!inserted) {
         RemoveTextureIndexes(entry);
-        if (initial_origin == ResourceDataOrigin::GpuAuthoritative) entry.origin = initial_origin;
     }
+    entry.order = ++g_texture_order;
+    entry.origin = initial_origin;
     entry.reg = reg;
     g_textures_by_va.emplace(reg.exact_va, &entry);
-    if (reg.base_va != reg.exact_va) g_textures_by_va.emplace(reg.base_va, &entry);
-    g_textures_by_resource.emplace(reg.native_res, &entry);
+    if (reg.base_va != reg.exact_va && reg.base_va != 0ULL) g_textures_by_va.emplace(reg.base_va, &entry);
+    if (reg.native_res) g_textures_by_resource.emplace(reg.native_res, &entry);
 }
 
 void UnregisterPlacedTextureVa(const void* owner_tag) noexcept {
@@ -158,6 +158,34 @@ void UnregisterPlacedTextureVa(const void* owner_tag) noexcept {
     g_textures_by_owner.erase(it);
 }
 
+void AttachPlacedTextureNative(const void* owner_tag,
+                               ID3D12Resource* native_res) noexcept {
+    if (!owner_tag || !native_res) return;
+    std::unique_lock lock(g_tex_va_mutex);
+    const auto it = g_textures_by_owner.find(owner_tag);
+    if (it == g_textures_by_owner.end()) return;
+    auto& entry = it->second;
+    if (entry.reg.native_res == native_res) return;
+    if (entry.reg.native_res) {
+        const auto [first, end] = g_textures_by_resource.equal_range(entry.reg.native_res);
+        for (auto rit = first; rit != end; ++rit) {
+            if (rit->second == &entry) { g_textures_by_resource.erase(rit); break; }
+        }
+    }
+    entry.reg.native_res = native_res;
+    g_textures_by_resource.emplace(native_res, &entry);
+}
+
+void ActivatePlacedTextureOwner(const void* owner_tag,
+                                ResourceDataOrigin origin) noexcept {
+    if (!owner_tag) return;
+    std::unique_lock lock(g_tex_va_mutex);
+    const auto it = g_textures_by_owner.find(owner_tag);
+    if (it == g_textures_by_owner.end()) return;
+    it->second.order = ++g_texture_order;
+    if (origin != ResourceDataOrigin::Unknown) it->second.origin = origin;
+}
+
 void MarkTextureGpuAuthoritative(const void* owner_tag,
                                  ID3D12Resource* native_res) noexcept {
     if (!owner_tag && !native_res) return;
@@ -167,9 +195,26 @@ void MarkTextureGpuAuthoritative(const void* owner_tag,
     const auto mark = [](RegisteredTexEntry& entry) {
         if (!entry.reg.linear_input) entry.origin = ResourceDataOrigin::GpuAuthoritative;
     };
-    if (const auto it = g_textures_by_owner.find(owner_tag); it != g_textures_by_owner.end()) mark(it->second);
-    const auto [first, end] = g_textures_by_resource.equal_range(native_res);
-    for (auto it = first; it != end; ++it) mark(*it->second);
+    if (owner_tag) {
+        if (const auto it = g_textures_by_owner.find(owner_tag); it != g_textures_by_owner.end()) {
+            auto& entry = it->second;
+            if (native_res && entry.reg.native_res != native_res) {
+                if (entry.reg.native_res) {
+                    const auto [rf, re] = g_textures_by_resource.equal_range(entry.reg.native_res);
+                    for (auto rit = rf; rit != re; ++rit) {
+                        if (rit->second == &entry) { g_textures_by_resource.erase(rit); break; }
+                    }
+                }
+                entry.reg.native_res = native_res;
+                g_textures_by_resource.emplace(native_res, &entry);
+            }
+            mark(entry);
+        }
+    }
+    if (native_res) {
+        const auto [first, end] = g_textures_by_resource.equal_range(native_res);
+        for (auto it = first; it != end; ++it) mark(*it->second);
+    }
 }
 
 std::shared_ptr<LinearTextureSource> LookupLinearTextureInput(ID3D12Resource* resource) {
@@ -351,8 +396,93 @@ bool UmaTextureCache::ForgetDescriptor(std::uint64_t handle, ID3D12Device* write
     return true;
 }
 
+void UmaTextureCache::InvalidateUmaRange(std::uint64_t base_va, std::uint64_t byte_size) noexcept {
+    if (base_va == 0ULL) return;
+    const std::uint64_t q_len = (std::max<std::uint64_t>)(1ULL, byte_size);
+    const std::uint64_t q_end = (base_va <= UINT64_MAX - q_len) ? (base_va + q_len) : UINT64_MAX;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& [k, entry] : entries_) {
+        (void)k;
+        const std::uint64_t e_beg = entry.key.image_base_va;
+        const std::uint64_t e_len = (std::max<std::uint64_t>)(1ULL, entry.layout.total_byte_size);
+        const std::uint64_t e_end = (e_beg <= UINT64_MAX - e_len) ? (e_beg + e_len) : UINT64_MAX;
+        if (e_beg < q_end && base_va < e_end) {
+            entry.uploads_complete = false;
+            entry.last_validated_epoch = 0ULL;
+            entry.last_range_epoch = ~0ULL;
+            std::fill(std::begin(entry.mip_synced_epoch), std::end(entry.mip_synced_epoch), ~0ULL);
+            for (auto& s : entry.samples) s.readable = false;
+        }
+    }
+}
+
+void UmaTextureCache::RebindPlacedGpuAuthoritative(ID3D12Device* native_dev,
+                                                   std::uint64_t image_base_va,
+                                                   ID3D12Resource* native_res) noexcept {
+    if (!native_dev || image_base_va == 0ULL || !native_res) return;
+    Microsoft::WRL::ComPtr<ID3D12Resource> latest_nat;
+    ResourceDataOrigin latest_origin = ResourceDataOrigin::Unknown;
+    if (!LookupPlacedTextureByVa(image_base_va, std::addressof(latest_nat), &latest_origin) ||
+        latest_nat.Get() != native_res || latest_origin != ResourceDataOrigin::GpuAuthoritative) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> bindings(binding_mutex_);
+    bool rebound_any = false;
+    for (auto& [k, entry] : entries_) {
+        if (k.image_base_va != image_base_va || entry.bound_slots.empty()) continue;
+        for (const BoundSlot& slot : entry.bound_slots) {
+            if (CreateDirectNativeSrv(native_dev, native_res, slot.dimg, slot.native_cpu_handle, typed_color_casts_)) {
+                stat_gpu_auth_binds_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            bound_images_.erase(slot.native_cpu_handle);
+        }
+        entry.bound_slots.clear();
+        TouchUnboundLocked(entry);
+        rebound_any = true;
+    }
+    if (rebound_any) {
+        has_bound_images_.store(!bound_images_.empty(), std::memory_order_release);
+    }
+}
+
+void UmaTextureCache::ReportGpuCompletedUnboundGen(std::uint64_t completed_gen, bool log_summary) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (completed_gen > gpu_completed_gen_) gpu_completed_gen_ = completed_gen;
+    if (!log_summary || entries_.empty()) return;
+
+    std::size_t unbound_cnt = 0, unbound_gpu_cnt = 0, unbound_60f_cnt = 0;
+    std::uint64_t unbound_bytes = 0, unbound_gpu_bytes = 0, unbound_60f_bytes = 0;
+    for (const UmaTextureEntry* e : unbound_textures_) {
+        if (!e) continue;
+        ++unbound_cnt;
+        unbound_bytes += e->vram_bytes;
+        if (e->last_unbound_gen != 0ULL && e->last_unbound_gen <= gpu_completed_gen_) {
+            ++unbound_gpu_cnt;
+            unbound_gpu_bytes += e->vram_bytes;
+        }
+        if (current_frame_ > e->last_unbound_frame && current_frame_ - e->last_unbound_frame > 60ULL) {
+            ++unbound_60f_cnt;
+            unbound_60f_bytes += e->vram_bytes;
+        }
+    }
+    char msg[360]{};
+    std::snprintf(msg, sizeof(msg),
+                  "UmaTextureCache residency: cached=%zu (%llu B) bound_slots=%zu "
+                  "unbound_all=%zu (%llu B) unbound_gpu_done=%zu (%llu B) unbound_60f=%zu (%llu B) retired_pending=%zu",
+                  entries_.size(),
+                  static_cast<unsigned long long>(total_vram_bytes_.load(std::memory_order_relaxed)),
+                  bound_images_.size(),
+                  unbound_cnt, static_cast<unsigned long long>(unbound_bytes),
+                  unbound_gpu_cnt, static_cast<unsigned long long>(unbound_gpu_bytes),
+                  unbound_60f_cnt, static_cast<unsigned long long>(unbound_60f_bytes),
+                  retired_textures_.size());
+    XSX_LOG_INFO("d3d12_xs.dll", msg);
+}
+
 void UmaTextureCache::TouchUnboundLocked(UmaTextureEntry& entry) {
     entry.last_unbound_frame = current_frame_;
+    entry.last_unbound_gen = unbound_gen_.load(std::memory_order_relaxed);
     if (entry.unbound_position)
         unbound_textures_.splice(unbound_textures_.end(), unbound_textures_, *entry.unbound_position);
     else
@@ -656,12 +786,16 @@ Microsoft::WRL::ComPtr<ID3D12Resource> UmaTextureCache::PlaceSmallTextureLocked(
     ID3D12Device* device, D3D12_RESOURCE_DESC desc, const Gfx10SurfaceLayout& layout, UINT64& allocation_size) noexcept {
     constexpr UINT64 slab_size = 4 * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     constexpr GUID backing_heap = {0x1b52b980, 0x8bb7, 0x448d, {0xb9, 0xc9, 0x12, 0x24, 0x21, 0xa2, 0xad, 0xef}};
+    if ((desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+         desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) ||
+        !desc.DepthOrArraySize || !desc.MipLevels || desc.MipLevels > D3D12_REQ_MIP_LEVELS)
+        return {};
     const auto& mip = layout.mips[0];
     const auto top_slice_bytes = UINT64(mip.elem_width) * mip.elem_height * layout.fmt_info.bytes_per_element;
     if (top_slice_bytes > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT / desc.DepthOrArraySize) return {};
     desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
     const auto info = device->GetResourceAllocationInfo(0, 1, &desc);
-    if (info.Alignment != desc.Alignment || !info.SizeInBytes ||
+    if (info.Alignment != desc.Alignment || !info.SizeInBytes || info.SizeInBytes == UINT64_MAX ||
         info.SizeInBytes >= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) return {};
     if (!small_heap_ || small_heap_offset_ + info.SizeInBytes > slab_size) {
         D3D12_HEAP_DESC heap_desc{};
@@ -723,22 +857,53 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     }
 
     const Gfx10FormatInfo fi = ClassifyGfx10Format(dimg.format);
+    const bool is_1d = (dimg.resource_dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D);
+    const bool is_2d = (dimg.resource_dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D);
     const bool is_3d = (dimg.resource_dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
-    if (!fi.valid) {
+    if (!fi.valid || (!is_1d && !is_2d && !is_3d) || dimg.width == 0u || dimg.height == 0u) {
         if (has_placed && placed_nat) {
             return use_placed();
         }
         return false;
     }
+    const std::uint32_t eff_height = is_1d ? 1u : dimg.height;
+    const std::uint32_t eff_depth_or_array = (std::max)(1u, dimg.depth_or_array);
+    const bool dims_legal =
+        (is_1d && dimg.width <= D3D12_REQ_TEXTURE1D_U_DIMENSION &&
+         eff_depth_or_array <= D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION && !fi.is_block_compressed) ||
+        (is_2d && dimg.width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+         eff_height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+         eff_depth_or_array <= D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION) ||
+        (is_3d && dimg.width <= D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION &&
+         eff_height <= D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION &&
+         eff_depth_or_array <= D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION);
+    const bool bc_legal = !fi.is_block_compressed || ((dimg.width & 3u) == 0u && (eff_height & 3u) == 0u);
+    const std::uint32_t max_dim = (std::max)({dimg.width, eff_height, is_3d ? eff_depth_or_array : 1u});
+    const std::uint32_t max_legal_mips = (std::min<std::uint32_t>)(D3D12_REQ_MIP_LEVELS, std::bit_width(max_dim));
+    if (!dims_legal || !bc_legal || max_legal_mips == 0u || dimg.base_level >= max_legal_mips) {
+        if (has_placed && placed_nat) {
+            return use_placed();
+        }
+        return false;
+    }
+    if (is_1d) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{fi.copy_footprint_format};
+        if (FAILED(native_dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) ||
+            (fs.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE1D) == 0) {
+            if (has_placed && placed_nat) return use_placed();
+            return false;
+        }
+    }
+    const std::uint32_t clamped_mips = std::clamp<std::uint32_t>(dimg.total_resource_mips, 1u, max_legal_mips);
 
     std::lock_guard<std::mutex> lock(mutex_);
 
     UmaTextureKey key{};
     key.image_base_va = dimg.image_base_va;
     key.width0 = dimg.width;
-    key.height0 = dimg.height;
-    key.depth_or_array = static_cast<std::uint16_t>((std::min<std::uint32_t>)(65535u, (std::max)(1u, dimg.depth_or_array)));
-    key.total_mips = static_cast<std::uint8_t>(std::clamp<std::uint32_t>(dimg.total_resource_mips, 1u, 16u));
+    key.height0 = eff_height;
+    key.depth_or_array = static_cast<std::uint16_t>(eff_depth_or_array);
+    key.total_mips = static_cast<std::uint8_t>(clamped_mips);
     key.dimension = static_cast<std::uint8_t>(dimg.resource_dimension);
     key.swizzle_mode = static_cast<std::uint8_t>(dimg.swizzle_mode & 0x1Fu);
     key.pipe_bank_xor = dimg.pipe_bank_xor;
@@ -766,7 +931,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     }
 
     Gfx10SurfaceLayout layout{};
-    if (!ComputeGfx10SurfaceLayout(dimg.width, dimg.height, dimg.depth_or_array, dimg.total_resource_mips,
+    if (!ComputeGfx10SurfaceLayout(dimg.width, eff_height, eff_depth_or_array, clamped_mips,
                                    is_3d, dimg.format, dimg.swizzle_mode, layout)) {
         if (!has_placed || !placed_nat) return false;
         return use_placed();
@@ -796,7 +961,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     rd.Dimension = dimg.resource_dimension;
     rd.Alignment = 0ULL;
     rd.Width = dimg.width;
-    rd.Height = (dimg.resource_dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) ? 1u : dimg.height;
+    rd.Height = eff_height;
     rd.DepthOrArraySize = key.depth_or_array;
     rd.MipLevels = static_cast<UINT16>(layout.total_mips);
     rd.Format = fi.typeless_format;

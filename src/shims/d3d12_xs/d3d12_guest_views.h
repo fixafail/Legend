@@ -56,6 +56,7 @@ public:
     void AddHeap(const void* owner, SIZE_T native, std::uint64_t guest, std::uint64_t guest_size,
                  UINT count, UINT stride, UINT guest_stride, bool shader_visible);
     void RemoveHeap(const void* owner);
+    void Shutdown() noexcept;
     Address Resolve(std::uint64_t handle) const;
     // Every returned source belongs to a CPU-only D3D12 heap. An identical view reuses its slot.
     GuestView Intern(ID3D12Device* device, ID3D12Resource* resource, ID3D12Resource* counter,

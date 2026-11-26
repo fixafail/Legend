@@ -16,11 +16,37 @@ ComputeAliasMode ControlledComputeAliasMode() noexcept {
 
 struct ComputeAliasBinding {
     UINT table{}, offset{}, slot{}, metadata{};
+    UINT expected_kind{};
+    bool expected_writable{};
+    bool is_buffer = true;
+    bool deferred_upload = false;
+    bool null_zero_descriptor = false;
+    UINT64 guest_slot_va{};
+    UINT64 deferred_guest_va{}, deferred_bytes{};
     ProducerUavSlots::Observation observation;
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     SIZE_T canonical{};
     bool SameAccess(const ComputeAliasBinding& other) const noexcept {
+        if (is_buffer != other.is_buffer || deferred_upload != other.deferred_upload ||
+            null_zero_descriptor != other.null_zero_descriptor)
+            return false;
+        if (!is_buffer)
+            return !observation.known && !other.observation.known &&
+                   observation.token == other.observation.token && canonical == other.canonical &&
+                   metadata == other.metadata;
+        if (null_zero_descriptor)
+            return observation.known && other.observation.known && !observation.view.resource &&
+                   !other.observation.view.resource && observation.view.writable == other.observation.view.writable &&
+                   guest_slot_va == other.guest_slot_va;
+        if (deferred_upload)
+            return observation.known && other.observation.known &&
+                   !observation.view.writable && !other.observation.view.writable &&
+                   (observation.view.flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0 &&
+                   (other.observation.view.flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0 &&
+                   deferred_guest_va == other.deferred_guest_va &&
+                   deferred_bytes == other.deferred_bytes &&
+                   (metadata & ~0x3fffffffu) == 0 && (other.metadata & ~0x3fffffffu) == 0;
         const auto& a = observation.view;
         const auto& b = other.observation.view;
         return observation.known == other.observation.known && observation.direct == other.observation.direct &&
@@ -83,19 +109,114 @@ struct ComputeAliasPlan {
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> shadow;
     Native metadata;
     bool incomplete{}, invalid{}, inferred_alias{};
+    bool has_dynamic_readonly_buffer_srv{}, has_dynamic_texture_handle{};
     static ComputeAliasBinding Observe(XboxDevice* device, XboxDescriptorHeap* heap, UINT table, UINT offset,
-                                       UINT slot) {
+                                       UINT slot, bool expect_buffer = true, bool expect_writable = false,
+                                       UINT expect_kind = 11, UINT64 guest_slot_va = 0) {
         ComputeAliasBinding result;
         result.table = table;
         result.offset = offset;
         result.slot = slot;
+        result.expected_kind = expect_kind;
+        result.expected_writable = expect_writable;
+        result.is_buffer = expect_buffer;
+        result.guest_slot_va = guest_slot_va;
         auto& offsets = heap->raw_offsets;
         result.observation = offsets.probe_slots->Read(slot, *device->producer_uavs);
         if (!offsets.ReadForCapture(slot, 1, &result.metadata))
             result.observation.known = false;
         auto& obs = result.observation;
-        if (!obs.known)
+        if (!expect_buffer) {
+            if (!obs.known && obs.token) {
+                bool writable{};
+                GuestViewStore::DescriptorSnapshot snapshot{};
+                result.canonical = device->guest_views->Source({obs.token, result.metadata, GuestView::view},
+                                                               &result.resource, &writable, &snapshot);
+                const bool is_buf_dim = writable ? (snapshot.uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER)
+                                                 : (snapshot.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER);
+                if (!result.canonical || writable != expect_writable || is_buf_dim)
+                    obs.known = true;
+            }
             return result;
+        }
+        const auto stride = device->native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const SIZE_T dest_ptr = heap->native->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(slot) * stride;
+        const auto deferred = device->guest_views->AddressSrvs(dest_ptr, dest_ptr + 1);
+        if (!deferred.empty() && deferred.front().first == dest_ptr) {
+            const GuestView dtok = deferred.front().second;
+            const UINT64 dbytes = dtok.SubmittedBytes();
+            UINT64 late_off = 0;
+            if (auto late = LateAddressBacking(dtok, late_off)) {
+                if (!obs.known) {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+                    view.Format = DXGI_FORMAT_R32_TYPELESS;
+                    view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    UINT disp = 0;
+                    if (MakeRawBufferRange(late->GetDesc().Width, late_off, dbytes,
+                                           view.Buffer.FirstElement, view.Buffer.NumElements, disp)) {
+                        obs.known = true;
+                        obs.direct = true;
+                        obs.srv = view;
+                        obs.view = ProducerUavRegistry::BufferSrv(late.Get(), view, disp);
+                        result.metadata = disp;
+                    }
+                }
+            } else if (dbytes && ReadableInputBytes(dtok.value, dbytes) == dbytes) {
+                if (!obs.known) {
+                    result.deferred_upload = true;
+                    result.deferred_guest_va = dtok.value;
+                    result.deferred_bytes = dbytes;
+                    obs.known = true;
+                    obs.view.flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    obs.view.stride = 4;
+                    obs.view.extent = dbytes;
+                    obs.view.writable = false;
+                    return result;
+                }
+                if (obs.direct && obs.view.resource && !obs.view.writable &&
+                    (result.metadata & ~0x3fffffffu) == 0 &&
+                    (result.metadata & 0x3fffffffu) < D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT) {
+                    D3D12_HEAP_PROPERTIES hp{};
+                    if (SUCCEEDED(obs.view.resource->GetHeapProperties(&hp, nullptr)) &&
+                        hp.Type == D3D12_HEAP_TYPE_UPLOAD && !UsesDefaultBufferStates(obs.view.resource, hp.Type)) {
+                        result.deferred_upload = true;
+                        result.deferred_guest_va = dtok.value;
+                        result.deferred_bytes = dbytes;
+                        result.resource = obs.view.resource;
+                        result.srv = obs.srv;
+                        return result;
+                    }
+                }
+            }
+        }
+        if (!obs.known) {
+            if (obs.token) {
+                bool writable{};
+                GuestViewStore::DescriptorSnapshot snapshot{};
+                const auto canonical = device->guest_views->Source(
+                    {obs.token, result.metadata, GuestView::view}, &result.resource, &writable, &snapshot);
+                if (canonical && !writable && snapshot.srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+                    result.is_buffer = false;
+                    result.canonical = canonical;
+                }
+            } else if (!obs.direct && guest_slot_va != 0) {
+                std::array<UINT, 8> raw_words{};
+                SIZE_T copied = 0;
+                if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(guest_slot_va),
+                                      raw_words.data(), sizeof(raw_words), &copied) &&
+                    copied == sizeof(raw_words) &&
+                    std::all_of(raw_words.begin(), raw_words.end(), [](UINT w) { return w == 0u; })) {
+                    result.null_zero_descriptor = true;
+                    obs.known = true;
+                    obs.view.writable = expect_writable;
+                    obs.view.flags = (expect_kind == 11u) ? D3D12_BUFFER_SRV_FLAG_RAW : 0u;
+                    obs.view.format = (expect_kind == 12u) ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_UINT;
+                }
+            }
+            return result;
+        }
         GuestViewStore::DescriptorSnapshot snapshot{};
         if (obs.token) {
             bool writable{};
@@ -106,15 +227,26 @@ struct ComputeAliasPlan {
                 obs.known = false;
             result.srv = snapshot.srv;
         } else if (obs.direct && obs.view.resource) {
-            std::shared_lock lock(g_va_mutex);
-            bool ambiguous{};
-            const auto hit = g_va_mappings.Find(obs.view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true,
-                                                nullptr, &ambiguous);
-            if (ambiguous || hit.offset || hit.resource != obs.view.resource || !hit.resource ||
-                hit.resource->GetGPUVirtualAddress() != obs.view.address)
+            bool resolved_va = false;
+            {
+                std::shared_lock lock(g_va_mutex);
+                bool ambiguous{};
+                const auto hit = g_va_mappings.Find(obs.view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true,
+                                                    nullptr, &ambiguous);
+                if (!ambiguous && !hit.offset && hit.resource == obs.view.resource && hit.resource &&
+                    hit.resource->GetGPUVirtualAddress() == obs.view.address) {
+                    result.resource = hit.resource;
+                    resolved_va = true;
+                }
+            }
+            if (!resolved_va && !obs.view.writable && device->input_pool) {
+                if (auto staged = device->input_pool->FindLiveResource(obs.view.resource, obs.view.address)) {
+                    result.resource = std::move(staged);
+                    resolved_va = true;
+                }
+            }
+            if (!resolved_va)
                 obs.known = false;
-            else
-                result.resource = hit.resource;
             result.srv = obs.srv;
         }
         return result;
@@ -123,6 +255,11 @@ struct ComputeAliasPlan {
     // remains conservative if the shader's byte-index calculation is not independently known.
     void Classify() {
         for (const auto& b : bindings) {
+            if (!b.is_buffer) {
+                if (b.observation.known)
+                    invalid = true;
+                continue;
+            }
             if (!b.observation.known) {
                 incomplete = true;
                 continue;
@@ -135,10 +272,20 @@ struct ComputeAliasPlan {
                 incomplete = true;
         }
         for (const auto& a : bindings) {
-            if (!a.observation.view.resource || !a.observation.view.writable)
+            if (!a.is_buffer || !a.observation.view.resource || !a.observation.view.writable)
                 continue;
+            if (has_dynamic_readonly_buffer_srv) {
+                inferred_alias = true;
+                if (!a.resource) {
+                    invalid = true;
+                } else if (std::none_of(groups.begin(), groups.end(),
+                                        [&](const auto& g) { return g.data == a.resource; })) {
+                    groups.push_back({a.resource});
+                }
+            }
             for (const auto& b : bindings) {
-                if (b.observation.view.writable || a.observation.view.resource != b.observation.view.resource)
+                if (!b.is_buffer || b.observation.view.writable ||
+                    a.observation.view.resource != b.observation.view.resource)
                     continue;
                 inferred_alias = true;
                 if (!a.resource || !b.resource) {
@@ -152,7 +299,14 @@ struct ComputeAliasPlan {
         }
         for (auto& input : inputs) {
             if (!input.source) continue;
+            if (has_dynamic_readonly_buffer_srv) {
+                input.shared = inferred_alias = true;
+                if (!input.Valid()) invalid = true;
+                if (std::none_of(groups.begin(), groups.end(), [&](const Group& g) { return g.data == input.source; }))
+                    groups.push_back({input.source});
+            }
             for (const auto& b : bindings) {
+                if (!b.is_buffer) continue;
                 const auto& view = b.observation.view;
                 if (view.resource != input.source.Get()) continue;
                 input.shared = inferred_alias = true;
@@ -164,20 +318,22 @@ struct ComputeAliasPlan {
         }
         for (auto& g : groups) {
             for (const auto& b : bindings) {
-                if (b.resource != g.data) continue;
+                if (!b.is_buffer || b.resource != g.data) continue;
                 g.reads |= !b.observation.view.writable;
                 g.writes |= b.observation.view.writable;
             }
             for (const auto& input : inputs) g.indirect |= input.source == g.data;
+            if (has_dynamic_readonly_buffer_srv && (g.writes || g.indirect))
+                g.reads = true;
         }
         for (const auto& g : groups)
             for (size_t i = 0; i < bindings.size(); ++i) {
                 const auto& a = bindings[i];
-                if (a.resource != g.data)
+                if (!a.is_buffer || a.resource != g.data)
                     continue;
                 for (size_t j = 0; j < i; ++j) {
                     const auto& b = bindings[j];
-                    if (b.resource != g.data)
+                    if (!b.is_buffer || b.resource != g.data)
                         continue;
                     const auto& av = a.observation.view;
                     const auto& bv = b.observation.view;
@@ -192,8 +348,11 @@ struct ComputeAliasPlan {
     bool Current(XboxDevice* device) const {
         ComputeAliasPlan current;
         current.inputs = inputs;
+        current.has_dynamic_readonly_buffer_srv = has_dynamic_readonly_buffer_srv;
+        current.has_dynamic_texture_handle = has_dynamic_texture_handle;
         for (const auto& b : bindings)
-            current.bindings.push_back(Observe(device, heap, b.table, b.offset, b.slot));
+            current.bindings.push_back(Observe(device, heap, b.table, b.offset, b.slot, b.is_buffer,
+                                               b.expected_writable, b.expected_kind, b.guest_slot_va));
         current.Classify();
         if (inputs[0].source && current.incomplete) return false;
         if (!inputs[0].source && !inferred_alias && !current.inferred_alias)
@@ -294,10 +453,17 @@ struct ComputeAliasPlan {
         scratch.resize(bindings.size());
         for (size_t i = 0; i < bindings.size(); ++i) {
             const auto& b = bindings[i];
-            const auto& view = b.observation.view;
             const UINT slot = (b.table ? private_width[0] : 0) + b.offset;
             const D3D12_CPU_DESCRIPTOR_HANDLE dest{shadow->GetCPUDescriptorHandleForHeapStart().ptr +
                                                    SIZE_T(slot) * increment};
+            if (!b.is_buffer) {
+                if (!b.canonical)
+                    return false;
+                device->CopyDescriptorsSimple(1, dest, {b.canonical}, hd.Type);
+                words[slot] = 0;
+                continue;
+            }
+            const auto& view = b.observation.view;
             words[slot] = b.metadata;
             if (b.resource && !view.writable && IsMixed(b.resource.Get())) {
                 auto srv = b.srv;
@@ -368,11 +534,12 @@ struct ComputeAliasPlan {
         auto gpu = shadow->GetGPUDescriptorHandleForHeapStart().ptr;
         for (UINT i = 0; i < cs.tables.size(); ++i)
             if (cs.tables[i].sequence) {
-                if (i < limits.size() && limits[i]) {
+                if (sampler_tables & (UINT64{1} << i))
+                    list->SetComputeRootDescriptorTable(i, {cs.tables[i].value});
+                else if (i < limits.size() && (limits[i] || private_width[i])) {
                     const auto compact = (i ? private_width[0] : 0);
                     list->SetComputeRootDescriptorTable(i, {gpu + UINT64(compact) * descriptor_increment});
-                } else if (sampler_tables & (UINT64{1} << i))
-                    list->SetComputeRootDescriptorTable(i, {cs.tables[i].value});
+                }
             }
         for (UINT i = 0; i < limits.size(); ++i)
             if (limits[i])

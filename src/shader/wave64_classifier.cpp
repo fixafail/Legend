@@ -80,6 +80,7 @@ Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& conta
     bool uses_w64_cross_half = false;
     bool has_explicit_sbarrier = false;
     bool has_lds_write = false;
+    bool has_lds_read = false;
     bool has_lds_read_after_unbarriered_write = false;
     const auto tx = out.orig_threads[0], ty = out.orig_threads[1], tz = out.orig_threads[2];
     bool independent = stage == ShaderStage::Compute && tx <= 1024 && ty <= 1024 && tz <= 64 &&
@@ -109,14 +110,20 @@ Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& conta
                     uses_subwarp_ops = true;
                 } else if (ins.mnemonic.find("write") != std::string::npos ||
                            ins.mnemonic.find("add") != std::string::npos ||
+                           ins.mnemonic.find("sub") != std::string::npos ||
                            ins.mnemonic.find("min") != std::string::npos ||
                            ins.mnemonic.find("max") != std::string::npos ||
                            ins.mnemonic.find("xchg") != std::string::npos ||
+                           ins.mnemonic.find("cmpst") != std::string::npos ||
+                           ins.mnemonic.find("or_") != std::string::npos ||
+                           ins.mnemonic.find("and_") != std::string::npos ||
+                           ins.mnemonic.find("xor_") != std::string::npos ||
                            ins.mnemonic.find("inc") != std::string::npos ||
                            ins.mnemonic.find("dec") != std::string::npos) {
                     has_lds_write = true;
                     dirty_lds_in_block = true;
                 } else if (ins.mnemonic.find("read") != std::string::npos) {
+                    has_lds_read = true;
                     if (dirty_lds_in_block) {
                         has_lds_read_after_unbarriered_write = true;
                     }
@@ -168,6 +175,13 @@ Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& conta
                 }
             }
         }
+    }
+
+    if (!out.container_is_native_wave32 && stage == ShaderStage::Compute &&
+        !has_explicit_sbarrier && (tx * ty * tz) > 32u && has_lds_write && has_lds_read) {
+        // Out-of-line ISA blocks (e.g. thread-0 setup placed at higher PC than the reconvergence
+        // ds_read block) still rely on Wave64 lockstep across Warp 0 and Warp 1 on Wave32 GPUs.
+        has_lds_read_after_unbarriered_write = true;
     }
 
     if (!out.container_is_native_wave32 && stage == ShaderStage::Compute &&

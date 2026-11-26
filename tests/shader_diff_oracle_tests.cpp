@@ -2,6 +2,7 @@
 
 #include "shader/dxbc_container.h"
 #include "shader/dxc_compiler.h"
+#include "shader/hlsl_emitter.h"
 #include "shader/native_compute_optimizer.h"
 #include "shader/rdna2_decoder.h"
 #include "shader/rdna2_interpreter.h"
@@ -903,6 +904,263 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
             ok &= h.RunBatchAndCompare(name.c_str(), shape[0], false, kernel, one_seed, 4, 0,
                                        GpuDiffHarness::NativeCompute::Default, dispatch);
         }
+    }
+
+    // =========================================================================
+    // Kernel 6: Multi-Wave64 Klasse-C (numthreads=128, 2 virtuelle Wave64s) mit
+    //           divergenter Anzahl an W64_Ballot / W64_ReadLaneUniform pro Wave
+    //           vor s_barrier (CS_DefragHeap_ComputeRelocations-Regressionsmuster)
+    // =========================================================================
+    {
+        std::vector<std::vector<std::uint32_t>> k6_in(16u, std::vector<std::uint32_t>(128u, 0u));
+        for (std::size_t s = 0u; s < k6_in.size(); ++s) {
+            for (std::size_t i = 0u; i < 128u; ++i) k6_in[s][i] = rng();
+        }
+        // dw 0..1:   v1 = srv[v0]
+        // dw 2..3:   v2 = v0 << 2 (Byteadresse in LDS)
+        // dw 4:      v_cmp_gt_u32 vcc, 64, v0 (Wave 0: vcc=~0, Wave 1: vcc=0)
+        // dw 5:      s_and_saveexec_b64 s[4:5], vcc
+        // dw 6:      s_cbranch_execz +13 (-> dw 20 else_wave1)
+        // dw 7:      s_movk_i32 s6, 5 (Wave 0 durchlaeuft 5 Iterationen mit W64_Ballot + W64_ReadLaneUniform!)
+        // dw 8:      loop_w0: v_and_b32 v3, 1, v1
+        // dw 9:      v_cmp_eq_u32 vcc, 1, v3                (W64_Ballot #1)
+        // dw 10:     s_bcnt1_i32_b64 s7, vcc
+        // dw 11..12: v_readlane_b32 s8, v1, 63              (W64_ReadLaneUniform aus oberem Halb-Warp!)
+        // dw 13:     v_readfirstlane_b32 s9, v1             (W64_ReadLaneUniform)
+        // dw 14..15: v_add3_u32 v1, v1, s7, s8
+        // dw 16:     v_xor_b32 v1, s9, v1
+        // dw 17:     s_addk_i32 s6, -1
+        // dw 18:     s_cmpk_gt_i32 s6, 0
+        // dw 19:     s_cbranch_scc1 -12 (-> dw 8)
+        // dw 20:     else_wave1: s_andn2_wrexec_b64 s[4:5], s[4:5]
+        // dw 21:     s_cbranch_execz +8 (-> dw 30 merge_bar)
+        // dw 22:     s_movk_i32 s6, 2 (Wave 1 durchlaeuft nur 2 Iterationen mit anderer Barrierenanzahl!)
+        // dw 23:     loop_w1: v_cmp_gt_u32 vcc, v0, 96      (W64_Ballot)
+        // dw 24:     s_bcnt1_i32_b64 s7, vcc
+        // dw 25..26: v_readlane_b32 s8, v1, 32              (W64_ReadLaneUniform)
+        // dw 27:     v_add_nc_u32 v1, s7, v1
+        // dw 28:     v_add_nc_u32 v1, s8, v1
+        // dw 29:     s_addk_i32 s6, -1; s_cmpk_gt_i32 s6, 0; s_cbranch_scc1
+        const std::vector<std::uint32_t> k6 = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // 0..1:   v1 = srv[v0]
+            EncVop2(26u, 2u, 0u, 130u),                                             // 2:      v2 = v0 << 2
+            EncVopc(0xC4u, 0u, 128u + 64u),                                         // 3:      v_cmp_gt_u32 vcc, 64, v0
+            EncSop1(36u, 4u, 106u),                                                 // 4:      s_and_saveexec_b64 s[4:5], vcc
+            EncSopp(8u, 16),                                                        // 5:      s_cbranch_execz -> dw 22
+            EncSopk(0u, 6u, 5),                                                     // 6:      s6 = 5
+            EncVop2(27u, 3u, 1u, 129u),                                             // 7:      loop_w0: v3 = v1 & 1
+            EncVopc(0xC2u, 3u, 129u),                                               // 8:      v_cmp_eq_u32 vcc, 1, v3
+            EncSop1(16u, 7u, 106u),                                                 // 9:      s_bcnt1_i32_b64 s7, vcc
+            EncVop3A0(864u, 8u), EncVop3A1(256u + 1u, 128u + 63u, 128u),            // 10..11: v_readlane_b32 s8, v1, 63
+            EncVop1(2u, 9u, 256u + 1u),                                             // 12:     v_readfirstlane_b32 s9, v1
+            EncVop3A0(877u, 1u), EncVop3A1(256u + 1u, 7u, 8u),                      // 13..14: v_add3_u32 v1, v1, s7, s8
+            EncVop2(29u, 1u, 1u, 9u),                                               // 15:     v1 ^= s9
+            EncSopk(15u, 6u, -1),                                                   // 16:     s6 -= 1
+            EncSopk(5u, 6u, 0),                                                     // 17:     s_cmpk_gt_i32 s6, 0
+            EncSopp(5u, -12),                                                       // 18:     s_cbranch_scc1 -> dw 7
+            EncDs0(13u, 0u), EncDs1(2u, 1u, 0u),                                    // 19..20: ds_write_b32 [v2], v1 (Wave 0 schreibt LDS[0..63])
+            EncSopp(0u, 0),                                                         // 21:     s_nop
+            EncSop1(58u, 4u, 4u),                                                   // 22:     else_w1: s_andn2_wrexec_b64 s[4:5], s[4:5]
+            EncSopp(8u, 10),                                                        // 23:     s_cbranch_execz -> dw 34
+            EncSopk(0u, 6u, 2),                                                     // 24:     s6 = 2
+            EncVopc(0xC4u, 0u, 255u), 96u,                                          // 25..26: loop_w1: v_cmp_gt_u32 vcc, 96, v0
+            EncSop1(16u, 7u, 106u),                                                 // 27:     s_bcnt1_i32_b64 s7, vcc
+            EncVop3A0(864u, 8u), EncVop3A1(256u + 1u, 128u + 32u, 128u),            // 28..29: v_readlane_b32 s8, v1, 32
+            EncVop3A0(877u, 1u), EncVop3A1(256u + 1u, 7u, 8u),                      // 30..31: v_add3_u32 v1, v1, s7, s8
+            EncSopk(15u, 6u, -1),                                                   // 32:     s6 -= 1
+            EncSopk(5u, 6u, 0),                                                     // 33:     s_cmpk_gt_i32 s6, 0 -> wait: jump is next!
+            EncSopp(5u, -10),                                                       // 34:     s_cbranch_scc1 -> dw 25 (34+1-10 = 25!)
+            EncSop1(4u, 126u, 193u),                                                // 35:     merge: s_mov_b64 exec, -1
+            EncSopp(10u, 0),                                                        // 36:     s_barrier!
+            EncVop2(27u, 4u, 0u, 128u + 63u),                                       // 37:     v4 = v0 & 63
+            EncVop2(26u, 4u, 4u, 130u),                                             // 38:     v4 = (v0 & 63) << 2
+            EncDs0(54u, 0u), EncDs1(4u, 0u, 5u),                                    // 39..40: ds_read_b32 v5, [v4] (Wave 1 liest Wave 0s LDS!)
+            EncVop2(37u, 1u, 5u, 256u + 1u),                                        // 41:     v1 += v5
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // 42..43: store v1 -> uav[v0]
+            EncSopp(1u, 0)                                                          // 44:     s_endpgm
+        };
+        // Fix branch offset at dw 23: target is merge at dw 35 -> offset = 35 - (23 + 1) = 11!
+        auto k6_fixed = k6;
+        k6_fixed[23] = EncSopp(8u, 11);
+        ok &= h.RunBatchAndCompare("K6_MultiWave64DivergentClassCBallotAndSBarrier", 128u, false, k6_fixed, k6_in, 1u, 0.0f);
+    }
+
+    // =========================================================================
+    // Kernel 7: Out-of-line LDS-Write bei hoeherem PC ohne s_barrier bei nt=64
+    //           (CS_RelocateVfxStartIndexLocation / CS_DefragHeap_RelocateAllocations)
+    // =========================================================================
+    {
+        // dw 0..1:   v1 = srv[v0]
+        // dw 2:      v_cmp_eq_u32 vcc, 0, v0 (nur Thread 0)
+        // dw 3:      s_and_saveexec_b64 s[4:5], vcc
+        // dw 4:      s_cbranch_execnz +6 (-> dw 11 out_of_line_writer bei hoeherem PC!)
+        // dw 5:      reconverge (PC=5 < PC=11!): s_mov_b64 exec, s[4:5] ... nein: s_or_b64 exec, exec, s[4:5] -> s_mov_b64 exec, -1
+        // dw 6:      v3 = 0
+        // dw 7..8:   ds_read_b32 v4, [v3] (Warp 1 MUSS auf Thread 0s ds_write bei PC=12..13 warten!)
+        // dw 9:      v4 = v4 + v1
+        // dw 10..11: store v4 -> uav[v0]; s_endpgm
+        // dw 12..15: out_of_line_writer: v3 = 0; v5 = v1 ^ 0xA5A55A5A; ds_write_b32 [v3], v5; s_branch -> reconverge!
+        const std::vector<std::uint32_t> k7 = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // 0..1:   v1 = srv[v0]
+            EncVopc(0xC2u, 0u, 128u),                                               // 2:      v_cmp_eq_u32 vcc, 0, v0
+            EncSop1(36u, 4u, 106u),                                                 // 3:      s_and_saveexec_b64 s[4:5], vcc
+            EncSopp(9u, 8),                                                         // 4:      s_cbranch_execnz -> dw 13 (4+1+8=13)
+            EncSop1(4u, 126u, 193u),                                                // 5:      reconverge: s_mov_b64 exec, -1
+            EncVop1(1u, 3u, 128u),                                                  // 6:      v3 = 0
+            EncDs0(54u, 0u), EncDs1(3u, 0u, 4u),                                    // 7..8:   ds_read_b32 v4, [v3]
+            EncVop2(37u, 4u, 1u, 256u + 4u),                                        // 9:      v4 = v4 + v1
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 4u, 0u),                 // 10..11: store v4 -> uav[v0]
+            EncSopp(1u, 0),                                                         // 12:     s_endpgm
+            EncVop1(1u, 3u, 128u),                                                  // 13:     writer: v3 = 0
+            EncVop2(29u, 5u, 1u, 255u), 0xA5A55A5Au,                                // 14..15: v5 = v1 ^ 0xA5A55A5A
+            EncDs0(13u, 0u), EncDs1(3u, 5u, 0u),                                    // 16..17: ds_write_b32 [v3], v5
+            EncSopp(2u, -14),                                                       // 18:     s_branch -> dw 5 (18+1-14=5)
+            EncSopp(1u, 0)                                                          // 19:     s_endpgm
+        };
+        // Prueft gezielt im Rumpf von CSMain (ohne Hilfsfunktionen), dass:
+        // 1) der divergente ds_write_b32 (g_lds[...] = v5;) vor dem Lesen emittiert wird,
+        // 2) alle Pfade danach rekonvergieren (entweder auf Tiefe 1 von CSMain oder in
+        //    einem gemeinsamen if (_tgt == R)-Block, auf den der Schreibpfad _tgt = R setzt),
+        // 3) unmittelbar auf diesem rekonvergierten Blockpfad (nicht in einem inneren
+        //    bedingten Zweig) GroupMemoryBarrierWithGroupSync(); VOR v4 = g_lds[...] steht.
+        const auto has_reconverged_barrier_before_k7_read = [](const std::string& src) -> bool {
+            const std::size_t sig = src.find("void CSMain(");
+            if (sig == std::string::npos) return false;
+            const std::size_t open_brace = src.find('{', sig);
+            if (open_brace == std::string::npos) return false;
+
+            int depth = 0;
+            int active_tgt_block_depth = -1;
+            int active_tgt_id = -1;
+            int writer_tgt_id = -1;
+            int writer_next_tgt_id = -1;
+            bool saw_divergent_write = false;
+            bool in_reconverged_scope = false;
+            bool barrier_ready_in_scope = false;
+            bool verified_dependent_read = false;
+
+            auto parse_int_after = [](std::string_view sv, std::string_view prefix) -> int {
+                const std::size_t p = sv.find(prefix);
+                if (p == std::string_view::npos) return -1;
+                std::size_t i = p + prefix.size();
+                while (i < sv.size() && sv[i] == ' ') ++i;
+                int val = 0;
+                bool any = false;
+                while (i < sv.size() && sv[i] >= '0' && sv[i] <= '9') {
+                    val = val * 10 + (sv[i] - '0');
+                    any = true;
+                    ++i;
+                }
+                return any ? val : -1;
+            };
+
+            std::size_t pos = open_brace;
+            while (pos < src.size()) {
+                const std::size_t eol = src.find('\n', pos);
+                const std::string_view line = (eol == std::string::npos)
+                    ? std::string_view(src).substr(pos)
+                    : std::string_view(src).substr(pos, eol - pos);
+
+                const int depth_before = depth;
+                if (depth_before == 1) {
+                    const int tid = parse_int_after(line, "if (_tgt == ");
+                    if (tid >= 0) {
+                        active_tgt_block_depth = 2;
+                        active_tgt_id = tid;
+                        in_reconverged_scope = (saw_divergent_write && writer_next_tgt_id == tid);
+                        barrier_ready_in_scope = false;
+                    }
+                }
+
+                const bool at_reconverged_block_level =
+                    (depth_before == 1 && saw_divergent_write && writer_tgt_id < 0) ||
+                    (active_tgt_block_depth == 2 && depth_before == 2 && in_reconverged_scope);
+
+                if (at_reconverged_block_level &&
+                    line.find("GroupMemoryBarrierWithGroupSync();") != std::string_view::npos) {
+                    barrier_ready_in_scope = true;
+                }
+
+                if (line.find("v4 = g_lds[") != std::string_view::npos) {
+                    if (!saw_divergent_write || !at_reconverged_block_level || !barrier_ready_in_scope) {
+                        return false;
+                    }
+                    verified_dependent_read = true;
+                }
+
+                for (char ch : line) {
+                    if (ch == '{') ++depth;
+                    else if (ch == '}') --depth;
+                }
+
+                if (line.find("] = v5;") != std::string_view::npos &&
+                    line.find("g_lds[") != std::string_view::npos) {
+                    if (std::max(depth_before, depth) >= 2) {
+                        saw_divergent_write = true;
+                        writer_tgt_id = active_tgt_id;
+                        barrier_ready_in_scope = false;
+                    }
+                }
+
+                if (saw_divergent_write && active_tgt_block_depth == 2 &&
+                    active_tgt_id == writer_tgt_id) {
+                    const int set_tid = parse_int_after(line, "_tgt = ");
+                    if (set_tid >= 0) writer_next_tgt_id = set_tid;
+                }
+
+                if (active_tgt_block_depth == 2 && depth < 2) {
+                    active_tgt_block_depth = -1;
+                    active_tgt_id = -1;
+                    in_reconverged_scope = false;
+                    barrier_ready_in_scope = false;
+                }
+
+                if (depth <= 0) break;
+                if (eol == std::string::npos) break;
+                pos = eol + 1u;
+            }
+            return verified_dependent_read;
+        };
+
+        const auto k7_dxbc = BuildComputeFspxContainer(64u, false, k7);
+        ParsedShaderContainer k7_parsed{};
+        ParseShaderContainer(k7_dxbc.data(), k7_dxbc.size(), ShaderStage::Compute, k7_parsed);
+        const auto k7_insts = DecodeRdna2Program(k7_parsed.rdna2_words, false);
+        const auto k7_ssa = BuildSsaProgram(ShaderStage::Compute, k7_insts);
+        const auto k7_w64 = ClassifyWave64Dependency(k7_parsed, k7_ssa);
+        const auto k7_hlsl = EmitHlslFromSsa(k7_parsed, k7_ssa, 6u);
+        if (!k7_w64.inject_lds_raw_barriers ||
+            !has_reconverged_barrier_before_k7_read(k7_hlsl.source)) {
+            std::fprintf(stderr, "[FAIL] K7 missing reconverged GroupMemoryBarrierWithGroupSync() before dependent ds_read_b32\n");
+            ok = false;
+        }
+
+        // Gegenprobe: Wird genau diese injizierte Barriere im CSMain-Rumpf abgeschaltet,
+        // waehrend vor CSMain weiterhin Hilfsfunktions-Barrieren (z. B. W64_Ballot) stehen,
+        // wuerde ein naives find() trotzdem matchen, die Pfadpruefung schlaegt aber fehl.
+        {
+            const std::size_t cs_pos = k7_hlsl.source.find("void CSMain(");
+            const std::string needle = "GroupMemoryBarrierWithGroupSync();";
+            const std::size_t bar_pos = (cs_pos != std::string::npos)
+                ? k7_hlsl.source.find(needle, cs_pos)
+                : std::string::npos;
+            if (bar_pos == std::string::npos) {
+                std::fprintf(stderr, "[FAIL] K7 did not emit any barrier inside CSMain\n");
+                ok = false;
+            } else {
+                std::string stripped = k7_hlsl.source;
+                stripped.erase(bar_pos, needle.size());
+                const std::string with_helper_barrier =
+                    "void DummyHelper() { GroupMemoryBarrierWithGroupSync(); }\n" + stripped;
+                if (has_reconverged_barrier_before_k7_read(stripped) ||
+                    with_helper_barrier.find(needle) == std::string::npos ||
+                    has_reconverged_barrier_before_k7_read(with_helper_barrier)) {
+                    std::fprintf(stderr, "[FAIL] K7 counter-proof failed to reject disabled CSMain barrier\n");
+                    ok = false;
+                }
+            }
+        }
+        ok &= h.RunBatchAndCompare("K7_OutOfLineUnbarrieredLdsLockstep64", 64u, false, k7, rand_inputs, 1u, 0.0f);
     }
     return ok;
 }

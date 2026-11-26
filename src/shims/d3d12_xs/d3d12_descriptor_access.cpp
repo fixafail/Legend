@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <string_view>
 
 namespace xsx::d3d {
@@ -30,14 +31,196 @@ bool Operand(Text& text, UINT& id) { return Take(text, "%") && Number(text, id);
 enum class ValueKind { TableCBuffer, TableRow, TableIndex };
 struct Value { ValueKind kind; UINT index{}, offset{}; };
 
+bool HasOnlySafeModuleGlobals(Text line) {
+    constexpr Text kGroupSharedPrefix = "addrspace(3)* @";
+    constexpr Text kNoopGlobal = "@dx.nothing.a";
+    for (std::size_t at = line.find('@'); at != Text::npos;) {
+        const bool is_lds = at + 1 >= kGroupSharedPrefix.size() &&
+                            line.substr(at + 1 - kGroupSharedPrefix.size(), kGroupSharedPrefix.size()) == kGroupSharedPrefix;
+        const bool is_noop = line.substr(at).starts_with(kNoopGlobal);
+        if (!is_lds && !is_noop) return false;
+        if (at + 1 < line.size() && line[at + 1] == '"') {
+            const auto end_quote = line.find('"', at + 2);
+            if (end_quote == Text::npos) return false;
+            at = line.find('@', end_quote + 1);
+        } else {
+            at = line.find('@', at + 1);
+        }
+    }
+    return true;
+}
+
+struct HeapIndexToken {
+    bool is_ssa = false;
+    UINT value = 0; // SSA %id if is_ssa, else immediate UINT
+};
+
+bool ParseHeapIndexToken(Text& line, HeapIndexToken& out) {
+    UINT v{};
+    if (Operand(line, v)) {
+        out = {true, v};
+        return true;
+    }
+    if (Number(line, v)) {
+        out = {false, v};
+        return true;
+    }
+    return false;
+}
+
+struct ResolvedHeapIndex {
+    std::vector<DescriptorAccess> static_slots;
+    bool has_zero_imm = false;
+    bool all_bounded = true;
+    bool has_unbounded = false;
+};
+
+bool ParsePhiArms(Text rhs, std::vector<HeapIndexToken>& arms) {
+    if (!Take(rhs, "phi i32 ")) return false;
+    while (!rhs.empty()) {
+        while (rhs.starts_with(" ")) rhs.remove_prefix(1);
+        if (!Take(rhs, "[")) return false;
+        while (rhs.starts_with(" ")) rhs.remove_prefix(1);
+        HeapIndexToken tok{};
+        if (rhs.starts_with("-")) {
+            // Negative immediates (e.g. -1) are unbounded non-zero constants.
+            const auto comma = rhs.find(',');
+            if (comma == Text::npos) return false;
+            tok = {false, UINT_MAX};
+            rhs.remove_prefix(comma);
+        } else if (!ParseHeapIndexToken(rhs, tok)) {
+            return false;
+        }
+        const auto close = rhs.find(']');
+        if (close == Text::npos) return false;
+        arms.push_back(tok);
+        rhs.remove_prefix(close + 1);
+        while (rhs.starts_with(" ")) rhs.remove_prefix(1);
+        if (rhs.empty()) break;
+        if (!Take(rhs, ",")) return false;
+    }
+    return !arms.empty();
+}
+
+ResolvedHeapIndex ResolveHeapIndex(const HeapIndexToken& root,
+                                   const std::map<UINT, Value>& known,
+                                   const std::map<UINT, Text>& defs,
+                                   bool allow_compute_dynamic) {
+    ResolvedHeapIndex res;
+    std::vector<HeapIndexToken> stack{root};
+    std::set<UINT> visited;
+    constexpr UINT kMaxBoundedDescriptorMask = 0x7ffffffu;
+
+    while (!stack.empty()) {
+        const auto tok = stack.back();
+        stack.pop_back();
+        if (!tok.is_ssa) {
+            if (tok.value == 0) {
+                res.has_zero_imm = true;
+            } else if (tok.value > kMaxBoundedDescriptorMask) {
+                res.all_bounded = false;
+                res.has_unbounded = true;
+            }
+            continue;
+        }
+        if (!visited.insert(tok.value).second) continue;
+
+        const auto kv = known.find(tok.value);
+        if (kv != known.end() && kv->second.kind == ValueKind::TableIndex) {
+            const DescriptorAccess acc{kv->second.index, kv->second.offset};
+            if (std::find(res.static_slots.begin(), res.static_slots.end(), acc) == res.static_slots.end())
+                res.static_slots.push_back(acc);
+            continue;
+        }
+        if (!allow_compute_dynamic) {
+            res.all_bounded = false;
+            res.has_unbounded = true;
+            continue;
+        }
+        const auto def_it = defs.find(tok.value);
+        if (def_it == defs.end()) {
+            res.all_bounded = false;
+            res.has_unbounded = true;
+            continue;
+        }
+        Text rhs = def_it->second;
+        if (Take(rhs, "add ")) {
+            Take(rhs, "nuw ");
+            Take(rhs, "nsw ");
+            UINT zero_imm{}, forwarded{};
+            if (Take(rhs, "i32 ") && Number(rhs, zero_imm) && zero_imm == 0 &&
+                Take(rhs, ", ") && Operand(rhs, forwarded) && rhs.empty()) {
+                stack.push_back({true, forwarded});
+                continue;
+            }
+            res.all_bounded = false;
+            res.has_unbounded = true;
+            continue;
+        }
+        if (Take(rhs, "and i32 ")) {
+            UINT s_op{}, mask{};
+            Text copy = rhs;
+            const bool lhs_op = Operand(rhs, s_op) && Take(rhs, ", ") && Number(rhs, mask) && rhs.empty();
+            const bool rhs_op = !lhs_op && Number(copy, mask) && Take(copy, ", ") && Operand(copy, s_op) && copy.empty();
+            if ((lhs_op || rhs_op) && mask > 0u && mask <= kMaxBoundedDescriptorMask) {
+                continue;
+            }
+            res.all_bounded = false;
+            res.has_unbounded = true;
+            continue;
+        }
+        if (Take(rhs, "lshr ")) {
+            Take(rhs, "exact ");
+            UINT s_op{}, shift{};
+            if (Take(rhs, "i32 ") && Operand(rhs, s_op) && Take(rhs, ", ") &&
+                Number(rhs, shift) && rhs.empty() && shift >= 5u && shift < 32u) {
+                continue;
+            }
+            res.all_bounded = false;
+            res.has_unbounded = true;
+            continue;
+        }
+        std::vector<HeapIndexToken> arms;
+        if (ParsePhiArms(def_it->second, arms)) {
+            stack.insert(stack.end(), arms.begin(), arms.end());
+            continue;
+        }
+        res.all_bounded = false;
+        res.has_unbounded = true;
+    }
+    return res;
+}
+
+bool IsControlFlowPhiIndex(const HeapIndexToken& tok, const std::map<UINT, Text>& defs) {
+    if (!tok.is_ssa) return false;
+    const auto it = defs.find(tok.value);
+    if (it == defs.end()) return false;
+    Text rhs = it->second;
+    if (rhs.starts_with("phi i32 ")) return true;
+    if (Take(rhs, "add ")) {
+        Take(rhs, "nuw ");
+        Take(rhs, "nsw ");
+        UINT zero_imm{}, src{};
+        if (Take(rhs, "i32 ") && Number(rhs, zero_imm) && zero_imm == 0 &&
+            Take(rhs, ", ") && Operand(rhs, src) && rhs.empty()) {
+            const auto src_it = defs.find(src);
+            return src_it != defs.end() && src_it->second.starts_with("phi i32 ");
+        }
+    }
+    return false;
+}
+
 // DXC's numbered SSA disassembly provides a cheap, conservative grammar for
 // the bridge's table-base + constant index. Unrecognized consumers, alternate
-// resource bindings, or dynamic resource indices leave the old path in force.
+// resource bindings, or unproven dynamic resource writes leave the guard active.
 FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
     std::vector<DescriptorAccess> reads;
-    std::map<UINT,Value> known;
-    std::map<UINT, DescriptorAccess> heap_handles;
-    std::map<UINT, bool> classified;
+    std::map<UINT, Value> known;
+    std::map<UINT, Text> defs;
+    std::vector<std::pair<UINT, HeapIndexToken>> heap_handles;
+    struct RawAnnotation { UINT src, properties, secondary; };
+    std::vector<RawAnnotation> annotations;
+
     bool in_function = false, saw_return = false;
     UINT functions = 0;
     while (!text.empty()) {
@@ -57,12 +240,18 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
         if (line == "ret void") saw_return = true;
         UINT out{}, src{}, imm{};
         const bool assigned = Operand(line, out) && Take(line, " = ");
-        if (line.find('@') != Text::npos && !line.starts_with("call ")) return {};
+        if (assigned) defs.emplace(out, line);
+        if (!assigned &&
+            (line.starts_with("call void @llvm.lifetime.start(") || line.starts_with("call void @llvm.lifetime.end(")) &&
+            line.find("%dx.types.Handle") == Text::npos) {
+            continue;
+        }
+        if (line.find('@') != Text::npos && !line.starts_with("call ") && !HasOnlySafeModuleGlobals(line)) return {};
         if (line.find("call ") != Text::npos && !line.starts_with("call ")) return {};
         if (line.starts_with("call ") && (line.find(" @dx.op.") == Text::npos || !line.ends_with(")"))) return {};
         if (line.find("@dx.op.createHandle") != Text::npos && !line.starts_with("call %dx.types.Handle @dx.op.")) return {};
         if (line.find("@dx.op.callShader") != Text::npos || line.find("@dx.op.traceRay") != Text::npos) return {};
-        if (compute && line.find("%dx.types.Handle") != Text::npos && !line.starts_with("call ")) return {};
+        if (line.find("%dx.types.Handle") != Text::npos && !line.starts_with("call ")) return {};
         if (Take(line, "call %dx.types.Handle @dx.op.")) {
             if (!assigned) return {};
             if (Take(line, "createHandleFromBinding(i32 217, %dx.types.ResBind { i32 999, i32 999, i32 31, i8 ")) {
@@ -75,41 +264,20 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
                     !Number(line, reg) || line != ", i1 false)" || first != last || first != reg) return {};
                 compute->constants.push_back({reg, space});
             } else if (Take(line, "annotateHandle(i32 216, %dx.types.Handle ") && Operand(line, src)) {
-                if (compute) {
-                    if (auto binding = heap_handles.find(src); binding != heap_handles.end()) {
-                        UINT properties{}, secondary{};
-                        if (!Take(line, ", %dx.types.ResourceProperties { i32 ") || !Number(line, properties) ||
-                            !Take(line, ", i32 ") || !Number(line, secondary) || line != " })") return {};
-                        // DXIL resource kinds 10/11/12 are typed/raw/structured buffers.
-                        // Bit 12 marks a writable view. Reject counters, ROV and coherent variants.
-                        const auto kind = properties & 0xffu;
-                        if (kind < 10 || kind > 12 || (properties & ~0x10ffu)) return {};
-                        const bool writable = (properties & 0x1000u) != 0;
-                        const auto [it, inserted] = classified.emplace(src, writable);
-                        if (!inserted && it->second != writable) return {};
-                        const auto [table, slot] = binding->second;
-                        const auto old = std::find_if(compute->slots.begin(), compute->slots.end(), [&](const auto& s) {
-                            return s.table == table && s.offset == slot;
-                        });
-                        if (old == compute->slots.end()) compute->slots.push_back({table, slot, kind, writable});
-                        else if (old->writable != writable || old->kind != kind) return {};
-                    }
-                }
+                UINT properties{}, secondary{};
+                if (!Take(line, ", %dx.types.ResourceProperties { i32 ") || !Number(line, properties) ||
+                    !Take(line, ", i32 ") || !Number(line, secondary) || line != " })") return {};
                 const auto found = known.find(src);
                 if (found != known.end() && found->second.kind == ValueKind::TableCBuffer)
                     known.emplace(out, found->second);
+                else if (compute)
+                    annotations.push_back({src, properties, secondary});
             } else if (Take(line, "createHandleFromHeap(i32 218, i32 ")) {
-                if (!Operand(line, src)) { if (!Number(line, imm)) return {}; src = UINT_MAX; }
+                HeapIndexToken tok{};
+                if (!ParseHeapIndexToken(line, tok)) return {};
                 if (line == ", i1 true, i1 true)" || line == ", i1 true, i1 false)") continue;
                 if (line != ", i1 false, i1 true)" && line != ", i1 false, i1 false)") return {};
-                const auto val = known.find(src);
-                if (val == known.end() || val->second.kind != ValueKind::TableIndex) return {};
-                const DescriptorAccess access{val->second.index, val->second.offset};
-                if (compute) heap_handles.emplace(out, access);
-                if (std::find(reads.begin(), reads.end(), access) == reads.end()) {
-                    if (reads.size() >= 64) return {};
-                    reads.push_back(access);
-                }
+                heap_handles.emplace_back(out, tok);
             } else return {};
         } else if (assigned && Take(line, "call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle ") &&
                    Operand(line, src) && Take(line, ", i32 ") && Number(line, imm) && line == ")") {
@@ -123,22 +291,111 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
                 known.emplace(out, Value{ValueKind::TableIndex, val->second.index * 4 + imm});
         } else if (assigned && Take(line, "add ")) {
             Take(line, "nuw "); Take(line, "nsw ");
-            if (!Take(line, "i32 ") || !Operand(line, src) || !Take(line, ", ") || !Number(line, imm) || !line.empty())
-                continue;
+            if (!Take(line, "i32 ")) continue;
+            Text alt = line;
+            const bool reg_first = Operand(line, src) && Take(line, ", ") && Number(line, imm) && line.empty();
+            const bool imm_first = !reg_first && Number(alt, imm) && Take(alt, ", ") && Operand(alt, src) && alt.empty();
+            if (!reg_first && !imm_first) continue;
             const auto val = known.find(src);
             if (val != known.end() && val->second.kind == ValueKind::TableIndex && imm <= UINT_MAX - val->second.offset)
                 known.emplace(out, Value{ValueKind::TableIndex, val->second.index, imm + val->second.offset});
         }
     }
-    if (compute && heap_handles.size() != classified.size()) return {};
     if (in_function || !saw_return || functions != 1) return {};
+
+    if (!compute) {
+        for (const auto& [hid, tok] : heap_handles) {
+            (void)hid;
+            const auto resolved = ResolveHeapIndex(tok, known, defs, false);
+            if (resolved.static_slots.size() != 1 || resolved.has_zero_imm ||
+                resolved.has_unbounded || !resolved.all_bounded)
+                return {};
+            const auto access = resolved.static_slots.front();
+            if (std::find(reads.begin(), reads.end(), access) == reads.end()) {
+                if (reads.size() >= 64) return {};
+                reads.push_back(access);
+            }
+        }
+        return reads;
+    }
+
+    std::map<UINT, std::pair<HeapIndexToken, ResolvedHeapIndex>> handle_map;
+    for (const auto& [hid, tok] : heap_handles) {
+        handle_map.emplace(hid, std::make_pair(tok, ResolveHeapIndex(tok, known, defs, true)));
+    }
+
+    std::map<UINT, std::pair<bool, bool>> classified_handles; // hid -> (is_buffer, writable)
+    auto upsert_slot = [&](UINT table, UINT offset, UINT kind, bool writable) -> bool {
+        const auto old = std::find_if(compute->slots.begin(), compute->slots.end(), [&](const auto& s) {
+            return s.table == table && s.offset == offset;
+        });
+        if (old == compute->slots.end()) {
+            if (compute->slots.size() >= 512) return false;
+            compute->slots.push_back({table, offset, kind, writable});
+            const DescriptorAccess access{table, offset};
+            if (std::find(reads.begin(), reads.end(), access) == reads.end())
+                reads.push_back(access);
+            return true;
+        }
+        if (kind >= 10 || old->kind >= 10) {
+            return old->kind == kind && old->writable == writable;
+        }
+        return true;
+    };
+
+    for (const auto& ann : annotations) {
+        const auto hm = handle_map.find(ann.src);
+        if (hm == handle_map.end()) continue;
+        const auto kind = ann.properties & 0xffu;
+        const bool writable = (ann.properties & 0x1000u) != 0;
+        const auto flags = ann.properties & ~0x10ffu;
+        if (flags != 0 || kind < 1 || kind > 12) return {};
+        const bool is_buffer = kind >= 10 && kind <= 12;
+
+        const auto [cit, inserted] = classified_handles.emplace(ann.src, std::make_pair(is_buffer, writable));
+        if (!inserted) {
+            if (cit->second.first != is_buffer) return {};
+            if (is_buffer && cit->second.second != writable) return {};
+        }
+
+        const auto& [tok, resolved] = hm->second;
+        const bool single_static = resolved.static_slots.size() == 1 && !resolved.has_zero_imm &&
+                                   !resolved.has_unbounded && resolved.all_bounded;
+        if (is_buffer) {
+            if (writable) {
+                if (resolved.static_slots.empty() || resolved.has_unbounded || !resolved.all_bounded)
+                    return {};
+                for (const auto& acc : resolved.static_slots) {
+                    if (!upsert_slot(acc.table, acc.slot, kind, true)) return {};
+                }
+            } else {
+                if (single_static) {
+                    const auto acc = resolved.static_slots.front();
+                    if (!upsert_slot(acc.table, acc.slot, kind, false)) return {};
+                } else if ((!resolved.has_unbounded && resolved.all_bounded) || IsControlFlowPhiIndex(tok, defs)) {
+                    compute->has_dynamic_readonly_buffer_srv = true;
+                } else {
+                    return {};
+                }
+            }
+        } else {
+            if (single_static) {
+                const auto acc = resolved.static_slots.front();
+                if (!upsert_slot(acc.table, acc.slot, kind, writable)) return {};
+            } else {
+                compute->has_dynamic_texture_handle = true;
+            }
+        }
+    }
+    if (classified_handles.size() != handle_map.size()) return {};
     return reads;
 }
 
 FiniteDescriptorAccess InspectDescriptorAccess(const D3D12_SHADER_BYTECODE& shader, ComputeBufferAccess* compute = nullptr) {
     if (!shader.BytecodeLength) return std::vector<DescriptorAccess>{};
     const auto* bytes = static_cast<const unsigned char*>(shader.pShaderBytecode);
-    if (!bytes || shader.BytecodeLength < 32 || shader.BytecodeLength > 65536 ||
+    const SIZE_T max_bytecode_bytes = compute ? (16u << 20) : 65536u;
+    if (!bytes || shader.BytecodeLength < 32 || shader.BytecodeLength > max_bytecode_bytes ||
         std::memcmp(bytes, "DXBC", 4) || std::all_of(bytes + 4, bytes + 20, [](auto b) { return b == 0; })) return {};
     static const HMODULE module = [] {
         HMODULE loaded{};

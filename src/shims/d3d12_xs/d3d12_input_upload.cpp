@@ -36,12 +36,31 @@ InputUploadPool::ReuseWindow::ReuseWindow(InputUploadPool& pool) noexcept : pool
 
 InputUploadPool::ReuseWindow::~ReuseWindow() {
     std::vector<Page> unused;
-    std::lock_guard lock(pool_.mutex_);
-    if (--pool_.active_transfers_ == 0) {
-        unused.swap(pool_.transfer_pages_);
-        pool_.transfer_bytes_ = 0;
+    {
+        std::lock_guard lock(pool_.mutex_);
+        if (--pool_.active_transfers_ == 0) {
+            unused.swap(pool_.transfer_pages_);
+            pool_.transfer_bytes_ = 0;
+        }
     }
     // The lock is released before the local vector destroys its native buffers.
+}
+
+void InputUploadPool::Page::ReleaseTracking() noexcept {
+    if (!owner || !resource) return;
+    auto* pool = std::exchange(owner, nullptr);
+    auto* raw = resource.Get();
+    std::lock_guard lock(pool->mutex_);
+    pool->live_pages_.erase(raw);
+}
+
+Microsoft::WRL::ComPtr<ID3D12Resource> InputUploadPool::FindLiveResource(
+    ID3D12Resource* candidate, D3D12_GPU_VIRTUAL_ADDRESS expected_va) noexcept {
+    if (!candidate || !expected_va) return {};
+    std::lock_guard lock(mutex_);
+    const auto it = live_pages_.find(candidate);
+    if (it == live_pages_.end() || it->second != expected_va) return {};
+    return candidate;
 }
 
 bool InputUploadPool::Take(std::vector<Page>& pages, std::uint64_t& bytes, std::uint64_t size, Page& out) noexcept {
@@ -97,13 +116,27 @@ bool InputUploadPool::Acquire(ID3D12Device* device, std::uint64_t bytes, Page& p
     void* mapped = nullptr;
     if (FAILED(page.resource->Map(0, &no_read, &mapped))) return false;
     page.mapped = static_cast<std::uint8_t*>(mapped);
+    {
+        std::lock_guard lock(mutex_);
+        try {
+            live_pages_[page.resource.Get()] = page.resource->GetGPUVirtualAddress();
+            page.owner = this;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
     return true;
 }
 
 void InputUploadPool::Recycle(std::vector<Page>& pages) noexcept {
+    std::vector<Page> retired;
+    retired.reserve(pages.size());
     std::lock_guard lock(mutex_);
     for (auto& page : pages) {
-        if (page.capacity > kIdleUploadBudget) continue;
+        if (page.capacity > kIdleUploadBudget) {
+            retired.push_back(std::move(page));
+            continue;
+        }
         if (page.capacity <= kIdleUploadBudget - free_bytes_) {
             if (Store(free_pages_, free_bytes_, page)) continue;
         } else if (!free_pages_.empty() && free_pages_.back().capacity > page.capacity) {
@@ -111,11 +144,15 @@ void InputUploadPool::Recycle(std::vector<Page>& pages) noexcept {
             Page evicted = std::move(free_pages_.back());
             free_bytes_ -= evicted.capacity;
             free_pages_.pop_back();
-            Store(free_pages_, free_bytes_, page); // Existing vector capacity suffices after the pop.
-            page = std::move(evicted);
+            if (Store(free_pages_, free_bytes_, page))
+                page = std::move(evicted);
+            else
+                retired.push_back(std::move(evicted));
         }
-        if (active_transfers_ && page.capacity <= kTransferBudget - transfer_bytes_)
+        if (page.resource && active_transfers_ && page.capacity <= kTransferBudget - transfer_bytes_)
             Store(transfer_pages_, transfer_bytes_, page);
+        if (page.resource)
+            retired.push_back(std::move(page));
     }
 }
 

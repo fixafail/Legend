@@ -465,6 +465,40 @@ int main() {
         ok &= AssertTrue(XMemFreePhysicalPages(1, tail_pfn) == TRUE, "Tail-slot FreePhysicalPages failed");
     }
 
-    std::printf("[PASS] xsx_xmem_test_target completed all PKT-02 + PKT-10 + PKT-11 + PKT-12 assertions\n");
+    // 13. Regression: XMemFree auf Placeholder-Apertur (XMemVirtualAlloc MEM_RESERVE & XMemMapPhysicalPages(nullptr))
+    // darf niemals _aligned_free([va - 8]) aufrufen (verhinderte 0xC0000005 bei ungemappter Vorgaengerseite
+    // bzw. 0xC0000374 STATUS_HEAP_CORRUPTION bei committeter Vorgaengerseite).
+    {
+        constexpr auto page = xsx::mem::kPageSize64K;
+        auto* probe_span = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 6 * page, MEM_RESERVE, PAGE_NOACCESS));
+        ok &= AssertTrue(probe_span && VirtualFree(probe_span, 0, MEM_RELEASE), "Probe span for XMemFree placeholder test");
+        // Fall A: committete Nachbarseite mit giftigem Fake-Heap-Zeiger unmittelbar vor der Placeholder-Apertur
+        auto* poison_prev = static_cast<std::uint8_t*>(
+            VirtualAlloc(probe_span, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        std::memset(poison_prev, 0xCC, page);
+        void* ap_with_poison = XMemVirtualAlloc(probe_span + page, 2 * page, MEM_RESERVE, 0, PAGE_NOACCESS);
+        std::uintptr_t p_cnt = 2, p_pfns[2]{};
+        ok &= AssertTrue(poison_prev && ap_with_poison == probe_span + page &&
+                         XMemAllocatePhysicalPages(0, &p_cnt, p_pfns) && p_cnt == 2,
+                         "XMemFree placeholder setup with poisoned preceding page");
+        ok &= AssertTrue(XMemMapPhysicalPages(ap_with_poison, 1, p_pfns) == ap_with_poison,
+                         "Map 1 page into placeholder before XMemFree");
+        XMemFree(ap_with_poison, 0);
+        xsx::mem::XMemMemoryBasicInformation q_ap{};
+        ok &= AssertTrue(XMemVirtualQuery(GetCurrentProcess(), ap_with_poison, &q_ap) && q_ap.mbi.State == MEM_FREE,
+                         "XMemFree unmapped and released XMemVirtualAlloc placeholder aperture cleanly");
+        VirtualFree(poison_prev, 0, MEM_RELEASE);
+
+        // Fall B: XMemMapPhysicalPages(nullptr, ...) mit ungemappter Vorgaengerseite -> XMemFree
+        void* auto_mapped = XMemMapPhysicalPages(nullptr, 2, p_pfns);
+        ok &= AssertTrue(auto_mapped != nullptr, "XMemMapPhysicalPages(nullptr) succeeded");
+        XMemFree(auto_mapped, 0);
+        xsx::mem::XMemMemoryBasicInformation q_auto{};
+        ok &= AssertTrue(XMemVirtualQuery(GetCurrentProcess(), auto_mapped, &q_auto) && q_auto.mbi.State == MEM_FREE,
+                         "XMemFree unmapped and released XMemMapPhysicalPages(nullptr) aperture cleanly");
+        ok &= AssertTrue(XMemFreePhysicalPages(2, p_pfns) == TRUE, "FreePhysicalPages after XMemFree aperture test");
+    }
+
+    std::printf("[PASS] xsx_xmem_test_target completed all PKT-02 + PKT-10 + PKT-11 + PKT-12 + XMemFree-Aperture assertions\n");
     return ok ? 0 : 1;
 }

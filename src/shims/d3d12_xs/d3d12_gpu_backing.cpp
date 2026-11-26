@@ -45,7 +45,7 @@ UINT64 GpuBackingProbeMinimum() noexcept {
     static const UINT64 minimum = []() -> UINT64 {
         char value[32]{};
         const auto n = GetEnvironmentVariableA("XSX_SHARED_BUFFER_MIN_BYTES", value, sizeof(value));
-        if (!n || n >= sizeof(value) || !IsDebuggerPresent()) return 0;
+        if (!n || n >= sizeof(value)) return 0;
         UINT64 bytes{};
         const auto parsed = std::from_chars(value, value + n, bytes);
         return parsed.ec == std::errc{} && parsed.ptr == value + n ? bytes : 0;

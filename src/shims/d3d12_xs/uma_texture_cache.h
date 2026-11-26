@@ -45,6 +45,10 @@ std::shared_ptr<LinearTextureSource> LookupLinearTextureInput(ID3D12Resource* re
 void RegisterPlacedTextureVa(const PlacedTextureRegistration& reg,
                              ResourceDataOrigin initial_origin) noexcept;
 void UnregisterPlacedTextureVa(const void* owner_tag) noexcept;
+void AttachPlacedTextureNative(const void* owner_tag,
+                               ID3D12Resource* native_res) noexcept;
+void ActivatePlacedTextureOwner(const void* owner_tag,
+                                ResourceDataOrigin origin) noexcept;
 void MarkTextureGpuAuthoritative(const void* owner_tag,
                                  ID3D12Resource* native_res = nullptr) noexcept;
 bool LookupPlacedTextureByVa(std::uint64_t image_base_va,
@@ -104,6 +108,14 @@ public:
     void CollectLinearDescriptors(TextureDescriptorUses& uses, LinearTextureUses& out);
     void OnPlacedHeapUnregistered(const void* heap_owner, std::uint64_t begin, std::uint64_t end) noexcept;
     bool ForgetDescriptor(std::uint64_t handle, ID3D12Device* write_null = nullptr) noexcept;
+    void InvalidateUmaRange(std::uint64_t base_va, std::uint64_t byte_size) noexcept;
+    void RebindPlacedGpuAuthoritative(ID3D12Device* native_dev,
+                                      std::uint64_t image_base_va,
+                                      ID3D12Resource* native_res) noexcept;
+    std::uint64_t NextUnboundGen() noexcept {
+        return unbound_gen_.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    void ReportGpuCompletedUnboundGen(std::uint64_t completed_gen, bool log_summary = false) noexcept;
 
     UmaTextureCacheStats GetStats() const noexcept;
 
@@ -159,6 +171,7 @@ private:
         std::uint64_t last_submission_check = 0;
         bool xmem_tracked = false;
         std::uint64_t last_unbound_frame = 0;
+        std::uint64_t last_unbound_gen = 0;
         std::optional<std::list<UmaTextureEntry*>::iterator> unbound_position;
         std::uint64_t vram_bytes = 0ULL;
         std::uint64_t removable_top_mip_bytes = 0;
@@ -198,6 +211,8 @@ private:
     std::uint64_t small_textures_ = 0, small_heaps_ = 0;
     std::uint64_t large_texture_bytes_ = 0, removable_top_mip_bytes_ = 0;
     std::uint64_t current_frame_ = 1ULL;
+    std::atomic<std::uint64_t> unbound_gen_{1ULL};
+    std::uint64_t gpu_completed_gen_ = 0ULL;
     std::atomic<std::uint64_t> total_vram_bytes_{0};
     std::uint64_t budget_bytes_ = 6ULL * 1024ULL * 1024ULL * 1024ULL; // 6 GiB Standardbudget
 

@@ -15,11 +15,9 @@ inline bool UsesDefaultBufferStates(ID3D12Resource* resource, D3D12_HEAP_TYPE ty
     return SUCCEEDED(resource->GetPrivateData(kBackingHeapKey, &size, nullptr)) && size == sizeof(IUnknown*);
 }
 
-#ifdef XSX_ENABLE_TRACE_OP
 UINT64 GpuBackingProbeMinimum() noexcept;
 HRESULT CreateGpuBackingBuffer(ID3D12Device* device, UINT64 guest, const D3D12_RESOURCE_DESC& desc,
                                ID3D12Resource** output) noexcept;
 bool GpuBackingsReadyToSubmit() noexcept;
-#endif
 
 } // namespace xsx::d3d

@@ -29,6 +29,16 @@ void GuestViewStore::RemoveHeap(const void* owner) {
     std::erase_if(heaps_, [&](const Heap& h) { return h.owner == owner; });
 }
 
+void GuestViewStore::Shutdown() noexcept {
+    std::lock_guard lock(mutex_);
+    submitted_constants_.clear();
+    resident_images_.clear();
+    by_resource_.clear();
+    slots_.clear();
+    free_.clear();
+    pages_.clear();
+}
+
 GuestViewStore::Address GuestViewStore::Resolve(std::uint64_t handle) const {
     std::lock_guard lock(mutex_);
     for (const auto& h : heaps_) {
@@ -130,8 +140,11 @@ void GuestViewStore::Forget(ID3D12Resource* resource) {
 GuestView GuestViewStore::InternImage(UINT64 address, const D3D12_RESOURCE_DESC& rd,
                                       const D3D12_SHADER_RESOURCE_VIEW_DESC& srv) {
     const UINT layout = static_cast<UINT>(rd.Layout);
-    if (layout > 31 && (layout & ~31u) != 0x100u) return {};
-    const UINT mode = layout & 31u;
+    const bool volume = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const bool small_console_texture = !volume && layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+        rd.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT && (static_cast<UINT>(rd.Flags) & ~0x7fu);
+    if (!small_console_texture && layout > 31 && (layout & ~31u) != 0x100u) return {};
+    const UINT mode = small_console_texture ? UINT(kGfx10Sw4KB_D) : (layout & 31u);
     if (!address || !rd.Width || rd.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || !rd.Height ||
         rd.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || !rd.DepthOrArraySize ||
         rd.DepthOrArraySize > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION || rd.SampleDesc.Count != 1 ||
@@ -205,7 +218,8 @@ GuestView GuestViewStore::InternImage(UINT64 address, const D3D12_RESOURCE_DESC&
     const auto [begin, end] = shapes_by_width_.equal_range(image.width);
     for (auto it = begin; it != end; ++it) {
         const auto& prior = image_shapes_[it->second];
-        if (prior.height == image.height && prior.depth_or_array == image.depth_or_array &&
+        if (prior.resource_dimension == image.resource_dimension &&
+            prior.height == image.height && prior.depth_or_array == image.depth_or_array &&
             prior.total_resource_mips == image.total_resource_mips && prior.swizzle_mode == mode &&
             std::memcmp(&prior.srv_desc, &srv, sizeof(srv)) == 0)
             return {address, it->second, GuestView::image};
@@ -220,8 +234,25 @@ bool GuestViewStore::DescribeImage(GuestView token, xsx::shader::DecodedGfx10Ima
     std::lock_guard lock(mutex_);
     if (token.kind != GuestView::image || token.size >= image_shapes_.size()) return false;
     image = image_shapes_[token.size];
-    image.gpu_va = image.raw_va = image.image_base_va = token.value;
-    return true;
+    const std::uint64_t va = token.value;
+    const std::uint32_t sw_mode = image.swizzle_mode & 0x1Fu;
+    const bool is_64k_sw = (sw_mode >= 8u && sw_mode <= 11u) || (sw_mode >= 16u && sw_mode <= 19u) ||
+                           (sw_mode >= 24u && sw_mode <= 27u);
+    const bool is_4k_sw = (sw_mode >= 4u && sw_mode <= 7u) || (sw_mode >= 20u && sw_mode <= 23u);
+    std::uint64_t clean_va = va;
+    std::uint8_t pb_xor = 0u;
+    if (is_64k_sw) {
+        clean_va = va & ~0xFFFFULL;
+        if (sw_mode >= 24u && sw_mode <= 27u) pb_xor = static_cast<std::uint8_t>((va >> 8) & 0xFFu);
+    } else if (is_4k_sw) {
+        clean_va = va & ~0xFFFULL;
+        if (sw_mode >= 20u && sw_mode <= 23u) pb_xor = static_cast<std::uint8_t>((va >> 8) & 0x0Fu);
+    }
+    image.raw_va = va;
+    image.gpu_va = clean_va;
+    image.image_base_va = clean_va;
+    image.pipe_bank_xor = pb_xor;
+    return clean_va >= 0x10000ULL;
 }
 
 void GuestViewStore::Remember(SIZE_T handle, GuestView token, ID3D12Resource* resident, bool cpu_constant) {

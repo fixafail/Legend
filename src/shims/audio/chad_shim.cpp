@@ -7,16 +7,18 @@
 
 extern "C" {
 
-// Exakte 4-Arg Signatur @ 0x1411D475D (test eax, eax; jne fail -> 0 == OK)
-HRESULT WINAPI XDspActivate(void* handle, void* ctx, std::uint32_t flags, void* out_ptr) {
-    (void)ctx;
-    (void)flags;
-    (void)out_ptr;
-    return xsx::audio::XDspEngineActivate(handle, true);
+// Exakte 4-Arg Signatur @ 0x1411D4720..0x1411D475D (Aufrufer @ 0x14003B97E & 0x1443B3966):
+//   rcx = engine_handle, rdx = config (28 B), r8 = status_out, r9 = stream_handle_out
+HRESULT WINAPI XDspActivate(void* handle,
+                            const void* ctx,
+                            xsx::audio::XDspStreamStatus** status_out,
+                            void** stream_handle_out) {
+    return xsx::audio::XDspEngineActivateStream(handle, ctx, status_out, stream_handle_out);
 }
 
+// Exakte 1-Arg Signatur @ 0x141165FD7: rcx = stream_handle
 HRESULT WINAPI XDspDeactivate(void* handle) {
-    return xsx::audio::XDspEngineActivate(handle, false);
+    return xsx::audio::XDspEngineDeactivateStream(handle);
 }
 
 // Exakte 6-Arg Signatur @ 0x145B5262E:
@@ -39,9 +41,10 @@ HRESULT WINAPI XDspDisconnect(void* handle) {
     return xsx::audio::XDspEngineDisconnect(handle);
 }
 
-// Exakte 2-Arg Signatur @ 0x144E5B20D: rcx=handle, rdx=cmd
-HRESULT WINAPI XDspSubmitCommand(void* handle, const void* cmd) {
-    return xsx::audio::XDspEngineSubmit(handle, cmd);
+// Exakte 3-Arg Signatur @ 0x144E5B200..0x144E5B20D (Aufrufer @ 0x144E5AF74 & 0x1443B3C49):
+//   rcx = stream_handle, rdx = const XDspCommand* (32 B), r8 = uint32_t* out_cmd_id
+HRESULT WINAPI XDspSubmitCommand(void* handle, const void* cmd, std::uint32_t* out_cmd_id) {
+    return xsx::audio::XDspEngineSubmit(handle, cmd, out_cmd_id);
 }
 
 } // extern "C"

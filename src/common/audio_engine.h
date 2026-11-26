@@ -26,6 +26,31 @@ struct XApuConnectConfig {
 };
 static_assert(sizeof(XApuPacket64) == 64u, "XApuPacket64 must be 64 bytes");
 
+// Scarlett chad.dll per-stream status block allocated by XDspActivate (*status_out in R8 @
+// 0x14003B969..7E & 0x1443B393A..66), valid until XDspDeactivate / XDspDisconnect, and polled
+// by the title's DSP worker (@ 0x144E5AD49..5D & 0x1443B3D39..67):
+//   +0x00: last submitted command ID
+//   +0x04: last completed command ID
+//   +0x08: active/in-flight flags (0 when idle)
+//   +0x0C: error code (0 == S_OK; non-zero triggers stream reset)
+struct alignas(16) XDspStreamStatus {
+    std::uint32_t submitted_cmd_id = 0u;
+    std::uint32_t completed_cmd_id = 0u;
+    std::uint32_t active_flags = 0u;
+    std::int32_t error_code = 0;
+    std::uint32_t reserved[12]{};
+};
+static_assert(sizeof(XDspStreamStatus) == 64u, "XDspStreamStatus must be 64 bytes");
+
+// 32-byte command packet passed to XDspSubmitCommand (@ 0x144E5AF50..74 & 0x1443B3C25..49).
+struct XDspCommand {
+    float params[2];
+    const void* input_buffer;
+    void* output_buffer;
+    std::uint64_t reserved;
+};
+static_assert(sizeof(XDspCommand) == 32u, "XDspCommand must be 32 bytes");
+
 struct XsxAudioTelemetry {
     std::uint64_t apu_alloc_count;
     std::uint64_t apu_free_count;
@@ -72,7 +97,14 @@ XSX_CORE_API HRESULT XApuEngineDequeue(void* handle, XApuPacket64* out_result) n
 XSX_CORE_API HRESULT XDspEngineConnect(std::uint32_t max_streams, void** handle_out) noexcept;
 XSX_CORE_API HRESULT XDspEngineDisconnect(void* handle) noexcept;
 XSX_CORE_API HRESULT XDspEngineActivate(void* handle, bool active) noexcept;
-XSX_CORE_API HRESULT XDspEngineSubmit(void* handle, const void* cmd) noexcept;
+XSX_CORE_API HRESULT XDspEngineActivateStream(void* engine_handle,
+                                              const void* config,
+                                              XDspStreamStatus** status_out,
+                                              void** stream_handle_out) noexcept;
+XSX_CORE_API HRESULT XDspEngineDeactivateStream(void* stream_or_engine_handle) noexcept;
+XSX_CORE_API HRESULT XDspEngineSubmit(void* stream_or_engine_handle,
+                                      const void* cmd,
+                                      std::uint32_t* out_cmd_id = nullptr) noexcept;
 
 XSX_CORE_API void AudioGetTelemetry(XsxAudioTelemetry* out) noexcept;
 

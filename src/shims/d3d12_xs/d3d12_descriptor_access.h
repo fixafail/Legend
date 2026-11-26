@@ -24,6 +24,8 @@ struct ComputeBufferAccess {
     struct Constant { UINT reg, space; };
     std::vector<Slot> slots;
     std::vector<Constant> constants;
+    bool has_dynamic_readonly_buffer_srv = false;
+    bool has_dynamic_texture_handle = false;
 };
 FiniteDescriptorAccess InspectComputeBufferAccess(const D3D12_SHADER_BYTECODE& shader, ComputeBufferAccess& result);
 

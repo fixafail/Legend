@@ -471,6 +471,7 @@ struct EmitCtx {
     std::uint32_t max_sm_minor = 6u;
     bool is_wave32 = false;
     bool is_class_c = false;
+    bool is_multi_vw64_sync = false;
     bool exec_is_const_all = false;
     bool inject_lds_raw_barriers = false;
     bool has_any_barrier = false;
@@ -510,6 +511,9 @@ std::string VgprName(std::uint32_t idx, std::uint32_t max_v) {
 }
 
 std::string EmitLaneActiveExpr(const EmitCtx& ctx) {
+    if (ctx.is_multi_vw64_sync) {
+        return "(_w64_act && W64_LaneActive(exec_lo, exec_hi, _w64.vlane))";
+    }
     if (ctx.is_class_c) {
         return "W64_LaneActive(exec_lo, exec_hi, _w64.vlane)";
     }
@@ -1830,12 +1834,22 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                                          ? ("Rdna2_FloatClass32(" + s0f_bits + ", " + s1u + ")")
                                          : FormatVopcCondition(ins.opcode, is_16, f0_cmp, f1_cmp, s0u, s1u);
             if (ctx.is_class_c) {
-                os << "{ uint _blo = 0u, _bhi = 0u; W64_Ballot(_w64, (" << cond
-                   << "), exec_lo, exec_hi, _blo, _bhi); ";
-                if (is_cmpx) {
-                    os << "exec_lo = _blo; exec_hi = _bhi; }\n";
+                if (ctx.is_multi_vw64_sync) {
+                    os << "{ uint _blo = 0u, _bhi = 0u; W64_Ballot(_w64, _w64_act ? (" << cond
+                       << ") : false, exec_lo, exec_hi, _blo, _bhi); if (_w64_act) { ";
+                    if (is_cmpx) {
+                        os << "exec_lo = _blo; exec_hi = _bhi; } }\n";
+                    } else {
+                        os << EmitPairAssignU32(ctx, ins, ins.dst, "_blo", "_bhi", dt) << " } }\n";
+                    }
                 } else {
-                    os << EmitPairAssignU32(ctx, ins, ins.dst, "_blo", "_bhi", dt) << " }\n";
+                    os << "{ uint _blo = 0u, _bhi = 0u; W64_Ballot(_w64, (" << cond
+                       << "), exec_lo, exec_hi, _blo, _bhi); ";
+                    if (is_cmpx) {
+                        os << "exec_lo = _blo; exec_hi = _bhi; }\n";
+                    } else {
+                        os << EmitPairAssignU32(ctx, ins, ins.dst, "_blo", "_bhi", dt) << " }\n";
+                    }
                 }
             } else {
                 const std::string lane_m = "(" + EmitLaneActiveExpr(ctx) + " && (" + cond + ")) ? 0xFFFFFFFFu : 0u";
@@ -1879,10 +1893,16 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 os << " }\n";
             } else if (m == "v_readfirstlane_b32") {
                 if (ctx.is_class_c) {
-                    os << "{ uint _fl = W64_Ff1_64(exec_lo, exec_hi); "
-                       << EmitScalarAssignU32(ctx, ins, ins.dst,
-                                              "W64_ReadLaneUniform(_w64, " + s0u + ", (_fl == 0xFFFFFFFFu) ? 0u : _fl)", dt)
-                       << " }\n";
+                    if (ctx.is_multi_vw64_sync) {
+                        os << "{ uint _fl = W64_Ff1_64(exec_lo, exec_hi); uint _rl = W64_ReadLaneUniform(_w64, _w64_act ? ("
+                           << s0u << ") : 0u, (_w64_act && _fl != 0xFFFFFFFFu) ? _fl : 0u); if (_w64_act) { "
+                           << EmitScalarAssignU32(ctx, ins, ins.dst, "_rl", dt) << " } }\n";
+                    } else {
+                        os << "{ uint _fl = W64_Ff1_64(exec_lo, exec_hi); "
+                           << EmitScalarAssignU32(ctx, ins, ins.dst,
+                                                  "W64_ReadLaneUniform(_w64, " + s0u + ", (_fl == 0xFFFFFFFFu) ? 0u : _fl)", dt)
+                           << " }\n";
+                    }
                 } else {
                     os << EmitScalarAssignU32(ctx, ins, ins.dst, "WaveReadLaneFirst(" + s0u + ")", dt) << "\n";
                 }
@@ -2087,7 +2107,10 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 os << "{ uint64_t _sum = uint64_t(" << s0u << ") + uint64_t(" << s1u << ") + uint64_t(" << cin << "); "
                    << "bool _co = ((_sum >> 32) != 0u); "
                    << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "uint(_sum)", dt, dpp_extra_cond) << " ";
-                if (ctx.is_class_c) {
+                if (ctx.is_multi_vw64_sync) {
+                    os << "uint _clo = 0u, _chi = 0u; W64_Ballot(_w64, _w64_act && _co, exec_lo, exec_hi, _clo, _chi); "
+                       << "if (_w64_act) { " << EmitPairAssignU32(ctx, ins, co_dst, "_clo", "_chi", dt) << " } }\n";
+                } else if (ctx.is_class_c) {
                     os << "uint _clo = 0u, _chi = 0u; W64_Ballot(_w64, _co, exec_lo, exec_hi, _clo, _chi); "
                        << EmitPairAssignU32(ctx, ins, co_dst, "_clo", "_chi", dt) << " }\n";
                 } else if (co_dst.reg_width == 2u && !ctx.is_wave32) {
@@ -2190,7 +2213,13 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     }
                 } else if (m == "v_readlane_b32") {
                     if (ctx.is_class_c) {
-                        os << EmitScalarAssignU32(ctx, ins, ins.dst, "W64_ReadLaneUniform(_w64, " + s0u + ", " + s1u + ")", dt) << "\n";
+                        if (ctx.is_multi_vw64_sync) {
+                            os << "{ uint _rl = W64_ReadLaneUniform(_w64, _w64_act ? (" << s0u << ") : 0u, _w64_act ? ("
+                               << s1u << ") : 0u); if (_w64_act) { "
+                               << EmitScalarAssignU32(ctx, ins, ins.dst, "_rl", dt) << " } }\n";
+                        } else {
+                            os << EmitScalarAssignU32(ctx, ins, ins.dst, "W64_ReadLaneUniform(_w64, " + s0u + ", " + s1u + ")", dt) << "\n";
+                        }
                     } else {
                         os << EmitScalarAssignU32(ctx, ins, ins.dst, "WaveReadLaneAt(" + s0u + ", (" + s1u + ") & 31u)", dt) << "\n";
                     }
@@ -2246,7 +2275,10 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 } else if (m == "v_add_co_u32") {
                     os << "{ uint64_t _sum = uint64_t(" << s0u << ") + uint64_t(" << s1u << "); bool _co = ((_sum >> 32) != 0u); "
                        << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "uint(_sum)", dt) << " ";
-                    if (ctx.is_class_c) {
+                    if (ctx.is_multi_vw64_sync) {
+                        os << "uint _clo = 0u, _chi = 0u; W64_Ballot(_w64, _w64_act && _co, exec_lo, exec_hi, _clo, _chi); "
+                           << "if (_w64_act) { " << EmitPairAssignU32(ctx, ins, ins.sdst, "_clo", "_chi", dt) << " } }\n";
+                    } else if (ctx.is_class_c) {
                         os << "uint _clo = 0u, _chi = 0u; W64_Ballot(_w64, _co, exec_lo, exec_hi, _clo, _chi); "
                            << EmitPairAssignU32(ctx, ins, ins.sdst, "_clo", "_chi", dt) << " }\n";
                     } else if (ins.sdst.reg_width == 2u && !ctx.is_wave32) {
@@ -3103,6 +3135,8 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     ctx.is_wave32 = w64.container_is_native_wave32;
     ctx.is_class_c = (res.stage == ShaderStage::Compute &&
                       w64.dep_class == Wave64DependencyClass::RequiresDualWarpBridge);
+    ctx.is_multi_vw64_sync = (ctx.is_class_c && w64.virtual_wave64_count > 1u &&
+                              !(w64.serial_independent_waves && max_sm_minor >= 6u));
     ctx.exec_is_const_all = (!ssa.modifies_exec && !ctx.is_class_c);
     ctx.inject_lds_raw_barriers = w64.inject_lds_raw_barriers;
     ctx.lds_dwords = (std::min<std::uint32_t>)(7680u, (std::max<std::uint32_t>)(1024u, w64.required_lds_dwords));
@@ -3574,6 +3608,9 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
        << (ctx.is_wave32 ? "0u" : "0xFFFFFFFFu") << ", m0 = 0u;\n";
     if (ctx.is_class_c) {
         os << "    W64Context _w64 = W64_Init(gidx, exec_lo, exec_hi);\n";
+        if (ctx.is_multi_vw64_sync) {
+            os << "    bool _w64_act = true, _w64_ret = false;\n";
+        }
     }
 
     // RootConstants & DescriptorTable-Basisindizes (tableBase) vorladen
@@ -3836,8 +3873,47 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
             ctx.exec_is_const_all = false;
         }
 
-        std::function<void(const std::vector<StructuredStmt>&, int, bool, bool)> emit_stmts =
-            [&](const std::vector<StructuredStmt>& list, int indent, bool inside_varying, bool inside_quad_wqm) {
+        auto inst_may_emit_wg_barrier = [&](const Rdna2Instruction& ins) noexcept -> bool {
+            if (ins.encoding == InstEncoding::Sopp && ins.opcode == 10u) return true;
+            if (ctx.inject_lds_raw_barriers && ins.encoding == InstEncoding::Ds &&
+                ins.mnemonic != "ds_swizzle_b32" && ins.mnemonic.find("read") != std::string::npos) {
+                return true;
+            }
+            if (ctx.is_class_c) {
+                if (ins.encoding == InstEncoding::Vopc) return true;
+                if (ins.encoding == InstEncoding::Vop3 && ins.opcode < 256u) return true;
+                if (ins.mnemonic == "v_add_co_ci_u32" || ins.mnemonic == "v_add_co_u32") return true;
+                if (ins.mnemonic == "v_readfirstlane_b32" || ins.mnemonic == "v_readlane_b32") return true;
+            }
+            return false;
+        };
+
+        std::function<bool(const std::vector<StructuredStmt>&)> stmts_have_wg_barrier =
+            [&](const std::vector<StructuredStmt>& list) -> bool {
+                for (const auto& s : list) {
+                    if (s.kind == StructuredStmtKind::ExecBlock) {
+                        const auto& blk = ssa.blocks[static_cast<std::size_t>(s.block_id)];
+                        for (const auto& si : blk.insts) {
+                            if (si.isa && inst_may_emit_wg_barrier(*si.isa)) return true;
+                        }
+                    } else if (stmts_have_wg_barrier(s.then_body) || stmts_have_wg_barrier(s.else_body)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+        auto w64_restore_expr = [](int cur_unif_loop) -> std::string {
+            if (cur_unif_loop >= 0) {
+                const std::string ls = std::to_string(cur_unif_loop);
+                return "!_w64_ret && _w64_lrun_" + ls + " && !_w64_lcont_" + ls;
+            }
+            return "!_w64_ret";
+        };
+
+        std::function<void(const std::vector<StructuredStmt>&, int, bool, bool, int, bool)> emit_stmts =
+            [&](const std::vector<StructuredStmt>& list, int indent, bool inside_varying,
+                bool inside_quad_wqm, int cur_unif_loop, bool in_plain_loop) {
                 const std::string pad(static_cast<std::size_t>(indent * 4), ' ');
                 for (const auto& st : list) {
                     switch (st.kind) {
@@ -3851,17 +3927,48 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                 (void)EmitInstructionHlsl(line_os, ctx, *si.isa, cur_prov, lds_dirty, drop_tracker, inside_varying);
                                 const std::string ls = line_os.str();
                                 if (!ls.empty()) {
-                                    os << pad << ls;
+                                    if (ctx.is_multi_vw64_sync && !inst_may_emit_wg_barrier(*si.isa)) {
+                                        os << pad << "if (_w64_act) {\n";
+                                        std::size_t start = 0u;
+                                        while (start < ls.size()) {
+                                            const std::size_t nl = ls.find('\n', start);
+                                            if (nl == std::string::npos) {
+                                                os << pad << "    " << ls.substr(start) << "\n";
+                                                break;
+                                            }
+                                            os << pad << "    " << ls.substr(start, nl - start + 1u);
+                                            start = nl + 1u;
+                                        }
+                                        os << pad << "}\n";
+                                    } else {
+                                        os << pad << ls;
+                                    }
                                 }
                             }
                             break;
                         }
                         case StructuredStmtKind::SetTarget: {
-                            os << pad << "_tgt = " << st.target_pos << ";\n";
+                            if (ctx.is_multi_vw64_sync) {
+                                os << pad << "if (_w64_act) { _tgt = " << st.target_pos << "; }\n";
+                            } else {
+                                os << pad << "_tgt = " << st.target_pos << ";\n";
+                            }
                             break;
                         }
                         case StructuredStmtKind::ReturnShader: {
-                            if ((ctx.has_any_barrier && inside_varying) || inside_quad_wqm) {
+                            if (ctx.is_multi_vw64_sync) {
+                                os << pad << "if (_w64_act) { _w64_ret = true; _w64_act = false; exec_lo = 0u; exec_hi = 0u;";
+                                if (cur_unif_loop >= 0) {
+                                    os << " _w64_lrun_" << cur_unif_loop << " = false;";
+                                }
+                                if (ssa.uses_target_var) {
+                                    os << " _tgt = " << static_cast<int>(ssa.topo_order.size()) << ";";
+                                }
+                                os << " }\n";
+                                if (in_plain_loop) {
+                                    os << pad << "if (!_w64_act) break;\n";
+                                }
+                            } else if ((ctx.has_any_barrier && inside_varying) || inside_quad_wqm) {
                                 // In Barrier-CS oder Quad-WQM-PS darf keine einzelne Lane das Quad/Workgroup verlassen:
                                 // stattdessen EXEC loeschen und falls _tgt aktiv, ans Ende setzen!
                                 os << pad << "exec_lo = 0u; exec_hi = 0u;";
@@ -3875,11 +3982,19 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                             break;
                         }
                         case StructuredStmtKind::LoopBreak: {
-                            os << pad << "break;\n";
+                            if (ctx.is_multi_vw64_sync && !in_plain_loop && cur_unif_loop >= 0) {
+                                os << pad << "if (_w64_act) { _w64_lrun_" << cur_unif_loop << " = false; _w64_act = false; }\n";
+                            } else {
+                                os << pad << "break;\n";
+                            }
                             break;
                         }
                         case StructuredStmtKind::LoopContinue: {
-                            os << pad << "continue;\n";
+                            if (ctx.is_multi_vw64_sync && !in_plain_loop && cur_unif_loop >= 0) {
+                                os << pad << "if (_w64_act) { _w64_lcont_" << cur_unif_loop << " = true; _w64_act = false; }\n";
+                            } else {
+                                os << pad << "continue;\n";
+                            }
                             break;
                         }
                         case StructuredStmtKind::IfCond: {
@@ -3888,7 +4003,37 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                                       st.cond == BranchCondKind::VccZero ||
                                                       st.cond == BranchCondKind::VccNonZero);
                             const std::string cexpr = FormatBranchCondExpr(ctx, st.cond);
-                            if (res.stage == ShaderStage::Pixel && cond_varies &&
+                            if (ctx.is_multi_vw64_sync) {
+                                if (stmts_have_wg_barrier(st.then_body) || stmts_have_wg_barrier(st.else_body)) {
+                                    const std::uint32_t wid = ++wqm_uid;
+                                    os << pad << "{\n"
+                                       << pad << "    bool _wprev_" << wid << " = _w64_act;\n"
+                                       << pad << "    bool _wc_" << wid << " = _wprev_" << wid << " && (" << cexpr << ");\n"
+                                       << pad << "    bool _we_" << wid << " = "
+                                       << (st.else_body.empty() ? "false" : ("_wprev_" + std::to_string(wid) + " && !_wc_" + std::to_string(wid))) << ";\n"
+                                       << pad << "    uint2 _wv_" << wid << " = W64_GroupVote(_w64, _wc_" << wid << ", _we_" << wid << ");\n"
+                                       << pad << "    if (_wv_" << wid << ".x != 0u) {\n"
+                                       << pad << "        _w64_act = _wc_" << wid << ";\n";
+                                    emit_stmts(st.then_body, indent + 2, true, inside_quad_wqm, cur_unif_loop, false);
+                                    os << pad << "    }\n";
+                                    if (!st.else_body.empty()) {
+                                        os << pad << "    if (_wv_" << wid << ".y != 0u) {\n"
+                                           << pad << "        _w64_act = _we_" << wid << ";\n";
+                                        emit_stmts(st.else_body, indent + 2, true, inside_quad_wqm, cur_unif_loop, false);
+                                        os << pad << "    }\n";
+                                    }
+                                    os << pad << "    _w64_act = _wprev_" << wid << " && " << w64_restore_expr(cur_unif_loop) << ";\n"
+                                       << pad << "}\n";
+                                } else {
+                                    os << pad << "if (_w64_act && (" << cexpr << ")) {\n";
+                                    emit_stmts(st.then_body, indent + 1, inside_varying || cond_varies, inside_quad_wqm, cur_unif_loop, in_plain_loop);
+                                    if (!st.else_body.empty()) {
+                                        os << pad << "} else if (_w64_act) {\n";
+                                        emit_stmts(st.else_body, indent + 1, inside_varying || cond_varies, inside_quad_wqm, cur_unif_loop, in_plain_loop);
+                                    }
+                                    os << pad << "}\n";
+                                }
+                            } else if (res.stage == ShaderStage::Pixel && cond_varies &&
                                 (stmts_need_ps_quad_deriv(st.then_body) || stmts_need_ps_quad_deriv(st.else_body))) {
                                 const std::uint32_t qid = ++wqm_uid;
                                 os << pad << "{\n"
@@ -3899,7 +4044,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                    << pad << "    uint _qelo_" << qid << " = exec_lo, _qehi_" << qid << " = exec_hi;\n"
                                    << pad << "    if (_qt_" << qid << ") {\n"
                                    << pad << "        if (!_lc_" << qid << ") { exec_lo = 0u; exec_hi = 0u; }\n";
-                                emit_stmts(st.then_body, indent + 2, true, true);
+                                emit_stmts(st.then_body, indent + 2, true, true, -1, false);
                                 os << pad << "        if (!_lc_" << qid << ") { exec_lo = _qelo_" << qid
                                    << "; exec_hi = _qehi_" << qid << "; } else { _qelo_" << qid
                                    << " = exec_lo; _qehi_" << qid << " = exec_hi; }\n"
@@ -3907,7 +4052,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                 if (!st.else_body.empty()) {
                                     os << pad << "    if (_qe_" << qid << ") {\n"
                                        << pad << "        if (_lc_" << qid << ") { exec_lo = 0u; exec_hi = 0u; }\n";
-                                    emit_stmts(st.else_body, indent + 2, true, true);
+                                    emit_stmts(st.else_body, indent + 2, true, true, -1, false);
                                     os << pad << "        if (_lc_" << qid << ") { exec_lo = _qelo_" << qid
                                        << "; exec_hi = _qehi_" << qid << "; }\n"
                                        << pad << "    }\n";
@@ -3915,35 +4060,88 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                 os << pad << "}\n";
                             } else {
                                 os << pad << "if (" << cexpr << ") {\n";
-                                emit_stmts(st.then_body, indent + 1, inside_varying || cond_varies, inside_quad_wqm);
+                                emit_stmts(st.then_body, indent + 1, inside_varying || cond_varies, inside_quad_wqm, -1, false);
                                 if (!st.else_body.empty()) {
                                     os << pad << "} else {\n";
-                                    emit_stmts(st.else_body, indent + 1, inside_varying || cond_varies, inside_quad_wqm);
+                                    emit_stmts(st.else_body, indent + 1, inside_varying || cond_varies, inside_quad_wqm, -1, false);
                                 }
                                 os << pad << "}\n";
                             }
                             break;
                         }
                         case StructuredStmtKind::IfTargetEq: {
-                            os << pad << "if (_tgt == " << st.target_pos << ") {\n";
-                            emit_stmts(st.then_body, indent + 1, inside_varying, inside_quad_wqm);
-                            os << pad << "}\n";
+                            if (ctx.is_multi_vw64_sync) {
+                                if (stmts_have_wg_barrier(st.then_body)) {
+                                    const std::uint32_t wid = ++wqm_uid;
+                                    os << pad << "{\n"
+                                       << pad << "    bool _wprev_" << wid << " = _w64_act;\n"
+                                       << pad << "    bool _wt_" << wid << " = _wprev_" << wid << " && (_tgt == " << st.target_pos << ");\n"
+                                       << pad << "    if (W64_GroupVote(_w64, _wt_" << wid << ", false).x != 0u) {\n"
+                                       << pad << "        _w64_act = _wt_" << wid << ";\n";
+                                    emit_stmts(st.then_body, indent + 2, inside_varying, inside_quad_wqm, cur_unif_loop, false);
+                                    os << pad << "    }\n"
+                                       << pad << "    _w64_act = _wprev_" << wid << " && " << w64_restore_expr(cur_unif_loop) << ";\n"
+                                       << pad << "}\n";
+                                } else {
+                                    os << pad << "if (_w64_act && (_tgt == " << st.target_pos << ")) {\n";
+                                    emit_stmts(st.then_body, indent + 1, inside_varying, inside_quad_wqm, cur_unif_loop, in_plain_loop);
+                                    os << pad << "}\n";
+                                }
+                            } else {
+                                os << pad << "if (_tgt == " << st.target_pos << ") {\n";
+                                emit_stmts(st.then_body, indent + 1, inside_varying, inside_quad_wqm, -1, false);
+                                os << pad << "}\n";
+                            }
                             break;
                         }
                         case StructuredStmtKind::NaturalLoop: {
-                            os << pad << "[loop] for (;;) {\n";
-                            if (ssa.uses_target_var) {
-                                os << pad << "    _tgt = " << st.target_pos << ";\n";
+                            if (ctx.is_multi_vw64_sync) {
+                                if (stmts_have_wg_barrier(st.then_body)) {
+                                    const int lid = static_cast<int>(++wqm_uid);
+                                    os << pad << "{\n"
+                                       << pad << "    bool _wprev_l_" << lid << " = _w64_act;\n"
+                                       << pad << "    bool _w64_lrun_" << lid << " = _wprev_l_" << lid << ";\n"
+                                       << pad << "    if (W64_GroupVote(_w64, _w64_lrun_" << lid << ", false).x != 0u) {\n"
+                                       << pad << "        [loop] for (;;) {\n"
+                                       << pad << "            bool _w64_lcont_" << lid << " = false;\n"
+                                       << pad << "            _w64_act = _w64_lrun_" << lid << ";\n";
+                                    if (ssa.uses_target_var) {
+                                        os << pad << "            if (_w64_act) { _tgt = " << st.target_pos << "; }\n";
+                                    }
+                                    emit_stmts(st.then_body, indent + 3, true, inside_quad_wqm, lid, false);
+                                    os << pad << "            if (W64_GroupVote(_w64, _w64_lrun_" << lid << " && !_w64_ret, false).x == 0u) break;\n"
+                                       << pad << "        }\n"
+                                       << pad << "    }\n"
+                                       << pad << "    _w64_act = _wprev_l_" << lid << " && " << w64_restore_expr(cur_unif_loop) << ";\n"
+                                       << pad << "}\n";
+                                } else {
+                                    os << pad << "if (_w64_act) {\n"
+                                       << pad << "    [loop] for (;;) {\n";
+                                    if (ssa.uses_target_var) {
+                                        os << pad << "        _tgt = " << st.target_pos << ";\n";
+                                    }
+                                    emit_stmts(st.then_body, indent + 2, true, inside_quad_wqm, cur_unif_loop, true);
+                                    os << pad << "    }\n";
+                                    if (in_plain_loop) {
+                                        os << pad << "    if (!_w64_act) break;\n";
+                                    }
+                                    os << pad << "}\n";
+                                }
+                            } else {
+                                os << pad << "[loop] for (;;) {\n";
+                                if (ssa.uses_target_var) {
+                                    os << pad << "    _tgt = " << st.target_pos << ";\n";
+                                }
+                                emit_stmts(st.then_body, indent + 1, true, inside_quad_wqm, -1, false);
+                                os << pad << "}\n";
                             }
-                            emit_stmts(st.then_body, indent + 1, true, inside_quad_wqm);
-                            os << pad << "}\n";
                             break;
                         }
                     }
                 }
             };
 
-        emit_stmts(ssa.structured_ast, 1, false, false);
+        emit_stmts(ssa.structured_ast, 1, false, false, -1, false);
     }
 
     if (res.stage != ShaderStage::Compute && !outputs.empty()) {

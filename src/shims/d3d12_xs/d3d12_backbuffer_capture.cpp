@@ -118,12 +118,63 @@ void DecodePixelToRgb8(DXGI_FORMAT fmt, const std::uint8_t* p, std::uint8_t& r, 
             b = static_cast<std::uint8_t>((u[2] + 128u) / 257u);
             return;
         }
-        case DXGI_FORMAT_R32G32B32A32_FLOAT: {
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: {
             float v[3]{};
             std::memcpy(v, p, sizeof(v));
             r = ClampByteF(v[0]); g = ClampByteF(v[1]); b = ClampByteF(v[2]);
             return;
         }
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32_TYPELESS: {
+            float v[2]{};
+            std::memcpy(v, p, sizeof(v));
+            r = ClampByteF(v[0]); g = ClampByteF(v[1]); b = 0u;
+            return;
+        }
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_TYPELESS: {
+            std::uint16_t h[2]{};
+            std::memcpy(h, p, sizeof(h));
+            r = ClampByteF(HalfToFloat(h[0])); g = ClampByteF(HalfToFloat(h[1])); b = 0u;
+            return;
+        }
+        case DXGI_FORMAT_R16G16_UNORM: {
+            std::uint16_t u[2]{};
+            std::memcpy(u, p, sizeof(u));
+            r = static_cast<std::uint8_t>((u[0] + 128u) / 257u);
+            g = static_cast<std::uint8_t>((u[1] + 128u) / 257u);
+            b = 0u;
+            return;
+        }
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS: {
+            float v = 0.0f;
+            std::memcpy(&v, p, sizeof(v));
+            r = g = b = ClampByteF(v);
+            return;
+        }
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R16_TYPELESS: {
+            std::uint16_t h = 0u;
+            std::memcpy(&h, p, sizeof(h));
+            r = g = b = ClampByteF(HalfToFloat(h));
+            return;
+        }
+        case DXGI_FORMAT_R16_UNORM: {
+            std::uint16_t u = 0u;
+            std::memcpy(&u, p, sizeof(u));
+            r = g = b = static_cast<std::uint8_t>((u + 128u) / 257u);
+            return;
+        }
+        case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8G8_TYPELESS:
+            r = p[0]; g = p[1]; b = 0u;
+            return;
+        case DXGI_FORMAT_R8_UNORM:
+        case DXGI_FORMAT_R8_TYPELESS:
+            r = g = b = p[0];
+            return;
         default: // R8G8B8A8_UNORM / SRGB / TYPELESS
             r = p[0]; g = p[1]; b = p[2];
             return;
@@ -132,11 +183,23 @@ void DecodePixelToRgb8(DXGI_FORMAT fmt, const std::uint8_t* p, std::uint8_t& r, 
 
 std::uint32_t BytesPerPixelForReadback(DXGI_FORMAT fmt) noexcept {
     switch (fmt) {
+        case DXGI_FORMAT_R8_UNORM:
+        case DXGI_FORMAT_R8_TYPELESS:
+            return 1u;
+        case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8G8_TYPELESS:
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R16_TYPELESS:
+            return 2u;
         case DXGI_FORMAT_R16G16B16A16_FLOAT:
         case DXGI_FORMAT_R16G16B16A16_UNORM:
         case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32_TYPELESS:
             return 8u;
         case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
             return 16u;
         case DXGI_FORMAT_R8G8B8A8_TYPELESS:
         case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -148,6 +211,11 @@ std::uint32_t BytesPerPixelForReadback(DXGI_FORMAT fmt) noexcept {
         case DXGI_FORMAT_R10G10B10A2_UNORM:
         case DXGI_FORMAT_R10G10B10A2_TYPELESS:
         case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM:
+        case DXGI_FORMAT_R16G16_TYPELESS:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS:
             return 4u;
         default: return 0u;
     }
@@ -319,16 +387,17 @@ bool UploadUnifiedCpuSubresourceToGpu(ID3D12Device* native_dev,
 }
 
 TextureReadback RecordTextureReadback(ID3D12Device* device, ID3D12GraphicsCommandList* list,
-    ID3D12Resource* source, D3D12_RESOURCE_STATES state) noexcept {
+    ID3D12Resource* source, D3D12_RESOURCE_STATES state, UINT subresource) noexcept {
     if (!device || !list || !source) return {};
     const auto rd = source->GetDesc();
+    const UINT total_subs = (std::max<UINT>)(1u, rd.MipLevels) * (std::max<UINT>)(1u, rd.DepthOrArraySize);
     if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.SampleDesc.Count != 1 ||
-        rd.Width <= 1 || rd.Height <= 1) return {};
+        rd.Width <= 1 || rd.Height <= 1 || subresource >= total_subs) return {};
     TextureReadback capture;
     UINT rows{};
     UINT64 total{};
-    device->GetCopyableFootprints(&rd, 0, 1, 0, &capture.layout, &rows, &capture.row_bytes, &total);
-    if (rows != rd.Height || !capture.row_bytes || !total || total == UINT64_MAX) return {};
+    device->GetCopyableFootprints(&rd, subresource, 1, 0, &capture.layout, &rows, &capture.row_bytes, &total);
+    if (!rows || rows != capture.layout.Footprint.Height || !capture.row_bytes || !total || total == UINT64_MAX) return {};
 
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -344,7 +413,7 @@ TextureReadback RecordTextureReadback(ID3D12Device* device, ID3D12GraphicsComman
     TraceGpuResource(device, capture.buffer.Get(), "capture.readback");
     const bool transition = !(state & D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Transition = {source, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    barrier.Transition = {source, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
     if (transition) list->ResourceBarrier(1, &barrier);
     D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
     dst.pResource = capture.buffer.Get();
@@ -352,6 +421,7 @@ TextureReadback RecordTextureReadback(ID3D12Device* device, ID3D12GraphicsComman
     dst.PlacedFootprint = capture.layout;
     src.pResource = source;
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = subresource;
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     if (transition) {
         std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
@@ -376,7 +446,7 @@ bool CaptureTexture2DToBmpFile(ID3D12Device* device, ID3D12CommandQueue* queue,
 }
 
 bool WriteColorReadback(const TextureReadback& capture, const std::string& bmp_path, BackbufferCaptureStats* out_stats) noexcept {
-    if (!capture.buffer || bmp_path.empty()) return false;
+    if (!capture.buffer || (bmp_path.empty() && !out_stats)) return false;
     auto* rb_buf = capture.buffer.Get();
     const auto& fp = capture.layout;
     const auto& rd = fp.Footprint;
@@ -434,6 +504,7 @@ bool WriteColorReadback(const TextureReadback& capture, const std::string& bmp_p
     }
     st.unique_sampled_colors = static_cast<std::uint32_t>(uniq.size());
     if (out_stats) *out_stats = st;
+    if (bmp_path.empty()) return true;
 
     #pragma pack(push, 1)
     struct BmpHeader {

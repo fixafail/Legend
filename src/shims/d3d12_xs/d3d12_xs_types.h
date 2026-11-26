@@ -127,6 +127,14 @@ struct XsxAsyncPsoTelemetry {
     std::uint64_t single_flight_hits;
 };
 
+struct XsxDetilerScratchTelemetry {
+    std::uint64_t live_bytes;
+    std::uint64_t peak_live_bytes;
+    std::uint64_t live_pages;
+    std::uint64_t peak_live_pages;
+    std::uint64_t created_pages;
+};
+
 struct IXsxD3D12Diagnostics : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE BindSwapChainWindow(HWND hwnd,
                                                             std::uint32_t width,
@@ -158,6 +166,8 @@ struct IXsxD3D12Diagnostics : IUnknown {
     virtual void STDMETHODCALLTYPE WaitForAsyncPsoIdle() = 0;
     virtual BOOL STDMETHODCALLTYPE FlushPipelineLibrary() = 0;
     virtual HRESULT STDMETHODCALLTYPE GetAsyncPsoTelemetry(XsxAsyncPsoTelemetry* out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDetilerScratchTelemetry(XsxDetilerScratchTelemetry* out) = 0;
+    virtual void STDMETHODCALLTYPE ResetDetilerScratchPeakTelemetry() = 0;
 };
 
 } // namespace xsx::d3d

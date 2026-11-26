@@ -241,18 +241,117 @@ int main() {
 
     auto pDspConn = reinterpret_cast<HRESULT(WINAPI*)(void*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, void**)>(
         GetProcAddress(h_chad, "XDspConnectWithMaximumStreamLimit"));
-    auto pDspAct = reinterpret_cast<HRESULT(WINAPI*)(void*, void*, std::uint32_t, void*)>(GetProcAddress(h_chad, "XDspActivate"));
-    auto pDspSub = reinterpret_cast<HRESULT(WINAPI*)(void*, const void*)>(GetProcAddress(h_chad, "XDspSubmitCommand"));
+    auto pDspAct = reinterpret_cast<HRESULT(WINAPI*)(void*, const void*, xsx::audio::XDspStreamStatus**, void**)>(
+        GetProcAddress(h_chad, "XDspActivate"));
+    auto pDspSub = reinterpret_cast<HRESULT(WINAPI*)(void*, const void*, std::uint32_t*)>(
+        GetProcAddress(h_chad, "XDspSubmitCommand"));
     auto pDspDeact = reinterpret_cast<HRESULT(WINAPI*)(void*)>(GetProcAddress(h_chad, "XDspDeactivate"));
     auto pDspDisc = reinterpret_cast<HRESULT(WINAPI*)(void*)>(GetProcAddress(h_chad, "XDspDisconnect"));
 
     void* chad_h = nullptr;
-    if (FAILED(pDspConn(nullptr, 0u, 128u, 0x80u, 1u, &chad_h)) || !chad_h ||
-        FAILED(pDspAct(chad_h, nullptr, 0u, nullptr)) ||
-        FAILED(pDspSub(chad_h, &cmd5)) ||
-        FAILED(pDspDeact(chad_h)) ||
+    if (FAILED(pDspConn(nullptr, 0u, 2u, 0x80u, 1u, &chad_h)) || !chad_h) {
+        std::fprintf(stderr, "[FAIL] XDspConnectWithMaximumStreamLimit failed\n");
+        return 1;
+    }
+    const std::uint32_t dsp_cfg[7]{1u, 1024u, 48000u, 2u, 0u, 0u, 0u};
+    xsx::audio::XDspStreamStatus* status_a = nullptr;
+    xsx::audio::XDspStreamStatus* status_b = nullptr;
+    xsx::audio::XDspStreamStatus* status_overflow = reinterpret_cast<xsx::audio::XDspStreamStatus*>(0x1ULL);
+    void* stream_a = nullptr;
+    void* stream_b = nullptr;
+    void* stream_overflow = reinterpret_cast<void*>(0x1ULL);
+    if (FAILED(pDspAct(chad_h, dsp_cfg, &status_a, &stream_a)) || !status_a || !stream_a ||
+        FAILED(pDspAct(chad_h, dsp_cfg, &status_b, &stream_b)) || !status_b || !stream_b ||
+        status_a == status_b || stream_a == stream_b) {
+        std::fprintf(stderr, "[FAIL] XDspActivate did not allocate distinct per-stream status buffers/handles\n");
+        return 1;
+    }
+    // Stream limit (max_streams == 2) must reject a 3rd active stream and clear out-pointers without moving status_a/b.
+    if (SUCCEEDED(pDspAct(chad_h, dsp_cfg, &status_overflow, &stream_overflow)) ||
+        status_overflow != nullptr || stream_overflow != nullptr) {
+        std::fprintf(stderr, "[FAIL] XDspActivate did not enforce max_streams limit\n");
+        return 1;
+    }
+    const auto read_u32 = [](const void* base, std::size_t byte_off) -> std::uint32_t {
+        std::uint32_t v = 0u;
+        std::memcpy(&v, static_cast<const std::uint8_t*>(base) + byte_off, sizeof(v));
+        return v;
+    };
+    // Initial status after XDspActivate (@ 0x1443B3D39..67): +0x04 completed == 0, +0x0C error == 0.
+    if (read_u32(status_a, 0x04u) != 0u || read_u32(status_a, 0x0Cu) != 0u ||
+        read_u32(status_b, 0x04u) != 0u || read_u32(status_b, 0x0Cu) != 0u) {
+        std::fprintf(stderr, "[FAIL] Initial XDspStreamStatus fields not zeroed (+0x04=%u, +0x0C=%u)\n",
+                     read_u32(status_a, 0x04u), read_u32(status_a, 0x0Cu));
+        return 1;
+    }
+
+    alignas(64) float dsp_in[1024]{};
+    alignas(64) float dsp_out[1024]{};
+    for (std::size_t i = 0u; i < 1024u; ++i) {
+        dsp_in[i] = std::sin(static_cast<float>(i + 1u) * 0.05f) * 0.75f + 0.125f;
+        dsp_out[i] = -7.25f;
+    }
+    xsx::audio::XDspCommand dsp_cmd{{1.0f, 1.0f}, dsp_in, dsp_out, 0ULL};
+    std::uint32_t bad_cmd_id = 99u;
+    // Invalid stream handle must fail BEFORE touching output_buffer or status_a/status_b.
+    if (SUCCEEDED(pDspSub(reinterpret_cast<void*>(0xDEADBEEFULL), &dsp_cmd, &bad_cmd_id)) ||
+        bad_cmd_id != 0u || dsp_out[0] != -7.25f || dsp_out[1023] != -7.25f ||
+        read_u32(status_a, 0x04u) != 0u) {
+        std::fprintf(stderr, "[FAIL] Invalid stream handle modified output_buffer or succeeded\n");
+        return 1;
+    }
+
+    std::uint32_t cmd_id_a1 = 0u, cmd_id_a2 = 0u, cmd_id_b1 = 0u;
+    if (FAILED(pDspSub(stream_a, &dsp_cmd, &cmd_id_a1)) || cmd_id_a1 != 1u ||
+        read_u32(status_a, 0x04u) != cmd_id_a1 || read_u32(status_a, 0x0Cu) != 0u ||
+        read_u32(status_b, 0x04u) != 0u) {
+        std::fprintf(stderr, "[FAIL] XDspSubmitCommand #1 status transition mismatch (cmd_id=%u, completed=%u, err=%u)\n",
+                     cmd_id_a1, read_u32(status_a, 0x04u), read_u32(status_a, 0x0Cu));
+        return 1;
+    }
+    if (std::memcmp(dsp_out, dsp_in, sizeof(dsp_in)) != 0) {
+        std::fprintf(stderr, "[FAIL] XDspSubmitCommand unity-gain pass-through did not preserve 1024 float samples\n");
+        return 1;
+    }
+
+    std::fill_n(dsp_out, 1024u, -1.0f);
+    dsp_cmd.params[0] = 0.5f;
+    dsp_cmd.params[1] = 0.25f;
+    if (FAILED(pDspSub(stream_a, &dsp_cmd, &cmd_id_a2)) || cmd_id_a2 != 2u ||
+        read_u32(status_a, 0x04u) != cmd_id_a2 || read_u32(status_a, 0x0Cu) != 0u ||
+        FAILED(pDspSub(stream_b, &dsp_cmd, &cmd_id_b1)) || cmd_id_b1 != 1u ||
+        read_u32(status_b, 0x04u) != cmd_id_b1 || read_u32(status_b, 0x0Cu) != 0u ||
+        read_u32(status_a, 0x04u) != 2u) {
+        std::fprintf(stderr, "[FAIL] Multi-submit / multi-stream XDspStreamStatus tracking failed\n");
+        return 1;
+    }
+    for (std::size_t i = 0u; i < 1024u; ++i) {
+        const float expected = dsp_in[i] * ((i < 512u) ? 0.5f : 0.25f);
+        if (std::fabs(dsp_out[i] - expected) > 1e-6f) {
+            std::fprintf(stderr, "[FAIL] XDspSubmitCommand gain scaling mismatch at sample %zu (got=%.6f expected=%.6f)\n",
+                         i, dsp_out[i], expected);
+            return 1;
+        }
+    }
+
+    // Deactivating stream_a ends its lifetime: a subsequent submit on stream_a must fail WITHOUT modifying dsp_out,
+    // while stream_b's status buffer stays valid.
+    std::fill_n(dsp_out, 1024u, -3.5f);
+    if (FAILED(pDspDeact(stream_a)) ||
+        SUCCEEDED(pDspSub(stream_a, &dsp_cmd, &cmd_id_a1)) ||
+        dsp_out[0] != -3.5f || dsp_out[512] != -3.5f || dsp_out[1023] != -3.5f ||
+        read_u32(status_b, 0x04u) != 1u || read_u32(status_b, 0x0Cu) != 0u) {
+        std::fprintf(stderr, "[FAIL] XDspDeactivate(stream_a) broke stream_b status, accepted retired stream, or touched output_buffer\n");
+        return 1;
+    }
+    xsx::audio::XDspStreamStatus* status_c = nullptr;
+    void* stream_c = nullptr;
+    if (FAILED(pDspAct(chad_h, dsp_cfg, &status_c, &stream_c)) || !status_c || !stream_c ||
+        read_u32(status_c, 0x04u) != 0u || read_u32(status_b, 0x04u) != 1u ||
+        FAILED(pDspDeact(stream_b)) ||
+        FAILED(pDspDeact(stream_c)) ||
         FAILED(pDspDisc(chad_h))) {
-        std::fprintf(stderr, "[FAIL] chad.dll DSP lifecycle failed\n");
+        std::fprintf(stderr, "[FAIL] chad.dll stream reuse / teardown failed\n");
         return 1;
     }
 

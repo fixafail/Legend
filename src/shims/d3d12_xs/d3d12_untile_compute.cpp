@@ -584,78 +584,148 @@ HRESULT D3D12ComputeUntiler::Untile2D(ID3D12Device* native_device,
 }
 
 // ===========================================================================
-// D3D12Gfx10Detiler (PKT-21 / ARCH-4C)
+// D3D12Gfx10Detiler (PKT-21 / PKT-25 bounded scratch groups)
 // ===========================================================================
 D3D12Gfx10Detiler::~D3D12Gfx10Detiler() {
     Shutdown();
 }
 
-void D3D12Gfx10Detiler::ReclaimCompletedLocked() noexcept {
-    const auto recycle = [this](Pages& used, Pages& free) {
-        if (used.empty()) return;
-        std::uint64_t pooled = 0;
-        for (const auto& page : free) pooled += page.capacity;
-        for (auto& page : used) {
-            if (page.capacity <= kFreePageBudget - pooled) {
-                pooled += page.capacity;
-                page.used = 0;
-                free.push_back(std::move(page));
-            } else if (page.local_upload) {
-                local_upload_bytes_ -= page.capacity;
-            }
+void D3D12Gfx10Detiler::RecyclePagesLocked(Pages& used, Pages& free) noexcept {
+    if (used.empty()) return;
+    std::uint64_t pooled = 0;
+    for (const auto& page : free) pooled += page.capacity;
+    for (auto& page : used) {
+        if (page.capacity <= kFreePageBudget - pooled) {
+            pooled += page.capacity;
+            page.used = 0;
+            free.push_back(std::move(page));
+        } else if (page.local_upload) {
+            local_upload_bytes_ -= page.capacity;
         }
-        used.clear();
-    };
+    }
+    used.clear();
+}
+
+void D3D12Gfx10Detiler::RecycleScratchPagesLocked(Pages& used) noexcept {
+    if (used.empty()) return;
+    const std::uint64_t window_bytes =
+        (std::max<std::uint64_t>)(65536ULL, AlignUpU64(scratch_window_bytes_, 65536ULL));
+    const std::uint64_t pool_budget = (std::min)(kFreePageBudget, 2ULL * window_bytes);
+    std::uint64_t pooled = 0;
+    for (const auto& page : free_scratch_) pooled += page.capacity;
+    for (auto& page : used) {
+        // Retire oversized one-off scratch buffers immediately after fence completion.
+        if (page.capacity > window_bytes) continue;
+        while (pooled + page.capacity > pool_budget) {
+            auto smallest = std::min_element(
+                free_scratch_.begin(), free_scratch_.end(),
+                [](const StagingPage& a, const StagingPage& b) noexcept { return a.capacity < b.capacity; });
+            if (smallest == free_scratch_.end() || smallest->capacity >= page.capacity) break;
+            pooled -= smallest->capacity;
+            free_scratch_.erase(smallest);
+        }
+        if (page.capacity <= pool_budget - pooled) {
+            pooled += page.capacity;
+            page.used = 0;
+            free_scratch_.push_back(std::move(page));
+        }
+    }
+    used.clear();
+}
+
+void D3D12Gfx10Detiler::MeasureScratchLiveLocked(
+    const Pages* building, std::uint64_t& out_bytes, std::uint64_t& out_pages) const noexcept {
+    std::uint64_t bytes = 0;
+    std::uint64_t pages = 0;
+    for (const auto& page : free_scratch_) {
+        bytes += page.capacity;
+        ++pages;
+    }
+    for (const auto& ctx : contexts_) {
+        for (const auto& page : ctx.scratch) {
+            bytes += page.capacity;
+            ++pages;
+        }
+    }
+    if (building) {
+        for (const auto& page : *building) {
+            bytes += page.capacity;
+            ++pages;
+        }
+    }
+    out_bytes = bytes;
+    out_pages = pages;
+}
+
+void D3D12Gfx10Detiler::UpdateScratchPeakLocked(const Pages* building) noexcept {
+    std::uint64_t bytes = 0;
+    std::uint64_t pages = 0;
+    MeasureScratchLiveLocked(building, bytes, pages);
+    if (bytes > peak_scratch_bytes_) peak_scratch_bytes_ = bytes;
+    if (pages > peak_scratch_pages_) peak_scratch_pages_ = pages;
+}
+
+D3D12Gfx10Detiler::ScratchTelemetry D3D12Gfx10Detiler::GetScratchTelemetry() noexcept {
+    std::lock_guard lock(mutex_);
+    ReclaimCompletedLocked();
+    ScratchTelemetry tel{};
+    MeasureScratchLiveLocked(nullptr, tel.live_bytes, tel.live_pages);
+    tel.peak_live_bytes = peak_scratch_bytes_;
+    tel.peak_live_pages = peak_scratch_pages_;
+    tel.created_pages = created_scratch_pages_;
+    return tel;
+}
+
+void D3D12Gfx10Detiler::ResetScratchPeakTelemetry() noexcept {
+    std::lock_guard lock(mutex_);
+    ReclaimCompletedLocked();
+    MeasureScratchLiveLocked(nullptr, peak_scratch_bytes_, peak_scratch_pages_);
+    created_scratch_pages_ = 0;
+}
+
+void D3D12Gfx10Detiler::ReclaimCompletedLocked() noexcept {
     for (auto& ctx : contexts_) {
         if (ctx.destinations.empty() || ctx.fence->GetCompletedValue() < ctx.submitted) continue;
-        recycle(ctx.uploads, free_uploads_);
-        recycle(ctx.scratch, free_scratch_);
+        RecyclePagesLocked(ctx.uploads, free_uploads_);
+        RecycleScratchPagesLocked(ctx.scratch);
         ctx.destinations.clear();
     }
 }
 
-D3D12Gfx10Detiler::StagingPage* D3D12Gfx10Detiler::ReserveLocked(
-    ID3D12Device* device, bool upload, std::uint64_t bytes, std::uint64_t& offset) noexcept {
+D3D12Gfx10Detiler::StagingPage* D3D12Gfx10Detiler::ReserveUploadLocked(
+    ID3D12Device* device, std::uint64_t bytes, std::uint64_t& offset) noexcept {
     if (!bytes || bytes > UINT64_MAX - 65535) return nullptr;
     const auto size = AlignUpU64(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    auto& pending = upload ? pending_uploads_ : pending_scratch_;
-    if (pending.empty() || size > pending.back().capacity - pending.back().used) {
+    if (pending_uploads_.empty() || size > pending_uploads_.back().capacity - pending_uploads_.back().used) {
         ReclaimCompletedLocked();
-        auto& free = upload ? free_uploads_ : free_scratch_;
-        auto best = free.end();
-        for (auto it = free.begin(); it != free.end(); ++it) {
-            if (it->capacity >= size && (best == free.end() || it->capacity < best->capacity)) best = it;
+        auto best = free_uploads_.end();
+        for (auto it = free_uploads_.begin(); it != free_uploads_.end(); ++it) {
+            if (it->capacity >= size && (best == free_uploads_.end() || it->capacity < best->capacity)) best = it;
         }
-        if (best != free.end()) {
-            pending.push_back(std::move(*best));
-            free.erase(best);
+        if (best != free_uploads_.end()) {
+            pending_uploads_.push_back(std::move(*best));
+            free_uploads_.erase(best);
         } else {
             StagingPage page{};
             page.capacity = (std::max)(kStagingPageBytes, AlignUpU64(bytes, 65536));
-            if (upload) {
-                if (gpu_upload_active_ && page.capacity <= kFreePageBudget - local_upload_bytes_) {
-                    page.resource.Attach(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_GPU_UPLOAD,
-                        page.capacity, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ));
-                    page.local_upload = page.resource != nullptr;
-                }
-                if (!page.resource) {
-                    page.resource.Attach(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_UPLOAD, page.capacity,
-                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ));
-                }
-                const D3D12_RANGE no_read{0, 0};
-                void* mapped = nullptr;
-                if (!page.resource || FAILED(page.resource->Map(0, &no_read, &mapped)) || !mapped) return nullptr;
-                page.mapped = static_cast<std::uint8_t*>(mapped);
-                if (page.local_upload) local_upload_bytes_ += page.capacity;
-            } else {
-                page.resource.Attach(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT, page.capacity,
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                if (!page.resource) return nullptr;
+            if (gpu_upload_active_ && page.capacity <= kFreePageBudget - local_upload_bytes_) {
+                page.resource.Attach(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_GPU_UPLOAD,
+                    page.capacity, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ));
+                page.local_upload = page.resource != nullptr;
             }
-            pending.push_back(std::move(page));
+            if (!page.resource) {
+                page.resource.Attach(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_UPLOAD, page.capacity,
+                    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ));
+            }
+            const D3D12_RANGE no_read{0, 0};
+            void* mapped = nullptr;
+            if (!page.resource || FAILED(page.resource->Map(0, &no_read, &mapped)) || !mapped) return nullptr;
+            page.mapped = static_cast<std::uint8_t*>(mapped);
+            if (page.local_upload) local_upload_bytes_ += page.capacity;
+            pending_uploads_.push_back(std::move(page));
         }
     }
-    auto& page = pending.back();
+    auto& page = pending_uploads_.back();
     offset = page.used;
     page.used += size;
     return &page;
@@ -692,7 +762,6 @@ void D3D12Gfx10Detiler::DiscardUnsubmittedJobs() noexcept {
     destinations_.clear();
     for (const auto& page : pending_uploads_) if (page.local_upload) local_upload_bytes_ -= page.capacity;
     pending_uploads_.clear();
-    pending_scratch_.clear();
 }
 
 void D3D12Gfx10Detiler::Shutdown() noexcept {
@@ -710,10 +779,12 @@ void D3D12Gfx10Detiler::Shutdown() noexcept {
     destination_set_.clear();
     destinations_.clear();
     pending_uploads_.clear();
-    pending_scratch_.clear();
     free_uploads_.clear();
     free_scratch_.clear();
     local_upload_bytes_ = 0;
+    peak_scratch_bytes_ = 0;
+    peak_scratch_pages_ = 0;
+    created_scratch_pages_ = 0;
     if (pso_) { pso_->Release(); pso_ = nullptr; }
     if (root_sig_) { root_sig_->Release(); root_sig_ = nullptr; }
     gpu_upload_active_ = false;
@@ -835,9 +906,11 @@ HRESULT D3D12Gfx10Detiler::EnqueueMipDetileJob(ID3D12Device* native_device,
     const std::uint32_t fp_elems_x = desc.is_block_compressed ? (job.footprint_width / 4u) : job.footprint_width;
     const std::uint32_t fp_elems_y = desc.is_block_compressed ? (job.footprint_height / 4u) : job.footprint_height;
     if (desc.elem_width != fp_elems_x || desc.elem_height != fp_elems_y) return E_INVALIDARG;
-    job.dst_row_pitch = AlignUpU32(fp_elems_x * desc.bytes_per_element, 256u);
+    job.dst_row_pitch = AlignUpU32(fp_elems_x * desc.bytes_per_element, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     const std::uint64_t dst_rows = static_cast<std::uint64_t>(fp_elems_y) * desc.texel_depth;
-    const std::uint64_t dst_bytes = AlignUpU64(static_cast<std::uint64_t>(job.dst_row_pitch) * dst_rows, 512ULL);
+    job.dst_bytes = AlignUpU64(static_cast<std::uint64_t>(job.dst_row_pitch) * dst_rows,
+                               D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    if (!job.dst_bytes || job.dst_bytes > UINT64_MAX - 65535ULL) return E_INVALIDARG;
 
     if (desc.swizzle_mode == 0u) {
         // Linearer 256B-Pitch-Upload direkt in Upload-Puffer -> CopyTextureRegion ohne Compute-Dispatch
@@ -849,7 +922,7 @@ HRESULT D3D12Gfx10Detiler::EnqueueMipDetileJob(ID3D12Device* native_device,
         const auto available = desc.tiled_src_size - desc.slice_base_offset;
         if (slice_bytes > available || (desc.texel_depth > 1 &&
             (src_slice < slice_bytes || src_slice > (available - slice_bytes) / (desc.texel_depth - 1)))) return E_INVALIDARG;
-        auto* page = ReserveLocked(native_device, true, dst_bytes, job.src_offset);
+        auto* page = ReserveUploadLocked(native_device, job.dst_bytes, job.src_offset);
         if (!page) return E_OUTOFMEMORY;
         auto* up_dst = page->mapped + job.src_offset;
         job.src_buf = page->resource.Get();
@@ -872,25 +945,29 @@ HRESULT D3D12Gfx10Detiler::EnqueueMipDetileJob(ID3D12Device* native_device,
             }
         }
     } else {
-        auto* scratch = ReserveLocked(native_device, false, dst_bytes, job.scratch_offset);
-        if (!scratch) return E_OUTOFMEMORY;
-        job.scratch_buf = scratch->resource.Get();
-        const auto* prior = pending_jobs_.empty() ? nullptr : &pending_jobs_.back();
-        if (desc.snapshot && prior && prior->desc.snapshot == desc.snapshot &&
-            prior->desc.dst_texture == desc.dst_texture && prior->desc.tiled_src_data == desc.tiled_src_data &&
-            prior->desc.tiled_src_size == desc.tiled_src_size) {
-            job.src_buf = prior->src_buf;
-            job.src_offset = prior->src_offset;
-        } else {
-            auto* upload = ReserveLocked(native_device, true, desc.tiled_src_size, job.src_offset);
-            if (!upload) {
-                scratch->used = job.scratch_offset;
-                return E_OUTOFMEMORY;
+        // Packed tail mips of the same texture/slice share one source macro block within a snapshot,
+        // even when array slices are enqueued inside the mip loop.
+        const QueuedJob* shared_src = nullptr;
+        if (desc.snapshot) {
+            for (auto it = pending_jobs_.rbegin(); it != pending_jobs_.rend(); ++it) {
+                if (it->desc.snapshot != desc.snapshot || it->desc.dst_texture != desc.dst_texture) break;
+                if (it->desc.swizzle_mode != 0u &&
+                    it->desc.tiled_src_data == desc.tiled_src_data &&
+                    it->desc.tiled_src_size == desc.tiled_src_size) {
+                    shared_src = &(*it);
+                    break;
+                }
             }
+        }
+        if (shared_src) {
+            job.src_buf = shared_src->src_buf;
+            job.src_offset = shared_src->src_offset;
+        } else {
+            auto* upload = ReserveUploadLocked(native_device, desc.tiled_src_size, job.src_offset);
+            if (!upload) return E_OUTOFMEMORY;
             job.src_buf = upload->resource.Get();
             if (!CopyTextureSource(upload->mapped + job.src_offset, desc.tiled_src_data, desc.tiled_src_size)) {
                 upload->used = job.src_offset;
-                scratch->used = job.scratch_offset;
                 return HRESULT_FROM_WIN32(ERROR_NOACCESS);
             }
         }
@@ -966,63 +1043,109 @@ HRESULT D3D12Gfx10Detiler::SubmitPendingJobs(ID3D12Device* device, ID3D12Command
     }
     if (pending_jobs_.empty()) return S_OK;
     const auto type = queue->GetDesc().Type;
-    if (type == D3D12_COMMAND_LIST_TYPE_COPY && !pending_scratch_.empty()) return E_INVALIDARG;
-    CmdContext* ctx = nullptr;
-    HRESULT hr = AcquireContextLocked(device, type, ctx);
-    if (FAILED(hr)) return hr;
-    auto* cl = ctx->list.Get();
+    const bool has_compute_jobs = std::any_of(
+        pending_jobs_.begin(), pending_jobs_.end(),
+        [](const QueuedJob& j) noexcept { return j.desc.swizzle_mode != 0u; });
+    if (type == D3D12_COMMAND_LIST_TYPE_COPY && has_compute_jobs) return E_INVALIDARG;
 
-    std::vector<D3D12_RESOURCE_BARRIER> activations;
-    if (type != D3D12_COMMAND_LIST_TYPE_COPY) cl->SetComputeRootSignature(root_sig_);
-    for (const QueuedJob& job : pending_jobs_) {
-        if (job.desc.activate_destination) {
-            D3D12_RESOURCE_BARRIER activate{};
-            activate.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
-            activate.Aliasing.pResourceAfter = job.desc.dst_texture;
-            activations.push_back(activate);
+    struct JobGroup {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+        bool has_compute = false;
+    };
+    Pages scratch_pages;
+    std::vector<JobGroup> groups;
+    if (!has_compute_jobs) {
+        groups.push_back(JobGroup{0, pending_jobs_.size(), false});
+    } else {
+        ReclaimCompletedLocked();
+        const std::uint64_t window_bytes =
+            (std::max<std::uint64_t>)(65536ULL, AlignUpU64(scratch_window_bytes_, 65536ULL));
+        const std::uint64_t min_scratch_page = (std::min)(kStagingPageBytes, window_bytes);
+
+        // Pre-plan copy groups and per-group offsets first so the submission acquires
+        // a single reusable DEFAULT buffer sized for the largest group, preventing an
+        // ascending footprint sequence (e.g. 6 MiB, 7 MiB, 8 MiB) from keeping multiple
+        // smaller scratch pages simultaneously resident on the same command list.
+        const std::size_t total_jobs = pending_jobs_.size();
+        std::size_t idx = 0;
+        std::uint64_t max_group_bytes = 0;
+        while (idx < total_jobs) {
+            JobGroup group{};
+            group.begin = idx;
+            std::uint64_t group_compute_bytes = 0;
+            bool group_has_compute = false;
+
+            while (idx < total_jobs) {
+                QueuedJob& job = pending_jobs_[idx];
+                if (job.desc.swizzle_mode == 0u) {
+                    ++idx;
+                    continue;
+                }
+                const std::uint64_t req_bytes = job.dst_bytes;
+                if (group_has_compute &&
+                    (req_bytes > scratch_window_bytes_ || group_compute_bytes > scratch_window_bytes_ - req_bytes)) {
+                    break;
+                }
+                job.scratch_offset = group_compute_bytes;
+                group_compute_bytes += req_bytes;
+                group_has_compute = true;
+                ++idx;
+            }
+
+            group.end = idx;
+            group.has_compute = group_has_compute;
+            if (group_compute_bytes > max_group_bytes) {
+                max_group_bytes = group_compute_bytes;
+            }
+            groups.push_back(group);
         }
-        if (job.desc.swizzle_mode == 0u) continue;
-        const std::uint32_t consts[32] = {
-            job.desc.elem_width,
-            job.desc.elem_height,
-            job.desc.bytes_per_element,
-            job.dst_row_pitch,
 
-            job.desc.blk_width_log2,
-            job.desc.blk_height_log2,
-            job.desc.blk_size_log2,
-            (std::max)(1u, job.desc.blocks_per_row),
-
-            job.desc.mip_tail_coord_x,
-            job.desc.mip_tail_coord_y,
-            job.desc.slice_base_offset,
-            job.desc.slice_xor,
-
-            job.desc.packed_mask_x[0], job.desc.packed_mask_x[1], job.desc.packed_mask_x[2],
-            job.desc.packed_mask_x[3], job.desc.packed_mask_x[4], job.desc.packed_mask_x[5],
-
-            job.desc.packed_mask_y[0], job.desc.packed_mask_y[1], job.desc.packed_mask_y[2],
-            job.desc.packed_mask_y[3], job.desc.packed_mask_y[4], job.desc.packed_mask_y[5],
-            job.desc.packed_mask_z[0], job.desc.packed_mask_z[1], job.desc.packed_mask_z[2],
-            job.desc.packed_mask_z[3], job.desc.packed_mask_z[4], job.desc.packed_mask_z[5],
-            job.desc.blk_depth_log2, static_cast<UINT>(job.desc.depth_group_stride)
-        };
-        cl->SetComputeRoot32BitConstants(0, 32, consts, 0);
-        cl->SetComputeRootShaderResourceView(1, job.src_buf->GetGPUVirtualAddress() + job.src_offset);
-        cl->SetComputeRootUnorderedAccessView(2, job.scratch_buf->GetGPUVirtualAddress() + job.scratch_offset);
-
-        std::uint32_t threads_x = job.desc.elem_width;
-        if (job.desc.bytes_per_element == 1u) {
-            threads_x = (job.desc.elem_width + 3u) >> 2;
-        } else if (job.desc.bytes_per_element == 2u) {
-            threads_x = (job.desc.elem_width + 1u) >> 1;
+        const std::uint64_t req_capacity = (std::max)(min_scratch_page, AlignUpU64(max_group_bytes, 65536ULL));
+        auto best = free_scratch_.end();
+        for (auto it = free_scratch_.begin(); it != free_scratch_.end(); ++it) {
+            if (it->capacity >= req_capacity && (best == free_scratch_.end() || it->capacity < best->capacity)) {
+                best = it;
+            }
         }
-        const std::uint32_t groups_x = (std::max)(1u, (threads_x + 7u) >> 3);
-        const std::uint32_t groups_y = (std::max)(1u, (job.desc.elem_height + 7u) >> 3);
-        cl->Dispatch(groups_x, groups_y, job.desc.texel_depth);
+        if (best != free_scratch_.end()) {
+            StagingPage page = std::move(*best);
+            free_scratch_.erase(best);
+            page.used = max_group_bytes;
+            scratch_pages.push_back(std::move(page));
+        } else {
+            // Drop smaller idle scratch buffers before allocating a larger replacement
+            // so ascending submissions never accumulate a pooled size step-ladder.
+            std::erase_if(free_scratch_, [req_capacity](const StagingPage& p) noexcept {
+                return p.capacity < req_capacity;
+            });
+            StagingPage page{};
+            page.capacity = req_capacity;
+            page.resource.Attach(CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT, page.capacity,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            if (!page.resource) return E_OUTOFMEMORY;
+            page.used = max_group_bytes;
+            ++created_scratch_pages_;
+            scratch_pages.push_back(std::move(page));
+        }
+        UpdateScratchPeakLocked(&scratch_pages);
+
+        ID3D12Resource* const shared_scratch = scratch_pages.back().resource.Get();
+        for (QueuedJob& job : pending_jobs_) {
+            if (job.desc.swizzle_mode != 0u) {
+                job.scratch_buf = shared_scratch;
+            }
+        }
     }
 
-    if (!activations.empty()) cl->ResourceBarrier(static_cast<UINT>(activations.size()), activations.data());
+    CmdContext* ctx = nullptr;
+    HRESULT hr = AcquireContextLocked(device, type, ctx);
+    if (FAILED(hr)) {
+        RecycleScratchPagesLocked(scratch_pages);
+        return hr;
+    }
+    auto* cl = ctx->list.Get();
+
     const auto transition = [](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1032,23 +1155,99 @@ HRESULT D3D12Gfx10Detiler::SubmitPendingJobs(ID3D12Device* device, ID3D12Command
         b.Transition.StateAfter = after;
         return b;
     };
-    std::vector<D3D12_RESOURCE_BARRIER> barriers;
-    barriers.reserve(pending_scratch_.size() + destinations_.size());
-    for (const auto& page : pending_scratch_) {
-        barriers.push_back(transition(page.resource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
-    }
-    for (const auto& tex : destinations_) {
-        barriers.push_back(transition(tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
-    }
-    cl->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
-    // Phase C: Hardware-CopyTextureRegion(PLACED_FOOTPRINT) in native BC1..BC7 / Farb-Texturen
+    std::vector<D3D12_RESOURCE_BARRIER> activations;
+    std::unordered_set<ID3D12Resource*> activated_set;
     for (const QueuedJob& job : pending_jobs_) {
-        RecordTextureCopy(cl, job);
+        if (job.desc.activate_destination && activated_set.insert(job.desc.dst_texture).second) {
+            D3D12_RESOURCE_BARRIER activate{};
+            activate.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            activate.Aliasing.pResourceAfter = job.desc.dst_texture;
+            activations.push_back(activate);
+        }
+    }
+    if (!activations.empty()) {
+        cl->ResourceBarrier(static_cast<UINT>(activations.size()), activations.data());
     }
 
-    for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    cl->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    std::vector<D3D12_RESOURCE_BARRIER> dest_barriers;
+    dest_barriers.reserve(destinations_.size());
+    for (const auto& tex : destinations_) {
+        dest_barriers.push_back(transition(tex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+    }
+    if (!dest_barriers.empty()) {
+        cl->ResourceBarrier(static_cast<UINT>(dest_barriers.size()), dest_barriers.data());
+    }
+
+    if (has_compute_jobs) cl->SetComputeRootSignature(root_sig_);
+
+    ID3D12Resource* const shared_scratch = scratch_pages.empty() ? nullptr : scratch_pages.back().resource.Get();
+    for (const JobGroup& group : groups) {
+        if (group.has_compute && shared_scratch) {
+            for (std::size_t i = group.begin; i < group.end; ++i) {
+                const QueuedJob& job = pending_jobs_[i];
+                if (job.desc.swizzle_mode == 0u) continue;
+                const std::uint32_t consts[32] = {
+                    job.desc.elem_width,
+                    job.desc.elem_height,
+                    job.desc.bytes_per_element,
+                    job.dst_row_pitch,
+
+                    job.desc.blk_width_log2,
+                    job.desc.blk_height_log2,
+                    job.desc.blk_size_log2,
+                    (std::max)(1u, job.desc.blocks_per_row),
+
+                    job.desc.mip_tail_coord_x,
+                    job.desc.mip_tail_coord_y,
+                    job.desc.slice_base_offset,
+                    job.desc.slice_xor,
+
+                    job.desc.packed_mask_x[0], job.desc.packed_mask_x[1], job.desc.packed_mask_x[2],
+                    job.desc.packed_mask_x[3], job.desc.packed_mask_x[4], job.desc.packed_mask_x[5],
+
+                    job.desc.packed_mask_y[0], job.desc.packed_mask_y[1], job.desc.packed_mask_y[2],
+                    job.desc.packed_mask_y[3], job.desc.packed_mask_y[4], job.desc.packed_mask_y[5],
+                    job.desc.packed_mask_z[0], job.desc.packed_mask_z[1], job.desc.packed_mask_z[2],
+                    job.desc.packed_mask_z[3], job.desc.packed_mask_z[4], job.desc.packed_mask_z[5],
+                    job.desc.blk_depth_log2, static_cast<UINT>(job.desc.depth_group_stride)
+                };
+                cl->SetComputeRoot32BitConstants(0, 32, consts, 0);
+                cl->SetComputeRootShaderResourceView(1, job.src_buf->GetGPUVirtualAddress() + job.src_offset);
+                cl->SetComputeRootUnorderedAccessView(2, job.scratch_buf->GetGPUVirtualAddress() + job.scratch_offset);
+
+                std::uint32_t threads_x = job.desc.elem_width;
+                if (job.desc.bytes_per_element == 1u) {
+                    threads_x = (job.desc.elem_width + 3u) >> 2;
+                } else if (job.desc.bytes_per_element == 2u) {
+                    threads_x = (job.desc.elem_width + 1u) >> 1;
+                }
+                const std::uint32_t groups_x = (std::max)(1u, (threads_x + 7u) >> 3);
+                const std::uint32_t groups_y = (std::max)(1u, (job.desc.elem_height + 7u) >> 3);
+                cl->Dispatch(groups_x, groups_y, job.desc.texel_depth);
+            }
+
+            const D3D12_RESOURCE_BARRIER to_copy =
+                transition(shared_scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cl->ResourceBarrier(1, &to_copy);
+        }
+
+        for (std::size_t i = group.begin; i < group.end; ++i) {
+            RecordTextureCopy(cl, pending_jobs_[i]);
+        }
+
+        if (group.has_compute && shared_scratch) {
+            const D3D12_RESOURCE_BARRIER to_uav =
+                transition(shared_scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            cl->ResourceBarrier(1, &to_uav);
+        }
+    }
+
+    if (!dest_barriers.empty()) {
+        for (auto& b : dest_barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        cl->ResourceBarrier(static_cast<UINT>(dest_barriers.size()), dest_barriers.data());
+    }
+
     const auto closed = cl->Close();
     if (FAILED(closed)) {
         XSX_LOG_ERROR("D3D12", "Detiler Close failed hr=" + std::to_string(closed) +
@@ -1060,14 +1259,14 @@ HRESULT D3D12Gfx10Detiler::SubmitPendingJobs(ID3D12Device* device, ID3D12Command
         pending_jobs_.clear();
         destination_set_.clear();
         destinations_.clear();
-        pending_scratch_.clear();
+        scratch_pages.clear();
         for (const auto& page : pending_uploads_) if (page.local_upload) local_upload_bytes_ -= page.capacity;
         pending_uploads_.clear();
         return submission_error_ = closed;
     }
 
     ctx->uploads.swap(pending_uploads_);
-    ctx->scratch.swap(pending_scratch_);
+    ctx->scratch.swap(scratch_pages);
     ctx->destinations.swap(destinations_);
     destination_set_.clear();
     ID3D12CommandList* lists[]{cl};
@@ -1108,6 +1307,18 @@ HRESULT D3D12Gfx10Detiler::SubmitPendingJobs(ID3D12Device* device, ID3D12Command
     }
     pending_jobs_.clear();
     return submission_error_;
+}
+
+HRESULT D3D12Gfx10Detiler::WaitForLastUpload(ID3D12CommandQueue* consumer_queue, QueueFenceTrace* trace) noexcept {
+    if (!consumer_queue) return E_INVALIDARG;
+    std::lock_guard lock(mutex_);
+    if (!last_upload_fence_ || last_upload_queue_.Get() == consumer_queue ||
+        last_upload_fence_->GetCompletedValue() >= last_upload_value_) {
+        return S_OK;
+    }
+    const HRESULT hr = consumer_queue->Wait(last_upload_fence_.Get(), last_upload_value_);
+    if (trace) trace->Observe("texture-wait", last_upload_fence_.Get(), last_upload_value_, hr);
+    return hr;
 }
 
 } // namespace xsx::d3d

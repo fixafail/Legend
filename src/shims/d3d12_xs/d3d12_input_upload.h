@@ -9,6 +9,8 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace xsx::d3d {
@@ -19,10 +21,34 @@ std::uint64_t ReadableInputBytes(std::uint64_t address, std::uint64_t requested)
 class InputUploadPool {
     friend class InputUploadBatch;
     struct Page {
+        InputUploadPool* owner = nullptr;
         Microsoft::WRL::ComPtr<ID3D12Resource> resource;
         std::uint8_t* mapped = nullptr;
         std::uint64_t capacity = 0;
         std::uint64_t used = 0;
+        Page() = default;
+        Page(Page&& other) noexcept
+            : owner(std::exchange(other.owner, nullptr)),
+              resource(std::move(other.resource)),
+              mapped(std::exchange(other.mapped, nullptr)),
+              capacity(std::exchange(other.capacity, 0)),
+              used(std::exchange(other.used, 0)) {}
+        Page& operator=(Page&& other) noexcept {
+            if (this != &other) {
+                ReleaseTracking();
+                owner = std::exchange(other.owner, nullptr);
+                resource = std::move(other.resource);
+                mapped = std::exchange(other.mapped, nullptr);
+                capacity = std::exchange(other.capacity, 0);
+                used = std::exchange(other.used, 0);
+            }
+            return *this;
+        }
+        ~Page() { ReleaseTracking(); }
+        Page(const Page&) = delete;
+        Page& operator=(const Page&) = delete;
+    private:
+        void ReleaseTracking() noexcept;
     };
 public:
     // Completed uploads can feed the next staging pass. Excess free pages
@@ -36,12 +62,15 @@ public:
     private:
         InputUploadPool& pool_;
     };
+    Microsoft::WRL::ComPtr<ID3D12Resource> FindLiveResource(
+        ID3D12Resource* candidate, D3D12_GPU_VIRTUAL_ADDRESS expected_va) noexcept;
 private:
     static bool Take(std::vector<Page>& pages, std::uint64_t& bytes, std::uint64_t size, Page& out) noexcept;
     static bool Store(std::vector<Page>& pages, std::uint64_t& bytes, Page& page) noexcept;
     bool Acquire(ID3D12Device* device, std::uint64_t bytes, Page& page) noexcept;
     void Recycle(std::vector<Page>& pages) noexcept;
     std::mutex mutex_;
+    std::unordered_map<ID3D12Resource*, D3D12_GPU_VIRTUAL_ADDRESS> live_pages_;
     // Ordered by physical allocation size. Only pages whose submission has
     // retired can enter this vector.
     std::vector<Page> free_pages_;

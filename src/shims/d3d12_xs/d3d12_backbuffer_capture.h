@@ -53,7 +53,7 @@ struct TextureReadback {
 };
 
 TextureReadback RecordTextureReadback(ID3D12Device* device, ID3D12GraphicsCommandList* list,
-    ID3D12Resource* source, D3D12_RESOURCE_STATES state) noexcept;
+    ID3D12Resource* source, D3D12_RESOURCE_STATES state, UINT subresource = 0) noexcept;
 // Requires the fence covering the recorded copy to have completed.
 bool WriteColorReadback(const TextureReadback& capture, const std::string& path, BackbufferCaptureStats* stats) noexcept;
 

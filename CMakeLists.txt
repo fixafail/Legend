@@ -178,11 +178,12 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
     src/shims/d3d12_xs/uma_texture_cache.cpp
     src/shims/d3d12_xs/linear_texture_input.cpp
+    src/shims/d3d12_xs/d3d12_gpu_backing.cpp
     src/shims/d3d12_xs/d3d12_xs_wrappers.cpp
     src/shims/d3d12_xs/d3d12_untile_compute.cpp
 )
 if(XSX_ENABLE_TRACE_OP)
-    target_sources(shim_d3d12_xs PRIVATE src/shims/d3d12_xs/d3d12_draw_probe.cpp src/shims/d3d12_xs/d3d12_gpu_backing.cpp)
+    target_sources(shim_d3d12_xs PRIVATE src/shims/d3d12_xs/d3d12_draw_probe.cpp)
     target_compile_definitions(shim_d3d12_xs PRIVATE XSX_ENABLE_TRACE_OP=1)
 endif()
 target_link_libraries(shim_d3d12_xs PRIVATE xsx_shader shim_xmem)

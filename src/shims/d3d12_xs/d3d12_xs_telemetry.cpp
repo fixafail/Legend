@@ -130,18 +130,20 @@ bool DredShaderMarkersEnabled() noexcept {
 
 namespace {
 struct SubmittedShaderMarkers {
+    std::uint64_t submit_seq;
     ID3D12GraphicsCommandList* list;
     std::vector<std::string> markers;
 };
 std::mutex submitted_mutex;
 std::deque<SubmittedShaderMarkers> submitted_markers;
 std::size_t marker_count = 0;
+std::uint64_t next_submit_seq = 0;
 }
 
 void RecordSubmittedShaderMarkers(ID3D12GraphicsCommandList* list, const std::vector<std::string>& markers) {
     if (markers.empty() || markers.size() > 65536) return;
     std::lock_guard lock(submitted_mutex);
-    submitted_markers.push_back({list, markers});
+    submitted_markers.push_back({++next_submit_seq, list, markers});
     marker_count += markers.size();
     while (marker_count > 65536 || submitted_markers.size() > 1024) {
         marker_count -= submitted_markers.front().markers.size();
@@ -150,8 +152,9 @@ void RecordSubmittedShaderMarkers(ID3D12GraphicsCommandList* list, const std::ve
 }
 
 // Some runtimes retain marker opcodes without their PIX strings. Match the
-// actual native list and its full marker count. A reused list can have several
-// matching recordings, so report distinct candidates rather than picking one.
+// actual native list and its full marker count. Report the newest submission's
+// active and remaining markers explicitly alongside any older recordings on the
+// same reused ID3D12GraphicsCommandList*.
 static void LogSubmittedShaderMarkers(ID3D12GraphicsCommandList* list, const D3D12_AUTO_BREADCRUMB_OP* ops,
                                       UINT done, UINT total) {
     if (!DredShaderMarkersEnabled() || !ops || !done || total > 65536) return;
@@ -159,18 +162,40 @@ static void LogSubmittedShaderMarkers(ID3D12GraphicsCommandList* list, const D3D
     const auto count = before + std::count(ops + done, ops + total, D3D12_AUTO_BREADCRUMB_OP_SETMARKER);
     if (!before) return;
     std::vector<std::string> candidates;
-    std::lock_guard lock(submitted_mutex);
-    for (auto it = submitted_markers.rbegin(); it != submitted_markers.rend(); ++it) {
-        if (it->list != list || it->markers.size() != static_cast<std::size_t>(count)) continue;
-        auto end = it->markers.begin() + before;
-        auto last = std::find_if(std::make_reverse_iterator(end), it->markers.rend(),
-                                 [](const auto& marker) { return !marker.empty(); });
-        if (last != it->markers.rend() && std::find(candidates.begin(), candidates.end(), *last) == candidates.end())
-            candidates.push_back(*last);
+    std::uint64_t newest_seq = 0;
+    std::vector<std::string> newest_markers;
+    {
+        std::lock_guard lock(submitted_mutex);
+        for (auto it = submitted_markers.rbegin(); it != submitted_markers.rend(); ++it) {
+            if (it->list != list || it->markers.size() != static_cast<std::size_t>(count)) continue;
+            if (!newest_seq) {
+                newest_seq = it->submit_seq;
+                newest_markers = it->markers;
+            }
+            auto end = it->markers.begin() + before;
+            auto last = std::find_if(std::make_reverse_iterator(end), it->markers.rend(),
+                                     [](const auto& marker) { return !marker.empty(); });
+            if (last != it->markers.rend() && std::find(candidates.begin(), candidates.end(), *last) == candidates.end())
+                candidates.push_back(*last);
+        }
     }
     XSX_LOG_ERROR("d3d12_xs.dll", "DRED submitted markers " + std::to_string(before) + "/" +
-        std::to_string(count) + " distinct shader candidates=" + std::to_string(candidates.size()));
-    for (const auto& shader : candidates) XSX_LOG_ERROR("d3d12_xs.dll", "DRED bound stages " + shader);
+        std::to_string(count) + " newest_submit_seq=" + std::to_string(newest_seq) +
+        " distinct shader candidates=" + std::to_string(candidates.size()));
+    for (std::size_t ci = 0; ci < candidates.size(); ++ci) {
+        XSX_LOG_ERROR("d3d12_xs.dll", std::string(ci == 0 ? "DRED bound stages (newest) " : "DRED bound stages (older reused list) ") + candidates[ci]);
+    }
+    if (!newest_markers.empty()) {
+        const std::size_t start_m = before > 2 ? static_cast<std::size_t>(before - 2) : 0u;
+        const std::size_t end_m = (std::min)(newest_markers.size(), static_cast<std::size_t>(before + 6));
+        std::string window;
+        for (std::size_t mi = start_m; mi < end_m; ++mi) {
+            if (!window.empty()) window += " | ";
+            if (mi + 1 == static_cast<std::size_t>(before)) window += "*";
+            window += "#" + std::to_string(mi + 1) + "=" + (newest_markers[mi].empty() ? "<keep>" : newest_markers[mi]);
+        }
+        XSX_LOG_ERROR("d3d12_xs.dll", "DRED newest marker window: " + window);
+    }
 }
 
 template<class Node>
@@ -182,8 +207,8 @@ static void LogBreadcrumbs(const Node* node) {
         if (done >= total) { ++completed; continue; }
         if (done ? ++active > 24 : ++pending > 6) continue;
         const UINT history_start = total > 65536 ? total - 65536 : 0;
-        const UINT first = (std::max)(history_start, done > 5 ? done - 5 : 0);
-        const UINT end = done + (std::min)(6u, total - done);
+        const UINT first = (std::max)(history_start, done > 12 ? done - 12 : 0);
+        const UINT end = done + (std::min)(32u, total - done);
         std::string ops;
         for (UINT i = first; node->pCommandHistory && i < end; ++i) {
             if (i != first) ops += ',';

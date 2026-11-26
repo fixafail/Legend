@@ -236,6 +236,16 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
            << "    GroupMemoryBarrierWithGroupSync();\n"
            << "    return g_w64_half[p][ctx.vwave_id][0];\n"
            << "}\n";
+        if (!serial && max_vw > 1u) {
+            os << "uint2 W64_GroupVote(inout W64Context ctx, bool b0, bool b1) {\n"
+               << "    uint p = ctx.parity; ctx.parity ^= 1u;\n"
+               << "    if (ctx.vlane == 0u) g_w64_half[p][ctx.vwave_id][0] = (b0 ? 1u : 0u) | (b1 ? 2u : 0u);\n"
+               << "    GroupMemoryBarrierWithGroupSync();\n"
+               << "    uint acc = 0u;\n"
+               << "    [unroll] for (uint w = 0u; w < " << max_vw << "u; ++w) acc |= g_w64_half[p][w][0];\n"
+               << "    return uint2(acc & 1u, (acc >> 1u) & 1u);\n"
+               << "}\n";
+        }
     }
 }
 

@@ -119,6 +119,7 @@ void UnifiedMemoryManager::Free(void* address, std::uint64_t attributes) {
     const std::uintptr_t va = reinterpret_cast<std::uintptr_t>(address);
     AllocationRecord rec{};
     bool found = false;
+    bool aperture_found = false;
     {
         std::unique_lock lock(mutex_);
         const auto it = live_allocations_.find(va);
@@ -128,10 +129,40 @@ void UnifiedMemoryManager::Free(void* address, std::uint64_t attributes) {
             live_allocations_.erase(it);
             found = true;
             global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            const auto ap_it = std::find_if(apertures_.begin(), apertures_.end(),
+                                            [va](const ApertureRecord& ap) noexcept { return ap.base == va; });
+            if (ap_it != apertures_.end()) {
+                const std::uintptr_t ap_base = ap_it->base;
+                const std::uintptr_t ap_end = ap_base + ap_it->size;
+                for (std::uintptr_t slot_va = ap_base; slot_va < ap_end; slot_va += kPageSize64K) {
+                    if (mapped_slots_.contains(slot_va)) {
+                        (void)MapSingle64KSlotLocked(slot_va, 0);
+                    }
+                }
+                free_placeholders_.erase(free_placeholders_.lower_bound(ap_base),
+                                         free_placeholders_.lower_bound(ap_end));
+                apertures_.erase(ap_it);
+                aperture_found = true;
+                global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed);
+            }
         }
     }
 
+    if (aperture_found) {
+        VirtualFree(address, 0, MEM_RELEASE);
+        return;
+    }
+
     if (!found) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(address, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+            mbi.State != MEM_FREE && mbi.AllocationBase == address) {
+            if (mbi.Type == MEM_PRIVATE) {
+                VirtualFree(address, 0, MEM_RELEASE);
+            }
+            return;
+        }
         _aligned_free(address);
         return;
     }
