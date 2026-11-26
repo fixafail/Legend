@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace xsx::d3d {
 
@@ -248,6 +249,15 @@ void LogDredReportOnce(ID3D12Device* dev) noexcept {
     PollDrawInputCapture();
     static std::atomic<bool> done{false};
     if (!dev || done.exchange(true)) return;
+    auto& telem = xsx::GlobalTelemetry();
+    telem.dred_collection_state.store(1u, std::memory_order_release);
+    struct DredFlushGuard {
+        xsx::TelemetrySharedBlock& blk;
+        ~DredFlushGuard() noexcept {
+            xsx::FlushLogFile();
+            blk.dred_collection_state.store(2u, std::memory_order_release);
+        }
+    } guard{telem};
     char hdr[96]{};
     std::snprintf(hdr, sizeof(hdr), "Device removed: reason=0x%08lX",
                   static_cast<unsigned long>(dev->GetDeviceRemovedReason()));
@@ -346,6 +356,60 @@ void RecordFormatSanitizeTelemetry(DXGI_FORMAT before_fmt, DXGI_FORMAT after_fmt
 
 void RecordTopologyApproxTelemetry() noexcept {
     xsx::GlobalTelemetry().workaround_topology_approx.fetch_add(1u, std::memory_order_relaxed);
+}
+
+namespace {
+struct DeviceRemovalWatchState {
+    std::mutex mutex;
+    ID3D12Device* device = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    HANDLE event = nullptr;
+    HANDLE wait = nullptr;
+};
+DeviceRemovalWatchState g_dev_watch;
+
+VOID CALLBACK OnDeviceRemoved(PVOID context, BOOLEAN) {
+    PollDeviceRemovedTelemetry(static_cast<ID3D12Device*>(context));
+}
+} // namespace
+
+void WatchDeviceRemoval(ID3D12Device* native_dev) noexcept {
+    if (!native_dev) return;
+    std::lock_guard lock(g_dev_watch.mutex);
+    if (g_dev_watch.device != nullptr) return;
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    HANDLE wait = nullptr;
+    if (!event || FAILED(native_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
+        FAILED(fence->SetEventOnCompletion(UINT64_MAX, event)) ||
+        !RegisterWaitForSingleObject(&wait, event, OnDeviceRemoved, native_dev, INFINITE, WT_EXECUTEONLYONCE)) {
+        XSX_LOG_WARN("d3d12_xs.dll", "Device-removal watch unavailable; DRED is logged on the next failing call");
+        if (wait) (void)UnregisterWaitEx(wait, INVALID_HANDLE_VALUE);
+        if (event) CloseHandle(event);
+        return;
+    }
+    g_dev_watch.device = native_dev;
+    g_dev_watch.fence = std::move(fence);
+    g_dev_watch.event = event;
+    g_dev_watch.wait = wait;
+}
+
+void UnwatchDeviceRemoval(ID3D12Device* native_dev) noexcept {
+    if (!native_dev) return;
+    HANDLE wait = nullptr;
+    HANDLE event = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    {
+        std::lock_guard lock(g_dev_watch.mutex);
+        if (g_dev_watch.device != native_dev) return;
+        g_dev_watch.device = nullptr;
+        wait = std::exchange(g_dev_watch.wait, nullptr);
+        event = std::exchange(g_dev_watch.event, nullptr);
+        fence = std::move(g_dev_watch.fence);
+    }
+    if (wait) (void)UnregisterWaitEx(wait, INVALID_HANDLE_VALUE);
+    if (event) CloseHandle(event);
+    fence.Reset();
 }
 
 void PollDeviceRemovedTelemetry(ID3D12Device* native_dev) noexcept {

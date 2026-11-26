@@ -795,6 +795,10 @@ int RunControlled(const std::filesystem::path& exe_path,
     std::uint64_t fc_cpp_exceptions = 0u;
     WatchObjConfig watch_cfg = ParseWatchObjEnv();
     std::vector<DWORD> live_tids{pi.dwThreadId};
+    bool saw_removing_device = false;
+    bool dred_grace_used = false;
+    HANDLE dred_paused_thread = nullptr;
+    std::chrono::steady_clock::time_point dred_grace_deadline{};
     char sample_at[24]{};
     GetEnvironmentVariableA("XSX_SAMPLE_THREADS_MS", sample_at, sizeof(sample_at));
     auto sample_after_ms = std::strtoll(sample_at, nullptr, 10);
@@ -815,8 +819,23 @@ int RunControlled(const std::filesystem::path& exe_path,
             break;
         }
 
+        if (dred_paused_thread != nullptr) {
+            const std::uint32_t dred_st = shm_telemetry
+                ? shm_telemetry->dred_collection_state.load(std::memory_order_acquire)
+                : 2u;
+            const bool done_or_expired = (dred_st == 2u) || (std::chrono::steady_clock::now() >= dred_grace_deadline);
+            if (done_or_expired) {
+                XSX_LOG_INFO("LIVE", dred_st == 2u
+                    ? "DRED report flushed; resuming paused second-chance exception thread"
+                    : "DRED grace window elapsed; resuming paused second-chance exception thread");
+                ResumeThread(dred_paused_thread);
+                CloseHandle(dred_paused_thread);
+                dred_paused_thread = nullptr;
+            }
+        }
+
         DEBUG_EVENT ev{};
-        if (!WaitForDebugEvent(&ev, 100)) {
+        if (!WaitForDebugEvent(&ev, dred_paused_thread ? 25u : 100u)) {
             const DWORD err = GetLastError();
             if (err == ERROR_SEM_TIMEOUT) {
                 continue;
@@ -923,6 +942,7 @@ int RunControlled(const std::filesystem::path& exe_path,
                             }
                             XSX_LOG_INFO("CHILD_DBG", s);
                             if (s.find("Removing Device") != std::string::npos) {
+                                saw_removing_device = true;
                                 if (shm_telemetry) {
                                     shm_telemetry->device_removed_count.fetch_add(1u, std::memory_order_relaxed);
                                 }
@@ -944,6 +964,9 @@ int RunControlled(const std::filesystem::path& exe_path,
                                 WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(wlen),
                                                     s.data(), n, nullptr, nullptr);
                                 XSX_LOG_INFO("CHILD_DBG", s);
+                                if (s.find("Removing Device") != std::string::npos) {
+                                    saw_removing_device = true;
+                                }
                             }
                         }
                     }
@@ -1171,6 +1194,25 @@ int RunControlled(const std::filesystem::path& exe_path,
                     DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods,
                                             code == 0xC0000374u ? "heap corruption" : "first-chance access violation");
                 }
+                if (ex.dwFirstChance == 0 && !dred_grace_used && shm_telemetry) {
+                    const std::uint32_t dred_st = shm_telemetry->dred_collection_state.load(std::memory_order_acquire);
+                    const bool want_wait = (dred_st == 1u) ||
+                        ((saw_removing_device || shm_telemetry->device_removed_count.load(std::memory_order_acquire) > 0u) && dred_st != 2u);
+                    if (want_wait) {
+                        HANDLE th = OpenThread(THREAD_SUSPEND_RESUME, FALSE, ev.dwThreadId);
+                        if (th) {
+                            if (SuspendThread(th) != static_cast<DWORD>(-1)) {
+                                dred_grace_used = true;
+                                dred_paused_thread = th;
+                                dred_grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+                                XSX_LOG_WARN("LIVE", "Pausing second-chance exception briefly up to 3000 ms for in-flight DRED report");
+                                cont_status = DBG_CONTINUE;
+                                break;
+                            }
+                            CloseHandle(th);
+                        }
+                    }
+                }
                 cont_status = DBG_EXCEPTION_NOT_HANDLED;
                 break;
             }
@@ -1194,6 +1236,10 @@ int RunControlled(const std::filesystem::path& exe_path,
         exit_code = 124;
     }
 
+    if (dred_paused_thread != nullptr) {
+        CloseHandle(dred_paused_thread);
+        dred_paused_thread = nullptr;
+    }
     WaitForSingleObject(pi.hProcess, 2000);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);

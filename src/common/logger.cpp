@@ -125,6 +125,17 @@ XSX_CORE_API void LogMessage(LogLevel level, std::string_view module, std::strin
     }
 }
 
+XSX_CORE_API void FlushLogFile() noexcept {
+    auto& st = GetState();
+    std::lock_guard lock(st.mutex);
+    if (st.file.is_open()) {
+        st.file.flush();
+    }
+    if (st.console_enabled) {
+        std::fflush(stdout);
+    }
+}
+
 XSX_CORE_API bool ShouldLogStub(std::atomic<std::uint64_t>& hit_counter,
                                 std::uint64_t max_verbose_hits,
                                 std::uint64_t summary_interval) {

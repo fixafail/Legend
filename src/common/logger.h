@@ -24,6 +24,7 @@ enum class LogLevel : std::uint8_t {
 XSX_CORE_API void SetLogConsoleEnabled(bool enabled);
 XSX_CORE_API void SetLogFilePath(std::wstring_view path);
 XSX_CORE_API void LogMessage(LogLevel level, std::string_view module, std::string_view message);
+XSX_CORE_API void FlushLogFile() noexcept;
 XSX_CORE_API bool ShouldLogStub(std::atomic<std::uint64_t>& hit_counter,
                                 std::uint64_t max_verbose_hits = 5,
                                 std::uint64_t summary_interval = 1000);

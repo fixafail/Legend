@@ -2104,6 +2104,7 @@ struct XboxDevice {
             fallback_root_sig = nullptr;
         }
         if (native) {
+            UnwatchDeviceRemoval(native);
             native->Release();
             native = nullptr;
         }
@@ -14941,6 +14942,7 @@ HRESULT CreateXboxDeviceObject(void* adapter,
                   opts1.WaveLaneCountMax,
                   params ? params->version : 0u);
     XSX_LOG_INFO("d3d12_xs.dll", dev_msg);
+    WatchDeviceRemoval(xdev->native);
 
     const HRESULT qhr = XboxDevice::Qi(xdev, riid, pp_device);
     XboxDevice::Release(xdev);

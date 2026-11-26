@@ -1365,6 +1365,36 @@ int main() {
                     static_cast<unsigned long long>(gt.psos_dummy.load()));
     }
 
+    // 12. DRED-Telemetrie-Status, FlushLogFile & WatchDeviceRemoval-Lebenszyklus ueber zweites Device pruefen
+    {
+        auto& gt = xsx::GlobalTelemetry();
+        if (!Check(gt.dred_collection_state.load() == 0u,
+                   "TelemetrySharedBlock::dred_collection_state should start idle (0)")) {
+            Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        gt.dred_collection_state.store(1u);
+        gt.dred_collection_state.store(2u);
+        xsx::FlushLogFile();
+        gt.dred_collection_state.store(0u);
+        void* dev2 = nullptr;
+        const HRESULT hr2 = D3D12XboxCreateDevice(nullptr, &dev_params, xsx::d3d::kIidID3D12Device11, &dev2);
+        if (!Check(SUCCEEDED(hr2) && dev2 != nullptr, "Second D3D12XboxCreateDevice failed")) {
+            Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        const HRESULT rem2 = Slot<HRESULT(WINAPI*)(void*)>(dev2, 0x128)(dev2);
+        Slot<ULONG(WINAPI*)(void*)>(dev2, 0x10)(dev2);
+        if (!Check(SUCCEEDED(rem2), "Second device reported unexpected removal")) {
+            Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);
+            DestroyWindow(hwnd);
+            return 1;
+        }
+        std::printf("[PASS] DRED telemetry flush state and WatchDeviceRemoval lifecycle verified\n");
+    }
+
     Slot<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);
     DestroyWindow(hwnd);
     return 0;

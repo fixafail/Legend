@@ -89,6 +89,8 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> device_removed_count{0};
     std::atomic<std::uint32_t> last_device_removed_hr{0};
     std::atomic<std::uint32_t> summary_logged{0};
+    // 0 = idle, 1 = LogDredReportOnce collecting, 2 = DRED flushed to log
+    std::atomic<std::uint32_t> dred_collection_state{0};
 };
 #pragma warning(pop)
 
