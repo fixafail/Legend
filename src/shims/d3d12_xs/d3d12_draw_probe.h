@@ -23,6 +23,8 @@ struct IndirectProbe {
     UINT64 guest_arguments{}, guest_count{};
     bool has_count{}, count_copied{};
     Microsoft::WRL::ComPtr<ID3D12Resource> arguments, count, readback;
+    // Persistent mapping of the readback heap. It stays readable after a device removal.
+    void* mapped{};
 };
 IndirectProbe RecordIndirectProbe(ID3D12Device* device, ID3D12GraphicsCommandList* list, UINT maximum,
     IndirectProbeLayout layout, IndirectProbeSource arguments, IndirectProbeSource count);
@@ -85,6 +87,13 @@ struct DrawProbe {
     std::optional<ProducerUavProbe> producer_uavs;
     bool sample_views{};
     std::vector<ComputeViewSample> views;
+    // Guest constant views copied at the dispatch position: guest memory and the bound native view.
+    struct ConstantSample {
+        UINT table{}, slot{}, bytes{};
+        UINT64 guest{};
+        IndirectProbe guest_memory, shader_view;
+    };
+    std::vector<ConstantSample> constant_samples;
     D3D12_QUERY_TYPE query_type = D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
     unsigned submissions{};
 };

@@ -1,5 +1,8 @@
 #include "shims/d3d12_xs/d3d12_xs_telemetry.h"
 #include "shims/d3d12_xs/draw_input_capture.h"
+#ifdef XSX_ENABLE_TRACE_OP
+#include "shims/d3d12_xs/d3d12_draw_probe.h"
+#endif
 
 #include "common/logger.h"
 #include <wrl/client.h>
@@ -355,6 +358,9 @@ void PollDeviceRemovedTelemetry(ID3D12Device* native_dev) noexcept {
         if (prev != hr_u) {
             t.device_removed_count.fetch_add(1u, std::memory_order_relaxed);
             LogDredReportOnce(native_dev);
+#ifdef XSX_ENABLE_TRACE_OP
+            PollDrawProbes();
+#endif
         }
     }
 }

@@ -43,9 +43,10 @@ void ReportIndirect(const DrawProbe& probe) {
     const UINT64 total_readback_bytes = packed + (sample.count_copied ? sizeof(UINT) : 0);
     const D3D12_RANGE range{0, static_cast<SIZE_T>(total_readback_bytes)};
     const UINT* words{};
-    void* mapped{};
-    if (sample.readback && SUCCEEDED(sample.readback->Map(0, &range, &mapped)))
-        words = static_cast<const UINT*>(mapped);
+    void* mapped = sample.mapped;
+    bool owned = false;
+    if (!mapped && sample.readback && SUCCEEDED(sample.readback->Map(0, &range, &mapped))) owned = true;
+    if (mapped) words = static_cast<const UINT*>(mapped);
     const auto& layout = sample.layout;
     std::optional<UINT> effective;
     if (!sample.has_count) {
@@ -125,7 +126,34 @@ void ReportIndirect(const DrawProbe& probe) {
         XSX_LOG_INFO("d3d12_xs.dll", detail.str());
     }
     const D3D12_RANGE no_writes{};
-    sample.readback->Unmap(0, &no_writes);
+    if (owned) sample.readback->Unmap(0, &no_writes);
+}
+
+void ReportConstantSamples(const DrawProbe& probe, const char* when) {
+    for (const auto& c : probe.constant_samples) {
+        std::ostringstream out;
+        out << "GPU constant " << when << ' ' << probe.ps << " list=" << probe.list << " table=" << c.table
+            << " slot=" << c.slot << " guest=0x" << std::hex << c.guest << std::dec << " bytes=" << c.bytes;
+        const auto add = [&](const char* name, const IndirectProbe& s) {
+            out << ' ' << name << '=';
+            if (!s.mapped || !s.records) {
+                out << "unavailable";
+                return;
+            }
+            const auto* w = static_cast<const UINT*>(s.mapped);
+            const size_t n = c.bytes / sizeof(UINT);
+            const size_t head = (std::min)(n, size_t{8});
+            const size_t tail = n > 12 ? n - 4 : head;
+            out << s.arguments.Get() << '+' << s.argument_offset << " head=" << std::hex;
+            for (size_t i = 0; i < head; ++i) out << (i ? "," : "") << w[i];
+            out << " tail@" << std::dec << tail << '=' << std::hex;
+            for (size_t i = tail; i < n; ++i) out << (i != tail ? "," : "") << w[i];
+            out << std::dec;
+        };
+        add("guest_memory", c.guest_memory);
+        add("shader_view", c.shader_view);
+        XSX_LOG_INFO("d3d12_xs.dll", out.str());
+    }
 }
 
 bool ReadGuestForProbe(UINT64 base, UINT64 offset, void* destination, SIZE_T bytes) {
@@ -204,6 +232,7 @@ void Report(const DrawProbe& probe) {
         XSX_LOG_INFO("d3d12_xs.dll", info.str());
     }
     if (probe.indirect) ReportIndirect(probe);
+    ReportConstantSamples(probe, "after_fence");
     if (!probe.views.empty()) {
         char dir[MAX_PATH]{};
         const auto n = GetEnvironmentVariableA("XSX_SCREENSHOT_DIR", dir, MAX_PATH);
@@ -394,6 +423,8 @@ IndirectProbe RecordIndirectProbe(ID3D12Device* device, ID3D12GraphicsCommandLis
     if (!rd.Width || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd,
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&sample.readback)))) return sample;
     TraceGpuResource(device, sample.readback.Get(), "draw_probe.indirect");
+    const D3D12_RANGE whole{0, static_cast<SIZE_T>(rd.Width)};
+    if (FAILED(sample.readback->Map(0, &whole, &sample.mapped))) sample.mapped = nullptr;
     D3D12_RESOURCE_BARRIER barriers[2]{};
     UINT num_barriers = 0;
     const auto add_copy_state = [&](const IndirectProbeSource& source) {
@@ -640,11 +671,11 @@ void ProducerUavProbe::Report(const std::string& label, ID3D12Fence* fence, UINT
                             detail << " guest_submit_vsharp_va=0x" << std::hex << buffer.gpu_va << std::dec
                                    << " guest_submit_vsharp_bytes=" << buffer.byte_size;
                         if (table.guest_read & (1u << i)) detail << " guest_changed=" << (words != table.guest_words[i]);
-                        // Before submission, small guest constant and address views are still CPU-visible.
+                        // At submission, small guest constant and address views are CPU-visible.
                         // Record their head and tail words so loop bounds and indices can be checked.
                         const UINT64 view_bytes = wanted.Valid() && wanted.kind != GuestView::view &&
                             wanted.kind != GuestView::image ? wanted.SubmittedBytes() : 0;
-                        if (!fence && view_bytes >= sizeof(UINT) && view_bytes <= 4096) {
+                        if (view_bytes >= sizeof(UINT) && view_bytes <= 4096) {
                             std::vector<UINT> contents(static_cast<size_t>(view_bytes / sizeof(UINT)));
                             if (ReadGuestForProbe(wanted.value, 0, contents.data(), contents.size() * sizeof(UINT))) {
                                 const size_t head = (std::min)(contents.size(), size_t{8});
@@ -745,6 +776,15 @@ void PollDrawProbes() {
         if (completed != UINT64_MAX) {
             for (const auto& probe : entry.probes) {
                 if (probe->submissions == 1) Report(*probe);
+            }
+        } else {
+            // The device was removed. Copies recorded before the faulting command can still have landed
+            // in the persistently mapped readback heaps; label them so they are not mistaken for retirement.
+            for (const auto& probe : entry.probes) {
+                if (probe->submissions != 1) continue;
+                XSX_LOG_INFO("d3d12_xs.dll", "Probe readback after device removal " + probe->ps);
+                if (probe->indirect && probe->indirect->mapped) ReportIndirect(*probe);
+                ReportConstantSamples(*probe, "after_device_removal");
             }
         }
         return true;

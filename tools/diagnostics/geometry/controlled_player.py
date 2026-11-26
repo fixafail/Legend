@@ -17,6 +17,25 @@ u.GetDlgItem.restype = w.HWND
 u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 enum = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 u.GetForegroundWindow.restype = w.HWND
+u.OpenInputDesktop.restype = w.HANDLE
+u.GetThreadDesktop.restype = w.HANDLE
+u.SetThreadDesktop.argtypes = [w.HANDLE]
+u.EnumDesktopWindows.argtypes = [w.HANDLE, c.c_void_p, w.LPARAM]
+
+def desktop_name(handle):
+    buffer = c.create_unicode_buffer(256)
+    needed = w.DWORD()
+    u.GetUserObjectInformationW(handle, 2, buffer, c.sizeof(buffer), c.byref(needed))
+    return buffer.value
+
+# Foreground ownership is defined per desktop. Measure it on the desktop that receives the user's input.
+own_desktop = u.GetThreadDesktop(c.windll.kernel32.GetCurrentThreadId())
+input_desktop = u.OpenInputDesktop(0, False, 0x0001 | 0x0040 | 0x0080)
+if input_desktop and u.SetThreadDesktop(input_desktop):
+    print(f'Window checks on input desktop {desktop_name(input_desktop)} '
+          f'(launcher desktop {desktop_name(own_desktop)})', flush=True)
+else:
+    print(f'Input desktop unavailable; window checks stay on {desktop_name(own_desktop)}', flush=True)
 u.SetForegroundWindow.argtypes = [w.HWND]
 u.ShowWindow.argtypes = [w.HWND, c.c_int]
 u.IsIconic.argtypes = [w.HWND]
@@ -62,6 +81,8 @@ def windows():
             result.append((hwnd, title.value, klass.value))
         return True
     u.EnumWindows(each, 0)
+    if not result and own_desktop:
+        u.EnumDesktopWindows(own_desktop, each, 0)
     return result
 
 def tail():

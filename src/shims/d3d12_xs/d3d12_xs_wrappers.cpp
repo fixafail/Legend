@@ -6787,6 +6787,55 @@ struct XboxCommandList {
                 }
                 s->probes.back()->indirect = RecordIndirectProbe(s->owner->native, s->native, maxc,
                     action.probe_layout, arguments, count);
+                // Constant views lie in guest memory. Copy them at this point of the list twice: from the
+                // guest-backed buffer (what the guest GPU reads now) and from the bound native view.
+                auto& sampled = *s->probes.back();
+                if (sampled.producer_uavs && sampled.producer_uavs->slots && sampled.producer_uavs->registry) {
+                    const auto& observation = *sampled.producer_uavs;
+                    for (const auto& table : observation.tables) {
+                        for (UINT i = 0; i < table.guest_count && i < 16 && table.base + i < observation.slots->count; ++i) {
+                            std::array<UINT, 4> words{};
+                            SIZE_T copied{};
+                            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(table.guest_address +
+                                    UINT64(i) * table.guest_stride), words.data(), sizeof(words), &copied) ||
+                                copied != sizeof(words)) continue;
+                            GuestView token{};
+                            std::memcpy(&token, words.data(), sizeof(token));
+                            const UINT sample_bytes = (std::min)(token.size, 4096u) & ~3u;
+                            if (token.kind != GuestView::constant || !token.value || !sample_bytes) continue;
+                            IndirectProbeLayout whole{};
+                            whole.stride = whole.payload = sample_bytes;
+                            DrawProbe::ConstantSample sample{};
+                            sample.table = table.index;
+                            sample.slot = i;
+                            sample.bytes = sample_bytes;
+                            sample.guest = token.value;
+                            IndirectProbeSource guest_source{}, view_source{};
+                            {
+                                std::shared_lock va_lock(g_va_mutex);
+                                const auto hit = g_va_mappings.Find(token.value, D3D12_RESOURCE_DIMENSION_BUFFER);
+                                guest_source.resource = hit.resource;
+                                guest_source.offset = hit.offset;
+                            }
+                            const auto observed = observation.slots->Read(static_cast<UINT>(table.base + i), *observation.registry);
+                            if (observed.known && observed.view.resource) {
+                                view_source.resource = observed.view.resource;
+                                view_source.offset = observed.view.first + observed.view.displacement;
+                            }
+                            {
+                                std::lock_guard lock(s->state_mutex);
+                                for (auto* source_ref : {&guest_source, &view_source}) {
+                                    const auto it = source_ref->resource ? s->local_states.find(source_ref->resource)
+                                                                         : s->local_states.end();
+                                    if (it != s->local_states.end()) source_ref->state = it->second;
+                                }
+                            }
+                            sample.guest_memory = RecordIndirectProbe(s->owner->native, s->native, 1, whole, guest_source, {});
+                            sample.shader_view = RecordIndirectProbe(s->owner->native, s->native, 1, whole, view_source, {});
+                            sampled.constant_samples.push_back(std::move(sample));
+                        }
+                    }
+                }
             }
 #endif
             if (alias) {
