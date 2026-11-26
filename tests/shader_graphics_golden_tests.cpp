@@ -789,7 +789,8 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
             EncVop1(6u,1u,257u), EncVop1(6u,2u,258u), // x,y from the group thread index
             EncVop2(3u,1u,1u,241u), EncVop2(3u,2u,2u,241u),
             EncVop1(1u,3u,128u), EncVop1(1u,4u,242u), // z=0, w=1
-            EncVop1(1u,6u,255u), 0x00200400u, // packed indices (0,1,2)
+            // RDNA2 primitive connectivity: indices (0,1,2) with all three edge flags set.
+            EncVop1(1u,6u,255u), 0x00200400u | (1u << 9) | (1u << 19) | (1u << 29),
             EncVop1(1u,7u,240u), EncVop1(1u,8u,255u), 0x3e800000u,
             EncExp0(20u,1u,false,false), EncExp1(6u,0u,0u,0u),
             EncExp0(12u,15u,false,false), EncExp1(1u,2u,3u,4u),

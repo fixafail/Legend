@@ -4215,8 +4215,9 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
            << "    uint packed = _xsx_mesh_count; uint nv = min(packed & 0x7ffu, " << container.mesh_max_vertices
            << "u); uint np = min((packed >> 12u) & 0x7ffu, " << container.mesh_max_primitives << "u);\n"
            << "    SetMeshOutputCounts(nv, np);\n    if (gidx < nv) verts[gidx] = vertex;\n"
-           << "    if (gidx < np) { " << itype << " indices = " << itype << "(prim & 1023u, (prim >> 10) & 1023u"
-           << (triangle ? ", (prim >> 20) & 1023u" : "") << ");\n"
+           // Each 10-bit RDNA2 corner carries a 9-bit vertex index and a rasterization edge flag.
+           << "    if (gidx < np) { " << itype << " indices = " << itype << "(prim & 511u, (prim >> 10) & 511u"
+           << (triangle ? ", (prim >> 20) & 511u" : "") << ");\n"
            << "        prims[gidx] = ((prim & 0x80000000u) != 0u || any(indices >= nv)) ? (" << itype << ")0 : indices; }\n}\n";
     }
 
