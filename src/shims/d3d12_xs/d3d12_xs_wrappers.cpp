@@ -3073,7 +3073,9 @@ struct XboxCommandList {
                     const auto& view = b.observation.view;
                     const UINT kind = (view.flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 11u :
                         view.format == DXGI_FORMAT_UNKNOWN ? 12u : 10u;
-                    if (!b.is_buffer || !b.observation.known || it->writable != view.writable || it->kind != kind) {
+                    const bool compatible_null = !view.resource && !view.counter;
+                    if (!b.is_buffer || !b.observation.known || it->writable != view.writable ||
+                        (!compatible_null && it->kind != kind)) {
                         std::ostringstream oss;
                         oss << "slot_kind_or_observation_mismatch(table=" << b.table << ",offset=" << b.offset
                             << ",heap_slot=" << b.slot << ",obs_known=" << b.observation.known
@@ -14256,11 +14258,13 @@ HRESULT CreateXboxDeviceObject(void* adapter,
 
     ID3D12Device* nat_dev = nullptr;
     bool using_warp = false;
-    if (adapter) {
+    wchar_t warp_env[4]{};
+    const bool force_warp = GetEnvironmentVariableW(L"XSX_FORCE_WARP", warp_env, 4) == 1 && warp_env[0] == L'1';
+    if (adapter && !force_warp) {
         hr = create_dev(static_cast<IUnknown*>(adapter), &nat_dev);
     } else {
         IDXGIAdapter1* best_hw = nullptr;
-        for (UINT idx = 0; factory->EnumAdapters1(idx, &best_hw) != DXGI_ERROR_NOT_FOUND; ++idx) {
+        for (UINT idx = 0; !force_warp && factory->EnumAdapters1(idx, &best_hw) != DXGI_ERROR_NOT_FOUND; ++idx) {
             DXGI_ADAPTER_DESC1 desc{};
             best_hw->GetDesc1(&desc);
             if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {

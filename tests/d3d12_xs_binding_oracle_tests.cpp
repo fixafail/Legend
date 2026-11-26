@@ -1945,6 +1945,182 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                     ring_alias_ok = false;
                 }
             }
+
+            // Canonical typed null buffer SRVs (pResource == nullptr, Format == R32_UINT, NumElements == 0 or > 0,
+            // reproducing step3j CS_UpdateParticles 0x100000004 / 0x100000042) bound to a ByteAddressBuffer /
+            // StructuredBuffer (expected_kind=11) slot in ExecuteIndirect must pass PlanComputeAliases, execute
+            // scalar + vector loads cleanly as zero on GPU/WARP, and still reject non-null kind mismatches.
+            if (ring_alias_ok) {
+                D3D12_DESCRIPTOR_RANGE1 srv_ind_ranges[2]{
+                    {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 1u, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 0u},
+                    {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 1u, 1u, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 1u},
+                };
+                D3D12_ROOT_PARAMETER1 srv_ind_param{};
+                srv_ind_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                srv_ind_param.DescriptorTable = {2u, srv_ind_ranges};
+                srv_ind_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                D3D12_VERSIONED_ROOT_SIGNATURE_DESC srv_ind_vrs{};
+                srv_ind_vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+                srv_ind_vrs.Desc_1_1 = {1u, &srv_ind_param};
+                Microsoft::WRL::ComPtr<ID3DBlob> srv_ind_rsb;
+                Microsoft::WRL::ComPtr<ID3D12RootSignature> srv_ind_rs;
+                bool null_srv_alias_ok =
+                    SUCCEEDED(D3D12SerializeVersionedRootSignature(&srv_ind_vrs, &srv_ind_rsb, nullptr)) &&
+                    SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+                        dev, 0u, srv_ind_rsb->GetBufferPointer(), srv_ind_rsb->GetBufferSize(), IID_PPV_ARGS(&srv_ind_rs))) &&
+                    srv_ind_rs;
+
+                // Loads scalar dword[4] via s_buffer_load_dword AND vector dword[0] via buffer_load_dword from t0 (kind=11),
+                // adds 0x55AA1234u, and stores to u1 (ring_buf+1024, aliasing indirect dispatch args at ring_buf+512).
+                const std::vector<std::uint32_t> null_srv_isa{
+                    EncSmem0(2u, 0u, 8u), EncSmem1(125u, 0u),
+                    EncSmem0(2u, 4u, 8u), EncSmem1(125u, 32u),
+                    EncSmem0(8u, 12u, 0u), EncSmem1(125u, 16u),
+                    EncVop1(1u, 0u, 128u),
+                    EncMubuf0(12u, true, false, 0u), EncMubuf1(0u, 2u, 0u),
+                    EncVop1(1u, 3u, 255u), 0x55AA1234u,
+                    EncVop2(37u, 1u, 2u, 12u),   // v_add_nc_u32 v1, s12, v2
+                    EncVop2(37u, 1u, 1u, 256u + 3u), // v_add_nc_u32 v1, v3, v1
+                    EncMubuf0(28u, false, false), EncMubuf1(0u, 1u, 1u),
+                    EncSopp(1u, 0)
+                };
+                const auto null_srv_dxbc = BuildFssmDxbc(
+                    ShaderStage::Compute, 11, (10u << 16) | 0x20u, {}, {},
+                    {{5u, 1u, 0u, 12u}, {7u, 1u, 1u, 11u}},
+                    {{0x300u, 0u, 0u, 16u, 0u, 8u, 4u}, {0x303u, 8u, 1u, 4u, 0u, 8u, 4u}},
+                    {{3u, 0u, 1u, 0u, 8u}, {3u, 8u, 1u, 1u, 8u}}, null_srv_isa, 1u);
+                D3D12_COMPUTE_PIPELINE_STATE_DESC null_cpso_desc{};
+                null_cpso_desc.pRootSignature = srv_ind_rs.Get();
+                null_cpso_desc.CS = {null_srv_dxbc.data(), null_srv_dxbc.size()};
+                void* null_cpso = nullptr;
+                if (null_srv_alias_ok) {
+                    null_srv_alias_ok =
+                        SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(
+                            dev, 0x58)(dev, &null_cpso_desc, xsx::d3d::kIidID3D12PipelineState, &null_cpso)) &&
+                        null_cpso;
+                }
+
+                D3D12_DESCRIPTOR_HEAP_DESC cpu_null_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4u,
+                                                       D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+                void* cpu_null_heap = nullptr;
+                if (null_srv_alias_ok) {
+                    null_srv_alias_ok =
+                        SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(
+                            dev, 0x70)(dev, &cpu_null_hd, xsx::d3d::kIidID3D12DescriptorHeap, &cpu_null_heap)) &&
+                        cpu_null_heap;
+                }
+
+                const UINT64 null_cs_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 24u) * cbv_incr;
+                if (null_srv_alias_ok) {
+                    const UINT64 cpu_null_base = Vtbl<UINT64(WINAPI*)(void*)>(cpu_null_heap, 0x48)(cpu_null_heap);
+                    Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
+                        dev, ring_buf, nullptr, &ring_uav, null_cs_table + cbv_incr);
+
+                    for (UINT num_elems : {0u, 76800u}) {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC typed_null{};
+                        typed_null.Format = DXGI_FORMAT_R32_UINT;
+                        typed_null.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                        typed_null.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        typed_null.Buffer.NumElements = num_elems;
+                        const UINT64 src_slot = cpu_null_base + (num_elems ? cbv_incr : 0u);
+                        Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, UINT64)>(dev, 0x90)(
+                            dev, nullptr, &typed_null, src_slot);
+                        Vtbl<void(WINAPI*)(void*, UINT, UINT64, UINT64, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0xC0)(
+                            dev, 1u, null_cs_table, src_slot, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+                        Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
+                        Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, null_cpso, 0u);
+                        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl, 0x100)(worker_cl, 1u, wh);
+                        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl, 0x108)(worker_cl, srv_ind_rs.Get());
+                        Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, null_cs_table);
+                        D3D12_RESOURCE_BARRIER src_to_ind{};
+                        src_to_ind.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                 D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &src_to_ind);
+                        Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(worker_cl, 0x1E8)(
+                            worker_cl, disp_sig.Get(), 1u, ring_buf, 512ULL, nullptr, 0ULL);
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &uav_to_src);
+                        Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(worker_cl, 0x78)(
+                            worker_cl, rb_buf, 0ULL, ring_buf, 1024ULL, sizeof(std::uint32_t));
+                        Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
+
+                        void* one_list[1] = {worker_cl};
+                        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, one_list);
+                        if (!WaitQueueIdle(q, dev)) {
+                            null_srv_alias_ok = false;
+                            break;
+                        }
+                        std::uint32_t got_null_val = 0u;
+                        if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
+                                rb_buf, 0u, nullptr, reinterpret_cast<void**>(&rb_words))) && rb_words) {
+                            got_null_val = rb_words[0];
+                            rb_words[0] = 0xCAFE1111u;
+                            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+                        }
+                        if (got_null_val != 0x55AA1234u) {
+                            std::fprintf(stderr,
+                                         "[FAIL] Canonical typed null SRV (NumElements=%u) on raw compute slot failed: got=0x%08x\n",
+                                         num_elems, got_null_val);
+                            null_srv_alias_ok = false;
+                            break;
+                        }
+                    }
+
+                    // Counter-probe: a NON-NULL typed R32_UINT SRV bound to expected_kind=11 MUST still fail PlanComputeAliases!
+                    if (null_srv_alias_ok &&
+                        GetEnvironmentVariableA("XSX_COMPUTE_BUFFER_ALIASES", alias_env, sizeof(alias_env)) > 0 &&
+                        (!std::strcmp(alias_env, "auto") || !std::strcmp(alias_env, "snapshot")) &&
+                        GetEnvironmentVariableA("XSX_STOP_BEFORE_TRACED_SUBMIT", stop_env, sizeof(stop_env)) > 0 &&
+                        stop_env[0] == '1') {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC non_null_typed{};
+                        non_null_typed.Format = DXGI_FORMAT_R32_UINT;
+                        non_null_typed.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                        non_null_typed.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        non_null_typed.Buffer.NumElements = 16u;
+                        const UINT64 bad_src = cpu_null_base + 2u * cbv_incr;
+                        Vtbl<void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, UINT64)>(dev, 0x90)(
+                            dev, sbuf, &non_null_typed, bad_src);
+                        Vtbl<void(WINAPI*)(void*, UINT, UINT64, UINT64, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0xC0)(
+                            dev, 1u, null_cs_table, bad_src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+                        Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
+                        Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, null_cpso, 0u);
+                        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl, 0x100)(worker_cl, 1u, wh);
+                        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl, 0x108)(worker_cl, srv_ind_rs.Get());
+                        Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, null_cs_table);
+                        D3D12_RESOURCE_BARRIER src_to_ind{};
+                        src_to_ind.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                                 D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &src_to_ind);
+                        Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(worker_cl, 0x1E8)(
+                            worker_cl, disp_sig.Get(), 1u, ring_buf, 512ULL, nullptr, 0ULL);
+                        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &uav_to_src);
+                        Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(worker_cl, 0x78)(
+                            worker_cl, rb_buf, 0ULL, ring_buf, 1024ULL, sizeof(std::uint32_t));
+                        Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
+
+                        void* bad_one[1] = {worker_cl};
+                        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, bad_one);
+                        WaitQueueIdle(q, dev);
+
+                        std::uint32_t after_non_null = 0u;
+                        if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
+                                rb_buf, 0u, nullptr, reinterpret_cast<void**>(&rb_words))) && rb_words) {
+                            after_non_null = rb_words[0];
+                            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+                        }
+                        if (after_non_null != 0xCAFE1111u) {
+                            std::fprintf(stderr,
+                                         "[FAIL] Non-null typed SRV kind mismatch was NOT rejected (got=0x%08x)\n",
+                                         after_non_null);
+                            null_srv_alias_ok = false;
+                        }
+                    }
+                }
+                if (cpu_null_heap) Vtbl<ULONG(WINAPI*)(void*)>(cpu_null_heap, 0x10)(cpu_null_heap);
+                if (null_cpso) Vtbl<ULONG(WINAPI*)(void*)>(null_cpso, 0x10)(null_cpso);
+                if (!null_srv_alias_ok) ring_alias_ok = false;
+            }
         }
 
         if (worker_cl_2) Vtbl<ULONG(WINAPI*)(void*)>(worker_cl_2, 0x10)(worker_cl_2);

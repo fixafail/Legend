@@ -515,6 +515,41 @@ struct ComputeAliasPlan {
             }
             const auto& view = b.observation.view;
             words[slot] = b.metadata;
+            if (!view.resource && !view.counter) {
+                if (view.writable) {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC null_uav{};
+                    null_uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    null_uav.Buffer.NumElements = 1u;
+                    if (b.expected_kind == 10u) {
+                        null_uav.Format = (view.format != DXGI_FORMAT_UNKNOWN && view.format != DXGI_FORMAT_R32_TYPELESS)
+                                              ? view.format
+                                              : DXGI_FORMAT_R32_UINT;
+                        words[slot] = xsx::BufferScalarTag(null_uav.Format);
+                    } else {
+                        null_uav.Format = DXGI_FORMAT_R32_TYPELESS;
+                        null_uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                        words[slot] = 0u;
+                    }
+                    device->CreateUnorderedAccessView(nullptr, nullptr, &null_uav, dest);
+                } else {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{};
+                    null_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    null_srv.Buffer.NumElements = 1u;
+                    if (b.expected_kind == 10u) {
+                        null_srv.Format = (view.format != DXGI_FORMAT_UNKNOWN && view.format != DXGI_FORMAT_R32_TYPELESS)
+                                              ? view.format
+                                              : DXGI_FORMAT_R32_UINT;
+                        words[slot] = xsx::BufferScalarTag(null_srv.Format);
+                    } else {
+                        null_srv.Format = DXGI_FORMAT_R32_TYPELESS;
+                        null_srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                        words[slot] = 0u;
+                    }
+                    device->CreateShaderResourceView(nullptr, &null_srv, dest);
+                }
+                continue;
+            }
             if (b.resource && !view.writable && IsMixed(b.resource.Get())) {
                 auto srv = b.srv;
                 if (srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER || (b.metadata & 0x3fffffffu) >= view.extent ||
