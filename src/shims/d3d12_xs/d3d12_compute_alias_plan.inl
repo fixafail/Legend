@@ -110,6 +110,19 @@ struct ComputeAliasPlan {
     bool incomplete{}, invalid{}, inferred_alias{};
     bool has_dynamic_readonly_buffer_srv{}, has_dynamic_texture_handle{};
     std::string debug_program;
+#ifdef XSX_ENABLE_TRACE_OP
+    struct GuestDescriptorSample {
+        UINT64 address{};
+        std::array<UINT, 8> words{};
+        bool readable{};
+        explicit GuestDescriptorSample(UINT64 va) : address(va) {
+            SIZE_T copied{};
+            readable = address && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                words.data(), sizeof(words), &copied) && copied == sizeof(words);
+        }
+    };
+    std::vector<GuestDescriptorSample> recorded_guest_slots;
+#endif
     static ComputeAliasBinding Observe(XboxDevice* device, XboxDescriptorHeap* heap, UINT table, UINT offset,
                                        UINT slot, bool expect_buffer = true, bool expect_writable = false,
                                        UINT expect_kind = 11, UINT64 guest_slot_va = 0,
@@ -405,6 +418,23 @@ struct ComputeAliasPlan {
                     << ",first=" << c.observation.view.first << ",ext=" << c.observation.view.extent << "}]";
             }
         }
+#ifdef XSX_ENABLE_TRACE_OP
+        for (size_t i = 0; i < recorded_guest_slots.size(); ++i) {
+            const auto& recorded = recorded_guest_slots[i];
+            const GuestDescriptorSample submitted(recorded.address);
+            oss << " guest[t" << bindings[i].table << "s" << bindings[i].offset << " address=0x"
+                << std::hex << recorded.address << std::dec;
+            if (recorded.readable && submitted.readable) {
+                oss << " state=" << (recorded.words == submitted.words ? "unchanged" : "changed") << std::hex;
+                for (UINT word = 0; word < recorded.words.size(); ++word)
+                    oss << " " << recorded.words[word] << "/" << submitted.words[word];
+                oss << std::dec;
+            } else {
+                oss << " readable=" << recorded.readable << "/" << submitted.readable;
+            }
+            oss << "]";
+        }
+#endif
         return oss.str();
     }
     static void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RESOURCE_STATES from,

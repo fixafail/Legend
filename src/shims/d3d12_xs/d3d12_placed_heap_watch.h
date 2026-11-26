@@ -105,7 +105,8 @@ bool LookupPlacedHeapGpuTranslation(const void* owner,
                                     std::uint64_t native_gpu_end,
                                     std::uint32_t native_incr,
                                     std::uint64_t& out_native_gpu_handle,
-                                    std::uint32_t& out_slot_index) noexcept;
+                                    std::uint32_t& out_slot_index,
+                                    std::uint64_t* logical_slot = nullptr) noexcept;
 
 void SyncPlacedDescriptorHeapWatched(const void* owner,
                                      D3D12_DESCRIPTOR_HEAP_TYPE heap_type,

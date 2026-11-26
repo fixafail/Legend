@@ -412,9 +412,11 @@ bool LookupPlacedHeapGpuTranslation(const void* owner,
                                     std::uint64_t native_gpu_end,
                                     std::uint32_t native_incr,
                                     std::uint64_t& out_native_gpu_handle,
-                                    std::uint32_t& out_slot_index) noexcept {
+                                    std::uint32_t& out_slot_index,
+                                    std::uint64_t* logical_slot) noexcept {
     out_native_gpu_handle = 0ULL;
     out_slot_index = 0u;
+    if (logical_slot) *logical_slot = UINT64_MAX;
     if (placed_or_gpu_handle == 0ULL || native_gpu_end <= native_gpu_begin || native_incr == 0u) {
         return false;
     }
@@ -427,6 +429,8 @@ bool LookupPlacedHeapGpuTranslation(const void* owner,
             if (e.owner != owner) continue;
             if (placed_or_gpu_handle >= e.placed_base && placed_or_gpu_handle < e.placed_base + e.placed_size) {
                 const std::uint64_t raw_slot = (placed_or_gpu_handle - e.placed_base) / e.placed_stride;
+                if (logical_slot && (placed_or_gpu_handle - e.placed_base) % e.placed_stride == 0)
+                    *logical_slot = raw_slot;
                 const std::uint32_t slot = FoldPlacedDescriptorSlot(raw_slot, native_slots);
                 out_slot_index = slot;
                 out_native_gpu_handle = native_gpu_begin + static_cast<std::uint64_t>(slot) * native_incr;
@@ -439,6 +443,8 @@ bool LookupPlacedHeapGpuTranslation(const void* owner,
     const std::uint64_t gpu_span = native_gpu_end - native_gpu_begin;
     if (placed_or_gpu_handle >= native_gpu_begin && placed_or_gpu_handle < native_gpu_begin + gpu_span * 2ULL) {
         const std::uint64_t raw_slot = (placed_or_gpu_handle - native_gpu_begin) / native_incr;
+        if (logical_slot && (placed_or_gpu_handle - native_gpu_begin) % native_incr == 0)
+            *logical_slot = raw_slot;
         const std::uint32_t slot = FoldPlacedDescriptorSlot(raw_slot, native_slots);
         out_slot_index = slot;
         out_native_gpu_handle = native_gpu_begin + static_cast<std::uint64_t>(slot) * native_incr;

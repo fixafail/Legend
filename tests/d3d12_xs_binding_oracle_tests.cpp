@@ -1665,11 +1665,12 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     // A pagefile mapping cannot report WriteWatch pages. Its logical tail projects
     // into the upper half of the native heap without disturbing persistent lower
     // bindless slots or clobbering recorded in-ring staged constants / alias plans.
+    constexpr UINT guest_descriptor_stride = 32;
     constexpr UINT native_cap = 1000000;
     constexpr UINT tail = native_cap + 3;
     auto mapped_desc = cbv_hd;
     mapped_desc.base.NumDescriptors = tail + 32;
-    const auto mapped_bytes = SIZE_T(mapped_desc.base.NumDescriptors) * cbv_incr;
+    const auto mapped_bytes = SIZE_T(mapped_desc.base.NumDescriptors) * guest_descriptor_stride;
     HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(mapped_bytes), nullptr);
     if (!mapping) return false;
     auto* mapped = static_cast<std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, mapped_bytes));
@@ -1687,15 +1688,15 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     if (FAILED(heap_hr) || !folded_heap) { UnmapViewOfFile(mapped); return false; }
 
     // Populate persistent lower slots [3..8] (which previously aliased with tail = 1,000,003 under % 1,000,000)
-    auto* low_bytes = mapped + SIZE_T(3) * cbv_incr;
+    auto* low_bytes = mapped + SIZE_T(3) * guest_descriptor_stride;
     std::memcpy(low_bytes, t_a, sizeof(t_a));
-    std::memcpy(low_bytes + 2 * cbv_incr, v_sb, sizeof(v_sb));
-    std::memcpy(low_bytes + 5 * cbv_incr, t_c, sizeof(t_c)); // Blue in persistent lower slot 8
+    std::memcpy(low_bytes + 2 * guest_descriptor_stride, v_sb, sizeof(v_sb));
+    std::memcpy(low_bytes + 5 * guest_descriptor_stride, t_c, sizeof(t_c)); // Blue in persistent lower slot 8
 
-    auto* tail_bytes = mapped + SIZE_T(tail) * cbv_incr;
+    auto* tail_bytes = mapped + SIZE_T(tail) * guest_descriptor_stride;
     std::memcpy(tail_bytes, t_a, sizeof(t_a));
-    std::memcpy(tail_bytes + 2 * cbv_incr, v_sb, sizeof(v_sb));
-    std::memcpy(tail_bytes + 5 * cbv_incr, t_b, sizeof(t_b)); // Green in folded slot 1,000,008
+    std::memcpy(tail_bytes + 2 * guest_descriptor_stride, v_sb, sizeof(v_sb));
+    std::memcpy(tail_bytes + 5 * guest_descriptor_stride, t_b, sizeof(t_b)); // Green in folded slot 1,000,008
     const DrawTable low_table{folded_heap, reinterpret_cast<UINT64>(low_bytes)};
     const DrawTable folded_table{folded_heap, reinterpret_cast<UINT64>(tail_bytes)};
     std::uint32_t low_preserved = 0, folded_initial_green = 0, folded_blue = 0, folded_green = 0;
@@ -1703,9 +1704,9 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     bool folded_ok = run_draw_and_read(3, 5, folded_initial_green, {}, nullptr, &folded_table)
         && run_draw_and_read(3, 5, low_preserved, {}, nullptr, &low_table)
         && run_draw_and_read(3, 5, folded_blue,
-            [&] { std::memcpy(tail_bytes + 5 * cbv_incr, t_c, sizeof(t_c)); }, nullptr, &folded_table)
+            [&] { std::memcpy(tail_bytes + 5 * guest_descriptor_stride, t_c, sizeof(t_c)); }, nullptr, &folded_table)
         && run_draw_and_read(3, 5, folded_green,
-            [&] { std::memcpy(tail_bytes + 5 * cbv_incr, t_b, sizeof(t_b)); }, nullptr, &folded_table);
+            [&] { std::memcpy(tail_bytes + 5 * guest_descriptor_stride, t_b, sizeof(t_b)); }, nullptr, &folded_table);
     if (!folded_ok || folded_initial_green != px1 || low_preserved != px2 ||
         folded_blue != px2 || folded_green != px1) {
         std::fprintf(stderr,
@@ -1841,7 +1842,9 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             WaitQueueIdle(q, dev);
 
             // Populate folded table at slot 1,000,016 (above 1M!)
-            const UINT64 tail_cs_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 16u) * cbv_incr;
+            const UINT64 tail_cs_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 16u) * guest_descriptor_stride;
+            const UINT64 gpu_tail_cs_table = Vtbl<UINT64(WINAPI*)(void*)>(folded_heap, 0x50)(folded_heap)
+                                           + UINT64(native_cap + 16u) * cbv_incr;
             auto* cpu_ring_words = reinterpret_cast<std::uint32_t*>(mapped + kRingOffsetBytes);
             std::memset(cpu_ring_words, 0, 256u);
             cpu_ring_words[7] = kExpectedRingWord;
@@ -1851,7 +1854,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                 dev, &ring_cbv, tail_cs_table);
             const D3D12_CONSTANT_BUFFER_VIEW_DESC neighbor_cbv{ring_buf_va + 256u, 256u};
             Vtbl<void(WINAPI*)(void*, const D3D12_CONSTANT_BUFFER_VIEW_DESC*, UINT64)>(dev, 0x88)(
-                dev, &neighbor_cbv, tail_cs_table + 2u * cbv_incr);
+                dev, &neighbor_cbv, tail_cs_table + 2u * guest_descriptor_stride);
 
             D3D12_UNORDERED_ACCESS_VIEW_DESC ring_uav{};
             ring_uav.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -1860,9 +1863,9 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             ring_uav.Buffer.NumElements = 16u;
             ring_uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
-                dev, ring_buf, nullptr, &ring_uav, tail_cs_table + cbv_incr);
+                dev, ring_buf, nullptr, &ring_uav, tail_cs_table + guest_descriptor_stride);
             Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
-                dev, ring_buf, nullptr, &ring_uav, tail_cs_table + 3u * cbv_incr);
+                dev, ring_buf, nullptr, &ring_uav, tail_cs_table + 3u * guest_descriptor_stride);
 
             // Record worker list before intervening heap sync, including a subsequent table bind + re-bind
             // on the same command list (step3i L3175 repro) AND a second concurrent worker list staging
@@ -1872,11 +1875,11 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             void* wh[1] = {folded_heap};
             Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl, 0x100)(worker_cl, 1u, wh);
             Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl, 0x108)(worker_cl, ind_rs.Get());
-            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, tail_cs_table);
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, gpu_tail_cs_table);
             Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(worker_cl, 0x1E8)(
                 worker_cl, disp_sig.Get(), 1u, ring_buf, 512ULL, nullptr, 0ULL);
-            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, tail_cs_table + 2u * cbv_incr);
-            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, tail_cs_table);
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, gpu_tail_cs_table + 2u * cbv_incr);
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, gpu_tail_cs_table);
             D3D12_RESOURCE_BARRIER uav_to_src{};
             uav_to_src.Transition = {static_cast<ID3D12Resource*>(ring_buf), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -1889,7 +1892,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl_2, 0x458)(worker_cl_2, worker_alloc_2, ind_cpso, 0u);
             Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl_2, 0x100)(worker_cl_2, 1u, wh);
             Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl_2, 0x108)(worker_cl_2, ind_rs.Get());
-            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl_2, 0x118)(worker_cl_2, 0u, tail_cs_table + 2u * cbv_incr);
+            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl_2, 0x118)(worker_cl_2, 0u, tail_cs_table + 2u * guest_descriptor_stride);
             Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl_2, 0x118)(worker_cl_2, 0u, tail_cs_table);
             Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl_2, 0x48)(worker_cl_2);
 
@@ -1897,9 +1900,9 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             // and submit BOTH an unbounded table below 500,016 AND an explicit table at 500,016
             // before submitting worker_cl (exact step3h CS_Prop_BatchCull + folded collision repro).
             cpu_ring_words[7] = 0xDEAD0BADu;
-            const UINT64 colliding_preimage = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap / 2u + 16u) * cbv_incr;
+            const UINT64 colliding_preimage = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap / 2u + 16u) * guest_descriptor_stride;
             std::memcpy(reinterpret_cast<void*>(colliding_preimage), t_c, sizeof(t_c));
-            std::memcpy(reinterpret_cast<void*>(colliding_preimage + cbv_incr), t_b, sizeof(t_b));
+            std::memcpy(reinterpret_cast<void*>(colliding_preimage + guest_descriptor_stride), t_b, sizeof(t_b));
 
             D3D12_DESCRIPTOR_RANGE1 unb_rng{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0u, 1u,
                                             D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, 0u};
@@ -1922,7 +1925,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
             if (unb_rs) {
                 Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl, 0x108)(cl, unb_rs.Get());
                 Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(cl, 0x118)(
-                    cl, 0u, reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap / 2u - 64u) * cbv_incr);
+                    cl, 0u, reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap / 2u - 64u) * guest_descriptor_stride);
             }
             Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl, 0x108)(cl, ind_rs.Get());
             Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(cl, 0x118)(cl, 0u, colliding_preimage);
@@ -2059,11 +2062,11 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                         cpu_null_heap;
                 }
 
-                const UINT64 null_cs_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 24u) * cbv_incr;
+                const UINT64 null_cs_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 24u) * guest_descriptor_stride;
                 if (null_srv_alias_ok) {
                     const UINT64 cpu_null_base = Vtbl<UINT64(WINAPI*)(void*)>(cpu_null_heap, 0x48)(cpu_null_heap);
                     Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
-                        dev, ring_buf, nullptr, &ring_uav, null_cs_table + cbv_incr);
+                        dev, ring_buf, nullptr, &ring_uav, null_cs_table + guest_descriptor_stride);
 
                     for (UINT num_elems : {0u, 76800u}) {
                         D3D12_SHADER_RESOURCE_VIEW_DESC typed_null{};
@@ -2314,7 +2317,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                     Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, init_lists);
                     WaitQueueIdle(q, dev);
 
-                    const UINT64 rwtex_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 28u) * cbv_incr;
+                    const UINT64 rwtex_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 28u) * guest_descriptor_stride;
                     const UINT64 cpu_rwtex_base = Vtbl<UINT64(WINAPI*)(void*)>(cpu_rwtex_heap, 0x48)(cpu_rwtex_heap);
                     D3D12_UNORDERED_ACCESS_VIEW_DESC tex_uav_desc{};
                     tex_uav_desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -2324,7 +2327,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                     Vtbl<void(WINAPI*)(void*, UINT, UINT64, UINT64, D3D12_DESCRIPTOR_HEAP_TYPE)>(dev, 0xC0)(
                         dev, 1u, rwtex_table, cpu_rwtex_base, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                     Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
-                        dev, ring_buf, nullptr, &ring_uav, rwtex_table + cbv_incr);
+                        dev, ring_buf, nullptr, &ring_uav, rwtex_table + guest_descriptor_stride);
 
                     Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
                     Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, rwtex_cpso, 0u);
@@ -2553,7 +2556,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                     Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, seed_ro);
                     WaitQueueIdle(q, dev);
 
-                    const UINT64 ro_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 32u) * cbv_incr;
+                    const UINT64 ro_table = reinterpret_cast<UINT64>(mapped) + SIZE_T(native_cap + 32u) * guest_descriptor_stride;
                     D3D12_SHADER_RESOURCE_VIEW_DESC arena_srv{};
                     arena_srv.Format = DXGI_FORMAT_R32_TYPELESS;
                     arena_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -2571,7 +2574,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                     overlap_ro_uav.Buffer.NumElements = 16u;
                     overlap_ro_uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
                     Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
-                        dev, ring_buf, nullptr, &overlap_ro_uav, ro_table + cbv_incr);
+                        dev, ring_buf, nullptr, &overlap_ro_uav, ro_table + guest_descriptor_stride);
 
                     D3D12_UNORDERED_ACCESS_VIEW_DESC out_uav{};
                     out_uav.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -2580,7 +2583,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                     out_uav.Buffer.NumElements = 16u;
                     out_uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
                     Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
-                        dev, ring_buf, nullptr, &out_uav, ro_table + 2u * cbv_incr);
+                        dev, ring_buf, nullptr, &out_uav, ro_table + 2u * guest_descriptor_stride);
 
                     Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
                     Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, ro_uav_cpso, 0u);

@@ -2808,7 +2808,7 @@ struct XboxCommandList {
     std::atomic<bool> native_recording_exposed{false};
     const char* opaque_address_reason = nullptr;
     struct ResourceTables {
-        struct Binding { UINT64 handle; UINT slot; };
+        struct Binding { UINT64 handle; UINT slot; UINT64 logical_slot = UINT64_MAX; };
         struct ResourceUse {
             ID3D12Resource* resource{};
             bool writes{};
@@ -2828,6 +2828,19 @@ struct XboxCommandList {
         }
     };
     ResourceTables graphics_tables, compute_tables;
+    UINT64 PlacedTableAddress(const ResourceTables& tables, UINT table, UINT native_base, UINT offset) const noexcept {
+        if (!bound_cbv_xh || !bound_cbv_placed_base || !bound_cbv_incr || table >= tables.bindings.size() ||
+            !(tables.used & (UINT64{1} << table))) return 0;
+        const auto& binding = tables.bindings[table];
+        const UINT stride = bound_cbv_xh->placed_stride;
+        const UINT64 count = (bound_cbv_gpu_end - bound_cbv_gpu_begin) / bound_cbv_incr;
+        const UINT64 logical_count = stride ? bound_cbv_placed_size / stride : 0;
+        if (binding.slot != native_base || native_base >= count || offset >= count - native_base ||
+            binding.logical_slot >= logical_count || offset >= logical_count - binding.logical_slot) return 0;
+        const UINT64 logical = binding.logical_slot + offset;
+        if (FoldPlacedDescriptorSlot(logical, count) != native_base + offset) return 0;
+        return bound_cbv_placed_base + logical * stride;
+    }
     struct ComputeUavBufferUse {
         ID3D12Resource* resource{};
         D3D12_RESOURCE_STATES prev_state{};
@@ -3077,14 +3090,7 @@ struct XboxCommandList {
         if (indirect) {
             for (const auto& slot : pso->signed_compute_buffers->slots) {
                 const bool expect_buffer = slot.kind >= 10;
-                UINT64 guest_slot_va = 0;
-                if (bound_cbv_placed_base && (compute_tables.used & (UINT64{1} << slot.table))) {
-                    const auto h = compute_tables.bindings[slot.table].handle;
-                    const UINT64 hbeg = (h >= bound_cbv_gpu_begin && h - bound_cbv_gpu_begin < bound_cbv_placed_size)
-                        ? bound_cbv_gpu_begin : bound_cbv_placed_base;
-                    if (h >= hbeg && h - hbeg + (UINT64(slot.offset) + 1) * bound_cbv_incr <= bound_cbv_placed_size)
-                        guest_slot_va = bound_cbv_placed_base + (h - hbeg) + UINT64(slot.offset) * bound_cbv_incr;
-                }
+                const UINT64 guest_slot_va = PlacedTableAddress(compute_tables, slot.table, plan->bases[slot.table], slot.offset);
                 plan->bindings.push_back(ComputeAliasPlan::Observe(
                     owner, heap, slot.table, slot.offset, plan->bases[slot.table] + slot.offset,
                     expect_buffer, slot.writable, slot.kind, guest_slot_va, slot.mutates));
@@ -3117,6 +3123,16 @@ struct XboxCommandList {
                 }
             }
         }
+#ifdef XSX_ENABLE_TRACE_OP
+        static const auto guest_capture = ReadProgramFilter("XSX_TRACE_COMPUTE_TABLE_WORDS");
+        if (!guest_capture.empty() && (guest_capture == "*" || MatchesProgram(pso->classification, guest_capture)) &&
+            heap->placed_stride >= 32) {
+            plan->recorded_guest_slots.reserve(plan->bindings.size());
+            for (const auto& binding : plan->bindings)
+                plan->recorded_guest_slots.emplace_back(
+                    PlacedTableAddress(compute_tables, binding.table, plan->bases[binding.table], binding.offset));
+        }
+#endif
         plan->Classify();
         if (indirect && plan->incomplete) return unverified("plan_classify_incomplete");
         compute_alias_plans.push_back(plan);
@@ -3465,16 +3481,12 @@ struct XboxCommandList {
                     const UINT wanted = (std::min)(static_cast<UINT>(table.guest_words.size()), span);
                     if ((compute_tables.used & (UINT64{1} << i)) && compute_tables.bindings[i].slot == table.base &&
                         root.tables[i].sequence && root.tables[i].value == bound_cbv_gpu_begin + table.base * bound_cbv_incr) {
-                        const auto handle = compute_tables.bindings[i].handle;
-                        const UINT64 begin = handle >= bound_cbv_gpu_begin && handle - bound_cbv_gpu_begin < bound_cbv_placed_size ?
-                            bound_cbv_gpu_begin : bound_cbv_placed_base;
-                        if (handle >= begin && handle - begin < bound_cbv_placed_size && (handle - begin) % bound_cbv_incr == 0) {
-                            const auto offset = handle - begin;
-                            table.guest_address = bound_cbv_placed_base + offset;
-                            table.guest_stride = bound_cbv_incr;
-                            table.guest_count = static_cast<UINT>((std::min<UINT64>)({wanted,
-                                (bound_cbv_placed_size - offset) / bound_cbv_incr, observation.slots->count - table.base}));
-                        }
+                        const UINT base = static_cast<UINT>(table.base);
+                        table.guest_address = PlacedTableAddress(compute_tables, i, base, 0);
+                        table.guest_stride = bound_cbv_xh->placed_stride;
+                        while (table.guest_count < wanted &&
+                               PlacedTableAddress(compute_tables, i, base, table.guest_count))
+                            ++table.guest_count;
                     }
                     if (!table.guest_count) {
                         const auto mirror = UniquePlacedMirror(bound_cbv_xh, bound_cbv_cpu_begin, observation.slots->count,
@@ -3900,7 +3912,6 @@ struct XboxCommandList {
         if (!pso->signed_descriptor_access || !s->bound_cbv_incr) return false;
         const UINT64 capacity = (s->bound_cbv_gpu_end - s->bound_cbv_gpu_begin) / s->bound_cbv_incr;
         if (!capacity) return false;
-        const auto bytes = s->bound_cbv_placed_size;
         for (const auto& [table, slot] : *pso->signed_descriptor_access) {
             if (table >= rs->num_game_params || table >= rs->table_base_num_dwords || table >= tables.bindings.size() ||
                 !(tables.used & (UINT64{1} << table)) || rs->params[table].is_sampler_table ||
@@ -3908,16 +3919,9 @@ struct XboxCommandList {
             const auto& binding = tables.bindings[table];
             if (binding.slot >= capacity || slot >= capacity - binding.slot) return false;
             if (use) {
-                const UINT64 base = binding.handle >= s->bound_cbv_gpu_begin && binding.handle - s->bound_cbv_gpu_begin < bytes
-                    ? s->bound_cbv_gpu_begin : s->bound_cbv_placed_base;
-                if (binding.handle < base || binding.handle - base >= bytes || (binding.handle - base) % s->bound_cbv_incr)
-                    return false;
-                const UINT64 logical = (binding.handle - base) / s->bound_cbv_incr;
-                if (FoldPlacedDescriptorSlot(logical, capacity) != binding.slot ||
-                    FoldPlacedDescriptorSlot(logical + slot, capacity) != binding.slot + slot ||
-                    logical + slot >= bytes / s->bound_cbv_incr)
-                    return false;
-                use->verified_slots.Include(logical + slot, logical + slot + 1);
+                if (!s->PlacedTableAddress(tables, table, binding.slot, slot)) return false;
+                const UINT64 logical = binding.logical_slot + slot;
+                use->verified_slots.Include(logical, logical + 1);
             }
             if (pso->may_access_textures)
                 RecordTextureRange(s, command, "signed DXIL", binding.slot + UINT64(slot), binding.slot + UINT64(slot) + 1);
@@ -3982,7 +3986,7 @@ struct XboxCommandList {
             const auto idx = static_cast<UINT>(std::countr_zero(tables.dirty));
             tables.dirty &= tables.dirty - 1;
             const auto& entry = tables.bindings[idx];
-            BindGuestTable(s, rs, idx, entry.handle, entry.slot, compute, unknown_access);
+            BindGuestTable(s, rs, idx, entry.logical_slot, entry.slot, compute, unknown_access);
         }
         if (restore_all) tables.dirty |= tables.used;
         s->mixed_compute_buffers.clear();
@@ -4821,7 +4825,6 @@ struct XboxCommandList {
                    << gd.DepthStencilState.StencilEnable << '\n';
         }
         if (!bound_cbv_xh || !bound_cbv_placed_base || bound_cbv_incr < sizeof(GuestView)) return;
-        const auto capacity = bound_cbv_placed_size / bound_cbv_incr;
         static const auto cpu_limit = []() -> size_t {
             char value[32]{};
             const auto n = GetEnvironmentVariableA("XSX_DRAW_CAPTURE_BYTES", value, sizeof(value));
@@ -4917,19 +4920,15 @@ struct XboxCommandList {
         }
         for (UINT table = 0; table < graphics_tables.bindings.size() && table < bound_xpso->table_slots.size(); ++table) {
             if (!(graphics_tables.used & (UINT64(1) << table))) continue;
-            const auto h = graphics_tables.bindings[table].handle;
-            const auto begin = h >= bound_cbv_gpu_begin && h - bound_cbv_gpu_begin < bound_cbv_placed_size ?
-                bound_cbv_gpu_begin : bound_cbv_placed_base;
-            if (h < begin || h - begin >= bound_cbv_placed_size) continue;
-            const auto slot = (h - begin) / bound_cbv_incr;
-            if (slot >= capacity) continue;
-            const auto count = (std::min<UINT64>)(bound_xpso->table_slots[table], capacity - slot);
-            for (UINT i = 0; i < count; ++i) {
+            const UINT native_base = graphics_tables.bindings[table].slot;
+            for (UINT i = 0; i < bound_xpso->table_slots[table]; ++i) {
+                const auto addr = PlacedTableAddress(graphics_tables, table, native_base, i);
+                if (!addr) break;
                 std::array<UINT, 8> words{};
-                const auto addr = bound_cbv_placed_base + (slot + i) * bound_cbv_incr;
                 SIZE_T copied{};
+                const auto descriptor_bytes = (std::min<SIZE_T>)(sizeof(words), bound_cbv_xh->placed_stride);
                 if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr), words.data(),
-                    (std::min<SIZE_T>)(sizeof(words), bound_cbv_incr), &copied)) continue;
+                    descriptor_bytes, &copied) || copied != descriptor_bytes) continue;
                 GuestView token{};
                 std::memcpy(&token, words.data(), sizeof(token));
                 const auto native_dest = bound_cbv_cpu_begin + SIZE_T(graphics_tables.bindings[table].slot + i) * bound_cbv_incr;
@@ -5563,26 +5562,27 @@ struct XboxCommandList {
     static std::uint64_t TranslateBoundGpuDescHandle(XboxCommandList* s,
                                                      std::uint64_t h,
                                                      bool prefer_sampler = false,
-                                                     std::uint32_t* out_slot = nullptr) noexcept {
+                                                     std::uint32_t* out_slot = nullptr,
+                                                     std::uint64_t* logical_slot = nullptr) noexcept {
         if (out_slot) *out_slot = 0u;
         if (!s || h == 0ULL) return 0ULL;
         std::uint64_t th = 0ULL;
         std::uint32_t slot = 0u;
         if (prefer_sampler) {
             if (LookupPlacedHeapGpuTranslation(s->bound_samp_xh, h, s->bound_samp_gpu_begin, s->bound_samp_gpu_end,
-                                               s->bound_samp_incr, th, slot)) {
+                                               s->bound_samp_incr, th, slot, logical_slot)) {
                 if (out_slot) *out_slot = slot;
                 return th;
             }
         }
         if (LookupPlacedHeapGpuTranslation(s->bound_cbv_xh, h, s->bound_cbv_gpu_begin, s->bound_cbv_gpu_end,
-                                           s->bound_cbv_incr, th, slot)) {
+                                           s->bound_cbv_incr, th, slot, logical_slot)) {
             if (out_slot) *out_slot = slot;
             return th;
         }
         if (!prefer_sampler &&
             LookupPlacedHeapGpuTranslation(s->bound_samp_xh, h, s->bound_samp_gpu_begin, s->bound_samp_gpu_end,
-                                           s->bound_samp_incr, th, slot)) {
+                                           s->bound_samp_incr, th, slot, logical_slot)) {
             if (out_slot) *out_slot = slot;
             return th;
         }
@@ -5678,7 +5678,7 @@ struct XboxCommandList {
         }
     }
     static void BindGuestTable(XboxCommandList* s, const XboxRootSignature* rs, UINT idx,
-                               std::uint64_t h, UINT native_slot, bool compute, bool unknown_access = false) {
+                               UINT64 logical_slot, UINT native_slot, bool compute, bool unknown_access = false) {
         GraphicsCpuTimer timer(TimedPath::Table);
         if (!rs || idx >= rs->num_game_params || rs->params[idx].is_sampler_table) return;
         const auto stride = s->bound_cbv_incr;
@@ -5701,9 +5701,6 @@ struct XboxCommandList {
         }
         const auto& heap = *s->bound_cbv_xh;
         const UINT guest_stride = heap.placed_stride ? heap.placed_stride : stride;
-        const auto gpu_span_bytes = s->bound_cbv_gpu_end - s->bound_cbv_gpu_begin;
-        const auto logical_slot = (h >= s->bound_cbv_gpu_begin && h - s->bound_cbv_gpu_begin < gpu_span_bytes)
-            ? (h - s->bound_cbv_gpu_begin) / stride : (h - heap.placed_cpu_base) / guest_stride;
         if (logical_slot >= heap.placed_byte_size / guest_stride) return;
         const auto available = (std::min)(count - native_slot, heap.placed_byte_size / guest_stride - logical_slot);
         const auto n = (std::min)(accessible, available);
@@ -5919,18 +5916,19 @@ struct XboxCommandList {
         const XboxRootSignature* xrs = s->bound_compute_xrs;
         const bool is_samp = (xrs && idx < xrs->num_game_params && xrs->params[idx].is_sampler_table);
         std::uint32_t slot_idx = 0u;
-        const std::uint64_t th = TranslateBoundGpuDescHandle(s, h, is_samp, &slot_idx);
+        UINT64 logical_slot = UINT64_MAX;
+        const std::uint64_t th = TranslateBoundGpuDescHandle(s, h, is_samp, &slot_idx, &logical_slot);
         if (s->has_compute_rs && th != 0ULL && (!s->compute_rs_is_fallback || idx == 3u)) {
             auto& tables = s->compute_tables;
             if (!is_samp && idx < tables.bindings.size()) {
                 if (!(tables.used & (UINT64{1} << idx)) || tables.bindings[idx].handle != h)
                     tables.InvalidateReads();
-                tables.bindings[idx] = {h, slot_idx};
+                tables.bindings[idx] = {h, slot_idx, logical_slot};
                 const auto bit = UINT64(1) << idx;
                 tables.used |= bit;
                 tables.dirty &= ~bit;
             }
-            BindGuestTable(s, xrs, idx, h, slot_idx, true);
+            BindGuestTable(s, xrs, idx, logical_slot, slot_idx, true);
             s->native->SetComputeRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{th});
             if (s->native_root_capture) s->native_root_capture->Table(true, idx, th);
             if (xrs && xrs->table_base_root_param_idx != 0xFFFFFFFFu && idx < xrs->table_base_num_dwords) {
@@ -5945,18 +5943,19 @@ struct XboxCommandList {
         const XboxRootSignature* xrs = s->bound_graphics_xrs;
         const bool is_samp = (xrs && idx < xrs->num_game_params && xrs->params[idx].is_sampler_table);
         std::uint32_t slot_idx = 0u;
-        const std::uint64_t th = TranslateBoundGpuDescHandle(s, h, is_samp, &slot_idx);
+        UINT64 logical_slot = UINT64_MAX;
+        const std::uint64_t th = TranslateBoundGpuDescHandle(s, h, is_samp, &slot_idx, &logical_slot);
         if (s->has_graphics_rs && th != 0ULL && (!s->graphics_rs_is_fallback || idx == 3u)) {
             auto& tables = s->graphics_tables;
             if (!is_samp && idx < tables.bindings.size()) {
                 if (!(tables.used & (UINT64{1} << idx)) || tables.bindings[idx].handle != h)
                     tables.InvalidateReads();
-                tables.bindings[idx] = {h, slot_idx};
+                tables.bindings[idx] = {h, slot_idx, logical_slot};
                 const auto bit = UINT64(1) << idx;
                 tables.used |= bit;
                 tables.dirty &= ~bit;
             }
-            BindGuestTable(s, xrs, idx, h, slot_idx, false);
+            BindGuestTable(s, xrs, idx, logical_slot, slot_idx, false);
             s->native->SetGraphicsRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{th});
             if (s->native_root_capture) s->native_root_capture->Table(false, idx, th);
             if (xrs && xrs->table_base_root_param_idx != 0xFFFFFFFFu && idx < xrs->table_base_num_dwords) {
@@ -6553,20 +6552,14 @@ struct XboxCommandList {
                             for (UINT k = 0; k < span && base + k < pslots.count; ++k) {
                                 AliasSlotDiagnostic sd{t, k, base + k};
                                 sd.obs = pslots.Read(base + k, *s->owner->producer_uavs);
-                                if (s->bound_cbv_placed_base && (s->compute_tables.used & (UINT64{1} << t))) {
-                                    const auto h = s->compute_tables.bindings[t].handle;
-                                    const UINT64 hbeg = (h >= s->bound_cbv_gpu_begin && h - s->bound_cbv_gpu_begin < s->bound_cbv_placed_size)
-                                        ? s->bound_cbv_gpu_begin : s->bound_cbv_placed_base;
-                                    if (h >= hbeg && h - hbeg + (k + 1) * s->bound_cbv_incr <= s->bound_cbv_placed_size) {
-                                        GuestView gv{};
-                                        SIZE_T copied = 0;
-                                        if (ReadProcessMemory(GetCurrentProcess(),
-                                                reinterpret_cast<const void*>(s->bound_cbv_placed_base + (h - hbeg) + k * s->bound_cbv_incr),
-                                                &gv, sizeof(gv), &copied) && copied == sizeof(gv)) {
-                                            sd.guest_kind = gv.kind;
-                                            sd.guest_size = gv.size;
-                                            sd.guest_value = gv.value;
-                                        }
+                                if (const auto va = s->PlacedTableAddress(s->compute_tables, t, base, k)) {
+                                    GuestView gv{};
+                                    SIZE_T copied{};
+                                    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va),
+                                            &gv, sizeof(gv), &copied) && copied == sizeof(gv)) {
+                                        sd.guest_kind = gv.kind;
+                                        sd.guest_size = gv.size;
+                                        sd.guest_value = gv.value;
                                     }
                                 }
                                 rec.slots.push_back(sd);
@@ -7573,11 +7566,12 @@ struct XboxCommandQueue {
                             continue;
                         const auto cap = sc.heap->native->GetDesc().NumDescriptors;
                         if (sc.native_slot >= cap) continue;
-                        if (sc.logical_slot >= sc.heap->placed_byte_size / cbv_stride) continue;
+                        const UINT guest_stride = sc.heap->placed_stride;
+                        if (!guest_stride || sc.logical_slot >= sc.heap->placed_byte_size / guest_stride) continue;
                         GuestView cur_tok{};
                         SIZE_T copied = 0;
                         if (!ReadProcessMemory(GetCurrentProcess(),
-                                reinterpret_cast<const void*>(sc.heap->placed_cpu_base + sc.logical_slot * cbv_stride),
+                                reinterpret_cast<const void*>(sc.heap->placed_cpu_base + sc.logical_slot * guest_stride),
                                 &cur_tok, sizeof(cur_tok), &copied) || copied != sizeof(cur_tok)) continue;
                         if (cur_tok.kind != sc.expected_token.kind || cur_tok.value != sc.expected_token.value ||
                             cur_tok.size != sc.expected_token.size) continue;
