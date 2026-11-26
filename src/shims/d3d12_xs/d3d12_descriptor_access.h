@@ -20,7 +20,16 @@ struct DescriptorAccess {
 // The absence of a result requires the original broad descriptor refresh.
 using FiniteDescriptorAccess = std::optional<std::vector<DescriptorAccess>>;
 struct ComputeBufferAccess {
-    struct Slot { UINT table, offset, kind; bool writable; bool mutates = false; };
+    struct Read {
+        UINT reg = UINT_MAX, space = 0, word = 0;
+        UINT displacement = 0, bytes = 0;
+        bool add_metadata = false;
+    };
+    struct Slot {
+        UINT table, offset, kind;
+        bool writable, mutates = false;
+        std::vector<Read> finite_reads;
+    };
     struct Constant { UINT reg, space; };
     std::vector<Slot> slots;
     std::vector<Constant> constants;

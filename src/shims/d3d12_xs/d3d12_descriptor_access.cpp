@@ -3,6 +3,7 @@
 #include <dxcapi.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cstring>
 #include <filesystem>
@@ -233,6 +234,8 @@ bool IsReadOnlyDxilHandleOp(Text op) {
            op.starts_with("calculateLOD(");
 }
 
+#include "shims/d3d12_xs/d3d12_raw_word_access.inl"
+
 // DXC's numbered SSA disassembly provides a cheap, conservative grammar for
 // the bridge's table-base + constant index. Unrecognized consumers, alternate
 // resource bindings, or unproven dynamic resource writes leave the guard active.
@@ -244,6 +247,10 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
     struct RawAnnotation { UINT out, src, properties, secondary; };
     std::vector<RawAnnotation> annotations;
     std::set<UINT> mutated_handles;
+    std::map<UINT, std::vector<Text>> handle_uses;
+    std::map<UINT, ComputeBufferAccess::Constant> cbuffers;
+    std::set<UINT> metadata_handles;
+    bool all_handle_operands_identified = true;
 
     bool in_function = false, saw_return = false;
     UINT functions = 0;
@@ -276,6 +283,15 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
         if (line.find("@dx.op.createHandle") != Text::npos && !line.starts_with("call %dx.types.Handle @dx.op.")) return {};
         if (line.find("@dx.op.callShader") != Text::npos || line.find("@dx.op.traceRay") != Text::npos) return {};
         if (line.find("%dx.types.Handle") != Text::npos && !line.starts_with("call ")) return {};
+        if (compute) {
+            constexpr Text tag = "%dx.types.Handle ";
+            for (auto at = line.find(tag); at != Text::npos; at = line.find(tag, at + tag.size())) {
+                auto arg = line.substr(at + tag.size());
+                UINT handle{};
+                if (Operand(arg, handle)) handle_uses[handle].push_back(line);
+                else if (!arg.starts_with("@dx.op.")) all_handle_operands_identified = false;
+            }
+        }
         if (compute && !line.starts_with("call %dx.types.Handle @dx.op.") &&
             line.find("%dx.types.Handle") != Text::npos) {
             const auto dxop_pos = line.find(" @dx.op.");
@@ -296,18 +312,24 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
             if (!assigned) return {};
             if (Take(line, "createHandleFromBinding(i32 217, %dx.types.ResBind { i32 999, i32 999, i32 31, i8 ")) {
                 if (line == "2 }, i32 999, i1 false)") known.emplace(out, Value{ValueKind::TableCBuffer});
-                else if (line != "0 }, i32 999, i1 false)") return {};
+                else if (line == "0 }, i32 999, i1 false)") metadata_handles.insert(out);
+                else return {};
             } else if (compute && Take(line, "createHandleFromBinding(i32 217, %dx.types.ResBind { i32 ")) {
                 UINT first{}, last{}, space{}, reg{};
                 if (!Number(line, first) || !Take(line, ", i32 ") || !Number(line, last) ||
                     !Take(line, ", i32 ") || !Number(line, space) || !Take(line, ", i8 2 }, i32 ") ||
                     !Number(line, reg) || line != ", i1 false)" || first != last || first != reg) return {};
                 compute->constants.push_back({reg, space});
+                cbuffers.emplace(out, ComputeBufferAccess::Constant{reg, space});
             } else if (Take(line, "annotateHandle(i32 216, %dx.types.Handle ") && Operand(line, src)) {
                 UINT properties{}, secondary{};
                 if (!Take(line, ", %dx.types.ResourceProperties { i32 ") || !Number(line, properties) ||
                     !Take(line, ", i32 ") || !Number(line, secondary) || line != " })") return {};
                 const auto found = known.find(src);
+                if (compute && properties == 13 && cbuffers.contains(src))
+                    cbuffers.emplace(out, cbuffers.at(src));
+                if (compute && properties == 11 && secondary == 0 && metadata_handles.contains(src))
+                    metadata_handles.insert(out);
                 if (found != known.end() && found->second.kind == ValueKind::TableCBuffer)
                     known.emplace(out, found->second);
                 else if (compute)
@@ -433,6 +455,41 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
         }
     }
     if (classified_handles.size() != handle_map.size()) return {};
+    if (all_handle_operands_identified && !compute->has_dynamic_readonly_buffer_srv && !compute->has_dynamic_texture_handle) {
+        const RawWordExpressions expressions{defs, known, cbuffers, metadata_handles};
+        for (auto& slot : compute->slots) {
+            if (slot.writable || slot.kind != 11) continue;
+            const DescriptorAccess target{slot.table, slot.offset};
+            std::vector<ComputeBufferAccess::Read> reads_for_slot;
+            bool complete = true;
+            for (const auto& ann : annotations) {
+                const auto map = handle_map.find(ann.src);
+                if (map == handle_map.end()) continue;
+                const auto& resolved = map->second.second;
+                if (std::find(resolved.static_slots.begin(), resolved.static_slots.end(), target) == resolved.static_slots.end())
+                    continue;
+                if (resolved.static_slots.size() != 1 || resolved.has_zero_imm || resolved.has_unbounded || !resolved.all_bounded ||
+                    ann.properties != 11 || ann.secondary || !std::all_of(handle_uses[ann.src].begin(), handle_uses[ann.src].end(),
+                        [](Text use) { return use.starts_with("call %dx.types.Handle @dx.op.annotateHandle("); })) {
+                    complete = false;
+                    break;
+                }
+                for (Text use : handle_uses[ann.out]) {
+                    RawWordExpressions::Load load{};
+                    ComputeBufferAccess::Read read;
+                    if (!RawWordExpressions::ParseLoad(use, load) || load.handle != ann.out ||
+                        !expressions.Address(load.address, target, read) || reads_for_slot.size() >= 64) {
+                        complete = false;
+                        break;
+                    }
+                    read.bytes = 4 * std::bit_width(load.mask);
+                    reads_for_slot.push_back(read);
+                }
+                if (!complete) break;
+            }
+            if (complete) slot.finite_reads = std::move(reads_for_slot);
+        }
+    }
     return reads;
 }
 

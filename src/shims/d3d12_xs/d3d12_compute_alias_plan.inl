@@ -10,6 +10,7 @@ struct ComputeAliasBinding {
     bool null_zero_descriptor = false;
     UINT64 guest_slot_va{};
     UINT64 deferred_guest_va{}, deferred_bytes{};
+    UINT64 read_offset{}, read_bytes{}; // bounded footprint relative to the native raw SRV
     ProducerUavSlots::Observation observation;
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -267,6 +268,63 @@ struct ComputeAliasPlan {
         }
         return result;
     }
+    bool BoundDirectReads(const ComputeBufferAccess& access, const NativeRootCapture& roots,
+                          const XboxRootSignature& sig) {
+        if (access.has_dynamic_readonly_buffer_srv || access.has_dynamic_texture_handle) return false;
+        if (access.slots.size() != bindings.size()) return false;
+        for (const auto& slot : access.slots) {
+            const auto active = std::find_if(bindings.begin(), bindings.end(), [&](const auto& b) {
+                return b.table == slot.table && b.offset == slot.offset;
+            });
+            if (active == bindings.end() || slot.kind != 11 || !active->is_buffer ||
+                !active->observation.known || active->observation.view.writable != slot.writable) return false;
+        }
+        bool changed = false;
+        for (const auto& slot : access.slots) {
+            if (slot.finite_reads.empty()) continue;
+            auto it = std::find_if(bindings.begin(), bindings.end(), [&](const auto& b) {
+                return b.table == slot.table && b.offset == slot.offset;
+            });
+            if (it == bindings.end()) continue;
+            auto& b = *it;
+            const auto& v = b.observation.view;
+            if (!b.is_buffer || !b.observation.known || !b.resource || v.writable || b.deferred_upload ||
+                b.staged_input_upload || b.srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER ||
+                b.srv.Format != DXGI_FORMAT_R32_TYPELESS || b.srv.Buffer.Flags != D3D12_BUFFER_SRV_FLAG_RAW ||
+                b.srv.Buffer.StructureByteStride || b.srv.Buffer.FirstElement != v.first / 4 || (v.first & 3) ||
+                UINT64(b.srv.Buffer.NumElements) * 4 != v.extent) continue;
+            UINT64 begin = UINT64_MAX, end = 0;
+            for (const auto& read : slot.finite_reads) {
+                UINT64 address = read.displacement;
+                if (read.add_metadata) address += b.metadata;
+                if (read.reg != UINT_MAX) {
+                    bool found = false;
+                    for (UINT i = 0; i < sig.num_game_params && i < sig.params.size() && i < roots.compute_constants.size(); ++i) {
+                        const auto& p = sig.params[i];
+                        if (p.type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS || p.shader_register != read.reg ||
+                            p.register_space != read.space || read.word >= p.num_32bit_values) continue;
+                        const auto& words = roots.compute_constants[i];
+                        if (read.word < words.values.size() && (words.known & (1u << read.word))) {
+                            address += words.values[read.word];
+                            found = true;
+                        }
+                        break;
+                    }
+                    if (!found) { end = 0; break; }
+                }
+                if ((address & 3u) || address + read.bytes > UINT64(UINT_MAX) + 1 ||
+                    address + read.bytes > v.extent) { end = 0; break; }
+                begin = (std::min)(begin, address);
+                end = (std::max)(end, address + read.bytes);
+            }
+            if (end > begin) {
+                b.read_offset = begin;
+                b.read_bytes = end - begin;
+                changed = true;
+            }
+        }
+        return changed;
+    }
     // A native descriptor footprint includes RAW alignment padding. Using the whole native range
     // remains conservative if the shader's byte-index calculation is not independently known.
     void Classify() {
@@ -356,21 +414,31 @@ struct ComputeAliasPlan {
                     const auto& bv = b.observation.view;
                     if (!((av.writable && a.shader_writes) || (bv.writable && b.shader_writes)))
                         continue;
-                    if (av.first <= bv.first ? bv.first - av.first < av.extent
-                                             : av.first - bv.first < bv.extent)
+                    const auto first_a = av.first + a.read_offset, first_b = bv.first + b.read_offset;
+                    if (first_a <= first_b ? first_b - first_a < (a.read_bytes ? a.read_bytes : av.extent)
+                                           : first_a - first_b < (b.read_bytes ? b.read_bytes : bv.extent))
                         invalid = true;
                 }
             }
+    }
+    void Reobserve(XboxDevice* device, ComputeAliasPlan& current) const {
+        auto* pool = device ? device->input_pool.get() : nullptr;
+        for (const auto& b : bindings) {
+            auto next = Observe(device, heap, b.table, b.offset, b.slot, b.is_buffer, b.expected_writable,
+                                b.expected_kind, b.guest_slot_va, b.shader_writes);
+            if (b.read_bytes && b.SameAccess(next, pool)) {
+                next.read_offset = b.read_offset;
+                next.read_bytes = b.read_bytes;
+            }
+            current.bindings.push_back(std::move(next));
+        }
     }
     bool Current(XboxDevice* device) const {
         ComputeAliasPlan current;
         current.inputs = inputs;
         current.has_dynamic_readonly_buffer_srv = has_dynamic_readonly_buffer_srv;
         current.has_dynamic_texture_handle = has_dynamic_texture_handle;
-        for (const auto& b : bindings)
-            current.bindings.push_back(Observe(device, heap, b.table, b.offset, b.slot, b.is_buffer,
-                                               b.expected_writable, b.expected_kind, b.guest_slot_va,
-                                               b.shader_writes));
+        Reobserve(device, current);
         current.Classify();
         if (inputs[0].source && current.incomplete) return false;
         if (!inputs[0].source && !inferred_alias && !current.inferred_alias)
@@ -389,10 +457,7 @@ struct ComputeAliasPlan {
         current.inputs = inputs;
         current.has_dynamic_readonly_buffer_srv = has_dynamic_readonly_buffer_srv;
         current.has_dynamic_texture_handle = has_dynamic_texture_handle;
-        for (const auto& b : bindings)
-            current.bindings.push_back(Observe(device, heap, b.table, b.offset, b.slot, b.is_buffer,
-                                               b.expected_writable, b.expected_kind, b.guest_slot_va,
-                                               b.shader_writes));
+        Reobserve(device, current);
         current.Classify();
         auto* pool = device ? device->input_pool.get() : nullptr;
         std::ostringstream oss;
@@ -400,6 +465,15 @@ struct ComputeAliasPlan {
             << " rec_inv=" << invalid << " cur_inv=" << current.invalid
             << " rec_inc=" << incomplete << " cur_inc=" << current.incomplete
             << " rec_grp=" << groups.size() << " cur_grp=" << current.groups.size();
+        if (invalid || current.invalid) {
+            for (const auto& b : current.bindings) {
+                const auto& v = b.observation.view;
+                oss << " current[t" << b.table << "s" << b.offset << " slot=" << b.slot
+                    << " buffer=" << b.is_buffer << " known=" << b.observation.known
+                    << " resource=" << v.resource << " writable=" << v.writable << " shader_writes=" << b.shader_writes
+                    << " metadata=" << b.metadata << " first=" << v.first << " bytes=" << v.extent << "]";
+            }
+        }
         for (size_t i = 0; i < bindings.size() && i < current.bindings.size(); ++i) {
             if (!bindings[i].SameAccess(current.bindings[i], pool)) {
                 const auto& r = bindings[i];

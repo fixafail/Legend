@@ -48,7 +48,8 @@ def key(hwnd, vk):
     if not u.PostMessageW(hwnd, 0x101, vk, 0xc0000001):
         raise RuntimeError('Test window rejected key release')
 
-deadline = time.monotonic() + 380
+launch_deadline = time.monotonic() + (int(sys.argv[3]) / 1000 if len(sys.argv) > 3 else 470)
+deadline = launch_deadline
 quiet = None
 previous = None
 while time.monotonic() < deadline:
@@ -60,7 +61,10 @@ while time.monotonic() < deadline:
         done, queued = map(int, counts[-1])
         exact = re.findall(rb'Previously bound pipeline jobs (\d+)/(\d+)', data)
         warm, total = map(int, exact[-1]) if exact else (0, 0)
-        if queued >= 100 and (done == queued or (total and warm == total)):
+        # A cold cache can present the account menu with no pipeline prewarm jobs.
+        # Require a progressing presentation loop as well as completed warmup.
+        presenting = re.search(rb'\[1Hz t=[^\]]+\] frames=\d+ \(\+[1-9]\d*,', data)
+        if presenting and (done == queued or (total and warm == total)):
             if previous != (queued, total) or quiet is None: quiet = time.monotonic()
             if time.monotonic() - quiet >= 15: break
         else: quiet = None
@@ -69,7 +73,7 @@ while time.monotonic() < deadline:
 else:
     raise SystemExit('Title window or pipeline warmup pending')
 
-deadline = time.monotonic() + 90
+deadline = min(launch_deadline, time.monotonic() + 90)
 next_y = 0
 while time.monotonic() < deadline:
     tail()

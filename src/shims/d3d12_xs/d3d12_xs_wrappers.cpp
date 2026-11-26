@@ -3006,8 +3006,7 @@ struct XboxCommandList {
             !heap->raw_offsets.probe_slots || !owner || !owner->producer_uavs || !native_root_capture ||
             native_recording_exposed.load(std::memory_order_relaxed))
             return unverified("missing_context_or_probe_slots_or_exposed");
-        if (indirect) {
-            if (!signature_proven || !pso->ready_native.load(std::memory_order_acquire)) return unverified("signature_not_proven_or_pso_not_ready");
+        const auto inspect_native_buffers = [&] {
             std::call_once(pso->inspect_compute_buffers, [&] {
                 ComputeBufferAccess result;
                 if (!PipelineDescriptorAccess(*owner, *pso, &result)) return;
@@ -3024,6 +3023,10 @@ struct XboxCommandList {
                 pso->signed_buffer_tables = std::move(footprint);
                 pso->signed_compute_buffers = std::move(result);
             });
+        };
+        if (indirect) {
+            if (!signature_proven || !pso->ready_native.load(std::memory_order_acquire)) return unverified("signature_not_proven_or_pso_not_ready");
+            inspect_native_buffers();
             if (!pso->signed_compute_buffers) return unverified("PipelineDescriptorAccess_unproven_or_slot_ge_512");
             for (const auto& constant : pso->signed_compute_buffers->constants) {
                 bool found{};
@@ -3136,6 +3139,28 @@ struct XboxCommandList {
         }
 #endif
         plan->Classify();
+        if (!indirect && plan->invalid && !plan->incomplete && !cs.direct_uav_mask && cs.metadata.sequence &&
+            cs.metadata_parameter == rs->raw_offsets_root_param && cs.metadata.value == heap->raw_offsets.Address() &&
+            cs.bases_parameter == rs->table_base_root_param_idx && pso->has_xbox_game_rs &&
+            pso->cached_owned_rs == rs->native && rs->has_directly_indexed_heaps && pso->ready_native.load(std::memory_order_acquire)) {
+            inspect_native_buffers();
+            if (pso->signed_compute_buffers && plan->BoundDirectReads(*pso->signed_compute_buffers, roots, *rs)) {
+                plan->invalid = false;
+                plan->Classify();
+#ifdef XSX_ENABLE_TRACE_OP
+                if (!plan->invalid && !guest_capture.empty() && (guest_capture == "*" || MatchesProgram(pso->classification, guest_capture))) {
+                    std::ostringstream message;
+                    message << "Native raw SRV read footprint " << plan->debug_program << " list=" << native;
+                    for (const auto& binding : plan->bindings) {
+                        if (!binding.read_bytes) continue;
+                        const auto start = binding.observation.view.first + binding.read_offset;
+                        message << " t" << binding.table << "s" << binding.offset << "=[" << start << "," << start + binding.read_bytes << ")";
+                    }
+                    XSX_LOG_INFO("D3D12", message.str());
+                }
+#endif
+            }
+        }
         if (indirect && plan->incomplete) return unverified("plan_classify_incomplete");
         compute_alias_plans.push_back(plan);
         if (!plan->inferred_alias)

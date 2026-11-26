@@ -2653,6 +2653,41 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
                                          after_mut_overlap);
                             ro_uav_ok = false;
                         }
+
+                        // The same direct kernel reads exactly [256,260). Move the writable
+                        // view across that word, then away from it, keeping the full-arena SRV.
+                        for (const UINT first : {256u, 768u}) {
+                            if (!ro_uav_ok) break;
+                            overlap_ro_uav.Buffer.FirstElement = first / 4;
+                            Vtbl<void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, UINT64)>(dev, 0x98)(
+                                dev, ring_buf, nullptr, &overlap_ro_uav, ro_table + guest_descriptor_stride);
+                            auto src_to_uav = uav_to_src;
+                            std::swap(src_to_uav.Transition.StateBefore, src_to_uav.Transition.StateAfter);
+                            Vtbl<HRESULT(WINAPI*)(void*)>(worker_alloc, 0x40)(worker_alloc);
+                            Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(worker_cl, 0x458)(worker_cl, worker_alloc, mut_uav_cpso, 0u);
+                            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(worker_cl, 0x100)(worker_cl, 1u, wh);
+                            Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(worker_cl, 0x108)(worker_cl, ro_uav_rs.Get());
+                            Vtbl<void(WINAPI*)(void*, UINT, UINT64)>(worker_cl, 0x118)(worker_cl, 0u, ro_table);
+                            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &src_to_uav);
+                            Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(worker_cl, 0x70)(worker_cl, 1u, 1u, 1u);
+                            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(worker_cl, 0xD0)(worker_cl, 1u, &uav_to_src);
+                            Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(worker_cl, 0x78)(
+                                worker_cl, rb_buf, 0ULL, ring_buf, 4096ULL, sizeof(std::uint32_t));
+                            Vtbl<HRESULT(WINAPI*)(void*)>(worker_cl, 0x48)(worker_cl);
+                            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, exec_ro);
+                            const UINT expected_word = first == 256u ? 0xCAFE3333u : 0x12340000u;
+                            UINT actual_word{};
+                            ro_uav_ok = WaitQueueIdle(q, dev) &&
+                                SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(rb_buf, 0x40)(
+                                    rb_buf, 0u, nullptr, reinterpret_cast<void**>(&rb_words))) && rb_words;
+                            if (ro_uav_ok) {
+                                actual_word = *rb_words;
+                                Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(rb_buf, 0x48)(rb_buf, 0u, nullptr);
+                                ro_uav_ok = actual_word == expected_word;
+                            }
+                            std::fprintf(stderr, "[%s] Finite RAW direct read [256,260), UAV first=%u got=%08x expected=%08x\n",
+                                         ro_uav_ok ? "PASS" : "FAIL", first, actual_word, expected_word);
+                        }
                     }
                 }
                 if (mut_uav_cpso) Vtbl<ULONG(WINAPI*)(void*)>(mut_uav_cpso, 0x10)(mut_uav_cpso);

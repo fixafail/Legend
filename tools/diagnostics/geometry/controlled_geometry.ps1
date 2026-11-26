@@ -49,6 +49,7 @@ $env:XSX_SCREENSHOT_DIR="${logBase}_frames"
 $env:XSX_SCREENSHOT_INTERVAL_MS='10000'
 $env:XSX_TRACE_INPUT='1'
 $env:XSX_TRACE_PROFILE='1'
+$env:XSX_TRACE_COLD_BINDS='1'
 $env:XSX_PSO_DIAGNOSTICS_DIR="${logBase}_pso"
 $env:XSX_GPU_ALLOCATIONS_FILE="${logBase}_alloc.csv"
 $env:XSX_PRESENT_TIMES="${logBase}_presents.csv"
@@ -63,8 +64,9 @@ $childId=[string]$child.ProcessId
 Write-Output "Controlled title PID $childId"
 $pythonExe=(Get-Command python).Source
 Start-Process -FilePath $pythonExe -ArgumentList @('tools/gpu_memory_trace.py',$childId,"logs/${RunTag}_budget.csv",'--interval-ms','300') -WorkingDirectory $rootDir -WindowStyle Hidden
-& $pythonExe (Join-Path $PSScriptRoot 'controlled_player.py') $childId "$logBase.log"
-if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+& $pythonExe (Join-Path $PSScriptRoot 'controlled_player.py') $childId "$logBase.log" $TimeoutMs
+$profileExit=$LASTEXITCODE
 $childLauncher.WaitForExit()
 Write-Output "Controlled launcher exit $($childLauncher.ExitCode)"
+if ($childLauncher.ExitCode -eq 0 -and $profileExit -ne 0) {exit $profileExit}
 exit $childLauncher.ExitCode
