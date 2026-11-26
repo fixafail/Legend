@@ -2,9 +2,7 @@
 
 #include <d3d12.h>
 #include <wrl/client.h>
-#ifdef XSX_ENABLE_TRACE_OP
 #include "shims/d3d12_xs/d3d12_producer_uav_probe.h"
-#endif
 
 namespace xsx::d3d {
 
@@ -25,12 +23,9 @@ public:
     void Set(UINT slot, UINT bytes, [[maybe_unused]] UINT64 observed_view = 0) const noexcept {
         if (slot < count_) {
             mapped_[slot] = bytes;
-#ifdef XSX_ENABLE_TRACE_OP
             if (probe_slots) probe_slots->Published(slot, observed_view);
-#endif
         }
     }
-#ifdef XSX_ENABLE_TRACE_OP
     std::shared_ptr<ProducerUavSlots> probe_slots;
     void ObserveSrv(UINT slot, ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
                     UINT metadata, const UINT* vsharp = nullptr, UINT64 guest_va = 0) const {
@@ -45,7 +40,6 @@ public:
         }
         probe_slots->Written(slot, write);
     }
-#endif
     D3D12_GPU_VIRTUAL_ADDRESS Address() const noexcept { return address_; }
     ID3D12Resource* ResourceForCapture() const noexcept { return buffer_.Get(); }
     bool RangeForCapture(D3D12_GPU_VIRTUAL_ADDRESS root_va, UINT64 slot, UINT limit,

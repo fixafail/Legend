@@ -2,17 +2,13 @@
 
 #include "shims/d3d12_xs/d3d12_backbuffer_capture.h"
 #include "shims/d3d12_xs/d3d12_producer_uav_probe.h"
+#include "shims/d3d12_xs/d3d12_indirect_layout.h"
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
 namespace xsx::d3d {
-
-struct IndirectProbeLayout {
-    UINT stride{}, fields{}, terminal_offset{}, payload{};
-    D3D12_INDIRECT_ARGUMENT_TYPE terminal{};
-};
-IndirectProbeLayout DescribeIndirectProbeLayout(const D3D12_COMMAND_SIGNATURE_DESC& signature);
 
 struct IndirectProbeSource {
     ID3D12Resource* resource{};
@@ -44,6 +40,22 @@ bool StartComputeViewSample(ID3D12Device*, ID3D12GraphicsCommandList*, ComputeVi
 void EndComputeViewSample(ID3D12GraphicsCommandList*, const ComputeViewSample&);
 
 struct WorldPassCapture {
+    // Copies for different submissions refer to the same recorded GPU readback.
+    struct Recording {
+        std::mutex mutex;
+        unsigned submissions{};
+    };
+    std::shared_ptr<Recording> recording = std::make_shared<Recording>();
+    void MarkSubmitted() const {
+        std::lock_guard lock(recording->mutex);
+        if (recording->submissions < 2) ++recording->submissions;
+    }
+    bool ReadCompleted(const std::string& path, BackbufferCaptureStats* stats) const {
+        std::lock_guard lock(recording->mutex);
+        return recording->submissions == 1 && WriteColorReadback(color, path, stats);
+    }
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    UINT64 completion{};
     const void* list = nullptr;
     ID3D12Resource* target = nullptr;
     UINT subresource = 0;
@@ -64,6 +76,7 @@ struct DrawProbe {
     Microsoft::WRL::ComPtr<ID3D12Resource> readback, target, depth_source;
     TextureReadback color, depth;
     bool take_image{};
+    bool world_candidate{};
     std::string ps;
     std::string program;
     bool predicate_bound{}, native_exposed{};
@@ -79,5 +92,6 @@ struct DrawProbe {
 using DrawProbes = std::vector<std::shared_ptr<DrawProbe>>;
 void TrackDrawProbes(ID3D12Fence* fence, UINT64 target, DrawProbes probes);
 void PollDrawProbes();
+bool WorldDrawImagePending() noexcept;
 
 } // namespace xsx::d3d

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shims/d3d12_xs/d3d12_compute_alias_mode.h"
 #include <d3d12.h>
 #include <array>
 #include <atomic>
@@ -16,6 +17,10 @@ namespace xsx::d3d {
 inline bool ProducerUavProbeEnabled() noexcept {
     static const bool enabled = GetEnvironmentVariableW(L"XSX_CAPTURE_PRODUCER_UAVS", nullptr, 0) != 0;
     return enabled;
+}
+
+inline bool TrackComputeAliasViews() noexcept {
+    return ControlledComputeAliasMode() != ComputeAliasMode::disabled || ProducerUavProbeEnabled();
 }
 
 struct ProducerUavRegistry {

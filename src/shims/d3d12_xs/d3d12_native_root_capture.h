@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shims/d3d12_xs/d3d12_compute_alias_mode.h"
 #include <d3d12.h>
 
 #include <algorithm>
@@ -17,7 +18,7 @@ struct NativeRootCapture {
     static bool Enabled() noexcept {
         static const bool enabled = GetEnvironmentVariableW(L"XSX_CAPTURE_DRAW_PROGRAM", nullptr, 0) != 0 ||
             GetEnvironmentVariableW(L"XSX_CAPTURE_PRODUCER_UAVS", nullptr, 0) != 0;
-        return enabled;
+        return enabled || ControlledComputeAliasMode() != ComputeAliasMode::disabled;
     }
     static UINT64 IndirectRootMask(const D3D12_COMMAND_SIGNATURE_DESC& desc) noexcept {
         UINT64 mask{};

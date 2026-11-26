@@ -546,6 +546,7 @@ bool WriteColorReadback(const TextureReadback& capture, const std::string& bmp_p
     if (!ofs) return false;
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     ofs.write(reinterpret_cast<const char*>(bmp_pixels.data()), static_cast<std::streamsize>(bmp_pixels.size()));
+    ofs.close();
     return ofs.good();
 }
 

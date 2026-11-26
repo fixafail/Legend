@@ -22,26 +22,7 @@ struct SubmittedProbes {
 std::mutex probe_mutex;
 std::vector<SubmittedProbes> pending;
 std::atomic<bool> has_pending{};
-
-std::optional<UINT> ArgumentBytes(const D3D12_INDIRECT_ARGUMENT_DESC& arg) {
-    switch (arg.Type) {
-    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: return UINT{sizeof(D3D12_DRAW_ARGUMENTS)};
-    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: return UINT{sizeof(D3D12_DRAW_INDEXED_ARGUMENTS)};
-    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: return UINT{sizeof(D3D12_DISPATCH_ARGUMENTS)};
-    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: return UINT{sizeof(D3D12_DISPATCH_MESH_ARGUMENTS)};
-    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS: return UINT{sizeof(D3D12_DISPATCH_RAYS_DESC)};
-    case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: return UINT{sizeof(D3D12_VERTEX_BUFFER_VIEW)};
-    case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: return UINT{sizeof(D3D12_INDEX_BUFFER_VIEW)};
-    case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
-    case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
-    case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: return UINT{sizeof(D3D12_GPU_VIRTUAL_ADDRESS)};
-    case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
-        if (arg.Constant.Num32BitValuesToSet > D3D12_MAX_ROOT_COST) return {};
-        return arg.Constant.Num32BitValuesToSet * UINT{sizeof(UINT)};
-    case D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT: return 0;
-    default: return {};
-    }
-}
+std::atomic<bool> world_draw_saved{};
 
 UINT64 SourceBytes(IndirectProbeSource& source) {
     if (!source.resource) return 0;
@@ -188,11 +169,11 @@ void ReportCpuArguments(const DrawProbe& probe) {
     if (sample.count_copied) report(sample.guest_count, sample.count_offset, sizeof(UINT), "count");
 }
 
-void WriteDepth(const DrawProbe& probe, const std::filesystem::path& base) {
+bool WriteDepth(const DrawProbe& probe, const std::filesystem::path& base) {
     const auto& depth = probe.depth;
-    if (!depth.buffer) return;
+    if (!depth.buffer) return false;
     void* mapped{};
-    if (FAILED(depth.buffer->Map(0, nullptr, &mapped)) || !mapped) return;
+    if (FAILED(depth.buffer->Map(0, nullptr, &mapped)) || !mapped) return false;
     const auto& layout = depth.layout;
     const auto& fp = layout.Footprint;
     const auto* start = static_cast<const char*>(mapped) + layout.Offset;
@@ -202,9 +183,13 @@ void WriteDepth(const DrawProbe& probe, const std::filesystem::path& base) {
     const D3D12_RANGE no_writes{};
     depth.buffer->Unmap(0, &no_writes);
     out.close();
-    if (out) std::ofstream(std::filesystem::path(base.wstring() + L".depth.txt")) << "resource_format " << probe.depth_source->GetDesc().Format
+    if (!out) return false;
+    std::ofstream meta(std::filesystem::path(base.wstring() + L".depth.txt"));
+    meta << "resource_format " << probe.depth_source->GetDesc().Format
         << " footprint_format " << fp.Format << " width " << fp.Width << " height " << fp.Height
         << " row_bytes " << depth.row_bytes << '\n';
+    meta.close();
+    return meta.good();
 }
 
 void Report(const DrawProbe& probe) {
@@ -286,12 +271,14 @@ void Report(const DrawProbe& probe) {
     if (!probe.readback) return;
     D3D12_QUERY_DATA_PIPELINE_STATISTICS1* stats{};
     char msg[380]{};
+    bool active_mesh = false;
     if (SUCCEEDED(probe.readback->Map(0, nullptr, reinterpret_cast<void**>(&stats)))) {
         std::snprintf(msg, sizeof(msg), "GPU draw %s list=%p: IA=%llu VS=%llu GSPrims=%llu Clipped=%llu PS=%llu CS=%llu",
             probe.ps.c_str(), probe.list, stats->IAVertices, stats->VSInvocations, stats->GSPrimitives,
             stats->CPrimitives, stats->PSInvocations, stats->CSInvocations);
         XSX_LOG_INFO("d3d12_xs.dll", msg);
         if (probe.query_type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1) {
+            active_mesh = stats->MSPrimitives != 0;
             std::snprintf(msg, sizeof(msg), "GPU mesh %s list=%p: AS=%llu MS=%llu MSPrimitives=%llu",
                 probe.ps.c_str(), probe.list, stats->ASInvocations, stats->MSInvocations, stats->MSPrimitives);
             XSX_LOG_INFO("d3d12_xs.dll", msg);
@@ -299,23 +286,41 @@ void Report(const DrawProbe& probe) {
         const D3D12_RANGE no_writes{};
         probe.readback->Unmap(0, &no_writes);
     }
-    if (!probe.color.buffer && !probe.depth.buffer) return;
+    if (probe.world_candidate && (!active_mesh || world_draw_saved.load(std::memory_order_relaxed))) return;
+    if (!probe.color.buffer && !probe.depth.buffer && !probe.world_candidate) return;
     char dir[MAX_PATH]{};
     const auto n = GetEnvironmentVariableA("XSX_SCREENSHOT_DIR", dir, MAX_PATH);
-    if (!n || n >= MAX_PATH) return;
+    if (!n || n >= MAX_PATH) {
+        if (probe.world_candidate) XSX_LOG_WARN("D3D12", "Active world draw capture failed: no screenshot directory");
+        return;
+    }
     auto name = probe.ps;
     std::replace_if(name.begin(), name.end(), [](unsigned char c) { return !std::isalnum(c) && c != '_'; }, '_');
     const auto base = std::filesystem::path(dir) / ("pass_" + name);
-    WriteDepth(probe, base);
+    const bool depth_ok = !probe.depth_source || WriteDepth(probe, base);
     const auto path = base.string() + ".bmp";
     BackbufferCaptureStats result{};
-    if (WriteColorReadback(probe.color, path, &result)) {
+    const bool color_ok = WriteColorReadback(probe.color, path, &result);
+    if (color_ok) {
         std::snprintf(msg, sizeof(msg), "GPU pass %s list=%p target=%p format=%u non_black=%llu/%llu", name.c_str(),
             probe.list, probe.target.Get(), UINT(probe.color.layout.Footprint.Format), result.non_black_pixels, result.total_pixels);
         XSX_LOG_INFO("d3d12_xs.dll", msg);
     }
+    if (probe.world_candidate) {
+        if (color_ok && depth_ok) {
+            world_draw_saved.store(true, std::memory_order_relaxed);
+            XSX_LOG_INFO("D3D12", "Active world draw captured before Present: " + path);
+        } else {
+            XSX_LOG_WARN("D3D12", "Active world draw capture failed: " + name +
+                " color=" + std::to_string(color_ok) + " depth=" + std::to_string(depth_ok));
+        }
+    }
 }
 } // namespace
+
+bool WorldDrawImagePending() noexcept {
+    return !world_draw_saved.load(std::memory_order_relaxed);
+}
 
 static void CopyComputeViewSample(ID3D12GraphicsCommandList* list, const ComputeViewSample& view, UINT64 destination) {
     const bool transition = (view.state & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
@@ -352,21 +357,6 @@ bool StartComputeViewSample(ID3D12Device* device, ID3D12GraphicsCommandList* lis
 
 void EndComputeViewSample(ID3D12GraphicsCommandList* list, const ComputeViewSample& view) {
     CopyComputeViewSample(list, view, view.bytes);
-}
-
-IndirectProbeLayout DescribeIndirectProbeLayout(const D3D12_COMMAND_SIGNATURE_DESC& signature) {
-    IndirectProbeLayout layout{signature.ByteStride, signature.NumArgumentDescs};
-    if (!signature.pArgumentDescs || !layout.fields) return layout;
-    layout.terminal = signature.pArgumentDescs[layout.fields - 1].Type;
-    UINT used = 0;
-    for (UINT i = 0; i < layout.fields; ++i) {
-        const auto bytes = ArgumentBytes(signature.pArgumentDescs[i]);
-        if (!bytes || *bytes > layout.stride - used) return layout;
-        if (i + 1 == layout.fields) layout.terminal_offset = used;
-        used += *bytes;
-    }
-    layout.payload = used;
-    return layout;
 }
 
 IndirectProbe RecordIndirectProbe(ID3D12Device* device, ID3D12GraphicsCommandList* list, UINT maximum,
@@ -423,62 +413,6 @@ IndirectProbe RecordIndirectProbe(ID3D12Device* device, ID3D12GraphicsCommandLis
     for (UINT i = 0; i < num_barriers; ++i) std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
     if (num_barriers) list->ResourceBarrier(num_barriers, barriers);
     return sample;
-}
-
-void ProducerUavRegistry::Created(UINT64 token, ID3D12Resource* resource, ID3D12Resource* counter,
-                                  const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, UINT metadata) {
-    if (!token || desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return;
-    const auto& b = desc.Buffer;
-    const auto stride = b.StructureByteStride ? b.StructureByteStride :
-        (b.Flags & D3D12_BUFFER_UAV_FLAG_RAW) ? UINT(sizeof(UINT)) : LinearFormatElementBytes(desc.Format);
-    View view{};
-    view.token = token;
-    view.writable = true;
-    view.resource = resource;
-    view.counter = counter;
-    view.address = resource ? resource->GetGPUVirtualAddress() : 0;
-    view.width = resource ? resource->GetDesc().Width : 0;
-    view.stride = stride;
-    view.format = desc.Format;
-    view.elements = b.NumElements;
-    view.first_element = b.FirstElement;
-    view.flags = b.Flags;
-    view.first = b.FirstElement * stride;
-    view.extent = UINT64(b.NumElements) * stride;
-    view.displacement = metadata & 0x3fffffffu;
-    view.metadata = metadata;
-    view.counter_offset = b.CounterOffsetInBytes;
-    std::lock_guard lock(mutex);
-    by_slot[static_cast<UINT>(token)] = view;
-}
-
-void ProducerUavRegistry::CreatedSrv(UINT64 token, ID3D12Resource* resource,
-                                      const D3D12_SHADER_RESOURCE_VIEW_DESC& desc, UINT metadata) {
-    if (!token || desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return;
-    auto view = BufferSrv(resource, desc, metadata);
-    view.token = token;
-    std::lock_guard lock(mutex);
-    by_slot[static_cast<UINT>(token)] = view;
-}
-
-ProducerUavRegistry::View ProducerUavRegistry::BufferSrv(ID3D12Resource* resource,
-                                        const D3D12_SHADER_RESOURCE_VIEW_DESC& desc, UINT metadata) {
-    const auto& b = desc.Buffer;
-    const auto stride = b.StructureByteStride ? b.StructureByteStride :
-        (b.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? UINT(sizeof(UINT)) : LinearFormatElementBytes(desc.Format);
-    View view{};
-    view.resource = resource;
-    view.address = resource ? resource->GetGPUVirtualAddress() : 0;
-    view.width = resource ? resource->GetDesc().Width : 0;
-    view.stride = stride;
-    view.format = desc.Format;
-    view.elements = b.NumElements;
-    view.first_element = b.FirstElement;
-    view.flags = b.Flags;
-    view.first = b.FirstElement * stride;
-    view.extent = UINT64(b.NumElements) * stride;
-    view.displacement = metadata & 0x3fffffffu;
-    return view;
 }
 
 void ProducerUavRegistry::KeepPlaced(UINT64 dest, PlacedCall call) {
@@ -585,48 +519,6 @@ void ProducerUavRegistry::ReportPlaced(std::ostream& out, UINT64 dest, const std
         out << " first_element=" << b.FirstElement << " elements=" << b.NumElements
             << " stride=" << b.StructureByteStride << " flags=" << b.Flags << " counter_offset=" << b.CounterOffsetInBytes;
     }
-}
-
-void ProducerUavSlots::Published(UINT slot, UINT64 token) {
-    if (slot >= count) return;
-    std::lock_guard lock(writes_mutex);
-    direct_writes.erase(slot);
-    tokens[slot].store(token, std::memory_order_release);
-}
-
-void ProducerUavSlots::Written(UINT slot, Direct input) {
-    if (slot >= count) return;
-    std::lock_guard lock(writes_mutex);
-    direct_writes.insert_or_assign(slot, input);
-    tokens[slot].store(0, std::memory_order_release);
-}
-
-ProducerUavSlots::Observation ProducerUavSlots::Read(UINT slot, ProducerUavRegistry& registry) const {
-    Observation obs{};
-    if (slot >= count) return obs;
-    {
-        std::lock_guard lock(writes_mutex);
-        obs.token = tokens[slot].load(std::memory_order_acquire);
-        if (!obs.token) {
-            const auto direct = direct_writes.find(slot);
-            if (direct != direct_writes.end()) {
-                obs.direct = obs.known = true;
-                obs.view = direct->second.view;
-                obs.srv = direct->second.srv;
-                obs.words = direct->second.words;
-                obs.guest_va = direct->second.guest_va;
-                obs.has_vsharp = direct->second.has_vsharp;
-            }
-            return obs;
-        }
-    }
-    std::lock_guard lock(registry.mutex);
-    const auto it = registry.by_slot.find(static_cast<UINT>(obs.token));
-    if (it != registry.by_slot.end() && it->second.token == obs.token) {
-        obs.view = it->second;
-        obs.known = true;
-    }
-    return obs;
 }
 
 void ProducerUavSlots::Observation::Report(std::ostream& out) const {

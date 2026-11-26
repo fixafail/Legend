@@ -1,19 +1,4 @@
 // Included after XboxDevice, XboxDescriptorHeap, the VA index and native root capture.
-enum class ComputeAliasMode { disabled, automatic, snapshot };
-ComputeAliasMode ControlledComputeAliasMode() noexcept {
-    static const auto mode = [] {
-        char value[16]{};
-        if (!GetEnvironmentVariableA("XSX_COMPUTE_BUFFER_ALIASES", value, sizeof(value)))
-            return ComputeAliasMode::disabled;
-        if (!std::strcmp(value, "auto"))
-            return ComputeAliasMode::automatic;
-        if (!std::strcmp(value, "snapshot"))
-            return ComputeAliasMode::snapshot;
-        return ComputeAliasMode::disabled;
-    }();
-    return mode;
-}
-
 struct ComputeAliasBinding {
     UINT table{}, offset{}, slot{}, metadata{};
     UINT expected_kind{};

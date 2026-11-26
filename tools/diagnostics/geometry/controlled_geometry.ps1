@@ -1,8 +1,9 @@
 param(
     [Parameter(Mandatory=$true)][ValidatePattern('^[a-z0-9_]+$')][string]$RunTag,
-    [Parameter(Mandatory=$true)][string]$StopPrograms,
+    [string]$StopPrograms='',
     [string]$ProbePrograms='CS_ClearCulledMeshletOffsets_,CS_InitBatchCullDispatchArgs_,CS_PackInstances_',
     [string]$CaptureDrawProgram='vs_capsule_light_proxy_conservative',
+    [string]$ShaderCacheDirectory='logs/audit_pkt25_shaderprep/geometry_cache_cfa728081f730122/cache',
     [switch]$ExecuteCapturedDraw,
     [switch]$ApplyPlacedViews,
     [ValidateRange(1000,720000)][int]$TimeoutMs=720000
@@ -11,7 +12,7 @@ $ErrorActionPreference='Stop'
 $rootDir=(Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../..')).FullName
 $runtimeDir=(Get-Item -LiteralPath (Join-Path $rootDir 'logs/audit_pkt25_shaderprep/qa/bin')).FullName
 $saveCopy=(Get-Item -LiteralPath (Join-Path $rootDir 'logs/pkt24-save-reload-1795575012662')).FullName
-$cacheDir=(Get-Item -LiteralPath (Join-Path $rootDir 'logs/audit_pkt25_shaderprep/geometry_cache_cfa728081f730122/cache')).FullName
+$cacheDir=(Get-Item -LiteralPath (Join-Path $rootDir $ShaderCacheDirectory)).FullName
 $titlePath=(Get-Item -LiteralPath (Join-Path $rootDir '../GTA6/game_scarlett_master.exe')).FullName
 $logBase=Join-Path $rootDir "logs/$RunTag"
 if (Test-Path -LiteralPath "$logBase.log") { throw 'Run tag is already in use' }
@@ -19,7 +20,8 @@ $busy=Get-CimInstance Win32_Process -Filter "Name='game_scarlett_master.exe' OR 
     Where-Object { $_.Name -eq 'game_scarlett_master.exe' -or $_.CommandLine -like '*game_scarlett_master.exe*' }
 if ($busy) { $busy | Select-Object Name,ProcessId; exit 183 }
 $env:XSX_SHADER_CACHE_DIR=$cacheDir
-$env:XSX_SAVE_ROOT=$saveCopy
+$env:XSX_SAVE_ROOT="${logBase}_save"
+Copy-Item -LiteralPath $saveCopy -Destination $env:XSX_SAVE_ROOT -Recurse -ErrorAction Stop
 $env:XSX_USE_PREPARED_PIXELS='1'
 $env:XSX_LINEAR_PLACED_BUFFERS='1'
 $env:XSX_SHARED_BUFFER_MIN_BYTES='104857600'

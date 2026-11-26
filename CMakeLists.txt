@@ -171,6 +171,7 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_guest_views.cpp
     src/shims/d3d12_xs/d3d12_descriptor_access.cpp
     src/shims/d3d12_xs/d3d12_raw_buffer_view.cpp
+    src/shims/d3d12_xs/d3d12_producer_uav_registry.cpp
     src/shims/d3d12_xs/d3d12_texture_view.cpp
     src/shims/d3d12_xs/d3d12_rectlist_expander.cpp
     src/shims/d3d12_xs/d3d12_backbuffer_capture.cpp

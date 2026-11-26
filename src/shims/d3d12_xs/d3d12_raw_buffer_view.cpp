@@ -60,12 +60,10 @@ HRESULT RawBufferOffsets::Initialize(ID3D12Device* device, UINT count) noexcept 
     mapped_ = static_cast<UINT*>(data);
     std::memset(mapped_, 0, static_cast<SIZE_T>(desc.Width));
     count_ = count;
-#ifdef XSX_ENABLE_TRACE_OP
-    if (ProducerUavProbeEnabled()) {
+    if (TrackComputeAliasViews()) {
         try { probe_slots = std::make_shared<ProducerUavSlots>(count); }
-        catch (const std::bad_alloc&) {} // The GPU heap stays usable if the optional CPU observation cannot allocate.
+        catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
     }
-#endif
     address_ = buffer_->GetGPUVirtualAddress();
     return S_OK;
 }

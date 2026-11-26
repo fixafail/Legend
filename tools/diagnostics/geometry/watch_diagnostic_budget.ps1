@@ -1,10 +1,11 @@
-param([Parameter(Mandatory)][string]$RunTag, [Parameter(Mandatory)][int]$LimitMiB)
+param([Parameter(Mandatory)][string]$RunTag, [Parameter(Mandatory)][int]$LimitMiB,
+      [ValidateRange(1, 900)][int]$DurationSeconds=300)
 $ErrorActionPreference='Stop'
 $project=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $csv=Join-Path $project "logs/${RunTag}_budget.csv"
 $log=Join-Path $project "logs/${RunTag}.log"
 $title=(Get-Item (Join-Path $project '../GTA6/game_scarlett_master.exe')).FullName
-$until=(Get-Date).AddMinutes(5)
+$until=(Get-Date).AddSeconds($DurationSeconds)
 while ((Get-Date) -lt $until) {
     if (Test-Path -LiteralPath $csv) {
         $rows=Get-Content -LiteralPath $csv -Tail 12 -ErrorAction SilentlyContinue
