@@ -270,6 +270,36 @@ int FindDeclResource(const std::vector<DeclResourceInfo>& list,
     return -1;
 }
 
+// UAV shape of a descriptor-table binding. Loose FSPX programs carry no PSV, so their DXIL resource
+// kind is 0; the root ABI then derives the resource type from the descriptor size (a 4-dword V# is
+// a buffer, UavRaw; an 8-dword T# an image, UavTyped). The runtime materializes guest buffer UAVs as
+// raw UAVs, so every access to such a slot must use the RW view type the slot holds.
+bool IsRawUavBinding(const ScarlettTableBinding& b) noexcept {
+    if (b.rsrc_class != 0x303u) return false;
+    if (b.psv_res_kind == 11u || b.psv_res_kind == 12u) return true;
+    return b.psv_res_kind == 0u && b.psv_res_type == static_cast<std::uint32_t>(PsvResourceType::UavRaw);
+}
+
+bool IsImageUavBinding(const ScarlettTableBinding& b) noexcept {
+    if (b.rsrc_class != 0x303u) return false;
+    if (b.psv_res_kind >= 1u && b.psv_res_kind <= 9u) return true;
+    return b.psv_res_kind == 0u && b.psv_res_type == static_cast<std::uint32_t>(PsvResourceType::UavTyped);
+}
+
+// Stores and atomics that reach memory outside the work-group's LDS (buffers, images, global/flat).
+bool WritesGlobalMemory(const Rdna2Instruction& ins) noexcept {
+    switch (ins.encoding) {
+        case InstEncoding::Mubuf:
+        case InstEncoding::Mtbuf:
+        case InstEncoding::Mimg:
+        case InstEncoding::Global:
+        case InstEncoding::Flat:
+            return ins.mnemonic.find("store") != std::string::npos || ins.mnemonic.find("atomic") != std::string::npos;
+        default:
+            return false;
+    }
+}
+
 void StepProvenanceForInst(const Rdna2Instruction& ins,
                            const ParsedShaderContainer& container,
                            const std::vector<DeclResourceInfo>& decl_resources,
@@ -290,12 +320,8 @@ void StepProvenanceForInst(const Rdna2Instruction& ins,
             const auto table = prov.raw_sources[ins.mem_srsrc];
             if (table && table <= 128) {
                 const auto* binding = container.root_abi.FindTableBinding(table - 1u, ins.smem_imm_offset / 4u);
-                if (binding && binding->rsrc_class == 0x303u) {
-                    if (binding->psv_res_kind == 11u || binding->psv_res_kind == 12u)
-                        value[0] = SgprProvenance::raw_uav;
-                    else if (binding->psv_res_kind >= 1u && binding->psv_res_kind <= 9u)
-                        value[0] = SgprProvenance::image_uav;
-                }
+                if (binding && IsRawUavBinding(*binding)) value[0] = SgprProvenance::raw_uav;
+                else if (binding && IsImageUavBinding(*binding)) value[0] = SgprProvenance::image_uav;
             }
         }
         std::fill_n(prov.raw_sources.begin() + dest, count, std::uint8_t{});
@@ -577,6 +603,7 @@ std::string KeepReferencedHelpers(const std::string& helpers, std::string_view p
 // Emitted HLSL that synchronizes the thread group (directly or through a wave64 bridge helper).
 bool HlslTextHasGroupSync(const std::string& text) noexcept {
     return text.find("GroupMemoryBarrierWithGroupSync") != std::string::npos ||
+           text.find("AllMemoryBarrierWithGroupSync") != std::string::npos ||
            text.find("W64_Ballot(") != std::string::npos || text.find("W64_ReadLaneUniform(") != std::string::npos ||
            text.find("W64_GroupVote(") != std::string::npos || text.find("W64_Bpermute(") != std::string::npos;
 }
@@ -594,6 +621,7 @@ struct EmitCtx {
     bool inject_lds_raw_barriers = false;
     bool split_wave_single_half = false; // wave64 program whose group fits into one wave32 half
     bool has_any_barrier = false;
+    bool writes_global_memory = false;
     bool uses_lds = false;
     bool has_code_pool = false;
     std::uint32_t code_pool_base_dw = 0u;
@@ -1795,7 +1823,11 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             } else if (ins.opcode == 1u || ins.opcode == 2u || (ins.opcode >= 4u && ins.opcode <= 9u)) {
                 handled = true; // Kontrollfluss wird vom StructuredStmt-Baum emittiert
             } else if (ins.opcode == 10u && (ctx.stage == ShaderStage::Compute || ctx.stage == ShaderStage::Mesh)) {
-                if (ctx.stage == ShaderStage::Compute || ctx.uses_lds) os << "GroupMemoryBarrierWithGroupSync();\n";
+                // s_barrier. The guest orders memory around it with s_waitcnt. In HLSL only the
+                // device-memory variant orders UAV accesses between the threads of a group;
+                // GroupMemoryBarrierWithGroupSync covers groupshared memory only.
+                if (ctx.stage == ShaderStage::Compute && ctx.writes_global_memory) os << "AllMemoryBarrierWithGroupSync();\n";
+                else if (ctx.stage == ShaderStage::Compute || ctx.uses_lds) os << "GroupMemoryBarrierWithGroupSync();\n";
                 lds_dirty_since_sync = false;
                 handled = true;
             } else if (ctx.stage == ShaderStage::Mesh && m == "s_sendmsg" && ins.uimm16 == 9u) {
@@ -4146,6 +4178,9 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
 
     for (const auto& b : ssa.blocks) {
         if (b.has_sbarrier) ctx.has_any_barrier = true;
+        for (const auto& si : b.insts) {
+            if (si.isa && WritesGlobalMemory(*si.isa)) ctx.writes_global_memory = true;
+        }
     }
     if (ctx.is_class_c || ctx.inject_lds_raw_barriers) ctx.has_any_barrier = true;
 
@@ -4829,11 +4864,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     // Vorwaerts-Datenfluss fuer SGPR-Provenance ueber den gesamten CFG
     SgprProvenance init_prov{};
     init_prov.has_raw_sources = max_sm_minor >= 6 && std::any_of(container.root_abi.table_bindings.begin(),
-        container.root_abi.table_bindings.end(), [](const auto& b) {
-            return b.rsrc_class == 0x303u &&
-                   ((b.psv_res_kind >= 1u && b.psv_res_kind <= 9u) ||
-                    b.psv_res_kind == 11u || b.psv_res_kind == 12u);
-        });
+        container.root_abi.table_bindings.end(), [](const auto& b) { return IsRawUavBinding(b) || IsImageUavBinding(b); });
     for (const auto& tb : container.root_abi.table_bindings) {
         if (tb.table_ptr_sgpr < 128u) {
             init_prov.raw_sources[tb.table_ptr_sgpr] = static_cast<std::uint8_t>(tb.table_ptr_sgpr + 1);

@@ -60,6 +60,18 @@ constexpr std::uint32_t EncDs0(std::uint32_t op, std::uint16_t off = 0u) {
 constexpr std::uint32_t EncDs1(std::uint8_t addr, std::uint8_t data0, std::uint8_t vdst) {
     return (static_cast<std::uint32_t>(vdst) << 24) | (static_cast<std::uint32_t>(data0) << 8) | addr;
 }
+constexpr std::uint32_t EncSmem0(std::uint32_t op, std::uint32_t sdata, std::uint32_t sbase_even) {
+    return (0x3Du << 26) | ((op & 0xFFu) << 18) | ((sdata & 0x7Fu) << 6) | ((sbase_even >> 1) & 0x3Fu);
+}
+constexpr std::uint32_t EncSmem1(std::uint32_t soffset, std::uint32_t imm21) {
+    return ((soffset & 0x7Fu) << 25) | (imm21 & 0x1FFFFFu);
+}
+constexpr std::uint32_t EncMubuf0(std::uint32_t op, bool offen, std::uint32_t off = 0u) {
+    return (0x38u << 26) | ((op & 0x7Fu) << 18) | (offen ? (1u << 12) : 0u) | (off & 0xFFFu);
+}
+constexpr std::uint32_t EncMubuf1(std::uint32_t vaddr, std::uint32_t vdata, std::uint32_t srsrc_div4) {
+    return (128u << 24) | ((srsrc_div4 & 0x1Fu) << 16) | ((vdata & 0xFFu) << 8) | (vaddr & 0xFFu);
+}
 constexpr std::uint32_t EncVop3B0(std::uint32_t op, std::uint32_t vd, std::uint32_t sdst) {
     return (0x35u << 26) | ((op & 0x3FFu) << 16) | ((sdst & 0x7Fu) << 8) | (vd & 0xFFu);
 }
@@ -513,6 +525,51 @@ bool TestNewInstructionContracts() {
     return ok;
 }
 
+// A UAV buffer from a descriptor table without PSV kind (loose FSPX: the root ABI derives UavRaw from
+// the 4-dword V#). The runtime places a raw UAV in that heap slot, so loads must use the RW view
+// type as the stores do. A guest s_barrier orders UAV accesses only with the device-memory barrier.
+bool TestUavTableLoadsAndBarrierScope() {
+    const auto build = [](bool with_store) {
+        ParsedShaderContainer c{};
+        c.kind = ContainerKind::RawRdna2Isa;
+        c.stage = ShaderStage::Compute;
+        c.is_wave32 = true;
+        c.root_abi.is_wave32 = true;
+        c.root_abi.has_fssm_abi = true;
+        c.num_threads[0] = 64u;
+        ScarlettTableBinding tb{};
+        tb.rsrc_class = 0x303u;
+        tb.psv_res_type = static_cast<std::uint32_t>(PsvResourceType::UavRaw);
+        tb.psv_res_kind = 0u;
+        tb.table_ptr_sgpr = 4u;
+        tb.descriptor_dwords = 4u;
+        c.root_abi.table_bindings.push_back(tb);
+        c.root_abi.root_tables.push_back({0u, 4u, false});
+        c.rdna2_words = {EncSmem0(2u, 8u, 4u), EncSmem1(125u, 0u),                    // s_load_dwordx4 s[8:11], s[4:5], 0
+                         EncMubuf0(12u, true), EncMubuf1(0u, 1u, 2u)};                // buffer_load_dword v1, v0, s[8:11] offen
+        if (with_store) {
+            c.rdna2_words.push_back(EncMubuf0(28u, true, 256u));                       // buffer_store_dword v1, v0, s[8:11] offen offset:256
+            c.rdna2_words.push_back(EncMubuf1(0u, 1u, 2u));
+        }
+        c.rdna2_words.push_back(EncSopp(10u, 0));                                      // s_barrier
+        c.rdna2_words.push_back(EncSopp(1u, 0));
+        return EmitHlslFromSsa(c, BuildSsaProgram(ShaderStage::Compute, DecodeRdna2Program(c.rdna2_words, true)), 6u);
+    };
+    const auto rw = build(true);
+    const auto has = [](const auto& h, const char* text) { return h.source.find(text) != std::string::npos; };
+    bool ok = Expect(rw.dropped_instructions == 0u &&
+                         has(rw, "RWByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s8)]") &&
+                         !has(rw, "{ ByteAddressBuffer _bsrv") && has(rw, "AllMemoryBarrierWithGroupSync();") &&
+                         !has(rw, "\nGroupMemoryBarrierWithGroupSync();"),
+                     "loads from a PSV-less UAV table slot use the RW view; s_barrier with UAV writes fences device memory");
+    const auto ro = build(false);
+    ok &= Expect(ro.dropped_instructions == 0u &&
+                     has(ro, "RWByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s8)]") &&
+                     has(ro, "GroupMemoryBarrierWithGroupSync();") && !has(ro, "AllMemoryBarrierWithGroupSync();"),
+                 "without global writes s_barrier stays a group barrier");
+    return ok;
+}
+
 // Image atomics through a heap T#: DMASK counts data dwords (ISA 8.2). 0x3 is the 32-bit cmpswap
 // (DATA[0] = src, DATA[1] = cmp) and a 64-bit atomic otherwise; 0xF would be the 64-bit cmpswap.
 bool TestImageAtomicWidth() {
@@ -550,6 +607,7 @@ bool TestPkt25CorrectnessFixes(const std::filesystem::path& bin_dir) {
     ok &= TestScalarStatusAndLdsContracts();
     ok &= TestNewInstructionContracts();
     ok &= TestImageAtomicWidth();
+    ok &= TestUavTableLoadsAndBarrierScope();
     if (ok) std::printf("[PASS] PKT-25 correctness fixes (PSO identity, FSPX root map, wave64 split, bpermute)\n");
     return ok;
 }

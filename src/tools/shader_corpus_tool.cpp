@@ -78,6 +78,9 @@ struct AbiAudit {
     // Lane-mask uses a per-lane representation cannot reproduce, per group:
     // 0 compute split wave64 (not class C), 1 compute wave32/single half, 2 graphics wave64, 3 graphics wave32.
     std::uint64_t mask_group_total[4] = {}, mask_group_any[4] = {}, mask_reason[4][5] = {};
+    // Memory model: guest barriers in programs with global writes, coherent (GLC) non-atomic accesses.
+    std::uint64_t compute_barrier_global_writes = 0, mesh_barrier_global_writes = 0, mesh_barrier_global_writes_no_lds = 0;
+    std::uint64_t glc_shaders_compute = 0, glc_shaders_graphics = 0;
     std::vector<std::string> samples;
 
     void Merge(const AbiAudit& o) {
@@ -99,6 +102,10 @@ struct AbiAudit {
             mask_group_any[g] += o.mask_group_any[g];
             for (int r = 0; r < 5; ++r) mask_reason[g][r] += o.mask_reason[g][r];
         }
+        compute_barrier_global_writes += o.compute_barrier_global_writes;
+        mesh_barrier_global_writes += o.mesh_barrier_global_writes;
+        mesh_barrier_global_writes_no_lds += o.mesh_barrier_global_writes_no_lds;
+        glc_shaders_compute += o.glc_shaders_compute; glc_shaders_graphics += o.glc_shaders_graphics;
         for (const auto& s : o.samples) if (samples.size() < 24u) samples.push_back(s);
     }
 };
@@ -161,6 +168,25 @@ void AuditBlob(const std::vector<std::uint8_t>& bytes, xsx::shader::ShaderStage 
         if (w64.reason_flags & kW64ReasonReadLaneUpperOrDyn) ++a.reason_readfirstlane_or_lane;
         if (w64.reason_flags & kW64ReasonBarrierHalfDivergence) ++a.reason_barrier_half_divergence;
         if (w64.inject_lds_raw_barriers) ++a.lds_raw_barriers;
+    }
+    {
+        bool barrier = false, global_writes = false, glc = false;
+        for (const auto& ins : insts) {
+            if (ins.encoding == InstEncoding::Sopp && ins.opcode == 10u) barrier = true;
+            const bool vmem = ins.encoding == InstEncoding::Mubuf || ins.encoding == InstEncoding::Mtbuf ||
+                              ins.encoding == InstEncoding::Mimg || ins.encoding == InstEncoding::Global ||
+                              ins.encoding == InstEncoding::Flat;
+            if (!vmem) continue;
+            const bool atomic = ins.mnemonic.find("atomic") != std::string::npos;
+            if (atomic || ins.mnemonic.find("store") != std::string::npos) global_writes = true;
+            if (ins.mem_glc && !atomic) glc = true;
+        }
+        if (barrier && global_writes && stage == ShaderStage::Compute) ++a.compute_barrier_global_writes;
+        if (barrier && global_writes && stage == ShaderStage::Mesh) {
+            ++a.mesh_barrier_global_writes;
+            if (!ssa.uses_lds) ++a.mesh_barrier_global_writes_no_lds;
+        }
+        if (glc) ++(stage == ShaderStage::Compute ? a.glc_shaders_compute : a.glc_shaders_graphics);
     }
     const auto hlsl = EmitHlslFromSsa(parsed, ssa, 6u);
     a.dropped_instructions += hlsl.dropped_instructions;
@@ -256,6 +282,13 @@ int RunAbiAudit(const std::vector<std::filesystem::path>& dirs, const std::vecto
     }
     std::printf("loose FSPX with LDS: wave32=%llu wave64=%llu\n", static_cast<unsigned long long>(total.fspx_lds_w32),
                 static_cast<unsigned long long>(total.fspx_lds_w64));
+    std::printf("memory model: s_barrier with global writes compute=%llu mesh=%llu (mesh without LDS=%llu) | "
+                "shaders with coherent (GLC) non-atomic accesses compute=%llu graphics=%llu\n",
+                static_cast<unsigned long long>(total.compute_barrier_global_writes),
+                static_cast<unsigned long long>(total.mesh_barrier_global_writes),
+                static_cast<unsigned long long>(total.mesh_barrier_global_writes_no_lds),
+                static_cast<unsigned long long>(total.glc_shaders_compute),
+                static_cast<unsigned long long>(total.glc_shaders_graphics));
     for (const auto& s : total.samples) std::printf("  %s\n", s.c_str());
     return (total.parse_failures || total.table_base_missing || total.emitter_structural_failures) ? 5 : 0;
 }
