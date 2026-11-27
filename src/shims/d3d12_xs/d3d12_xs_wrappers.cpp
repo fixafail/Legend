@@ -3943,6 +3943,32 @@ struct XboxCommandList {
     std::shared_ptr<InputUploadBatch> input_upload;
     std::vector<StagedRingConstant> staged_ring_constants;
     std::vector<std::shared_ptr<InputUploadBatch>> bundle_uploads;
+    // Memory the title takes from the command list (vtable slot 148, +0x4A0): guest memory below the
+    // 40-bit limit that the GPU reads when the list executes. Chunks are reused after a reset.
+    struct CommandMemoryChunk {
+        std::uint8_t* base = nullptr;
+        std::uint64_t bytes = 0;
+        std::uint64_t used = 0;
+    };
+    struct CommandMemoryBlock {
+        std::uint64_t va = 0, bytes = 0;
+    };
+    // A root binding of command memory, staged while recording. The title fills the block after
+    // binding it, so the staged copy is refreshed with the bytes present at submission.
+    struct LiveCommandMemory {
+        Microsoft::WRL::ComPtr<ID3D12Resource> backing;
+        std::uint64_t offset = 0, guest_va = 0, bytes = 0;
+    };
+    std::vector<CommandMemoryChunk> command_memory;
+    std::vector<CommandMemoryBlock> command_memory_blocks;
+    std::vector<LiveCommandMemory> live_command_memory;
+    void* AllocateCommandMemory(std::uint64_t size, std::uint64_t alignment) noexcept;
+    const CommandMemoryBlock* FindCommandMemory(std::uint64_t va) const noexcept;
+    void ResetCommandMemory() noexcept {
+        for (auto& chunk : command_memory) chunk.used = 0;
+        command_memory_blocks.clear();
+        live_command_memory.clear();
+    }
     std::array<std::uint32_t, 256> compute_root_sgprs{};
     struct ShadowComputeRootParam {
         D3D12_ROOT_PARAMETER_TYPE type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -4818,6 +4844,9 @@ struct XboxCommandList {
 #endif
         input_upload.reset();
         staged_ring_constants.clear();
+        ResetCommandMemory();
+        for (auto& chunk : command_memory) VirtualFree(chunk.base, 0, MEM_RELEASE);
+        command_memory.clear();
         bundle_uploads.clear();
         lazy_texture_seeds.clear();
         linear_reads.clear();
@@ -4871,6 +4900,7 @@ struct XboxCommandList {
             s->active_compute_timing.reset();
             s->input_upload.reset();
             s->staged_ring_constants.clear();
+            s->ResetCommandMemory();
             s->pipe_markers.clear();
             s->bundle_uploads.clear();
             s->lazy_texture_seeds.clear();
@@ -5426,6 +5456,7 @@ struct XboxCommandList {
             if (nat_pso) s->MarkDredPipeline(init_xpso);
             s->input_upload.reset();
             s->staged_ring_constants.clear();
+            s->ResetCommandMemory();
             s->pipe_markers.clear();
             s->bundle_uploads.clear();
             s->lazy_texture_seeds.clear();
@@ -5666,7 +5697,8 @@ struct XboxCommandList {
 
     static void EnsureGuestVaDirBacked(XboxCommandList* s, std::uint64_t gva, bool writable) noexcept {
         if (!s || !s->native || !s->owner || !s->owner->native) return;
-        if (gva < 0x100000ULL || gva >= (1ULL << 44)) return;
+        // No Windows allocation starts below 64 KiB; the directory covers 44 address bits.
+        if (gva < 0x10000ULL || gva >= (1ULL << 44)) return;
         std::uint32_t perm = 0u;
         if (QueryVaDirPerm(s->owner, gva, perm) && (perm & 1u) != 0u && (!writable || (perm & 2u) != 0u)) {
             return;
@@ -5787,15 +5819,12 @@ struct XboxCommandList {
                     EnsureGuestVaDirBacked(s, gva, p.type == D3D12_ROOT_PARAMETER_TYPE_UAV);
                 }
             } else if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && p.num_32bit_values >= 2u) {
+                // Any constant pair can be a GPU address. EnsureGuestVaDirBacked accepts it only if it
+                // lies in mapped guest memory; guest addresses below 256 MiB are real and stay included.
                 for (UINT k = 0u; k + 1u < p.num_32bit_values && (off + k + 1u) < s->compute_root_sgprs.size(); ++k) {
                     const std::uint32_t lo = s->compute_root_sgprs[off + k];
                     const std::uint32_t hi = s->compute_root_sgprs[off + k + 1u];
-                    if (hi <= 0xFFFFu) {
-                        const std::uint64_t cand = static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32);
-                        if (cand >= 0x10000000ULL && cand < 0x800000000000ULL) {
-                            EnsureGuestVaDirBacked(s, cand, true);
-                        }
-                    }
+                    EnsureGuestVaDirBacked(s, static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32), true);
                 }
             }
         }
@@ -7102,6 +7131,9 @@ struct XboxCommandList {
                                                 xb->staged_ring_constants.begin(),
                                                 xb->staged_ring_constants.end());
             if (xb->vtable == kCmdListVtable)
+                s->live_command_memory.insert(s->live_command_memory.end(), xb->live_command_memory.begin(),
+                                              xb->live_command_memory.end());
+            if (xb->vtable == kCmdListVtable)
                 s->pipe_markers.insert(s->pipe_markers.end(), xb->pipe_markers.begin(), xb->pipe_markers.end());
             if (xb->vtable != kCmdListVtable || xb->native_recording_exposed.load(std::memory_order_relaxed))
                 s->texture_uses.unrestricted = true;
@@ -7284,6 +7316,19 @@ struct XboxCommandList {
         if (staged_bytes) *staged_bytes = 0;
         if (staged_data) *staged_data = nullptr;
         if (va == 0ULL) return 0ULL;
+        if (const auto* block = s->FindCommandMemory(va)) {
+            // Command memory has a known extent. The title may fill it after binding, so the staged
+            // copy reaches to the block's end and is refreshed at submission.
+            if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
+            const auto bytes = block->va + block->bytes - va;
+            if (bytes > UINT_MAX) return 0ULL;
+            ID3D12Resource* staged = nullptr;
+            const auto gpu_va = s->input_upload->Copy(s->owner->native, va, static_cast<UINT>(bytes), &staged, staged_data);
+            if (!gpu_va || !staged) return 0ULL;
+            s->live_command_memory.push_back({staged, gpu_va - staged->GetGPUVirtualAddress(), va, bytes});
+            if (staged_bytes) *staged_bytes = static_cast<UINT>(bytes);
+            return gpu_va;
+        }
         // The guest uses the placed descriptor heap and the command-data ring in the same UMA
         // allocation. Its CPU-written vertices/indices are absent from the separate DEFAULT buffer.
         const bool in_guest_ring = s->bound_cbv_placed_base && va >= s->bound_cbv_placed_base &&
@@ -9570,6 +9615,7 @@ struct XboxCommandQueue {
         bool alias_failed{};
         std::vector<std::shared_ptr<InputUploadBatch>> uploads;
         std::vector<XboxCommandList::StagedRingConstant> staged_ring_constants;
+    std::vector<XboxCommandList::LiveCommandMemory> live_command_memory;
 #ifdef XSX_ENABLE_TRACE_OP
         DrawProbes probes;
         std::vector<WorldPassCapture> world_passes;
@@ -9682,6 +9728,9 @@ struct XboxCommandQueue {
                                                  xcl->staged_ring_constants.begin(),
                                                  xcl->staged_ring_constants.end());
                 if (xcl->vtable == kCmdListVtable)
+                    live_command_memory.insert(live_command_memory.end(), xcl->live_command_memory.begin(),
+                                               xcl->live_command_memory.end());
+                if (xcl->vtable == kCmdListVtable)
                     uploads.insert(uploads.end(), xcl->bundle_uploads.begin(), xcl->bundle_uploads.end());
                 if (xa_ptr && na_ptr) sub_allocs.emplace_back(xa_ptr, na_ptr);
             }
@@ -9755,6 +9804,23 @@ struct XboxCommandQueue {
                                       hu.max_native_slot, static_cast<unsigned long long>(nat_cap),
                                       hu.folded_binds);
                         XSX_LOG_INFO("D3D12", smsg);
+                    }
+                }
+                // The GPU reads command memory when the list executes; the title fills it after binding.
+                for (const auto& live : live_command_memory) {
+                    constexpr std::uint64_t kRefreshStep = 65536;
+                    for (std::uint64_t pos = 0; pos < live.bytes; pos += kRefreshStep) {
+                        const auto step = (std::min)(kRefreshStep, live.bytes - pos);
+                        bool changed = false;
+                        if (!s->owner->input_pool->RefreshLiveBytes(live.backing.Get(), live.offset + pos,
+                                                                    live.guest_va + pos, step, changed)) {
+                            char msg[160]{};
+                            std::snprintf(msg, sizeof(msg), "Command memory refresh failed guest=0x%llx bytes=0x%llx",
+                                          static_cast<unsigned long long>(live.guest_va + pos),
+                                          static_cast<unsigned long long>(step));
+                            XSX_LOG_ERROR("D3D12", msg);
+                            break;
+                        }
                     }
                 }
                 if (!staged_ring_constants.empty()) {
@@ -16952,6 +17018,60 @@ const void* const kQueueVtable[40] = {
     reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x138
 };
 
+void* XboxCommandList::AllocateCommandMemory(std::uint64_t size, std::uint64_t alignment) noexcept {
+    if (alignment == 0u) alignment = 1u;
+    if (!std::has_single_bit(alignment) || alignment > xsx::mem::kPageSize64K ||
+        size > xsx::mem::kGuestGpuVaLimit) {
+        char msg[128]{};
+        std::snprintf(msg, sizeof(msg), "Command memory request rejected size=0x%llx alignment=0x%llx",
+                      static_cast<unsigned long long>(size), static_cast<unsigned long long>(alignment));
+        XSX_LOG_ERROR("d3d12_xs.dll", msg);
+        return nullptr;
+    }
+    const std::uint64_t bytes = (std::max<std::uint64_t>)(size, 1u);
+    for (auto& chunk : command_memory) {
+        const auto start = (chunk.used + alignment - 1u) & ~(alignment - 1u);
+        if (start <= chunk.bytes && bytes <= chunk.bytes - start) {
+            chunk.used = start + bytes;
+            const auto va = reinterpret_cast<std::uintptr_t>(chunk.base) + start;
+            command_memory_blocks.push_back({va, bytes});
+            return chunk.base + start;
+        }
+    }
+    constexpr std::uint64_t kChunkBytes = 1ULL << 20;
+    const auto chunk_bytes = (std::max<std::uint64_t>)(
+        kChunkBytes, (bytes + xsx::mem::kPageSize64K - 1u) & ~std::uint64_t(xsx::mem::kPageSize64K - 1u));
+    MEM_ADDRESS_REQUIREMENTS req = xsx::mem::GuestAddressRequirements(0u);
+    MEM_EXTENDED_PARAMETER ext{};
+    ext.Type = MemExtendedParameterAddressRequirements;
+    ext.Pointer = &req;
+    auto* base = static_cast<std::uint8_t*>(VirtualAlloc2(GetCurrentProcess(), nullptr, static_cast<SIZE_T>(chunk_bytes),
+                                                          MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &ext, 1));
+    if (!base) {
+        char msg[128]{};
+        std::snprintf(msg, sizeof(msg), "Command memory chunk below the 40-bit limit failed bytes=0x%llx err=%lu",
+                      static_cast<unsigned long long>(chunk_bytes), GetLastError());
+        XSX_LOG_ERROR("d3d12_xs.dll", msg);
+        return nullptr;
+    }
+    command_memory.push_back({base, chunk_bytes, bytes});
+    command_memory_blocks.push_back({reinterpret_cast<std::uintptr_t>(base), bytes});
+    return base;
+}
+
+const XboxCommandList::CommandMemoryBlock* XboxCommandList::FindCommandMemory(std::uint64_t va) const noexcept {
+    for (const auto& block : command_memory_blocks)
+        if (va >= block.va && va - block.va < block.bytes) return &block;
+    return nullptr;
+}
+
+// vtable slot 148 (+0x4A0): the title's XboxBvhBuilder.dll takes (size, alignment) bytes from the
+// command list, writes them through the returned pointer and binds the same address as a root SRV
+// (XboxBvhBuilder.dll 0x180020EA0, 0x18001CE80, 0x180011498, 0x180014AF1).
+void* WINAPI CmdList_AllocateCommandMemory(XboxCommandList* s, std::uint64_t size, std::uint64_t alignment) {
+    return s ? s->AllocateCommandMemory(size, alignment) : nullptr;
+}
+
 #define XSX_CL_STUB reinterpret_cast<const void*>(&XboxCommandList::StubOk)
 const void* const kCmdListVtable[192] = {
     reinterpret_cast<const void*>(&XboxCommandList::Qi),                      // 0  +0x00
@@ -17057,7 +17177,9 @@ const void* const kCmdListVtable[192] = {
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                      // 140..143 (+0x460..+0x478)
     XSX_CL_STUB, XSX_CL_STUB,                                                                                // 144..145 (+0x480..+0x488)
     reinterpret_cast<const void*>(&XboxCommandList::BarrierGroupsStub),                                      // 146 +0x490
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                         // 147..151 (+0x498..+0x4B8)
+    XSX_CL_STUB,                                                                                             // 147 +0x498
+    reinterpret_cast<const void*>(&CmdList_AllocateCommandMemory),                                           // 148 +0x4A0
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                                   // 149..151 (+0x4A8..+0x4B8)
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 152..159
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 160..167
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 168..175

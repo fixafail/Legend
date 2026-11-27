@@ -1139,8 +1139,9 @@ bool TestHeaplessVaDirSpillAndDispatchX() {
                     if (dst_ptr[0] != 0x11223345u || dst_ptr[63] != 0x11223344u + 64u ||
                         bop64 != 0x0123456789ABCDEFULL ||
                         diag->GetNativeDevice()->GetDeviceRemovedReason() != S_OK) {
-                        std::fprintf(stderr, "[FAIL] Spilled heapless DispatchX/VA-dir check: dst0=0x%08X dst63=0x%08X bop64=0x%llX\n",
-                                     dst_ptr[0], dst_ptr[63], static_cast<unsigned long long>(bop64));
+                        std::fprintf(stderr, "[FAIL] Spilled heapless DispatchX/VA-dir check: dst0=0x%08X dst63=0x%08X bop64=0x%llX src=%p dst=%p\n",
+                                     dst_ptr[0], dst_ptr[63], static_cast<unsigned long long>(bop64),
+                                     static_cast<void*>(src_ptr), static_cast<void*>(dst_ptr));
                         ok = false;
                     } else {
                         std::printf("[PASS] Heapless spilled CS (_xsx_user_spill + _xsx_va_dir + DispatchX + Write64 + >65535 fold) verified\n");

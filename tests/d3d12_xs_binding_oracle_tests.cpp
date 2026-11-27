@@ -420,6 +420,97 @@ struct PlacedBufferFixture {
     UINT increment;
 };
 
+// Command memory (command-list slot 148, +0x4A0) bound as a root SRV before the title writes it, as
+// XboxBvhBuilder does. The dispatch must see the bytes present at submission, also beyond 4 KiB.
+bool TestCommandMemoryRootSrv(const PlacedBufferFixture& f) {
+    D3D12_ROOT_PARAMETER1 rp[2]{};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrs{};
+    vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    vrs.Desc_1_1.NumParameters = 2u;
+    vrs.Desc_1_1.pParameters = rp;
+    ID3DBlob* rs_blob = nullptr;
+    if (FAILED(D3D12SerializeVersionedRootSignature(&vrs, &rs_blob, nullptr)) || !rs_blob) return false;
+    ID3D12RootSignature* rs = nullptr;
+    Vtbl<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(f.device, 0x80)(
+        f.device, 0u, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+        reinterpret_cast<void**>(&rs));
+    rs_blob->Release();
+    if (!rs) return false;
+    // s[4:5] = root UAV u0, s[8:9] = root SRV t0.
+    const std::vector<std::uint32_t> isa{
+        EncSmem0(0u, 12u, 8u), EncSmem1(125u, 0u),       // s_load_dword s12, s[8:9], 0
+        EncSmem0(0u, 13u, 8u), EncSmem1(125u, 0x2000u),  // s_load_dword s13, s[8:9], 0x2000
+        EncVop1(1u, 1u, 128u),                           // v_mov_b32 v1, 0
+        EncVop1(1u, 2u, 12u),                            // v_mov_b32 v2, s12
+        EncVop1(1u, 3u, 13u),                            // v_mov_b32 v3, s13
+        EncMubuf0(28u, true, false, 0u), EncMubuf1(1u, 2u, 1u, 128u),  // buffer_store_dword v2, v1, s[4:7], 0 offen
+        EncMubuf0(28u, true, false, 4u), EncMubuf1(1u, 3u, 1u, 128u),  // buffer_store_dword v3, v1, s[4:7], 0 offen offset:4
+        EncSopp(1u, 0)
+    };
+    const auto cs = BuildFssmDxbc(ShaderStage::Compute, 11, (10u << 16) | 0x20u, {}, {},
+                                  {{4u, 0u, 0u, 11u}, {7u, 0u, 0u, 11u}}, {},
+                                  {{2u, 0u, 2u, 0u, 0x0004u}, {1u, 0u, 2u, 0u, 0x0108u}}, isa, 1u);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = rs;
+    pd.CS = {cs.data(), cs.size()};
+    void* pso = nullptr;
+    if (FAILED(Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(f.device, 0x58)(
+            f.device, &pd, xsx::d3d::kIidID3D12PipelineState, &pso)) || !pso) {
+        rs->Release();
+        return false;
+    }
+    using AllocFn = void*(WINAPI*)(void*, std::uint64_t, std::uint64_t);
+    const auto allocate = Vtbl<AllocFn>(f.list, 0x4A0);
+    const auto reset = [&] {
+        return SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(f.list, 0x458)(f.list, f.allocator, pso, 0));
+    };
+    bool ok = reset();
+    auto* memory = static_cast<std::uint32_t*>(allocate(f.list, 0x3000u, 16u));
+    auto* second = static_cast<std::uint8_t*>(allocate(f.list, 40u, 8u));
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    ok = ok && memory && second && (base & 15u) == 0u && (reinterpret_cast<std::uintptr_t>(second) & 7u) == 0u &&
+         base + 0x3000u <= reinterpret_cast<std::uintptr_t>(second) && base + 0x3000u <= (1ULL << 40);
+    ok = ok && allocate(f.list, 16u, 3u) == nullptr;  // alignment must be a power of two
+    if (ok) {
+        const UINT64 uav_va = Vtbl<UINT64(WINAPI*)(void*)>(f.output, 0x58)(f.output);
+        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(f.list, 0x108)(f.list, rs);
+        Vtbl<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(f.list, 0x168)(f.list, 0u, uav_va);
+        Vtbl<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(f.list, 0x158)(f.list, 1u, base);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(f.list, 0x70)(f.list, 1u, 1u, 1u);
+        Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(f.list, 0x78)(f.list, f.readback, 0u, f.output, 0u, 8u);
+        // The title fills command memory after recording the dispatch and before submitting it.
+        memory[0] = 0x600DF00Du;
+        memory[0x2000u / 4u] = 0xC0FFEE42u;
+        ok = SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*)>(f.list, 0x48)(f.list));
+        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(f.queue, 0x50)(f.queue, 1u, &f.list);
+        ok = ok && WaitQueueIdle(f.queue, f.device);
+        std::uint32_t* words = nullptr;
+        const D3D12_RANGE read{0, 8};
+        if (ok && SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(f.readback, 0x40)(
+                      f.readback, 0u, &read, reinterpret_cast<void**>(&words))) && words) {
+            const bool values = words[0] == 0x600DF00Du && words[1] == 0xC0FFEE42u;
+            if (!values) std::fprintf(stderr, "[FAIL] Command memory root SRV read %08x %08x\n", words[0], words[1]);
+            ok = values;
+            const D3D12_RANGE none{};
+            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(f.readback, 0x48)(f.readback, 0u, &none);
+        } else {
+            ok = false;
+        }
+        // After a reset the list reuses its command memory.
+        ok = ok && reset() && allocate(f.list, 0x3000u, 16u) == memory &&
+             SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*)>(f.list, 0x48)(f.list));
+    }
+    Vtbl<ULONG(WINAPI*)(void*)>(pso, 0x10)(pso);
+    rs->Release();
+    if (ok) std::puts("[PASS] Command memory bound as root SRV reads the bytes present at submission");
+    else std::fprintf(stderr, "[FAIL] Command memory (+0x4A0) as root SRV\n");
+    return ok;
+}
+
 bool TestRawUavLoadClass() {
     // Load the same portable table in a CS and PS. S16 merges two different
     // descriptor classes. S20 indexes the same table dynamically.
@@ -2934,6 +3025,8 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
 
     const bool placed_ok = TestPlacedBufferAddresses({
         dev, q, cl, alloc, cbv_heap, game_rs, sbuf, out_uav, rb_buf, typed_table, cbv_incr});
+    const bool command_memory_ok = TestCommandMemoryRootSrv({
+        dev, q, cl, alloc, cbv_heap, game_rs, sbuf, out_uav, rb_buf, typed_table, cbv_incr});
     const bool mrt_ok = TestMrtArraySlices(dev, diag, q, alloc, cl);
 
     // Cleanup
@@ -2958,7 +3051,7 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     Vtbl<ULONG(WINAPI*)(void*)>(q, 0x10)(q);
     Vtbl<ULONG(WINAPI*)(void*)>(dev, 0x10)(dev);
 
-    if (!cs_ok || !null_srv_ok || !typed_ok || !placed_ok || !mrt_ok) return false;
+    if (!cs_ok || !null_srv_ok || !typed_ok || !placed_ok || !command_memory_ok || !mrt_ok) return false;
 
     std::printf("[PASS] PKT-19 GPU Descriptor-Index & WriteWatch Oracle verified (tableBase=%u > 65535, "
                 "samp3_R=%d vs samp0_R=%d, dyn_G=%d->B=%d, struct_A=%d, CS=(42,106,170), idle_dirty=0, upd_dirty=1)\n",
