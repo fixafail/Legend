@@ -49,3 +49,7 @@ saves/
 *.iso
 *.xiso
 *.xvd
+
+# Local agent governance & internal planning docs
+AGENTS.md
+docs/

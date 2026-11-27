@@ -109,18 +109,14 @@ flowchart LR
 
 ---
 
-## Repository Layout & Documentation
+## Repository Layout
 
 | Path | Contents |
 | :--- | :--- |
+| [CMakeLists.txt](CMakeLists.txt) | C++20 / Ninja build configuration, Agility SDK `1.614.1` fetch, shims, tools, and CTest targets |
 | [src/loader/](src/loader/) | Process launcher, debug/VEH loop (`MONITORX`/`MWAITX`), crash symbolizer, and controlled runner |
 | [src/common/](src/common/) | Read-only VFS sandbox, PE inspector, logger, shared-memory telemetry, and audio engine |
 | [src/shader/](src/shader/) | `FSSM`/`FSPX`/`DXBC` unpacker, `gfx10` decoder, `llvm-mc` diff, `SSA-IR`, Wave64 classifier, HLSL emitter, DXC compiler, disk cache, and `rdna2_interpreter` |
 | [src/shims/](src/shims/) | DLL shims: `xmem`, `d3d12_xs`, `xg_xs`, `xcrdapi`, `xgameruntime`, `gameinput`, `audio`, `network`, `middleware` |
 | [src/tools/](src/tools/) | `xsx_shader_corpus_tool` (corpus audit, `--strict`, `--llvm-diff`, `--abi-audit`) and fingerprint generator |
 | [tests/](tests/) | 9 CTest suites covering GPU pixel, binding, DirectStorage, XMem, and shader diff oracles |
-| [docs/REGISTER.md](docs/REGISTER.md) | Central project register (`PKT-00`–`PKT-25`, decisions `DEC-001`–`DEC-160+`, exports) *(German)* |
-| [docs/STATUS.md](docs/STATUS.md) | Historical telemetry metrics, workaround counters, and phase progress (`Phase A`–`H`) *(German)* |
-| [docs/pakete/](docs/pakete/) | Package specs and dependency roadmap ([Roadmap](docs/pakete/paket-uebersicht-roadmap.md) · [PKT-25](docs/pakete/paket-25-weltressourcen.md)) *(German)* |
-| [docs/audits/](docs/audits/) | Technical audit reports & measurement logs ([AUD-23](docs/audits/audit-paket-23.md) · [AUD-24](docs/audits/audit-paket-24.md) · [AUD-25](docs/audits/audit-paket-25.md)) *(German)* |
-| [AGENTS.md](AGENTS.md) | Repository governance, documentation, Ghidra MCP, and audit rules *(German)* |
