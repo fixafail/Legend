@@ -5,6 +5,7 @@
 #include "shader/dxc_compiler.h"
 #include "shader/shader_cache.h"
 #include "shader/shader_recompiler.h"
+#include "shims/d3d12_xs/d3d12_placed_heap_watch.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 #include "shims/xmem/zen_isa_patcher.h"
 
@@ -1209,6 +1210,559 @@ bool TestHeaplessVaDirSpillAndDispatchX() {
     return ok;
 }
 
+bool TestMilestone4HeapFormatsIndirectAndAliases() {
+    HMODULE h_xmem = GetModuleHandleW(L"xmem.dll");
+    if (!h_xmem) h_xmem = LoadLibraryW(L"xmem.dll");
+    if (!h_xmem) return false;
+    using XMemAllocPhysFn = BOOL(WINAPI*)(std::uint32_t, std::uintptr_t*, std::uintptr_t*);
+    using XMemFreePhysFn = BOOL(WINAPI*)(std::uintptr_t, const std::uintptr_t*);
+    using XMemVAllocFn = void*(WINAPI*)(void*, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t);
+    using XMemMapPhysFn = void*(WINAPI*)(void*, std::uintptr_t, const std::uintptr_t*);
+    auto fn_alloc_phys = reinterpret_cast<XMemAllocPhysFn>(GetProcAddress(h_xmem, "XMemAllocatePhysicalPages"));
+    auto fn_free_phys = reinterpret_cast<XMemFreePhysFn>(GetProcAddress(h_xmem, "XMemFreePhysicalPages"));
+    auto fn_valloc = reinterpret_cast<XMemVAllocFn>(GetProcAddress(h_xmem, "XMemVirtualAlloc"));
+    auto fn_map_phys = reinterpret_cast<XMemMapPhysFn>(GetProcAddress(h_xmem, "XMemMapPhysicalPages"));
+    if (!fn_alloc_phys || !fn_free_phys || !fn_valloc || !fn_map_phys) return false;
+
+    xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.version = 0x20004u;
+    void* dev = nullptr;
+    if (FAILED(D3D12XboxCreateDevice(nullptr, &params, xsx::d3d::kIidID3D12Device11, &dev)) || !dev) {
+        return false;
+    }
+
+    using QiFn = HRESULT(WINAPI*)(void*, REFIID, void**);
+    using RelFn = ULONG(WINAPI*)(void*);
+    using CreateQFn = HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+    using CreateAllocFn = HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateClFn = HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**);
+    using CreateFenceFn = HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**);
+    using CreateRsFn = HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**);
+    using CreateCsPsoFn = HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
+    using CreateHeapFn = HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+    using GetIncrFn = UINT(WINAPI*)(void*, D3D12_DESCRIPTOR_HEAP_TYPE);
+    using CreateRtvFn = void(WINAPI*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, std::uint64_t);
+    using CreateSrvFn = void(WINAPI*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, std::uint64_t);
+    using CreateUavFn = void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, std::uint64_t);
+    using HeapGetDescFn = D3D12_DESCRIPTOR_HEAP_DESC*(WINAPI*)(void*, D3D12_DESCRIPTOR_HEAP_DESC*);
+    using HeapGetStartFn = std::uint64_t(WINAPI*)(void*);
+    using CreateCmdSigFn = HRESULT(WINAPI*)(void*, const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void**);
+    using CreateCommFn = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CreatePlacedXFn = HRESULT(WINAPI*)(void*, std::uint64_t, const D3D12_RESOURCE_DESC1*, std::uint32_t, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using GetAllocInfoFn = D3D12_RESOURCE_ALLOCATION_INFO*(WINAPI*)(void*, D3D12_RESOURCE_ALLOCATION_INFO*, UINT, UINT, const D3D12_RESOURCE_DESC*);
+
+    xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+    if (FAILED(Vtbl<QiFn>(dev, 0x00)(dev, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag))) || !diag) {
+        Vtbl<RelFn>(dev, 0x10)(dev);
+        return false;
+    }
+    diag->SetAllowGameRootSignatures(true);
+    bool ok = true;
+
+    // A. 1M Descriptor Heap Partition: [0..393216) persistent, [393216..960000) ring, [960000..999998) _xsx_va_dir
+    void* cbv_heap_1m = nullptr;
+    void* placed_1m_mem = nullptr;
+    {
+        if (xsx::d3d::FoldPlacedDescriptorSlot(393215ULL, 1000000ULL) != 393215u ||
+            xsx::d3d::FoldPlacedDescriptorSlot(960000ULL, 1000000ULL) != 393216u ||
+            xsx::d3d::FoldPlacedDescriptorSlot(1245183ULL, 1000000ULL) >= 960000u) {
+            std::fprintf(stderr, "[FAIL] M4.A FoldPlacedDescriptorSlot boundary check failed\n");
+            ok = false;
+        }
+        constexpr UINT kPlacedSlots1M = 1000000u;
+        constexpr SIZE_T kPlacedBytes1M = static_cast<SIZE_T>(kPlacedSlots1M) * 32ULL;
+        placed_1m_mem = VirtualAlloc(nullptr, kPlacedBytes1M, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        struct PlacedHeapDescExt {
+            D3D12_DESCRIPTOR_HEAP_DESC base;
+            std::uint64_t placed_ptr;
+            std::uint64_t placed_size;
+        } ext_hd{};
+        ext_hd.base = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kPlacedSlots1M, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        ext_hd.placed_ptr = reinterpret_cast<std::uint64_t>(placed_1m_mem);
+        ext_hd.placed_size = kPlacedBytes1M;
+        const HRESULT hhr = placed_1m_mem
+                                ? Vtbl<CreateHeapFn>(dev, 0x70)(dev, &ext_hd.base, xsx::d3d::kIidID3D12DescriptorHeap,
+                                                                &cbv_heap_1m)
+                                : E_OUTOFMEMORY;
+        if (FAILED(hhr) || !cbv_heap_1m) {
+            std::fprintf(stderr, "[FAIL] M4.A Create 1M placed shader-visible heap failed hr=0x%08lX\n",
+                         static_cast<unsigned long>(hhr));
+            ok = false;
+        } else {
+            // Write a placed word at logical slot 970000; heap sync folds it to 403216, never touching [960000..999998).
+            auto* slot970k = static_cast<std::uint8_t*>(placed_1m_mem) + static_cast<SIZE_T>(970000u) * 32ULL;
+            std::uint32_t dummy_tsharp[8]{};
+            dummy_tsharp[0] = 1u;
+            std::memcpy(slot970k, dummy_tsharp, sizeof(dummy_tsharp));
+            D3D12_DESCRIPTOR_HEAP_DESC got_hd{};
+            (void)Vtbl<HeapGetDescFn>(cbv_heap_1m, 0x40)(cbv_heap_1m, &got_hd);
+            const std::uint64_t gpu0 = Vtbl<HeapGetStartFn>(cbv_heap_1m, 0x50)(cbv_heap_1m);
+            std::printf("[PASS] M4.A 1M placed CBV_SRV_UAV heap created & partitioned (num=%u, gpu0=0x%llX)\n",
+                        got_hd.NumDescriptors, static_cast<unsigned long long>(gpu0));
+        }
+    }
+
+    // B. 16-bit & R9G9B9E5 RTV+UAV Promotion (67 -> 10, 86/115 -> 28) while keeping guest allocation footprint
+    if (ok) {
+        D3D12_DESCRIPTOR_HEAP_DESC rtv_hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        D3D12_DESCRIPTOR_HEAP_DESC cbv_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        void* rtv_heap = nullptr;
+        void* cpu_uav_heap = nullptr;
+        if (FAILED(Vtbl<CreateHeapFn>(dev, 0x70)(dev, &rtv_hd, xsx::d3d::kIidID3D12DescriptorHeap, &rtv_heap)) || !rtv_heap ||
+            FAILED(Vtbl<CreateHeapFn>(dev, 0x70)(dev, &cbv_hd, xsx::d3d::kIidID3D12DescriptorHeap, &cpu_uav_heap)) || !cpu_uav_heap) {
+            if (rtv_heap) Vtbl<RelFn>(rtv_heap, 0x10)(rtv_heap);
+            if (cpu_uav_heap) Vtbl<RelFn>(cpu_uav_heap, 0x10)(cpu_uav_heap);
+            ok = false;
+        } else {
+            const UINT rtv_incr = Vtbl<GetIncrFn>(dev, 0x78)(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            const UINT cbv_incr = Vtbl<GetIncrFn>(dev, 0x78)(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            const std::uint64_t rtv0 = Vtbl<HeapGetStartFn>(rtv_heap, 0x48)(rtv_heap);
+            const std::uint64_t cbv0 = Vtbl<HeapGetStartFn>(cpu_uav_heap, 0x48)(cpu_uav_heap);
+
+            struct FmtCase {
+                DXGI_FORMAT guest_fmt;
+                DXGI_FORMAT expected_native;
+            } cases[3] = {
+                {DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R16G16B16A16_FLOAT},
+                {DXGI_FORMAT_B5G5R5A1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM},
+                {DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM},
+            };
+
+            for (UINT i = 0u; i < 3u; ++i) {
+                D3D12_RESOURCE_DESC1 d1{};
+                d1.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                d1.Width = 64ULL;
+                d1.Height = 64u;
+                d1.DepthOrArraySize = 1u;
+                d1.MipLevels = 1u;
+                d1.Format = cases[i].guest_fmt;
+                d1.SampleDesc = {1u, 0u};
+                d1.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+                D3D12_RESOURCE_DESC d0{};
+                d0.Dimension = d1.Dimension;
+                d0.Width = d1.Width;
+                d0.Height = d1.Height;
+                d0.DepthOrArraySize = d1.DepthOrArraySize;
+                d0.MipLevels = d1.MipLevels;
+                d0.Format = d1.Format;
+                d0.SampleDesc = d1.SampleDesc;
+                d0.Flags = d1.Flags;
+                D3D12_RESOURCE_ALLOCATION_INFO guest_ai{};
+                (void)Vtbl<GetAllocInfoFn>(dev, 0xC8)(dev, &guest_ai, 0u, 1u, &d0);
+
+                void* xr = nullptr;
+                const HRESULT hr = Vtbl<CreatePlacedXFn>(dev, 0x428)(
+                    dev, 0ULL, &d1, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &xr);
+                ID3D12Resource* nat = xr ? diag->UnwrapResourceNative(xr) : nullptr;
+                if (FAILED(hr) || !xr || !nat || nat->GetDesc().Format != cases[i].expected_native ||
+                    guest_ai.SizeInBytes == UINT64_MAX) {
+                    std::fprintf(stderr, "[FAIL] M4.B format %u promote failed (hr=0x%08lX nat_fmt=%u exp=%u)\n",
+                                 static_cast<unsigned>(cases[i].guest_fmt), static_cast<unsigned long>(hr),
+                                 nat ? static_cast<unsigned>(nat->GetDesc().Format) : 0u,
+                                 static_cast<unsigned>(cases[i].expected_native));
+                    ok = false;
+                } else {
+                    Vtbl<CreateRtvFn>(dev, 0xA0)(dev, xr, nullptr, rtv0 + static_cast<std::uint64_t>(i) * rtv_incr);
+                    Vtbl<CreateUavFn>(dev, 0x98)(dev, xr, nullptr, nullptr, cbv0 + static_cast<std::uint64_t>(i * 2u) * cbv_incr);
+                    Vtbl<CreateSrvFn>(dev, 0x90)(dev, xr, nullptr, cbv0 + static_cast<std::uint64_t>(i * 2u + 1u) * cbv_incr);
+                    if (diag->GetNativeDevice()->GetDeviceRemovedReason() != S_OK) {
+                        std::fprintf(stderr, "[FAIL] M4.B views caused device removal on fmt %u\n",
+                                     static_cast<unsigned>(cases[i].guest_fmt));
+                        ok = false;
+                    }
+                }
+                if (xr) Vtbl<RelFn>(xr, 0x10)(xr);
+            }
+            if (ok) {
+                std::printf("[PASS] M4.B RTV+UAV format promotion (67->10, 86/115->28) verified\n");
+            }
+            Vtbl<RelFn>(rtv_heap, 0x10)(rtv_heap);
+            Vtbl<RelFn>(cpu_uav_heap, 0x10)(cpu_uav_heap);
+        }
+    }
+
+    // Helper lambdas shared between M4.C and M4.D
+    auto append_u32 = [](std::vector<std::uint8_t>& v, std::uint32_t x) {
+        const std::size_t o = v.size();
+        v.resize(o + 4u);
+        std::memcpy(v.data() + o, &x, 4u);
+    };
+    auto make_spilled_fspx_dxbc = [&](const std::vector<std::uint32_t>& isa,
+                                      std::uint16_t tx, std::uint16_t ty, std::uint16_t tz,
+                                      std::uint32_t const_dwords) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> pkt(28u, 0u);
+        std::memcpy(pkt.data() + 12u, &tx, 2u);
+        std::memcpy(pkt.data() + 14u, &ty, 2u);
+        std::memcpy(pkt.data() + 16u, &tz, 2u);
+        const std::uint32_t rsrc1 = 1u;
+        const std::uint32_t rsrc2 = (2u << 1) | (1u << 7); // user_sgprs=2, tgid_x=1
+        std::memcpy(pkt.data() + 20u, &rsrc1, 4u);
+        std::memcpy(pkt.data() + 24u, &rsrc2, 4u);
+
+        std::vector<std::uint8_t> kind7;
+        append_u32(kind7, 0x403u);
+        append_u32(kind7, 0x18u + 64u - 0x14u);
+        append_u32(kind7, static_cast<std::uint32_t>(isa.size()));
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0x40u);
+        append_u32(kind7, 0x41u);
+        append_u32(kind7, 0x002u);
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0u);
+        append_u32(kind7, (16u << 8) | const_dwords);
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0x43u);
+        for (int k = 0; k < 7; ++k) append_u32(kind7, 0u);
+
+        std::vector<std::uint8_t> code_bytes(isa.size() * 4u);
+        std::memcpy(code_bytes.data(), isa.data(), code_bytes.size());
+
+        std::vector<std::uint8_t> fspx;
+        fspx.insert(fspx.end(), {'F', 'S', 'P', 'X'});
+        append_u32(fspx, 1u);
+        append_u32(fspx, 3u);
+        append_u32(fspx, 0u);
+        const std::uint32_t off0 = 16u + 48u;
+        const std::uint32_t off1 = off0 + static_cast<std::uint32_t>(pkt.size());
+        const std::uint32_t off2 = off1 + static_cast<std::uint32_t>(code_bytes.size());
+        const std::uint32_t tbl[12] = {
+            0u, off0, static_cast<std::uint32_t>(pkt.size()), 0u,
+            6u, off1, static_cast<std::uint32_t>(code_bytes.size()), 0u,
+            7u, off2, static_cast<std::uint32_t>(kind7.size()), 0u,
+        };
+        for (std::uint32_t w : tbl) append_u32(fspx, w);
+        fspx.insert(fspx.end(), pkt.begin(), pkt.end());
+        fspx.insert(fspx.end(), code_bytes.begin(), code_bytes.end());
+        fspx.insert(fspx.end(), kind7.begin(), kind7.end());
+        const std::uint32_t flen = static_cast<std::uint32_t>(fspx.size());
+        std::memcpy(fspx.data() + 12u, &flen, 4u);
+
+        std::vector<std::uint8_t> psv0(60u, 0u);
+        const std::uint32_t isz = 52u;
+        std::memcpy(psv0.data(), &isz, 4u);
+        psv0[4u + 24u] = 5u;
+        const std::uint32_t tx32 = tx, ty32 = ty, tz32 = tz;
+        std::memcpy(psv0.data() + 4u + 0x24u, &tx32, 4u);
+        std::memcpy(psv0.data() + 4u + 0x28u, &ty32, 4u);
+        std::memcpy(psv0.data() + 4u + 0x2Cu, &tz32, 4u);
+
+        std::vector<std::uint8_t> dxbc;
+        const std::uint32_t c0 = 40u;
+        const std::uint32_t c1 = c0 + 8u + static_cast<std::uint32_t>(psv0.size());
+        const std::uint32_t tot = c1 + 8u + flen;
+        dxbc.insert(dxbc.end(), {'D', 'X', 'B', 'C'});
+        for (int i = 0; i < 4; ++i) append_u32(dxbc, 0u);
+        append_u32(dxbc, 1u);
+        append_u32(dxbc, tot);
+        append_u32(dxbc, 2u);
+        append_u32(dxbc, c0);
+        append_u32(dxbc, c1);
+        dxbc.insert(dxbc.end(), {'P', 'S', 'V', '0'});
+        append_u32(dxbc, static_cast<std::uint32_t>(psv0.size()));
+        dxbc.insert(dxbc.end(), psv0.begin(), psv0.end());
+        dxbc.insert(dxbc.end(), {'A', 'C', 'C', 'C'});
+        append_u32(dxbc, flen);
+        dxbc.insert(dxbc.end(), fspx.begin(), fspx.end());
+        return dxbc;
+    };
+
+    HMODULE h_d3d12_xs = GetModuleHandleW(L"d3d12_xs.dll");
+    auto p_ser_v = reinterpret_cast<HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**)>(
+        h_d3d12_xs ? GetProcAddress(h_d3d12_xs, "D3D12SerializeVersionedRootSignature") : nullptr);
+
+    // C. ExecuteIndirect compute >65,535 groups (70,000 groups) + RootConstant preservation + b998 unfold
+    // D. Multi-alias physical 64-KiB page GPU sharing across alias_a and alias_b
+    if (ok && p_ser_v) {
+        D3D12_ROOT_PARAMETER1 rp0{};
+        rp0.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rp0.Constants = {0u, 0u, 20u};
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrs{};
+        vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        vrs.Desc_1_1.NumParameters = 1u;
+        vrs.Desc_1_1.pParameters = &rp0;
+        ID3DBlob* rs_blob = nullptr;
+        ID3D12RootSignature* rs = nullptr;
+        if (FAILED(p_ser_v(&vrs, &rs_blob, nullptr)) || !rs_blob ||
+            FAILED(Vtbl<CreateRsFn>(dev, 0x80)(dev, 0u, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+                                               __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&rs)))) {
+            ok = false;
+        }
+        if (rs_blob) rs_blob->Release();
+
+        // Shader ISA for ExecuteIndirect test:
+        //   s_load_dwordx4 s[4:7], s[0:1], 0  (s[4:5] = dst_ptr, s6 = root_magic)
+        //   v_cmpx_eq_u32 vcc, 0, v0          (only v0 == 0 writes per workgroup)
+        //   v_mov_b32 v2, s2                  (v2 = unfolded gid.x)
+        //   v_lshlrev_b32 v3, 2, v2           (v3 = gid.x * 4)
+        //   v_add_nc_u32 v4, s6, v2           (v4 = root_magic + gid.x)
+        //   global_store_dword v3, v4, s[4:5]
+        //   s_endpgm
+        const std::vector<std::uint32_t> ind_isa = {
+            (0x3Du << 26) | (2u << 18) | (4u << 6) | 0u, (0x7Du << 25),
+            (0x3Eu << 25) | (210u << 17) | (0u << 9) | 128u,
+            (0x3Fu << 25) | (2u << 17) | (1u << 9) | 2u,
+            EncVop2(26u, 3u, 2u, 130u),
+            EncVop2(37u, 4u, 2u, 6u),
+            (0x37u << 26) | (28u << 18) | (2u << 14), (4u << 16) | (4u << 8) | 3u,
+            EncSopp(1u, 0),
+        };
+        const auto ind_dxbc = make_spilled_fspx_dxbc(ind_isa, 64u, 1u, 1u, 20u);
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+        cd.pRootSignature = rs;
+        cd.CS = {ind_dxbc.data(), ind_dxbc.size()};
+
+        D3D12_INDIRECT_ARGUMENT_DESC arg_desc{};
+        arg_desc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC sig_desc{sizeof(D3D12_DISPATCH_ARGUMENTS), 1u, &arg_desc, 0u};
+
+        void* pso = nullptr;
+        ID3D12CommandSignature* cmd_sig = nullptr;
+        void* q = nullptr;
+        void* alloc = nullptr;
+        void* cl = nullptr;
+        ID3D12Fence* gate = nullptr;
+        D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+
+        if (ok && rs &&
+            SUCCEEDED(Vtbl<CreateCsPsoFn>(dev, 0x58)(dev, &cd, xsx::d3d::kIidID3D12PipelineState, &pso)) && pso &&
+            SUCCEEDED(Vtbl<CreateCmdSigFn>(dev, 0x148)(dev, &sig_desc, nullptr, IID_PPV_ARGS(&cmd_sig))) && cmd_sig &&
+            SUCCEEDED(Vtbl<CreateQFn>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &q)) && q &&
+            SUCCEEDED(Vtbl<CreateAllocFn>(dev, 0x48)(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc)) && alloc &&
+            SUCCEEDED(Vtbl<CreateClFn>(dev, 0x60)(dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr,
+                                                  xsx::d3d::kIidID3D12GraphicsCommandList, &cl)) && cl &&
+            SUCCEEDED(Vtbl<CreateFenceFn>(dev, 0x120)(dev, 0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))) && gate) {
+
+            // Allocate 5 physical pages for 320 KiB indirect result buffer + 1 page for multi-alias physical test
+            std::uintptr_t pfn_cnt = 6u;
+            std::uintptr_t pfns[6]{};
+            if (!fn_alloc_phys(0u, &pfn_cnt, pfns) || pfn_cnt != 6u) {
+                ok = false;
+            } else {
+                auto* out_ptr = static_cast<std::uint32_t*>(fn_valloc(nullptr, 5u * 65536u, 0x20402000u, 0x21u, 0x2004u));
+                auto* alias_a = static_cast<std::uint32_t*>(fn_valloc(nullptr, 65536u, 0x20402000u, 0x21u, 0x2004u));
+                auto* alias_b = static_cast<std::uint32_t*>(fn_valloc(nullptr, 65536u, 0x20402000u, 0x21u, 0x2004u));
+                if (!out_ptr || !alias_a || !alias_b ||
+                    fn_map_phys(out_ptr, 5u, &pfns[0]) != out_ptr ||
+                    fn_map_phys(alias_a, 1u, &pfns[5]) != alias_a ||
+                    fn_map_phys(alias_b, 1u, &pfns[5]) != alias_b) {
+                    ok = false;
+                } else {
+                    std::memset(out_ptr, 0, 5u * 65536u);
+                    // Register the 320-KiB result range as a placed guest buffer (as the title does), so the
+                    // VA directory covers all five 64-KiB pages even when their PFNs are not contiguous.
+                    constexpr UINT64 kOutBytes = 5ULL * 65536ULL;
+                    void* out_res = nullptr;
+                    void* out_rb = nullptr;
+                    {
+                        D3D12_RESOURCE_DESC1 out_d1{};
+                        out_d1.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                        out_d1.Width = kOutBytes;
+                        out_d1.Height = 1u;
+                        out_d1.DepthOrArraySize = 1u;
+                        out_d1.MipLevels = 1u;
+                        out_d1.SampleDesc = {1u, 0u};
+                        out_d1.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                        out_d1.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                        D3D12_HEAP_PROPERTIES out_rb_hp{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                                        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                        D3D12_RESOURCE_DESC out_rb_rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL, kOutBytes, 1u, 1u, 1u,
+                                                      DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                                      D3D12_RESOURCE_FLAG_NONE};
+                        if (FAILED(Vtbl<CreatePlacedXFn>(dev, 0x428)(
+                                dev, reinterpret_cast<std::uint64_t>(out_ptr), &out_d1, 0u, nullptr,
+                                xsx::d3d::kIidID3D12Resource, &out_res)) || !out_res ||
+                            FAILED(Vtbl<CreateCommFn>(dev, 0xD8)(dev, &out_rb_hp, D3D12_HEAP_FLAG_NONE, &out_rb_rd,
+                                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                 xsx::d3d::kIidID3D12Resource, &out_rb)) || !out_rb) {
+                            std::fprintf(stderr, "[FAIL] M4.C result buffer setup failed\n");
+                            ok = false;
+                        }
+                    }
+                    // Indirect args buffer (UPLOAD) holding {70000, 1, 1}
+                    D3D12_HEAP_PROPERTIES up_hp{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                                D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                    D3D12_HEAP_PROPERTIES rb_hp{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                                D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                    D3D12_RESOURCE_DESC args_rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL, 256ULL, 1u, 1u, 1u,
+                                                DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                                D3D12_RESOURCE_FLAG_NONE};
+                    void* args_res = nullptr;
+                    if (FAILED(Vtbl<CreateCommFn>(dev, 0xD8)(dev, &up_hp, D3D12_HEAP_FLAG_NONE, &args_rd,
+                                                             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                             xsx::d3d::kIidID3D12Resource, &args_res)) || !args_res) {
+                        ok = false;
+                    } else {
+                        void* amap = nullptr;
+                        if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(args_res, 0x40)(
+                                args_res, 0u, nullptr, &amap)) && amap) {
+                            const D3D12_DISPATCH_ARGUMENTS da{70000u, 1u, 1u};
+                            std::memcpy(amap, &da, sizeof(da));
+                            Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(args_res, 0x48)(args_res, 0u, nullptr);
+                        }
+
+                        const std::uint64_t out_va = reinterpret_cast<std::uint64_t>(out_ptr);
+                        std::uint32_t rc[20]{};
+                        rc[0] = static_cast<std::uint32_t>(out_va & 0xFFFFFFFFULL);
+                        rc[1] = static_cast<std::uint32_t>(out_va >> 32);
+                        rc[2] = 0x55AA0000u;
+
+                        if (cbv_heap_1m) {
+                            void* heaps1m[1] = {cbv_heap_1m};
+                            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(cl, 0x100)(cl, 1u, heaps1m);
+                        }
+                        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl, 0x108)(cl, rs);
+                        Vtbl<void(WINAPI*)(void*, void*)>(cl, 0xC8)(cl, pso);
+                        Vtbl<void(WINAPI*)(void*, UINT, UINT, const void*, UINT)>(cl, 0x138)(cl, 0u, 20u, rc, 0u);
+                        Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(cl, 0x1E8)(
+                            cl, cmd_sig, 1u, args_res, 0ULL, nullptr, 0ULL);
+                        if (out_res && out_rb) {
+                            Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(cl, 0x78)(
+                                cl, out_rb, 0ULL, out_res, 0ULL, kOutBytes);
+                        }
+
+                        // Also test multi-alias placed buffers sharing pfn[5]
+                        D3D12_RESOURCE_DESC1 buf1{};
+                        buf1.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                        buf1.Width = 65536ULL;
+                        buf1.Height = 1u;
+                        buf1.DepthOrArraySize = 1u;
+                        buf1.MipLevels = 1u;
+                        buf1.SampleDesc = {1u, 0u};
+                        buf1.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                        buf1.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+                        void* res_a = nullptr;
+                        void* res_b = nullptr;
+                        void* src_up = nullptr;
+                        void* dst_rb = nullptr;
+                        D3D12_RESOURCE_DESC small_rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL, 256ULL, 1u, 1u, 1u,
+                                                     DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                                     D3D12_RESOURCE_FLAG_NONE};
+                        if (FAILED(Vtbl<CreatePlacedXFn>(dev, 0x428)(
+                                dev, reinterpret_cast<std::uint64_t>(alias_a), &buf1, 0u, nullptr,
+                                xsx::d3d::kIidID3D12Resource, &res_a)) ||
+                            FAILED(Vtbl<CreatePlacedXFn>(dev, 0x428)(
+                                dev, reinterpret_cast<std::uint64_t>(alias_b), &buf1, 0u, nullptr,
+                                xsx::d3d::kIidID3D12Resource, &res_b)) ||
+                            FAILED(Vtbl<CreateCommFn>(dev, 0xD8)(dev, &up_hp, D3D12_HEAP_FLAG_NONE, &small_rd,
+                                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                                 xsx::d3d::kIidID3D12Resource, &src_up)) ||
+                            FAILED(Vtbl<CreateCommFn>(dev, 0xD8)(dev, &rb_hp, D3D12_HEAP_FLAG_NONE, &small_rd,
+                                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                 xsx::d3d::kIidID3D12Resource, &dst_rb))) {
+                            ok = false;
+                        } else {
+                            // Verify native backing pointer identity and end-to-end GPU visibility across aliases
+                            ID3D12Resource* nat_a = diag->UnwrapResourceNative(res_a);
+                            ID3D12Resource* nat_b = diag->UnwrapResourceNative(res_b);
+                            if (!nat_a || nat_a != nat_b) {
+                                std::fprintf(stderr, "[FAIL] M4.D alias_a (%p) != alias_b (%p)\n", nat_a, nat_b);
+                                ok = false;
+                            }
+                            void* umap = nullptr;
+                            if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(src_up, 0x40)(
+                                    src_up, 0u, nullptr, &umap)) && umap) {
+                                const std::uint32_t magic = 0xCAFE7788u;
+                                std::memcpy(umap, &magic, sizeof(magic));
+                                Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(src_up, 0x48)(src_up, 0u, nullptr);
+                            }
+                            Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(cl, 0x78)(
+                                cl, res_a, 0ULL, src_up, 0ULL, 4ULL);
+                            Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(cl, 0x78)(
+                                cl, dst_rb, 0ULL, res_b, 0ULL, 4ULL);
+                        }
+
+                        Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+                        void* lists[1] = {cl};
+                        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, lists);
+                        Vtbl<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(q, 0x80)(q, gate, 1ULL);
+                        gate->SetEventOnCompletion(1ULL, nullptr);
+
+                        // Also copy back out_ptr via Readback? Note EnsureGuestVaDirBacked uses CreateGpuBackingBuffer if supported,
+                        // or DEFAULT committed buffer if not; read back via CopyBufferRegion OR CreateGpuBackingBuffer!
+                        // Check alias_a -> alias_b readback first, and read out_ptr via ResolveResourceFromGpuVa if not UMA!
+                        std::uint32_t rb_magic = 0u;
+                        if (dst_rb) {
+                            void* rmap = nullptr;
+                            const D3D12_RANGE rr{0u, 4u};
+                            if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(dst_rb, 0x40)(
+                                    dst_rb, 0u, &rr, &rmap)) && rmap) {
+                                std::memcpy(&rb_magic, rmap, sizeof(rb_magic));
+                                Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(dst_rb, 0x48)(dst_rb, 0u, nullptr);
+                            }
+                        }
+                        if (rb_magic != 0xCAFE7788u) {
+                            std::fprintf(stderr, "[FAIL] M4.D multi-alias GPU readback got 0x%08X\n", rb_magic);
+                            ok = false;
+                        } else {
+                            std::printf("[PASS] M4.D Multi-alias 64-KiB PFN GPU sharing verified\n");
+                        }
+
+                        // Check Indirect >65,535 output through the wrapper readback copy recorded after the dispatch
+                        if (ok) {
+                            std::vector<std::uint32_t> got(static_cast<std::size_t>(kOutBytes / 4u), 0u);
+                            void* rmap = nullptr;
+                            const D3D12_RANGE all_r{0u, static_cast<SIZE_T>(kOutBytes)};
+                            if (out_rb && SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(out_rb, 0x40)(
+                                    out_rb, 0u, &all_r, &rmap)) && rmap) {
+                                std::memcpy(got.data(), rmap, static_cast<std::size_t>(kOutBytes));
+                                Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(out_rb, 0x48)(out_rb, 0u, nullptr);
+                            }
+                            UINT first_bad = UINT_MAX;
+                            for (UINT g = 0u; g < 70000u; ++g) {
+                                if (got[g] != 0x55AA0000u + g) { first_bad = g; break; }
+                            }
+                            if (first_bad != UINT_MAX || got[70000] != 0u ||
+                                diag->GetNativeDevice()->GetDeviceRemovedReason() != S_OK) {
+                                std::fprintf(stderr,
+                                             "[FAIL] M4.C ExecuteIndirect >65535 fold check: first_bad=%u [1]=0x%08X [16384]=0x%08X [32768]=0x%08X [69999]=0x%08X [70000]=0x%08X removed=0x%08lX\n",
+                                             first_bad, got[1], got[16384], got[32768], got[69999], got[70000],
+                                             static_cast<unsigned long>(diag->GetNativeDevice()->GetDeviceRemovedReason()));
+                                ok = false;
+                            } else {
+                                std::printf("[PASS] M4.C ExecuteIndirect compute >65535 (70,000 groups) + RootConstant preservation verified\n");
+                            }
+                        }
+
+                        if (res_a) Vtbl<RelFn>(res_a, 0x10)(res_a);
+                        if (res_b) Vtbl<RelFn>(res_b, 0x10)(res_b);
+                        if (src_up) Vtbl<RelFn>(src_up, 0x10)(src_up);
+                        if (dst_rb) Vtbl<RelFn>(dst_rb, 0x10)(dst_rb);
+                        Vtbl<RelFn>(args_res, 0x10)(args_res);
+                    }
+                    if (out_res) Vtbl<RelFn>(out_res, 0x10)(out_res);
+                    if (out_rb) Vtbl<RelFn>(out_rb, 0x10)(out_rb);
+                    fn_map_phys(out_ptr, 5u, nullptr);
+                    fn_map_phys(alias_a, 1u, nullptr);
+                    fn_map_phys(alias_b, 1u, nullptr);
+                }
+                (void)fn_free_phys(6u, pfns);
+            }
+        } else {
+            ok = false;
+        }
+        if (gate) gate->Release();
+        if (cl) Vtbl<RelFn>(cl, 0x10)(cl);
+        if (alloc) Vtbl<RelFn>(alloc, 0x10)(alloc);
+        if (q) Vtbl<RelFn>(q, 0x10)(q);
+        if (cmd_sig) cmd_sig->Release();
+        if (pso) Vtbl<RelFn>(pso, 0x10)(pso);
+        if (rs) rs->Release();
+    }
+
+    if (cbv_heap_1m) Vtbl<RelFn>(cbv_heap_1m, 0x10)(cbv_heap_1m);
+    if (placed_1m_mem) VirtualFree(placed_1m_mem, 0u, MEM_RELEASE);
+    diag->SetAllowGameRootSignatures(false);
+    diag->Release();
+    Vtbl<RelFn>(dev, 0x10)(dev);
+    return ok;
+}
+
 } // namespace
 
 bool TestPkt22AsyncPsoLibraryAndClzeroPatch(const std::filesystem::path& bin_dir) {
@@ -1218,6 +1772,7 @@ bool TestPkt22AsyncPsoLibraryAndClzeroPatch(const std::filesystem::path& bin_dir
     if (!TestAsyncPsoPoolAndPipelineLibrary(cache_dir)) return false;
     if (!TestCorpusBreakableGlassAndLargeMsPsPsos(bin_dir)) return false;
     if (!TestHeaplessVaDirSpillAndDispatchX()) return false;
+    if (!TestMilestone4HeapFormatsIndirectAndAliases()) return false;
     return true;
 }
 

@@ -123,7 +123,7 @@ void InspectSlotRangeAvx2Locked(WatchedHeapEntry& ent,
 
     if (!first_slot) first_slot = reinterpret_cast<const std::uint8_t*>(ent.placed_base + begin_slot * ent.placed_stride);
     std::uint8_t* shadow_base = ent.shadow_bytes.data();
-    const std::size_t fold_keep = ent.native_slot_count / 2u;
+    const std::size_t fold_keep = static_cast<std::size_t>(PlacedDescriptorFoldKeep(ent.native_slot_count));
 
     if (ent.placed_stride == 32u && copy_bytes == 32u) {
         const auto* slots = reinterpret_cast<const __m256i*>(first_slot);
@@ -319,9 +319,12 @@ void RegisterPlacedDescHeapWatched(const void* owner,
     const std::uint32_t safe_pstride = (std::max)(16u, placed_stride);
     const std::uint32_t safe_nincr = (std::max)(1u, native_incr);
     const std::size_t logical_slots = static_cast<std::size_t>(placed_size / safe_pstride);
-    const std::size_t n_slots = (std::min<std::size_t>)(
-        static_cast<std::size_t>(native_cpu_size / safe_nincr),
-        logical_slots);
+    const std::size_t raw_native_slots = static_cast<std::size_t>(native_cpu_size / safe_nincr);
+    const std::size_t capped_native_slots =
+        (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            ? static_cast<std::size_t>(PlacedDescriptorEffectiveCap(raw_native_slots))
+            : raw_native_slots;
+    const std::size_t n_slots = (std::min<std::size_t>)(capped_native_slots, logical_slots);
     if (n_slots == 0u || logical_slots == 0u) return;
 
     const std::size_t copy_bytes = (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
@@ -420,7 +423,8 @@ bool LookupPlacedHeapGpuTranslation(const void* owner,
     if (placed_or_gpu_handle == 0ULL || native_gpu_end <= native_gpu_begin || native_incr == 0u) {
         return false;
     }
-    const std::uint64_t native_slots = (native_gpu_end - native_gpu_begin) / native_incr;
+    const std::uint64_t raw_native_slots = (native_gpu_end - native_gpu_begin) / native_incr;
+    const std::uint64_t native_slots = PlacedDescriptorEffectiveCap(raw_native_slots);
     if (native_slots == 0ULL) return false;
 
     if (owner) {
@@ -460,16 +464,19 @@ PlacedMirrorSpan UniquePlacedMirror(const void* owner, UINT64 native_cpu_base, U
     std::lock_guard lock(g_watch_mutex);
     for (const auto& h : g_watched_heaps) {
         if (h.owner != owner || h.heap_type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-            h.native_base != native_cpu_base || !h.native_incr || h.native_size / h.native_incr != native_count ||
+            h.native_base != native_cpu_base || !h.native_incr ||
+            PlacedDescriptorEffectiveCap(h.native_size / h.native_incr) != PlacedDescriptorEffectiveCap(native_count) ||
             !h.placed_base || h.placed_stride < sizeof(GuestView) || h.placed_size % h.placed_stride ||
             h.placed_size > UINT64_MAX - h.placed_base) continue;
+        const UINT eff_count = static_cast<UINT>(PlacedDescriptorEffectiveCap(native_count));
+        if (physical >= eff_count) return {};
         const auto logical = h.placed_size / h.placed_stride;
-        if (logical <= native_count) {
+        if (logical <= eff_count) {
             if (physical >= logical) return {};
-            const auto count = (std::min<UINT64>)({requested, logical - physical, native_count - physical});
+            const auto count = (std::min<UINT64>)({requested, logical - physical, eff_count - physical});
             return {h.placed_base + UINT64(physical) * h.placed_stride, h.placed_stride, static_cast<UINT>(count)};
         }
-        const UINT keep = native_count / 2u;
+        const UINT keep = static_cast<UINT>(PlacedDescriptorFoldKeep(eff_count));
         if (physical < keep) {
             const auto count = (std::min<UINT64>)({requested, UINT64(keep - physical), logical - physical});
             return {h.placed_base + UINT64(physical) * h.placed_stride, h.placed_stride, static_cast<UINT>(count)};
@@ -478,7 +485,7 @@ PlacedMirrorSpan UniquePlacedMirror(const void* owner, UINT64 native_cpu_base, U
             const UINT64 base_log = h.resident_logical_slot[physical];
             if (base_log < logical) {
                 UINT valid = 1;
-                while (valid < requested && physical + valid < native_count &&
+                while (valid < requested && physical + valid < eff_count &&
                        base_log + valid < logical &&
                        h.resident_logical_slot[physical + valid] == base_log + valid) {
                     ++valid;
