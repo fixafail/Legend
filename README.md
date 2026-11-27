@@ -2,7 +2,7 @@
 
 # `xsx_emulator` · Xbox Series X High-Level Compatibility Layer
 
-**Eigenständiger C++20-Kompatibilitätslayer und RDNA2-zu-DXIL-Shader-Recompiler für _Grand Theft Auto VI_ (`game_scarlett_master.exe`, Xbox Series X Build `1.0.2.1`)**
+**Standalone C++20 compatibility layer and RDNA2-to-DXIL shader recompiler for _Grand Theft Auto VI_ (`game_scarlett_master.exe`, Xbox Series X Build `1.0.2.1`)**
 
 ![Language](https://img.shields.io/badge/C%2B%2B-20%20%2F%20MSVC-00599C?style=flat-square&logo=cplusplus)
 ![Graphics](https://img.shields.io/badge/Direct3D%2012-Agility%20SDK%201.614.1%20%28SM%206.7%29-107C10?style=flat-square)
@@ -14,85 +14,85 @@
 
 ---
 
-`xsx_emulator` führt die originale x86-64-Konsolen-Executable (`game_scarlett_master.exe`) unverändert in einem kontrollierten Windows-Prozess aus. Sämtliche Xbox-System-, Speicher-, Streaming-, Eingabe-, Audio- und Direct3D-12XS-Schnittstellen werden durch eigene C++20-Shims und Middleware-Replacements bereitgestellt; RDNA2-(`gfx10`)-Konsolenshader werden über einen zweistufigen SSA/CFG-Recompiler in Desktop-DXIL (Shader Model `6.6` Bindless) übersetzt. Ziel ist eine originalgetreue Ausführung ohne Shader- oder Draw-Skipping.
+`xsx_emulator` runs the original Xbox Series X x86-64 executable (`game_scarlett_master.exe`) unmodified inside a controlled Windows host process. All console platform, memory, streaming, input, audio, and Direct3D 12XS interfaces are provided by custom C++20 shims and middleware replacements; RDNA2 (`gfx10`) console shaders are translated through a two-stage SSA/CFG recompiler into desktop DXIL (Shader Model `6.6` bindless). The goal is faithful execution without shader- or draw-skipping shortcuts.
 
-**Dieses Repository enthält keine Spieldateien, keinen Spielcode und keine geschützten Assets.** Der gesamte Spieldaten-Ordner bleibt strikt schreibgeschützt (`VFS-Sandbox`); Laufzeitdaten, Speicherstände und Shader-Caches liegen vollständig getrennt.
-
----
-
-## Grundlagen & Referenzen
-
-* **Eigenständige C++20/CMake-Clean-Room-Codebasis:** Alle Loader-, Shim-, Memory-, Streaming- und Shader-Recompiler-Komponenten wurden von Grund auf neu in C++20 entwickelt ([CMakeLists.txt](CMakeLists.txt)) und mittels Ghidra-Binäranalyse direkt gegen `game_scarlett_master.exe` verifiziert.
-* **Eingebundene Open-Source-Bibliotheken & SDKs:** Microsoft DirectX 12 Agility SDK `1.614.1`, DirectX Shader Compiler (`dxcompiler.dll` / `dxil.dll`), `libdeflate` (`v1.26`) und BCPack-Dekompression (`cmake/BCPack.cmake`).
-* **Primärspezifikationen:** AMD RDNA 2 Shader Instruction Set Architecture, Microsoft GDK / Direct3D 12 Spezifikationen (Bindless / Enhanced Barriers / Indirect Drawing).
-* **Externe Verhaltens- und Hardware-Referenzen (ohne Code-Übernahme):** Analysen zur RAGE-9-/Konsolen-Hardware-Semantik stützen sich u. a. auf Erkenntnisse rund um [VIctory](https://github.com/Marvisak/VIctory), [fxceless/victory-fork](https://github.com/fxceless/victory-fork) und [XCL](https://github.com/ivall/xcl) als unabhängige Verhaltensreferenzen.
+**This repository contains no game files, proprietary code, or copyrighted assets.** The game directory remains strictly read-only via a `VFS` write guard; saves, runtime state, and shader caches are kept isolated.
 
 ---
 
-## Aktueller Status (27.11.2026)
+## Foundations & References
 
-**Aktuell noch nicht spielbar: Ein vollständiger, im Fenster präsentierter 3D-Weltframe steht noch aus.**
+* **Standalone C++20 / CMake Clean-Room Codebase:** All loader, shim, unified memory, streaming, and shader recompiler components are written from scratch in C++20 ([CMakeLists.txt](CMakeLists.txt)) and verified directly against `game_scarlett_master.exe` via Ghidra binary analysis.
+* **Integrated Open-Source Libraries & SDKs:** Microsoft DirectX 12 Agility SDK `1.614.1`, DirectX Shader Compiler (`dxcompiler.dll` / `dxil.dll`), `libdeflate` (`v1.26`), and BCPack reference decoder (`cmake/BCPack.cmake`).
+* **Primary Hardware & API Specifications:** AMD RDNA 2 Shader Instruction Set Architecture, Microsoft GDK / Direct3D 12 specifications (Bindless, Enhanced Barriers, Indirect Drawing).
+* **External Behavioral References (Clean-Room, No Code Reuse):** Behavioral observations on RAGE 9 and console hardware quirks also cross-reference community research around [VIctory](https://github.com/Marvisak/VIctory), [fxceless/victory-fork](https://github.com/fxceless/victory-fork), and [XCL](https://github.com/ivall/xcl) strictly as independent behavioral references without copying foreign source code.
 
-Boot, Kontoauswahl (`PlayerOne`), Einstellungen, lokale Speicherstände sowie die komplette Frontend- und Ladebildschirm-Sequenz laufen stabil bis zum Fade-to-Black unmittelbar vor dem Welteinstieg (`pkt25_m5_world_1795780018105`: `3.038` präsentierte Frames über `178,15 s`, Ø `45,79 ms` über die Ladeartworks). In isolierten Offscreen-Render-Target-Captures während des Welt-Bring-ups wurden erste Terrain-/Palmen-Pixel (`565.707` nicht-schwarze Pixel) sowie Objekt-Meshes (`305.218` Pixel) gezeichnet — noch mit offenen Geometriefehlern und vor Erreichen eines präsentierten Weltbilds.
+---
 
-**Referenz-Testsystem:** Windows 11 x64 · Intel Core i9-12900K · 32 GB RAM · NVIDIA GeForce RTX 4080 (16 GB VRAM) · Windows SDK `10.0.26100.0` · DirectX 12 Agility SDK `1.614.1` (`SM 6.7`, ReBAR `GPU_UPLOAD`, `Wave32`)
+## Current Status (2026-11-27)
 
-| Spielphase | Aktueller Stand |
+**Not playable yet: a complete, presented 3D world frame has not reached the window backbuffer.**
+
+Boot, profile selection (`PlayerOne`), settings persistence, local saves, and the full frontend/loading artwork sequence run cleanly through to the fade-to-black transition right before entering the world (`pkt25_m5_world_1795780018105`: `3,038` presented frames over `178.15 s`, avg `45.79 ms` across loading artworks). Isolated offscreen render-target captures during world bring-up have already produced initial terrain/palm pixels (`565,707` non-black pixels) and object meshes (`305,218` pixels) — still exhibiting geometry distortion and occurring before a full world `PresentX`.
+
+**Reference Test Machine:** Windows 11 x64 · Intel Core i9-12900K · 32 GB RAM · NVIDIA GeForce RTX 4080 (16 GB VRAM) · Windows SDK `10.0.26100.0` · DirectX 12 Agility SDK `1.614.1` (`SM 6.7`, ReBAR `GPU_UPLOAD`, `Wave32`)
+
+| Stage | Current State |
 | :--- | :--- |
-| **Boot, EULA, rechtliche Hinweise & Startscreen** | Läuft auf Desktop-D3D12 (Kontoauswahl in `3840×2160` mit warmem Cache bis ~`664–734 PresentX/s`, `0` übersprungene Draws) |
-| **Profilwahl (`PlayerOne`), Einstellungen & `XGameSave`** | Läuft persistent mit lokalem `2-GB`-Save-Container (`xgameruntime.dll`) und isolierter Kopie vorhandener Nutzereinstellungen |
-| **Ladebildschirme & Charakter-Artworks** | Läuft vollständig durch bis zum Fade-to-Black vor Welteinstieg (`3.038` Frames in `pkt25_m5_world_1795780018105`, Ø `45,79 ms`) |
-| **RPF9-/DirectStorage-Streaming (`XCRDAPI.dll`)** | Lädt und dekomprimiert Archive (`libdeflate` + `BCPack`) inkl. Shader-, Mesh- und Texturpaketen parallel |
-| **RDNA2-Decoder & Shader-Abdeckung** | `0` Abweichungen gegen `llvm-mc` (`494.291` Insts auf `952` Basis-Shadern); `19.060 / 19.060` statische Welt-Shader (`8aef219`); im Live-Weltlauf `pkt25_m5_world_1795780018105` traten noch `10` Drops in `3` Shadern auf (`--strict`-Sperre aktiv) |
-| **Isolierte Welt-Zwischenziele (Terrain / Objekte)** | Erste sichtbare Baumkronen, Palmen und Objekt-Geometrie in Offscreen-Render-Targets nachgewiesen (`565.707` bzw. `305.218` nicht-schwarze Pixel); Geometrie-Verzerrungen noch offen |
-| **Offene Spielwelt (3D-Weltframe im Present)** | **Offen (`PKT-25`):** Bricht vor dem ersten Welt-Present mit `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`, z. B. Compute-`DISPATCH` ohne gebundene `_xsx_root_tables` bei losen `FSPX`-Shadern) bzw. nachgelagertem Title-Watchdog (`+0x23CF683`) ab; hohe `Address-SRV`-Kopierlast (~`884–933 MiB/Submit`) und VRAM-Spitzen (`14,7–15,7 GiB`) sind danach die primären Performance-Blocker |
+| **Boot, EULA, legal screens & start screen** | Works on desktop D3D12 (account selection in `3840×2160` with warm cache measured up to ~`664–734 PresentX/s`, `0` skipped draws) |
+| **Profile selection (`PlayerOne`), settings & `XGameSave`** | Works persistently with a local `2 GB` save container (`xgameruntime.dll`) and an isolated copy of existing user settings |
+| **Loading screens & character artworks** | Runs all the way through to the fade-to-black before world entry (`3,038` frames in `pkt25_m5_world_1795780018105`, avg `45.79 ms`) |
+| **RPF9 / DirectStorage streaming (`XCRDAPI.dll`)** | Loads and decompresses archives (`libdeflate` + `BCPack`) in parallel, including shader, mesh, and texture packs |
+| **RDNA2 decoder & shader coverage** | `0` diffs against `llvm-mc` (`494,291` insts across `952` base shaders); `19,060 / 19,060` static world corpus coverage (`8aef219`); live world run `pkt25_m5_world_1795780018105` still hit `10` dropped instructions across `3` shaders (`--strict` gate active before next run) |
+| **Isolated offscreen world targets (terrain / objects)** | Initial trees, palms, and object geometry verified in offscreen render targets (`565,707` and `305,218` non-black pixels); geometry distortion still open |
+| **Open world (3D frame presented to window)** | **Open (`PKT-25`):** Fails before first world `PresentX` with `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`, e.g., compute `DISPATCH` without bound `_xsx_root_tables` in loose `FSPX` shaders) or a trailing title watchdog abort (`+0x23CF683`); heavy `Address-SRV` copy overhead (~`884–933 MiB/submit`) and peak VRAM pressure (`14.7–15.7 GiB`) remain the primary performance bottlenecks afterward |
 
 > [!WARNING]
-> **Hardware-, TDR- & Speicherhinweis:** Beim Übergang in die 3D-Welt treten auf echter GPU weiterhin WDDM-TDRs (`DXGI_ERROR_DEVICE_HUNG`) auf, wodurch Windows den Anzeigetreiber kurzzeitig zurücksetzt. Während des Welt-Streamings erreicht der lokale WDDM-Budgetbedarf über `14,7–15,7 GiB` bei entsprechend hohem Windows-Commit.
+> **Hardware, TDR & Memory Warning:** Entering the 3D world on real GPU hardware currently still triggers WDDM TDRs (`DXGI_ERROR_DEVICE_HUNG`), causing Windows to briefly reset the display driver. During world streaming, local WDDM budget usage spikes past `14.7–15.7 GiB` alongside heavy host memory commit.
 
 ---
 
-## Subsystem-Matrix
+## Subsystem Breakdown
 
-| Subsystem | Modul / DLL | Heute (Verifiziert) | Offen / Fokus (`PKT-25+`) |
+| Subsystem | Module / DLL | Today (Verified) | Open / Focus (`PKT-25+`) |
 | :--- | :--- | :--- | :--- |
-| **Loader & Sandbox** | `xsx_launcher.exe`, `xsx_core.dll` | `DEBUG_ONLY_THIS_PROCESS \| CREATE_SUSPENDED`, `.rdata`-IAT-Umleitung, `LoadLibrary*`-Hook, schreibgeschützte VFS-Sandbox, Single-Instance-Guard, DRED-Erhalt unter Watchdog-Abbruch, `Module+0xRVA`-Crash-Symbolizer | Folgefehler nach GPU-Hängen / verbleibende Title-Abort-Pfade (`+0x23CF683`) |
-| **Unified Memory & CPU** | `xmem.dll`, `zen_isa_patcher` | `VirtualAlloc2`/`MapViewOfFile3` (`64 KiB` Scatter-Gather), `16+1` Exporte, `MEM_WRITE_WATCH`, `1M`-PFN-Alias-Sharing, In-RAM-`CLZERO`-Patch, `MONITORX`/`MWAITX`-VEH, SSE4a (`INSERTQ`/`EXTRQ`) | Persistent GPU-Backed Heaps (`OpenExistingHeapFromAddress1`) & Reduktion von Full-Range-Scans |
-| **Runtime Services** | `xgameruntime.dll` | `QueryApiImpl` COM-Provider + `22` C-Exporte, `XUser` (Series X `PlayerOne`), `XTaskQueue`, `XGameSave` (`2 GB`), Offline-`XStore`-Abschluss | Text-to-Speech / Speech weiter stumm |
-| **Netzwerk** | `xsx_http.dll`, `xsx_whp.dll`, `xsx_ws.dll` | Strenge Offline-Isolation (`libHttpClient.GDK`, `WinHTTP`, `WinSock2`) bei Erhalt von lokalem Loopback | – |
-| **Streaming & I/O** | `XCRDAPI.dll`, `xsx_decompression` | Xbox-DirectStorage-Nano-COM (`FactoryX1`/`QueueX1`/`FileX`), paralleles `OVERLAPPED`-`.rpf`-I/O, RFC-1950/1951 (`libdeflate`) + `XSXBCPK1`/`BCn` | Streaming-Residenz & Speicherschwellen für hochaufgelöste Weltressourcen |
-| **Audio & Input** | `AcpHal.dll`, `xapu.dll`, `chad.dll`, `GameInput.dll` | `< 4 GiB` `ApuHeap`, SHAPE-Kommandoring, `IGameInput`/Device/Reading COM (`@1 GameInputCreate`), `XInput1_4` + Win32 KB/Maus-Mapping | Vollständiger XMA2-Bitstream-Decode (`Xma2Packet` liefert derzeit `0.0f`-Stille) |
-| **GPU: D3D12XS Core** | `d3d12_xs.dll`, `xg_xs.dll` | Verschobene `Device11`/`CommandList8`/`Queue`-Vtables, State-Tracked Barriers, `PresentX`-SwapChain, `1M`-Heap-Split, RTV+UAV-Promotion, `gs_6_6`-`RECTLIST` (`3→6`), `gfx10`-`addrlib`-Detiler (`GPU_UPLOAD`), `ID3D12PipelineLibrary1`, `MaxTextureDimension`-Steuerung (`xsx.ini`) | CPU-Submit-Pipeline entkoppeln, breite `Address-SRV`-Vollkopien (`broad=1`) eliminieren, `Levels-on-Demand`-VRAM-Entlastung |
-| **Shader-Recompiler** | `xsx_shader` (`gfx10 → DXIL`) | Tabellengetriebener `gfx10`-Decoder (`0` Diffs vs. `llvm-mc`), SSA/CFG-Structurizer (`0` `switch()`), Pro-Lane-`EXEC`, Wave64-auf-Wave32-Brücke, `--strict`-Validierung, GPU-Diff-Oracle (RTX 4080 & WARP) | `_xsx_root_tables`-Verdrahtung für lose `FSPX`-Compute-Shader, 2-stufiger HLSL→DXIL-Cache, strikt gleichförmige Wave64-Barriers; `PKT-26` (Wave-Masken & `> 32 KiB` LDS) |
-| **Middleware** | `XboxBvhBuilder.dll`, `amd_fidelityfx_loader_xbox.dll` | `24-B`-Pimpl / `80-B`-`BATCHED_DESC2` → Desktop-DXR 1.1 `BuildRaytracingAccelerationStructure` (`xsx_bvh.dll`); FFX-Upscaler-API mit Spatial/RCAS-Compute-Fallback (`xsx_ffx.dll`) | Echte RDNA2-BVH- zu Hardware-RT-/Inline-`RayQuery`-Übersetzung & natives PC-Upscaling (DLSS / FSR) über die bereits abgefangenen Motion-Vectors |
+| **Loader & Sandbox** | `xsx_launcher.exe`, `xsx_core.dll` | `DEBUG_ONLY_THIS_PROCESS \| CREATE_SUSPENDED`, `.rdata` IAT redirection, `LoadLibrary*` hook, read-only VFS sandbox, single-instance guard, DRED preservation under concurrent watchdog aborts, `Module+0xRVA` crash symbolizer | Post-TDR cleanup & remaining title abort paths (`+0x23CF683`) |
+| **Unified Memory & CPU** | `xmem.dll`, `zen_isa_patcher` | `VirtualAlloc2`/`MapViewOfFile3` (`64 KiB` scatter-gather), `16+1` exports, `MEM_WRITE_WATCH`, `1M` PFN alias sharing, in-RAM `CLZERO` patching, `MONITORX`/`MWAITX` VEH, SSE4a (`INSERTQ`/`EXTRQ`) | Persistent GPU-backed heaps (`OpenExistingHeapFromAddress1`) & cutting redundant memory scans |
+| **Runtime Services** | `xgameruntime.dll` | `QueryApiImpl` COM provider + `22` C exports, `XUser` (Series X `PlayerOne`), `XTaskQueue`, `XGameSave` (`2 GB`), offline `XStore` completion | Speech / TTS remains silent |
+| **Network** | `xsx_http.dll`, `xsx_whp.dll`, `xsx_ws.dll` | Strict offline isolation (`libHttpClient.GDK`, `WinHTTP`, `WinSock2`) while preserving local loopback | – |
+| **Streaming & I/O** | `XCRDAPI.dll`, `xsx_decompression` | Xbox DirectStorage nano-COM (`FactoryX1`/`QueueX1`/`FileX`), parallel `OVERLAPPED` `.rpf` I/O, RFC-1950/1951 (`libdeflate`) + `XSXBCPK1`/`BCn` | Streaming residency & memory ceilings for high-resolution world assets |
+| **Audio & Input** | `AcpHal.dll`, `xapu.dll`, `chad.dll`, `GameInput.dll` | `< 4 GiB` `ApuHeap`, SHAPE command ring, `IGameInput`/Device/Reading COM (`@1 GameInputCreate`), `XInput1_4` + Win32 keyboard/mouse mapping | Full XMA2 bitstream decoding (`Xma2Packet` currently outputs `0.0f` silence) |
+| **GPU: D3D12XS Core** | `d3d12_xs.dll`, `xg_xs.dll` | Shifted `Device11`/`CommandList8`/`Queue` vtables, state-tracked barriers, `PresentX` swapchain, `1M` heap split, RTV+UAV format promotion, `gs_6_6` `RECTLIST` (`3→6`), `gfx10` `addrlib` detiler (`GPU_UPLOAD`), `ID3D12PipelineLibrary1`, `MaxTextureDimension` (`xsx.ini`) | Decouple CPU submit pipeline, eliminate broad `Address-SRV` full copies (`broad=1`), `Levels-on-Demand` VRAM relief |
+| **Shader Recompiler** | `xsx_shader` (`gfx10 → DXIL`) | Table-driven `gfx10` decoder (`0` diffs vs. `llvm-mc`), structured SSA/CFG emitter (`0` `switch()`), per-lane `EXEC`, Wave64-on-Wave32 bridge, `--strict` validation, RTX 4080 & WARP GPU diff oracle | Wire `_xsx_root_tables` for loose `FSPX` compute shaders, two-level HLSL→DXIL shader cache, uniform Wave64 barriers; `PKT-26` (wave masks & `> 32 KiB` LDS) |
+| **Middleware** | `XboxBvhBuilder.dll`, `amd_fidelityfx_loader_xbox.dll` | `24 B` pimpl / `80 B` `BATCHED_DESC2` → desktop DXR 1.1 `BuildRaytracingAccelerationStructure` (`xsx_bvh.dll`); FFX upscaler API with Spatial/RCAS compute fallback (`xsx_ffx.dll`) | Real RDNA2-BVH to hardware RT / inline `RayQuery` translation & native PC upscaling (DLSS / FSR) using captured motion vectors |
 
 ---
 
-## Entwicklungsverlauf & letzte Meilensteine (`PKT-25`)
+## Recent Engineering Log (`PKT-25`)
 
-* **Laufender Fokus (`PKT-25` · 27.11.2026):**
-  * **Root-Cause-Analyse des Welt-TDR (`pkt25_m5_world_1795780018105`):** Nach `3.038` Frames (`178,15 s`) durch die kompletten Ladeartworks hing die RTX 4080 mit `0x887A0006` an DRED Op `#93` (`DISPATCH`). DXIL-Disassembly belegte, dass lose `FSPX`-Compute-Shader (`+0x218`) Deskriptor-Slots per Literal-Handle (`createHandleFromHeap`) statt über gebundene `_xsx_root_tables` adressieren; daneben stehen `dropped_instructions = 0` im Live-Einsatz, konservative Wave64-Barriers und ein 2-stufiger HLSL→DXIL-Shader-Cache im Fokus.
-* **Vorherige Commits (`0878266`, `581df65`, `91f0821`):**
-  * Korrektur des losen `FSPX`-Compute-Scopes, `PSV0`-Deskriptor-Bindung, `ClearUnorderedAccessView`-Slot-Sync und async `ExecuteIndirect`-Fallback (`0878266`).
-  * `1M`-Descriptor-Heap-Split, `RTV+UAV`-Format-Promotion, Folding von Indirect-Counts `> 65535` und `xmem`-PFN-Alias-Sharing (`581df65`).
-  * Live-`XboxBvhBuilder`-Runtime (`xsx_bvh.dll`), `_xsx_va_dir`, `_xsx_user_spill`, `DispatchX` und loser `FSPX`-Pfad (`+0x218`) (`91f0821`).
-* **Shader-Abdeckung & Raytracing-Resolve (`8aef219`, `9ca5398`):**
-  * Erweiterung auf `19.060 / 19.060` Welt-Shader im statischen Korpus (`0` Drops), `V_MUL_HI_I32` und `V_LSHRREV_B16` für Beleuchtungs-/Resolve-Shader inkl. RTX-4080- & WARP-Orakel (`DEC-160`), BVH-Ray-Stub und Float-MRT-Clamp.
-* **Erste Welt-Geometrie & Speicheroptimierungen (`DEC-149`–`DEC-159`):**
-  * Erste bestätigte Farbpixel im Terrain- (`audit_pkt25_orch_foldedtable_1795690878079`: `565.707` Pixel + `879.134` Tiefenwerte) und Objektpass (`305.218` Pixel), allerdings noch vor einem erfolgreichen Fenster-Present und mit offenen Geometrie-Verzerrungen.
-  * Batching der `VirtualQuery`-Scans beim Address-SRV-Staging (Isolationsbenchmark: `87.382 → 11` Abfragen, `25,26–33,89 s → 0,15–0,17 s`) sowie konfigurierbares Texturlimit `[graphics] MaxTextureDimension` in `xsx.ini` (`DEC-153`).
+* **Current Focus (`PKT-25` · 2026-11-27):**
+  * **Root-cause diagnosis of world TDR (`pkt25_m5_world_1795780018105`):** After running `3,038` frames (`178.15 s`) through all loading artworks, the RTX 4080 hung with `0x887A0006` at DRED Op `#93` (`DISPATCH`). DXIL disassembly confirmed that loose `FSPX` compute shaders (`+0x218`) index descriptors via literal heap handles (`createHandleFromHeap`) without bound `_xsx_root_tables`. Ongoing work targets `_xsx_root_tables` wiring, `dropped_instructions = 0` under live execution, conservative Wave64 barrier safety, and a two-level HLSL→DXIL cache.
+* **Earlier Commits (`0878266`, `581df65`, `91f0821`):**
+  * Fixed loose `FSPX` compute scope, `PSV0` descriptor bindings, `ClearUnorderedAccessView` slot sync, and async `ExecuteIndirect` fallback (`0878266`).
+  * Added `1M` descriptor heap split, `RTV+UAV` format promotion, indirect count folding `> 65535`, and `xmem` PFN alias sharing (`581df65`).
+  * Enabled live `XboxBvhBuilder` runtime (`xsx_bvh.dll`), `_xsx_va_dir`, `_xsx_user_spill`, `DispatchX`, and loose `FSPX` (`+0x218`) routing (`91f0821`).
+* **World Shader Coverage & Raytracing Resolve (`8aef219`, `9ca5398`):**
+  * Reached `19,060 / 19,060` static world shader corpus coverage with `0` drops, `V_MUL_HI_I32` and `V_LSHRREV_B16` support for lighting/resolve passes verified on RTX 4080 & WARP (`DEC-160`), BVH ray stub, and float MRT clamping.
+* **First Offscreen World Geometry & Memory Tuning (`DEC-149`–`DEC-159`):**
+  * Captured initial non-black terrain/palm (`audit_pkt25_orch_foldedtable_1795690878079`: `565,707` pixels, `879,134` depth values) and object-pass (`305,218` pixels) render targets prior to window presentation (with open geometry distortion).
+  * Batched `VirtualQuery` scans during Address-SRV staging (`87,382 → 11` queries, `25.26–33.89 s → 0.15–0.17 s` in isolated benchmark) and added `[graphics] MaxTextureDimension` via `xsx.ini` (`DEC-153`).
 
 ---
 
-## Architektur & Qualitätssicherung
+## Architecture & Verification
 
 ```mermaid
 flowchart LR
-    Guest["game_scarlett_master.exe<br/>(unveränderte Xbox-Series-X-Binary)"]
-    Loader["xsx_launcher + VFS-Sandbox<br/>IAT-Umleitung · VEH · Crash-Symbolizer"]
-    Runtime["Plattform-Shims<br/>xmem · xgameruntime · XCRDAPI<br/>GameInput · Audio · Offline-Net"]
-    Gfx["D3D12XS-Layer &amp; Middleware<br/>d3d12_xs · xg_xs · addrlib-Detiler<br/>xsx_bvh (DXR 1.1) · xsx_ffx"]
-    Recompiler["Shader-Recompiler (xsx_shader)<br/>FSSM/FSPX → gfx10 Decoder → SSA-IR<br/>→ HLSL → DXC/DXIL (SM 6.6 Bindless)"]
+    Guest["game_scarlett_master.exe<br/>(Unmodified Xbox Series X Binary)"]
+    Loader["xsx_launcher + VFS Sandbox<br/>IAT Redirection · VEH · Crash Symbolizer"]
+    Runtime["Platform Shims<br/>xmem · xgameruntime · XCRDAPI<br/>GameInput · Audio · Offline Net"]
+    Gfx["D3D12XS Layer &amp; Middleware<br/>d3d12_xs · xg_xs · addrlib Detiler<br/>xsx_bvh (DXR 1.1) · xsx_ffx"]
+    Recompiler["Shader Recompiler (xsx_shader)<br/>FSSM/FSPX → gfx10 Decoder → SSA-IR<br/>→ HLSL → DXC/DXIL (SM 6.6 Bindless)"]
     Host["Windows 11 x64 · Direct3D 12 Agility SDK 1.614.1<br/>NVIDIA RTX 4080 (Wave32 · ReBAR GPU_UPLOAD)"]
 
     Guest --> Loader
@@ -104,23 +104,23 @@ flowchart LR
     Recompiler --> Host
 ```
 
-* **Zero-Shortcut-Prinzip:** Aktive Draws und Compute-Dispatches werden real übersetzt und ausgeführt (`draw_skip = 0`, `topo_approx = 0`) — keine pauschalen Shader-Drops, keine künstlich gekappten Loop-Limits und keine gedroppten Barriers als Crash-Workaround.
-* **Verifizierte Test-Suiten (`CTest`, 9 Targets):** `xsx_xmem_unit_test`, `xsx_xgr_unit_test`, `xsx_xcrdapi_unit_test`, `xsx_d3d12_xs_unit_test`, `xsx_shader_unit_test` (inkl. `llvm-mc`-Decoder-Diff, CPU-Interpreter-vs.-RTX-4080-DXIL-Diff & Golden-Image-Pixelorakel), `xsx_middleware_unit_test`, `xsx_audio_input_unit_test`, `xsx_vfs_unit_test`, `xsx_smoke_tests`.
+* **Zero-Shortcut Policy:** Active draws and compute dispatches are translated and executed for real (`draw_skip = 0`, `topo_approx = 0`) — no wholesale shader dropping, no capped loop iteration workarounds, and no barrier suppression inside divergent branches.
+* **Automated Verification (`CTest`, 9 Suites):** `xsx_xmem_unit_test`, `xsx_xgr_unit_test`, `xsx_xcrdapi_unit_test`, `xsx_d3d12_xs_unit_test`, `xsx_shader_unit_test` (including `llvm-mc` decoder diff, CPU interpreter vs. RTX 4080 DXIL diff, and golden-image pixel oracles), `xsx_middleware_unit_test`, `xsx_audio_input_unit_test`, `xsx_vfs_unit_test`, and `xsx_smoke_tests`.
 
 ---
 
-## Repository-Struktur & Dokumentation
+## Repository Layout & Documentation
 
-| Pfad | Inhalt |
+| Path | Contents |
 | :--- | :--- |
-| [src/loader/](src/loader/) | Prozess-Launcher, Debug-/VEH-Loop (`MONITORX`/`MWAITX`), Crash-Symbolizer & Runner |
-| [src/common/](src/common/) | VFS-Schreibschutz-Sandbox, PE-Inspektor, Logger, Shared-Memory-Telemetrie, Audio-Engine |
-| [src/shader/](src/shader/) | `FSSM`/`FSPX`/`DXBC`-Entpacker, `gfx10`-Decoder, `llvm-mc`-Diff, `SSA-IR`, Wave64-Classifier, HLSL-Emitter, DXC-Compiler, Disk-Cache & `rdna2_interpreter` |
-| [src/shims/](src/shims/) | DLL-Shims: `xmem`, `d3d12_xs`, `xg_xs`, `xcrdapi`, `xgameruntime`, `gameinput`, `audio`, `network`, `middleware` |
-| [src/tools/](src/tools/) | `xsx_shader_corpus_tool` (Korpus-Analyse, `--strict`, `--llvm-diff`, `--abi-audit`) & Fingerprint-Generator |
-| [tests/](tests/) | 9 CTest-Suiten inkl. GPU-Pixel-, Binding-, DirectStorage-, XMem- & Shader-Diff-Orakeln |
-| [docs/REGISTER.md](docs/REGISTER.md) | Zentrales Projektregister aller Pakete (`PKT-00`–`PKT-25`), Entscheidungen (`DEC-001`–`DEC-160+`) & Exporte |
-| [docs/STATUS.md](docs/STATUS.md) | Historische Kennzahlen, Workaround-Zähler & Phasenfortschritt (`Phase A`–`H`) |
-| [docs/pakete/](docs/pakete/) | Spezifikationen und Abhängigkeits-Roadmap ([Roadmap](docs/pakete/paket-uebersicht-roadmap.md) · [PKT-25](docs/pakete/paket-25-weltressourcen.md)) |
-| [docs/audits/](docs/audits/) | Technische Audits inkl. Messprotokollen ([AUD-23](docs/audits/audit-paket-23.md) · [AUD-24](docs/audits/audit-paket-24.md) · [AUD-25](docs/audits/audit-paket-25.md)) |
-| [AGENTS.md](AGENTS.md) | Verbindliche Governance-, Dokumentations-, Ghidra-MCP- und Audit-Regeln |
+| [src/loader/](src/loader/) | Process launcher, debug/VEH loop (`MONITORX`/`MWAITX`), crash symbolizer, and controlled runner |
+| [src/common/](src/common/) | Read-only VFS sandbox, PE inspector, logger, shared-memory telemetry, and audio engine |
+| [src/shader/](src/shader/) | `FSSM`/`FSPX`/`DXBC` unpacker, `gfx10` decoder, `llvm-mc` diff, `SSA-IR`, Wave64 classifier, HLSL emitter, DXC compiler, disk cache, and `rdna2_interpreter` |
+| [src/shims/](src/shims/) | DLL shims: `xmem`, `d3d12_xs`, `xg_xs`, `xcrdapi`, `xgameruntime`, `gameinput`, `audio`, `network`, `middleware` |
+| [src/tools/](src/tools/) | `xsx_shader_corpus_tool` (corpus audit, `--strict`, `--llvm-diff`, `--abi-audit`) and fingerprint generator |
+| [tests/](tests/) | 9 CTest suites covering GPU pixel, binding, DirectStorage, XMem, and shader diff oracles |
+| [docs/REGISTER.md](docs/REGISTER.md) | Central project register (`PKT-00`–`PKT-25`, decisions `DEC-001`–`DEC-160+`, exports) *(German)* |
+| [docs/STATUS.md](docs/STATUS.md) | Historical telemetry metrics, workaround counters, and phase progress (`Phase A`–`H`) *(German)* |
+| [docs/pakete/](docs/pakete/) | Package specs and dependency roadmap ([Roadmap](docs/pakete/paket-uebersicht-roadmap.md) · [PKT-25](docs/pakete/paket-25-weltressourcen.md)) *(German)* |
+| [docs/audits/](docs/audits/) | Technical audit reports & measurement logs ([AUD-23](docs/audits/audit-paket-23.md) · [AUD-24](docs/audits/audit-paket-24.md) · [AUD-25](docs/audits/audit-paket-25.md)) *(German)* |
+| [AGENTS.md](AGENTS.md) | Repository governance, documentation, Ghidra MCP, and audit rules *(German)* |
