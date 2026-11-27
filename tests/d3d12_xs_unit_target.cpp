@@ -5,7 +5,10 @@
 #include "shims/d3d12_xs/d3d12_indirect_layout.h"
 #include "shims/d3d12_xs/d3d12_readable_region.h"
 #include "shims/xg_xs/xg_types.h"
+#include "shims/xmem/xmem_types.h"
+#include "shims/d3d12_xs/d3d12_pso_library.h"
 
+#include <atomic>
 #include <d3d12.h>
 #include <windows.h>
 
@@ -140,6 +143,32 @@ Fn Slot(void* obj, std::size_t byte_offset) {
     return reinterpret_cast<Fn>(vt[byte_offset / sizeof(void*)]);
 }
 
+// While a bind waits, no queued pipeline job starts; the job runs as soon as the last wait ends.
+bool TestAsyncPsoBindWaitHold() {
+    xsx::d3d::AsyncPsoCompilerPool pool;
+    pool.Start(2u);
+    std::atomic<int> ran{0};
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const auto still_queued = [&] { return WaitForSingleObject(done, 150u) == WAIT_TIMEOUT && ran.load() == 0; };
+    bool held = false;
+    {
+        xsx::d3d::AsyncPsoCompilerPool::BindWait outer(pool);  // queue empty: not counted
+        pool.Enqueue(xsx::d3d::AsyncPsoPriority::PreviouslyBound, [&] { ran.fetch_add(1); SetEvent(done); });
+        held = still_queued();
+        {
+            xsx::d3d::AsyncPsoCompilerPool::BindWait inner(pool);  // finds queued work: counted
+            held = held && still_queued();
+        }
+        held = held && still_queued();  // the outer wait still holds
+    }
+    const bool resumed = WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0 && ran.load() == 1;
+    pool.WaitForIdle();
+    const auto holds = pool.GetHeldBindWaits();
+    pool.Shutdown();
+    CloseHandle(done);
+    return Check(held && resumed && holds == 1u, "BindWait holds queued pipeline jobs until the last bind wait ends");
+}
+
 HWND CreateHiddenTestWindow(UINT w, UINT h) {
     return CreateWindowExW(0, L"STATIC", L"XSX_PKT05_TEST", WS_OVERLAPPEDWINDOW,
                            0, 0, static_cast<int>(w), static_cast<int>(h),
@@ -149,7 +178,8 @@ HWND CreateHiddenTestWindow(UINT w, UINT h) {
 } // namespace
 
 int main() {
-    if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion()) return 1;
+    if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion() ||
+        !TestAsyncPsoBindWaitHold()) return 1;
     // 1. VirtualMemoryX & D3D12XboxCreateDevice (IID_ID3D12Device11)
     if (!Check(D3D12ConfigureVirtualMemoryX(nullptr) == E_INVALIDARG,
                "D3D12ConfigureVirtualMemoryX(nullptr) must return E_INVALIDARG")) {
@@ -305,6 +335,64 @@ int main() {
     if (!Check(Slot<D3D12_GPU_VIRTUAL_ADDRESS(WINAPI*)(void*)>(placed_buf, 0x58)(placed_buf) == 0x40000000ULL,
                "XboxResource::GetGPUVirtualAddress did not preserve xbox_va")) {
         return 1;
+    }
+
+    // Resources without guest memory get a reserved title VA below the 40-bit limit, never a native VA.
+    {
+        using CreateCommitted = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                                 D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+        using GetVa = D3D12_GPU_VIRTUAL_ADDRESS(WINAPI*)(void*);
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC buf{};
+        buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        buf.Width = 0x30000;
+        buf.Height = 1;
+        buf.DepthOrArraySize = 1;
+        buf.MipLevels = 1;
+        buf.SampleDesc.Count = 1;
+        buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_RESOURCE_DESC tex{};
+        tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        tex.Width = 256;
+        tex.Height = 256;
+        tex.DepthOrArraySize = 1;
+        tex.MipLevels = 1;
+        tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        tex.SampleDesc.Count = 1;
+        void* committed_a = nullptr;
+        void* committed_b = nullptr;
+        void* committed_tex = nullptr;
+        const auto create = Slot<CreateCommitted>(dev, 0xD8);
+        const bool created =
+            SUCCEEDED(create(dev, &heap, D3D12_HEAP_FLAG_NONE, &buf, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                             xsx::d3d::kIidID3D12Resource, &committed_a)) &&
+            SUCCEEDED(create(dev, &heap, D3D12_HEAP_FLAG_NONE, &buf, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                             xsx::d3d::kIidID3D12Resource, &committed_b)) &&
+            SUCCEEDED(create(dev, &heap, D3D12_HEAP_FLAG_NONE, &tex, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                             xsx::d3d::kIidID3D12Resource, &committed_tex));
+        if (!Check(created && committed_a && committed_b && committed_tex, "CreateCommittedResource fixtures failed")) return 1;
+        const auto va_a = Slot<GetVa>(committed_a, 0x58)(committed_a);
+        const auto va_b = Slot<GetVa>(committed_b, 0x58)(committed_b);
+        const auto va_tex = Slot<GetVa>(committed_tex, 0x58)(committed_tex);
+        const auto reserved = [](std::uint64_t va, std::uint64_t bytes) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            return VirtualQuery(reinterpret_cast<const void*>(va), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                   mbi.State == MEM_RESERVE && mbi.AllocationBase == reinterpret_cast<void*>(va) && mbi.RegionSize >= bytes;
+        };
+        const auto limit = xsx::mem::kGuestGpuVaLimit;
+        if (!Check(va_a && va_b && va_tex && va_a + buf.Width <= limit && va_b + buf.Width <= limit && va_tex < limit &&
+                       (va_a + buf.Width <= va_b || va_b + buf.Width <= va_a) && reserved(va_a, buf.Width) &&
+                       reserved(va_b, buf.Width) && reserved(va_tex, 0x10000),
+                   "Committed resources get distinct reserved VAs below 2^40")) {
+            return 1;
+        }
+        for (void* r : {committed_a, committed_b, committed_tex}) Slot<ULONG(WINAPI*)(void*)>(r, 0x10)(r);
+        MEMORY_BASIC_INFORMATION freed{};
+        if (!Check(VirtualQuery(reinterpret_cast<const void*>(va_a), &freed, sizeof(freed)) == sizeof(freed) &&
+                       freed.State == MEM_FREE,
+                   "Releasing a committed resource frees its VA reservation")) {
+            return 1;
+        }
     }
 
     D3D12_CLEAR_VALUE rt_clear{};

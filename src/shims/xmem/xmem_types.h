@@ -81,4 +81,17 @@ constexpr std::size_t kPageSize4M = 4u * 1024u * 1024u;
 constexpr std::uint64_t kTitleMemoryBudgetBytes = 14495514624ULL; // 13.5 GiB (Series X retail)
 constexpr std::uint64_t kToolsMemoryBudgetBytes = 1073741824ULL;  // 1.0 GiB
 
+// Title GPU addresses fit in 40 bits: the title's own XboxBvhBuilder.dll rejects a destination
+// above ("DestAccelerationStructureData can not have more than 40b of address set"). Guest memory
+// and every GPU VA handed to the title therefore lie below this limit.
+constexpr std::uint64_t kGuestGpuVaLimit = 1ULL << 40;
+
+// VirtualAlloc2 address requirements for a new guest region below kGuestGpuVaLimit.
+inline MEM_ADDRESS_REQUIREMENTS GuestAddressRequirements(std::size_t alignment) noexcept {
+    MEM_ADDRESS_REQUIREMENTS req{};
+    req.HighestEndingAddress = reinterpret_cast<PVOID>(static_cast<std::uintptr_t>(kGuestGpuVaLimit - 1ULL));
+    req.Alignment = alignment > kPageSize64K ? alignment : 0u;
+    return req;
+}
+
 } // namespace xsx::mem

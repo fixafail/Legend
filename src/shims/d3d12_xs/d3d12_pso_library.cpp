@@ -660,6 +660,25 @@ bool AsyncPsoCompilerPool::QueuesEmpty() const noexcept {
     return std::all_of(queues_.begin(), queues_.end(), [](const auto& queue) { return queue.empty(); });
 }
 
+void AsyncPsoCompilerPool::BeginBindWait() noexcept {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++bind_waiters_;
+    if (running_ && !QueuesEmpty()) {
+        held_bind_waits_.fetch_add(1u, std::memory_order_relaxed);
+        xsx::GlobalTelemetry().async_pso_bind_holds.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+void AsyncPsoCompilerPool::EndBindWait() noexcept {
+    bool resume = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (bind_waiters_ > 0u) --bind_waiters_;
+        resume = bind_waiters_ == 0u;
+    }
+    if (resume) work_cv_.notify_all();
+}
+
 void AsyncPsoCompilerPool::WaitForIdle() noexcept {
     std::unique_lock<std::mutex> lk(mutex_);
     idle_cv_.wait(lk, [this]() {
@@ -675,7 +694,7 @@ void AsyncPsoCompilerPool::WorkerLoop() noexcept {
         {
             std::unique_lock<std::mutex> lk(mutex_);
             work_cv_.wait(lk, [this]() {
-                return stop_requested_ || !QueuesEmpty();
+                return stop_requested_ || (!QueuesEmpty() && bind_waiters_ == 0u);
             });
             if (stop_requested_ && QueuesEmpty()) {
                 return;

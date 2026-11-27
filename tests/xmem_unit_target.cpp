@@ -194,11 +194,42 @@ bool TestPlaceholderOwnership() {
     return ok;
 }
 
+// Every new guest region lies below the 40-bit title GPU address limit, including a top-down
+// request that Windows would otherwise place near the end of the user address space.
+bool TestGuestAddressLimit() {
+    constexpr auto page = xsx::mem::kPageSize64K;
+    const auto below = [](const void* p, std::size_t bytes) {
+        const auto va = reinterpret_cast<std::uintptr_t>(p);
+        return p != nullptr && va + bytes <= xsx::mem::kGuestGpuVaLimit;
+    };
+    xsx::mem::XAllocAttributes attr4m{};
+    attr4m.fields.page_size = 2;  // 4 MiB
+    void* heap64k = XMemAlloc(0x60000, 0xF0814000ULL);
+    void* heap4m = XMemAlloc(4096, attr4m.raw);
+    void* placeholder = XMemVirtualAlloc(nullptr, 4 * page, MEM_RESERVE, 0, PAGE_READWRITE);
+    void* committed = XMemVirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE);
+    void* top_down = XMemVirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, 0, PAGE_READWRITE);
+    void* large = XMemVirtualAlloc(nullptr, 0x400000, MEM_RESERVE | MEM_COMMIT | 0x20000000u, 0, PAGE_READWRITE);
+    bool ok = AssertTrue(below(heap64k, 0x60000) && below(heap4m, 0x400000) &&
+                         (reinterpret_cast<std::uintptr_t>(heap4m) & 0x3FFFFFu) == 0u, "XMemAlloc stays below 2^40");
+    ok &= AssertTrue(below(placeholder, 4 * page) && below(committed, 2 * page), "XMemVirtualAlloc stays below 2^40");
+    ok &= AssertTrue(below(top_down, 2 * page), "MEM_TOP_DOWN guest memory stays below 2^40");
+    ok &= AssertTrue(below(large, 0x400000) && (reinterpret_cast<std::uintptr_t>(large) & 0x3FFFFFu) == 0u,
+                     "4 MiB pages stay aligned and below 2^40");
+    if (committed) static_cast<volatile std::uint8_t*>(committed)[page] = 0x5A;
+    if (heap64k) XMemFree(heap64k, 0xF0814000ULL);
+    if (heap4m) XMemFree(heap4m, attr4m.raw);
+    for (void* p : {placeholder, committed, top_down, large})
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+    return ok;
+}
+
 } // namespace
 
 int main() {
     bool ok = TestGpuBackingLeases();
     ok &= TestPlaceholderOwnership();
+    ok &= TestGuestAddressLimit();
 
     // Independent sources, extended registers, short input and both descriptor encodings.
     M128A xmm[16]{};

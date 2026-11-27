@@ -192,7 +192,7 @@ if(XSX_ENABLE_TRACE_OP)
     target_sources(shim_d3d12_xs PRIVATE src/shims/d3d12_xs/d3d12_draw_probe.cpp)
     target_compile_definitions(shim_d3d12_xs PRIVATE XSX_ENABLE_TRACE_OP=1)
 endif()
-target_link_libraries(shim_d3d12_xs PRIVATE xsx_shader shim_xmem)
+target_link_libraries(shim_d3d12_xs PRIVATE xsx_shader shim_xmem onecore)
 add_xsx_shim(shim_xg_xs xg_xs src/shims/xg_xs/xg_xs.def
     src/shims/xg_xs/xg_xs_shim.cpp
     src/shims/xg_xs/xg_texture_computer.cpp
@@ -288,8 +288,9 @@ add_test(NAME xsx_xcrdapi_unit_test COMMAND xsx_xcrdapi_test_target)
 
 add_executable(xsx_d3d12_xs_test_target
     tests/d3d12_xs_unit_target.cpp
+    src/shims/d3d12_xs/d3d12_pso_library.cpp
 )
-target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core shim_xmem shim_d3d12_xs shim_xg_xs)
+target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs shim_xg_xs)
 add_test(NAME xsx_d3d12_xs_unit_test COMMAND xsx_d3d12_xs_test_target)
 
 add_executable(xsx_shader_test_target

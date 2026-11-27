@@ -140,13 +140,33 @@ public:
     void Enqueue(AsyncPsoPriority prio, std::function<void()> task) noexcept;
     void WaitForIdle() noexcept;
 
+    // A thread about to bind a pipeline that is not ready builds it itself. While any such bind
+    // waits, workers start no further queued job, so the needed build does not share the driver
+    // compiler with ahead-of-time work. Running jobs continue and every queued job still runs.
+    class BindWait {
+    public:
+        explicit BindWait(AsyncPsoCompilerPool& pool) noexcept : pool_(pool) { pool_.BeginBindWait(); }
+        ~BindWait() { pool_.EndBindWait(); }
+        BindWait(const BindWait&) = delete;
+        BindWait& operator=(const BindWait&) = delete;
+
+    private:
+        AsyncPsoCompilerPool& pool_;
+    };
+    // Bind waits that found queued work and held it back.
+    std::uint64_t GetHeldBindWaits() const noexcept { return held_bind_waits_.load(std::memory_order_relaxed); }
+
     std::uint64_t GetQueuedCount() const noexcept { return queued_total_.load(std::memory_order_relaxed); }
     std::uint64_t GetCompletedCount() const noexcept { return completed_total_.load(std::memory_order_relaxed); }
 
 private:
     void WorkerLoop() noexcept;
     bool QueuesEmpty() const noexcept;
+    void BeginBindWait() noexcept;
+    void EndBindWait() noexcept;
 
+    std::uint32_t bind_waiters_ = 0u;  // guarded by mutex_
+    std::atomic<std::uint64_t> held_bind_waits_{0};
     mutable std::mutex mutex_;
     std::condition_variable work_cv_;
     std::condition_variable idle_cv_;

@@ -400,7 +400,7 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
                   static_cast<unsigned long long>(b.uma_sfs_clamped_views.load(std::memory_order_relaxed)));
     os << buf;
     std::snprintf(buf, sizeof(buf),
-                  "  %-42s | plib_hit=%llu store=%llu flush=%llu | async=%llu/%llu sf=%llu | ram_patch[clz=%llu mon=%llu mw=%llu]\n",
+                  "  %-42s | plib_hit=%llu store=%llu flush=%llu | async=%llu/%llu sf=%llu | ram_patch[clz=%llu mon=%llu mw=%llu] | bind_holds=%llu\n",
                   "Async PSO, PLib & Zen Patch (PKT-22)",
                   static_cast<unsigned long long>(b.plib_hits.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(b.plib_stores.load(std::memory_order_relaxed)),
@@ -410,7 +410,8 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
                   static_cast<unsigned long long>(b.shader_single_flight_hits.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(b.zen_patched_clzero.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(b.zen_patched_monitorx.load(std::memory_order_relaxed)),
-                  static_cast<unsigned long long>(b.zen_patched_mwaitx.load(std::memory_order_relaxed)));
+                  static_cast<unsigned long long>(b.zen_patched_mwaitx.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(b.async_pso_bind_holds.load(std::memory_order_relaxed)));
     os << buf;
     std::snprintf(buf, sizeof(buf), "  %-42s | %llu (last_hr=0x%08X)\n",
                   "Device-Removed / TDR",

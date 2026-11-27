@@ -80,6 +80,7 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> plib_flushes{0};
     std::atomic<std::uint64_t> async_pso_queued{0};
     std::atomic<std::uint64_t> async_pso_completed{0};
+    std::atomic<std::uint64_t> async_pso_bind_holds{0};  // bind waits that held queued PSO work back
     std::atomic<std::uint64_t> shader_single_flight_hits{0};
     std::atomic<std::uint64_t> zen_patched_clzero{0};
     std::atomic<std::uint64_t> zen_patched_monitorx{0};

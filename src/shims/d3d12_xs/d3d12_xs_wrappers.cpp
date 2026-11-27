@@ -1202,6 +1202,9 @@ struct XboxResource {
     std::uint32_t guest_swizzle_mode = 0u;
     bool imported_backing = false;
     bool tracks_pfn_alias = false;
+    // Address-space reservation that gives a resource without guest memory its GPU VA (see
+    // ReserveGuestResourceVa). Released with the resource.
+    void* reserved_guest_va = nullptr;
 
     std::weak_ptr<GuestViewStore> view_store;
     XboxDevice* owner = nullptr;
@@ -1221,6 +1224,10 @@ struct XboxResource {
         }
         UnregisterPlacedTextureVa(this);
         UnregisterResourceVa(this);
+        if (reserved_guest_va) {
+            VirtualFree(reserved_guest_va, 0, MEM_RELEASE);
+            reserved_guest_va = nullptr;
+        }
         if (cpu_shadow_ptr) {
             VirtualFree(cpu_shadow_ptr, 0, MEM_RELEASE);
             cpu_shadow_ptr = nullptr;
@@ -11766,6 +11773,30 @@ HRESULT WINAPI XboxResource::GetDevice(XboxResource* s, REFIID riid, void** ppv)
     return s->native ? s->native->GetDevice(riid, ppv) : E_NOINTERFACE;
 }
 
+// A resource without guest memory (committed, reserved, or placed in a native heap) still has a
+// title GPU VA. Reserving address space of its size below the 40-bit limit gives it one that no
+// guest allocation can overlap; GetGPUVirtualAddress never hands out a native VA.
+void* ReserveGuestResourceVa(ID3D12Device* dev, const D3D12_RESOURCE_DESC& desc) noexcept {
+    UINT64 bytes = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                       ? desc.Width
+                       : dev->GetResourceAllocationInfo(0u, 1u, &desc).SizeInBytes;
+    if (bytes == 0ULL || bytes == UINT64_MAX) bytes = xsx::mem::kPageSize64K;
+    bytes = (bytes + (xsx::mem::kPageSize64K - 1u)) & ~UINT64(xsx::mem::kPageSize64K - 1u);
+    MEM_ADDRESS_REQUIREMENTS req = xsx::mem::GuestAddressRequirements(0u);
+    MEM_EXTENDED_PARAMETER ext{};
+    ext.Type = MemExtendedParameterAddressRequirements;
+    ext.Pointer = &req;
+    void* va = VirtualAlloc2(GetCurrentProcess(), nullptr, static_cast<SIZE_T>(bytes), MEM_RESERVE, PAGE_NOACCESS,
+                             &ext, 1);
+    if (!va) {
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "Guest VA reservation below the 40-bit limit failed bytes=0x%llx dim=%u err=%lu",
+                      static_cast<unsigned long long>(bytes), static_cast<unsigned>(desc.Dimension), GetLastError());
+        XSX_LOG_ERROR("d3d12_xs.dll", msg);
+    }
+    return va;
+}
+
 HRESULT WrapResource(XboxDevice* dev, ID3D12Resource* nat,
                      D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
                      REFIID riid,
@@ -11794,11 +11825,18 @@ HRESULT WrapResource(XboxDevice* dev, ID3D12Resource* nat,
             XSX_LOG_INFO("D3D12", msg);
         }
     }
-    if (xbox_va == 0ULL && ndesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-        static std::atomic<std::uint64_t> s_synth_tex_va{0x7F00000000ULL};
-        xbox_va = s_synth_tex_va.fetch_add(0x10000ULL, std::memory_order_relaxed);
+    void* reserved_va = nullptr;
+    if (xbox_va == 0ULL) {
+        reserved_va = ReserveGuestResourceVa(dev->native, ndesc);
+        if (!reserved_va) {
+            TraceGuestResourceRelease(nat);
+            nat->Release();
+            return E_OUTOFMEMORY;
+        }
+        xbox_va = reinterpret_cast<std::uintptr_t>(reserved_va);
     }
     auto* xr = new XboxResource();
+    xr->reserved_guest_va = reserved_va;
     xr->native = nat;
     XboxDevice::AddRef(dev);
     xr->owner = dev;
@@ -15388,7 +15426,9 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
     AsyncPsoPriority prio = AsyncPsoPriority::Graphics;
     const bool speculative = warmup == PsoWarmup::Sibling || warmup == PsoWarmup::CostlySibling ||
                              warmup == PsoWarmup::Requested;
-    if (warmup == PsoWarmup::Sibling || !IsPsoAllowedForExecution(xpso->classification)) {
+    // Siblings are guesses about later use; they run behind pipelines the title created or bound.
+    if (warmup == PsoWarmup::Sibling || warmup == PsoWarmup::CostlySibling ||
+        !IsPsoAllowedForExecution(xpso->classification)) {
         prio = AsyncPsoPriority::Prewarm;
     } else if (warmup == PsoWarmup::PreviouslyBound) {
         prio = AsyncPsoPriority::PreviouslyBound;
@@ -15445,7 +15485,11 @@ ID3D12PipelineState* EnsurePsoMaterializedForBind(XboxDevice* d, XboxPipelineSta
             " variant=" + std::to_string(xpso->warm_variant));
     }
     const auto start = xsx::QueryQpcNow();
-    auto* ready = EnsurePsoMaterialized(d, xpso);
+    ID3D12PipelineState* ready = nullptr;
+    {
+        AsyncPsoCompilerPool::BindWait hold(d->async_pso_pool);
+        ready = EnsurePsoMaterialized(d, xpso);
+    }
     const auto elapsed = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start);
     if (trace && elapsed >= 100'000'000) {
         XSX_LOG_INFO("D3D12", "First bind completed in " + std::to_string(elapsed / 1'000'000) +

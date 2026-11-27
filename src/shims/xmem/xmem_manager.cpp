@@ -71,32 +71,29 @@ void* UnifiedMemoryManager::Alloc(std::size_t size, std::uint64_t attributes) {
     void* ptr = nullptr;
     bool used_virtual = false;
 
-    if (align >= kPageSize64K || alloc_size >= kPageSize64K) {
+    const bool page_granular = align >= kPageSize64K || alloc_size >= kPageSize64K;
+    if (page_granular) {
         const std::size_t commit_size = AlignUp(alloc_size, kPageSize64K);
-        if (align > kPageSize64K) {
-            MEM_ADDRESS_REQUIREMENTS req{};
-            req.Alignment = align;
-            MEM_EXTENDED_PARAMETER ext{};
-            ext.Type = MemExtendedParameterAddressRequirements;
-            ext.Pointer = &req;
+        MEM_ADDRESS_REQUIREMENTS req = GuestAddressRequirements(align);
+        MEM_EXTENDED_PARAMETER ext{};
+        ext.Type = MemExtendedParameterAddressRequirements;
+        ext.Pointer = &req;
+        ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, commit_size,
+                            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE, &ext, 1);
+        if (!ptr) {
             ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, commit_size,
-                                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE, &ext, 1);
-            if (!ptr) {
-                ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, commit_size,
-                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &ext, 1);
-            }
-        } else {
-            ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, commit_size,
-                                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE, nullptr, 0);
-            if (!ptr) {
-                ptr = VirtualAlloc2(GetCurrentProcess(), nullptr, commit_size,
-                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, nullptr, 0);
-            }
+                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &ext, 1);
         }
-        used_virtual = (ptr != nullptr);
-    }
-
-    if (!ptr) {
+        if (!ptr) {
+            // The CRT heap can lie above the 40-bit limit; a page-granular block stays guest memory.
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg), "XMemAlloc below the 40-bit limit failed size=0x%zX align=0x%zX err=%lu",
+                          commit_size, align, GetLastError());
+            XSX_LOG_ERROR("xmem.dll", msg);
+            return nullptr;
+        }
+        used_virtual = true;
+    } else {
         ptr = _aligned_malloc(alloc_size, align);
         used_virtual = false;
     }
@@ -178,9 +175,8 @@ void* UnifiedMemoryManager::ReservePlaceholderApertureLocked(void* desired_addr,
                                                              std::size_t aligned_size,
                                                              std::size_t alignment) {
     void* base = nullptr;
-    if (!desired_addr && alignment > kPageSize64K) {
-        MEM_ADDRESS_REQUIREMENTS req{};
-        req.Alignment = alignment;
+    if (!desired_addr) {
+        MEM_ADDRESS_REQUIREMENTS req = GuestAddressRequirements(alignment);
         MEM_EXTENDED_PARAMETER ext{};
         ext.Type = MemExtendedParameterAddressRequirements;
         ext.Pointer = &req;
@@ -288,9 +284,9 @@ void* UnifiedMemoryManager::VirtualAllocExXbox(void* address,
 
     void* ptr = nullptr;
     const DWORD watch_flag = is_reserve ? MEM_WRITE_WATCH : 0u;
-    if (!address && is_reserve && align > kPageSize64K) {
-        MEM_ADDRESS_REQUIREMENTS req{};
-        req.Alignment = align;
+    if (!address) {
+        // A new region is guest memory and stays below the 40-bit GPU address limit.
+        MEM_ADDRESS_REQUIREMENTS req = GuestAddressRequirements(is_reserve ? align : kPageSize64K);
         MEM_EXTENDED_PARAMETER ext{};
         ext.Type = MemExtendedParameterAddressRequirements;
         ext.Pointer = &req;
