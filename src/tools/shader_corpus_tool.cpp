@@ -1,13 +1,22 @@
+#include "shader/dxbc_container.h"
+#include "shader/hlsl_emitter.h"
 #include "shader/llvm_isa_diff.h"
 #include "shader/native_compute_optimizer.h"
+#include "shader/rdna2_decoder.h"
 #include "shader/shader_corpus.h"
 #include "shader/shader_recompiler.h"
+#include "shader/ssa_ir.h"
+#include "shader/wave64_classifier.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -55,6 +64,201 @@ int PreparePixel(const std::filesystem::path& input_path, const std::filesystem:
         xsx::shader::Sha256ToHex(saved->digest).c_str());
     return 0;
 }
+struct AbiAudit {
+    std::uint64_t blobs = 0, parse_failures = 0;
+    std::uint64_t fspx = 0, fspx_root_map = 0;
+    std::uint64_t compute = 0, class_a = 0, class_b = 0, class_c = 0;
+    std::uint64_t reason_readfirstlane_or_lane = 0, reason_barrier_half_divergence = 0, lds_raw_barriers = 0;
+    std::uint64_t table_bindings = 0, table_bindings_without_psv = 0;
+    std::uint64_t table_sgpr_reads = 0, table_base_missing = 0;
+    std::uint64_t emitter_structural_failures = 0, dropped_instructions = 0;
+    // FSSM compute: exact LDS bytes (StageHeader +0x5C) against COMPUTE_PGM_RSRC2.LDS_SIZE blocks.
+    std::uint64_t lds_rsrc_pairs[2] = {}, lds_match_256[2] = {}, lds_match_512[2] = {};
+    std::uint64_t fspx_lds_w32 = 0, fspx_lds_w64 = 0;
+    // Lane-mask uses a per-lane representation cannot reproduce, per group:
+    // 0 compute split wave64 (not class C), 1 compute wave32/single half, 2 graphics wave64, 3 graphics wave32.
+    std::uint64_t mask_group_total[4] = {}, mask_group_any[4] = {}, mask_reason[4][5] = {};
+    std::vector<std::string> samples;
+
+    void Merge(const AbiAudit& o) {
+        blobs += o.blobs; parse_failures += o.parse_failures; fspx += o.fspx; fspx_root_map += o.fspx_root_map;
+        compute += o.compute; class_a += o.class_a; class_b += o.class_b; class_c += o.class_c;
+        reason_readfirstlane_or_lane += o.reason_readfirstlane_or_lane;
+        reason_barrier_half_divergence += o.reason_barrier_half_divergence; lds_raw_barriers += o.lds_raw_barriers;
+        table_bindings += o.table_bindings; table_bindings_without_psv += o.table_bindings_without_psv;
+        table_sgpr_reads += o.table_sgpr_reads; table_base_missing += o.table_base_missing;
+        emitter_structural_failures += o.emitter_structural_failures; dropped_instructions += o.dropped_instructions;
+        for (int w = 0; w < 2; ++w) {
+            lds_rsrc_pairs[w] += o.lds_rsrc_pairs[w];
+            lds_match_256[w] += o.lds_match_256[w];
+            lds_match_512[w] += o.lds_match_512[w];
+        }
+        fspx_lds_w32 += o.fspx_lds_w32; fspx_lds_w64 += o.fspx_lds_w64;
+        for (int g = 0; g < 4; ++g) {
+            mask_group_total[g] += o.mask_group_total[g];
+            mask_group_any[g] += o.mask_group_any[g];
+            for (int r = 0; r < 5; ++r) mask_reason[g][r] += o.mask_reason[g][r];
+        }
+        for (const auto& s : o.samples) if (samples.size() < 24u) samples.push_back(s);
+    }
+};
+
+void AuditBlob(const std::vector<std::uint8_t>& bytes, xsx::shader::ShaderStage hint, const std::string& label, AbiAudit& a) {
+    using namespace xsx::shader;
+    ++a.blobs;
+    ParsedShaderContainer parsed{};
+    if (!ParseShaderContainer(bytes.data(), bytes.size(), hint, parsed)) {
+        ++a.parse_failures;
+        return;
+    }
+    const auto& abi = parsed.root_abi;
+    if (parsed.kind == ContainerKind::ScarlettXdatFssm && abi.compute_pgm_rsrc2 != 0u && abi.lds_byte_size != 0u) {
+        const int w = (parsed.is_wave32 || abi.is_wave32) ? 1 : 0;
+        const std::uint32_t blocks = (abi.compute_pgm_rsrc2 >> 15) & 0x1FFu;
+        ++a.lds_rsrc_pairs[w];
+        if (blocks == (abi.lds_byte_size + 255u) / 256u) ++a.lds_match_256[w];
+        if (blocks == (abi.lds_byte_size + 511u) / 512u) ++a.lds_match_512[w];
+    }
+    if (parsed.kind == ContainerKind::ScarlettAcccFspx && ((abi.compute_pgm_rsrc2 >> 15) & 0x1FFu) != 0u) {
+        if (parsed.is_wave32 || abi.is_wave32) ++a.fspx_lds_w32; else ++a.fspx_lds_w64;
+    }
+    if (parsed.kind == ContainerKind::ScarlettAcccFspx) {
+        ++a.fspx;
+        if (abi.has_meta_section) ++a.fspx_root_map;
+    }
+    for (const auto& tb : abi.table_bindings) {
+        ++a.table_bindings;
+        if (tb.psv_res_kind == 0u) ++a.table_bindings_without_psv;
+    }
+    const ShaderStage stage = parsed.stage != ShaderStage::Unknown ? parsed.stage : (hint != ShaderStage::Unknown ? hint : ShaderStage::Compute);
+    const auto insts = DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32);
+    const auto ssa = BuildSsaProgram(stage, insts);
+    {
+        const bool wave32 = parsed.is_wave32 || abi.is_wave32;
+        int group = -1;
+        if (stage == ShaderStage::Compute) {
+            const auto w = ClassifyWave64Dependency(parsed, ssa);
+            const std::uint32_t threads = w.orig_threads[0] * w.orig_threads[1] * w.orig_threads[2];
+            if (w.dep_class != Wave64DependencyClass::RequiresDualWarpBridge) group = (!wave32 && threads > 32u) ? 0 : 1;
+        } else {
+            group = wave32 ? 3 : 2;
+        }
+        if (group >= 0) {
+            const auto mu = AnalyzeLaneMaskUses(ssa);
+            ++a.mask_group_total[group];
+            if (mu.Any()) ++a.mask_group_any[group];
+            const std::uint32_t reasons[5] = {mu.scalar_mask_arithmetic, mu.vector_mask_data_reads, mu.vcc_branches,
+                                              mu.mask_scc_branches, mu.exec_branches_over_scalar};
+            for (int r = 0; r < 5; ++r) if (reasons[r]) ++a.mask_reason[group][r];
+        }
+    }
+    if (stage == ShaderStage::Compute) {
+        ++a.compute;
+        const auto w64 = ClassifyWave64Dependency(parsed, ssa);
+        if (w64.dep_class == Wave64DependencyClass::RequiresDualWarpBridge) ++a.class_c;
+        else if (w64.dep_class == Wave64DependencyClass::SubWarp32Native) ++a.class_b;
+        else ++a.class_a;
+        if (w64.reason_flags & kW64ReasonReadLaneUpperOrDyn) ++a.reason_readfirstlane_or_lane;
+        if (w64.reason_flags & kW64ReasonBarrierHalfDivergence) ++a.reason_barrier_half_divergence;
+        if (w64.inject_lds_raw_barriers) ++a.lds_raw_barriers;
+    }
+    const auto hlsl = EmitHlslFromSsa(parsed, ssa, 6u);
+    a.dropped_instructions += hlsl.dropped_instructions;
+    if (hlsl.dropped_mnemonics.contains("<control-flow>") ||
+        hlsl.first_drop_reason.find("uniform control-flow analysis") != std::string::npos) {
+        ++a.emitter_structural_failures;
+        if (a.samples.size() < 24u) a.samples.push_back(label + ": " + hlsl.first_drop_reason);
+    }
+    // A descriptor read through a root-table SGPR must start at the bound table base.
+    if (abi.has_fssm_abi && !abi.has_spilled_user_data) {
+        for (const auto& ins : insts) {
+            if (ins.encoding != InstEncoding::Smem || !ins.mnemonic.starts_with("s_load_dword")) continue;
+            const auto* table = abi.FindRootTableBySgpr(ins.mem_srsrc);
+            if (!table || table->is_sampler_table) continue;
+            ++a.table_sgpr_reads;
+            const std::string seed = "s" + std::to_string(table->table_ptr_sgpr) + " = _xsx_tbl_" +
+                                     std::to_string(table->root_param_index) + ";";
+            if (hlsl.source.find(seed) == std::string::npos) {
+                ++a.table_base_missing;
+                if (a.samples.size() < 24u) a.samples.push_back(label + ": table SGPR s" + std::to_string(ins.mem_srsrc) +
+                                                                " read without base " + seed);
+            }
+            break;
+        }
+    }
+}
+
+int RunAbiAudit(const std::vector<std::filesystem::path>& dirs, const std::vector<std::filesystem::path>& pes) {
+    std::vector<std::filesystem::path> files;
+    for (const auto& dir : dirs) {
+        std::error_code ec;
+        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+            if (ent.is_regular_file(ec) && ent.path().extension() == ".dxbc") files.push_back(ent.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    std::atomic<std::size_t> next{0};
+    const unsigned n_workers = (std::max)(1u, (std::min)(16u, std::thread::hardware_concurrency()));
+    std::vector<AbiAudit> partial(n_workers);
+    std::vector<std::thread> workers;
+    for (unsigned w = 0; w < n_workers; ++w) {
+        workers.emplace_back([&, w] {
+            for (std::size_t i = next.fetch_add(1); i < files.size(); i = next.fetch_add(1)) {
+                std::ifstream in(files[i], std::ios::binary);
+                const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                const std::string stem = files[i].stem().string();
+                auto hint = xsx::shader::ShaderStage::Unknown;
+                if (stem.ends_with("_cs")) hint = xsx::shader::ShaderStage::Compute;
+                else if (stem.ends_with("_ps")) hint = xsx::shader::ShaderStage::Pixel;
+                else if (stem.ends_with("_vs")) hint = xsx::shader::ShaderStage::Vertex;
+                else if (stem.ends_with("_ms")) hint = xsx::shader::ShaderStage::Mesh;
+                AuditBlob(bytes, hint, files[i].filename().string(), partial[w]);
+            }
+        });
+    }
+    for (auto& t : workers) t.join();
+    AbiAudit total;
+    for (const auto& p : partial) total.Merge(p);
+    if (!pes.empty()) {
+        std::fprintf(stderr, "[WARN] --abi-audit covers corpus directories only; --scan-pe is ignored here\n");
+    }
+    std::printf("=== ABI audit ===\n"
+                "blobs=%llu parse_failures=%llu\n"
+                "loose FSPX=%llu with complete section 7 root map=%llu\n"
+                "compute=%llu class A=%llu B=%llu C=%llu | C because of lane reads=%llu, barrier with half-divergent branch=%llu | injected LDS barriers=%llu\n"
+                "table bindings=%llu without PSV match=%llu\n"
+                "shaders reading descriptors through a root-table SGPR=%llu without table base=%llu\n"
+                "emitter structural failures=%llu dropped instructions=%llu\n",
+                static_cast<unsigned long long>(total.blobs), static_cast<unsigned long long>(total.parse_failures),
+                static_cast<unsigned long long>(total.fspx), static_cast<unsigned long long>(total.fspx_root_map),
+                static_cast<unsigned long long>(total.compute), static_cast<unsigned long long>(total.class_a),
+                static_cast<unsigned long long>(total.class_b), static_cast<unsigned long long>(total.class_c),
+                static_cast<unsigned long long>(total.reason_readfirstlane_or_lane),
+                static_cast<unsigned long long>(total.reason_barrier_half_divergence),
+                static_cast<unsigned long long>(total.lds_raw_barriers),
+                static_cast<unsigned long long>(total.table_bindings), static_cast<unsigned long long>(total.table_bindings_without_psv),
+                static_cast<unsigned long long>(total.table_sgpr_reads), static_cast<unsigned long long>(total.table_base_missing),
+                static_cast<unsigned long long>(total.emitter_structural_failures),
+                static_cast<unsigned long long>(total.dropped_instructions));
+    for (int w = 0; w < 2; ++w) {
+        std::printf("FSSM compute %s: LDS bytes with RSRC2 pairs=%llu, LDS_SIZE matches 256-byte blocks=%llu, 512-byte blocks=%llu\n",
+                    w ? "wave32" : "wave64", static_cast<unsigned long long>(total.lds_rsrc_pairs[w]),
+                    static_cast<unsigned long long>(total.lds_match_256[w]), static_cast<unsigned long long>(total.lds_match_512[w]));
+    }
+    static const char* kGroups[4] = {"compute split wave64 (A/B)", "compute wave32 or one half", "graphics wave64", "graphics wave32"};
+    for (int g = 0; g < 4; ++g) {
+        std::printf("lane masks %-28s shaders=%llu affected=%llu | scalar mask math=%llu vector mask data=%llu vcc branch=%llu mask SCC branch=%llu exec branch over scalar=%llu\n",
+                    kGroups[g], static_cast<unsigned long long>(total.mask_group_total[g]),
+                    static_cast<unsigned long long>(total.mask_group_any[g]),
+                    static_cast<unsigned long long>(total.mask_reason[g][0]), static_cast<unsigned long long>(total.mask_reason[g][1]),
+                    static_cast<unsigned long long>(total.mask_reason[g][2]), static_cast<unsigned long long>(total.mask_reason[g][3]),
+                    static_cast<unsigned long long>(total.mask_reason[g][4]));
+    }
+    std::printf("loose FSPX with LDS: wave32=%llu wave64=%llu\n", static_cast<unsigned long long>(total.fspx_lds_w32),
+                static_cast<unsigned long long>(total.fspx_lds_w64));
+    for (const auto& s : total.samples) std::printf("  %s\n", s.c_str());
+    return (total.parse_failures || total.table_base_missing || total.emitter_structural_failures) ? 5 : 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -69,6 +273,7 @@ int main(int argc, char** argv) {
     bool emit_only = false;
     bool recompile_explicit = false;
     bool strict_mode = false;
+    bool abi_audit = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -99,10 +304,12 @@ int main(int argc, char** argv) {
             recompile_explicit = true;
         } else if (arg == "--strict") {
             strict_mode = true;
+        } else if (arg == "--abi-audit") {
+            abi_audit = true;
         } else if (arg == "--help" || arg == "-h") {
             std::printf("Usage: xsx_shader_corpus_tool [--corpus-dir <dir>] [--scan-pe <pe>] "
                         "[--cache-dir <dir>] [--no-recompile] [--strict] [--llvm-diff <llvm-mc.exe>] "
-                        "[--dump-hlsl <path>] [--out <file>]\n"
+                        "[--dump-hlsl <path>] [--out <file>] [--abi-audit]\n"
                         "       xsx_shader_corpus_tool --prepare-native-pixel <signed.dxil> --cache-dir <dir> [--out <export.dxil>]\n");
             return 0;
         }
@@ -164,6 +371,7 @@ int main(int argc, char** argv) {
     if (corpus_dirs.empty() && pe_files.empty()) {
         corpus_dirs.emplace_back("sandbox/shader_corpus");
     }
+    if (abi_audit) return RunAbiAudit(corpus_dirs, pe_files);
 
     xsx::shader::ShaderRecompiler recompiler;
     if (enable_recompile) {
@@ -175,6 +383,7 @@ int main(int argc, char** argv) {
     xsx::shader::ShaderRecompiler* rec_ptr = enable_recompile ? &recompiler : nullptr;
 
     xsx::shader::ShaderCorpusReport report{};
+    const auto scan_start = std::chrono::steady_clock::now();
     for (const auto& dir : corpus_dirs) {
         const std::size_t n = xsx::shader::ScanCorpusDirectory(dir, rec_ptr, report, emit_only);
         std::printf("[INFO] Scanned corpus dir '%s' -> %zu blobs\n", dir.string().c_str(), n);
@@ -185,6 +394,17 @@ int main(int argc, char** argv) {
     }
 
     std::string formatted = xsx::shader::FormatCorpusReport(report);
+    if (enable_recompile) {
+        const auto t = recompiler.GetTelemetry();
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - scan_start).count();
+        char line[320]{};
+        std::snprintf(line, sizeof(line),
+                      "\n-- Shader Cache --\n  Requests: %llu | stage-1 hits: %llu | HLSL cache hits: %llu | DXC compiles: %llu | failures: %llu | %.1f s\n",
+                      static_cast<unsigned long long>(t.total_requests), static_cast<unsigned long long>(t.cache_hits),
+                      static_cast<unsigned long long>(t.hlsl_cache_hits), static_cast<unsigned long long>(t.dxc_compiles),
+                      static_cast<unsigned long long>(t.failures), seconds);
+        formatted += line;
+    }
 
     bool llvm_ok = true;
     if (!llvm_mc_path.empty()) {

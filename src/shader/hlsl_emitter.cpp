@@ -488,7 +488,98 @@ struct DropTracker {
             first_reason = buf;
         }
     }
+
+    // The program as a whole cannot be emitted faithfully (no single instruction is at fault).
+    void Fail(const char* category, const char* why) {
+        ++count;
+        ++mnemonics[category];
+        if (first_reason.empty()) first_reason = why;
+    }
 };
+
+constexpr const char* kRuntimeHelperSentinel = "// @@xsx-runtime-helpers@@\n";
+
+bool IsHlslIdentChar(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+bool ReferencesIdentifier(std::string_view text, std::string_view name) noexcept {
+    if (name.empty()) return false;
+    for (std::size_t pos = text.find(name); pos != std::string_view::npos; pos = text.find(name, pos + 1u)) {
+        const bool left = pos == 0u || !IsHlslIdentChar(text[pos - 1u]);
+        const std::size_t end = pos + name.size();
+        const bool right = end >= text.size() || !IsHlslIdentChar(text[end]);
+        if (left && right) return true;
+    }
+    return false;
+}
+
+// Name declared by a top-level helper definition: a function, a struct or a groupshared array.
+std::string HelperDefinitionName(std::string_view first_line) {
+    if (first_line.starts_with("struct ")) {
+        std::size_t e = 7u;
+        while (e < first_line.size() && IsHlslIdentChar(first_line[e])) ++e;
+        return std::string(first_line.substr(7u, e - 7u));
+    }
+    const std::size_t paren = first_line.find('(');
+    const std::size_t bracket = first_line.find('[');
+    const std::size_t stop = (std::min)(paren, bracket);
+    if (stop == std::string_view::npos || stop == 0u) return {};
+    std::size_t s = stop;
+    while (s > 0u && IsHlslIdentChar(first_line[s - 1u])) --s;
+    return std::string(first_line.substr(s, stop - s));
+}
+
+// Keeps the runtime helpers that the program references directly or through other kept
+// helpers, in their original order. The HLSL text of a shader therefore changes only when
+// a helper it uses changes.
+std::string KeepReferencedHelpers(const std::string& helpers, std::string_view program) {
+    struct Item {
+        std::string text;
+        std::string name;
+        bool keep = false;
+    };
+    std::vector<Item> items;
+    std::size_t pos = 0u;
+    while (pos < helpers.size()) {
+        std::size_t eol = helpers.find('\n', pos);
+        if (eol == std::string::npos) eol = helpers.size() - 1u;
+        const std::string_view line(helpers.data() + pos, eol - pos + 1u);
+        if (items.empty() || (!line.empty() && (IsHlslIdentChar(line[0]) && !(line[0] >= '0' && line[0] <= '9')))) {
+            items.push_back({});
+            items.back().name = HelperDefinitionName(line);
+        }
+        items.back().text.append(line);
+        pos = eol + 1u;
+    }
+    for (auto& item : items) item.keep = item.name.empty() || ReferencesIdentifier(program, item.name);
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (std::size_t i = 0u; i < items.size(); ++i) {
+            if (items[i].keep) continue;
+            for (std::size_t k = 0u; k < items.size(); ++k) {
+                if (k != i && items[k].keep && ReferencesIdentifier(items[k].text, items[i].name)) {
+                    items[i].keep = true;
+                    grew = true;
+                    break;
+                }
+            }
+        }
+    }
+    std::string kept;
+    kept.reserve(helpers.size());
+    for (const auto& item : items) {
+        if (item.keep) kept += item.text;
+    }
+    return kept;
+}
+
+// Emitted HLSL that synchronizes the thread group (directly or through a wave64 bridge helper).
+bool HlslTextHasGroupSync(const std::string& text) noexcept {
+    return text.find("GroupMemoryBarrierWithGroupSync") != std::string::npos ||
+           text.find("W64_Ballot(") != std::string::npos || text.find("W64_ReadLaneUniform(") != std::string::npos ||
+           text.find("W64_GroupVote(") != std::string::npos || text.find("W64_Bpermute(") != std::string::npos;
+}
 
 struct EmitCtx {
     ShaderStage stage = ShaderStage::Compute;
@@ -501,6 +592,7 @@ struct EmitCtx {
     bool is_multi_vw64_sync = false;
     bool exec_is_const_all = false;
     bool inject_lds_raw_barriers = false;
+    bool split_wave_single_half = false; // wave64 program whose group fits into one wave32 half
     bool has_any_barrier = false;
     bool uses_lds = false;
     bool has_code_pool = false;
@@ -961,6 +1053,7 @@ const char* UnsignedAtomicIntrinsic(std::string_view op) noexcept {
 
 const char* UnsignedImageAtomic(std::string_view mnemonic) noexcept {
     constexpr std::string_view prefix = "image_atomic_";
+    if (mnemonic == "image_atomic_cmpswap") return "InterlockedCompareExchange";
     return mnemonic.starts_with(prefix) ? UnsignedAtomicIntrinsic(mnemonic.substr(prefix.size())) : nullptr;
 }
 
@@ -1332,6 +1425,19 @@ bool EmitMimgAccess(std::ostringstream& os,
         } else {
             os << tex_expr << "[uint2(" << coord_int(0) << ", " << coord_int(1) << ")] = " << v4 << ";";
         }
+        os << " }\n";
+        return true;
+    }
+
+    if (ins.mnemonic == "image_atomic_cmpswap") {
+        // 32-bit form (DMASK = 3): MEM = (MEM == DATA[1]) ? DATA[0] : MEM, returns the old value.
+        if (!AtomicImageType(res_kind) || ins.mimg_raw_dmask != 3u || ins.mimg_d16 || vd + 1u >= ctx.max_v) return false;
+        std::string coord = coord_int(0);
+        if (res_kind == 2u || res_kind == 6u) coord = "uint2(" + coord + ", " + coord_int(1) + ")";
+        if (res_kind == 4u || res_kind == 7u) coord = "uint3(" + coord + ", " + coord_int(1) + ", " + coord_int(2) + ")";
+        os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _orig; InterlockedCompareExchange(" << tex_expr << "[" << coord
+           << "], " << VgprName(vd + 1u, ctx.max_v) << ", " << VgprName(vd, ctx.max_v) << ", _orig);";
+        if (ins.mem_glc) os << " " << VgprName(vd, ctx.max_v) << " = _orig;";
         os << " }\n";
         return true;
     }
@@ -1734,7 +1840,22 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             } else if (m == "s_not_b64") {
                 const std::string lo = "~(" + EmitPairElemU32(ctx, ins, ins.src0, 0, dt) + ")";
                 const std::string hi = "~(" + EmitPairElemU32(ctx, ins, ins.src0, 1, dt) + ")";
-                os << EmitPairAssignU32(ctx, ins, ins.dst, lo, hi, dt) << "\n";
+                os << "{ uint _nlo = " << lo << "; uint _nhi = " << hi << "; "
+                   << EmitPairAssignU32(ctx, ins, ins.dst, "_nlo", "_nhi", dt)
+                   << " scc = ((_nlo | _nhi) != 0u) ? 1u : 0u; }\n";
+                handled = true;
+            } else if (m == "s_brev_b64") {
+                const std::string lo = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
+                const std::string hi = EmitPairElemU32(ctx, ins, ins.src0, 1, dt);
+                os << "{ uint _rlo = reversebits(" << hi << "); uint _rhi = reversebits(" << lo << "); "
+                   << EmitPairAssignU32(ctx, ins, ins.dst, "_rlo", "_rhi", dt) << " }\n";
+                handled = true;
+            } else if (m == "s_sext_i32_i16") {
+                os << EmitScalarAssignU32(ctx, ins, ins.dst, "asuint(asint((" + s0u + ") << 16) >> 16)", dt) << "\n";
+                handled = true;
+            } else if (m == "s_bitreplicate_b64_b32") {
+                os << "{ uint _brs = (" << s0u << "); uint _brlo = Rdna2_BitReplicate16(_brs); uint _brhi = Rdna2_BitReplicate16(_brs >> 16); "
+                   << EmitPairAssignU32(ctx, ins, ins.dst, "_brlo", "_brhi", dt) << " }\n";
                 handled = true;
             } else if (m == "s_brev_b32") {
                 os << EmitScalarAssignU32(ctx, ins, ins.dst, "reversebits(" + s0u + ")", dt) << "\n";
@@ -1820,7 +1941,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 if (b32) {
                     os << "{ uint _oe = exec_lo; uint _ne = " << combine_op(s0u, "_oe") << "; "
                        << EmitScalarAssignU32(ctx, ins, ins.dst, is_wr ? "_ne" : "_oe", dt)
-                       << " exec_lo = _ne; scc = (" << (is_wr ? "_ne" : "_oe") << " != 0u) ? 1u : 0u; }\n";
+                       << " exec_lo = _ne; scc = (_ne != 0u) ? 1u : 0u; }\n";
                 } else {
                     const std::string m_lo = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
                     const std::string m_hi = EmitPairElemU32(ctx, ins, ins.src0, 1, dt);
@@ -1828,9 +1949,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                        << "uint _nelo = " << combine_op(m_lo, "_oelo") << "; "
                        << "uint _nehi = " << combine_op(m_hi, "_oehi") << "; "
                        << EmitPairAssignU32(ctx, ins, ins.dst, is_wr ? "_nelo" : "_oelo", is_wr ? "_nehi" : "_oehi", dt)
-                       << " exec_lo = _nelo; exec_hi = _nehi; "
-                       << "scc = (((" << (is_wr ? "_nelo" : "_oelo") << ") | (" << (is_wr ? "_nehi" : "_oehi")
-                       << ")) != 0u) ? 1u : 0u; }\n";
+                       << " exec_lo = _nelo; exec_hi = _nehi; scc = ((_nelo | _nehi) != 0u) ? 1u : 0u; }\n";
                 }
                 handled = true;
             }
@@ -1941,6 +2060,15 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             } else if (m == "s_bfm_b32") {
                 os << "{ uint _w = (" << s0u << ") & 31u; uint _r = ((_w == 0u) ? 0u : ((1u << _w) - 1u)) << ((" << s1u << ") & 31u); "
                    << EmitScalarAssignU32(ctx, ins, ins.dst, "_r", dt) << " }\n";
+                handled = true;
+            } else if (m == "s_absdiff_i32") {
+                os << "{ uint _ad = (" << s0u << ") - (" << s1u << "); if (asint(_ad) < 0) _ad = 0u - _ad; "
+                   << EmitScalarAssignU32(ctx, ins, ins.dst, "_ad", dt) << " scc = (_ad != 0u) ? 1u : 0u; }\n";
+                handled = true;
+            } else if (m == "s_pack_ll_b32_b16" || m == "s_pack_lh_b32_b16" || m == "s_pack_hh_b32_b16") {
+                const std::string lo = (m == "s_pack_hh_b32_b16") ? "((" + s0u + ") >> 16)" : "((" + s0u + ") & 0xFFFFu)";
+                const std::string hi = (m == "s_pack_ll_b32_b16") ? "(((" + s1u + ") & 0xFFFFu) << 16)" : "((" + s1u + ") & 0xFFFF0000u)";
+                os << EmitScalarAssignU32(ctx, ins, ins.dst, "(" + hi + " | " + lo + ")", dt) << "\n";
                 handled = true;
             } else if (m == "s_mul_i32") {
                 os << EmitScalarAssignU32(ctx, ins, ins.dst, "asuint(asint(" + s0u + ") * asint(" + s1u + "))", dt) << "\n";
@@ -2235,6 +2363,14 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 // No-op
             } else if (m == "v_mov_b32") {
                 os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, s0u, dt, dpp_extra_cond) << "\n";
+            } else if (m == "v_cvt_u16_f16") {
+                // Truncating, saturating conversion; the 16 MSBs of the destination are preserved.
+                const std::string dv = VgprName(static_cast<std::uint32_t>(ins.dst.reg_index), ctx.max_v);
+                std::string hf = "f16tof32((" + s0u + ") & 0xFFFFu)";
+                if (ins.src0.abs) hf = "abs(" + hf + ")";
+                if (ins.src0.neg) hf = "(-(" + hf + "))";
+                os << "{ float _cf = " << hf << "; uint _cu = (isnan(_cf) || _cf <= 0.0f) ? 0u : ((_cf >= 65535.0f) ? 65535u : uint(_cf)); "
+                   << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(" + dv + " & 0xFFFF0000u) | _cu", dt) << " }\n";
             } else if (m == "v_swap_b32") {
                 const std::string da = VgprName(static_cast<std::uint32_t>(ins.dst.reg_index), ctx.max_v);
                 const std::string db = VgprName(static_cast<std::uint32_t>(ins.src0.reg_index), ctx.max_v);
@@ -2567,6 +2703,25 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     const auto merged = (ins.vop3_opsel & 8u) ? "(" + previous + " & 0xffffu) | (" + half + " << 16)"
                                                                : "(" + previous + " & 0xffff0000u) | " + half;
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, merged, dt) << "\n";
+                } else if (m == "v_mad_u32_u16") {
+                    const std::string a16 = (ins.vop3_opsel & 1u) ? "((" + s0u + ") >> 16)" : "((" + s0u + ") & 0xFFFFu)";
+                    const std::string b16 = (ins.vop3_opsel & 2u) ? "((" + s1u + ") >> 16)" : "((" + s1u + ") & 0xFFFFu)";
+                    const std::string sum = "(uint64_t(" + a16 + " * " + b16 + ") + uint64_t(" + s2u + "))";
+                    const std::string res = ins.clamp ? "uint(min(" + sum + ", uint64_t(0xFFFFFFFFu)))" : "uint(" + sum + ")";
+                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, res, dt) << "\n";
+                } else if (m == "v_xor3_b32") {
+                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(" + s0u + ") ^ (" + s1u + ") ^ (" + s2u + ")", dt) << "\n";
+                } else if (m == "v_ldexp_f32") {
+                    os << EmitPredicatedValuAssignF32(ctx, ins, "asfloat(Rdna2_LdexpF32(asuint(" + s0f + "), asint(" + s1u + ")))", dt) << "\n";
+                } else if (m == "v_permlane16_b32") {
+                    // Gather within each row of 16 lanes; an inactive source lane reads 0 unless FI (OP_SEL[0]).
+                    const bool fetch_inactive = (ins.vop3_opsel & 1u) != 0u;
+                    os << "{ uint _pl = WaveGetLaneIndex(); uint _pi = _pl & 15u; "
+                       << "uint _ps = (_pi < 8u) ? (((" << s1u << ") >> (_pi * 4u)) & 15u) : (((" << s2u << ") >> ((_pi - 8u) * 4u)) & 15u); "
+                       << "uint _psrc = (_pl & ~15u) | _ps; uint _pv = WaveReadLaneAt(" << s0u << ", _psrc); "
+                       << "bool _pa = WaveReadLaneAt((" << EmitLaneActiveExpr(ctx) << ") ? 1u : 0u, _psrc) != 0u; "
+                       << "uint _pr = " << (fetch_inactive ? "_pv" : "(_pa ? _pv : 0u)") << "; "
+                       << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "_pr", dt) << " }\n";
                 } else if (m == "v_add3_u32") {
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(" + s0u + ") + (" + s1u + ") + (" + s2u + ")", dt) << "\n";
                 } else if (m == "v_or3_b32") {
@@ -2671,9 +2826,17 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(" + lo + ") | ((" + hi + ") << 16)", dt) << "\n";
                 } else if (m == "v_perm_b32") {
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "Rdna2_PermB32(" + s0u + ", " + s1u + ", " + s2u + ")", dt) << "\n";
-                } else if (m == "v_add_co_u32") {
-                    os << "{ uint64_t _sum = uint64_t(" << s0u << ") + uint64_t(" << s1u << "); bool _co = ((_sum >> 32) != 0u); "
-                       << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "uint(_sum)", dt) << " ";
+                } else if (m == "v_add_co_u32" || m == "v_sub_co_u32" || m == "v_subrev_co_u32") {
+                    if (m == "v_add_co_u32") {
+                        os << "{ uint64_t _sum = uint64_t(" << s0u << ") + uint64_t(" << s1u << "); bool _co = ((_sum >> 32) != 0u); "
+                           << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "uint(_sum)", dt) << " ";
+                    } else {
+                        // VCC carries the unsigned borrow: S1 > S0 (SUB) or S0 > S1 (SUBREV).
+                        const std::string lhs = (m == "v_sub_co_u32") ? s0u : s1u;
+                        const std::string rhs = (m == "v_sub_co_u32") ? s1u : s0u;
+                        os << "{ uint _sa = (" << lhs << "); uint _sb = (" << rhs << "); bool _co = (_sb > _sa); "
+                           << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "_sa - _sb", dt) << " ";
+                    }
                     if (ctx.is_multi_vw64_sync) {
                         os << "uint _clo = 0u, _chi = 0u; W64_Ballot(_w64, _w64_act && _co, exec_lo, exec_hi, _clo, _chi); "
                            << "if (_w64_act) { " << EmitPairAssignU32(ctx, ins, ins.sdst, "_clo", "_chi", dt) << " } }\n";
@@ -2686,6 +2849,22 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     } else {
                         os << EmitScalarAssignU32(ctx, ins, ins.sdst, "(" + EmitLaneActiveExpr(ctx) + " && _co) ? 0xFFFFFFFFu : 0u", dt) << " }\n";
                     }
+                } else if (m == "v_ashrrev_i64") {
+                    std::string v_lo, v_hi;
+                    if (ins.src1.kind == OperandKind::Vgpr && ins.src1.reg_index >= 0) {
+                        v_lo = VgprName(static_cast<std::uint32_t>(ins.src1.reg_index), ctx.max_v);
+                        v_hi = VgprName(static_cast<std::uint32_t>(ins.src1.reg_index + 1), ctx.max_v);
+                    } else {
+                        v_lo = EmitPairElemU32(ctx, ins, ins.src1, 0, dt);
+                        v_hi = EmitPairElemU32(ctx, ins, ins.src1, 1, dt);
+                    }
+                    const auto di = static_cast<std::uint32_t>(ins.dst.reg_index);
+                    const std::string dlo = VgprName(di, ctx.max_v);
+                    const std::string dhi = VgprName(di + 1u, ctx.max_v);
+                    os << "{ bool _a64a = (" << EmitLaneActiveExpr(ctx) << "); int64_t _a64 = int64_t((uint64_t(" << v_hi
+                       << ") << 32) | uint64_t(" << v_lo << ")) >> ((" << s0u << ") & 63u); "
+                       << dlo << " = _a64a ? uint(uint64_t(_a64)) : " << dlo << "; "
+                       << dhi << " = _a64a ? uint(uint64_t(_a64) >> 32) : " << dhi << "; }\n";
                 } else if (m == "v_lshlrev_b64" || m == "v_lshrrev_b64") {
                     const char* sop = (m == "v_lshlrev_b64") ? " << " : " >> ";
                     std::string v_lo, v_hi;
@@ -2949,7 +3128,17 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             const std::string va = VgprName(ins.mem_vaddr, ctx.max_v);
             const std::string d0 = VgprName(ins.ds_data0, ctx.max_v);
             const std::string d1 = VgprName(ins.ds_data1, ctx.max_v);
-            const std::string base_idx = "(((" + va + " + " + std::to_string(ins.mem_offset) + "u) >> 2) % " + std::to_string(ctx.lds_dwords) + "u)";
+            const std::string act = EmitLaneActiveExpr(ctx);
+            // Guest LDS addresses map 1:1 onto g_lds. Out-of-range accesses follow the RDNA 2 ISA:
+            // writes are discarded and reads return zero.
+            const std::string lds_n = std::to_string(ctx.lds_dwords) + "u";
+            const std::string base_idx = "((" + va + " + " + std::to_string(ins.mem_offset) + "u) >> 2)";
+            const auto read_at = [&](const std::string& idx) {
+                return "((" + idx + ") < " + lds_n + " ? g_lds[" + idx + "] : 0u)";
+            };
+            const auto write_at = [&](const std::string& idx, const std::string& value) {
+                return "if ((" + idx + ") < " + lds_n + ") g_lds[" + idx + "] = " + value + ";";
+            };
 
             const bool is_read = m.find("read") != std::string::npos;
             if (is_read && ctx.inject_lds_raw_barriers && lds_dirty_since_sync) {
@@ -2958,17 +3147,18 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             }
 
             if (m == "ds_write_b32") {
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { g_lds[" << base_idx << "] = " << d0 << "; }\n";
+                os << "if (" << act << ") { uint _i = " << base_idx << "; " << write_at("_i", d0) << " }\n";
                 lds_dirty_since_sync = true;
                 handled = true;
             } else if (m == "ds_read_b32") {
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { " << VgprName(ins.mem_vdata, ctx.max_v) << " = g_lds[" << base_idx << "]; }\n";
+                os << "if (" << act << ") { uint _i = " << base_idx << "; " << VgprName(ins.mem_vdata, ctx.max_v)
+                   << " = " << read_at("_i") << "; }\n";
                 handled = true;
             } else if (m == "ds_read_u16" || m == "ds_read_i16" || m == "ds_read_u16_d16" || m == "ds_read_u16_d16_hi") {
                 const std::string vd = VgprName(ins.mem_vdata, ctx.max_v);
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _ba = (" << va << " + " << std::to_string(ins.mem_offset)
-                   << "u); uint _idx = (_ba >> 2) % " << std::to_string(ctx.lds_dwords)
-                   << "u; uint _sh = (_ba & 2u) * 8u; uint _hv = (g_lds[_idx] >> _sh) & 0xFFFFu; ";
+                os << "if (" << act << ") { uint _ba = (" << va << " + " << std::to_string(ins.mem_offset)
+                   << "u); uint _idx = _ba >> 2; uint _sh = (_ba & 2u) * 8u; uint _hv = (" << read_at("_idx")
+                   << " >> _sh) & 0xFFFFu; ";
                 if (m == "ds_read_i16") {
                     os << vd << " = asuint((asint(_hv << 16)) >> 16); }\n";
                 } else if (m == "ds_read_u16_d16_hi") {
@@ -2981,48 +3171,86 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 handled = true;
             } else if (m == "ds_write_b16" || m == "ds_write_b16_d16_hi") {
                 const bool take_hi = (m == "ds_write_b16_d16_hi");
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _ba = (" << va << " + " << std::to_string(ins.mem_offset)
-                   << "u); uint _idx = (_ba >> 2) % " << std::to_string(ctx.lds_dwords)
-                   << "u; uint _sh = (_ba & 2u) * 8u; uint _hv = ((" << d0 << (take_hi ? " >> 16" : "")
+                os << "if (" << act << ") { uint _ba = (" << va << " + " << std::to_string(ins.mem_offset)
+                   << "u); uint _idx = _ba >> 2; uint _sh = (_ba & 2u) * 8u; uint _hv = ((" << d0 << (take_hi ? " >> 16" : "")
                    << ") & 0xFFFFu) << _sh; uint _keep = ~(0xFFFFu << _sh); uint _dold; "
-                   << "InterlockedAnd(g_lds[_idx], _keep, _dold); InterlockedOr(g_lds[_idx], _hv, _dold); }\n";
+                   << "if (_idx < " << lds_n << ") { InterlockedAnd(g_lds[_idx], _keep, _dold); InterlockedOr(g_lds[_idx], _hv, _dold); } }\n";
                 lds_dirty_since_sync = true;
                 handled = true;
-            } else if (m == "ds_write2_b32" || m == "ds_write2st64_b32") {
-                const std::uint32_t mul = (m == "ds_write2st64_b32") ? 64u : 1u;
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _b = (" << va << " >> 2); "
-                   << "g_lds[(_b + " << (ins.ds_offset0 * mul) << "u) % " << ctx.lds_dwords << "u] = " << d0 << "; "
-                   << "g_lds[(_b + " << (ins.ds_offset1 * mul) << "u) % " << ctx.lds_dwords << "u] = " << d1 << "; }\n";
+            } else if (m == "ds_write2_b32" || m == "ds_write2st64_b32" || m == "ds_write2_b64" || m == "ds_write2st64_b64") {
+                // ADDR + OFFSETn * size (* 64 for the st64 forms); the b64 forms write DATA/DATA2 qwords.
+                const bool qword = m.ends_with("_b64");
+                const std::uint32_t unit = (qword ? 2u : 1u) * (m.find("st64") != std::string::npos ? 64u : 1u);
+                os << "if (" << act << ") { uint _b = (" << va << " >> 2);";
+                const std::uint32_t words = qword ? 2u : 1u;
+                for (std::uint32_t k = 0u; k < words; ++k) {
+                    os << " { uint _i0 = _b + " << (ins.ds_offset0 * unit + k) << "u; "
+                       << write_at("_i0", VgprName(ins.ds_data0 + k, ctx.max_v)) << " }";
+                    os << " { uint _i1 = _b + " << (ins.ds_offset1 * unit + k) << "u; "
+                       << write_at("_i1", VgprName(ins.ds_data1 + k, ctx.max_v)) << " }";
+                }
+                os << " }\n";
                 lds_dirty_since_sync = true;
                 handled = true;
             } else if (m == "ds_read2_b32" || m == "ds_read2st64_b32") {
                 const std::uint32_t mul = (m == "ds_read2st64_b32") ? 64u : 1u;
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _b = (" << va << " >> 2); "
-                   << VgprName(ins.mem_vdata, ctx.max_v) << " = g_lds[(_b + " << (ins.ds_offset0 * mul) << "u) % " << ctx.lds_dwords << "u]; "
-                   << VgprName(ins.mem_vdata + 1u, ctx.max_v) << " = g_lds[(_b + " << (ins.ds_offset1 * mul) << "u) % " << ctx.lds_dwords << "u]; }\n";
+                os << "if (" << act << ") { uint _b = (" << va << " >> 2); "
+                   << "uint _i0 = _b + " << (ins.ds_offset0 * mul) << "u; uint _i1 = _b + " << (ins.ds_offset1 * mul) << "u; "
+                   << VgprName(ins.mem_vdata, ctx.max_v) << " = " << read_at("_i0") << "; "
+                   << VgprName(ins.mem_vdata + 1u, ctx.max_v) << " = " << read_at("_i1") << "; }\n";
                 handled = true;
-            } else if (m == "ds_read_b64" || m == "ds_read_b128" || m == "ds_write_b64" || m == "ds_write_b128") {
-                const unsigned words = m.ends_with("b128") ? 4u : 2u;
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _b = " << base_idx << ";";
+            } else if (m == "ds_read_b64" || m == "ds_read_b96" || m == "ds_read_b128" ||
+                       m == "ds_write_b64" || m == "ds_write_b96" || m == "ds_write_b128") {
+                const unsigned words = m.ends_with("b128") ? 4u : (m.ends_with("b96") ? 3u : 2u);
+                os << "if (" << act << ") { uint _b = " << base_idx << ";";
                 for (unsigned k = 0; k < words; ++k) {
-                    const auto address = "g_lds[(_b + " + std::to_string(k) + "u) % " + std::to_string(ctx.lds_dwords) + "u]";
-                    if (is_read) os << " " << VgprName(ins.mem_vdata + k, ctx.max_v) << " = " << address << ";";
-                    else os << " " << address << " = " << VgprName(ins.ds_data0 + k, ctx.max_v) << ";";
+                    const std::string idx = "_b + " + std::to_string(k) + "u";
+                    if (is_read) os << " " << VgprName(ins.mem_vdata + k, ctx.max_v) << " = " << read_at(idx) << ";";
+                    else os << " " << write_at(idx, VgprName(ins.ds_data0 + k, ctx.max_v));
                 }
                 os << " }\n";
                 lds_dirty_since_sync |= !is_read;
                 handled = true;
             } else if (m == "ds_min_i32" || m == "ds_min_rtn_i32" || m == "ds_max_i32" || m == "ds_max_rtn_i32") {
+                // Signed min/max on the uint g_lds array: compare-exchange until the value is current.
+                // Each failed exchange observes a newer value, so the loop terminates without a bound.
                 const bool returns = m.find("_rtn_") != std::string::npos;
                 const char* fn = (m.find("_min_") != std::string::npos) ? "min" : "max";
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _li = " << base_idx
-                   << "; uint _cur = g_lds[_li]; uint _orig = _cur; [allow_uav_condition] [loop] for (uint _it = 0u; _it < 64u; ++_it) { "
+                os << "if (" << act << ") { uint _li = " << base_idx << "; uint _orig = 0u; if (_li < " << lds_n
+                   << ") { uint _cur = g_lds[_li]; [loop] for (;;) { "
                    << "uint _want = asuint(" << fn << "(asint(_cur), asint(" << d0 << "))); "
                    << "if (_want == _cur) { _orig = _cur; break; } "
-                   << "uint _prev = 0u; InterlockedCompareExchange(g_lds[_li], _cur, _want, _prev); _orig = _prev; "
-                   << "if (_prev == _cur) break; _cur = _prev; }";
+                   << "uint _prev = 0u; InterlockedCompareExchange(g_lds[_li], _cur, _want, _prev); "
+                   << "if (_prev == _cur) { _orig = _prev; break; } _cur = _prev; } }";
                 if (returns) os << " " << VgprName(ins.mem_vdata, ctx.max_v) << " = _orig;";
                 os << " }\n";
+                lds_dirty_since_sync = true;
+                handled = true;
+            } else if (m == "ds_append" || m == "ds_consume") {
+                // One atomic add/sub of count_bits(EXEC) at M0[15:0] + offset for the whole wave; every
+                // valid lane receives the pre-operation value.
+                const bool add = (m == "ds_append");
+                const std::string vd = VgprName(ins.mem_vdata, ctx.max_v);
+                const std::string idx = "(((m0 & 0xFFFFu) + " + std::to_string(ins.mem_offset) + "u) >> 2)";
+                if (ctx.is_class_c) {
+                    const std::string guard = ctx.is_multi_vw64_sync ? "_w64_act && " : "";
+                    os << "{ uint _alo = 0u, _ahi = 0u; W64_Ballot(_w64, " << (ctx.is_multi_vw64_sync ? "_w64_act" : "true")
+                       << ", exec_lo, exec_hi, _alo, _ahi); uint _cnt = countbits(_alo) + countbits(_ahi); "
+                       << "uint _fl = W64_Ff1_64(_alo, _ahi); uint _ai = " << idx << "; uint _old = 0u; "
+                       << "if (" << guard << "_fl != 0xFFFFFFFFu && _w64.vlane == _fl && _ai < " << lds_n << ") "
+                       << "InterlockedAdd(g_lds[_ai], " << (add ? "_cnt" : "0u - _cnt") << ", _old); "
+                       << "uint _r = W64_ReadLaneUniform(_w64, _old, (_fl == 0xFFFFFFFFu) ? 0u : _fl); "
+                       << "if (" << act << ") { " << vd << " = _r; } }\n";
+                } else if (ctx.is_wave32 || ctx.split_wave_single_half) {
+                    os << "{ bool _aa = " << act << "; uint _cnt = WaveActiveCountBits(_aa); uint _ai = " << idx
+                       << "; uint _old = 0u; uint4 _ab = WaveActiveBallot(_aa); uint _fl = firstbitlow(_ab.x); "
+                       << "if (_aa && WaveGetLaneIndex() == _fl && _ai < " << lds_n << ") InterlockedAdd(g_lds[_ai], "
+                       << (add ? "_cnt" : "0u - _cnt") << ", _old); uint _r = WaveReadLaneAt(_old, _fl); "
+                       << "if (_aa) { " << vd << " = _r; } }\n";
+                } else {
+                    dt.Drop(ins, "ds_append/ds_consume of a wave64 split into two halves needs the wave64 bridge");
+                    break;
+                }
                 lds_dirty_since_sync = true;
                 handled = true;
             } else {
@@ -3038,7 +3266,8 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 else if (m == "ds_xor_b32" || m == "ds_xor_rtn_b32") op = "InterlockedXor";
                 else if (m == "ds_wrxchg_rtn_b32") op = "InterlockedExchange";
                 if (op) {
-                    os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _old; " << op << "(g_lds[" << base_idx << "], ";
+                    os << "if (" << act << ") { uint _i = " << base_idx << "; uint _old = 0u; if (_i < " << lds_n << ") "
+                       << op << "(g_lds[_i], ";
                     if (m.starts_with("ds_sub_")) os << "0u - ";
                     os << d0;
                     if (cmp) os << ", " << d1;
@@ -3435,8 +3664,10 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 const bool heap_uav_tex = is_uav_only_op || (is_load_or_resinfo && pre_prov.IsImageUav(ins.mem_srsrc));
                 if (EmitMimgAccess(sub_os, ctx, ins, "_btex", b_kind, bsmp, bcsmp, inside_varying, dt, heap_uav_tex)) {
                     std::string bty = "Texture2D<float4>";
-                    if (atomic) bty = std::string(AtomicImageType(b_kind)) +
-                        (ins.mimg_raw_dmask == 3u ? "<uint64_t>" : "<uint>");
+                    // DMASK counts data dwords (ISA 8.2): 0x3 is a 64-bit atomic, except for cmpswap,
+                    // where it carries source and compare value of a 32-bit atomic (0xF: 64-bit cmpswap).
+                    const bool atomic64 = (m == "image_atomic_cmpswap") ? ins.mimg_raw_dmask == 0xFu : ins.mimg_raw_dmask == 3u;
+                    if (atomic) bty = std::string(AtomicImageType(b_kind)) + (atomic64 ? "<uint64_t>" : "<uint>");
                     else if (heap_uav_tex) {
                         if (b_kind == 1u) bty = "RWTexture1D<float4>";
                         else if (b_kind == 4u) bty = "RWTexture3D<float4>";
@@ -3909,7 +4140,9 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     ctx.exec_is_const_all = (!ssa.modifies_exec && !ctx.is_class_c &&
                              !(container.root_abi.has_fssm_abi && max_sm_minor >= 6u && res.stage == ShaderStage::Compute));
     ctx.inject_lds_raw_barriers = w64.inject_lds_raw_barriers;
-    ctx.lds_dwords = (std::min<std::uint32_t>)(7680u, (std::max<std::uint32_t>)(1024u, w64.required_lds_dwords));
+    ctx.lds_dwords = (std::max<std::uint32_t>)(1u, w64.required_lds_dwords);
+    ctx.split_wave_single_half = !ctx.is_wave32 &&
+        w64.orig_threads[0] * w64.orig_threads[1] * w64.orig_threads[2] <= 32u;
 
     for (const auto& b : ssa.blocks) {
         if (b.has_sbarrier) ctx.has_any_barrier = true;
@@ -4149,11 +4382,18 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         os << "};\n";
     }
 
-    if (ctx.is_class_c && ssa.uses_ds_bpermute &&
-        !(w64.serial_independent_waves && max_sm_minor >= 6u) && w64.virtual_wave64_count > 1u) {
-        const std::uint32_t perm_dw = w64.virtual_wave64_count * 64u;
-        if (perm_dw + 128u < 8192u) {
-            ctx.lds_dwords = (std::min)(ctx.lds_dwords, 8192u - perm_dw - 128u);
+    bool lds_exceeds_host = false;
+    if ((ssa.uses_lds || w64.required_lds_dwords > 0u) && res.stage == ShaderStage::Compute) {
+        // Host groupshared memory is D3D12_CS_TGSM_REGISTER_COUNT (8192) dwords. The guest LDS keeps its
+        // exact size; if it does not fit next to the wave64 bridge storage the program cannot run here.
+        std::uint32_t bridge_dw = 0u;
+        if (ctx.is_class_c) {
+            const bool serial = w64.serial_independent_waves && max_sm_minor >= 6u;
+            const std::uint32_t max_vw = serial ? 1u : (std::max<std::uint32_t>)(1u, w64.virtual_wave64_count);
+            bridge_dw = 4u * max_vw + (ssa.uses_ds_bpermute ? 64u * max_vw : 0u);
+        }
+        if (static_cast<std::uint64_t>(ctx.lds_dwords) + bridge_dw > 8192u) {
+            lds_exceeds_host = true;
         }
     }
 
@@ -4161,7 +4401,9 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         os << "groupshared uint g_lds[" << ctx.lds_dwords << "];\n";
     }
 
-    EmitRdna2HlslRuntimeHelpers(os, res.stage, w64, max_sm_minor, ssa.uses_ds_bpermute, ssa.uses_bvh_op);
+    std::ostringstream runtime_helpers;
+    EmitRdna2HlslRuntimeHelpers(runtime_helpers, res.stage, w64, max_sm_minor, ssa.uses_ds_bpermute, ssa.uses_bvh_op);
+    os << kRuntimeHelperSentinel;
 
     // Sortierte Attribut-/Parameter-Tabellen fuer VS (EXP param0..31) & PS (VINTRP attr0..31 + SPI_PS_INPUT_ADDR)
     if ((res.stage == ShaderStage::Vertex || mesh) && !container.root_abi.export_to_osg_reg.empty()) {
@@ -4656,6 +4898,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     }
 
     DropTracker drop_tracker{};
+    if (lds_exceeds_host) drop_tracker.Fail("<lds-capacity>", "guest LDS does not fit into the 32 KiB host groupshared memory");
     if (ssa.blocks.empty() || container.kind == ContainerKind::OpaqueSignatureOnly) {
         res.used_signature_fallback = true;
         if (res.stage == ShaderStage::Compute && ctx.has_uav_u0) {
@@ -4710,8 +4953,16 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
             if (ctx.is_class_c) {
                 if (ins.encoding == InstEncoding::Vopc) return true;
                 if (ins.encoding == InstEncoding::Vop3 && ins.opcode < 256u) return true;
-                if (ins.mnemonic == "v_add_co_ci_u32" || ins.mnemonic == "v_add_co_u32") return true;
-                if (ins.mnemonic == "v_readfirstlane_b32" || ins.mnemonic == "v_readlane_b32") return true;
+                if (ins.mnemonic == "v_add_co_ci_u32" || ins.mnemonic == "v_sub_co_ci_u32" ||
+                    ins.mnemonic == "v_subrev_co_ci_u32" || ins.mnemonic == "v_add_co_u32" ||
+                    ins.mnemonic == "v_sub_co_u32" || ins.mnemonic == "v_subrev_co_u32" ||
+                    ins.mnemonic == "v_mad_u64_u32") {
+                    return true;
+                }
+                if (ins.mnemonic == "v_readfirstlane_b32" || ins.mnemonic == "v_readlane_b32" ||
+                    ins.mnemonic == "ds_bpermute_b32" || ins.mnemonic == "ds_append" || ins.mnemonic == "ds_consume") {
+                    return true;
+                }
             }
             return false;
         };
@@ -4770,8 +5021,13 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                 std::ostringstream line_os;
                                 (void)EmitInstructionHlsl(line_os, ctx, *si.isa, cur_prov, lds_dirty, drop_tracker, inside_varying);
                                 const std::string ls = line_os.str();
+                                const bool syncs = HlslTextHasGroupSync(ls);
+                                if (syncs && !inst_may_emit_wg_barrier(*si.isa)) {
+                                    // The enclosing branches were laid out without this rendezvous.
+                                    drop_tracker.Drop(*si.isa, "workgroup synchronization outside the uniform control-flow analysis");
+                                }
                                 if (!ls.empty()) {
-                                    if (ctx.is_multi_vw64_sync && !inst_may_emit_wg_barrier(*si.isa)) {
+                                    if (ctx.is_multi_vw64_sync && !syncs) {
                                         os << pad << "if (_w64_act) {\n";
                                         std::size_t start = 0u;
                                         while (start < ls.size()) {
@@ -5017,6 +5273,27 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                 }
             };
 
+        if (!ctx.is_class_c && !ctx.is_wave32 && res.stage == ShaderStage::Compute &&
+            w64.orig_threads[0] * w64.orig_threads[1] * w64.orig_threads[2] > 32u &&
+            stmts_have_wg_barrier(ssa.structured_ast)) {
+            // Each wave32 half evaluates EXEC/VCC branches on its own mask. With a workgroup
+            // barrier in the program the classifier must have selected the wave64 bridge.
+            std::function<bool(const std::vector<StructuredStmt>&)> has_half_varying_branch =
+                [&](const std::vector<StructuredStmt>& list) -> bool {
+                    for (const auto& s : list) {
+                        if (s.kind == StructuredStmtKind::IfCond &&
+                            (s.cond == BranchCondKind::ExecZero || s.cond == BranchCondKind::ExecNonZero ||
+                             s.cond == BranchCondKind::VccZero || s.cond == BranchCondKind::VccNonZero)) {
+                            return true;
+                        }
+                        if (has_half_varying_branch(s.then_body) || has_half_varying_branch(s.else_body)) return true;
+                    }
+                    return false;
+                };
+            if (has_half_varying_branch(ssa.structured_ast)) {
+                drop_tracker.Fail("<control-flow>", "workgroup barrier with EXEC/VCC branches in a split wave64 program");
+            }
+        }
         emit_stmts(ssa.structured_ast, 1, false, false, -1, false);
     }
 
@@ -5070,6 +5347,12 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     res.first_drop_reason = std::move(drop_tracker.first_reason);
     res.dropped_mnemonics = std::move(drop_tracker.mnemonics);
     res.source = os.str();
+    const std::size_t helper_at = res.source.find(kRuntimeHelperSentinel);
+    if (helper_at != std::string::npos) {
+        const std::size_t sentinel_len = std::char_traits<char>::length(kRuntimeHelperSentinel);
+        res.source.erase(helper_at, sentinel_len);
+        res.source.insert(helper_at, KeepReferencedHelpers(runtime_helpers.str(), res.source));
+    }
     return res;
 }
 

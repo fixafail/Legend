@@ -17,6 +17,7 @@
 #include "d3d12_xs_pkt20_tests.h"
 #include "d3d12_xs_pkt21_tests.h"
 #include "d3d12_xs_pkt22_tests.h"
+#include "pkt25_correctness_tests.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
@@ -1290,10 +1291,22 @@ bool TestPkt15StrictDropValidationAndCache(const std::filesystem::path& bin_dir)
         ShaderStage::Compute, {}, {},
         {0xFFFFFFFFu, EncVop1(0x01u, 0u, 130u), EncMubuf0(28u, false, 0u), EncMubuf1(0u, 0u, 0u), EncSopp(0x01u, 0)});
 
+    // Standard (Ausfuehrung): eine unvollstaendige Uebersetzung wird abgelehnt.
+    {
+        ShaderRecompiler rec_default;
+        rec_default.Initialize({}, 6u);
+        const auto rr_default = rec_default.Recompile(unk_blob.data(), unk_blob.size(), ShaderStage::Compute);
+        if (!rec_default.IsStrictValidation() || rr_default.success || rr_default.dropped_inst_count != 1u) {
+            std::fprintf(stderr, "[FAIL] PKT-15 default recompiler accepted a translation with dropped instructions\n");
+            return false;
+        }
+    }
+
     ShaderRecompiler rec;
     rec.Initialize(tmp_cache, 6u);
+    rec.SetStrictValidation(false);
 
-    // Laufzeitmodus (strict=false): zaehlt dropped_inst_count == 1, kompiliert und legt Schema-v4-.dxilc an
+    // Diagnosemodus (ausdruecklich strict=false): zaehlt dropped_inst_count == 1, kompiliert und legt .dxilc an
     const auto rr_rt = rec.Recompile(unk_blob.data(), unk_blob.size(), ShaderStage::Compute);
     if (!rr_rt.success || rr_rt.dropped_inst_count != 1u) {
         std::fprintf(stderr, "[FAIL] PKT-15 runtime drop counter mismatch: ok=%d dropped=%u\n",
@@ -1540,5 +1553,6 @@ int main() {
     ok &= xsx::shader::TestPkt20AllowlistRectListAndUnmap(bin_dir);
     ok &= xsx::shader::TestPkt21Gfx10DetilingAndUmaCache(bin_dir);
     ok &= xsx::shader::TestPkt22AsyncPsoLibraryAndClzeroPatch(bin_dir);
+    ok &= xsx::shader::TestPkt25CorrectnessFixes(bin_dir);
     return ok ? 0 : 1;
 }

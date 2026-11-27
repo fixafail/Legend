@@ -316,7 +316,8 @@ bool TryUnpackFspx(const std::uint8_t* fspx, std::size_t fspx_size, ParsedShader
         const std::uint32_t sz = ReadU32(ent + 8u);
         if (static_cast<std::size_t>(off) + sz > fspx_size) continue;
         // Sektion type == 0 (28 B) traegt COMPUTE_PGM_RSRC2/3:
-        // dwords[4] Bit 20 (0x00100000) = WAVE32_EN; dwords[6] Bits [23:15] = LDS_SIZE (64 dw in W32, 128 dw in W64).
+        // dwords[4] Bit 20 (0x00100000) = WAVE32_EN; dwords[6] Bits [23:15] = LDS_SIZE in 128-dword (512-byte) blocks for
+        // both wave sizes: all 497 FSSM compute programs that also carry exact LDS bytes match this granularity.
         if (type == 0u && sz >= 28u) {
             const std::uint32_t rsrc3 = ReadU32(fspx + off + 16u);
             rsrc2 = ReadU32(fspx + off + 24u);
@@ -324,7 +325,7 @@ bool TryUnpackFspx(const std::uint8_t* fspx, std::size_t fspx_size, ParsedShader
             const std::uint32_t lds_blocks = (rsrc2 >> 15) & 0x1FFu;
             out.is_wave32 = w32;
             out.root_abi.is_wave32 = w32;
-            out.root_abi.lds_byte_size = lds_blocks * (w32 ? 256u : 512u);
+            out.root_abi.lds_byte_size = lds_blocks * 512u;
         } else if (type == 7u && sz >= 24u) {
             sec7_ptr = fspx + off;
             sec7_sz = sz;

@@ -25,6 +25,7 @@ enum Wave64ReasonFlags : std::uint32_t {
     kW64ReasonScalarBitOp64       = 1u << 3,
     kW64ReasonDivergentReadFirst  = 1u << 4,
     kW64ReasonLdsImplicitLockstep = 1u << 5,
+    kW64ReasonBarrierHalfDivergence = 1u << 6,
 };
 
 struct Wave64AnalysisResult {
@@ -41,5 +42,21 @@ struct Wave64AnalysisResult {
 
 Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& container,
                                               const SsaProgram& ssa) noexcept;
+
+// Uses of wave masks (EXEC, VCC, compare/carry masks and masks derived from them by bitwise
+// operations) that a per-lane boolean representation cannot reproduce: the result depends on
+// other lanes' bits or the hardware decides a branch once for the whole wave.
+struct LaneMaskUseAnalysis {
+    std::uint32_t scalar_mask_arithmetic = 0;   // s_ff1/s_bcnt/s_flbit/shifts/compares/... on a mask
+    std::uint32_t vector_mask_data_reads = 0;   // VALU reads a mask as data (not as carry-in or select)
+    std::uint32_t vcc_branches = 0;             // s_cbranch_vccz/vccnz
+    std::uint32_t mask_scc_branches = 0;        // SCC branch whose SCC came from a mask operation
+    std::uint32_t exec_branches_over_scalar = 0;// EXEC branch whose skipped or repeated code writes SGPRs
+    bool Any() const noexcept {
+        return scalar_mask_arithmetic || vector_mask_data_reads || vcc_branches || mask_scc_branches ||
+               exec_branches_over_scalar;
+    }
+};
+LaneMaskUseAnalysis AnalyzeLaneMaskUses(const SsaProgram& ssa) noexcept;
 
 } // namespace xsx::shader

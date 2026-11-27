@@ -174,7 +174,9 @@ bool ShaderDiskCache::Lookup(const std::string& key_hex,
                              std::vector<std::uint8_t>& dxil_out,
                              std::uint32_t* out_dropped_insts,
                              std::uint32_t* out_decoded_insts) noexcept {
-    const std::uint64_t cur_fp = GetEffectiveCompilerFingerprint64();
+    const bool bound = fingerprint_bound_.load(std::memory_order_relaxed);
+    const bool memory_layer = memory_layer_.load(std::memory_order_relaxed);
+    const std::uint64_t cur_fp = bound ? GetEffectiveCompilerFingerprint64() : 0ULL;
     std::filesystem::path dir;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -215,7 +217,7 @@ bool ShaderDiskCache::Lookup(const std::string& key_hex,
                             dxil_out.assign(payload, payload + hdr.payload_size);
                             if (out_dropped_insts) *out_dropped_insts = hdr.dropped_insts;
                             if (out_decoded_insts) *out_decoded_insts = hdr.decoded_insts;
-                            {
+                            if (memory_layer) {
                                 std::lock_guard<std::mutex> lock(mutex_);
                                 mem_cache_[key_hex] = CachedEntry{dxil_out, hdr.dropped_insts, hdr.decoded_insts};
                             }
@@ -248,7 +250,7 @@ bool ShaderDiskCache::Store(const std::string& key_hex,
     std::filesystem::path dir;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        mem_cache_[key_hex] = CachedEntry{dxil, dropped_insts, decoded_insts};
+        if (memory_layer_.load(std::memory_order_relaxed)) mem_cache_[key_hex] = CachedEntry{dxil, dropped_insts, decoded_insts};
         dir = cache_dir_;
     }
 
@@ -266,7 +268,7 @@ bool ShaderDiskCache::Store(const std::string& key_hex,
     hdr.payload_size = static_cast<std::uint32_t>(dxil.size());
     hdr.dropped_insts = dropped_insts;
     hdr.decoded_insts = decoded_insts;
-    hdr.compiler_fingerprint = GetEffectiveCompilerFingerprint64();
+    hdr.compiler_fingerprint = fingerprint_bound_.load(std::memory_order_relaxed) ? GetEffectiveCompilerFingerprint64() : 0ULL;
     const auto digest = ComputeSha256(dxil.data(), dxil.size());
     std::memcpy(hdr.payload_sha256, digest.data(), 32u);
 
@@ -291,7 +293,9 @@ bool ShaderDiskCache::Store(const std::string& key_hex,
         return false;
     }
 
-    if (!MoveFileExW(tmp_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    // The file is self-validating (size and SHA-256 in the header); a torn write after a power
+    // loss is evicted on the next lookup, so the rename does not wait for the disk.
+    if (!MoveFileExW(tmp_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         std::filesystem::remove(tmp_path, ec);
         return false;
     }

@@ -86,6 +86,7 @@ struct ScarlettRootAbi {
     std::int32_t bindless_samp_heap_sgpr = -1;// META kind=6: SAMPLER_HEAP_DIRECTLY_INDEXED Basis-SGPR
     std::uint32_t max_abi_sgpr_used = 0;
     std::uint32_t lds_byte_size = 0;      // StageHeader +0x5C: exakte LDS-Groesse in Bytes
+    std::uint32_t compute_pgm_rsrc2 = 0;  // Compute: raw COMPUTE_PGM_RSRC2 (FSSM StageHeader +0x88, FSPX section 0)
     std::uint32_t spi_ps_input_ena = 0;   // PS StageHeader +0x194: SPI_PS_INPUT_ENA
     std::uint32_t spi_ps_input_addr = 0;  // PS StageHeader +0x198: SPI_PS_INPUT_ADDR (Baryzentrik & POS_X..W VGPRs)
     std::vector<std::uint8_t> ps_attr_to_isg_reg; // PS StageHeader +0x88: attr0..31 -> ISG1 register_index
@@ -124,6 +125,10 @@ bool ParseFspxSection7Abi(const std::uint8_t* sec7_bytes,
                           std::uint32_t lds_byte_size,
                           const std::vector<PsvResourceBinding>& psv_resources,
                           ScarlettRootAbi& out_abi) noexcept;
+
+// True when a loose FSPX section 7 holds an intact record stream (0x403 header, matching
+// length, 0x41* 0x42* records and one trailing 0x43 footer). Only then is its root map complete.
+bool IsCompleteFspxSection7RecordStream(const std::uint8_t* sec7_bytes, std::size_t sec7_size) noexcept;
 
 // ---------------------------------------------------------------------------
 // AMD gfx10 (RDNA-2 / Xbox Series X) Hardware-Deskriptor-Decoder (V#, T#, S#)

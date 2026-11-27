@@ -1,5 +1,6 @@
 #include "shader/dxc_compiler.h"
 #include "common/logger.h"
+#include "shader/shader_cache.h"
 
 #include <unknwn.h>
 #include <windows.h>
@@ -8,12 +9,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace xsx::shader {
+
+static DxilCompileResult CompileOnCurrentStack(std::string_view hlsl_source, std::string_view entry_point,
+                                               ShaderStage stage, std::uint32_t max_sm_minor) noexcept;
 
 namespace {
 
@@ -174,7 +182,135 @@ private:
     ULONG ref_ = 1;
 };
 
+std::string HashModuleFile(HMODULE mod) {
+    if (!mod) return "none";
+    wchar_t path[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(mod, path, MAX_PATH);
+    if (len == 0u || len >= MAX_PATH) return "unknown";
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return "unreadable";
+    LARGE_INTEGER size{};
+    std::vector<std::uint8_t> bytes;
+    if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart <= 256LL * 1024LL * 1024LL) {
+        bytes.resize(static_cast<std::size_t>(size.QuadPart));
+        DWORD read = 0;
+        if (!ReadFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) || read != bytes.size()) bytes.clear();
+    }
+    CloseHandle(h);
+    if (bytes.empty()) return "unreadable";
+    return Sha256ToHex(ComputeSha256(bytes.data(), bytes.size()));
+}
+
+// Identity of the loaded compiler and validator binaries. A different dxcompiler.dll or
+// dxil.dll produces different DXIL or signatures from the same HLSL.
+const std::string& DxcBinaryIdentity() {
+    static const std::string identity = [] {
+        EnsureDxcLoaded();
+        const auto& m = GetDxcModules();
+        return "dxcompiler=" + HashModuleFile(m.dxc_mod) + ";dxil=" + HashModuleFile(m.dxil_mod);
+    }();
+    return identity;
+}
+
+struct LargeStackCompileJob {
+    std::string_view source;
+    std::string_view entry;
+    ShaderStage stage = ShaderStage::Unknown;
+    std::uint32_t minor = 6u;
+    DxilCompileResult result;
+    bool done = false;
+};
+
+// DXC recurses over expression trees. Guest threads and fibers can have much smaller stacks
+// than the standalone compiler, so compilation runs on persistent threads that reserve 32 MiB.
+// The pool is intentionally never destroyed: threads end with the process.
+class LargeStackCompileThreads {
+public:
+    static constexpr unsigned kStackReserve = 32u * 1024u * 1024u;
+
+    static LargeStackCompileThreads& Get() noexcept {
+        static LargeStackCompileThreads* pool = new LargeStackCompileThreads();
+        return *pool;
+    }
+
+    bool Run(LargeStackCompileJob& job) {
+        std::unique_lock lock(mutex_);
+        queue_.push_back(&job);
+        if (queue_.size() > idle_ && threads_ < max_threads_) Spawn();
+        if (threads_ == 0u) {
+            queue_.pop_back();
+            return false;
+        }
+        work_cv_.notify_one();
+        done_cv_.wait(lock, [&job] { return job.done; });
+        return true;
+    }
+
+private:
+    LargeStackCompileThreads() noexcept
+        : max_threads_((std::max)(4u, std::thread::hardware_concurrency())) {}
+
+    void Spawn() {
+        auto* handle = reinterpret_cast<HANDLE>(
+            _beginthreadex(nullptr, kStackReserve, &ThreadMain, this, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
+        if (!handle) return;
+        CloseHandle(handle);
+        ++threads_;
+        ++idle_;
+    }
+
+    static unsigned __stdcall ThreadMain(void* context) {
+        auto& self = *static_cast<LargeStackCompileThreads*>(context);
+        SetThreadDescription(GetCurrentThread(), L"XsxShaderCompiler");
+        std::unique_lock lock(self.mutex_);
+        for (;;) {
+            self.work_cv_.wait(lock, [&self] { return !self.queue_.empty(); });
+            LargeStackCompileJob* job = self.queue_.front();
+            self.queue_.pop_front();
+            --self.idle_;
+            lock.unlock();
+            DxilCompileResult result = CompileOnCurrentStack(job->source, job->entry, job->stage, job->minor);
+            lock.lock();
+            job->result = std::move(result);
+            job->done = true;
+            ++self.idle_;
+            self.done_cv_.notify_all();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable work_cv_;
+    std::condition_variable done_cv_;
+    std::deque<LargeStackCompileJob*> queue_;
+    unsigned threads_ = 0u;
+    unsigned idle_ = 0u;
+    const unsigned max_threads_;
+};
+
 } // namespace
+
+const wchar_t* SelectDxcOptimizationFlag(std::size_t hlsl_bytes) noexcept {
+    return (hlsl_bytes > 256u * 1024u) ? L"-O0" : ((hlsl_bytes > 96u * 1024u) ? L"-O1" : L"-O2");
+}
+
+std::string DxcTargetProfile(ShaderStage stage, std::uint32_t max_sm_minor) {
+    std::uint32_t sm_minor = (std::min<std::uint32_t>)(6u, max_sm_minor);
+    if (stage == ShaderStage::Mesh || stage == ShaderStage::Amplification) {
+        sm_minor = (std::max<std::uint32_t>)(5u, sm_minor);
+    }
+    const char* prefix = ShaderStageName(stage);
+    if (stage == ShaderStage::Unknown) prefix = "cs";
+    return std::string(prefix) + "_6_" + std::to_string(sm_minor);
+}
+
+std::string DescribeDxcInvocation(std::size_t hlsl_bytes, std::string_view entry_point,
+                                  ShaderStage stage, std::uint32_t max_sm_minor) {
+    const wchar_t* opt = SelectDxcOptimizationFlag(hlsl_bytes);
+    std::string opt_narrow;
+    for (const wchar_t* c = opt; *c; ++c) opt_narrow.push_back(static_cast<char>(*c));
+    return DxcBinaryIdentity() + ";-E " + std::string(entry_point) + " -T " + DxcTargetProfile(stage, max_sm_minor) +
+           " " + opt_narrow + " -HV 2021";
+}
 
 ThreadLocalDxcCompiler::ThreadLocalDxcCompiler() noexcept = default;
 ThreadLocalDxcCompiler::~ThreadLocalDxcCompiler() noexcept = default;
@@ -197,19 +333,11 @@ static DxilCompileResult CompileOnCurrentStack(std::string_view hlsl_source, std
         return res;
     }
 
-    std::uint32_t sm_minor = (std::min<std::uint32_t>)(6u, (std::max<std::uint32_t>)(0u, max_sm_minor));
-    if (stage == ShaderStage::Mesh || stage == ShaderStage::Amplification) {
-        sm_minor = (std::max<std::uint32_t>)(5u, sm_minor);
-    }
-    const char* prefix = ShaderStageName(stage);
-    if (stage == ShaderStage::Unknown) prefix = "cs";
-    res.target_profile = std::string(prefix) + "_6_" + std::to_string(sm_minor);
+    res.target_profile = DxcTargetProfile(stage, max_sm_minor);
 
     const std::wstring w_entry = ToWide(entry_point);
     const std::wstring w_target = ToWide(res.target_profile);
-    const wchar_t* opt_flag = (hlsl_source.size() > 256u * 1024u)
-                                  ? L"-O0"
-                                  : ((hlsl_source.size() > 96u * 1024u) ? L"-O1" : L"-O2");
+    const wchar_t* opt_flag = SelectDxcOptimizationFlag(hlsl_source.size());
     const wchar_t* args[] = {
         L"-E", w_entry.c_str(),
         L"-T", w_target.c_str(),
@@ -273,28 +401,17 @@ static DxilCompileResult CompileOnCurrentStack(std::string_view hlsl_source, std
 
 DxilCompileResult ThreadLocalDxcCompiler::Compile(std::string_view source, std::string_view entry,
                                                   ShaderStage stage, std::uint32_t minor) noexcept {
-    // DXC recursively traverses expression trees. Guest threads and fibers can
-    // have much smaller stacks than the standalone compiler executable.
-    constexpr unsigned reserve = 32u * 1024u * 1024u;
+    constexpr std::uintptr_t reserve = LargeStackCompileThreads::kStackReserve;
     MEMORY_BASIC_INFORMATION stack{};
     if (VirtualQuery(&stack, &stack, sizeof(stack)) &&
         reinterpret_cast<std::uintptr_t>(&stack) - reinterpret_cast<std::uintptr_t>(stack.AllocationBase) >= reserve / 2)
         return CompileOnCurrentStack(source, entry, stage, minor);
-    struct Job { std::string_view source, entry; ShaderStage stage; std::uint32_t minor; DxilCompileResult result; };
-    Job job{source, entry, stage, minor, {}};
-    const auto run = [](void* context) -> unsigned {
-        auto& work = *static_cast<Job*>(context);
-        SetThreadDescription(GetCurrentThread(), L"XsxShaderCompiler");
-        work.result = CompileOnCurrentStack(work.source, work.entry, work.stage, work.minor);
-        return 0;
-    };
-    HANDLE thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, reserve, run, &job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
-    if (thread) {
-        WaitForSingleObject(thread, INFINITE);
-        CloseHandle(thread);
-    } else {
-        job.result.errors = "Could not create the shader compiler thread";
+    LargeStackCompileJob job{source, entry, stage, minor, {}, false};
+    try {
+        if (LargeStackCompileThreads::Get().Run(job)) return std::move(job.result);
+    } catch (const std::system_error&) {
     }
+    job.result.errors = "Could not start a shader compiler thread";
     return std::move(job.result);
 }
 

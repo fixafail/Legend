@@ -839,24 +839,18 @@ const void* const* GetXPackageVtable() {
 // ---------------------------------------------------------------------------
 // 5. XSystem (E349BD1A) / XAnalytics (B884675D) / XGameTitle (973A344E)
 // ---------------------------------------------------------------------------
+// XSystemGetXboxLiveSandboxId: the buffer must hold XSystemXboxLiveSandboxIdMaxBytes.
 HRESULT WINAPI VtSysGetSandboxId(void* /*self*/, std::size_t sz, char* out, std::size_t* used) {
-    constexpr char kSandbox[] = "RETAIL";
-    if (sz < kSandboxIdRequiredSize || !out) {
-        if (used) *used = sizeof(kSandbox);
-        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-    }
-    std::memcpy(out, kSandbox, sizeof(kSandbox));
-    if (used) *used = sizeof(kSandbox);
+    if (used) *used = sizeof(kSandboxIdStr);
+    if (sz < kXboxLiveSandboxIdMaxBytes || !out) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(out, kSandboxIdStr, sizeof(kSandboxIdStr));
     return S_OK;
 }
-HRESULT WINAPI VtSysGetDeviceId(void* /*self*/, std::size_t sz, char* out, std::size_t* used) {
-    constexpr char kDevId[] = "XSX000000000001";
-    if (sz < kDeviceIdRequiredSize || !out) {
-        if (used) *used = sizeof(kDevId);
-        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-    }
-    std::memcpy(out, kDevId, sizeof(kDevId));
-    if (used) *used = sizeof(kDevId);
+// XSystemGetAppSpecificDeviceId: the buffer must hold XSystemAppSpecificDeviceIdBytes.
+HRESULT WINAPI VtSysGetAppSpecificDeviceId(void* /*self*/, std::size_t sz, char* out, std::size_t* used) {
+    if (used) *used = sizeof(kAppSpecificDeviceIdStr);
+    if (sz < kAppSpecificDeviceIdBytes || !out) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(out, kAppSpecificDeviceIdStr, sizeof(kAppSpecificDeviceIdStr));
     return S_OK;
 }
 HRESULT WINAPI VtSysGetConsoleId(void* /*self*/, std::size_t sz, char* out, std::size_t* used) {
@@ -870,9 +864,11 @@ const void* const* GetXSystemVtable() {
     std::lock_guard<std::mutex> lock(m);
     if (!built) {
         std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
-        vt[3] = reinterpret_cast<const void*>(&VtSysGetSandboxId); // +0x18
-        vt[4] = reinterpret_cast<const void*>(&VtSysGetDeviceId);  // +0x20
-        vt[5] = reinterpret_cast<const void*>(&VtSysGetConsoleId); // +0x28
+        // Slot order follows the title's wrappers (buffer sizes 0x27, 0x10/0x20, 0x2d; the +0x20
+        // result is compared with "RETAIL" at 0x143dda560).
+        vt[3] = reinterpret_cast<const void*>(&VtSysGetConsoleId);           // +0x18
+        vt[4] = reinterpret_cast<const void*>(&VtSysGetSandboxId);           // +0x20
+        vt[5] = reinterpret_cast<const void*>(&VtSysGetAppSpecificDeviceId); // +0x28
         built = true;
     }
     return vt;
@@ -1122,12 +1118,11 @@ HRESULT QuerySandboxApiImpl(const GUID* provider_guid, REFIID iid, void** ppv) {
     return E_NOINTERFACE;
 }
 
+// XSystemGetConsoleId: the buffer must hold XSystemConsoleIdBytes.
 HRESULT SandboxGetConsoleId(std::size_t id_size, char* id_out, std::size_t* used_out) {
-    if (used_out) *used_out = kConsoleIdRequiredSize;
-    if (!id_out || id_size < kConsoleIdRequiredSize) {
-        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-    }
-    std::memcpy(id_out, kConsoleIdStr, kConsoleIdRequiredSize);
+    if (used_out) *used_out = sizeof(kConsoleIdStr);
+    if (!id_out || id_size < kConsoleIdBytes) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(id_out, kConsoleIdStr, sizeof(kConsoleIdStr));
     return S_OK;
 }
 

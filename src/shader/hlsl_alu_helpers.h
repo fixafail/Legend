@@ -18,6 +18,32 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
                                         std::uint32_t max_sm_minor = 6u,
                                         bool needs_bpermute = false,
                                         bool needs_bvh_helpers = false) {
+    // V_LDEXP_F32 (RDNA 2 ISA 12.12): D = S0 * 2^S1.i with one IEEE round-to-nearest-even step,
+    // computed on the bits so that no intermediate power of two overflows or underflows.
+    os << "uint Rdna2_LdexpF32(uint x, int n) {\n"
+       << "    uint s = x & 0x80000000u; uint e = (x >> 23) & 0xFFu; uint m = x & 0x7FFFFFu;\n"
+       << "    if (e == 0xFFu) return (m != 0u) ? (x | 0x400000u) : x;\n"
+       << "    if (e == 0u && m == 0u) return x;\n"
+       << "    int k = clamp(n, -512, 512);\n"
+       << "    int ex; uint mm;\n"
+       << "    if (e == 0u) { uint sh = 23u - firstbithigh(m); mm = m << sh; ex = -126 - int(sh); }\n"
+       << "    else { mm = m | 0x800000u; ex = int(e) - 127; }\n"
+       << "    int ne = ex + k;\n"
+       << "    if (ne > 127) return s | 0x7F800000u;\n"
+       << "    if (ne >= -126) return s | (uint(ne + 127) << 23) | (mm & 0x7FFFFFu);\n"
+       << "    int rs = -126 - ne;\n"
+       << "    if (rs > 31) return s;\n"
+       << "    uint q = mm >> uint(rs); uint rem = mm & ((1u << uint(rs)) - 1u); uint half_ulp = 1u << uint(rs - 1);\n"
+       << "    if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) q += 1u;\n"
+       << "    return s | q;\n"
+       << "}\n"
+       // S_BITREPLICATE_B64_B32: every bit of a 16-bit half appears twice.
+       << "uint Rdna2_BitReplicate16(uint x) {\n"
+       << "    x &= 0xFFFFu;\n"
+       << "    x = (x | (x << 8)) & 0x00FF00FFu; x = (x | (x << 4)) & 0x0F0F0F0Fu;\n"
+       << "    x = (x | (x << 2)) & 0x33333333u; x = (x | (x << 1)) & 0x55555555u;\n"
+       << "    return x | (x << 1);\n"
+       << "}\n";
     os << "uint Rdna2_ExtractSdwa(uint val, uint sel, bool do_sext) {\n"
        << "    if (sel < 4u) {\n"
        << "        uint b = (val >> (sel * 8u)) & 0xFFu;\n"
@@ -314,10 +340,12 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
         }
         if (needs_bpermute) {
             os << "groupshared uint g_w64_perm[" << max_vw << "][64];\n"
+               // GFX10 wave64 executes ds_bpermute_b32 per 32-lane half: the source lane is
+               // (address >> 2) & 31 within the half of the reading lane.
                << "uint W64_Bpermute(inout W64Context ctx, uint val, uint target_lane) {\n"
                << "    g_w64_perm[ctx.vwave_id][ctx.vlane] = val;\n"
                << "    GroupMemoryBarrierWithGroupSync();\n"
-               << "    uint r = g_w64_perm[ctx.vwave_id][target_lane & 63u];\n"
+               << "    uint r = g_w64_perm[ctx.vwave_id][(ctx.vlane & 32u) | (target_lane & 31u)];\n"
                << "    GroupMemoryBarrierWithGroupSync();\n"
                << "    return r;\n"
                << "}\n";

@@ -23,10 +23,19 @@ inline constexpr HRESULT kErrGameSaveInvalidContainerName = static_cast<HRESULT>
 inline constexpr std::uint32_t kGameTitleId = 0x7952987Au;
 inline constexpr char kGameStoreId[] = "9NL3WWNZLZZN";
 inline constexpr char kPackageFullId[] = "RockstarGamesInc.28872443D20A7_1.0.2.1_x64__8wekyb3d8bbwe";
-inline constexpr char kConsoleIdStr[] = "00000000.00000000.00000000.00000000.00000000";
-inline constexpr std::size_t kConsoleIdRequiredSize = 45; // 44 chars + NUL
-inline constexpr std::size_t kSandboxIdRequiredSize = 39;
-inline constexpr std::size_t kDeviceIdRequiredSize  = 16;
+// XSystem buffer sizes (XSystemConsoleIdBytes, XSystemXboxLiveSandboxIdMaxBytes,
+// XSystemAppSpecificDeviceIdBytes) as the title passes them: XSystem +0x18 with 0x27
+// (game_scarlett_master.exe 0x145b13970), +0x20 with 0x10 (0x142214040) and +0x28 with 0x2d (0x145b138f0).
+inline constexpr std::size_t kConsoleIdBytes = 39;
+inline constexpr std::size_t kXboxLiveSandboxIdMaxBytes = 16;
+inline constexpr std::size_t kAppSpecificDeviceIdBytes = 45;
+// Retail consoles report an all-zero console ID placeholder (GDK XSystemGetConsoleId).
+inline constexpr char kConsoleIdStr[] = "00000000.00000000.00000000.00000000";
+inline constexpr char kSandboxIdStr[] = "RETAIL";
+inline constexpr char kAppSpecificDeviceIdStr[] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; // 44 chars + NUL
+static_assert(sizeof(kConsoleIdStr) <= kConsoleIdBytes);
+static_assert(sizeof(kSandboxIdStr) <= kXboxLiveSandboxIdMaxBytes);
+static_assert(sizeof(kAppSpecificDeviceIdStr) == kAppSpecificDeviceIdBytes);
 inline constexpr std::int64_t kGameSaveQuotaBytes   = 2048LL * 1024LL * 1024LL; // 2048 MB
 
 struct XTaskQueueObject;

@@ -219,6 +219,30 @@ std::uint64_t ReadScalarU64(const Rdna2WaveState& st, const Rdna2Operand& op) no
     return 0ULL;
 }
 
+// 64-bit SALU operands. SGPR pairs always carry 64 bits; wave32 waves ignore only the upper halves
+// of EXEC and VCC (RDNA 2 ISA 2.1). Lane-mask operands of VALU instructions (a single SGPR in
+// wave32) keep using ReadMaskReg/WriteMaskReg.
+std::uint64_t ReadSalu64(const Rdna2WaveState& st, const Rdna2Operand& op) noexcept {
+    switch (op.kind) {
+        case OperandKind::Sgpr:
+        case OperandKind::InlineInt:
+        case OperandKind::InlineFloatBits:
+        case OperandKind::Literal32:
+            return ReadScalarU64(st, op);
+        default:
+            return ReadMaskReg(st, op);
+    }
+}
+
+void WriteSalu64(Rdna2WaveState& st, const Rdna2Operand& dst, std::uint64_t val) noexcept {
+    if (dst.kind == OperandKind::Sgpr && dst.reg_index >= 0 && dst.reg_index + 1 < 106) {
+        st.sgpr[static_cast<std::size_t>(dst.reg_index)] = static_cast<std::uint32_t>(val);
+        st.sgpr[static_cast<std::size_t>(dst.reg_index + 1)] = static_cast<std::uint32_t>(val >> 32);
+        return;
+    }
+    WriteMaskReg(st, dst, val);
+}
+
 double ReadLaneF64(const Rdna2WaveState& st, std::uint32_t lane, const Rdna2Operand& op) noexcept {
     std::uint64_t bits = 0ULL;
     if (op.kind == OperandKind::Vgpr && op.reg_index >= 0 && op.reg_index + 1 < 256) {
@@ -360,6 +384,39 @@ std::uint32_t EvalBvhIntersect(const std::vector<std::uint8_t>& mem,
         }
     }
     return 0u;
+}
+
+// V_LDEXP_F32 on the bits: one IEEE round-to-nearest-even step, denormal results kept.
+std::uint32_t LdexpF32Bits(std::uint32_t x, std::int32_t n) noexcept {
+    const std::uint32_t s = x & 0x80000000u, e = (x >> 23) & 0xFFu, m = x & 0x7FFFFFu;
+    if (e == 0xFFu) return (m != 0u) ? (x | 0x400000u) : x;
+    if (e == 0u && m == 0u) return x;
+    const std::int32_t k = (std::max)(-512, (std::min)(512, n));
+    std::int32_t ex = 0;
+    std::uint32_t mm = 0u;
+    if (e == 0u) {
+        const std::uint32_t sh = static_cast<std::uint32_t>(std::countl_zero(m)) - 8u;
+        mm = m << sh;
+        ex = -126 - static_cast<std::int32_t>(sh);
+    } else {
+        mm = m | 0x800000u;
+        ex = static_cast<std::int32_t>(e) - 127;
+    }
+    const std::int32_t ne = ex + k;
+    if (ne > 127) return s | 0x7F800000u;
+    if (ne >= -126) return s | (static_cast<std::uint32_t>(ne + 127) << 23) | (mm & 0x7FFFFFu);
+    const std::int32_t rs = -126 - ne;
+    if (rs > 31) return s;
+    std::uint32_t q = mm >> rs;
+    const std::uint32_t rem = mm & ((1u << rs) - 1u), half_ulp = 1u << (rs - 1);
+    if (rem > half_ulp || (rem == half_ulp && (q & 1u) != 0u)) ++q;
+    return s | q;
+}
+
+std::uint32_t BitReplicate16(std::uint32_t x) noexcept {
+    std::uint32_t r = 0u;
+    for (std::uint32_t i = 0u; i < 16u; ++i) r |= ((x >> i) & 1u) * (3u << (2u * i));
+    return r;
 }
 
 void WriteScalarU32(Rdna2WaveState& st, const Rdna2Operand& dst, std::uint32_t val) noexcept {
@@ -525,17 +582,36 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     WriteScalarU32(state, ins.dst, s0);
                     if (ins.mnemonic == "s_wqm_b32") state.scc = (s0 != 0u) ? 1u : 0u;
                 } else if (ins.mnemonic == "s_mov_b64" || ins.mnemonic == "s_wqm_b64") {
-                    const std::uint64_t m = ReadMaskReg(state, ins.src0);
-                    WriteMaskReg(state, ins.dst, m);
+                    const std::uint64_t m = ReadSalu64(state, ins.src0);
+                    WriteSalu64(state, ins.dst, m);
                     if (ins.mnemonic == "s_wqm_b64") state.scc = (m != 0ULL) ? 1u : 0u;
                 } else if (ins.mnemonic == "s_not_b32") {
                     const std::uint32_t r = ~s0;
                     WriteScalarU32(state, ins.dst, r);
                     state.scc = (r != 0u) ? 1u : 0u;
                 } else if (ins.mnemonic == "s_not_b64") {
-                    const std::uint64_t r = (~ReadMaskReg(state, ins.src0)) & wmask;
-                    WriteMaskReg(state, ins.dst, r);
+                    const std::uint64_t full = ~ReadSalu64(state, ins.src0);
+                    const std::uint64_t r = (ins.dst.kind == OperandKind::Sgpr) ? full : (full & wmask);
+                    WriteSalu64(state, ins.dst, r);
                     state.scc = (r != 0ULL) ? 1u : 0u;
+                } else if (ins.mnemonic == "s_brev_b64" || ins.mnemonic == "s_bitreplicate_b64_b32") {
+                    std::uint64_t r = 0ULL;
+                    if (ins.mnemonic == "s_brev_b64") {
+                        const std::uint64_t v = ReadScalarU64(state, ins.src0);
+                        for (int b = 0; b < 64; ++b) r |= ((v >> b) & 1ULL) << (63 - b);
+                    } else {
+                        r = static_cast<std::uint64_t>(BitReplicate16(s0 & 0xFFFFu)) |
+                            (static_cast<std::uint64_t>(BitReplicate16(s0 >> 16)) << 32);
+                    }
+                    Rdna2Operand hi = ins.dst;
+                    hi.reg_index += 1;
+                    hi.reg_width = 1u;
+                    Rdna2Operand lo = ins.dst;
+                    lo.reg_width = 1u;
+                    WriteScalarU32(state, lo, static_cast<std::uint32_t>(r));
+                    WriteScalarU32(state, hi, static_cast<std::uint32_t>(r >> 32));
+                } else if (ins.mnemonic == "s_sext_i32_i16") {
+                    WriteScalarU32(state, ins.dst, static_cast<std::uint32_t>(static_cast<std::int32_t>(s0 << 16) >> 16));
                 } else if (ins.mnemonic == "s_brev_b32") {
                     std::uint32_t v = s0, r = 0u;
                     for (int b = 0; b < 32; ++b) { r = (r << 1) | (v & 1u); v >>= 1; }
@@ -545,18 +621,18 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     WriteScalarU32(state, ins.dst, c);
                     state.scc = (c != 0u) ? 1u : 0u;
                 } else if (ins.mnemonic == "s_bcnt1_i32_b64") {
-                    const auto c = static_cast<std::uint32_t>(std::popcount(ReadMaskReg(state, ins.src0)));
+                    const auto c = static_cast<std::uint32_t>(std::popcount(ReadSalu64(state, ins.src0)));
                     WriteScalarU32(state, ins.dst, c);
                     state.scc = (c != 0u) ? 1u : 0u;
                 } else if (ins.mnemonic == "s_ff1_i32_b32") {
                     WriteScalarU32(state, ins.dst, (s0 != 0u) ? static_cast<std::uint32_t>(std::countr_zero(s0)) : 0xFFFFFFFFu);
                 } else if (ins.mnemonic == "s_ff1_i32_b64") {
-                    const std::uint64_t m = ReadMaskReg(state, ins.src0);
+                    const std::uint64_t m = ReadSalu64(state, ins.src0);
                     WriteScalarU32(state, ins.dst, (m != 0ULL) ? static_cast<std::uint32_t>(std::countr_zero(m)) : 0xFFFFFFFFu);
                 } else if (ins.mnemonic == "s_flbit_i32_b32") {
                     WriteScalarU32(state, ins.dst, (s0 != 0u) ? static_cast<std::uint32_t>(std::countl_zero(s0)) : 0xFFFFFFFFu);
                 } else if (ins.mnemonic == "s_flbit_i32_b64") {
-                    const std::uint64_t m = ReadMaskReg(state, ins.src0);
+                    const std::uint64_t m = ReadSalu64(state, ins.src0);
                     WriteScalarU32(state, ins.dst, (m != 0ULL) ? static_cast<std::uint32_t>(std::countl_zero(m)) : 0xFFFFFFFFu);
                 } else if (ins.mnemonic == "s_bitset1_b32") {
                     const std::uint32_t cur = ReadScalarU32(state, ins.dst);
@@ -602,7 +678,8 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         WriteMaskReg(state, ins.dst, is_wr ? new_exec : old_exec);
                         state.exec = new_exec;
                     }
-                    state.scc = ((is_wr ? new_exec : old_exec) != 0ULL) ? 1u : 0u;
+                    // RDNA 2 ISA 12.3: SAVEEXEC and WREXEC both set SCC = (EXEC != 0) from the new EXEC.
+                    state.scc = (new_exec != 0ULL) ? 1u : 0u;
                 } else {
                     if (out_error) *out_error = "Unbehandelte SOP1-Instruktion im Interpreter: " + ins.mnemonic;
                     return false;
@@ -614,8 +691,8 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                 const std::uint32_t a = ReadScalarU32(state, ins.src0);
                 const std::uint32_t b = ReadScalarU32(state, ins.src1);
                 if (ins.mnemonic.find("_b64") != std::string::npos) {
-                    const std::uint64_t ma = ReadMaskReg(state, ins.src0);
-                    const std::uint64_t mb = ReadMaskReg(state, ins.src1);
+                    const std::uint64_t ma = ReadSalu64(state, ins.src0);
+                    const std::uint64_t mb = ReadSalu64(state, ins.src1);
                     std::uint64_t mr = 0ULL;
                     bool set_scc = true;
                     if (ins.mnemonic == "s_cselect_b64") { mr = state.scc ? ma : mb; set_scc = false; }
@@ -629,13 +706,12 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     else if (ins.mnemonic == "s_xnor_b64") mr = ~(ma ^ mb);
                     else if (ins.mnemonic == "s_lshl_b64") mr = ma << (b & 63u);
                     else if (ins.mnemonic == "s_lshr_b64") mr = ma >> (b & 63u);
-                    mr &= (ins.dst.kind == OperandKind::Sgpr && !state.is_wave32) ? 0xFFFFFFFFFFFFFFFFULL : wmask;
-                    if (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index + 1 < 106) {
-                        state.sgpr[static_cast<std::size_t>(ins.dst.reg_index)] = static_cast<std::uint32_t>(mr);
-                        state.sgpr[static_cast<std::size_t>(ins.dst.reg_index + 1)] = static_cast<std::uint32_t>(mr >> 32);
-                    } else {
-                        WriteMaskReg(state, ins.dst, mr);
+                    else {
+                        if (out_error) *out_error = "Unbehandelte SOP2-Instruktion im Interpreter: " + ins.mnemonic;
+                        return false;
                     }
+                    if (ins.dst.kind != OperandKind::Sgpr) mr &= wmask;
+                    WriteSalu64(state, ins.dst, mr);
                     if (set_scc) state.scc = (mr != 0ULL) ? 1u : 0u;
                     break;
                 }
@@ -686,6 +762,16 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                 else if (ins.mnemonic == "s_bfm_b32") {
                     const std::uint32_t w = a & 31u;
                     r = ((w == 0u) ? 0u : ((1u << w) - 1u)) << (b & 31u);
+                } else if (ins.mnemonic == "s_absdiff_i32") {
+                    r = a - b;
+                    if (static_cast<std::int32_t>(r) < 0) r = 0u - r;
+                    state.scc = (r != 0u) ? 1u : 0u;
+                } else if (ins.mnemonic == "s_pack_ll_b32_b16") {
+                    r = ((b & 0xFFFFu) << 16) | (a & 0xFFFFu);
+                } else if (ins.mnemonic == "s_pack_lh_b32_b16") {
+                    r = (b & 0xFFFF0000u) | (a & 0xFFFFu);
+                } else if (ins.mnemonic == "s_pack_hh_b32_b16") {
+                    r = (b & 0xFFFF0000u) | (a >> 16);
                 } else if (ins.mnemonic == "s_mul_i32") {
                     r = a * b;
                 } else if (ins.mnemonic == "s_mul_hi_u32") {
@@ -828,8 +914,30 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     }
                     for (std::uint32_t l = 0u; l < num_lanes; ++l) {
                         if (((state.exec >> l) & 1ULL) == 0ULL) continue;
-                        const std::uint32_t tgt = ((state.vgpr[l][ins.mem_vaddr] + ins.mem_offset) >> 2) & (num_lanes - 1u);
+                        // GFX10 wave64 permutes within each 32-lane half (cluster size 32).
+                        const std::uint32_t tgt = (l & 32u & (num_lanes - 1u)) |
+                                                  (((state.vgpr[l][ins.mem_vaddr] + ins.mem_offset) >> 2) & 31u);
                         state.vgpr[l][ins.mem_vdata] = snap[tgt];
+                    }
+                    break;
+                }
+                // RDNA 2 ISA: LDS addresses outside the allocation discard writes and read zero.
+                const auto lds_rd = [&state](std::uint32_t i) noexcept -> std::uint32_t {
+                    return i < state.lds.size() ? state.lds[i] : 0u;
+                };
+                const auto lds_wr = [&state](std::uint32_t i, std::uint32_t v) noexcept {
+                    if (i < state.lds.size()) state.lds[i] = v;
+                };
+                if (ins.mnemonic == "ds_append" || ins.mnemonic == "ds_consume") {
+                    // One atomic per wave at M0[15:0] + offset by count_bits(EXEC); all valid lanes get the old value.
+                    const std::uint64_t valid = state.exec & ((num_lanes >= 64u) ? ~0ULL : ((1ULL << num_lanes) - 1ULL));
+                    std::uint32_t count = 0u;
+                    for (std::uint32_t l = 0u; l < num_lanes; ++l) count += ((valid >> l) & 1ULL) ? 1u : 0u;
+                    const std::uint32_t append_dw = ((state.m0 & 0xFFFFu) + ins.mem_offset) >> 2;
+                    const std::uint32_t old = lds_rd(append_dw);
+                    if (count != 0u) lds_wr(append_dw, ins.mnemonic == "ds_append" ? old + count : old - count);
+                    for (std::uint32_t l = 0u; l < num_lanes; ++l) {
+                        if ((valid >> l) & 1ULL) state.vgpr[l][ins.mem_vdata] = old;
                     }
                     break;
                 }
@@ -839,13 +947,13 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     const std::uint32_t byte_addr = va + ins.mem_offset;
                     const std::uint32_t base_dw = byte_addr >> 2;
                     if (ins.mnemonic == "ds_write_b32") {
-                        state.lds[base_dw % state.lds.size()] = state.vgpr[l][ins.ds_data0];
+                        lds_wr(base_dw, state.vgpr[l][ins.ds_data0]);
                     } else if (ins.mnemonic == "ds_read_b32") {
-                        state.vgpr[l][ins.mem_vdata] = state.lds[base_dw % state.lds.size()];
+                        state.vgpr[l][ins.mem_vdata] = lds_rd(base_dw);
                     } else if (ins.mnemonic == "ds_read_u16" || ins.mnemonic == "ds_read_i16" ||
                                ins.mnemonic == "ds_read_u16_d16" || ins.mnemonic == "ds_read_u16_d16_hi") {
                         const std::uint32_t sh = (byte_addr & 2u) * 8u;
-                        const std::uint32_t hv = (state.lds[base_dw % state.lds.size()] >> sh) & 0xFFFFu;
+                        const std::uint32_t hv = (lds_rd(base_dw) >> sh) & 0xFFFFu;
                         if (ins.mnemonic == "ds_read_i16") {
                             state.vgpr[l][ins.mem_vdata] = static_cast<std::uint32_t>(static_cast<std::int32_t>(hv << 16) >> 16);
                         } else if (ins.mnemonic == "ds_read_u16_d16_hi") {
@@ -859,27 +967,33 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         const std::uint32_t sh = (byte_addr & 2u) * 8u;
                         const bool take_hi = (ins.mnemonic == "ds_write_b16_d16_hi");
                         const std::uint32_t hv = ((state.vgpr[l][ins.ds_data0] >> (take_hi ? 16 : 0)) & 0xFFFFu) << sh;
-                        auto& cell = state.lds[base_dw % state.lds.size()];
-                        cell = (cell & ~(0xFFFFu << sh)) | hv;
-                    } else if (ins.mnemonic == "ds_write2_b32" || ins.mnemonic == "ds_write2st64_b32") {
-                        const std::uint32_t mul = (ins.mnemonic == "ds_write2st64_b32") ? 64u : 1u;
-                        state.lds[((va >> 2) + ins.ds_offset0 * mul) % state.lds.size()] = state.vgpr[l][ins.ds_data0];
-                        state.lds[((va >> 2) + ins.ds_offset1 * mul) % state.lds.size()] = state.vgpr[l][ins.ds_data1];
+                        if (base_dw < state.lds.size()) {
+                            auto& cell = state.lds[base_dw];
+                            cell = (cell & ~(0xFFFFu << sh)) | hv;
+                        }
+                    } else if (ins.mnemonic == "ds_write2_b32" || ins.mnemonic == "ds_write2st64_b32" ||
+                               ins.mnemonic == "ds_write2_b64" || ins.mnemonic == "ds_write2st64_b64") {
+                        const bool qword = ins.mnemonic.ends_with("_b64");
+                        const std::uint32_t unit = (qword ? 2u : 1u) * (ins.mnemonic.find("st64") != std::string::npos ? 64u : 1u);
+                        const std::uint32_t words = qword ? 2u : 1u;
+                        for (std::uint32_t k = 0u; k < words; ++k) {
+                            lds_wr((va >> 2) + ins.ds_offset0 * unit + k, state.vgpr[l][ins.ds_data0 + k]);
+                            lds_wr((va >> 2) + ins.ds_offset1 * unit + k, state.vgpr[l][ins.ds_data1 + k]);
+                        }
                     } else if (ins.mnemonic == "ds_read2_b32" || ins.mnemonic == "ds_read2st64_b32") {
                         const std::uint32_t mul = (ins.mnemonic == "ds_read2st64_b32") ? 64u : 1u;
-                        state.vgpr[l][ins.mem_vdata] = state.lds[((va >> 2) + ins.ds_offset0 * mul) % state.lds.size()];
-                        state.vgpr[l][ins.mem_vdata + 1u] = state.lds[((va >> 2) + ins.ds_offset1 * mul) % state.lds.size()];
-                    } else if (ins.mnemonic == "ds_read_b64" || ins.mnemonic == "ds_read_b128" ||
-                               ins.mnemonic == "ds_write_b64" || ins.mnemonic == "ds_write_b128") {
-                        const auto words = ins.mnemonic.ends_with("b128") ? 4u : 2u;
+                        state.vgpr[l][ins.mem_vdata] = lds_rd((va >> 2) + ins.ds_offset0 * mul);
+                        state.vgpr[l][ins.mem_vdata + 1u] = lds_rd((va >> 2) + ins.ds_offset1 * mul);
+                    } else if (ins.mnemonic == "ds_read_b64" || ins.mnemonic == "ds_read_b96" || ins.mnemonic == "ds_read_b128" ||
+                               ins.mnemonic == "ds_write_b64" || ins.mnemonic == "ds_write_b96" || ins.mnemonic == "ds_write_b128") {
+                        const auto words = ins.mnemonic.ends_with("b128") ? 4u : (ins.mnemonic.ends_with("b96") ? 3u : 2u);
                         for (unsigned k = 0; k < words; ++k) {
-                            auto& cell = state.lds[(base_dw + k) % state.lds.size()];
-                            if (ins.mnemonic.starts_with("ds_read")) state.vgpr[l][ins.mem_vdata + k] = cell;
-                            else cell = state.vgpr[l][ins.ds_data0 + k];
+                            if (ins.mnemonic.starts_with("ds_read")) state.vgpr[l][ins.mem_vdata + k] = lds_rd(base_dw + k);
+                            else lds_wr(base_dw + k, state.vgpr[l][ins.ds_data0 + k]);
                         }
                     } else {
-                        auto& cell = state.lds[base_dw % state.lds.size()];
-                        const auto old = cell;
+                        const auto old = lds_rd(base_dw);
+                        std::uint32_t cell = old;
                         const auto data = state.vgpr[l][ins.ds_data0];
                         const auto& m = ins.mnemonic;
                         if (m == "ds_add_u32" || m == "ds_add_rtn_u32") cell += data;
@@ -897,6 +1011,7 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         else if (m == "ds_cmpst_b32" || m == "ds_cmpst_rtn_b32") {
                             if (old == data) cell = state.vgpr[l][ins.ds_data1];
                         } else continue;
+                        lds_wr(base_dw, cell);
                         if (m.find("_rtn_") != std::string::npos) state.vgpr[l][ins.mem_vdata] = old;
                     }
                 }
@@ -1111,6 +1226,24 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     const std::uint32_t val = ReadScalarU32(state, ins.src0);
                     if (ins.dst.kind == OperandKind::Vgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index < 256) {
                         state.vgpr[tgt][static_cast<std::size_t>(ins.dst.reg_index)] = val;
+                    }
+                    break;
+                }
+                if (ins.mnemonic == "v_permlane16_b32") {
+                    std::array<std::uint32_t, 64> snap{};
+                    for (std::uint32_t l = 0u; l < num_lanes; ++l) snap[l] = ReadLaneU32Raw(state, l, ins.src0);
+                    const std::uint32_t sel_lo = ReadScalarU32(state, ins.src1);
+                    const std::uint32_t sel_hi = ReadScalarU32(state, ins.src2);
+                    const bool fetch_inactive = (ins.vop3_opsel & 1u) != 0u;
+                    for (std::uint32_t l = 0u; l < num_lanes; ++l) {
+                        if (((state.exec >> l) & 1ULL) == 0ULL) continue;
+                        const std::uint32_t in_row = l & 15u;
+                        const std::uint32_t sel4 = (in_row < 8u) ? ((sel_lo >> (in_row * 4u)) & 0xFu)
+                                                                 : ((sel_hi >> ((in_row - 8u) * 4u)) & 0xFu);
+                        const std::uint32_t partner = (l & ~15u) | sel4;
+                        const bool partner_active = ((state.exec >> partner) & 1ULL) != 0ULL;
+                        state.vgpr[l][static_cast<std::size_t>(ins.dst.reg_index)] =
+                            (fetch_inactive || partner_active) ? snap[partner] : 0u;
                     }
                     break;
                 }
@@ -1368,6 +1501,14 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         else if (f0 <= -2147483648.0f) res_u = 0x80000000u;
                         else res_u = static_cast<std::uint32_t>(static_cast<std::int32_t>(f0));
                     } else if (m == "v_cvt_f16_f32") res_u = FloatToHalfBits(ApplyOmodClamp(f0, ins.omod, ins.clamp));
+                    else if (m == "v_cvt_u16_f16") {
+                        float fv = HalfBitsToFloat(static_cast<std::uint16_t>(u0 & 0xFFFFu));
+                        if (ins.src0.abs) fv = std::fabs(fv);
+                        if (ins.src0.neg) fv = -fv;
+                        const std::uint32_t c16 = (std::isnan(fv) || fv <= 0.0f) ? 0u
+                                                  : ((fv >= 65535.0f) ? 65535u : static_cast<std::uint32_t>(fv));
+                        res_u = (old_vdst & 0xFFFF0000u) | c16;
+                    }
                     else if (m == "v_cvt_f32_f16") {
                         std::uint16_t h16 = static_cast<std::uint16_t>(u0 & 0xFFFFu);
                         if (ins.encoding == InstEncoding::Vop3 && (ins.vop3_opsel & 1u) != 0u) h16 = static_cast<std::uint16_t>(u0 >> 16);
@@ -1480,6 +1621,16 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     } else if (m == "v_fma_legacy_f32") {
                         const float r = (f0 == 0.0f || f1 == 0.0f) ? f2 : std::fma(f0, f1, f2);
                         res_u = F32ToBits(ApplyOmodClamp(r, ins.omod, ins.clamp));
+                    } else if (m == "v_mad_u32_u16") {
+                        const std::uint64_t a16 = (u0 >> (((ins.vop3_opsel & 1u) != 0u) ? 16 : 0)) & 0xFFFFu;
+                        const std::uint64_t b16 = (u1 >> (((ins.vop3_opsel & 2u) != 0u) ? 16 : 0)) & 0xFFFFu;
+                        const std::uint64_t sum = a16 * b16 + u2;
+                        res_u = (ins.clamp && sum > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<std::uint32_t>(sum);
+                    } else if (m == "v_xor3_b32") {
+                        res_u = u0 ^ u1 ^ u2;
+                    } else if (m == "v_ldexp_f32") {
+                        res_u = F32ToBits(ApplyOmodClamp(BitsToF32(LdexpF32Bits(F32ToBits(f0), static_cast<std::int32_t>(u1))),
+                                                         ins.omod, ins.clamp));
                     } else if (m == "v_mad_u32_u24") {
                         res_u = (u0 & 0xFFFFFFu) * (u1 & 0xFFFFFFu) + u2;
                     } else if (m == "v_mad_i32_i24") {
@@ -1560,6 +1711,12 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         }
                         const std::uint32_t sh = (u1 & 3u) * 8u;
                         res_u = (u2 & ~(0xFFu << sh)) | ((u8 & 0xFFu) << sh);
+                    } else if (m == "v_sub_co_u32" || m == "v_subrev_co_u32") {
+                        writes_carry_out = true;
+                        const std::uint32_t lhs = (m == "v_sub_co_u32") ? u0 : u1;
+                        const std::uint32_t rhs = (m == "v_sub_co_u32") ? u1 : u0;
+                        res_u = lhs - rhs;
+                        if (rhs > lhs) carry_out_mask |= (1ULL << l);
                     } else if (m == "v_add_co_u32") {
                         writes_carry_out = true;
                         const std::uint64_t sum = static_cast<std::uint64_t>(u0) + u1;
@@ -1628,6 +1785,16 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         if (res64 < c64) carry_out_mask |= (1ULL << l);
                         state.vgpr[l][vd] = static_cast<std::uint32_t>(res64);
                         state.vgpr[l][vd + 1u] = static_cast<std::uint32_t>(res64 >> 32);
+                        continue;
+                    } else if (m == "v_ashrrev_i64") {
+                        const auto s1_idx = static_cast<std::size_t>(ins.src1.reg_index);
+                        const std::uint64_t v64 = (ins.src1.kind == OperandKind::Vgpr)
+                                                      ? (static_cast<std::uint64_t>(state.vgpr[l][s1_idx]) |
+                                                         (static_cast<std::uint64_t>(state.vgpr[l][s1_idx + 1u]) << 32))
+                                                      : ReadScalarU64(state, ins.src1);
+                        const std::uint64_t sh64 = static_cast<std::uint64_t>(static_cast<std::int64_t>(v64) >> (u0 & 63u));
+                        state.vgpr[l][vd] = static_cast<std::uint32_t>(sh64);
+                        state.vgpr[l][vd + 1u] = static_cast<std::uint32_t>(sh64 >> 32);
                         continue;
                     } else if (m == "v_lshlrev_b64" || m == "v_lshrrev_b64") {
                         const auto s1_idx = static_cast<std::size_t>(ins.src1.reg_index);

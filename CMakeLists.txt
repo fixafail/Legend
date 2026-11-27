@@ -300,6 +300,7 @@ add_executable(xsx_shader_test_target
     tests/d3d12_xs_pkt20_tests.cpp
     tests/d3d12_xs_pkt21_tests.cpp
     tests/d3d12_xs_pkt22_tests.cpp
+    tests/pkt25_correctness_tests.cpp
     src/shims/d3d12_xs/d3d12_pipeline_stages.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
     src/shims/xmem/zen_isa_patcher.cpp

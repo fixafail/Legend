@@ -80,7 +80,7 @@ bool WriteBinaryAtomically(const std::filesystem::path& final_path, const void* 
         std::filesystem::remove(tmp_path, ec);
         return false;
     }
-    if (!MoveFileExW(tmp_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileExW(tmp_path.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         std::filesystem::remove(tmp_path, ec);
         return false;
     }

@@ -160,6 +160,9 @@ struct OracleDispatch {
     D3D12_DISPATCH_ARGUMENTS groups{1, 1, 1};
     bool indirect = false;
     bool serial_wave64 = false;
+    // COMPUTE_PGM_RSRC2.LDS_SIZE in 512-byte blocks. The CPU reference gets exactly this LDS size,
+    // so out-of-range LDS accesses behave alike on both sides.
+    std::uint32_t lds_blocks = 1;
 };
 
 bool TestSerialWaveEligibility() {
@@ -224,7 +227,7 @@ std::vector<std::uint8_t> BuildComputeFspxContainer(std::uint32_t num_threads_x,
     {
         std::vector<std::uint32_t> sec0(7u, 0u);
         sec0[4] = is_wave32 ? 0x00100000u : 0u;
-        sec0[6] = dispatch.serial_wave64 ? 0u : (1u << 15);
+        sec0[6] = dispatch.serial_wave64 ? 0u : ((dispatch.lds_blocks & 0x1FFu) << 15);
 
         std::vector<std::uint32_t> payload = {
             0xD5800000u, 0x03FF0001u, 0x00000000u,
@@ -499,6 +502,7 @@ struct GpuDiffHarness {
         if (!all_match) std::fprintf(stderr, "[FAIL] DiffOracle '%s' GPU readback unavailable\n", kernel_name);
         for (std::size_t s = 0u; s < num_seeds && all_match; ++s) {
             Rdna2WaveState cpu{};
+            if (!dispatch.serial_wave64 && dispatch.lds_blocks != 0u) cpu.lds.assign(dispatch.lds_blocks * 128u, 0u);
             cpu.srv0_bytes.assign(srv_stride, 0u);
             std::memcpy(cpu.srv0_bytes.data(), seed_inputs_srv[s].data(),
                         (std::min<std::size_t>)(seed_inputs_srv[s].size() * 4u, srv_stride));
@@ -1121,7 +1125,8 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
                     barrier_ready_in_scope = true;
                 }
 
-                if (line.find("v4 = g_lds[") != std::string_view::npos) {
+                // Dependent read of the LDS word, bounds-checked against the guest LDS size.
+                if (line.find("v4 = ((_i) < ") != std::string_view::npos && line.find("g_lds[_i]") != std::string_view::npos) {
                     if (!saw_divergent_write || !at_reconverged_block_level || !barrier_ready_in_scope) {
                         return false;
                     }
@@ -1623,6 +1628,249 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
                                    GpuDiffHarness::NativeCompute::Default, disp_8x8);
         ok &= h.RunBatchAndCompare("K9b_2D_SubWarp32_Wave64_DsSwizzleDpp_8x8", 8u, false, k9, rand_inputs, 1u, 0.0f,
                                    GpuDiffHarness::NativeCompute::Default, disp_8x8);
+    }
+
+    // =========================================================================
+    // PKT-25: wave64 semantics that a split into two wave32 halves must preserve.
+    // =========================================================================
+    {
+        // ds_bpermute_b32 with source lanes in the other half: GFX10 wave64 permutes per
+        // 32-lane half, so lane l reads lane (l & 32) | ((l ^ 33) & 31).
+        const std::vector<std::uint32_t> k_bperm = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop2(29u, 2u, 0u, 128u + 33u),                                       // v2 = 33 ^ lane
+            EncVop2(26u, 2u, 2u, 130u),                                             // v2 <<= 2
+            EncDs0(179u, 0u), EncDs1(2u, 1u, 3u),                                   // ds_bpermute_b32 v3, v2, v1
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 3u, 0u),                 // uav[lane] = v3
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_Wave64BpermuteHalfLocal_SplitHalves", 64u, false, k_bperm, rand_inputs, 1u, 0.0f);
+        // The same permute inside a class C program (v_readfirstlane forces the wave64 bridge).
+        std::vector<std::uint32_t> k_bperm_c = {EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),
+                                                EncVop1(2u, 4u, 256u + 1u)};       // v_readfirstlane_b32 s4, v1
+        k_bperm_c.insert(k_bperm_c.end(), k_bperm.begin() + 2, k_bperm.end());
+        ok &= h.RunBatchAndCompare("PKT25_Wave64BpermuteHalfLocal_Bridge", 64u, false, k_bperm_c, rand_inputs, 1u, 0.0f);
+
+        // v_readfirstlane_b32 returns the first active lane of all 64 lanes to both halves.
+        const std::vector<std::uint32_t> k_rfl = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop1(2u, 4u, 256u + 1u),                                             // s4 = readfirstlane(v1)
+            EncVop1(1u, 3u, 4u),                                                    // v3 = s4
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 3u, 0u),                 // uav[lane] = v3
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_Wave64ReadFirstLaneBothHalves", 64u, false, k_rfl, rand_inputs, 1u, 0.0f);
+
+        // A workgroup barrier behind s_cbranch_execz where only lanes 32..63 of the first wave64 are
+        // active. Hardware skips nothing (EXEC != 0); a wave32 half with an empty mask must not skip
+        // the barrier either.
+        const std::vector<std::uint32_t> k_bar = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop2(26u, 5u, 0u, 130u),                                             // v5 = lane << 2
+            EncVop2(29u, 6u, 0u, 129u),                                             // v6 = lane ^ 1
+            EncVop2(26u, 6u, 6u, 130u),                                             // v6 <<= 2
+            EncVopc(195u, 0u, 128u + 32u),                                          // vcc = 32 <= lane
+            EncSop1(36u, 6u, 106u),                                                 // s_and_saveexec_b64 s[6:7], vcc
+            EncSopp(8u, 5),                                                         // s_cbranch_execz +5
+            EncDs0(13u, 0u), EncDs1(5u, 1u, 0u),                                    // ds_write_b32 [v5], v1
+            EncSopp(10u, 0),                                                        // s_barrier
+            EncDs0(54u, 0u), EncDs1(6u, 0u, 3u),                                    // ds_read_b32 v3, [v6]
+            EncSop2(17u, 126u, 6u, 126u),                                           // s_or_b64 exec, exec, s[6:7]
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 3u, 0u),                 // uav[lane] = v3
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_BarrierBehindExeczHalfMask_64", 64u, false, k_bar, rand_inputs, 1u, 0.0f);
+        ok &= h.RunBatchAndCompare("PKT25_BarrierBehindExeczHalfMask_128", 128u, false, k_bar, rand_inputs, 1u, 0.0f);
+
+        // SCC after s_and_saveexec_b64 comes from the new EXEC (ISA 12.3): scc0 must be taken.
+        const std::vector<std::uint32_t> k_saveexec = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop1(1u, 3u, 256u + 1u),                                             // v3 = v1
+            EncSop1(36u, 2u, 128u),                                                 // s_and_saveexec_b64 s[2:3], 0
+            EncSop1(4u, 126u, 2u),                                                  // s_mov_b64 exec, s[2:3]
+            EncSopp(4u, 1),                                                         // s_cbranch_scc0 +1
+            EncVop1(1u, 3u, 129u),                                                  // v3 = 1 (skipped)
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 3u, 0u),                 // uav[lane] = v3
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_SaveexecSccFromNewExec", 64u, false, k_saveexec, rand_inputs, 1u, 0.0f);
+
+        // Byte addresses 0..124 and 30720..30844 are distinct LDS words (no folding to 30 KiB).
+        const std::vector<std::uint32_t> k_lds_far = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop2(26u, 5u, 0u, 130u),                                             // v5 = lane << 2
+            EncVop2(37u, 2u, 1u, 129u),                                             // v2 = v1 + 1
+            EncDs0(13u, 0u), EncDs1(5u, 1u, 0u),                                    // ds_write_b32 [v5], v1
+            EncDs0(13u, 30720u), EncDs1(5u, 2u, 0u),                                // ds_write_b32 [v5] offset:30720, v2
+            EncDs0(54u, 0u), EncDs1(5u, 0u, 3u),                                    // ds_read_b32 v3, [v5]
+            EncDs0(54u, 30720u), EncDs1(5u, 0u, 4u),                                // ds_read_b32 v4, [v5] offset:30720
+            EncVop2(26u, 28u, 0u, 131u),                                            // v28 = lane << 3
+            EncMubuf0(29u, true, false, 0u), EncMubuf1(28u, 3u, 0u),                // uav[lane*8..] = v[3:4]
+            EncSopp(1u, 0)
+        };
+        OracleDispatch lds_32k{};
+        lds_32k.lds_blocks = 64u;
+        ok &= h.RunBatchAndCompare("PKT25_LdsBeyond30KiB_Wave32", 32u, true, k_lds_far, rand_inputs, 2u, 0.0f,
+                                   GpuDiffHarness::NativeCompute::Default, lds_32k);
+
+        // ds_append returns the pre-operation counter to all valid lanes, once per wave.
+        const std::vector<std::uint32_t> k_append = {
+            EncVop1(1u, 7u, 128u),                                                  // v7 = 0
+            EncDs0(13u, 0u), EncDs1(7u, 7u, 0u),                                    // ds_write_b32 [v7], v7 (counter = 0)
+            EncSopp(10u, 0),                                                        // s_barrier
+            EncSop1(3u, 124u, 128u),                                                // s_mov_b32 m0, 0
+            EncDs0(62u, 0u), EncDs1(0u, 0u, 3u),                                    // ds_append v3
+            EncDs0(62u, 0u), EncDs1(0u, 0u, 4u),                                    // ds_append v4
+            EncVop2(26u, 28u, 0u, 131u),                                            // v28 = lane << 3
+            EncMubuf0(29u, true, false, 0u), EncMubuf1(28u, 3u, 0u),                // uav[lane*8..] = v[3:4]
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_DsAppend_Wave32", 32u, true, k_append, rand_inputs, 2u, 0.0f);
+        ok &= h.RunBatchAndCompare("PKT25_DsAppend_Wave64Bridge", 64u, false, k_append, rand_inputs, 2u, 0.0f);
+
+        // ds_write2_b64 (DATA at OFFSET0*8, DATA2 at OFFSET1*8) and ds_write_b96, read back as 2 x b128.
+        const std::vector<std::uint32_t> k_wr = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop2(26u, 5u, 0u, 128u + 5u),                                        // v5 = lane << 5
+            EncVop1(1u, 10u, 256u + 1u), EncVop2(29u, 11u, 1u, 128u + 21u),         // v10 = v1, v11 = v1 ^ 21
+            EncVop2(37u, 12u, 1u, 129u), EncVop2(37u, 13u, 1u, 130u),               // v12 = v1 + 1, v13 = v1 + 2
+            EncVop2(37u, 14u, 1u, 131u), EncVop2(37u, 15u, 1u, 132u),               // v14 = v1 + 3, v15 = v1 + 4
+            EncVop2(37u, 16u, 1u, 133u),                                            // v16 = v1 + 5
+            EncVop2(37u, 17u, 1u, 134u),                                            // v17 = v1 + 6
+            EncDs0(78u, 0x0300u), EncDs1(5u, 10u, 0u) | (12u << 16),                // ds_write2_b64 [v5], v[10:11], v[12:13] off0:0 off1:3
+            EncDs0(222u, 8u), EncDs1(5u, 14u, 0u),                                  // ds_write_b96 [v5] offset:8, v[14:16] (bytes 8..19)
+            EncDs0(13u, 20u), EncDs1(5u, 17u, 0u),                                  // ds_write_b32 [v5] offset:20, v17
+            EncDs0(255u, 0u), EncDs1(5u, 0u, 20u),                                  // ds_read_b128 v[20:23], [v5]
+            EncDs0(255u, 16u), EncDs1(5u, 0u, 24u),                                 // ds_read_b128 v[24:27], [v5] offset:16
+            EncVop2(26u, 28u, 0u, 128u + 5u),                                       // v28 = lane << 5
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 20u, 0u),               // uav[+0..15]  = v[20:23]
+            EncMubuf0(30u, true, false, 16u), EncMubuf1(28u, 24u, 0u),              // uav[+16..31] = v[24:27]
+            EncSopp(1u, 0)
+        };
+        OracleDispatch lds_1k{};
+        lds_1k.lds_blocks = 2u; // 32 lanes x 32 bytes
+        ok &= h.RunBatchAndCompare("PKT25_DsWrite2B64AndB96", 32u, true, k_wr, rand_inputs, 8u, 0.0f,
+                                   GpuDiffHarness::NativeCompute::Default, lds_1k);
+
+        // Newly translated VALU/SALU opcodes on random data (incl. +-0, +-Inf, NaN, denormals).
+        const std::vector<std::uint32_t> k_new = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop2(37u, 2u, 0u, 129u), EncVop2(27u, 2u, 2u, 128u + 63u),           // v2 = (lane + 1) & 63
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(2u, 2u, 0u),                 // v2 = srv[(lane+1)&63]
+            EncVop3A0(883u, 3u, 0, 3), EncVop3A1(256u + 1u, 256u + 2u, 256u + 1u),  // v_mad_u32_u16 v3, v1.hi, v2.hi, v1
+            EncVop3A0(376u, 4u), EncVop3A1(256u + 1u, 256u + 2u, 256u + 0u),        // v_xor3_b32 v4, v1, v2, v0
+            EncVop2(27u, 6u, 2u, 255u), 0x000000FFu,                                // v6 = v2 & 0xFF
+            EncVop2(37u, 6u, 6u, 255u), 0xFFFFFF80u,                                // v6 -= 128 (exponent -128..127)
+            EncVop3A0(866u, 5u), EncVop3A1(256u + 1u, 256u + 6u, 0u),               // v_ldexp_f32 v5, v1, v6
+            EncSop1(3u, 4u, 255u), 0x87654321u, EncSop1(3u, 5u, 255u), 0x0FEDCBA9u, // lane selects
+            EncVop3A0(887u, 7u), EncVop3A1(256u + 1u, 4u, 5u),                      // v_permlane16_b32 v7, v1, s4, s5
+            EncVop3B0(784u, 8u, 24u), EncVop3A1(256u + 1u, 256u + 2u, 0u),          // v_sub_co_u32 v8, s[24:25], v1, v2
+            EncVop3A0(257u, 9u), EncVop3A1(128u, 129u, 24u),                        // v9 = borrow ? 1 : 0
+            EncVop2(27u, 12u, 1u, 128u + 63u),                                      // v12 = v1 & 63
+            EncVop3A0(769u, 10u), EncVop3A1(256u + 12u, 256u + 1u, 0u),             // v_ashrrev_i64 v[10:11], v12, v[1:2]
+            EncVop1(1u, 13u, 256u + 2u), EncVop1(82u, 13u, 256u + 1u),              // v13 = v2; v_cvt_u16_f16 v13, v1
+            EncSop2(44u, 14u, 4u, 5u), EncSop2(52u, 15u, 4u, 5u),                   // s14 = absdiff, s15 = pack_hh
+            EncSop1(59u, 16u, 4u),                                                  // s[16:17] = bitreplicate(s4)
+            EncVop1(1u, 14u, 14u), EncVop1(1u, 15u, 15u), EncVop1(1u, 16u, 16u),    // v14..v16 = s14..s16
+            EncVop2(26u, 28u, 0u, 128u + 6u),                                       // v28 = lane << 6
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 3u, 0u),                // uav[+0..15]  = v[3:6]
+            EncMubuf0(30u, true, false, 16u), EncMubuf1(28u, 7u, 0u),               // uav[+16..31] = v[7:10]
+            EncMubuf0(30u, true, false, 32u), EncMubuf1(28u, 11u, 0u),              // uav[+32..47] = v[11:14]
+            EncMubuf0(29u, true, false, 48u), EncMubuf1(28u, 15u, 0u),              // uav[+48..55] = v[15:16]
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_NewScalarVectorOpcodes", 64u, false, k_new, rand_inputs, 16u, 0.0f);
+
+        // Scalar opcodes on per-seed random SGPRs (v_readfirstlane), incl. SCC of s_absdiff_i32 and s_not_b64.
+        const std::vector<std::uint32_t> k_salu = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop2(37u, 2u, 0u, 129u), EncVop2(27u, 2u, 2u, 128u + 63u),           // v2 = (lane + 1) & 63
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(2u, 2u, 0u),                 // v2 = srv[(lane+1)&63]
+            EncVop1(2u, 4u, 256u + 1u), EncVop1(2u, 5u, 256u + 2u),                 // s4 = rfl(v1), s5 = rfl(v2)
+            EncSop2(50u, 6u, 5u, 4u), EncSop2(51u, 7u, 5u, 4u),                     // s_pack_ll s6, s_pack_lh s7
+            EncSop2(52u, 8u, 5u, 4u), EncSop1(26u, 9u, 4u),                         // s_pack_hh s8, s_sext_i32_i16 s9
+            EncSop1(12u, 10u, 4u),                                                  // s_brev_b64 s[10:11], s[4:5]
+            EncSop2(44u, 12u, 5u, 4u), EncSop2(10u, 13u, 128u, 129u),               // s12 = absdiff, s13 = SCC
+            EncSop1(59u, 14u, 4u),                                                  // s_bitreplicate_b64_b32 s[14:15], s4
+            EncSop1(8u, 16u, 4u), EncSop2(10u, 18u, 128u, 129u),                    // s_not_b64 s[16:17], s18 = SCC
+            EncVop1(1u, 3u, 6u), EncVop1(1u, 4u, 7u), EncVop1(1u, 5u, 8u), EncVop1(1u, 6u, 9u),
+            EncVop1(1u, 7u, 10u), EncVop1(1u, 8u, 11u), EncVop1(1u, 9u, 12u), EncVop1(1u, 10u, 13u),
+            EncVop1(1u, 11u, 14u), EncVop1(1u, 12u, 15u), EncVop1(1u, 13u, 16u), EncVop1(1u, 14u, 17u),
+            EncVop1(1u, 15u, 18u), EncVop1(1u, 16u, 128u), EncVop1(1u, 17u, 128u), EncVop1(1u, 18u, 128u),
+            EncVop2(26u, 28u, 0u, 128u + 6u),                                       // v28 = lane << 6
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 3u, 0u),                // uav[+0..15]  = v[3:6]
+            EncMubuf0(30u, true, false, 16u), EncMubuf1(28u, 7u, 0u),               // uav[+16..31] = v[7:10]
+            EncMubuf0(30u, true, false, 32u), EncMubuf1(28u, 11u, 0u),              // uav[+32..47] = v[11:14]
+            EncMubuf0(30u, true, false, 48u), EncMubuf1(28u, 15u, 0u),              // uav[+48..63] = v[15:18]
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_ScalarOpcodesRandom_Wave32", 32u, true, k_salu, rand_inputs, 16u, 0.0f);
+        ok &= h.RunBatchAndCompare("PKT25_ScalarOpcodesRandom_Wave64Bridge", 64u, false, k_salu, rand_inputs, 16u, 0.0f);
+
+        // v_subrev_co_u32 with borrow and v_mad_u32_u16 with OPSEL and CLAMP.
+        const std::vector<std::uint32_t> k_vcarry = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop2(37u, 2u, 0u, 129u), EncVop2(27u, 2u, 2u, 128u + 63u),           // v2 = (lane + 1) & 63
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(2u, 2u, 0u),                 // v2 = srv[(lane+1)&63]
+            EncVop3B0(793u, 3u, 24u), EncVop3A1(256u + 1u, 256u + 2u, 0u),          // v_subrev_co_u32 v3, s[24:25], v1, v2
+            EncVop3A0(257u, 4u), EncVop3A1(128u, 129u, 24u),                        // v4 = borrow ? 1 : 0
+            EncVop3A0(883u, 5u, 1, 1), EncVop3A1(256u + 1u, 256u + 2u, 256u + 2u),  // v_mad_u32_u16 v5, v1.hi, v2.lo, v2 clamp
+            EncVop3A0(883u, 6u, 1, 2), EncVop3A1(256u + 1u, 256u + 2u, 256u + 1u),  // v_mad_u32_u16 v6, v1.lo, v2.hi, v1 clamp
+            EncVop2(26u, 28u, 0u, 128u + 4u),                                       // v28 = lane << 4
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 3u, 0u),                // uav[lane*16..] = v[3:6]
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_SubrevCoAndMadU32U16Clamp_Wave64", 64u, false, k_vcarry, rand_inputs, 4u, 0.0f);
+        ok &= h.RunBatchAndCompare("PKT25_SubrevCoAndMadU32U16Clamp_Wave32", 32u, true, k_vcarry, rand_inputs, 4u, 0.0f);
+
+        // ds_min_i32 / ds_max_i32 (signed, eight lanes per word) and ds_consume once per wave.
+        const std::vector<std::uint32_t> k_lds_atom = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop2(37u, 2u, 0u, 129u), EncVop2(27u, 2u, 2u, 128u + 63u),           // v2 = (lane + 1) & 63
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(2u, 2u, 0u),                 // v2 = srv[(lane+1)&63]
+            EncVop2(26u, 5u, 0u, 130u),                                             // v5 = lane << 2
+            EncDs0(13u, 0u), EncDs1(5u, 1u, 0u),                                    // ds_write_b32 [v5], v1
+            EncVop1(1u, 7u, 128u), EncVop1(1u, 8u, 255u), 1000u,                    // v7 = 0, v8 = 1000
+            EncDs0(13u, 256u), EncDs1(7u, 8u, 0u),                                  // ds_write_b32 [v7] offset:256, v8
+            EncSopp(10u, 0),                                                        // s_barrier
+            EncVop2(27u, 9u, 0u, 128u + 7u), EncVop2(26u, 9u, 9u, 130u),            // v9 = (lane & 7) << 2
+            EncDs0(5u, 0u), EncDs1(9u, 2u, 0u),                                     // ds_min_i32 [v9], v2
+            EncDs0(6u, 32u), EncDs1(9u, 2u, 0u),                                    // ds_max_i32 [v9] offset:32, v2
+            EncSop1(3u, 124u, 128u),                                                // s_mov_b32 m0, 0
+            EncDs0(61u, 256u), EncDs1(0u, 0u, 10u),                                 // ds_consume v10 offset:256
+            EncSopp(10u, 0),                                                        // s_barrier
+            EncDs0(54u, 0u), EncDs1(5u, 0u, 11u),                                   // ds_read_b32 v11, [v5]
+            EncDs0(54u, 256u), EncDs1(7u, 0u, 12u),                                 // ds_read_b32 v12, [v7] offset:256
+            EncVop1(1u, 13u, 128u),                                                 // v13 = 0
+            EncVop2(26u, 28u, 0u, 128u + 4u),                                       // v28 = lane << 4
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 10u, 0u),               // uav[lane*16..] = v[10:13]
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_DsMinMaxI32AndConsume_Wave32", 32u, true, k_lds_atom, rand_inputs, 4u, 0.0f);
+        ok &= h.RunBatchAndCompare("PKT25_DsMinMaxI32AndConsume_Wave64Bridge", 64u, false, k_lds_atom, rand_inputs, 4u, 0.0f);
+
+        // ds_write2st64_b64 (DATA at OFFSET0*512, DATA2 at OFFSET1*512) and ds_read_b96.
+        const std::vector<std::uint32_t> k_st64 = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop2(26u, 5u, 0u, 128u + 4u),                                        // v5 = lane << 4
+            EncVop1(1u, 10u, 256u + 1u), EncVop2(29u, 11u, 1u, 128u + 21u),         // v10 = v1, v11 = v1 ^ 21
+            EncVop2(37u, 12u, 1u, 129u), EncVop2(37u, 13u, 1u, 130u),               // v12 = v1 + 1, v13 = v1 + 2
+            EncVop2(37u, 14u, 1u, 131u), EncVop2(37u, 15u, 1u, 132u),               // v14 = v1 + 3, v15 = v1 + 4
+            EncDs0(77u, 8u), EncDs1(5u, 14u, 0u),                                   // ds_write_b64 [v5] offset:8, v[14:15]
+            EncDs0(77u, 520u), EncDs1(5u, 14u, 0u),                                 // ds_write_b64 [v5] offset:520, v[14:15]
+            EncDs0(79u, 0x0100u), EncDs1(5u, 10u, 0u) | (12u << 16),                // ds_write2st64_b64 [v5], v[10:11], v[12:13] off1:1
+            EncDs0(254u, 0u), EncDs1(5u, 0u, 20u),                                  // ds_read_b96 v[20:22], [v5]
+            EncDs0(254u, 512u), EncDs1(5u, 0u, 24u),                                // ds_read_b96 v[24:26], [v5] offset:512
+            EncVop1(1u, 23u, 128u), EncVop1(1u, 27u, 128u),                         // v23 = v27 = 0
+            EncVop2(26u, 28u, 0u, 128u + 5u),                                       // v28 = lane << 5
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 20u, 0u),               // uav[+0..15]  = v[20:23]
+            EncMubuf0(30u, true, false, 16u), EncMubuf1(28u, 24u, 0u),              // uav[+16..31] = v[24:27]
+            EncSopp(1u, 0)
+        };
+        OracleDispatch lds_2blk{};
+        lds_2blk.lds_blocks = 2u; // 32 lanes x 16 bytes at stride 0 and 512
+        ok &= h.RunBatchAndCompare("PKT25_DsWrite2St64B64AndReadB96", 32u, true, k_st64, rand_inputs, 8u, 0.0f,
+                                   GpuDiffHarness::NativeCompute::Default, lds_2blk);
     }
     return ok;
 }

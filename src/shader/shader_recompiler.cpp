@@ -49,16 +49,20 @@ std::uint32_t ComputePsFlatMaskHelper(const ParsedShaderContainer& p, std::uint3
 
 void ShaderRecompiler::Initialize(const std::filesystem::path& cache_dir, std::uint32_t max_sm_minor) noexcept {
     cache_.SetDirectory(cache_dir);
+    // Stage 2 keys the signed DXIL by the complete compiler input, so it stays valid when the
+    // translator changes but the emitted HLSL of a shader does not.
+    hlsl_cache_.SetFingerprintBound(false);
+    hlsl_cache_.SetMemoryLayerEnabled(false);
+    hlsl_cache_.SetDirectory(cache_dir.empty() ? cache_dir : cache_dir / L"hlsl_dxil");
     max_sm_minor_ = max_sm_minor;
     {
         std::unique_lock<std::shared_mutex> lk(ram_cache_mutex_);
         ram_results_.clear();
         ram_cache_gen_ = cache_.GetGeneration();
     }
-    wchar_t strict_buf[16]{};
-    if (GetEnvironmentVariableW(L"XSX_SHADER_STRICT", strict_buf, 16u) > 0u && strict_buf[0] == L'1') {
-        strict_validation_.store(true, std::memory_order_relaxed);
-    }
+    // A translation that dropped guest instructions is not the guest program. It is rejected for
+    // execution; SetStrictValidation(false) only serves diagnostics that inspect such output.
+    strict_validation_.store(true, std::memory_order_relaxed);
 }
 
 void ShaderRecompiler::RecordPreparedHit() noexcept {
@@ -548,10 +552,25 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
         return out;
     }
 
-    auto dxc = CompileHlslToSignedDxil(hlsl.source, hlsl.entry_point, hlsl.stage, max_sm_minor_);
+    std::string hlsl_key_input = DescribeDxcInvocation(hlsl.source.size(), hlsl.entry_point, hlsl.stage, max_sm_minor_);
+    hlsl_key_input.push_back(static_cast<char>(0));
+    hlsl_key_input += hlsl.source;
+    const std::string hlsl_key = Sha256ToHex(ComputeSha256(hlsl_key_input.data(), hlsl_key_input.size()));
+    hlsl_key_input.clear();
+    hlsl_key_input.shrink_to_fit();
+    DxilCompileResult dxc{};
+    if (hlsl_cache_.Lookup(hlsl_key, dxc.bytecode)) {
+        dxc.success = true;
+        dxc.signed_dxil = true;
+        dxc.target_profile = DxcTargetProfile(hlsl.stage, max_sm_minor_) + " HLSL-Cache";
+        hlsl_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        dxc = CompileHlslToSignedDxil(hlsl.source, hlsl.entry_point, hlsl.stage, max_sm_minor_);
+        dxc_compiles_.fetch_add(1, std::memory_order_relaxed);
+        if (dxc.success && dxc.signed_dxil && !dxc.bytecode.empty()) (void)hlsl_cache_.Store(hlsl_key, dxc.bytecode);
+    }
     const std::uint64_t dt_ns = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - t0);
     gt.shader_compile_ns_total.fetch_add(dt_ns, std::memory_order_relaxed);
-    dxc_compiles_.fetch_add(1, std::memory_order_relaxed);
     if (!dxc.success || dxc.bytecode.empty()) {
         failures_.fetch_add(1, std::memory_order_relaxed);
         gt.shaders_failed.fetch_add(1u, std::memory_order_relaxed);
@@ -585,6 +604,7 @@ RecompilerTelemetry ShaderRecompiler::GetTelemetry() const noexcept {
     t.total_requests = total_requests_.load(std::memory_order_relaxed);
     t.cache_hits = cs.mem_hits + cs.disk_hits;
     t.dxc_compiles = dxc_compiles_.load(std::memory_order_relaxed);
+    t.hlsl_cache_hits = hlsl_cache_hits_.load(std::memory_order_relaxed);
     t.single_flight_hits = single_flight_hits_.load(std::memory_order_relaxed);
     t.passthroughs = passthroughs_.load(std::memory_order_relaxed);
     t.failures = failures_.load(std::memory_order_relaxed);

@@ -403,6 +403,7 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
         if (sh + 0x98ULL <= fssm_size && sh + 0x98ULL <= code_abs) {
             const std::uint32_t rsrc2 = ReadU32(fssm_bytes + sh + 0x88u);
             if (rsrc2 != 0u && rsrc2 != 0xDEADBEEFu) {
+                out_abi.compute_pgm_rsrc2 = rsrc2;
                 user_sgprs = (rsrc2 >> 1) & 0x1Fu;
                 tgid_mask = static_cast<std::uint8_t>((rsrc2 >> 7) & 0x7u);
             }
@@ -683,6 +684,25 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
     return true;
 }
 
+bool IsCompleteFspxSection7RecordStream(const std::uint8_t* sec7_bytes, std::size_t sec7_size) noexcept {
+    // Layout observed on all 2726 loose FSPX compute programs of the title: header tag 0x403,
+    // dword 1 = section size - 20, then 8-dword records from dword 6 in the order
+    // 0x41 (resource/root binding)*, 0x42 (bind info)*, and exactly one 0x43 footer at the end.
+    if (!sec7_bytes || sec7_size < 24u + 32u || (sec7_size % 4u) != 0u) return false;
+    if (ReadU32(sec7_bytes) != 0x403u || ReadU32(sec7_bytes + 4u) != sec7_size - 20u) return false;
+    const std::size_t n_dw = sec7_size / 4u;
+    if ((n_dw - 6u) % 8u != 0u) return false;
+    std::uint32_t phase = 0x41u;
+    for (std::size_t idx = 6u; idx < n_dw; idx += 8u) {
+        const std::uint32_t tag = ReadU32(sec7_bytes + idx * 4u);
+        if (tag < phase || tag > 0x43u) return false;
+        phase = tag;
+        const bool last = idx + 8u == n_dw;
+        if ((tag == 0x43u) != last) return false;
+    }
+    return phase == 0x43u;
+}
+
 bool ParseFspxSection7Abi(const std::uint8_t* sec7_bytes,
                           std::size_t sec7_size,
                           std::uint32_t compute_pgm_rsrc2,
@@ -692,11 +712,15 @@ bool ParseFspxSection7Abi(const std::uint8_t* sec7_bytes,
                           ScarlettRootAbi& out_abi) noexcept {
     out_abi.is_wave32 = is_wave32;
     out_abi.lds_byte_size = lds_byte_size;
+    out_abi.compute_pgm_rsrc2 = compute_pgm_rsrc2;
     if (!sec7_bytes || sec7_size < 24u) return false;
     const std::size_t n_dw = sec7_size / 4u;
     if (ReadU32(sec7_bytes) != 0x403u) return false;
 
     out_abi.has_fssm_abi = true;
+    // The 0x41 records are the complete root parameter map of a loose compute program
+    // (the FSSM META table equivalent) only when the record stream is intact.
+    out_abi.has_meta_section = IsCompleteFspxSection7RecordStream(sec7_bytes, sec7_size);
     const std::uint32_t user_sgprs = (compute_pgm_rsrc2 >> 1) & 0x1Fu;
     const std::uint8_t tgid_mask = static_cast<std::uint8_t>((compute_pgm_rsrc2 >> 7) & 0x7u);
     out_abi.compute_user_sgprs = static_cast<std::uint8_t>(user_sgprs);

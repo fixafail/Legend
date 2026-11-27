@@ -47,6 +47,15 @@ private:
     IDxcValidator* validator_ = nullptr;
 };
 
+// Optimization level passed to DXC for an HLSL text of the given size.
+const wchar_t* SelectDxcOptimizationFlag(std::size_t hlsl_bytes) noexcept;
+// Target profile (for example cs_6_6) for a stage and the highest supported SM 6 minor version.
+std::string DxcTargetProfile(ShaderStage stage, std::uint32_t max_sm_minor);
+// Everything besides the HLSL text that determines the signed DXIL: compiler and validator
+// binaries and the exact DXC arguments. Used for the HLSL-keyed DXIL cache.
+std::string DescribeDxcInvocation(std::size_t hlsl_bytes, std::string_view entry_point,
+                                  ShaderStage stage, std::uint32_t max_sm_minor);
+
 // Kompiliert HLSL ueber ThreadLocalDxcCompiler (dxcompiler.dll -> DXIL) und signiert ueber dxil.dll.
 DxilCompileResult CompileHlslToSignedDxil(const std::string& hlsl_source,
                                           const std::string& entry_point,

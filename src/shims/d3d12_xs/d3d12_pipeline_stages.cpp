@@ -65,8 +65,10 @@ static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& res
                  guest.root_abi.has_fssm_abi &&
                  guest.root_abi.bindless_res_heap_sgpr < 0) ||
                 guest.kind == shader::ContainerKind::RawRdna2Isa;
+            // The section 7 root map is complete only for an intact record stream. Without it
+            // the generic analysis below reports the stage's resource access as unknown.
             if (guest.kind == shader::ContainerKind::ScarlettAcccFspx && guest.root_abi.has_fssm_abi &&
-                guest.root_abi.bindless_res_heap_sgpr < 0) {
+                guest.root_abi.has_meta_section && guest.root_abi.bindless_res_heap_sgpr < 0) {
                 if (guest.root_abi.root_tables.empty()) {
                     shader::StageResourceAccess access;
                     access.fixed_tables.proven = true;
@@ -75,7 +77,6 @@ static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& res
                 } else {
                     auto fssm_like = guest;
                     fssm_like.kind = shader::ContainerKind::ScarlettXdatFssm;
-                    fssm_like.root_abi.has_meta_section = true;
                     stage.resource_access = shader::AnalyzeStageResourceAccess(fssm_like);
                 }
             } else if (guest.kind == shader::ContainerKind::RawRdna2Isa) {

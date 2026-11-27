@@ -1921,6 +1921,23 @@ struct PlacedHeapUses {
         bool address_consumer = false;
         TextureDescriptorUses address_slots;
         std::shared_ptr<const std::string> address_reason;
+        bool has_slot_stats = false;
+        std::uint64_t max_logical_slot = 0;
+        std::uint32_t max_native_slot = 0;
+        std::uint32_t folded_binds = 0;
+
+        void NoteSlotSpan(std::uint64_t logical_begin,
+                          std::uint64_t span,
+                          std::uint32_t native_begin,
+                          std::uint64_t eff_cap) noexcept {
+            if (span == 0ULL) return;
+            const std::uint64_t last_log = logical_begin + span - 1ULL;
+            const std::uint32_t last_nat = native_begin + static_cast<std::uint32_t>(span - 1ULL);
+            if (!has_slot_stats || last_log > max_logical_slot) max_logical_slot = last_log;
+            if (!has_slot_stats || last_nat > max_native_slot) max_native_slot = last_nat;
+            if (eff_cap > 0ULL && last_log >= eff_cap) ++folded_binds;
+            has_slot_stats = true;
+        }
     };
     std::vector<Entry> heaps;
 
@@ -1944,6 +1961,14 @@ struct PlacedHeapUses {
             if (!dest.address_reason) dest.address_reason = source.address_reason;
             if (opaque_addresses && !dest.address_reason && ProfileSubmittedAddressSrvs())
                 dest.address_reason = std::make_shared<const std::string>("bundle");
+            if (source.has_slot_stats) {
+                if (!dest.has_slot_stats || source.max_logical_slot > dest.max_logical_slot)
+                    dest.max_logical_slot = source.max_logical_slot;
+                if (!dest.has_slot_stats || source.max_native_slot > dest.max_native_slot)
+                    dest.max_native_slot = source.max_native_slot;
+                dest.folded_binds += source.folded_binds;
+                dest.has_slot_stats = true;
+            }
         }
     }
     void Refresh(XboxDevice* device) {
@@ -3199,6 +3224,225 @@ void UnregisterShaderVisHeapForVaDir(XboxDevice* d, const XboxDescriptorHeap* xh
     std::erase_if(d->va_dir_live_heaps, [xh](const XboxDevice::ShaderVisHeapRec& r) { return r.xh == xh; });
 }
 
+bool ComputeDispatchTimingEnabled() noexcept {
+    static const bool enabled = []() {
+        char buf[16]{};
+        if (GetEnvironmentVariableA("XSX_TRACE_COMPUTE_DISPATCH_TIMING", buf, sizeof(buf)) == 0) return false;
+        return buf[0] != '\0' && buf[0] != '0';
+    }();
+    return enabled;
+}
+
+double ComputeDispatchTimingMinMs() noexcept {
+    static const double min_ms = []() {
+        char buf[32]{};
+        if (GetEnvironmentVariableA("XSX_COMPUTE_TIMING_MIN_MS", buf, sizeof(buf)) == 0) return 2.0;
+        char* end = nullptr;
+        const double v = std::strtod(buf, &end);
+        return (end != buf && v >= 0.0) ? v : 2.0;
+    }();
+    return min_ms;
+}
+
+bool HeapSlotTraceEnabled() noexcept {
+    static const bool enabled = []() {
+        char buf[16]{};
+        if (GetEnvironmentVariableA("XSX_TRACE_HEAP_SLOTS", buf, sizeof(buf)) == 0) return false;
+        return buf[0] != '\0' && buf[0] != '0';
+    }();
+    return enabled;
+}
+
+struct ComputeTimingBatch {
+    static constexpr UINT kMaxDispatches = 2048u;
+    Microsoft::WRL::ComPtr<ID3D12QueryHeap> query_heap;
+    Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+    std::vector<std::string> labels;
+    UINT recorded_count = 0u;
+};
+
+class ComputeTimingMonitor {
+public:
+    struct PendingSubmit {
+        std::uint64_t seq = 0;
+        const void* queue = nullptr;
+        D3D12_COMMAND_LIST_TYPE q_type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        UINT64 target = 0;
+        UINT64 timestamp_freq = 0;
+        ULONGLONG started_ms = 0;
+        bool stall_reported = false;
+        std::vector<std::shared_ptr<ComputeTimingBatch>> batches;
+    };
+
+    static ComputeTimingMonitor& Instance() {
+        static ComputeTimingMonitor inst;
+        return inst;
+    }
+
+    void Enqueue(const void* queue,
+                 D3D12_COMMAND_LIST_TYPE q_type,
+                 ID3D12Fence* fence,
+                 UINT64 target,
+                 UINT64 ts_freq,
+                 std::vector<std::shared_ptr<ComputeTimingBatch>>&& batches) {
+        if (!fence || batches.empty()) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!started_worker_) {
+            started_worker_ = true;
+            worker_ = std::thread([this] { Run(); });
+            worker_.detach();
+        }
+        PendingSubmit sub{};
+        sub.seq = ++next_seq_;
+        sub.queue = queue;
+        sub.q_type = q_type;
+        sub.fence = fence;
+        sub.target = target;
+        sub.timestamp_freq = ts_freq ? ts_freq : 1000000000ULL;
+        sub.started_ms = GetTickCount64();
+        sub.batches = std::move(batches);
+        pending_.push_back(std::move(sub));
+        cv_.notify_one();
+    }
+
+private:
+    ComputeTimingMonitor() = default;
+
+    static void ReportCompleted(const PendingSubmit& sub) {
+        const double min_ms = ComputeDispatchTimingMinMs();
+        const double inv_freq_ms = 1000.0 / static_cast<double>(sub.timestamp_freq);
+        double max_ms = 0.0;
+        std::string max_label;
+        UINT total_dispatches = 0u;
+        for (std::size_t bi = 0; bi < sub.batches.size(); ++bi) {
+            const auto& b = *sub.batches[bi];
+            if (!b.readback || b.recorded_count == 0u) continue;
+            total_dispatches += b.recorded_count;
+            void* mapped = nullptr;
+            const D3D12_RANGE rr{0u, static_cast<SIZE_T>(b.recorded_count) * 2u * sizeof(UINT64)};
+            if (FAILED(b.readback->Map(0u, &rr, &mapped)) || !mapped) continue;
+            const auto* ticks = static_cast<const UINT64*>(mapped);
+            for (UINT i = 0u; i < b.recorded_count; ++i) {
+                const UINT64 t0 = ticks[i * 2u];
+                const UINT64 t1 = ticks[i * 2u + 1u];
+                const double dur_ms = (t0 != 0ULL && t1 >= t0) ? static_cast<double>(t1 - t0) * inv_freq_ms : -1.0;
+                if (dur_ms > max_ms) {
+                    max_ms = dur_ms;
+                    max_label = b.labels[i];
+                }
+                if (dur_ms >= min_ms) {
+                    char hdr[192]{};
+                    std::snprintf(hdr, sizeof(hdr),
+                                  "COMPUTE_TIMING slow submit=%llu q=T%u list[%zu] op#%u dur=%.3f ms: ",
+                                  static_cast<unsigned long long>(sub.seq), static_cast<unsigned>(sub.q_type),
+                                  bi, i, dur_ms);
+                    XSX_LOG_INFO("GPU_QUEUE", std::string(hdr) + b.labels[i]);
+                }
+            }
+            const D3D12_RANGE wr{0u, 0u};
+            b.readback->Unmap(0u, &wr);
+        }
+        if (min_ms <= 0.0 && total_dispatches > 0u) {
+            char sum[192]{};
+            std::snprintf(sum, sizeof(sum),
+                          "COMPUTE_TIMING submit=%llu q=T%u dispatches=%u max_dur=%.3f ms (%s)",
+                          static_cast<unsigned long long>(sub.seq), static_cast<unsigned>(sub.q_type),
+                          total_dispatches, max_ms, max_label.c_str());
+            XSX_LOG_INFO("GPU_QUEUE", sum);
+        }
+    }
+
+    static void ReportStallOrRemoved(const PendingSubmit& sub, const char* reason, ULONGLONG elapsed_ms) {
+        const double inv_freq_ms = 1000.0 / static_cast<double>(sub.timestamp_freq);
+        char banner[220]{};
+        std::snprintf(banner, sizeof(banner),
+                      "COMPUTE_TIMING %s submit=%llu queue=%p q=T%u fence_target=%llu elapsed=%llu ms lists=%zu",
+                      reason, static_cast<unsigned long long>(sub.seq), sub.queue,
+                      static_cast<unsigned>(sub.q_type), static_cast<unsigned long long>(sub.target),
+                      static_cast<unsigned long long>(elapsed_ms), sub.batches.size());
+        XSX_LOG_ERROR("GPU_QUEUE", banner);
+        for (std::size_t bi = 0; bi < sub.batches.size(); ++bi) {
+            const auto& b = *sub.batches[bi];
+            if (!b.readback || b.recorded_count == 0u) continue;
+            void* mapped = nullptr;
+            const D3D12_RANGE rr{0u, static_cast<SIZE_T>(b.recorded_count) * 2u * sizeof(UINT64)};
+            if (FAILED(b.readback->Map(0u, &rr, &mapped)) || !mapped) continue;
+            const auto* ticks = static_cast<const UINT64*>(mapped);
+            for (UINT i = 0u; i < b.recorded_count; ++i) {
+                const UINT64 t0 = ticks[i * 2u];
+                const UINT64 t1 = ticks[i * 2u + 1u];
+                char line[256]{};
+                if (t0 != 0ULL && t1 != 0ULL) {
+                    const double dur_ms = (t1 >= t0) ? static_cast<double>(t1 - t0) * inv_freq_ms : 0.0;
+                    std::snprintf(line, sizeof(line), "  list[%zu] #%u [DONE %.3f ms] ", bi, i, dur_ms);
+                    XSX_LOG_ERROR("GPU_QUEUE", std::string(line) + b.labels[i]);
+                } else if (t0 != 0ULL && t1 == 0ULL) {
+                    std::snprintf(line, sizeof(line),
+                                  "  list[%zu] #%u [*** HUNG / IN-FLIGHT *** start_tick=%llu end_tick=0] ",
+                                  bi, i, static_cast<unsigned long long>(t0));
+                    XSX_LOG_ERROR("GPU_QUEUE", std::string(line) + b.labels[i]);
+                } else {
+                    std::snprintf(line, sizeof(line), "  list[%zu] #%u [NOT_REACHED] ", bi, i);
+                    XSX_LOG_ERROR("GPU_QUEUE", std::string(line) + b.labels[i]);
+                }
+            }
+            const D3D12_RANGE wr{0u, 0u};
+            b.readback->Unmap(0u, &wr);
+        }
+        xsx::FlushLogFile();
+    }
+
+    void Run() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            cv_.wait(lock, [this] { return !pending_.empty(); });
+            std::vector<PendingSubmit> done_list;
+            const ULONGLONG now = GetTickCount64();
+            for (auto it = pending_.begin(); it != pending_.end();) {
+                const UINT64 completed = it->fence->GetCompletedValue();
+                if (completed == UINT64_MAX) {
+                    PendingSubmit sub = std::move(*it);
+                    it = pending_.erase(it);
+                    lock.unlock();
+                    ReportStallOrRemoved(sub, "DEVICE_REMOVED", now - sub.started_ms);
+                    lock.lock();
+                    continue;
+                }
+                if (completed >= it->target) {
+                    done_list.push_back(std::move(*it));
+                    it = pending_.erase(it);
+                    continue;
+                }
+                if (!it->stall_reported && now - it->started_ms >= 1500ULL) {
+                    it->stall_reported = true;
+                    const PendingSubmit snap = *it;
+                    lock.unlock();
+                    ReportStallOrRemoved(snap, "STALLED_OVER_1500MS", now - snap.started_ms);
+                    lock.lock();
+                    break;
+                }
+                ++it;
+            }
+            if (!done_list.empty()) {
+                lock.unlock();
+                for (const auto& sub : done_list) ReportCompleted(sub);
+                lock.lock();
+            }
+            if (!pending_.empty()) {
+                cv_.wait_for(lock, std::chrono::milliseconds(50));
+            }
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<PendingSubmit> pending_;
+    std::uint64_t next_seq_ = 0;
+    bool started_worker_ = false;
+    std::thread worker_;
+};
+
 void RegisterAndPopulateShaderVisHeapForVaDir(XboxDevice* d,
                                               const XboxDescriptorHeap* xh,
                                               ID3D12DescriptorHeap* nat,
@@ -3437,6 +3681,7 @@ struct XboxCommandList {
     std::vector<DrawConstant> draw_constants;
     bool is_open = true;
     bool has_valid_recording = true;
+    bool close_failed = false; // the last Close() returned a failure to the caller
     std::vector<PipeMarker> pipe_markers;
     std::vector<std::string> dred_shader_markers;
     std::string traced_stage;
@@ -3658,6 +3903,7 @@ struct XboxCommandList {
     };
     std::vector<ReleaseAliasDiag> release_alias_diags;
     std::string last_alias_failure_reason;
+    std::shared_ptr<ComputeTimingBatch> active_compute_timing;
     std::vector<std::shared_ptr<ComputeAliasPlan>> compute_alias_plans;
     bool prepare_failed_aliases{};
     static bool IsAliasViolationReason(std::string_view why) noexcept {
@@ -4492,6 +4738,7 @@ struct XboxCommandList {
             s->ResetCaptureState();
             s->dred_shader_markers.clear();
             s->traced_stage.clear();
+            s->active_compute_timing.reset();
             s->input_upload.reset();
             s->staged_ring_constants.clear();
             s->pipe_markers.clear();
@@ -4520,6 +4767,7 @@ struct XboxCommandList {
             }
             s->is_open = true;
             s->has_valid_recording = true;
+            s->close_failed = false;
             s->has_bound_pso = false;
             s->bound_pso_allowed = false;
             s->rectlist_pso_active = false;
@@ -4854,6 +5102,7 @@ struct XboxCommandList {
     static void EnsureBoundPsoReady(XboxCommandList* s) noexcept {
         if (!s || !s->native || s->has_bound_pso || !s->bound_pso_allowed || !s->bound_xpso) return;
         if (ID3D12PipelineState* late_nat = EnsurePsoMaterializedForBind(s->owner, s->bound_xpso)) {
+            s->MarkDredPipeline(s->bound_xpso);
             s->native->SetPipelineState(late_nat);
             s->bound_native_pso = late_nat;
             s->has_bound_pso = true;
@@ -4959,15 +5208,19 @@ struct XboxCommandList {
             ReleaseOpenAllocRef(s->bound_xbox_alloc, s->bound_nat_alloc);
         }
         if (FAILED(hr)) {
+            // ID3D12GraphicsCommandList::Close reports recording errors to the caller; the recording
+            // cannot be executed, so the caller has to know (Microsoft Learn: Close return values).
             s->has_valid_recording = false;
-            static std::atomic<int> close_err_cnt{0};
-            if (close_err_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
-                char msg[128]{};
-                std::snprintf(msg, sizeof(msg), "CommandList::Close deferred error hr=0x%08lX -> skipping submit",
-                              static_cast<unsigned long>(hr));
-                XSX_LOG_WARN("d3d12_xs.dll", msg);
+            s->close_failed = true;
+            static std::atomic<std::uint64_t> close_err_cnt{0};
+            const auto n = close_err_cnt.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (n <= 16u || (n % 256u) == 0u) {
+                char msg[160]{};
+                std::snprintf(msg, sizeof(msg), "CommandList::Close failed hr=0x%08lX (#%llu); the recording cannot be submitted",
+                              static_cast<unsigned long>(hr), static_cast<unsigned long long>(n));
+                XSX_LOG_ERROR("d3d12_xs.dll", msg);
             }
-            return S_OK;
+            return hr;
         }
         return S_OK;
     }
@@ -5039,6 +5292,7 @@ struct XboxCommandList {
             s->ResetCaptureState();
             s->dred_shader_markers.clear();
             s->traced_stage.clear();
+            s->active_compute_timing.reset();
             if (nat_pso) s->MarkDredPipeline(init_xpso);
             s->input_upload.reset();
             s->staged_ring_constants.clear();
@@ -5063,6 +5317,7 @@ struct XboxCommandList {
             }
             s->is_open = true;
             s->has_valid_recording = true;
+            s->close_failed = false;
             s->bound_xpso = init_xpso;
             s->bound_native_pso = nat_pso;
             s->bound_pso_allowed = init_allowed;
@@ -5587,8 +5842,18 @@ struct XboxCommandList {
             s->RecordComputeWrites(disp_seq, "Dispatch",
                 "(" + std::to_string(x) + "," + std::to_string(y) + "," + std::to_string(z) + ")");
 #endif
-            if (!s->prepare_failed_aliases)
-            s->native->Dispatch(native_gx, native_gy, z);
+            if (!s->prepare_failed_aliases) {
+                std::string disp_ctx;
+                if (DredShaderMarkersEnabled() || ComputeDispatchTimingEnabled()) {
+                    disp_ctx = FormatDirectComputeContext(s, x, y, z, native_gx, native_gy);
+                }
+                if (DredShaderMarkersEnabled()) {
+                    s->EmitDredMarker(disp_ctx);
+                }
+                const UINT timing_idx = BeginComputeOpTiming(s, std::move(disp_ctx));
+                s->native->Dispatch(native_gx, native_gy, z);
+                EndComputeOpTiming(s, timing_idx);
+            }
             if (mixed_cl7) EndMixedComputeBarriers(s, mixed_cl7.Get());
             if (alias) alias->End(s->native, *s->native_root_capture);
 #ifdef XSX_ENABLE_TRACE_OP
@@ -6193,6 +6458,129 @@ struct XboxCommandList {
             }
         }
     }
+    void EmitDredMarker(std::string text) {
+        if (!native || text.empty()) return;
+        std::wstring wtext(text.begin(), text.end());
+        native->SetMarker(0u, wtext.c_str(), static_cast<UINT>((wtext.size() + 1u) * sizeof(wchar_t)));
+        dred_shader_markers.push_back(std::move(text));
+    }
+
+    static std::string FormatDirectComputeContext(const XboxCommandList* s,
+                                                  UINT x, UINT y, UINT z,
+                                                  UINT native_gx, UINT native_gy) {
+        const XboxPipelineState* pso = s ? s->bound_xpso : nullptr;
+        const auto* c = pso ? &pso->classification : nullptr;
+        const char* cs_name = (c && !c->cs_entry.empty()) ? c->cs_entry.c_str() : "<nameless>";
+        const char* shd = (c && !c->cs_hash.empty()) ? c->cs_hash.c_str() : "none";
+        const UINT tx = pso ? pso->cs_threads[0] : 0u;
+        const UINT ty = pso ? pso->cs_threads[1] : 0u;
+        const UINT tz = pso ? pso->cs_threads[2] : 0u;
+        char buf[384]{};
+        std::snprintf(buf, sizeof(buf),
+                      "Dispatch cs=%.96s pso=0x%016llx shd=%.16s thr=(%u,%u,%u) groups=(%u,%u,%u) nat=(%u,%u,%u) rs=%p",
+                      cs_name,
+                      static_cast<unsigned long long>(c ? c->pso_hash : 0ULL),
+                      shd, tx, ty, tz, x, y, z, native_gx, native_gy, z,
+                      static_cast<const void*>(s ? s->bound_compute_xrs : nullptr));
+        return buf;
+    }
+
+    static std::string FormatIndirectContext(const XboxCommandList* s,
+                                             bool is_comp,
+                                             ID3D12Resource* nat_arg,
+                                             UINT64 aoff,
+                                             UINT maxc,
+                                             ID3D12Resource* nat_count,
+                                             UINT64 coff,
+                                             bool folded) {
+        const XboxPipelineState* pso = s ? s->bound_xpso : nullptr;
+        const auto* c = pso ? &pso->classification : nullptr;
+        const UINT64 arg_va = nat_arg ? (nat_arg->GetGPUVirtualAddress() + aoff) : 0ULL;
+        const UINT64 cnt_va = nat_count ? (nat_count->GetGPUVirtualAddress() + coff) : 0ULL;
+        char buf[448]{};
+        if (is_comp) {
+            const char* cs_name = (c && !c->cs_entry.empty()) ? c->cs_entry.c_str() : "<nameless>";
+            const char* shd = (c && !c->cs_hash.empty()) ? c->cs_hash.c_str() : "none";
+            const UINT tx = pso ? pso->cs_threads[0] : 0u;
+            const UINT ty = pso ? pso->cs_threads[1] : 0u;
+            const UINT tz = pso ? pso->cs_threads[2] : 0u;
+            std::snprintf(buf, sizeof(buf),
+                          "ExecuteIndirect(CS) cs=%.96s pso=0x%016llx shd=%.16s thr=(%u,%u,%u) arg=%p(va=0x%llx+0x%llx) max=%u cnt=%p(va=0x%llx+0x%llx) folded=%d rs=%p",
+                          cs_name,
+                          static_cast<unsigned long long>(c ? c->pso_hash : 0ULL),
+                          shd, tx, ty, tz,
+                          static_cast<const void*>(nat_arg), static_cast<unsigned long long>(arg_va), static_cast<unsigned long long>(aoff),
+                          maxc,
+                          static_cast<const void*>(nat_count), static_cast<unsigned long long>(cnt_va), static_cast<unsigned long long>(coff),
+                          folded ? 1 : 0,
+                          static_cast<const void*>(s ? s->bound_compute_xrs : nullptr));
+        } else {
+            const std::string& v_or_m = (c && !c->ms_entry.empty()) ? c->ms_entry : (c ? c->vs_entry : std::string());
+            const char* ps_name = (c && !c->ps_entry.empty()) ? c->ps_entry.c_str() : "<none>";
+            std::snprintf(buf, sizeof(buf),
+                          "ExecuteIndirect(GFX) vs_ms=%.64s ps=%.64s pso=0x%016llx arg=%p(va=0x%llx+0x%llx) max=%u cnt=%p",
+                          v_or_m.empty() ? "<nameless>" : v_or_m.c_str(),
+                          ps_name,
+                          static_cast<unsigned long long>(c ? c->pso_hash : 0ULL),
+                          static_cast<const void*>(nat_arg), static_cast<unsigned long long>(arg_va), static_cast<unsigned long long>(aoff),
+                          maxc, static_cast<const void*>(nat_count));
+        }
+        return buf;
+    }
+
+    static UINT BeginComputeOpTiming(XboxCommandList* s, std::string label) noexcept {
+        if (!ComputeDispatchTimingEnabled() || !s || !s->native || !s->owner || !s->owner->native) return UINT_MAX;
+        const D3D12_COMMAND_LIST_TYPE cl_type = s->native->GetType();
+        if (cl_type != D3D12_COMMAND_LIST_TYPE_DIRECT && cl_type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return UINT_MAX;
+        if (!s->active_compute_timing) {
+            auto batch = std::make_shared<ComputeTimingBatch>();
+            D3D12_QUERY_HEAP_DESC qhd{};
+            qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            qhd.Count = ComputeTimingBatch::kMaxDispatches * 2u;
+            qhd.NodeMask = 0u;
+            D3D12_HEAP_PROPERTIES rb_hp{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            D3D12_RESOURCE_DESC rb_rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL,
+                                      static_cast<UINT64>(qhd.Count) * sizeof(UINT64), 1u, 1u, 1u,
+                                      DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                      D3D12_RESOURCE_FLAG_NONE};
+            if (FAILED(s->owner->native->CreateQueryHeap(&qhd, IID_PPV_ARGS(&batch->query_heap))) ||
+                FAILED(s->owner->native->CreateCommittedResource(&rb_hp, D3D12_HEAP_FLAG_NONE, &rb_rd,
+                                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                IID_PPV_ARGS(&batch->readback)))) {
+                return UINT_MAX;
+            }
+            void* mp = nullptr;
+            const D3D12_RANGE rr{0u, 0u};
+            if (SUCCEEDED(batch->readback->Map(0u, &rr, &mp)) && mp) {
+                std::memset(mp, 0, static_cast<std::size_t>(rb_rd.Width));
+                batch->readback->Unmap(0u, nullptr);
+            }
+            batch->labels.reserve(64u);
+            s->active_compute_timing = std::move(batch);
+        }
+        auto& batch = *s->active_compute_timing;
+        if (!batch.query_heap || !batch.readback || batch.recorded_count >= ComputeTimingBatch::kMaxDispatches) {
+            return UINT_MAX;
+        }
+        const UINT idx = batch.recorded_count++;
+        batch.labels.push_back(std::move(label));
+        const UINT q0 = idx * 2u;
+        s->native->EndQuery(batch.query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q0);
+        s->native->ResolveQueryData(batch.query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q0, 1u,
+                                    batch.readback.Get(), static_cast<UINT64>(q0) * sizeof(UINT64));
+        return idx;
+    }
+
+    static void EndComputeOpTiming(XboxCommandList* s, UINT idx) noexcept {
+        if (idx == UINT_MAX || !s || !s->native || !s->active_compute_timing) return;
+        auto& batch = *s->active_compute_timing;
+        const UINT q1 = idx * 2u + 1u;
+        s->native->EndQuery(batch.query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q1);
+        s->native->ResolveQueryData(batch.query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q1, 1u,
+                                    batch.readback.Get(), static_cast<UINT64>(q1) * sizeof(UINT64));
+    }
+
     void MarkDredPipeline(const XboxPipelineState* pso) {
         const auto dred = DredShaderMarkersEnabled();
         bool trace = QueueTraceActive();
@@ -6208,7 +6596,17 @@ struct XboxCommandList {
             if (!stages.empty() && !c.ps_entry.empty()) stages += " / ";
             stages += c.ps_entry;
         }
-        if (stages.empty()) return;
+        if (stages.empty()) {
+            const std::string& sh = pso->is_compute_pso
+                ? c.cs_hash
+                : (!c.ps_hash.empty() ? c.ps_hash : (!c.ms_hash.empty() ? c.ms_hash : c.vs_hash));
+            char fb[144]{};
+            std::snprintf(fb, sizeof(fb), "%s <nameless> pso=0x%016llx shd=%.16s",
+                          pso->is_compute_pso ? "CS" : "GFX",
+                          static_cast<unsigned long long>(c.pso_hash),
+                          sh.empty() ? "none" : sh.c_str());
+            stages = fb;
+        }
         if (trace && MatchesProgram(c, QueueTraceProgram())) {
             traced_stage = stages;
             static std::atomic<UINT> records{0};
@@ -6218,8 +6616,11 @@ struct XboxCommandList {
                 XSX_LOG_INFO("GPU_QUEUE", std::string(msg) + stages);
             }
         }
-        if (dred) native->SetMarker(1, stages.c_str(), static_cast<UINT>(stages.size() + 1));
-        dred_shader_markers.push_back(std::move(stages));
+        if (dred) {
+            EmitDredMarker(std::move(stages));
+        } else {
+            dred_shader_markers.push_back(std::move(stages));
+        }
     }
     static void WINAPI SetPipelineState(XboxCommandList* s, void* pso) {
         if (TraceOp(s, "SetPipelineState")) return;
@@ -6863,6 +7264,11 @@ struct XboxCommandList {
             heap_use.logical_slots.Include(logical_slot, logical_slot + reach);
             if (n > 0)
                 heap_use.explicit_slots.Include(logical_slot, logical_slot + n);
+        }
+        if (n > 0 && HeapSlotTraceEnabled()) {
+            // Diagnostic only: the entry without slot ranges does not change what Refresh copies.
+            s->placed_heap_uses.Include(s->bound_cbv_xh, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                .NoteSlotSpan(logical_slot, n, native_slot, count);
         }
         if (n == 0 || guest_stride < sizeof(GuestView)) return;
         static const auto capture_constants = GetEnvironmentVariableW(L"XSX_DRAW_CAPTURE_GPU", nullptr, 0)
@@ -8100,7 +8506,21 @@ struct XboxCommandList {
                         s->native->SetComputeRoot32BitConstants(0u, 4u, fc, 0u);
                         s->native->SetComputeRootShaderResourceView(1u, orig_nat_arg->GetGPUVirtualAddress() + aligned_off);
                         s->native->SetComputeRootUnorderedAccessView(2u, scratch_va + slice_off);
+                        UINT fold_timing_idx = UINT_MAX;
+                        if (DredShaderMarkersEnabled() || ComputeDispatchTimingEnabled()) {
+                            const auto* c = s->bound_xpso ? &s->bound_xpso->classification : nullptr;
+                            char fctx[256]{};
+                            std::snprintf(fctx, sizeof(fctx),
+                                          "Helper:FoldIndirect cs=%.64s pso=0x%016llx arg_va=0x%llx off=0x%llx",
+                                          (c && !c->cs_entry.empty()) ? c->cs_entry.c_str() : "<nameless>",
+                                          static_cast<unsigned long long>(c ? c->pso_hash : 0ULL),
+                                          static_cast<unsigned long long>(orig_nat_arg->GetGPUVirtualAddress() + aoff),
+                                          static_cast<unsigned long long>(aoff));
+                            if (DredShaderMarkersEnabled()) s->EmitDredMarker(fctx);
+                            fold_timing_idx = BeginComputeOpTiming(s, fctx);
+                        }
                         s->native->Dispatch(1u, 1u, 1u);
+                        EndComputeOpTiming(s, fold_timing_idx);
 
                         TransitionNativeDefaultResource(
                             s, scratch_buf,
@@ -8151,7 +8571,14 @@ struct XboxCommandList {
             }
 #ifdef XSX_ENABLE_TRACE_OP
             if (!skip_unsynced_consumer_exec) {
+                UINT ind_timing_idx = UINT_MAX;
+                if (DredShaderMarkersEnabled() || (is_comp && ComputeDispatchTimingEnabled())) {
+                    std::string ictx = FormatIndirectContext(s, is_comp, nat_arg, aoff, maxc, nat_count, coff, folded_indirect);
+                    if (DredShaderMarkersEnabled()) s->EmitDredMarker(ictx);
+                    if (is_comp) ind_timing_idx = BeginComputeOpTiming(s, std::move(ictx));
+                }
                 s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
+                EndComputeOpTiming(s, ind_timing_idx);
                 if (s->bound_xpso && s->bound_xpso->is_compute_pso) {
                     s->NoteWorldComputeActivity();
                 } else {
@@ -8159,7 +8586,16 @@ struct XboxCommandList {
                 }
             }
 #else
+            {
+                UINT ind_timing_idx = UINT_MAX;
+                if (DredShaderMarkersEnabled() || (is_comp && ComputeDispatchTimingEnabled())) {
+                    std::string ictx = FormatIndirectContext(s, is_comp, nat_arg, aoff, maxc, nat_count, coff, folded_indirect);
+                    if (DredShaderMarkersEnabled()) s->EmitDredMarker(ictx);
+                    if (is_comp) ind_timing_idx = BeginComputeOpTiming(s, std::move(ictx));
+                }
                 s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
+                EndComputeOpTiming(s, ind_timing_idx);
+            }
 #endif
             if (indirect_cl7) {
                 std::vector<D3D12_BUFFER_BARRIER> enhanced;
@@ -8883,6 +9319,7 @@ struct XboxCommandQueue {
         std::vector<Microsoft::WRL::ComPtr<IUnknown>> in_flight_heaps;
         std::vector<std::shared_ptr<ComputeAliasPlan>> alias_plans;
         std::vector<XboxCommandList*> submitted_xcls;
+        std::vector<std::shared_ptr<ComputeTimingBatch>> compute_timing_batches;
 #ifdef XSX_ENABLE_TRACE_OP
         bool has_gpu_alias_proof = false;
 #endif
@@ -8919,6 +9356,16 @@ struct XboxCommandQueue {
                     XSX_LOG_INFO("d3d12_xs.dll", line);
                 }
                 if (!xcl->has_valid_recording) {
+                    // A list without a recording carries no work. After a failed Close the caller got
+                    // the error; the recording is not executed.
+                    static std::atomic<std::uint64_t> skipped_invalid{0};
+                    const auto n = xcl->close_failed ? skipped_invalid.fetch_add(1, std::memory_order_relaxed) + 1u : 0u;
+                    if (xcl->close_failed && (n <= 16u || (n % 256u) == 0u)) {
+                        char msg[160]{};
+                        std::snprintf(msg, sizeof(msg), "ExecuteCommandLists: list %p with failed Close not submitted (#%llu)",
+                                      static_cast<void*>(xcl), static_cast<unsigned long long>(n));
+                        XSX_LOG_ERROR("d3d12_xs.dll", msg);
+                    }
                     continue;
                 }
 #ifdef XSX_ENABLE_TRACE_OP
@@ -8964,6 +9411,9 @@ struct XboxCommandQueue {
                     marked_lists.push_back({nat.size(), xcl->pipe_markers});
                 if (xcl->vtable == kCmdListVtable) {
                     submitted_xcls.push_back(xcl);
+                    if (xcl->active_compute_timing && xcl->active_compute_timing->recorded_count > 0u) {
+                        compute_timing_batches.push_back(std::move(xcl->active_compute_timing));
+                    }
 #ifdef XSX_ENABLE_TRACE_OP
                     has_gpu_alias_proof |= xcl->has_alias_gpu_proof;
                     probes.insert(probes.end(), xcl->probes.begin(), xcl->probes.end());
@@ -9042,6 +9492,27 @@ struct XboxCommandQueue {
             if (s->owner && s->owner->native &&
                 (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT || q_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
                 placed_heap_uses.Refresh(s->owner);
+                if (HeapSlotTraceEnabled()) {
+                    // Diagnostic only (XSX_TRACE_HEAP_SLOTS): highest guest and native descriptor
+                    // slot reached by the tables bound in this submission.
+                    for (const auto& hu : placed_heap_uses.heaps) {
+                        if (!hu.has_slot_stats || !hu.heap || hu.type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
+                        const UINT g_stride = (std::max)(1u, hu.heap->placed_stride);
+                        const std::uint64_t guest_cap = hu.heap->placed_byte_size / g_stride;
+                        const std::uint64_t nat_cap = hu.heap->native
+                            ? PlacedDescriptorEffectiveCap(hu.heap->native->GetDesc().NumDescriptors)
+                            : 0ULL;
+                        char smsg[240]{};
+                        std::snprintf(smsg, sizeof(smsg),
+                                      "Placed heap slot usage q=T%u lists=%zu max_logical=%llu/%llu max_native=%u/%llu folded_binds=%u",
+                                      static_cast<unsigned>(q_type), nat.size(),
+                                      static_cast<unsigned long long>(hu.max_logical_slot),
+                                      static_cast<unsigned long long>(guest_cap),
+                                      hu.max_native_slot, static_cast<unsigned long long>(nat_cap),
+                                      hu.folded_binds);
+                        XSX_LOG_INFO("D3D12", smsg);
+                    }
+                }
                 if (!staged_ring_constants.empty()) {
                     const auto cbv_stride = s->owner->native->GetDescriptorHandleIncrementSize(
                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -9457,7 +9928,8 @@ struct XboxCommandQueue {
 #else
             constexpr bool sync_gpu_proof = false;
 #endif
-            if (s->submit_fence && (sync_gpu_proof || trace || signal_for_probe || !pending_lazy_writes.empty() || !linear_reads.empty() || !sub_allocs.empty() || !uploads.empty() || !in_flight_heaps.empty())) {
+            const bool signal_for_compute_timing = !compute_timing_batches.empty();
+            if (s->submit_fence && (sync_gpu_proof || trace || signal_for_probe || signal_for_compute_timing || !pending_lazy_writes.empty() || !linear_reads.empty() || !sub_allocs.empty() || !uploads.empty() || !in_flight_heaps.empty())) {
                 const std::uint64_t fv = ++s->submit_fence_val;
                 const auto hr = s->native->Signal(s->submit_fence, fv);
                 if (trace) s->TraceFence("submit", s->submit_fence, fv, hr, trace_lists);
@@ -9465,6 +9937,12 @@ struct XboxCommandQueue {
                 // A later successful signal on this same fence covers this value.
                 FinishLinearTextureUses(linear_reads, s->submit_fence, fv, FAILED(hr) ? s->native : nullptr);
                 if (SUCCEEDED(hr)) {
+                    if (signal_for_compute_timing) {
+                        UINT64 ts_freq = 0ULL;
+                        (void)s->native->GetTimestampFrequency(&ts_freq);
+                        ComputeTimingMonitor::Instance().Enqueue(
+                            s->native, q_type, s->submit_fence, fv, ts_freq, std::move(compute_timing_batches));
+                    }
 #ifdef XSX_ENABLE_TRACE_OP
                     if (world_mesh_draws || !world_passes.empty()) {
                         auto& wf = XboxCommandList::WorldFrameTracker();
@@ -10270,7 +10748,7 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetTelemetry(XsxD3D12Telemetry* out
     out->placed_resource_x_count = dev->placed_x_count.load(std::memory_order_relaxed);
     out->compute_untile_count = dev->compute_untile_count.load(std::memory_order_relaxed);
     out->shaders_recompiled = rstat.dxc_compiles + rstat.passthroughs;
-    out->shader_cache_hits = rstat.cache_hits;
+    out->shader_cache_hits = rstat.cache_hits + rstat.hlsl_cache_hits; // stage 1 (guest program) and stage 2 (HLSL)
     out->native_pso_count = dev->native_pso_count.load(std::memory_order_relaxed);
     out->dxr_build_calls = dev->dxr_build_calls.load(std::memory_order_relaxed);
     out->dxr_dispatch_rays_calls = dev->dxr_dispatch_rays_calls.load(std::memory_order_relaxed);

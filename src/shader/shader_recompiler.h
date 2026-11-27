@@ -64,6 +64,7 @@ struct RecompilerTelemetry {
     std::uint64_t total_requests = 0;
     std::uint64_t cache_hits = 0;
     std::uint64_t dxc_compiles = 0;
+    std::uint64_t hlsl_cache_hits = 0; // stage 2: identical HLSL already compiled and signed
     std::uint64_t single_flight_hits = 0;
     std::uint64_t passthroughs = 0;
     std::uint64_t failures = 0;
@@ -117,10 +118,12 @@ private:
     void SyncRamCacheGeneration() noexcept;
 
     ShaderDiskCache cache_;
+    ShaderDiskCache hlsl_cache_; // stage 2: SHA-256(DXC invocation + HLSL) -> signed DXIL
     std::uint32_t max_sm_minor_ = 6u;
-    std::atomic<bool> strict_validation_{false};
+    std::atomic<bool> strict_validation_{true};
     std::atomic<std::uint64_t> total_requests_{0};
     std::atomic<std::uint64_t> dxc_compiles_{0};
+    std::atomic<std::uint64_t> hlsl_cache_hits_{0};
     std::atomic<std::uint64_t> single_flight_hits_{0};
     std::atomic<std::uint64_t> passthroughs_{0};
     std::atomic<std::uint64_t> failures_{0};

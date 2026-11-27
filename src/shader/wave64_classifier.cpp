@@ -51,6 +51,279 @@ static bool AllowsIndependentWaves(const Rdna2Instruction& ins) noexcept {
     }
 }
 
+namespace {
+
+// Outside class C a wave64 runs as two independent wave32 halves. EXEC and VCC hold a
+// separate 32-lane mask per half, and lane reads return a lane of the own half. Scalar
+// values derived from them, and branches on them, can therefore differ between the halves.
+class HalfDivergenceTaint {
+public:
+    explicit HalfDivergenceTaint(const SsaProgram& ssa) noexcept : ssa_(ssa) {}
+
+    bool AnyBranchMayDivergeBetweenHalves() noexcept {
+        PropagateToFixpoint();
+        for (const auto& blk : ssa_.blocks) {
+            bool scc = scc_tainted_anywhere_;
+            for (const auto& si : blk.insts) {
+                if (!si.isa) continue;
+                const auto& ins = *si.isa;
+                if (ins.encoding == InstEncoding::Sopp) {
+                    if (ins.opcode >= 6u && ins.opcode <= 9u) return true;        // vccz/vccnz/execz/execnz
+                    if ((ins.opcode == 4u || ins.opcode == 5u) && scc) return true; // scc0/scc1
+                    continue;
+                }
+                if (IsSalu(ins)) scc = NextScc(ins, scc);
+            }
+        }
+        return false;
+    }
+
+private:
+    static bool IsSalu(const Rdna2Instruction& ins) noexcept {
+        return ins.encoding == InstEncoding::Sop1 || ins.encoding == InstEncoding::Sop2 ||
+               ins.encoding == InstEncoding::Sopc || ins.encoding == InstEncoding::Sopk;
+    }
+    static bool ReadsScc(const Rdna2Instruction& ins) noexcept {
+        const auto& m = ins.mnemonic;
+        return m.starts_with("s_cselect") || m.starts_with("s_cmov") || m.starts_with("s_addc") ||
+               m.starts_with("s_subb") || ins.src0.kind == OperandKind::SpecialScc ||
+               ins.src1.kind == OperandKind::SpecialScc;
+    }
+    // SOPC and s_cmpk always define SCC. Other SALU opcodes may define it; their effect is
+    // treated as sticky so that an unproven write can never clear an earlier taint.
+    static bool AlwaysWritesScc(const Rdna2Instruction& ins) noexcept {
+        return ins.encoding == InstEncoding::Sopc || ins.mnemonic.starts_with("s_cmpk");
+    }
+    static bool NeverWritesScc(const Rdna2Instruction& ins) noexcept {
+        const auto& m = ins.mnemonic;
+        return m.starts_with("s_mov") || m.starts_with("s_cmov") || m == "s_getpc_b64" || m == "s_setpc_b64" ||
+               m == "s_swappc_b64" || m.starts_with("s_cselect") || m.starts_with("s_getreg") ||
+               m.starts_with("s_setreg") || m.starts_with("s_waitcnt") || m == "s_brev_b32" || m == "s_brev_b64";
+    }
+    bool OperandTainted(const Rdna2Operand& op) const noexcept {
+        switch (op.kind) {
+        case OperandKind::SpecialExecLo:
+        case OperandKind::SpecialExecHi:
+        case OperandKind::SpecialVccLo:
+        case OperandKind::SpecialVccHi:
+        case OperandKind::SpecialExecZ:
+        case OperandKind::SpecialVccZ:
+            return true;
+        case OperandKind::SpecialM0:
+            return m0_;
+        case OperandKind::Sgpr: {
+            const std::uint32_t w = (std::max<std::uint32_t>)(1u, op.reg_width);
+            for (std::uint32_t i = 0u; i < w; ++i) {
+                const std::int32_t r = op.reg_index + static_cast<std::int32_t>(i);
+                if (r >= 0 && r < kSgprs && sgpr_[static_cast<std::size_t>(r)]) return true;
+            }
+            return false;
+        }
+        default:
+            return false;
+        }
+    }
+    bool SgprRangeTainted(std::uint32_t first, std::uint32_t count) const noexcept {
+        for (std::uint32_t i = 0u; i < count; ++i) {
+            if (first + i < static_cast<std::uint32_t>(kSgprs) && sgpr_[first + i]) return true;
+        }
+        return false;
+    }
+    bool Taint(const Rdna2Operand& op) noexcept {
+        bool grew = false;
+        if (op.kind == OperandKind::SpecialM0) {
+            grew = !m0_;
+            m0_ = true;
+        } else if (op.kind == OperandKind::Sgpr) {
+            const std::uint32_t w = (std::max<std::uint32_t>)(1u, op.reg_width);
+            for (std::uint32_t i = 0u; i < w; ++i) {
+                const std::int32_t r = op.reg_index + static_cast<std::int32_t>(i);
+                if (r >= 0 && r < kSgprs && !sgpr_[static_cast<std::size_t>(r)]) {
+                    sgpr_[static_cast<std::size_t>(r)] = true;
+                    grew = true;
+                }
+            }
+        }
+        return grew;
+    }
+    bool InputsTainted(const Rdna2Instruction& ins, bool scc) const noexcept {
+        if (OperandTainted(ins.src0) || OperandTainted(ins.src1) || OperandTainted(ins.src2)) return true;
+        if (ins.encoding == InstEncoding::Sopk && OperandTainted(ins.dst)) return true; // s_addk/s_cmpk read sdst
+        if (ins.mnemonic.find("exec") != std::string::npos) return true;                  // *_saveexec reads EXEC
+        if (ins.mnemonic == "s_getreg_b32") return true;                                   // HW_ID differs per half
+        return ReadsScc(ins) && scc;
+    }
+    bool NextScc(const Rdna2Instruction& ins, bool scc) const noexcept {
+        if (NeverWritesScc(ins)) return scc;
+        const bool t = InputsTainted(ins, scc);
+        return AlwaysWritesScc(ins) ? t : (scc || t);
+    }
+    void PropagateToFixpoint() noexcept {
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            for (const auto& blk : ssa_.blocks) {
+                for (const auto& si : blk.insts) {
+                    if (!si.isa) continue;
+                    const auto& ins = *si.isa;
+                    switch (ins.encoding) {
+                    case InstEncoding::Vop1:
+                    case InstEncoding::Vop2:
+                    case InstEncoding::Vopc:
+                    case InstEncoding::Vop3:
+                    case InstEncoding::Vop3p:
+                        // Scalar results of vector instructions: lane reads, compare and carry masks.
+                        grew |= Taint(ins.dst);
+                        grew |= Taint(ins.sdst);
+                        break;
+                    case InstEncoding::Smem: {
+                        const bool addr = SgprRangeTainted(ins.mem_srsrc, ins.mem_srsrc_width) ||
+                            (ins.smem_soffset < static_cast<std::uint8_t>(kSgprs) && sgpr_[ins.smem_soffset]);
+                        const bool clock = ins.mnemonic == "s_memtime" || ins.mnemonic == "s_memrealtime" ||
+                                           ins.mnemonic == "s_get_waveid_in_workgroup";
+                        if (addr || clock) grew |= Taint(ins.dst);
+                        break;
+                    }
+                    case InstEncoding::Sop1:
+                    case InstEncoding::Sop2:
+                    case InstEncoding::Sopc:
+                    case InstEncoding::Sopk:
+                        if (InputsTainted(ins, scc_tainted_anywhere_)) {
+                            if (ins.encoding != InstEncoding::Sopc) grew |= Taint(ins.dst);
+                            if (!NeverWritesScc(ins) && !scc_tainted_anywhere_) {
+                                scc_tainted_anywhere_ = true;
+                                grew = true;
+                            }
+                        }
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    static constexpr std::int32_t kSgprs = 106;
+    const SsaProgram& ssa_;
+    bool sgpr_[kSgprs]{};
+    bool m0_ = false;
+    bool scc_tainted_anywhere_ = false;
+};
+
+bool IsSaluEncoding(InstEncoding e) noexcept {
+    return e == InstEncoding::Sop1 || e == InstEncoding::Sop2 || e == InstEncoding::Sopc || e == InstEncoding::Sopk;
+}
+
+bool IsValuEncoding(InstEncoding e) noexcept {
+    return e == InstEncoding::Vop1 || e == InstEncoding::Vop2 || e == InstEncoding::Vopc || e == InstEncoding::Vop3 ||
+           e == InstEncoding::Vop3p;
+}
+
+// Bitwise and move operations act on every lane bit independently, so the per-lane form stays exact.
+bool IsLaneWiseMaskOp(const std::string& m) noexcept {
+    static constexpr const char* kOps[] = {"s_and_", "s_or_", "s_xor_", "s_andn2_", "s_orn2_", "s_nand_", "s_nor_",
+                                           "s_xnor_", "s_andn1_", "s_orn1_", "s_not_", "s_mov_", "s_cmov_", "s_cselect_"};
+    for (const char* op : kOps) {
+        if (m.starts_with(op)) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+LaneMaskUseAnalysis AnalyzeLaneMaskUses(const SsaProgram& ssa) noexcept {
+    LaneMaskUseAnalysis out{};
+    constexpr std::int32_t kSgprs = 106;
+    // Program order, as the emitter resolves register versions.
+    std::vector<const Rdna2Instruction*> linear;
+    for (const auto& blk : ssa.blocks) {
+        for (const auto& si : blk.insts) {
+            if (si.isa) linear.push_back(si.isa);
+        }
+    }
+    std::sort(linear.begin(), linear.end(),
+              [](const Rdna2Instruction* a, const Rdna2Instruction* b) noexcept { return a->pc_dword < b->pc_dword; });
+
+    bool mask_sgpr[kSgprs]{};
+    bool scc_from_mask = false;
+    const auto is_mask = [&mask_sgpr](const Rdna2Operand& op) noexcept {
+        switch (op.kind) {
+        case OperandKind::SpecialExecLo: case OperandKind::SpecialExecHi:
+        case OperandKind::SpecialVccLo: case OperandKind::SpecialVccHi:
+            return true;
+        case OperandKind::Sgpr: {
+            const std::uint32_t w = (std::max<std::uint32_t>)(1u, op.reg_width);
+            for (std::uint32_t i = 0u; i < w; ++i) {
+                const std::int32_t r = op.reg_index + static_cast<std::int32_t>(i);
+                if (r >= 0 && r < kSgprs && mask_sgpr[r]) return true;
+            }
+            return false;
+        }
+        default:
+            return false;
+        }
+    };
+    const auto set_dst = [&mask_sgpr](const Rdna2Operand& op, bool holds_mask) noexcept {
+        if (op.kind != OperandKind::Sgpr) return;
+        const std::uint32_t w = (std::max<std::uint32_t>)(1u, op.reg_width);
+        for (std::uint32_t i = 0u; i < w; ++i) {
+            const std::int32_t r = op.reg_index + static_cast<std::int32_t>(i);
+            if (r >= 0 && r < kSgprs) mask_sgpr[r] = holds_mask;
+        }
+    };
+    const auto writes_scalar = [](const Rdna2Instruction& ins) noexcept {
+        if (ins.encoding == InstEncoding::Smem) return ins.dst.kind == OperandKind::Sgpr;
+        if (!IsSaluEncoding(ins.encoding) || ins.encoding == InstEncoding::Sopc) return false;
+        return ins.dst.kind == OperandKind::Sgpr || ins.dst.kind == OperandKind::SpecialM0;
+    };
+
+    for (const auto* ip : linear) {
+        const auto& ins = *ip;
+        const auto& m = ins.mnemonic;
+        if (IsSaluEncoding(ins.encoding)) {
+            const bool exec_op = m.find("exec") != std::string::npos;
+            const bool reads_mask = is_mask(ins.src0) || is_mask(ins.src1) ||
+                                    (ins.encoding == InstEncoding::Sopk && is_mask(ins.dst));
+            const bool lane_wise = IsLaneWiseMaskOp(m) || exec_op;
+            if (reads_mask && !lane_wise) ++out.scalar_mask_arithmetic;
+            if (!m.starts_with("s_mov") && !m.starts_with("s_cmov") && !m.starts_with("s_cselect")) {
+                if (ins.encoding == InstEncoding::Sopc || m.starts_with("s_cmpk")) scc_from_mask = reads_mask;
+                else if (ins.dst.kind == OperandKind::Sgpr || ins.dst.kind == OperandKind::SpecialExecLo ||
+                         ins.dst.kind == OperandKind::SpecialVccLo || exec_op)
+                    scc_from_mask = reads_mask || exec_op;
+            }
+            if (ins.encoding != InstEncoding::Sopc) set_dst(ins.dst, lane_wise && (reads_mask || exec_op));
+        } else if (IsValuEncoding(ins.encoding)) {
+            const bool select_or_carry = m == "v_cndmask_b32" || m == "v_add_co_ci_u32" || m == "v_sub_co_ci_u32" ||
+                                         m == "v_subrev_co_ci_u32" || m == "v_div_fmas_f32" || m == "v_div_fmas_f64";
+            if (is_mask(ins.src0) || is_mask(ins.src1) || (!select_or_carry && is_mask(ins.src2))) {
+                ++out.vector_mask_data_reads;
+            }
+            const bool compare = ins.encoding == InstEncoding::Vopc || (ins.encoding == InstEncoding::Vop3 && ins.opcode < 256u);
+            set_dst(ins.dst, compare);
+            set_dst(ins.sdst, true);
+        } else if (ins.encoding == InstEncoding::Smem) {
+            set_dst(ins.dst, false);
+        } else if (ins.encoding == InstEncoding::Sopp) {
+            if (ins.opcode == 6u || ins.opcode == 7u) ++out.vcc_branches;
+            if ((ins.opcode == 4u || ins.opcode == 5u) && scc_from_mask) ++out.mask_scc_branches;
+            if ((ins.opcode == 8u || ins.opcode == 9u) && ins.branch_target_dword >= 0) {
+                const std::uint32_t target = static_cast<std::uint32_t>(ins.branch_target_dword);
+                const std::uint32_t lo = target > ins.pc_dword ? ins.pc_dword + 1u : target;
+                const std::uint32_t hi = target > ins.pc_dword ? target : ins.pc_dword;
+                for (const auto* other : linear) {
+                    if (other->pc_dword >= lo && other->pc_dword < hi && writes_scalar(*other)) {
+                        ++out.exec_branches_over_scalar;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
 Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& container,
                                               const SsaProgram& ssa) noexcept {
     Wave64AnalysisResult out{};
@@ -108,6 +381,16 @@ Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& conta
             } else if (ins.encoding == InstEncoding::Ds) {
                 if (ins.mnemonic == "ds_swizzle_b32") {
                     uses_subwarp_ops = true;
+                } else if (ins.mnemonic == "ds_append" || ins.mnemonic == "ds_consume") {
+                    // One atomic per wave64 (count_bits(EXEC)), result broadcast to all 64 lanes.
+                    if (!out.container_is_native_wave32 && stage == ShaderStage::Compute && (tx * ty * tz) > 32u) {
+                        uses_w64_cross_half = true;
+                        out.reason_flags |= kW64ReasonScalarBitOp64;
+                    } else {
+                        uses_subwarp_ops = true;
+                    }
+                    has_lds_write = true;
+                    dirty_lds_in_block = true;
                 } else if (ins.mnemonic.find("write") != std::string::npos ||
                            ins.mnemonic.find("add") != std::string::npos ||
                            ins.mnemonic.find("sub") != std::string::npos ||
@@ -128,13 +411,17 @@ Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& conta
                         has_lds_read_after_unbarriered_write = true;
                     }
                 }
-            } else if (ins.encoding == InstEncoding::Vop1) {
-                if (ins.mnemonic == "v_readfirstlane_b32") {
+            } else if ((ins.encoding == InstEncoding::Vop1 || ins.encoding == InstEncoding::Vop3) &&
+                       ins.mnemonic == "v_readfirstlane_b32") {
+                // The first active lane of all 64 lanes; a wave32 half would read its own first lane.
+                if (!out.container_is_native_wave32 && stage == ShaderStage::Compute && (tx * ty * tz) > 32u) {
+                    uses_w64_cross_half = true;
+                    out.reason_flags |= kW64ReasonReadLaneUpperOrDyn;
+                } else {
                     uses_subwarp_ops = true;
                 }
             } else if (ins.encoding == InstEncoding::Vop3) {
-                if (ins.mnemonic == "v_permlanex16_b32" || ins.mnemonic == "v_permlane16_b32" ||
-                    ins.mnemonic == "v_readfirstlane_b32") {
+                if (ins.mnemonic == "v_permlanex16_b32" || ins.mnemonic == "v_permlane16_b32") {
                     uses_subwarp_ops = true;
                 } else if (ins.mnemonic == "v_mbcnt_lo_u32_b32" || ins.mnemonic == "v_mbcnt_hi_u32_b32") {
                     if (!out.container_is_native_wave32) {
@@ -190,6 +477,17 @@ Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& conta
         out.reason_flags |= kW64ReasonLdsImplicitLockstep;
         // Bei nt == 64 verlaesst sich Wave64 auf Lockstep; auf NVIDIA Wave32 reicht die injizierte
         // GroupMemoryBarrierWithGroupSync() ohne extra Ballot-Speicher, sofern keine anderen Klasse-C-Gründe vorliegen.
+    }
+
+    if (!out.container_is_native_wave32 && stage == ShaderStage::Compute && (tx * ty * tz) > 32u &&
+        (has_explicit_sbarrier || out.inject_lds_raw_barriers)) {
+        // A workgroup barrier must be reached by both halves of every wave64. Class C keeps EXEC,
+        // VCC and scalar state wave64-uniform, so a branch around a barrier is taken by both halves.
+        HalfDivergenceTaint taint(ssa);
+        if (taint.AnyBranchMayDivergeBetweenHalves()) {
+            uses_w64_cross_half = true;
+            out.reason_flags |= kW64ReasonBarrierHalfDivergence;
+        }
     }
 
     if (stage == ShaderStage::Compute && !out.container_is_native_wave32 && uses_w64_cross_half) {

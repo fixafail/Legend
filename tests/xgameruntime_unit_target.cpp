@@ -226,12 +226,25 @@ int main() {
                    "XDisplay must return Disabled and write exactly three floats")) return 1;
         void* sys_obj = nullptr;
         pQuery(&kAllProviders[5], kAllProviders[5], &sys_obj);
+        // Slots as the title calls them: +0x18 console ID (39 bytes), +0x20 sandbox ID (16 bytes,
+        // compared with "RETAIL" by the title), +0x28 app-specific device ID (45 bytes).
+        using IdFn = HRESULT(WINAPI*)(void*, std::size_t, char*, std::size_t*);
+        const auto id_call = [&](std::size_t off, std::size_t sz, char* buf, std::size_t* used_out) {
+            return Slot<IdFn>(sys_obj, off)(sys_obj, sz, buf, used_out);
+        };
         char cid[64]{};
         std::size_t used = 0;
-        const HRESULT hr_small = Slot<HRESULT(WINAPI*)(void*, std::size_t, char*, std::size_t*)>(sys_obj, 0x28)(sys_obj, 16, cid, &used);
-        const HRESULT hr_ok    = Slot<HRESULT(WINAPI*)(void*, std::size_t, char*, std::size_t*)>(sys_obj, 0x28)(sys_obj, sizeof(cid), cid, &used);
-        if (!Check(hr_small == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && SUCCEEDED(hr_ok) && used == 45,
-                   "XSystemGetConsoleId 45-byte contract failed")) return 1;
+        const bool console_ok = id_call(0x18, 38, cid, &used) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) &&
+                                SUCCEEDED(id_call(0x18, 39, cid, &used)) && used <= 39 &&
+                                std::strcmp(cid, "00000000.00000000.00000000.00000000") == 0;
+        char sandbox[16]{};
+        const bool sandbox_ok = id_call(0x20, 15, sandbox, &used) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) &&
+                                SUCCEEDED(id_call(0x20, 16, sandbox, &used)) && std::strcmp(sandbox, "RETAIL") == 0;
+        char device[64]{};
+        const bool device_ok = id_call(0x28, 44, device, &used) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) &&
+                               SUCCEEDED(id_call(0x28, 45, device, &used)) && used == 45;
+        if (!Check(console_ok && sandbox_ok && device_ok,
+                   "XSystem console ID (+0x18, 39 B), sandbox ID (+0x20, 16 B) and device ID (+0x28, 45 B) contracts failed")) return 1;
         Slot<ULONG(WINAPI*)(void*)>(sys_obj, 0x10)(sys_obj);
 
         void* an_obj = nullptr;

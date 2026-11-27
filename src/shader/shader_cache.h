@@ -48,6 +48,10 @@ public:
                std::uint32_t dropped_insts = 0u,
                std::uint32_t decoded_insts = 0u) noexcept;
     void ClearMemoryCache() noexcept;
+    // Content-addressed caches (key = full compiler input) are valid across compiler fingerprints
+    // and need no RAM copy of every entry.
+    void SetFingerprintBound(bool bound) noexcept { fingerprint_bound_.store(bound, std::memory_order_relaxed); }
+    void SetMemoryLayerEnabled(bool enabled) noexcept { memory_layer_.store(enabled, std::memory_order_relaxed); }
     void RecordExternalMemHit() noexcept { mem_hits_.fetch_add(1u, std::memory_order_relaxed); }
     std::uint64_t GetGeneration() const noexcept;
     ShaderCacheStats GetStats() const noexcept;
@@ -63,6 +67,8 @@ private:
     std::filesystem::path cache_dir_;
     std::unordered_map<std::string, CachedEntry> mem_cache_;
     std::atomic<std::uint64_t> generation_{1};
+    std::atomic<bool> fingerprint_bound_{true};
+    std::atomic<bool> memory_layer_{true};
     std::atomic<std::uint64_t> mem_hits_{0};
     std::atomic<std::uint64_t> disk_hits_{0};
     std::atomic<std::uint64_t> misses_{0};

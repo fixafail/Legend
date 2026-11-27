@@ -1,4 +1,5 @@
 #include "shims/d3d12_xs/d3d12_pso_allowlist.h"
+#include "shims/d3d12_xs/d3d12_pso_identity.h"
 #include "shims/d3d12_xs/d3d12_root_abi_bridge.h"
 
 #include <windows.h>
@@ -213,17 +214,10 @@ PsoClassification ClassifyGamePso(bool has_xbox_game_rs,
     c.cs_hash = cs_hash;
     c.ms_hash = ms_hash;
 
-    std::uint64_t h = 14695981039346656037ULL;
     const std::uint8_t flags = static_cast<std::uint8_t>((has_xbox_game_rs ? 1u : 0u) |
                                                          (is_compute ? 2u : 0u) |
                                                          (has_mesh_stage ? 4u : 0u));
-    h = Fnv1a64Update(h, &flags, 1u);
-    h = Fnv1a64Update(h, vs_hash.data(), vs_hash.size());
-    h = Fnv1a64Update(h, ps_hash.data(), ps_hash.size());
-    h = Fnv1a64Update(h, cs_hash.data(), cs_hash.size());
-    h = Fnv1a64Update(h, ms_entry.data(), ms_entry.size());
-    h = Fnv1a64Update(h, ms_hash.data(), ms_hash.size());
-    c.pso_hash = h;
+    c.pso_hash = ComputePsoStagesHash(flags, {vs_hash, ps_hash, cs_hash, ms_entry, ms_hash});
 
     // Entry names describe console programs across PC compiler revisions. This
     // key schedules work only. The native library still validates the full PSO.

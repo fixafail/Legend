@@ -183,11 +183,21 @@ static void LogSubmittedShaderMarkers(ID3D12GraphicsCommandList* list, const D3D
                 candidates.push_back(*last);
         }
     }
+    const bool has_hung_op = done < total;
+    const unsigned hung_op = has_hung_op ? static_cast<unsigned>(ops[done]) : 0u;
+    const bool is_compute_op = has_hung_op &&
+        (ops[done] == D3D12_AUTO_BREADCRUMB_OP_DISPATCH ||
+         ops[done] == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT);
     XSX_LOG_ERROR("d3d12_xs.dll", "DRED submitted markers " + std::to_string(before) + "/" +
         std::to_string(count) + " newest_submit_seq=" + std::to_string(newest_seq) +
+        (has_hung_op ? (" active_op_index=" + std::to_string(done) + " active_op=" + std::to_string(hung_op)) : std::string()) +
         " distinct shader candidates=" + std::to_string(candidates.size()));
     for (std::size_t ci = 0; ci < candidates.size(); ++ci) {
-        XSX_LOG_ERROR("d3d12_xs.dll", std::string(ci == 0 ? "DRED bound stages (newest) " : "DRED bound stages (older reused list) ") + candidates[ci]);
+        std::string prefix = is_compute_op
+            ? ("DRED active op #" + std::to_string(done) + " (op=" + std::to_string(hung_op) +
+               (ci == 0 ? ", newest) " : ", older reused list) "))
+            : std::string(ci == 0 ? "DRED bound stages (newest) " : "DRED bound stages (older reused list) ");
+        XSX_LOG_ERROR("d3d12_xs.dll", prefix + candidates[ci]);
     }
     if (!newest_markers.empty()) {
         const std::size_t start_m = before > 2 ? static_cast<std::size_t>(before - 2) : 0u;
