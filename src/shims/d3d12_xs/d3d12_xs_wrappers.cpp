@@ -3253,6 +3253,54 @@ bool HeapSlotTraceEnabled() noexcept {
     return enabled;
 }
 
+// Diagnostic only (XSX_TRACE_COMPUTE_TABLES=<shader cache key prefix>, default off): describes how the
+// descriptor-table slots of the selected compute shader are materialized at record and submit time.
+// It reads guest memory and never writes a descriptor or changes a decision.
+const std::string& ComputeTableTraceFilter() {
+    static const std::string filter = [] {
+        char buf[64]{};
+        const DWORD n = GetEnvironmentVariableA("XSX_TRACE_COMPUTE_TABLES", buf, sizeof(buf));
+        std::string f = (n > 0 && n < sizeof(buf)) ? std::string(buf, n) : std::string();
+        for (auto& ch : f) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return f;
+    }();
+    return filter;
+}
+
+struct ComputeTableTrace {
+    std::mutex mutex;
+    std::unordered_set<SIZE_T> slots;
+    std::atomic<unsigned> lines{0};
+};
+
+ComputeTableTrace& TracedComputeTables() {
+    static ComputeTableTrace trace;
+    return trace;
+}
+
+void LogComputeTableTrace(const char* stage, SIZE_T dest, const char* detail, UINT64 guest_va, UINT guest_bytes) {
+    constexpr unsigned kMaxLines = 4000;
+    if (TracedComputeTables().lines.fetch_add(1, std::memory_order_relaxed) >= kMaxLines) return;
+    std::uint32_t words[12]{};
+    SIZE_T copied = 0;
+    const SIZE_T want = (std::min<SIZE_T>)(sizeof(words), guest_bytes);
+    if (guest_va && want) ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(guest_va), words, want, &copied);
+    char hex[12 * 9 + 1]{};
+    for (SIZE_T k = 0; k < copied / 4; ++k) std::snprintf(hex + k * 9, 10, "%08X ", words[k]);
+    char msg[640]{};
+    std::snprintf(msg, sizeof(msg), "Table trace %s dest=0x%llx %s guest=0x%llx bytes=%u read=%zu [%s]", stage,
+                  static_cast<unsigned long long>(dest), detail, static_cast<unsigned long long>(guest_va), guest_bytes,
+                  static_cast<size_t>(copied), hex);
+    XSX_LOG_INFO("d3d12_xs.dll", msg);
+}
+
+bool IsTracedComputeSlot(SIZE_T dest) {
+    if (ComputeTableTraceFilter().empty()) return false;
+    auto& t = TracedComputeTables();
+    std::lock_guard lock(t.mutex);
+    return t.slots.contains(dest);
+}
+
 struct ComputeTimingBatch {
     static constexpr UINT kMaxDispatches = 2048u;
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> query_heap;
@@ -5847,6 +5895,10 @@ struct XboxCommandList {
                 if (DredShaderMarkersEnabled() || ComputeDispatchTimingEnabled()) {
                     disp_ctx = FormatDirectComputeContext(s, x, y, z, native_gx, native_gy);
                 }
+                if (!ComputeTableTraceFilter().empty() && s->bound_xpso &&
+                    s->bound_xpso->classification.cs_hash.starts_with(ComputeTableTraceFilter())) {
+                    LogComputeTableTrace("dispatch", 0, FormatDirectComputeContext(s, x, y, z, native_gx, native_gy).c_str(), 0, 0);
+                }
                 if (DredShaderMarkersEnabled()) {
                     s->EmitDredMarker(disp_ctx);
                 }
@@ -7276,6 +7328,8 @@ struct XboxCommandList {
         const bool watch_constants = !compute && !capture_constants.empty() && pso &&
             MatchesProgram(pso->classification, capture_constants);
         if (watch_constants) std::erase_if(s->draw_constants, [idx](const DrawConstant& c) { return c.table == idx; });
+        const bool trace_tables = compute && pso && !ComputeTableTraceFilter().empty() &&
+                                  pso->classification.cs_hash.starts_with(ComputeTableTraceFilter());
         if (mirror_table) table_lock.lock();
         const auto va = heap.placed_cpu_base + logical_slot * guest_stride;
         // A descriptor is read-only from our perspective. Copy only the referenced
@@ -7325,9 +7379,26 @@ struct XboxCommandList {
                 ++existing_address;
             }
             const auto slot = static_cast<UINT>(native_slot + i);
+            const auto trace = [&](const char* path, const void* res, UINT64 off) {
+                if (!trace_tables) return;
+                char detail[320]{};
+                std::snprintf(detail, sizeof(detail),
+                              "cs=%.16s param=%u slot=%llu native=%u kind=0x%08X value=0x%llx size=%u path=%s res=%p off=0x%llx",
+                              pso->classification.cs_hash.c_str(), idx, static_cast<unsigned long long>(logical_slot + i), slot,
+                              token.kind, static_cast<unsigned long long>(token.value), token.size, path, res,
+                              static_cast<unsigned long long>(off));
+                const bool constant = token.kind == GuestView::constant;
+                LogComputeTableTrace("bind", dest.ptr, detail, constant ? token.value : 0, constant ? token.size : 0);
+            };
+            if (trace_tables) {
+                auto& traced = TracedComputeTables();
+                std::lock_guard traced_lock(traced.mutex);
+                traced.slots.insert(dest.ptr);
+            }
             // Materialize every descriptor. An unused SRV alias must not transition a buffer needed as a UAV.
             const bool needs_state = i < state_limit && (i >= 64 || (state_slots & (std::uint64_t{1} << i)));
             if (token.kind == GuestView::image) {
+                trace("image", nullptr, 0);
                 heap.raw_offsets.Set(slot, 0);
                 Microsoft::WRL::ComPtr<ID3D12Resource> resident;
                 MaterializePlacedImage(s->owner, token, dest.ptr, &heap, static_cast<UINT>(native_slot + i), resident);
@@ -7340,6 +7411,7 @@ struct XboxCommandList {
                 Microsoft::WRL::ComPtr<ID3D12Resource> resource;
                 bool uav = false;
                 if (const auto src = s->owner->guest_views->Source(token, &resource, &uav)) {
+                    trace(uav ? "view-uav" : "view-srv", resource.Get(), 0);
                     if (LinearTextureInputsEnabled() && !uav) s->owner->uma_tex_cache->BindLinearDescriptor(dest.ptr, resource.Get());
                     s->owner->native->CopyDescriptorsSimple(1, dest, {src}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                     heap.raw_offsets.Set(slot, token.size, token.value);
@@ -7361,6 +7433,7 @@ struct XboxCommandList {
                     }
                 }
             } else if (token.IsAddressSrv()) {
+                trace("address-srv-deferred-to-submit", nullptr, 0);
                 s->owner->guest_views->Remember(dest.ptr, token);
                 heap.raw_offsets.Set(slot, 0);
                 if (needs_state) {
@@ -7373,6 +7446,7 @@ struct XboxCommandList {
                 auto* backing = ResolveResourceGlobal(token.value, &offset);
                 const auto bytes = (std::min)(65536u, token.size);
                 if (!backing && token.value && bytes) {
+                    trace("constant-deferred-to-submit", nullptr, 0);
                     // Command recording does not own this memory. Multiple lists may
                     // bind the same immutable descriptor before either one executes.
                     s->owner->guest_views->Remember(dest.ptr, token, nullptr, true);
@@ -7441,6 +7515,9 @@ struct XboxCommandList {
                 heap.raw_offsets.Set(slot, displacement);
                 s->owner->native->CreateShaderResourceView(backing, &view, dest);
                 heap.raw_offsets.ObserveSrv(slot, backing, view, displacement);
+                trace(!backing ? "constant-null" : staged_in_ring ? "constant-ring-staged"
+                                                 : in_ring ? "constant-ring-resource" : "constant-resource",
+                      backing, offset);
                 if (staged_in_ring && backing) {
                     StagedRingConstant sc{s->bound_cbv_xh, reinterpret_cast<IUnknown*>(s->bound_cbv_xh),
                                           logical_slot + i, slot, token, backing, offset, staged_mapped, view, displacement};
@@ -7458,8 +7535,16 @@ struct XboxCommandList {
             } else if (mirror_table && guest_stride >= 32) {
                 std::uint32_t words[8];
                 std::memcpy(words, descriptor, sizeof(words));
+                if (trace_tables) {
+                    char detail[320]{};
+                    std::snprintf(detail, sizeof(detail), "cs=%.16s param=%u slot=%llu native=%u path=raw-descriptor",
+                                  pso->classification.cs_hash.c_str(), idx, static_cast<unsigned long long>(logical_slot + i), slot);
+                    LogComputeTableTrace("bind", dest.ptr, detail, va + i * guest_stride, 32);
+                }
                 MaterializeRawView(&heap, HeapMaterializeCallbacks(s->owner),
                                    static_cast<UINT>(native_slot + i), dest.ptr, words);
+            } else {
+                trace("unmaterialized", nullptr, 0);
             }
         }
     }
@@ -9549,6 +9634,12 @@ struct XboxCommandQueue {
                         std::lock_guard hlock(sc.heap->sync_mutex);
                         const D3D12_CPU_DESCRIPTOR_HANDLE dest{
                             sc.heap->native->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(sc.native_slot) * cbv_stride};
+                        if (IsTracedComputeSlot(dest.ptr)) {
+                            char detail[96]{};
+                            std::snprintf(detail, sizeof(detail), "ring constant refreshed changed=%d", ring_changed ? 1 : 0);
+                            LogComputeTableTrace("submit", dest.ptr, detail, sc.expected_token.value,
+                                                 (std::min)(48u, sc.expected_token.size));
+                        }
                         s->owner->guest_views->ForgetAddressSrv(dest.ptr);
                         sc.heap->raw_offsets.Set(sc.native_slot, sc.displacement);
                         s->owner->native->CreateShaderResourceView(sc.backing.Get(), &sc.view, dest);
@@ -13287,6 +13378,13 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<std::sha
                 const auto& [dest, token] = source;
                 UINT64 offset{};
                 auto native = LateAddressBacking(token, offset);
+                if (IsTracedComputeSlot(dest)) {
+                    char detail[192]{};
+                    std::snprintf(detail, sizeof(detail), "kind=0x%08X late_backing=%p off=0x%llx", token.kind, native.Get(),
+                                  static_cast<unsigned long long>(offset));
+                    LogComputeTableTrace("submit", dest, detail, token.value,
+                                         static_cast<UINT>((std::min<UINT64>)(token.SubmittedBytes(), 48)));
+                }
                 if (native) {
                     bind(dest, token, native.Get(), offset);
                     if (capture_inputs) CaptureSubmittedAddress(dest, token.value, native.Get(), offset,
@@ -13299,6 +13397,7 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<std::sha
                     auto [it, added] = constants.try_emplace(range);
                     if (added) it->second = InputUploadBatch::ReadConstant(range);
                     if (const auto live = d->guest_views->AcquireConstant(dest, consumer, it->second); live.upload) {
+                        if (IsTracedComputeSlot(dest)) LogComputeTableTrace("submit", dest, "constant reuses pending upload", 0, 0);
                         keep_constant(dest, token, live);
                         return true;
                     }
@@ -13324,6 +13423,12 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<std::sha
                     const GuestViewStore::ConstantLease candidate{constant_batch, view.resource, offset};
                     const auto publish = [&] { bind(dest, token, view.resource, offset); };
                     const auto owner = d->guest_views->AcquireConstant(dest, consumer, view.constant_bytes, &candidate, std::cref(publish));
+                    if (IsTracedComputeSlot(dest)) {
+                        char detail[160]{};
+                        std::snprintf(detail, sizeof(detail), "constant upload=%p published=%d", view.resource,
+                                      owner.upload == candidate.upload ? 1 : 0);
+                        LogComputeTableTrace("submit", dest, detail, 0, 0);
+                    }
                     keep_constant(dest, token, owner);
                 } else {
                     bind(dest, token, view.resource, offset);
