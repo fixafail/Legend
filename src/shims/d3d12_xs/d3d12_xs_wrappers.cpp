@@ -12263,7 +12263,9 @@ bool PreparePipelineStage(XboxDevice* device, const D3D12_SHADER_BYTECODE& input
                           std::shared_ptr<PipelineStage>* cs_meta_stage = nullptr) {
     output = {};
     if (!input.pShaderBytecode || !input.BytecodeLength) return true;
-    device->corpus_harvester.RecordBlob(input.pShaderBytecode, input.BytecodeLength, kind, origin);
+    // The root layout belongs to the corpus record: it selects the translation the runtime requests.
+    device->corpus_harvester.RecordBlob(input.pShaderBytecode, input.BytecodeLength, kind, origin,
+                                        root ? root->compiler_layout.get() : nullptr);
     auto stage = device->pipeline_stages.Intern(device->recompiler, input.pShaderBytecode, input.BytecodeLength,
                                                 kind, root ? root->compiler_layout : nullptr);
     guest_hash = HashMixBytes64(guest_hash, &kind, sizeof(kind));

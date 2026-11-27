@@ -599,6 +599,7 @@ int main(int argc, char** argv) {
     if (report.parse_failures != 0u) return 2;
     if (!llvm_mc_path.empty() && (report.unknown_rdna2_insts != 0u || !llvm_ok)) return 3;
     if (strict_mode && (report.recompile_failed != 0u || report.dropped_instructions_total != 0u ||
-                        report.hlsl_switch_stmt_shaders != 0u || report.hlsl_wavesize64_shaders != 0u)) return 4;
+                        report.hlsl_switch_stmt_shaders != 0u || report.hlsl_wavesize64_shaders != 0u ||
+                        report.layout_variants_failed != 0u || report.layout_records_rejected != 0u)) return 4;
     return 0;
 }

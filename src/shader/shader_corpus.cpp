@@ -123,7 +123,10 @@ const char* EncodingName(InstEncoding enc) noexcept {
 
 void ShaderCorpusHarvester::SetDirectory(const std::filesystem::path& dir) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (corpus_dir_ != dir) seen_keys_.clear();
+    if (corpus_dir_ != dir) {
+        seen_keys_.clear();
+        seen_layouts_.clear();
+    }
     corpus_dir_ = dir;
     enabled_.store(!dir.empty(), std::memory_order_release);
 }
@@ -133,10 +136,29 @@ std::filesystem::path ShaderCorpusHarvester::GetDirectory() const {
     return corpus_dir_;
 }
 
+void ShaderCorpusHarvester::RecordLayoutLocked(const std::filesystem::path& dir, const std::string& key,
+                                               const PipelineRootLayout& layout) noexcept {
+    const std::string line = FormatCorpusLayoutLine(layout);
+    const std::string record = line.substr(0u, line.find(' ', 3u));  // "L1 <fingerprint>"
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const auto path = dir / (key + ".layouts");
+    {
+        std::ifstream existing(path);
+        for (std::string have; std::getline(existing, have);) {
+            if (have.compare(0u, record.size(), record) == 0 && have.size() > record.size() &&
+                have[record.size()] == ' ')
+                return;  // Recorded by an earlier session.
+        }
+    }
+    if (AppendLineWin32(path, std::string(), line + "\n")) layouts_written_.fetch_add(1u, std::memory_order_relaxed);
+}
+
 bool ShaderCorpusHarvester::RecordBlob(const void* data,
                                        std::size_t size,
                                        ShaderStage stage,
-                                       const char* origin_tag) noexcept {
+                                       const char* origin_tag,
+                                       const PipelineRootLayout* layout) noexcept {
     if (!data || size == 0u || size > 64u * 1024u * 1024u) return false;
     total_seen_.fetch_add(1u, std::memory_order_relaxed);
     if (!enabled_.load(std::memory_order_acquire)) return false;
@@ -149,6 +171,11 @@ bool ShaderCorpusHarvester::RecordBlob(const void* data,
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (corpus_dir_.empty()) return false;
+        if (layout) {
+            char fp[24]{};
+            std::snprintf(fp, sizeof(fp), ":%016llx", static_cast<unsigned long long>(layout->fingerprint));
+            if (seen_layouts_.insert(key + fp).second) RecordLayoutLocked(corpus_dir_, key, *layout);
+        }
         if (!seen_keys_.insert(key).second) {
             return true; // Bereits in dieser Sitzung erfasst
         }
@@ -202,7 +229,113 @@ ShaderCorpusStats ShaderCorpusHarvester::GetStats() const noexcept {
     s.unique_harvested = unique_harvested_.load(std::memory_order_relaxed);
     s.newly_written = newly_written_.load(std::memory_order_relaxed);
     s.existing_on_disk = existing_on_disk_.load(std::memory_order_relaxed);
+    s.layouts_written = layouts_written_.load(std::memory_order_relaxed);
     return s;
+}
+
+std::string FormatCorpusLayoutLine(const PipelineRootLayout& layout) {
+    char head[48]{};
+    std::snprintf(head, sizeof(head), "L1 %016llx %u ", static_cast<unsigned long long>(layout.fingerprint),
+                  (layout.resource_heap_indexed ? 1u : 0u) | (layout.sampler_heap_indexed ? 2u : 0u));
+    std::string line = head;
+    if (layout.param_dwords.empty()) line += '-';
+    for (std::size_t i = 0u; i < layout.param_dwords.size(); ++i) {
+        if (i) line += ',';
+        line += std::to_string(layout.param_dwords[i]);
+    }
+    line += ' ';
+    if (layout.direct.empty()) line += '-';
+    for (std::size_t i = 0u; i < layout.direct.size(); ++i) {
+        const auto& b = layout.direct[i];
+        char entry[64]{};
+        std::snprintf(entry, sizeof(entry), "%s%u:%u:%u:%u", i ? "," : "", b.index, static_cast<unsigned>(b.kind),
+                      b.shader_register, b.space);
+        line += entry;
+    }
+    return line;
+}
+
+bool ParseCorpusLayoutLine(const std::string& line, PipelineRootLayout& out) {
+    out = {};
+    std::istringstream in(line);
+    std::string tag, fp_text, dwords_text, direct_text, rest;
+    unsigned flags = 4u;
+    if (!(in >> tag >> fp_text >> flags >> dwords_text >> direct_text) || (in >> rest) || tag != "L1" || flags > 3u ||
+        fp_text.size() != 16u)
+        return false;
+    std::uint64_t fingerprint = 0;
+    for (const char c : fp_text) {
+        const int digit = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
+        if (digit < 0) return false;
+        fingerprint = (fingerprint << 4) | static_cast<std::uint64_t>(digit);
+    }
+    const auto split = [](const std::string& text) {
+        std::vector<std::string> parts;
+        if (text == "-") return parts;
+        std::size_t begin = 0u;
+        for (;;) {
+            const auto end = text.find(',', begin);
+            parts.push_back(text.substr(begin, end - begin));
+            if (end == std::string::npos) break;
+            begin = end + 1u;
+        }
+        return parts;
+    };
+    const auto number = [](const std::string& text, std::uint32_t limit, std::uint32_t& value) {
+        if (text.empty() || text.size() > 10u) return false;
+        std::uint64_t v = 0;
+        for (const char c : text) {
+            if (c < '0' || c > '9') return false;
+            v = v * 10u + static_cast<unsigned>(c - '0');
+        }
+        if (v > limit) return false;
+        value = static_cast<std::uint32_t>(v);
+        return true;
+    };
+    std::vector<std::uint16_t> dwords;
+    for (const auto& part : split(dwords_text)) {
+        std::uint32_t v = 0;
+        if (!number(part, 0xFFFFu, v)) return false;
+        dwords.push_back(static_cast<std::uint16_t>(v));
+    }
+    // Same order as the runtime: every direct binding, then the user-data layout.
+    for (const auto& part : split(direct_text)) {
+        std::uint32_t fields[4]{};
+        std::size_t begin = 0u;
+        for (int f = 0; f < 4; ++f) {
+            const auto end = part.find(':', begin);
+            if ((f < 3) == (end == std::string::npos)) return false;
+            if (!number(part.substr(begin, end - begin), f == 1 ? 3u : 0xFFFFFFFFu, fields[f])) return false;
+            begin = end + 1u;
+        }
+        out.Add({fields[0], static_cast<ScarlettRootDescKind>(fields[1]), fields[2], fields[3]});
+    }
+    out.SetUserData(std::move(dwords), (flags & 1u) != 0u, (flags & 2u) != 0u);
+    if (out.fingerprint != fingerprint) {
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+std::vector<PipelineRootLayout> LoadCorpusLayouts(const std::filesystem::path& blob_path, std::uint32_t& rejected) {
+    std::vector<PipelineRootLayout> layouts;
+    auto path = blob_path;
+    path.replace_extension(L".layouts");
+    std::ifstream in(path);
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        PipelineRootLayout layout;
+        if (!ParseCorpusLayoutLine(line, layout)) {
+            ++rejected;
+            continue;
+        }
+        const bool duplicate = std::any_of(layouts.begin(), layouts.end(),
+                                           [&](const auto& l) { return l.fingerprint == layout.fingerprint; });
+        if (!duplicate) layouts.push_back(std::move(layout));
+    }
+    return layouts;
 }
 
 void AnalyzeSingleBlob(const void* data,
@@ -333,6 +466,10 @@ void MergeCorpusReport(ShaderCorpusReport& dst, const ShaderCorpusReport& src) {
     dst.recompile_failed += src.recompile_failed;
     dst.hlsl_switch_stmt_shaders += src.hlsl_switch_stmt_shaders;
     dst.hlsl_wavesize64_shaders += src.hlsl_wavesize64_shaders;
+    dst.layout_variants_attempted += src.layout_variants_attempted;
+    dst.layout_variants_succeeded += src.layout_variants_succeeded;
+    dst.layout_variants_failed += src.layout_variants_failed;
+    dst.layout_records_rejected += src.layout_records_rejected;
     for (const auto& kv : src.mnemonic_histogram) {
         dst.mnemonic_histogram[kv.first] += kv.second;
     }
@@ -348,6 +485,35 @@ void MergeCorpusReport(ShaderCorpusReport& dst, const ShaderCorpusReport& src) {
     for (const auto& s : src.failure_samples) {
         if (dst.failure_samples.size() < 16u) {
             dst.failure_samples.push_back(s);
+        }
+    }
+}
+
+// The runtime translates a blob under the root layout of the pipeline that uses it. Translating
+// the recorded layouts here fills the shader cache with exactly those variants.
+void AnalyzeLayoutVariants(const std::vector<std::uint8_t>& blob, const std::filesystem::path& path,
+                           ShaderRecompiler& recompiler, ShaderCorpusReport& report) noexcept {
+    const auto layouts = LoadCorpusLayouts(path, report.layout_records_rejected);
+    if (layouts.empty()) return;
+    const ShaderStage hint = InferStageFromFilename(path);
+    ParsedShaderContainer parsed{};
+    ShaderStage target = hint;
+    if (ParseShaderContainer(blob.data(), blob.size(), hint, parsed) && parsed.stage != ShaderStage::Unknown)
+        target = parsed.stage;
+    if (target == ShaderStage::Unknown) target = ShaderStage::Compute;
+    for (const auto& layout : layouts) {
+        ++report.layout_variants_attempted;
+        const auto rr = recompiler.Recompile(blob.data(), blob.size(), target, &layout);
+        if (rr.success && !rr.dxil_bytecode.empty()) {
+            ++report.layout_variants_succeeded;
+            continue;
+        }
+        ++report.layout_variants_failed;
+        if (report.failure_samples.size() < 16u) {
+            char fp[32]{};
+            std::snprintf(fp, sizeof(fp), " layout=%016llx", static_cast<unsigned long long>(layout.fingerprint));
+            report.failure_samples.push_back(path.filename().string() + fp + " [" + ShaderStageName(target) +
+                                             "]: " + rr.diagnostic);
         }
     }
 }
@@ -383,6 +549,7 @@ std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
             if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
             AnalyzeSingleBlob(buf.data(), buf.size(), InferStageFromFilename(fp),
                               fp.filename().string(), opt_recompiler, inout_report, emit_only);
+            if (opt_recompiler) AnalyzeLayoutVariants(buf, fp, *opt_recompiler, inout_report);
             ++count;
         }
         return count;
@@ -411,6 +578,7 @@ std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
                 if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
                 AnalyzeSingleBlob(buf.data(), buf.size(), InferStageFromFilename(fp),
                                   fp.filename().string(), opt_recompiler, per_file[idx], emit_only);
+                if (opt_recompiler) AnalyzeLayoutVariants(buf, fp, *opt_recompiler, per_file[idx]);
                 valid_mask[idx] = 1u;
             }
         });
@@ -560,6 +728,9 @@ std::string FormatCorpusReport(const ShaderCorpusReport& r) noexcept {
            << " across " << r.shaders_with_dropped_insts << " shader(s)\n";
         os << "  Emitted switch() shaders:     " << r.hlsl_switch_stmt_shaders << "\n";
         os << "  Emitted [WaveSize(64)] count: " << r.hlsl_wavesize64_shaders << "\n";
+        os << "  Recorded root layouts: Attempted: " << r.layout_variants_attempted
+           << " | Succeeded: " << r.layout_variants_succeeded << " | Failed: " << r.layout_variants_failed
+           << " | rejected records: " << r.layout_records_rejected << "\n";
     }
     if (!r.dropped_mnemonic_histogram.empty()) {
         std::vector<std::pair<std::string, std::uint64_t>> dtop(

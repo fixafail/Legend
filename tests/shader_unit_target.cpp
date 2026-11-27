@@ -909,6 +909,66 @@ bool TestPkt13CorpusAndXboxPsoSlots(const std::filesystem::path& bin_dir) {
         }
     }
 
+    // 1b. Root layouts are recorded beside the blob and rebuilt with the runtime fingerprint.
+    PipelineRootLayout layout_a;
+    layout_a.Add({0u, ScarlettRootDescKind::RootConstants, 0u, 0u});
+    layout_a.Add({2u, ScarlettRootDescKind::RootCbv, 1u, 3u});
+    layout_a.SetUserData({4u, 1u, 2u}, true, false);
+    PipelineRootLayout layout_b;
+    layout_b.SetUserData({1u, 1u}, true, true);
+    {
+        const std::string line = FormatCorpusLayoutLine(layout_a);
+        PipelineRootLayout parsed_layout;
+        const bool ok = ParseCorpusLayoutLine(line, parsed_layout);
+        std::string tampered = line;
+        tampered.replace(tampered.find(" 4,1,2 "), 7u, " 4,1,3 ");
+        PipelineRootLayout dummy;
+        const bool tampered_ok = ParseCorpusLayoutLine(tampered, dummy);
+        const bool short_ok = ParseCorpusLayoutLine(line.substr(0u, line.rfind(' ')), dummy);
+        PipelineRootLayout parsed_b;
+        const bool ok_b = ParseCorpusLayoutLine(FormatCorpusLayoutLine(layout_b), parsed_b);
+        if (!ok || parsed_layout.fingerprint != layout_a.fingerprint || parsed_layout.direct.size() != 2u ||
+            parsed_layout.direct[1].kind != ScarlettRootDescKind::RootCbv || parsed_layout.direct[1].space != 3u ||
+            parsed_layout.param_dwords != layout_a.param_dwords || !parsed_layout.resource_heap_indexed ||
+            parsed_layout.sampler_heap_indexed || tampered_ok || short_ok || !ok_b ||
+            parsed_b.fingerprint != layout_b.fingerprint || !parsed_b.direct.empty() || !parsed_b.sampler_heap_indexed) {
+            std::fprintf(stderr, "[FAIL] PKT-13 corpus layout record round trip (line='%s' ok=%d tampered=%d short=%d)\n",
+                         line.c_str(), ok ? 1 : 0, tampered_ok ? 1 : 0, short_ok ? 1 : 0);
+            std::filesystem::remove_all(temp_dir, ec);
+            return false;
+        }
+    }
+    {
+        ShaderCorpusHarvester harv3;
+        harv3.SetDirectory(temp_dir);
+        (void)harv3.RecordBlob(vs_blob.data(), vs_blob.size(), ShaderStage::Vertex, "UnitVSLayout", &layout_a);
+        (void)harv3.RecordBlob(vs_blob.data(), vs_blob.size(), ShaderStage::Vertex, "UnitVSLayout", &layout_a);
+        (void)harv3.RecordBlob(vs_blob.data(), vs_blob.size(), ShaderStage::Vertex, "UnitVSLayout", &layout_b);
+        ShaderCorpusHarvester harv4;  // A later session finds both records on disk.
+        harv4.SetDirectory(temp_dir);
+        (void)harv4.RecordBlob(vs_blob.data(), vs_blob.size(), ShaderStage::Vertex, "UnitVSLayout", &layout_a);
+        std::size_t lines = 0u;
+        std::filesystem::path sidecar;
+        for (const auto& ent : std::filesystem::directory_iterator(temp_dir, ec))
+            if (ent.path().extension() == ".layouts") sidecar = ent.path();
+        std::ifstream in(sidecar);
+        for (std::string l; std::getline(in, l);) lines += l.empty() ? 0u : 1u;
+        in.close();
+        std::uint32_t rejected = 0u;
+        auto blob_path = sidecar;
+        blob_path.replace_extension(".dxbc");
+        const auto loaded = LoadCorpusLayouts(blob_path, rejected);
+        if (harv3.GetStats().layouts_written != 2u || harv4.GetStats().layouts_written != 0u || lines != 2u ||
+            loaded.size() != 2u || rejected != 0u || !std::filesystem::exists(blob_path) ||
+            loaded[0].fingerprint != layout_a.fingerprint || loaded[1].fingerprint != layout_b.fingerprint) {
+            std::fprintf(stderr, "[FAIL] PKT-13 corpus layout harvest (written=%llu/%llu lines=%zu loaded=%zu rejected=%u)\n",
+                         harv3.GetStats().layouts_written, harv4.GetStats().layouts_written, lines, loaded.size(), rejected);
+            std::filesystem::remove_all(temp_dir, ec);
+            return false;
+        }
+        std::ofstream(sidecar, std::ios::app) << "L1 0000000000000000 0 - -\n";  // stale record
+    }
+
     // 2. ScanCorpusDirectory + FormatCorpusReport mit aktivem ShaderRecompiler
     ShaderRecompiler recomp;
     recomp.Initialize(temp_dir / "cache");
@@ -917,9 +977,14 @@ bool TestPkt13CorpusAndXboxPsoSlots(const std::filesystem::path& bin_dir) {
     const std::string text_rep = FormatCorpusReport(rep);
     std::filesystem::remove_all(temp_dir, ec);
     if (scanned != 2u || rep.total_blobs != 2u || rep.recompile_succeeded != 2u ||
-        rep.unknown_rdna2_insts != 0u || text_rep.find("Shader Corpus Analysis Report") == std::string::npos) {
-        std::fprintf(stderr, "[FAIL] PKT-13 ScanCorpusDirectory failed (scanned=%zu ok=%u unk=%llu)\n",
-                     scanned, rep.recompile_succeeded, rep.unknown_rdna2_insts);
+        rep.unknown_rdna2_insts != 0u || text_rep.find("Shader Corpus Analysis Report") == std::string::npos ||
+        rep.layout_variants_attempted != 2u || rep.layout_variants_succeeded != 2u || rep.layout_variants_failed != 0u ||
+        rep.layout_records_rejected != 1u ||
+        text_rep.find("Recorded root layouts: Attempted: 2 | Succeeded: 2 | Failed: 0 | rejected records: 1") ==
+            std::string::npos) {
+        std::fprintf(stderr, "[FAIL] PKT-13 ScanCorpusDirectory failed (scanned=%zu ok=%u unk=%llu layouts=%u/%u/%u rej=%u)\n",
+                     scanned, rep.recompile_succeeded, rep.unknown_rdna2_insts, rep.layout_variants_attempted,
+                     rep.layout_variants_succeeded, rep.layout_variants_failed, rep.layout_records_rejected);
         return false;
     }
 
