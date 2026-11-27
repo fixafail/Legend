@@ -158,6 +158,16 @@ void PipelineRootLayout::Add(PipelineRootBinding b) {
     fingerprint = MixRootBinding(fingerprint, b);
 }
 
+void PipelineRootLayout::SetUserData(std::vector<std::uint16_t> dwords, bool resource_heap, bool sampler_heap) {
+    param_dwords = std::move(dwords);
+    resource_heap_indexed = resource_heap;
+    sampler_heap_indexed = sampler_heap;
+    const std::uint32_t flags = (resource_heap ? 1u : 0u) | (sampler_heap ? 2u : 0u);
+    fingerprint = ComputeFnv1a64(&flags, sizeof(flags), fingerprint ? fingerprint : 14695981039346656037ULL);
+    if (!param_dwords.empty())
+        fingerprint = ComputeFnv1a64(param_dwords.data(), param_dwords.size() * sizeof(param_dwords[0]), fingerprint);
+}
+
 // The compiled console program addresses inline values and GPU addresses by
 // root-parameter index. Register names may differ between layouts with the same ABI.
 static std::uint64_t ApplyPipelineBindings(ParsedShaderContainer& parsed, const PipelineRootLayout* layout) {
@@ -176,6 +186,29 @@ static std::uint64_t ApplyPipelineBindings(ParsedShaderContainer& parsed, const 
     };
     for (auto& c : parsed.root_abi.root_constants) apply(c, ScarlettRootDescKind::RootConstants);
     for (auto& d : parsed.root_abi.root_descriptors) apply(d, d.kind);
+    if (parsed.kind == ContainerKind::ScarlettAcccFspx) {
+        const bool heap_user = parsed.root_abi.uses_resource_heap || parsed.root_abi.uses_sampler_heap;
+        if (ResolveFspxHeapBases(parsed.root_abi, *layout)) {
+            std::uint32_t resolved[2] = {static_cast<std::uint32_t>(parsed.root_abi.bindless_res_heap_sgpr + 1),
+                                         static_cast<std::uint32_t>(parsed.root_abi.bindless_samp_heap_sgpr + 1)};
+            key = ComputeFnv1a64(resolved, sizeof(resolved), key ? key : 14695981039346656037ULL);
+            for (const auto& rc : parsed.root_abi.root_constants)
+                key = ComputeFnv1a64(&rc.num_dwords, sizeof(rc.num_dwords), key);
+        } else if (heap_user && !layout->param_dwords.empty()) {
+            // The program indexes a descriptor heap whose base the root signature layout does not
+            // place where the program's user SGPRs end. Its heap accesses stay unresolved.
+            static std::atomic<unsigned> unresolved{0};
+            const auto n = unresolved.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (n <= 8u || std::has_single_bit(n)) {
+                char msg[192]{};
+                std::snprintf(msg, sizeof(msg),
+                              "FSPX heap base unresolved (#%u): user_sgprs=%u root params=%zu res_heap=%d smp_heap=%d",
+                              n, static_cast<unsigned>(parsed.root_abi.compute_user_sgprs), layout->param_dwords.size(),
+                              layout->resource_heap_indexed ? 1 : 0, layout->sampler_heap_indexed ? 1 : 0);
+                XSX_LOG_WARN("xsx_shader", msg);
+            }
+        }
+    }
     return key;
 }
 
@@ -193,7 +226,8 @@ bool ShaderRecompiler::ExtractQuickMetadata(const void* bytecode,
     out_meta.stage = (parsed.stage != ShaderStage::Unknown) ? parsed.stage : expected_stage;
     out_meta.embedded_rts0 = std::move(parsed.rts0_bytes);
     out_meta.output_signature = std::move(parsed.outputs);
-    out_meta.bounded_resource_tables = parsed.root_abi.has_fssm_abi && parsed.root_abi.bindless_res_heap_sgpr < 0;
+    out_meta.bounded_resource_tables = parsed.root_abi.has_fssm_abi && parsed.root_abi.bindless_res_heap_sgpr < 0 &&
+                                      !parsed.root_abi.uses_resource_heap;
     out_meta.may_access_textures = MayAccessTextures(parsed);
     out_meta.table_slots = DescriptorTableSizes(parsed.root_abi);
     out_meta.debug_entry_name = std::move(parsed.root_abi.debug_entry_name);
@@ -357,7 +391,8 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     out.stage = (parsed.stage != ShaderStage::Unknown) ? parsed.stage : expected_stage;
     out.embedded_rts0 = parsed.rts0_bytes;
     out.output_signature = parsed.outputs;
-    out.bounded_resource_tables = parsed.root_abi.has_fssm_abi && parsed.root_abi.bindless_res_heap_sgpr < 0;
+    out.bounded_resource_tables = parsed.root_abi.has_fssm_abi && parsed.root_abi.bindless_res_heap_sgpr < 0 &&
+                                 !parsed.root_abi.uses_resource_heap;
     out.may_access_textures = MayAccessTextures(parsed);
     out.table_slots = DescriptorTableSizes(parsed.root_abi);
     out.debug_entry_name = parsed.root_abi.debug_entry_name;

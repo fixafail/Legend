@@ -10,6 +10,8 @@ namespace xsx::d3d {
 static bool SameLayout(const shader::PipelineRootLayout* a, const shader::PipelineRootLayout* b) {
     if (a == b) return true;
     if (!a || !b || a->fingerprint != b->fingerprint) return false;
+    if (a->param_dwords != b->param_dwords || a->resource_heap_indexed != b->resource_heap_indexed ||
+        a->sampler_heap_indexed != b->sampler_heap_indexed) return false;
     return std::equal(a->direct.begin(), a->direct.end(), b->direct.begin(), b->direct.end(),
         [](const auto& x, const auto& y) { return x.index == y.index && x.kind == y.kind &&
             x.shader_register == y.shader_register && x.space == y.space; });
@@ -63,12 +65,13 @@ static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& res
                 ((guest.kind == shader::ContainerKind::ScarlettXdatFssm ||
                   guest.kind == shader::ContainerKind::ScarlettAcccFspx) &&
                  guest.root_abi.has_fssm_abi &&
-                 guest.root_abi.bindless_res_heap_sgpr < 0) ||
+                 guest.root_abi.bindless_res_heap_sgpr < 0 && !guest.root_abi.uses_resource_heap) ||
                 guest.kind == shader::ContainerKind::RawRdna2Isa;
             // The section 7 root map is complete only for an intact record stream. Without it
             // the generic analysis below reports the stage's resource access as unknown.
             if (guest.kind == shader::ContainerKind::ScarlettAcccFspx && guest.root_abi.has_fssm_abi &&
-                guest.root_abi.has_meta_section && guest.root_abi.bindless_res_heap_sgpr < 0) {
+                guest.root_abi.has_meta_section && guest.root_abi.bindless_res_heap_sgpr < 0 &&
+                !guest.root_abi.uses_resource_heap) {
                 if (guest.root_abi.root_tables.empty()) {
                     shader::StageResourceAccess access;
                     access.fixed_tables.proven = true;

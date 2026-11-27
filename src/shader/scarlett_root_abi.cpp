@@ -29,6 +29,17 @@ std::uint64_t ReadU64(const std::uint8_t* p) noexcept {
     return v;
 }
 
+// PSV resource type of a table binding with a known DXIL resource kind.
+std::uint32_t PsvTypeForKind(std::uint32_t rclass, std::uint32_t kind, std::uint32_t fallback) noexcept {
+    if (rclass == 0x302u) return static_cast<std::uint32_t>(PsvResourceType::Cbv);
+    const bool uav = rclass == 0x303u;
+    if (kind == 11u) return static_cast<std::uint32_t>(uav ? PsvResourceType::UavRaw : PsvResourceType::SrvRaw);
+    if (kind == 12u) return static_cast<std::uint32_t>(uav ? PsvResourceType::UavStructured : PsvResourceType::SrvStructured);
+    if (kind == 10u || (kind >= 1u && kind <= 9u))
+        return static_cast<std::uint32_t>(uav ? PsvResourceType::UavTyped : PsvResourceType::SrvTyped);
+    return fallback;
+}
+
 D3D12_SHADER_COMPONENT_MAPPING MapGfx10DstSel(std::uint32_t sel) noexcept {
     switch (sel & 0x7u) {
         case 0u: return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
@@ -684,6 +695,41 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
     return true;
 }
 
+bool ResolveFspxHeapBases(ScarlettRootAbi& abi, const PipelineRootLayout& layout) noexcept {
+    if (!abi.has_fssm_abi || !abi.has_meta_section || abi.bindless_res_heap_sgpr >= 0 ||
+        abi.bindless_samp_heap_sgpr >= 0 || layout.param_dwords.empty() || abi.compute_user_sgprs == 0u)
+        return false;
+    const std::size_t n = layout.param_dwords.size();
+    std::vector<std::uint32_t> offset(n + 1u, 0u);
+    for (std::size_t i = 0; i < n; ++i) offset[i + 1u] = offset[i] + layout.param_dwords[i];
+    // Every root parameter record must start at its dword offset from one common user-data base.
+    std::int64_t base = -1;
+    bool consistent = true;
+    const auto check = [&](std::uint32_t param, std::uint32_t sgpr) {
+        if (param >= n) {
+            consistent = false;
+            return;
+        }
+        const std::int64_t b = static_cast<std::int64_t>(sgpr) - offset[param];
+        if (base < 0) base = b;
+        else if (b != base) consistent = false;
+    };
+    for (const auto& rt : abi.root_tables) check(rt.root_param_index, rt.table_ptr_sgpr);
+    for (const auto& rc : abi.root_constants) check(rc.root_param_index, rc.start_sgpr);
+    for (const auto& rd : abi.root_descriptors) check(rd.root_param_index, rd.start_sgpr);
+    if (!consistent || base < 0) return false;
+    std::uint32_t next = static_cast<std::uint32_t>(base) + offset[n];
+    const std::int32_t res = layout.resource_heap_indexed ? static_cast<std::int32_t>(next++) : -1;
+    const std::int32_t smp = layout.sampler_heap_indexed ? static_cast<std::int32_t>(next++) : -1;
+    if (next != abi.compute_user_sgprs) return false;
+    if ((abi.uses_resource_heap && res < 0) || (abi.uses_sampler_heap && smp < 0)) return false;
+    for (auto& rc : abi.root_constants)
+        rc.num_dwords = (std::min)(rc.num_dwords, static_cast<std::uint32_t>(layout.param_dwords[rc.root_param_index]));
+    if (abi.uses_resource_heap) abi.bindless_res_heap_sgpr = res;
+    if (abi.uses_sampler_heap) abi.bindless_samp_heap_sgpr = smp;
+    return true;
+}
+
 bool IsCompleteFspxSection7RecordStream(const std::uint8_t* sec7_bytes, std::size_t sec7_size) noexcept {
     // Layout observed on all 2726 loose FSPX compute programs of the title: header tag 0x403,
     // dword 1 = section size - 20, then 8-dword records from dword 6 in the order
@@ -816,6 +862,32 @@ bool ParseFspxSection7Abi(const std::uint8_t* sec7_bytes,
             ScarlettStaticSampler ss{};
             ss.sampler_register = reg;
             out_abi.static_samplers.push_back(ss);
+        }
+    }
+    // 0x42 records list the resources the program uses. Dword 2 packs the DXIL resource kind
+    // (bits 31:16), the class (bits 15:8: 0 SRV, 1 UAV, 2 CBV, 3 sampler) and the binding form
+    // (bits 7:0: 1 register range, 2 descriptor-heap index); dword 3 is the register. Loose programs
+    // carry no PSV, so these records are their only source of the resource kind. On all 2726 loose
+    // compute programs of the title every register-bound record names a 0x41 table binding of the
+    // same class and register, and its kind agrees with the descriptor size and stride there.
+    for (std::size_t idx = 6u; idx + 8u <= n_dw; idx += 8u) {
+        const std::uint8_t* p = sec7_bytes + idx * 4u;
+        if (ReadU32(p + 0u) != 0x42u) continue;
+        const std::uint32_t info = ReadU32(p + 8u);
+        const std::uint32_t reg = ReadU32(p + 12u);
+        const std::uint32_t kind = info >> 16;
+        const std::uint32_t cls = (info >> 8) & 0xFFu;
+        if ((info & 0xFFu) == 2u) {
+            if (cls <= 1u) out_abi.uses_resource_heap = true;
+            if (cls == 3u) out_abi.uses_sampler_heap = true;
+            continue;
+        }
+        if ((info & 0xFFu) != 1u || cls > 2u || kind == 0u) continue;
+        const std::uint32_t rclass = cls == 0u ? 0x300u : (cls == 1u ? 0x303u : 0x302u);
+        for (auto& tb : out_abi.table_bindings) {
+            if (tb.rsrc_class != rclass || tb.shader_register != reg || tb.psv_res_kind != 0u) continue;
+            tb.psv_res_kind = kind;
+            tb.psv_res_type = PsvTypeForKind(rclass, kind, tb.psv_res_type);
         }
     }
     out_abi.has_spilled_user_data = DetectSpilledUserData(out_abi);

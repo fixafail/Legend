@@ -174,6 +174,44 @@ struct SgprProvenance {
     std::array<std::uint16_t, 128> loaded_rsrc_class{};
     std::array<bool, 128> is_pc_pool{};
     std::array<bool, 128> is_spilled_ptr{};
+    // Heap bases the compiler spilled to a VGPR lane (v_writelane_b32) and reloads with
+    // v_readlane_b32. Key = vgpr * 64 + lane + 1; 0 marks a free slot.
+    static constexpr std::size_t kSpillSlots = 32;
+    std::array<std::uint16_t, kSpillSlots> spill_key{};
+    std::array<HeapPtrKind, kSpillSlots> spill_kind{};
+
+    HeapPtrKind SpillKind(unsigned vgpr, unsigned lane) const noexcept {
+        const auto key = static_cast<std::uint16_t>(vgpr * 64u + (lane & 63u) + 1u);
+        for (std::size_t i = 0; i < kSpillSlots; ++i)
+            if (spill_key[i] == key) return spill_kind[i];
+        return HeapPtrKind::None;
+    }
+    void ClearSpills(unsigned vgpr, unsigned count) noexcept {
+        for (std::size_t i = 0; i < kSpillSlots; ++i) {
+            if (!spill_key[i]) continue;
+            const unsigned v = (spill_key[i] - 1u) / 64u;
+            if (v >= vgpr && v < vgpr + count) spill_key[i] = 0;
+        }
+    }
+    bool SetSpill(unsigned vgpr, unsigned lane, HeapPtrKind kind) noexcept {
+        const auto key = static_cast<std::uint16_t>(vgpr * 64u + (lane & 63u) + 1u);
+        for (std::size_t i = 0; i < kSpillSlots; ++i) {
+            if (spill_key[i] == key) {
+                if (kind == HeapPtrKind::None) spill_key[i] = 0;
+                else spill_kind[i] = kind;
+                return true;
+            }
+        }
+        if (kind == HeapPtrKind::None) return true;
+        for (std::size_t i = 0; i < kSpillSlots; ++i) {
+            if (!spill_key[i]) {
+                spill_key[i] = key;
+                spill_kind[i] = kind;
+                return true;
+            }
+        }
+        return false;
+    }
 
     SgprProvenance() noexcept {
         table_base_sgpr.fill(-1);
@@ -240,6 +278,11 @@ struct SgprProvenance {
                 changed = true;
             }
         }
+        for (std::size_t i = 0; i < kSpillSlots; ++i) {
+            if (!other.spill_key[i]) continue;
+            const unsigned v = (other.spill_key[i] - 1u) / 64u, lane = (other.spill_key[i] - 1u) % 64u;
+            if (SpillKind(v, lane) == HeapPtrKind::None && SetSpill(v, lane, other.spill_kind[i])) changed = true;
+        }
         return changed;
     }
 };
@@ -300,34 +343,121 @@ bool WritesGlobalMemory(const Rdna2Instruction& ins) noexcept {
     }
 }
 
+// Index into the scalar register file of an SGPR or VCC operand, -1 for anything else. VCC is the
+// SGPR pair s106:s107; compilers use it as an ordinary pair (also for 64-bit addresses).
+int ScalarRegIndex(const Rdna2Operand& op) noexcept {
+    const bool scalar = op.kind == OperandKind::Sgpr || op.kind == OperandKind::SpecialVccLo ||
+                        op.kind == OperandKind::SpecialVccHi;
+    return (scalar && op.reg_index >= 0 && op.reg_index < 128) ? op.reg_index : -1;
+}
+
+// Descriptor slots one s_load_dwordx4/x8/x16 reads from a descriptor heap or table: resource
+// descriptors take 32-byte slots (a V# fills the first half of its slot), samplers 16-byte slots.
+struct DescriptorLoadSlots {
+    std::uint32_t slot_dwords = 0u; // 0: not a descriptor load
+    std::uint32_t slots = 0u;
+    unsigned shift = 0u;            // log2 of the slot size in bytes
+};
+
+DescriptorLoadSlots DescriptorSlotsOfLoad(std::uint32_t smem_opcode, HeapPtrKind base_kind) noexcept {
+    std::uint32_t dwords = 0u;
+    if (smem_opcode == 2u) dwords = 4u;
+    else if (smem_opcode == 3u) dwords = 8u;
+    else if (smem_opcode == 4u) dwords = 16u;
+    if (dwords == 0u || base_kind == HeapPtrKind::None) return {};
+    const bool samplers = base_kind == HeapPtrKind::SampHeap16B;
+    const std::uint32_t slot_dwords = samplers ? 4u : 8u;
+    return {slot_dwords, (std::max)(1u, dwords / slot_dwords), samplers ? 4u : 5u};
+}
+
+void ClearScalarProvenance(SgprProvenance& prov, const Rdna2Operand& op) noexcept {
+    const int first = ScalarRegIndex(op);
+    if (first < 0) return;
+    const std::uint32_t w = (std::max<std::uint8_t>)(1u, op.reg_width);
+    for (std::uint32_t k = 0u; k < w && static_cast<std::size_t>(first) + k < 128u; ++k) {
+        const auto di = static_cast<std::size_t>(first) + k;
+        prov.table_base_sgpr[di] = -1;
+        prov.loaded_rsrc_idx[di] = -1;
+        prov.heap_base_kind[di] = HeapPtrKind::None;
+        prov.loaded_desc_kind[di] = HeapPtrKind::None;
+        prov.loaded_res_kind[di] = 0u;
+        prov.loaded_byte_stride[di] = 0u;
+        prov.loaded_rsrc_class[di] = 0u;
+        prov.is_pc_pool[di] = false;
+        prov.is_spilled_ptr[di] = false;
+    }
+}
+
 void StepProvenanceForInst(const Rdna2Instruction& ins,
                            const ParsedShaderContainer& container,
                            const std::vector<DeclResourceInfo>& decl_resources,
                            SgprProvenance& prov) noexcept {
-    if (prov.has_raw_sources && ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index < 128) {
-        const auto dest = static_cast<unsigned>(ins.dst.reg_index);
+    // A secondary scalar destination (VOP3B, VOP2 carry-out) replaces what that pair held.
+    ClearScalarProvenance(prov, ins.sdst);
+    const int dst_reg = ScalarRegIndex(ins.dst);
+    const int src0_reg = ScalarRegIndex(ins.src0);
+    if (prov.has_raw_sources && dst_reg >= 0) {
+        const auto dest = static_cast<unsigned>(dst_reg);
         const auto count = (std::min)(128u - dest, (std::max)(1u, unsigned(ins.dst.reg_width)));
-        std::array<std::uint8_t, 2> value{};
-        if ((ins.mnemonic == "s_mov_b32" || ins.mnemonic == "s_mov_b64") &&
-            ins.src0.kind == OperandKind::Sgpr && ins.src0.reg_index >= 0 && ins.src0.reg_index < 128) {
-            const auto src = static_cast<unsigned>(ins.src0.reg_index);
+        std::array<std::uint8_t, 16> value{};
+        if ((ins.mnemonic == "s_mov_b32" || ins.mnemonic == "s_mov_b64") && src0_reg >= 0) {
+            const auto src = static_cast<unsigned>(src0_reg);
             value[0] = prov.raw_sources[src];
             if (count == 2 && src < 127) value[1] = prov.raw_sources[src + 1];
-        } else if (ins.encoding == InstEncoding::Smem && (ins.opcode == 2 || ins.opcode == 3) &&
+        } else if (ins.encoding == InstEncoding::Smem && ins.opcode >= 2 && ins.opcode <= 4 &&
                    (ins.smem_soffset == 0x7c || ins.smem_soffset == 0x7d) &&
                    ins.smem_offset_signed >= 0 && !(ins.smem_imm_offset % 32) &&
                    ins.mem_srsrc < prov.raw_sources.size()) {
             const auto table = prov.raw_sources[ins.mem_srsrc];
             if (table && table <= 128) {
-                const auto* binding = container.root_abi.FindTableBinding(table - 1u, ins.smem_imm_offset / 4u);
-                if (binding && IsRawUavBinding(*binding)) value[0] = SgprProvenance::raw_uav;
-                else if (binding && IsImageUavBinding(*binding)) value[0] = SgprProvenance::image_uav;
+                // Resource tables only (32-byte slots); an x16 load covers two slots.
+                for (unsigned j = 0; j * 8u < count && j < 2u; ++j) {
+                    const auto* binding = container.root_abi.FindTableBinding(table - 1u, ins.smem_imm_offset / 4u + j * 8u);
+                    if (binding && IsRawUavBinding(*binding)) value[j * 8u] = SgprProvenance::raw_uav;
+                    else if (binding && IsImageUavBinding(*binding)) value[j * 8u] = SgprProvenance::image_uav;
+                }
             }
         }
         std::fill_n(prov.raw_sources.begin() + dest, count, std::uint8_t{});
-        prov.raw_sources[dest] = value[0];
-        if (count >= 2) prov.raw_sources[dest + 1] = value[1];
+        for (unsigned k = 0; k < count && k < value.size(); ++k) prov.raw_sources[dest + k] = value[k];
     }
+    // A heap base the compiler spills to a VGPR lane keeps its kind through the reload.
+    const auto constant_lane = [](const Rdna2Operand& op, unsigned& lane) noexcept {
+        if (op.kind == OperandKind::InlineInt && op.reg_index >= 0) lane = static_cast<unsigned>(op.reg_index);
+        else if (op.kind == OperandKind::Literal32) lane = op.literal_u32;
+        else return false;
+        return true;
+    };
+    if (ins.mnemonic == "v_writelane_b32" && ins.dst.kind == OperandKind::Vgpr && ins.dst.reg_index >= 0) {
+        const auto vgpr = static_cast<unsigned>(ins.dst.reg_index);
+        unsigned lane = 0u;
+        if (constant_lane(ins.src1, lane)) {
+            prov.SetSpill(vgpr, lane, src0_reg >= 0 ? prov.heap_base_kind[static_cast<std::size_t>(src0_reg)] : HeapPtrKind::None);
+        } else {
+            prov.ClearSpills(vgpr, 1u);
+        }
+        return;
+    }
+    if (ins.mnemonic == "v_readlane_b32" && dst_reg >= 0 && ins.src0.kind == OperandKind::Vgpr && ins.src0.reg_index >= 0) {
+        unsigned lane = 0u;
+        const auto kind = constant_lane(ins.src1, lane)
+            ? prov.SpillKind(static_cast<unsigned>(ins.src0.reg_index), lane) : HeapPtrKind::None;
+        const auto di = static_cast<std::size_t>(dst_reg);
+        prov.table_base_sgpr[di] = -1;
+        prov.loaded_rsrc_idx[di] = -1;
+        prov.heap_base_kind[di] = kind;
+        prov.loaded_desc_kind[di] = HeapPtrKind::None;
+        prov.loaded_res_kind[di] = 0u;
+        prov.loaded_byte_stride[di] = 0u;
+        prov.loaded_rsrc_class[di] = 0u;
+        prov.is_pc_pool[di] = false;
+        prov.is_spilled_ptr[di] = false;
+        return;
+    }
+    if (ins.dst.kind == OperandKind::Vgpr && ins.dst.reg_index >= 0)
+        prov.ClearSpills(static_cast<unsigned>(ins.dst.reg_index), (std::max<unsigned>)(1u, ins.dst.reg_width));
+
+
     if (ins.encoding == InstEncoding::Sop1) {
         if (ins.mnemonic == "s_getpc_b64" && ins.dst.kind == OperandKind::Sgpr &&
             ins.dst.reg_index >= 0 && ins.dst.reg_index + 1 < 128) {
@@ -344,11 +474,10 @@ void StepProvenanceForInst(const Rdna2Instruction& ins,
             prov.is_spilled_ptr[di] = prov.is_spilled_ptr[di + 1u] = false;
             return;
         }
-        if (ins.mnemonic == "s_mov_b32" && ins.dst.kind == OperandKind::Sgpr &&
-            ins.dst.reg_index >= 0 && ins.dst.reg_index < 128) {
-            const auto di = static_cast<std::size_t>(ins.dst.reg_index);
-            if (ins.src0.kind == OperandKind::Sgpr && ins.src0.reg_index >= 0 && ins.src0.reg_index < 128) {
-                const auto si = static_cast<std::size_t>(ins.src0.reg_index);
+        if (ins.mnemonic == "s_mov_b32" && dst_reg >= 0) {
+            const auto di = static_cast<std::size_t>(dst_reg);
+            if (src0_reg >= 0) {
+                const auto si = static_cast<std::size_t>(src0_reg);
                 prov.table_base_sgpr[di] = prov.table_base_sgpr[si];
                 prov.loaded_rsrc_idx[di] = prov.loaded_rsrc_idx[si];
                 prov.heap_base_kind[di] = prov.heap_base_kind[si];
@@ -371,11 +500,10 @@ void StepProvenanceForInst(const Rdna2Instruction& ins,
             }
             return;
         }
-        if (ins.mnemonic == "s_mov_b64" && ins.dst.kind == OperandKind::Sgpr &&
-            ins.dst.reg_index >= 0 && ins.dst.reg_index + 1 < 128) {
-            const auto di = static_cast<std::size_t>(ins.dst.reg_index);
-            if (ins.src0.kind == OperandKind::Sgpr && ins.src0.reg_index >= 0 && ins.src0.reg_index + 1 < 128) {
-                const auto si = static_cast<std::size_t>(ins.src0.reg_index);
+        if (ins.mnemonic == "s_mov_b64" && dst_reg >= 0 && dst_reg + 1 < 128) {
+            const auto di = static_cast<std::size_t>(dst_reg);
+            if (src0_reg >= 0 && src0_reg + 1 < 128) {
+                const auto si = static_cast<std::size_t>(src0_reg);
                 prov.table_base_sgpr[di] = prov.table_base_sgpr[si];
                 prov.table_base_sgpr[di + 1u] = prov.table_base_sgpr[si + 1u];
                 prov.loaded_rsrc_idx[di] = prov.loaded_rsrc_idx[si];
@@ -410,16 +538,28 @@ void StepProvenanceForInst(const Rdna2Instruction& ins,
     }
 
     if (ins.encoding == InstEncoding::Sop2 &&
-        (ins.mnemonic == "s_add_u32" || ins.mnemonic == "s_addc_u32") &&
-        ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index < 128) {
-        const auto di = static_cast<std::size_t>(ins.dst.reg_index);
-        const bool s0_pc = (ins.src0.kind == OperandKind::Sgpr && ins.src0.reg_index >= 0 &&
-                            ins.src0.reg_index < 128 && prov.is_pc_pool[static_cast<std::size_t>(ins.src0.reg_index)]);
-        const bool s1_pc = (ins.src1.kind == OperandKind::Sgpr && ins.src1.reg_index >= 0 &&
-                            ins.src1.reg_index < 128 && prov.is_pc_pool[static_cast<std::size_t>(ins.src1.reg_index)]);
+        (ins.mnemonic == "s_add_u32" || ins.mnemonic == "s_addc_u32") && dst_reg >= 0) {
+        const auto di = static_cast<std::size_t>(dst_reg);
+        const int src1_reg = ScalarRegIndex(ins.src1);
+        const bool s0_pc = src0_reg >= 0 && prov.is_pc_pool[static_cast<std::size_t>(src0_reg)];
+        const bool s1_pc = src1_reg >= 0 && prov.is_pc_pool[static_cast<std::size_t>(src1_reg)];
+        // A directly indexed heap base (no root table; value 0 in the heap-index model) plus a byte
+        // offset still addresses that heap. The sum holds bytes; descriptor loads through it divide
+        // the whole address by the descriptor size. Loose FSPX programs form most of their
+        // descriptor addresses this way (s_add_u32 lo, base, offset; s_addc_u32 hi, 0, 0).
+        const auto heap_of = [&](const Rdna2Operand& op) noexcept {
+            const int r = ScalarRegIndex(op);
+            if (r < 0) return HeapPtrKind::None;
+            const auto i = static_cast<std::size_t>(r);
+            return prov.table_base_sgpr[i] < 0 ? prov.heap_base_kind[i] : HeapPtrKind::None;
+        };
+        const auto k0 = heap_of(ins.src0);
+        const auto k1 = heap_of(ins.src1);
+        const auto heap_sum = (ins.mnemonic == "s_add_u32" && (k0 != HeapPtrKind::None) != (k1 != HeapPtrKind::None))
+            ? (k0 != HeapPtrKind::None ? k0 : k1) : HeapPtrKind::None;
         prov.table_base_sgpr[di] = -1;
         prov.loaded_rsrc_idx[di] = -1;
-        prov.heap_base_kind[di] = HeapPtrKind::None;
+        prov.heap_base_kind[di] = heap_sum;
         prov.loaded_desc_kind[di] = HeapPtrKind::None;
         prov.loaded_res_kind[di] = 0u;
         prov.loaded_byte_stride[di] = 0u;
@@ -436,57 +576,43 @@ void StepProvenanceForInst(const Rdna2Instruction& ins,
         else if (ins.opcode == 2u || ins.opcode == 10u) dwords = 4u;
         else if (ins.opcode == 3u || ins.opcode == 11u) dwords = 8u;
         else if (ins.opcode == 4u || ins.opcode == 12u) dwords = 16u;
-        const std::uint32_t sdata = (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0)
-                                        ? static_cast<std::uint32_t>(ins.dst.reg_index)
-                                        : 128u;
+        const std::uint32_t sdata = dst_reg >= 0 ? static_cast<std::uint32_t>(dst_reg) : 128u;
         const std::uint32_t sbase = ins.mem_srsrc;
-        int r_idx = -1;
-        HeapPtrKind desc_kind = HeapPtrKind::None;
-        std::uint8_t res_kind = 0u;
-        std::uint16_t byte_stride = 0u;
-        std::uint16_t rsrc_cls = 0u;
-        if (sbase < 128u && (ins.opcode == 2u || ins.opcode == 3u)) {
-            desc_kind = prov.heap_base_kind[sbase];
-            if (prov.table_base_sgpr[sbase] >= 0 && ins.smem_soffset >= 106u) {
-                const auto orig_tsgpr = static_cast<std::uint32_t>(prov.table_base_sgpr[sbase]);
-                const auto* tb = container.root_abi.FindTableBinding(orig_tsgpr, ins.smem_imm_offset / 4u);
-                if (tb) {
-                    r_idx = FindDeclResource(decl_resources, tb->rsrc_class, tb->register_space, tb->shader_register);
-                    res_kind = static_cast<std::uint8_t>(tb->psv_res_kind);
-                    byte_stride = static_cast<std::uint16_t>((std::min<std::uint32_t>)(tb->stride_or_dim, 65535u));
-                    rsrc_cls = static_cast<std::uint16_t>(tb->rsrc_class);
-                }
-            }
-        }
+        // The base's provenance before the load replaces it (s_load_dwordx4 s[8:11], s[8:9], ...).
+        const HeapPtrKind base_kind = sbase < 128u ? prov.heap_base_kind[sbase] : HeapPtrKind::None;
+        const int base_table = sbase < 128u ? prov.table_base_sgpr[sbase] : -1;
         for (std::uint32_t k = 0u; k < dwords && (sdata + k) < 128u; ++k) {
             prov.table_base_sgpr[sdata + k] = -1;
-            prov.loaded_rsrc_idx[sdata + k] = (k == 0u) ? r_idx : -1;
+            prov.loaded_rsrc_idx[sdata + k] = -1;
             prov.heap_base_kind[sdata + k] = HeapPtrKind::None;
-            prov.loaded_desc_kind[sdata + k] = (k == 0u) ? desc_kind : HeapPtrKind::None;
-            prov.loaded_res_kind[sdata + k] = (k == 0u) ? res_kind : 0u;
-            prov.loaded_byte_stride[sdata + k] = (k == 0u) ? byte_stride : 0u;
-            prov.loaded_rsrc_class[sdata + k] = (k == 0u) ? rsrc_cls : 0u;
+            prov.loaded_desc_kind[sdata + k] = HeapPtrKind::None;
+            prov.loaded_res_kind[sdata + k] = 0u;
+            prov.loaded_byte_stride[sdata + k] = 0u;
+            prov.loaded_rsrc_class[sdata + k] = 0u;
             prov.is_pc_pool[sdata + k] = false;
             prov.is_spilled_ptr[sdata + k] = false;
+        }
+        // A descriptor load from a heap or table base: every slot it covers starts one descriptor.
+        const auto geo = DescriptorSlotsOfLoad(ins.opcode, base_kind);
+        for (std::uint32_t j = 0u; j < geo.slots; ++j) {
+            const std::uint32_t d = sdata + j * geo.slot_dwords;
+            if (d >= 128u) break;
+            prov.loaded_desc_kind[d] = base_kind;
+            if (base_table >= 0 && ins.smem_soffset >= 106u) {
+                const auto orig_tsgpr = static_cast<std::uint32_t>(base_table);
+                const auto* tb = container.root_abi.FindTableBinding(orig_tsgpr, ins.smem_imm_offset / 4u + j * geo.slot_dwords);
+                if (tb) {
+                    prov.loaded_rsrc_idx[d] = FindDeclResource(decl_resources, tb->rsrc_class, tb->register_space, tb->shader_register);
+                    prov.loaded_res_kind[d] = static_cast<std::uint8_t>(tb->psv_res_kind);
+                    prov.loaded_byte_stride[d] = static_cast<std::uint16_t>((std::min<std::uint32_t>)(tb->stride_or_dim, 65535u));
+                    prov.loaded_rsrc_class[d] = static_cast<std::uint16_t>(tb->rsrc_class);
+                }
+            }
         }
         return;
     }
 
-    if (ins.dst.kind == OperandKind::Sgpr && ins.dst.reg_index >= 0 && ins.dst.reg_index < 128) {
-        const std::uint32_t w = (std::max<std::uint8_t>)(1u, ins.dst.reg_width);
-        for (std::uint32_t k = 0u; k < w && static_cast<std::size_t>(ins.dst.reg_index + k) < 128u; ++k) {
-            const auto di = static_cast<std::size_t>(ins.dst.reg_index + k);
-            prov.table_base_sgpr[di] = -1;
-            prov.loaded_rsrc_idx[di] = -1;
-            prov.heap_base_kind[di] = HeapPtrKind::None;
-            prov.loaded_desc_kind[di] = HeapPtrKind::None;
-            prov.loaded_res_kind[di] = 0u;
-            prov.loaded_byte_stride[di] = 0u;
-            prov.loaded_rsrc_class[di] = 0u;
-            prov.is_pc_pool[di] = false;
-            prov.is_spilled_ptr[di] = false;
-        }
-    }
+    ClearScalarProvenance(prov, ins.dst);
 }
 
 struct DropTracker {
@@ -494,6 +620,9 @@ struct DropTracker {
     std::string first_reason;
     std::map<std::string, std::uint64_t> mnemonics;
     bool cur_inst_dropped = false;
+    // Diagnostics only: s_load through an address no provenance explains (no heap or table base,
+    // no root descriptor), translated with the heap-index pointer model.
+    std::vector<std::uint32_t> untracked_address_load_pcs;
 
     void BeginInst() noexcept { cur_inst_dropped = false; }
 
@@ -2268,17 +2397,45 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             }
 
             // 2. Statischer oder dynamischer Descriptor-Load aus DescriptorTable / Direkt-Heap (CBV_SRV_UAV=32B >>5, SAMPLER=16B >>4)
-            if (sbase < 128u && pre_prov.heap_base_kind[sbase] != HeapPtrKind::None && (ins.opcode == 2u || ins.opcode == 3u)) {
-                if (ins.smem_soffset >= 106u && prov.loaded_rsrc_idx[sdata < 128u ? sdata : 0u] >= 0) {
+            const auto geo = sbase < 128u ? DescriptorSlotsOfLoad(ins.opcode, pre_prov.heap_base_kind[sbase])
+                                          : DescriptorLoadSlots{};
+            if (geo.slots != 0u) {
+                bool all_named = ins.smem_soffset >= 106u;
+                for (std::uint32_t j = 0u; j < geo.slots && all_named; ++j) {
+                    const std::uint32_t d = sdata + j * geo.slot_dwords;
+                    all_named = d < 128u && prov.loaded_rsrc_idx[d] >= 0;
+                }
+                if (all_named) {
                     handled = true;
                     break;
                 }
-                const unsigned shift = (pre_prov.heap_base_kind[sbase] == HeapPtrKind::SampHeap16B) ? 4u : 5u;
                 if (sgpr_range_valid(sdata, dwords)) {
-                    os << SgprName(sdata, ctx.max_s) << " = (" << SgprName(sbase, ctx.max_s)
-                       << " + ((" << soff_part << ins.smem_imm_offset << "u) >> " << shift << "u));\n";
-                    for (std::uint32_t k = 1u; k < dwords; ++k) {
-                        os << SgprName(sdata + k, ctx.max_s) << " = 0u;\n";
+                    // Every slot the load covers yields its descriptor index; the other dwords are 0.
+                    const auto index_expr = [&](std::uint32_t j) {
+                        const std::uint32_t byte = j * geo.slot_dwords * 4u + ins.smem_imm_offset;
+                        std::ostringstream e;
+                        if (pre_prov.table_base_sgpr[sbase] < 0) {
+                            // Directly indexed heap: the base (0) and any byte offset added to it are bytes.
+                            e << "((" << SgprName(sbase, ctx.max_s) << " + " << soff_part << byte << "u) >> " << geo.shift << "u)";
+                        } else {
+                            // Root table: the base is the table's first slot, the offset bytes into the table.
+                            e << "(" << SgprName(sbase, ctx.max_s) << " + ((" << soff_part << byte << "u) >> " << geo.shift << "u))";
+                        }
+                        return e.str();
+                    };
+                    if (geo.slots == 1u) {
+                        os << SgprName(sdata, ctx.max_s) << " = " << index_expr(0u) << ";\n";
+                        for (std::uint32_t k = 1u; k < dwords; ++k) os << SgprName(sdata + k, ctx.max_s) << " = 0u;\n";
+                    } else {
+                        // Read every slot before writing: the destination may overlap the base.
+                        os << "{";
+                        for (std::uint32_t j = 0u; j < geo.slots; ++j) os << " uint _d" << j << " = " << index_expr(j) << ";";
+                        for (std::uint32_t k = 0u; k < dwords; ++k) {
+                            os << " " << SgprName(sdata + k, ctx.max_s) << " = ";
+                            if (k % geo.slot_dwords == 0u) os << "_d" << (k / geo.slot_dwords) << ";";
+                            else os << "0u;";
+                        }
+                        os << " }\n";
                     }
                     handled = true;
                     break;
@@ -2319,6 +2476,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
 
             // 4. SM 6.6 Bindless ByteAddressBuffer-Zugriff fuer dynamische/indirekte V#-Deskriptoren (voller 32-Bit-Index)
             if (ctx.max_sm_minor >= 6u && sgpr_range_valid(sbase, 1u) && sgpr_range_valid(sdata, dwords)) {
+                if (ins.opcode < 8u) dt.untracked_address_load_pcs.push_back(ins.pc_dword);
                 os << (pre_prov.IsRawUav(sbase) ? "{ RWByteAddressBuffer " : "{ ByteAddressBuffer ")
                    << "_sbuf = ResourceDescriptorHeap[NonUniformResourceIndex("
                    << SgprName(sbase, ctx.max_s) << ")]; uint _bbo = " << soff_part << ins.smem_imm_offset << "u";
@@ -5375,6 +5533,11 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     }
 
     res.dropped_instructions = drop_tracker.count;
+    std::sort(drop_tracker.untracked_address_load_pcs.begin(), drop_tracker.untracked_address_load_pcs.end());
+    drop_tracker.untracked_address_load_pcs.erase(
+        std::unique(drop_tracker.untracked_address_load_pcs.begin(), drop_tracker.untracked_address_load_pcs.end()),
+        drop_tracker.untracked_address_load_pcs.end());
+    res.untracked_address_load_pcs = std::move(drop_tracker.untracked_address_load_pcs);
     res.first_drop_reason = std::move(drop_tracker.first_reason);
     res.dropped_mnemonics = std::move(drop_tracker.mnemonics);
     res.source = os.str();

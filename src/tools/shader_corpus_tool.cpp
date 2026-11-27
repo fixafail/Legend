@@ -81,6 +81,11 @@ struct AbiAudit {
     // Memory model: guest barriers in programs with global writes, coherent (GLC) non-atomic accesses.
     std::uint64_t compute_barrier_global_writes = 0, mesh_barrier_global_writes = 0, mesh_barrier_global_writes_no_lds = 0;
     std::uint64_t glc_shaders_compute = 0, glc_shaders_graphics = 0;
+    // Scalar loads through an address no provenance explains (heap-index pointer model), over all
+    // programs and over loose heap-indexing programs without and with their heap bases.
+    std::uint64_t untracked_programs = 0, untracked_loads = 0, untracked_bvh_programs = 0;
+    std::uint64_t fspx_heap_users = 0, fspx_heap_untracked_unbound = 0, fspx_heap_untracked_programs = 0,
+                  fspx_heap_untracked_loads = 0;
     std::vector<std::string> samples;
 
     void Merge(const AbiAudit& o) {
@@ -106,9 +111,97 @@ struct AbiAudit {
         mesh_barrier_global_writes += o.mesh_barrier_global_writes;
         mesh_barrier_global_writes_no_lds += o.mesh_barrier_global_writes_no_lds;
         glc_shaders_compute += o.glc_shaders_compute; glc_shaders_graphics += o.glc_shaders_graphics;
+        untracked_programs += o.untracked_programs; untracked_loads += o.untracked_loads;
+        untracked_bvh_programs += o.untracked_bvh_programs;
+        fspx_heap_users += o.fspx_heap_users; fspx_heap_untracked_unbound += o.fspx_heap_untracked_unbound;
+        fspx_heap_untracked_programs += o.fspx_heap_untracked_programs;
+        fspx_heap_untracked_loads += o.fspx_heap_untracked_loads;
         for (const auto& s : o.samples) if (samples.size() < 24u) samples.push_back(s);
     }
 };
+
+// Loose programs indexing the heaps directly get their heap base SGPRs from the pipeline's root
+// signature: they follow every root parameter in user data, the resource heap base before the
+// sampler heap base. Offline there is no signature, so this assumes either that its heap flags
+// equal the program's heap use, or that both flags are set; both make the bases the last user SGPRs.
+bool AssumeFspxHeapBases(xsx::shader::ParsedShaderContainer& parsed, bool both_flags) {
+    auto& abi = parsed.root_abi;
+    if (parsed.kind != xsx::shader::ContainerKind::ScarlettAcccFspx || !(abi.uses_resource_heap || abi.uses_sampler_heap) ||
+        abi.bindless_res_heap_sgpr >= 0 || abi.bindless_samp_heap_sgpr >= 0)
+        return false;
+    const bool res = both_flags || abi.uses_resource_heap;
+    const bool smp = both_flags || abi.uses_sampler_heap;
+    const std::uint32_t heaps = (res ? 1u : 0u) + (smp ? 1u : 0u);
+    if (abi.compute_user_sgprs < heaps) return false;
+    auto next = static_cast<std::int32_t>(abi.compute_user_sgprs - heaps);
+    const std::int32_t res_sgpr = res ? next++ : -1;
+    const std::int32_t smp_sgpr = smp ? next++ : -1;
+    if (abi.uses_resource_heap) abi.bindless_res_heap_sgpr = res_sgpr;
+    if (abi.uses_sampler_heap) abi.bindless_samp_heap_sgpr = smp_sgpr;
+    return true;
+}
+
+// Emits a loose heap-indexing program under both assumed heap layouts and keeps the one that
+// explains more scalar load addresses. Returns false for every other program.
+bool EmitWithAssumedHeapBases(const xsx::shader::ParsedShaderContainer& parsed, const xsx::shader::SsaProgram& ssa,
+                              xsx::shader::ParsedShaderContainer& bound, xsx::shader::EmittedHlsl& hlsl, bool& both_flags) {
+    bool have = false;
+    for (const bool both : {false, true}) {
+        xsx::shader::ParsedShaderContainer candidate = parsed;
+        if (!AssumeFspxHeapBases(candidate, both)) return have;
+        auto emitted = xsx::shader::EmitHlslFromSsa(candidate, ssa, 6u);
+        if (!have || emitted.untracked_address_load_pcs.size() < hlsl.untracked_address_load_pcs.size()) {
+            bound = std::move(candidate);
+            hlsl = std::move(emitted);
+            both_flags = both;
+            have = true;
+        }
+    }
+    return have;
+}
+
+// Disassembly in the audit's view: loose heap-indexing programs get the assumed heap bases, and
+// every scalar load through an untracked address is marked.
+int DumpIsa(const std::string& path) {
+    using namespace xsx::shader;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        std::fprintf(stderr, "[ERR] Cannot open '%s'\n", path.c_str());
+        return 1;
+    }
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    ParsedShaderContainer parsed{};
+    if (!ParseShaderContainer(bytes.data(), bytes.size(), ShaderStage::Unknown, parsed)) {
+        std::fprintf(stderr, "[ERR] Cannot parse '%s'\n", path.c_str());
+        return 1;
+    }
+    const bool wave32 = parsed.is_wave32 || parsed.root_abi.is_wave32;
+    const ShaderStage stage = parsed.stage != ShaderStage::Unknown ? parsed.stage : ShaderStage::Compute;
+    const auto insts = DecodeRdna2Program(parsed.rdna2_words, wave32);
+    const auto ssa = BuildSsaProgram(stage, insts);
+    ParsedShaderContainer bound{};
+    EmittedHlsl hlsl{};
+    bool both_flags = false;
+    const bool assumed = EmitWithAssumedHeapBases(parsed, ssa, bound, hlsl, both_flags);
+    if (!assumed) hlsl = EmitHlslFromSsa(parsed, ssa, 6u);
+    const auto& abi = assumed ? bound.root_abi : parsed.root_abi;
+    std::printf("// user_sgprs=%u res_heap_s=%d samp_heap_s=%d%s\n", abi.compute_user_sgprs, abi.bindless_res_heap_sgpr,
+                abi.bindless_samp_heap_sgpr,
+                assumed ? (both_flags ? " (assumed: both heap flags set)" : " (assumed: heap flags = heap use)") : "");
+    for (const auto& rt : abi.root_tables)
+        std::printf("//   RootTable param=%u sgpr=s%u is_samp=%d\n", rt.root_param_index, rt.table_ptr_sgpr, rt.is_sampler_table ? 1 : 0);
+    for (const auto& rc : abi.root_constants)
+        std::printf("//   RootConst param=%u sgpr=s%u n=%u\n", rc.root_param_index, rc.start_sgpr, rc.num_dwords);
+    for (const auto& rd : abi.root_descriptors)
+        std::printf("//   RootDesc kind=%u param=%u sgpr=s%u\n", static_cast<unsigned>(rd.kind), rd.root_param_index, rd.start_sgpr);
+    const auto& marks = hlsl.untracked_address_load_pcs;
+    std::printf("// untracked scalar address loads=%zu\n", marks.size());
+    for (const auto& ins : insts) {
+        const bool mark = std::binary_search(marks.begin(), marks.end(), ins.pc_dword);
+        std::printf("%6u: %s%s\n", ins.pc_dword, FormatRdna2Disassembly(ins, wave32).c_str(), mark ? "   ; <- untracked address" : "");
+    }
+    return 0;
+}
 
 void AuditBlob(const std::vector<std::uint8_t>& bytes, xsx::shader::ShaderStage hint, const std::string& label, AbiAudit& a) {
     using namespace xsx::shader;
@@ -212,6 +305,29 @@ void AuditBlob(const std::vector<std::uint8_t>& bytes, xsx::shader::ShaderStage 
             break;
         }
     }
+    // A loose heap-indexing program must explain every scalar load address once its heap bases are known.
+    ParsedShaderContainer bound{};
+    EmittedHlsl heap_hlsl{};
+    bool both_flags = false;
+    const bool heap_user = EmitWithAssumedHeapBases(parsed, ssa, bound, heap_hlsl, both_flags);
+    if (heap_user) {
+        ++a.fspx_heap_users;
+        if (!hlsl.untracked_address_load_pcs.empty()) ++a.fspx_heap_untracked_unbound;
+        if (!heap_hlsl.untracked_address_load_pcs.empty()) {
+            ++a.fspx_heap_untracked_programs;
+            a.fspx_heap_untracked_loads += heap_hlsl.untracked_address_load_pcs.size();
+        }
+    }
+    // Every program as the runtime binds it (loose heap users with their heap bases).
+    const auto& effective = heap_user ? heap_hlsl : hlsl;
+    if (!effective.untracked_address_load_pcs.empty()) {
+        ++a.untracked_programs;
+        a.untracked_loads += effective.untracked_address_load_pcs.size();
+        if (ssa.uses_bvh_op) ++a.untracked_bvh_programs;
+        if (a.samples.size() < 24u)
+            a.samples.push_back(label + ": " + std::to_string(effective.untracked_address_load_pcs.size()) +
+                                " scalar loads through an untracked address" + (ssa.uses_bvh_op ? " (ray tracing)" : ""));
+    }
 }
 
 int RunAbiAudit(const std::vector<std::filesystem::path>& dirs, const std::vector<std::filesystem::path>& pes) {
@@ -289,6 +405,15 @@ int RunAbiAudit(const std::vector<std::filesystem::path>& dirs, const std::vecto
                 static_cast<unsigned long long>(total.mesh_barrier_global_writes_no_lds),
                 static_cast<unsigned long long>(total.glc_shaders_compute),
                 static_cast<unsigned long long>(total.glc_shaders_graphics));
+    std::printf("scalar loads through an untracked address: programs=%llu (with ray tracing=%llu) loads=%llu | loose FSPX "
+                "indexing the heaps directly=%llu, untracked without heap bases=%llu, with heap bases: programs=%llu loads=%llu\n",
+                static_cast<unsigned long long>(total.untracked_programs),
+                static_cast<unsigned long long>(total.untracked_bvh_programs),
+                static_cast<unsigned long long>(total.untracked_loads),
+                static_cast<unsigned long long>(total.fspx_heap_users),
+                static_cast<unsigned long long>(total.fspx_heap_untracked_unbound),
+                static_cast<unsigned long long>(total.fspx_heap_untracked_programs),
+                static_cast<unsigned long long>(total.fspx_heap_untracked_loads));
     for (const auto& s : total.samples) std::printf("  %s\n", s.c_str());
     return (total.parse_failures || total.table_base_missing || total.emitter_structural_failures) ? 5 : 0;
 }
@@ -302,6 +427,7 @@ int main(int argc, char** argv) {
     std::filesystem::path llvm_mc_path;
     std::filesystem::path prepare_pixel_path;
     std::string dump_hlsl_target;
+    std::string dump_isa_target;
     bool enable_recompile = true;
     bool emit_only = false;
     bool recompile_explicit = false;
@@ -325,6 +451,8 @@ int main(int argc, char** argv) {
             llvm_mc_path = argv[++i];
         } else if (arg == "--dump-hlsl" && i + 1 < argc) {
             dump_hlsl_target = argv[++i];
+        } else if (arg == "--dump-isa" && i + 1 < argc) {
+            dump_isa_target = argv[++i];
         } else if (arg == "--no-recompile") {
             enable_recompile = false;
             recompile_explicit = true;
@@ -342,13 +470,14 @@ int main(int argc, char** argv) {
         } else if (arg == "--help" || arg == "-h") {
             std::printf("Usage: xsx_shader_corpus_tool [--corpus-dir <dir>] [--scan-pe <pe>] "
                         "[--cache-dir <dir>] [--no-recompile] [--strict] [--llvm-diff <llvm-mc.exe>] "
-                        "[--dump-hlsl <path>] [--out <file>] [--abi-audit]\n"
+                        "[--dump-hlsl <path>] [--dump-isa <path>] [--out <file>] [--abi-audit]\n"
                         "       xsx_shader_corpus_tool --prepare-native-pixel <signed.dxil> --cache-dir <dir> [--out <export.dxil>]\n");
             return 0;
         }
     }
 
     if (!prepare_pixel_path.empty()) return PreparePixel(prepare_pixel_path, cache_dir, out_report_path);
+    if (!dump_isa_target.empty()) return DumpIsa(dump_isa_target);
 
     if (!dump_hlsl_target.empty()) {
         std::ifstream in(dump_hlsl_target, std::ios::binary);

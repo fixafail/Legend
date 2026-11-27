@@ -229,7 +229,17 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                 }
                 direct->Add({i, kind, p.shader_register, p.register_space});
             }
-            if (!direct->direct.empty()) xrs->compiler_layout = std::move(direct);
+            // The guest's user SGPRs hold every root parameter in order, then the directly indexed
+            // heap bases. Loose FSPX programs need this layout to find their heap base SGPRs.
+            std::vector<std::uint16_t> param_dwords;
+            param_dwords.reserve(src.NumParameters);
+            for (UINT i = 0u; i < src.NumParameters; ++i)
+                param_dwords.push_back(static_cast<std::uint16_t>(ComputeParamDwordCost(src.pParameters[i])));
+            direct->SetUserData(std::move(param_dwords),
+                                (src.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0,
+                                (src.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED) != 0);
+            if (!direct->direct.empty() || direct->resource_heap_indexed || direct->sampler_heap_indexed)
+                xrs->compiler_layout = std::move(direct);
             if (dword_cost + needed_tables + 2 <= D3D12_MAX_ROOT_COST) {
                 D3D12_ROOT_PARAMETER1 offsets{};
                 offsets.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;

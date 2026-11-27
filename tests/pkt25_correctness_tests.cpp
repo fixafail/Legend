@@ -9,6 +9,7 @@
 #include "shader/wave64_classifier.h"
 #include "shims/d3d12_xs/d3d12_pso_identity.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -147,6 +148,40 @@ bool TestFspxSection7Completeness() {
     ok &= Expect(ParseFspxSection7Abi(no_footer.data(), no_footer.size(), 0u, false, 0u, psv, abi_bad) &&
                      !abi_bad.has_meta_section,
                  "broken section 7 leaves the root map unproven");
+
+    // 0x42 records carry the DXIL resource kind of loose programs: kind << 16 | class << 8 | form
+    // (form 1 register range, 2 descriptor-heap index). Records as in loose program e255d3a1.
+    using Rec = std::array<std::uint32_t, 8>;
+    const std::vector<Rec> recs = {
+        Rec{0x41u, 0x300u, 0u, 16u, 288u, 0x0404u, ~0u, 0u},  // t16 structured, table s4, 4-dword V#
+        Rec{0x41u, 0x300u, 16u, 78u, 4u, 0x0408u, ~0u, 0u},   // t78 image, 8-dword T#
+        Rec{0x41u, 0x303u, 24u, 9u, 4u, 0x0404u, ~0u, 0u},    // u9
+        Rec{0x41u, 0x303u, 32u, 8u, 1u, 0x0404u, ~0u, 0u},    // u8
+        Rec{0x42u, 0u, 0x000C0001u, 16u, 1u, 0u, ~0u, 0u},
+        Rec{0x42u, 0u, 0x00020001u, 78u, 1u, 0u, ~0u, 0u},
+        Rec{0x42u, 0u, 0x000A0101u, 9u, 1u, 0u, ~0u, 0u},
+        Rec{0x42u, 0u, 0x000B0101u, 8u, 1u, 0u, ~0u, 0u},
+        Rec{0x42u, 0u, 0x000B0002u, 0u, 0u, 0u, ~0u, 0u},     // raw buffers through the descriptor heap
+        Rec{0x43u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}};
+    std::vector<std::uint8_t> kinds;
+    AppendU32(kinds, 0x403u);
+    AppendU32(kinds, static_cast<std::uint32_t>(24u + recs.size() * 32u - 20u));
+    for (int i = 0; i < 4; ++i) AppendU32(kinds, 0u);
+    for (const auto& r : recs) for (const auto w : r) AppendU32(kinds, w);
+    ScarlettRootAbi abi_kinds{};
+    const bool parsed = ParseFspxSection7Abi(kinds.data(), kinds.size(), 0u, false, 0u, psv, abi_kinds);
+    const auto kind_of = [&](std::uint32_t cls, std::uint32_t reg, std::uint32_t kind, PsvResourceType type) {
+        for (const auto& tb : abi_kinds.table_bindings)
+            if (tb.rsrc_class == cls && tb.shader_register == reg)
+                return tb.psv_res_kind == kind && tb.psv_res_type == static_cast<std::uint32_t>(type);
+        return false;
+    };
+    ok &= Expect(parsed && abi_kinds.has_meta_section && abi_kinds.table_bindings.size() == 4u &&
+                     kind_of(0x300u, 16u, 12u, PsvResourceType::SrvStructured) &&
+                     kind_of(0x300u, 78u, 2u, PsvResourceType::SrvTyped) &&
+                     kind_of(0x303u, 9u, 10u, PsvResourceType::UavTyped) &&
+                     kind_of(0x303u, 8u, 11u, PsvResourceType::UavRaw),
+                 "0x42 records give loose programs their resource kinds (typed UAV u9 is not raw)");
     return ok;
 }
 
@@ -570,6 +605,161 @@ bool TestUavTableLoadsAndBarrierScope() {
     return ok;
 }
 
+// Loose FSPX user SGPRs: root parameters in order, then the directly indexed heap bases. Values from
+// program e255d3a1 (table s4, b501 at s5, 8 user SGPRs, resource heap indexed) and from the 919
+// programs with tables s4/s5, constants at s6, 12 user SGPRs and both heaps.
+bool TestFspxHeapBaseLayout() {
+    bool ok = true;
+    const auto program = [](std::uint32_t user, std::vector<std::pair<std::uint32_t, std::uint32_t>> tables,
+                            std::uint32_t rc_param, std::uint32_t rc_sgpr, bool res, bool smp) {
+        ScarlettRootAbi abi{};
+        abi.has_fssm_abi = abi.has_meta_section = true;
+        abi.compute_user_sgprs = static_cast<std::uint8_t>(user);
+        abi.uses_resource_heap = res;
+        abi.uses_sampler_heap = smp;
+        for (const auto& [param, sgpr] : tables) abi.root_tables.push_back({param, sgpr, false});
+        ScarlettRootConstantRange rc{};
+        rc.shader_register = 501u;
+        rc.root_param_index = rc_param;
+        rc.start_sgpr = rc_sgpr;
+        rc.num_dwords = 4u;
+        abi.root_constants.push_back(rc);
+        return abi;
+    };
+    PipelineRootLayout two_constants;
+    two_constants.SetUserData({1u, 2u}, true, false);
+    auto e255 = program(8u, {{0u, 4u}}, 1u, 5u, true, false);
+    ok &= Expect(ResolveFspxHeapBases(e255, two_constants) && e255.bindless_res_heap_sgpr == 7 &&
+                     e255.bindless_samp_heap_sgpr == -1 && e255.root_constants[0].num_dwords == 2u,
+                 "FSPX resource heap base follows two root constants (s7), constants limited to Num32BitValues");
+    PipelineRootLayout both_heaps;
+    both_heaps.SetUserData({1u, 1u, 4u}, true, true);
+    auto both = program(12u, {{0u, 4u}, {1u, 5u}}, 2u, 6u, true, true);
+    ok &= Expect(ResolveFspxHeapBases(both, both_heaps) && both.bindless_res_heap_sgpr == 10 &&
+                     both.bindless_samp_heap_sgpr == 11,
+                 "FSPX resource and sampler heap bases follow the root parameters (s10, s11)");
+    auto reserved = program(12u, {{0u, 4u}, {1u, 5u}}, 2u, 6u, true, false);
+    ok &= Expect(ResolveFspxHeapBases(reserved, both_heaps) && reserved.bindless_res_heap_sgpr == 10 &&
+                     reserved.bindless_samp_heap_sgpr == -1,
+                 "a reserved but unused sampler heap slot keeps the resource heap base at s10");
+    PipelineRootLayout wrong_flags;
+    wrong_flags.SetUserData({1u, 2u}, true, true);
+    auto mismatch = program(8u, {{0u, 4u}}, 1u, 5u, true, false);
+    ok &= Expect(!ResolveFspxHeapBases(mismatch, wrong_flags) && mismatch.bindless_res_heap_sgpr == -1 &&
+                     mismatch.root_constants[0].num_dwords == 4u,
+                 "a layout that does not end at USER_SGPR_COUNT is not applied");
+    auto disagree = program(8u, {{0u, 4u}}, 1u, 6u, true, false);
+    ok &= Expect(!ResolveFspxHeapBases(disagree, two_constants), "records off the root parameter offsets are not applied");
+
+    // The emitter turns a descriptor load through the resolved base into a heap index.
+    ParsedShaderContainer c{};
+    c.kind = ContainerKind::ScarlettAcccFspx;
+    c.stage = ShaderStage::Compute;
+    c.is_wave32 = true;
+    c.num_threads[0] = 32u;
+    c.root_abi = e255;
+    c.root_abi.is_wave32 = true;
+    c.rdna2_words = {EncSop1(3u, 16u, 7u), EncSop1(3u, 17u, 128u),        // s[16:17] = (s7, 0)
+                     EncSop2(30u, 9u, 128u + 5u, 6u),                       // s_lshl_b32 s9, s6, 5
+                     EncSmem0(2u, 20u, 16u), EncSmem1(9u, 0u),              // s_load_dwordx4 s[20:23], s[16:17], s9
+                     EncSmem0(8u, 24u, 20u), EncSmem1(125u, 0u),            // s_buffer_load_dword s24, s[20:23], 0
+                     EncSopp(1u, 0)};
+    const auto hlsl = EmitHlslFromSsa(c, BuildSsaProgram(ShaderStage::Compute, DecodeRdna2Program(c.rdna2_words, true)), 6u);
+    const auto has = [&](const char* text) { return hlsl.source.find(text) != std::string::npos; };
+    ok &= Expect(hlsl.dropped_instructions == 0u && has("s20 = ((s16 + ") && has(">> 5u);") &&
+                     !has("ResourceDescriptorHeap[NonUniformResourceIndex(s16)]") &&
+                     has("ResourceDescriptorHeap[NonUniformResourceIndex(s20)]") && !has("s7 = rc_s0_b501_2"),
+                 "a descriptor load through the FSPX heap base becomes a heap index (no raw read of slot s16)");
+    if (!ok) std::fprintf(stderr, "%s\n", hlsl.source.c_str());
+
+    // The compiler may spill the heap base to a VGPR lane before the descriptor load.
+    c.rdna2_words = {EncVop3A0(865u, 10u), EncVop3A1(7u, 128u + 16u, 0u),      // v_writelane_b32 v10, s7, 16
+                     EncVop3A0(864u, 40u), EncVop3A1(256u + 10u, 128u + 16u, 0u), // v_readlane_b32 s40, v10, 16
+                     EncSop1(3u, 41u, 128u),                                   // s41 = 0
+                     EncSmem0(2u, 20u, 40u), EncSmem1(125u, 64u),              // s_load_dwordx4 s[20:23], s[40:41], 64
+                     EncSmem0(8u, 24u, 20u), EncSmem1(125u, 0u),               // s_buffer_load_dword s24, s[20:23], 0
+                     EncSopp(1u, 0)};
+    const auto spilled = EmitHlslFromSsa(c, BuildSsaProgram(ShaderStage::Compute, DecodeRdna2Program(c.rdna2_words, true)), 6u);
+    ok &= Expect(spilled.dropped_instructions == 0u && spilled.source.find("s20 = ((s40 + ") != std::string::npos &&
+                     spilled.source.find("ResourceDescriptorHeap[NonUniformResourceIndex(s40)]") == std::string::npos,
+                 "the FSPX heap base keeps its kind through a VGPR lane spill");
+    if (!ok) std::fprintf(stderr, "%s\n", spilled.source.c_str());
+
+    // Most loose programs add the byte offset to the heap base before the load
+    // (s_add_u32 lo, base, offset; s_addc_u32 hi, 0, 0): the heap index is the whole sum >> 5.
+    c.rdna2_words = {EncSop2(30u, 30u, 128u + 5u, 6u),                         // s30 = s6 << 5
+                     EncSop2(0u, 32u, 30u, 7u),                                // s_add_u32 s32, s7, s30
+                     EncSop2(4u, 33u, 128u, 128u),                             // s_addc_u32 s33, 0, 0
+                     EncSmem0(2u, 20u, 32u), EncSmem1(125u, 0u),               // s_load_dwordx4 s[20:23], s[32:33], 0
+                     EncSmem0(8u, 24u, 20u), EncSmem1(125u, 0u),               // s_buffer_load_dword s24, s[20:23], 0
+                     EncSopp(1u, 0)};
+    const auto added = EmitHlslFromSsa(c, BuildSsaProgram(ShaderStage::Compute, DecodeRdna2Program(c.rdna2_words, true)), 6u);
+    ok &= Expect(added.dropped_instructions == 0u && added.source.find("s20 = ((s32 + 0u) >> 5u);") != std::string::npos &&
+                     added.source.find("ResourceDescriptorHeap[NonUniformResourceIndex(s32)]") == std::string::npos &&
+                     added.untracked_address_load_pcs.empty(),
+                 "a byte offset added to the FSPX heap base stays a heap address");
+    if (!ok) std::fprintf(stderr, "%s\n", added.source.c_str());
+
+    const auto emit = [&](std::vector<std::uint32_t> words) {
+        c.rdna2_words = std::move(words);
+        return EmitHlslFromSsa(c, BuildSsaProgram(ShaderStage::Compute, DecodeRdna2Program(c.rdna2_words, true)), 6u);
+    };
+    // VCC is the SGPR pair s106:s107; compilers form 64-bit descriptor addresses in it.
+    const std::uint32_t vcc_sum[] = {EncSop2(30u, 30u, 128u + 5u, 6u),          // s30 = s6 << 5
+                                     EncSop2(0u, 106u, 30u, 7u),                // s_add_u32 vcc_lo, s7, s30
+                                     EncSop2(4u, 107u, 128u, 128u)};            // s_addc_u32 vcc_hi, 0, 0
+    auto words = std::vector<std::uint32_t>(std::begin(vcc_sum), std::end(vcc_sum));
+    for (const auto w : {EncSmem0(2u, 20u, 106u), EncSmem1(125u, 0u),           // s_load_dwordx4 s[20:23], vcc, 0
+                         EncSmem0(8u, 24u, 20u), EncSmem1(125u, 0u), EncSopp(1u, 0)})
+        words.push_back(w);
+    const auto in_vcc = emit(words);
+    ok &= Expect(in_vcc.dropped_instructions == 0u && in_vcc.source.find("s20 = ((vcc_lo + 0u) >> 5u);") != std::string::npos &&
+                     in_vcc.untracked_address_load_pcs.empty(),
+                 "a heap address formed in VCC stays a heap address");
+    if (!ok) std::fprintf(stderr, "%s\n", in_vcc.source.c_str());
+
+    // A compare that writes VCC replaces the address it held.
+    words.assign(std::begin(vcc_sum), std::end(vcc_sum));
+    for (const auto w : {EncVopc(195u, 1u, 256u), EncSmem0(2u, 20u, 106u), EncSmem1(125u, 0u), EncSopp(1u, 0)})
+        words.push_back(w);
+    const auto overwritten = emit(words);
+    ok &= Expect(overwritten.source.find("s20 = ((vcc_lo") == std::string::npos &&
+                     overwritten.untracked_address_load_pcs.size() == 1u,
+                 "a compare writing VCC clears the heap address it held");
+    if (!ok) std::fprintf(stderr, "%s\n", overwritten.source.c_str());
+
+    // So does a VOP3B carry-out into an SGPR pair.
+    const auto carried = emit({EncSop1(3u, 20u, 7u), EncSop1(3u, 21u, 128u),              // s[20:21] = (s7, 0)
+                               EncVop3B0(783u, 1u, 20u), EncVop3A1(256u + 2u, 256u + 3u, 0u), // v_add_co_u32 v1, s[20:21], v2, v3
+                               EncSmem0(2u, 24u, 20u), EncSmem1(125u, 0u), EncSopp(1u, 0)}); // s_load_dwordx4 s[24:27], s[20:21], 0
+    ok &= Expect(carried.source.find("s24 = ((s20") == std::string::npos && carried.untracked_address_load_pcs.size() == 1u,
+                 "a VOP3B carry-out into an SGPR pair clears the heap address it held");
+    if (!ok) std::fprintf(stderr, "%s\n", carried.source.c_str());
+
+    // One s_load_dwordx16 from a root table reads two 32-byte descriptor slots.
+    const auto wide = emit({EncSmem0(4u, 40u, 4u), EncSmem1(125u, 64u),                  // s_load_dwordx16 s[40:55], s[4:5], 64
+                            EncSopp(1u, 0)});
+    ok &= Expect(wide.dropped_instructions == 0u &&
+                     wide.source.find("uint _d0 = (s4 + ((64u) >> 5u)); uint _d1 = (s4 + ((96u) >> 5u)); s40 = _d0;") !=
+                         std::string::npos &&
+                     wide.source.find(" s47 = 0u; s48 = _d1; s49 = 0u;") != std::string::npos && wide.untracked_address_load_pcs.empty(),
+                 "an x16 descriptor load from a root table yields the indices of both slots it covers");
+    if (!ok) std::fprintf(stderr, "%s\n", wide.source.c_str());
+
+    // Samplers take 16-byte slots: an x8 load from the sampler heap reads two samplers.
+    c.root_abi = both;
+    c.root_abi.is_wave32 = true;
+    const auto samplers = emit({EncSop1(3u, 32u, 11u), EncSop1(3u, 33u, 128u),             // s[32:33] = (s11, 0)
+                                EncSmem0(3u, 40u, 32u), EncSmem1(125u, 16u),               // s_load_dwordx8 s[40:47], s[32:33], 16
+                                EncSopp(1u, 0)});
+    ok &= Expect(samplers.dropped_instructions == 0u &&
+                     samplers.source.find("uint _d0 = ((s32 + 16u) >> 4u); uint _d1 = ((s32 + 32u) >> 4u);") != std::string::npos &&
+                     samplers.source.find(" s44 = _d1;") != std::string::npos,
+                 "an x8 load from the sampler heap yields two sampler indices");
+    if (!ok) std::fprintf(stderr, "%s\n", samplers.source.c_str());
+    return ok;
+}
+
 // Image atomics through a heap T#: DMASK counts data dwords (ISA 8.2). 0x3 is the 32-bit cmpswap
 // (DATA[0] = src, DATA[1] = cmp) and a 64-bit atomic otherwise; 0xF would be the 64-bit cmpswap.
 bool TestImageAtomicWidth() {
@@ -608,6 +798,7 @@ bool TestPkt25CorrectnessFixes(const std::filesystem::path& bin_dir) {
     ok &= TestNewInstructionContracts();
     ok &= TestImageAtomicWidth();
     ok &= TestUavTableLoadsAndBarrierScope();
+    ok &= TestFspxHeapBaseLayout();
     if (ok) std::printf("[PASS] PKT-25 correctness fixes (PSO identity, FSPX root map, wave64 split, bpermute)\n");
     return ok;
 }

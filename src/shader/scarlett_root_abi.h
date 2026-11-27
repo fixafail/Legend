@@ -36,7 +36,14 @@ struct PipelineRootBinding {
 struct PipelineRootLayout {
     std::vector<PipelineRootBinding> direct;
     std::uint64_t fingerprint = 0;
+    // Guest user-data layout of the root signature: the dword size of every root parameter in
+    // order and its directly indexed heap flags. Loose FSPX programs carry no heap-base record;
+    // their heap base SGPRs follow the root parameters (ResolveFspxHeapBases).
+    std::vector<std::uint16_t> param_dwords;
+    bool resource_heap_indexed = false;
+    bool sampler_heap_indexed = false;
     void Add(PipelineRootBinding binding);
+    void SetUserData(std::vector<std::uint16_t> dwords, bool resource_heap, bool sampler_heap);
 };
 
 struct ScarlettRootDescriptor {
@@ -84,6 +91,8 @@ struct ScarlettRootAbi {
     std::int32_t graphics_sys_sgpr = -1;      // System-SGPR-Hinweis fuer VS/PS
     std::int32_t bindless_res_heap_sgpr = -1; // META kind=5: CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED Basis-SGPR
     std::int32_t bindless_samp_heap_sgpr = -1;// META kind=6: SAMPLER_HEAP_DIRECTLY_INDEXED Basis-SGPR
+    bool uses_resource_heap = false;          // FSPX 0x42 form 2: resource/UAV through the descriptor heap
+    bool uses_sampler_heap = false;           // FSPX 0x42 form 2: sampler through the sampler heap
     std::uint32_t max_abi_sgpr_used = 0;
     std::uint32_t lds_byte_size = 0;      // StageHeader +0x5C: exakte LDS-Groesse in Bytes
     std::uint32_t compute_pgm_rsrc2 = 0;  // Compute: raw COMPUTE_PGM_RSRC2 (FSSM StageHeader +0x88, FSPX section 0)
@@ -129,6 +138,14 @@ bool ParseFspxSection7Abi(const std::uint8_t* sec7_bytes,
 // True when a loose FSPX section 7 holds an intact record stream (0x403 header, matching
 // length, 0x41* 0x42* records and one trailing 0x43 footer). Only then is its root map complete.
 bool IsCompleteFspxSection7RecordStream(const std::uint8_t* sec7_bytes, std::size_t sec7_size) noexcept;
+
+// Applies the root signature's user-data layout to a loose FSPX program: the user SGPRs hold the
+// root parameters in order (descriptor table 1 dword, root descriptor 2, root constants
+// Num32BitValues), then the resource heap base when CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED is set and the
+// sampler heap base when SAMPLER_HEAP_DIRECTLY_INDEXED is set. Applies nothing unless every record
+// agrees with that layout and its end equals the program's USER_SGPR count. Root constants are
+// limited to Num32BitValues; the heap bases are set only for heaps the program indexes.
+bool ResolveFspxHeapBases(ScarlettRootAbi& abi, const PipelineRootLayout& layout) noexcept;
 
 // ---------------------------------------------------------------------------
 // AMD gfx10 (RDNA-2 / Xbox Series X) Hardware-Deskriptor-Decoder (V#, T#, S#)

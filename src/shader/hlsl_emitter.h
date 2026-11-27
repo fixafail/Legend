@@ -6,6 +6,7 @@
 #include <map>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace xsx::shader {
 
@@ -15,6 +16,9 @@ struct EmittedHlsl {
     ShaderStage stage = ShaderStage::Unknown;
     bool used_signature_fallback = false;
     std::uint32_t dropped_instructions = 0;
+    // Diagnostics only: program dword offsets of scalar loads through an address of unknown
+    // provenance (translated with the heap-index pointer model), sorted and unique.
+    std::vector<std::uint32_t> untracked_address_load_pcs;
     std::string first_drop_reason;
     std::map<std::string, std::uint64_t> dropped_mnemonics;
 };
