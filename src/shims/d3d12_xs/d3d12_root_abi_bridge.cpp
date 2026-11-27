@@ -237,6 +237,24 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                 aug_params.push_back(offsets);
                 dword_cost += 2;
             }
+            if (dword_cost + needed_tables + 2 <= D3D12_MAX_ROOT_COST) {
+                D3D12_ROOT_PARAMETER1 meta{};
+                meta.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                meta.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                meta.Descriptor = {998, kSyntheticRootTablesSpace, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+                xrs->dispatch_meta_root_param = static_cast<UINT>(aug_params.size());
+                aug_params.push_back(meta);
+                dword_cost += 2;
+            }
+            if (dword_cost + needed_tables + 2 <= D3D12_MAX_ROOT_COST) {
+                D3D12_ROOT_PARAMETER1 vadir{};
+                vadir.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                vadir.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                vadir.Descriptor = {998, kSyntheticRootTablesSpace, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+                xrs->va_dir_root_param = static_cast<UINT>(aug_params.size());
+                aug_params.push_back(vadir);
+                dword_cost += 2;
+            }
             if (max_table_idx >= 0 && dword_cost < 64u) {
                 const std::uint32_t needed = static_cast<std::uint32_t>(max_table_idx) + 1u;
                 const std::uint32_t avail = 64u - dword_cost;
@@ -251,7 +269,17 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                     xrs->table_base_root_param_idx = static_cast<std::uint32_t>(aug_params.size());
                     xrs->table_base_num_dwords = alloc_dwords;
                     aug_params.push_back(tbl_cb);
+                    dword_cost += alloc_dwords;
                 }
+            }
+            if (dword_cost + 2u <= D3D12_MAX_ROOT_COST) {
+                D3D12_ROOT_PARAMETER1 spill{};
+                spill.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                spill.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                spill.Descriptor = {997, kSyntheticRootTablesSpace, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+                xrs->user_spill_root_param = static_cast<UINT>(aug_params.size());
+                aug_params.push_back(spill);
+                dword_cost += 2;
             }
 
             constexpr UINT kBindlessHeapFlags = 0x400u | 0x800u; // CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED
@@ -375,6 +403,9 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
         xrs->table_base_root_param_idx = 0xFFFFFFFFu;
         xrs->table_base_num_dwords = 0u;
         xrs->raw_offsets_root_param = UINT_MAX;
+        xrs->dispatch_meta_root_param = UINT_MAX;
+        xrs->va_dir_root_param = UINT_MAX;
+        xrs->user_spill_root_param = UINT_MAX;
         hr = native_dev->CreateRootSignature(node_mask, blob, blob_size,
                                              __uuidof(ID3D12RootSignature),
                                              reinterpret_cast<void**>(&xrs->native));

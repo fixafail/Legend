@@ -623,6 +623,211 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
     return true;
 }
 
+bool LoadCorpusFile(const std::filesystem::path& p, std::vector<std::uint8_t>& out) {
+    std::FILE* f = nullptr;
+    if (fopen_s(&f, p.string().c_str(), "rb") != 0 || !f) return false;
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { std::fclose(f); return false; }
+    out.resize(static_cast<std::size_t>(sz));
+    const std::size_t rd = std::fread(out.data(), 1u, out.size(), f);
+    std::fclose(f);
+    return rd == out.size();
+}
+
+bool TestCorpusBreakableGlassAndLargeMsPsPsos(const std::filesystem::path& bin_dir) {
+    std::filesystem::path corpus_dir = bin_dir.parent_path().parent_path() / L"sandbox" / L"shader_corpus";
+    std::error_code ec;
+    if (!std::filesystem::exists(corpus_dir, ec)) {
+        corpus_dir = L"sandbox/shader_corpus";
+    }
+    if (!std::filesystem::exists(corpus_dir, ec)) {
+        corpus_dir = L"I:/1-gta6xbox/emulator/sandbox/shader_corpus";
+    }
+    if (!std::filesystem::exists(corpus_dir / L"a359808ba1508e436fa97abcd302068a88b3c3da0ace1e0e26d9a9f1538e035c_ms.dxbc", ec)) {
+        std::printf("[SKIP] PKT-25 Corpus MS+PS PSO test skipped (sandbox/shader_corpus absent)\n");
+        return true;
+    }
+
+    xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.version = 0x20004u;
+    void* dev = nullptr;
+    if (FAILED(D3D12XboxCreateDevice(nullptr, &params, xsx::d3d::kIidID3D12Device11, &dev)) || !dev) {
+        return false;
+    }
+
+    using RelFn = ULONG(WINAPI*)(void*);
+    using CreateRsFn = HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**);
+    using CreateStreamFn = HRESULT(WINAPI*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
+
+    HMODULE h_d3d12_xs = GetModuleHandleW(L"d3d12_xs.dll");
+    auto p_ser_v = reinterpret_cast<HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**)>(
+        h_d3d12_xs ? GetProcAddress(h_d3d12_xs, "D3D12SerializeVersionedRootSignature") : nullptr);
+    if (!p_ser_v) return false;
+
+    const D3D12_DESCRIPTOR_RANGE_FLAGS vol_flags =
+        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+    const D3D12_DESCRIPTOR_RANGE1 r0_sp3[3] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 64u, 0u, 0u, vol_flags, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 512u, 0u, 0u, vol_flags, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 16u, 0u, 0u, vol_flags, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+    };
+    const D3D12_DESCRIPTOR_RANGE1 r0_split[4] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 64u, 0u, 0u, vol_flags, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 7u, 0u, 0u, vol_flags, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 504u, 8u, 0u, vol_flags, 8u},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 16u, 0u, 0u, vol_flags, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+    };
+    const D3D12_DESCRIPTOR_RANGE1 r1[2] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 64u, 0u, 1u, vol_flags, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 300u, 0u, 1u, vol_flags, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+    };
+    const D3D12_DESCRIPTOR_RANGE1 r2[1] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 16u, 0u, 2u, vol_flags, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+    };
+
+    const UINT kSamplerRegs[13] = {0u, 3u, 6u, 9u, 12u, 15u, 20u, 25u, 28u, 29u, 30u, 31u, 32u};
+    D3D12_STATIC_SAMPLER_DESC ss[13]{};
+    for (int i = 0; i < 13; ++i) {
+        ss[i].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        ss[i].AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        ss[i].AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        ss[i].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        ss[i].ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        ss[i].MaxLOD = D3D12_FLOAT32_MAX;
+        ss[i].ShaderRegister = kSamplerRegs[i];
+        ss[i].RegisterSpace = 1u;
+        ss[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    }
+
+    auto make_guest_rs = [&](UINT p3_reg, UINT p3_space, ID3D12RootSignature** out_rs) -> bool {
+        D3D12_ROOT_PARAMETER1 rps[5]{};
+        rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rps[0].DescriptorTable = (p3_space == 0u && p3_reg == 7u)
+                                     ? D3D12_ROOT_DESCRIPTOR_TABLE1{4u, r0_split}
+                                     : D3D12_ROOT_DESCRIPTOR_TABLE1{3u, r0_sp3};
+        rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rps[1].DescriptorTable = {2u, r1};
+        rps[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rps[2].DescriptorTable = {1u, r2};
+        rps[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        rps[3].Descriptor = {p3_reg, p3_space, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+        rps[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rps[4].Constants = {500u, 0u, 2u};
+
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrs{};
+        vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        vrs.Desc_1_1.NumParameters = 5u;
+        vrs.Desc_1_1.pParameters = rps;
+        vrs.Desc_1_1.NumStaticSamplers = 13u;
+        vrs.Desc_1_1.pStaticSamplers = ss;
+        vrs.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+                             D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        ID3DBlob* blob = nullptr;
+        ID3DBlob* err = nullptr;
+        if (FAILED(p_ser_v(&vrs, &blob, &err)) || !blob) {
+            if (err) {
+                std::fprintf(stderr, "[FAIL] PKT-25 SerializeRS err: %.*s\n",
+                             static_cast<int>(err->GetBufferSize()), static_cast<const char*>(err->GetBufferPointer()));
+                err->Release();
+            }
+            return false;
+        }
+        const HRESULT hr = Vtbl<CreateRsFn>(dev, 0x80)(
+            dev, 0u, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(out_rs));
+        blob->Release();
+        return SUCCEEDED(hr) && *out_rs != nullptr;
+    };
+
+    ID3D12RootSignature* rs_glass = nullptr;
+    ID3D12RootSignature* rs_big = nullptr;
+    if (!make_guest_rs(4u, 3u, &rs_glass) || !make_guest_rs(7u, 0u, &rs_big)) {
+        Vtbl<RelFn>(dev, 0x10)(dev);
+        return false;
+    }
+
+    struct CaseSpec {
+        const char* label;
+        const wchar_t* ms_file;
+        const wchar_t* ps_file;
+        ID3D12RootSignature* rs;
+        UINT num_rtv;
+        DXGI_FORMAT dsv_fmt;
+    };
+    const CaseSpec cases[3] = {
+        {
+            "BreakableGlassLow",
+            L"a359808ba1508e436fa97abcd302068a88b3c3da0ace1e0e26d9a9f1538e035c_ms.dxbc",
+            L"f9548fc35e2ce9469dafc392ef884471c182040ba04df003be9dc2b2e7b8e2a2_ps.dxbc",
+            rs_glass,
+            1u,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        },
+        {
+            "BreakableGlassLow_AlphaPrepass",
+            L"0da195286c4bb73205041f455f33e3d69f9cc8050568863489e7db93980881aa_ms.dxbc",
+            L"9e0e21cb53ef6563543b65374e529e6e514d62dea179505ee85c4a03d3487236_ps.dxbc",
+            rs_glass,
+            3u,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        },
+        {
+            "VehicleLivery_45KiB_MS_PS",
+            L"01645cb5e9f55252e67187e5e75df04b9ed1b507f6a897204fcc9d9868c26ad6_ms.dxbc",
+            L"090e015eb2ce2e355f1b317197e4ca0f9d88fa1e2b78dcf4c16306dc716058c6_ps.dxbc",
+            rs_big,
+            6u,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        },
+    };
+
+    bool all_ok = true;
+    for (const auto& c : cases) {
+        std::vector<std::uint8_t> ms_bytes, ps_bytes;
+        if (!LoadCorpusFile(corpus_dir / c.ms_file, ms_bytes) || !LoadCorpusFile(corpus_dir / c.ps_file, ps_bytes)) {
+            std::fprintf(stderr, "[FAIL] PKT-25 Corpus MS+PS missing for %s\n", c.label);
+            all_ok = false;
+            break;
+        }
+        struct alignas(void*) CorpusMsPsStream {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE root_type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
+            ID3D12RootSignature* root;
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE ms_type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+            D3D12_SHADER_BYTECODE ms;
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE ps_type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
+            D3D12_SHADER_BYTECODE ps;
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rtv_type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+            D3D12_RT_FORMAT_ARRAY rtvs;
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE dsv_type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;
+            DXGI_FORMAT dsv;
+        } stream{};
+        stream.root = c.rs;
+        stream.ms = {ms_bytes.data(), ms_bytes.size()};
+        stream.ps = {ps_bytes.data(), ps_bytes.size()};
+        stream.rtvs.NumRenderTargets = c.num_rtv;
+        for (UINT r = 0u; r < c.num_rtv; ++r) stream.rtvs.RTFormats[r] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        stream.dsv = c.dsv_fmt;
+
+        D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof(stream), &stream};
+        void* pso = nullptr;
+        const HRESULT hr = Vtbl<CreateStreamFn>(dev, 0x2B0)(dev, &desc, xsx::d3d::kIidID3D12PipelineState, &pso);
+        if (FAILED(hr) || !pso) {
+            std::fprintf(stderr, "[FAIL] PKT-25 Native MS+PS PSO failed for %s (hr=0x%08lX)\n",
+                         c.label, static_cast<unsigned long>(hr));
+            all_ok = false;
+            break;
+        }
+        Vtbl<RelFn>(pso, 0x10)(pso);
+        std::printf("[PASS] PKT-25 Native RTX 4080 MS+PS PSO created for %s (rtvs=%u)\n", c.label, c.num_rtv);
+    }
+
+    rs_big->Release();
+    rs_glass->Release();
+    Vtbl<RelFn>(dev, 0x10)(dev);
+    return all_ok;
+}
+
 } // namespace
 
 bool TestPkt22AsyncPsoLibraryAndClzeroPatch(const std::filesystem::path& bin_dir) {
@@ -630,6 +835,7 @@ bool TestPkt22AsyncPsoLibraryAndClzeroPatch(const std::filesystem::path& bin_dir
     if (!TestInRamClzeroAndZenPatch()) return false;
     if (!TestCompilerFingerprintAndSingleFlight(cache_dir)) return false;
     if (!TestAsyncPsoPoolAndPipelineLibrary(cache_dir)) return false;
+    if (!TestCorpusBreakableGlassAndLargeMsPsPsos(bin_dir)) return false;
     return true;
 }
 

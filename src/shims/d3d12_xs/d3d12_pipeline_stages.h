@@ -28,7 +28,11 @@ struct PipelineStage {
         std::vector<std::pair<std::uint32_t, shader::SignatureElement>> unused;
         std::map<std::array<std::uint8_t, 16>, Result> by_producer;
     };
+    struct MeshPixelLinks {
+        std::map<std::array<std::uint8_t, 16>, std::pair<Result, Result>> by_pixel;
+    };
     std::unique_ptr<PixelLinks> links;
+    std::unique_ptr<MeshPixelLinks> mesh_links;
     std::atomic<bool> keep_all_inputs{false};
 };
 
@@ -41,6 +45,9 @@ public:
     static PipelineStage::Result Compile(shader::ShaderRecompiler& compiler, PipelineStage& stage);
     static PipelineStage::Result LinkPixelInputs(shader::ShaderRecompiler& compiler, PipelineStage& stage,
         std::span<const std::uint8_t> pixel, std::span<const std::uint8_t> producer, shader::ShaderStage producer_kind);
+    static std::pair<PipelineStage::Result, PipelineStage::Result> LinkMeshAndPixelStages(
+        shader::ShaderRecompiler& compiler, PipelineStage* mesh_stage, std::span<const std::uint8_t> mesh_dxil,
+        PipelineStage* pixel_stage, std::span<const std::uint8_t> pixel_dxil);
 private:
     std::mutex mutex_;
     std::unordered_multimap<std::uint64_t, std::shared_ptr<PipelineStage>> stages_;

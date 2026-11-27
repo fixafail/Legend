@@ -1107,6 +1107,179 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
     if (ev) CloseHandle(ev);
     fence->Release();
 
+    // 6b. PKT-25 Float MRT Color-Export Clamp Golden-Image (Xbox CB NaN -> 0.0f, +-Inf/100000 -> +-65024.0f)
+    {
+        FssmBuildSpec f_vs_spec{};
+        f_vs_spec.stage = ShaderStage::Vertex;
+        f_vs_spec.inputs = {{"POSITION", 0u, 0u, 3u, 0u, 0x0Fu, 0x0Fu, 0u, 0u}};
+        f_vs_spec.outputs = {{"SV_Position", 0u, 1u, 3u, 0u, 0x0Fu, 0x0Fu, 0u, 0u}};
+        f_vs_spec.isa_words = {
+            EncSop1(0x21u, 4u, 4u),
+            EncExp0(12u, 0xFu, false, true),
+            EncExp1(4u, 5u, 6u, 7u),
+            EncSopp(1u, 0)
+        };
+        FssmBuildSpec f_ps_spec{};
+        f_ps_spec.stage = ShaderStage::Pixel;
+        f_ps_spec.outputs = {{"SV_Target", 0u, 64u, 3u, 0u, 0x0Fu, 0x0Fu, 0u, 0u}};
+        f_ps_spec.spi_ps_input_addr = 0x0002u;
+        f_ps_spec.isa_words = {
+            EncVop1(1u, 4u, 255u), 0x7FC00001u,               // qNaN -> 0.0f
+            EncVop1(1u, 5u, 255u), F32Bits(100000.0f),        // +100000.0f -> +65024.0f
+            EncVop1(1u, 6u, 255u), F32Bits(-100000.0f),       // -100000.0f -> -65024.0f
+            EncVop1(1u, 7u, 255u), 0x7F800000u,               // +Inf -> +65024.0f
+            EncExp0(0u, 0xFu, false, true, true),
+            EncExp1(4u, 5u, 6u, 7u),
+            EncSopp(1u, 0)
+        };
+        const auto f_vs = BuildScarlettFssmDxbc(f_vs_spec);
+        const auto f_ps = BuildScarlettFssmDxbc(f_ps_spec);
+
+        D3D12_ROOT_SIGNATURE_DESC f_rs_d{0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        auto p_ser_f = reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+        ID3DBlob* f_rs_blob = nullptr;
+        p_ser_f(&f_rs_d, D3D_ROOT_SIGNATURE_VERSION_1, &f_rs_blob, nullptr);
+        ID3D12RootSignature* f_rs = nullptr;
+        nat_dev->CreateRootSignature(0, f_rs_blob->GetBufferPointer(), f_rs_blob->GetBufferSize(), IID_PPV_ARGS(&f_rs));
+        f_rs_blob->Release();
+
+        const D3D12_INPUT_ELEMENT_DESC f_ia[1] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        };
+        struct FloatClampPsoStream {
+            StreamSubobject<ID3D12RootSignature*, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> rs;
+            StreamSubobject<D3D12_INPUT_LAYOUT_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT> ia;
+            StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS> vs;
+            StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS> ps;
+            StreamSubobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY> topo;
+            StreamSubobject<D3D12_RT_FORMAT_ARRAY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS> rtvs;
+        } f_stream{};
+        f_stream.rs.inner = f_rs;
+        f_stream.ia.inner = {f_ia, 1u};
+        f_stream.vs.inner = {f_vs.data(), f_vs.size()};
+        f_stream.ps.inner = {f_ps.data(), f_ps.size()};
+        f_stream.topo.inner = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        f_stream.rtvs.inner.NumRenderTargets = 1u;
+        f_stream.rtvs.inner.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        D3D12_PIPELINE_STATE_STREAM_DESC f_sd{sizeof(f_stream), &f_stream};
+        void* f_pso = nullptr;
+        if (FAILED(VtblCall<CreateStreamPsoFn>(dev_raw, 0x2B0)(dev_raw, &f_sd, xsx::d3d::kIidID3D12PipelineState, &f_pso)) || !f_pso) {
+            std::fprintf(stderr, "[FAIL] PKT-25 Float MRT clamp PSO creation failed\n");
+            return false;
+        }
+
+        D3D12_HEAP_PROPERTIES f_hp_def{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_HEAP_PROPERTIES f_hp_up{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_HEAP_PROPERTIES f_hp_rb{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC rt_f_desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0u, 4u, 4u, 1u, 1u,
+                                      DXGI_FORMAT_R32G32B32A32_FLOAT, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                      D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        D3D12_CLEAR_VALUE f_clear{};
+        f_clear.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        f_clear.Color[0] = 1.0f; f_clear.Color[1] = 2.0f; f_clear.Color[2] = 3.0f; f_clear.Color[3] = 4.0f;
+        using FCreateCommFn = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                               const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                               const D3D12_CLEAR_VALUE*, REFIID, void**);
+        using FCreateHeapFn = HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+        using FGetCpuStartFn = std::uint64_t(WINAPI*)(void*);
+        using FCreateRtvFn = void(WINAPI*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, std::uint64_t);
+        void* rt_f = nullptr;
+        VtblCall<FCreateCommFn>(dev_raw, 0xD8)(dev_raw, &f_hp_def, D3D12_HEAP_FLAG_NONE, &rt_f_desc,
+                                               D3D12_RESOURCE_STATE_RENDER_TARGET, &f_clear, xsx::d3d::kIidID3D12Resource, &rt_f);
+
+        D3D12_DESCRIPTOR_HEAP_DESC f_rtv_hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        void* f_rtv_heap = nullptr;
+        VtblCall<FCreateHeapFn>(dev_raw, 0x70)(dev_raw, &f_rtv_hd, xsx::d3d::kIidID3D12DescriptorHeap, &f_rtv_heap);
+        const D3D12_CPU_DESCRIPTOR_HANDLE f_rtv_h{static_cast<SIZE_T>(VtblCall<FGetCpuStartFn>(f_rtv_heap, 0x48)(f_rtv_heap))};
+        VtblCall<FCreateRtvFn>(dev_raw, 0xA0)(dev_raw, rt_f, nullptr, static_cast<std::uint64_t>(f_rtv_h.ptr));
+
+        struct FVert { float p[4]; };
+        const FVert f_verts[3] = {{{-1.0f, 1.0f, 0.5f, 1.0f}}, {{3.0f, 1.0f, 0.5f, 1.0f}}, {{-1.0f, -3.0f, 0.5f, 1.0f}}};
+        D3D12_RESOURCE_DESC vb_f_desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, sizeof(f_verts), 1u, 1u, 1u,
+                                      DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        ID3D12Resource* f_vb = nullptr;
+        nat_dev->CreateCommittedResource(&f_hp_up, D3D12_HEAP_FLAG_NONE, &vb_f_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&f_vb));
+        void* vb_map = nullptr;
+        f_vb->Map(0u, nullptr, &vb_map);
+        std::memcpy(vb_map, f_verts, sizeof(f_verts));
+        f_vb->Unmap(0u, nullptr);
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT f_fp{};
+        UINT64 f_rb_bytes = 0ULL;
+        nat_dev->GetCopyableFootprints(&rt_f_desc, 0u, 1u, 0ULL, &f_fp, nullptr, nullptr, &f_rb_bytes);
+        D3D12_RESOURCE_DESC rb_f_desc = vb_f_desc;
+        rb_f_desc.Width = f_rb_bytes;
+        ID3D12Resource* f_rb = nullptr;
+        nat_dev->CreateCommittedResource(&f_hp_rb, D3D12_HEAP_FLAG_NONE, &rb_f_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&f_rb));
+
+        ID3D12CommandAllocator* f_alloc = nullptr;
+        VtblCall<CreateAllocFn>(dev_raw, 0x48)(dev_raw, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&f_alloc));
+        void* f_cl = nullptr;
+        VtblCall<CreateClFn>(dev_raw, 0x60)(dev_raw, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, f_alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &f_cl);
+
+        using SetGRsFn = void(WINAPI*)(void*, ID3D12RootSignature*);
+        using SetVpFn = void(WINAPI*)(void*, UINT, const D3D12_VIEWPORT*);
+        using SetScFn = void(WINAPI*)(void*, UINT, const D3D12_RECT*);
+        using SetTopoFn = void(WINAPI*)(void*, D3D12_PRIMITIVE_TOPOLOGY);
+        using SetPipelineFn = void(WINAPI*)(void*, void*);
+        using RelObjFn = ULONG(WINAPI*)(void*);
+        const D3D12_VIEWPORT f_vp{0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f};
+        const D3D12_RECT f_sc{0, 0, 4, 4};
+        VtblCall<SetPipelineFn>(f_cl, 0xC8)(f_cl, f_pso);
+        VtblCall<SetGRsFn>(f_cl, 0x110)(f_cl, f_rs);
+        VtblCall<SetVpFn>(f_cl, 0xA8)(f_cl, 1u, &f_vp);
+        VtblCall<SetScFn>(f_cl, 0xB0)(f_cl, 1u, &f_sc);
+        VtblCall<SetTopoFn>(f_cl, 0xA0)(f_cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        VtblCall<ClearRtvFn>(f_cl, 0x1A0)(f_cl, f_rtv_h, f_clear.Color, 0u, nullptr);
+        VtblCall<SetRtFn>(f_cl, 0x190)(f_cl, 1u, &f_rtv_h, TRUE, nullptr);
+        const D3D12_VERTEX_BUFFER_VIEW f_vbv{f_vb->GetGPUVirtualAddress(), sizeof(f_verts), sizeof(FVert)};
+        VtblCall<SetVbFn>(f_cl, 0x180)(f_cl, 0u, 1u, &f_vbv);
+        VtblCall<DrawFn>(f_cl, 0x60)(f_cl, 3u, 1u, 0u, 0u);
+        D3D12_RESOURCE_BARRIER f_bar{};
+        f_bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        f_bar.Transition = {static_cast<ID3D12Resource*>(rt_f), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        VtblCall<BarrierFn>(f_cl, 0xD0)(f_cl, 1u, &f_bar);
+        D3D12_TEXTURE_COPY_LOCATION f_dst{f_rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        f_dst.PlacedFootprint = f_fp;
+        D3D12_TEXTURE_COPY_LOCATION f_src{static_cast<ID3D12Resource*>(rt_f), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        VtblCall<CopyTexFn>(f_cl, 0x80)(f_cl, &f_dst, 0u, 0u, 0u, &f_src, nullptr);
+        VtblCall<CloseFn>(f_cl, 0x48)(f_cl);
+        void* f_lists[1] = {f_cl};
+        VtblCall<ExecFn>(q_raw, 0x50)(q_raw, 1u, f_lists);
+        ID3D12Fence* f_fence = nullptr;
+        nat_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f_fence));
+        VtblCall<SigFn>(q_raw, 0x80)(q_raw, f_fence, 1ULL);
+        HANDLE f_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (f_fence->GetCompletedValue() < 1ULL) {
+            f_fence->SetEventOnCompletion(1ULL, f_ev);
+            WaitForSingleObject(f_ev, 5000);
+        }
+        if (f_ev) CloseHandle(f_ev);
+
+        const std::uint8_t* f_px_bytes = nullptr;
+        f_rb->Map(0u, nullptr, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&f_px_bytes)));
+        const float* f_px = reinterpret_cast<const float*>(f_px_bytes);
+        if (!f_px || std::isnan(f_px[0]) || f_px[0] != 0.0f || f_px[1] != 65024.0f || f_px[2] != -65024.0f || f_px[3] != 65024.0f) {
+            std::fprintf(stderr, "[FAIL] PKT-25 Float MRT clamp mismatch: got=(%.1f, %.1f, %.1f, %.1f) want=(0, 65024, -65024, 65024)\n",
+                         f_px ? f_px[0] : -1.0f, f_px ? f_px[1] : -1.0f, f_px ? f_px[2] : -1.0f, f_px ? f_px[3] : -1.0f);
+            f_rb->Unmap(0u, nullptr);
+            return false;
+        }
+        f_rb->Unmap(0u, nullptr);
+        std::printf("[PASS] PKT-25 Float MRT color-export clamp verified on RTX 4080: qNaN->%.1f, +-100k->%.0f/%.0f, +Inf->%.0f\n",
+                    f_px[0], f_px[1], f_px[2], f_px[3]);
+
+        f_fence->Release();
+        VtblCall<RelObjFn>(f_cl, 0x10)(f_cl);
+        f_alloc->Release();
+        f_rb->Release();
+        f_vb->Release();
+        VtblCall<RelObjFn>(f_rtv_heap, 0x10)(f_rtv_heap);
+        VtblCall<RelObjFn>(rt_f, 0x10)(rt_f);
+        VtblCall<RelObjFn>(f_pso, 0x10)(f_pso);
+        f_rs->Release();
+    }
+
     // 7. Pixelweiser Golden-Image-Abgleich (4.096 Farb- + 4.096 Tiefenpixel) gegen CPU-Referenzrasterizer
     const std::uint8_t* rb_bytes = nullptr;
     rb_buf->Map(0, nullptr, reinterpret_cast<void**>(const_cast<std::uint8_t**>(&rb_bytes)));

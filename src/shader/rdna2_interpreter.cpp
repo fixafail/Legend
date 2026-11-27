@@ -198,6 +198,170 @@ std::uint32_t ReadScalarU32(const Rdna2WaveState& st, const Rdna2Operand& op) no
     }
 }
 
+std::uint64_t ReadScalarU64(const Rdna2WaveState& st, const Rdna2Operand& op) noexcept {
+    if (op.kind == OperandKind::Sgpr && op.reg_index >= 0 && op.reg_index + 1 < 108) {
+        const auto read_part = [&](std::int32_t idx) -> std::uint32_t {
+            if (idx == 106) return static_cast<std::uint32_t>(st.vcc & 0xFFFFFFFFULL);
+            if (idx == 107) return static_cast<std::uint32_t>((st.vcc >> 32) & 0xFFFFFFFFULL);
+            return (idx >= 0 && idx < 106) ? st.sgpr[static_cast<std::size_t>(idx)] : 0u;
+        };
+        return static_cast<std::uint64_t>(read_part(op.reg_index)) |
+               (static_cast<std::uint64_t>(read_part(op.reg_index + 1)) << 32);
+    }
+    if (op.kind == OperandKind::SpecialVccLo || op.kind == OperandKind::SpecialVccHi) return st.vcc;
+    if (op.kind == OperandKind::SpecialExecLo || op.kind == OperandKind::SpecialExecHi) return st.exec;
+    if (op.kind == OperandKind::InlineInt) {
+        return static_cast<std::uint64_t>(static_cast<std::int64_t>(op.reg_index));
+    }
+    if (op.kind == OperandKind::InlineFloatBits || op.kind == OperandKind::Literal32) {
+        return static_cast<std::uint64_t>(op.literal_u32);
+    }
+    return 0ULL;
+}
+
+double ReadLaneF64(const Rdna2WaveState& st, std::uint32_t lane, const Rdna2Operand& op) noexcept {
+    std::uint64_t bits = 0ULL;
+    if (op.kind == OperandKind::Vgpr && op.reg_index >= 0 && op.reg_index + 1 < 256) {
+        bits = static_cast<std::uint64_t>(st.vgpr[lane][static_cast<std::size_t>(op.reg_index)]) |
+               (static_cast<std::uint64_t>(st.vgpr[lane][static_cast<std::size_t>(op.reg_index + 1)]) << 32);
+    } else if (op.kind == OperandKind::Sgpr && op.reg_index >= 0 && op.reg_index + 1 < 108) {
+        bits = ReadScalarU64(st, op);
+    } else if (op.kind == OperandKind::InlineInt) {
+        const double dv = static_cast<double>(op.reg_index);
+        std::memcpy(&bits, &dv, sizeof(bits));
+    } else if (op.kind == OperandKind::InlineFloatBits) {
+        if (op.literal_u32 == 0x3E22F983u) {
+            bits = 0x3FC45F306DC9C882ULL;
+        } else {
+            const double dv = static_cast<double>(BitsToF32(op.literal_u32));
+            std::memcpy(&bits, &dv, sizeof(bits));
+        }
+    } else if (op.kind == OperandKind::Literal32) {
+        bits = static_cast<std::uint64_t>(op.literal_u32) << 32;
+    }
+    if (op.abs) bits &= 0x7FFFFFFFFFFFFFFFULL;
+    if (op.neg) bits ^= 0x8000000000000000ULL;
+    double d = 0.0;
+    std::memcpy(&d, &bits, sizeof(d));
+    return d;
+}
+
+std::uint32_t EvalBvhIntersect(const std::vector<std::uint8_t>& mem,
+                               std::uint64_t byte_off,
+                               std::uint32_t kind,
+                               bool sort,
+                               float tmax,
+                               const float orig[3],
+                               const float dir[3],
+                               const float inv_raw[3],
+                               std::uint32_t out_res[4]) noexcept {
+    out_res[0] = 0x7F800000u;
+    out_res[1] = 0x3F800000u;
+    out_res[2] = 0u;
+    out_res[3] = 0u;
+    auto read_u32 = [&](std::uint64_t off) noexcept -> std::uint32_t {
+        if (off + 4ULL > mem.size()) return 0u;
+        std::uint32_t v = 0u;
+        std::memcpy(&v, mem.data() + off, 4u);
+        return v;
+    };
+    if ((kind & 6u) == 4u) {
+        const std::uint32_t children[4] = {
+            read_u32(byte_off + 0ULL), read_u32(byte_off + 4ULL),
+            read_u32(byte_off + 8ULL), read_u32(byte_off + 12ULL)
+        };
+        float boxes[4][6]{};
+        if (kind == 5u) {
+            for (std::uint32_t b = 0u; b < 4u; ++b)
+                for (std::uint32_t k = 0u; k < 6u; ++k)
+                    boxes[b][k] = BitsToF32(read_u32(byte_off + 16ULL + (b * 6ULL + k) * 4ULL));
+        } else {
+            for (std::uint32_t b = 0u; b < 4u; ++b) {
+                for (std::uint32_t k = 0u; k < 6u; ++k) {
+                    const std::uint32_t h = b * 6u + k;
+                    const std::uint32_t w = read_u32(byte_off + 16ULL + (h / 2u) * 4ULL);
+                    boxes[b][k] = HalfBitsToFloat(static_cast<std::uint16_t>((w >> ((h & 1u) * 16u)) & 0xFFFFu));
+                }
+            }
+        }
+        float inv[3]{};
+        for (int a = 0; a < 3; ++a) {
+            const float fmax_v = BitsToF32(0x7F7FFFFFu);
+            const float fmin_v = BitsToF32(0xFF7FFFFFu);
+            inv[a] = std::fmin(std::fmax(inv_raw[a], fmin_v), fmax_v);
+        }
+        std::uint32_t ids[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        float dists[4] = {BitsToF32(0x7F800000u), BitsToF32(0x7F800000u), BitsToF32(0x7F800000u), BitsToF32(0x7F800000u)};
+        for (int n = 0; n < 4; ++n) {
+            float near_v[3]{}, far_v[3]{};
+            for (int a = 0; a < 3; ++a) {
+                const float lo = (boxes[n][a] - orig[a]) * inv[a];
+                const float hi = (boxes[n][3 + a] - orig[a]) * inv[a];
+                near_v[a] = std::fmin(lo, hi);
+                far_v[a] = std::fmax(lo, hi);
+            }
+            const float enter = std::fmax(near_v[0], std::fmax(near_v[1], near_v[2]));
+            const float leave = std::fmin(far_v[0], std::fmin(far_v[1], far_v[2]));
+            const float from = std::fmax(enter, 0.0f);
+            if (children[n] != 0xFFFFFFFFu && !std::isnan(boxes[n][0]) && leave >= from && enter < tmax) {
+                ids[n] = children[n];
+                dists[n] = enter;
+            }
+        }
+        if (sort) {
+            static constexpr int kPairs[5][2] = {{0, 1}, {2, 3}, {0, 2}, {1, 3}, {1, 2}};
+            for (const auto& p : kPairs) {
+                if (dists[p[1]] < dists[p[0]]) {
+                    std::swap(dists[p[0]], dists[p[1]]);
+                    std::swap(ids[p[0]], ids[p[1]]);
+                }
+            }
+        }
+        for (int n = 0; n < 4; ++n) out_res[n] = ids[n];
+        return 0u;
+    }
+    if (kind < 4u) {
+        const std::uint32_t idw = read_u32(byte_off + 60ULL) >> (8u * kind);
+        const std::uint32_t vi = idw & 3u, vj = (idw >> 2) & 3u, vf = (3u - vi - vj) & 3u;
+        static constexpr std::uint32_t kMaps[4] = {0x210u, 0x231u, 0x432u, 0x042u};
+        const std::uint32_t vmap = kMaps[kind];
+        const std::uint32_t idx3[3] = {vf, vi, vj};
+        float p[3][3]{};
+        for (int n = 0; n < 3; ++n) {
+            const std::uint32_t vert = (vmap >> (4u * idx3[n])) & 0xFu;
+            for (std::uint32_t c = 0u; c < 3u; ++c) {
+                p[n][c] = BitsToF32(read_u32(byte_off + vert * 12ULL + c * 4ULL)) - orig[c];
+            }
+        }
+        const float ax = std::fabs(dir[0]), ay = std::fabs(dir[1]), az = std::fabs(dir[2]);
+        const int kz = (ax >= ay) ? ((ax >= az) ? 0 : 2) : ((ay >= az) ? 1 : 2);
+        int kx = (kz + 1) % 3, ky = (kz + 2) % 3;
+        if (dir[kz] < 0.0f) std::swap(kx, ky);
+        const float sz = inv_raw[kz], sx = dir[kx] * sz, sy = dir[ky] * sz;
+        float s[3][3]{};
+        for (int n = 0; n < 3; ++n) {
+            s[n][0] = p[n][kx] - sx * p[n][kz];
+            s[n][1] = p[n][ky] - sy * p[n][kz];
+            s[n][2] = sz * p[n][kz];
+        }
+        const float u = s[2][0] * s[1][1] - s[2][1] * s[1][0];
+        const float v = s[0][0] * s[2][1] - s[0][1] * s[2][0];
+        const float w = s[1][0] * s[0][1] - s[1][1] * s[0][0];
+        const bool outside = (u < 0.0f || v < 0.0f || w < 0.0f) && (u > 0.0f || v > 0.0f || w > 0.0f);
+        const bool inside = !outside;
+        const float det = u + (v + w);
+        const float t = (u * s[0][2] + v * s[1][2]) + w * s[2][2];
+        const bool ahead = (det > 0.0f && t >= 0.0f) || (det < 0.0f && t <= 0.0f);
+        if (inside && ahead) {
+            out_res[0] = F32ToBits(t);
+            out_res[1] = F32ToBits(det);
+            out_res[2] = F32ToBits(v);
+            out_res[3] = F32ToBits(w);
+        }
+    }
+    return 0u;
+}
+
 void WriteScalarU32(Rdna2WaveState& st, const Rdna2Operand& dst, std::uint32_t val) noexcept {
     switch (dst.kind) {
         case OperandKind::Sgpr:
@@ -603,6 +767,8 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     case 11: res = (a <= b); break;
                     case 12: res = ((a & (1u << (b & 31u))) == 0u); break;
                     case 13: res = ((a & (1u << (b & 31u))) != 0u); break;
+                    case 18: res = (ReadScalarU64(state, ins.src0) == ReadScalarU64(state, ins.src1)); break;
+                    case 19: res = (ReadScalarU64(state, ins.src0) != ReadScalarU64(state, ins.src1)); break;
                     default: break;
                 }
                 state.scc = res ? 1u : 0u;
@@ -655,14 +821,46 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     }
                     break;
                 }
+                if (ins.mnemonic == "ds_bpermute_b32") {
+                    std::array<std::uint32_t, 64> snap{};
+                    for (std::uint32_t l = 0u; l < num_lanes; ++l) {
+                        snap[l] = (((state.exec >> l) & 1ULL) != 0ULL) ? state.vgpr[l][ins.ds_data0] : 0u;
+                    }
+                    for (std::uint32_t l = 0u; l < num_lanes; ++l) {
+                        if (((state.exec >> l) & 1ULL) == 0ULL) continue;
+                        const std::uint32_t tgt = ((state.vgpr[l][ins.mem_vaddr] + ins.mem_offset) >> 2) & (num_lanes - 1u);
+                        state.vgpr[l][ins.mem_vdata] = snap[tgt];
+                    }
+                    break;
+                }
                 for (std::uint32_t l = 0u; l < num_lanes; ++l) {
                     if (((state.exec >> l) & 1ULL) == 0ULL) continue;
                     const std::uint32_t va = state.vgpr[l][ins.mem_vaddr];
-                    const std::uint32_t base_dw = (va + ins.mem_offset) >> 2;
+                    const std::uint32_t byte_addr = va + ins.mem_offset;
+                    const std::uint32_t base_dw = byte_addr >> 2;
                     if (ins.mnemonic == "ds_write_b32") {
                         state.lds[base_dw % state.lds.size()] = state.vgpr[l][ins.ds_data0];
                     } else if (ins.mnemonic == "ds_read_b32") {
                         state.vgpr[l][ins.mem_vdata] = state.lds[base_dw % state.lds.size()];
+                    } else if (ins.mnemonic == "ds_read_u16" || ins.mnemonic == "ds_read_i16" ||
+                               ins.mnemonic == "ds_read_u16_d16" || ins.mnemonic == "ds_read_u16_d16_hi") {
+                        const std::uint32_t sh = (byte_addr & 2u) * 8u;
+                        const std::uint32_t hv = (state.lds[base_dw % state.lds.size()] >> sh) & 0xFFFFu;
+                        if (ins.mnemonic == "ds_read_i16") {
+                            state.vgpr[l][ins.mem_vdata] = static_cast<std::uint32_t>(static_cast<std::int32_t>(hv << 16) >> 16);
+                        } else if (ins.mnemonic == "ds_read_u16_d16_hi") {
+                            state.vgpr[l][ins.mem_vdata] = (state.vgpr[l][ins.mem_vdata] & 0xFFFFu) | (hv << 16);
+                        } else if (ins.mnemonic == "ds_read_u16_d16") {
+                            state.vgpr[l][ins.mem_vdata] = (state.vgpr[l][ins.mem_vdata] & 0xFFFF0000u) | hv;
+                        } else {
+                            state.vgpr[l][ins.mem_vdata] = hv;
+                        }
+                    } else if (ins.mnemonic == "ds_write_b16" || ins.mnemonic == "ds_write_b16_d16_hi") {
+                        const std::uint32_t sh = (byte_addr & 2u) * 8u;
+                        const bool take_hi = (ins.mnemonic == "ds_write_b16_d16_hi");
+                        const std::uint32_t hv = ((state.vgpr[l][ins.ds_data0] >> (take_hi ? 16 : 0)) & 0xFFFFu) << sh;
+                        auto& cell = state.lds[base_dw % state.lds.size()];
+                        cell = (cell & ~(0xFFFFu << sh)) | hv;
                     } else if (ins.mnemonic == "ds_write2_b32" || ins.mnemonic == "ds_write2st64_b32") {
                         const std::uint32_t mul = (ins.mnemonic == "ds_write2st64_b32") ? 64u : 1u;
                         state.lds[((va >> 2) + ins.ds_offset0 * mul) % state.lds.size()] = state.vgpr[l][ins.ds_data0];
@@ -686,7 +884,11 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         const auto& m = ins.mnemonic;
                         if (m == "ds_add_u32" || m == "ds_add_rtn_u32") cell += data;
                         else if (m == "ds_sub_u32" || m == "ds_sub_rtn_u32") cell -= data;
-                        else if (m == "ds_min_u32" || m == "ds_min_rtn_u32") cell = (std::min)(old, data);
+                        else if (m == "ds_min_i32" || m == "ds_min_rtn_i32") {
+                            cell = static_cast<std::uint32_t>((std::min)(static_cast<std::int32_t>(old), static_cast<std::int32_t>(data)));
+                        } else if (m == "ds_max_i32" || m == "ds_max_rtn_i32") {
+                            cell = static_cast<std::uint32_t>((std::max)(static_cast<std::int32_t>(old), static_cast<std::int32_t>(data)));
+                        } else if (m == "ds_min_u32" || m == "ds_min_rtn_u32") cell = (std::min)(old, data);
                         else if (m == "ds_max_u32" || m == "ds_max_rtn_u32") cell = (std::max)(old, data);
                         else if (m == "ds_and_b32" || m == "ds_and_rtn_b32") cell &= data;
                         else if (m == "ds_or_b32" || m == "ds_or_rtn_b32") cell |= data;
@@ -704,17 +906,132 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
             case InstEncoding::Global: {
                 for (std::uint32_t l = 0u; l < num_lanes; ++l) {
                     if (((state.exec >> l) & 1ULL) == 0ULL) continue;
-                    const auto byte_addr = static_cast<std::uint32_t>(
-                        static_cast<std::int32_t>(state.vgpr[l][ins.mem_vaddr]) + ins.flat_offset);
-                    const std::uint32_t dw_idx = byte_addr >> 2;
-                    const std::uint32_t word = (dw_idx < raw_program_words.size()) ? raw_program_words[dw_idx] : 0u;
-                    if (ins.mnemonic == "global_load_ushort") {
-                        state.vgpr[l][ins.mem_vdata] = (word >> ((byte_addr & 2u) * 8u)) & 0xFFFFu;
+                    const bool has_saddr = (ins.flat_saddr < 0x7Du);
+                    std::uint64_t ea = 0ULL;
+                    if (has_saddr) {
+                        const std::uint64_t sb = static_cast<std::uint64_t>(state.sgpr[ins.flat_saddr]) |
+                                                 (static_cast<std::uint64_t>(state.sgpr[ins.flat_saddr + 1u]) << 32);
+                        ea = static_cast<std::uint64_t>(static_cast<std::int64_t>(sb) +
+                                                        static_cast<std::int64_t>(state.vgpr[l][ins.mem_vaddr]) +
+                                                        static_cast<std::int64_t>(ins.flat_offset));
                     } else {
-                        state.vgpr[l][ins.mem_vdata] = word;
+                        const std::uint64_t vb = static_cast<std::uint64_t>(state.vgpr[l][ins.mem_vaddr]) |
+                                                 (static_cast<std::uint64_t>(state.vgpr[l][ins.mem_vaddr + 1u]) << 32);
+                        ea = static_cast<std::uint64_t>(static_cast<std::int64_t>(vb) +
+                                                        static_cast<std::int64_t>(ins.flat_offset));
+                    }
+                    const auto& m = ins.mnemonic;
+                    if (m.starts_with("global_load_")) {
+                        if (static_cast<std::uint32_t>(ea >> 32) == 0x50430000u ||
+                            (state.srv0_bytes.empty() && state.uav0_bytes.empty())) {
+                            const std::uint32_t ea32 = static_cast<std::uint32_t>(ea);
+                            const std::uint32_t dw_idx = ea32 >> 2;
+                            const std::uint32_t word = (dw_idx < raw_program_words.size()) ? raw_program_words[dw_idx] : 0u;
+                            if (m == "global_load_ushort") {
+                                state.vgpr[l][ins.mem_vdata] = (word >> ((ea32 & 2u) * 8u)) & 0xFFFFu;
+                            } else {
+                                state.vgpr[l][ins.mem_vdata] = word;
+                            }
+                        } else {
+                            const auto& src_b = state.srv0_bytes.empty() ? state.uav0_bytes : state.srv0_bytes;
+                            auto read_dw = [&](std::uint64_t off) noexcept -> std::uint32_t {
+                                if (off + 4ULL > src_b.size()) return 0u;
+                                std::uint32_t v = 0u;
+                                std::memcpy(&v, src_b.data() + off, 4u);
+                                return v;
+                            };
+                            const std::uint32_t ea_lo = static_cast<std::uint32_t>(ea);
+                            if (m == "global_load_ubyte") {
+                                state.vgpr[l][ins.mem_vdata] = (read_dw(ea & ~3ULL) >> ((ea_lo & 3u) * 8u)) & 0xFFu;
+                            } else if (m == "global_load_sbyte") {
+                                state.vgpr[l][ins.mem_vdata] = static_cast<std::uint32_t>(
+                                    static_cast<std::int32_t>(read_dw(ea & ~3ULL) << ((3u - (ea_lo & 3u)) * 8u)) >> 24);
+                            } else if (m == "global_load_ushort") {
+                                state.vgpr[l][ins.mem_vdata] = (read_dw(ea & ~3ULL) >> ((ea_lo & 2u) * 8u)) & 0xFFFFu;
+                            } else if (m == "global_load_sshort") {
+                                state.vgpr[l][ins.mem_vdata] = static_cast<std::uint32_t>(
+                                    static_cast<std::int32_t>(read_dw(ea & ~3ULL) << ((2u - (ea_lo & 2u)) * 8u)) >> 16);
+                            } else {
+                                for (std::uint32_t k = 0u; k < ins.mem_vdata_width; ++k) {
+                                    state.vgpr[l][ins.mem_vdata + k] = read_dw(ea + k * 4ULL);
+                                }
+                            }
+                        }
+                    } else if (m.starts_with("global_store_")) {
+                        for (std::uint32_t k = 0u; k < ins.mem_vdata_width; ++k) {
+                            if (ea + k * 4ULL + 4ULL <= state.uav0_bytes.size()) {
+                                std::memcpy(state.uav0_bytes.data() + ea + k * 4ULL, &state.vgpr[l][ins.ds_data0 + k], 4u);
+                            }
+                        }
+                    } else if (m.starts_with("global_atomic_")) {
+                        if (ea + 4ULL > state.uav0_bytes.size()) continue;
+                        std::uint32_t old_v = 0u;
+                        std::memcpy(&old_v, state.uav0_bytes.data() + ea, 4u);
+                        const std::uint32_t val = state.vgpr[l][ins.ds_data0];
+                        std::uint32_t next = old_v;
+                        const auto op = std::string_view(m).substr(14u);
+                        if (op == "add") next = old_v + val;
+                        else if (op == "sub") next = old_v - val;
+                        else if (op == "umin") next = (std::min)(old_v, val);
+                        else if (op == "umax") next = (std::max)(old_v, val);
+                        else if (op == "smin") next = std::bit_cast<std::uint32_t>((std::min)(std::bit_cast<std::int32_t>(old_v), std::bit_cast<std::int32_t>(val)));
+                        else if (op == "smax") next = std::bit_cast<std::uint32_t>((std::max)(std::bit_cast<std::int32_t>(old_v), std::bit_cast<std::int32_t>(val)));
+                        else if (op == "and") next = old_v & val;
+                        else if (op == "or") next = old_v | val;
+                        else if (op == "xor") next = old_v ^ val;
+                        else if (op == "swap") next = val;
+                        else if (op == "cmpswap") next = (old_v == state.vgpr[l][ins.ds_data0 + 1u]) ? val : old_v;
+                        else if (op == "fmin") next = F32ToBits(std::fmin(BitsToF32(old_v), BitsToF32(val)));
+                        else if (op == "fmax") next = F32ToBits(std::fmax(BitsToF32(old_v), BitsToF32(val)));
+                        std::memcpy(state.uav0_bytes.data() + ea, &next, 4u);
+                        if (ins.mem_glc) state.vgpr[l][ins.mem_vdata] = old_v;
                     }
                 }
                 break;
+            }
+
+            case InstEncoding::Mimg: {
+                if (ins.opcode == 0xE6u || ins.opcode == 0xE7u) {
+                    const bool wide = (ins.opcode == 0xE7u);
+                    const std::uint32_t sr0 = (ins.mem_srsrc < 106u) ? state.sgpr[ins.mem_srsrc] : 0u;
+                    const std::uint32_t sr1 = (ins.mem_srsrc + 1u < 106u) ? state.sgpr[ins.mem_srsrc + 1u] : 0u;
+                    const std::uint64_t bvh_base = ((static_cast<std::uint64_t>(sr1 & 0xFFu) << 32) | sr0) << 8;
+                    const bool do_sort = (sr1 & 0x80000000u) != 0u;
+                    const auto& mem = state.srv0_bytes.empty() ? state.uav0_bytes : state.srv0_bytes;
+                    auto addr_reg = [&](std::uint32_t idx) noexcept -> std::uint32_t {
+                        return (ins.mimg_nsa != 0u && idx < 13u) ? ins.mimg_vaddrs[idx] : (ins.mem_vaddr + idx);
+                    };
+                    for (std::uint32_t l = 0u; l < num_lanes; ++l) {
+                        if (((state.exec >> l) & 1ULL) == 0ULL) continue;
+                        const std::uint32_t plo = state.vgpr[l][addr_reg(0u)];
+                        const std::uint32_t phi = wide ? state.vgpr[l][addr_reg(1u)] : 0u;
+                        const std::uint32_t bi = wide ? 2u : 1u;
+                        const float tmax = BitsToF32(state.vgpr[l][addr_reg(bi)]);
+                        const float orig[3] = {
+                            BitsToF32(state.vgpr[l][addr_reg(bi + 1u)]),
+                            BitsToF32(state.vgpr[l][addr_reg(bi + 2u)]),
+                            BitsToF32(state.vgpr[l][addr_reg(bi + 3u)])
+                        };
+                        const float dir[3] = {
+                            BitsToF32(state.vgpr[l][addr_reg(bi + 4u)]),
+                            BitsToF32(state.vgpr[l][addr_reg(bi + 5u)]),
+                            BitsToF32(state.vgpr[l][addr_reg(bi + 6u)])
+                        };
+                        const float inv[3] = {
+                            BitsToF32(state.vgpr[l][addr_reg(bi + 7u)]),
+                            BitsToF32(state.vgpr[l][addr_reg(bi + 8u)]),
+                            BitsToF32(state.vgpr[l][addr_reg(bi + 9u)])
+                        };
+                        const std::uint64_t p64 = (static_cast<std::uint64_t>(phi) << 32) | plo;
+                        const std::uint64_t byte_off = bvh_base + ((p64 >> 3) << 6);
+                        std::uint32_t out4[4]{};
+                        EvalBvhIntersect(mem, byte_off, plo & 7u, do_sort, tmax, orig, dir, inv, out4);
+                        for (std::uint32_t k = 0u; k < 4u; ++k) state.vgpr[l][ins.mem_vdata + k] = out4[k];
+                    }
+                    break;
+                }
+                if (out_error) *out_error = "Unbehandelte MIMG-Instruktion im Interpreter: " + ins.mnemonic;
+                return false;
             }
 
             case InstEncoding::Mubuf: {
@@ -969,18 +1286,27 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                                 const float d = upk(u0, 0, false) * upk(u1, 1, false) +
                                                 upk(u0, 0, true) * upk(u1, 1, true) + f2;
                                 res_u = F32ToBits(ApplyOmodClamp(d, 0u, ins.clamp));
-                            } else if (ins.mnemonic == "v_pk_add_u16" || ins.mnemonic == "v_pk_sub_u16") {
+                            } else if (ins.mnemonic == "v_pk_add_u16" || ins.mnemonic == "v_pk_sub_u16" ||
+                                       ins.mnemonic == "v_pk_lshlrev_b16" || ins.mnemonic == "v_pk_lshrrev_b16") {
                                 auto u16 = [&](std::uint32_t raw_u, int k, bool hi) -> std::uint16_t {
                                     const std::uint8_t sel = hi ? ins.vop3p_opsel_hi : ins.vop3p_opsel;
                                     return (((sel >> k) & 1u) != 0u) ? static_cast<std::uint16_t>(raw_u >> 16)
                                                                      : static_cast<std::uint16_t>(raw_u & 0xFFFFu);
                                 };
-                                const std::uint16_t lo = (ins.mnemonic == "v_pk_add_u16")
-                                                             ? static_cast<std::uint16_t>(u16(u0, 0, false) + u16(u1, 1, false))
-                                                             : static_cast<std::uint16_t>(u16(u0, 0, false) - u16(u1, 1, false));
-                                const std::uint16_t hi = (ins.mnemonic == "v_pk_add_u16")
-                                                             ? static_cast<std::uint16_t>(u16(u0, 0, true) + u16(u1, 1, true))
-                                                             : static_cast<std::uint16_t>(u16(u0, 0, true) - u16(u1, 1, true));
+                                std::uint16_t lo = 0u, hi = 0u;
+                                if (ins.mnemonic == "v_pk_add_u16") {
+                                    lo = static_cast<std::uint16_t>(u16(u0, 0, false) + u16(u1, 1, false));
+                                    hi = static_cast<std::uint16_t>(u16(u0, 0, true) + u16(u1, 1, true));
+                                } else if (ins.mnemonic == "v_pk_sub_u16") {
+                                    lo = static_cast<std::uint16_t>(u16(u0, 0, false) - u16(u1, 1, false));
+                                    hi = static_cast<std::uint16_t>(u16(u0, 0, true) - u16(u1, 1, true));
+                                } else if (ins.mnemonic == "v_pk_lshlrev_b16") {
+                                    lo = static_cast<std::uint16_t>(u16(u1, 1, false) << (u16(u0, 0, false) & 15u));
+                                    hi = static_cast<std::uint16_t>(u16(u1, 1, true) << (u16(u0, 0, true) & 15u));
+                                } else {
+                                    lo = static_cast<std::uint16_t>(u16(u1, 1, false) >> (u16(u0, 0, false) & 15u));
+                                    hi = static_cast<std::uint16_t>(u16(u1, 1, true) >> (u16(u0, 0, true) & 15u));
+                                }
                                 res_u = static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
                             } else {
                                 float r0 = 0.0f, r1 = 0.0f;
@@ -1065,6 +1391,26 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     else if (m == "v_sqrt_f32") res_u = F32ToBits(ApplyOmodClamp(std::sqrt(f0), ins.omod, ins.clamp));
                     else if (m == "v_sin_f32") res_u = F32ToBits(ApplyOmodClamp(std::sin(kTwoPi * f0), ins.omod, ins.clamp));
                     else if (m == "v_cos_f32") res_u = F32ToBits(ApplyOmodClamp(std::cos(kTwoPi * f0), ins.omod, ins.clamp));
+                    else if (m == "v_cvt_f32_f64") {
+                        res_u = F32ToBits(ApplyOmodClamp(static_cast<float>(ReadLaneF64(state, l, ins.src0)), ins.omod, ins.clamp));
+                    } else if (m == "v_trunc_f16" || m == "v_ceil_f16" || m == "v_floor_f16" || m == "v_rndne_f16" ||
+                               m == "v_fract_f16" || m == "v_sin_f16" || m == "v_cos_f16") {
+                        const bool s0_hi = (ins.encoding == InstEncoding::Vop3 && (ins.vop3_opsel & 1u) != 0u);
+                        float hv = HalfBitsToFloat(static_cast<std::uint16_t>((u0 >> (s0_hi ? 16 : 0)) & 0xFFFFu));
+                        if (ins.src0.abs) hv = std::fabs(hv);
+                        if (ins.src0.neg) hv = -hv;
+                        float rv = hv;
+                        if (m == "v_trunc_f16") rv = std::trunc(hv);
+                        else if (m == "v_ceil_f16") rv = std::ceil(hv);
+                        else if (m == "v_floor_f16") rv = std::floor(hv);
+                        else if (m == "v_rndne_f16") rv = std::nearbyint(hv);
+                        else if (m == "v_fract_f16") rv = hv - std::floor(hv);
+                        else if (m == "v_sin_f16") rv = std::sin(kTwoPi * hv);
+                        else rv = std::cos(kTwoPi * hv);
+                        const std::uint16_t r16 = FloatToHalfBits(ApplyOmodClamp(rv, ins.omod, ins.clamp));
+                        const unsigned shift = (ins.encoding == InstEncoding::Vop3 && (ins.vop3_opsel & 8u) != 0u) ? 16u : 0u;
+                        res_u = (old_vdst & ~(0xFFFFu << shift)) | (static_cast<std::uint32_t>(r16) << shift);
+                    }
                     else if (m == "v_cndmask_b32") {
                         const std::uint64_t msk = (ins.encoding == InstEncoding::Vop3) ? mask_s2 : cur_vcc;
                         res_u = (((msk >> l) & 1ULL) != 0ULL) ? f1_bits : f0_bits;
@@ -1087,6 +1433,7 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                     else if (m == "v_and_b32") res_u = u0 & u1;
                     else if (m == "v_or_b32") res_u = u0 | u1;
                     else if (m == "v_xor_b32") res_u = u0 ^ u1;
+                    else if (m == "v_xnor_b32") res_u = ~(u0 ^ u1);
                     else if (m == "v_add_nc_u32" || m == "v_add_i32") res_u = u0 + u1;
                     else if (m == "v_sub_nc_u32" || m == "v_sub_i32") res_u = u0 - u1;
                     else if (m == "v_subrev_nc_u32") res_u = u1 - u0;
@@ -1224,6 +1571,64 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         const std::uint64_t sum = static_cast<std::uint64_t>(u0) + u1 + cin;
                         res_u = static_cast<std::uint32_t>(sum);
                         if ((sum >> 32) != 0ULL) carry_out_mask |= (1ULL << l);
+                    } else if (m == "v_sub_co_ci_u32" || m == "v_subrev_co_ci_u32") {
+                        writes_carry_out = true;
+                        const std::uint64_t cin = (ins.encoding == InstEncoding::Vop3) ? ((mask_s2 >> l) & 1ULL) : ((cur_vcc >> l) & 1ULL);
+                        const std::uint64_t lhs = (m == "v_sub_co_ci_u32") ? u0 : u1;
+                        const std::uint64_t rhs = ((m == "v_sub_co_ci_u32") ? static_cast<std::uint64_t>(u1) : static_cast<std::uint64_t>(u0)) + cin;
+                        res_u = static_cast<std::uint32_t>(lhs - rhs);
+                        if (lhs < rhs) carry_out_mask |= (1ULL << l);
+                    } else if (m == "v_add_u16" || m == "v_sub_u16") {
+                        const std::uint32_t a16 = (u0 >> ((ins.vop3_opsel & 1u) ? 16 : 0)) & 0xFFFFu;
+                        const std::uint32_t b16 = (u1 >> ((ins.vop3_opsel & 2u) ? 16 : 0)) & 0xFFFFu;
+                        std::uint32_t r16 = 0u;
+                        if (m == "v_add_u16") r16 = ins.clamp ? (std::min)(a16 + b16, 0xFFFFu) : ((a16 + b16) & 0xFFFFu);
+                        else r16 = ins.clamp ? ((a16 > b16) ? (a16 - b16) : 0u) : ((a16 - b16) & 0xFFFFu);
+                        const unsigned shift = (ins.vop3_opsel & 8u) ? 16u : 0u;
+                        res_u = (old_vdst & ~(0xFFFFu << shift)) | (r16 << shift);
+                    } else if (m == "v_min3_f16" || m == "v_max3_f16" || m == "v_med3_f16") {
+                        auto hf = [&](std::uint32_t raw_u, const Rdna2Operand& op, int k) {
+                            float v = HalfBitsToFloat(static_cast<std::uint16_t>((raw_u >> (((ins.vop3_opsel >> k) & 1u) ? 16 : 0)) & 0xFFFFu));
+                            if (op.abs) v = std::fabs(v);
+                            if (op.neg) v = -v;
+                            return v;
+                        };
+                        const float h0 = hf(u0, ins.src0, 0), h1 = hf(u1, ins.src1, 1), h2 = hf(u2, ins.src2, 2);
+                        float rf = 0.0f;
+                        if (m == "v_min3_f16") rf = std::fmin(h0, std::fmin(h1, h2));
+                        else if (m == "v_max3_f16") rf = std::fmax(h0, std::fmax(h1, h2));
+                        else rf = std::fmax(std::fmin(h0, h1), std::fmin(std::fmax(h0, h1), h2));
+                        const std::uint16_t r16 = FloatToHalfBits(ApplyOmodClamp(rf, ins.omod, ins.clamp));
+                        const unsigned shift = (ins.vop3_opsel & 8u) ? 16u : 0u;
+                        res_u = (old_vdst & ~(0xFFFFu << shift)) | (static_cast<std::uint32_t>(r16) << shift);
+                    } else if (m == "v_add_f64" || m == "v_mul_f64") {
+                        const double d0 = ReadLaneF64(state, l, ins.src0);
+                        const double d1 = ReadLaneF64(state, l, ins.src1);
+                        double dv = (m == "v_add_f64") ? (d0 + d1) : (d0 * d1);
+                        if (ins.omod == 1u) dv *= 2.0;
+                        else if (ins.omod == 2u) dv *= 4.0;
+                        else if (ins.omod == 3u) dv *= 0.5;
+                        if (ins.clamp) dv = std::clamp(dv, 0.0, 1.0);
+                        std::uint64_t out64 = 0ULL;
+                        std::memcpy(&out64, &dv, sizeof(out64));
+                        state.vgpr[l][vd] = static_cast<std::uint32_t>(out64);
+                        state.vgpr[l][vd + 1u] = static_cast<std::uint32_t>(out64 >> 32);
+                        continue;
+                    } else if (m == "v_mad_u64_u32") {
+                        writes_carry_out = true;
+                        std::uint64_t c64 = 0ULL;
+                        if (ins.src2.kind == OperandKind::Vgpr && ins.src2.reg_index >= 0 && ins.src2.reg_index + 1 < 256) {
+                            const auto s2_idx = static_cast<std::size_t>(ins.src2.reg_index);
+                            c64 = static_cast<std::uint64_t>(state.vgpr[l][s2_idx]) |
+                                  (static_cast<std::uint64_t>(state.vgpr[l][s2_idx + 1u]) << 32);
+                        } else {
+                            c64 = ReadScalarU64(state, ins.src2);
+                        }
+                        const std::uint64_t res64 = (static_cast<std::uint64_t>(u0) * static_cast<std::uint64_t>(u1)) + c64;
+                        if (res64 < c64) carry_out_mask |= (1ULL << l);
+                        state.vgpr[l][vd] = static_cast<std::uint32_t>(res64);
+                        state.vgpr[l][vd + 1u] = static_cast<std::uint32_t>(res64 >> 32);
+                        continue;
                     } else if (m == "v_lshlrev_b64" || m == "v_lshrrev_b64") {
                         const auto s1_idx = static_cast<std::size_t>(ins.src1.reg_index);
                         const std::uint64_t v64 = (ins.src1.kind == OperandKind::Vgpr)

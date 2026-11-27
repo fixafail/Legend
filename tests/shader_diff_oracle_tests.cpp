@@ -135,12 +135,24 @@ constexpr std::uint32_t EncSmem0(std::uint32_t op, std::uint8_t sdata, std::uint
 constexpr std::uint32_t EncSmem1(std::uint8_t soffset, std::uint32_t imm21) {
     return ((static_cast<std::uint32_t>(soffset) & 0x7Fu) << 25) | (imm21 & 0x1FFFFFu);
 }
-constexpr std::uint32_t EncGlobal0(std::uint32_t op, std::int16_t signed_off = 0) {
+constexpr std::uint32_t EncGlobal0(std::uint32_t op, std::int16_t signed_off = 0, bool glc = false) {
     const std::uint32_t raw_off = static_cast<std::uint32_t>(static_cast<std::int32_t>(signed_off)) & 0x1FFFu;
-    return (0x37u << 26) | ((op & 0x7Fu) << 18) | (2u << 14) | raw_off;
+    return (0x37u << 26) | ((op & 0x7Fu) << 18) | (glc ? (1u << 16) : 0u) | (2u << 14) | raw_off;
 }
-constexpr std::uint32_t EncGlobal1(std::uint8_t vaddr, std::uint8_t vdst) {
-    return (static_cast<std::uint32_t>(vdst) << 24) | (0x7Du << 16) | vaddr;
+constexpr std::uint32_t EncGlobal1(std::uint8_t vaddr, std::uint8_t vdst, std::uint8_t data0 = 0u) {
+    return (static_cast<std::uint32_t>(vdst) << 24) | (0x7Du << 16) |
+           (static_cast<std::uint32_t>(data0) << 8) | vaddr;
+}
+constexpr std::uint32_t EncMimg0(std::uint32_t op, std::uint8_t dmask, std::uint8_t dim = 1u,
+                                 std::uint8_t nsa = 0u, bool r128 = false) {
+    return (0x3Cu << 26) | ((op & 0x7Fu) << 18) | ((op >> 7) & 1u) |
+           (r128 ? (1u << 15) : 0u) | ((static_cast<std::uint32_t>(dmask) & 0xFu) << 8) |
+           ((static_cast<std::uint32_t>(dim) & 7u) << 3) | ((static_cast<std::uint32_t>(nsa) & 3u) << 1);
+}
+constexpr std::uint32_t EncMimg1(std::uint8_t vaddr, std::uint8_t vdata, std::uint8_t srsrc_div4, std::uint8_t ssamp_div4 = 0u) {
+    return (static_cast<std::uint32_t>(ssamp_div4 & 0x1Fu) << 21) |
+           (static_cast<std::uint32_t>(srsrc_div4 & 0x1Fu) << 16) |
+           (static_cast<std::uint32_t>(vdata) << 8) | vaddr;
 }
 
 struct OracleDispatch {
@@ -1246,6 +1258,258 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
                                    GpuDiffHarness::NativeCompute::Default, disp_8x8);
         ok &= h.RunBatchAndCompare("K8_2D_ClassC_LinearWave64AfterPasses_8x8", 8u, false, k8, rand_inputs, 1u, 0.0f,
                                    GpuDiffHarness::NativeCompute::AfterPasses, disp_8x8);
+
+    // =========================================================================
+    // Kernel 8b (PKT-25): RDNA2 BVH Hardware Ray-Intersection (image_bvh_intersect_ray
+    //                     0xE6 & image_bvh64_intersect_ray 0xE7) auf Box16, Box32
+    //                     (inkl. 0xFFFFFFFF/-Inf/NaN-Miss), Sortierung & Woop-Dreieck.
+    // =========================================================================
+    {
+        auto f32u = [](float v) -> std::uint32_t {
+            std::uint32_t u = 0u;
+            std::memcpy(&u, &v, 4u);
+            return u;
+        };
+        auto f16p = [](std::uint16_t lo, std::uint16_t hi) -> std::uint32_t {
+            return static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
+        };
+        constexpr std::uint16_t kH0 = 0x0000u;     // 0.0
+        constexpr std::uint16_t kH1 = 0x3C00u;     // 1.0
+        constexpr std::uint16_t kH2 = 0x4000u;     // 2.0
+        constexpr std::uint16_t kH3 = 0x4200u;     // 3.0
+        constexpr std::uint16_t kH4 = 0x4400u;     // 4.0
+        constexpr std::uint16_t kHm1 = 0xBC00u;    // -1.0
+        constexpr std::uint16_t kHm4 = 0xC400u;    // -4.0
+        constexpr std::uint16_t kHNan = 0x7E00u;   // qNaN FP16
+
+        std::vector<std::vector<std::uint32_t>> bvh_seeds(16u);
+        for (std::uint32_t s = 0u; s < 16u; ++s) {
+            auto& b = bvh_seeds[s];
+            b.assign(64u, 0u);
+            // Node 0 (bytes 0..63, kind=0): Woop Triangle verts: 0=(-1,-1,2), 1=(7,-1,2), 2=(-1,7,2)
+            b[0] = f32u(-1.0f); b[1] = f32u(-1.0f); b[2]  = f32u(2.0f);
+            b[3] = f32u( 7.0f); b[4] = f32u(-1.0f); b[5]  = f32u(2.0f);
+            b[6] = f32u(-1.0f); b[7] = f32u( 7.0f); b[8]  = f32u(2.0f);
+            b[9] = f32u(-1.0f); b[10] = f32u(7.0f); b[11] = f32u(4.0f);
+            b[15] = 0x04040404u; // byte 60: vi=0, vj=1 -> vf=2 -> vmap[0]=0x210
+
+            // Node 1 (bytes 64..127, dword 16..31, kind=4): Box16 4 children
+            b[16] = 0x101u + s;
+            b[17] = 0x102u + s;
+            b[18] = 0x103u + s;
+            b[19] = 0x104u + s;
+            // Box 0: [0..2, 0..2, 3..4] (enter=3.0, HIT)
+            b[20] = f16p(kH0, kH0); b[21] = f16p(kH3, kH2); b[22] = f16p(kH2, kH4);
+            // Box 1: [0..2, 0..2, 1..2] (enter=1.0, closer HIT -> sorted moves before Box 0)
+            b[23] = f16p(kH0, kH0); b[24] = f16p(kH1, kH2); b[25] = f16p(kH2, kH2);
+            // Box 2: [-4..-1, -4..-1, -4..-1] (behind ray -> MISS 0xFFFFFFFF)
+            b[26] = f16p(kHm4, kHm4); b[27] = f16p(kHm4, kHm1); b[28] = f16p(kHm1, kHm1);
+            // Box 3: [qNaN, ...] -> MISS 0xFFFFFFFF
+            b[29] = f16p(kHNan, kH0); b[30] = f16p(kH0, kH2); b[31] = f16p(kH2, kH2);
+
+            // Node 2 (bytes 128..255, dword 32..63, kind=5): Box32 4 children
+            b[32] = 0x201u + s;
+            b[33] = 0xFFFFFFFFu; // invalid child sentinel
+            b[34] = 0x203u + s;
+            b[35] = 0x204u + s;
+            // Box 0 (dw 36..41): [0..4, 0..4, 4..6] (enter=4.0, HIT)
+            b[36] = f32u(0.0f); b[37] = f32u(0.0f); b[38] = f32u(4.0f);
+            b[39] = f32u(4.0f); b[40] = f32u(4.0f); b[41] = f32u(6.0f);
+            // Box 1 (dw 42..47): [0..4, 0..4, 1..2] (skipped via child==0xFFFFFFFF)
+            b[42] = f32u(0.0f); b[43] = f32u(0.0f); b[44] = f32u(1.0f);
+            b[45] = f32u(4.0f); b[46] = f32u(4.0f); b[47] = f32u(2.0f);
+            // Box 2 (dw 48..53): [0..4, 0..4, 2..3] (enter=2.0, HIT)
+            b[48] = f32u(0.0f); b[49] = f32u(0.0f); b[50] = f32u(2.0f);
+            b[51] = f32u(4.0f); b[52] = f32u(4.0f); b[53] = f32u(3.0f);
+            // Box 3 (dw 54..59): [-Inf .. -Inf] degenerate box -> MISS
+            b[54] = 0xFF800000u; b[55] = f32u(0.0f); b[56] = f32u(1.0f);
+            b[57] = 0xFF800000u; b[58] = f32u(2.0f); b[59] = f32u(2.0f);
+        }
+
+        // Lane selects ray/node case via (v0 & 3):
+        //   0: Box16 (ptr=12), ray=(0,0,0) -> sorted [0x102, 0x101, -1, -1] vs unsorted [0x101, 0x102, -1, -1]
+        //   1: Box32 (ptr=21), ray=(0,0,0) -> sorted [0x203, 0x201, -1, -1] vs unsorted [0x201, -1, 0x203, -1]
+        //   2: Tri0  (ptr=0),  ray=(0,0,0) -> HIT
+        //   3: Tri0  (ptr=0),  ray=(-4,-4,4) -> MISS (outside & behind)
+        const std::vector<std::uint32_t> k_bvh = {
+            EncSop1(3u, 4u, 128u),                                                  // s4 = 0
+            EncSop1(3u, 5u, 255u), 0x80000000u,                                     // s5 = sort bit
+            EncSop1(3u, 8u, 128u),                                                  // s8 = 0
+            EncSop1(3u, 9u, 128u),                                                  // s9 = 0 (unsorted)
+
+            EncVop2(27u, 1u, 0u, 131u),                                             // v1 = v0 & 3 (case)
+            // Compute ptr_lo in v2, v4 (for 0xE7 vaddr=v[2..13], 0xE6 vaddr=v[4..14]):
+            // Case 0->12, Case 1->21, Case 2/3->0
+            EncVopc(0xC2u, 1u, 128u),                                               // vcc = (v1 == 0)
+            EncVop1(1u, 2u, 128u),                                                  // v2 = 0
+            EncVop1(1u, 14u, 128u + 12u),                                           // v14 = 12
+            EncVop2(1u, 2u, 14u, 256u + 2u),                                        // v2 = vcc ? 12 : 0
+            EncVopc(0xC2u, 1u, 129u),                                               // vcc = (v1 == 1)
+            EncVop1(1u, 14u, 128u + 21u),                                           // v14 = 21
+            EncVop2(1u, 2u, 14u, 256u + 2u),                                        // v2 = vcc ? 21 : v2
+            EncVop1(1u, 3u, 128u),                                                  // v3 = ptr_hi = 0
+            EncVop1(1u, 4u, 255u), f32u(8.0f),                                      // v4 = tmax = 8.0
+            EncVop1(1u, 5u, 128u),                                                  // v5 = orig.x = 0
+            EncVop1(1u, 6u, 128u),                                                  // v6 = orig.y = 0
+            EncVop1(1u, 7u, 128u),                                                  // v7 = orig.z = 0
+            EncVopc(0xC2u, 1u, 128u + 3u),                                          // vcc = (v1 == 3)
+            EncVop1(1u, 14u, 255u), f32u(-4.0f),                                    // v14 = -4.0f
+            EncVop2(1u, 5u, 14u, 256u + 5u),                                        // v5 = vcc ? -4 : 0
+            EncVop2(1u, 6u, 14u, 256u + 6u),                                        // v6 = vcc ? -4 : 0
+            EncVop1(1u, 14u, 255u), f32u(4.0f),                                     // v14 = 4.0f
+            EncVop2(1u, 7u, 14u, 256u + 7u),                                        // v7 = vcc ? 4 : 0
+            EncVop1(1u, 8u, 255u), f32u(0.5f),                                      // v8 = dir.x = 0.5
+            EncVop1(1u, 9u, 255u), f32u(0.5f),                                      // v9 = dir.y = 0.5
+            EncVop1(1u, 10u, 255u), f32u(1.0f),                                     // v10 = dir.z = 1.0
+            EncVop1(1u, 11u, 255u), f32u(2.0f),                                     // v11 = inv.x = 2.0
+            EncVop1(1u, 12u, 255u), f32u(2.0f),                                     // v12 = inv.y = 2.0
+            EncVop1(1u, 13u, 255u), f32u(1.0f),                                     // v13 = inv.z = 1.0
+
+            // 1. image_bvh64_intersect_ray v[16:19], v[2:13], s[4:7] (sorted!)
+            EncMimg0(0xE7u, 0xFu, 1u, 0u, true), EncMimg1(2u, 16u, 1u, 0u),
+            // Shift 11 vaddrs into v[3:13] so 0xE6 (ptr_lo @ v3, tmax @ v4, ...) reuses v[4..13] cleanly!
+            EncVop1(1u, 3u, 256u + 2u),                                             // v3 = ptr_lo
+            // 2. image_bvh_intersect_ray v[20:23], v[3:13], s[8:11] (unsorted!)
+            EncMimg0(0xE6u, 0xFu, 1u, 0u, true), EncMimg1(3u, 20u, 2u, 0u),
+
+            // Store 8 dwords per lane into uav[v0 << 5]:
+            EncVop2(26u, 14u, 0u, 128u + 5u),                                       // v14 = v0 << 5 (32 bytes)
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(14u, 16u, 0u),               // uav[0..15] = v[16:19]
+            EncMubuf0(30u, true, false, 16u), EncMubuf1(14u, 20u, 0u),              // uav[16..31] = v[20:23]
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_BvhIntersectRay64And32", 64u, false, k_bvh, bvh_seeds, 8u, 0.0f);
+    }
+
+    // =========================================================================
+    // Kernel 8c (PKT-25): Neue ALU/DS/Global-Instruktionen (v_mad_u64_u32,
+    //                     v_sub_co_ci_u32, v_subrev_co_ci_u32, v_add_f64 +
+    //                     v_cvt_f32_f64, ds_bpermute_b32, ds_write_b16/ds_read_u16,
+    //                     global_load_dwordx4, global_atomic_fmin/fmax).
+    // =========================================================================
+    {
+        const std::vector<std::uint32_t> k_ops = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[lane]
+            EncVop2(27u, 2u, 0u, 128u + 63u),                                       // v2 = lane
+            EncVop2(37u, 2u, 2u, 129u),                                             // v2 = lane + 1
+            EncVop2(27u, 2u, 2u, 128u + 63u),                                       // v2 = (lane+1)&63
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(2u, 2u, 0u),                 // v2 = srv[(lane+1)&63]
+
+            // 1. v_sub_co_ci_u32 & v_subrev_co_ci_u32
+            EncVopc(0xC1u, 2u, 256u + 1u),                                          // vcc = (v1 < v2)
+            EncVop2(41u, 3u, 2u, 256u + 1u),                                        // v3 = v1 - v2 - vcc_in (writes vcc)
+            EncVop2(42u, 4u, 2u, 256u + 1u),                                        // v4 = v2 - v1 - vcc_in (writes vcc)
+
+            // 2. v_add_f64 + v_cvt_f32_f64 on exact [1,2) and [2,4) doubles (8-bit mantissa -> 0 ULP)
+            EncVop1(1u, 10u, 128u),                                                 // v10 = 0
+            EncVop2(27u, 11u, 1u, 255u), 0x000000FFu,                               // v11 = v1 & 0xFF
+            EncVop2(26u, 11u, 11u, 128u + 12u),                                     // v11 <<= 12
+            EncVop2(28u, 11u, 11u, 255u), 0x3FF00000u,                              // v[10:11] = f64(1 + k/256)
+            EncVop1(1u, 12u, 128u),                                                 // v12 = 0
+            EncVop2(27u, 13u, 2u, 255u), 0x000000FFu,
+            EncVop2(26u, 13u, 13u, 128u + 12u),
+            EncVop2(28u, 13u, 13u, 255u), 0x40000000u,                              // v[12:13] = f64(2 + m/256)
+            EncVop3A0(356u, 10u), EncVop3A1(256u + 10u, 256u + 12u, 128u),          // v_add_f64 v[10:11], v[10:11], v[12:13]
+            EncVop1(15u, 5u, 256u + 10u),                                           // v5 = v_cvt_f32_f64(v[10:11])
+
+            // 3. v_mad_u64_u32 v[6:7], s[10:11], v1, v2, v[10:11] (v11 carries bits [31:20])
+            EncVop1(1u, 14u, 256u + 1u),                                            // v14 = v1
+            EncVop2(27u, 15u, 2u, 255u), 0x000000FFu,                               // v15 = v2 & 0xFF
+            EncVop3B0(374u, 6u, 10u), EncVop3A1(256u + 1u, 256u + 2u, 256u + 14u),  // v[6:7], s[10:11] = v1*v2 + v[14:15]
+            EncVop1(1u, 8u, 10u),                                                   // v8 = s10 (carry_out lo mask)
+
+            // 4. ds_write_b16 + s_barrier + ds_read_u16 + ds_bpermute_b32
+            EncVop2(26u, 16u, 0u, 129u),                                            // v16 = v0 << 1 (lane*2 byte addr)
+            EncDs0(31u, 0u), EncDs1(16u, 1u, 0u),                                   // ds_write_b16 [v16], v1
+            EncSopp(10u, 0),                                                        // s_barrier
+            EncVop2(38u, 17u, 0u, 128u + 63u),                                      // v17 = 63 - lane
+            EncVop2(26u, 17u, 17u, 129u),                                           // v17 = (63 - lane) << 1
+            EncDs0(60u, 0u), EncDs1(17u, 0u, 9u),                                   // ds_read_u16 v9, [v17]
+            EncVop2(29u, 17u, 0u, 128u + 5u),                                       // v17 = lane ^ 5
+            EncVop2(26u, 17u, 17u, 130u),                                           // v17 = (lane ^ 5) << 2
+            EncDs0(179u, 0u), EncDs1(17u, 9u, 10u),                                 // ds_bpermute_b32 v10, [v17], v9
+
+            // 5. global_load_dwordx4 from srv0[v18] -> v[20:23]
+            EncVop2(27u, 18u, 0u, 128u + 7u),                                       // v18 = lane & 7
+            EncVop2(26u, 18u, 18u, 128u + 4u),                                      // v18 <<= 4 (0..112 byte offset in srv0)
+            EncVop1(1u, 19u, 128u),                                                 // v19 = 0
+            EncGlobal0(14u, 0), EncGlobal1(18u, 20u),                               // global_load_dwordx4 v[20:23], v[18:19], off
+
+            // 6. Store results into uav[lane * 64 + 0..63] + test global_atomic_fmin / global_atomic_fmax
+            EncVop2(26u, 28u, 0u, 128u + 6u),                                       // v28 = lane << 6 (64B stride)
+            EncVop1(1u, 29u, 128u),                                                 // v29 = 0
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 3u, 0u),                // uav[+0..15]  = v[3:6]
+            EncMubuf0(30u, true, false, 16u), EncMubuf1(28u, 7u, 0u),               // uav[+16..31] = v[7:10]
+            EncMubuf0(30u, true, false, 32u), EncMubuf1(28u, 20u, 0u),              // uav[+32..47] = v[20:23]
+
+            EncVop1(1u, 11u, 255u), 0x41800000u,                                    // v11 = 16.0f
+            EncGlobal0(28u, 48), EncGlobal1(28u, 0u, 11u),                          // global_store_dword [+48], 16.0f
+            EncGlobal0(28u, 52), EncGlobal1(28u, 0u, 11u),                          // global_store_dword [+52], 16.0f
+            EncVop2(27u, 12u, 1u, 128u + 31u),                                      // v12 = v1 & 31
+            EncVop2(37u, 12u, 12u, 129u),                                           // v12 = (v1 & 31) + 1
+            EncVop1(5u, 12u, 256u + 12u),                                           // v12 = v_cvt_f32_i32(v12)
+            EncVop2(27u, 13u, 2u, 128u + 31u),
+            EncVop2(37u, 13u, 13u, 129u),
+            EncVop1(5u, 13u, 256u + 13u),                                           // v13 = float((v2 & 31) + 1)
+            EncGlobal0(63u, 48, true), EncGlobal1(28u, 24u, 12u),                   // global_atomic_fmin v24, v[28:29], v12, off +48 glc
+            EncGlobal0(64u, 52, true), EncGlobal1(28u, 25u, 13u),                   // global_atomic_fmax v25, v[28:29], v13, off +52 glc
+            EncGlobal0(29u, 56), EncGlobal1(28u, 0u, 24u),                          // global_store_dwordx2 [+56], v[24:25]
+            EncSopp(1u, 0)
+        };
+        ok &= h.RunBatchAndCompare("PKT25_NewAluDsGlobalOpcodes", 64u, false, k_ops, rand_inputs, 16u, 0.0f);
+    }
+
+    // =========================================================================
+    // Kernel 8d (PKT-25): Syntactically exitless natural loop inside dead branch
+    //                     (must produce valid DXIL with loop guard + exact active output)
+    // =========================================================================
+    {
+        const std::vector<std::uint32_t> k_exitless_w32 = {
+            EncVop2(27u, 2u, 0u, 128u + 63u),                                       // 0:     v2 = v0 & 63
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(2u, 1u, 0u),                 // 1..2:  v1 = srv[v2]
+            EncSop1(3u, 12u, 126u),                                                 // 3:     s12 = exec_lo
+            EncVopc(0x94u, 0u, 128u),                                               // 4:     v_cmpx_gt_i32 0, v0 (false for v0 >= 0)
+            EncSopp(8u, 2),                                                         // 5:     s_cbranch_execz +2 (-> 8)
+            EncVop2(37u, 1u, 1u, 129u),                                             // 6:     v1 = v1 + 1 (exitless natural loop)
+            EncSopp(2u, -2),                                                        // 7:     s_branch -2 (-> 6)
+            EncSop1(3u, 126u, 12u),                                                 // 8:     exec_lo = s12
+            EncVop2(37u, 1u, 1u, 128u + 7u),                                        // 9:     v1 = v1 + 7
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // 10..11: uav[v0] = v1
+            EncSopp(1u, 0)                                                          // 12:    s_endpgm
+        };
+        ok &= h.RunBatchAndCompare("PKT25_ExitlessDeadBranchLoop_W32", 64u, true, k_exitless_w32, rand_inputs, 1u, 0.0f);
+
+        const std::vector<std::uint32_t> k_exitless_w64 = {
+            EncVop2(27u, 2u, 0u, 128u + 63u),                                       // 0:     v2 = v0 & 63
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(2u, 1u, 0u),                 // 1..2:  v1 = srv[v2]
+            EncSop1(4u, 12u, 126u),                                                 // 3:     s[12:13] = exec
+            EncVopc(0x94u, 0u, 128u),                                               // 4:     v_cmpx_gt_i32 0, v0
+            EncSopp(8u, 2),                                                         // 5:     s_cbranch_execz +2 (-> 8)
+            EncVop2(37u, 1u, 1u, 129u),                                             // 6:     v1 = v1 + 1 (exitless natural loop)
+            EncSopp(2u, -2),                                                        // 7:     s_branch -2 (-> 6)
+            EncSop1(4u, 126u, 12u),                                                 // 8:     exec = s[12:13]
+            EncVop2(37u, 1u, 1u, 128u + 7u),                                        // 9:     v1 = v1 + 7
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // 10..11: uav[v0] = v1
+            EncSopp(1u, 0)                                                          // 12:    s_endpgm
+        };
+        ok &= h.RunBatchAndCompare("PKT25_ExitlessDeadBranchLoop_W64", 64u, false, k_exitless_w64, rand_inputs, 1u, 0.0f);
+
+        const std::vector<std::uint32_t> k_exitless_w64_barrier = {
+            EncVop2(27u, 2u, 0u, 128u + 63u),                                       // 0:     v2 = v0 & 63
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(2u, 1u, 0u),                 // 1..2:  v1 = srv[v2]
+            EncSop1(4u, 12u, 126u),                                                 // 3:     s[12:13] = exec
+            EncVopc(0x94u, 0u, 128u),                                               // 4:     v_cmpx_gt_i32 0, v0
+            EncSopp(8u, 2),                                                         // 5:     s_cbranch_execz +2 (-> 8)
+            EncVop2(37u, 1u, 1u, 129u),                                             // 6:     v1 = v1 + 1 (exitless natural loop)
+            EncSopp(2u, -2),                                                        // 7:     s_branch -2 (-> 6)
+            EncSop1(4u, 126u, 12u),                                                 // 8:     exec = s[12:13]
+            EncSopp(10u, 0),                                                        // 9:     s_barrier (triggers multi_vw64_sync)
+            EncVop2(37u, 1u, 1u, 128u + 7u),                                        // 10:    v1 = v1 + 7
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // 11..12: uav[v0] = v1
+            EncSopp(1u, 0)                                                          // 13:    s_endpgm
+        };
+        ok &= h.RunBatchAndCompare("PKT25_ExitlessDeadBranchLoop_W64Sync", 128u, false, k_exitless_w64_barrier, rand_inputs, 1u, 0.0f);
+    }
 
         // Gegenprobe auf echtem D3D12-Geraet (RTX 4080 & WARP):
         // Wird [numthreads(64, 1, 1)] wieder auf das ungeflattete [numthreads(8, 8, 1)] mit rohem dtid

@@ -77,7 +77,7 @@ struct Rdna2Instruction {
     InstEncoding encoding = InstEncoding::Unknown;
     InstSubEncoding sub_encoding = InstSubEncoding::None;
     std::uint32_t opcode = 0;
-    std::uint32_t raw_words[3] = {};
+    std::uint32_t raw_words[5] = {};
     std::string mnemonic; // Kanonischer Basis-Mnemonic ohne _e32/_e64/_sdwa/_dpp-Suffix
 
     Rdna2Operand dst{};
@@ -145,7 +145,7 @@ struct Rdna2Instruction {
     bool mimg_r128 = false;
     bool mimg_a16 = false;
     bool mimg_d16 = false;
-    std::uint8_t mimg_vaddrs[5] = {};
+    std::uint8_t mimg_vaddrs[13] = {};
 
     std::uint8_t ds_data0 = 0;
     std::uint8_t ds_data1 = 0;

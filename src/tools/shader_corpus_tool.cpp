@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
     std::filesystem::path prepare_pixel_path;
     std::string dump_hlsl_target;
     bool enable_recompile = true;
+    bool emit_only = false;
     bool recompile_explicit = false;
     bool strict_mode = false;
 
@@ -87,6 +88,10 @@ int main(int argc, char** argv) {
         } else if (arg == "--dump-hlsl" && i + 1 < argc) {
             dump_hlsl_target = argv[++i];
         } else if (arg == "--no-recompile") {
+            enable_recompile = false;
+            recompile_explicit = true;
+        } else if (arg == "--emit-only") {
+            emit_only = true;
             enable_recompile = false;
             recompile_explicit = true;
         } else if (arg == "--recompile") {
@@ -171,11 +176,11 @@ int main(int argc, char** argv) {
 
     xsx::shader::ShaderCorpusReport report{};
     for (const auto& dir : corpus_dirs) {
-        const std::size_t n = xsx::shader::ScanCorpusDirectory(dir, rec_ptr, report);
+        const std::size_t n = xsx::shader::ScanCorpusDirectory(dir, rec_ptr, report, emit_only);
         std::printf("[INFO] Scanned corpus dir '%s' -> %zu blobs\n", dir.string().c_str(), n);
     }
     for (const auto& pe : pe_files) {
-        const std::size_t n = xsx::shader::ScanEmbeddedDxbcInBinary(pe, rec_ptr, report);
+        const std::size_t n = xsx::shader::ScanEmbeddedDxbcInBinary(pe, rec_ptr, report, emit_only);
         std::printf("[INFO] Scanned PE binary '%s' -> %zu unique embedded DXBC blobs\n", pe.string().c_str(), n);
     }
 

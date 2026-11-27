@@ -63,6 +63,7 @@ struct ShaderCorpusReport {
     std::uint32_t hlsl_switch_stmt_shaders = 0;
     std::uint32_t hlsl_wavesize64_shaders = 0;
     std::map<std::string, std::uint64_t> mnemonic_histogram;
+    std::map<std::string, std::uint64_t> dropped_mnemonic_histogram;
     std::map<std::uint32_t, std::uint64_t> unknown_word_samples;
     std::vector<std::string> failure_samples;
 };
@@ -72,15 +73,18 @@ void AnalyzeSingleBlob(const void* data,
                        ShaderStage stage_hint,
                        const std::string& label,
                        ShaderRecompiler* opt_recompiler,
-                       ShaderCorpusReport& inout_report) noexcept;
+                       ShaderCorpusReport& inout_report,
+                       bool emit_only = false) noexcept;
 
 std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
                                 ShaderRecompiler* opt_recompiler,
-                                ShaderCorpusReport& inout_report) noexcept;
+                                ShaderCorpusReport& inout_report,
+                                bool emit_only = false) noexcept;
 
 std::size_t ScanEmbeddedDxbcInBinary(const std::filesystem::path& pe_path,
                                      ShaderRecompiler* opt_recompiler,
-                                     ShaderCorpusReport& inout_report) noexcept;
+                                     ShaderCorpusReport& inout_report,
+                                     bool emit_only = false) noexcept;
 
 std::string FormatCorpusReport(const ShaderCorpusReport& report) noexcept;
 

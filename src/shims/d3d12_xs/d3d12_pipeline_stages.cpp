@@ -142,15 +142,25 @@ static const shader::SignatureElement* FindSemantic(const std::vector<shader::Si
     return found == elements.end() ? nullptr : &*found;
 }
 
+static bool MeshOutputsExceed32KiB(const shader::ParsedShaderContainer& ms) noexcept {
+    if (ms.stage != shader::ShaderStage::Mesh || !ms.mesh_max_vertices) return false;
+    std::uint64_t scalars = 0u;
+    for (const auto& el : ms.outputs) {
+        scalars += static_cast<std::uint64_t>(std::popcount(static_cast<unsigned>(el.mask & 0xFu)));
+    }
+    const std::uint64_t aligned_verts = (static_cast<std::uint64_t>(ms.mesh_max_vertices) + 31ULL) & ~31ULL;
+    return (scalars * aligned_verts * 4ULL) > 32768ULL;
+}
+
 static bool ReadLocationsMatch(const std::vector<shader::SignatureElement>& inputs,
                                const std::vector<shader::SignatureElement>& outputs) noexcept {
     for (const auto& input : inputs) {
-        if (!input.rw_mask) continue;
         const auto* output = FindSemantic(outputs, input);
         if (!output) {
             if (UserSemantic(input)) return false;
             continue;  // System values such as SV_IsFrontFace are supplied by the rasterizer.
         }
+        if (!input.rw_mask) continue;
         if (input.register_index != output->register_index || input.component_type != output->component_type ||
             (input.rw_mask & ~output->mask) || std::countr_zero(input.mask) != std::countr_zero(output->mask))
             return false;
@@ -161,7 +171,7 @@ static bool ReadLocationsMatch(const std::vector<shader::SignatureElement>& inpu
 static void FindUnusedPixelInputs(PipelineStage& stage, std::span<const std::uint8_t> pixel) {
     shader::ParsedShaderContainer guest, native;
     if (!shader::ParseShaderContainer(stage.source.data(), stage.source.size(), shader::ShaderStage::Pixel, guest) ||
-        guest.kind != shader::ContainerKind::ScarlettXdatFssm || !guest.root_abi.has_ps_attribute_table ||
+        guest.kind != shader::ContainerKind::ScarlettXdatFssm ||
         !shader::ParseShaderContainer(pixel.data(), pixel.size(), shader::ShaderStage::Pixel, native) ||
         native.kind != shader::ContainerKind::NativeDesktopDxil) return;
     const auto& attributes = guest.root_abi.ps_attr_to_isg_reg;
@@ -170,7 +180,7 @@ static void FindUnusedPixelInputs(PipelineStage& stage, std::span<const std::uin
     auto links = std::make_unique<PipelineStage::PixelLinks>();
     for (std::uint32_t i = 0; i < guest.inputs.size(); ++i) {
         const auto& el = guest.inputs[i];
-        if (!UserSemantic(el) || el.rw_mask || std::find(attributes.begin(), attributes.end(), el.register_index) != attributes.end())
+        if (!UserSemantic(el) || std::find(attributes.begin(), attributes.end(), el.register_index) != attributes.end())
             continue;
         bool declared = false, read = false;
         for (const auto& input : native.inputs) {
@@ -209,7 +219,7 @@ PipelineStage::Result PipelineStages::LinkPixelInputs(shader::ShaderRecompiler& 
     for (const auto& [index, el] : links.unused) {
         const auto* output = FindSemantic(upstream.outputs, el);
         if (!output) omitted.push_back(index);
-        else if (el.NativeMask() != 0xFu && output->mask == 0xFu && !(output->rw_mask & 0xFu))
+        else if (el.NativeMask() != 0xFu && output->mask == 0xFu)
             width_candidates.emplace_back(index, output);
     }
     PipelineStage::Result result;
@@ -247,6 +257,76 @@ PipelineStage::Result PipelineStages::LinkPixelInputs(shader::ShaderRecompiler& 
     }
     links.by_producer.emplace(digest, result);
     return result;
+}
+
+std::pair<PipelineStage::Result, PipelineStage::Result> PipelineStages::LinkMeshAndPixelStages(
+    shader::ShaderRecompiler& compiler, PipelineStage* mesh_stage, std::span<const std::uint8_t> mesh_dxil,
+    PipelineStage* pixel_stage, std::span<const std::uint8_t> pixel_dxil) {
+    if (!mesh_stage || !pixel_stage || mesh_dxil.size() < 32 || pixel_dxil.size() < 32 ||
+        std::memcmp(mesh_dxil.data(), "DXBC", 4) != 0 || std::memcmp(pixel_dxil.data(), "DXBC", 4) != 0) {
+        return {};
+    }
+    shader::ParsedShaderContainer ms_native, ps_native;
+    if (!shader::ParseShaderContainer(mesh_dxil.data(), mesh_dxil.size(), shader::ShaderStage::Mesh, ms_native) ||
+        ms_native.kind != shader::ContainerKind::NativeDesktopDxil ||
+        !shader::ParseShaderContainer(pixel_dxil.data(), pixel_dxil.size(), shader::ShaderStage::Pixel, ps_native) ||
+        ps_native.kind != shader::ContainerKind::NativeDesktopDxil) {
+        return {};
+    }
+    if (!MeshOutputsExceed32KiB(ms_native)) {
+        return {{}, LinkPixelInputs(compiler, *pixel_stage, pixel_dxil, mesh_dxil, shader::ShaderStage::Mesh)};
+    }
+    std::array<std::uint8_t, 16> ps_digest{};
+    std::memcpy(ps_digest.data(), pixel_dxil.data() + 4, ps_digest.size());
+    if (ps_digest == std::array<std::uint8_t, 16>{}) return {};
+
+    PipelineStage::Result linked_ms;
+    {
+        std::lock_guard ms_guard(mesh_stage->compile_mutex);
+        if (!mesh_stage->mesh_links) {
+            mesh_stage->mesh_links = std::make_unique<PipelineStage::MeshPixelLinks>();
+        }
+        if (const auto found = mesh_stage->mesh_links->by_pixel.find(ps_digest);
+            found != mesh_stage->mesh_links->by_pixel.end()) {
+            return found->second;
+        }
+        shader::ParsedShaderContainer ms_guest;
+        if (shader::ParseShaderContainer(mesh_stage->source.data(), mesh_stage->source.size(),
+                                         shader::ShaderStage::Mesh, ms_guest) &&
+            ms_guest.kind == shader::ContainerKind::ScarlettXdatFssm) {
+            std::vector<std::uint32_t> omitted_outputs;
+            for (std::uint32_t i = 0u; i < ms_guest.outputs.size(); ++i) {
+                const auto& el = ms_guest.outputs[i];
+                if (!UserSemantic(el)) continue;
+                const auto* pin = FindSemantic(ps_native.inputs, el);
+                if (!pin || !pin->rw_mask) {
+                    omitted_outputs.push_back(i);
+                }
+            }
+            if (!omitted_outputs.empty()) {
+                auto recompiled = compiler.Recompile(mesh_stage->source.data(), mesh_stage->source.size(),
+                                                     mesh_stage->kind, mesh_stage->layout.get(), {}, {}, omitted_outputs);
+                shader::ParsedShaderContainer linked_native;
+                if (recompiled.success && !recompiled.dxil_bytecode.empty() &&
+                    shader::ParseShaderContainer(recompiled.dxil_bytecode.data(), recompiled.dxil_bytecode.size(),
+                                                 shader::ShaderStage::Mesh, linked_native) &&
+                    !MeshOutputsExceed32KiB(linked_native)) {
+                    std::string{}.swap(recompiled.hlsl_source);
+                    linked_ms = std::make_shared<const shader::RecompileResult>(std::move(recompiled));
+                }
+            }
+        }
+    }
+    const auto eff_ms = linked_ms ? std::span<const std::uint8_t>(linked_ms->dxil_bytecode) : mesh_dxil;
+    auto linked_ps = LinkPixelInputs(compiler, *pixel_stage, pixel_dxil, eff_ms, shader::ShaderStage::Mesh);
+    std::pair<PipelineStage::Result, PipelineStage::Result> pair_res{linked_ms, linked_ps};
+    {
+        std::lock_guard ms_guard(mesh_stage->compile_mutex);
+        if (mesh_stage->mesh_links) {
+            mesh_stage->mesh_links->by_pixel.emplace(ps_digest, pair_res);
+        }
+    }
+    return pair_res;
 }
 
 } // namespace xsx::d3d

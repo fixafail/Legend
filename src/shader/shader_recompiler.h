@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -29,6 +30,7 @@ struct RecompileResult {
     ShaderStage stage = ShaderStage::Unknown;
     std::uint32_t decoded_inst_count = 0;
     std::uint32_t dropped_inst_count = 0;
+    std::map<std::string, std::uint64_t> dropped_mnemonics;
     std::uint32_t ps_flat_input_reg_mask = 0;
     std::vector<std::uint8_t> dxil_bytecode;
     std::vector<std::uint8_t> embedded_rts0;
@@ -80,7 +82,8 @@ public:
                               ShaderStage expected_stage,
                               const PipelineRootLayout* layout = nullptr,
                               std::span<const std::uint32_t> omitted_pixel_inputs = {},
-                              std::span<const std::uint32_t> full_width_pixel_inputs = {}) noexcept;
+                              std::span<const std::uint32_t> full_width_pixel_inputs = {},
+                              std::span<const std::uint32_t> omitted_outputs = {}) noexcept;
 
     // Nicht-blockierender Lookup (RAM-Metadaten-Cache + .dxilc-Disk-Cache). Startet NIEMALS DXC.
     bool TryLookupWarm(const void* bytecode,

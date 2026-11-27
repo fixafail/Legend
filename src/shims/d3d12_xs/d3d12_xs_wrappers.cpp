@@ -843,6 +843,7 @@ struct XboxPipelineState {
     ID3D12PipelineState* native = nullptr;
     ID3D12PipelineState* native_rectlist = nullptr;
     std::vector<DeferredShaderStage> deferred_stages;
+    std::shared_ptr<PipelineStage> mesh_source;
     std::shared_ptr<PipelineStage> pixel_source;
     std::shared_ptr<PipelineStage> compute_source;
     std::shared_ptr<const shader::NativeShaderBinary> optimized_compute, optimized_pixel;
@@ -1978,6 +1979,22 @@ struct XboxDevice {
         typed_color_casts = device && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))) &&
                             options.CastingFullyTypedFormatSupported;
         uma_tex_cache = std::make_shared<UmaTextureCache>(typed_color_casts);
+        if (device) {
+            D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 65536ULL, 1u, 1u, 1u,
+                                   DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            if (SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&zero_meta_buffer))) && zero_meta_buffer) {
+                void* mp = nullptr;
+                if (SUCCEEDED(zero_meta_buffer->Map(0u, nullptr, &mp)) && mp) {
+                    std::memset(mp, 0, 65536u);
+                    zero_meta_buffer->Unmap(0u, nullptr);
+                }
+            }
+        }
+    }
+    D3D12_GPU_VIRTUAL_ADDRESS ZeroMetaGpuVa() const noexcept {
+        return zero_meta_buffer ? zero_meta_buffer->GetGPUVirtualAddress() : 0ULL;
     }
     const void* const* vtable = kDeviceVtable;
     std::atomic<ULONG> ref_count{1};
@@ -2030,6 +2047,7 @@ struct XboxDevice {
     ID3D12RootSignature* fallback_root_sig = nullptr;
     ID3D12RootSignature* fallback_mesh_root_sig = nullptr;
     ID3D12DescriptorHeap* fallback_sampler_heap = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> zero_meta_buffer;
     std::mutex direct_queues_mutex;
     std::vector<XboxCommandQueue*> direct_queues;
     std::mutex all_queues_mutex;
@@ -2103,6 +2121,7 @@ struct XboxDevice {
             fallback_root_sig->Release();
             fallback_root_sig = nullptr;
         }
+        zero_meta_buffer.Reset();
         if (native) {
             UnwatchDeviceRemoval(native);
             native->Release();
@@ -5728,13 +5747,30 @@ struct XboxCommandList {
         return partial;
     }
     static void BindRawOffsets(XboxCommandList* s, const XboxRootSignature* rs, bool compute) {
-        if (!rs || rs->raw_offsets_root_param == UINT_MAX || !s->bound_cbv_xh ||
-            (compute ? s->compute_rs_is_fallback : s->graphics_rs_is_fallback)) return;
-        const auto va = s->bound_cbv_xh->raw_offsets.Address();
-        if (!va) return;
-        if (compute) s->native->SetComputeRootShaderResourceView(rs->raw_offsets_root_param, va);
-        else s->native->SetGraphicsRootShaderResourceView(rs->raw_offsets_root_param, va);
-        if (s->native_root_capture) s->native_root_capture->Srv(compute, rs->raw_offsets_root_param, va);
+        if (!s || !s->native || !rs || (compute ? s->compute_rs_is_fallback : s->graphics_rs_is_fallback)) return;
+        if (rs->raw_offsets_root_param != UINT_MAX && s->bound_cbv_xh) {
+            const auto va = s->bound_cbv_xh->raw_offsets.Address();
+            if (va) {
+                if (compute) s->native->SetComputeRootShaderResourceView(rs->raw_offsets_root_param, va);
+                else s->native->SetGraphicsRootShaderResourceView(rs->raw_offsets_root_param, va);
+                if (s->native_root_capture) s->native_root_capture->Srv(compute, rs->raw_offsets_root_param, va);
+            }
+        }
+        if (s->owner) {
+            const auto zero_va = s->owner->ZeroMetaGpuVa();
+            if (zero_va) {
+                if (compute && rs->dispatch_meta_root_param != UINT_MAX) {
+                    s->native->SetComputeRootConstantBufferView(rs->dispatch_meta_root_param, zero_va);
+                }
+                if (rs->va_dir_root_param != UINT_MAX) {
+                    if (compute) s->native->SetComputeRootShaderResourceView(rs->va_dir_root_param, zero_va);
+                    else s->native->SetGraphicsRootShaderResourceView(rs->va_dir_root_param, zero_va);
+                }
+                if (compute && rs->user_spill_root_param != UINT_MAX) {
+                    s->native->SetComputeRootShaderResourceView(rs->user_spill_root_param, zero_va);
+                }
+            }
+        }
     }
     static void WINAPI SetComputeRootSignature(XboxCommandList* s, ID3D12RootSignature* rs) {
         if (TraceOp(s, "SetComputeRootSignature")) return;
@@ -10031,7 +10067,7 @@ ID3D12RootSignature* EnsureDefaultRootSignature(XboxDevice* d,
     tex_range1.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
     tex_range1.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-    D3D12_ROOT_PARAMETER1 params1[5]{};
+    D3D12_ROOT_PARAMETER1 params1[7]{};
     params1[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     params1[0].Descriptor.ShaderRegister = 0;
     params1[0].Descriptor.RegisterSpace = 0;
@@ -10058,6 +10094,14 @@ ID3D12RootSignature* EnsureDefaultRootSignature(XboxDevice* d,
     params1[4].Constants.Num32BitValues = 16u;
     params1[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
+    params1[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params1[5].Descriptor = {998u, kSyntheticRootTablesSpace, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    params1[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params1[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params1[6].Descriptor = {998u, kSyntheticRootTablesSpace, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    params1[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
     D3D12_STATIC_SAMPLER_DESC samp{};
     samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -10075,7 +10119,7 @@ ID3D12RootSignature* EnsureDefaultRootSignature(XboxDevice* d,
     const UINT base_flags = allow_ia ? static_cast<UINT>(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) : 0u;
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrs{};
     vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    vrs.Desc_1_1.NumParameters = 5u;
+    vrs.Desc_1_1.NumParameters = 7u;
     vrs.Desc_1_1.pParameters = params1;
     vrs.Desc_1_1.NumStaticSamplers = 1u;
     vrs.Desc_1_1.pStaticSamplers = &samp;
@@ -10155,7 +10199,8 @@ bool PreparePipelineStage(XboxDevice* device, const D3D12_SHADER_BYTECODE& input
                           std::vector<DeferredShaderStage>& deferred, ShaderStageStorage& storage, std::uint64_t& guest_hash,
                           PipelineStage::Result& result, D3D12_SHADER_BYTECODE& output,
                           std::shared_ptr<PipelineStage>* pixel_source = nullptr,
-                          std::shared_ptr<PipelineStage>* compute_source = nullptr) {
+                          std::shared_ptr<PipelineStage>* compute_source = nullptr,
+                          std::shared_ptr<PipelineStage>* mesh_source = nullptr) {
     output = {};
     if (!input.pShaderBytecode || !input.BytecodeLength) return true;
     device->corpus_harvester.RecordBlob(input.pShaderBytecode, input.BytecodeLength, kind, origin);
@@ -10166,6 +10211,7 @@ bool PreparePipelineStage(XboxDevice* device, const D3D12_SHADER_BYTECODE& input
     result = PipelineStages::Prepare(device->recompiler, *stage, allow_defer);
     if (!result) return false;
     if (pixel_source && kind == xsx::shader::ShaderStage::Pixel) *pixel_source = stage;
+    if (mesh_source && kind == xsx::shader::ShaderStage::Mesh) *mesh_source = stage;
     if (compute_source && device->optimize_large_compute && kind == xsx::shader::ShaderStage::Compute &&
         (result->dxil_bytecode.empty() || result->dxil_bytecode.size() >= shader::kLargeComputeDxilSize)) *compute_source = stage;
     output = KeepStageBytecode(storage, result);
@@ -10176,8 +10222,10 @@ bool PreparePipelineStage(XboxDevice* device, const D3D12_SHADER_BYTECODE& input
 void LinkGraphicsStages(XboxDevice* device, XboxPipelineState& pso) {
     if (!pso.pixel_source || !pso.deferred_stages.empty()) return;
     auto source = std::move(pso.pixel_source);
+    auto mesh_source = std::move(pso.mesh_source);
     using Stage = xsx::shader::ShaderStage;
     D3D12_SHADER_BYTECODE* pixel = nullptr;
+    D3D12_SHADER_BYTECODE* mesh = nullptr;
     D3D12_SHADER_BYTECODE producer{};
     Stage producer_kind = Stage::Unknown;
     int highest = 0;
@@ -10205,26 +10253,41 @@ void LinkGraphicsStages(XboxDevice* device, XboxPipelineState& pso) {
             else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) consider(*bc, Stage::Vertex, 1);
             else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS) consider(*bc, Stage::Domain, 2);
             else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS) consider(*bc, Stage::Geometry, 3);
-            else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) consider(*bc, Stage::Mesh, 4);
+            else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) { mesh = bc; consider(*bc, Stage::Mesh, 4); }
             off += (layout.payload_offset + layout.payload_size + 7) & ~size_t(7);
         }
     }
     if (!pixel || !pixel->pShaderBytecode || !producer.pShaderBytecode) return;
-    const auto linked = PipelineStages::LinkPixelInputs(device->recompiler, *source,
-        {static_cast<const std::uint8_t*>(pixel->pShaderBytecode), pixel->BytecodeLength},
-        {static_cast<const std::uint8_t*>(producer.pShaderBytecode), producer.BytecodeLength}, producer_kind);
+    const auto apply_stage = [&](D3D12_SHADER_BYTECODE* target, auto& owned_it, const PipelineStage::Result& res) {
+        if (!res || res->dxil_bytecode.empty()) return;
+        const auto& bytes = res->dxil_bytecode;
+        if (owned_it == pso.cached_stage_dxil.end()) {
+            *target = KeepStageBytecode(pso.cached_stage_dxil, res);
+            owned_it = std::prev(pso.cached_stage_dxil.end());
+        } else {
+            *owned_it = {res, &bytes};
+            *target = {bytes.data(), bytes.size()};
+        }
+    };
+    PipelineStage::Result linked;
+    if (producer_kind == Stage::Mesh && mesh && mesh->pShaderBytecode && mesh_source) {
+        auto [linked_ms, linked_ps] = PipelineStages::LinkMeshAndPixelStages(
+            device->recompiler, mesh_source.get(),
+            {static_cast<const std::uint8_t*>(mesh->pShaderBytecode), mesh->BytecodeLength},
+            source.get(),
+            {static_cast<const std::uint8_t*>(pixel->pShaderBytecode), pixel->BytecodeLength});
+        auto owned_ms = std::find_if(pso.cached_stage_dxil.begin(), pso.cached_stage_dxil.end(),
+            [&](const auto& code) { return code && code->data() == mesh->pShaderBytecode; });
+        apply_stage(mesh, owned_ms, linked_ms);
+        linked = std::move(linked_ps);
+    } else {
+        linked = PipelineStages::LinkPixelInputs(device->recompiler, *source,
+            {static_cast<const std::uint8_t*>(pixel->pShaderBytecode), pixel->BytecodeLength},
+            {static_cast<const std::uint8_t*>(producer.pShaderBytecode), producer.BytecodeLength}, producer_kind);
+    }
     auto owned = std::find_if(pso.cached_stage_dxil.begin(), pso.cached_stage_dxil.end(),
         [&](const auto& code) { return code && code->data() == pixel->pShaderBytecode; });
-    if (linked) {
-        const auto& bytes = linked->dxil_bytecode;
-        if (owned == pso.cached_stage_dxil.end()) {
-            *pixel = KeepStageBytecode(pso.cached_stage_dxil, linked);
-            owned = std::prev(pso.cached_stage_dxil.end());
-        } else {
-            *owned = {linked, &bytes};
-            *pixel = {bytes.data(), bytes.size()};
-        }
-    }
+    apply_stage(pixel, owned, linked);
     if (!device->use_prepared_pixels || owned == pso.cached_stage_dxil.end()) return;
     // Linkage can produce different signed PS bytecode for different upstream
     // stages. Cache both hits and misses by the owning linked result.
@@ -13470,6 +13533,7 @@ HRESULT WINAPI DevX_CreateDerivedPipelineStateX(XboxDevice* d,
             out_pso->guest_stages_hash = base_xpso->guest_stages_hash;
             out_pso->cached_stream = base_xpso->cached_stream;
             out_pso->cached_stage_dxil = base_xpso->cached_stage_dxil;
+            out_pso->mesh_source = base_xpso->mesh_source;
             out_pso->pixel_source = base_xpso->pixel_source;
             out_pso->compute_source = base_xpso->compute_source;
             out_pso->optimized_compute = base_xpso->optimized_compute;
@@ -13634,6 +13698,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
     ID3D12PipelineState* nat = nullptr;
     std::vector<std::uint8_t> final_stream;
     ShaderStageStorage final_stage_dxil;
+    std::shared_ptr<PipelineStage> final_mesh_source;
     std::shared_ptr<PipelineStage> final_pixel_source;
     std::shared_ptr<PipelineStage> final_compute_source;
     std::uint64_t guest_stages_hash = 14695981039346656037ULL;
@@ -13814,7 +13879,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
                     D3D12_SHADER_BYTECODE native_bc{};
                     if (!PreparePipelineStage(d, *bc, stage, stream_use_async, bc_off_in_stream, stream_root,
                             "CreatePipelineStateStream", final_deferred_stages, final_stage_dxil, guest_stages_hash,
-                            stage_result, native_bc, &final_pixel_source, &final_compute_source)) {
+                            stage_result, native_bc, &final_pixel_source, &final_compute_source, &final_mesh_source)) {
                         stream_valid = false;
                         stream_pso_failed = true;
                     } else {
@@ -13954,6 +14019,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
     xpso->guest_stages_hash = guest_stages_hash;
     xpso->cached_stream = std::move(final_stream);
     xpso->cached_stage_dxil = std::move(final_stage_dxil);
+    xpso->mesh_source = std::move(final_mesh_source);
     xpso->pixel_source = std::move(final_pixel_source);
     xpso->compute_source = std::move(final_compute_source);
     xpso->deferred_stages = std::move(final_deferred_stages);

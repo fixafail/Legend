@@ -1,6 +1,8 @@
 #include "shader/shader_corpus.h"
+#include "shader/hlsl_emitter.h"
 #include "shader/rdna2_decoder.h"
 #include "shader/shader_cache.h"
+#include "shader/ssa_ir.h"
 
 #include <windows.h>
 
@@ -208,7 +210,8 @@ void AnalyzeSingleBlob(const void* data,
                        ShaderStage stage_hint,
                        const std::string& label,
                        ShaderRecompiler* opt_recompiler,
-                       ShaderCorpusReport& inout_report) noexcept {
+                       ShaderCorpusReport& inout_report,
+                       bool emit_only) noexcept {
     ++inout_report.total_blobs;
     ParsedShaderContainer parsed{};
     if (!ParseShaderContainer(data, size, stage_hint, parsed)) {
@@ -226,10 +229,11 @@ void AnalyzeSingleBlob(const void* data,
     const ShaderStage eff_stage = (parsed.stage != ShaderStage::Unknown) ? parsed.stage : stage_hint;
     ++inout_report.stage_counts[StageBucketIndex(eff_stage)];
 
+    std::vector<Rdna2Instruction> decoded_insts;
     if (!parsed.rdna2_words.empty()) {
-        const auto insts = DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32);
-        inout_report.total_rdna2_insts += insts.size();
-        for (const auto& ins : insts) {
+        decoded_insts = DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32);
+        inout_report.total_rdna2_insts += decoded_insts.size();
+        for (const auto& ins : decoded_insts) {
             const auto enc_idx = static_cast<std::size_t>(ins.encoding);
             if (enc_idx < std::size(inout_report.encoding_counts)) {
                 ++inout_report.encoding_counts[enc_idx];
@@ -262,6 +266,9 @@ void AnalyzeSingleBlob(const void* data,
         if (rr.dropped_inst_count > 0u) {
             inout_report.dropped_instructions_total += rr.dropped_inst_count;
             ++inout_report.shaders_with_dropped_insts;
+            for (const auto& kv : rr.dropped_mnemonics) {
+                inout_report.dropped_mnemonic_histogram[kv.first] += kv.second;
+            }
         }
         if (rr.success && !rr.dxil_bytecode.empty()) {
             ++inout_report.recompile_succeeded;
@@ -269,6 +276,35 @@ void AnalyzeSingleBlob(const void* data,
             ++inout_report.recompile_failed;
             if (inout_report.failure_samples.size() < 16u) {
                 inout_report.failure_samples.push_back(label + " [" + ShaderStageName(target_stage) + "]: " + rr.diagnostic);
+            }
+        }
+    } else if (emit_only) {
+        ++inout_report.recompile_attempted;
+        const ShaderStage target_stage = (eff_stage != ShaderStage::Unknown) ? eff_stage : ShaderStage::Compute;
+        const auto ssa = BuildSsaProgram(target_stage, decoded_insts);
+        const auto hlsl = EmitHlslFromSsa(parsed, ssa, 6u);
+        if (!hlsl.source.empty()) {
+            if (hlsl.source.find("switch (") != std::string::npos ||
+                hlsl.source.find("switch(") != std::string::npos) {
+                ++inout_report.hlsl_switch_stmt_shaders;
+            }
+            if (hlsl.source.find("[WaveSize(64)]") != std::string::npos) {
+                ++inout_report.hlsl_wavesize64_shaders;
+            }
+        }
+        if (hlsl.dropped_instructions > 0u) {
+            inout_report.dropped_instructions_total += hlsl.dropped_instructions;
+            ++inout_report.shaders_with_dropped_insts;
+            for (const auto& kv : hlsl.dropped_mnemonics) {
+                inout_report.dropped_mnemonic_histogram[kv.first] += kv.second;
+            }
+        }
+        if (!hlsl.source.empty()) {
+            ++inout_report.recompile_succeeded;
+        } else {
+            ++inout_report.recompile_failed;
+            if (inout_report.failure_samples.size() < 16u) {
+                inout_report.failure_samples.push_back(label + " [" + ShaderStageName(target_stage) + "]: " + hlsl.first_drop_reason);
             }
         }
     }
@@ -300,6 +336,9 @@ void MergeCorpusReport(ShaderCorpusReport& dst, const ShaderCorpusReport& src) {
     for (const auto& kv : src.mnemonic_histogram) {
         dst.mnemonic_histogram[kv.first] += kv.second;
     }
+    for (const auto& kv : src.dropped_mnemonic_histogram) {
+        dst.dropped_mnemonic_histogram[kv.first] += kv.second;
+    }
     for (const auto& kv : src.unknown_word_samples) {
         if (dst.unknown_word_samples.size() < 32u ||
             dst.unknown_word_samples.find(kv.first) != dst.unknown_word_samples.end()) {
@@ -317,7 +356,8 @@ void MergeCorpusReport(ShaderCorpusReport& dst, const ShaderCorpusReport& src) {
 
 std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
                                 ShaderRecompiler* opt_recompiler,
-                                ShaderCorpusReport& inout_report) noexcept {
+                                ShaderCorpusReport& inout_report,
+                                bool emit_only) noexcept {
     std::error_code ec;
     if (!std::filesystem::exists(corpus_dir, ec)) return 0u;
 
@@ -331,7 +371,7 @@ std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
     }
     std::sort(files.begin(), files.end());
 
-    if (!opt_recompiler || files.size() < 8u) {
+    if ((!opt_recompiler && !emit_only) || files.size() < 8u) {
         std::size_t count = 0u;
         for (const auto& fp : files) {
             std::ifstream f(fp, std::ios::binary | std::ios::ate);
@@ -342,7 +382,7 @@ std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
             f.seekg(0);
             if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
             AnalyzeSingleBlob(buf.data(), buf.size(), InferStageFromFilename(fp),
-                              fp.filename().string(), opt_recompiler, inout_report);
+                              fp.filename().string(), opt_recompiler, inout_report, emit_only);
             ++count;
         }
         return count;
@@ -370,7 +410,7 @@ std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
                 f.seekg(0);
                 if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
                 AnalyzeSingleBlob(buf.data(), buf.size(), InferStageFromFilename(fp),
-                                  fp.filename().string(), opt_recompiler, per_file[idx]);
+                                  fp.filename().string(), opt_recompiler, per_file[idx], emit_only);
                 valid_mask[idx] = 1u;
             }
         });
@@ -391,7 +431,8 @@ std::size_t ScanCorpusDirectory(const std::filesystem::path& corpus_dir,
 
 std::size_t ScanEmbeddedDxbcInBinary(const std::filesystem::path& pe_path,
                                      ShaderRecompiler* opt_recompiler,
-                                     ShaderCorpusReport& inout_report) noexcept {
+                                     ShaderCorpusReport& inout_report,
+                                     bool emit_only) noexcept {
     std::ifstream f(pe_path, std::ios::binary | std::ios::ate);
     if (!f) return 0u;
     const auto fsz = f.tellg();
@@ -445,7 +486,7 @@ std::size_t ScanEmbeddedDxbcInBinary(const std::filesystem::path& pe_path,
         if (dedup.insert(sha).second) {
             char label[160]{};
             std::snprintf(label, sizeof(label), "%s+0x%zx", base_name.c_str(), off);
-            AnalyzeSingleBlob(img.data() + off, total_sz, ShaderStage::Unknown, label, opt_recompiler, inout_report);
+            AnalyzeSingleBlob(img.data() + off, total_sz, ShaderStage::Unknown, label, opt_recompiler, inout_report, emit_only);
             ++found;
         }
         off += ((total_sz + 3u) & ~3u) - 4u;
@@ -519,6 +560,17 @@ std::string FormatCorpusReport(const ShaderCorpusReport& r) noexcept {
            << " across " << r.shaders_with_dropped_insts << " shader(s)\n";
         os << "  Emitted switch() shaders:     " << r.hlsl_switch_stmt_shaders << "\n";
         os << "  Emitted [WaveSize(64)] count: " << r.hlsl_wavesize64_shaders << "\n";
+    }
+    if (!r.dropped_mnemonic_histogram.empty()) {
+        std::vector<std::pair<std::string, std::uint64_t>> dtop(
+            r.dropped_mnemonic_histogram.begin(), r.dropped_mnemonic_histogram.end());
+        std::sort(dtop.begin(), dtop.end(),
+                  [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+        os << "\n-- Dropped Mnemonics Breakdown --\n";
+        const std::size_t dlimit = (std::min<std::size_t>)(60u, dtop.size());
+        for (std::size_t i = 0; i < dlimit; ++i) {
+            os << "  " << dtop[i].first << ": " << dtop[i].second << "\n";
+        }
     }
     if (!r.failure_samples.empty()) {
         os << "\n-- Diagnostic Failure Samples --\n";

@@ -314,6 +314,12 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
                 if (line == "2 }, i32 999, i1 false)") known.emplace(out, Value{ValueKind::TableCBuffer});
                 else if (line == "0 }, i32 999, i1 false)") metadata_handles.insert(out);
                 else return {};
+            } else if (Take(line, "createHandleFromBinding(i32 217, %dx.types.ResBind { i32 998, i32 998, i32 31, i8 ")) {
+                if (line == "2 }, i32 998, i1 false)" || line == "0 }, i32 998, i1 false)") metadata_handles.insert(out);
+                else return {};
+            } else if (Take(line, "createHandleFromBinding(i32 217, %dx.types.ResBind { i32 997, i32 997, i32 31, i8 ")) {
+                if (line == "0 }, i32 997, i1 false)") metadata_handles.insert(out);
+                else return {};
             } else if (compute && Take(line, "createHandleFromBinding(i32 217, %dx.types.ResBind { i32 ")) {
                 UINT first{}, last{}, space{}, reg{};
                 if (!Number(line, first) || !Take(line, ", i32 ") || !Number(line, last) ||
@@ -328,7 +334,7 @@ FiniteDescriptorAccess InspectText(Text text, ComputeBufferAccess* compute) {
                 const auto found = known.find(src);
                 if (compute && properties == 13 && cbuffers.contains(src))
                     cbuffers.emplace(out, cbuffers.at(src));
-                if (compute && properties == 11 && secondary == 0 && metadata_handles.contains(src))
+                if (compute && (properties == 11 || properties == 13) && secondary == 0 && metadata_handles.contains(src))
                     metadata_handles.insert(out);
                 if (found != known.end() && found->second.kind == ValueKind::TableCBuffer)
                     known.emplace(out, found->second);

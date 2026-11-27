@@ -163,6 +163,8 @@ bool IsVop3FloatModAllowed(std::uint32_t op, const std::string& mn) noexcept {
 }
 
 std::uint8_t ComputeMimgAddrCount(std::uint32_t op, std::uint8_t dim, bool a16, const std::string& mn) noexcept {
+    if (op == 0xE6u) return a16 ? 8u : 11u; // image_bvh_intersect_ray
+    if (op == 0xE7u) return a16 ? 9u : 12u; // image_bvh64_intersect_ray
     if (op == 14u) return 1u; // image_get_resinfo
     static constexpr std::uint8_t kBaseCoords[8] = {1u, 2u, 3u, 3u, 2u, 3u, 3u, 4u};
     static constexpr std::uint8_t kDerivCoords[8] = {2u, 4u, 6u, 4u, 2u, 4u, 4u, 4u};
@@ -176,7 +178,7 @@ std::uint8_t ComputeMimgAddrCount(std::uint32_t op, std::uint8_t dim, bool a16, 
     }
 
     // Suffix-Tokens nach image_sample / image_gather4
-    bool has_o = false, has_b = false, has_c = false, has_d = false, has_l = false, has_cl = false;
+    bool has_o = false, has_b = false, has_c = false, has_d = false, has_l = false, has_cl = false, is_g16 = false;
     std::size_t pos = mn.find('_', 6u);
     while (pos != std::string::npos) {
         const std::size_t next = mn.find('_', pos + 1u);
@@ -187,6 +189,7 @@ std::uint8_t ComputeMimgAddrCount(std::uint32_t op, std::uint8_t dim, bool a16, 
         else if (tok == "d" || tok == "cd") has_d = true;
         else if (tok == "l") has_l = true;
         else if (tok == "cl") has_cl = true;
+        else if (tok == "g16") is_g16 = true;
         pos = next;
     }
     std::uint8_t full32 = 0u;
@@ -195,8 +198,11 @@ std::uint8_t ComputeMimgAddrCount(std::uint32_t op, std::uint8_t dim, bool a16, 
     if (has_b) ++full32;
     if (has_c) ++full32;
     if (has_d) {
-        const std::uint8_t dc = kDerivCoords[dim & 7u];
-        full32 = static_cast<std::uint8_t>(full32 + (a16 ? ((dc + 1u) / 2u) : dc));
+        const std::uint8_t grads = static_cast<std::uint8_t>(kDerivCoords[dim & 7u] / 2u);
+        const std::uint8_t deriv_dwords = (a16 || is_g16)
+                                              ? static_cast<std::uint8_t>(2u * ((grads + 1u) / 2u))
+                                              : static_cast<std::uint8_t>(2u * grads);
+        full32 = static_cast<std::uint8_t>(full32 + deriv_dwords);
     }
     if (has_l) {
         if (a16) ++pack16; else ++full32;
@@ -1022,11 +1028,12 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
                     ins.is_vop3b = true;
                     const std::uint32_t sdst_b = (w0 >> 8) & 0x7Fu;
                     const bool is_f = ins.mnemonic.find("_f") != std::string::npos;
-                    const std::uint8_t dw = EndsWith(ins.mnemonic, "64") ? 2u : 1u;
+                    const bool is_mad64_32 = (op == 374u || op == 375u);
+                    const std::uint8_t dw = (EndsWith(ins.mnemonic, "64") || is_mad64_32) ? 2u : 1u;
                     ins.dst = {OperandKind::Vgpr, static_cast<std::int32_t>(vdst), 0u, false, false, false, dw};
                     ins.sdst = DecodeSrc8(sdst_b, 0u, mask_w);
-                    ins.src0 = DecodeSrc9(s0, w2, dw);
-                    ins.src1 = DecodeSrc9(s1, w2, dw);
+                    ins.src0 = DecodeSrc9(s0, w2, is_mad64_32 ? 1u : dw);
+                    ins.src1 = DecodeSrc9(s1, w2, is_mad64_32 ? 1u : dw);
                     const std::uint8_t w2_arg = (op == 296u || op == 297u || op == 298u) ? mask_w : dw;
                     ins.src2 = DecodeSrc9(s2, w2, w2_arg);
                     if (is_f) {
@@ -1089,7 +1096,7 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
             const bool is_mt = ((w0 >> 26) == 0x3Au);
             const std::uint32_t op = is_mt
                                          ? (((w0 >> 16) & 7u) | (((w1 >> 21) & 1u) << 3))
-                                         : ((w0 >> 18) & 0x7Fu);
+                                         : (((w0 >> 18) & 0x7Fu) | (((w0 >> 25) & 1u) << 7));
             const char* tbl_m = is_mt ? kGfx10MtbufMnemonics[op] : kGfx10MubufMnemonics[op];
             if (tbl_m) {
                 ins.encoding = is_mt ? InstEncoding::Mtbuf : InstEncoding::Mubuf;
@@ -1130,18 +1137,19 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
                 ins.mem_vdata_width = vdw;
             }
         }
-        // 15. MIMG (64/96-bit gfx10, 0x3C): word_count = 2 + (nsa ? 1 : 0)
+        // 15. MIMG (64..160-bit gfx10, 0x3C): word_count = 2 + mimg_nsa
         else if ((w0 >> 26) == 0x3Cu) {
-            const std::uint32_t op = (w0 >> 18) & 0x7Fu;
+            const std::uint32_t op = ((w0 >> 18) & 0x7Fu) | ((w0 & 1u) << 7);
             const char* tbl_m = kGfx10MimgMnemonics[op];
             if (tbl_m) {
                 ins.encoding = InstEncoding::Mimg;
                 ins.opcode = op;
                 ins.mnemonic = tbl_m;
                 ins.mimg_nsa = static_cast<std::uint8_t>((w0 >> 1) & 0x3u);
-                ins.word_count = (ins.mimg_nsa != 0u) ? 3u : 2u;
-                ins.raw_words[1] = w1;
-                if (ins.word_count == 3u) ins.raw_words[2] = w2;
+                ins.word_count = 2u + ins.mimg_nsa;
+                for (std::uint32_t wi = 1u; wi < ins.word_count; ++wi) {
+                    ins.raw_words[wi] = (pc + wi < n) ? words[pc + wi] : 0u;
+                }
 
                 ins.mimg_dim = static_cast<std::uint8_t>((w0 >> 3) & 0x7u);
                 ins.mem_dlc = ((w0 >> 7) & 1u) != 0u;
@@ -1157,20 +1165,24 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
                 ins.mem_vaddr = static_cast<std::uint8_t>(w1 & 0xFFu);
                 ins.mem_vdata = static_cast<std::uint8_t>((w1 >> 8) & 0xFFu);
                 ins.mem_srsrc = static_cast<std::uint8_t>(((w1 >> 16) & 0x1Fu) * 4u);
-                ins.mem_srsrc_width = ins.mimg_r128 ? 4u : 8u;
+                ins.mem_srsrc_width = (op == 0xE6u || op == 0xE7u || ins.mimg_r128) ? 4u : 8u;
                 ins.mimg_ssamp = static_cast<std::uint8_t>(((w1 >> 21) & 0x1Fu) * 4u);
                 ins.mimg_a16 = ((w1 >> 30) & 1u) != 0u;
                 ins.mimg_d16 = ((w1 >> 31) & 1u) != 0u;
 
                 ins.mem_vaddr_width = ComputeMimgAddrCount(op, ins.mimg_dim, ins.mimg_a16, ins.mnemonic);
                 ins.mimg_vaddrs[0] = ins.mem_vaddr;
-                ins.mimg_vaddrs[1] = static_cast<std::uint8_t>(w2 & 0xFFu);
-                ins.mimg_vaddrs[2] = static_cast<std::uint8_t>((w2 >> 8) & 0xFFu);
-                ins.mimg_vaddrs[3] = static_cast<std::uint8_t>((w2 >> 16) & 0xFFu);
-                ins.mimg_vaddrs[4] = static_cast<std::uint8_t>((w2 >> 24) & 0xFFu);
+                for (std::uint32_t k = 1u; k < 13u; ++k) {
+                    const std::uint32_t wi = 2u + (k - 1u) / 4u;
+                    const std::uint32_t sh = 8u * ((k - 1u) % 4u);
+                    ins.mimg_vaddrs[k] = (wi < ins.word_count)
+                                             ? static_cast<std::uint8_t>((ins.raw_words[wi] >> sh) & 0xFFu)
+                                             : 0u;
+                }
 
                 std::uint8_t vdw = 1u;
-                if (StartsWith(ins.mnemonic, "image_gather4") || ins.mnemonic == "image_get_lod") {
+                if (op == 0xE6u || op == 0xE7u || StartsWith(ins.mnemonic, "image_gather4") ||
+                    ins.mnemonic == "image_get_lod") {
                     vdw = 4u;
                 } else if (StartsWith(ins.mnemonic, "image_atomic_cmpswap")) {
                     vdw = (ins.mimg_raw_dmask == 0x3u) ? 2u : 4u;
@@ -1180,10 +1192,14 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
                     const int pc4 = PopCount4(ins.mimg_raw_dmask);
                     vdw = static_cast<std::uint8_t>((pc4 > 0) ? pc4 : 1);
                 }
-                if (ins.mimg_d16 && !StartsWith(ins.mnemonic, "image_atomic") &&
+                if (ins.mimg_d16 && op != 0xE6u && op != 0xE7u &&
+                    !StartsWith(ins.mnemonic, "image_atomic") &&
                     ins.mnemonic != "image_get_resinfo" && ins.mnemonic != "image_get_lod" &&
                     ins.mnemonic.find("_pck") == std::string::npos) {
                     vdw = static_cast<std::uint8_t>((vdw + 1u) / 2u);
+                }
+                if ((ins.mem_tfe || ins.mem_lwe) && (op == 0xE6u || op == 0xE7u)) {
+                    ++vdw;
                 }
                 ins.mem_vdata_width = vdw;
             }
@@ -1745,7 +1761,7 @@ std::string FormatRdna2Disassembly(const Rdna2Instruction& ins, bool is_wave32) 
             std::string va_s;
             if (ins.mimg_nsa != 0u) {
                 va_s = "[";
-                const std::uint8_t lim = (std::min<std::uint8_t>)(ins.mem_vaddr_width, 5u);
+                const std::uint8_t lim = (std::min<std::uint8_t>)(ins.mem_vaddr_width, 13u);
                 for (std::uint8_t i = 0u; i < lim; ++i) {
                     if (i > 0u) va_s += ", ";
                     va_s += "v" + std::to_string(ins.mimg_vaddrs[i]);

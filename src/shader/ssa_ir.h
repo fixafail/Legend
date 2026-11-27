@@ -100,6 +100,8 @@ struct SsaProgram {
     bool uses_buffer_store = false;
     bool uses_buffer_load = false;
     bool uses_image_op = false;
+    bool uses_bvh_op = false;
+    bool uses_ds_bpermute = false;
     bool uses_lds = false;
     bool uses_getpc = false;
     bool uses_global_load = false;

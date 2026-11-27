@@ -410,7 +410,7 @@ inline constexpr const char* kGfx10DsMnemonics[256] = {
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "ds_read_b96", "ds_read_b128",
 };
 
-inline constexpr const char* kGfx10MubufMnemonics[128] = {
+inline constexpr const char* kGfx10MubufMnemonics[256] = {
     "buffer_load_format_x", "buffer_load_format_xy", "buffer_load_format_xyz", "buffer_load_format_xyzw", "buffer_store_format_x", "buffer_store_format_xy", "buffer_store_format_xyz", "buffer_store_format_xyzw",
     "buffer_load_ubyte", "buffer_load_sbyte", "buffer_load_ushort", "buffer_load_sshort", "buffer_load_dword", "buffer_load_dwordx2", "buffer_load_dwordx4", "buffer_load_dwordx3",
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -427,6 +427,23 @@ inline constexpr const char* kGfx10MubufMnemonics[128] = {
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, "buffer_gl0_inv", "buffer_gl1_inv", nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    // 0x80..0xFF (bit 25 = 1)
+    "buffer_load_format_d16_x", "buffer_load_format_d16_xy", "buffer_load_format_d16_xyz", "buffer_load_format_d16_xyzw", "buffer_store_format_d16_x", "buffer_store_format_d16_xy", "buffer_store_format_d16_xyz", "buffer_store_format_d16_xyzw",
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
 };
 
 inline constexpr const char* kGfx10MtbufMnemonics[16] = {
@@ -434,7 +451,7 @@ inline constexpr const char* kGfx10MtbufMnemonics[16] = {
     "tbuffer_load_format_d16_x", "tbuffer_load_format_d16_xy", "tbuffer_load_format_d16_xyz", "tbuffer_load_format_d16_xyzw", "tbuffer_store_format_d16_x", "tbuffer_store_format_d16_xy", "tbuffer_store_format_d16_xyz", "tbuffer_store_format_d16_xyzw",
 };
 
-inline constexpr const char* kGfx10MimgMnemonics[128] = {
+inline constexpr const char* kGfx10MimgMnemonics[256] = {
     "image_load", "image_load_mip", "image_load_pck", "image_load_pck_sgn", "image_load_mip_pck", "image_load_mip_pck_sgn", nullptr, nullptr,
     "image_store", "image_store_mip", "image_store_pck", "image_store_mip_pck", nullptr, nullptr, "image_get_resinfo", "image_atomic_swap",
     "image_atomic_cmpswap", "image_atomic_add", "image_atomic_sub", nullptr, "image_atomic_smin", "image_atomic_umin", "image_atomic_smax", "image_atomic_umax",
@@ -449,6 +466,23 @@ inline constexpr const char* kGfx10MimgMnemonics[128] = {
     "image_gather4_c_o", "image_gather4_c_cl_o", nullptr, nullptr, "image_gather4_c_l_o", "image_gather4_c_b_o", "image_gather4_c_b_cl_o", "image_gather4_c_lz_o",
     "image_get_lod", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     "image_sample_cd", "image_sample_cd_cl", "image_sample_c_cd", "image_sample_c_cd_cl", "image_sample_cd_o", "image_sample_cd_cl_o", "image_sample_c_cd_o", "image_sample_c_cd_cl_o",
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    // 0x80..0xFF (bit 0 of w0 = 1)
+    "image_msaa_load", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, "image_sample_d_g16", "image_sample_d_cl_g16", nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, "image_sample_c_d_g16", "image_sample_c_d_cl_g16", nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, "image_sample_d_o_g16", "image_sample_d_cl_o_g16", nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, "image_sample_c_d_o_g16", "image_sample_c_d_cl_o_g16", nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "image_bvh_intersect_ray", "image_bvh64_intersect_ray",
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
 };

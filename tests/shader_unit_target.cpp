@@ -1140,7 +1140,7 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     ID3D12Device* nat_dev = diag->GetNativeDevice();
 
     D3D12_DESCRIPTOR_RANGE1 uav_rng{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 0u};
-    D3D12_ROOT_PARAMETER1 rps[4]{};
+    D3D12_ROOT_PARAMETER1 rps[5]{};
     rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     rps[0].DescriptorTable = {1u, &uav_rng};
     rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -1153,12 +1153,15 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     rps[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     rps[3].Descriptor = {999u, 31u, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
     rps[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rps[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rps[4].Descriptor = {998u, 31u, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    rps[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     const D3D12_ROOT_SIGNATURE_FLAGS rsf = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
         D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
         D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrsd{};
     vrsd.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    vrsd.Desc_1_1 = {4u, rps, 0u, nullptr, rsf};
+    vrsd.Desc_1_1 = {5u, rps, 0u, nullptr, rsf};
 
     HMODULE h_d3d12_xs = GetModuleHandleW(L"d3d12_xs.dll");
     using PfnSerV = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
@@ -1185,6 +1188,7 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 256u, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, {1u, 0u},
                            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     D3D12_RESOURCE_DESC rbd = bd;
+    rbd.Width = 512u;
     rbd.Flags = D3D12_RESOURCE_FLAG_NONE;
     auto hp_upload = hp_rb;
     hp_upload.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -1232,6 +1236,7 @@ bool TestPkt14ScarlettRootAbiAndGfx10Descriptors(const std::filesystem::path& bi
     cl->SetComputeRoot32BitConstants(1u, 2u, root_consts, 0u);
     cl->SetComputeRoot32BitConstant(2u, 1u, 0u); // _xsx_tbl_0 = 1
     cl->SetComputeRootShaderResourceView(3, raw_offsets->GetGPUVirtualAddress());
+    cl->SetComputeRootConstantBufferView(4, raw_offsets->GetGPUVirtualAddress() + 256ULL);
     cl->Dispatch(3u, 1u, 1u);
 
     D3D12_RESOURCE_BARRIER bar{};

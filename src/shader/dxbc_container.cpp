@@ -405,24 +405,25 @@ bool ParseShaderContainer(const void* data,
                 // followed by the byte length. Scarlett places its XDAT record at +24.
                 const std::uint32_t bc_off = ReadU32(dxil_chunk + 16u);
                 const std::uint32_t bc_len = ReadU32(dxil_chunk + 20u);
-                if (bc_off >= 16u && bc_off <= dxil_size - 8u && bc_len >= 4u && bc_len <= dxil_size - 8u - bc_off) {
-                    const std::uint8_t* bc = dxil_chunk + 8u + bc_off;
-                    if (bc[0] == 0x42u && bc[1] == 0x43u && bc[2] == 0xC0u && bc[3] == 0xDEu) {
-                        out.kind = ContainerKind::NativeDesktopDxil;
-                        out.native_dxbc_bytes.assign(bytes, bytes + size);
-                        out.diagnostic = "Natives Desktop-DXIL (BC\\xc0\\xde) Pass-Through";
-                        return true;
-                    }
-                    if (HasFourCC(bc, "XDAT") && TryUnpackXdat(bc, bc_len, dxil_chunk, dxil_size, out)) {
-                        out.kind = ContainerKind::ScarlettXdatFssm;
-                        out.diagnostic = "Scarlett DXIL/XDAT -> XBCH(Zlib) -> FSSM entpackt";
-                        return true;
-                    }
+                const bool bc_in_range = (bc_off >= 16u && bc_off <= dxil_size - 8u && bc_len >= 4u && bc_len <= dxil_size - 8u - bc_off);
+                const std::uint8_t* bc = bc_in_range ? (dxil_chunk + 8u + bc_off) : nullptr;
+                // Scarlett shaders often carry an XDAT record at +0x18 alongside unstripped DXIL bitcode (BC\xc0\xde);
+                // unpack XDAT/FSSM first before falling back to native desktop DXIL passthrough.
+                if (bc && HasFourCC(bc, "XDAT") && TryUnpackXdat(bc, bc_len, dxil_chunk, dxil_size, out)) {
+                    out.kind = ContainerKind::ScarlettXdatFssm;
+                    out.diagnostic = "Scarlett DXIL/XDAT -> XBCH(Zlib) -> FSSM entpackt";
+                    return true;
                 }
                 if (dxil_size >= 28u && HasFourCC(dxil_chunk + 0x18u, "XDAT") &&
                     TryUnpackXdat(dxil_chunk + 0x18u, dxil_size - 0x18u, dxil_chunk, dxil_size, out)) {
                     out.kind = ContainerKind::ScarlettXdatFssm;
                     out.diagnostic = "Scarlett DXIL/XDAT(+0x18) -> XBCH(Zlib) -> FSSM entpackt";
+                    return true;
+                }
+                if (bc && bc[0] == 0x42u && bc[1] == 0x43u && bc[2] == 0xC0u && bc[3] == 0xDEu) {
+                    out.kind = ContainerKind::NativeDesktopDxil;
+                    out.native_dxbc_bytes.assign(bytes, bytes + size);
+                    out.diagnostic = "Natives Desktop-DXIL (BC\\xc0\\xde) Pass-Through";
                     return true;
                 }
             }

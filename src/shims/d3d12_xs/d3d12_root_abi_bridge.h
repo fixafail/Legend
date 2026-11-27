@@ -39,6 +39,9 @@ struct XboxRootSignature {
     std::uint32_t table_base_root_param_idx = 0xFFFFFFFFu;
     std::uint32_t table_base_num_dwords = 0;
     std::uint32_t raw_offsets_root_param = UINT_MAX;
+    std::uint32_t dispatch_meta_root_param = UINT_MAX;
+    std::uint32_t va_dir_root_param = UINT_MAX;
+    std::uint32_t user_spill_root_param = UINT_MAX;
     std::array<RootParamSummary, kMaxTrackedRootParams> params{};
     std::string debug_summary;
 

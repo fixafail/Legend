@@ -15,7 +15,9 @@ namespace xsx::shader {
 inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
                                         ShaderStage stage,
                                         const Wave64AnalysisResult& w64,
-                                        std::uint32_t max_sm_minor = 6u) {
+                                        std::uint32_t max_sm_minor = 6u,
+                                        bool needs_bpermute = false,
+                                        bool needs_bvh_helpers = false) {
     os << "uint Rdna2_ExtractSdwa(uint val, uint sel, bool do_sext) {\n"
        << "    if (sel < 4u) {\n"
        << "        uint b = (val >> (sel * 8u)) & 0xFFu;\n"
@@ -173,6 +175,70 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
            << "}\n";
     }
 
+    if (stage == ShaderStage::Pixel) {
+        os << "float Rdna2_ClampColorExport(float v) {\n"
+           << "    return isnan(v) ? 0.0f : clamp(v, -65024.0f, 65024.0f);\n"
+           << "}\n";
+    }
+
+    os << "float3 Rdna2_CubeDir(float s, float t, uint face) {\n"
+       << "    float u = 2.0f * s - 3.0f;\n"
+       << "    float v = 2.0f * t - 3.0f;\n"
+       << "    if (face == 0u) return float3(1.0f, -v, -u);\n"
+       << "    if (face == 1u) return float3(-1.0f, -v, u);\n"
+       << "    if (face == 2u) return float3(u, 1.0f, v);\n"
+       << "    if (face == 3u) return float3(u, -1.0f, -v);\n"
+       << "    if (face == 4u) return float3(u, -v, 1.0f);\n"
+       << "    return float3(-u, -v, -1.0f);\n"
+       << "}\n";
+
+    if (needs_bvh_helpers) {
+        os << "float Rdna2_BvhSlab(float3 bmin, float3 bmax, float tmax, float3 orig, float3 inv_clamped, out bool hit) {\n"
+           << "    float3 low = (bmin - orig) * inv_clamped;\n"
+           << "    float3 high = (bmax - orig) * inv_clamped;\n"
+           << "    float3 near_v = min(low, high);\n"
+           << "    float3 far_v = max(low, high);\n"
+           << "    float enter = max(near_v.x, max(near_v.y, near_v.z));\n"
+           << "    float leave = min(far_v.x, min(far_v.y, far_v.z));\n"
+           << "    float from = max(enter, 0.0f);\n"
+           << "    hit = (leave >= from) && (enter < tmax) && !isnan(bmin.x);\n"
+           << "    return enter;\n"
+           << "}\n"
+           << "#define XSX_BVH_SWAP(a, b) if (dists.b < dists.a) { float _td = dists.a; dists.a = dists.b; dists.b = _td; uint _ti = ids.a; ids.a = ids.b; ids.b = _ti; }\n"
+           << "uint4 Rdna2_BvhSort4(uint4 ids, float4 dists, bool do_sort) {\n"
+           << "    if (!do_sort) return ids;\n"
+           << "    XSX_BVH_SWAP(x, y); XSX_BVH_SWAP(z, w); XSX_BVH_SWAP(x, z); XSX_BVH_SWAP(y, w); XSX_BVH_SWAP(y, z);\n"
+           << "    return ids;\n"
+           << "}\n"
+           << "#undef XSX_BVH_SWAP\n"
+           << "uint4 Rdna2_BvhTriTest(uint3 v0b, uint3 v1b, uint3 v2b, float3 orig, float3 dir, float3 inv_dir) {\n"
+           << "    float3 r0 = asfloat(v0b) - orig;\n"
+           << "    float3 r1 = asfloat(v1b) - orig;\n"
+           << "    float3 r2 = asfloat(v2b) - orig;\n"
+           << "    float3 ad = abs(dir);\n"
+           << "    uint kz = (ad.x >= ad.y) ? ((ad.x >= ad.z) ? 0u : 2u) : ((ad.y >= ad.z) ? 1u : 2u);\n"
+           << "    uint kx = (kz == 0u) ? 1u : ((kz == 1u) ? 2u : 0u);\n"
+           << "    uint ky = (kz == 0u) ? 2u : ((kz == 1u) ? 0u : 1u);\n"
+           << "    if (dir[kz] < 0.0f) { uint tmp = kx; kx = ky; ky = tmp; }\n"
+           << "    float sz = inv_dir[kz];\n"
+           << "    precise float sx = dir[kx] * sz;\n"
+           << "    precise float sy = dir[ky] * sz;\n"
+           << "    precise float ax = r0[kx] - sx * r0[kz], ay = r0[ky] - sy * r0[kz], az = sz * r0[kz];\n"
+           << "    precise float bx = r1[kx] - sx * r1[kz], by = r1[ky] - sy * r1[kz], bz = sz * r1[kz];\n"
+           << "    precise float cx = r2[kx] - sx * r2[kz], cy = r2[ky] - sy * r2[kz], cz = sz * r2[kz];\n"
+           << "    precise float u = cx * by - cy * bx;\n"
+           << "    precise float v = ax * cy - ay * cx;\n"
+           << "    precise float w = bx * ay - by * ax;\n"
+           << "    bool outside = ((u < 0.0f || v < 0.0f || w < 0.0f) && (u > 0.0f || v > 0.0f || w > 0.0f));\n"
+           << "    bool inside = !outside;\n"
+           << "    precise float det = u + (v + w);\n"
+           << "    precise float t = (u * az + v * bz) + w * cz;\n"
+           << "    bool ahead = (det > 0.0f && t >= 0.0f) || (det < 0.0f && t <= 0.0f);\n"
+           << "    if (inside && ahead) return uint4(asuint(t), asuint(det), asuint(v), asuint(w));\n"
+           << "    return uint4(0x7F800000u, 0x3F800000u, 0u, 0u);\n"
+           << "}\n";
+    }
+
     if (stage == ShaderStage::Compute && w64.dep_class == Wave64DependencyClass::RequiresDualWarpBridge) {
         const std::uint32_t orig_total = w64.orig_threads[0] * w64.orig_threads[1] * w64.orig_threads[2];
         const bool serial = w64.serial_independent_waves && max_sm_minor >= 6u;
@@ -244,6 +310,16 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
                << "    uint acc = 0u;\n"
                << "    [unroll] for (uint w = 0u; w < " << max_vw << "u; ++w) acc |= g_w64_half[p][w][0];\n"
                << "    return uint2(acc & 1u, (acc >> 1u) & 1u);\n"
+               << "}\n";
+        }
+        if (needs_bpermute) {
+            os << "groupshared uint g_w64_perm[" << max_vw << "][64];\n"
+               << "uint W64_Bpermute(inout W64Context ctx, uint val, uint target_lane) {\n"
+               << "    g_w64_perm[ctx.vwave_id][ctx.vlane] = val;\n"
+               << "    GroupMemoryBarrierWithGroupSync();\n"
+               << "    uint r = g_w64_perm[ctx.vwave_id][target_lane & 63u];\n"
+               << "    GroupMemoryBarrierWithGroupSync();\n"
+               << "    return r;\n"
                << "}\n";
         }
     }

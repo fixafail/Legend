@@ -311,6 +311,20 @@ const ScarlettRootConstantRange* ScarlettRootAbi::FindRootConstantByReg(std::uin
     return nullptr;
 }
 
+static bool DetectSpilledUserData(const ScarlettRootAbi& abi) noexcept {
+    if (abi.compute_user_sgprs < 2u) return false;
+    std::uint32_t min_spilled = UINT32_MAX;
+    auto consider = [&](std::uint32_t sgpr, std::uint32_t count) noexcept {
+        if (count > 0u && sgpr >= abi.compute_user_sgprs && sgpr < min_spilled) {
+            min_spilled = sgpr;
+        }
+    };
+    for (const auto& rc : abi.root_constants) consider(rc.start_sgpr, rc.num_dwords);
+    for (const auto& rd : abi.root_descriptors) consider(rd.start_sgpr, 2u);
+    for (const auto& rt : abi.root_tables) consider(rt.table_ptr_sgpr, 1u);
+    return min_spilled == 16u;
+}
+
 bool ParseFssmModule(const std::uint8_t* fssm_bytes,
                      std::size_t fssm_size,
                      const std::vector<PsvResourceBinding>& psv_resources,
@@ -383,11 +397,24 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
     out_abi.lds_byte_size = lds_bytes;
     out_abi.active_stage_slot = active_slot;
     if (active_slot == 11) {
-        // Compute StageHeader +0x24 Bits [20:16] = USER_SGPR_COUNT (SV_GroupID.xyz startet direkt dahinter)
-        const std::uint32_t user_sgprs = (stage_flags >> 16) & 0x1Fu;
-        if (user_sgprs > 0u) {
+        // Compute StageHeader +0x88: real COMPUTE_PGM_RSRC2; +0x24 Bits [20:16] fallback for synthetic unit tests
+        std::uint32_t user_sgprs = (stage_flags >> 16) & 0x1Fu;
+        std::uint8_t tgid_mask = 0x7u;
+        if (sh + 0x98ULL <= fssm_size && sh + 0x98ULL <= code_abs) {
+            const std::uint32_t rsrc2 = ReadU32(fssm_bytes + sh + 0x88u);
+            if (rsrc2 != 0u && rsrc2 != 0xDEADBEEFu) {
+                user_sgprs = (rsrc2 >> 1) & 0x1Fu;
+                tgid_mask = static_cast<std::uint8_t>((rsrc2 >> 7) & 0x7u);
+            }
+        }
+        out_abi.compute_user_sgprs = static_cast<std::uint8_t>(user_sgprs);
+        out_abi.compute_tgid_mask = tgid_mask;
+        if (user_sgprs > 0u && tgid_mask != 0u) {
             out_abi.compute_gid_sgpr = static_cast<std::int32_t>(user_sgprs);
-            out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, user_sgprs + 3u);
+            const std::uint32_t n_gid = ((tgid_mask & 1u) ? 1u : 0u) +
+                                        ((tgid_mask & 2u) ? 1u : 0u) +
+                                        ((tgid_mask & 4u) ? 1u : 0u);
+            out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, user_sgprs + n_gid);
         }
     }
 
@@ -650,6 +677,9 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
         }
     }
 
+    if (active_slot == 11) {
+        out_abi.has_spilled_user_data = DetectSpilledUserData(out_abi);
+    }
     return true;
 }
 
@@ -668,9 +698,15 @@ bool ParseFspxSection7Abi(const std::uint8_t* sec7_bytes,
 
     out_abi.has_fssm_abi = true;
     const std::uint32_t user_sgprs = (compute_pgm_rsrc2 >> 1) & 0x1Fu;
-    if ((compute_pgm_rsrc2 & 0x380u) != 0u) {
+    const std::uint8_t tgid_mask = static_cast<std::uint8_t>((compute_pgm_rsrc2 >> 7) & 0x7u);
+    out_abi.compute_user_sgprs = static_cast<std::uint8_t>(user_sgprs);
+    out_abi.compute_tgid_mask = tgid_mask;
+    if (tgid_mask != 0u) {
         out_abi.compute_gid_sgpr = static_cast<std::int32_t>(user_sgprs);
-        out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, user_sgprs + 3u);
+        const std::uint32_t n_gid = ((tgid_mask & 1u) ? 1u : 0u) +
+                                    ((tgid_mask & 2u) ? 1u : 0u) +
+                                    ((tgid_mask & 4u) ? 1u : 0u);
+        out_abi.max_abi_sgpr_used = (std::max)(out_abi.max_abi_sgpr_used, user_sgprs + n_gid);
     }
 
     // Ab Dword 6 liegen 8-Dword-Datensaetze mit Tag 0x41 (RSRC/RootDesc), 0x42 (Bind-Info), 0x43 (Footer).
@@ -758,6 +794,7 @@ bool ParseFspxSection7Abi(const std::uint8_t* sec7_bytes,
             out_abi.static_samplers.push_back(ss);
         }
     }
+    out_abi.has_spilled_user_data = DetectSpilledUserData(out_abi);
     return true;
 }
 

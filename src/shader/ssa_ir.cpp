@@ -180,10 +180,13 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
             }
         } else if (ins.encoding == InstEncoding::Mimg) {
             prog.uses_image_op = true;
+            if (ins.opcode == 0xE6u || ins.opcode == 0xE7u) {
+                prog.uses_bvh_op = true;
+            }
             prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
                                             static_cast<std::uint32_t>(ins.mem_vdata) + ins.mem_vdata_width);
             if (ins.mimg_nsa != 0u) {
-                const std::uint8_t lim = (std::min<std::uint8_t>)(ins.mem_vaddr_width, 5u);
+                const std::uint8_t lim = (std::min<std::uint8_t>)(ins.mem_vaddr_width, 13u);
                 for (std::uint8_t k = 0u; k < lim; ++k) {
                     prog.max_vgpr_used = (std::max)(prog.max_vgpr_used,
                                                     static_cast<std::uint32_t>(ins.mimg_vaddrs[k]) + 1u);
@@ -215,7 +218,9 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                                                 static_cast<std::uint32_t>(ins.flat_saddr) + 2u);
             }
         } else if (ins.encoding == InstEncoding::Ds) {
-            if (ins.mnemonic != "ds_swizzle_b32") {
+            if (ins.mnemonic == "ds_bpermute_b32") {
+                prog.uses_ds_bpermute = true;
+            } else if (ins.mnemonic != "ds_swizzle_b32") {
                 prog.uses_lds = true;
                 const std::uint32_t static_dw =
                     (ins.mnemonic.find("st64") != std::string::npos)

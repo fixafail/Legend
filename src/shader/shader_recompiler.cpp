@@ -298,9 +298,10 @@ bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
 
 RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
                                             std::size_t bytecode_size,
-                                           ShaderStage expected_stage, const PipelineRootLayout* layout,
+                                            ShaderStage expected_stage, const PipelineRootLayout* layout,
                                             std::span<const std::uint32_t> omitted_pixel_inputs,
-                                            std::span<const std::uint32_t> full_width_pixel_inputs) noexcept {
+                                            std::span<const std::uint32_t> full_width_pixel_inputs,
+                                            std::span<const std::uint32_t> omitted_outputs) noexcept {
     RecompileResult out{};
     out.stage = expected_stage;
     total_requests_.fetch_add(1, std::memory_order_relaxed);
@@ -319,6 +320,10 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     if (!full_width_pixel_inputs.empty()) {
         projection_key = ComputeFnv1a64(full_width_pixel_inputs.data(), full_width_pixel_inputs.size_bytes(),
                                         projection_key ^ 0x77696474682d7073ULL);
+    }
+    if (!omitted_outputs.empty()) {
+        projection_key = ComputeFnv1a64(omitted_outputs.data(), omitted_outputs.size_bytes(),
+                                        projection_key ^ 0x6f6d69742d6f7574ULL);
     }
     // 0. Schneller RAM-Ergebnis-Lookup vor Zlib-Dekompression (deckt >98% der RAGE-PSO-Aufrufe in <1 us ab!)
     SyncRamCacheGeneration();
@@ -369,14 +374,12 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     // 2. Cache-Schluessel pruefen (RAM + Disk)
     out.cache_key_hex = ShaderDiskCache::BuildKeyHex(
         bytecode, bytecode_size, static_cast<std::uint8_t>(out.stage), max_sm_minor_, ApplyPipelineBindings(parsed, layout));
-    if (!omitted_pixel_inputs.empty() || !full_width_pixel_inputs.empty()) {
-        std::string identity = out.cache_key_hex + (full_width_pixel_inputs.empty()
-            ? "/linked-pixel-inputs-v1/" : "/linked-pixel-inputs-v2/omit/");
+    if (!omitted_pixel_inputs.empty() || !full_width_pixel_inputs.empty() || !omitted_outputs.empty()) {
+        std::string identity = out.cache_key_hex + "/linked-stages-v3/";
         std::size_t next = 0;
         for (auto index : omitted_pixel_inputs) {
             if (parsed.kind != ContainerKind::ScarlettXdatFssm || out.stage != ShaderStage::Pixel ||
-                index < next || index >= parsed.inputs.size() || parsed.inputs[index].rw_mask ||
-                parsed.inputs[index].system_value) {
+                index < next || index >= parsed.inputs.size() || parsed.inputs[index].system_value) {
                 out.diagnostic = "Invalid pixel input projection";
                 return out;
             }
@@ -389,14 +392,14 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
             const auto& attributes = parsed.root_abi.ps_attr_to_isg_reg;
             for (auto index : full_width_pixel_inputs) {
                 if (parsed.kind != ContainerKind::ScarlettXdatFssm || out.stage != ShaderStage::Pixel ||
-                    !parsed.root_abi.has_fssm_abi || !parsed.root_abi.has_ps_attribute_table ||
+                    !parsed.root_abi.has_fssm_abi ||
                     index < next || index >= parsed.inputs.size() ||
                     std::binary_search(omitted_pixel_inputs.begin(), omitted_pixel_inputs.end(), index)) {
                     out.diagnostic = "Invalid pixel input width projection";
                     return out;
                 }
                 auto& el = parsed.inputs[index];
-                if (el.system_value || el.rw_mask || el.semantic_name.empty() ||
+                if (el.system_value || el.semantic_name.empty() ||
                     _strnicmp(el.semantic_name.c_str(), "SV_", 3) == 0 || !el.mask || el.NativeMask() == 0xFu ||
                     std::find(attributes.begin(), attributes.end(), el.register_index) != attributes.end()) {
                     out.diagnostic = "Cannot widen a live or unverified pixel input";
@@ -406,6 +409,39 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
                 next = std::size_t(index) + 1;
                 identity += std::to_string(index) + '/';
             }
+        }
+        if (!omitted_outputs.empty()) {
+            if (parsed.kind != ContainerKind::ScarlettXdatFssm ||
+                (out.stage != ShaderStage::Mesh && out.stage != ShaderStage::Vertex)) {
+                out.diagnostic = "Invalid stage output projection";
+                return out;
+            }
+            identity += "omit-out/";
+            if (parsed.root_abi.export_to_osg_reg.empty()) {
+                for (const auto& el : parsed.outputs) {
+                    if (el.system_value || _strnicmp(el.semantic_name.c_str(), "SV_", 3) == 0) continue;
+                    if (std::find(parsed.root_abi.export_to_osg_reg.begin(),
+                                  parsed.root_abi.export_to_osg_reg.end(),
+                                  el.register_index) == parsed.root_abi.export_to_osg_reg.end()) {
+                        parsed.root_abi.export_to_osg_reg.push_back(static_cast<std::uint8_t>(el.register_index));
+                    }
+                }
+                std::sort(parsed.root_abi.export_to_osg_reg.begin(), parsed.root_abi.export_to_osg_reg.end());
+            }
+            next = 0;
+            for (auto index : omitted_outputs) {
+                if (index < next || index >= parsed.outputs.size() || parsed.outputs[index].system_value ||
+                    _strnicmp(parsed.outputs[index].semantic_name.c_str(), "SV_", 3) == 0) {
+                    out.diagnostic = "Invalid output omission index";
+                    return out;
+                }
+                next = std::size_t(index) + 1;
+                identity += std::to_string(index) + '/';
+            }
+            for (auto it = omitted_outputs.rbegin(); it != omitted_outputs.rend(); ++it) {
+                parsed.outputs.erase(parsed.outputs.begin() + *it);
+            }
+            out.output_signature = parsed.outputs;
         }
         for (auto it = omitted_pixel_inputs.rbegin(); it != omitted_pixel_inputs.rend(); ++it)
             parsed.inputs.erase(parsed.inputs.begin() + *it);
@@ -493,10 +529,11 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     if (out.stage == ShaderStage::Pixel) {
         out.ps_flat_input_reg_mask = ComputePsFlatMaskHelper(parsed, ssa.vintrp_flat_attr_mask);
     }
-    const auto hlsl = EmitHlslFromSsa(parsed, ssa, max_sm_minor_);
+    const auto hlsl = EmitHlslFromSsa(parsed, ssa, max_sm_minor_, omitted_outputs);
     out.hlsl_source = hlsl.source;
     out.used_signature_fallback = hlsl.used_signature_fallback;
     out.dropped_inst_count = hlsl.dropped_instructions;
+    out.dropped_mnemonics = hlsl.dropped_mnemonics;
 
     RecordUniqueDropTelemetry(out.cache_key_hex, hlsl.dropped_instructions, hlsl.first_drop_reason);
     if (hlsl.source.empty() || (strict && hlsl.dropped_instructions > 0u)) {
