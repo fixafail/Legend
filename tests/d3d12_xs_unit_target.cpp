@@ -53,6 +53,13 @@ bool TestGpuVaIndex() {
     ok &= Check(index.Find(sub, D3D12_RESOURCE_DIMENSION_BUFFER).resource == slice,
                 "Exact placed buffer lost to older containing buffer");
     ok &= Check(!index.Find(sub + 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D).resource, "Interior texture used for placed view");
+    // Constant and buffer views resolve with the buffer dimension: the oldest registration at an
+    // interior address is the texture, the buffer lookup yields the oldest covering buffer
+    // (ResolveBufferGlobal).
+    ok &= Check(index.Find(sub + 16).resource == image &&
+                index.Find(sub + 16, D3D12_RESOURCE_DIMENSION_BUFFER).resource == big &&
+                index.Find(sub + 16, D3D12_RESOURCE_DIMENSION_BUFFER).offset == 48,
+                "Buffer lookup returned an aliasing texture or wrong offset");
     ok &= Check(index.Find(0x90010000).offset == 16 && !index.Find(0x90010040).resource, "Native range boundary");
     index.Remove(big);
     index.Remove(image);

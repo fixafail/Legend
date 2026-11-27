@@ -810,6 +810,38 @@ ID3D12Resource* ResolveResourceGlobal(D3D12_GPU_VIRTUAL_ADDRESS va, std::uint64_
     return nullptr;
 }
 
+// The buffer registered at a guest address. Guest heaps alias resources of every dimension, so the
+// oldest registration covering an address can be a texture. Buffer views, buffer state transitions
+// and acceleration-structure locations need the buffer at that address.
+ID3D12Resource* ResolveBufferGlobal(D3D12_GPU_VIRTUAL_ADDRESS va, std::uint64_t* offset_out) noexcept {
+    if (offset_out) *offset_out = 0ULL;
+    if (va == 0ULL) return nullptr;
+    {
+        std::shared_lock lock(g_va_mutex);
+        auto hit = g_va_mappings.Find(va, D3D12_RESOURCE_DIMENSION_BUFFER);
+        if (!hit.resource) hit = g_va_mappings.Find(va, D3D12_RESOURCE_DIMENSION_BUFFER, true);
+        if (hit.resource) {
+            if (offset_out) *offset_out = hit.offset;
+            return hit.resource;
+        }
+    }
+    std::uint64_t pfn_off = 0ULL;
+    if (const auto res = FindSharedPfnResourceGlobal(va, 1ULL, &pfn_off);
+        res && res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (offset_out) *offset_out = pfn_off;
+        return res.Get();
+    }
+    return nullptr;
+}
+
+// A buffer range a raw SRV can expose to a constant read.
+bool UsableConstantBacking(ID3D12Resource* buffer, std::uint64_t offset) noexcept {
+    if (!buffer) return false;
+    const auto d = buffer->GetDesc();
+    return d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && offset < d.Width &&
+           (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+}
+
 // ---------------------------------------------------------------------------
 // XboxPipelineState (+ ID3D12StateObjectProperties Sub-Interface fuer DXR)
 // ---------------------------------------------------------------------------
@@ -7443,7 +7475,27 @@ struct XboxCommandList {
                 }
             } else if (token.kind == GuestView::constant) {
                 std::uint64_t offset = 0;
-                auto* backing = ResolveResourceGlobal(token.value, &offset);
+                auto* backing = ResolveBufferGlobal(token.value, &offset);
+                if (trace_tables) {
+                    std::uint64_t any_off = 0;
+                    auto* any = ResolveResourceGlobal(token.value, &any_off);
+                    const auto ad = any ? any->GetDesc() : D3D12_RESOURCE_DESC{};
+                    const auto bd = backing ? backing->GetDesc() : D3D12_RESOURCE_DESC{};
+                    char detail[320]{};
+                    std::snprintf(detail, sizeof(detail),
+                                  "resolve any=%p dim=%u width=%llu flags=0x%X off=0x%llx | buffer=%p width=%llu flags=0x%X off=0x%llx",
+                                  any, static_cast<UINT>(ad.Dimension), static_cast<unsigned long long>(ad.Width),
+                                  static_cast<UINT>(ad.Flags), static_cast<unsigned long long>(any_off), backing,
+                                  static_cast<unsigned long long>(bd.Width), static_cast<UINT>(bd.Flags),
+                                  static_cast<unsigned long long>(offset));
+                    LogComputeTableTrace("bind", dest.ptr, detail, 0, 0);
+                }
+                // Without a buffer that can expose the range, the constant comes from guest memory
+                // at submission, as for memory no native resource owns.
+                if (!UsableConstantBacking(backing, offset)) {
+                    backing = nullptr;
+                    offset = 0;
+                }
                 const auto bytes = (std::min)(65536u, token.size);
                 if (!backing && token.value && bytes) {
                     trace("constant-deferred-to-submit", nullptr, 0);
@@ -7731,7 +7783,7 @@ struct XboxCommandList {
             tr = TranslateSafeGpuVa(va);
         }
         if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 0u)) {
-            if (ID3D12Resource* backing = ResolveResourceGlobal(va, nullptr)) {
+            if (ID3D12Resource* backing = ResolveBufferGlobal(va, nullptr)) {
                 const auto bd = backing->GetDesc();
                 if (bd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                     (bd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
@@ -7749,7 +7801,7 @@ struct XboxCommandList {
         if (TraceOp(s, "SetGraphicsRootUAV")) return;
         const auto tr = TranslateSafeGpuVa(va);
         if (s->has_graphics_rs && tr != 0ULL && (!s->graphics_rs_is_fallback || idx == 0u)) {
-            if (ID3D12Resource* backing = ResolveResourceGlobal(va, nullptr)) {
+            if (ID3D12Resource* backing = ResolveBufferGlobal(va, nullptr)) {
                 const auto bd = backing->GetDesc();
                 if (bd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                     (bd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
@@ -7771,7 +7823,7 @@ struct XboxCommandList {
         s->cpu_indices = {};
         if (!v) { s->native->IASetIndexBuffer(nullptr); return; }
         if (IsCpuInput(s, v->BufferLocation)) { s->cpu_indices = *v; return; }
-        if (ID3D12Resource* backing = ResolveResourceGlobal(v->BufferLocation, nullptr)) {
+        if (ID3D12Resource* backing = ResolveBufferGlobal(v->BufferLocation, nullptr)) {
             TransitionBufferReadBit(s, backing, D3D12_RESOURCE_STATE_INDEX_BUFFER);
         }
         auto view = *v;
@@ -7790,7 +7842,7 @@ struct XboxCommandList {
             } else {
                 s->cpu_vertex_mask &= ~mask;
                 if (v && v[i].BufferLocation != 0ULL) {
-                    if (ID3D12Resource* backing = ResolveResourceGlobal(v[i].BufferLocation, nullptr)) {
+                    if (ID3D12Resource* backing = ResolveBufferGlobal(v[i].BufferLocation, nullptr)) {
                         TransitionBufferReadBit(s, backing, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
                     }
                 }
@@ -8459,7 +8511,7 @@ struct XboxCommandList {
                         const std::uint64_t gva = static_cast<std::uint64_t>(s->compute_root_sgprs[off]) |
                                                   (static_cast<std::uint64_t>(s->compute_root_sgprs[off + 1u]) << 32);
                         if (!gva) continue;
-                        ID3D12Resource* root_uav = ResolveResourceGlobal(gva, nullptr);
+                        ID3D12Resource* root_uav = ResolveBufferGlobal(gva, nullptr);
                         if (!root_uav || root_uav->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) continue;
                         D3D12_HEAP_PROPERTIES hp{};
                         if (FAILED(root_uav->GetHeapProperties(&hp, nullptr)) || !UsesDefaultBufferStates(root_uav, hp.Type)) continue;
@@ -12915,22 +12967,20 @@ bool CreateNativeConstantView(XboxDevice* d, const D3D12_CONSTANT_BUFFER_VIEW_DE
     // FSSM-Shader lesen saemtliche Tabellen-CBVs & Buffer-SRVs einheitlich als ByteAddressBuffer aus
     // ResourceDescriptorHeap[slot]. Eine RAW-SRV vermeidet zugleich 256-B-Offset-Rundungsverluste!
     std::uint64_t res_off = 0ULL;
-    ID3D12Resource* backing = ResolveResourceGlobal(desc->BufferLocation, &res_off);
-    if (backing) {
+    ID3D12Resource* backing = ResolveBufferGlobal(desc->BufferLocation, &res_off);
+    if (UsableConstantBacking(backing, res_off)) {
         const D3D12_RESOURCE_DESC brd = backing->GetDesc();
-        if (brd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-            (brd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 &&
-            res_off < brd.Width) {
-            const std::uint64_t rem = brd.Width - (res_off & ~3ULL);
-            const std::uint64_t sz = (std::min<std::uint64_t>)(rem, (std::max<std::uint64_t>)(4ULL, desc->SizeInBytes));
-            if (sz >= 4ULL) {
-                write_raw_srv(backing, res_off, sz);
-                return true;
-            }
+        const std::uint64_t rem = brd.Width - (res_off & ~3ULL);
+        const std::uint64_t sz = (std::min<std::uint64_t>)(rem, (std::max<std::uint64_t>)(4ULL, desc->SizeInBytes));
+        if (sz >= 4ULL) {
+            write_raw_srv(backing, res_off, sz);
+            return true;
         }
     }
 
-    if (!backing && desc->SizeInBytes) return false;
+    // Without a buffer that can expose the range, the constant is read from guest memory at
+    // submission, as for memory no native resource owns.
+    if (desc->SizeInBytes) return false;
     d->cbv_null_fallbacks.fetch_add(1, std::memory_order_relaxed);
     write_raw_srv(nullptr, 0ULL, 0ULL);
     return true;
@@ -12988,7 +13038,7 @@ void CreateNativeSrv(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_
         if (clean.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
             if (d->dxr_tier < D3D12_RAYTRACING_TIER_1_0) return;
             std::uint64_t off = 0ULL;
-            ID3D12Resource* backing = ResolveResourceGlobal(clean.RaytracingAccelerationStructure.Location, &off);
+            ID3D12Resource* backing = ResolveBufferGlobal(clean.RaytracingAccelerationStructure.Location, &off);
             if (!backing) return;
             clean.RaytracingAccelerationStructure.Location = backing->GetGPUVirtualAddress() + (off & ~0xFFULL);
             d->native->CreateShaderResourceView(nullptr, &clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
