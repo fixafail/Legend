@@ -62,6 +62,37 @@ HRESULT WINAPI D3D12ConfigureVirtualMemoryX(void* config) {
 HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* root_signature,
                                                     ID3DBlob** blob,
                                                     ID3DBlob** error_blob) {
+    // Scarlett-only root signature flags (bits >= 0x1000; XboxBvhBuilder.dll passes 0x03000000) have no
+    // desktop counterpart and make the desktop serializer fail with E_INVALIDARG. Shader resource access is
+    // derived from the translated shaders, so only the desktop-defined flag bits are serialized.
+    constexpr UINT kDesktopRootSignatureFlags = 0xFFFu;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC desktop_desc{};
+    if (root_signature) {
+        desktop_desc = *root_signature;
+        UINT flags = 0u;
+        switch (desktop_desc.Version) {
+            case D3D_ROOT_SIGNATURE_VERSION_1_0: flags = static_cast<UINT>(desktop_desc.Desc_1_0.Flags); break;
+            case D3D_ROOT_SIGNATURE_VERSION_1_1: flags = static_cast<UINT>(desktop_desc.Desc_1_1.Flags); break;
+            case D3D_ROOT_SIGNATURE_VERSION_1_2: flags = static_cast<UINT>(desktop_desc.Desc_1_2.Flags); break;
+            default: break;
+        }
+        if ((flags & ~kDesktopRootSignatureFlags) != 0u) {
+            const auto kept = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(flags & kDesktopRootSignatureFlags);
+            switch (desktop_desc.Version) {
+                case D3D_ROOT_SIGNATURE_VERSION_1_0: desktop_desc.Desc_1_0.Flags = kept; break;
+                case D3D_ROOT_SIGNATURE_VERSION_1_1: desktop_desc.Desc_1_1.Flags = kept; break;
+                case D3D_ROOT_SIGNATURE_VERSION_1_2: desktop_desc.Desc_1_2.Flags = kept; break;
+                default: break;
+            }
+            static std::atomic<std::uint32_t> console_flag_logs{0};
+            if (console_flag_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                XSX_LOG_INFO("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature: console flags " +
+                                                 HrToHex(static_cast<HRESULT>(flags & ~kDesktopRootSignatureFlags)) +
+                                                 " not serialized for the desktop runtime");
+            }
+            root_signature = &desktop_desc;
+        }
+    }
     ID3DBlob* local_err = nullptr;
     HRESULT hr = xsx::d3d::SerializeRootSignatureWithAgility(
         root_signature, blob, error_blob ? error_blob : &local_err);

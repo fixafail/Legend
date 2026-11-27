@@ -597,6 +597,25 @@ int main() {
         alloc(&info, dev, 1, 1, &texture_desc);
         if (!Check(info.SizeInBytes == 16384 && info.Alignment == 4096, "BC7 4 KB tile mip-chain extent")) return 1;
     }
+    {
+        // XboxBvhBuilder.dll serializes root signatures with console-only flags (0x03000000).
+        using SerFn = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+        const auto ser = reinterpret_cast<SerFn>(
+            GetProcAddress(GetModuleHandleW(L"d3d12_xs.dll"), "D3D12SerializeVersionedRootSignature"));
+        D3D12_ROOT_PARAMETER1 rp{};
+        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rp.Constants = {0u, 0u, 4u};
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrs{};
+        vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        vrs.Desc_1_1.NumParameters = 1u;
+        vrs.Desc_1_1.pParameters = &rp;
+        vrs.Desc_1_1.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(0x03000000u);
+        ID3DBlob* rs_blob = nullptr;
+        const HRESULT shr = ser ? ser(&vrs, &rs_blob, nullptr) : E_NOTIMPL;
+        const bool ser_ok = SUCCEEDED(shr) && rs_blob && rs_blob->GetBufferSize() > 0u;
+        if (rs_blob) rs_blob->Release();
+        if (!Check(ser_ok, "console root signature flags rejected by serializer")) return 1;
+    }
 
     fence->Release();
     cmd_alloc->Release();
