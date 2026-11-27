@@ -55,8 +55,37 @@ static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& res
     if (!stage.resource_access) {
         shader::ParsedShaderContainer guest;
         if (shader::ParseShaderContainer(stage.source.data(), stage.source.size(), stage.kind, guest)) {
-            stage.resource_access = shader::AnalyzeStageResourceAccess(guest);
             stage.has_spilled_user_data = guest.root_abi.has_spilled_user_data;
+            stage.guest_no_mimg = !guest.rdna2_words.empty() &&
+                std::none_of(guest.rdna2_words.begin(), guest.rdna2_words.end(),
+                             [](std::uint32_t w) noexcept { return (w >> 26) == 0x3Cu; });
+            stage.guest_bounded_resource_tables =
+                ((guest.kind == shader::ContainerKind::ScarlettXdatFssm ||
+                  guest.kind == shader::ContainerKind::ScarlettAcccFspx) &&
+                 guest.root_abi.has_fssm_abi &&
+                 guest.root_abi.bindless_res_heap_sgpr < 0) ||
+                guest.kind == shader::ContainerKind::RawRdna2Isa;
+            if (guest.kind == shader::ContainerKind::ScarlettAcccFspx && guest.root_abi.has_fssm_abi &&
+                guest.root_abi.bindless_res_heap_sgpr < 0) {
+                if (guest.root_abi.root_tables.empty()) {
+                    shader::StageResourceAccess access;
+                    access.fixed_tables.proven = true;
+                    access.images = stage.guest_no_mimg ? shader::TextureAccess::None : shader::TextureAccess::RootTables;
+                    stage.resource_access = std::move(access);
+                } else {
+                    auto fssm_like = guest;
+                    fssm_like.kind = shader::ContainerKind::ScarlettXdatFssm;
+                    fssm_like.root_abi.has_meta_section = true;
+                    stage.resource_access = shader::AnalyzeStageResourceAccess(fssm_like);
+                }
+            } else if (guest.kind == shader::ContainerKind::RawRdna2Isa) {
+                shader::StageResourceAccess access;
+                access.fixed_tables.proven = guest.root_abi.root_tables.empty();
+                access.images = stage.guest_no_mimg ? shader::TextureAccess::None : shader::TextureAccess::Unknown;
+                stage.resource_access = std::move(access);
+            } else {
+                stage.resource_access = shader::AnalyzeStageResourceAccess(guest);
+            }
             std::uint32_t tx = guest.num_threads[0];
             std::uint32_t ty = guest.num_threads[1];
             std::uint32_t tz = guest.num_threads[2];
@@ -102,12 +131,22 @@ static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& res
         }
     }
     result.fixed_table_access = stage.resource_access->fixed_tables;
-    if (!result.may_access_textures || (!result.dxil_bytecode.empty() && result.bounded_resource_tables)) {
+    if (stage.guest_bounded_resource_tables) {
+        result.bounded_resource_tables = true;
+    }
+    if (!result.may_access_textures || stage.guest_no_mimg ||
+        stage.resource_access->images == shader::TextureAccess::None) {
+        result.may_access_textures = false;
         result.images_within_root_tables = true;
         return;
     }
-    result.may_access_textures = stage.resource_access->images != shader::TextureAccess::None;
-    result.images_within_root_tables = stage.resource_access->images != shader::TextureAccess::Unknown;
+    if (!result.dxil_bytecode.empty() && result.bounded_resource_tables) {
+        result.images_within_root_tables = true;
+        return;
+    }
+    result.images_within_root_tables =
+        result.bounded_resource_tables ||
+        stage.resource_access->images != shader::TextureAccess::Unknown;
 }
 
 PipelineStage::Result PipelineStages::Prepare(shader::ShaderRecompiler& compiler, PipelineStage& stage, bool defer) {

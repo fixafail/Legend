@@ -1763,6 +1763,289 @@ bool TestMilestone4HeapFormatsIndirectAndAliases() {
     return ok;
 }
 
+bool TestMilestone5LooseFspxScopeAndAsyncIndirect() {
+    struct EnvRestore {
+        std::wstring aliases;
+        std::wstring stop;
+        bool had_aliases{};
+        bool had_stop{};
+        EnvRestore() {
+            wchar_t buf[256]{};
+            DWORD n = GetEnvironmentVariableW(L"XSX_COMPUTE_BUFFER_ALIASES", buf, 256u);
+            if (n > 0u && n < 256u) { had_aliases = true; aliases.assign(buf, n); }
+            n = GetEnvironmentVariableW(L"XSX_STOP_BEFORE_TRACED_SUBMIT", buf, 256u);
+            if (n > 0u && n < 256u) { had_stop = true; stop.assign(buf, n); }
+            SetEnvironmentVariableW(L"XSX_COMPUTE_BUFFER_ALIASES", L"auto");
+            SetEnvironmentVariableW(L"XSX_STOP_BEFORE_TRACED_SUBMIT", L"1");
+        }
+        ~EnvRestore() {
+            SetEnvironmentVariableW(L"XSX_COMPUTE_BUFFER_ALIASES", had_aliases ? aliases.c_str() : nullptr);
+            SetEnvironmentVariableW(L"XSX_STOP_BEFORE_TRACED_SUBMIT", had_stop ? stop.c_str() : nullptr);
+        }
+    } env_guard;
+
+    xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.version = 0x20004u;
+    void* dev = nullptr;
+    if (FAILED(D3D12XboxCreateDevice(nullptr, &params, xsx::d3d::kIidID3D12Device11, &dev)) || !dev) {
+        return false;
+    }
+
+    using QiFn = HRESULT(WINAPI*)(void*, REFIID, void**);
+    using RelFn = ULONG(WINAPI*)(void*);
+    using CreateQFn = HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+    using CreateAllocFn = HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateClFn = HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**);
+    using CreateFenceFn = HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**);
+    using CreateRsFn = HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**);
+    using DeserPsoFn = HRESULT(WINAPI*)(void*, const void*, REFIID, void**);
+    using CreateHeapFn = HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+    using GetIncrFn = UINT(WINAPI*)(void*, D3D12_DESCRIPTOR_HEAP_TYPE);
+    using CreateUavFn = void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, std::uint64_t);
+    using HeapGetStartFn = std::uint64_t(WINAPI*)(void*);
+    using CreateCmdSigFn = HRESULT(WINAPI*)(void*, const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void**);
+    using CreateCommFn = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                          D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+
+    xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+    if (FAILED(Vtbl<QiFn>(dev, 0x00)(dev, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag))) || !diag) {
+        Vtbl<RelFn>(dev, 0x10)(dev);
+        return false;
+    }
+    diag->SetAllowGameRootSignatures(true);
+    diag->SetForceAsyncPsoMode(true);
+    diag->SetComputeAliasModeOverride(1);
+
+    bool ok = true;
+    constexpr UINT kPlacedSlots1M = 1000000u;
+    constexpr SIZE_T kPlacedBytes1M = static_cast<SIZE_T>(kPlacedSlots1M) * 32ULL;
+    void* placed_1m_mem = VirtualAlloc(nullptr, kPlacedBytes1M, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* cbv_heap_1m = nullptr;
+    void* cpu_uav_heap = nullptr;
+    {
+        struct PlacedHeapDescExt {
+            D3D12_DESCRIPTOR_HEAP_DESC base;
+            std::uint64_t placed_ptr;
+            std::uint64_t placed_size;
+        } ext_hd{};
+        ext_hd.base = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kPlacedSlots1M, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+        ext_hd.placed_ptr = reinterpret_cast<std::uint64_t>(placed_1m_mem);
+        ext_hd.placed_size = kPlacedBytes1M;
+        D3D12_DESCRIPTOR_HEAP_DESC cpu_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        if (!placed_1m_mem ||
+            FAILED(Vtbl<CreateHeapFn>(dev, 0x70)(dev, &ext_hd.base, xsx::d3d::kIidID3D12DescriptorHeap, &cbv_heap_1m)) || !cbv_heap_1m ||
+            FAILED(Vtbl<CreateHeapFn>(dev, 0x70)(dev, &cpu_hd, xsx::d3d::kIidID3D12DescriptorHeap, &cpu_uav_heap)) || !cpu_uav_heap) {
+            ok = false;
+        }
+    }
+
+    HMODULE h_d3d12_xs = GetModuleHandleW(L"d3d12_xs.dll");
+    auto p_ser_v = reinterpret_cast<HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**)>(
+        h_d3d12_xs ? GetProcAddress(h_d3d12_xs, "D3D12SerializeVersionedRootSignature") : nullptr);
+
+    ID3D12RootSignature* rs = nullptr;
+    void* lpso = nullptr;
+    ID3D12CommandSignature* cmd_sig = nullptr;
+    void* q = nullptr;
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    ID3D12Fence* gate = nullptr;
+    void* out_res = nullptr;
+    void* args_res = nullptr;
+    void* out_rb = nullptr;
+
+    if (ok && p_ser_v) {
+        D3D12_ROOT_PARAMETER1 rp0{};
+        rp0.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        rp0.Descriptor = {0u, 0u, D3D12_ROOT_DESCRIPTOR_FLAG_NONE};
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrs{};
+        vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        vrs.Desc_1_1.NumParameters = 1u;
+        vrs.Desc_1_1.pParameters = &rp0;
+        ID3DBlob* rs_blob = nullptr;
+        if (FAILED(p_ser_v(&vrs, &rs_blob, nullptr)) || !rs_blob ||
+            FAILED(Vtbl<CreateRsFn>(dev, 0x80)(dev, 0u, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+                                               __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&rs)))) {
+            ok = false;
+        }
+        if (rs_blob) rs_blob->Release();
+
+        std::uint8_t loose_pkt[28]{};
+        const std::uint16_t t16 = 64u, one16 = 1u;
+        std::memcpy(loose_pkt + 12u, &t16, 2u);
+        std::memcpy(loose_pkt + 14u, &one16, 2u);
+        std::memcpy(loose_pkt + 16u, &one16, 2u);
+        const std::uint32_t rsrc1 = 1u;
+        const std::uint32_t rsrc2 = (2u << 1) | (1u << 7); // user_sgprs=2 (u0 s[0:1]), tgid_x=1
+        std::memcpy(loose_pkt + 20u, &rsrc1, 4u);
+        std::memcpy(loose_pkt + 24u, &rsrc2, 4u);
+
+        // Writes 0x51500042u at dword 0 of RootUAV u0 (s[0:1]) with zero MIMG instructions and zero root tables.
+        const std::uint32_t loose_isa[] = {
+            (0x3Eu << 25) | (210u << 17) | (0u << 9) | 128u,          // v_cmpx_eq_u32 vcc, 0, v0
+            (0x3Fu << 25) | (1u << 17) | (1u << 9) | 128u,           // v_mov_b32 v1, 0
+            (0x3Fu << 25) | (2u << 17) | (1u << 9) | 255u,           // v_mov_b32 v2, 0x51500042
+            0x51500042u,
+            (0x37u << 26) | (28u << 18) | (2u << 14),                // global_store_dword v1, v2, s[0:1]
+            (0u << 16) | (2u << 8) | 1u,
+            EncSopp(1u, 0),                                          // s_endpgm
+        };
+        auto append_u32 = [](std::vector<std::uint8_t>& v, std::uint32_t x) {
+            const std::size_t o = v.size();
+            v.resize(o + 4u);
+            std::memcpy(v.data() + o, &x, 4u);
+        };
+        std::vector<std::uint8_t> kind7;
+        append_u32(kind7, 0x403u);
+        append_u32(kind7, 0x18u + 64u - 0x14u);
+        append_u32(kind7, static_cast<std::uint32_t>(sizeof(loose_isa) / sizeof(loose_isa[0])));
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0x40u);
+        // 0x41 record: RootUAV u0 (rclass=0x103) at root_idx=0, sgpr=0, desc_dwords=2
+        append_u32(kind7, 0x41u);
+        append_u32(kind7, 0x103u);
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0u);
+        append_u32(kind7, (0u << 16) | (0u << 8) | 2u);
+        append_u32(kind7, 0u);
+        append_u32(kind7, 0u);
+        // 0x43 footer
+        append_u32(kind7, 0x43u);
+        for (int k = 0; k < 7; ++k) append_u32(kind7, 0u);
+
+        const std::uint64_t ldesc[9] = {
+            reinterpret_cast<std::uint64_t>(rs),
+            reinterpret_cast<std::uint64_t>(loose_pkt), sizeof(loose_pkt),
+            0ULL, 0ULL,
+            reinterpret_cast<std::uint64_t>(loose_isa), sizeof(loose_isa),
+            reinterpret_cast<std::uint64_t>(kind7.data()), kind7.size(),
+        };
+
+        D3D12_INDIRECT_ARGUMENT_DESC arg_desc{};
+        arg_desc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC sig_desc{sizeof(D3D12_DISPATCH_ARGUMENTS), 1u, &arg_desc, 0u};
+        D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+        D3D12_HEAP_PROPERTIES def_hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_HEAP_PROPERTIES up_hp{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_HEAP_PROPERTIES rb_hp{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC uav_rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL, 256ULL, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN,
+                                   {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        D3D12_RESOURCE_DESC plain_rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL, 256ULL, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN,
+                                     {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+
+        if (!rs ||
+            FAILED(Vtbl<DeserPsoFn>(dev, 0x218)(dev, ldesc, xsx::d3d::kIidID3D12PipelineState, &lpso)) || !lpso ||
+            FAILED(Vtbl<CreateCmdSigFn>(dev, 0x148)(dev, &sig_desc, nullptr, IID_PPV_ARGS(&cmd_sig))) || !cmd_sig ||
+            FAILED(Vtbl<CreateQFn>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &q)) || !q ||
+            FAILED(Vtbl<CreateAllocFn>(dev, 0x48)(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc)) || !alloc ||
+            FAILED(Vtbl<CreateClFn>(dev, 0x60)(dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr,
+                                                  xsx::d3d::kIidID3D12GraphicsCommandList, &cl)) || !cl ||
+            FAILED(Vtbl<CreateFenceFn>(dev, 0x120)(dev, 0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))) || !gate ||
+            FAILED(Vtbl<CreateCommFn>(dev, 0xD8)(dev, &def_hp, D3D12_HEAP_FLAG_NONE, &uav_rd,
+                                                 D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                 xsx::d3d::kIidID3D12Resource, &out_res)) || !out_res ||
+            FAILED(Vtbl<CreateCommFn>(dev, 0xD8)(dev, &up_hp, D3D12_HEAP_FLAG_NONE, &plain_rd,
+                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                 xsx::d3d::kIidID3D12Resource, &args_res)) || !args_res ||
+            FAILED(Vtbl<CreateCommFn>(dev, 0xD8)(dev, &rb_hp, D3D12_HEAP_FLAG_NONE, &plain_rd,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 xsx::d3d::kIidID3D12Resource, &out_rb)) || !out_rb) {
+            ok = false;
+        } else {
+            void* amap = nullptr;
+            if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(args_res, 0x40)(
+                    args_res, 0u, nullptr, &amap)) && amap) {
+                const D3D12_DISPATCH_ARGUMENTS da{1u, 1u, 1u};
+                std::memcpy(amap, &da, sizeof(da));
+                Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(args_res, 0x48)(args_res, 0u, nullptr);
+            }
+
+            const UINT cbv_incr = Vtbl<GetIncrFn>(dev, 0x78)(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            const std::uint64_t placed_cpu0 = Vtbl<HeapGetStartFn>(cbv_heap_1m, 0x48)(cbv_heap_1m);
+            const std::uint64_t gpu0 = Vtbl<HeapGetStartFn>(cbv_heap_1m, 0x50)(cbv_heap_1m);
+            const std::uint64_t cpu_uav0 = Vtbl<HeapGetStartFn>(cpu_uav_heap, 0x48)(cpu_uav_heap);
+
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc{};
+            uav_desc.Format = DXGI_FORMAT_R32_UINT;
+            uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            uav_desc.Buffer = {0ULL, 64u, 0u, 0ULL, D3D12_BUFFER_UAV_FLAG_NONE};
+            Vtbl<CreateUavFn>(dev, 0x98)(dev, out_res, nullptr, &uav_desc, placed_cpu0 + 5ULL * 32ULL);
+            Vtbl<CreateUavFn>(dev, 0x98)(dev, out_res, nullptr, &uav_desc, cpu_uav0);
+
+            const D3D12_GPU_VIRTUAL_ADDRESS out_va = Vtbl<D3D12_GPU_VIRTUAL_ADDRESS(WINAPI*)(void*)>(out_res, 0x58)(out_res);
+            diag->ResetPlacedHeapWatchTelemetry();
+
+            void* heaps[1] = {cbv_heap_1m};
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(cl, 0x100)(cl, 1u, heaps);
+            const UINT clear_vals[4]{0x11223344u, 0x11223344u, 0x11223344u, 0x11223344u};
+            Vtbl<void(WINAPI*)(void*, std::uint64_t, std::uint64_t, void*, const UINT*, UINT, const D3D12_RECT*)>(
+                cl, 0x1A8)(cl, gpu0 + 5ULL * cbv_incr, cpu_uav0, out_res, clear_vals, 0u, nullptr);
+
+            // Intentionally do NOT call WaitForAsyncPsoIdle() before binding and dispatching via ExecuteIndirect.
+            Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl, 0x108)(cl, rs);
+            Vtbl<void(WINAPI*)(void*, void*)>(cl, 0xC8)(cl, lpso);
+            Vtbl<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl, 0x168)(cl, 0u, out_va);
+            Vtbl<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(cl, 0x1E8)(
+                cl, cmd_sig, 1u, args_res, 0ULL, nullptr, 0ULL);
+            Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(cl, 0x78)(
+                cl, out_rb, 0ULL, out_res, 0ULL, 256ULL);
+
+            const HRESULT close_hr = Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+            void* lists[1] = {cl};
+            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, lists);
+            Vtbl<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(q, 0x80)(q, gate, 1ULL);
+            gate->SetEventOnCompletion(1ULL, nullptr);
+
+            std::uint32_t got[4]{};
+            void* rmap = nullptr;
+            const D3D12_RANGE rr{0u, sizeof(got)};
+            if (SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(out_rb, 0x40)(
+                    out_rb, 0u, &rr, &rmap)) && rmap) {
+                std::memcpy(got, rmap, sizeof(got));
+                Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(out_rb, 0x48)(out_rb, 0u, nullptr);
+            }
+
+            xsx::d3d::XsxPlacedHeapWatchTelemetry watch_tel{};
+            (void)diag->GetPlacedHeapWatchTelemetry(&watch_tel);
+            const HRESULT rem_hr = diag->GetNativeDevice()->GetDeviceRemovedReason();
+            if (FAILED(close_hr) || got[0] != 0x51500042u || got[1] != 0x11223344u || rem_hr != S_OK ||
+                watch_tel.sync_calls != 0u) {
+                std::fprintf(stderr,
+                             "[FAIL] M5 Loose FSPX + async ExecuteIndirect check: close=0x%08lX got=[0x%08X, 0x%08X] rem=0x%08lX sync_calls=%llu\n",
+                             static_cast<unsigned long>(close_hr), got[0], got[1], static_cast<unsigned long>(rem_hr),
+                             static_cast<unsigned long long>(watch_tel.sync_calls));
+                ok = false;
+            } else {
+                std::printf("[PASS] M5 Loose FSPX (+0x218) async ExecuteIndirect + ClearUav slot scope verified (sync_calls=0)\n");
+            }
+        }
+    } else {
+        ok = false;
+    }
+
+    if (out_rb) Vtbl<RelFn>(out_rb, 0x10)(out_rb);
+    if (args_res) Vtbl<RelFn>(args_res, 0x10)(args_res);
+    if (out_res) Vtbl<RelFn>(out_res, 0x10)(out_res);
+    if (gate) gate->Release();
+    if (cl) Vtbl<RelFn>(cl, 0x10)(cl);
+    if (alloc) Vtbl<RelFn>(alloc, 0x10)(alloc);
+    if (q) Vtbl<RelFn>(q, 0x10)(q);
+    if (cmd_sig) cmd_sig->Release();
+    if (lpso) Vtbl<RelFn>(lpso, 0x10)(lpso);
+    if (rs) rs->Release();
+    if (cpu_uav_heap) Vtbl<RelFn>(cpu_uav_heap, 0x10)(cpu_uav_heap);
+    if (cbv_heap_1m) Vtbl<RelFn>(cbv_heap_1m, 0x10)(cbv_heap_1m);
+    if (placed_1m_mem) VirtualFree(placed_1m_mem, 0u, MEM_RELEASE);
+    diag->SetComputeAliasModeOverride(-1);
+    diag->SetForceAsyncPsoMode(false);
+    diag->SetAllowGameRootSignatures(false);
+    diag->Release();
+    Vtbl<RelFn>(dev, 0x10)(dev);
+    return ok;
+}
+
 } // namespace
 
 bool TestPkt22AsyncPsoLibraryAndClzeroPatch(const std::filesystem::path& bin_dir) {
@@ -1773,6 +2056,7 @@ bool TestPkt22AsyncPsoLibraryAndClzeroPatch(const std::filesystem::path& bin_dir
     if (!TestCorpusBreakableGlassAndLargeMsPsPsos(bin_dir)) return false;
     if (!TestHeaplessVaDirSpillAndDispatchX()) return false;
     if (!TestMilestone4HeapFormatsIndirectAndAliases()) return false;
+    if (!TestMilestone5LooseFspxScopeAndAsyncIndirect()) return false;
     return true;
 }
 

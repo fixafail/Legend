@@ -25,6 +25,8 @@ struct PipelineStage {
     std::map<PixelCode, std::shared_ptr<const shader::NativeShaderBinary>, std::owner_less<PixelCode>> prepared_pixels;
     std::optional<shader::StageResourceAccess> resource_access;
     bool has_spilled_user_data = false;
+    bool guest_bounded_resource_tables = false;
+    bool guest_no_mimg = false;
     std::array<std::uint32_t, 3> cs_threads{1u, 1u, 1u};
     struct PixelLinks {
         std::vector<std::pair<std::uint32_t, shader::SignatureElement>> unused;

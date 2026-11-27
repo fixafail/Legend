@@ -168,6 +168,7 @@ struct IXsxD3D12Diagnostics : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetAsyncPsoTelemetry(XsxAsyncPsoTelemetry* out) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetDetilerScratchTelemetry(XsxDetilerScratchTelemetry* out) = 0;
     virtual void STDMETHODCALLTYPE ResetDetilerScratchPeakTelemetry() = 0;
+    virtual void STDMETHODCALLTYPE SetComputeAliasModeOverride(int mode) = 0;
 };
 
 } // namespace xsx::d3d
