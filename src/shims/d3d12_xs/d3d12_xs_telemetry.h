@@ -45,6 +45,8 @@ void RecordFormatSanitizeTelemetry(DXGI_FORMAT before_fmt, DXGI_FORMAT after_fmt
 void RecordTopologyApproxTelemetry() noexcept;
 void LogDredReportOnce(ID3D12Device* dev) noexcept;
 void PollDeviceRemovedTelemetry(ID3D12Device* native_dev) noexcept;
+// Diagnostic only (XSX_TRACE_COMPUTE_TABLES): folded indirect arguments recorded for the traced shader.
+void DumpTracedIndirectFolds() noexcept;
 // Logs DRED as soon as the device is removed, independent of the API call that notices it first.
 // Uses a fence event for UINT64_MAX, which signals on device removal.
 void WatchDeviceRemoval(ID3D12Device* native_dev) noexcept;

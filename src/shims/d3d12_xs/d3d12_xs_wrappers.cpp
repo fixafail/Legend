@@ -3326,6 +3326,48 @@ void LogComputeTableTrace(const char* stage, SIZE_T dest, const char* detail, UI
     XSX_LOG_INFO("d3d12_xs.dll", msg);
 }
 
+// Diagnostic only (same switch): device-written copies of the folded indirect arguments of the traced
+// compute shader. The copies land in a persistently mapped readback buffer and are printed when the
+// device is removed, so the values the GPU used survive a hang of the following dispatch.
+struct IndirectFoldTrace {
+    static constexpr UINT kEntryBytes = 128;
+    static constexpr UINT kEntries = 512;
+    std::mutex mutex;
+    Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+    std::uint32_t* mapped = nullptr;
+    std::vector<std::string> labels;
+};
+
+IndirectFoldTrace& TracedIndirectFolds() {
+    static IndirectFoldTrace trace;
+    return trace;
+}
+
+bool ReserveIndirectFoldTrace(ID3D12Device* device, std::string label, ID3D12Resource** out, UINT64* offset) {
+    auto& t = TracedIndirectFolds();
+    std::lock_guard lock(t.mutex);
+    if (!device || t.labels.size() >= IndirectFoldTrace::kEntries) return false;
+    if (!t.readback) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL,
+                               UINT64(IndirectFoldTrace::kEntryBytes) * IndirectFoldTrace::kEntries, 1u, 1u, 1u,
+                               DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        void* mapped = nullptr;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   nullptr, IID_PPV_ARGS(&t.readback))) ||
+            FAILED(t.readback->Map(0, nullptr, &mapped)) || !mapped) {
+            t.readback.Reset();
+            return false;
+        }
+        t.mapped = static_cast<std::uint32_t*>(mapped);
+        std::memset(t.mapped, 0, static_cast<size_t>(rd.Width));
+    }
+    *out = t.readback.Get();
+    *offset = UINT64(t.labels.size()) * IndirectFoldTrace::kEntryBytes;
+    t.labels.push_back(std::move(label));
+    return true;
+}
+
 bool IsTracedComputeSlot(SIZE_T dest) {
     if (ComputeTableTraceFilter().empty()) return false;
     auto& t = TracedComputeTables();
@@ -3699,7 +3741,8 @@ void main() {
     uint ngx = gx;
     uint ngy = gy;
     if (gx > 65535u) {
-        stride = (gx + 32767u) / 32768u;
+        // Rounded-up division without the 32-bit overflow of (gx + 32767) for gx near UINT_MAX.
+        stride = gx / 32768u + ((gx & 32767u) != 0u ? 1u : 0u);
         ngx = 32768u;
         ngy = gy * stride;
     }
@@ -5881,7 +5924,8 @@ struct XboxCommandList {
             UINT native_gy = y;
             UINT fold_stride = 0u;
             if (x > 65535u) {
-                fold_stride = (x + 32767u) / 32768u;
+                // Rounded-up division without the 32-bit overflow of (x + 32767) for x near UINT_MAX.
+                fold_stride = x / 32768u + ((x & 32767u) != 0u ? 1u : 0u);
                 native_gx = 32768u;
                 native_gy = y * fold_stride;
             }
@@ -5927,9 +5971,9 @@ struct XboxCommandList {
                 if (DredShaderMarkersEnabled() || ComputeDispatchTimingEnabled()) {
                     disp_ctx = FormatDirectComputeContext(s, x, y, z, native_gx, native_gy);
                 }
-                if (!ComputeTableTraceFilter().empty() && s->bound_xpso &&
-                    s->bound_xpso->classification.cs_hash.starts_with(ComputeTableTraceFilter())) {
+                if (IsTracedComputeShader(s)) {
                     LogComputeTableTrace("dispatch", 0, FormatDirectComputeContext(s, x, y, z, native_gx, native_gy).c_str(), 0, 0);
+                    TraceComputeRootState(s, "dispatch");
                 }
                 if (DredShaderMarkersEnabled()) {
                     s->EmitDredMarker(disp_ctx);
@@ -6547,6 +6591,40 @@ struct XboxCommandList {
         std::wstring wtext(text.begin(), text.end());
         native->SetMarker(0u, wtext.c_str(), static_cast<UINT>((wtext.size() + 1u) * sizeof(wchar_t)));
         dred_shader_markers.push_back(std::move(text));
+    }
+
+    static bool IsTracedComputeShader(const XboxCommandList* s) {
+        return !ComputeTableTraceFilter().empty() && s && s->bound_xpso &&
+               s->bound_xpso->classification.cs_hash.starts_with(ComputeTableTraceFilter());
+    }
+
+    // Diagnostic only: the root dwords as the shader's user SGPRs see them and the bound resource heap.
+    static void TraceComputeRootState(const XboxCommandList* s, const char* what) {
+        if (!IsTracedComputeShader(s)) return;
+        const auto* rs = s->bound_compute_xrs;
+        std::string sgprs, offsets;
+        char word[16]{};
+        for (UINT i = 0; i < 16u; ++i) {
+            std::snprintf(word, sizeof(word), "%08X ", s->compute_root_sgprs[i]);
+            sgprs += word;
+        }
+        for (UINT i = 0; rs && i < (std::min)(rs->num_game_params, 8u) && i < kMaxTrackedRootParams; ++i) {
+            std::snprintf(word, sizeof(word), "%u ", rs->param_sgpr_offset[i]);
+            offsets += word;
+        }
+        const auto* heap = s->bound_cbv_xh;
+        const UINT64 native_gpu = heap && heap->native ? heap->native->GetGPUDescriptorHandleForHeapStart().ptr : 0ULL;
+        const UINT native_count = heap && heap->native ? heap->native->GetDesc().NumDescriptors : 0u;
+        char detail[640]{};
+        std::snprintf(detail, sizeof(detail),
+                      "%s shd=%.16s root_sgprs=[%s] param_sgpr_offset=[%s] heap gpu=[0x%llx,0x%llx) incr=%u "
+                      "placed=0x%llx+0x%llx native_gpu=0x%llx native_count=%u",
+                      what, s->bound_xpso->classification.cs_hash.c_str(), sgprs.c_str(), offsets.c_str(),
+                      static_cast<unsigned long long>(s->bound_cbv_gpu_begin), static_cast<unsigned long long>(s->bound_cbv_gpu_end),
+                      s->bound_cbv_incr, static_cast<unsigned long long>(s->bound_cbv_placed_base),
+                      static_cast<unsigned long long>(s->bound_cbv_placed_size), static_cast<unsigned long long>(native_gpu),
+                      native_count);
+        LogComputeTableTrace("root", 0, detail, 0, 0);
     }
 
     static std::string FormatDirectComputeContext(const XboxCommandList* s,
@@ -8658,6 +8736,20 @@ struct XboxCommandList {
                         }
                         s->native->Dispatch(1u, 1u, 1u);
                         EndComputeOpTiming(s, fold_timing_idx);
+                        if (IsTracedComputeShader(s)) {
+                            char label[192]{};
+                            std::snprintf(label, sizeof(label), "shd=%.16s arg_va=0x%llx stride_dw=%u term_off=%u tx=%u",
+                                          s->bound_xpso->classification.cs_hash.c_str(),
+                                          static_cast<unsigned long long>(orig_nat_arg->GetGPUVirtualAddress() + aoff),
+                                          stride_dw, action.probe_layout.terminal_offset, tx);
+                            ID3D12Resource* rb = nullptr;
+                            UINT64 rb_off = 0ULL;
+                            if (ReserveIndirectFoldTrace(s->owner->native, label, &rb, &rb_off)) {
+                                TransitionNativeDefaultResource(s, scratch_buf, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                s->native->CopyBufferRegion(rb, rb_off, scratch_buf, slice_off, 16u);
+                                s->native->CopyBufferRegion(rb, rb_off + 16u, scratch_buf, slice_off + 256u, 64u);
+                            }
+                        }
 
                         TransitionNativeDefaultResource(
                             s, scratch_buf,
@@ -8714,6 +8806,10 @@ struct XboxCommandList {
                     if (DredShaderMarkersEnabled()) s->EmitDredMarker(ictx);
                     if (is_comp) ind_timing_idx = BeginComputeOpTiming(s, std::move(ictx));
                 }
+                if (is_comp && IsTracedComputeShader(s)) {
+                    LogComputeTableTrace("dispatch", 0, FormatIndirectContext(s, is_comp, nat_arg, aoff, maxc, nat_count, coff, folded_indirect).c_str(), 0, 0);
+                    TraceComputeRootState(s, "indirect");
+                }
                 s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
                 EndComputeOpTiming(s, ind_timing_idx);
                 if (s->bound_xpso && s->bound_xpso->is_compute_pso) {
@@ -8729,6 +8825,10 @@ struct XboxCommandList {
                     std::string ictx = FormatIndirectContext(s, is_comp, nat_arg, aoff, maxc, nat_count, coff, folded_indirect);
                     if (DredShaderMarkersEnabled()) s->EmitDredMarker(ictx);
                     if (is_comp) ind_timing_idx = BeginComputeOpTiming(s, std::move(ictx));
+                }
+                if (is_comp && IsTracedComputeShader(s)) {
+                    LogComputeTableTrace("dispatch", 0, FormatIndirectContext(s, is_comp, nat_arg, aoff, maxc, nat_count, coff, folded_indirect).c_str(), 0, 0);
+                    TraceComputeRootState(s, "indirect");
                 }
                 s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
                 EndComputeOpTiming(s, ind_timing_idx);
@@ -17093,6 +17193,25 @@ const void* const kDeviceVtable[192] = {
 };
 
 } // namespace
+
+void DumpTracedIndirectFolds() noexcept {
+    auto& t = TracedIndirectFolds();
+    std::lock_guard lock(t.mutex);
+    if (!t.mapped) return;
+    for (std::size_t k = 0; k < t.labels.size(); ++k) {
+        const std::uint32_t* w = t.mapped + k * (IndirectFoldTrace::kEntryBytes / 4u);
+        std::string args;
+        char word[16]{};
+        for (UINT i = 0; i < 16u; ++i) {
+            std::snprintf(word, sizeof(word), "%08X ", w[4 + i]);
+            args += word;
+        }
+        char msg[512]{};
+        std::snprintf(msg, sizeof(msg), "Indirect fold trace #%zu %s meta=[stride=%u gx=%u threads=%u] record=[%s]", k,
+                      t.labels[k].c_str(), w[0], w[1], w[2], args.c_str());
+        XSX_LOG_INFO("d3d12_xs.dll", msg);
+    }
+}
 
 void SetVirtualMemoryConfig(const D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION& cfg) noexcept {
     std::lock_guard<std::mutex> lock(g_vm_cfg_mutex);
