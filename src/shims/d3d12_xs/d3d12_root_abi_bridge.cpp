@@ -164,6 +164,7 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
             std::int32_t max_table_idx = -1;
             for (UINT i = 0u; i < src.NumParameters; ++i) {
                 const auto& p = src.pParameters[i];
+                if (i < n_params) xrs->param_sgpr_offset[i] = dword_cost;
                 dword_cost += ComputeParamDwordCost(p);
                 if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE &&
                     p.DescriptorTable.NumDescriptorRanges > 0u && p.DescriptorTable.pDescriptorRanges) {
@@ -211,6 +212,7 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                     xrs->params[i] = sum;
                 }
             }
+            xrs->total_game_sgprs = dword_cost;
 
             const UINT needed_tables = static_cast<UINT>(max_table_idx + 1);
             auto direct = std::make_shared<xsx::shader::PipelineRootLayout>();
@@ -255,6 +257,15 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                 aug_params.push_back(vadir);
                 dword_cost += 2;
             }
+            if (dword_cost + needed_tables + 2u <= D3D12_MAX_ROOT_COST) {
+                D3D12_ROOT_PARAMETER1 spill{};
+                spill.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                spill.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                spill.Descriptor = {997, kSyntheticRootTablesSpace, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+                xrs->user_spill_root_param = static_cast<UINT>(aug_params.size());
+                aug_params.push_back(spill);
+                dword_cost += 2;
+            }
             if (max_table_idx >= 0 && dword_cost < 64u) {
                 const std::uint32_t needed = static_cast<std::uint32_t>(max_table_idx) + 1u;
                 const std::uint32_t avail = 64u - dword_cost;
@@ -271,15 +282,6 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                     aug_params.push_back(tbl_cb);
                     dword_cost += alloc_dwords;
                 }
-            }
-            if (dword_cost + 2u <= D3D12_MAX_ROOT_COST) {
-                D3D12_ROOT_PARAMETER1 spill{};
-                spill.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-                spill.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-                spill.Descriptor = {997, kSyntheticRootTablesSpace, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
-                xrs->user_spill_root_param = static_cast<UINT>(aug_params.size());
-                aug_params.push_back(spill);
-                dword_cost += 2;
             }
 
             constexpr UINT kBindlessHeapFlags = 0x400u | 0x800u; // CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED

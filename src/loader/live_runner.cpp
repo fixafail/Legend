@@ -329,6 +329,16 @@ void ApplyInRamImportOverrides(HANDLE proc,
         for (const auto& rule : kRules) {
             if (lower == rule.orig_lower) {
                 std::error_code ec;
+                if (lower == "xboxbvhbuilder.dll") {
+                    wchar_t force_buf[8]{};
+                    const bool force_shim =
+                        (GetEnvironmentVariableW(L"XSX_FORCE_SHIM_BVH", force_buf, 8u) > 0u && force_buf[0] == L'1');
+                    if (!force_shim && std::filesystem::exists(game_dir / dll_name, ec) &&
+                        std::filesystem::file_size(game_dir / dll_name, ec) >= 4096u) {
+                        XSX_LOG_INFO("LIVE", std::string("Using native game ") + dll_name + " (no xsx_bvh override)");
+                        continue;
+                    }
+                }
                 const bool has_alias = std::filesystem::exists(bin_dir / rule.alias_name, ec);
                 const bool need_override = rule.always_override || std::filesystem::exists(game_dir / dll_name, ec);
                 if (has_alias && need_override && std::strlen(rule.alias_name) <= dll_name.size()) {

@@ -54,8 +54,52 @@ std::shared_ptr<PipelineStage> PipelineStages::Intern(shader::ShaderRecompiler& 
 static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& result) {
     if (!stage.resource_access) {
         shader::ParsedShaderContainer guest;
-        stage.resource_access = shader::ParseShaderContainer(stage.source.data(), stage.source.size(), stage.kind, guest)
-            ? shader::AnalyzeStageResourceAccess(guest) : shader::StageResourceAccess{};
+        if (shader::ParseShaderContainer(stage.source.data(), stage.source.size(), stage.kind, guest)) {
+            stage.resource_access = shader::AnalyzeStageResourceAccess(guest);
+            stage.has_spilled_user_data = guest.root_abi.has_spilled_user_data;
+            std::uint32_t tx = guest.num_threads[0];
+            std::uint32_t ty = guest.num_threads[1];
+            std::uint32_t tz = guest.num_threads[2];
+            if (guest.kind == shader::ContainerKind::ScarlettAcccFspx && tx * ty * tz <= 1u &&
+                guest.unpacked_module.size() >= 16u &&
+                std::memcmp(guest.unpacked_module.data(), "FSPX", 4) == 0) {
+                const std::uint8_t* fspx = guest.unpacked_module.data();
+                const std::size_t fspx_sz = guest.unpacked_module.size();
+                auto r32 = [](const std::uint8_t* p) noexcept -> std::uint32_t {
+                    std::uint32_t v = 0u;
+                    std::memcpy(&v, p, sizeof(v));
+                    return v;
+                };
+                auto r16 = [](const std::uint8_t* p) noexcept -> std::uint16_t {
+                    std::uint16_t v = 0u;
+                    std::memcpy(&v, p, sizeof(v));
+                    return v;
+                };
+                const std::uint32_t entry_count = r32(fspx + 8u);
+                if (entry_count <= 64u && 16u + static_cast<std::size_t>(entry_count) * 16u <= fspx_sz) {
+                    for (std::uint32_t ei = 0u; ei < entry_count; ++ei) {
+                        const std::uint8_t* ent = fspx + 16u + static_cast<std::size_t>(ei) * 16u;
+                        const std::uint32_t ty_sec = r32(ent + 0u);
+                        const std::uint32_t off = r32(ent + 4u);
+                        const std::uint32_t sz = r32(ent + 8u);
+                        if (ty_sec == 0u && sz >= 28u && static_cast<std::size_t>(off) + sz <= fspx_sz) {
+                            const std::uint8_t* pkt = fspx + off;
+                            tx = r16(pkt + 12u);
+                            ty = r16(pkt + 14u);
+                            tz = r16(pkt + 16u);
+                            break;
+                        }
+                    }
+                }
+            }
+            stage.cs_threads = {
+                (std::max)(1u, tx),
+                (std::max)(1u, ty),
+                (std::max)(1u, tz),
+            };
+        } else {
+            stage.resource_access = shader::StageResourceAccess{};
+        }
     }
     result.fixed_table_access = stage.resource_access->fixed_tables;
     if (!result.may_access_textures || (!result.dxil_bytecode.empty() && result.bounded_resource_tables)) {

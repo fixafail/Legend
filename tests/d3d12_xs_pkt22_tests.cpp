@@ -828,6 +828,387 @@ bool TestCorpusBreakableGlassAndLargeMsPsPsos(const std::filesystem::path& bin_d
     return all_ok;
 }
 
+bool TestHeaplessVaDirSpillAndDispatchX() {
+    HMODULE h_xmem = GetModuleHandleW(L"xmem.dll");
+    if (!h_xmem) h_xmem = LoadLibraryW(L"xmem.dll");
+    if (!h_xmem) return false;
+    using XMemAllocPhysFn = BOOL(WINAPI*)(std::uint32_t, std::uintptr_t*, std::uintptr_t*);
+    using XMemFreePhysFn = BOOL(WINAPI*)(std::uintptr_t, const std::uintptr_t*);
+    using XMemVAllocFn = void*(WINAPI*)(void*, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t);
+    using XMemMapPhysFn = void*(WINAPI*)(void*, std::uintptr_t, const std::uintptr_t*);
+    auto fn_alloc_phys = reinterpret_cast<XMemAllocPhysFn>(GetProcAddress(h_xmem, "XMemAllocatePhysicalPages"));
+    auto fn_free_phys = reinterpret_cast<XMemFreePhysFn>(GetProcAddress(h_xmem, "XMemFreePhysicalPages"));
+    auto fn_valloc = reinterpret_cast<XMemVAllocFn>(GetProcAddress(h_xmem, "XMemVirtualAlloc"));
+    auto fn_map_phys = reinterpret_cast<XMemMapPhysFn>(GetProcAddress(h_xmem, "XMemMapPhysicalPages"));
+    if (!fn_alloc_phys || !fn_free_phys || !fn_valloc || !fn_map_phys) return false;
+
+    xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.version = 0x20004u;
+    void* dev = nullptr;
+    if (FAILED(D3D12XboxCreateDevice(nullptr, &params, xsx::d3d::kIidID3D12Device11, &dev)) || !dev) {
+        return false;
+    }
+
+    using QiFn = HRESULT(WINAPI*)(void*, REFIID, void**);
+    using RelFn = ULONG(WINAPI*)(void*);
+    using CreateQFn = HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+    using CreateAllocFn = HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateClFn = HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**);
+    using CreateFenceFn = HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**);
+    using CreateRsFn = HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**);
+    using CreateCsPsoFn = HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
+    using DeserPsoFn = HRESULT(WINAPI*)(void*, const void*, REFIID, void**);
+
+    xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+    if (FAILED(Vtbl<QiFn>(dev, 0x00)(dev, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag))) || !diag) {
+        Vtbl<RelFn>(dev, 0x10)(dev);
+        return false;
+    }
+    diag->SetAllowGameRootSignatures(true);
+
+    bool ok = true;
+
+    // A. Compile all 52 real XboxBvhBuilder.dll DXBC compute PSOs when present on disk.
+    const std::filesystem::path bvh_dll = L"I:\\1-gta6xbox\\GTA6\\XboxBvhBuilder.dll";
+    std::error_code ec;
+    if (std::filesystem::exists(bvh_dll, ec)) {
+        std::vector<std::uint8_t> dll_bytes;
+        if (!LoadCorpusFile(bvh_dll, dll_bytes)) {
+            std::fprintf(stderr, "[FAIL] Failed to read XboxBvhBuilder.dll\n");
+            diag->SetAllowGameRootSignatures(false);
+            diag->Release();
+            Vtbl<RelFn>(dev, 0x10)(dev);
+            return false;
+        }
+        std::size_t pos = 0u;
+        int bvh_psos = 0;
+        while (pos + 32u <= dll_bytes.size()) {
+            const auto* cur = dll_bytes.data() + pos;
+            if (std::memcmp(cur, "DXBC", 4) == 0) {
+                std::uint32_t total_sz = 0u, cc = 0u;
+                std::memcpy(&total_sz, cur + 24u, 4u);
+                std::memcpy(&cc, cur + 28u, 4u);
+                if (total_sz >= 64u && total_sz <= 0x200000u && cc >= 1u && cc <= 32u && pos + total_sz <= dll_bytes.size()) {
+                    const std::uint8_t* rts0_body = nullptr;
+                    std::size_t rts0_sz = 0u;
+                    for (std::uint32_t ci = 0u; ci < cc; ++ci) {
+                        std::uint32_t coff = 0u;
+                        std::memcpy(&coff, cur + 32u + ci * 4u, 4u);
+                        if (coff + 8u <= total_sz && std::memcmp(cur + coff, "RTS0", 4) == 0) {
+                            std::uint32_t csz = 0u;
+                            std::memcpy(&csz, cur + coff + 4u, 4u);
+                            if (coff + 8u + csz <= total_sz) {
+                                rts0_body = cur + coff + 8u;
+                                rts0_sz = csz;
+                            }
+                        }
+                    }
+                    ID3D12RootSignature* rs = nullptr;
+                    if (!rts0_body || FAILED(Vtbl<CreateRsFn>(dev, 0x80)(
+                                          dev, 0u, rts0_body, rts0_sz, __uuidof(ID3D12RootSignature),
+                                          reinterpret_cast<void**>(&rs))) || !rs) {
+                        std::fprintf(stderr, "[FAIL] XboxBvhBuilder RS #%d failed\n", bvh_psos);
+                        ok = false;
+                        break;
+                    }
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+                    cd.pRootSignature = rs;
+                    cd.CS = {cur, total_sz};
+                    void* pso = nullptr;
+                    const HRESULT phr = Vtbl<CreateCsPsoFn>(dev, 0x58)(
+                        dev, &cd, xsx::d3d::kIidID3D12PipelineState, &pso);
+                    rs->Release();
+                    if (FAILED(phr) || !pso) {
+                        std::fprintf(stderr, "[FAIL] XboxBvhBuilder PSO #%d failed hr=0x%08lX\n",
+                                     bvh_psos, static_cast<unsigned long>(phr));
+                        ok = false;
+                        break;
+                    }
+                    Vtbl<RelFn>(pso, 0x10)(pso);
+                    ++bvh_psos;
+                    pos += total_sz;
+                    continue;
+                }
+            }
+            ++pos;
+        }
+        if (ok && bvh_psos != 52) {
+            std::fprintf(stderr, "[FAIL] Expected 52 XboxBvhBuilder PSOs, built %d\n", bvh_psos);
+            ok = false;
+        } else if (ok) {
+            std::printf("[PASS] Built all %d native RTX 4080 Compute PSOs directly from XboxBvhBuilder.dll\n", bvh_psos);
+        }
+    }
+
+    // B. Heapless spilled-user-data CS execution using _xsx_user_spill (t997), _xsx_va_dir (t998),
+    //    DispatchX (+0x280, flags=0x20), BarrierGroups (+0x490), Wait (+0x248), Write64 (+0x240), and >65,535 fold.
+    if (ok) {
+        std::uintptr_t pfn_cnt = 2u;
+        std::uintptr_t pfns[2]{};
+        if (!fn_alloc_phys(0u, &pfn_cnt, pfns) || pfn_cnt != 2u) {
+            ok = false;
+        } else {
+            auto* src_ptr = static_cast<std::uint32_t*>(fn_valloc(nullptr, 65536u, 0x20402000u, 0x21u, 0x2004u));
+            auto* dst_ptr = static_cast<std::uint32_t*>(fn_valloc(nullptr, 65536u, 0x20402000u, 0x21u, 0x2004u));
+            if (!src_ptr || !dst_ptr ||
+                fn_map_phys(src_ptr, 1u, &pfns[0]) != src_ptr ||
+                fn_map_phys(dst_ptr, 1u, &pfns[1]) != dst_ptr) {
+                ok = false;
+            } else {
+                for (std::uint32_t i = 0u; i < 64u; ++i) {
+                    src_ptr[i] = 0x11223344u + i;
+                    dst_ptr[i] = 0u;
+                }
+
+                HMODULE h_d3d12_xs = GetModuleHandleW(L"d3d12_xs.dll");
+                auto p_ser_v = reinterpret_cast<HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**)>(
+                    h_d3d12_xs ? GetProcAddress(h_d3d12_xs, "D3D12SerializeVersionedRootSignature") : nullptr);
+                D3D12_ROOT_PARAMETER1 rp0{};
+                rp0.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                rp0.Constants = {0u, 0u, 20u};
+                D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrs{};
+                vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+                vrs.Desc_1_1.NumParameters = 1u;
+                vrs.Desc_1_1.pParameters = &rp0;
+                ID3DBlob* rs_blob = nullptr;
+                ID3D12RootSignature* rs = nullptr;
+                if (!p_ser_v || FAILED(p_ser_v(&vrs, &rs_blob, nullptr)) || !rs_blob ||
+                    FAILED(Vtbl<CreateRsFn>(dev, 0x80)(dev, 0u, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+                                                       __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&rs)))) {
+                    ok = false;
+                }
+                if (rs_blob) rs_blob->Release();
+
+                auto append_u32 = [](std::vector<std::uint8_t>& v, std::uint32_t x) {
+                    const std::size_t o = v.size();
+                    v.resize(o + 4u);
+                    std::memcpy(v.data() + o, &x, 4u);
+                };
+                auto make_spilled_fspx_dxbc = [&](const std::vector<std::uint32_t>& isa,
+                                                  std::uint16_t tx, std::uint16_t ty, std::uint16_t tz,
+                                                  std::uint32_t const_dwords) -> std::vector<std::uint8_t> {
+                    std::vector<std::uint8_t> pkt(28u, 0u);
+                    std::memcpy(pkt.data() + 12u, &tx, 2u);
+                    std::memcpy(pkt.data() + 14u, &ty, 2u);
+                    std::memcpy(pkt.data() + 16u, &tz, 2u);
+                    const std::uint32_t rsrc1 = 1u;
+                    const std::uint32_t rsrc2 = (2u << 1) | (1u << 7); // user_sgprs=2, tgid_x=1
+                    std::memcpy(pkt.data() + 20u, &rsrc1, 4u);
+                    std::memcpy(pkt.data() + 24u, &rsrc2, 4u);
+
+                    std::vector<std::uint8_t> kind7;
+                    append_u32(kind7, 0x403u);
+                    append_u32(kind7, 0x18u + 64u - 0x14u);
+                    append_u32(kind7, static_cast<std::uint32_t>(isa.size()));
+                    append_u32(kind7, 0u);
+                    append_u32(kind7, 0u);
+                    append_u32(kind7, 0x40u);
+                    // 0x41 record: RootConstants b0 at sgpr=16, root_idx=0, desc_dwords=const_dwords
+                    append_u32(kind7, 0x41u);
+                    append_u32(kind7, 0x002u);
+                    append_u32(kind7, 0u);
+                    append_u32(kind7, 0u);
+                    append_u32(kind7, 0u);
+                    append_u32(kind7, (16u << 8) | const_dwords);
+                    append_u32(kind7, 0u);
+                    append_u32(kind7, 0u);
+                    // 0x43 footer
+                    append_u32(kind7, 0x43u);
+                    for (int k = 0; k < 7; ++k) append_u32(kind7, 0u);
+
+                    std::vector<std::uint8_t> code_bytes(isa.size() * 4u);
+                    std::memcpy(code_bytes.data(), isa.data(), code_bytes.size());
+
+                    std::vector<std::uint8_t> fspx;
+                    fspx.insert(fspx.end(), {'F', 'S', 'P', 'X'});
+                    append_u32(fspx, 1u);
+                    append_u32(fspx, 3u);
+                    append_u32(fspx, 0u);
+                    const std::uint32_t off0 = 16u + 48u;
+                    const std::uint32_t off1 = off0 + static_cast<std::uint32_t>(pkt.size());
+                    const std::uint32_t off2 = off1 + static_cast<std::uint32_t>(code_bytes.size());
+                    const std::uint32_t tbl[12] = {
+                        0u, off0, static_cast<std::uint32_t>(pkt.size()), 0u,
+                        6u, off1, static_cast<std::uint32_t>(code_bytes.size()), 0u,
+                        7u, off2, static_cast<std::uint32_t>(kind7.size()), 0u,
+                    };
+                    for (std::uint32_t w : tbl) append_u32(fspx, w);
+                    fspx.insert(fspx.end(), pkt.begin(), pkt.end());
+                    fspx.insert(fspx.end(), code_bytes.begin(), code_bytes.end());
+                    fspx.insert(fspx.end(), kind7.begin(), kind7.end());
+                    const std::uint32_t flen = static_cast<std::uint32_t>(fspx.size());
+                    std::memcpy(fspx.data() + 12u, &flen, 4u);
+
+                    std::vector<std::uint8_t> psv0(60u, 0u);
+                    const std::uint32_t isz = 52u;
+                    std::memcpy(psv0.data(), &isz, 4u);
+                    psv0[4u + 24u] = 5u;
+                    const std::uint32_t tx32 = tx, ty32 = ty, tz32 = tz;
+                    std::memcpy(psv0.data() + 4u + 0x24u, &tx32, 4u);
+                    std::memcpy(psv0.data() + 4u + 0x28u, &ty32, 4u);
+                    std::memcpy(psv0.data() + 4u + 0x2Cu, &tz32, 4u);
+
+                    std::vector<std::uint8_t> dxbc;
+                    const std::uint32_t c0 = 40u;
+                    const std::uint32_t c1 = c0 + 8u + static_cast<std::uint32_t>(psv0.size());
+                    const std::uint32_t tot = c1 + 8u + flen;
+                    dxbc.insert(dxbc.end(), {'D', 'X', 'B', 'C'});
+                    for (int i = 0; i < 4; ++i) append_u32(dxbc, 0u);
+                    append_u32(dxbc, 1u);
+                    append_u32(dxbc, tot);
+                    append_u32(dxbc, 2u);
+                    append_u32(dxbc, c0);
+                    append_u32(dxbc, c1);
+                    dxbc.insert(dxbc.end(), {'P', 'S', 'V', '0'});
+                    append_u32(dxbc, static_cast<std::uint32_t>(psv0.size()));
+                    dxbc.insert(dxbc.end(), psv0.begin(), psv0.end());
+                    dxbc.insert(dxbc.end(), {'A', 'C', 'C', 'C'});
+                    append_u32(dxbc, flen);
+                    dxbc.insert(dxbc.end(), fspx.begin(), fspx.end());
+                    return dxbc;
+                };
+
+                // s_load_dwordx4 s[4:7], s[0:1], 0; v_lshlrev_b32 v3, 2, v0;
+                // global_load_dword v4, v3, s[4:5]; v_add_nc_u32 v5, 1, v4;
+                // global_store_dword v3, v5, s[6:7]; s_endpgm
+                const std::vector<std::uint32_t> isa = {
+                    (0x3Du << 26) | (2u << 18) | (4u << 6) | 0u, (0x7Du << 25),
+                    EncVop2(26u, 3u, 0u, 130u),
+                    (0x37u << 26) | (12u << 18) | (2u << 14), (4u << 24) | (4u << 16) | 3u,
+                    EncVop2(37u, 5u, 4u, 129u),
+                    (0x37u << 26) | (28u << 18) | (2u << 14), (6u << 16) | (5u << 8) | 3u,
+                    EncSopp(1u, 0),
+                };
+                const auto dxbc = make_spilled_fspx_dxbc(isa, 64u, 1u, 1u, 20u);
+
+                void* pso = nullptr;
+                void* fold_pso = nullptr;
+                void* q = nullptr;
+                void* alloc = nullptr;
+                void* cl = nullptr;
+                ID3D12Fence* gate = nullptr;
+
+                D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+                cd.pRootSignature = rs;
+                cd.CS = {dxbc.data(), dxbc.size()};
+                const auto fold_dxbc = make_spilled_fspx_dxbc({EncSopp(1u, 0)}, 64u, 1u, 1u, 20u);
+                D3D12_COMPUTE_PIPELINE_STATE_DESC fold_cd{};
+                fold_cd.pRootSignature = rs;
+                fold_cd.CS = {fold_dxbc.data(), fold_dxbc.size()};
+                D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+
+                if (ok && rs &&
+                    SUCCEEDED(Vtbl<CreateCsPsoFn>(dev, 0x58)(dev, &cd, xsx::d3d::kIidID3D12PipelineState, &pso)) && pso &&
+                    SUCCEEDED(Vtbl<CreateCsPsoFn>(dev, 0x58)(dev, &fold_cd, xsx::d3d::kIidID3D12PipelineState, &fold_pso)) && fold_pso &&
+                    SUCCEEDED(Vtbl<CreateQFn>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &q)) && q &&
+                    SUCCEEDED(Vtbl<CreateAllocFn>(dev, 0x48)(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc)) && alloc &&
+                    SUCCEEDED(Vtbl<CreateClFn>(dev, 0x60)(dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr,
+                                                          xsx::d3d::kIidID3D12GraphicsCommandList, &cl)) && cl &&
+                    SUCCEEDED(Vtbl<CreateFenceFn>(dev, 0x120)(dev, 0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))) && gate) {
+                    const std::uint64_t src_addr = reinterpret_cast<std::uint64_t>(src_ptr);
+                    const std::uint64_t dst_addr = reinterpret_cast<std::uint64_t>(dst_ptr);
+                    std::uint32_t rc[20]{};
+                    rc[0] = static_cast<std::uint32_t>(src_addr & 0xFFFFFFFFULL);
+                    rc[1] = static_cast<std::uint32_t>(src_addr >> 32);
+                    rc[2] = static_cast<std::uint32_t>(dst_addr & 0xFFFFFFFFULL);
+                    rc[3] = static_cast<std::uint32_t>(dst_addr >> 32);
+                    volatile std::uint64_t bop64 = 0ULL;
+
+                    Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl, 0x108)(cl, rs);
+                    Vtbl<void(WINAPI*)(void*, void*)>(cl, 0xC8)(cl, pso);
+                    Vtbl<void(WINAPI*)(void*, UINT, UINT, const void*, UINT)>(cl, 0x138)(cl, 0u, 20u, rc, 0u);
+                    // Heapless DispatchX (+0x280) with flags=0x20 (64 threads -> 1 group)
+                    Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(cl, 0x280)(cl, 64u, 1u, 1u, 0x20u);
+                    // BarrierGroups (+0x490) + WaitValueBottomOfPipe (+0x248) + WriteValueBottomOfPipe64X (+0x240)
+                    Vtbl<void(WINAPI*)(void*, UINT, const void*)>(cl, 0x490)(cl, 0u, nullptr);
+                    Vtbl<HRESULT(WINAPI*)(void*, std::uint64_t, UINT, std::uint64_t, std::uint64_t, UINT)>(cl, 0x248)(
+                        cl, 0ULL, 3u, 0ULL, 0ULL, 0u);
+                    Vtbl<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT, std::uint64_t)>(cl, 0x240)(
+                        cl, reinterpret_cast<std::uint64_t>(&bop64), 0x0123456789ABCDEFULL, 0u, 0ULL);
+                    // Direct >65,535 Dispatch fold validation
+                    Vtbl<void(WINAPI*)(void*, void*)>(cl, 0xC8)(cl, fold_pso);
+                    Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(cl, 0x70)(cl, 70000u, 1u, 1u);
+                    Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+
+                    void* lists[1] = {cl};
+                    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, lists);
+                    Vtbl<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(q, 0x80)(q, gate, 1ULL);
+                    gate->SetEventOnCompletion(1ULL, nullptr);
+
+                    if (dst_ptr[0] != 0x11223345u || dst_ptr[63] != 0x11223344u + 64u ||
+                        bop64 != 0x0123456789ABCDEFULL ||
+                        diag->GetNativeDevice()->GetDeviceRemovedReason() != S_OK) {
+                        std::fprintf(stderr, "[FAIL] Spilled heapless DispatchX/VA-dir check: dst0=0x%08X dst63=0x%08X bop64=0x%llX\n",
+                                     dst_ptr[0], dst_ptr[63], static_cast<unsigned long long>(bop64));
+                        ok = false;
+                    } else {
+                        std::printf("[PASS] Heapless spilled CS (_xsx_user_spill + _xsx_va_dir + DispatchX + Write64 + >65535 fold) verified\n");
+                    }
+                } else {
+                    std::fprintf(stderr, "[FAIL] Setup for HeaplessVaDirSpillAndDispatchX failed\n");
+                    ok = false;
+                }
+
+                // C. Loose FSPX Compute PSO at Device +0x218 (plus dummy 0x887E0002 negative probe)
+                if (ok && rs) {
+                    std::uint8_t loose_pkt[28]{};
+                    const std::uint16_t t16 = 64u, one16 = 1u;
+                    std::memcpy(loose_pkt + 12u, &t16, 2u);
+                    std::memcpy(loose_pkt + 14u, &one16, 2u);
+                    std::memcpy(loose_pkt + 16u, &one16, 2u);
+                    const std::uint32_t rsrc2 = (1u << 7);
+                    std::memcpy(loose_pkt + 24u, &rsrc2, 4u);
+                    const std::uint32_t loose_code[1] = {EncSopp(1u, 0)};
+                    std::vector<std::uint8_t> loose_meta;
+                    append_u32(loose_meta, 2u);
+                    append_u32(loose_meta, 4u + 32u); // head=0x0c -> body_sz + 0x0c == 48 (16 header + 32 footer)
+                    append_u32(loose_meta, 1u);
+                    append_u32(loose_meta, 0u);
+                    append_u32(loose_meta, 0x43u);
+                    for (int k = 0; k < 7; ++k) append_u32(loose_meta, 0u);
+
+                    const std::uint64_t ldesc[9] = {
+                        reinterpret_cast<std::uint64_t>(rs),
+                        reinterpret_cast<std::uint64_t>(loose_pkt), sizeof(loose_pkt),
+                        0ULL, 0ULL,
+                        reinterpret_cast<std::uint64_t>(loose_code), sizeof(loose_code),
+                        reinterpret_cast<std::uint64_t>(loose_meta.data()), loose_meta.size(),
+                    };
+                    void* lpso = nullptr;
+                    const HRESULT lhr = Vtbl<DeserPsoFn>(dev, 0x218)(dev, ldesc, xsx::d3d::kIidID3D12PipelineState, &lpso);
+                    const std::uint64_t bad_desc[4]{1, 2, 3, 4};
+                    void* bad_pso = reinterpret_cast<void*>(1);
+                    const HRESULT bhr = Vtbl<DeserPsoFn>(dev, 0x218)(dev, bad_desc, xsx::d3d::kIidID3D12PipelineState, &bad_pso);
+                    if (FAILED(lhr) || !lpso || bhr != static_cast<HRESULT>(0x887E0002L) || bad_pso != nullptr) {
+                        std::fprintf(stderr, "[FAIL] Loose FSPX +0x218 failed: lhr=0x%08lX lpso=%p bhr=0x%08lX\n",
+                                     static_cast<unsigned long>(lhr), lpso, static_cast<unsigned long>(bhr));
+                        ok = false;
+                    } else {
+                        std::printf("[PASS] Loose FSPX Compute PSO (+0x218) built and dummy probe preserved 0x887E0002\n");
+                    }
+                    if (lpso) Vtbl<RelFn>(lpso, 0x10)(lpso);
+                }
+
+                if (gate) gate->Release();
+                if (cl) Vtbl<RelFn>(cl, 0x10)(cl);
+                if (alloc) Vtbl<RelFn>(alloc, 0x10)(alloc);
+                if (q) Vtbl<RelFn>(q, 0x10)(q);
+                if (fold_pso) Vtbl<RelFn>(fold_pso, 0x10)(fold_pso);
+                if (pso) Vtbl<RelFn>(pso, 0x10)(pso);
+                if (rs) rs->Release();
+                if (src_ptr) fn_map_phys(src_ptr, 1u, nullptr);
+                if (dst_ptr) fn_map_phys(dst_ptr, 1u, nullptr);
+            }
+            (void)fn_free_phys(2u, pfns);
+        }
+    }
+
+    diag->SetAllowGameRootSignatures(false);
+    diag->Release();
+    Vtbl<RelFn>(dev, 0x10)(dev);
+    return ok;
+}
+
 } // namespace
 
 bool TestPkt22AsyncPsoLibraryAndClzeroPatch(const std::filesystem::path& bin_dir) {
@@ -836,6 +1217,7 @@ bool TestPkt22AsyncPsoLibraryAndClzeroPatch(const std::filesystem::path& bin_dir
     if (!TestCompilerFingerprintAndSingleFlight(cache_dir)) return false;
     if (!TestAsyncPsoPoolAndPipelineLibrary(cache_dir)) return false;
     if (!TestCorpusBreakableGlassAndLargeMsPsPsos(bin_dir)) return false;
+    if (!TestHeaplessVaDirSpillAndDispatchX()) return false;
     return true;
 }
 

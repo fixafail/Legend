@@ -230,6 +230,26 @@ D3D12_GPU_VIRTUAL_ADDRESS InputUploadBatch::Copy(ID3D12Device* device, std::uint
     return upload.gpu;
 }
 
+D3D12_GPU_VIRTUAL_ADDRESS InputUploadBatch::CopyBytes(ID3D12Device* device, const void* src,
+                                                      std::size_t bytes, std::size_t alignment) noexcept {
+    if (!device || !src || bytes == 0u) return 0ULL;
+    if (alignment <= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) {
+        AddressUpload upload{};
+        if (!Reserve(device, bytes, upload)) return 0ULL;
+        std::memcpy(upload.mapped, src, bytes);
+        return upload.gpu;
+    }
+    if ((alignment & (alignment - 1u)) != 0u || bytes > UINT64_MAX - alignment) return 0ULL;
+    AddressUpload upload{};
+    if (!Reserve(device, bytes + alignment, upload)) return 0ULL;
+    const std::uintptr_t base_addr = static_cast<std::uintptr_t>(upload.gpu);
+    const std::uintptr_t aligned_gpu =
+        (base_addr + (alignment - 1u)) & ~(static_cast<std::uintptr_t>(alignment - 1u));
+    const std::size_t delta = static_cast<std::size_t>(aligned_gpu - base_addr);
+    std::memcpy(upload.mapped + delta, src, bytes);
+    return static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(aligned_gpu);
+}
+
 InputUploadBatch::ConstantBytes InputUploadBatch::ReadConstant(AddressRange range) {
     if (!range.bytes || range.bytes > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16ULL) return {};
     auto bytes = std::make_shared<std::vector<std::uint8_t>>(static_cast<size_t>(range.bytes));

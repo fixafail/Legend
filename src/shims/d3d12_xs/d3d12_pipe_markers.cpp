@@ -6,8 +6,19 @@
 namespace xsx::d3d {
 namespace {
 bool Publish(const PipeMarker& mark) noexcept {
+    if (!mark.destination) return false;
+    std::uint64_t val = mark.value;
+    if (mark.is_timestamp) {
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        val = static_cast<std::uint64_t>(qpc.QuadPart);
+    }
     __try {
-        InterlockedExchange(reinterpret_cast<volatile LONG*>(mark.destination), static_cast<LONG>(mark.value));
+        if (mark.is_64bit) {
+            InterlockedExchange64(reinterpret_cast<volatile LONG64*>(mark.destination), static_cast<LONG64>(val));
+        } else {
+            InterlockedExchange(reinterpret_cast<volatile LONG*>(mark.destination), static_cast<LONG>(val));
+        }
         return true;
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return false;

@@ -14,8 +14,10 @@
 namespace xsx::d3d {
 
 struct PipeMarker {
-    std::uint32_t* destination;
-    std::uint32_t value;
+    void* destination = nullptr;
+    std::uint64_t value = 0ULL;
+    bool is_64bit = false;
+    bool is_timestamp = false;
 };
 
 // Host-only UMA words cannot be supplied to a desktop driver as GPU addresses.

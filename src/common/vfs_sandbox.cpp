@@ -315,7 +315,22 @@ std::wstring MapDynamicDllPath(std::wstring_view raw_lib) {
     const std::wstring fname_lower = ToLowerWide(p.filename().wstring());
     std::wstring target_alias;
     if (fname_lower == L"xboxbvhbuilder.dll") {
-        target_alias = L"xsx_bvh.dll";
+        wchar_t force_buf[8]{};
+        const bool force_shim =
+            (GetEnvironmentVariableW(L"XSX_FORCE_SHIM_BVH", force_buf, 8u) > 0u && force_buf[0] == L'1');
+        bool has_real_game_bvh = false;
+        if (!force_shim && !prot_dir.empty()) {
+            const std::wstring real_bvh = JoinSubpath(prot_dir, L"XboxBvhBuilder.dll");
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(real_bvh.c_str(), GetFileExInfoStandard, &fad) &&
+                (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+                const std::uint64_t sz = (static_cast<std::uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+                has_real_game_bvh = (sz >= 4096ULL);
+            }
+        }
+        if (!has_real_game_bvh) {
+            target_alias = L"xsx_bvh.dll";
+        }
     } else if (fname_lower == L"amd_fidelityfx_loader_xbox.dll" ||
                fname_lower.find(L"amd_fidelityfx_upscaler_xbox") != std::wstring::npos) {
         target_alias = L"xsx_ffx.dll";

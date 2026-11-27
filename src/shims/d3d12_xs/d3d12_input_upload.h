@@ -100,6 +100,8 @@ public:
     D3D12_GPU_VIRTUAL_ADDRESS Copy(ID3D12Device* device, std::uint64_t guest_va,
                                    UINT size, ID3D12Resource** resource = nullptr,
                                    const std::uint8_t** mapped_out = nullptr) noexcept;
+    D3D12_GPU_VIRTUAL_ADDRESS CopyBytes(ID3D12Device* device, const void* src,
+                                        std::size_t bytes, std::size_t alignment = 16u) noexcept;
     struct AddressRange {
         std::uint64_t address, bytes;
         bool constant = false;

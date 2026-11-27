@@ -713,10 +713,21 @@ ID3D12CommandAllocator* UnwrapCommandAllocator(void* p) noexcept;
 // Liefert das primaere XboxDevice (statt des nativen Desktop-Devices) fuer GetDevice()-Aufrufe der Wrapper.
 HRESULT QiPrimaryXboxDevice(ID3D12Device* native_fallback, REFIID riid, void** ppv) noexcept;
 std::atomic<XboxDevice*> g_primary_xbox_device{nullptr};
+std::mutex g_devices_mutex;
+std::vector<XboxDevice*> g_devices;
 ID3D12CommandList* UnwrapCommandList(void* p) noexcept;
 ID3D12CommandQueue* UnwrapCommandQueue(void* p) noexcept;
 ID3D12DescriptorHeap* UnwrapDescriptorHeap(void* p) noexcept;
 ID3D12PipelineState* UnwrapPipelineState(void* p) noexcept;
+void SyncDeviceVaDirOnRegister(const void* tag, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, ID3D12Resource* nat_res) noexcept;
+void SyncDeviceVaDirOnUnregister(const void* tag) noexcept;
+struct XboxDescriptorHeap;
+void UnregisterShaderVisHeapForVaDir(XboxDevice* d, const XboxDescriptorHeap* xh) noexcept;
+void RegisterAndPopulateShaderVisHeapForVaDir(XboxDevice* d,
+                                              const XboxDescriptorHeap* xh,
+                                              ID3D12DescriptorHeap* nat,
+                                              UINT num_descriptors) noexcept;
+ID3D12DescriptorHeap* EnsureFallbackSamplerHeap(XboxDevice* d) noexcept;
 
 std::shared_mutex g_va_mutex;
 GpuVaIndex g_va_mappings;
@@ -730,13 +741,21 @@ void RegisterResourceVa(const void* tag,
     if (!is_buf && xbox_va == 0ULL) return;
     const D3D12_GPU_VIRTUAL_ADDRESS nat_va = is_buf ? nat_res->GetGPUVirtualAddress() : 0ULL;
     const std::uint64_t sz = is_buf ? (std::max<std::uint64_t>)(1ULL, desc.Width) : 0x10000ULL;
-    std::unique_lock lock(g_va_mutex);
-    g_va_mappings.Insert(tag, {xbox_va, nat_va, sz, nat_res, desc.Dimension});
+    {
+        std::unique_lock lock(g_va_mutex);
+        g_va_mappings.Insert(tag, {xbox_va, nat_va, sz, nat_res, desc.Dimension});
+    }
+    if (is_buf && xbox_va != 0ULL) {
+        SyncDeviceVaDirOnRegister(tag, xbox_va, nat_res);
+    }
 }
 
 void UnregisterResourceVa(const void* tag) noexcept {
-    std::unique_lock lock(g_va_mutex);
-    g_va_mappings.Remove(tag);
+    {
+        std::unique_lock lock(g_va_mutex);
+        g_va_mappings.Remove(tag);
+    }
+    SyncDeviceVaDirOnUnregister(tag);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS TranslateGpuVaGlobal(D3D12_GPU_VIRTUAL_ADDRESS va) noexcept {
@@ -873,6 +892,8 @@ struct XboxPipelineState {
     ID3D12RootSignature* cached_owned_rs = nullptr;
     bool has_xbox_game_rs = false;
     bool is_compute_pso = false;
+    bool has_spilled_user_data = false;
+    std::array<std::uint32_t, 3> cs_threads{1u, 1u, 1u};
     bool has_gs_or_tess_or_mesh = false;
     bool shaders_ok = false;
     bool counted_as_dummy = false;
@@ -1726,6 +1747,7 @@ struct XboxDescriptorHeap {
     bool table_range_sync = false;
     mutable std::mutex sync_mutex;
     std::atomic<ULONG> ref_count{1};
+    XboxDevice* owner_device = nullptr;
     ID3D12DescriptorHeap* native = nullptr;
     std::uint64_t placed_cpu_base = 0;
     std::uint64_t placed_byte_size = 0;
@@ -1744,6 +1766,10 @@ struct XboxDescriptorHeap {
         if (owned_cpu_descriptors) VirtualFree(owned_cpu_descriptors, 0, MEM_RELEASE);
         if (auto cache = texture_cache.lock())
             cache->OnPlacedHeapUnregistered(this, native_images_begin, native_images_end);
+        if (owner_device) {
+            UnregisterShaderVisHeapForVaDir(owner_device, this);
+            owner_device = nullptr;
+        }
         UnregisterXboxRtvDsvHeapRange(this);
         UnregisterPlacedDescHeap(this);
         if (native) {
@@ -1974,12 +2000,21 @@ struct RecordedBufferWrite {
 #endif
 
 struct XboxDevice {
+    static constexpr UINT kVaDirSlotStart = 960000u;
+    static constexpr UINT kVaDirSlotEnd = 999998u;
+    static constexpr UINT kVaDirPairCount = (kVaDirSlotEnd - kVaDirSlotStart) / 2u;
+    static constexpr std::uint32_t kVaDirL1Dwords = 16384u;
+    static constexpr std::uint32_t kVaDirL2ChunkDwords = 65536u;
+    static constexpr std::uint64_t kVaDirBufferBytes = 16ULL * 1024ULL * 1024ULL;
+
     explicit XboxDevice(ID3D12Device* device = nullptr) : native(device) {
         D3D12_FEATURE_DATA_D3D12_OPTIONS3 options{};
         typed_color_casts = device && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))) &&
                             options.CastingFullyTypedFormatSupported;
         uma_tex_cache = std::make_shared<UmaTextureCache>(typed_color_casts);
         if (device) {
+            va_dir_incr = (std::max)(
+                1u, device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
             D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
             D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 65536ULL, 1u, 1u, 1u,
                                    DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
@@ -1991,10 +2026,41 @@ struct XboxDevice {
                     zero_meta_buffer->Unmap(0u, nullptr);
                 }
             }
+            D3D12_RESOURCE_DESC vad_rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, kVaDirBufferBytes, 1u, 1u, 1u,
+                                       DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            if (SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &vad_rd,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&va_dir_buffer))) && va_dir_buffer) {
+                void* mp = nullptr;
+                if (SUCCEEDED(va_dir_buffer->Map(0u, nullptr, &mp)) && mp) {
+                    va_dir_cpu = static_cast<std::uint32_t*>(mp);
+                    std::memset(va_dir_cpu, 0, static_cast<std::size_t>(kVaDirBufferBytes));
+                }
+            }
+            D3D12_DESCRIPTOR_HEAP_DESC st_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kVaDirPairCount * 2u,
+                                             D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+            (void)device->CreateDescriptorHeap(&st_hd, IID_PPV_ARGS(&va_dir_staging_heap));
+            const UINT fb_caps[] = {1000000u, 524288u, 65536u};
+            for (UINT fb_cap : fb_caps) {
+                D3D12_DESCRIPTOR_HEAP_DESC fb_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, fb_cap,
+                                                 D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+                if (SUCCEEDED(device->CreateDescriptorHeap(&fb_hd, __uuidof(ID3D12DescriptorHeap),
+                        reinterpret_cast<void**>(&va_dir_fallback_cbv_heap))) && va_dir_fallback_cbv_heap) {
+                    va_dir_fallback_num_descriptors = fb_cap;
+                    break;
+                }
+                va_dir_fallback_cbv_heap = nullptr;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> dlock(g_devices_mutex);
+            g_devices.push_back(this);
         }
     }
     D3D12_GPU_VIRTUAL_ADDRESS ZeroMetaGpuVa() const noexcept {
         return zero_meta_buffer ? zero_meta_buffer->GetGPUVirtualAddress() : 0ULL;
+    }
+    D3D12_GPU_VIRTUAL_ADDRESS VaDirGpuVa() const noexcept {
+        return va_dir_buffer ? va_dir_buffer->GetGPUVirtualAddress() : ZeroMetaGpuVa();
     }
     const void* const* vtable = kDeviceVtable;
     std::atomic<ULONG> ref_count{1};
@@ -2048,6 +2114,52 @@ struct XboxDevice {
     ID3D12RootSignature* fallback_mesh_root_sig = nullptr;
     ID3D12DescriptorHeap* fallback_sampler_heap = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Resource> zero_meta_buffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> va_dir_buffer;
+    std::uint32_t* va_dir_cpu = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> va_dir_staging_heap;
+    ID3D12DescriptorHeap* va_dir_fallback_cbv_heap = nullptr;
+    UINT va_dir_fallback_num_descriptors = 0u;
+    UINT va_dir_incr = 32u;
+    std::mutex va_dir_mutex;
+    std::uint32_t va_dir_next_l2_dword = kVaDirL1Dwords;
+    std::uint32_t va_dir_next_pair = 0u;
+    std::vector<std::uint32_t> va_dir_free_pairs;
+    struct VaDirTagRec {
+        std::uint32_t pair_idx = 0u;
+        std::uint64_t first_page = 0ULL;
+        std::uint64_t num_pages = 0ULL;
+    };
+    std::unordered_map<const void*, VaDirTagRec> va_dir_tags;
+    std::unordered_map<std::uint64_t, const void*> va_dir_page_owner;
+    struct ShaderVisHeapRec {
+        const XboxDescriptorHeap* xh = nullptr;
+        ID3D12DescriptorHeap* native = nullptr;
+        UINT num_descriptors = 0u;
+    };
+    std::vector<ShaderVisHeapRec> va_dir_live_heaps;
+
+    struct AutoVaRunKey {
+        std::size_t section = 0u;
+        std::uint64_t section_offset = 0ULL;
+        std::uint64_t size_bytes = 0ULL;
+        bool operator==(const AutoVaRunKey&) const noexcept = default;
+    };
+    struct AutoVaRunKeyHash {
+        std::size_t operator()(const AutoVaRunKey& k) const noexcept {
+            std::size_t h = std::hash<std::size_t>{}(k.section);
+            h ^= std::hash<std::uint64_t>{}(k.section_offset) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<std::uint64_t>{}(k.size_bytes) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct AutoVaBackedBuffer {
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        bool initialized = false;
+    };
+    std::mutex auto_va_mutex;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> auto_va_keepalive;
+    std::unordered_map<std::uint64_t, std::unique_ptr<AutoVaBackedBuffer>> auto_va_by_base;
+    std::unordered_map<AutoVaRunKey, ID3D12Resource*, AutoVaRunKeyHash> auto_va_by_pfn;
     std::mutex direct_queues_mutex;
     std::vector<XboxCommandQueue*> direct_queues;
     std::mutex all_queues_mutex;
@@ -2088,9 +2200,20 @@ struct XboxDevice {
     std::atomic<bool> has_swap_chain{false};
 
     ~XboxDevice() {
+        {
+            std::lock_guard<std::mutex> dlock(g_devices_mutex);
+            std::erase(g_devices, this);
+        }
         async_pso_pool.Shutdown();
         pso_library.Shutdown();
         pending_unbound_fences.clear();
+        for (const auto& [base_va, entry] : auto_va_by_base) {
+            (void)base_va;
+            if (entry) UnregisterResourceVa(entry.get());
+        }
+        auto_va_by_base.clear();
+        auto_va_by_pfn.clear();
+        auto_va_keepalive.clear();
         if (uma_tex_cache) {
             uma_tex_cache->Shutdown();
             uma_tex_cache.reset();
@@ -2120,6 +2243,25 @@ struct XboxDevice {
         if (fallback_root_sig) {
             fallback_root_sig->Release();
             fallback_root_sig = nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> vlock(va_dir_mutex);
+            va_dir_live_heaps.clear();
+            va_dir_tags.clear();
+            va_dir_page_owner.clear();
+            va_dir_free_pairs.clear();
+        }
+        if (va_dir_fallback_cbv_heap) {
+            va_dir_fallback_cbv_heap->Release();
+            va_dir_fallback_cbv_heap = nullptr;
+        }
+        va_dir_staging_heap.Reset();
+        if (va_dir_buffer) {
+            if (va_dir_cpu) {
+                va_dir_buffer->Unmap(0u, nullptr);
+                va_dir_cpu = nullptr;
+            }
+            va_dir_buffer.Reset();
         }
         zero_meta_buffer.Reset();
         if (native) {
@@ -2776,6 +2918,262 @@ FiniteDescriptorAccess PipelineDescriptorAccess(XboxDevice& device, const XboxPi
 Microsoft::WRL::ComPtr<ID3D12Resource> LateAddressBacking(GuestView token, UINT64& offset);
 #include "shims/d3d12_xs/d3d12_compute_alias_plan.inl"
 
+ID3D12DescriptorHeap* EnsureFallbackSamplerHeap(XboxDevice* d) noexcept {
+    if (!d || !d->native) return nullptr;
+    std::lock_guard<std::mutex> dlock(d->mutex);
+    if (!d->fallback_sampler_heap) {
+        D3D12_DESCRIPTOR_HEAP_DESC shd{};
+        shd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        shd.NumDescriptors = 2048u;
+        shd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (SUCCEEDED(d->native->CreateDescriptorHeap(
+                &shd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&d->fallback_sampler_heap))) &&
+            d->fallback_sampler_heap) {
+            const UINT sinc =
+                (std::max)(1u, d->native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER));
+            const SIZE_T cbase = d->fallback_sampler_heap->GetCPUDescriptorHandleForHeapStart().ptr;
+            D3D12_SAMPLER_DESC def_sd{};
+            def_sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            def_sd.AddressU = def_sd.AddressV = def_sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            def_sd.MaxAnisotropy = 1u;
+            def_sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            def_sd.MaxLOD = D3D12_FLOAT32_MAX;
+            for (UINT k = 0u; k < 2040u; ++k) {
+                d->native->CreateSampler(&def_sd, D3D12_CPU_DESCRIPTOR_HANDLE{cbase + k * sinc});
+            }
+            for (UINT p = 0u; p < 8u; ++p) {
+                D3D12_SAMPLER_DESC ps{};
+                ps.MaxLOD = D3D12_FLOAT32_MAX;
+                ps.MaxAnisotropy = 16u;
+                ps.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+                if (p < 6u) {
+                    const auto addr =
+                        ((p & 1u) != 0u) ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+                    ps.AddressU = ps.AddressV = ps.AddressW = addr;
+                    ps.Filter = (p < 2u) ? D3D12_FILTER_MIN_MAG_MIP_POINT
+                              : ((p < 4u) ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_ANISOTROPIC);
+                } else {
+                    ps.AddressU = ps.AddressV = ps.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                    ps.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+                    ps.ComparisonFunc =
+                        (p == 6u) ? D3D12_COMPARISON_FUNC_LESS_EQUAL : D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+                }
+                d->native->CreateSampler(&ps, D3D12_CPU_DESCRIPTOR_HANDLE{cbase + (2040u + p) * sinc});
+            }
+        }
+    }
+    return d->fallback_sampler_heap;
+}
+
+void CopyVaDirPairToHeapLocked(XboxDevice* d, std::uint32_t pair_idx, ID3D12DescriptorHeap* dst_heap, UINT dst_num) noexcept {
+    if (!d || !d->native || !d->va_dir_staging_heap || !dst_heap) return;
+    const UINT dst_slot = XboxDevice::kVaDirSlotStart + pair_idx * 2u;
+    if (dst_slot + 2u > dst_num) return;
+    const SIZE_T src_base = d->va_dir_staging_heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    const SIZE_T dst_base = dst_heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    const D3D12_CPU_DESCRIPTOR_HANDLE src_h{src_base + static_cast<SIZE_T>(pair_idx) * 2u * d->va_dir_incr};
+    const D3D12_CPU_DESCRIPTOR_HANDLE dst_h{dst_base + static_cast<SIZE_T>(dst_slot) * d->va_dir_incr};
+    d->native->CopyDescriptorsSimple(2u, dst_h, src_h, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+}
+
+void UnregisterVaDirTagLocked(XboxDevice* d, const void* tag) noexcept {
+    if (!d || !tag) return;
+    const auto it = d->va_dir_tags.find(tag);
+    if (it == d->va_dir_tags.end()) return;
+    const auto rec = it->second;
+    if (d->va_dir_cpu) {
+        const std::uint64_t end_page = rec.first_page + rec.num_pages;
+        for (std::uint64_t pg = rec.first_page; pg < end_page; ++pg) {
+            auto oit = d->va_dir_page_owner.find(pg);
+            if (oit != d->va_dir_page_owner.end() && oit->second == tag) {
+                const std::uint32_t l1_idx = static_cast<std::uint32_t>((pg >> 14) & 0x3FFFu);
+                const std::uint32_t l2_base = d->va_dir_cpu[l1_idx];
+                if (l2_base != 0u) {
+                    const std::uint32_t l2_off = l2_base + static_cast<std::uint32_t>(pg & 0x3FFFu) * 4u;
+                    d->va_dir_cpu[l2_off + 0u] = 0u;
+                    d->va_dir_cpu[l2_off + 1u] = 0u;
+                    d->va_dir_cpu[l2_off + 2u] = 0u;
+                    d->va_dir_cpu[l2_off + 3u] = 0u;
+                }
+                d->va_dir_page_owner.erase(oit);
+            }
+        }
+    }
+    d->va_dir_free_pairs.push_back(rec.pair_idx);
+    d->va_dir_tags.erase(it);
+}
+
+void RegisterVaDirBufferForDevice(XboxDevice* d,
+                                  const void* tag,
+                                  D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
+                                  ID3D12Resource* nat_res) noexcept {
+    if (!d || !d->native || !d->va_dir_cpu || !d->va_dir_staging_heap || !tag || !nat_res) return;
+    if (xbox_va < 0x10000ULL) return;
+    const D3D12_RESOURCE_DESC desc = nat_res->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width == 0ULL) return;
+
+    const std::uint64_t sub_off = xbox_va & 0xFFFFULL;
+    if (sub_off != 0ULL && desc.Width <= (0x10000ULL - sub_off)) return;
+
+    D3D12_HEAP_PROPERTIES hp{};
+    const bool allow_uav = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+                           SUCCEEDED(nat_res->GetHeapProperties(&hp, nullptr)) &&
+                           hp.Type != D3D12_HEAP_TYPE_UPLOAD && hp.Type != D3D12_HEAP_TYPE_READBACK;
+
+    std::lock_guard<std::mutex> lock(d->va_dir_mutex);
+    UnregisterVaDirTagLocked(d, tag);
+
+    std::uint32_t pair_idx = 0u;
+    if (!d->va_dir_free_pairs.empty()) {
+        pair_idx = d->va_dir_free_pairs.back();
+        d->va_dir_free_pairs.pop_back();
+    } else if (d->va_dir_next_pair < XboxDevice::kVaDirPairCount) {
+        pair_idx = d->va_dir_next_pair++;
+    } else {
+        return;
+    }
+
+    const UINT dwords = static_cast<UINT>((std::min<std::uint64_t>)(
+        (std::max<std::uint64_t>)(1ULL, desc.Width / 4ULL), 0x1FFFFFFFULL));
+    const SIZE_T st_base = d->va_dir_staging_heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    const D3D12_CPU_DESCRIPTOR_HANDLE srv_dst{st_base + static_cast<SIZE_T>(pair_idx) * 2u * d->va_dir_incr};
+    const D3D12_CPU_DESCRIPTOR_HANDLE uav_dst{srv_dst.ptr + d->va_dir_incr};
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_d{};
+    srv_d.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv_d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv_d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv_d.Buffer.FirstElement = 0ULL;
+    srv_d.Buffer.NumElements = dwords;
+    srv_d.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    d->native->CreateShaderResourceView(nat_res, &srv_d, srv_dst);
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav_d{};
+    uav_d.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav_d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav_d.Buffer.FirstElement = 0ULL;
+    uav_d.Buffer.NumElements = allow_uav ? dwords : 1u;
+    uav_d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    d->native->CreateUnorderedAccessView(allow_uav ? nat_res : nullptr, nullptr, &uav_d, uav_dst);
+
+    CopyVaDirPairToHeapLocked(d, pair_idx, d->va_dir_fallback_cbv_heap, d->va_dir_fallback_num_descriptors);
+    for (const auto& h : d->va_dir_live_heaps) {
+        CopyVaDirPairToHeapLocked(d, pair_idx, h.native, h.num_descriptors);
+    }
+
+    const std::uint64_t aligned_va = (sub_off == 0ULL) ? xbox_va : ((xbox_va + 0xFFFFULL) & ~0xFFFFULL);
+    const std::uint64_t skip_bytes = aligned_va - xbox_va;
+    const std::uint64_t cover_bytes = (desc.Width > skip_bytes) ? (desc.Width - skip_bytes) : 0ULL;
+    const std::uint64_t first_page = aligned_va >> 16;
+    const std::uint64_t num_pages = (cover_bytes + 0xFFFFULL) >> 16;
+    const std::uint32_t srv_slot = XboxDevice::kVaDirSlotStart + pair_idx * 2u;
+    const std::uint32_t uav_slot = srv_slot + 1u;
+    const std::uint32_t perm_flags = 1u | (allow_uav ? 2u : 0u);
+    const std::uint32_t total_dir_dwords = static_cast<std::uint32_t>(XboxDevice::kVaDirBufferBytes / 4ULL);
+
+    std::uint64_t mapped_pages = 0ULL;
+    for (std::uint64_t i = 0ULL; i < num_pages; ++i) {
+        const std::uint64_t pg = first_page + i;
+        const std::uint32_t l1_idx = static_cast<std::uint32_t>((pg >> 14) & 0x3FFFu);
+        std::uint32_t l2_base = d->va_dir_cpu[l1_idx];
+        if (l2_base == 0u) {
+            if (d->va_dir_next_l2_dword + XboxDevice::kVaDirL2ChunkDwords > total_dir_dwords) break;
+            l2_base = d->va_dir_next_l2_dword;
+            d->va_dir_next_l2_dword += XboxDevice::kVaDirL2ChunkDwords;
+            std::memset(d->va_dir_cpu + l2_base, 0, XboxDevice::kVaDirL2ChunkDwords * sizeof(std::uint32_t));
+            std::atomic_thread_fence(std::memory_order_release);
+            d->va_dir_cpu[l1_idx] = l2_base;
+        }
+        const std::uint64_t byte_off64 = skip_bytes + (i << 16);
+        if (byte_off64 > 0x7FFFFFFFULL) break;
+        const std::uint32_t l2_off = l2_base + static_cast<std::uint32_t>(pg & 0x3FFFu) * 4u;
+        d->va_dir_cpu[l2_off + 0u] = srv_slot;
+        d->va_dir_cpu[l2_off + 1u] = uav_slot;
+        d->va_dir_cpu[l2_off + 2u] = static_cast<std::uint32_t>(byte_off64);
+        d->va_dir_cpu[l2_off + 3u] = perm_flags;
+        d->va_dir_page_owner[pg] = tag;
+        mapped_pages = i + 1ULL;
+    }
+    if (mapped_pages > 0ULL) {
+        d->va_dir_tags[tag] = {pair_idx, first_page, mapped_pages};
+    } else {
+        d->va_dir_free_pairs.push_back(pair_idx);
+    }
+}
+
+void SyncDeviceVaDirOnRegister(const void* tag, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, ID3D12Resource* nat_res) noexcept {
+    if (!tag || !nat_res || xbox_va < 0x10000ULL) return;
+    Microsoft::WRL::ComPtr<ID3D12Device> res_dev;
+    if (FAILED(nat_res->GetDevice(IID_PPV_ARGS(&res_dev))) || !res_dev) return;
+    XboxDevice* target = nullptr;
+    {
+        std::lock_guard<std::mutex> dlock(g_devices_mutex);
+        for (XboxDevice* dev : g_devices) {
+            if (dev && dev->native == res_dev.Get()) {
+                target = dev;
+                break;
+            }
+        }
+    }
+    if (target) {
+        RegisterVaDirBufferForDevice(target, tag, xbox_va, nat_res);
+    }
+}
+
+void SyncDeviceVaDirOnUnregister(const void* tag) noexcept {
+    if (!tag) return;
+    std::vector<XboxDevice*> devs;
+    {
+        std::lock_guard<std::mutex> dlock(g_devices_mutex);
+        devs = g_devices;
+    }
+    for (XboxDevice* dev : devs) {
+        if (!dev) continue;
+        std::lock_guard<std::mutex> lock(dev->va_dir_mutex);
+        UnregisterVaDirTagLocked(dev, tag);
+    }
+}
+
+void UnregisterShaderVisHeapForVaDir(XboxDevice* d, const XboxDescriptorHeap* xh) noexcept {
+    if (!d || !xh) return;
+    std::lock_guard<std::mutex> lock(d->va_dir_mutex);
+    std::erase_if(d->va_dir_live_heaps, [xh](const XboxDevice::ShaderVisHeapRec& r) { return r.xh == xh; });
+}
+
+void RegisterAndPopulateShaderVisHeapForVaDir(XboxDevice* d,
+                                              const XboxDescriptorHeap* xh,
+                                              ID3D12DescriptorHeap* nat,
+                                              UINT num_descriptors) noexcept {
+    if (!d || !xh || !nat || num_descriptors <= XboxDevice::kVaDirSlotStart) return;
+    std::lock_guard<std::mutex> lock(d->va_dir_mutex);
+    d->va_dir_live_heaps.push_back({xh, nat, num_descriptors});
+    if (!d->native || !d->va_dir_staging_heap) return;
+    const UINT avail_dst = (num_descriptors > XboxDevice::kVaDirSlotStart)
+                               ? (num_descriptors - XboxDevice::kVaDirSlotStart)
+                               : 0u;
+    const UINT active_slots = d->va_dir_next_pair * 2u;
+    const UINT copy_cnt = (std::min)(avail_dst, active_slots);
+    if (copy_cnt > 0u) {
+        const D3D12_CPU_DESCRIPTOR_HANDLE src_h = d->va_dir_staging_heap->GetCPUDescriptorHandleForHeapStart();
+        const SIZE_T dst_base = nat->GetCPUDescriptorHandleForHeapStart().ptr;
+        const D3D12_CPU_DESCRIPTOR_HANDLE dst_h{dst_base + static_cast<SIZE_T>(XboxDevice::kVaDirSlotStart) * d->va_dir_incr};
+        d->native->CopyDescriptorsSimple(copy_cnt, dst_h, src_h, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+}
+
+bool QueryVaDirPerm(XboxDevice* d, std::uint64_t gva, std::uint32_t& out_perm) noexcept {
+    out_perm = 0u;
+    if (!d || !d->va_dir_cpu) return false;
+    std::lock_guard<std::mutex> lock(d->va_dir_mutex);
+    const std::uint32_t l1_idx = static_cast<std::uint32_t>((gva >> 30) & 0x3FFFu);
+    const std::uint32_t l2_base = d->va_dir_cpu[l1_idx];
+    if (l2_base == 0u) return false;
+    const std::uint32_t l2_off = l2_base + static_cast<std::uint32_t>((gva >> 16) & 0x3FFFu) * 4u;
+    out_perm = d->va_dir_cpu[l2_off + 3u];
+    return out_perm != 0u;
+}
+
+
 struct XboxCommandList {
     const void* const* vtable = kCmdListVtable;
     // Xbox GDK Inline-CommandList-Header & State-Shadow (+0x08..+0x2007):
@@ -2938,6 +3336,8 @@ struct XboxCommandList {
     std::shared_ptr<InputUploadBatch> input_upload;
     std::vector<StagedRingConstant> staged_ring_constants;
     std::vector<std::shared_ptr<InputUploadBatch>> bundle_uploads;
+    std::array<std::uint32_t, 256> compute_root_sgprs{};
+    bool fallback_heaps_bound = false;
     D3D12_INDEX_BUFFER_VIEW cpu_indices{};
     std::vector<std::uint8_t> index_scratch;
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> cpu_vertices{};
@@ -4355,6 +4755,8 @@ struct XboxCommandList {
             s->has_bound_pso = (nat_pso != nullptr);
             s->rectlist_pso_active = false;
             s->current_raw_topology = 0u;
+            s->compute_root_sgprs.fill(0u);
+            s->fallback_heaps_bound = false;
             s->has_compute_rs = false;
             s->has_graphics_rs = false;
             s->compute_rs_is_fallback = false;
@@ -4413,6 +4815,8 @@ struct XboxCommandList {
         s->has_graphics_rs = false;
         s->bound_compute_xrs = nullptr;
         s->bound_graphics_xrs = nullptr;
+        s->compute_root_sgprs.fill(0u);
+        s->fallback_heaps_bound = false;
     }
     static void WINAPI DrawInstanced(XboxCommandList* s, UINT vc, UINT ic, UINT sv, UINT si) {
         if (TraceOp(s, "DrawInstanced")) return;
@@ -4528,15 +4932,219 @@ struct XboxCommandList {
         if (!legacy.empty()) s->native->ResourceBarrier(static_cast<UINT>(legacy.size()), legacy.data());
     }
 
-    static void WINAPI Dispatch(XboxCommandList* s, UINT x, UINT y, UINT z) {
-        if (TraceOp(s, "Dispatch")) return;
+    static void EnsureFallbackHeapsBound(XboxCommandList* s) noexcept {
+        if (!s || !s->native || !s->owner || s->bound_cbv_xh || s->fallback_heaps_bound) return;
+        ID3D12DescriptorHeap* fb_cbv = s->owner->va_dir_fallback_cbv_heap;
+        ID3D12DescriptorHeap* fb_samp = EnsureFallbackSamplerHeap(s->owner);
+        if (fb_cbv && fb_samp) {
+            ID3D12DescriptorHeap* heaps[2] = {fb_cbv, fb_samp};
+            s->native->SetDescriptorHeaps(2u, heaps);
+            s->fallback_heaps_bound = true;
+        }
+    }
+
+    static void RecordComputeRootDwords(XboxCommandList* s,
+                                        const XboxRootSignature* rs,
+                                        UINT param_idx,
+                                        UINT dword_off,
+                                        const UINT* vals,
+                                        UINT count) noexcept {
+        if (!s || !rs || param_idx >= kMaxTrackedRootParams || !vals) return;
+        const std::uint32_t base = rs->param_sgpr_offset[param_idx] + dword_off;
+        for (UINT i = 0u; i < count && (base + i) < s->compute_root_sgprs.size(); ++i) {
+            s->compute_root_sgprs[base + i] = vals[i];
+        }
+    }
+
+    static void RecordComputeRootPointer(XboxCommandList* s,
+                                         const XboxRootSignature* rs,
+                                         UINT param_idx,
+                                         std::uint64_t va) noexcept {
+        const UINT dws[2] = {
+            static_cast<UINT>(va & 0xFFFFFFFFULL),
+            static_cast<UINT>(va >> 32),
+        };
+        RecordComputeRootDwords(s, rs, param_idx, 0u, dws, 2u);
+    }
+
+    static void EnsureGuestVaDirBacked(XboxCommandList* s, std::uint64_t gva, bool writable) noexcept {
+        if (!s || !s->native || !s->owner || !s->owner->native) return;
+        if (gva < 0x100000ULL || gva >= (1ULL << 44)) return;
+        std::uint32_t perm = 0u;
+        if (QueryVaDirPerm(s->owner, gva, perm) && (perm & 1u) != 0u && (!writable || (perm & 2u) != 0u)) {
+            return;
+        }
+        xsx::mem::XMemMappedRun run{};
+        if (!XMemQueryMappedRun(static_cast<std::uintptr_t>(gva), &run) ||
+            gva < run.linear_begin || gva >= run.linear_end) {
+            return;
+        }
+        const std::uint64_t page_va = gva & ~0xFFFFULL;
+        const std::uint64_t run_begin = run.linear_begin;
+        const std::uint64_t run_end = run.linear_end;
+        constexpr std::uint64_t kMaxWindow = 64ULL << 20;
+        std::uint64_t base = run_begin;
+        std::uint64_t end = run_end;
+        if (run_end > run_begin + kMaxWindow) {
+            base = (std::max)(run_begin, (page_va >= (32ULL << 20)) ? (page_va - (32ULL << 20)) : 0ULL);
+            end = (std::min)(run_end, base + kMaxWindow);
+        }
+        base &= ~0xFFFFULL;
+        const std::uint64_t size = (std::max<std::uint64_t>)(65536ULL, (end - base + 0xFFFFULL) & ~0xFFFFULL);
+        const std::uint64_t pfn_off = run.section_offset + (base - run.linear_begin);
+        const XboxDevice::AutoVaRunKey key{run.section, pfn_off, size};
+
+        XboxDevice* d = s->owner;
+        XboxDevice::AutoVaBackedBuffer* entry_ptr = nullptr;
+        bool need_init_upload = false;
+        {
+            std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+            auto it = d->auto_va_by_base.find(base);
+            if (it == d->auto_va_by_base.end() || !it->second || !it->second->resource) {
+                Microsoft::WRL::ComPtr<ID3D12Resource> nat_res;
+                bool is_zero_copy = false;
+                auto pfn_it = d->auto_va_by_pfn.find(key);
+                if (pfn_it != d->auto_va_by_pfn.end() && pfn_it->second) {
+                    nat_res = pfn_it->second;
+                    is_zero_copy = true;
+                } else {
+                    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                             D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                    D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL, size, 1u, 1u, 1u,
+                                           DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+                    if ((base & 0xFFFFULL) == 0ULL &&
+                        CreateGpuBackingBuffer(d->native, base, rd, &nat_res) == S_OK && nat_res) {
+                        is_zero_copy = true;
+                    } else if (FAILED(d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                   D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&nat_res))) || !nat_res) {
+                        return;
+                    }
+                    d->auto_va_keepalive.push_back(nat_res);
+                    d->auto_va_by_pfn[key] = nat_res.Get();
+                }
+                auto rec = std::make_unique<XboxDevice::AutoVaBackedBuffer>();
+                rec->resource = nat_res;
+                rec->initialized = is_zero_copy;
+                entry_ptr = rec.get();
+                d->auto_va_by_base[base] = std::move(rec);
+                RegisterResourceVa(entry_ptr, base, nat_res.Get());
+            } else {
+                entry_ptr = it->second.get();
+            }
+            if (entry_ptr && !entry_ptr->initialized) {
+                entry_ptr->initialized = true;
+                need_init_upload = true;
+            }
+        }
+
+        if (need_init_upload && entry_ptr && entry_ptr->resource) {
+            D3D12_HEAP_PROPERTIES up_hp{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            D3D12_RESOURCE_DESC up_rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL, size, 1u, 1u, 1u,
+                                      DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                      D3D12_RESOURCE_FLAG_NONE};
+            Microsoft::WRL::ComPtr<ID3D12Resource> up_res;
+            if (SUCCEEDED(d->native->CreateCommittedResource(&up_hp, D3D12_HEAP_FLAG_NONE, &up_rd,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&up_res))) && up_res) {
+                void* mapped = nullptr;
+                if (SUCCEEDED(up_res->Map(0u, nullptr, &mapped)) && mapped) {
+                    SIZE_T copied = 0u;
+                    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(base),
+                            mapped, static_cast<SIZE_T>(size), &copied) || copied < size) {
+                        std::memset(static_cast<std::uint8_t*>(mapped) + copied, 0, static_cast<std::size_t>(size - copied));
+                    }
+                    up_res->Unmap(0u, nullptr);
+                    s->KeepResourceAlive(up_res.Get());
+                    s->KeepResourceAlive(entry_ptr->resource.Get());
+                    TransitionNativeDefaultResource(s, entry_ptr->resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+                    s->native->CopyBufferRegion(entry_ptr->resource.Get(), 0ULL, up_res.Get(), 0ULL, size);
+                    TransitionNativeDefaultResource(s, entry_ptr->resource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+            }
+        } else if (writable && entry_ptr && entry_ptr->resource) {
+            s->KeepResourceAlive(entry_ptr->resource.Get());
+            TransitionNativeDefaultResource(s, entry_ptr->resource.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+    }
+
+    static void EnsureComputeRootPointersBacked(XboxCommandList* s, const XboxRootSignature* rs) noexcept {
+        if (!s || !rs || !s->owner) return;
+        const UINT n_params = (std::min<UINT>)(rs->num_game_params, kMaxTrackedRootParams);
+        for (UINT pi = 0u; pi < n_params; ++pi) {
+            const auto& p = rs->params[pi];
+            const std::uint32_t off = rs->param_sgpr_offset[pi];
+            if (p.type == D3D12_ROOT_PARAMETER_TYPE_UAV ||
+                p.type == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+                p.type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+                if (off + 1u < s->compute_root_sgprs.size()) {
+                    const std::uint64_t gva = static_cast<std::uint64_t>(s->compute_root_sgprs[off]) |
+                                              (static_cast<std::uint64_t>(s->compute_root_sgprs[off + 1u]) << 32);
+                    EnsureGuestVaDirBacked(s, gva, p.type == D3D12_ROOT_PARAMETER_TYPE_UAV);
+                }
+            } else if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && p.num_32bit_values >= 2u) {
+                for (UINT k = 0u; k + 1u < p.num_32bit_values && (off + k + 1u) < s->compute_root_sgprs.size(); ++k) {
+                    const std::uint32_t lo = s->compute_root_sgprs[off + k];
+                    const std::uint32_t hi = s->compute_root_sgprs[off + k + 1u];
+                    if (hi <= 0xFFFFu) {
+                        const std::uint64_t cand = static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32);
+                        if (cand >= 0x10000000ULL && cand < 0x800000000000ULL) {
+                            EnsureGuestVaDirBacked(s, cand, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static void ExecuteComputeDispatch(XboxCommandList* s, UINT x, UINT y, UINT z) {
         const bool open_ok = EnsureOpen(s);
         const bool can_placed = (s->bound_cbv_placed_base == 0ULL) || IsAnyGamePsoAllowlistActive();
         const bool exec = open_ok && s->has_bound_pso && s->bound_pso_allowed && s->has_compute_rs &&
                           can_placed && !s->compute_rs_is_fallback;
         RecordDispatchTelemetry(exec);
         if (exec) {
+            if (!s->bound_cbv_xh) EnsureFallbackHeapsBound(s);
             PrepareResourceHeap(s, "Dispatch");
+            const XboxRootSignature* rs = s->bound_compute_xrs;
+            const XboxPipelineState* pso = s->bound_xpso;
+            if (!s->input_upload && s->owner) {
+                s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
+            }
+            if (rs && s->owner) {
+                if (rs->va_dir_root_param != UINT_MAX) {
+                    const auto va_dir_va = s->owner->VaDirGpuVa();
+                    if (va_dir_va) s->native->SetComputeRootShaderResourceView(rs->va_dir_root_param, va_dir_va);
+                }
+                if (rs->raw_offsets_root_param != UINT_MAX && !s->bound_cbv_xh) {
+                    if (const auto zva = s->owner->ZeroMetaGpuVa()) {
+                        s->native->SetComputeRootShaderResourceView(rs->raw_offsets_root_param, zva);
+                    }
+                }
+                if (pso && pso->has_spilled_user_data && rs->user_spill_root_param != UINT_MAX && s->input_upload) {
+                    EnsureComputeRootPointersBacked(s, rs);
+                    const UINT spill_dwords = (std::max<UINT>)(
+                        16u, (std::min<UINT>)(rs->total_game_sgprs, static_cast<UINT>(s->compute_root_sgprs.size())));
+                    const auto spill_va = s->input_upload->CopyBytes(
+                        s->owner->native, s->compute_root_sgprs.data(), static_cast<std::size_t>(spill_dwords) * 4u, 256u);
+                    if (spill_va) s->native->SetComputeRootShaderResourceView(rs->user_spill_root_param, spill_va);
+                }
+            }
+            UINT native_gx = x;
+            UINT native_gy = y;
+            UINT fold_stride = 0u;
+            if (x > 65535u) {
+                fold_stride = (x + 32767u) / 32768u;
+                native_gx = 32768u;
+                native_gy = y * fold_stride;
+            }
+            if (rs && rs->dispatch_meta_root_param != UINT_MAX && s->owner && s->input_upload) {
+                const UINT tx = pso ? (std::max)(1u, pso->cs_threads[0]) : 1u;
+                const std::uint32_t meta[4] = {fold_stride, x, x * tx, 0u};
+                if (const auto meta_va = s->input_upload->CopyBytes(s->owner->native, meta, sizeof(meta), 256u)) {
+                    s->native->SetComputeRootConstantBufferView(rs->dispatch_meta_root_param, meta_va);
+                }
+            }
 #ifdef XSX_ENABLE_TRACE_OP
             s->NoteWorldComputeActivity();
             const bool probe = s->BeginProbe(x);
@@ -4568,13 +5176,35 @@ struct XboxCommandList {
                 "(" + std::to_string(x) + "," + std::to_string(y) + "," + std::to_string(z) + ")");
 #endif
             if (!s->prepare_failed_aliases)
-            s->native->Dispatch(x, y, z);
+            s->native->Dispatch(native_gx, native_gy, z);
             if (mixed_cl7) EndMixedComputeBarriers(s, mixed_cl7.Get());
             if (alias) alias->End(s->native, *s->native_root_capture);
 #ifdef XSX_ENABLE_TRACE_OP
             if (probe) s->EndProbe();
 #endif
         }
+    }
+
+    static void WINAPI Dispatch(XboxCommandList* s, UINT x, UINT y, UINT z) {
+        if (TraceOp(s, "Dispatch")) return;
+        ExecuteComputeDispatch(s, x, y, z);
+    }
+
+    // Xbox Slot 80 (+0x280): DispatchX(self, x, y, z, flags). Bit 0x20 converts thread counts via cs_threads.
+    static void WINAPI DispatchX(XboxCommandList* s, UINT x, UINT y, UINT z, UINT flags) {
+        if (TraceOp(s, "DispatchX")) return;
+        UINT gx = x;
+        UINT gy = y;
+        UINT gz = z;
+        if ((flags & 0x20u) != 0u && s && s->bound_xpso) {
+            const UINT tx = (std::max)(1u, s->bound_xpso->cs_threads[0]);
+            const UINT ty = (std::max)(1u, s->bound_xpso->cs_threads[1]);
+            const UINT tz = (std::max)(1u, s->bound_xpso->cs_threads[2]);
+            gx = (x > 0u) ? ((x + tx - 1u) / tx) : 0u;
+            gy = (y > 0u) ? ((y + ty - 1u) / ty) : 0u;
+            gz = (z > 0u) ? ((z + tz - 1u) / tz) : 0u;
+        }
+        ExecuteComputeDispatch(s, gx, gy, gz);
     }
     static void WINAPI CopyBufferRegion(XboxCommandList* s, void* dst, UINT64 doff, void* src, UINT64 soff, UINT64 bytes) {
         if (TraceOp(s, "CopyBufferRegion")) return;
@@ -5576,61 +6206,12 @@ struct XboxCommandList {
             }
         }
         if (seen_cbv && !seen_samp && count < 2u && s->owner && s->owner->native) {
-            // Desktop-D3D12 verlangt bei gesetztem SAMPLER_HEAP_DIRECTLY_INDEXED (0x800) stets einen gebundenen
-            // Shader-Visible-Sampler-Heap; Slots 2040..2047 enthalten die 8 Inline-S#-StaticSampler-Presets.
-            ID3D12DescriptorHeap* fb_samp = nullptr;
-            {
-                std::lock_guard<std::mutex> dlock(s->owner->mutex);
-                if (!s->owner->fallback_sampler_heap) {
-                    D3D12_DESCRIPTOR_HEAP_DESC shd{};
-                    shd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-                    shd.NumDescriptors = 2048u;
-                    shd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-                    if (SUCCEEDED(s->owner->native->CreateDescriptorHeap(
-                            &shd, __uuidof(ID3D12DescriptorHeap),
-                            reinterpret_cast<void**>(&s->owner->fallback_sampler_heap))) &&
-                        s->owner->fallback_sampler_heap) {
-                        const UINT sinc = (std::max)(
-                            1u, s->owner->native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER));
-                        const SIZE_T cbase = s->owner->fallback_sampler_heap->GetCPUDescriptorHandleForHeapStart().ptr;
-                        D3D12_SAMPLER_DESC def_sd{};
-                        def_sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-                        def_sd.AddressU = def_sd.AddressV = def_sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-                        def_sd.MaxAnisotropy = 1u;
-                        def_sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-                        def_sd.MaxLOD = D3D12_FLOAT32_MAX;
-                        for (UINT k = 0u; k < 2040u; ++k) {
-                            s->owner->native->CreateSampler(&def_sd, D3D12_CPU_DESCRIPTOR_HANDLE{cbase + k * sinc});
-                        }
-                        for (UINT p = 0u; p < 8u; ++p) {
-                            D3D12_SAMPLER_DESC ps{};
-                            ps.MaxLOD = D3D12_FLOAT32_MAX;
-                            ps.MaxAnisotropy = 16u;
-                            ps.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-                            if (p < 6u) {
-                                const auto addr = ((p & 1u) != 0u) ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP
-                                                                   : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-                                ps.AddressU = ps.AddressV = ps.AddressW = addr;
-                                ps.Filter = (p < 2u) ? D3D12_FILTER_MIN_MAG_MIP_POINT
-                                          : ((p < 4u) ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_ANISOTROPIC);
-                            } else {
-                                ps.AddressU = ps.AddressV = ps.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-                                ps.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
-                                ps.ComparisonFunc = (p == 6u) ? D3D12_COMPARISON_FUNC_LESS_EQUAL
-                                                              : D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-                            }
-                            s->owner->native->CreateSampler(
-                                &ps, D3D12_CPU_DESCRIPTOR_HANDLE{cbase + (2040u + p) * sinc});
-                        }
-                    }
-                }
-                fb_samp = s->owner->fallback_sampler_heap;
-            }
-            if (fb_samp) {
+            if (ID3D12DescriptorHeap* fb_samp = EnsureFallbackSamplerHeap(s->owner)) {
                 filtered[count++] = fb_samp;
             }
         }
         if (count > 0u) {
+            s->fallback_heaps_bound = false;
             if (old_cbv_heap != s->bound_cbv_xh && old_cbv == s->bound_cbv_gpu_begin)
                 InvalidateAddressBases(s, "ambiguous heap identity");
             if (old_cbv != s->bound_cbv_gpu_begin || old_sampler != s->bound_samp_gpu_begin) {
@@ -5763,8 +6344,11 @@ struct XboxCommandList {
                     s->native->SetComputeRootConstantBufferView(rs->dispatch_meta_root_param, zero_va);
                 }
                 if (rs->va_dir_root_param != UINT_MAX) {
-                    if (compute) s->native->SetComputeRootShaderResourceView(rs->va_dir_root_param, zero_va);
-                    else s->native->SetGraphicsRootShaderResourceView(rs->va_dir_root_param, zero_va);
+                    const auto vad_va = s->owner->VaDirGpuVa();
+                    if (vad_va) {
+                        if (compute) s->native->SetComputeRootShaderResourceView(rs->va_dir_root_param, vad_va);
+                        else s->native->SetGraphicsRootShaderResourceView(rs->va_dir_root_param, vad_va);
+                    }
                 }
                 if (compute && rs->user_spill_root_param != UINT_MAX) {
                     s->native->SetComputeRootShaderResourceView(rs->user_spill_root_param, zero_va);
@@ -5781,10 +6365,12 @@ struct XboxCommandList {
         s->has_compute_rs = (nat_rs != nullptr);
         if (s->bound_compute_xrs != xrs) s->compute_tables.Clear();
         s->bound_compute_xrs = xrs;
+        s->compute_root_sgprs.fill(0u);
         s->compute_rs_is_fallback = nat_rs != nullptr &&
                                     (blocked_game ||
                                      (s->owner && (nat_rs == s->owner->fallback_root_sig || nat_rs == s->owner->fallback_mesh_root_sig)));
         if (nat_rs && !blocked_game) {
+            if (!s->bound_cbv_xh) EnsureFallbackHeapsBound(s);
             s->native->SetComputeRootSignature(nat_rs);
             if (s->native_root_capture)
                 s->native_root_capture->Root(true, nat_rs, xrs ? xrs->table_base_root_param_idx : UINT_MAX,
@@ -6066,6 +6652,7 @@ struct XboxCommandList {
             BindGuestTable(s, xrs, idx, logical_slot, slot_idx, true);
             s->native->SetComputeRootDescriptorTable(idx, D3D12_GPU_DESCRIPTOR_HANDLE{th});
             if (s->native_root_capture) s->native_root_capture->Table(true, idx, th);
+            RecordComputeRootDwords(s, xrs, idx, 0u, &slot_idx, 1u);
             if (xrs && xrs->table_base_root_param_idx != 0xFFFFFFFFu && idx < xrs->table_base_num_dwords) {
                 s->native->SetComputeRoot32BitConstant(xrs->table_base_root_param_idx, slot_idx, idx);
                 if (s->native_root_capture)
@@ -6104,6 +6691,7 @@ struct XboxCommandList {
         if (TraceOp(s, "SetComputeRoot32BitConstant")) return;
         if (s->has_compute_rs && !s->compute_rs_is_fallback) {
             NoteTableBaseWrite(s, s->bound_compute_xrs, idx);
+            RecordComputeRootDwords(s, s->bound_compute_xrs, idx, off, &v, 1u);
             s->native->SetComputeRoot32BitConstant(idx, v, off);
             if (s->native_root_capture) s->native_root_capture->Constants(true, idx, off, 1, &v, true);
         }
@@ -6120,6 +6708,7 @@ struct XboxCommandList {
         if (TraceOp(s, "SetComputeRoot32BitConstants")) return;
         if (s->has_compute_rs && !s->compute_rs_is_fallback && d && n > 0u) {
             NoteTableBaseWrite(s, s->bound_compute_xrs, idx);
+            RecordComputeRootDwords(s, s->bound_compute_xrs, idx, off, static_cast<const UINT*>(d), n);
             s->native->SetComputeRoot32BitConstants(idx, n, d, off);
             if (s->native_root_capture) s->native_root_capture->Constants(true, idx, off, n, d, true);
         }
@@ -6139,6 +6728,7 @@ struct XboxCommandList {
     }
     static void WINAPI SetComputeRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetComputeRootCBV")) return;
+        RecordComputeRootPointer(s, s->bound_compute_xrs, idx, va);
         const auto tr = TranslateOrStageBufferVa(s, va & ~0xFFULL, 4096u, false) & ~0xFFULL;
         if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 2u)) {
             s->native->SetComputeRootConstantBufferView(idx, tr);
@@ -6155,6 +6745,7 @@ struct XboxCommandList {
     }
     static void WINAPI SetComputeRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetComputeRootSRV")) return;
+        RecordComputeRootPointer(s, s->bound_compute_xrs, idx, va);
         const auto tr = TranslateOrStageBufferVa(s, va & ~0x3ULL, 4096u, false);
         if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 1u)) {
             s->native->SetComputeRootShaderResourceView(idx, tr);
@@ -6185,7 +6776,12 @@ struct XboxCommandList {
     }
     static void WINAPI SetComputeRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetComputeRootUAV")) return;
-        const auto tr = TranslateSafeGpuVa(va);
+        RecordComputeRootPointer(s, s->bound_compute_xrs, idx, va);
+        auto tr = TranslateSafeGpuVa(va);
+        if (tr == 0ULL && va != 0ULL) {
+            EnsureGuestVaDirBacked(s, va, true);
+            tr = TranslateSafeGpuVa(va);
+        }
         if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 0u)) {
             if (ID3D12Resource* backing = ResolveResourceGlobal(va, nullptr)) {
                 const auto bd = backing->GetDesc();
@@ -6960,7 +7556,7 @@ struct XboxCommandList {
     static HRESULT WINAPI WriteValueBottomOfPipeX(XboxCommandList* s,
                                                   std::uint64_t dst_addr,
                                                   std::uint32_t value,
-                                                  std::uint32_t /*flags*/,
+                                                  std::uint32_t flags,
                                                   std::uint64_t /*extra*/) {
         static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_PIPE_WRITES", nullptr, 0) != 0;
         if (trace) {
@@ -6978,8 +7574,48 @@ struct XboxCommandList {
             info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) ||
             !(info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
             return E_INVALIDARG;
-        s->pipe_markers.push_back({reinterpret_cast<std::uint32_t*>(dst_addr), value});
+        s->pipe_markers.push_back({reinterpret_cast<void*>(dst_addr), static_cast<std::uint64_t>(value), false, (flags & 3u) != 0u});
         return S_OK;
+    }
+    // Xbox Slot 72 (+0x240): WriteValueBottomOfPipe64X(self, dstAddr, value64, flags)
+    static HRESULT WINAPI WriteValueBottomOfPipe64X(XboxCommandList* s,
+                                                     std::uint64_t dst_addr,
+                                                     std::uint64_t value64,
+                                                     std::uint32_t flags,
+                                                     std::uint64_t /*extra*/) {
+        if (!EnsureOpen(s) || dst_addr < 0x10000ULL || (dst_addr & 7ULL) != 0ULL) return E_INVALIDARG;
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(dst_addr), &info, sizeof(info)) ||
+            info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) ||
+            !(info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+            return E_INVALIDARG;
+        }
+        s->pipe_markers.push_back({reinterpret_cast<void*>(dst_addr), value64, true, (flags & 3u) != 0u});
+        return S_OK;
+    }
+    // Xbox Slots 73/74 (+0x248/+0x250): WaitValueBottomOfPipe* -> global UAV barrier on desktop D3D12
+    static HRESULT WINAPI WaitValueBottomOfPipe(XboxCommandList* s,
+                                                std::uint64_t /*addr*/,
+                                                std::uint32_t /*cmp*/,
+                                                std::uint64_t /*ref*/,
+                                                std::uint64_t /*mask*/,
+                                                std::uint32_t /*flags*/) {
+        if (EnsureOpen(s)) {
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.UAV.pResource = nullptr;
+            s->native->ResourceBarrier(1u, &uav);
+        }
+        return S_OK;
+    }
+    // Xbox Slots 131/132/146 (+0x418/+0x420/+0x490): BarrierGroups -> global UAV barrier
+    static void WINAPI BarrierGroupsStub(XboxCommandList* s, UINT /*count*/, const void* /*groups*/) {
+        if (EnsureOpen(s)) {
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.UAV.pResource = nullptr;
+            s->native->ResourceBarrier(1u, &uav);
+        }
     }
     static void WINAPI AtomicCopyBufferUINT(XboxCommandList* s, void* dst, UINT64 doff, void* src, UINT64 soff, UINT cnt, void* const* deps, const D3D12_SUBRESOURCE_RANGE_UINT64* ranges) {
         if (TraceOp(s, "AtomicCopyBufferUINT")) return;
@@ -10200,7 +10836,8 @@ bool PreparePipelineStage(XboxDevice* device, const D3D12_SHADER_BYTECODE& input
                           PipelineStage::Result& result, D3D12_SHADER_BYTECODE& output,
                           std::shared_ptr<PipelineStage>* pixel_source = nullptr,
                           std::shared_ptr<PipelineStage>* compute_source = nullptr,
-                          std::shared_ptr<PipelineStage>* mesh_source = nullptr) {
+                          std::shared_ptr<PipelineStage>* mesh_source = nullptr,
+                          std::shared_ptr<PipelineStage>* cs_meta_stage = nullptr) {
     output = {};
     if (!input.pShaderBytecode || !input.BytecodeLength) return true;
     device->corpus_harvester.RecordBlob(input.pShaderBytecode, input.BytecodeLength, kind, origin);
@@ -10212,6 +10849,7 @@ bool PreparePipelineStage(XboxDevice* device, const D3D12_SHADER_BYTECODE& input
     if (!result) return false;
     if (pixel_source && kind == xsx::shader::ShaderStage::Pixel) *pixel_source = stage;
     if (mesh_source && kind == xsx::shader::ShaderStage::Mesh) *mesh_source = stage;
+    if (cs_meta_stage && kind == xsx::shader::ShaderStage::Compute) *cs_meta_stage = stage;
     if (compute_source && device->optimize_large_compute && kind == xsx::shader::ShaderStage::Compute &&
         (result->dxil_bytecode.empty() || result->dxil_bytecode.size() >= shader::kLargeComputeDxilSize)) *compute_source = stage;
     output = KeepStageBytecode(storage, result);
@@ -10575,9 +11213,15 @@ HRESULT WINAPI Dev_CreateComputePipelineState(XboxDevice* d, const D3D12_COMPUTE
         const bool use_async = g_force_async_pso.load(std::memory_order_acquire) || (xbox_rs && !IsGameRootSigExecutionAllowed());
 
         PipelineStage::Result cs;
+        std::shared_ptr<PipelineStage> cs_meta_stage;
         const bool ok_cs = PreparePipelineStage(d, desc->CS, xsx::shader::ShaderStage::Compute, use_async, SIZE_MAX,
             AsXboxRootSignature(desc->pRootSignature), "CreateComputePSO",
-            xpso->deferred_stages, xpso->cached_stage_dxil, xpso->guest_stages_hash, cs, translated.CS, nullptr, &xpso->compute_source);
+            xpso->deferred_stages, xpso->cached_stage_dxil, xpso->guest_stages_hash, cs, translated.CS,
+            nullptr, &xpso->compute_source, nullptr, &cs_meta_stage);
+        if (cs_meta_stage) {
+            xpso->has_spilled_user_data = cs_meta_stage->has_spilled_user_data;
+            xpso->cs_threads = cs_meta_stage->cs_threads;
+        }
         const auto& rr_cs = StageInfo(cs);
         xpso->bounded_resource_tables = rr_cs.bounded_resource_tables || !xpso->deferred_stages.empty();
         xpso->may_access_textures = rr_cs.may_access_textures;
@@ -10806,6 +11450,7 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
     const std::uint64_t native_cpu_bytes = static_cast<std::uint64_t>(used_num) * incr;
 
     auto* xh = new XboxDescriptorHeap();
+    xh->owner_device = d;
     xh->native = nat;
     xh->placed_cpu_base = placed_ptr;
     xh->placed_byte_size = placed_sz;
@@ -10837,6 +11482,9 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
         xh->view_store = d->guest_views;
         xh->view_store->AddHeap(xh, native_cpu_base, xh->placed_cpu_base, xh->placed_byte_size,
                                 used_num, incr, placed_stride, (clean.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0);
+        if (is_shader_vis_cbv && used_num > XboxDevice::kVaDirSlotStart) {
+            RegisterAndPopulateShaderVisHeapForVaDir(d, xh, nat, used_num);
+        }
     }
     if (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) {
         RegisterXboxRtvDsvHeapRange(xh, native_cpu_base, native_cpu_bytes);
@@ -12740,21 +13388,201 @@ const GUID* MatchReadablePsoGuid(std::uint64_t ptr) noexcept {
 // +0x1C8 (0x142477578) & +0x218 (0x1424800D5): Vorgebackene Xbox-Treiber-BinÃ¤r-PSOs aus g_PsoBinaryCache.
 // Normgerechte Abweisung mit D3D12_ERROR_DRIVER_VERSION_MISMATCH (0x887E0002) veranlasst RAGE,
 // auf die vollstaendigen DXBC-Container-Pfade (+0x2B0 Grafik/Mesh bzw. +0x1F0 Compute) zu wechseln.
+inline bool SafeReadGuestBytes(std::uint64_t addr, void* dst, std::size_t bytes) noexcept {
+    if (addr < 0x10000ULL || !dst || bytes == 0u || bytes > (16u << 20)) return false;
+    SIZE_T got = 0u;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), dst, bytes, &got) && got == bytes;
+}
+
+inline std::uint32_t ReadLe32(const std::uint8_t* p) noexcept {
+    std::uint32_t v = 0u;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+inline std::uint16_t ReadLe16(const std::uint8_t* p) noexcept {
+    std::uint16_t v = 0u;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+inline void AppendLe32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    const std::size_t pos = out.size();
+    out.resize(pos + 4u);
+    std::memcpy(out.data() + pos, &v, 4u);
+}
+
+inline bool BuildLooseComputeDxbc(const std::uint8_t* pkt,
+                                  std::size_t pkt_sz,
+                                  const std::uint8_t* code,
+                                  std::size_t code_sz,
+                                  const std::uint8_t* meta,
+                                  std::size_t meta_sz,
+                                  std::vector<std::uint8_t>& out_dxbc) {
+    out_dxbc.clear();
+    if (!pkt || pkt_sz != 0x1Cu || !code || code_sz < 4u || (code_sz & 3u) != 0u || !meta || meta_sz < 12u) {
+        return false;
+    }
+    const std::uint32_t tx = ReadLe16(pkt + 12u);
+    const std::uint32_t ty = ReadLe16(pkt + 14u);
+    const std::uint32_t tz = ReadLe16(pkt + 16u);
+    const std::uint32_t total_threads = tx * ty * tz;
+    if (total_threads == 0u || total_threads > 1024u || ReadLe32(pkt + 0x18u) == 0u) return false;
+
+    std::vector<std::uint8_t> kind7;
+    std::size_t effective_code_bytes = code_sz;
+    if (meta_sz >= 24u && ReadLe32(meta) == 0x403u) {
+        kind7.assign(meta, meta + meta_sz);
+        const std::uint32_t dw = ReadLe32(meta + 8u);
+        if (dw != 0u && static_cast<std::size_t>(dw) * 4u <= code_sz) {
+            effective_code_bytes = static_cast<std::size_t>(dw) * 4u;
+        }
+    } else {
+        const std::uint32_t ver = ReadLe32(meta);
+        std::size_t head = 0u;
+        std::size_t from = 0u;
+        if (ver == 2u) {
+            head = 0x0Cu;
+            from = 0x10u;
+        } else if (ver == 3u) {
+            head = 0x14u;
+            from = 0x38u;
+        } else {
+            return false;
+        }
+        const std::uint32_t body_sz = ReadLe32(meta + 4u);
+        if (static_cast<std::size_t>(body_sz) + head != meta_sz || from > meta_sz) return false;
+        const std::uint32_t m_dw = ReadLe32(meta + 8u);
+        const std::uint32_t dwords = (m_dw != 0u) ? m_dw : static_cast<std::uint32_t>(code_sz / 4u);
+        if (static_cast<std::size_t>(dwords) * 4u > code_sz) return false;
+        effective_code_bytes = static_cast<std::size_t>(dwords) * 4u;
+        const std::size_t rec_sz = meta_sz - from;
+        kind7.reserve(0x18u + rec_sz);
+        AppendLe32(kind7, 0x403u);
+        AppendLe32(kind7, static_cast<std::uint32_t>(0x18u + rec_sz - 0x14u));
+        AppendLe32(kind7, dwords);
+        AppendLe32(kind7, 0u);
+        AppendLe32(kind7, 0u);
+        AppendLe32(kind7, 0x40u);
+        kind7.insert(kind7.end(), meta + from, meta + meta_sz);
+    }
+
+    auto align4 = [](std::size_t n) noexcept -> std::size_t { return (n + 3u) & ~std::size_t(3u); };
+    std::vector<std::uint8_t> fspx;
+    fspx.insert(fspx.end(), {'F', 'S', 'P', 'X'});
+    AppendLe32(fspx, 1u);
+    AppendLe32(fspx, 3u);
+    AppendLe32(fspx, 0u);
+    const std::uint32_t off0 = 16u + 3u * 16u;
+    const std::uint32_t off1 = off0 + static_cast<std::uint32_t>(align4(pkt_sz));
+    const std::uint32_t off2 = off1 + static_cast<std::uint32_t>(align4(effective_code_bytes));
+    const std::uint32_t table[12] = {
+        0u, off0, static_cast<std::uint32_t>(pkt_sz), 0u,
+        6u, off1, static_cast<std::uint32_t>(effective_code_bytes), 0u,
+        7u, off2, static_cast<std::uint32_t>(kind7.size()), 0u,
+    };
+    for (std::uint32_t w : table) AppendLe32(fspx, w);
+    fspx.insert(fspx.end(), pkt, pkt + pkt_sz);
+    fspx.resize(align4(fspx.size()), 0u);
+    fspx.insert(fspx.end(), code, code + effective_code_bytes);
+    fspx.resize(align4(fspx.size()), 0u);
+    fspx.insert(fspx.end(), kind7.begin(), kind7.end());
+    fspx.resize(align4(fspx.size()), 0u);
+    const std::uint32_t fspx_len = static_cast<std::uint32_t>(fspx.size());
+    std::memcpy(fspx.data() + 12u, &fspx_len, 4u);
+
+    std::vector<std::uint8_t> psv0(60u, 0u);
+    const std::uint32_t psv_info_sz = 52u;
+    std::memcpy(psv0.data() + 0u, &psv_info_sz, 4u);
+    psv0[4u + 24u] = 5u; // D3D12_SHVER_COMPUTE_SHADER
+    std::memcpy(psv0.data() + 4u + 0x24u, &tx, 4u);
+    std::memcpy(psv0.data() + 4u + 0x28u, &ty, 4u);
+    std::memcpy(psv0.data() + 4u + 0x2Cu, &tz, 4u);
+
+    const std::uint32_t chunk_psv_off = 32u + 8u;
+    const std::uint32_t chunk_accc_off = chunk_psv_off + 8u + static_cast<std::uint32_t>(psv0.size());
+    const std::uint32_t total_sz = chunk_accc_off + 8u + fspx_len;
+    out_dxbc.reserve(total_sz);
+    out_dxbc.insert(out_dxbc.end(), {'D', 'X', 'B', 'C'});
+    for (int i = 0; i < 4; ++i) AppendLe32(out_dxbc, 0u);
+    AppendLe32(out_dxbc, 1u);
+    AppendLe32(out_dxbc, total_sz);
+    AppendLe32(out_dxbc, 2u);
+    AppendLe32(out_dxbc, chunk_psv_off);
+    AppendLe32(out_dxbc, chunk_accc_off);
+    out_dxbc.insert(out_dxbc.end(), {'P', 'S', 'V', '0'});
+    AppendLe32(out_dxbc, static_cast<std::uint32_t>(psv0.size()));
+    out_dxbc.insert(out_dxbc.end(), psv0.begin(), psv0.end());
+    out_dxbc.insert(out_dxbc.end(), {'A', 'C', 'C', 'C'});
+    AppendLe32(out_dxbc, fspx_len);
+    out_dxbc.insert(out_dxbc.end(), fspx.begin(), fspx.end());
+    return true;
+}
+
 template <unsigned kSlotOffset>
-HRESULT WINAPI DevX_DeserializeDriverPsoX(XboxDevice* /*d*/,
+HRESULT WINAPI DevX_DeserializeDriverPsoX(XboxDevice* d,
                                           const void* desc,
-                                          REFIID /*riid*/,
+                                          REFIID riid,
                                           void** ppv) {
     if (ppv) *ppv = nullptr;
     static std::atomic<int> log_cnt{0};
-    if (log_cnt.fetch_add(1, std::memory_order_relaxed) < 4) {
-        char msg[160]{};
+    const int call_idx = log_cnt.fetch_add(1, std::memory_order_relaxed);
+    if (!d || !desc || !ppv) {
+        return static_cast<HRESULT>(0x887E0002L);
+    }
+
+    std::uint64_t qwords[13]{};
+    const std::size_t need_qwords = (kSlotOffset == 0x218u) ? 9u : 13u;
+    if (!SafeReadGuestBytes(reinterpret_cast<std::uint64_t>(desc), qwords, need_qwords * sizeof(std::uint64_t))) {
+        return static_cast<HRESULT>(0x887E0002L);
+    }
+
+    if constexpr (kSlotOffset == 0x218u) {
+        const std::uint64_t rs_val = qwords[0];
+        const std::uint64_t pkt_ptr = qwords[1], pkt_sz = qwords[2];
+        const std::uint64_t code_ptr = qwords[5], code_sz = qwords[6];
+        const std::uint64_t meta_ptr = qwords[7], meta_sz = qwords[8];
+        if (pkt_sz == 0x1Cu && code_sz >= 4u && code_sz <= (8u << 20) && meta_sz >= 12u && meta_sz <= (4u << 20)) {
+            std::uint8_t pkt[0x1Cu]{};
+            std::vector<std::uint8_t> code(static_cast<std::size_t>(code_sz));
+            std::vector<std::uint8_t> meta(static_cast<std::size_t>(meta_sz));
+            if (SafeReadGuestBytes(pkt_ptr, pkt, sizeof(pkt)) &&
+                SafeReadGuestBytes(code_ptr, code.data(), code.size()) &&
+                SafeReadGuestBytes(meta_ptr, meta.data(), meta.size())) {
+                std::vector<std::uint8_t> dxbc;
+                if (BuildLooseComputeDxbc(pkt, sizeof(pkt), code.data(), code.size(), meta.data(), meta.size(), dxbc)) {
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC cdesc{};
+                    cdesc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(rs_val);
+                    cdesc.CS = {dxbc.data(), dxbc.size()};
+                    const HRESULT phr = Dev_CreateComputePipelineState(d, &cdesc, riid, ppv);
+                    if (SUCCEEDED(phr) && *ppv) {
+                        if (call_idx < 8) {
+                            char msg[160]{};
+                            std::snprintf(msg, sizeof(msg),
+                                          "Loose FSPX Compute PSO +0x218 built (code=%zu B meta=%zu B dxbc=%zu B)",
+                                          code.size(), meta.size(), dxbc.size());
+                            XSX_LOG_INFO("d3d12_xs.dll", msg);
+                        }
+                        return S_OK;
+                    }
+                    if (*ppv) {
+                        static_cast<IUnknown*>(*ppv)->Release();
+                        *ppv = nullptr;
+                    }
+                }
+            }
+        }
+    }
+
+    if (call_idx < 4) {
+        char msg[180]{};
         std::snprintf(msg, sizeof(msg),
-                      "Device prebaked PSO slot +0x%X (desc=%p) -> D3D12_ERROR_DRIVER_VERSION_MISMATCH (routing to DXBC)",
-                      kSlotOffset, desc);
+                      "Device prebaked PSO slot +0x%X (desc=%p q0=0x%llX p0=(0x%llX,%llu)) -> 0x887E0002",
+                      kSlotOffset, desc, static_cast<unsigned long long>(qwords[0]),
+                      static_cast<unsigned long long>(qwords[1]), static_cast<unsigned long long>(qwords[2]));
         XSX_LOG_INFO("d3d12_xs.dll", msg);
     }
-    return static_cast<HRESULT>(0x887E0002L); // D3D12_ERROR_DRIVER_VERSION_MISMATCH
+    return static_cast<HRESULT>(0x887E0002L);
 }
 
 // +0x1F0 (0x14247FE66): CreateComputePipelineStateX(self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, r8, r9, riid, ppv)
@@ -13701,6 +14529,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
     std::shared_ptr<PipelineStage> final_mesh_source;
     std::shared_ptr<PipelineStage> final_pixel_source;
     std::shared_ptr<PipelineStage> final_compute_source;
+    std::shared_ptr<PipelineStage> final_cs_meta_stage;
     std::uint64_t guest_stages_hash = 14695981039346656037ULL;
     std::vector<DeferredShaderStage> final_deferred_stages;
     bool bounded_resource_tables = true;
@@ -13879,7 +14708,8 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
                     D3D12_SHADER_BYTECODE native_bc{};
                     if (!PreparePipelineStage(d, *bc, stage, stream_use_async, bc_off_in_stream, stream_root,
                             "CreatePipelineStateStream", final_deferred_stages, final_stage_dxil, guest_stages_hash,
-                            stage_result, native_bc, &final_pixel_source, &final_compute_source, &final_mesh_source)) {
+                            stage_result, native_bc, &final_pixel_source, &final_compute_source, &final_mesh_source,
+                            &final_cs_meta_stage)) {
                         stream_valid = false;
                         stream_pso_failed = true;
                     } else {
@@ -14022,6 +14852,10 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
     xpso->mesh_source = std::move(final_mesh_source);
     xpso->pixel_source = std::move(final_pixel_source);
     xpso->compute_source = std::move(final_compute_source);
+    if (final_cs_meta_stage) {
+        xpso->has_spilled_user_data = final_cs_meta_stage->has_spilled_user_data;
+        xpso->cs_threads = final_cs_meta_stage->cs_threads;
+    }
     xpso->deferred_stages = std::move(final_deferred_stages);
     xpso->bounded_resource_tables = bounded_resource_tables && final_shaders_ok;
     xpso->images_within_root_tables = images_within_root_tables && final_shaders_ok;
@@ -14563,9 +15397,13 @@ const void* const kCmdListVtable[192] = {
     reinterpret_cast<const void*>(&XboxCommandList::OMSetDepthBounds),                // 70 +0x230
     reinterpret_cast<const void*>(&XboxCommandList::WriteValueBottomOfPipeX),         // 71 +0x238
     // Xbox-CommandList-Erweiterungen [72..87] (+0x240..+0x2B8)
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                               // 72..75 +0x240..+0x258
+    reinterpret_cast<const void*>(&XboxCommandList::WriteValueBottomOfPipe64X),       // 72 +0x240
+    reinterpret_cast<const void*>(&XboxCommandList::WaitValueBottomOfPipe),           // 73 +0x248
+    reinterpret_cast<const void*>(&XboxCommandList::WaitValueBottomOfPipe),           // 74 +0x250
+    XSX_CL_STUB,                                                                      // 75 +0x258
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                               // 76..79 +0x260..+0x278
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                               // 80..83 +0x280..+0x298
+    reinterpret_cast<const void*>(&XboxCommandList::DispatchX),                       // 80 +0x280
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                            // 81..83 +0x288..+0x298
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                               // 84..87 +0x2A0..+0x2B8
     // DXR / VRS / Mesh Shading [88..95] (+0x2C0..+0x2F8)
     reinterpret_cast<const void*>(&XboxCommandList::BuildRaytracingAccelerationStructure), // 88 +0x2C0
@@ -14581,11 +15419,16 @@ const void* const kCmdListVtable[192] = {
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 104..111
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 112..119
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 120..127
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 128..135
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                                   // 128..130 (+0x400..+0x410)
+    reinterpret_cast<const void*>(&XboxCommandList::BarrierGroupsStub),                                      // 131 +0x418
+    reinterpret_cast<const void*>(&XboxCommandList::BarrierGroupsStub),                                      // 132 +0x420
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                                   // 133..135 (+0x428..+0x438)
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                                   // 136..138 (+0x440..+0x450)
     reinterpret_cast<const void*>(&XboxCommandList::ResetX),                                                 // 139 +0x458 ResetX
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                      // 140..143 (+0x460..+0x478)
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 144..151
+    XSX_CL_STUB, XSX_CL_STUB,                                                                                // 144..145 (+0x480..+0x488)
+    reinterpret_cast<const void*>(&XboxCommandList::BarrierGroupsStub),                                      // 146 +0x490
+    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                         // 147..151 (+0x498..+0x4B8)
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 152..159
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 160..167
     XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 168..175
