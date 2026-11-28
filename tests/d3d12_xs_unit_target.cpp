@@ -2673,6 +2673,14 @@ bool TestAddressBindings() {
                 "Remember kept a stale slot binding");
     ok &= Check(store.ForgetAddressSrv(dest) && store.ClaimAddressBinding(dest, 8, 32),
                 "ForgetAddressSrv kept a stale slot binding");
+    // A native descriptor copy without a guest view (Dev_CopyDescriptors) remembers an empty view:
+    // the slot leaves the address views, its registered view and its binding.
+    store.Remember(dest, GuestView::AddressSrv(0x200000, 32));
+    ok &= Check(store.ClaimAddressBinding(dest, 8, 32) && !store.ClaimAddressBinding(dest, 8, 32) &&
+                store.AddressSrvs(dest, dest + 1).size() == 1, "Track an address view before the copy");
+    store.Remember(dest, {});
+    ok &= Check(store.AddressSrvs(dest, dest + 1).empty() && !store.Recall(dest).Valid() &&
+                store.ClaimAddressBinding(dest, 8, 32), "An empty view kept the slot's address view or binding");
     store.ForgetAddressBinding(dest);
     ok &= Check(store.ClaimAddressBinding(dest, 8, 32), "A view from outside the cache kept the slot binding");
     const int owner = 0;

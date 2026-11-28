@@ -15836,6 +15836,12 @@ void WINAPI Dev_CopyDescriptors(XboxDevice* d, UINT nd, const D3D12_CPU_DESCRIPT
                 const auto source = d->guest_views->Resolve(src);
                 const auto target = d->guest_views->Resolve(dst);
                 if (source.native && target.native && !source.guest) {
+                    // The copied descriptor carries no guest view. Whatever the target tracked before (a
+                    // deferred address view or constant, a registered view, a resident image) is gone, so
+                    // the next submission must not write it over the copy. Dropped before the copy, so a
+                    // concurrent submission cannot write the old view after it.
+                    d->guest_views->Remember(target.native, {});
+                    d->uma_tex_cache->ForgetDescriptor(target.native);
                     d->native->CopyDescriptorsSimple(1, {target.native}, {source.native}, tp);
                     if (d->producer_uavs) ForgetProducerUav(target);
                 } else if (source.guest && target.guest) {
