@@ -9004,8 +9004,10 @@ struct XboxCommandList {
     }
     // DEC-200: records of a signature whose native records differ (field layout, thread counts, GPU
     // addresses) are rewritten on the GPU into a slab of this list right before ExecuteIndirect reads them,
-    // so records that earlier GPU work wrote are rewritten after that work. nat_arg and aoff then name the
-    // rewritten records; the game's pipeline and compute bindings are restored.
+    // so records that earlier GPU work wrote are rewritten after that work. It runs before the command's
+    // bindings, alias plans, barriers and probes are prepared, which therefore all see the rewritten records
+    // (nat_arg and aoff). The argument and count buffers keep the state they had (a UAV the game binds stays
+    // one); the game's pipeline and compute bindings are restored.
     static void RewriteIndirectArguments(XboxCommandList* s, const IndirectRewritePlan& plan, bool is_comp,
                                          ID3D12Resource*& nat_arg, UINT64& aoff, UINT maxc, ID3D12Resource* nat_count,
                                          UINT64 coff, const void* caller) {
@@ -9021,6 +9023,9 @@ struct XboxCommandList {
         if (nat_count && (nat_count->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
             stop("the count buffer denies shader reads");
         const UINT64 bytes = UINT64{maxc} * plan.native_stride_dwords * 4u;
+        // The shader addresses records with 32-bit byte offsets.
+        if (UINT64{maxc} * plan.guest_stride_dwords * 4u > 0xFFFF0000ULL || bytes > 0xFFFF0000ULL)
+            stop("the argument records exceed 4 GiB");
         if (s->rewrite_slabs.empty() || s->rewrite_cursor + bytes > s->rewrite_slabs.back()->bytes) {
             auto slab = rewriter.AcquireSlab(bytes);
             if (!slab) stop("no memory for the rewritten records");
@@ -9030,8 +9035,16 @@ struct XboxCommandList {
         ID3D12Resource* records = s->rewrite_slabs.back()->buffer.Get();
         const UINT64 offset = s->rewrite_cursor;
         s->rewrite_cursor = (offset + bytes + 255u) & ~UINT64{255};
+        const auto state_of = [&](ID3D12Resource* resource) {
+            std::lock_guard<std::mutex> lock(s->state_mutex);
+            const auto it = s->local_states.find(resource);
+            return it != s->local_states.end() ? it->second : D3D12_RESOURCE_STATE_COMMON;
+        };
+        ID3D12Resource* const count = nat_count != nat_arg ? nat_count : nullptr;
+        const D3D12_RESOURCE_STATES arg_before = state_of(nat_arg);
+        const D3D12_RESOURCE_STATES count_before = count ? state_of(count) : D3D12_RESOURCE_STATE_COMMON;
         TransitionBufferReadBit(s, nat_arg, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        if (nat_count) TransitionBufferReadBit(s, nat_count, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (count) TransitionBufferReadBit(s, count, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         TransitionNativeDefaultResource(s, records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         std::uint32_t constants[IndirectRewriter::kConstantDwords]{};
         const auto zero = rewriter.ZeroAddress(), sink = rewriter.SinkAddress();
@@ -9055,17 +9068,25 @@ struct XboxCommandList {
         s->native->SetComputeRootShaderResourceView(3, rewriter.TableAddress());
         s->native->SetComputeRootUnorderedAccessView(4, records->GetGPUVirtualAddress() + offset);
         s->native->SetComputeRootUnorderedAccessView(5, rewriter.FeedbackAddress());
-        s->native->Dispatch((maxc + 63u) / 64u, 1u, 1u);
+        // 64 records per group, in rows of at most 65535 groups.
+        constexpr UINT kRowGroups = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+        const UINT groups = (maxc + 63u) / 64u;
+        s->native->Dispatch((std::min)(groups, kRowGroups), (groups + kRowGroups - 1u) / kRowGroups, 1u);
+        rewriter.CountRecords(maxc);
         TransitionNativeDefaultResource(s, records, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-        if (nat_count) TransitionBufferReadBit(s, nat_count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        // A buffer the game binds as a UAV (table or root view) is one again; the command's preparation, which
+        // follows, adds the indirect-argument access the count buffer needs.
+        if (arg_before & D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            TransitionNativeDefaultResource(s, nat_arg, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (count && (count_before & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+            TransitionNativeDefaultResource(s, count, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (s->bound_compute_xrs && s->has_compute_rs && !s->compute_rs_is_fallback) RestoreGameComputeStateAfterHelper(s, 0);
         else if (s->bound_native_pso) s->native->SetPipelineState(s->bound_native_pso);
         if (!is_comp) {
-            // The draw selects its pipeline variant again (rectlist, quad sample mask).
+            // The draw binds its pipeline variant again (rectlist, quad sample mask) when it is prepared.
             if (s->bound_native_pso) s->native->SetPipelineState(s->bound_native_pso);
             s->rectlist_pso_active = false;
             s->quad_mask_variant_bound = false;
-            PrepareGraphicsDrawPso(s);
         }
         s->reads_address_table = true;
         nat_arg = records;
@@ -9090,6 +9111,16 @@ struct XboxCommandList {
             IndirectAction action{};
             UINT bytes = sizeof(action);
             const bool known = SUCCEEDED(cs->GetPrivateData(kIndirectActionKey, &bytes, &action)) && bytes == sizeof(action);
+            auto* nat_count = UnwrapResource(cnt);
+            IndirectRewritePlan rewrite{};
+            UINT rewrite_bytes = sizeof(rewrite);
+            const bool has_rewrite = known && SUCCEEDED(cs->GetPrivateData(kIndirectRewriteKey, &rewrite_bytes, &rewrite)) &&
+                                     rewrite_bytes == sizeof(rewrite);
+            // The title's records decide how many commands its argument buffer holds; every step below works on
+            // that many. A command none of whose records fit runs nothing.
+            const UINT record_stride = has_rewrite ? rewrite.guest_stride_dwords * 4u : known ? action.probe_layout.stride : 0u;
+            maxc = IndirectCommandsThatFit(record_stride, nat_arg, aoff, maxc, nat_count, coff, _ReturnAddress());
+            if (!maxc) return;
             bool invalidate_bases = !known || action.type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
             if (!invalidate_bases && !action.inherits_bindings) {
                 UINT64 mask_check{};
@@ -9104,6 +9135,8 @@ struct XboxCommandList {
                 }
             }
             if (invalidate_bases) InvalidateAddressBases(s, "indirect action");
+            const bool arg_rewritten = has_rewrite && !s->prepare_failed_aliases;
+            if (arg_rewritten) RewriteIndirectArguments(s, rewrite, is_comp, nat_arg, aoff, maxc, nat_count, coff, _ReturnAddress());
             // Indirect draw, mesh and compute actions inherit the current PSO
             // and descriptor tables, including any dynamic indexing in its DXIL.
             PrepareResourceHeap(s, "ExecuteIndirect", !known || action.type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS);
@@ -9128,7 +9161,6 @@ struct XboxCommandList {
             } else if (!s->bound_cbv_xh) {
                 EnsureFallbackHeapsBound(s);
             }
-            auto* nat_count = UnwrapResource(cnt);
             if (s->prepare_failed_aliases) return;
 #ifdef XSX_ENABLE_TRACE_OP
             const UINT ind_seq = ++s->cmd_seq;
@@ -9344,7 +9376,9 @@ struct XboxCommandList {
                 }
                 if (indirect_enhanced.empty()) indirect_cl7.Reset();
             }
-            if (!arg_shared_enhanced
+            // Rewritten records are in the indirect-argument state already, and the title's buffer is no
+            // argument buffer of the native command.
+            if (!arg_rewritten && !arg_shared_enhanced
                 && (!alias || !alias->inputs[0].shared)
             ) TransitionIndirectArgumentResource(s, arg);
             if (cnt && !cnt_shared_enhanced
@@ -9366,7 +9400,7 @@ struct XboxCommandList {
                 IndirectProbeSource arguments, count;
                 {
                     std::lock_guard lock(s->state_mutex);
-                    arguments = source(arg, nat_arg, aoff);
+                    arguments = source(arg_rewritten ? nullptr : arg, nat_arg, aoff);
                     count = source(cnt, UnwrapResource(cnt), coff);
                 }
                 s->probes.back()->indirect = RecordIndirectProbe(s->owner->native, s->native, maxc,
@@ -9426,13 +9460,6 @@ struct XboxCommandList {
                 alias->Begin(s->native, *s->native_root_capture);
                 if (const auto& copy = alias->inputs[0].copy) { nat_arg = copy.Get(); aoff = 0; }
                 if (const auto& copy = alias->inputs[1].copy) { nat_count = copy.Get(); coff = 0; }
-            }
-            {
-                IndirectRewritePlan rewrite{};
-                UINT rewrite_bytes = sizeof(rewrite);
-                if (known && SUCCEEDED(cs->GetPrivateData(kIndirectRewriteKey, &rewrite_bytes, &rewrite)) &&
-                    rewrite_bytes == sizeof(rewrite))
-                    RewriteIndirectArguments(s, rewrite, is_comp, nat_arg, aoff, maxc, nat_count, coff, _ReturnAddress());
             }
             bool folded_indirect = false;
             if (is_comp) {
@@ -13160,6 +13187,8 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetTelemetry(XsxD3D12Telemetry* out
     out->value_wait_fifo = waits.fifo;
     out->value_wait_tickets = waits.tickets;
     out->value_wait_satisfied = waits.satisfied;
+    out->indirect_records_rewritten = dev->indirect_rewriter.RecordsRewritten();
+    out->indirect_record_slab_bytes = dev->indirect_rewriter.SlabBytes();
     out->using_warp = dev->using_warp;
     out->has_swap_chain = dev->has_swap_chain.load(std::memory_order_acquire);
     return S_OK;

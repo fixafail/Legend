@@ -73,6 +73,9 @@ public:
     void AddReaders(ID3D12Fence* fence, std::uint64_t value, const std::vector<std::shared_ptr<Slab>>& slabs) noexcept;
     // The first address the GPU could not translate, once per new miss.
     std::optional<Miss> ReportedMiss() noexcept;
+    void CountRecords(UINT records) noexcept { records_rewritten_.fetch_add(records, std::memory_order_relaxed); }
+    std::uint64_t RecordsRewritten() const noexcept { return records_rewritten_.load(std::memory_order_relaxed); }
+    std::uint64_t SlabBytes() noexcept;
 
 private:
     static constexpr UINT64 kTableBytes = 96ULL << 20;
@@ -89,6 +92,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
     bool pipeline_failed_ = false;
     std::vector<std::shared_ptr<Slab>> slabs_;
+    std::atomic<std::uint64_t> records_rewritten_{0};
 };
 
 } // namespace xsx::d3d

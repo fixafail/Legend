@@ -113,6 +113,9 @@ struct XsxD3D12Telemetry {
     std::uint64_t value_wait_fifo;
     std::uint64_t value_wait_tickets;
     std::uint64_t value_wait_satisfied;
+    // DEC-200: argument records the GPU rewrote, and the slabs that hold them.
+    std::uint64_t indirect_records_rewritten;
+    std::uint64_t indirect_record_slab_bytes;
     bool using_warp;
     bool has_swap_chain;
 };

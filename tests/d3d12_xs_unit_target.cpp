@@ -3796,6 +3796,327 @@ bool TestIndirectAddressRewrite(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag)
     return ok;
 }
 
+// DEC-200 (Gate 1): rewritten records next to the game's own use of its argument and count buffers. The
+// compute dispatches bind both buffers as root UAVs and write them; a later dispatch and copies use them
+// again; a draw's pixel shader writes its argument buffer through a graphics root UAV. After each command
+// the list tracks the buffers in the state their UAV binding needs, so every barrier the shim records next
+// starts from the state the GPU has. MaxCommandCount far above what the
+// 256-byte buffer holds is clamped before the rewrite, and a count beyond 65535 x 64 records runs the
+// rewrite in two rows of groups.
+bool TestIndirectRewriteSharedBuffers(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using namespace dec199a;
+    bool ok = true;
+    HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    const auto serialize = d3d12 ? reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
+    // Root views in register order: t0 when srv, then u0, u1, u2.
+    const auto root = [&](bool srv) -> void* {
+        D3D12_ROOT_PARAMETER params[4]{};
+        UINT n = 0;
+        if (srv) params[n++].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        for (UINT u = 0; u < 3; ++u) {
+            params[n].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+            params[n++].Descriptor = {u, 0};
+        }
+        const D3D12_ROOT_SIGNATURE_DESC desc{n, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        Microsoft::WRL::ComPtr<ID3DBlob> blob;
+        void* rs = nullptr;
+        if (serialize && SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)))
+            Slot<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+                dev, 0u, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), &rs);
+        return rs;
+    };
+    const auto make_pso = [&](void* rs, const char* hlsl) -> void* {
+        const auto code = CompileTestShader(hlsl, xsx::shader::ShaderStage::Compute);
+        void* pso = nullptr;
+        if (!rs || code.empty()) return nullptr;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+        cd.pRootSignature = static_cast<ID3D12RootSignature*>(rs);
+        cd.CS = {code.data(), code.size()};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(dev, 0x58)(
+            dev, &cd, xsx::d3d::kIidID3D12PipelineState, &pso);
+        return pso;
+    };
+    const auto make_signature = [&](std::initializer_list<D3D12_INDIRECT_ARGUMENT_DESC> args, UINT stride, void* rs) -> void* {
+        std::vector<D3D12_INDIRECT_ARGUMENT_DESC> list(args);
+        const D3D12_COMMAND_SIGNATURE_DESC desc{stride, static_cast<UINT>(list.size()), list.data(), 0};
+        void* sig = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void**)>(dev, 0x148)(
+            dev, &desc, static_cast<ID3D12RootSignature*>(rs), __uuidof(ID3D12CommandSignature), &sig);
+        return sig;
+    };
+    const auto make_buffer = [&](D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STATES state) -> void* {
+        const D3D12_HEAP_PROPERTIES heap{type};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        void* res = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                              D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+            dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, xsx::d3d::kIidID3D12Resource, &res);
+        return res;
+    };
+    const auto map = [](void* res) {
+        void* data = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(res, 0x40)(res, 0u, nullptr, &data);
+        return static_cast<std::uint32_t*>(data);
+    };
+    const auto gpu_va = [](void* res) { return Slot<std::uint64_t(WINAPI*)(void*)>(res, 0x58)(res); };
+    const auto copy = [](void* list, void* dst, UINT64 doff, void* src, UINT64 soff, UINT64 bytes) {
+        Slot<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(list, 0x78)(list, dst, doff, src, soff, bytes);
+    };
+    const auto set_root = [](void* list, void* rs, void* pso) {
+        Slot<void(WINAPI*)(void*, void*)>(list, 0x108)(list, rs);
+        Slot<void(WINAPI*)(void*, void*)>(list, 0xC8)(list, pso);
+    };
+    const auto set_uav = [](void* list, UINT index, std::uint64_t va) {
+        Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(list, 0x168)(list, index, va);
+    };
+    const auto execute_indirect = [](void* list, void* sig, UINT max, void* args, UINT64 aoff, void* count, UINT64 coff) {
+        Slot<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(list, 0x1E8)(
+            list, static_cast<ID3D12CommandSignature*>(sig), max, args, aoff, count, coff);
+    };
+    // A placed buffer over guest pages, read through the SRV record.
+    std::uintptr_t pages = 1, pfns[1]{};
+    auto* guest = XMemAllocatePhysicalPages(0, &pages, pfns) && pages == 1
+        ? static_cast<std::uint8_t*>(XMemMapPhysicalPages(nullptr, 1, pfns)) : nullptr;
+    void* placed = nullptr;
+    if (guest) {
+        D3D12_RESOURCE_DESC1 desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 65536;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        Slot<HRESULT(WINAPI*)(void*, std::uint64_t, const D3D12_RESOURCE_DESC1*, std::uint32_t, const D3D12_CLEAR_VALUE*,
+                              REFIID, void**)>(dev, 0x428)(dev, reinterpret_cast<std::uint64_t>(guest), &desc, 0u, nullptr,
+                                                           xsx::d3d::kIidID3D12Resource, &placed);
+    }
+    void* srv_rs = root(true);
+    void* uav_rs = root(false);
+    void* copy_pso = make_pso(srv_rs,
+        "ByteAddressBuffer src : register(t0);\nRWByteAddressBuffer dst : register(u0);\n"
+        "RWByteAddressBuffer args_uav : register(u1);\nRWByteAddressBuffer count_uav : register(u2);\n"
+        "[numthreads(1, 1, 1)] void main(uint3 g : SV_GroupID) { dst.Store(g.x * 4, src.Load(g.x * 4));"
+        " if (g.x == 0) { args_uav.Store(252, 0xA5A5A5A5u); count_uav.Store(252, 0x5A5A5A5Au); } }\n");
+    void* groups_pso = make_pso(uav_rs,
+        "RWByteAddressBuffer dst : register(u0);\nRWByteAddressBuffer args_uav : register(u1);\n"
+        "RWByteAddressBuffer count_uav : register(u2);\n"
+        "[numthreads(64, 1, 1)] void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {"
+        " if (t.x == 0) dst.Store(g.x * 4, 1u);"
+        " if (g.x == 0 && t.x == 0) { args_uav.Store(248, 0x11u); count_uav.Store(248, 0x22u); } }\n");
+    void* later_pso = make_pso(uav_rs,
+        "RWByteAddressBuffer dst : register(u0);\nRWByteAddressBuffer args_uav : register(u1);\n"
+        "RWByteAddressBuffer count_uav : register(u2);\n"
+        "[numthreads(1, 1, 1)] void main() { args_uav.Store(244, 0x77u); count_uav.Store(244, 0x77u); dst.Store(1020, 0x99u); }\n");
+    D3D12_INDIRECT_ARGUMENT_DESC srv_arg{};
+    srv_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
+    srv_arg.ShaderResourceView.RootParameterIndex = 0;
+    D3D12_INDIRECT_ARGUMENT_DESC dispatch_arg{};
+    dispatch_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_INDIRECT_ARGUMENT_DESC dispatchx_arg{};
+    dispatchx_arg.Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(104); // DISPATCHX: X, Y, Z, flags
+    D3D12_INDIRECT_ARGUMENT_DESC threads_arg{};
+    threads_arg.Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(105); // DISPATCH_L2
+    threads_arg.VertexBuffer.Slot = 0x20;                             // USE_THREAD_DIMENSIONS
+    void* srv_sig = make_signature({srv_arg, dispatch_arg}, 20, srv_rs);
+    void* dispatchx_sig = make_signature({dispatchx_arg}, 16, nullptr);
+    void* threads_sig = make_signature({threads_arg}, 12, nullptr);
+    // Two rows of rewrite groups: one record past 65535 x 64.
+    constexpr UINT kTiledRecords = 65535u * 64u + 1u;
+    constexpr UINT64 kTiledBytes = ((UINT64{kTiledRecords} * 12u) + 0xFFFFu) & ~UINT64{0xFFFF};
+    void* staging = make_buffer(D3D12_HEAP_TYPE_UPLOAD, 65536, D3D12_RESOURCE_STATE_GENERIC_READ);
+    void* readback = make_buffer(D3D12_HEAP_TYPE_READBACK, 8192, D3D12_RESOURCE_STATE_COPY_DEST);
+    void* args = MakeTitleBuffer(dev, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    void* count = MakeTitleBuffer(dev, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    void* out = MakeTitleBuffer(dev, 1024, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    void* out2 = MakeTitleBuffer(dev, 1024, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    void* out3 = MakeTitleBuffer(dev, 1024, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    void* out4 = MakeTitleBuffer(dev, 1024, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    void* big_args = MakeTitleBuffer(dev, kTiledBytes);
+    void* big_count = MakeTitleBuffer(dev, 256);
+    void* queue = MakeQueue(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    ID3D12Fence* done = MakeFence(dev);
+    // The draw: a padding dword moves the DRAW record, so it is rewritten; the pixel shader counts its pixels
+    // into dword 0 of the argument buffer.
+    void* gfx_rs = MakeTitleRootSignature(dev);
+    const auto vs = CompileTestShader(kFullScreenVs, xsx::shader::ShaderStage::Vertex);
+    const auto ps = CompileTestShader(kWritingPs, xsx::shader::ShaderStage::Pixel);
+    void* gfx_pso = gfx_rs && !vs.empty() && !ps.empty() ? MakeQuadMaskPso(dev, gfx_rs, vs, &ps, 1u, ~0u, false) : nullptr;
+    const QuadMaskTarget target = MakeQuadMaskTarget(dev, 1u, false);
+    D3D12_INDIRECT_ARGUMENT_DESC padding_arg{};
+    padding_arg.Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(100); // PADDING
+    padding_arg.VertexBuffer.Slot = 4;                                // Padding.SizeInBytes
+    D3D12_INDIRECT_ARGUMENT_DESC draw_arg{};
+    draw_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+    void* draw_sig = make_signature({padding_arg, draw_arg}, 20, nullptr);
+    void* draw_args = MakeTitleBuffer(dev, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    void* direct = MakeQueue(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    ok &= Check(guest && placed && srv_rs && uav_rs && copy_pso && groups_pso && later_pso && srv_sig && dispatchx_sig &&
+                    threads_sig && staging && readback && args && count && out && out2 && out3 && out4 && big_args &&
+                    big_count && queue && done && gfx_pso && target.texture && target.heap && draw_sig && draw_args && direct,
+                "Create the shared-buffer rewrite fixtures");
+    const std::uint64_t guest_va = placed ? gpu_va(placed) : 0;
+    // With enhanced barriers a count buffer stays a UAV beside its indirect-argument use.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12{};
+    const bool enhanced = SUCCEEDED(diag->GetNativeDevice()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options12,
+                                                                                 sizeof(options12))) &&
+                          options12.EnhancedBarriersSupported;
+    const auto tracked = [&](void* list, void* resource) {
+        UINT state = ~0u;
+        return SUCCEEDED(diag->GetTrackedResourceState(list, resource, 0, &state)) ? state : ~0u;
+    };
+    std::uint32_t states_wrong = 0;
+    const auto expect_uav = [&](void* list) {
+        const UINT want_count = enhanced ? UINT{D3D12_RESOURCE_STATE_UNORDERED_ACCESS} : UINT{D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
+        if (tracked(list, args) != UINT{D3D12_RESOURCE_STATE_UNORDERED_ACCESS} || tracked(list, count) != want_count) {
+            std::fprintf(stderr, "  tracked states: args 0x%X count 0x%X\n", tracked(list, args), tracked(list, count));
+            ++states_wrong;
+        }
+    };
+    if (ok) {
+        std::uint32_t* words = map(staging);
+        // [0..4): the placed buffer's data. [64..): the SRV record (4 groups). [128..): DISPATCHX for 128
+        // threads. [192]: a count of one. [256..): DISPATCH_L2 for 128 threads. [320]: the tiled count.
+        for (std::uint32_t i = 0; i < 4; ++i) words[i] = 0x31313131u * (i + 1);
+        const std::uint32_t srv_record[5] = {static_cast<std::uint32_t>(guest_va), static_cast<std::uint32_t>(guest_va >> 32), 4, 1, 1};
+        std::memcpy(words + 16, srv_record, sizeof(srv_record));
+        const std::uint32_t dispatchx_record[4] = {128, 1, 1, 0x20};
+        std::memcpy(words + 32, dispatchx_record, sizeof(dispatchx_record));
+        words[48] = 1;
+        words[64] = 128;
+        words[65] = 1;
+        words[66] = 1;
+        words[80] = kTiledRecords;
+        const std::uint32_t draw_record[4] = {3, 1, 0, 0};
+        std::memcpy(words + 96, draw_record, sizeof(draw_record));
+        xsx::d3d::XsxD3D12Telemetry before{}, after{};
+        diag->GetTelemetry(&before);
+        diag->SetAllowGameRootSignatures(true);
+        auto l = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        if (l.list) {
+            copy(l.list, placed, 0, staging, 0, 16);
+            copy(l.list, args, 0, staging, 64, 20);
+            copy(l.list, args, 64, staging, 128, 16);
+            copy(l.list, count, 0, staging, 192, 4);
+            copy(l.list, count, 64, staging, 192, 4);
+            // SRV and DISPATCH, both buffers bound as UAVs that the dispatch writes.
+            set_root(l.list, srv_rs, copy_pso);
+            set_uav(l.list, 1, gpu_va(out));
+            set_uav(l.list, 2, gpu_va(args));
+            set_uav(l.list, 3, gpu_va(count));
+            execute_indirect(l.list, srv_sig, 1u, args, 0u, count, 0u);
+            expect_uav(l.list);
+            // DISPATCHX with thread dimensions, the same buffers bound as UAVs.
+            set_root(l.list, uav_rs, groups_pso);
+            set_uav(l.list, 0, gpu_va(out2));
+            set_uav(l.list, 1, gpu_va(args));
+            set_uav(l.list, 2, gpu_va(count));
+            execute_indirect(l.list, dispatchx_sig, 1u, args, 64u, count, 64u);
+            expect_uav(l.list);
+            // A later dispatch writes both buffers again.
+            set_root(l.list, uav_rs, later_pso);
+            set_uav(l.list, 0, gpu_va(out2));
+            set_uav(l.list, 1, gpu_va(args));
+            set_uav(l.list, 2, gpu_va(count));
+            Slot<void(WINAPI*)(void*, UINT, UINT, UINT)>(l.list, 0x70)(l.list, 1u, 1u, 1u);
+            // MaxCommandCount far beyond the 12 records that the 256-byte buffer holds; the count runs one.
+            set_root(l.list, srv_rs, copy_pso);
+            set_uav(l.list, 1, gpu_va(out3));
+            set_uav(l.list, 2, gpu_va(args));
+            set_uav(l.list, 3, gpu_va(count));
+            execute_indirect(l.list, srv_sig, 5000000u, args, 0u, count, 0u);
+            expect_uav(l.list);
+            copy(l.list, readback, 0, out, 0, 1024);
+            copy(l.list, readback, 1024, out2, 0, 1024);
+            copy(l.list, readback, 2048, out3, 0, 1024);
+            copy(l.list, readback, 3072, args, 0, 256);
+            copy(l.list, readback, 3328, count, 0, 256);
+        }
+        ok &= Check(states_wrong == 0, "A rewritten command left its argument or count buffer out of its UAV state");
+        ok &= Check(l.list && SUCCEEDED(CloseTitleList(l.list)), "Record rewritten records beside shared UAVs");
+        if (ok) {
+            Execute(queue, l.list);
+            ok &= Check(SUCCEEDED(QueueSignal(queue, done, 1)) && Completes(done, 1, 10000), "The shared-buffer commands did not finish");
+        }
+        diag->GetTelemetry(&after);
+        ok &= Check(after.indirect_records_rewritten - before.indirect_records_rewritten == 1u + 1u + 12u,
+                    "MaxCommandCount was not clamped to the records the argument buffer holds before the rewrite");
+        ok &= Check(after.indirect_record_slab_bytes <= before.indirect_record_slab_bytes + (1ull << 20),
+                    "The rewrite allocated records for commands the argument buffer cannot hold");
+        ReleaseTitleList(l);
+        // One record past 65535 x 64: the last one runs 128 threads.
+        auto t = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        if (ok && t.list) {
+            copy(t.list, big_args, UINT64{kTiledRecords - 1u} * 12u, staging, 256, 12);
+            copy(t.list, big_count, 0, staging, 320, 4);
+            set_root(t.list, uav_rs, groups_pso);
+            set_uav(t.list, 0, gpu_va(out4));
+            set_uav(t.list, 1, gpu_va(out3));
+            set_uav(t.list, 2, gpu_va(out3));
+            execute_indirect(t.list, threads_sig, kTiledRecords, big_args, 0u, big_count, 0u);
+            copy(t.list, readback, 4096, out4, 0, 1024);
+        }
+        ok &= Check(t.list && SUCCEEDED(CloseTitleList(t.list)), "Record the tiled rewrite");
+        if (ok) {
+            Execute(queue, t.list);
+            ok &= Check(SUCCEEDED(QueueSignal(queue, done, 2)) && Completes(done, 2, 30000), "The tiled rewrite did not finish");
+        }
+        ReleaseTitleList(t);
+        auto g = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        bool draw_state = false;
+        if (ok && g.list) {
+            copy(g.list, draw_args, 4, staging, 384, 16);
+            BeginQuadMaskPass(g.list, gfx_rs, gfx_pso, target, false, gpu_va(draw_args));
+            execute_indirect(g.list, draw_sig, 1u, draw_args, 0u, nullptr, 0u);
+            const UINT state = tracked(g.list, draw_args);
+            draw_state = state == UINT{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            if (!draw_state) std::fprintf(stderr, "  tracked state: draw arguments 0x%X\n", state);
+            copy(g.list, readback, 5120, draw_args, 0, 256);
+        }
+        ok &= Check(draw_state, "A rewritten draw left its argument buffer out of its graphics root UAV state");
+        ok &= Check(g.list && SUCCEEDED(CloseTitleList(g.list)), "Record the rewritten draw");
+        if (ok) {
+            Execute(direct, g.list);
+            ok &= Check(SUCCEEDED(QueueSignal(direct, done, 3)) && Completes(done, 3, 10000), "The rewritten draw did not finish");
+        }
+        ReleaseTitleList(g);
+        diag->SetAllowGameRootSignatures(false);
+        ok &= Check(diag->GetNativeDevice()->GetDeviceRemovedReason() == S_OK, "The shared-buffer commands removed the device");
+        if (ok) {
+            const std::uint32_t* r = map(readback);
+            bool copied = true, again = true;
+            for (std::uint32_t i = 0; i < 4; ++i) {
+                copied &= r[i] == 0x31313131u * (i + 1);
+                again &= r[512 + i] == 0x31313131u * (i + 1);
+            }
+            ok &= Check(copied && r[4] == 0, "The SRV record beside shared UAVs did not read the placed buffer");
+            ok &= Check(r[256] == 1 && r[257] == 1 && r[258] == 0 && r[256 + 255] == 0x99u,
+                        "DISPATCHX with thread dimensions did not run 128 threads as two groups");
+            ok &= Check(again, "The clamped command did not run its one record");
+            const std::uint32_t* a = r + 768;
+            const std::uint32_t* c = r + 832;
+            ok &= Check(a[0] == srv_record[0] && a[1] == srv_record[1] && a[2] == 4 && a[16] == 128 && a[19] == 0x20 &&
+                            a[63] == 0xA5A5A5A5u && a[62] == 0x11u && a[61] == 0x77u,
+                        "The argument buffer did not keep its records and the dispatches' UAV writes");
+            ok &= Check(c[0] == 1 && c[16] == 1 && c[63] == 0x5A5A5A5Au && c[62] == 0x22u && c[61] == 0x77u,
+                        "The count buffer did not keep its counts and the dispatches' UAV writes");
+            ok &= Check(r[1024] == 1 && r[1025] == 1 && r[1026] == 0,
+                        "The record past 65535 x 64 did not run 128 threads as two groups");
+            ok &= Check(r[1280] == 64u && r[1281] == 3u && r[1282] == 1u,
+                        "The rewritten draw did not shade its 64 pixels into its own argument buffer");
+        }
+    }
+    for (void* object : {srv_sig, dispatchx_sig, threads_sig, copy_pso, groups_pso, later_pso, srv_rs, uav_rs, staging, readback,
+                         args, count, out, out2, out3, out4, big_args, big_count, placed, queue, gfx_pso, gfx_rs, target.texture,
+                         target.heap, draw_sig, draw_args, direct})
+        if (object) reinterpret_cast<IUnknown*>(object)->Release();
+    if (done) done->Release();
+    if (ok) std::printf("[PASS] DEC-200 rewritten records beside shared argument and count UAVs, clamped and tiled\n");
+    return ok;
+}
+
 namespace dec200b {
 // Records its own final release.
 struct ReleaseProbe final : IUnknown {
@@ -4120,7 +4441,7 @@ int main(int argc, char** argv) {
     if (!TestUnifiedUploadOrdering(dev, diag)) return 1;
     if (!TestDeferredValueWait(dev, diag) || !TestGatedFenceWait(dev, diag) || !TestMarkerBeforeSignal(dev) ||
         !TestLateSignalKeepsHigherValue(dev, diag) || !TestOwnWriteGate(dev, diag)) return 1;
-    if (!TestIndirectAddressRewrite(dev, diag)) return 1;
+    if (!TestIndirectAddressRewrite(dev, diag) || !TestIndirectRewriteSharedBuffers(dev, diag)) return 1;
     if (!TestGpuRetirement(diag->GetNativeDevice()) || !TestUmaTextureBudget(diag->GetNativeDevice())) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};

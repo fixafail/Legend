@@ -68,13 +68,15 @@ uint Groups(uint threads, uint size) {
     return threads == 0u ? 0u : (threads + size - 1u) / size;
 }
 
+// Groups run in rows of 65535 (D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION).
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
+void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID) {
+    uint index = (group.y * 65535u + group.x) * 64u + thread.x;
     uint count = g_max_count;
     if ((g_flags & 1u) != 0u) count = min(count, g_count.Load(0u));
-    if (id.x >= count) return;
-    uint src = id.x * g_guest_stride * 4u;
-    uint dst = id.x * g_native_stride * 4u;
+    if (index >= count) return;
+    uint src = index * g_guest_stride * 4u;
+    uint dst = index * g_native_stride * 4u;
     for (uint i = 0u; i < g_op_count; ++i) {
         uint op = g_ops[i >> 2][i & 3u];
         uint s = src + (op & 0xFFu) * 4u;
@@ -256,6 +258,13 @@ bool IndirectRewriter::EnsurePipeline() noexcept {
     }
     pipeline_failed_ = false;
     return true;
+}
+
+std::uint64_t IndirectRewriter::SlabBytes() noexcept {
+    std::lock_guard lock(mutex_);
+    std::uint64_t total = 0;
+    for (const auto& slab : slabs_) total += slab->bytes;
+    return total;
 }
 
 std::shared_ptr<IndirectRewriter::Slab> IndirectRewriter::AcquireSlab(UINT64 bytes) noexcept {
