@@ -7,6 +7,7 @@
 #include "shader/shader_recompiler.h"
 #include "shims/d3d12_xs/d3d12_pipeline_stages.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
+#include "quad_mask_test_support.h"
 
 #include <d3d12.h>
 #include <windows.h>
@@ -449,6 +450,282 @@ bool TestInactivePixelInputPacking() {
 }
 
 } // namespace
+
+// OMSetSampleMaskX (DEC-193) on translated guest shaders. A 1x target receives all 16 combinations of
+// enabled quad pixels. A 4x target receives the same combinations with partial per-sample lanes on a
+// triangle edge; each sample must equal the unmasked reference where its lane enables it, else the clear.
+bool TestQuadSampleMaskGuestPixels() {
+    using RelFn = ULONG(WINAPI*)(void*);
+    const auto fail = [](const char* what) {
+        std::fprintf(stderr, "[FAIL] DEC-193 %s\n", what);
+        return false;
+    };
+    xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.version = 0x20004u;
+    void* dev = nullptr;
+    if (FAILED(D3D12XboxCreateDevice(nullptr, &params, xsx::d3d::kIidID3D12Device, &dev)) || !dev) return fail("device");
+    xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+    VtblCall<HRESULT(WINAPI*)(void*, REFIID, void**)>(dev, 0x00)(dev, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag));
+    if (!diag) return fail("diagnostics");
+    diag->SetAllowGameRootSignatures(true);
+    ID3D12Device* nat_dev = diag->GetNativeDevice();
+
+    void* queue = nullptr;
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    ID3D12Fence* fence = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    VtblCall<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue);
+    VtblCall<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+    VtblCall<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+        dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    VtblCall<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+        dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
+    if (!queue || !alloc || !cl || !fence) return fail("command objects");
+
+    // A root signature from the title's device: it carries the quad-mask constant buffer (b998, space31).
+    HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    const auto serialize = reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature"));
+    const D3D12_ROOT_SIGNATURE_DESC rs_desc{0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    ID3DBlob* rs_blob = nullptr;
+    void* rs = nullptr;
+    if (serialize && SUCCEEDED(serialize(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, nullptr)))
+        VtblCall<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+            dev, 0u, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(), __uuidof(ID3D12RootSignature), &rs);
+    if (rs_blob) rs_blob->Release();
+    if (!rs) return fail("root signature");
+
+    // Guest VS: POSITION -> SV_Position. Guest PS: constant red (pixel position enabled in SPI_PS_INPUT_ADDR).
+    FssmBuildSpec vs_spec{};
+    vs_spec.stage = ShaderStage::Vertex;
+    vs_spec.inputs = {{"POSITION", 0u, 0u, 3u, 0u, 0x0Fu, 0x0Fu, 0u, 0u}};
+    vs_spec.outputs = {{"SV_Position", 0u, 1u, 3u, 0u, 0x0Fu, 0x0Fu, 0u, 0u}};
+    vs_spec.isa_words = {EncSop1(0x21u, 4u, 4u), EncExp0(12u, 0xFu, false, true), EncExp1(4u, 5u, 6u, 7u), EncSopp(1u, 0)};
+    FssmBuildSpec ps_spec{};
+    ps_spec.stage = ShaderStage::Pixel;
+    ps_spec.outputs = {{"SV_Target", 0u, 64u, 3u, 0u, 0x0Fu, 0x0Fu, 0u, 0u}};
+    ps_spec.spi_ps_input_addr = 0x0302u;
+    ps_spec.isa_words = {
+        EncVop1(1u, 4u, 242u),                 // v_mov_b32 v4, 1.0
+        EncVop1(1u, 5u, 128u),                 // v_mov_b32 v5, 0
+        EncVop2(47u, 6u, 5u, 256u + 4u),       // v_cvt_pkrtz_f16_f32 v6, v4, v5 (R = 1, G = 0)
+        EncVop2(47u, 7u, 4u, 256u + 5u),       // v_cvt_pkrtz_f16_f32 v7, v5, v4 (B = 0, A = 1)
+        EncExp0(0u, 0xFu, true, true, true),   // exp mrt0 v6, v7 done compr vm
+        EncExp1(6u, 7u, 0u, 0u),
+        EncSopp(1u, 0),
+    };
+    const auto vs_dxbc = BuildScarlettFssmDxbc(vs_spec);
+    const auto ps_dxbc = BuildScarlettFssmDxbc(ps_spec);
+
+    const D3D12_INPUT_ELEMENT_DESC layout[1] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+    D3D12_DEPTH_STENCIL_DESC no_depth{};
+    D3D12_RASTERIZER_DESC raster{};
+    raster.FillMode = D3D12_FILL_MODE_SOLID;
+    raster.CullMode = D3D12_CULL_MODE_NONE;
+    raster.DepthClipEnable = TRUE;
+    // DXGI_SAMPLE_DESC sits at offset 4; the explicit tail keeps the subobject a whole number of pointers.
+    struct alignas(void*) SampleDescSubobject {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
+        DXGI_SAMPLE_DESC inner{};
+        std::uint32_t tail = 0;
+    };
+    struct QuadMaskStream {
+        StreamSubobject<ID3D12RootSignature*, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> rs;
+        StreamSubobject<D3D12_INPUT_LAYOUT_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT> ia;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS> vs;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS> ps;
+        StreamSubobject<D3D12_RASTERIZER_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER> raster;
+        StreamSubobject<D3D12_DEPTH_STENCIL_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL> ds;
+        StreamSubobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY> topo;
+        StreamSubobject<D3D12_RT_FORMAT_ARRAY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS> rtvs;
+        SampleDescSubobject samples;
+    };
+    const auto make_pso = [&](UINT samples) {
+        QuadMaskStream stream{};
+        stream.rs.inner = static_cast<ID3D12RootSignature*>(rs);
+        stream.ia.inner = {layout, 1u};
+        stream.vs.inner = {vs_dxbc.data(), vs_dxbc.size()};
+        stream.ps.inner = {ps_dxbc.data(), ps_dxbc.size()};
+        stream.raster.inner = raster;
+        stream.ds.inner = no_depth;
+        stream.topo.inner = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        stream.rtvs.inner.NumRenderTargets = 1;
+        stream.rtvs.inner.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        stream.samples.inner = {samples, 0u};
+        const D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof(stream), &stream};
+        void* pso = nullptr;
+        VtblCall<HRESULT(WINAPI*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**)>(dev, 0x2B0)(
+            dev, &desc, xsx::d3d::kIidID3D12PipelineState, &pso);
+        return pso;
+    };
+    void* pso1 = make_pso(1u);
+    void* pso4 = make_pso(4u);
+    if (!pso1 || !pso4) return fail("guest pipelines");
+
+    using CreateCommittedFn = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                               D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    const auto make_buffer = [&](D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STATES state) {
+        const D3D12_HEAP_PROPERTIES heap{type};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        void* res = nullptr;
+        VtblCall<CreateCommittedFn>(dev, 0xD8)(dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, xsx::d3d::kIidID3D12Resource, &res);
+        return res;
+    };
+    struct Target {
+        void* texture = nullptr;
+        void* heap = nullptr;
+        std::uint64_t handle = 0;
+    };
+    const auto make_target = [&](UINT samples) {
+        Target target;
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 8, 8, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {samples, 0},
+                                       D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        VtblCall<CreateCommittedFn>(dev, 0xD8)(dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                               xsx::d3d::kIidID3D12Resource, &target.texture);
+        const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        VtblCall<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+            dev, &hd, xsx::d3d::kIidID3D12DescriptorHeap, &target.heap);
+        if (target.texture && target.heap) {
+            target.handle = VtblCall<std::uint64_t(WINAPI*)(void*)>(target.heap, 0x48)(target.heap);
+            VtblCall<void(WINAPI*)(void*, void*, const void*, std::uint64_t)>(dev, 0xA0)(dev, target.texture, nullptr, target.handle);
+        }
+        return target;
+    };
+    // Vertices 0..2: a triangle over the whole target. Vertices 3..5: its lower-left half (an edge through pixels).
+    const float vertices[6][4] = {{-1.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f},
+                                  {-1.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 1.0f, 0.5f, 1.0f}, {1.0f, -1.0f, 0.5f, 1.0f}};
+    void* vb = make_buffer(D3D12_HEAP_TYPE_UPLOAD, sizeof(vertices), D3D12_RESOURCE_STATE_GENERIC_READ);
+    void* readback = make_buffer(D3D12_HEAP_TYPE_READBACK, 16u * 2048u, D3D12_RESOURCE_STATE_COPY_DEST);
+    Target rt1 = make_target(1u);
+    Target rt4[17];
+    for (auto& t : rt4) t = make_target(4u);
+    bool fixtures = vb && readback && rt1.texture && rt1.heap;
+    for (const auto& t : rt4) fixtures &= t.texture && t.heap;
+    if (!fixtures) return fail("targets");
+    void* mapped = nullptr;
+    VtblCall<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(vb, 0x40)(vb, 0u, nullptr, &mapped);
+    std::memcpy(mapped, vertices, sizeof(vertices));
+
+    const auto begin_pass = [&](void* pso, const Target& target) {
+        VtblCall<void(WINAPI*)(void*, void*)>(cl, 0x110)(cl, rs);
+        VtblCall<void(WINAPI*)(void*, void*)>(cl, 0xC8)(cl, pso);
+        VtblCall<void(WINAPI*)(void*, D3D12_PRIMITIVE_TOPOLOGY)>(cl, 0xA0)(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        const D3D12_VIEWPORT viewport{0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 1.0f};
+        const D3D12_RECT scissor{0, 0, 8, 8};
+        VtblCall<void(WINAPI*)(void*, UINT, const D3D12_VIEWPORT*)>(cl, 0xA8)(cl, 1u, &viewport);
+        VtblCall<void(WINAPI*)(void*, UINT, const D3D12_RECT*)>(cl, 0xB0)(cl, 1u, &scissor);
+        const D3D12_VERTEX_BUFFER_VIEW view{VtblCall<std::uint64_t(WINAPI*)(void*)>(vb, 0x58)(vb), sizeof(vertices), 16u};
+        VtblCall<void(WINAPI*)(void*, UINT, UINT, const D3D12_VERTEX_BUFFER_VIEW*)>(cl, 0x180)(cl, 0u, 1u, &view);
+        const D3D12_CPU_DESCRIPTOR_HANDLE handle{static_cast<SIZE_T>(target.handle)};
+        VtblCall<void(WINAPI*)(void*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE*)>(cl, 0x190)(
+            cl, 1u, &handle, FALSE, nullptr);
+        const FLOAT black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        VtblCall<void(WINAPI*)(void*, std::uint64_t, const FLOAT*, UINT, const D3D12_RECT*)>(cl, 0x1A0)(cl, target.handle, black, 0u, nullptr);
+    };
+    const auto set_mask = [&](UINT64 mask) { VtblCall<void(WINAPI*)(void*, UINT64)>(cl, 0x470)(cl, mask); };
+    const auto draw = [&](UINT first) { VtblCall<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(cl, 0x60)(cl, 3u, 1u, first, 0u); };
+    const auto mask_for = [](UINT pattern, const UINT lanes[4]) {
+        UINT64 mask = 0;
+        for (UINT i = 0; i < 4u; ++i)
+            if (pattern & (1u << i)) mask |= UINT64(lanes[i]) << (16u * i);
+        return mask;
+    };
+    const UINT full_lanes[4] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
+    const UINT sample_lanes[4] = {0xFu, 0x5u, 0xAu, 0x3u};
+    for (UINT pattern = 0; pattern < 16u; ++pattern) {
+        begin_pass(pso1, rt1);
+        set_mask(mask_for(pattern, full_lanes));
+        draw(0u);
+        D3D12_TEXTURE_COPY_LOCATION to{static_cast<ID3D12Resource*>(readback), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        to.PlacedFootprint = {UINT64(pattern) * 2048u, {DXGI_FORMAT_R8G8B8A8_UNORM, 8u, 8u, 1u, 256u}};
+        D3D12_TEXTURE_COPY_LOCATION from{static_cast<ID3D12Resource*>(rt1.texture), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        from.SubresourceIndex = 0;
+        VtblCall<void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT, const D3D12_TEXTURE_COPY_LOCATION*,
+                               const D3D12_BOX*, UINT)>(cl, 0x2A8)(cl, &to, 0u, 0u, 0u, &from, nullptr, 0u);
+    }
+    begin_pass(pso4, rt4[16]);
+    draw(3u);
+    for (UINT pattern = 0; pattern < 16u; ++pattern) {
+        begin_pass(pso4, rt4[pattern]);
+        set_mask(mask_for(pattern, sample_lanes));
+        draw(3u);
+    }
+    const bool closed = SUCCEEDED(VtblCall<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl));
+    VtblCall<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, &cl);
+    VtblCall<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(queue, 0x80)(queue, fence, 1);
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const bool finished = done && SUCCEEDED(fence->SetEventOnCompletion(1, done)) && WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
+    if (done) CloseHandle(done);
+    if (!closed || !finished) return fail("quad-mask draws did not close or complete");
+
+    constexpr std::uint32_t kRedTexel = 0xFF0000FFu, kBlackTexel = 0xFF000000u;
+    const auto lane_of = [](UINT x, UINT y) { return (x & 1u) | ((y & 1u) << 1u); };
+    bool ok = true;
+    void* rb_data = nullptr;
+    VtblCall<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(readback, 0x40)(readback, 0u, nullptr, &rb_data);
+    const auto* texels = static_cast<const std::uint32_t*>(rb_data);
+    UINT bad1 = 0;
+    for (UINT pattern = 0; texels && pattern < 16u; ++pattern)
+        for (UINT y = 0; y < 8u; ++y)
+            for (UINT x = 0; x < 8u; ++x) {
+                const std::uint32_t expected = (pattern >> lane_of(x, y)) & 1u ? kRedTexel : kBlackTexel;
+                if (texels[(pattern * 2048u + y * 256u) / 4u + x] != expected && bad1++ < 4u)
+                    std::fprintf(stderr, "  1x pattern %u pixel (%u,%u) = 0x%08X\n", pattern, x, y,
+                                 texels[(pattern * 2048u + y * 256u) / 4u + x]);
+            }
+    ok &= texels && bad1 == 0u;
+    if (!texels || bad1) fail("quad pixels on a 1x target do not follow the quad mask");
+
+    std::vector<std::uint32_t> reference, masked;
+    std::string error;
+    ok &= xsx::test::ReadTextureSamples(nat_dev, diag->UnwrapResourceNative(rt4[16].texture), reference, error);
+    UINT edge_pixels = 0;
+    for (UINT pixel = 0; pixel < 64u && reference.size() == 256u; ++pixel) {
+        UINT covered = 0;
+        for (UINT s = 0; s < 4u; ++s) covered += reference[pixel * 4u + s] == kRedTexel;
+        edge_pixels += covered > 0u && covered < 4u;
+    }
+    if (!edge_pixels) ok = fail("the 4x reference has no partially covered edge pixel");
+    UINT bad4 = 0;
+    for (UINT pattern = 0; pattern < 16u && reference.size() == 256u; ++pattern) {
+        if (!xsx::test::ReadTextureSamples(nat_dev, diag->UnwrapResourceNative(rt4[pattern].texture), masked, error)) {
+            ok = fail("4x sample readback");
+            break;
+        }
+        const UINT64 mask = mask_for(pattern, sample_lanes);
+        for (UINT pixel = 0; pixel < 64u; ++pixel)
+            for (UINT s = 0; s < 4u; ++s) {
+                const UINT lane = lane_of(pixel % 8u, pixel / 8u);
+                const bool enabled = (mask >> (16u * lane + s)) & 1u;
+                const std::uint32_t expected = enabled ? reference[pixel * 4u + s] : kBlackTexel;
+                if (masked[pixel * 4u + s] != expected && bad4++ < 4u)
+                    std::fprintf(stderr, "  4x pattern %u pixel (%u,%u) sample %u = 0x%08X expected 0x%08X\n", pattern, pixel % 8u,
+                                 pixel / 8u, s, masked[pixel * 4u + s], expected);
+            }
+    }
+    if (bad4) ok = fail("samples on a 4x target do not follow the quad mask and the triangle edge");
+    if (!error.empty()) std::fprintf(stderr, "  readback: %s\n", error.c_str());
+    if (nat_dev->GetDeviceRemovedReason() != S_OK) ok = fail("quad-mask draws removed the device");
+
+    for (void* obj : {pso1, pso4, rs, vb, readback, cl, alloc, queue, rt1.texture, rt1.heap})
+        if (obj) VtblCall<RelFn>(obj, 0x10)(obj);
+    for (const auto& t : rt4)
+        for (void* obj : {t.texture, t.heap})
+            if (obj) VtblCall<RelFn>(obj, 0x10)(obj);
+    fence->Release();
+    diag->SetAllowGameRootSignatures(false);
+    diag->Release();
+    VtblCall<RelFn>(dev, 0x10)(dev);
+    if (ok)
+        std::printf("[PASS] DEC-193 OMSetSampleMaskX on guest shaders: 16 quad patterns at 1x, per-sample lanes on a 4x edge (%u edge pixels)\n",
+                    edge_pixels);
+    return ok;
+}
 
 bool TestPkt18GraphicsIoAndGoldenImage() {
     if (!TestInactivePixelInputPacking()) {

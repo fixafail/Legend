@@ -310,6 +310,7 @@ PipelineStage::Result PipelineStages::LinkPixelInputs(shader::ShaderRecompiler& 
             width_candidates.emplace_back(index, output);
     }
     PipelineStage::Result result;
+    std::vector<std::uint32_t> widened;
     if (!omitted.empty()) {
         auto linked = compiler.Recompile(stage.source.data(), stage.source.size(), stage.kind, stage.layout.get(), omitted);
         if (!linked.success || linked.dxil_bytecode.empty()) return {};
@@ -338,10 +339,12 @@ PipelineStage::Result PipelineStages::LinkPixelInputs(shader::ShaderRecompiler& 
                         shader::ShaderStage::Pixel, final_stage) && ReadLocationsMatch(final_stage.inputs, upstream.outputs)) {
                     std::string{}.swap(linked.hlsl_source);
                     result = std::make_shared<const shader::RecompileResult>(std::move(linked));
+                    widened = std::move(full_width);
                 }
             }
         }
     }
+    if (result) stage.projections[&result->dxil_bytecode] = {omitted, std::move(widened)};
     links.by_producer.emplace(digest, result);
     return result;
 }
@@ -414,6 +417,12 @@ std::pair<PipelineStage::Result, PipelineStage::Result> PipelineStages::LinkMesh
         }
     }
     return pair_res;
+}
+
+PipelineStage::PixelProjection PipelineStage::ProjectionOf(const std::vector<std::uint8_t>* dxil) {
+    std::lock_guard guard(compile_mutex);
+    const auto found = projections.find(dxil);
+    return found == projections.end() ? PixelProjection{} : found->second;
 }
 
 shader::GuestMemoryWrites PipelineStage::MemoryWrites() {

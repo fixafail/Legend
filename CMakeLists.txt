@@ -180,6 +180,7 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_producer_uav_registry.cpp
     src/shims/d3d12_xs/d3d12_texture_view.cpp
     src/shims/d3d12_xs/d3d12_rectlist_expander.cpp
+    src/shims/d3d12_xs/d3d12_quad_sample_mask.cpp
     src/shims/d3d12_xs/d3d12_backbuffer_capture.cpp
     src/shims/d3d12_xs/draw_input_capture.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
@@ -291,6 +292,7 @@ add_test(NAME xsx_xcrdapi_unit_test COMMAND xsx_xcrdapi_test_target)
 add_executable(xsx_d3d12_xs_test_target
     tests/d3d12_xs_unit_target.cpp
     src/shims/d3d12_xs/d3d12_pso_library.cpp
+    src/shims/d3d12_xs/d3d12_quad_sample_mask.cpp
 )
 target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs shim_xg_xs)
 add_test(NAME xsx_d3d12_xs_unit_test COMMAND xsx_d3d12_xs_test_target)

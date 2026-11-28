@@ -38,6 +38,13 @@ struct PipelineStage {
     };
     std::unique_ptr<PixelLinks> links;
     std::unique_ptr<MeshPixelLinks> mesh_links;
+    // Input projection a linked pixel result was translated with, by the address of its DXIL
+    // (guarded by compile_mutex). Pipeline variants translate the same shader again.
+    struct PixelProjection {
+        std::vector<std::uint32_t> omitted, full_width;
+    };
+    std::map<const std::vector<std::uint8_t>*, PixelProjection> projections;
+    PixelProjection ProjectionOf(const std::vector<std::uint8_t>* dxil);
     std::atomic<bool> keep_all_inputs{false};
     // Guest stores, atomics or GDS operations with effects outside the invocation (decoded once).
     shader::GuestMemoryWrites MemoryWrites();

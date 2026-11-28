@@ -22,6 +22,7 @@ extern "C" BOOL WINAPI XMemQueryMappedRun(std::uintptr_t address, xsx::mem::XMem
 #include "shims/d3d12_xs/d3d12_pso_library.h"
 #include "shims/d3d12_xs/d3d12_pipeline_stages.h"
 #include "shims/d3d12_xs/d3d12_pipeline_stream.h"
+#include "shims/d3d12_xs/d3d12_quad_sample_mask.h"
 #include "shims/d3d12_xs/d3d12_input_upload.h"
 #include "shims/d3d12_xs/d3d12_allocation_trace.h"
 #include "shims/d3d12_xs/d3d12_page_pool.h"
@@ -700,6 +701,15 @@ void AddRefXboxDevice(XboxDevice* d) noexcept;
 void ReleaseXboxDevice(XboxDevice* d) noexcept;
 ID3D12PipelineState* EnsurePsoMaterialized(XboxDevice* d, XboxPipelineState* xpso, bool prewarm_only = false) noexcept;
 ID3D12PipelineState* EnsureRectListPsoMaterialized(XboxDevice* d, XboxPipelineState* xpso) noexcept;
+// OMSetSampleMaskX pipelines: a uniform sample mask (0..0xFFFF) or the quad-mask pixel shader.
+constexpr std::uint32_t kQuadMaskVariant = 0x10000u;
+ID3D12PipelineState* EnsureSampleMaskPsoMaterialized(XboxDevice* d, XboxPipelineState* xpso, std::uint32_t variant,
+                                                     std::string& error) noexcept;
+struct PipelineSampleState {
+    UINT count = 1u;
+    UINT mask = 0xFFFFFFFFu;
+};
+PipelineSampleState SampleStateOf(const XboxPipelineState& pso) noexcept;
 void CaptureNativePipeline(const XboxPipelineState& pso, bool include_state = false) noexcept;
 HRESULT WaitFenceValueStrict(ID3D12Device* native_dev,
                              ID3D12Fence* fence,
@@ -976,6 +986,11 @@ struct XboxPipelineState {
     D3D12_SHADER_BYTECODE cached_compute_dxil{};
     UINT cached_compute_node_mask = 0u;
     std::vector<std::uint8_t> rectlist_gs_dxil;
+    // OMSetSampleMaskX pipelines by uniform sample mask or kQuadMaskVariant, and the quad-mask pixel shader.
+    std::map<std::uint32_t, ID3D12PipelineState*> sample_mask_variants;
+    std::vector<std::uint8_t> quad_mask_pixel_dxil;
+    // Guest pixel stage kept after linking; the quad-mask variant translates it again.
+    std::shared_ptr<PipelineStage> variant_pixel_stage;
     ID3D12RootSignature* cached_owned_rs = nullptr;
     bool has_xbox_game_rs = false;
     bool is_compute_pso = false;
@@ -1001,6 +1016,9 @@ struct XboxPipelineState {
     }
 
     ~XboxPipelineState() {
+        for (auto& entry : sample_mask_variants)
+            if (entry.second) entry.second->Release();
+        sample_mask_variants.clear();
         if (native_rectlist) {
             native_rectlist->Release();
             native_rectlist = nullptr;
@@ -2256,6 +2274,9 @@ struct XboxDevice {
     xsx::shader::ShaderDiskCache native_compute_cache;
     xsx::shader::ShaderDiskCache native_pixel_cache;
     bool use_prepared_pixels = false;
+    // Quad-mask pixel shaders keyed by the pipeline's pixel DXIL (valid across compiler fingerprints).
+    xsx::shader::ShaderDiskCache quad_mask_cache;
+    std::uint32_t shader_sm_minor = 6u;
     bool optimize_large_compute = false;
     PipelineStages pipeline_stages;
     DescriptorAccessCache descriptor_access;
@@ -3920,6 +3941,10 @@ struct XboxCommandList {
     bool has_bound_pso = false;
     bool bound_pso_allowed = false;
     bool rectlist_pso_active = false;
+    // OMSetSampleMaskX override until the next SetPipelineState; whether a variant pipeline serves it.
+    std::uint64_t quad_mask = ~0ULL;
+    bool quad_mask_set = false;
+    bool quad_mask_variant_bound = false;
     bool has_compute_rs = false;
     ID3D12PipelineState* bound_native_pso = nullptr;
     bool has_graphics_rs = false;
@@ -5040,6 +5065,9 @@ struct XboxCommandList {
             s->has_bound_pso = false;
             s->bound_pso_allowed = false;
             s->rectlist_pso_active = false;
+            s->quad_mask = ~0ULL;
+            s->quad_mask_set = false;
+            s->quad_mask_variant_bound = false;
             s->current_raw_topology = 0u;
             s->bound_xpso = nullptr;
             s->has_compute_rs = false;
@@ -5617,6 +5645,9 @@ struct XboxCommandList {
             s->bound_pso_allowed = init_allowed;
             s->has_bound_pso = (nat_pso != nullptr);
             s->rectlist_pso_active = false;
+            s->quad_mask = ~0ULL;
+            s->quad_mask_set = false;
+            s->quad_mask_variant_bound = false;
             s->current_raw_topology = 0u;
             s->compute_root_sgprs.fill(0u);
             s->shadow_compute_params.fill({});
@@ -5679,6 +5710,9 @@ struct XboxCommandList {
         s->bound_pso_allowed = init_allowed;
         s->has_bound_pso = (nat_pso != nullptr);
         s->rectlist_pso_active = false;
+        s->quad_mask = ~0ULL;
+        s->quad_mask_set = false;
+        s->quad_mask_variant_bound = false;
         s->current_raw_topology = 0u;
         s->has_compute_rs = false;
         s->has_graphics_rs = false;
@@ -5707,6 +5741,7 @@ struct XboxCommandList {
 #endif
             BindDrawInputs(s, false, vc, sv, 0, ic, si);
             if (s->WantsDrawCapture()) s->CaptureDraw(false, vc, ic, sv, 0, si, 0, {});
+            ApplyQuadSampleMask(s, _ReturnAddress());
             s->native->DrawInstanced(vc, ic, sv, si);
 #ifdef XSX_ENABLE_TRACE_OP
             s->NoteWorldPassDraw();
@@ -5733,6 +5768,7 @@ struct XboxCommandList {
             BoundIndexSlice staged_indices;
             const auto start_index = BindDrawInputs(s, true, idx, si, bv, ic, inst, false, selected ? &staged_indices : nullptr);
             if (selected) s->CaptureDraw(true, idx, ic, start_index, bv, inst, si, staged_indices);
+            ApplyQuadSampleMask(s, _ReturnAddress());
             s->native->DrawIndexedInstanced(idx, ic, start_index, bv, inst);
 #ifdef XSX_ENABLE_TRACE_OP
             s->NoteWorldPassDraw();
@@ -7126,6 +7162,9 @@ struct XboxCommandList {
         s->bound_pso_allowed = allowed;
         s->has_bound_pso = (nat != nullptr);
         s->rectlist_pso_active = false;
+        s->quad_mask = ~0ULL;
+        s->quad_mask_set = false;
+        s->quad_mask_variant_bound = false;
         if (nat) s->native->SetPipelineState(nat);
     }
     static D3D12_RESOURCE_STATES SanitizeStateForResource(D3D12_RESOURCE_STATES raw_st,
@@ -7492,6 +7531,11 @@ struct XboxCommandList {
                                               xb->live_command_memory.end());
             if (xb->vtable == kCmdListVtable) {
                 CheckBundlePixelState(s, xb, _ReturnAddress());
+                // The calling list runs the bundle with its own pipeline, not a sample mask variant.
+                if (s->quad_mask_variant_bound) {
+                    s->quad_mask_variant_bound = false;
+                    if (!s->rectlist_pso_active && s->bound_native_pso) s->native->SetPipelineState(s->bound_native_pso);
+                }
                 if (xb->force_ps_z_order_set) s->force_ps_z_order = xb->force_ps_z_order;
                 // A write recorded in this list before the bundle can satisfy a wait inside it.
                 for (const auto& wait : xb->value_waits)
@@ -9228,6 +9272,7 @@ struct XboxCommandList {
                     LogComputeTableTrace("dispatch", 0, FormatIndirectContext(s, is_comp, nat_arg, aoff, maxc, nat_count, coff, folded_indirect).c_str(), 0, 0);
                     TraceComputeRootState(s, "indirect");
                 }
+                if (!is_comp) ApplyQuadSampleMask(s, _ReturnAddress());
                 s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
                 EndComputeOpTiming(s, ind_timing_idx);
                 if (s->bound_xpso && s->bound_xpso->is_compute_pso) {
@@ -9248,6 +9293,7 @@ struct XboxCommandList {
                     LogComputeTableTrace("dispatch", 0, FormatIndirectContext(s, is_comp, nat_arg, aoff, maxc, nat_count, coff, folded_indirect).c_str(), 0, 0);
                     TraceComputeRootState(s, "indirect");
                 }
+                if (!is_comp) ApplyQuadSampleMask(s, _ReturnAddress());
                 s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
                 EndComputeOpTiming(s, ind_timing_idx);
             }
@@ -9927,12 +9973,62 @@ struct XboxCommandList {
         s->force_ps_z_order = force != FALSE;
         s->force_ps_z_order_set = true;
     }
-    // Slot 142 OMSetSampleMaskX(QuadSampleMask): an all-ones mask leaves every sample enabled.
-    static void WINAPI OMSetSampleMaskX(XboxCommandList*, UINT64 mask) {
-        if (mask == UINT64_MAX) return;
-        char method[96];
-        std::snprintf(method, sizeof(method), "OMSetSampleMaskX(0x%016llX)", static_cast<unsigned long long>(mask));
-        xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 142, method, _ReturnAddress());
+    // Slot 142 OMSetSampleMaskX(QuadSampleMask): a 16-bit sample mask for each pixel of a 2x2 quad that
+    // replaces the pipeline's sample mask until the next SetPipelineState. Draws apply it.
+    static void WINAPI OMSetSampleMaskX(XboxCommandList* s, UINT64 mask) {
+        if (s->native->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE && mask != UINT64_MAX) {
+            char method[96];
+            std::snprintf(method, sizeof(method), "OMSetSampleMaskX(0x%016llX) in a bundle", static_cast<unsigned long long>(mask));
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 142, method, _ReturnAddress());
+        }
+        s->quad_mask = mask;
+        s->quad_mask_set = true;
+    }
+    // Before a graphics draw: the OMSetSampleMaskX override as the pipeline the draw runs with. Four quad
+    // lanes equal to the pipeline's sample mask leave it in place; four equal lanes become the sample mask
+    // of a pipeline variant (early depth stays); different lanes need the quad-mask pixel shader, which reads
+    // the mask from cbuffer b998, space31, the dispatch-meta root parameter that only compute uses otherwise.
+    static void ApplyQuadSampleMask(XboxCommandList* s, const void* caller) {
+        XboxPipelineState* pso = s->bound_xpso;
+        if (!pso || pso->is_compute_pso) return;
+        const auto restore = [&] {
+            if (!s->quad_mask_variant_bound) return;
+            s->quad_mask_variant_bound = false;
+            if (!s->rectlist_pso_active && s->bound_native_pso) s->native->SetPipelineState(s->bound_native_pso);
+        };
+        if (!s->quad_mask_set) return restore();
+        const auto state = SampleStateOf(*pso);
+        const UINT samples = (std::min)((std::max)(state.count, 1u), 16u);
+        const UINT active = samples >= 16u ? 0xFFFFu : (1u << samples) - 1u;
+        UINT lanes[4];
+        for (unsigned i = 0; i < 4u; ++i) lanes[i] = QuadMaskLane(s->quad_mask, i) & active;
+        const bool uniform = lanes[0] == lanes[1] && lanes[0] == lanes[2] && lanes[0] == lanes[3];
+        if (uniform && lanes[0] == (state.mask & active)) return restore();
+        const auto stop = [&](const std::string& reason) {
+            char head[64];
+            std::snprintf(head, sizeof(head), "OMSetSampleMaskX(0x%016llX) ", static_cast<unsigned long long>(s->quad_mask));
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 142, head + reason, caller);
+        };
+        if (s->rectlist_pso_active) stop("with a DI_PT_RECTLIST draw");
+        const XboxRootSignature* rs = s->bound_graphics_xrs;
+        if (!uniform) {
+            if (pso->ps_memory_writes != shader::GuestMemoryWrites::none)
+                stop("with pixel shader '" + (pso->classification.ps_entry.empty() ? std::string("<unknown>") : pso->classification.ps_entry) +
+                     (pso->ps_memory_writes == shader::GuestMemoryWrites::writes ? "' that writes memory" : "' that could not be classified"));
+            if (!rs || rs->dispatch_meta_root_param == UINT_MAX) stop("without the root parameter for the quad mask");
+        }
+        std::string error;
+        ID3D12PipelineState* variant = EnsureSampleMaskPsoMaterialized(s->owner, pso, uniform ? lanes[0] : kQuadMaskVariant, error);
+        if (!variant) stop("without its pipeline: " + error);
+        if (!uniform) {
+            if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
+            const std::uint32_t words[4] = {static_cast<std::uint32_t>(s->quad_mask), static_cast<std::uint32_t>(s->quad_mask >> 32), 0u, 0u};
+            const auto va = s->input_upload->CopyBytes(s->owner->native, words, sizeof(words), 256u);
+            if (!va) stop("without upload memory for the quad mask");
+            s->native->SetGraphicsRootConstantBufferView(rs->dispatch_meta_root_param, va);
+        }
+        s->native->SetPipelineState(variant);
+        s->quad_mask_variant_bound = true;
     }
     // D3D12XBOX_SHADING_RATE_SETTINGS: a type and a 32-bit union of bit fields.
     struct ShadingRateSettingsX { UINT type; UINT value; };
@@ -9981,6 +10077,12 @@ struct XboxCommandList {
         if (bundle->bundle_has_draws && (s->vrs_center_offsets & 0xFFFFFF00u) && (s->vrs_rate_coarse || s->vrs_image_bound))
             xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 128,
                 "RSSetShadingRateX coarse pixel centres inherited by a bundle while shading coarse pixels", caller);
+        if (bundle->bundle_has_draws && s->quad_mask_set && s->quad_mask != ~0ULL) {
+            char method[96];
+            std::snprintf(method, sizeof(method), "OMSetSampleMaskX(0x%016llX) around a bundle with draws",
+                          static_cast<unsigned long long>(s->quad_mask));
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 142, method, caller);
+        }
     }
     static void WINAPI AtomicCopyBufferUINT(XboxCommandList* s, void* dst, UINT64 doff, void* src, UINT64 soff, UINT cnt, void* const* deps, const D3D12_SUBRESOURCE_RANGE_UINT64* ranges) {
         if (TraceOp(s, "AtomicCopyBufferUINT")) return;
@@ -10232,6 +10334,7 @@ struct XboxCommandList {
             const bool probe = s->BeginProbe(x);
             if (probe) s->probes.back()->direct_groups = D3D12_DISPATCH_ARGUMENTS{x, y, z};
 #endif
+            ApplyQuadSampleMask(s, _ReturnAddress());
             cl6->DispatchMesh(x, y, z);
 #ifdef XSX_ENABLE_TRACE_OP
             s->NoteWorldPassDraw(true);
@@ -13666,6 +13769,7 @@ bool PreparePipelineStage(XboxDevice* device, const D3D12_SHADER_BYTECODE& input
 
 void LinkGraphicsStages(XboxDevice* device, XboxPipelineState& pso) {
     if (!pso.pixel_source || !pso.deferred_stages.empty()) return;
+    pso.variant_pixel_stage = pso.pixel_source;
     auto source = std::move(pso.pixel_source);
     auto mesh_source = std::move(pso.mesh_source);
     using Stage = xsx::shader::ShaderStage;
@@ -17248,6 +17352,170 @@ ID3D12PipelineState* EnsureRectListPsoMaterialized(XboxDevice* d, XboxPipelineSt
     return nullptr;
 }
 
+PipelineSampleState SampleStateOf(const XboxPipelineState& pso) noexcept {
+    PipelineSampleState state;
+    if (pso.has_cached_gfx_desc) {
+        state.count = pso.cached_gfx_desc.SampleDesc.Count;
+        state.mask = pso.cached_gfx_desc.SampleMask;
+        return state;
+    }
+    for (std::size_t off = 0; off + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= pso.cached_stream.size();) {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type{};
+        std::memcpy(&type, pso.cached_stream.data() + off, sizeof(type));
+        const SubobjectLayout layout = GetSubobjectLayout(type);
+        if (!layout.payload_size || off + layout.payload_offset + layout.payload_size > pso.cached_stream.size()) break;
+        const std::uint8_t* payload = pso.cached_stream.data() + off + layout.payload_offset;
+        if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC) {
+            DXGI_SAMPLE_DESC sample{};
+            std::memcpy(&sample, payload, sizeof(sample));
+            state.count = sample.Count;
+        } else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK) {
+            std::memcpy(&state.mask, payload, sizeof(state.mask));
+        }
+        off += static_cast<std::size_t>(AlignUp64(layout.payload_offset + layout.payload_size, sizeof(void*)));
+    }
+    return state;
+}
+
+// A pipeline for OMSetSampleMaskX. A uniform mask (variant 0..0xFFFF) becomes the pipeline's sample mask.
+// kQuadMaskVariant enables every sample in the pipeline, as the override replaces the pipeline's mask, and
+// replaces or adds the pixel shader with the quad-mask pixel shader, which limits the coverage per pixel.
+ID3D12PipelineState* EnsureSampleMaskPsoMaterialized(XboxDevice* d, XboxPipelineState* xpso, std::uint32_t variant,
+                                                     std::string& error) noexcept {
+    if (!xpso) {
+        error = "no pipeline";
+        return nullptr;
+    }
+    if (!d) d = xpso->owner;
+    if (!d || !d->native) {
+        error = "no device";
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(xpso->materialize_mutex);
+    if (const auto found = xpso->sample_mask_variants.find(variant); found != xpso->sample_mask_variants.end())
+        return found->second;
+    if (xpso->is_compute_pso || !xpso->shaders_ok) {
+        error = "not a graphics pipeline with translated shaders";
+        return nullptr;
+    }
+    if (!MaterializeDeferredStagesLocked(d, xpso)) {
+        error = "its shaders are not ready";
+        return nullptr;
+    }
+    if (xpso->plib_key_name.empty()) xpso->plib_key_name = BuildDeterministicPsoKey(*xpso);
+    const bool quad = variant == kQuadMaskVariant;
+    const auto find_payload = [](std::vector<std::uint8_t>& stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE wanted) -> std::uint8_t* {
+        for (std::size_t off = 0; off + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= stream.size();) {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type{};
+            std::memcpy(&type, stream.data() + off, sizeof(type));
+            const SubobjectLayout layout = GetSubobjectLayout(type);
+            if (!layout.payload_size || off + layout.payload_offset + layout.payload_size > stream.size()) return nullptr;
+            if (type == wanted) return stream.data() + off + layout.payload_offset;
+            off += static_cast<std::size_t>(AlignUp64(layout.payload_offset + layout.payload_size, sizeof(void*)));
+        }
+        return nullptr;
+    };
+    const auto set_payload = [&](std::vector<std::uint8_t>& stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE wanted,
+                                 const void* value, std::size_t size) {
+        if (std::uint8_t* payload = find_payload(stream, wanted)) {
+            std::memcpy(payload, value, size);
+            return;
+        }
+        const SubobjectLayout layout = GetSubobjectLayout(wanted);
+        const auto at = static_cast<std::size_t>(AlignUp64(stream.size(), sizeof(void*)));
+        stream.resize(at + static_cast<std::size_t>(AlignUp64(layout.payload_offset + layout.payload_size, sizeof(void*))), 0u);
+        std::memcpy(stream.data() + at, &wanted, sizeof(wanted));
+        std::memcpy(stream.data() + at + layout.payload_offset, value, size);
+    };
+
+    D3D12_SHADER_BYTECODE pixel{};
+    std::vector<std::uint8_t> stream;
+    if (xpso->has_cached_gfx_desc) {
+        pixel = xpso->cached_gfx_desc.PS;
+    } else {
+        stream = xpso->cached_stream;
+        if (const std::uint8_t* payload = find_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS))
+            std::memcpy(&pixel, payload, sizeof(pixel));
+    }
+    if (quad) {
+        if (xpso->optimized_pixel) {
+            error = "it uses a prepared pixel shader";
+            return nullptr;
+        }
+        QuadMaskPixelRequest request;
+        PipelineStage::PixelProjection projection;
+        const auto stage = xpso->variant_pixel_stage ? xpso->variant_pixel_stage : xpso->pixel_source;
+        if (pixel.pShaderBytecode && pixel.BytecodeLength) {
+            if (!stage) {
+                error = "its pixel shader has no guest stage";
+                return nullptr;
+            }
+            request.bound_pixel = {static_cast<const std::uint8_t*>(pixel.pShaderBytecode), pixel.BytecodeLength};
+            request.guest_source = stage->source;
+            request.layout = stage->layout.get();
+            for (const auto& code : xpso->cached_stage_dxil) {
+                if (code && code->data() == pixel.pShaderBytecode) projection = stage->ProjectionOf(code.get());
+            }
+            request.omitted_inputs = projection.omitted;
+            request.full_width_inputs = projection.full_width;
+        }
+        request.sm_minor = d->shader_sm_minor;
+        request.strict = d->recompiler.IsStrictValidation();
+        if (!BuildQuadMaskPixelShader(request, d->quad_mask_cache, xpso->quad_mask_pixel_dxil, error)) return nullptr;
+        pixel = {xpso->quad_mask_pixel_dxil.data(), xpso->quad_mask_pixel_dxil.size()};
+    }
+    const UINT sample_mask = quad ? 0xFFFFFFFFu : variant;
+    wchar_t suffix[16]{};
+    if (quad) std::swprintf(suffix, 16, L"_QSM1");  // follows kTransformVersion in d3d12_quad_sample_mask.cpp
+    else std::swprintf(suffix, 16, L"_SM%04X", variant);
+    const std::wstring key = xpso->plib_key_name + suffix;
+    auto native_build = d->pso_library.LockNativeBuild(key);
+    bool from_plib = false;
+    HRESULT hr = E_FAIL;
+    ID3D12PipelineState* created = nullptr;
+    if (xpso->has_cached_gfx_desc) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = xpso->cached_gfx_desc;
+        desc.PS = pixel;
+        desc.SampleMask = sample_mask;
+        created = d->pso_library.TryLoadGraphics(key, desc);
+        if (created) {
+            hr = S_OK;
+            from_plib = true;
+        } else {
+            hr = d->native->CreateGraphicsPipelineState(&desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&created));
+        }
+    } else if (!stream.empty()) {
+        if (quad) set_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &pixel, sizeof(pixel));
+        set_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &sample_mask, sizeof(sample_mask));
+        D3D12_PIPELINE_STATE_STREAM_DESC desc{stream.size(), stream.data()};
+        created = d->pso_library.TryLoadStream(key, desc);
+        if (created) {
+            hr = S_OK;
+            from_plib = true;
+        } else {
+            ID3D12Device4* dev4 = nullptr;
+            if (SUCCEEDED(d->native->QueryInterface(__uuidof(ID3D12Device4), reinterpret_cast<void**>(&dev4))) && dev4) {
+                hr = dev4->CreatePipelineState(&desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&created));
+                dev4->Release();
+            }
+        }
+    } else {
+        error = "it has no pipeline description";
+        return nullptr;
+    }
+    if (FAILED(hr) || !created) {
+        char text[160];
+        std::snprintf(text, sizeof(text), "pipeline creation failed hr=0x%08lX (vs '%s', ps '%s')", static_cast<unsigned long>(hr),
+                      xpso->classification.vs_entry.c_str(), xpso->classification.ps_entry.c_str());
+        error = text;
+        DumpPendingInfoQueueErrors(d->native, "OMSetSampleMaskX pipeline");
+        return nullptr;
+    }
+    if (!from_plib) (void)d->pso_library.Store(key, created);
+    xpso->sample_mask_variants.emplace(variant, created);
+    return created;
+}
+
 // +0x1B8 (0x14247A5C2): CreateDerivedPipelineStateX(self, base_pso, num_overrides, overrides_stride_0x14C, riid, ppv)
 // Stride 0x14C (332 B): +0x00 uint32_t type (0 = DepthStencil, 1 = Rasterizer, 2 = Blend), +0x04 D3D12_*_DESC.
 HRESULT WINAPI DevX_CreateDerivedPipelineStateX(XboxDevice* d,
@@ -17293,6 +17561,7 @@ HRESULT WINAPI DevX_CreateDerivedPipelineStateX(XboxDevice* d,
             out_pso->cached_stage_dxil = base_xpso->cached_stage_dxil;
             out_pso->mesh_source = base_xpso->mesh_source;
             out_pso->pixel_source = base_xpso->pixel_source;
+            out_pso->variant_pixel_stage = base_xpso->variant_pixel_stage;
             out_pso->ps_memory_writes = base_xpso->ps_memory_writes;
             out_pso->compute_source = base_xpso->compute_source;
             out_pso->optimized_compute = base_xpso->optimized_compute;
@@ -19101,6 +19370,9 @@ HRESULT CreateXboxDeviceObject(void* adapter,
         }
     }
     xdev->recompiler.Initialize(cache_dir, sm_minor);
+    xdev->shader_sm_minor = sm_minor;
+    xdev->quad_mask_cache.SetFingerprintBound(false);
+    if (!cache_dir.empty()) xdev->quad_mask_cache.SetDirectory(cache_dir / L"quad_mask");
     xdev->translates_heap_tables = sm_minor >= 6u;
     wchar_t opt[2]{};
     xdev->optimize_large_compute = GetEnvironmentVariableW(L"XSX_OPTIMIZE_LARGE_COMPUTE", opt, 2) == 1 && opt[0] == L'1';

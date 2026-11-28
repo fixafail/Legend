@@ -7,4 +7,7 @@ namespace xsx::shader {
 // gegen einen eigenstaendigen CPU-Referenzrasterizer.
 bool TestPkt18GraphicsIoAndGoldenImage();
 
+// OMSetSampleMaskX (DEC-193): quad sample masks on translated guest pixel shaders, 1x and 4x.
+bool TestQuadSampleMaskGuestPixels();
+
 } // namespace xsx::shader

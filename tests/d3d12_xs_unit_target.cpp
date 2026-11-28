@@ -9,6 +9,9 @@
 #include "shims/xg_xs/xg_types.h"
 #include "shims/xmem/xmem_types.h"
 #include "shims/d3d12_xs/d3d12_pso_library.h"
+#include "shims/d3d12_xs/d3d12_quad_sample_mask.h"
+#include "shader/dxc_compiler.h"
+#include "quad_mask_test_support.h"
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
 
 #include <atomic>
@@ -179,6 +182,123 @@ HWND CreateHiddenTestWindow(UINT w, UINT h) {
                            0, 0, static_cast<int>(w), static_cast<int>(h),
                            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
 }
+
+// --- OMSetSampleMaskX (DEC-193) with native shaders ---
+std::vector<std::uint8_t> CompileTestShader(const char* hlsl, xsx::shader::ShaderStage stage) {
+    auto compiled = xsx::shader::CompileHlslToSignedDxil(hlsl, "main", stage, 6u);
+    if (!compiled.success) std::fprintf(stderr, "  test shader: %s\n", compiled.errors.substr(0, 300).c_str());
+    return compiled.success ? std::move(compiled.bytecode) : std::vector<std::uint8_t>{};
+}
+constexpr const char* kFullScreenVs =
+    "float4 main(uint id : SV_VertexID) : SV_Position {\n"
+    "    const float2 uv = float2((id << 1) & 2, id & 2);\n"
+    "    return float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.5f, 1.0f);\n"
+    "}\n";
+constexpr const char* kRedPs = "float4 main() : SV_Target { return float4(1.0f, 0.0f, 0.0f, 1.0f); }\n";
+constexpr const char* kWritingPs =
+    "RWByteAddressBuffer marks : register(u0);\n"
+    "float4 main(float4 position : SV_Position) : SV_Target {\n"
+    "    uint previous;\n"
+    "    marks.InterlockedAdd(0, 1, previous);\n"
+    "    return float4(0.0f, 1.0f, 0.0f, 1.0f);\n"
+    "}\n";
+constexpr std::uint32_t kBlue = 0xFFFF0000u, kRed = 0xFF0000FFu, kGreen = 0xFF00FF00u;
+
+// A root signature from the title's device (one root UAV u0); the device adds its system parameters.
+void* MakeTitleRootSignature(void* dev) {
+    D3D12_ROOT_PARAMETER uav{};
+    uav.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    uav.Descriptor = {0, 0};
+    const D3D12_ROOT_SIGNATURE_DESC desc{1, &uav, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    const auto serialize = d3d12 ? reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
+    ID3DBlob* blob = nullptr;
+    void* rs = nullptr;
+    if (serialize && SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)))
+        Slot<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+            dev, 0u, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), &rs);
+    if (blob) blob->Release();
+    return rs;
+}
+
+struct QuadMaskTarget {
+    void* texture = nullptr;
+    void* heap = nullptr;
+    std::uint64_t handle = 0;
+};
+QuadMaskTarget MakeQuadMaskTarget(void* dev, UINT samples, bool depth) {
+    QuadMaskTarget target;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 8, 8, 1, 1,
+                                   depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM, {samples, 0},
+                                   D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                   depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                          D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+        dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, xsx::d3d::kIidID3D12Resource, &target.texture);
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{depth ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1,
+                                        D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+        dev, &hd, xsx::d3d::kIidID3D12DescriptorHeap, &target.heap);
+    if (!target.texture || !target.heap) return target;
+    target.handle = Slot<std::uint64_t(WINAPI*)(void*)>(target.heap, 0x48)(target.heap);
+    Slot<void(WINAPI*)(void*, void*, const void*, std::uint64_t)>(dev, depth ? 0xA8 : 0xA0)(dev, target.texture, nullptr, target.handle);
+    return target;
+}
+
+void* MakeQuadMaskPso(void* dev, void* rs, const std::vector<std::uint8_t>& vs, const std::vector<std::uint8_t>* ps,
+                      UINT samples, UINT sample_mask, bool depth_only) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = static_cast<ID3D12RootSignature*>(rs);
+    desc.VS = {vs.data(), vs.size()};
+    if (ps) desc.PS = {ps->data(), ps->size()};
+    desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    desc.SampleMask = sample_mask;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    if (depth_only) {
+        desc.DepthStencilState.DepthEnable = TRUE;
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    } else {
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.SampleDesc = {samples, 0};
+    void* pso = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**)>(dev, 0x50)(
+        dev, &desc, xsx::d3d::kIidID3D12PipelineState, &pso);
+    return pso;
+}
+
+// Root signature, pipeline, viewport and a cleared target; the draw follows separately.
+void BeginQuadMaskPass(void* cl, void* rs, void* pso, const QuadMaskTarget& target, bool depth, D3D12_GPU_VIRTUAL_ADDRESS marks = 0) {
+    Slot<void(WINAPI*)(void*, void*)>(cl, 0x110)(cl, rs);
+    Slot<void(WINAPI*)(void*, void*)>(cl, 0xC8)(cl, pso);
+    if (marks) Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl, 0x170)(cl, 0u, marks);
+    Slot<void(WINAPI*)(void*, D3D12_PRIMITIVE_TOPOLOGY)>(cl, 0xA0)(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const D3D12_VIEWPORT viewport{0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 1.0f};
+    const D3D12_RECT scissor{0, 0, 8, 8};
+    Slot<void(WINAPI*)(void*, UINT, const D3D12_VIEWPORT*)>(cl, 0xA8)(cl, 1u, &viewport);
+    Slot<void(WINAPI*)(void*, UINT, const D3D12_RECT*)>(cl, 0xB0)(cl, 1u, &scissor);
+    const D3D12_CPU_DESCRIPTOR_HANDLE handle{static_cast<SIZE_T>(target.handle)};
+    using SetTargetsFn = void(WINAPI*)(void*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE*);
+    if (depth) {
+        Slot<SetTargetsFn>(cl, 0x190)(cl, 0u, nullptr, FALSE, &handle);
+        Slot<void(WINAPI*)(void*, std::uint64_t, D3D12_CLEAR_FLAGS, FLOAT, UINT8, UINT, const D3D12_RECT*)>(cl, 0x198)(
+            cl, target.handle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0u, 0u, nullptr);
+    } else {
+        Slot<SetTargetsFn>(cl, 0x190)(cl, 1u, &handle, FALSE, nullptr);
+        const FLOAT blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        Slot<void(WINAPI*)(void*, std::uint64_t, const FLOAT*, UINT, const D3D12_RECT*)>(cl, 0x1A0)(cl, target.handle, blue, 0u, nullptr);
+    }
+}
+void SetQuadMask(void* cl, UINT64 mask) { Slot<void(WINAPI*)(void*, UINT64)>(cl, 0x470)(cl, mask); }
+void DrawFullScreen(void* cl) { Slot<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(cl, 0x60)(cl, 3u, 1u, 0u, 0u); }
 
 } // namespace
 
@@ -1085,6 +1205,180 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     return ok;
 }
 
+// OMSetSampleMaskX (DEC-193) with native shaders: the rewrite of every translated pixel shader form,
+// uniform masks as the pipeline's sample mask (also with a pixel shader that writes memory, which the
+// quad-mask shader may not replace), the override replacing a narrower pipeline mask until
+// SetPipelineState, and the coverage shader of a depth-only pipeline. Guest pixel shaders with
+// different quad lanes are covered by the shader tests.
+bool TestQuadSampleMask(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    bool ok = true;
+    using xsx::shader::ShaderStage;
+    struct Form { const char* name; const char* hlsl; };
+    const Form forms[] = {
+        {"user inputs", "struct VSIn {\n    float4 in0 : TEXCOORD0;\n};\nstruct PSOut {\n    float4 out0 : SV_Target0;\n};\n"
+                        "PSOut PSMain(VSIn input) {\n    PSOut output;\n    output.out0 = input.in0;\n    return output;\n}\n"},
+        {"position and coverage inputs",
+         "struct VSIn {\n    float4 in0 : TEXCOORD0;\n    float4 _auto_svpos : SV_Position;\n    uint _auto_cov : SV_Coverage;\n};\n"
+         "struct PSOut {\n    float4 out0 : SV_Target0;\n};\n"
+         "PSOut PSMain(VSIn input) {\n    PSOut output;\n    output.out0 = input._auto_svpos * float(input._auto_cov);\n    return output;\n}\n"},
+        {"own coverage output", "struct VSIn {\n    float4 in0 : TEXCOORD0;\n};\nstruct PSOut {\n    float4 out0 : SV_Target0;\n"
+                                "    uint out1 : SV_Coverage;\n};\nPSOut PSMain(VSIn input) {\n    PSOut output;\n"
+                                "    output.out0 = input.in0;\n    output.out1 = 0x5u;\n    return output;\n}\n"},
+        {"no outputs", "struct VSIn {\n    float4 in0 : TEXCOORD0;\n};\nvoid PSMain(VSIn input) {\n    if (input.in0.x < 0.0f) { discard; }\n}\n"},
+        {"no inputs", "struct PSOut {\n    float4 out0 : SV_Target0;\n};\nPSOut PSMain() {\n    PSOut output;\n"
+                      "    output.out0 = float4(1.0f, 0.0f, 0.0f, 1.0f);\n    return output;\n}\n"},
+    };
+    std::string rewritten[std::size(forms)];
+    for (std::size_t i = 0; i < std::size(forms); ++i) {
+        std::string error;
+        const bool made = xsx::d3d::MakeQuadSampleMaskPixelHlsl(forms[i].hlsl, rewritten[i], error);
+        const auto compiled = made ? xsx::shader::CompileHlslToSignedDxil(rewritten[i], "PSMain", ShaderStage::Pixel, 6u)
+                                   : xsx::shader::DxilCompileResult{};
+        ok &= Check(made && compiled.success && compiled.signed_dxil, "A translated pixel shader form did not become a quad-mask shader");
+        if (!made || !compiled.success)
+            std::fprintf(stderr, "  %s: %s %s\n", forms[i].name, error.c_str(), compiled.errors.substr(0, 300).c_str());
+    }
+    ok &= Check(rewritten[1].find("input._auto_cov & _xsx_quad_lane_mask(input._auto_svpos)") != std::string::npos &&
+                    rewritten[1].find("_xsx_quad_position : SV_Position") == std::string::npos,
+                "The quad-mask shader did not reuse the shader's position and coverage inputs");
+    ok &= Check(rewritten[2].find("result.out1 &= _xsx_quad_coverage & _xsx_quad_lane_mask(_xsx_quad_position);") != std::string::npos,
+                "The quad-mask shader did not keep the shader's own coverage output");
+    ok &= Check(rewritten[3].find("uint PSMain(VSIn input, float4 _xsx_quad_position : SV_Position, uint _xsx_quad_coverage : SV_Coverage) : SV_Coverage") !=
+                    std::string::npos,
+                "A pixel shader without outputs did not get a coverage output");
+    for (const char* bad : {"[earlydepthstencil]\nvoid PSMain() {\n}\n", "void PSMain() {\n}\nvoid PSMain2() {\n}\n",
+                            "float4 PSMain() : SV_Target {\n    return 1;\n}\n"}) {
+        std::string out, error;
+        ok &= Check(!xsx::d3d::MakeQuadSampleMaskPixelHlsl(bad, out, error) && !error.empty(), "An unsupported pixel shader form was rewritten");
+    }
+    const auto coverage_only = xsx::shader::CompileHlslToSignedDxil(std::string(xsx::d3d::QuadSampleMaskCoverageHlsl()), "PSMain",
+                                                                    ShaderStage::Pixel, 6u);
+    ok &= Check(coverage_only.success && coverage_only.signed_dxil, "The coverage-only quad-mask shader did not compile");
+    ok &= Check(xsx::d3d::QuadMaskLane(0x0000FFFF0000FFFFULL, 0) == 0xFFFFu && xsx::d3d::QuadMaskLane(0x0000FFFF0000FFFFULL, 1) == 0u &&
+                    xsx::d3d::QuadMaskLane(0x0000FFFF0000FFFFULL, 2) == 0xFFFFu && xsx::d3d::QuadMaskLane(0x0000FFFF0000FFFFULL, 3) == 0u,
+                "Quad lanes are not 16-bit fields in pixel order (0,0), (1,0), (0,1), (1,1)");
+
+    // Rendering with native shaders through the title's device.
+    diag->SetAllowGameRootSignatures(true);
+    void* queue = nullptr;
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    ID3D12Fence* fence = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue);
+    Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+    if (alloc)
+        Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+        dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
+    const auto vs = CompileTestShader(kFullScreenVs, ShaderStage::Vertex);
+    const auto red = CompileTestShader(kRedPs, ShaderStage::Pixel);
+    const auto writing = CompileTestShader(kWritingPs, ShaderStage::Pixel);
+    void* rs = MakeTitleRootSignature(dev);
+    void* pso4 = rs ? MakeQuadMaskPso(dev, rs, vs, &red, 4u, 0xFFFFFFFFu, false) : nullptr;
+    void* pso4_narrow = rs ? MakeQuadMaskPso(dev, rs, vs, &red, 4u, 0x3u, false) : nullptr;
+    void* pso4_writing = rs ? MakeQuadMaskPso(dev, rs, vs, &writing, 4u, 0xFFFFFFFFu, false) : nullptr;
+    void* pso_depth = rs ? MakeQuadMaskPso(dev, rs, vs, nullptr, 1u, 0xFFFFFFFFu, true) : nullptr;
+    void* pso_depth_zero = rs ? MakeQuadMaskPso(dev, rs, vs, nullptr, 1u, 0u, true) : nullptr;
+    QuadMaskTarget targets[8];
+    for (int i = 0; i < 8; ++i) targets[i] = MakeQuadMaskTarget(dev, i == 5 || i == 7 ? 1u : 4u, i == 5 || i == 7);
+    void* marks = nullptr;
+    {
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                              D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+            dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, xsx::d3d::kIidID3D12Resource, &marks);
+    }
+    bool fixtures = queue && cl && fence && !vs.empty() && !red.empty() && !writing.empty() && rs && pso4 && pso4_narrow &&
+                    pso4_writing && pso_depth && pso_depth_zero && marks;
+    for (const auto& t : targets) fixtures &= t.texture && t.heap;
+    ok &= Check(fixtures, "Create OMSetSampleMaskX fixtures");
+    if (fixtures) {
+        const auto marks_va = Slot<std::uint64_t(WINAPI*)(void*)>(marks, 0x58)(marks);
+        // [0] 0x5555... on all four lanes: samples 0 and 2 through the pipeline's sample mask.
+        BeginQuadMaskPass(cl, rs, pso4, targets[0], false);
+        SetQuadMask(cl, 0x5555555555555555ULL);
+        DrawFullScreen(cl);
+        // [1] a zero mask draws no sample.
+        BeginQuadMaskPass(cl, rs, pso4, targets[1], false);
+        SetQuadMask(cl, 0ULL);
+        DrawFullScreen(cl);
+        // [2] a pipeline mask of samples 0 and 1; [3] the all-ones override replaces it; [4] SetPipelineState restores it.
+        BeginQuadMaskPass(cl, rs, pso4_narrow, targets[2], false);
+        DrawFullScreen(cl);
+        BeginQuadMaskPass(cl, rs, pso4_narrow, targets[3], false);
+        SetQuadMask(cl, ~0ULL);
+        DrawFullScreen(cl);
+        BeginQuadMaskPass(cl, rs, pso4_narrow, targets[4], false);
+        SetQuadMask(cl, ~0ULL);
+        Slot<void(WINAPI*)(void*, void*)>(cl, 0xC8)(cl, pso4_narrow);
+        DrawFullScreen(cl);
+        // [5] depth only with pixels (0,0) and (0,1) of every quad enabled: the coverage shader is added.
+        BeginQuadMaskPass(cl, rs, pso_depth, targets[5], true);
+        SetQuadMask(cl, 0x0000FFFF0000FFFFULL);
+        DrawFullScreen(cl);
+        // [6] a uniform mask needs no pixel shader change, so a shader that writes memory draws with it.
+        BeginQuadMaskPass(cl, rs, pso4_writing, targets[6], false, marks_va);
+        SetQuadMask(cl, 0x5555555555555555ULL);
+        DrawFullScreen(cl);
+        // [7] the override replaces a pipeline mask that enables nothing.
+        BeginQuadMaskPass(cl, rs, pso_depth_zero, targets[7], true);
+        SetQuadMask(cl, 0x0000FFFF0000FFFFULL);
+        DrawFullScreen(cl);
+        const bool closed = SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl));
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, &cl);
+        Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(queue, 0x80)(queue, fence, 1);
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const bool finished = done && SUCCEEDED(fence->SetEventOnCompletion(1, done)) && WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
+        if (done) CloseHandle(done);
+        ok &= Check(closed && finished, "OMSetSampleMaskX draws did not close or complete");
+        ID3D12Device* native = diag->GetNativeDevice();
+        const auto expect = [&](const QuadMaskTarget& target, auto expected, const char* what) {
+            std::vector<std::uint32_t> samples;
+            std::string error;
+            bool match = xsx::test::ReadTextureSamples(native, diag->UnwrapResourceNative(target.texture), samples, error);
+            const UINT count = static_cast<UINT>(diag->UnwrapResourceNative(target.texture)->GetDesc().SampleDesc.Count);
+            for (std::size_t i = 0; match && i < samples.size(); ++i) {
+                const UINT pixel = static_cast<UINT>(i / count);
+                match = samples[i] == expected(pixel % 8u, pixel / 8u, static_cast<UINT>(i % count));
+                if (!match) std::fprintf(stderr, "  %s: pixel (%u,%u) sample %u = 0x%08X\n", what, pixel % 8u, pixel / 8u,
+                                         static_cast<UINT>(i % count), samples[i]);
+            }
+            if (!error.empty()) std::fprintf(stderr, "  %s: %s\n", what, error.c_str());
+            ok &= Check(match, what);
+        };
+        expect(targets[0], [](UINT, UINT, UINT s) { return (s & 1u) ? kBlue : kRed; },
+               "A uniform quad mask 0x5555 did not draw samples 0 and 2");
+        expect(targets[1], [](UINT, UINT, UINT) { return kBlue; }, "A zero quad mask drew samples");
+        expect(targets[2], [](UINT, UINT, UINT s) { return s < 2u ? kRed : kBlue; }, "The pipeline sample mask 0x3 was not applied");
+        expect(targets[3], [](UINT, UINT, UINT) { return kRed; }, "The all-ones quad mask did not replace the pipeline sample mask");
+        expect(targets[4], [](UINT, UINT, UINT s) { return s < 2u ? kRed : kBlue; }, "SetPipelineState did not restore the pipeline sample mask");
+        expect(targets[5], [](UINT x, UINT, UINT) { return (x & 1u) ? 0x3F800000u : 0x3F000000u; },
+               "The depth-only quad mask did not limit depth writes to pixels (0,0) and (0,1) of each quad");
+        expect(targets[6], [](UINT, UINT, UINT s) { return (s & 1u) ? kBlue : kGreen; },
+               "A uniform quad mask with a pixel shader that writes memory did not draw samples 0 and 2");
+        expect(targets[7], [](UINT x, UINT, UINT) { return (x & 1u) ? 0x3F800000u : 0x3F000000u; },
+               "Different quad lanes did not replace a pipeline sample mask of zero");
+        ok &= Check(diag->GetNativeDevice()->GetDeviceRemovedReason() == S_OK, "OMSetSampleMaskX draws removed the device");
+    }
+    for (void* obj : {pso4, pso4_narrow, pso4_writing, pso_depth, pso_depth_zero, rs, marks, cl, alloc, queue})
+        if (obj) Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj);
+    for (const auto& t : targets)
+        for (void* obj : {t.texture, t.heap})
+            if (obj) Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj);
+    if (fence) fence->Release();
+    diag->SetAllowGameRootSignatures(false);
+    std::string report;
+    ok &= Check(RunAbortChild("quadmaskwrite", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("slot 142 (+0x470) OMSetSampleMaskX(0x0000FFFF0000FFFF) with pixel shader") != std::string::npos,
+                "Different quad lanes with a pixel shader that writes memory did not stop the title");
+    return ok;
+}
+
 // Runs in a child process: both calls must stop the title with kUnimplementedApiExit.
 int RunAbortScenario(void* dev, const char* scenario) {
     void* queue = nullptr;
@@ -1194,6 +1488,29 @@ int RunAbortScenario(void* dev, const char* scenario) {
             Slot<void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT, const D3D12_TEXTURE_COPY_LOCATION*,
                                const D3D12_BOX*, UINT)>(cl, 0x2A8)(cl, &to, dst_x, 0u, 0u, &from, block ? &block_box : nullptr,
                                                                    flags);
+    } else if (std::strcmp(scenario, "quadmaskwrite") == 0) {
+        // A pixel shader that writes memory with different quad lanes.
+        xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(dev, 0x00)(dev, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag));
+        if (!diag) return 2;
+        diag->SetAllowGameRootSignatures(true);
+        const auto vs = CompileTestShader(kFullScreenVs, xsx::shader::ShaderStage::Vertex);
+        const auto writing = CompileTestShader(kWritingPs, xsx::shader::ShaderStage::Pixel);
+        void* rs = MakeTitleRootSignature(dev);
+        void* pso = rs ? MakeQuadMaskPso(dev, rs, vs, &writing, 1u, 0xFFFFFFFFu, false) : nullptr;
+        const auto target = MakeQuadMaskTarget(dev, 1u, false);
+        void* marks = nullptr;
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                              D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+            dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, xsx::d3d::kIidID3D12Resource, &marks);
+        if (!pso || !target.texture || !marks) return 2;
+        BeginQuadMaskPass(cl, rs, pso, target, false, Slot<std::uint64_t(WINAPI*)(void*)>(marks, 0x58)(marks));
+        SetQuadMask(cl, 0x0000FFFF0000FFFFULL);
+        DrawFullScreen(cl);
+        return Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl) == S_OK ? 3 : 4;
     } else if (std::strcmp(scenario, "zorder") == 0) {
         // A forced Z order with a pixel shader that cannot be proven free of memory writes.
         Slot<void(WINAPI*)(void*, BOOL)>(cl, 0x258)(cl, TRUE);
@@ -1279,6 +1596,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!TestCommandListAbi(dev, diag)) return 1;
+    if (!TestQuadSampleMask(dev, diag)) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);
