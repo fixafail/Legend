@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <unordered_set>
 #include <vector>
@@ -106,8 +107,15 @@ public:
     bool IsGpuUploadHeapActive() const noexcept { return gpu_upload_active_; }
     bool HasPendingJobs() const noexcept;
 
+    // serial receives the job's number for JobState.
     HRESULT EnqueueMipDetileJob(ID3D12Device* native_device,
-                                const Gfx10MipDetileJobDesc& desc) noexcept;
+                                const Gfx10MipDetileJobDesc& desc,
+                                std::uint64_t* serial = nullptr) noexcept;
+
+    // DEC-200: GPU completion of enqueued jobs. A job is complete once the batch that carried it has
+    // finished on the GPU, and lost when its batch was discarded or its completion cannot be observed.
+    enum class JobProgress { pending, complete, lost };
+    JobProgress JobState(std::uint64_t serial) noexcept;
 
     void DiscardUnsubmittedJobs() noexcept;
     HRESULT SubmitPendingJobs(ID3D12Device* device, ID3D12CommandQueue* queue, QueueFenceTrace* trace = nullptr) noexcept;
@@ -179,6 +187,15 @@ private:
     std::unordered_set<ID3D12Resource*> destination_set_;
     std::vector<CmdContext> contexts_;
     std::vector<QueuedJob> pending_jobs_;
+    struct Batch {
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        std::uint64_t value = 0;
+        std::uint64_t through = 0; // every job serial up to this one went into this batch or an earlier one
+    };
+    void LoseUnsubmittedJobsLocked() noexcept;
+    std::uint64_t next_job_serial_ = 0, submitted_through_ = 0, completed_through_ = 0;
+    std::deque<Batch> batches_;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> lost_jobs_; // inclusive serial ranges
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> last_upload_queue_;
     Microsoft::WRL::ComPtr<ID3D12Fence> last_upload_fence_;
     UINT64 last_upload_value_ = 0;

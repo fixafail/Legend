@@ -71,6 +71,8 @@ public:
     void SetRawOffset(GuestView& token, UINT bytes);
     void Forget(ID3D12Resource* resource);
     void Remember(SIZE_T handle, GuestView token, ID3D12Resource* resident = nullptr, bool cpu_constant = false);
+    // DEC-200: the texture cache moved the image at handle from previous to replacement storage.
+    void ReplaceResident(SIZE_T handle, ID3D12Resource* previous, ID3D12Resource* replacement);
     GuestView Recall(SIZE_T handle) const;
     bool HasAddressSrvs() const noexcept { return has_address_srvs_.load(std::memory_order_relaxed); }
     bool ForgetAddressSrv(SIZE_T handle);

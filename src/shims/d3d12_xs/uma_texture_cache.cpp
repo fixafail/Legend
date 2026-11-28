@@ -269,8 +269,8 @@ std::size_t UmaTextureCache::UmaTextureKeyHash::operator()(const UmaTextureKey& 
     return static_cast<std::size_t>(h);
 }
 
-UmaTextureCache::UmaTextureCache(bool typed_color_casts) noexcept
-    : typed_color_casts_(typed_color_casts), max_texture_dimension_(ReadMaxTextureDimension()) {
+UmaTextureCache::UmaTextureCache(bool typed_color_casts, GpuRetirement& retirement) noexcept
+    : typed_color_casts_(typed_color_casts), max_texture_dimension_(ReadMaxTextureDimension()), retirement_(retirement) {
     if (const char* value = std::getenv("XSX_UMA_TEX_BUDGET_MB")) {
         const auto mb = std::strtol(value, nullptr, 10);
         if (mb >= 256) budget_bytes_ = static_cast<std::uint64_t>(mb) * 1024 * 1024;
@@ -290,42 +290,26 @@ void UmaTextureCache::Shutdown() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& [k, e] : entries_) {
         (void)k;
-        if (e.native_tex) {
-            e.native_tex->Release();
-            e.native_tex = nullptr;
-        }
+        if (e.transition) RetireStorageLocked(*e.transition);
+        e.transition.reset();
+        RetireStorageLocked(e);
     }
     unbound_textures_.clear();
+    for (auto& tier : trim_tiers_) tier.clear();
+    trimmed_.clear();
+    transitions_.clear();
+    pending_new_bytes_ = pending_old_bytes_ = 0;
+    stat_pending_.store(0, std::memory_order_relaxed);
     entries_.clear();
     {
         std::unique_lock bindings(binding_mutex_);
         bound_images_.clear();
     }
     has_bound_images_.store(false, std::memory_order_relaxed);
-    for (auto& [tex, fr] : retired_textures_) {
-        (void)fr;
-        if (tex) tex->Release();
-    }
-    retired_textures_.clear();
     small_heap_.Reset();
     small_heap_offset_ = small_textures_ = small_heaps_ = 0;
     large_texture_bytes_ = removable_top_mip_bytes_ = 0;
     total_vram_bytes_ = 0ULL;
-}
-
-void UmaTextureCache::AdvanceFrame(std::uint64_t frame_index) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    current_frame_ = frame_index;
-    retired_textures_.erase(
-        std::remove_if(retired_textures_.begin(), retired_textures_.end(),
-                       [frame_index](const std::pair<ID3D12Resource*, std::uint64_t>& item) {
-                           if (frame_index >= item.second + 8ULL) {
-                               if (item.first) item.first->Release();
-                               return true;
-                           }
-                           return false;
-                       }),
-        retired_textures_.end());
 }
 
 void UmaTextureCache::BindLinearDescriptor(UINT64 handle, ID3D12Resource* resource) {
@@ -405,6 +389,13 @@ void UmaTextureCache::InvalidateUmaRange(std::uint64_t base_va, std::uint64_t by
     if (base_va == 0ULL) return;
     const std::uint64_t q_len = (std::max<std::uint64_t>)(1ULL, byte_size);
     const std::uint64_t q_end = (base_va <= UINT64_MAX - q_len) ? (base_va + q_len) : UINT64_MAX;
+    const auto invalidate = [](UmaTextureEntry& storage) {
+        storage.uploads_complete = false;
+        storage.last_validated_epoch = 0ULL;
+        storage.last_range_epoch = ~0ULL;
+        std::fill(std::begin(storage.mip_synced_epoch), std::end(storage.mip_synced_epoch), ~0ULL);
+        for (auto& s : storage.samples) s.readable = false;
+    };
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& [k, entry] : entries_) {
         (void)k;
@@ -412,11 +403,9 @@ void UmaTextureCache::InvalidateUmaRange(std::uint64_t base_va, std::uint64_t by
         const std::uint64_t e_len = (std::max<std::uint64_t>)(1ULL, entry.layout.total_byte_size);
         const std::uint64_t e_end = (e_beg <= UINT64_MAX - e_len) ? (e_beg + e_len) : UINT64_MAX;
         if (e_beg < q_end && base_va < e_end) {
-            entry.uploads_complete = false;
-            entry.last_validated_epoch = 0ULL;
-            entry.last_range_epoch = ~0ULL;
-            std::fill(std::begin(entry.mip_synced_epoch), std::end(entry.mip_synced_epoch), ~0ULL);
-            for (auto& s : entry.samples) s.readable = false;
+            invalidate(entry);
+            // A replacement uploads these bytes again before it takes over.
+            if (entry.transition) invalidate(*entry.transition);
         }
     }
 }
@@ -451,47 +440,104 @@ void UmaTextureCache::RebindPlacedGpuAuthoritative(ID3D12Device* native_dev,
     }
 }
 
-void UmaTextureCache::ReportGpuCompletedUnboundGen(std::uint64_t completed_gen, bool log_summary) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (completed_gen > gpu_completed_gen_) gpu_completed_gen_ = completed_gen;
-    if (!log_summary || entries_.empty()) return;
+namespace {
+// DEC-200 budget enforcement.
+constexpr std::uint32_t kTrimFloorEdge = 256;              // a trim keeps a top mip with at least this longest edge
+constexpr std::uint64_t kHotSubmissions = 8;               // reached by one of the last eight submissions
+constexpr std::size_t kTrimScan = 8;                       // second chances per tier and pick
+constexpr std::size_t kMaxTransitionAttempts = 16;         // replacements started per submission
+constexpr std::uint64_t kMaxTransitionBytes = 64ULL << 20; // replacement storage created per submission
 
-    std::size_t unbound_cnt = 0, unbound_gpu_cnt = 0, unbound_60f_cnt = 0;
-    std::uint64_t unbound_bytes = 0, unbound_gpu_bytes = 0, unbound_60f_bytes = 0;
-    for (const UmaTextureEntry* e : unbound_textures_) {
-        if (!e) continue;
-        ++unbound_cnt;
-        unbound_bytes += e->vram_bytes;
-        if (e->last_unbound_gen != 0ULL && e->last_unbound_gen <= gpu_completed_gen_) {
-            ++unbound_gpu_cnt;
-            unbound_gpu_bytes += e->vram_bytes;
-        }
-        if (current_frame_ > e->last_unbound_frame && current_frame_ - e->last_unbound_frame > 60ULL) {
-            ++unbound_60f_cnt;
-            unbound_60f_bytes += e->vram_bytes;
-        }
-    }
-    char msg[360]{};
+std::uint32_t TopMipEdge(const Gfx10SurfaceLayout& layout, UINT mip) noexcept {
+    return (std::max)(layout.mips[mip].texel_width, layout.mips[mip].texel_height);
+}
+
+// The native texture that holds guest mips [first_mip, total_mips) of a layout.
+D3D12_RESOURCE_DESC StorageDesc(std::uint8_t dimension, std::uint16_t depth_or_array, DXGI_FORMAT typeless,
+                                const Gfx10SurfaceLayout& layout, UINT first_mip) noexcept {
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = static_cast<D3D12_RESOURCE_DIMENSION>(dimension);
+    rd.Alignment = 0ULL;
+    rd.Width = layout.mips[first_mip].texel_width;
+    rd.Height = layout.mips[first_mip].texel_height;
+    rd.DepthOrArraySize = depth_or_array;
+    rd.MipLevels = static_cast<UINT16>(layout.total_mips - first_mip);
+    rd.Format = typeless;
+    rd.SampleDesc.Count = 1u;
+    rd.SampleDesc.Quality = 0u;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    return rd;
+}
+} // namespace
+
+void UmaTextureCache::SetBudgetBytes(std::uint64_t bytes) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    budget_bytes_ = bytes;
+    budget_work_.store(true, std::memory_order_release);
+}
+
+void UmaTextureCache::SetRebindObserver(RebindObserver observer, void* context) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    rebind_observer_ = observer;
+    rebind_context_ = context;
+}
+
+void UmaTextureCache::LogResidency() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (entries_.empty()) return;
+    std::uint64_t unbound_bytes = 0;
+    for (const UmaTextureEntry* e : unbound_textures_) unbound_bytes += e->vram_bytes;
+    std::size_t candidates = 0;
+    for (const auto& tier : trim_tiers_) candidates += tier.size();
+    const auto ull = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    char msg[512]{};
     std::snprintf(msg, sizeof(msg),
-                  "UmaTextureCache residency: cached=%zu (%llu B) bound_slots=%zu "
-                  "unbound_all=%zu (%llu B) unbound_gpu_done=%zu (%llu B) unbound_60f=%zu (%llu B) retired_pending=%zu",
-                  entries_.size(),
-                  static_cast<unsigned long long>(total_vram_bytes_.load(std::memory_order_relaxed)),
-                  bound_images_.size(),
-                  unbound_cnt, static_cast<unsigned long long>(unbound_bytes),
-                  unbound_gpu_cnt, static_cast<unsigned long long>(unbound_gpu_bytes),
-                  unbound_60f_cnt, static_cast<unsigned long long>(unbound_60f_bytes),
-                  retired_textures_.size());
+                  "UmaTextureCache residency: cached=%zu (%llu B) budget=%llu B projected=%llu B bound_slots=%zu "
+                  "unbound=%zu (%llu B) trim_candidates=%zu trimmed_bound=%zu transitions=%zu evictions=%llu "
+                  "trims=%llu promotions=%llu cancelled=%llu retired_pending=%zu",
+                  entries_.size(), ull(total_vram_bytes_.load(std::memory_order_relaxed)), ull(budget_bytes_.load()),
+                  ull(ProjectedBytesLocked()), bound_images_.size(), unbound_textures_.size(), ull(unbound_bytes),
+                  candidates, trimmed_.size(), transitions_.size(), ull(stat_evictions_.load()), ull(stat_trims_.load()),
+                  ull(stat_promotions_.load()), ull(stat_cancelled_.load()), retirement_.RetiredCount());
     XSX_LOG_INFO("d3d12_xs.dll", msg);
 }
 
 void UmaTextureCache::TouchUnboundLocked(UmaTextureEntry& entry) {
-    entry.last_unbound_frame = current_frame_;
-    entry.last_unbound_gen = unbound_gen_.load(std::memory_order_relaxed);
     if (entry.unbound_position)
         unbound_textures_.splice(unbound_textures_.end(), unbound_textures_, *entry.unbound_position);
     else
         entry.unbound_position = unbound_textures_.insert(unbound_textures_.end(), &entry);
+    // An unbound texture leaves by eviction; replacement storage would serve no descriptor.
+    CancelTransitionLocked(entry);
+    UpdateBudgetListsLocked(entry);
+}
+
+void UmaTextureCache::UpdateBudgetListsLocked(UmaTextureEntry& entry) noexcept {
+    const bool idle = !entry.bound_slots.empty() && !entry.transition && entry.native_tex;
+    const UINT next = entry.first_stored_mip + 1u;
+    const bool candidate = idle && entry.trimmable && next < entry.layout.total_mips &&
+                           TopMipEdge(entry.layout, next) >= kTrimFloorEdge;
+    const auto tier = candidate ? static_cast<std::uint8_t>(std::bit_width(TopMipEdge(entry.layout, entry.first_stored_mip)) - 1)
+                                : std::uint8_t{0};
+    if (entry.tier_position && (!candidate || entry.tier != tier)) {
+        trim_tiers_[entry.tier].erase(*entry.tier_position);
+        entry.tier_position.reset();
+    }
+    if (candidate && !entry.tier_position) {
+        entry.tier = tier;
+        entry.tier_position = trim_tiers_[tier].insert(trim_tiers_[tier].end(), &entry);
+        budget_work_.store(true, std::memory_order_relaxed);
+    }
+    const bool trimmed = idle && entry.first_stored_mip > entry.base_stored_mip;
+    if (entry.trimmed_position && !trimmed) {
+        trimmed_.erase(*entry.trimmed_position);
+        entry.trimmed_position.reset();
+    }
+    if (trimmed && !entry.trimmed_position) {
+        entry.trimmed_position = trimmed_.insert(trimmed_.end(), &entry);
+        budget_work_.store(true, std::memory_order_relaxed);
+    }
 }
 
 void UmaTextureCache::RememberBindingLocked(UmaTextureEntry& entry, const BoundSlot& slot) {
@@ -517,22 +563,277 @@ void UmaTextureCache::RememberBindingLocked(UmaTextureEntry& entry, const BoundS
     }
     entry.bound_slots.push_back(slot);
     has_bound_images_.store(true, std::memory_order_release);
+    UpdateBudgetListsLocked(entry);
+}
+
+void UmaTextureCache::RetireStorageLocked(UmaTextureEntry& storage) noexcept {
+    // GPU work submitted before the descriptors stopped naming this storage may still sample it.
+    if (storage.native_tex) retirement_.Retire(storage.native_tex);
+    storage.native_tex = nullptr;
+    if (storage.sparse_full_texture) retirement_.Retire(storage.sparse_full_texture.Detach());
+}
+
+std::uint64_t UmaTextureCache::ProjectedBytesLocked() const noexcept {
+    return total_vram_bytes_.load(std::memory_order_relaxed) + pending_new_bytes_ - pending_old_bytes_;
+}
+
+void UmaTextureCache::EvictEntryLocked(UmaTextureEntry& entry) noexcept {
+    CancelTransitionLocked(entry);
+    if (entry.unbound_position) {
+        unbound_textures_.erase(*entry.unbound_position);
+        entry.unbound_position.reset();
+    }
+    if (entry.tier_position) {
+        trim_tiers_[entry.tier].erase(*entry.tier_position);
+        entry.tier_position.reset();
+    }
+    if (entry.trimmed_position) {
+        trimmed_.erase(*entry.trimmed_position);
+        entry.trimmed_position.reset();
+    }
+    RetireStorageLocked(entry);
+    total_vram_bytes_ -= entry.vram_bytes;
+    if ((std::max)(entry.key.width0, entry.key.height0) > 1024) {
+        large_texture_bytes_ -= entry.vram_bytes;
+        removable_top_mip_bytes_ -= entry.removable_top_mip_bytes;
+    }
+    stat_evictions_.fetch_add(1u, std::memory_order_relaxed);
+    const UmaTextureKey key = entry.key;
+    entries_.erase(key);
 }
 
 void UmaTextureCache::EvictOverBudgetLocked() noexcept {
-    while (total_vram_bytes_ > budget_bytes_ && !unbound_textures_.empty()) {
-        auto& oldest = *unbound_textures_.front();
-        if (current_frame_ <= oldest.last_unbound_frame || current_frame_ - oldest.last_unbound_frame <= 60) break;
-        if (oldest.native_tex) retired_textures_.emplace_back(oldest.native_tex, current_frame_);
-        if (oldest.sparse_full_texture) retired_textures_.emplace_back(oldest.sparse_full_texture.Detach(), current_frame_);
-        total_vram_bytes_ -= oldest.vram_bytes;
-        if ((std::max)(oldest.key.width0, oldest.key.height0) > 1024) {
-            large_texture_bytes_ -= oldest.vram_bytes;
-            removable_top_mip_bytes_ -= oldest.removable_top_mip_bytes;
+    // Textures that no descriptor names leave first, the least recently unbound first. The retirement
+    // releases them once the GPU work submitted while a descriptor still named them has completed.
+    while (ProjectedBytesLocked() > budget_bytes_ && !unbound_textures_.empty())
+        EvictEntryLocked(*unbound_textures_.front());
+}
+
+UmaTextureCache::UmaTextureEntry* UmaTextureCache::PickTrimVictimLocked() noexcept {
+    // A texture that no recent submission could reach loses its top mip first, from any tier. Otherwise the
+    // longest stored top mip does, the oldest first; reached textures get a bounded second chance.
+    UmaTextureEntry* longest = nullptr;
+    for (std::size_t t = trim_tiers_.size(); t-- > 0;) {
+        auto& tier = trim_tiers_[t];
+        const std::size_t scan = (std::min)(kTrimScan, tier.size());
+        for (std::size_t i = 0; i < scan; ++i) {
+            UmaTextureEntry* e = tier.front();
+            if (submission_check_ - e->last_submission_check >= kHotSubmissions) return e;
+            tier.splice(tier.end(), tier, tier.begin());
         }
-        unbound_textures_.pop_front();
-        entries_.erase(oldest.key);
+        if (!longest && !tier.empty()) longest = tier.front();
     }
+    return longest;
+}
+
+bool UmaTextureCache::CreateStorageLocked(ID3D12Device* device, const UmaTextureKey& key, const Gfx10SurfaceLayout& layout,
+                                          UINT first_mip, Microsoft::WRL::ComPtr<ID3D12Resource>& out, std::uint64_t& bytes,
+                                          bool& placed, std::uint64_t& removable_top_mip_bytes) noexcept {
+    const D3D12_RESOURCE_DESC rd = StorageDesc(key.dimension, key.depth_or_array, key.typeless_format, layout, first_mip);
+    UINT64 allocation_size = 0;
+    removable_top_mip_bytes = 0;
+    out = PlaceSmallTextureLocked(device, rd, layout, first_mip, allocation_size);
+    placed = out != nullptr;
+    if (!out) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hp.CreationNodeMask = 1u;
+        hp.VisibleNodeMask = 1u;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                   IID_PPV_ARGS(&out)))) return false;
+    }
+    if (GpuAllocationTraceEnabled()) {
+        // This is the GFX10 image's logical extent, including sparse mips and array slices.
+        const UINT64 guest_bytes = layout.total_byte_size <= UINT64_MAX - key.image_base_va ? layout.total_byte_size : 0;
+        if (placed) {
+            TraceGpuResource(device, out.Get(), "texture_cache.placed", AllocationStorage::Placed,
+                             key.image_base_va, guest_bytes, small_heap_.Get(), small_heap_offset_ - allocation_size);
+        } else {
+            TraceGpuResource(device, out.Get(), "texture_cache.committed", AllocationStorage::Committed,
+                             key.image_base_va, guest_bytes);
+        }
+    }
+    if (!allocation_size) allocation_size = device->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
+    if (!allocation_size || allocation_size == UINT64_MAX) {
+        out.Reset();
+        return false;
+    }
+    bytes = allocation_size;
+    if ((std::max)(key.width0, key.height0) > 1024 && rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+        auto limited = rd;
+        while ((std::max<UINT64>)(limited.Width, limited.Height) > 1024 && limited.MipLevels > 1) {
+            limited.Width = (std::max<UINT64>)(1, limited.Width >> 1);
+            limited.Height = (std::max)(1u, limited.Height >> 1);
+            --limited.MipLevels;
+        }
+        if ((std::max<UINT64>)(limited.Width, limited.Height) <= 1024) {
+            const auto tail_bytes = device->GetResourceAllocationInfo(0, 1, &limited).SizeInBytes;
+            if (tail_bytes < allocation_size) removable_top_mip_bytes = allocation_size - tail_bytes;
+        }
+    }
+    return true;
+}
+
+bool UmaTextureCache::StartTransitionLocked(ID3D12Device* device, D3D12Gfx10Detiler* detiler, UmaTextureEntry& entry,
+                                            UINT first_mip) noexcept {
+    if (entry.transition || !entry.native_tex || entry.sparse_full_texture || entry.bound_slots.empty() ||
+        !entry.whole_range_readable || first_mip < entry.base_stored_mip || first_mip >= entry.layout.total_mips ||
+        first_mip == entry.first_stored_mip) return false;
+    // Cache entries mirror images that the CPU or the streamer wrote; images the GPU writes are bound directly.
+    ResourceDataOrigin origin = ResourceDataOrigin::Unknown;
+    if (LookupPlacedTextureByVa(entry.key.image_base_va, nullptr, &origin) && origin == ResourceDataOrigin::GpuAuthoritative)
+        return false;
+    auto next = std::make_unique<UmaTextureEntry>();
+    Microsoft::WRL::ComPtr<ID3D12Resource> storage;
+    bool placed = false;
+    if (!CreateStorageLocked(device, entry.key, entry.layout, first_mip, storage, next->vram_bytes, placed,
+                             next->removable_top_mip_bytes)) return false;
+    next->key = entry.key;
+    next->layout = entry.layout;
+    next->first_stored_mip = first_mip;
+    next->base_stored_mip = entry.base_stored_mip;
+    next->trimmable = entry.trimmable;
+    next->needs_activation = placed;
+    next->samples.resize(entry.samples.size());
+    next->native_tex = storage.Detach();
+    // The replacement is uploaded from guest memory like a new entry; no descriptor names it yet.
+    if (!SyncEntryMipsLocked(device, detiler, *next, nullptr) || next->sparse_full_texture) {
+        RetireStorageLocked(*next);
+        return false;
+    }
+    entry.transition_old_bytes = entry.vram_bytes;
+    entry.transition_new_bytes = next->vram_bytes;
+    pending_old_bytes_ += entry.transition_old_bytes;
+    pending_new_bytes_ += entry.transition_new_bytes;
+    entry.transition = std::move(next);
+    entry.transition_position = transitions_.insert(transitions_.end(), &entry);
+    stat_pending_.fetch_add(1u, std::memory_order_relaxed);
+    UpdateBudgetListsLocked(entry);
+    return true;
+}
+
+void UmaTextureCache::CancelTransitionLocked(UmaTextureEntry& entry) noexcept {
+    if (!entry.transition) return;
+    // Its uploads may still run; the detiler and the retirement keep it alive until they have.
+    RetireStorageLocked(*entry.transition);
+    entry.transition.reset();
+    transitions_.erase(*entry.transition_position);
+    entry.transition_position.reset();
+    pending_old_bytes_ -= entry.transition_old_bytes;
+    pending_new_bytes_ -= entry.transition_new_bytes;
+    stat_pending_.fetch_sub(1u, std::memory_order_relaxed);
+    stat_cancelled_.fetch_add(1u, std::memory_order_relaxed);
+    UpdateBudgetListsLocked(entry);
+}
+
+void UmaTextureCache::CompleteTransitionLocked(ID3D12Device* device, UmaTextureEntry& entry) noexcept {
+    std::unique_ptr<UmaTextureEntry> next = std::move(entry.transition);
+    transitions_.erase(*entry.transition_position);
+    entry.transition_position.reset();
+    pending_old_bytes_ -= entry.transition_old_bytes;
+    pending_new_bytes_ -= entry.transition_new_bytes;
+    stat_pending_.fetch_sub(1u, std::memory_order_relaxed);
+    const bool trim = next->first_stored_mip > entry.first_stored_mip;
+    total_vram_bytes_ += next->vram_bytes;
+    total_vram_bytes_ -= entry.vram_bytes;
+    if ((std::max)(entry.key.width0, entry.key.height0) > 1024) {
+        large_texture_bytes_ += next->vram_bytes;
+        large_texture_bytes_ -= entry.vram_bytes;
+        removable_top_mip_bytes_ += next->removable_top_mip_bytes;
+        removable_top_mip_bytes_ -= entry.removable_top_mip_bytes;
+    }
+    ID3D12Resource* const previous_tex = entry.native_tex;
+    Microsoft::WRL::ComPtr<ID3D12Resource> previous_full = std::move(entry.sparse_full_texture);
+    ID3D12Resource* const previous = previous_full ? previous_full.Get() : previous_tex;
+    entry.native_tex = next->native_tex;
+    next->native_tex = nullptr;
+    entry.sparse_full_texture = std::move(next->sparse_full_texture);
+    entry.first_stored_mip = next->first_stored_mip;
+    entry.needs_activation = next->needs_activation;
+    entry.valid_mip_mask = next->valid_mip_mask;
+    entry.first_valid_mip = next->first_valid_mip;
+    std::copy(std::begin(next->mip_synced_epoch), std::end(next->mip_synced_epoch), std::begin(entry.mip_synced_epoch));
+    entry.samples = std::move(next->samples);
+    entry.resident_pages = next->resident_pages;
+    entry.last_validated_epoch = next->last_validated_epoch;
+    entry.last_range_epoch = next->last_range_epoch;
+    entry.whole_range_readable = next->whole_range_readable;
+    entry.uploads_complete = next->uploads_complete;
+    entry.xmem_tracked = next->xmem_tracked;
+    entry.vram_bytes = next->vram_bytes;
+    entry.removable_top_mip_bytes = next->removable_top_mip_bytes;
+    entry.upload_serial = next->upload_serial;
+    // Its uploads have completed on the GPU, so every submission from now on samples complete mips.
+    for (const BoundSlot& slot : entry.bound_slots) {
+        WriteClampedSrvLocked(device, entry, slot.dimg, slot.native_cpu_handle);
+        if (rebind_observer_) rebind_observer_(rebind_context_, slot.native_cpu_handle, previous, entry.SampledTexture());
+    }
+    // GPU work submitted before the descriptors were rewritten may still sample the previous storage.
+    if (previous_tex) retirement_.Retire(previous_tex);
+    if (previous_full) retirement_.Retire(previous_full.Detach());
+    (trim ? stat_trims_ : stat_promotions_).fetch_add(1u, std::memory_order_relaxed);
+    UpdateBudgetListsLocked(entry);
+}
+
+void UmaTextureCache::FinishTransitionsLocked(ID3D12Device* device, D3D12Gfx10Detiler* detiler, std::uint64_t epoch) noexcept {
+    for (auto it = transitions_.begin(); it != transitions_.end();) {
+        UmaTextureEntry& entry = **it;
+        ++it; // completing or cancelling takes the entry out of the list
+        UmaTextureEntry& next = *entry.transition;
+        const auto state = detiler->JobState(next.upload_serial);
+        if (state == D3D12Gfx10Detiler::JobProgress::pending) continue;
+        if (state == D3D12Gfx10Detiler::JobProgress::lost || entry.sparse_full_texture) {
+            CancelTransitionLocked(entry);
+            continue;
+        }
+        // Guest bytes that changed while the replacement uploaded are uploaded again before it takes over.
+        const std::uint64_t serial = next.upload_serial;
+        if (!SyncEntryMipsLocked(device, detiler, next, nullptr, epoch) || next.sparse_full_texture) {
+            CancelTransitionLocked(entry);
+            continue;
+        }
+        if (next.upload_serial != serial) continue;
+        CompleteTransitionLocked(device, entry);
+    }
+}
+
+void UmaTextureCache::EnforceBudgetLocked(ID3D12Device* device, D3D12Gfx10Detiler* detiler, std::uint64_t epoch) noexcept {
+    FinishTransitionsLocked(device, detiler, epoch);
+    EvictOverBudgetLocked();
+    std::size_t attempts = 0;
+    std::uint64_t started_bytes = 0;
+    while (ProjectedBytesLocked() > budget_bytes_ && attempts < kMaxTransitionAttempts && started_bytes < kMaxTransitionBytes) {
+        UmaTextureEntry* victim = PickTrimVictimLocked();
+        if (!victim) break;
+        ++attempts;
+        if (StartTransitionLocked(device, detiler, *victim, victim->first_stored_mip + 1u)) {
+            started_bytes += victim->transition_new_bytes;
+        } else if (victim->tier_position) {
+            // Its tier tries the others first next time.
+            auto& tier = trim_tiers_[victim->tier];
+            tier.splice(tier.end(), tier, *victim->tier_position);
+        }
+    }
+    // Trimmed textures get their mips back while the cache stays below the low watermark.
+    const std::uint64_t budget = budget_bytes_;
+    const std::uint64_t low = budget - budget / 16u;
+    while (!trimmed_.empty() && attempts < kMaxTransitionAttempts && started_bytes < kMaxTransitionBytes) {
+        UmaTextureEntry* entry = trimmed_.back();
+        const UINT mip = entry->first_stored_mip - 1u;
+        const D3D12_RESOURCE_DESC rd = StorageDesc(entry->key.dimension, entry->key.depth_or_array, entry->key.typeless_format,
+                                                   entry->layout, mip);
+        const auto estimate = device->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
+        if (!estimate || estimate == UINT64_MAX || ProjectedBytesLocked() + estimate > low + entry->vram_bytes) break;
+        ++attempts;
+        if (StartTransitionLocked(device, detiler, *entry, mip)) {
+            started_bytes += entry->transition_new_bytes;
+        } else if (entry->trimmed_position) {
+            trimmed_.splice(trimmed_.begin(), trimmed_, *entry->trimmed_position);
+        }
+    }
+    const auto projected = ProjectedBytesLocked();
+    budget_work_.store(!transitions_.empty() || projected > budget || (!trimmed_.empty() && projected <= low),
+                       std::memory_order_release);
 }
 
 // Array mip tails share one source page. A volume mip can span several depth
@@ -558,7 +859,8 @@ bool UmaTextureCache::ExpandSparseTextureLocked(ID3D12Device* device, UmaTexture
                          entry.key.image_base_va, entry.layout.total_byte_size);
     // Existing recorded descriptors may still reference the smaller resource.
     entry.vram_bytes += bytes;
-    if (entries_.contains(entry.key)) {
+    // Replacement storage (DEC-200) is counted when it takes over its entry.
+    if (const auto stored = entries_.find(entry.key); stored != entries_.end() && &stored->second == &entry) {
         total_vram_bytes_ += bytes;
         if ((std::max)(entry.key.width0, entry.key.height0) > 1024) large_texture_bytes_ += bytes;
     }
@@ -744,7 +1046,9 @@ bool UmaTextureCache::SyncEntryMipsLocked(ID3D12Device* native_dev,
             jd.tiled_src_size = static_cast<std::size_t>(ml.mip_byte_size);
             jd.snapshot = snapshot;
 
-            if (SUCCEEDED(detiler->EnqueueMipDetileJob(native_dev, jd))) {
+            std::uint64_t serial = 0;
+            if (SUCCEEDED(detiler->EnqueueMipDetileJob(native_dev, jd, &serial))) {
+                entry.upload_serial = serial;
                 entry.needs_activation = false;
                 stat_mips_detiled_.fetch_add(1u, std::memory_order_relaxed);
             } else uploaded = false;
@@ -1036,56 +1340,26 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
         return false;
     }
 
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    hp.CreationNodeMask = 1u;
-    hp.VisibleNodeMask = 1u;
-
-    D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = dimg.resource_dimension;
-    rd.Alignment = 0ULL;
-    rd.Width = layout.mips[first_mip].texel_width;
-    rd.Height = layout.mips[first_mip].texel_height;
-    rd.DepthOrArraySize = key.depth_or_array;
-    rd.MipLevels = static_cast<UINT16>(layout.total_mips - first_mip);
-    rd.Format = fi.typeless_format;
-    rd.SampleDesc.Count = 1u;
-    rd.SampleDesc.Quality = 0u;
-    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    rd.Flags = D3D12_RESOURCE_FLAG_NONE;
-
-    UINT64 allocation_size = 0;
-    auto resource = PlaceSmallTextureLocked(native_dev, rd, layout, first_mip, allocation_size);
+    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     UmaTextureEntry new_ent{};
-    new_ent.needs_activation = resource != nullptr;
-    if (!resource && FAILED(native_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource)))) {
+    bool placed = false;
+    if (!CreateStorageLocked(native_dev, key, layout, first_mip, resource, new_ent.vram_bytes, placed,
+                             new_ent.removable_top_mip_bytes)) {
         if (has_placed && placed_nat) {
             return use_placed();
         }
         return false;
     }
-
-    if (GpuAllocationTraceEnabled()) {
-        // This is the GFX10 image's logical extent, including sparse mips and array slices.
-        const UINT64 guest_bytes = layout.total_byte_size <= UINT64_MAX - key.image_base_va ? layout.total_byte_size : 0;
-        if (new_ent.needs_activation) {
-            TraceGpuResource(native_dev, resource.Get(), "texture_cache.placed", AllocationStorage::Placed,
-                             key.image_base_va, guest_bytes, small_heap_.Get(), small_heap_offset_ - allocation_size);
-        } else {
-            TraceGpuResource(native_dev, resource.Get(), "texture_cache.committed", AllocationStorage::Committed,
-                             key.image_base_va, guest_bytes);
-        }
-    }
+    new_ent.needs_activation = placed;
     new_ent.key = key;
     new_ent.layout = layout;
     new_ent.first_stored_mip = first_mip;
+    new_ent.base_stored_mip = first_mip;
+    // DEC-200: the textures whose top mips MaxTextureDimension may already drop, sampled material images.
+    new_ent.trimmable = is_2d && fi.is_block_compressed && !dimg.compression_en && guest_flags == D3D12_RESOURCE_FLAG_NONE;
     const auto regions = MipSourceRegion(layout, layout.total_mips - 1u) + 1u;
     new_ent.samples.resize(std::size_t(regions) * layout.array_slices);
     new_ent.native_tex = resource.Get();
-    if (!allocation_size) allocation_size = native_dev->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
-    if (allocation_size == UINT64_MAX) return false;
-    new_ent.vram_bytes = allocation_size;
 
     if (!SyncEntryMipsLocked(native_dev, detiler, new_ent, nullptr)) {
         if (has_placed && placed_nat) {
@@ -1097,19 +1371,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     total_vram_bytes_ += new_ent.vram_bytes;
     if ((std::max)(key.width0, key.height0) > 1024) {
         large_texture_bytes_ += new_ent.vram_bytes;
-        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-            auto limited = rd;
-            while ((std::max<UINT64>)(limited.Width, limited.Height) > 1024 && limited.MipLevels > 1) {
-                limited.Width = (std::max<UINT64>)(1, limited.Width >> 1);
-                limited.Height = (std::max)(1u, limited.Height >> 1);
-                --limited.MipLevels;
-            }
-            if ((std::max<UINT64>)(limited.Width, limited.Height) <= 1024) {
-                const auto tail_bytes = native_dev->GetResourceAllocationInfo(0, 1, &limited).SizeInBytes;
-                if (tail_bytes < allocation_size) new_ent.removable_top_mip_bytes = allocation_size - tail_bytes;
-                removable_top_mip_bytes_ += new_ent.removable_top_mip_bytes;
-            }
-        }
+        removable_top_mip_bytes_ += new_ent.removable_top_mip_bytes;
     }
     stat_cached_.fetch_add(1u, std::memory_order_relaxed);
     auto& stored = entries_.emplace(key, std::move(new_ent)).first->second;
@@ -1118,6 +1380,7 @@ bool UmaTextureCache::ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
     if (resident) *resident = stored.SampledTexture();
     WriteClampedSrvLocked(native_dev, stored, dimg, native_cpu_handle);
     EvictOverBudgetLocked();
+    if (ProjectedBytesLocked() > budget_bytes_) budget_work_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -1155,15 +1418,16 @@ void TextureDescriptorUses::MergeRanges() {
 
 void UmaTextureCache::RefreshDirtyBoundDescriptors(ID3D12Device* native_dev, D3D12Gfx10Detiler* detiler,
                                                    TextureDescriptorUses& uses) noexcept {
-    if (!native_dev || !detiler || (!uses.unrestricted && uses.ranges.empty()) ||
-        !has_bound_images_.load(std::memory_order_acquire)) return;
-    uses.MergeRanges();
+    if (!native_dev || !detiler) return;
+    const bool reached = (uses.unrestricted || !uses.ranges.empty()) && has_bound_images_.load(std::memory_order_acquire);
+    if (!reached && !budget_work_.load(std::memory_order_acquire)) return;
+    if (reached) uses.MergeRanges();
     static const bool timed = GetEnvironmentVariableW(L"XSX_D3D12_CPU_TIMINGS", nullptr, 0) != 0;
     const auto start = timed ? xsx::QueryQpcNow() : 0;
     std::lock_guard<std::mutex> lock(mutex_);
     if (entries_.empty()) return;
     const auto locked = timed ? xsx::QueryQpcNow() : 0;
-    const auto check = ++submission_check_;
+    const auto check = reached ? ++submission_check_ : submission_check_;
     const auto epoch = CurrentUmaEpoch();
     std::size_t checked = 0, tracked = 0;
     const auto refresh = [&](UmaTextureEntry& entry) {
@@ -1181,7 +1445,8 @@ void UmaTextureCache::RefreshDirtyBoundDescriptors(ID3D12Device* native_dev, D3D
         }
         tracked += entry.xmem_tracked;
     };
-    if (uses.unrestricted) {
+    if (!reached) {
+    } else if (uses.unrestricted) {
         for (auto& item : entries_) refresh(item.second);
     } else {
         for (const auto range : uses.ranges) {
@@ -1190,6 +1455,7 @@ void UmaTextureCache::RefreshDirtyBoundDescriptors(ID3D12Device* native_dev, D3D
             }
         }
     }
+    EnforceBudgetLocked(native_dev, detiler, epoch);
     if (timed) {
         const auto duration = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start);
         static std::atomic<UINT64> last_report{0};
@@ -1218,6 +1484,12 @@ UmaTextureCacheStats UmaTextureCache::GetStats() const noexcept {
     st.gpu_authoritative_binds = stat_gpu_auth_binds_.load(std::memory_order_relaxed);
     st.sfs_clamped_views = stat_sfs_clamped_.load(std::memory_order_relaxed);
     st.vram_bytes_allocated = total_vram_bytes_.load(std::memory_order_relaxed);
+    st.budget_bytes = budget_bytes_.load(std::memory_order_relaxed);
+    st.evictions = stat_evictions_.load(std::memory_order_relaxed);
+    st.trims = stat_trims_.load(std::memory_order_relaxed);
+    st.promotions = stat_promotions_.load(std::memory_order_relaxed);
+    st.cancelled_transitions = stat_cancelled_.load(std::memory_order_relaxed);
+    st.pending_transitions = stat_pending_.load(std::memory_order_relaxed);
     return st;
 }
 

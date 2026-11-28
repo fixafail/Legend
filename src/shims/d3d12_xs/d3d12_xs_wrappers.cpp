@@ -25,6 +25,8 @@ extern "C" BOOL WINAPI XMemQueryMappedRun(std::uintptr_t address, xsx::mem::XMem
 #include "shims/d3d12_xs/d3d12_quad_sample_mask.h"
 #include "shims/d3d12_xs/d3d12_input_upload.h"
 #include "shims/d3d12_xs/d3d12_unified_upload.h"
+#include "shims/d3d12_xs/d3d12_indirect_rewrite.h"
+#include "shims/d3d12_xs/d3d12_gpu_retirement.h"
 #include "shims/d3d12_xs/d3d12_allocation_trace.h"
 #include "shims/d3d12_xs/d3d12_page_pool.h"
 #include "shims/d3d12_xs/d3d12_gpu_va_index.h"
@@ -772,6 +774,10 @@ ID3D12DescriptorHeap* EnsureFallbackSamplerHeap(XboxDevice* d) noexcept;
 std::shared_mutex g_va_mutex;
 GpuVaIndex g_va_mappings;
 
+void SyncIndirectAddressesOnRegister(const void* tag, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, D3D12_GPU_VIRTUAL_ADDRESS nat_va,
+                                     std::uint64_t bytes, ID3D12Resource* nat_res) noexcept;
+void SyncIndirectAddressesOnUnregister(const void* tag) noexcept;
+
 void RegisterResourceVa(const void* tag,
                         D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
                         ID3D12Resource* nat_res) noexcept {
@@ -788,6 +794,7 @@ void RegisterResourceVa(const void* tag,
     if (is_buf && xbox_va != 0ULL) {
         SyncDeviceVaDirOnRegister(tag, xbox_va, nat_res);
     }
+    if (is_buf && nat_va) SyncIndirectAddressesOnRegister(tag, xbox_va, nat_va, sz, nat_res);
 }
 
 void UnregisterResourceVa(const void* tag) noexcept {
@@ -796,6 +803,7 @@ void UnregisterResourceVa(const void* tag) noexcept {
         g_va_mappings.Remove(tag);
     }
     SyncDeviceVaDirOnUnregister(tag);
+    SyncIndirectAddressesOnUnregister(tag);
 }
 
 Microsoft::WRL::ComPtr<ID3D12Resource> FindSharedPfnResourceGlobal(std::uint64_t va,
@@ -1711,53 +1719,15 @@ std::uint64_t AcquireShadowViewSlot(ID3D12Device* nat_dev, std::uint64_t cpu_han
     return AcquireShadowViewSlotLocked(nat_dev, cpu_handle, is_dsv);
 }
 
-struct RetiredResEntry {
-    ID3D12Resource* res = nullptr;
-    std::uint64_t epoch = 0;
-};
-std::mutex g_retire_mutex;
-std::uint64_t g_retire_epoch = 1;
-std::vector<RetiredResEntry> g_retired_resources;
-
+// DEC-200: a native resource that GPU work submitted so far may still use is released once every game
+// queue has finished that work (GpuRetirement), not after a number of presents.
 void RetireNativeResource(ID3D12Resource* nat) noexcept {
-    if (!nat) return;
-    std::vector<ID3D12Resource*> overflow;
-    {
-        std::lock_guard<std::mutex> lock(g_retire_mutex);
-        g_retired_resources.push_back({nat, g_retire_epoch});
-        if (g_retired_resources.size() > 512u) {
-            const std::size_t trim = g_retired_resources.size() - 384u;
-            overflow.reserve(trim);
-            for (std::size_t i = 0; i < trim; ++i) {
-                overflow.push_back(g_retired_resources[i].res);
-            }
-            g_retired_resources.erase(g_retired_resources.begin(),
-                                      g_retired_resources.begin() + static_cast<std::ptrdiff_t>(trim));
-        }
-    }
-    for (ID3D12Resource* r : overflow) {
-        if (r) r->Release();
-    }
+    if (nat) GlobalGpuRetirement().Retire(nat);
 }
 
 void AdvanceRetireEpochAndCollect(bool flush_all) noexcept {
-    std::vector<ID3D12Resource*> ready;
-    {
-        std::lock_guard<std::mutex> lock(g_retire_mutex);
-        const std::uint64_t now_ep = ++g_retire_epoch;
-        auto it = g_retired_resources.begin();
-        while (it != g_retired_resources.end()) {
-            if (flush_all || now_ep >= it->epoch + 4ULL) {
-                ready.push_back(it->res);
-                it = g_retired_resources.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-    for (ID3D12Resource* r : ready) {
-        if (r) r->Release();
-    }
+    if (flush_all) GlobalGpuRetirement().Drain();
+    else GlobalGpuRetirement().Poll();
 }
 
 struct XboxRtvDsvHeapRange {
@@ -2220,6 +2190,10 @@ struct XboxDevice {
         typed_color_casts = device && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))) &&
                             options.CastingFullyTypedFormatSupported;
         uma_tex_cache = std::make_shared<UmaTextureCache>(typed_color_casts);
+        uma_tex_cache->SetRebindObserver([](void* context, std::uint64_t handle, ID3D12Resource* previous,
+                                            ID3D12Resource* replacement) {
+            static_cast<XboxDevice*>(context)->guest_views->ReplaceResident(static_cast<SIZE_T>(handle), previous, replacement);
+        }, this);
         if (device) {
             va_dir_incr = (std::max)(
                 1u, device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
@@ -2258,6 +2232,7 @@ struct XboxDevice {
                 }
                 va_dir_fallback_cbv_heap = nullptr;
             }
+            (void)indirect_rewriter.Initialize(device);
         }
         {
             std::lock_guard<std::mutex> dlock(g_devices_mutex);
@@ -2283,6 +2258,8 @@ struct XboxDevice {
     std::shared_ptr<InputUploadPool> input_pool = std::make_shared<InputUploadPool>();
     // DEC-199b: CPU writes to mapped DEFAULT resources reach them without a CPU wait.
     UnifiedUploadQueue unified_uploads;
+    // DEC-200: indirect argument records with GPU addresses or another layout are rewritten on the GPU.
+    IndirectRewriter indirect_rewriter;
     // DEC-199a: wakes the queues that hold operations behind a gate; outlives the watcher.
     QueueGates queue_gates;
     // Slots 73/74: waits on guest memory across this device's queues.
@@ -2401,15 +2378,8 @@ struct XboxDevice {
     std::mutex lazy_seed_queue_mutex;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> lazy_seed_compute_queue;
     std::atomic<std::uint64_t> lazy_seed_snapshot{1ULL};
-    struct PendingUnboundFence {
-        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-        std::uint64_t target = 0ULL;
-    };
-    std::mutex unbound_tel_mutex;
-    std::uint64_t pending_unbound_gen = 0ULL;
-    std::vector<PendingUnboundFence> pending_unbound_fences;
-    ULONGLONG last_unbound_tel_ms = 0ULL;
-    void PollUnboundTextureTelemetry() noexcept;
+    std::atomic<ULONGLONG> last_residency_log_ms{0};
+    void LogTextureResidency() noexcept;
 
     D3D12_RAYTRACING_TIER dxr_tier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
     D3D12_VARIABLE_SHADING_RATE_TIER vrs_tier = D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
@@ -2441,7 +2411,6 @@ struct XboxDevice {
         value_waits.Drain();
         async_pso_pool.Shutdown();
         pso_library.Shutdown();
-        pending_unbound_fences.clear();
         for (const auto& [base_va, entry] : auto_va_by_base) {
             (void)base_va;
             if (entry) UnregisterResourceVa(entry.get());
@@ -2502,6 +2471,7 @@ struct XboxDevice {
             }
             va_dir_buffer.Reset();
         }
+        indirect_rewriter.Shutdown();
         zero_meta_buffer.Reset();
         if (native) {
             UnwatchDeviceRemoval(native);
@@ -3399,6 +3369,28 @@ void SyncDeviceVaDirOnUnregister(const void* tag) noexcept {
     }
 }
 
+// DEC-200: buffers whose GPU addresses indirect argument records may hold.
+void SyncIndirectAddressesOnRegister(const void* tag, D3D12_GPU_VIRTUAL_ADDRESS xbox_va, D3D12_GPU_VIRTUAL_ADDRESS nat_va,
+                                     std::uint64_t bytes, ID3D12Resource* nat_res) noexcept {
+    if (!tag || !nat_res || !nat_va) return;
+    Microsoft::WRL::ComPtr<ID3D12Device> res_dev;
+    if (FAILED(nat_res->GetDevice(IID_PPV_ARGS(&res_dev))) || !res_dev) return;
+    std::lock_guard<std::mutex> dlock(g_devices_mutex);
+    for (XboxDevice* dev : g_devices) {
+        if (dev && dev->native == res_dev.Get()) {
+            dev->indirect_rewriter.Register(tag, xbox_va, nat_va, bytes);
+            return;
+        }
+    }
+}
+
+void SyncIndirectAddressesOnUnregister(const void* tag) noexcept {
+    if (!tag) return;
+    std::lock_guard<std::mutex> dlock(g_devices_mutex);
+    for (XboxDevice* dev : g_devices)
+        if (dev) dev->indirect_rewriter.Unregister(tag);
+}
+
 void UnregisterShaderVisHeapForVaDir(XboxDevice* d, const XboxDescriptorHeap* xh) noexcept {
     if (!d || !xh) return;
     std::lock_guard<std::mutex> lock(d->va_dir_mutex);
@@ -4135,6 +4127,11 @@ struct XboxCommandList {
     // resource has no entry in local_states. Index: mip + slice * mips + plane * mips * slices.
     std::unordered_map<ID3D12Resource*, std::vector<D3D12_RESOURCE_STATES>> subresource_states;
     std::vector<ID3D12Resource*> kept_resources;
+    std::unordered_set<ID3D12Resource*> kept_set; // the members of kept_resources
+    // DEC-200: slabs with this recording's rewritten indirect records; it reads the address table.
+    std::vector<std::shared_ptr<IndirectRewriter::Slab>> rewrite_slabs;
+    UINT64 rewrite_cursor = 0;
+    bool reads_address_table = false;
     struct StagedRingConstant {
         XboxDescriptorHeap* heap{};
         Microsoft::WRL::ComPtr<IUnknown> heap_lifetime;
@@ -5021,11 +5018,12 @@ struct XboxCommandList {
             if (r) RetireNativeResource(r);
         }
         kept_resources.clear();
+        kept_set.clear();
     }
 
     void KeepResourceAliveLocked(ID3D12Resource* r) {
         if (!r) return;
-        if (std::find(kept_resources.begin(), kept_resources.end(), r) == kept_resources.end()) {
+        if (kept_set.insert(r).second) {
             r->AddRef();
             kept_resources.push_back(r);
         }
@@ -5119,6 +5117,9 @@ struct XboxCommandList {
             s->vrs_center_offsets = 0;
             s->vrs_rate_coarse = s->vrs_image_bound = s->bundle_has_draws = false;
             s->bundle_uploads.clear();
+            s->rewrite_slabs.clear();
+            s->rewrite_cursor = 0;
+            s->reads_address_table = false;
             s->lazy_texture_seeds.clear();
             s->texture_uses.Clear();
             s->linear_reads.clear();
@@ -5718,6 +5719,9 @@ struct XboxCommandList {
             s->vrs_center_offsets = 0;
             s->vrs_rate_coarse = s->vrs_image_bound = s->bundle_has_draws = false;
             s->bundle_uploads.clear();
+            s->rewrite_slabs.clear();
+            s->rewrite_cursor = 0;
+            s->reads_address_table = false;
             s->lazy_texture_seeds.clear();
             s->texture_uses.Clear();
             s->linear_reads.clear();
@@ -8140,7 +8144,11 @@ struct XboxCommandList {
                 Microsoft::WRL::ComPtr<ID3D12Resource> resident;
                 MaterializePlacedImage(s->owner, token, dest.ptr, &heap, static_cast<UINT>(native_slot + i), resident);
                 if (LinearTextureInputsEnabled()) s->owner->uma_tex_cache->BindLinearDescriptor(dest.ptr, resident.Get());
-                if (resident && needs_state) record_table_resource(resident.Get(), false);
+                if (resident && needs_state) {
+                    // The draw transitions it later; the texture cache may replace and retire it meanwhile.
+                    s->KeepResourceAlive(resident.Get());
+                    record_table_resource(resident.Get(), false);
+                }
                 continue;
             }
             if (token.Valid()) s->owner->uma_tex_cache->ForgetDescriptor(dest.ptr);
@@ -8994,6 +9002,76 @@ struct XboxCommandList {
         }
         return fit;
     }
+    // DEC-200: records of a signature whose native records differ (field layout, thread counts, GPU
+    // addresses) are rewritten on the GPU into a slab of this list right before ExecuteIndirect reads them,
+    // so records that earlier GPU work wrote are rewritten after that work. nat_arg and aoff then name the
+    // rewritten records; the game's pipeline and compute bindings are restored.
+    static void RewriteIndirectArguments(XboxCommandList* s, const IndirectRewritePlan& plan, bool is_comp,
+                                         ID3D12Resource*& nat_arg, UINT64& aoff, UINT maxc, ID3D12Resource* nat_count,
+                                         UINT64 coff, const void* caller) {
+        auto& rewriter = s->owner->indirect_rewriter;
+        const auto stop = [&](const char* why) {
+            char method[200];
+            std::snprintf(method, sizeof(method), "ExecuteIndirect with argument records rewritten on the GPU: %s", why);
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 61, method, caller);
+        };
+        if (s->native->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE) stop("in a bundle, which records no barriers");
+        if (!rewriter.Ready() || !rewriter.EnsurePipeline()) stop("the rewrite pipeline is unavailable");
+        if (nat_arg->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) stop("the argument buffer denies shader reads");
+        if (nat_count && (nat_count->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+            stop("the count buffer denies shader reads");
+        const UINT64 bytes = UINT64{maxc} * plan.native_stride_dwords * 4u;
+        if (s->rewrite_slabs.empty() || s->rewrite_cursor + bytes > s->rewrite_slabs.back()->bytes) {
+            auto slab = rewriter.AcquireSlab(bytes);
+            if (!slab) stop("no memory for the rewritten records");
+            s->rewrite_slabs.push_back(std::move(slab));
+            s->rewrite_cursor = 0;
+        }
+        ID3D12Resource* records = s->rewrite_slabs.back()->buffer.Get();
+        const UINT64 offset = s->rewrite_cursor;
+        s->rewrite_cursor = (offset + bytes + 255u) & ~UINT64{255};
+        TransitionBufferReadBit(s, nat_arg, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (nat_count) TransitionBufferReadBit(s, nat_count, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        TransitionNativeDefaultResource(s, records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        std::uint32_t constants[IndirectRewriter::kConstantDwords]{};
+        const auto zero = rewriter.ZeroAddress(), sink = rewriter.SinkAddress();
+        constants[0] = maxc;
+        constants[1] = plan.guest_stride_dwords;
+        constants[2] = plan.native_stride_dwords;
+        constants[3] = plan.op_count;
+        constants[4] = nat_count ? 1u : 0u;
+        constants[5] = static_cast<std::uint32_t>(zero);
+        constants[6] = static_cast<std::uint32_t>(zero >> 32);
+        constants[7] = static_cast<std::uint32_t>(sink);
+        constants[8] = static_cast<std::uint32_t>(sink >> 32);
+        for (UINT axis = 0; axis < 3; ++axis)
+            constants[9 + axis] = (is_comp && s->bound_xpso) ? (std::max)(1u, s->bound_xpso->cs_threads[axis]) : 1u;
+        std::memcpy(constants + IndirectRewriter::kHeaderDwords, plan.ops, plan.op_count * sizeof(std::uint32_t));
+        s->native->SetComputeRootSignature(rewriter.RootSignature());
+        s->native->SetPipelineState(rewriter.Pipeline());
+        s->native->SetComputeRoot32BitConstants(0, IndirectRewriter::kHeaderDwords + plan.op_count, constants, 0);
+        s->native->SetComputeRootShaderResourceView(1, nat_arg->GetGPUVirtualAddress() + aoff);
+        s->native->SetComputeRootShaderResourceView(2, nat_count ? nat_count->GetGPUVirtualAddress() + coff : rewriter.TableAddress());
+        s->native->SetComputeRootShaderResourceView(3, rewriter.TableAddress());
+        s->native->SetComputeRootUnorderedAccessView(4, records->GetGPUVirtualAddress() + offset);
+        s->native->SetComputeRootUnorderedAccessView(5, rewriter.FeedbackAddress());
+        s->native->Dispatch((maxc + 63u) / 64u, 1u, 1u);
+        TransitionNativeDefaultResource(s, records, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        if (nat_count) TransitionBufferReadBit(s, nat_count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        if (s->bound_compute_xrs && s->has_compute_rs && !s->compute_rs_is_fallback) RestoreGameComputeStateAfterHelper(s, 0);
+        else if (s->bound_native_pso) s->native->SetPipelineState(s->bound_native_pso);
+        if (!is_comp) {
+            // The draw selects its pipeline variant again (rectlist, quad sample mask).
+            if (s->bound_native_pso) s->native->SetPipelineState(s->bound_native_pso);
+            s->rectlist_pso_active = false;
+            s->quad_mask_variant_bound = false;
+            PrepareGraphicsDrawPso(s);
+        }
+        s->reads_address_table = true;
+        nat_arg = records;
+        aoff = offset;
+    }
+
     static void WINAPI ExecuteIndirect(XboxCommandList* s, ID3D12CommandSignature* cs, UINT maxc, void* arg, UINT64 aoff, void* cnt, UINT64 coff) {
         if (TraceOp(s, "ExecuteIndirect")) return;
         const bool open_ok = EnsureOpen(s);
@@ -9348,6 +9426,13 @@ struct XboxCommandList {
                 alias->Begin(s->native, *s->native_root_capture);
                 if (const auto& copy = alias->inputs[0].copy) { nat_arg = copy.Get(); aoff = 0; }
                 if (const auto& copy = alias->inputs[1].copy) { nat_count = copy.Get(); coff = 0; }
+            }
+            {
+                IndirectRewritePlan rewrite{};
+                UINT rewrite_bytes = sizeof(rewrite);
+                if (known && SUCCEEDED(cs->GetPrivateData(kIndirectRewriteKey, &rewrite_bytes, &rewrite)) &&
+                    rewrite_bytes == sizeof(rewrite))
+                    RewriteIndirectArguments(s, rewrite, is_comp, nat_arg, aoff, maxc, nat_count, coff, _ReturnAddress());
             }
             bool folded_indirect = false;
             if (is_comp) {
@@ -10647,8 +10732,13 @@ bool XboxCommandList::DetachRecordingLocked() noexcept {
     detached->staged_ring_constants = std::move(staged_ring_constants);
     detached->live_command_memory = std::move(live_command_memory);
     detached->bundle_uploads = std::move(bundle_uploads);
+    detached->rewrite_slabs = std::move(rewrite_slabs);
+    detached->rewrite_cursor = rewrite_cursor;
+    detached->reads_address_table = reads_address_table;
     detached->kept_resources = std::move(kept_resources);
+    detached->kept_set = std::move(kept_set);
     kept_resources.clear();
+    kept_set.clear();
 #ifdef XSX_ENABLE_TRACE_OP
     detached->has_alias_gpu_proof = has_alias_gpu_proof;
     detached->buffer_writes = std::move(buffer_writes);
@@ -11117,7 +11207,11 @@ struct XboxCommandQueue {
         present_slots = {};
         if (copy_fence) { copy_fence->Release(); copy_fence = nullptr; }
         if (swap_chain) { swap_chain->Release(); swap_chain = nullptr; }
-        if (native) { native->Release(); native = nullptr; }
+        if (native) {
+            GlobalGpuRetirement().RemoveQueue(native);
+            native->Release();
+            native = nullptr;
+        }
         if (owner) {
             XboxDevice::Release(owner);
             owner = nullptr;
@@ -11503,6 +11597,19 @@ struct XboxCommandQueue {
         return end;
     }
 
+    // DEC-200: an address that an indirect argument record held and no registered buffer backs; the GPU read
+    // the zero buffer (or wrote a sink) instead. Stops the title with the address.
+    void ReportIndirectAddressMiss() {
+        const auto miss = owner->indirect_rewriter.ReportedMiss();
+        if (!miss) return;
+        static constexpr const char* kKinds[] = {"field", "buffer view", "root CBV or SRV", "root UAV", "shader table"};
+        char method[256];
+        std::snprintf(method, sizeof(method),
+                      "ExecuteIndirect read a %s address 0x%llX from its argument records that no registered buffer holds (%u times)",
+                      miss->kind < 5 ? kKinds[miss->kind] : "field", static_cast<unsigned long long>(miss->address), miss->count);
+        xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 61, method, nullptr);
+    }
+
     // Under present_mutex: lists [sub.next, end) to the native queue, with their bottom-of-pipe writes and
     // copy write-backs after them; a write-back leaves sub.gate.publication for the work after the lists.
     // False when the submission is dropped (controlled checkpoints, failed uploads).
@@ -11547,6 +11654,8 @@ struct XboxCommandQueue {
         std::string checkpoint_program;
 #endif
         std::vector<std::pair<void*, ID3D12CommandAllocator*>> sub_allocs;
+        bool reads_address_table = false;
+        ReportIndirectAddressMiss();
         nat.reserve(end - sub.next);
         sub_allocs.reserve(end - sub.next);
         for (auto i = sub.next; i < end; ++i) {
@@ -11617,6 +11726,7 @@ struct XboxCommandQueue {
                                            xcl->live_command_memory.end());
             uploads.insert(uploads.end(), xcl->bundle_uploads.begin(), xcl->bundle_uploads.end());
             if (xcl->bound_xbox_alloc && xcl->bound_nat_alloc) sub_allocs.emplace_back(xcl->bound_xbox_alloc, xcl->bound_nat_alloc);
+            reads_address_table |= xcl->reads_address_table;
         }
         if (opaque_address_commands) {
             for (auto& entry : placed_heap_uses.heaps) {
@@ -12128,7 +12238,7 @@ struct XboxCommandQueue {
         constexpr bool sync_gpu_proof = false;
 #endif
         const bool signal_for_compute_timing = !compute_timing_batches.empty();
-        if (s->submit_fence && (sync_gpu_proof || trace || signal_for_probe || signal_for_compute_timing || !pending_lazy_writes.empty() || !linear_reads.empty() || !sub_allocs.empty() || !uploads.empty() || !in_flight_heaps.empty())) {
+        if (s->submit_fence && (sync_gpu_proof || trace || signal_for_probe || signal_for_compute_timing || reads_address_table || !pending_lazy_writes.empty() || !linear_reads.empty() || !sub_allocs.empty() || !uploads.empty() || !in_flight_heaps.empty())) {
             const std::uint64_t fv = ++s->submit_fence_val;
             const auto hr = s->native->Signal(s->submit_fence, fv);
             if (trace) s->TraceFence("submit", s->submit_fence, fv, hr, trace_lists);
@@ -12158,6 +12268,11 @@ struct XboxCommandQueue {
                     s->submitted_inputs.push_back({fv, std::move(uploads), std::move(in_flight_heaps)});
                 for (const auto& pr : sub_allocs) {
                     TagSubmittedAllocInFlight(pr.first, pr.second, s->submit_fence, fv);
+                }
+                // DEC-200: the rewritten records and the address table blocks they read stay until fv.
+                if (reads_address_table) {
+                    for (auto* xcl : submitted_xcls)
+                        if (xcl->reads_address_table) s->owner->indirect_rewriter.AddReaders(s->submit_fence, fv, xcl->rewrite_slabs);
                 }
                 if (!pending_lazy_writes.empty() && s->owner && s->owner->native) {
                     const HRESULT whr = WaitFenceValueStrict(s->owner->native, s->submit_fence, fv, 10000u);
@@ -12229,7 +12344,9 @@ struct XboxCommandQueue {
             }
         }
 #endif
-        if (s->owner) s->owner->PollUnboundTextureTelemetry();
+        // DEC-200: GPU progress releases what this queue and the others no longer use.
+        GlobalGpuRetirement().Poll();
+        if (s->owner) s->owner->LogTextureResidency();
         if ((BisectFlags() & kBisectSyncSubmit) != 0u && s->submit_fence) {
             const std::uint64_t sv = ++s->submit_fence_val;
             if (SUCCEEDED(s->native->Signal(s->submit_fence, sv)) && s->submit_fence->GetCompletedValue() < sv) {
@@ -12933,8 +13050,7 @@ struct XboxCommandQueue {
         if (hr == S_OK) RecordDesktopPresent(cur_frame);
         if (SUCCEEDED(hr)) {
             AdvanceRetireEpochAndCollect(false);
-            s->owner->uma_tex_cache->AdvanceFrame(cur_frame);
-            s->owner->PollUnboundTextureTelemetry();
+            s->owner->LogTextureResidency();
         }
         return hr;
     }
@@ -13836,37 +13952,12 @@ HRESULT WriteBoxToDefaultTexture(XboxResource* s, UINT dst_sub, const D3D12_BOX*
     return S_OK;
 }
 
-void XboxDevice::PollUnboundTextureTelemetry() noexcept {
+void XboxDevice::LogTextureResidency() noexcept {
     if (!uma_tex_cache) return;
     const ULONGLONG now = GetTickCount64();
-    std::unique_lock<std::mutex> lock(unbound_tel_mutex, std::try_to_lock);
-    if (!lock.owns_lock()) return;
-    if (now - last_unbound_tel_ms < 2500ULL) return;
-    last_unbound_tel_ms = now;
-
-    bool all_done = true;
-    for (const auto& pf : pending_unbound_fences) {
-        if (pf.fence && pf.fence->GetCompletedValue() < pf.target) {
-            all_done = false;
-            break;
-        }
-    }
-    std::uint64_t completed_gen = 0ULL;
-    if (all_done) {
-        completed_gen = pending_unbound_gen;
-        pending_unbound_fences.clear();
-        {
-            std::lock_guard<std::mutex> ql(all_queues_mutex);
-            pending_unbound_fences.reserve(all_queues.size());
-            for (XboxCommandQueue* q : all_queues) {
-                if (q && q->submit_fence && q->submit_fence_val > 0ULL) {
-                    pending_unbound_fences.push_back({q->submit_fence, q->submit_fence_val});
-                }
-            }
-        }
-        pending_unbound_gen = uma_tex_cache->NextUnboundGen();
-    }
-    uma_tex_cache->ReportGpuCompletedUnboundGen(completed_gen, true);
+    ULONGLONG last = last_residency_log_ms.load(std::memory_order_relaxed);
+    if (now - last < 2500ULL || !last_residency_log_ms.compare_exchange_strong(last, now)) return;
+    uma_tex_cache->LogResidency();
 }
 
 HRESULT WINAPI XboxResource::GetDevice(XboxResource* s, REFIID riid, void** ppv) {
@@ -13984,6 +14075,11 @@ HRESULT WrapQueue(XboxDevice* dev, ID3D12CommandQueue* nat, REFIID riid, void** 
     wchar_t qname[32]{};
     swprintf_s(qname, L"GameQueue_T%u", static_cast<unsigned>(nat->GetDesc().Type));
     nat->SetName(qname);
+    // DEC-200: retirement snapshots cover the work of every game queue.
+    if (!GlobalGpuRetirement().AddQueue(nat)) {
+        nat->Release();
+        return E_OUTOFMEMORY;
+    }
     auto* xq = new XboxCommandQueue();
     XboxDevice::AddRef(dev);
     xq->owner = dev;
@@ -17045,107 +17141,61 @@ HRESULT WINAPI Dev_CreateQueryHeap(XboxDevice* d, const D3D12_QUERY_HEAP_DESC* d
     return d->native->CreateQueryHeap(desc, riid, ppv);
 }
 HRESULT WINAPI Dev_SetStablePowerState(XboxDevice* d, BOOL enable) { return d->native->SetStablePowerState(enable); }
+// DEC-200: the guest record layout (GDKX d3d12_xs.h) becomes a native one. Records that differ (fields
+// that move, thread counts, GPU addresses) are rewritten on the GPU when they run; arguments without a
+// desktop equivalent stop the title with the signature.
 HRESULT WINAPI Dev_CreateCommandSignature(XboxDevice* d, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                           ID3D12RootSignature* rs, REFIID riid, void** ppv) {
     if (!d || !desc || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
-
-    // Xbox-Argumenttypen (z. B. 105 @ stride=12) VOR dem Aufruf an D3D12Core.dll uebersetzen und
-    // XboxRootSignature entpacken, damit D3D12Core niemals eine interne C++ _com_error-Exception wirft.
-    ID3D12RootSignature* nat_rs = UnwrapRootSignature(rs);
-    std::vector<D3D12_INDIRECT_ARGUMENT_DESC> clean_args;
-    bool needs_root_sig = false;
-    bool has_terminal_action = false;
-    UINT min_stride = 4u;
-
-    if (desc->pArgumentDescs && desc->NumArgumentDescs > 0u && desc->NumArgumentDescs <= 64u) {
-        clean_args.reserve(desc->NumArgumentDescs);
-        for (UINT i = 0u; i < desc->NumArgumentDescs; ++i) {
-            D3D12_INDIRECT_ARGUMENT_DESC arg = desc->pArgumentDescs[i];
-            const UINT raw_t = static_cast<UINT>(arg.Type);
-            if (raw_t > static_cast<UINT>(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)) {
-                if (has_terminal_action) continue;
-                arg = {};
-                arg.Type = (desc->ByteStride == 16u)   ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
-                           : (desc->ByteStride == 20u) ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
-                                                       : D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
-            }
-            if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT ||
-                arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW ||
-                arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW ||
-                arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW) {
-                needs_root_sig = true;
-            }
-            if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW) {
-                has_terminal_action = true;
-                min_stride = (std::max<UINT>)(min_stride, sizeof(D3D12_DRAW_ARGUMENTS));
-            } else if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) {
-                has_terminal_action = true;
-                min_stride = (std::max<UINT>)(min_stride, sizeof(D3D12_DRAW_INDEXED_ARGUMENTS));
-            } else if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ||
-                       arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) {
-                has_terminal_action = true;
-                min_stride = (std::max<UINT>)(min_stride, sizeof(D3D12_DISPATCH_ARGUMENTS));
-            }
-            clean_args.push_back(arg);
+    const IndirectSignaturePlan plan = PlanIndirectSignature(*desc);
+    const std::string described = DescribeIndirectSignature(*desc);
+    if (plan.unsupported) {
+        char method[640];
+        std::snprintf(method, sizeof(method), "CreateCommandSignature %s: %s (argument type %u)", described.c_str(),
+                      plan.unsupported, plan.unsupported_type);
+        xsx::AbortUnimplementedApi("ID3D12Device", 41, method, _ReturnAddress());
+    }
+    D3D12_COMMAND_SIGNATURE_DESC native{};
+    native.ByteStride = plan.native_stride;
+    native.NumArgumentDescs = static_cast<UINT>(plan.native.size());
+    native.pArgumentDescs = plan.native.data();
+    native.NodeMask = desc->NodeMask;
+    const HRESULT hr = d->native->CreateCommandSignature(&native, plan.root_signature ? UnwrapRootSignature(rs) : nullptr, riid, ppv);
+    {
+        // Each distinct signature once: what the title asks for and what runs natively.
+        static std::mutex seen_mutex;
+        static std::unordered_set<std::string> seen;
+        bool first = false;
+        {
+            std::lock_guard lock(seen_mutex);
+            if (seen.size() < 512) first = seen.insert(described).second;
+        }
+        if (first || FAILED(hr)) {
+            char line[640];
+            std::snprintf(line, sizeof(line), "Command signature %s native_stride=%u rewrite=%d hr=0x%08lX", described.c_str(),
+                          plan.native_stride, plan.rewrite ? 1 : 0, static_cast<unsigned long>(hr));
+            if (FAILED(hr)) XSX_LOG_ERROR("d3d12_xs.dll", line);
+            else XSX_LOG_INFO("d3d12_xs.dll", line);
         }
     }
-
-    if (!clean_args.empty()) {
-        const auto remember_action = [&](const D3D12_COMMAND_SIGNATURE_DESC& native_signature, bool used_fallback) {
-            if (!*ppv) return;
-            Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
-            if (SUCCEEDED(static_cast<IUnknown*>(*ppv)->QueryInterface(IID_PPV_ARGS(&signature)))) {
-                IndirectAction action{native_signature.pArgumentDescs[native_signature.NumArgumentDescs - 1].Type,
-                    UINT(desc->pArgumentDescs[desc->NumArgumentDescs - 1].Type)};
-                action.probe_layout = DescribeIndirectProbeLayout(native_signature);
-                action.inherits_bindings = !used_fallback && IndirectInheritsBindings(*desc, action.probe_layout);
-                signature->SetPrivateData(kIndirectActionKey, sizeof(action), &action);
-                if (NativeRootCapture::Enabled()) {
-                    const auto mask = NativeRootCapture::IndirectRootMask(native_signature);
-                    signature->SetPrivateData(NativeRootCapture::indirect_mask_key, sizeof(mask), &mask);
-                }
-            }
-        };
-        D3D12_COMMAND_SIGNATURE_DESC clean_desc{};
-        clean_desc.ByteStride = (std::max)(min_stride, (desc->ByteStride + 3u) & ~3u);
-        clean_desc.NumArgumentDescs = static_cast<UINT>(clean_args.size());
-        clean_desc.pArgumentDescs = clean_args.data();
-        clean_desc.NodeMask = desc->NodeMask;
-
-        HRESULT hr = d->native->CreateCommandSignature(&clean_desc, needs_root_sig ? nat_rs : nullptr, riid, ppv);
-        if (SUCCEEDED(hr)) {
-            remember_action(clean_desc, false);
-            return hr;
+    if (FAILED(hr) || !*ppv) return hr;
+    Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
+    if (SUCCEEDED(static_cast<IUnknown*>(*ppv)->QueryInterface(IID_PPV_ARGS(&signature)))) {
+        IndirectAction action{plan.native.back().Type, UINT(desc->pArgumentDescs[desc->NumArgumentDescs - 1].Type)};
+        action.probe_layout = DescribeIndirectProbeLayout(native);
+        action.inherits_bindings = !plan.rewrite && IndirectInheritsBindings(*desc, action.probe_layout);
+        signature->SetPrivateData(kIndirectActionKey, sizeof(action), &action);
+        if (NativeRootCapture::Enabled()) {
+            const auto mask = NativeRootCapture::IndirectRootMask(native);
+            signature->SetPrivateData(NativeRootCapture::indirect_mask_key, sizeof(mask), &mask);
         }
-
-        // Fallback auf einzelnes terminales Draw/Dispatch-Argument ohne RootSignature
-        D3D12_INDIRECT_ARGUMENT_DESC term{};
-        term.Type = (desc->ByteStride == 16u)   ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
-                    : (desc->ByteStride == 20u) ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
-                                                : D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
-        UINT need = (term.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)           ? 16u
-                    : (term.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) ? 20u
-                                                                               : 12u;
-        D3D12_COMMAND_SIGNATURE_DESC fb{};
-        fb.ByteStride = (std::max)(need, (desc->ByteStride + 3u) & ~3u);
-        fb.NumArgumentDescs = 1u;
-        fb.pArgumentDescs = &term;
-        fb.NodeMask = desc->NodeMask;
-        const HRESULT fb_hr = d->native->CreateCommandSignature(&fb, nullptr, riid, ppv);
-        if (SUCCEEDED(fb_hr)) remember_action(fb, true);
-        static std::atomic<int> log_cnt{0};
-        if (log_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
-            char msg[160]{};
-            std::snprintf(msg, sizeof(msg),
-                          "CreateCommandSignature hr=0x%08lX stride=%u args=%u -> fallback hr=0x%08lX",
-                          static_cast<unsigned long>(hr), desc->ByteStride, desc->NumArgumentDescs,
-                          static_cast<unsigned long>(fb_hr));
-            XSX_LOG_WARN("d3d12_xs.dll", msg);
+        if (plan.rewrite) {
+            const IndirectRewritePlan rewrite = MakeIndirectRewritePlan(plan);
+            signature->SetPrivateData(kIndirectRewriteKey, sizeof(rewrite), &rewrite);
         }
-        return SUCCEEDED(fb_hr) ? fb_hr : hr;
     }
-    return E_INVALIDARG;
+    return hr;
 }
 void WINAPI Dev_GetResourceTiling(XboxDevice* d, void* res, UINT* nt, D3D12_PACKED_MIP_INFO* pm,
                                   D3D12_TILE_SHAPE* ts, UINT* nst, UINT fs, D3D12_SUBRESOURCE_TILING* st) {

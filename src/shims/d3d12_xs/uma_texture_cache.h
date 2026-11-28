@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shader/scarlett_root_abi.h"
+#include "shims/d3d12_xs/d3d12_gpu_retirement.h"
 #include "shims/d3d12_xs/d3d12_untile_compute.h"
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
 #include "shims/d3d12_xs/linear_texture_input.h"
@@ -64,6 +65,13 @@ struct UmaTextureCacheStats {
     std::uint64_t gpu_authoritative_binds = 0;
     std::uint64_t sfs_clamped_views = 0;
     std::uint64_t vram_bytes_allocated = 0;
+    // DEC-200 budget enforcement.
+    std::uint64_t budget_bytes = 0;
+    std::uint64_t evictions = 0;             // unbound textures given up while over budget
+    std::uint64_t trims = 0;                 // bound textures whose storage lost its top mip
+    std::uint64_t promotions = 0;            // trimmed textures whose storage got a mip back
+    std::uint64_t cancelled_transitions = 0; // replacements given up before they took over
+    std::uint64_t pending_transitions = 0;   // replacements uploading now
 };
 
 // Native CPU descriptor ranges reachable during one command-list recording.
@@ -82,14 +90,20 @@ struct TextureDescriptorUses {
 
 class UmaTextureCache {
 public:
-    explicit UmaTextureCache(bool typed_color_casts) noexcept;
+    // Textures that GPU work may still read are released through retirement.
+    explicit UmaTextureCache(bool typed_color_casts, GpuRetirement& retirement = GlobalGpuRetirement()) noexcept;
     ~UmaTextureCache();
 
     UmaTextureCache(const UmaTextureCache&) = delete;
     UmaTextureCache& operator=(const UmaTextureCache&) = delete;
 
     void Shutdown() noexcept;
-    void AdvanceFrame(std::uint64_t frame_index) noexcept;
+    // The VRAM the cached textures may take (XSX_UMA_TEX_BUDGET_MB, 6 GiB by default).
+    void SetBudgetBytes(std::uint64_t bytes) noexcept;
+    // Told when a budget transition (DEC-200) points a bound descriptor at replacement storage.
+    using RebindObserver = void (*)(void* context, std::uint64_t native_cpu_handle, ID3D12Resource* previous,
+                                    ID3D12Resource* replacement);
+    void SetRebindObserver(RebindObserver observer, void* context) noexcept;
 
     bool ResolveTSharpAndCreateSrv(ID3D12Device* native_dev,
                                    D3D12Gfx10Detiler* detiler,
@@ -100,7 +114,8 @@ public:
                                    Microsoft::WRL::ComPtr<ID3D12Resource>* resident = nullptr) noexcept;
 
     // Prueft gecachte UMA-Texturen bei erhoehter XMem-Epoche auf nachgestreamte SFS-Mips
-    // und aktualisiert gebundene SRV-Deskriptoren inkrementell.
+    // und aktualisiert gebundene SRV-Deskriptoren inkrementell. Runs once per submission, before the
+    // texture uploads are submitted, and enforces the VRAM budget (DEC-200).
     void RefreshDirtyBoundDescriptors(ID3D12Device* native_dev,
                                       D3D12Gfx10Detiler* detiler,
                                       TextureDescriptorUses& uses) noexcept;
@@ -113,10 +128,7 @@ public:
     void RebindPlacedGpuAuthoritative(ID3D12Device* native_dev,
                                       std::uint64_t image_base_va,
                                       ID3D12Resource* native_res) noexcept;
-    std::uint64_t NextUnboundGen() noexcept {
-        return unbound_gen_.fetch_add(1ULL, std::memory_order_relaxed);
-    }
-    void ReportGpuCompletedUnboundGen(std::uint64_t completed_gen, bool log_summary = false) noexcept;
+    void LogResidency() noexcept;
 
     UmaTextureCacheStats GetStats() const noexcept;
 
@@ -177,12 +189,22 @@ private:
         bool uploads_complete = false;
         std::uint64_t last_submission_check = 0;
         bool xmem_tracked = false;
-        std::uint64_t last_unbound_frame = 0;
-        std::uint64_t last_unbound_gen = 0;
         std::optional<std::list<UmaTextureEntry*>::iterator> unbound_position;
         std::uint64_t vram_bytes = 0ULL;
         std::uint64_t removable_top_mip_bytes = 0;
         std::vector<BoundSlot> bound_slots;
+        // DEC-200 budget: the storage of a bound block-compressed 2D texture may lose its top mip (a trim)
+        // and get it back (a promotion), never above the mip it was created with.
+        UINT base_stored_mip = 0;
+        bool trimmable = false;
+        std::uint64_t upload_serial = 0; // detiler job of the latest upload into this storage
+        // The storage that takes over once its uploads have completed on the GPU.
+        std::unique_ptr<UmaTextureEntry> transition;
+        std::uint64_t transition_old_bytes = 0, transition_new_bytes = 0;
+        std::optional<std::list<UmaTextureEntry*>::iterator> transition_position;
+        std::optional<std::list<UmaTextureEntry*>::iterator> tier_position;
+        std::uint8_t tier = 0;
+        std::optional<std::list<UmaTextureEntry*>::iterator> trimmed_position;
     };
 
     bool SyncEntryMipsLocked(ID3D12Device* native_dev,
@@ -198,6 +220,20 @@ private:
                                std::uint64_t native_cpu_handle) noexcept;
 
     void EvictOverBudgetLocked() noexcept;
+    void EvictEntryLocked(UmaTextureEntry& entry) noexcept;
+    void RetireStorageLocked(UmaTextureEntry& storage) noexcept;
+    std::uint64_t ProjectedBytesLocked() const noexcept;
+    void EnforceBudgetLocked(ID3D12Device* device, D3D12Gfx10Detiler* detiler, std::uint64_t epoch) noexcept;
+    UmaTextureEntry* PickTrimVictimLocked() noexcept;
+    bool StartTransitionLocked(ID3D12Device* device, D3D12Gfx10Detiler* detiler, UmaTextureEntry& entry,
+                               UINT first_mip) noexcept;
+    void FinishTransitionsLocked(ID3D12Device* device, D3D12Gfx10Detiler* detiler, std::uint64_t epoch) noexcept;
+    void CompleteTransitionLocked(ID3D12Device* device, UmaTextureEntry& entry) noexcept;
+    void CancelTransitionLocked(UmaTextureEntry& entry) noexcept;
+    void UpdateBudgetListsLocked(UmaTextureEntry& entry) noexcept;
+    bool CreateStorageLocked(ID3D12Device* device, const UmaTextureKey& key, const Gfx10SurfaceLayout& layout,
+                             UINT first_mip, Microsoft::WRL::ComPtr<ID3D12Resource>& out, std::uint64_t& bytes,
+                             bool& placed, std::uint64_t& removable_top_mip_bytes) noexcept;
     Microsoft::WRL::ComPtr<ID3D12Resource> PlaceSmallTextureLocked(ID3D12Device* device,
         D3D12_RESOURCE_DESC desc, const Gfx10SurfaceLayout& layout, UINT first_mip, UINT64& allocation_size) noexcept;
     void TouchUnboundLocked(UmaTextureEntry& entry);
@@ -213,22 +249,32 @@ private:
     std::atomic<bool> has_bound_images_{false};
     std::uint64_t submission_check_ = 0;
     std::uint64_t next_snapshot_ = 0;
-    std::vector<std::pair<ID3D12Resource*, std::uint64_t>> retired_textures_;
+    GpuRetirement& retirement_;
     Microsoft::WRL::ComPtr<ID3D12Heap> small_heap_;
     std::uint64_t small_heap_offset_ = 0;
     std::uint64_t small_textures_ = 0, small_heaps_ = 0;
     std::uint64_t large_texture_bytes_ = 0, removable_top_mip_bytes_ = 0;
-    std::uint64_t current_frame_ = 1ULL;
-    std::atomic<std::uint64_t> unbound_gen_{1ULL};
-    std::uint64_t gpu_completed_gen_ = 0ULL;
     std::atomic<std::uint64_t> total_vram_bytes_{0};
-    std::uint64_t budget_bytes_ = 6ULL * 1024ULL * 1024ULL * 1024ULL; // 6 GiB Standardbudget
+    std::atomic<std::uint64_t> budget_bytes_{6ULL * 1024ULL * 1024ULL * 1024ULL}; // 6 GiB Standardbudget
+    // DEC-200: trim candidates by the longest edge of their stored top mip (bit width - 1), oldest first.
+    std::array<std::list<UmaTextureEntry*>, 16> trim_tiers_;
+    std::list<UmaTextureEntry*> trimmed_;     // bound entries below their base mip, latest trim at the back
+    std::list<UmaTextureEntry*> transitions_; // entries whose replacement storage is uploading
+    std::uint64_t pending_new_bytes_ = 0, pending_old_bytes_ = 0;
+    std::atomic<bool> budget_work_{false};
+    RebindObserver rebind_observer_ = nullptr;
+    void* rebind_context_ = nullptr;
 
     std::atomic<std::uint64_t> stat_cached_{0};
     std::atomic<std::uint64_t> stat_mips_detiled_{0};
     std::atomic<std::uint64_t> stat_cache_hits_{0};
     std::atomic<std::uint64_t> stat_gpu_auth_binds_{0};
     std::atomic<std::uint64_t> stat_sfs_clamped_{0};
+    std::atomic<std::uint64_t> stat_evictions_{0};
+    std::atomic<std::uint64_t> stat_trims_{0};
+    std::atomic<std::uint64_t> stat_promotions_{0};
+    std::atomic<std::uint64_t> stat_cancelled_{0};
+    std::atomic<std::uint64_t> stat_pending_{0};
 };
 
 } // namespace xsx::d3d

@@ -755,8 +755,27 @@ HRESULT D3D12Gfx10Detiler::AcquireContextLocked(
     return S_OK;
 }
 
+void D3D12Gfx10Detiler::LoseUnsubmittedJobsLocked() noexcept {
+    if (next_job_serial_ > submitted_through_) lost_jobs_.emplace_back(submitted_through_ + 1, next_job_serial_);
+    submitted_through_ = next_job_serial_;
+}
+
+D3D12Gfx10Detiler::JobProgress D3D12Gfx10Detiler::JobState(std::uint64_t serial) noexcept {
+    std::lock_guard lock(mutex_);
+    for (const auto& [first, last] : lost_jobs_)
+        if (serial >= first && serial <= last) return JobProgress::lost;
+    if (serial > submitted_through_) return JobProgress::pending;
+    // Batches on different queues may finish out of order; the front decides, which only waits longer.
+    while (!batches_.empty() && batches_.front().fence->GetCompletedValue() >= batches_.front().value) {
+        completed_through_ = batches_.front().through;
+        batches_.pop_front();
+    }
+    return serial <= completed_through_ ? JobProgress::complete : JobProgress::pending;
+}
+
 void D3D12Gfx10Detiler::DiscardUnsubmittedJobs() noexcept {
     std::lock_guard lock(mutex_);
+    LoseUnsubmittedJobsLocked();
     pending_jobs_.clear();
     destination_set_.clear();
     destinations_.clear();
@@ -771,6 +790,10 @@ void D3D12Gfx10Detiler::Shutdown() noexcept {
             (void)ctx.fence->SetEventOnCompletion(ctx.submitted, nullptr);
     }
     contexts_.clear();
+    LoseUnsubmittedJobsLocked();
+    batches_.clear();
+    completed_through_ = submitted_through_;
+    lost_jobs_.clear();
     last_upload_queue_.Reset();
     last_upload_fence_.Reset();
     last_upload_value_ = last_upload_report_ = 0;
@@ -878,7 +901,8 @@ bool D3D12Gfx10Detiler::HasPendingJobs() const noexcept {
 }
 
 HRESULT D3D12Gfx10Detiler::EnqueueMipDetileJob(ID3D12Device* native_device,
-                                               const Gfx10MipDetileJobDesc& desc) noexcept {
+                                               const Gfx10MipDetileJobDesc& desc,
+                                               std::uint64_t* serial) noexcept {
     if (!native_device || !desc.dst_texture || !desc.tiled_src_data || desc.tiled_src_size == 0u ||
         !desc.texel_width || !desc.texel_height || !desc.texel_depth ||
         desc.texel_width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
@@ -974,6 +998,8 @@ HRESULT D3D12Gfx10Detiler::EnqueueMipDetileJob(ID3D12Device* native_device,
     }
     if (destination_set_.insert(desc.dst_texture).second) destinations_.emplace_back(desc.dst_texture);
     pending_jobs_.push_back(job);
+    ++next_job_serial_;
+    if (serial) *serial = next_job_serial_;
     return S_OK;
 }
 
@@ -1256,6 +1282,7 @@ HRESULT D3D12Gfx10Detiler::SubmitPendingJobs(ID3D12Device* device, ID3D12Command
             DiagnoseRecordingFailure(device, type);
         // This list was never executed. D3D12 cannot reset a list whose Close failed.
         ctx->list.Reset();
+        LoseUnsubmittedJobsLocked();
         pending_jobs_.clear();
         destination_set_.clear();
         destinations_.clear();
@@ -1275,7 +1302,10 @@ HRESULT D3D12Gfx10Detiler::SubmitPendingJobs(ID3D12Device* device, ID3D12Command
     submission_error_ = queue->Signal(ctx->fence.Get(), next);
     if (trace) trace->Observe("texture-submit", ctx->fence.Get(), next, submission_error_,
                               " mips=" + std::to_string(pending_jobs_.size()));
+    if (FAILED(submission_error_)) LoseUnsubmittedJobsLocked(); // executed, but its completion is unobservable
     if (SUCCEEDED(submission_error_)) {
+        batches_.push_back({ctx->fence, next, next_job_serial_});
+        submitted_through_ = next_job_serial_;
         ctx->submitted = next;
         last_upload_fence_ = ctx->fence;
         last_upload_value_ = next;

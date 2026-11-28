@@ -1,0 +1,147 @@
+#include "shims/d3d12_xs/d3d12_gpu_retirement.h"
+
+#include "common/logger.h"
+
+#include <algorithm>
+#include <cstdio>
+
+namespace xsx::d3d {
+
+GpuRetirement::~GpuRetirement() {
+    for (const auto& item : retired_)
+        if (item.object) item.object->Release();
+    retired_.clear();
+}
+
+bool GpuRetirement::AddQueue(ID3D12CommandQueue* queue) {
+    if (!queue) return false;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
+    fence->SetName(L"xsx GPU retirement progress");
+    std::lock_guard lock(mutex_);
+    queues_.push_back({queue, std::move(fence), 0});
+    return true;
+}
+
+void GpuRetirement::RemoveQueue(ID3D12CommandQueue* queue) {
+    if (!queue) return;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    std::uint64_t value = 0;
+    {
+        std::lock_guard lock(mutex_);
+        const auto it = std::find_if(queues_.begin(), queues_.end(), [&](const Queue& q) { return q.queue.Get() == queue; });
+        if (it == queues_.end()) return;
+        fence = it->fence;
+        value = it->value;
+        queues_.erase(it);
+    }
+    // The pending snapshot keeps the fence; it completes once the queue has run up to its signal.
+    if (value && fence->GetCompletedValue() < value) (void)fence->SetEventOnCompletion(value, nullptr);
+}
+
+GpuRetirement::Stamp GpuRetirement::Now() noexcept {
+    // The caller's earlier writes (a rewritten descriptor) become visible before the epoch is read, so
+    // a snapshot that closes this epoch signals behind every submission that could still see them.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const Stamp stamp = epoch_.load(std::memory_order_seq_cst);
+    Stamp wanted = wanted_.load(std::memory_order_relaxed);
+    while (wanted < stamp && !wanted_.compare_exchange_weak(wanted, stamp, std::memory_order_relaxed)) {}
+    return stamp;
+}
+
+void GpuRetirement::Retire(IUnknown* object) {
+    if (!object) return;
+    std::lock_guard lock(mutex_);
+    retired_.push_back({object, Now()});
+}
+
+void GpuRetirement::TakeSnapshotLocked() {
+    // Closing the epoch before the signals: every stamp up to it was taken before any of them.
+    snapshot_epoch_ = epoch_.fetch_add(1, std::memory_order_seq_cst);
+    pending_.clear();
+    for (auto& q : queues_) {
+        const std::uint64_t value = q.value + 1;
+        const HRESULT hr = q.queue->Signal(q.fence.Get(), value);
+        if (FAILED(hr)) {
+            // A later snapshot closes a newer epoch, which covers this one.
+            if (!signal_failure_logged_) {
+                signal_failure_logged_ = true;
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "GPU retirement snapshot signal failed hr=0x%08lX", static_cast<unsigned long>(hr));
+                XSX_LOG_ERROR("d3d12_xs.dll", msg);
+            }
+            pending_.clear();
+            snapshot_active_ = false;
+            return;
+        }
+        q.value = value;
+        pending_.push_back({q.fence, value});
+    }
+    snapshot_active_ = true;
+    snapshots_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void GpuRetirement::CollectLocked(std::vector<IUnknown*>& ready) {
+    const Stamp done = completed_.load(std::memory_order_acquire);
+    while (!retired_.empty() && retired_.front().stamp <= done) {
+        ready.push_back(retired_.front().object);
+        retired_.pop_front();
+    }
+}
+
+void GpuRetirement::Poll() {
+    std::vector<IUnknown*> ready;
+    {
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        if (snapshot_active_ && std::all_of(pending_.begin(), pending_.end(), [](const Signal& s) {
+                return s.fence->GetCompletedValue() >= s.value;
+            })) {
+            completed_.store(snapshot_epoch_, std::memory_order_release);
+            pending_.clear();
+            snapshot_active_ = false;
+        }
+        if (!snapshot_active_ && wanted_.load(std::memory_order_acquire) > completed_.load(std::memory_order_relaxed))
+            TakeSnapshotLocked();
+        CollectLocked(ready);
+    }
+    for (IUnknown* object : ready) object->Release();
+}
+
+void GpuRetirement::Drain() {
+    std::vector<IUnknown*> ready;
+    {
+        std::lock_guard lock(mutex_);
+        const Stamp closed = epoch_.fetch_add(1, std::memory_order_seq_cst);
+        for (auto& q : queues_) {
+            const std::uint64_t value = q.value + 1;
+            if (SUCCEEDED(q.queue->Signal(q.fence.Get(), value))) {
+                q.value = value;
+                if (q.fence->GetCompletedValue() < value) (void)q.fence->SetEventOnCompletion(value, nullptr);
+            }
+        }
+        for (const auto& s : pending_)
+            if (s.fence->GetCompletedValue() < s.value) (void)s.fence->SetEventOnCompletion(s.value, nullptr);
+        pending_.clear();
+        snapshot_active_ = false;
+        completed_.store(closed, std::memory_order_release);
+        for (const auto& item : retired_) ready.push_back(item.object);
+        retired_.clear();
+    }
+    for (IUnknown* object : ready) object->Release();
+}
+
+std::size_t GpuRetirement::RetiredCount() const {
+    std::lock_guard lock(mutex_);
+    return retired_.size();
+}
+
+GpuRetirement& GlobalGpuRetirement() {
+    // Never destroyed: releasing D3D12 objects while the process unloads its modules is unsafe.
+    static auto* const instance = new GpuRetirement();
+    return *instance;
+}
+
+} // namespace xsx::d3d

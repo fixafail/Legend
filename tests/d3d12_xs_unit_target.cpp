@@ -6,6 +6,10 @@
 #include "shims/d3d12_xs/d3d12_placed_heap_watch.h"
 #include "shims/d3d12_xs/d3d12_gpu_va_index.h"
 #include "shims/d3d12_xs/d3d12_indirect_layout.h"
+#include "shims/d3d12_xs/d3d12_guest_address_table.h"
+#include "shims/d3d12_xs/d3d12_gpu_retirement.h"
+#include "shims/d3d12_xs/d3d12_untile_compute.h"
+#include "shims/d3d12_xs/uma_texture_cache.h"
 #include "shims/d3d12_xs/d3d12_readable_region.h"
 #include "shims/d3d12_xs/d3d12_input_upload.h"
 #include "shims/d3d12_xs/d3d12_guest_views.h"
@@ -1280,7 +1284,14 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         Slot<Wait64Fn>(el, 0x250)(el, addr(&stamped), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1u, 0u);
         ok &= Check(title_wait(gate_e), "Queue WaitX failed");
         ok &= Check(submit_on(queue, fence, fence_value, {ts, el}), "A waiting list failed to close");
+        // The native queue runs the timestamp only after the wait is decided, so it is still pending then.
+        Microsoft::WRL::ComPtr<ID3D12Fence> hold_e;
+        ID3D12CommandQueue* const native_e = diag->UnwrapCommandQueueNative(queue);
+        ok &= Check(native_e && SUCCEEDED(diag->GetNativeDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold_e))) &&
+                        SUCCEEDED(native_e->Wait(hold_e.Get(), 1)), "Hold the native queue");
         gate_e->Signal(1u);
+        Sleep(30);
+        if (hold_e) hold_e->Signal(1);
         ok &= Check(completes(fence, fence_value, 5000) && stamped != 0u, "A wait on the queue's own timestamp did not complete");
 
         // (f) The queue's own pending write satisfies the wait: submission order decides it.
@@ -1297,8 +1308,16 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         xsx::d3d::XsxD3D12Telemetry before_f{}, after_fifo{};
         diag->GetTelemetry(&before_f);
         ok &= Check(submit_on(queue, fence, fence_value, {pl, fl}), "A waiting list failed to close");
-        // The queue decides the wait when it gets there, behind the title fence wait (DEC-199a).
+        // The queue decides the wait when it gets there, behind the title fence wait (DEC-199a). The native
+        // queue runs the write only after that decision; otherwise a fast GPU can retire it first and the
+        // wait is settled by memory instead (equally ordered, but not the path this case checks).
+        Microsoft::WRL::ComPtr<ID3D12Fence> hold_f;
+        ID3D12CommandQueue* const native_f = diag->UnwrapCommandQueueNative(queue);
+        ok &= Check(native_f && SUCCEEDED(diag->GetNativeDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold_f))) &&
+                        SUCCEEDED(native_f->Wait(hold_f.Get(), 1)), "Hold the native queue");
         gate_f->Signal(1u);
+        Sleep(30);
+        if (hold_f) hold_f->Signal(1);
         ok &= Check(completes(fence, fence_value, 5000) && ordered == 3u && after_f == 1u,
                     "A wait on the queue's own pending write did not complete");
         diag->GetTelemetry(&after_fifo);
@@ -1614,6 +1633,8 @@ bool TestQuadSampleMask(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
 }
 
 // Runs in a child process: both calls must stop the title with kUnimplementedApiExit.
+void* MakeTitleBuffer(void* dev, UINT64 bytes, D3D12_RESOURCE_FLAGS flags);
+
 int RunAbortScenario(void* dev, const char* scenario) {
     void* queue = nullptr;
     void* alloc = nullptr;
@@ -1745,6 +1766,87 @@ int RunAbortScenario(void* dev, const char* scenario) {
         SetQuadMask(cl, 0x0000FFFF0000FFFFULL);
         DrawFullScreen(cl);
         return Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl) == S_OK ? 3 : 4;
+    } else if (std::strncmp(scenario, "indirect", 8) == 0) {
+        D3D12_INDIRECT_ARGUMENT_DESC args[2]{};
+        args[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        const auto signature = [&](UINT stride, ID3D12RootSignature* root) {
+            const D3D12_COMMAND_SIGNATURE_DESC desc{stride, 2, args, 0};
+            void* sig = nullptr;
+            Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void**)>(dev, 0x148)(
+                dev, &desc, root, __uuidof(ID3D12CommandSignature), &sig);
+            return sig;
+        };
+        if (std::strcmp(scenario, "indirecttable") == 0) {
+            // A descriptor table set per record has no desktop equivalent.
+            args[0].Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(102);
+            signature(12, nullptr);
+            return 3;
+        }
+        // indirectmiss: a root SRV record with an address no buffer holds; the next submission stops.
+        xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(dev, 0x00)(dev, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag));
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        const D3D12_ROOT_SIGNATURE_DESC rs_desc{2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+        const auto serialize = d3d12 ? reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
+        Microsoft::WRL::ComPtr<ID3DBlob> blob;
+        void* rs = nullptr;
+        if (serialize && SUCCEEDED(serialize(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)))
+            Slot<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+                dev, 0u, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), &rs);
+        const auto code = CompileTestShader("ByteAddressBuffer src : register(t0);\nRWByteAddressBuffer dst : register(u0);\n"
+                                            "[numthreads(1, 1, 1)] void main() { dst.Store(0, src.Load(0)); }\n",
+                                            xsx::shader::ShaderStage::Compute);
+        void* pso = nullptr;
+        if (rs && !code.empty()) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+            cd.pRootSignature = static_cast<ID3D12RootSignature*>(rs);
+            cd.CS = {code.data(), code.size()};
+            Slot<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(dev, 0x58)(
+                dev, &cd, xsx::d3d::kIidID3D12PipelineState, &pso);
+        }
+        args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
+        void* sig = signature(20, static_cast<ID3D12RootSignature*>(rs));
+        void* record = nullptr;
+        {
+            const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
+            const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                  D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+                dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, xsx::d3d::kIidID3D12Resource, &record);
+        }
+        void* out = MakeTitleBuffer(dev, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        ID3D12Fence* fence = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+            dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
+        if (!diag || !pso || !sig || !record || !out || !fence) return 2;
+        std::uint32_t* words = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(record, 0x40)(record, 0u, nullptr, reinterpret_cast<void**>(&words));
+        if (!words) return 2;
+        const std::uint32_t bad[5] = {0xDEAD0000u, 0x7u, 1, 1, 1};
+        std::memcpy(words, bad, sizeof(bad));
+        diag->SetAllowGameRootSignatures(true);
+        Slot<void(WINAPI*)(void*, void*)>(cl, 0x108)(cl, rs);
+        Slot<void(WINAPI*)(void*, void*)>(cl, 0xC8)(cl, pso);
+        Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl, 0x168)(
+            cl, 1u, Slot<std::uint64_t(WINAPI*)(void*)>(out, 0x58)(out));
+        Slot<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(cl, 0x1E8)(
+            cl, static_cast<ID3D12CommandSignature*>(sig), 1u, record, 0u, nullptr, 0u);
+        Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+        void* lists[] = {cl};
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, lists);
+        Slot<HRESULT(WINAPI*)(void*, void*, UINT64)>(queue, 0x80)(queue, fence, 1);
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!event || FAILED(fence->SetEventOnCompletion(1, event)) || WaitForSingleObject(event, 10000) != WAIT_OBJECT_0) return 4;
+        // The next submission reports the miss.
+        Slot<HRESULT(WINAPI*)(void*, void*, void*)>(cl, 0x50)(cl, alloc, nullptr);
+        Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, lists);
+        return 3;
     } else if (std::strcmp(scenario, "zorder") == 0) {
         // A forced Z order with a pixel shader that cannot be proven free of memory writes.
         Slot<void(WINAPI*)(void*, BOOL)>(cl, 0x258)(cl, TRUE);
@@ -3372,7 +3474,605 @@ bool TestOwnWriteGate(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     return ok;
 }
 
+// --- DEC-200: guest command signatures and the GPU address table ---
+bool TestIndirectSignaturePlan() {
+    using xsx::d3d::IndirectFieldKind;
+    using xsx::d3d::PlanIndirectSignature;
+    bool ok = true;
+    const auto arg = [](UINT type, UINT first = 0) {
+        D3D12_INDIRECT_ARGUMENT_DESC a{};
+        a.Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(type);
+        a.VertexBuffer.Slot = first; // the first union dword: slot, root index, padding bytes, dispatch flags
+        return a;
+    };
+    const auto plan = [](std::initializer_list<D3D12_INDIRECT_ARGUMENT_DESC> args, UINT stride) {
+        std::vector<D3D12_INDIRECT_ARGUMENT_DESC> list(args);
+        return PlanIndirectSignature(D3D12_COMMAND_SIGNATURE_DESC{stride, static_cast<UINT>(list.size()), list.data(), 0});
+    };
+    // A plain draw and a trailing padding keep their layout.
+    auto p = plan({arg(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)}, 20);
+    ok &= Check(!p.unsupported && !p.rewrite && p.native_stride == 20 && p.native.size() == 1, "A plain indexed draw was rewritten");
+    p = plan({arg(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW), arg(100, 8)}, 24);
+    ok &= Check(!p.unsupported && !p.rewrite && p.native.size() == 1 && p.native_stride == 24, "A trailing padding moved a draw");
+    // A root SRV address is translated; the draw stays behind it.
+    p = plan({arg(D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW, 3), arg(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)}, 28);
+    ok &= Check(!p.unsupported && p.rewrite && p.root_signature && p.native_stride == 28 && p.ops.size() == 2 &&
+                    p.ops[0].kind == IndirectFieldKind::read_address && p.ops[0].src_dword == 0 && p.ops[0].dwords == 2 &&
+                    p.ops[1].kind == IndirectFieldKind::copy && p.ops[1].src_dword == 2 && p.ops[1].dst_dword == 2 && p.ops[1].dwords == 5,
+                "A root SRV before an indexed draw was not planned as an address");
+    // Vertex buffer views and UAVs.
+    p = plan({arg(D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW, 1), arg(D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW, 0),
+              arg(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)}, 40);
+    ok &= Check(!p.unsupported && p.rewrite && p.ops.size() == 3 && p.ops[0].kind == IndirectFieldKind::view_address &&
+                    p.ops[0].dwords == 4 && p.ops[1].kind == IndirectFieldKind::write_address && p.ops[1].src_dword == 4 &&
+                    p.native.size() == 3 && p.native[0].VertexBuffer.Slot == 1,
+                "A vertex buffer view and a UAV were not planned as addresses");
+    // Padding and topology in front move the draw up.
+    p = plan({arg(100, 8), arg(101), arg(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)}, 28);
+    ok &= Check(!p.unsupported && p.rewrite && p.native.size() == 1 && p.native_stride == 16 && p.ops.size() == 1 &&
+                    p.ops[0].src_dword == 3 && p.ops[0].dst_dword == 0 && p.ops[0].dwords == 4,
+                "Padding and topology before a draw did not move it");
+    // DISPATCH_L2 is a dispatch; its thread-dimension flag converts on the GPU. DISPATCHX carries its flags.
+    p = plan({arg(105, 0)}, 12);
+    ok &= Check(!p.unsupported && !p.rewrite && p.native.size() == 1 && p.native[0].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                "DISPATCH_L2 without flags was not a plain dispatch");
+    p = plan({arg(105, 0x20)}, 12);
+    ok &= Check(!p.unsupported && p.rewrite && p.ops.size() == 1 && p.ops[0].kind == IndirectFieldKind::thread_counts,
+                "DISPATCH_L2 with thread dimensions was not converted");
+    p = plan({arg(104)}, 16);
+    ok &= Check(!p.unsupported && p.rewrite && p.native_stride == 12 && p.ops.size() == 1 &&
+                    p.ops[0].kind == IndirectFieldKind::dispatchx && p.ops[0].dwords == 4,
+                "DISPATCHX was not reduced to a dispatch");
+    // DISPATCH_RAYS: four shader table addresses.
+    p = plan({arg(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)}, 100);
+    std::size_t tables = 0;
+    for (const auto& op : p.ops) tables += op.kind == IndirectFieldKind::table_address;
+    ok &= Check(!p.unsupported && p.rewrite && tables == 4 && p.native_stride == 100, "DISPATCH_RAYS tables were not translated");
+    // Refused: no desktop equivalent, too short a stride, a bad padding.
+    for (UINT type : {102u, 103u, 107u, 108u, 109u, 77u})
+        ok &= Check(plan({arg(type), arg(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)}, 32).unsupported != nullptr,
+                    "An argument without a desktop equivalent was accepted");
+    ok &= Check(plan({arg(D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW), arg(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)}, 20).unsupported != nullptr,
+                "Arguments longer than ByteStride were accepted");
+    ok &= Check(plan({arg(100, 6), arg(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)}, 24).unsupported != nullptr, "A padding of 6 bytes was accepted");
+    const std::vector<D3D12_INDIRECT_ARGUMENT_DESC> described{arg(D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW, 3), arg(105, 0x20)};
+    ok &= Check(xsx::d3d::DescribeIndirectSignature(D3D12_COMMAND_SIGNATURE_DESC{20, 2, described.data(), 0}) ==
+                    "stride=20 [SRV(r3) DISPATCH_L2(0x20)]", "A signature was described wrongly");
+    if (ok) std::printf("[PASS] DEC-200 guest command signatures: layouts, addresses, thread counts and refused arguments\n");
+    return ok;
+}
+
+bool TestGuestAddressTable() {
+    using xsx::d3d::GuestAddressTable;
+    std::vector<std::uint32_t> memory(4u << 20);
+    GuestAddressTable table(memory);
+    bool ok = true;
+    int a = 0, b = 0, n = 0, older = 0, newer = 0, identity = 0, guest = 0, x1 = 0, x2 = 0;
+    // A sub-page guest buffer like the one run #10d faulted in.
+    ok &= Check(table.Insert(&a, 0xCEC2CD8E0ULL, 0x1000000ULL, 7168), "Insert a sub-page guest buffer");
+    ok &= Check(table.Translate(0xCEC2CF000ULL) == 0x1000000ULL + (0xCEC2CF000ULL - 0xCEC2CD8E0ULL) &&
+                    table.Translate(0xCEC2CD8E0ULL) == 0x1000000ULL && !table.Translate(0xCEC2CD8DFULL) &&
+                    !table.Translate(0xCEC2CD8E0ULL + 7168), "A sub-page guest buffer did not translate exactly");
+    // A buffer over several pages, ending inside one.
+    ok &= Check(table.Insert(&b, 0x60900000ULL, 0x2000000ULL, 0x30123ULL), "Insert a multi-page guest buffer");
+    ok &= Check(table.Translate(0x60910004ULL) == 0x2010004ULL && table.Translate(0x60930122ULL) == 0x2030122ULL &&
+                    !table.Translate(0x60930123ULL), "A multi-page guest buffer did not translate");
+    // A native buffer without a guest address maps to itself.
+    ok &= Check(table.Insert(&n, 0, 0x70000000ULL, 0x10000), "Insert a native buffer");
+    ok &= Check(table.Translate(0x70000010ULL) == 0x70000010ULL, "A native address did not map to itself");
+    // Overlaps: the older registration wins; removing it uncovers the newer one.
+    ok &= Check(table.Insert(&older, 0x80000000ULL, 0x5000000ULL, 0x1000) && table.Insert(&newer, 0x80000800ULL, 0x6000000ULL, 0x1000),
+                "Insert overlapping guest buffers");
+    ok &= Check(table.Translate(0x80000900ULL) == 0x5000900ULL && table.Translate(0x80001200ULL) == 0x6000A00ULL,
+                "An overlap did not keep the older registration");
+    table.Remove(&older);
+    ok &= Check(table.Translate(0x80000900ULL) == 0x6000100ULL && !table.Translate(0x80000100ULL),
+                "Removing the older registration did not uncover the newer one");
+    // A guest range wins over a native one at the same address, whatever their order.
+    ok &= Check(table.Insert(&identity, 0, 0x90000000ULL, 0x1000) && table.Insert(&guest, 0x90000000ULL, 0x7000000ULL, 0x800),
+                "Insert a native and a guest range at one address");
+    ok &= Check(table.Translate(0x90000100ULL) == 0x7000100ULL && table.Translate(0x90000900ULL) == 0x90000900ULL,
+                "A native range covered a guest range");
+    table.Remove(&a);
+    ok &= Check(!table.Translate(0xCEC2CF000ULL), "A removed buffer still translated");
+    // A replaced interval block returns only after the readers before the change have completed.
+    ok &= Check(table.Insert(&x1, 0xA0000100ULL, 0x8000000ULL, 0x100) && table.Insert(&x2, 0xA0000400ULL, 0x8001000ULL, 0x100),
+                "Insert two buffers into one page");
+    bool reader_done = false;
+    table.AddReader([&] { return reader_done; });
+    table.Remove(&x2);                      // two intervals -> one: the two-interval block retires
+    const auto before = table.AllocatedDwords();
+    ok &= Check(table.Insert(&x2, 0xA0000400ULL, 0x8001000ULL, 0x100), "Insert the second buffer again");
+    ok &= Check(table.AllocatedDwords() > before, "A block was reused while a reader before its change was pending");
+    reader_done = true;
+    table.Remove(&x2);
+    const auto after = table.AllocatedDwords();
+    ok &= Check(table.Insert(&x2, 0xA0000400ULL, 0x8001000ULL, 0x100) && table.AllocatedDwords() == after,
+                "A block was not reused after its readers completed");
+    ok &= Check(table.Translate(0xA0000410ULL) == 0x8001010ULL && table.Translate(0xA0000110ULL) == 0x8000010ULL,
+                "Reused blocks translated wrongly");
+    ok &= Check(table.PendingReaders() <= 1, "Completed readers were kept");
+    // A table without room maps nothing new and says so.
+    std::vector<std::uint32_t> cramped(GuestAddressTable::kL1Dwords + 16);
+    GuestAddressTable full(cramped);
+    int f = 0;
+    ok &= Check(!full.Insert(&f, 0x40000000ULL, 0x1000ULL, 0x100) && full.Exhausted() && !full.Translate(0x40000000ULL),
+                "A full table did not report the missing room");
+    if (ok) std::printf("[PASS] DEC-200 guest address table: exact sub-page ranges, overlaps, native ranges, reader-safe reuse\n");
+    return ok;
+}
+
+// The GPU rewrites the records right before ExecuteIndirect: a record that an earlier copy of the same list
+// writes holds the guest address of a placed buffer whose native address differs; a count buffer limits the
+// records that are read; thread counts of DISPATCH_L2 become thread groups.
+bool TestIndirectAddressRewrite(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using namespace dec199a;
+    bool ok = true;
+    const auto serialize_root = [&](bool with_srv) -> void* {
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[0].Descriptor = {0, 0};
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[1].Descriptor = {0, 0};
+        const D3D12_ROOT_SIGNATURE_DESC desc{with_srv ? 2u : 1u, with_srv ? params : params + 1, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+        const auto serialize = d3d12 ? reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
+        Microsoft::WRL::ComPtr<ID3DBlob> blob;
+        void* rs = nullptr;
+        if (serialize && SUCCEEDED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)))
+            Slot<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+                dev, 0u, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), &rs);
+        return rs;
+    };
+    const auto make_pso = [&](void* rs, const char* hlsl) -> void* {
+        const auto code = CompileTestShader(hlsl, xsx::shader::ShaderStage::Compute);
+        void* pso = nullptr;
+        if (!rs || code.empty()) return nullptr;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+        cd.pRootSignature = static_cast<ID3D12RootSignature*>(rs);
+        cd.CS = {code.data(), code.size()};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(dev, 0x58)(
+            dev, &cd, xsx::d3d::kIidID3D12PipelineState, &pso);
+        return pso;
+    };
+    const auto make_signature = [&](std::initializer_list<D3D12_INDIRECT_ARGUMENT_DESC> args, UINT stride, void* rs) -> void* {
+        std::vector<D3D12_INDIRECT_ARGUMENT_DESC> list(args);
+        const D3D12_COMMAND_SIGNATURE_DESC desc{stride, static_cast<UINT>(list.size()), list.data(), 0};
+        void* sig = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void**)>(dev, 0x148)(
+            dev, &desc, static_cast<ID3D12RootSignature*>(rs), __uuidof(ID3D12CommandSignature), &sig);
+        return sig;
+    };
+    const auto make_upload = [&](UINT64 bytes) -> void* {
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        void* res = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                              D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+            dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, xsx::d3d::kIidID3D12Resource, &res);
+        return res;
+    };
+    const auto map = [](void* res) {
+        void* data = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(res, 0x40)(res, 0u, nullptr, &data);
+        return static_cast<std::uint32_t*>(data);
+    };
+    const auto gpu_va = [](void* res) { return Slot<std::uint64_t(WINAPI*)(void*)>(res, 0x58)(res); };
+    const auto copy = [](void* list, void* dst, UINT64 doff, void* src, UINT64 soff, UINT64 bytes) {
+        Slot<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(list, 0x78)(list, dst, doff, src, soff, bytes);
+    };
+    // A placed buffer over guest pages: the title sees its guest address, the GPU another one.
+    std::uintptr_t pages = 1, pfns[1]{};
+    auto* guest = XMemAllocatePhysicalPages(0, &pages, pfns) && pages == 1
+        ? static_cast<std::uint8_t*>(XMemMapPhysicalPages(nullptr, 1, pfns)) : nullptr;
+    void* placed = nullptr;
+    if (guest) {
+        D3D12_RESOURCE_DESC1 desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 65536;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        Slot<HRESULT(WINAPI*)(void*, std::uint64_t, const D3D12_RESOURCE_DESC1*, std::uint32_t, const D3D12_CLEAR_VALUE*,
+                              REFIID, void**)>(dev, 0x428)(dev, reinterpret_cast<std::uint64_t>(guest), &desc, 0u, nullptr,
+                                                           xsx::d3d::kIidID3D12Resource, &placed);
+    }
+    void* srv_rs = serialize_root(true);
+    void* uav_rs = serialize_root(false);
+    void* copy_pso = make_pso(srv_rs, "ByteAddressBuffer src : register(t0);\nRWByteAddressBuffer dst : register(u0);\n"
+                                      "[numthreads(1, 1, 1)] void main(uint3 g : SV_GroupID) { dst.Store(g.x * 4, src.Load(g.x * 4)); }\n");
+    void* count_pso = make_pso(uav_rs, "RWByteAddressBuffer dst : register(u0);\n"
+                                       "[numthreads(64, 1, 1)] void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {"
+                                       " if (t.x == 0) dst.Store(g.x * 4, 1u); }\n");
+    D3D12_INDIRECT_ARGUMENT_DESC srv_arg{};
+    srv_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
+    srv_arg.ShaderResourceView.RootParameterIndex = 0;
+    D3D12_INDIRECT_ARGUMENT_DESC dispatch_arg{};
+    dispatch_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_INDIRECT_ARGUMENT_DESC threads_arg{};
+    threads_arg.Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(105); // DISPATCH_L2
+    threads_arg.VertexBuffer.Slot = 0x20;                             // USE_THREAD_DIMENSIONS
+    void* srv_sig = make_signature({srv_arg, dispatch_arg}, 20, srv_rs);
+    void* threads_sig = make_signature({threads_arg}, 12, nullptr);
+    void* staging = make_upload(65536);
+    void* args = MakeTitleBuffer(dev, 256);
+    void* count = MakeTitleBuffer(dev, 256);
+    void* out = MakeTitleBuffer(dev, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    void* out2 = MakeTitleBuffer(dev, 1024, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    void* readback = nullptr;
+    {
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 2048, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                              D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+            dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, xsx::d3d::kIidID3D12Resource, &readback);
+    }
+    void* queue = MakeQueue(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    ID3D12Fence* done = MakeFence(dev);
+    ok &= Check(guest && placed && srv_rs && uav_rs && copy_pso && count_pso && srv_sig && threads_sig && staging && args &&
+                    count && out && out2 && readback && queue && done, "Create the indirect rewrite fixtures");
+    std::uint64_t native_va = 0;
+    ID3D12Resource* const native_placed = placed ? diag->UnwrapResourceNative(placed) : nullptr;
+    if (native_placed) native_va = native_placed->GetGPUVirtualAddress();
+    const std::uint64_t guest_va = placed ? gpu_va(placed) : 0;
+    ok &= Check(guest_va == reinterpret_cast<std::uint64_t>(guest) && native_va && native_va != guest_va,
+                "The placed buffer does not have a guest address apart from its native one");
+    if (ok) {
+        std::uint32_t* words = map(staging);
+        // [0..4): the placed buffer's data. [256..): the SRV record (address, 4 groups) and one with an unknown
+        // address after it that the count buffer excludes. [512]: the count. [768..): 128 x 1 x 1 threads.
+        for (std::uint32_t i = 0; i < 4; ++i) words[i] = 0x11111111u * (i + 1);
+        const std::uint32_t records[10] = {static_cast<std::uint32_t>(guest_va), static_cast<std::uint32_t>(guest_va >> 32), 4, 1, 1,
+                                           0xDEAD0000u, 0x7u, 1, 1, 1};
+        std::memcpy(words + 64, records, sizeof(records));
+        words[128] = 1;
+        words[192] = 128;
+        words[193] = 1;
+        words[194] = 1;
+        diag->SetAllowGameRootSignatures(true);
+        auto l = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        if (l.list) {
+            copy(l.list, placed, 0, staging, 0, 16);
+            copy(l.list, args, 0, staging, 256, 40); // written on the GPU, right before ExecuteIndirect
+            copy(l.list, count, 0, staging, 512, 4);
+            copy(l.list, args, 64, staging, 768, 12);
+            Slot<void(WINAPI*)(void*, void*)>(l.list, 0x108)(l.list, srv_rs);
+            Slot<void(WINAPI*)(void*, void*)>(l.list, 0xC8)(l.list, copy_pso);
+            Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(l.list, 0x168)(l.list, 1u, gpu_va(out));
+            Slot<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(l.list, 0x1E8)(
+                l.list, static_cast<ID3D12CommandSignature*>(srv_sig), 2u, args, 0u, count, 0u);
+            Slot<void(WINAPI*)(void*, void*)>(l.list, 0x108)(l.list, uav_rs);
+            Slot<void(WINAPI*)(void*, void*)>(l.list, 0xC8)(l.list, count_pso);
+            Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(l.list, 0x168)(l.list, 0u, gpu_va(out2));
+            Slot<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(l.list, 0x1E8)(
+                l.list, static_cast<ID3D12CommandSignature*>(threads_sig), 1u, args, 64u, nullptr, 0u);
+            copy(l.list, readback, 0, out, 0, 256);
+            copy(l.list, readback, 1024, out2, 0, 1024);
+        }
+        ok &= Check(l.list && SUCCEEDED(CloseTitleList(l.list)), "Record the rewritten indirect commands");
+        if (ok) {
+            Execute(queue, l.list);
+            ok &= Check(SUCCEEDED(QueueSignal(queue, done, 1)) && Completes(done, 1, 10000), "The rewritten indirect commands did not finish");
+        }
+        diag->SetAllowGameRootSignatures(false);
+        ReleaseTitleList(l);
+        ok &= Check(diag->GetNativeDevice()->GetDeviceRemovedReason() == S_OK, "The rewritten indirect commands removed the device");
+        if (ok) {
+            const std::uint32_t* result = map(readback);
+            bool copied = true;
+            for (std::uint32_t i = 0; i < 4; ++i) copied &= result[i] == 0x11111111u * (i + 1);
+            ok &= Check(copied, "The root SRV in an argument record did not reach the placed buffer through its guest address");
+            ok &= Check(result[256] == 1 && result[257] == 1 && result[258] == 0,
+                        "DISPATCH_L2 with thread dimensions did not dispatch 128 threads as two groups");
+        }
+        // A later submission reports an untranslated address; the excluded record had one, so none may come.
+        auto next = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        ok &= Check(next.list && SUCCEEDED(CloseTitleList(next.list)), "Record an empty list");
+        if (next.list) {
+            Execute(queue, next.list);
+            ok &= Check(SUCCEEDED(QueueSignal(queue, done, 2)) && Completes(done, 2, 10000), "The list after the rewrite did not finish");
+        }
+        ReleaseTitleList(next);
+    }
+    for (void* object : {srv_sig, threads_sig, copy_pso, count_pso, srv_rs, uav_rs, staging, args, count, out, out2, readback, placed, queue})
+        if (object) reinterpret_cast<IUnknown*>(object)->Release();
+    if (done) done->Release();
+    std::string report;
+    ok &= Check(RunAbortChild("indirecttable", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("CreateCommandSignature stride=12 [DESCRIPTOR_TABLE(r0) DISPATCH]: an indirect descriptor table has no "
+                                "desktop equivalent (argument type 102)") != std::string::npos,
+                "An indirect descriptor table did not stop the title with its signature");
+    ok &= Check(RunAbortChild("indirectmiss", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("ExecuteIndirect read a root CBV or SRV address 0x7DEAD0000 from its argument records that no "
+                                "registered buffer holds") != std::string::npos,
+                "An argument record with an unknown address did not stop the title");
+    if (ok) std::printf("[PASS] DEC-200 indirect records are rewritten on the GPU: guest addresses, count, thread counts, refusals\n");
+    return ok;
+}
+
+namespace dec200b {
+// Records its own final release.
+struct ReleaseProbe final : IUnknown {
+    std::atomic<ULONG> refs{1};
+    std::atomic<bool>* released;
+    explicit ReleaseProbe(std::atomic<bool>* flag) : released(flag) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (riid != __uuidof(IUnknown)) return E_NOINTERFACE;
+        *out = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = --refs;
+        if (!left) {
+            released->store(true);
+            delete this;
+        }
+        return left;
+    }
+};
+
+bool WaitQueueIdle(ID3D12Device* device, ID3D12CommandQueue* queue) {
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    return SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) &&
+           SUCCEEDED(queue->Signal(fence.Get(), 1)) && SUCCEEDED(fence->SetEventOnCompletion(1, nullptr));
+}
+
+// The bytes of one subresource, row by row.
+bool ReadSubresource(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* texture, UINT subresource,
+                     std::vector<std::uint8_t>& out) {
+    const D3D12_RESOURCE_DESC rd = texture->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT rows = 0;
+    UINT64 row_bytes = 0, total = 0;
+    device->GetCopyableFootprints(&rd, subresource, 1, 0, &footprint, &rows, &row_bytes, &total);
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+    const D3D12_RESOURCE_DESC bd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&buffer))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))))
+        return false;
+    D3D12_TEXTURE_COPY_LOCATION dst{buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    dst.PlacedFootprint = footprint;
+    D3D12_TEXTURE_COPY_LOCATION src{texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    src.SubresourceIndex = subresource;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    if (FAILED(list->Close())) return false;
+    ID3D12CommandList* lists[]{list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    if (!WaitQueueIdle(device, queue)) return false;
+    void* mapped = nullptr;
+    if (FAILED(buffer->Map(0, nullptr, &mapped))) return false;
+    out.resize(static_cast<std::size_t>(row_bytes * rows));
+    for (UINT row = 0; row < rows; ++row)
+        std::memcpy(out.data() + row * row_bytes, static_cast<const std::uint8_t*>(mapped) + footprint.Offset +
+                    std::size_t(row) * footprint.Footprint.RowPitch, static_cast<std::size_t>(row_bytes));
+    buffer->Unmap(0, nullptr);
+    return true;
+}
+} // namespace dec200b
+
+// DEC-200: an object retired now is released only after the GPU has finished the work submitted before.
+bool TestGpuRetirement(ID3D12Device* device) {
+    using namespace dec200b;
+    bool ok = true;
+    const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    Microsoft::WRL::ComPtr<ID3D12Fence> hold;
+    if (!Check(device && SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) &&
+                   SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold))),
+               "DEC-200 retirement: setup failed")) return false;
+    xsx::d3d::GpuRetirement retirement;
+    ok &= Check(retirement.AddQueue(queue.Get()), "DEC-200 retirement: AddQueue failed");
+    // GPU work submitted before the retirement: the queue waits for hold.
+    ok &= Check(SUCCEEDED(queue->Wait(hold.Get(), 1)), "DEC-200 retirement: queue wait failed");
+    std::atomic<bool> first{false};
+    retirement.Retire(new ReleaseProbe(&first));
+    retirement.Poll();
+    Sleep(20);
+    retirement.Poll();
+    ok &= Check(!first.load() && retirement.RetiredCount() == 1 && retirement.Snapshots() == 1,
+                "DEC-200 retirement: an object was released before the GPU work submitted earlier had completed");
+    ok &= Check(SUCCEEDED(hold->Signal(1)) && WaitQueueIdle(device, queue.Get()), "DEC-200 retirement: hold release failed");
+    retirement.Poll();
+    ok &= Check(first.load() && retirement.RetiredCount() == 0,
+                "DEC-200 retirement: completed GPU work did not release the object");
+    // A stamp taken before a snapshot completes with it; an object retired after it started waits for the next one.
+    ok &= Check(SUCCEEDED(queue->Wait(hold.Get(), 2)), "DEC-200 retirement: second queue wait failed");
+    const auto before = retirement.Now();
+    retirement.Poll();
+    std::atomic<bool> second{false};
+    retirement.Retire(new ReleaseProbe(&second));
+    ok &= Check(!retirement.Completed(before), "DEC-200 retirement: a stamp completed while its queue was held");
+    ok &= Check(SUCCEEDED(hold->Signal(2)) && WaitQueueIdle(device, queue.Get()), "DEC-200 retirement: second release failed");
+    retirement.Poll();
+    ok &= Check(retirement.Completed(before) && !second.load(),
+                "DEC-200 retirement: an object retired after a snapshot started was released by that snapshot");
+    ok &= Check(WaitQueueIdle(device, queue.Get()), "DEC-200 retirement: idle wait failed");
+    retirement.Poll();
+    ok &= Check(second.load(), "DEC-200 retirement: the next snapshot did not release the object");
+    // Nothing waits, so no snapshot signals the queues.
+    const auto snapshots = retirement.Snapshots();
+    retirement.Poll();
+    retirement.Poll();
+    ok &= Check(retirement.Snapshots() == snapshots, "DEC-200 retirement: snapshots were taken while nothing waited");
+    std::atomic<bool> third{false};
+    retirement.Retire(new ReleaseProbe(&third));
+    retirement.Drain();
+    ok &= Check(third.load() && retirement.RetiredCount() == 0, "DEC-200 retirement: Drain kept an object");
+    retirement.RemoveQueue(queue.Get());
+    if (ok) std::printf("[PASS] DEC-200 GPU retirement releases objects once the earlier GPU work completed\n");
+    return ok;
+}
+
+// DEC-200: the texture cache keeps its VRAM budget with bound textures: a block-compressed texture loses its
+// top mip once the smaller storage has been uploaded on the GPU, the previous storage is retired behind the
+// GPU work that may still sample it, other formats and the 256 floor stay, unbound textures leave first, and
+// trimmed textures get their mips back below the low watermark.
+bool TestUmaTextureBudget(ID3D12Device* device) {
+    using namespace dec200b;
+    using xsx::d3d::UmaTextureCache;
+    bool ok = true;
+    const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    Microsoft::WRL::ComPtr<ID3D12Fence> hold;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+    if (!Check(device && SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) &&
+                   SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold))) &&
+                   SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))),
+               "DEC-200 budget: setup failed")) return false;
+    const auto handle = [&](UINT i) {
+        return std::uint64_t{heap->GetCPUDescriptorHandleForHeapStart().ptr} +
+               std::uint64_t{i} * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    };
+    xsx::d3d::GpuRetirement retirement;
+    xsx::d3d::D3D12Gfx10Detiler detiler;
+    if (!Check(retirement.AddQueue(queue.Get()) && SUCCEEDED(detiler.Initialize(device)), "DEC-200 budget: detiler setup failed"))
+        return false;
+    struct GuestImage {
+        void* memory = nullptr;
+        xsx::shader::DecodedGfx10ImageDesc image{};
+    };
+    // A linear guest image with a full mip chain and a fixed byte pattern.
+    const auto make_image = [](DXGI_FORMAT format, UINT edge, std::uint8_t seed) {
+        GuestImage g;
+        xsx::d3d::Gfx10SurfaceLayout layout{};
+        const UINT mips = static_cast<UINT>(std::bit_width(edge));
+        if (!xsx::d3d::ComputeGfx10SurfaceLayout(edge, edge, 1, mips, false, format, 0, layout) || !layout.valid) return g;
+        g.memory = VirtualAlloc(nullptr, static_cast<SIZE_T>(layout.total_byte_size), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!g.memory) return g;
+        auto* bytes = static_cast<std::uint8_t*>(g.memory);
+        for (std::uint64_t i = 0; i < layout.total_byte_size; ++i)
+            bytes[i] = static_cast<std::uint8_t>(((i * 2654435761ULL) >> 13) + seed);
+        auto& d = g.image;
+        d.gpu_va = d.raw_va = d.image_base_va = reinterpret_cast<std::uint64_t>(g.memory);
+        d.width = d.height = edge;
+        d.mip_levels = mips;
+        d.total_resource_mips = static_cast<std::uint8_t>(mips);
+        d.max_mip = static_cast<std::uint8_t>(mips - 1);
+        d.format = format;
+        d.resource_dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.srv_desc.Format = format;
+        d.srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.srv_desc.Texture2D.MipLevels = mips;
+        return g;
+    };
+    GuestImage bc = make_image(DXGI_FORMAT_BC1_UNORM, 1024, 0x11), rgba = make_image(DXGI_FORMAT_R8G8B8A8_UNORM, 1024, 0x5A);
+    if (!Check(bc.memory && rgba.memory, "DEC-200 budget: guest images failed")) return false;
+    const int owner = 0;
+    {
+        UmaTextureCache cache(false, retirement);
+        Microsoft::WRL::ComPtr<ID3D12Resource> resident;
+        const auto bind = [&](const GuestImage& g, UINT slot) {
+            resident.Reset();
+            return cache.ResolveTSharpAndCreateSrv(device, &detiler, g.image, handle(slot), &owner, slot, &resident) && resident;
+        };
+        // One submission: the per-submission refresh with every descriptor reachable, then its uploads.
+        const auto submit = [&](bool wait) {
+            xsx::d3d::TextureDescriptorUses uses;
+            uses.unrestricted = true;
+            cache.RefreshDirtyBoundDescriptors(device, &detiler, uses);
+            const bool submitted = SUCCEEDED(detiler.SubmitPendingJobs(device, queue.Get()));
+            const bool idle = !wait || WaitQueueIdle(device, queue.Get());
+            retirement.Poll();
+            return submitted && idle;
+        };
+        const auto edge_of = [&](const GuestImage& g, UINT slot) {
+            return bind(g, slot) ? static_cast<UINT>(resident->GetDesc().Width) : 0u;
+        };
+        ok &= Check(bind(bc, 0) && resident->GetDesc().Width == 1024 && resident->GetDesc().MipLevels == 11 && submit(true),
+                    "DEC-200 budget: the BC1 texture was not cached");
+        std::vector<std::uint8_t> mip1, trimmed_top, restored_mip1;
+        ok &= Check(ReadSubresource(device, queue.Get(), resident.Get(), 1, mip1) && !mip1.empty(),
+                    "DEC-200 budget: readback of mip 1 failed");
+        resident.Reset();
+        const auto full_bytes = cache.GetStats().vram_bytes_allocated;
+        cache.SetBudgetBytes(full_bytes - 1);
+        // The replacement uploads behind GPU work that has not run yet.
+        ok &= Check(SUCCEEDED(queue->Wait(hold.Get(), 1)), "DEC-200 budget: queue wait failed");
+        ok &= Check(submit(false), "DEC-200 budget: submission failed");
+        auto st = cache.GetStats();
+        ok &= Check(st.pending_transitions == 1 && st.trims == 0, "DEC-200 budget: a bound BC1 texture over budget was not trimmed");
+        ok &= Check(submit(false), "DEC-200 budget: second submission failed");
+        st = cache.GetStats();
+        ok &= Check(st.pending_transitions == 1 && st.trims == 0,
+                    "DEC-200 budget: the trimmed storage took over before its uploads completed on the GPU");
+        ok &= Check(SUCCEEDED(hold->Signal(1)) && WaitQueueIdle(device, queue.Get()), "DEC-200 budget: hold release failed");
+        // GPU work submitted before the descriptors move on may still sample the previous storage.
+        ok &= Check(SUCCEEDED(queue->Wait(hold.Get(), 2)), "DEC-200 budget: second queue wait failed");
+        ok &= Check(submit(false), "DEC-200 budget: third submission failed");
+        st = cache.GetStats();
+        ok &= Check(st.pending_transitions == 0 && st.trims == 1 && st.vram_bytes_allocated < full_bytes / 3,
+                    "DEC-200 budget: the uploaded trimmed storage did not take over");
+        ok &= Check(retirement.RetiredCount() >= 1,
+                    "DEC-200 budget: the previous storage was released while earlier GPU work could still sample it");
+        ok &= Check(SUCCEEDED(hold->Signal(2)) && WaitQueueIdle(device, queue.Get()), "DEC-200 budget: second release failed");
+        retirement.Poll();
+        ok &= Check(retirement.RetiredCount() == 0, "DEC-200 budget: the previous storage outlived the GPU work");
+        ok &= Check(bind(bc, 1) && resident->GetDesc().Width == 512 && resident->GetDesc().MipLevels == 10,
+                    "DEC-200 budget: the bound descriptor does not name the trimmed storage");
+        ok &= Check(ReadSubresource(device, queue.Get(), resident.Get(), 0, trimmed_top) && trimmed_top == mip1,
+                    "DEC-200 budget: the trimmed storage does not hold the guest's mip 1");
+        resident.Reset();
+        // An uncompressed texture is never trimmed and the BC1 texture stops at a 256 top mip.
+        const auto bc_bytes = cache.GetStats().vram_bytes_allocated;
+        ok &= Check(bind(rgba, 2) && submit(true), "DEC-200 budget: the RGBA8 texture was not cached");
+        const auto rgba_bytes = cache.GetStats().vram_bytes_allocated - bc_bytes;
+        cache.SetBudgetBytes(rgba_bytes + 1);
+        for (int i = 0; i < 4; ++i) ok &= Check(submit(true), "DEC-200 budget: floor submission failed");
+        st = cache.GetStats();
+        ok &= Check(st.trims == 2 && st.pending_transitions == 0, "DEC-200 budget: the BC1 texture did not stop at its 256 floor");
+        // The 1024 RGBA8 top mip is longer than the BC1 one, so only its format keeps it whole.
+        ok &= Check(edge_of(rgba, 3) == 1024 && resident->GetDesc().MipLevels == 11, "DEC-200 budget: an RGBA8 texture was trimmed");
+        ok &= Check(edge_of(bc, 4) == 256, "DEC-200 budget: the BC1 texture is not at its 256 floor");
+        resident.Reset();
+        // Unbound textures leave first; the trimmed texture then gets one mip back below the low watermark of a
+        // budget twice its 512 storage.
+        cache.SetBudgetBytes(bc_bytes * 2);
+        ok &= Check(cache.ForgetDescriptor(handle(2)) && cache.ForgetDescriptor(handle(3)), "DEC-200 budget: unbind failed");
+        for (int i = 0; i < 3; ++i) ok &= Check(submit(true), "DEC-200 budget: eviction submission failed");
+        st = cache.GetStats();
+        ok &= Check(st.evictions == 1 && st.promotions == 1 && st.pending_transitions == 0,
+                    "DEC-200 budget: the unbound texture did not leave or the trimmed one got no mip back");
+        ok &= Check(edge_of(bc, 5) == 512, "DEC-200 budget: the promoted BC1 texture does not have a 512 top mip");
+        resident.Reset();
+        cache.SetBudgetBytes(64ull << 20);
+        for (int i = 0; i < 3; ++i) ok &= Check(submit(true), "DEC-200 budget: promotion submission failed");
+        st = cache.GetStats();
+        ok &= Check(st.promotions == 2 && st.cancelled_transitions == 0 && edge_of(bc, 6) == 1024,
+                    "DEC-200 budget: the BC1 texture did not get its full mip chain back");
+        ok &= Check(resident && ReadSubresource(device, queue.Get(), resident.Get(), 1, restored_mip1) && restored_mip1 == mip1,
+                    "DEC-200 budget: the restored texture does not hold the guest's mip 1");
+        resident.Reset();
+        cache.Shutdown();
+    }
+    detiler.Shutdown();
+    retirement.Drain();
+    retirement.RemoveQueue(queue.Get());
+    VirtualFree(bc.memory, 0, MEM_RELEASE);
+    VirtualFree(rgba.memory, 0, MEM_RELEASE);
+    if (ok) std::printf("[PASS] DEC-200 texture budget trims bound BC textures fence-safely, evicts unbound ones, promotes back\n");
+    return ok;
+}
+
 int main(int argc, char** argv) {
+    if (!TestIndirectSignaturePlan() || !TestGuestAddressTable()) return 1;
     if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion() ||
         !TestAsyncPsoBindWaitHold() || !TestBulkGuestSnapshot() || !TestAddressBindings() ||
         !TestNamelessProgramHash()) return 1;
@@ -3420,6 +4120,8 @@ int main(int argc, char** argv) {
     if (!TestUnifiedUploadOrdering(dev, diag)) return 1;
     if (!TestDeferredValueWait(dev, diag) || !TestGatedFenceWait(dev, diag) || !TestMarkerBeforeSignal(dev) ||
         !TestLateSignalKeepsHigherValue(dev, diag) || !TestOwnWriteGate(dev, diag)) return 1;
+    if (!TestIndirectAddressRewrite(dev, diag)) return 1;
+    if (!TestGpuRetirement(diag->GetNativeDevice()) || !TestUmaTextureBudget(diag->GetNativeDevice())) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);

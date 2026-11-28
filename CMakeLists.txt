@@ -181,6 +181,7 @@ target_link_libraries(shim_xmem PRIVATE onecore)
 add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_xs_shim.cpp
     src/shims/d3d12_xs/d3d12_xs_telemetry.cpp
+    src/shims/d3d12_xs/d3d12_xs_telemetry_base.cpp
     src/shims/d3d12_xs/d3d12_root_abi_bridge.cpp
     src/shims/d3d12_xs/d3d12_placed_heap_watch.cpp
     src/shims/d3d12_xs/d3d12_pso_allowlist.cpp
@@ -191,6 +192,10 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_pipe_markers.cpp
     src/shims/d3d12_xs/d3d12_input_upload.cpp
     src/shims/d3d12_xs/d3d12_unified_upload.cpp
+    src/shims/d3d12_xs/d3d12_indirect_layout.cpp
+    src/shims/d3d12_xs/d3d12_guest_address_table.cpp
+    src/shims/d3d12_xs/d3d12_indirect_rewrite.cpp
+    src/shims/d3d12_xs/d3d12_gpu_retirement.cpp
     src/shims/d3d12_xs/d3d12_allocation_trace.cpp
     src/shims/d3d12_xs/d3d12_guest_views.cpp
     src/shims/d3d12_xs/d3d12_descriptor_access.cpp
@@ -315,6 +320,15 @@ add_executable(xsx_d3d12_xs_test_target
     src/shims/d3d12_xs/d3d12_input_upload.cpp
     src/shims/d3d12_xs/d3d12_allocation_trace.cpp
     src/shims/d3d12_xs/d3d12_guest_views.cpp
+    src/shims/d3d12_xs/d3d12_indirect_layout.cpp
+    src/shims/d3d12_xs/d3d12_guest_address_table.cpp
+    src/shims/d3d12_xs/d3d12_gpu_retirement.cpp
+    src/shims/d3d12_xs/d3d12_untile_compute.cpp
+    src/shims/d3d12_xs/uma_texture_cache.cpp
+    src/shims/d3d12_xs/d3d12_texture_view.cpp
+    src/shims/d3d12_xs/texture_upload_config.cpp
+    src/shims/d3d12_xs/linear_texture_input.cpp
+    src/shims/d3d12_xs/d3d12_xs_telemetry_base.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
 )
 target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs shim_xg_xs dbghelp)

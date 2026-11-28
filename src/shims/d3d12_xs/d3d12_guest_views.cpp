@@ -275,6 +275,12 @@ void GuestViewStore::Remember(SIZE_T handle, GuestView token, ID3D12Resource* re
     else resident_images_.erase(handle);
 }
 
+void GuestViewStore::ReplaceResident(SIZE_T handle, ID3D12Resource* previous, ID3D12Resource* replacement) {
+    std::lock_guard lock(mutex_);
+    const auto it = resident_images_.find(handle);
+    if (it != resident_images_.end() && it->second.Get() == previous) it->second = replacement;
+}
+
 GuestView GuestViewStore::Recall(SIZE_T handle) const {
     std::lock_guard lock(mutex_);
     auto it = registered_.find(handle);
