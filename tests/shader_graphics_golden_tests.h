@@ -10,4 +10,7 @@ bool TestPkt18GraphicsIoAndGoldenImage();
 // OMSetSampleMaskX (DEC-193): quad sample masks on translated guest pixel shaders, 1x and 4x.
 bool TestQuadSampleMaskGuestPixels();
 
+// DEC-198b: a native DXIL stage stays within its root tables unless it indexes the descriptor heap.
+bool TestNativeDxilRootTableScope();
+
 } // namespace xsx::shader

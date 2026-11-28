@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shader/shader_recompiler.h"
+#include "shader/dxbc_container.h"
 #include "shader/native_compute_optimizer.h"
 #include "shader/texture_access.h"
 #include "shader/guest_effects.h"
@@ -9,6 +10,14 @@
 #include <optional>
 
 namespace xsx::d3d {
+
+// DEC-198b: native desktop DXIL reaches descriptors only through the tables of its root signature
+// unless SFI0 requests resource descriptor heap indexing (Shader Model 6.6 dynamic resources).
+// Such a stage stays within its root tables, like a translated stage without bindless heap access.
+inline bool StageLimitsResourcesToRootTables(const shader::RecompileResult& rr) noexcept {
+    return rr.bounded_resource_tables ||
+           (rr.passthrough_native && shader::DxilLimitsResourcesToRootTables(rr.dxil_bytecode));
+}
 
 // Several pipeline descriptors can reference the same guest stage. A pipeline
 // can retain its quick metadata while another thread publishes the signed DXIL.

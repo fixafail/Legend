@@ -1,0 +1,226 @@
+#include "shims/d3d12_xs/d3d12_pso_allowlist.h"
+#include "shims/d3d12_xs/d3d12_pso_identity.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+
+// Pure classification of a pipeline from its stages. The execution gates that read
+// the environment and the root-signature policy live in d3d12_pso_allowlist.cpp.
+namespace xsx::d3d {
+
+namespace {
+
+bool StartsWithCi(const std::string& s, const char* pfx) noexcept {
+    const std::size_t n = std::strlen(pfx);
+    if (s.size() < n) return false;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(pfx[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ContainsCi(const std::string& s, const char* needle) {
+    const std::string_view n(needle);
+    if (n.empty()) return false;
+    const auto lower = [](char c) { return std::tolower(static_cast<unsigned char>(c)); };
+    return std::search(s.begin(), s.end(), n.begin(), n.end(),
+                       [&](char a, char b) { return lower(a) == lower(b); }) != s.end();
+}
+
+bool IsUiBlitClearEntryName(const std::string& name) {
+    if (name.empty()) return false;
+    // RAGE Fullscreen/Blit/Clear/Bink2-Video & Scaleform-GFx-UI-Familien (empirisch aus 942-Shader-Korpus)
+    if (StartsWithCi(name, "VS_Blit") || StartsWithCi(name, "PS_Blit") ||
+        StartsWithCi(name, "VS_Clear") || StartsWithCi(name, "PS_Clear") ||
+        StartsWithCi(name, "VDepthMaskClear") || StartsWithCi(name, "ps_linear_write") ||
+        StartsWithCi(name, "VS_Bink") || StartsWithCi(name, "PS_Bink") ||
+        StartsWithCi(name, "VBatch") || StartsWithCi(name, "FBatch") ||
+        StartsWithCi(name, "VTex") || StartsWithCi(name, "FTex") ||
+        StartsWithCi(name, "VVertex") || StartsWithCi(name, "FVertex") ||
+        StartsWithCi(name, "FSolid") || StartsWithCi(name, "VSolid") ||
+        StartsWithCi(name, "FText") || StartsWithCi(name, "VText")) {
+        return true;
+    }
+    if (ContainsCi(name, "BlitUI") || ContainsCi(name, "Backbuffer") || ContainsCi(name, "Bink") ||
+        ContainsCi(name, "Scaleform")) {
+        return true;
+    }
+    return false;
+}
+
+std::uint64_t Fnv1a64Update(std::uint64_t h, const void* data, std::size_t len) noexcept {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// FSSM names may carry a terminal decimal permutation index before a source
+// checksum. Keep complete checksum tokens and all stage delimiters intact.
+std::uint64_t HashPermutationName(std::uint64_t h, std::string_view name, bool& indexed) noexcept {
+    for (std::size_t begin = 0; begin < name.size();) {
+        const auto sep = name.find('_', begin);
+        const auto end = sep == name.npos ? name.size() : sep;
+        const auto token = name.substr(begin, end - begin);
+        const bool checksum = token.size() == 8 && token.find_first_not_of("0123456789abcdefABCDEF") == token.npos;
+        std::size_t digits = token.size();
+        if (!checksum) {
+            while (digits && token[digits - 1] >= '0' && token[digits - 1] <= '9') --digits;
+        }
+        h = Fnv1a64Update(h, token.data(), digits);
+        if (digits != token.size()) {
+            h = Fnv1a64Update(h, "#", 1);
+            indexed = true;
+        }
+        if (sep == name.npos) break;
+        h = Fnv1a64Update(h, "_", 1);
+        begin = sep + 1;
+    }
+    return Fnv1a64Update(h, "", 1);
+}
+
+std::string_view SourceChecksum(std::string_view name) noexcept {
+    if (name.ends_with("_Wrapped")) name.remove_suffix(8);
+    const auto last = name.rfind('_');
+    if (last == name.npos) return {};
+    const auto checksum = name.substr(last + 1);
+    return checksum.size() == 8 && checksum.find_first_not_of("0123456789abcdefABCDEF") == checksum.npos
+        ? checksum : std::string_view{};
+}
+
+// One entry can be linked with many different entry points from the same
+// companion source. Keep unrelated uses of a common fullscreen stage apart.
+std::uint64_t StageFamily(std::uint64_t seed, char stage, std::string_view entry,
+                          std::string_view partner) noexcept {
+    const auto partner_source = SourceChecksum(partner);
+    if (entry.empty() || partner_source.empty()) return 0;
+    const auto source = SourceChecksum(entry);
+    if (!source.empty()) entry = entry.substr(0, static_cast<std::size_t>(source.data() - entry.data()) - 1);
+    auto key = Fnv1a64Update(seed, "stage", sizeof("stage"));
+    key = Fnv1a64Update(key, &stage, 1);
+    key = Fnv1a64Update(key, entry.data(), entry.size());
+    key = Fnv1a64Update(key, "", 1);
+    return Fnv1a64Update(key, partner_source.data(), partner_source.size());
+}
+
+} // namespace
+
+PsoClassification ClassifyGamePso(bool has_xbox_game_rs,
+                                  bool is_compute,
+                                  bool has_mesh_stage,
+                                  const std::string& vs_entry,
+                                  const std::string& ps_entry,
+                                  const std::string& cs_entry,
+                                  const std::string& ms_entry,
+                                  const std::string& vs_hash,
+                                  const std::string& ps_hash,
+                                  const std::string& cs_hash, const std::string& ms_hash) noexcept {
+    PsoClassification c{};
+    c.vs_entry = vs_entry;
+    c.ps_entry = ps_entry;
+    c.cs_entry = cs_entry;
+    c.ms_entry = ms_entry;
+    c.vs_hash = vs_hash;
+    c.ps_hash = ps_hash;
+    c.cs_hash = cs_hash;
+    c.ms_hash = ms_hash;
+
+    const std::uint8_t flags = static_cast<std::uint8_t>((has_xbox_game_rs ? 1u : 0u) |
+                                                         (is_compute ? 2u : 0u) |
+                                                         (has_mesh_stage ? 4u : 0u));
+    c.pso_hash = ComputePsoStagesHash(flags, {vs_hash, ps_hash, cs_hash, ms_entry, ms_hash});
+
+    // Entry names describe console programs across PC compiler revisions. This
+    // key schedules work only. The native library still validates the full PSO.
+    if (has_xbox_game_rs && !(vs_entry.empty() && ps_entry.empty() && cs_entry.empty() && ms_entry.empty())) {
+        std::uint64_t program = Fnv1a64Update(14695981039346656037ULL, &flags, 1u);
+        if (!is_compute) {
+            const auto& producer = has_mesh_stage ? ms_entry : vs_entry;
+            c.stage_families = {StageFamily(program, has_mesh_stage ? 'M' : 'V', producer, ps_entry),
+                                StageFamily(program, 'P', ps_entry, producer)};
+        }
+        std::uint64_t family = Fnv1a64Update(program, "permutation", sizeof("permutation"));
+        std::uint64_t source = Fnv1a64Update(program, "source", sizeof("source"));
+        std::uint64_t entry = Fnv1a64Update(program, "entry", sizeof("entry"));
+        bool all_sources_known = true;
+        bool indexed = false;
+        for (const auto* name : {&vs_entry, &ps_entry, &cs_entry, &ms_entry}) {
+            program = Fnv1a64Update(program, name->c_str(), name->size() + 1u);
+            family = HashPermutationName(family, *name, indexed);
+            const auto checksum = SourceChecksum(*name);
+            if (!name->empty() && checksum.empty()) all_sources_known = false;
+            source = Fnv1a64Update(source, checksum.data(), checksum.size());
+            source = Fnv1a64Update(source, "", 1);
+            if (!checksum.empty()) {
+                const auto length = static_cast<std::size_t>(checksum.data() - name->data()) - 1;
+                entry = Fnv1a64Update(entry, name->data(), length);
+            }
+            entry = Fnv1a64Update(entry, "", 1);
+        }
+        c.program_hash = program;
+        c.permutation_family = indexed ? family : 0;
+        c.source_family = all_sources_known ? source : 0;
+        c.entry_family = all_sources_known ? entry : 0;
+    } else if (has_xbox_game_rs && !(vs_hash.empty() && ps_hash.empty() && cs_hash.empty() && ms_hash.empty())) {
+        // DEC-198c: a title program whose entry names were stripped is identified by its translated
+        // stages, so first use and warmup of later runs still find it.
+        c.program_hash = c.pso_hash;
+    }
+
+    if (!has_xbox_game_rs) {
+        c.category = PsoCategory::ExternalOrNonGame;
+        return c;
+    }
+    if (is_compute) {
+        c.category = PsoCategory::Compute;
+        return c;
+    }
+    if (!has_mesh_stage && (IsUiBlitClearEntryName(vs_entry) || IsUiBlitClearEntryName(ps_entry))) {
+        c.category = PsoCategory::UiBlitClear;
+        return c;
+    }
+    c.category = PsoCategory::Scene3D;
+    return c;
+}
+
+std::string DescribePsoProgram(const PsoClassification& cls) {
+    std::string out;
+    const auto add = [&](const char* stage, const std::string& entry, const std::string& hash) {
+        if (entry.empty() && hash.empty()) return;
+        if (!out.empty()) out += ' ';
+        out += stage;
+        out += '=';
+        if (!entry.empty()) out += entry;
+        else out += '#' + hash.substr(0, 8);
+    };
+    add("VS", cls.vs_entry, cls.vs_hash);
+    add("PS", cls.ps_entry, cls.ps_hash);
+    add("CS", cls.cs_entry, cls.cs_hash);
+    add("MS", cls.ms_entry, cls.ms_hash);
+    if (out.empty()) {
+        char text[24]{};
+        std::snprintf(text, sizeof(text), "pso=%016llx", static_cast<unsigned long long>(cls.pso_hash));
+        out = text;
+    }
+    return out;
+}
+
+const char* PsoCategoryName(PsoCategory cat) noexcept {
+    switch (cat) {
+        case PsoCategory::ExternalOrNonGame: return "NonGame";
+        case PsoCategory::UiBlitClear: return "Stage1_UiBlitClear";
+        case PsoCategory::Compute: return "Stage2_Compute";
+        case PsoCategory::Scene3D: return "Stage3_Scene3D";
+        default: return "Unknown";
+    }
+}
+
+} // namespace xsx::d3d

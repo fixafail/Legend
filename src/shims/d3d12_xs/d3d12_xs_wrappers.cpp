@@ -3092,8 +3092,7 @@ GuestView ReadGuestView(XboxDevice* d, std::uint64_t src);
 Microsoft::WRL::ComPtr<ID3D12Resource> LateAddressBacking(GuestView token, UINT64& offset);
 UINT WriteRawAddressSrv(XboxDevice* device, D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* buffer,
                         UINT64 offset, UINT64 bytes, const RawBufferOffsets* offsets = nullptr, UINT slot = 0);
-void SubmitAddressSrvs(XboxDevice* device, PlacedHeapUses& uses, std::vector<std::shared_ptr<InputUploadBatch>>& uploads,
-                       std::vector<Microsoft::WRL::ComPtr<IUnknown>>& retained,
+void SubmitAddressSrvs(XboxDevice* device, PlacedHeapUses& uses, std::vector<Microsoft::WRL::ComPtr<IUnknown>>& retained,
                        const GuestViewStore::Consumer& consumer, bool capture_inputs);
 
 void MaterializePlacedImage(XboxDevice* d, GuestView token, SIZE_T dest, const void* owner, UINT slot,
@@ -5219,9 +5218,16 @@ struct XboxCommandList {
                 pso->bounded_resource_tables.load(std::memory_order_acquire)) {
                 return;
             }
-            if ((!pso->has_xbox_game_rs && any_res_table) || !pso->ready_native.load(std::memory_order_acquire) ||
-                !pso->bounded_resource_tables.load(std::memory_order_acquire)) {
-                broad("unresolved resource heap access");
+            if (!pso->ready_native.load(std::memory_order_acquire)) {
+                broad("pipeline not ready");
+                return;
+            }
+            if (!pso->bounded_resource_tables.load(std::memory_order_acquire)) {
+                broad("unbounded resource heap access");
+                return;
+            }
+            if (!pso->has_xbox_game_rs && any_res_table) {
+                broad("resource tables of a desktop root signature");
                 return;
             }
             for (UINT i = 0; i < rs->num_game_params && i < rs->params.size() && i < 64u; ++i) {
@@ -11091,20 +11097,14 @@ struct XboxCommandQueue {
                 const auto hr = s->owner->native->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s->submit_fence));
                 if (trace && FAILED(hr)) s->TraceFence("submit-without-fence", nullptr, 0, hr, trace_lists);
             }
-            const bool stages_addresses = s->owner && s->owner->guest_views->HasAddressSrvs();
-            std::optional<InputUploadPool::ReuseWindow> reuse;
             if (s->submit_fence && !s->submitted_inputs.empty()) {
                 const auto done = s->submit_fence->GetCompletedValue();
-                while (!s->submitted_inputs.empty() && s->submitted_inputs.front().fence_value <= done) {
-                    if (stages_addresses && done != UINT64_MAX && !reuse && !s->submitted_inputs.front().batches.empty())
-                        reuse.emplace(*s->owner->input_pool);
+                while (!s->submitted_inputs.empty() && s->submitted_inputs.front().fence_value <= done)
                     s->submitted_inputs.pop_front();
-                }
             }
-            if (stages_addresses)
-                SubmitAddressSrvs(s->owner, placed_heap_uses, uploads, in_flight_heaps,
+            if (s->owner && s->owner->guest_views->HasAddressSrvs())
+                SubmitAddressSrvs(s->owner, placed_heap_uses, in_flight_heaps,
                                   {s->submit_fence, s->submit_fence_val + 1}, input_capture_recordings != 0);
-            reuse.reset();
             const ComputeAliasPlan* failed_submit_plan = nullptr;
 #ifdef XSX_ENABLE_TRACE_OP
             size_t verified_enhanced{}, verified_snapshot{};
@@ -14024,7 +14024,7 @@ void SchedulePipelineWarmup(XboxDevice* device, XboxPipelineState* pso) noexcept
     static const auto prepare_all_variants = ReadProgramFilter("XSX_PREWARM_PSO_PROGRAM");
     if (warmup == PsoWarmup::None && MatchesProgram(c, prepare_all_variants)) warmup = PsoWarmup::Sibling;
     if (TraceProgramSchedule(c)) {
-        XSX_LOG_INFO("D3D12", "Declared pipeline " + c.vs_entry + c.ps_entry + c.cs_entry + c.ms_entry +
+        XSX_LOG_INFO("D3D12", "Declared pipeline " + DescribePsoProgram(c) +
             " variant=" + std::to_string(pso->warm_variant) + " warmup=" + std::to_string(static_cast<unsigned>(warmup)));
     }
     if (warmup != PsoWarmup::None) EnqueueAsyncPsoBuild(device, pso, warmup);
@@ -14047,12 +14047,11 @@ void RecordUsedPipeline(XboxDevice* device, XboxPipelineState* pso) noexcept {
     if (TraceProgramSchedule(c)) {
         char id[44]{};
         std::snprintf(id, sizeof(id), " variant=%016llX", static_cast<unsigned long long>(pso->warm_variant));
-        XSX_LOG_INFO("D3D12", "Bound pipeline " + c.vs_entry + c.ps_entry + c.cs_entry + c.ms_entry + id +
+        XSX_LOG_INFO("D3D12", "Bound pipeline " + DescribePsoProgram(c) + id +
             " shader=" + c.cs_hash + c.vs_hash + c.ps_hash + c.ms_hash);
     }
     if (device->pso_library.RecordProgramUse(c.program_hash)) {
-        XSX_LOG_INFO("D3D12", "First use of shader program: VS=" + c.vs_entry + " PS=" + c.ps_entry +
-            " CS=" + c.cs_entry + " MS=" + c.ms_entry);
+        XSX_LOG_INFO("D3D12", "First use of shader program: " + DescribePsoProgram(c));
     }
     device->pso_library.RecordProgramUse(pso->warm_variant);
     device->pso_library.RecordProgramUse(c.pso_hash);
@@ -15108,38 +15107,36 @@ UINT WriteRawAddressSrv(XboxDevice* d, D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12R
 
 // Submit-time descriptors follow the last legal guest store, including replay of a closed list.
 // Views created with native backing never enter this index. Guest heap slots can wrap at the native capacity.
-void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<std::shared_ptr<InputUploadBatch>>& uploads,
-                       std::vector<Microsoft::WRL::ComPtr<IUnknown>>& retained,
+// DEC-198a: every guest range of the submission is read in one coalesced pass into the persistent upload
+// cache. Unchanged bytes keep their upload, and a slot that already shows its upload is not written again.
+void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<Microsoft::WRL::ComPtr<IUnknown>>& retained,
                        const GuestViewStore::Consumer& consumer, bool capture_inputs) {
-    // A small constant shared by another in-flight list must not pin unrelated large address SRVs.
-    std::shared_ptr<InputUploadBatch> batch, constant_batch;
-    std::unordered_set<InputUploadBatch*> reused;
-    InputUploadBatch::Constants constants;
     const bool profile = ProfileSubmittedAddressSrvs();
     const auto start = profile ? xsx::QueryQpcNow() : 0;
-    UINT scoped_heaps = 0, full_heaps = 0;
+    UINT scoped_heaps = 0, full_heaps = 0, constants = 0, late = 0, writes = 0, kept = 0;
     const char* first_broad = nullptr;
     const auto stride = d->native->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    struct View {
+        SIZE_T dest;
+        GuestView token;
+        const RawBufferOffsets* offsets;
+        UINT slot;
+        std::size_t key;
+    };
+    std::vector<View> views;
+    std::vector<GuestViewStore::UploadKey> keys, natively_backed;
+    std::unordered_map<GuestViewStore::UploadKey, std::size_t, AddressUploadCache::KeyHash> key_index;
     for (auto& entry : uses.heaps) {
         if (entry.type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
         auto* heap = entry.heap->native;
         const auto capacity = PlacedDescriptorEffectiveCap(heap->GetDesc().NumDescriptors);
         const auto base = heap->GetCPUDescriptorHandleForHeapStart().ptr;
         if (!capacity) continue;
+        const RawBufferOffsets* offsets = &entry.heap->raw_offsets;
         auto refresh = [&](UINT64 begin, UINT64 end) {
-            auto sources = d->guest_views->AddressSrvs(base + begin * stride, base + end * stride);
-            if (sources.empty()) return;
-            const auto bind = [&](SIZE_T dest, const GuestView& token, ID3D12Resource* resource, UINT64 offset) {
-                WriteRawAddressSrv(d, {dest}, resource, offset, token.SubmittedBytes(),
-                                   &entry.heap->raw_offsets, static_cast<UINT>((dest - base) / stride));
-            };
-            const auto keep_constant = [&](SIZE_T dest, const GuestView& token, const GuestViewStore::ConstantLease& lease) {
-                if (lease.upload != constant_batch && reused.insert(lease.upload.get()).second) uploads.push_back(lease.upload);
-                if (capture_inputs) CaptureSubmittedAddress(dest, token.value, lease.resource, lease.offset, token.SubmittedBytes());
-            };
-            std::vector<InputUploadBatch::AddressRange> cpu_ranges, constant_ranges;
-            std::erase_if(sources, [&](const auto& source) {
-                const auto& [dest, token] = source;
+            for (const auto& [dest, token] : d->guest_views->AddressSrvs(base + begin * stride, base + end * stride)) {
+                const auto slot = static_cast<UINT>((dest - base) / stride);
+                const GuestViewStore::UploadKey key{token.value, token.SubmittedBytes()};
                 UINT64 offset{};
                 auto native = LateAddressBacking(token, offset);
                 if (IsTracedComputeSlot(dest)) {
@@ -15150,54 +15147,19 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<std::sha
                                          static_cast<UINT>((std::min<UINT64>)(token.SubmittedBytes(), 48)));
                 }
                 if (native) {
-                    bind(dest, token, native.Get(), offset);
+                    d->guest_views->ForgetAddressBinding(dest);
+                    natively_backed.push_back(key);
+                    WriteRawAddressSrv(d, {dest}, native.Get(), offset, token.SubmittedBytes(), offsets, slot);
                     if (capture_inputs) CaptureSubmittedAddress(dest, token.value, native.Get(), offset,
                         (std::min)(token.SubmittedBytes(), native->GetDesc().Width - offset));
                     retained.emplace_back(std::move(native));
-                    return true;
+                    ++late;
+                    continue;
                 }
-                const InputUploadBatch::AddressRange range{token.value, token.SubmittedBytes(), token.kind == GuestView::constant};
-                if (range.constant) {
-                    auto [it, added] = constants.try_emplace(range);
-                    if (added) it->second = InputUploadBatch::ReadConstant(range);
-                    if (const auto live = d->guest_views->AcquireConstant(dest, consumer, it->second); live.upload) {
-                        if (IsTracedComputeSlot(dest)) LogComputeTableTrace("submit", dest, "constant reuses pending upload", 0, 0);
-                        keep_constant(dest, token, live);
-                        return true;
-                    }
-                }
-                (range.constant ? constant_ranges : cpu_ranges).push_back(range);
-                return false;
-            });
-            if (sources.empty()) return;
-            const auto prepare = [&](auto& target, const auto& ranges) {
-                if (ranges.empty()) return;
-                if (!target) target = std::make_shared<InputUploadBatch>(d->input_pool);
-                target->PrepareAddressViews(d->native, ranges, constants);
-            };
-            prepare(batch, cpu_ranges);
-            prepare(constant_batch, constant_ranges);
-            for (const auto& [dest, token] : sources) {
-                const bool constant = token.kind == GuestView::constant;
-                const auto& selected = constant ? constant_batch : batch;
-                const auto view = selected->FindAddressView({token.value, token.SubmittedBytes(), constant});
-                const auto offset = view.resource ? view.gpu - view.resource->GetGPUVirtualAddress() : 0;
-                if (token.kind == GuestView::constant) {
-                    // Another native queue may have published the same slot during the CPU copy.
-                    const GuestViewStore::ConstantLease candidate{constant_batch, view.resource, offset};
-                    const auto publish = [&] { bind(dest, token, view.resource, offset); };
-                    const auto owner = d->guest_views->AcquireConstant(dest, consumer, view.constant_bytes, &candidate, std::cref(publish));
-                    if (IsTracedComputeSlot(dest)) {
-                        char detail[160]{};
-                        std::snprintf(detail, sizeof(detail), "constant upload=%p published=%d", view.resource,
-                                      owner.upload == candidate.upload ? 1 : 0);
-                        LogComputeTableTrace("submit", dest, detail, 0, 0);
-                    }
-                    keep_constant(dest, token, owner);
-                } else {
-                    bind(dest, token, view.resource, offset);
-                    if (capture_inputs) CaptureSubmittedAddress(dest, token.value, view.resource, offset, token.SubmittedBytes());
-                }
+                if (token.kind == GuestView::constant) ++constants;
+                const auto [it, added] = key_index.try_emplace(key, keys.size());
+                if (added) keys.push_back(key);
+                views.push_back({dest, token, offsets, slot, it->second});
             }
         };
         const bool scoped = !capture_inputs && entry.address_consumer && !entry.address_slots.unrestricted;
@@ -15228,24 +15190,61 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<std::sha
             }
         }
     }
+    AddressUploadCache::Stats stats{};
+    if (!keys.empty()) {
+        std::vector<GuestViewStore::UploadLocation> locations(keys.size());
+        d->guest_views->StageAddressViews(d->native, keys, consumer, locations, stats);
+        for (const auto& view : views) {
+            const auto& location = locations[view.key];
+            const auto bytes = keys[view.key].bytes;
+            bool written = true;
+            if (!location.resource) {
+                // Unreadable guest memory reads as a null view, as on a missing allocation.
+                d->guest_views->ForgetAddressBinding(view.dest);
+                WriteRawAddressSrv(d, {view.dest}, nullptr, 0, bytes, view.offsets, view.slot);
+            } else if (d->guest_views->ClaimAddressBinding(view.dest, location.allocation, bytes)) {
+                WriteRawAddressSrv(d, {view.dest}, location.resource, location.offset, bytes, view.offsets, view.slot);
+            } else {
+                written = false;
+            }
+            (written ? writes : kept)++;
+            if (IsTracedComputeSlot(view.dest)) {
+                char detail[192]{};
+                std::snprintf(detail, sizeof(detail), "upload=%p off=0x%llx allocation=%llu uploaded=%d written=%d",
+                              static_cast<void*>(location.resource), static_cast<unsigned long long>(location.offset),
+                              static_cast<unsigned long long>(location.allocation), location.uploaded ? 1 : 0, written ? 1 : 0);
+                LogComputeTableTrace("submit", view.dest, detail, 0, 0);
+            }
+            if (capture_inputs) CaptureSubmittedAddress(view.dest, view.token.value, location.resource, location.offset, bytes);
+        }
+    }
+    // A native buffer now owns these ranges. A constant view can take a native backing that an address
+    // view of the same bytes cannot, so only a range no view of this submission staged gives up its upload.
+    for (const auto& key : natively_backed)
+        if (!key_index.contains(key)) d->guest_views->ReleaseAddressUpload(key);
     if (profile) {
         static std::atomic<UINT64> submissions{};
         const auto n = 1 + submissions.fetch_add(1, std::memory_order_relaxed);
         const auto elapsed = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start);
         if (n <= 128 || std::has_single_bit(n) || elapsed >= 25'000'000) {
-            char msg[256]{};
-            std::snprintf(msg, sizeof(msg), "Address SRV submit %llu scoped=%u broad=%u unique=%zu bytes=%llu us=%.1f source_union=%llu constants=%llu region_queries=%llu",
-                n, scoped_heaps, full_heaps, (batch ? batch->CopiedAddressCount() : 0) +
-                    (constant_batch ? constant_batch->CopiedAddressCount() : 0),
-                (batch ? batch->CopiedAddressBytes() : 0) + (constant_batch ? constant_batch->CopiedAddressBytes() : 0),
-                elapsed / 1000.0, batch ? batch->DistinctSourceBytes() : 0ULL,
-                constant_batch ? constant_batch->CopiedAddressBytes() : 0ULL, batch ? batch->AddressRegionQueries() : 0ULL);
+            constexpr double mib = 1024.0 * 1024.0;
+            char msg[640]{};
+            std::snprintf(msg, sizeof(msg),
+                "Address SRV submit %llu scoped=%u broad=%u views=%zu constants=%u late=%u ranges=%zu bytes=%llu "
+                "hits=%zu reused=%llu uploads=%zu uploaded=%llu unreadable=%zu failed=%zu snapshot=%llu reads=%llu "
+                "region_queries=%llu writes=%u kept=%u slabs=%zu slab_mb=%.1f cached_mb=%.1f retired_mb=%.1f "
+                "evicted=%llu evicted_mb=%.1f ms=%.3f",
+                static_cast<unsigned long long>(n), scoped_heaps, full_heaps, views.size(), constants, late, stats.ranges,
+                static_cast<unsigned long long>(stats.bytes), stats.hits, static_cast<unsigned long long>(stats.reused_bytes),
+                stats.uploads, static_cast<unsigned long long>(stats.uploaded_bytes), stats.unreadable, stats.failed,
+                static_cast<unsigned long long>(stats.snapshot_bytes), static_cast<unsigned long long>(stats.reads),
+                static_cast<unsigned long long>(stats.region_queries), writes, kept, stats.slabs, stats.slab_bytes / mib,
+                stats.cached_bytes / mib, stats.retired_bytes / mib, static_cast<unsigned long long>(stats.evicted),
+                stats.evicted_bytes / mib, static_cast<double>(elapsed) / 1e6);
             if (first_broad) XSX_LOG_INFO("D3D12", std::string(msg) + " first_broad={" + first_broad + "}");
             else XSX_LOG_INFO("D3D12", msg);
         }
     }
-    if (batch) uploads.push_back(std::move(batch));
-    if (constant_batch) uploads.push_back(std::move(constant_batch));
 }
 
 // Copy a guest-visible descriptor by value. Native sources are always CPU-only heaps.
@@ -17011,7 +17010,7 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
         static const bool trace_jobs = GetEnvironmentVariableW(L"XSX_TRACE_PSO_WORKERS", nullptr, 0) != 0;
         if (trace_jobs) {
             const auto& c = pso_ref->classification;
-            XSX_LOG_INFO("D3D12", "Worker started pipeline " + c.cs_entry + c.vs_entry + c.ps_entry + c.ms_entry +
+            XSX_LOG_INFO("D3D12", "Worker started pipeline " + DescribePsoProgram(c) +
                 " variant=" + std::to_string(pso_ref->warm_variant));
         }
         (void)EnsurePsoMaterialized(owner, pso_ref.get(), speculative);
@@ -17037,7 +17036,7 @@ ID3D12PipelineState* EnsurePsoMaterializedForBind(XboxDevice* d, XboxPipelineSta
     static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_COLD_BINDS", nullptr, 0) != 0;
     const auto& c = xpso->classification;
     if (trace) {
-        XSX_LOG_INFO("D3D12", "First bind waiting " + c.vs_entry + c.ps_entry + c.cs_entry + c.ms_entry +
+        XSX_LOG_INFO("D3D12", "First bind waiting " + DescribePsoProgram(c) +
             " variant=" + std::to_string(xpso->warm_variant));
     }
     const auto start = xsx::QueryQpcNow();
@@ -17049,11 +17048,11 @@ ID3D12PipelineState* EnsurePsoMaterializedForBind(XboxDevice* d, XboxPipelineSta
     const auto elapsed = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start);
     if (trace && elapsed >= 100'000'000) {
         XSX_LOG_INFO("D3D12", "First bind completed in " + std::to_string(elapsed / 1'000'000) +
-            " ms: " + c.vs_entry + c.ps_entry + c.cs_entry + c.ms_entry + " variant=" + std::to_string(xpso->warm_variant));
+            " ms: " + DescribePsoProgram(c) + " variant=" + std::to_string(xpso->warm_variant));
     }
     if (ready && elapsed >= 1'000'000'000 &&
         d->pso_library.RecordSlowBind(c)) {
-        XSX_LOG_INFO("D3D12", "Scheduling shader variants after slow first use of " + c.vs_entry + c.ps_entry + c.cs_entry + c.ms_entry);
+        XSX_LOG_INFO("D3D12", "Scheduling shader variants after slow first use of " + DescribePsoProgram(c));
     }
     return ready;
 }
@@ -17209,7 +17208,7 @@ ID3D12PipelineState* EnsurePsoMaterialized(XboxDevice* d, XboxPipelineState* xps
     if (SUCCEEDED(hr) && created) {
         const bool cached = from_plib || d->pso_library.Store(xpso->plib_key_name, created);
         if (TraceProgramSchedule(cls)) {
-            XSX_LOG_INFO("D3D12", "Native state ready " + cls.cs_entry + cls.vs_entry + cls.ps_entry + cls.ms_entry +
+            XSX_LOG_INFO("D3D12", "Native state ready " + DescribePsoProgram(cls) +
                 " variant=" + std::to_string(xpso->warm_variant) + (from_plib ? " library=hit" : " library=miss"));
         }
         if (prewarm_only && cached && !xpso->recorded_use.load(std::memory_order_acquire)) {

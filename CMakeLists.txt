@@ -184,6 +184,7 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_root_abi_bridge.cpp
     src/shims/d3d12_xs/d3d12_placed_heap_watch.cpp
     src/shims/d3d12_xs/d3d12_pso_allowlist.cpp
+    src/shims/d3d12_xs/d3d12_pso_classify.cpp
     src/shims/d3d12_xs/d3d12_pso_library.cpp
     src/shims/d3d12_xs/d3d12_pipeline_stages.cpp
     src/shims/d3d12_xs/d3d12_page_pool.cpp
@@ -308,7 +309,12 @@ add_test(NAME xsx_xcrdapi_unit_test COMMAND xsx_xcrdapi_test_target)
 add_executable(xsx_d3d12_xs_test_target
     tests/d3d12_xs_unit_target.cpp
     src/shims/d3d12_xs/d3d12_pso_library.cpp
+    src/shims/d3d12_xs/d3d12_pso_classify.cpp
     src/shims/d3d12_xs/d3d12_quad_sample_mask.cpp
+    src/shims/d3d12_xs/d3d12_input_upload.cpp
+    src/shims/d3d12_xs/d3d12_allocation_trace.cpp
+    src/shims/d3d12_xs/d3d12_guest_views.cpp
+    src/shims/d3d12_xs/gfx10_surface_layout.cpp
 )
 target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs shim_xg_xs dbghelp)
 add_test(NAME xsx_d3d12_xs_unit_test COMMAND xsx_d3d12_xs_test_target)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shader/scarlett_root_abi.h"
+#include "shims/d3d12_xs/d3d12_input_upload.h"
 #include <d3d12.h>
 #include <wrl/client.h>
 
@@ -8,16 +9,14 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
 namespace xsx::d3d {
-
-class InputUploadBatch;
 
 // Guest code can copy a descriptor to command memory with ordinary CPU stores.
 // Keep the portable representation small enough for a four-DWORD buffer descriptor.
@@ -76,20 +75,19 @@ public:
     bool HasAddressSrvs() const noexcept { return has_address_srvs_.load(std::memory_order_relaxed); }
     bool ForgetAddressSrv(SIZE_T handle);
     std::vector<std::pair<SIZE_T, GuestView>> AddressSrvs(SIZE_T begin, SIZE_T end) const;
-    struct Consumer {
-        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-        UINT64 value;
-    };
-    // An immutable table slot can be read concurrently by multiple lists and queues.
-    // Publish the native descriptor once and keep that exact upload on every reader's fence.
-    using ConstantBytes = std::shared_ptr<const std::vector<std::uint8_t>>;
-    struct ConstantLease {
-        std::shared_ptr<InputUploadBatch> upload;
-        ID3D12Resource* resource = nullptr;
-        UINT64 offset = 0;
-    };
-    ConstantLease AcquireConstant(SIZE_T slot, const Consumer& consumer, const ConstantBytes& bytes,
-        const ConstantLease* candidate = nullptr, const std::function<void()>& publish = {});
+    using Consumer = FenceReader;
+    // DEC-198a: guest memory that submissions bind as raw views (address SRVs and table constants)
+    // stays in persistent uploads; see AddressUploadCache.
+    using UploadKey = AddressUploadCache::Key;
+    using UploadLocation = AddressUploadCache::Location;
+    void StageAddressViews(ID3D12Device* device, std::span<const UploadKey> keys, const Consumer& consumer,
+                           std::span<UploadLocation> locations, AddressUploadCache::Stats& stats);
+    void ReleaseAddressUpload(const UploadKey& key);
+    // True when the native descriptor at dest has to be written to show this upload, because dest
+    // has not shown it since the last Remember, ForgetAddressSrv or RemoveHeap of dest. Records it.
+    bool ClaimAddressBinding(SIZE_T dest, std::uint64_t allocation, std::uint64_t bytes);
+    // dest now shows a view that does not come from the upload cache.
+    void ForgetAddressBinding(SIZE_T dest);
 
 private:
     struct Heap { const void* owner; SIZE_T native; std::uint64_t guest, guest_size; UINT count, stride, guest_stride; bool shader_visible; };
@@ -106,14 +104,13 @@ private:
     std::vector<Heap> heaps_;
     std::unordered_map<SIZE_T, GuestView> registered_;
     std::map<SIZE_T, GuestView> address_srvs_;
-    struct ConstantBinding {
-        std::weak_ptr<InputUploadBatch> upload;
-        std::weak_ptr<const std::vector<std::uint8_t>> bytes;
-        std::vector<Consumer> readers;
-        ID3D12Resource* resource = nullptr;
-        UINT64 offset = 0;
+    struct SlotBinding {
+        std::uint64_t allocation = 0;
+        std::uint64_t bytes = 0;
     };
-    std::unordered_map<SIZE_T, ConstantBinding> submitted_constants_;
+    // The cached upload each native slot shows; only exact matches skip the descriptor write.
+    std::unordered_map<SIZE_T, SlotBinding> slot_bindings_;
+    AddressUploadCache uploads_{AddressUploadBudgetFromEnvironment()};
     std::atomic<bool> has_address_srvs_{false};
     std::unordered_map<SIZE_T, Microsoft::WRL::ComPtr<ID3D12Resource>> resident_images_;
     std::vector<xsx::shader::DecodedGfx10ImageDesc> image_shapes_;

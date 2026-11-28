@@ -135,7 +135,7 @@ static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& res
         }
     }
     result.fixed_table_access = stage.resource_access->fixed_tables;
-    if (stage.guest_bounded_resource_tables) {
+    if (stage.guest_bounded_resource_tables || StageLimitsResourcesToRootTables(result)) {
         result.bounded_resource_tables = true;
     }
     if (!result.may_access_textures || stage.guest_no_mimg ||

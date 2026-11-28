@@ -727,6 +727,51 @@ bool TestQuadSampleMaskGuestPixels() {
     return ok;
 }
 
+bool TestNativeDxilRootTableScope() {
+    // Like the 52 compute shaders of XboxBvhBuilder.dll: root descriptors only, no heap indexing.
+    const auto bounded = CompileHlslToSignedDxil(
+        "RWByteAddressBuffer o : register(u0);\n"
+        "[numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { o.Store(id.x * 4, id.x); }\n",
+        "main", ShaderStage::Compute, 6u);
+    // Shader Model 6.6 dynamic resources index the descriptor heap directly.
+    const auto indexed = CompileHlslToSignedDxil(
+        "[numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+        "    RWByteAddressBuffer o = ResourceDescriptorHeap[id.x & 7];\n"
+        "    o.Store(0, id.x);\n"
+        "}\n",
+        "main", ShaderStage::Compute, 6u);
+    if (!bounded.success || !indexed.success) {
+        std::fprintf(stderr, "[FAIL] DEC-198b native test shaders did not compile\n");
+        return false;
+    }
+    ShaderRecompiler compiler;
+    compiler.Initialize({}, 6);
+    xsx::d3d::PipelineStages stages;
+    const auto prepare = [&](const std::vector<std::uint8_t>& dxil) {
+        const auto stage = stages.Intern(compiler, dxil.data(), dxil.size(), ShaderStage::Compute, {});
+        return xsx::d3d::PipelineStages::Prepare(compiler, *stage, false);
+    };
+    const auto limited = prepare(bounded.bytecode);
+    const auto heap = prepare(indexed.bytecode);
+    bool ok = limited && limited->passthrough_native && limited->bounded_resource_tables &&
+              limited->images_within_root_tables && xsx::d3d::StageLimitsResourcesToRootTables(*limited);
+    ok &= heap && heap->passthrough_native && !heap->bounded_resource_tables &&
+          !xsx::d3d::StageLimitsResourcesToRootTables(*heap);
+    // Without its SFI0 part a native container proves nothing about heap indexing.
+    RecompileResult stripped;
+    stripped.passthrough_native = true;
+    stripped.dxil_bytecode = bounded.bytecode;
+    for (std::size_t i = 0; i + 4 <= stripped.dxil_bytecode.size(); ++i)
+        if (std::memcmp(stripped.dxil_bytecode.data() + i, "SFI0", 4) == 0) std::memcpy(stripped.dxil_bytecode.data() + i, "XXXX", 4);
+    ok &= !xsx::d3d::StageLimitsResourcesToRootTables(stripped);
+    RecompileResult translated;
+    translated.dxil_bytecode = bounded.bytecode;
+    ok &= !xsx::d3d::StageLimitsResourcesToRootTables(translated);
+    if (ok) std::printf("[PASS] DEC-198b native DXIL without heap indexing stays within its root tables\n");
+    else std::fprintf(stderr, "[FAIL] DEC-198b native DXIL resource scope\n");
+    return ok;
+}
+
 bool TestPkt18GraphicsIoAndGoldenImage() {
     if (!TestInactivePixelInputPacking()) {
         std::fprintf(stderr, "[FAIL] Inactive pixel input packing or projection cache isolation\n");

@@ -24,7 +24,7 @@ void GuestViewStore::RemoveHeap(const void* owner) {
         std::erase_if(registered_, in_heap);
         std::erase_if(resident_images_, in_heap);
         std::erase_if(address_srvs_, in_heap);
-        std::erase_if(submitted_constants_, in_heap);
+        std::erase_if(slot_bindings_, in_heap);
     }
     has_address_srvs_.store(!address_srvs_.empty(), std::memory_order_relaxed);
     std::erase_if(heaps_, [&](const Heap& h) { return h.owner == owner; });
@@ -32,7 +32,8 @@ void GuestViewStore::RemoveHeap(const void* owner) {
 
 void GuestViewStore::Shutdown() noexcept {
     std::lock_guard lock(mutex_);
-    submitted_constants_.clear();
+    slot_bindings_.clear();
+    uploads_.Shutdown();
     resident_images_.clear();
     by_resource_.clear();
     slots_.clear();
@@ -259,14 +260,13 @@ bool GuestViewStore::DescribeImage(GuestView token, xsx::shader::DecodedGfx10Ima
 
 void GuestViewStore::Remember(SIZE_T handle, GuestView token, ID3D12Resource* resident, bool cpu_constant) {
     std::lock_guard lock(mutex_);
+    // Each caller writes the native descriptor at handle or resets its raw offset,
+    // so the next submission has to write an address view there again.
+    slot_bindings_.erase(handle);
     if (token.IsAddressSrv() || cpu_constant) {
-        auto& previous = address_srvs_[handle];
-        if (previous.kind != token.kind || previous.value != token.value || previous.size != token.size)
-            submitted_constants_.erase(handle);
-        previous = token;
+        address_srvs_[handle] = token;
         has_address_srvs_.store(true, std::memory_order_relaxed);
     } else if (!address_srvs_.empty() && address_srvs_.erase(handle)) {
-        submitted_constants_.erase(handle);
         has_address_srvs_.store(!address_srvs_.empty(), std::memory_order_relaxed);
     }
     if (token.Valid()) registered_[handle] = token;
@@ -285,7 +285,7 @@ bool GuestViewStore::ForgetAddressSrv(SIZE_T handle) {
     if (!HasAddressSrvs()) return false;
     std::lock_guard lock(mutex_);
     if (!address_srvs_.erase(handle)) return false;
-    submitted_constants_.erase(handle);
+    slot_bindings_.erase(handle);
     registered_.erase(handle);
     has_address_srvs_.store(!address_srvs_.empty(), std::memory_order_relaxed);
     return true;
@@ -297,44 +297,27 @@ std::vector<std::pair<SIZE_T, GuestView>> GuestViewStore::AddressSrvs(SIZE_T beg
     return {address_srvs_.lower_bound(begin), address_srvs_.lower_bound(end)};
 }
 
-GuestViewStore::ConstantLease GuestViewStore::AcquireConstant(SIZE_T slot, const Consumer& consumer, const ConstantBytes& bytes,
-    const ConstantLease* candidate, const std::function<void()>& publish) {
+void GuestViewStore::StageAddressViews(ID3D12Device* device, std::span<const UploadKey> keys, const Consumer& consumer,
+                                       std::span<UploadLocation> locations, AddressUploadCache::Stats& stats) {
+    uploads_.Stage(device, keys, consumer, locations, stats);
+}
+
+void GuestViewStore::ReleaseAddressUpload(const UploadKey& key) {
+    uploads_.Release(key);
+}
+
+bool GuestViewStore::ClaimAddressBinding(SIZE_T dest, std::uint64_t allocation, std::uint64_t bytes) {
     std::lock_guard lock(mutex_);
-    auto it = submitted_constants_.find(slot);
-    std::shared_ptr<InputUploadBatch> upload;
-    if (it != submitted_constants_.end()) {
-        auto& readers = it->second.readers;
-        std::erase_if(readers, [](const Consumer& reader) {
-            return reader.fence && reader.fence->GetCompletedValue() >= reader.value;
-        });
-        if (!readers.empty()) {
-            // The conservative shader scope can also contain independently updated slots.
-            // Only exactly matching contents allow us to reuse a pending native descriptor.
-            const auto previous = it->second.bytes.lock();
-            if (previous == bytes || (previous && bytes && *previous == *bytes))
-                upload = it->second.upload.lock();
-        }
-    }
-    if (!upload) {
-        if (!candidate) return {};
-        publish();
-        if (it == submitted_constants_.end()) it = submitted_constants_.try_emplace(slot).first;
-        it->second.upload = candidate->upload;
-        it->second.bytes = bytes;
-        it->second.resource = candidate->resource;
-        it->second.offset = candidate->offset;
-        it->second.readers.clear();
-        upload = candidate->upload;
-    }
-    auto& readers = it->second.readers;
-    for (auto& reader : readers) {
-        if (reader.fence.Get() == consumer.fence.Get()) {
-            reader.value = (std::max)(reader.value, consumer.value);
-            return {std::move(upload), it->second.resource, it->second.offset};
-        }
-    }
-    readers.push_back(consumer);
-    return {std::move(upload), it->second.resource, it->second.offset};
+    const auto [it, added] = slot_bindings_.try_emplace(dest, SlotBinding{allocation, bytes});
+    if (added) return true;
+    if (it->second.allocation == allocation && it->second.bytes == bytes) return false;
+    it->second = {allocation, bytes};
+    return true;
+}
+
+void GuestViewStore::ForgetAddressBinding(SIZE_T dest) {
+    std::lock_guard lock(mutex_);
+    slot_bindings_.erase(dest);
 }
 
 } // namespace xsx::d3d

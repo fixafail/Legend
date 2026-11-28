@@ -7,6 +7,9 @@
 #include "shims/d3d12_xs/d3d12_gpu_va_index.h"
 #include "shims/d3d12_xs/d3d12_indirect_layout.h"
 #include "shims/d3d12_xs/d3d12_readable_region.h"
+#include "shims/d3d12_xs/d3d12_input_upload.h"
+#include "shims/d3d12_xs/d3d12_guest_views.h"
+#include "shims/d3d12_xs/d3d12_pso_allowlist.h"
 #include "shims/xg_xs/xg_types.h"
 #include "shims/xmem/xmem_types.h"
 #include "shims/d3d12_xs/d3d12_pso_library.h"
@@ -15,6 +18,7 @@
 #include "quad_mask_test_support.h"
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <thread>
@@ -29,6 +33,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 extern "C" {
@@ -2245,27 +2250,26 @@ bool TestGuestBackingConcurrency(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag
 // AUD-001 (DEC-197): every one of the 150 Scarlett command list slots, checked against the function
 // the guest vtable really holds (resolved through d3d12_xs.pdb). A trap slot holds TrapSlot<0, slot>,
 // a hint slot HintSlot<0, slot>, and an implemented slot the method of kCommandListMethods; the few
-// implementations named differently are listed explicitly. The linker folds identical functions, so a
-// slot may also show the name of its folded twin.
+// implementations named differently are listed explicitly. The linker folds identical functions onto
+// one address (NopX shares its empty body with other functions, SyncTopOfPipeX with SyncBottomOfPipeX),
+// and which of their names SymFromAddr reports depends on the link. The check therefore accepts a slot
+// when the expected function is among all names the PDB records at the slot's address.
 bool TestCommandListVtableContract(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     using xsx::d3d::abi::SlotKind;
-    struct Alias { UINT slot; const char* function; const char* folded_twin; };
+    struct Alias { UINT slot; const char* function; };
     static const Alias kAliases[] = {
-        {0u, "Qi", nullptr},
-        {41u, "SetComputeRootCBV", nullptr},
-        {42u, "SetGraphicsRootCBV", nullptr},
-        {43u, "SetComputeRootSRV", nullptr},
-        {44u, "SetGraphicsRootSRV", nullptr},
-        {45u, "SetComputeRootUAV", nullptr},
-        {46u, "SetGraphicsRootUAV", nullptr},
-        {53u, "ClearUavUint", nullptr},
-        {54u, "ClearUavFloat", nullptr},
-        {70u, "OMSetDepthBounds", nullptr},
-        {84u, "NopX", "KickoffX"},                          // empty, like XboxCommandQueue::KickoffX
-        {120u, "EmitRaytracingPostbuildInfo", nullptr},
-        {131u, "SyncTopOfPipeX", "SyncBottomOfPipeX"},     // both a full pipeline sync
-        {132u, "SyncBottomOfPipeX", "SyncTopOfPipeX"},
-        {148u, "CmdList_AllocateCommandMemory", nullptr},
+        {0u, "Qi"},
+        {41u, "SetComputeRootCBV"},
+        {42u, "SetGraphicsRootCBV"},
+        {43u, "SetComputeRootSRV"},
+        {44u, "SetGraphicsRootSRV"},
+        {45u, "SetComputeRootUAV"},
+        {46u, "SetGraphicsRootUAV"},
+        {53u, "ClearUavUint"},
+        {54u, "ClearUavFloat"},
+        {70u, "OMSetDepthBounds"},
+        {120u, "EmitRaytracingPostbuildInfo"},
+        {148u, "CmdList_AllocateCommandMemory"},
     };
     bool ok = true;
     void* alloc = nullptr;
@@ -2284,35 +2288,42 @@ bool TestCommandListVtableContract(void* dev, xsx::d3d::IXsxD3D12Diagnostics* di
     const bool symbols = SymInitializeW(process, nullptr, FALSE) &&
         SymLoadModuleExW(process, nullptr, shim_path, nullptr, reinterpret_cast<DWORD64>(shim), 0, nullptr, 0) != 0;
     ok &= Check(symbols, "d3d12_xs.pdb could not be loaded for the vtable contract");
+    // Every name the PDB records per address, reduced to its last component.
+    std::unordered_map<DWORD64, std::vector<std::string>> names_at;
+    if (symbols) {
+        const auto collect = [](PSYMBOL_INFO info, ULONG, PVOID context) -> BOOL {
+            auto& names = *static_cast<std::unordered_map<DWORD64, std::vector<std::string>>*>(context);
+            const std::string full(info->Name, info->NameLen);
+            const auto last = full.rfind("::");
+            names[info->Address].push_back(last == std::string::npos ? full : full.substr(last + 2));
+            return TRUE;
+        };
+        ok &= Check(SymEnumSymbols(process, reinterpret_cast<ULONG64>(shim), "*", collect, &names_at) && !names_at.empty(),
+                    "d3d12_xs.pdb symbols could not be enumerated for the vtable contract");
+    }
     const auto* vtable = *static_cast<const void* const* const*>(cl);
     UINT mismatches = 0;
     for (UINT slot = 0; symbols && slot < xsx::d3d::abi::kCommandListMethods.size(); ++slot) {
         const char* described = nullptr;
         UINT kind = 0;
         const bool known = SUCCEEDED(diag->DescribeAbiSlot(0u, slot, &described, &kind));
-        alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 1024]{};
-        auto* symbol = reinterpret_cast<SYMBOL_INFO*>(buffer);
-        symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
-        symbol->MaxNameLen = 1024;
-        DWORD64 displacement = 0;
-        const bool resolved = SymFromAddr(process, reinterpret_cast<DWORD64>(vtable[slot]), &displacement, symbol) && displacement == 0;
-        const std::string full = resolved ? std::string(symbol->Name) : std::string("<unresolved>");
-        const auto last = full.rfind("::");
-        const std::string function = last == std::string::npos ? full : full.substr(last + 2);
-        std::string expected(xsx::d3d::abi::kCommandListMethods[slot]), twin;
+        std::string expected(xsx::d3d::abi::kCommandListMethods[slot]);
         if (kind == static_cast<UINT>(SlotKind::trap)) expected = "TrapSlot<0," + std::to_string(slot) + ">";
         else if (kind == static_cast<UINT>(SlotKind::hint)) expected = "HintSlot<0," + std::to_string(slot) + ">";
         else
             for (const auto& alias : kAliases)
-                if (alias.slot == slot) {
-                    expected = alias.function;
-                    twin = alias.folded_twin ? alias.folded_twin : "";
-                }
-        const bool match = known && described && (expected == function || (!twin.empty() && twin == function)) &&
-                           std::string_view(described) == xsx::d3d::abi::kCommandListMethods[slot];
-        if (!match && mismatches++ < 40)
-            std::fprintf(stderr, "  slot %u %s (kind %u): vtable holds %s\n", slot,
-                         std::string(xsx::d3d::abi::kCommandListMethods[slot]).c_str(), kind, full.c_str());
+                if (alias.slot == slot) expected = alias.function;
+        const auto at = names_at.find(reinterpret_cast<DWORD64>(vtable[slot]));
+        const bool holds = at != names_at.end() && std::find(at->second.begin(), at->second.end(), expected) != at->second.end();
+        const bool match = known && described && holds && std::string_view(described) == xsx::d3d::abi::kCommandListMethods[slot];
+        if (!match && mismatches++ < 40) {
+            std::string names;
+            if (at != names_at.end())
+                for (const auto& name : at->second) names += (names.empty() ? "" : ", ") + name;
+            std::fprintf(stderr, "  slot %u %s (kind %u): expected %s, vtable address holds %s\n", slot,
+                         std::string(xsx::d3d::abi::kCommandListMethods[slot]).c_str(), kind, expected.c_str(),
+                         names.empty() ? "<no symbol>" : names.c_str());
+        }
     }
     ok &= Check(symbols && mismatches == 0, "A command list vtable slot does not hold the function of its Scarlett method");
     if (symbols) SymCleanup(process);
@@ -2441,9 +2452,267 @@ DWORD RunAbortChild(const char* scenario, std::string* report, const char* env_n
     return code;
 }
 
+// --- DEC-198a: one coalesced guest snapshot per submission and a persistent upload cache ---
+struct SnapshotResult {
+    std::vector<std::uint8_t> bytes;
+    unsigned pieces = 0;
+    bool failed = false;
+};
+
+bool TestBulkGuestSnapshot() {
+    using xsx::d3d::BulkGuestSnapshot;
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const std::uint64_t page = system.dwPageSize;
+    constexpr std::uint64_t chunk = BulkGuestSnapshot::kChunkBytes;
+    const std::uint64_t readable = 3 * chunk;
+    const std::uint64_t total = readable + 2 * page;
+    auto* memory = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, static_cast<SIZE_T>(total), MEM_RESERVE | MEM_COMMIT,
+                                                           PAGE_READWRITE));
+    if (!Check(memory != nullptr, "Allocate guest memory for the snapshot")) return false;
+    for (std::uint64_t i = 0; i < total; ++i) memory[i] = static_cast<std::uint8_t>(i * 131u + (i >> 12));
+    DWORD old{};
+    bool ok = Check(VirtualProtect(memory + readable, static_cast<SIZE_T>(page), PAGE_NOACCESS, &old) != 0,
+                    "Protect the hole in the snapshot memory");
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    const std::vector<BulkGuestSnapshot::Range> ranges{
+        {base, 256},                                   // 0..3 share one read
+        {base + 256, 512},                             //   adjacent
+        {base + 64, 64},                               //   interior
+        {base + 768 + 4096, 1024},                     //   behind a small readable gap
+        {base + (1ull << 20), 4096},                   // 4: the gap before it is too large
+        {base + (1ull << 20) + 8192, 2 * chunk + 100}, // 5: arrives in three pieces
+        {base + readable - 128, 128},                  // 6: ends where the hole begins
+        {base + readable - 16, 64},                    // 7: crosses into the hole
+        {base + readable + page, 128},                 // 8: behind the hole; the gap is not readable
+    };
+    std::vector<SnapshotResult> got(ranges.size());
+    BulkGuestSnapshot snapshot;
+    if (ok) {
+        snapshot.Read(ranges, [&](std::size_t i, std::uint64_t offset, const std::uint8_t* data, std::uint64_t length) {
+            auto& result = got[i];
+            ++result.pieces;
+            if (!data || offset != result.bytes.size()) {
+                result.failed = true;
+                return;
+            }
+            result.bytes.insert(result.bytes.end(), data, data + length);
+        });
+        for (std::size_t i = 0; i < ranges.size(); ++i) {
+            if (i == 7) continue;
+            ok &= Check(!got[i].failed && got[i].bytes.size() == ranges[i].bytes &&
+                        std::memcmp(got[i].bytes.data(), reinterpret_cast<const void*>(ranges[i].address),
+                                    got[i].bytes.size()) == 0,
+                        "Snapshot returned other bytes than the guest holds");
+        }
+        ok &= Check(got[7].failed && got[7].pieces == 1 && got[7].bytes.empty(), "A range into PAGE_NOACCESS was read");
+        ok &= Check(got[5].pieces == 3 && got[0].pieces == 1 && got[1].pieces == 1,
+                    "Ranges did not arrive in pieces of at most 8 MiB");
+        // Ranges 0-3 share one read, 4, 6 and 8 are read alone, 5 needs three reads.
+        ok &= Check(snapshot.Reads() == 7, "Snapshot did not coalesce its reads");
+        ok &= Check(snapshot.RegionQueries() <= 4, "Snapshot queried the same region again");
+        ok &= Check(snapshot.BytesRead() == (768 + 4096 + 1024) + 4096 + (2 * chunk + 100) + 128 + 128,
+                    "Snapshot read bytes outside its ranges");
+    }
+    VirtualFree(memory, 0, MEM_RELEASE);
+    if (ok) std::printf("[PASS] DEC-198a guest snapshot: coalesced reads, 8 MiB pieces, unreadable ranges\n");
+    return ok;
+}
+
+// Test-only readback; the cache itself only ever writes upload memory.
+bool ReadUpload(ID3D12Resource* resource, std::uint64_t offset, std::uint64_t bytes, std::vector<std::uint8_t>& out) {
+    void* mapped = nullptr;
+    const D3D12_RANGE range{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + bytes)};
+    if (!resource || FAILED(resource->Map(0, &range, &mapped)) || !mapped) return false;
+    const auto* first = static_cast<const std::uint8_t*>(mapped) + offset;
+    out.assign(first, first + bytes);
+    const D3D12_RANGE written{};
+    resource->Unmap(0, &written);
+    return true;
+}
+
+bool ScribbleUpload(ID3D12Resource* resource, std::uint64_t offset, std::uint64_t bytes) {
+    void* mapped = nullptr;
+    const D3D12_RANGE none{};
+    if (!resource || FAILED(resource->Map(0, &none, &mapped)) || !mapped) return false;
+    std::memset(static_cast<std::uint8_t*>(mapped) + offset, 0xEE, static_cast<std::size_t>(bytes));
+    const D3D12_RANGE written{static_cast<SIZE_T>(offset), static_cast<SIZE_T>(offset + bytes)};
+    resource->Unmap(0, &written);
+    return true;
+}
+
+bool TestAddressUploadCache(ID3D12Device* device) {
+    using Cache = xsx::d3d::AddressUploadCache;
+    if (!Check(device != nullptr, "Native device for the upload cache")) return false;
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const std::uint64_t page = system.dwPageSize;
+    constexpr std::uint64_t size = 64 * 1024;
+    auto* memory = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, static_cast<SIZE_T>(size + page), MEM_RESERVE | MEM_COMMIT,
+                                                           PAGE_READWRITE));
+    if (!Check(memory != nullptr, "Allocate guest memory for the upload cache")) return false;
+    for (std::uint64_t i = 0; i < size; ++i) memory[i] = static_cast<std::uint8_t>(i * 7u + 3u);
+    DWORD old{};
+    bool ok = Check(VirtualProtect(memory + size, static_cast<SIZE_T>(page), PAGE_NOACCESS, &old) != 0,
+                    "Protect the page behind the cached guest memory");
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    ok &= Check(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))), "Create the reader fence");
+    const auto g = reinterpret_cast<std::uint64_t>(memory);
+    std::vector<Cache::Key> keys{{g, 4096}, {g + 8192, 1002}, {g + 16384, 300}};
+    std::vector<Cache::Location> at(keys.size());
+    Cache::Stats stats{};
+    Cache cache(1ull << 30);
+    const auto matches = [&](const Cache::Location& location, const Cache::Key& key) {
+        std::vector<std::uint8_t> bytes;
+        return location.resource && ReadUpload(location.resource, location.offset, key.bytes, bytes) &&
+               std::memcmp(bytes.data(), reinterpret_cast<const void*>(key.address), static_cast<std::size_t>(key.bytes)) == 0;
+    };
+    if (ok) {
+        cache.Stage(device, keys, {fence, 1}, at, stats);
+        ok &= Check(stats.uploads == 3 && stats.hits == 0 && stats.uploaded_bytes == 4096 + 1002 + 300 &&
+                    stats.slabs == 1 && stats.reads == 1,
+                    "First submission did not read the ranges once and upload each of them");
+        for (std::size_t i = 0; i < keys.size(); ++i) ok &= Check(matches(at[i], keys[i]), "Upload does not hold the guest bytes");
+        std::vector<std::uint8_t> tail;
+        ok &= Check(ReadUpload(at[1].resource, at[1].offset + 1002, 22, tail) &&
+                    std::all_of(tail.begin(), tail.end(), [](std::uint8_t b) { return b == 0; }),
+                    "The bytes behind a partial last DWORD are not zero");
+
+        // The dirty check compares guest memory with the host shadow and never reads the upload heap:
+        // bytes scribbled into an upload stay unnoticed while the guest is unchanged.
+        ok &= Check(ScribbleUpload(at[0].resource, at[0].offset, 4096), "Scribble over the first upload");
+        const auto first = at;
+        cache.Stage(device, keys, {fence, 2}, at, stats);
+        ok &= Check(stats.hits == 3 && stats.uploads == 0 && stats.uploaded_bytes == 0 &&
+                    stats.reused_bytes == 4096 + 1002 + 300, "Unchanged guest bytes were uploaded again");
+        for (std::size_t i = 0; i < keys.size(); ++i)
+            ok &= Check(at[i].allocation == first[i].allocation && at[i].resource == first[i].resource &&
+                        at[i].offset == first[i].offset && !at[i].uploaded, "An unchanged range changed its upload");
+
+        // Work that reads value 2 is still pending: a change moves the range, the old location keeps its bytes.
+        const auto before = memory[8192 + 10];
+        memory[8192 + 10] = static_cast<std::uint8_t>(before ^ 0x5A);
+        cache.Stage(device, keys, {fence, 3}, at, stats);
+        ok &= Check(stats.uploads == 1 && stats.hits == 2 && stats.uploaded_bytes == 1002 && stats.retired_bytes == 1024,
+                    "A range read by pending work was overwritten");
+        ok &= Check(at[1].allocation != first[1].allocation && at[1].uploaded && matches(at[1], keys[1]),
+                    "The moved range does not hold the new guest bytes");
+        std::vector<std::uint8_t> kept;
+        ok &= Check(ReadUpload(first[1].resource, first[1].offset + 10, 1, kept) && kept[0] == before,
+                    "Pending work lost the bytes it reads");
+        const auto moved = at[1];
+
+        // Every reader is done: the change lands in place, only the changed byte is written,
+        // and the retired location returns to its slab.
+        ok &= Check(SUCCEEDED(fence->Signal(3)), "Signal the reader fence");
+        memory[8192 + 500] ^= 0x33;
+        cache.Stage(device, keys, {fence, 4}, at, stats);
+        ok &= Check(stats.uploads == 1 && stats.uploaded_bytes == 1 && stats.retired_bytes == 0 &&
+                    at[1].allocation == moved.allocation && at[1].offset == moved.offset && matches(at[1], keys[1]),
+                    "A range without pending readers was not updated in place");
+
+        // The freed block serves the next range of its size from the same slab.
+        keys.push_back({g + 24576, 1002});
+        at.resize(keys.size());
+        cache.Stage(device, keys, {fence, 5}, at, stats);
+        ok &= Check(stats.slabs == 1 && at[3].resource == first[1].resource && at[3].offset == first[1].offset &&
+                    matches(at[3], keys[3]), "A freed slab block was not reused");
+
+        // A range now bound from a native buffer leaves the cache once its readers are done.
+        ok &= Check(SUCCEEDED(fence->Signal(5)), "Signal the reader fence again");
+        cache.Release(keys[2]);
+        keys.erase(keys.begin() + 2);
+        at.resize(keys.size());
+        cache.Stage(device, keys, {fence, 6}, at, stats);
+        ok &= Check(stats.entries == 3 && stats.hits == 3, "A released range stayed in the cache");
+
+        // Unreadable guest memory yields no upload and no entry.
+        const std::vector<Cache::Key> hole{{g + size - 16, 64}};
+        std::vector<Cache::Location> none(1);
+        cache.Stage(device, hole, {fence, 7}, none, stats);
+        ok &= Check(!none[0].resource && stats.unreadable == 1 && stats.entries == 3, "Unreadable guest memory was cached");
+    }
+    if (ok) {
+        // Over budget, ranges the current submission does not stage leave in LRU order, but only
+        // after the work that reads them has finished.
+        Cache tight(8192);
+        const std::vector<Cache::Key> pair{{g, 4096}, {g + 8192, 1002}};
+        const std::vector<Cache::Key> other{{g + 32768, 4096}};
+        std::vector<Cache::Location> two(2), one(1);
+        ok &= Check(SUCCEEDED(fence->Signal(9)), "Advance the reader fence");
+        tight.Stage(device, pair, {fence, 10}, two, stats);
+        tight.Stage(device, other, {fence, 11}, one, stats);
+        ok &= Check(stats.evicted == 0 && stats.cached_bytes == 4096 + 1024 + 4096,
+                    "Eviction removed a range that pending work reads");
+        ok &= Check(SUCCEEDED(fence->Signal(11)), "Finish the pending readers");
+        tight.Stage(device, other, {fence, 12}, one, stats);
+        ok &= Check(stats.evicted == 1 && stats.evicted_bytes == 4096 && stats.cached_bytes == 1024 + 4096 && stats.hits == 1,
+                    "The least recently staged range did not leave the cache over budget");
+        tight.Stage(device, pair, {fence, 13}, two, stats);
+        ok &= Check(stats.uploads == 1 && stats.hits == 1 && matches(two[0], pair[0]),
+                    "An evicted range was not uploaded again");
+        tight.Shutdown();
+    }
+    cache.Shutdown();
+    VirtualFree(memory, 0, MEM_RELEASE);
+    if (ok) std::printf("[PASS] DEC-198a upload cache: shadow dirty check, slab reuse, fence retention, eviction, release\n");
+    return ok;
+}
+
+bool TestAddressBindings() {
+    using xsx::d3d::GuestView;
+    xsx::d3d::GuestViewStore store;
+    const SIZE_T dest = 0x10040;
+    bool ok = Check(store.ClaimAddressBinding(dest, 7, 64), "A new slot binding was not written");
+    ok &= Check(!store.ClaimAddressBinding(dest, 7, 64), "An unchanged slot binding was written again");
+    ok &= Check(store.ClaimAddressBinding(dest, 8, 64) && store.ClaimAddressBinding(dest, 8, 32),
+                "A different upload or view size kept the old descriptor");
+    // Remember rewrites or clears the native descriptor and its raw offset.
+    store.Remember(dest, GuestView::AddressSrv(0x200000, 32));
+    ok &= Check(store.ClaimAddressBinding(dest, 8, 32) && !store.ClaimAddressBinding(dest, 8, 32),
+                "Remember kept a stale slot binding");
+    ok &= Check(store.ForgetAddressSrv(dest) && store.ClaimAddressBinding(dest, 8, 32),
+                "ForgetAddressSrv kept a stale slot binding");
+    store.ForgetAddressBinding(dest);
+    ok &= Check(store.ClaimAddressBinding(dest, 8, 32), "A view from outside the cache kept the slot binding");
+    const int owner = 0;
+    store.AddHeap(&owner, 0x10000, 0, 0, 16, 32, 32, true);
+    store.Remember(dest, GuestView::AddressSrv(0x200000, 32));
+    ok &= Check(store.ClaimAddressBinding(dest, 9, 32), "Bind a slot of the heap");
+    store.RemoveHeap(&owner);
+    ok &= Check(store.ClaimAddressBinding(dest, 9, 32), "Removing a heap kept the bindings of its slots");
+    store.Shutdown();
+    if (ok) std::printf("[PASS] DEC-198a slot bindings: skip unchanged, invalidate on Remember, Forget and RemoveHeap\n");
+    return ok;
+}
+
+// --- DEC-198c: title programs whose entry names were stripped ---
+bool TestNamelessProgramHash() {
+    using xsx::d3d::ClassifyGamePso;
+    using xsx::d3d::DescribePsoProgram;
+    const auto nameless = ClassifyGamePso(true, true, false, "", "", "", "", "", "", "1576c6dc9e0f1122", "");
+    const auto named = ClassifyGamePso(true, true, false, "", "", "main", "", "", "", "1576c6dc9e0f1122", "");
+    bool ok = Check(nameless.program_hash != 0 && nameless.program_hash == nameless.pso_hash,
+                    "A title program without entry names has no scheduling identity");
+    ok &= Check(named.pso_hash == nameless.pso_hash && named.program_hash != 0 && named.program_hash != named.pso_hash,
+                "A named program lost its entry-name identity");
+    ok &= Check(DescribePsoProgram(nameless) == "CS=#1576c6dc" && DescribePsoProgram(named) == "CS=main",
+                "Log description of a compute program");
+    const auto graphics = ClassifyGamePso(true, false, false, "", "", "", "", "aaaa1111ffff", "bbbb2222ffff", "", "");
+    ok &= Check(graphics.program_hash == graphics.pso_hash && DescribePsoProgram(graphics) == "VS=#aaaa1111 PS=#bbbb2222",
+                "A nameless graphics program");
+    const auto desktop = ClassifyGamePso(false, true, false, "", "", "", "", "", "", "1576c6dc9e0f1122", "");
+    ok &= Check(!desktop.program_hash, "A desktop pipeline entered title program scheduling");
+    const auto empty = ClassifyGamePso(true, true, false, "", "", "", "", "", "", "", "");
+    ok &= Check(!empty.program_hash && DescribePsoProgram(empty).starts_with("pso="), "A pipeline without stage identity");
+    if (ok) std::printf("[PASS] DEC-198c nameless title programs: stage-set identity for warmup, readable log names\n");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion() ||
-        !TestAsyncPsoBindWaitHold()) return 1;
+        !TestAsyncPsoBindWaitHold() || !TestBulkGuestSnapshot() || !TestAddressBindings() ||
+        !TestNamelessProgramHash()) return 1;
     // 1. VirtualMemoryX & D3D12XboxCreateDevice (IID_ID3D12Device11)
     if (!Check(D3D12ConfigureVirtualMemoryX(nullptr) == E_INVALIDARG,
                "D3D12ConfigureVirtualMemoryX(nullptr) must return E_INVALIDARG")) {
@@ -2482,6 +2751,7 @@ int main(int argc, char** argv) {
     SampleMaskProbe probe;
     if (!TestQuadMaskMemoryWrites(diag, probe)) return 1;
     if (!TestGuestBackingConcurrency(dev, diag)) return 1;
+    if (!TestAddressUploadCache(diag->GetNativeDevice())) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);

@@ -57,4 +57,8 @@ bool IsPsoAllowedForExecution(const PsoClassification& cls) noexcept;
 
 const char* PsoCategoryName(PsoCategory cat) noexcept;
 
+// Stages for logs: each present stage as its entry name or, when the title stripped the name,
+// '#' and the first eight digits of the translated stage hash. Without both, the PSO hash.
+std::string DescribePsoProgram(const PsoClassification& cls);
+
 } // namespace xsx::d3d
