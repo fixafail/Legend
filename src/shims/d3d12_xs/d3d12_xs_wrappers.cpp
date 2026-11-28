@@ -9,6 +9,8 @@
 #include "shims/d3d12_xs/draw_input_capture.h"
 #include "shims/d3d12_xs/d3d12_native_root_capture.h"
 #include "common/capture_checkpoint.h"
+#include "common/api_abort.h"
+#include "shims/d3d12_xs/d3d12_abi_slots.h"
 #include "shims/d3d12_xs/d3d12_indirect_layout.h"
 #ifdef XSX_ENABLE_TRACE_OP
 #include "shims/d3d12_xs/d3d12_draw_probe.h"
@@ -2080,6 +2082,7 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     HRESULT STDMETHODCALLTYPE GetDetilerScratchTelemetry(XsxDetilerScratchTelemetry* out) override;
     void STDMETHODCALLTYPE ResetDetilerScratchPeakTelemetry() override;
     void STDMETHODCALLTYPE SetComputeAliasModeOverride(int mode) override;
+    HRESULT STDMETHODCALLTYPE DescribeCommandListSlot(UINT slot, const char** method, UINT* kind) override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -3813,6 +3816,15 @@ struct XboxCommandList {
     bool has_valid_recording = true;
     bool close_failed = false; // the last Close() returned a failure to the caller
     std::vector<PipeMarker> pipe_markers;
+    // A guest wait whose producer lies outside this list; resolved when the list is submitted.
+    struct ValueWait {
+        std::uintptr_t address = 0;
+        std::uint64_t reference = 0, mask = 0;
+        D3D12_COMPARISON_FUNC func = D3D12_COMPARISON_FUNC_ALWAYS;
+        bool is_64bit = false;
+        const void* caller = nullptr;
+    };
+    std::vector<ValueWait> value_waits;
     std::vector<std::string> dred_shader_markers;
     std::string traced_stage;
     D3D12_VIEWPORT draw_viewport{};
@@ -4902,6 +4914,7 @@ struct XboxCommandList {
             s->staged_ring_constants.clear();
             s->ResetCommandMemory();
             s->pipe_markers.clear();
+            s->value_waits.clear();
             s->bundle_uploads.clear();
             s->lazy_texture_seeds.clear();
             s->texture_uses.Clear();
@@ -5458,6 +5471,7 @@ struct XboxCommandList {
             s->staged_ring_constants.clear();
             s->ResetCommandMemory();
             s->pipe_markers.clear();
+            s->value_waits.clear();
             s->bundle_uploads.clear();
             s->lazy_texture_seeds.clear();
             s->texture_uses.Clear();
@@ -7133,8 +7147,12 @@ struct XboxCommandList {
             if (xb->vtable == kCmdListVtable)
                 s->live_command_memory.insert(s->live_command_memory.end(), xb->live_command_memory.begin(),
                                               xb->live_command_memory.end());
-            if (xb->vtable == kCmdListVtable)
+            if (xb->vtable == kCmdListVtable) {
+                // A write recorded in this list before the bundle can satisfy a wait inside it.
+                for (const auto& wait : xb->value_waits)
+                    if (!ResolveValueWaitInList(s, wait)) s->value_waits.push_back(wait);
                 s->pipe_markers.insert(s->pipe_markers.end(), xb->pipe_markers.begin(), xb->pipe_markers.end());
+            }
             if (xb->vtable != kCmdListVtable || xb->native_recording_exposed.load(std::memory_order_relaxed))
                 s->texture_uses.unrestricted = true;
             if (xb->vtable == kCmdListVtable) {
@@ -8925,72 +8943,187 @@ struct XboxCommandList {
 #endif
         }
     }
-    // Xbox Slot 71 (+0x238): WriteValueBottomOfPipeX(self, dstAddr, value32, flags, ...)
-    // Belegt durch game_scarlett_master.exe @ 0x144ED46A3 & 0x142490030 (signalisiert Unified-Memory-Fence-Dwords).
-    static HRESULT WINAPI WriteValueBottomOfPipeX(XboxCommandList* s,
-                                                  std::uint64_t dst_addr,
-                                                  std::uint32_t value,
-                                                  std::uint32_t flags,
-                                                  std::uint64_t /*extra*/) {
+    // A bottom-of-pipe destination must be committed, writable host memory.
+    static bool WritablePipeDestination(std::uint64_t dst_addr, std::uint64_t alignment) noexcept {
+        if (dst_addr < 0x10000ULL || (dst_addr & (alignment - 1u))) return false;
+        MEMORY_BASIC_INFORMATION info{};
+        return VirtualQuery(reinterpret_cast<void*>(dst_addr), &info, sizeof(info)) &&
+            info.State == MEM_COMMIT && !(info.Protect & PAGE_GUARD) &&
+            (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+    }
+    // The value is published after the submission retires, which also covers every
+    // flush and sync request of the guest. WRITE_VALUE_BOP flags select a 64-bit
+    // timestamp (0x1 GPU, 0x2 system) instead of the value.
+    static void RecordBottomOfPipeWrite(XboxCommandList* s, unsigned slot, const void* caller,
+                                        std::uint64_t dst_addr, std::uint64_t value, bool is_64bit, UINT flags) {
         static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_PIPE_WRITES", nullptr, 0) != 0;
         if (trace) {
             static std::atomic_uint64_t calls{};
             const auto index = calls.fetch_add(1, std::memory_order_relaxed);
             if (index < 8 || !(index & 1023)) {
                 char message[144]{};
-                std::snprintf(message, sizeof(message), "recorded #%llu dst=%llX value=%X", index + 1, dst_addr, value);
+                std::snprintf(message, sizeof(message), "recorded #%llu dst=%llX value=%llX", index + 1, dst_addr, value);
                 XSX_LOG_INFO("PIPE_WRITE", message);
             }
         }
-        if (!EnsureOpen(s) || dst_addr < 0x10000 || (dst_addr & 3)) return E_INVALIDARG;
-        MEMORY_BASIC_INFORMATION info{};
-        if (!VirtualQuery(reinterpret_cast<void*>(dst_addr), &info, sizeof(info)) ||
-            info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) ||
-            !(info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
-            return E_INVALIDARG;
-        s->pipe_markers.push_back({reinterpret_cast<void*>(dst_addr), static_cast<std::uint64_t>(value), false, (flags & 3u) != 0u});
-        return S_OK;
+        constexpr UINT kGpuTimestamp = 0x1u, kSystemTimestamp = 0x2u;
+        const auto method = abi::CommandListMethod(slot);
+        if ((flags && !is_64bit) || (flags & ~(kGpuTimestamp | kSystemTimestamp)) ||
+            flags == (kGpuTimestamp | kSystemTimestamp))
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", slot, std::string(method) + " with unsupported flags", caller);
+        if (!EnsureOpen(s)) return;
+        if (!WritablePipeDestination(dst_addr, is_64bit ? 8u : 4u))
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", slot, std::string(method) + " to non-host memory", caller);
+        const auto kind = flags == kGpuTimestamp ? PipeValue::gpu_timestamp :
+                          flags == kSystemTimestamp ? PipeValue::system_timestamp : PipeValue::literal;
+        s->pipe_markers.push_back({reinterpret_cast<void*>(dst_addr), value, is_64bit, kind});
     }
-    // Xbox Slot 72 (+0x240): WriteValueBottomOfPipe64X(self, dstAddr, value64, flags)
-    static HRESULT WINAPI WriteValueBottomOfPipe64X(XboxCommandList* s,
-                                                     std::uint64_t dst_addr,
-                                                     std::uint64_t value64,
-                                                     std::uint32_t flags,
-                                                     std::uint64_t /*extra*/) {
-        if (!EnsureOpen(s) || dst_addr < 0x10000ULL || (dst_addr & 7ULL) != 0ULL) return E_INVALIDARG;
-        MEMORY_BASIC_INFORMATION info{};
-        if (!VirtualQuery(reinterpret_cast<void*>(dst_addr), &info, sizeof(info)) ||
-            info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) ||
-            !(info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
-            return E_INVALIDARG;
+    // Slot 71 (+0x238) Write32BitValueBottomOfPipeX(Destination, Value, Flush, Flags).
+    // Used by game_scarlett_master.exe @ 0x144ED46A3 and 0x142490030 for unified-memory fence words.
+    static void WINAPI Write32BitValueBottomOfPipeX(XboxCommandList* s, std::uint64_t dst, UINT value, UINT, UINT flags) {
+        RecordBottomOfPipeWrite(s, 71, _ReturnAddress(), dst, value, false, flags);
+    }
+    // Slot 72 (+0x240) Write64BitValueBottomOfPipeX(Destination, Value, Flush, Flags).
+    static void WINAPI Write64BitValueBottomOfPipeX(XboxCommandList* s, std::uint64_t dst, UINT64 value, UINT, UINT flags) {
+        RecordBottomOfPipeWrite(s, 72, _ReturnAddress(), dst, value, true, flags);
+    }
+    // Slots 137/138 (+0x448/+0x450) Write{32,64}BitValueBottomOfPipe2X(Destination, Value, SyncFlags, ControlFlags, WriteFlags).
+    static void WINAPI Write32BitValueBottomOfPipe2X(XboxCommandList* s, std::uint64_t dst, UINT value, UINT, UINT, UINT flags) {
+        RecordBottomOfPipeWrite(s, 137, _ReturnAddress(), dst, value, false, flags);
+    }
+    static void WINAPI Write64BitValueBottomOfPipe2X(XboxCommandList* s, std::uint64_t dst, UINT64 value, UINT, UINT, UINT flags) {
+        RecordBottomOfPipeWrite(s, 138, _ReturnAddress(), dst, value, true, flags);
+    }
+    // Waits until all earlier work of this list has completed and its writes are visible.
+    static void FullPipelineSync(XboxCommandList* s) {
+        D3D12_RESOURCE_BARRIER barriers[2]{};
+        barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        s->native->ResourceBarrier(2u, barriers);
+    }
+    // Guest wait condition: (value & mask) <func> reference.
+    static bool ValueSatisfies(std::uint64_t value, const ValueWait& wait) noexcept {
+        const auto v = value & wait.mask, r = wait.reference;
+        switch (wait.func) {
+            case D3D12_COMPARISON_FUNC_NEVER: return false;
+            case D3D12_COMPARISON_FUNC_LESS: return v < r;
+            case D3D12_COMPARISON_FUNC_EQUAL: return v == r;
+            case D3D12_COMPARISON_FUNC_LESS_EQUAL: return v <= r;
+            case D3D12_COMPARISON_FUNC_GREATER: return v > r;
+            case D3D12_COMPARISON_FUNC_NOT_EQUAL: return v != r;
+            case D3D12_COMPARISON_FUNC_GREATER_EQUAL: return v >= r;
+            case D3D12_COMPARISON_FUNC_ALWAYS: return true;
+            default: return false;
         }
-        s->pipe_markers.push_back({reinterpret_cast<void*>(dst_addr), value64, true, (flags & 3u) != 0u});
-        return S_OK;
     }
-    // Xbox Slots 73/74 (+0x248/+0x250): WaitValueBottomOfPipe* -> global UAV barrier on desktop D3D12
-    static HRESULT WINAPI WaitValueBottomOfPipe(XboxCommandList* s,
-                                                std::uint64_t /*addr*/,
-                                                std::uint32_t /*cmp*/,
-                                                std::uint64_t /*ref*/,
-                                                std::uint64_t /*mask*/,
-                                                std::uint32_t /*flags*/) {
+    [[noreturn]] static void AbortValueWait(const ValueWait& wait, const char* reason) {
+        char method[160];
+        std::snprintf(method, sizeof(method), "%s (address 0x%llX: %s)", wait.is_64bit ? "Wait64BitValueX" : "Wait32BitValueX",
+                      static_cast<unsigned long long>(wait.address), reason);
+        xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", wait.is_64bit ? 74u : 73u, method, wait.caller);
+    }
+    // The newest bottom-of-pipe write recorded in this list before the wait decides it:
+    // it lands once every earlier command has completed, so the wait becomes a full sync.
+    // Returns false when this list holds no write to the address.
+    static bool ResolveValueWaitInList(XboxCommandList* s, const ValueWait& wait) {
+        const std::size_t bytes = wait.is_64bit ? 8u : 4u;
+        for (auto it = s->pipe_markers.rbegin(); it != s->pipe_markers.rend(); ++it) {
+            const auto dest = reinterpret_cast<std::uintptr_t>(it->destination);
+            const std::size_t mark_bytes = it->is_64bit ? 8u : 4u;
+            if (dest + mark_bytes <= wait.address || dest >= wait.address + bytes) continue;
+            if (dest != wait.address || mark_bytes != bytes) AbortValueWait(wait, "partly overlapping write");
+            if (it->kind != PipeValue::literal) AbortValueWait(wait, "producer writes a timestamp");
+            if (!ValueSatisfies(it->value, wait)) AbortValueWait(wait, "newest write in the list does not satisfy the wait");
+            if (s->native->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE) AbortValueWait(wait, "producer inside a bundle");
+            FullPipelineSync(s);
+            return true;
+        }
+        return false;
+    }
+    static void RecordValueWait(XboxCommandList* s, ValueWait wait) {
+        if (!EnsureOpen(s)) return;
+        if (wait.address < 0x10000u || (wait.address & (wait.is_64bit ? 7u : 3u)))
+            AbortValueWait(wait, "invalid address");
+        if (ResolveValueWaitInList(s, wait)) return;
+        // Producers outside this list are resolved when the list is submitted.
+        s->value_waits.push_back(wait);
+    }
+    // Before the list runs: a pending bottom-of-pipe write from an earlier submission becomes
+    // a queue wait on its publication; without one, memory already holds what the GPU reads.
+    static void ResolveSubmittedValueWait(ID3D12CommandQueue* queue, const ValueWait& wait) {
+        const std::size_t bytes = wait.is_64bit ? 8u : 4u;
+        bool overlap = false;
+        const auto write = PipeWriteLedger::Instance().Last(wait.address, bytes, overlap);
+        if (overlap) AbortValueWait(wait, "partly overlapping bottom-of-pipe write");
+        if (write && write->published->GetCompletedValue() < write->serial) {
+            if (write->kind != PipeValue::literal) AbortValueWait(wait, "producer writes a timestamp");
+            if (!ValueSatisfies(write->value, wait)) AbortValueWait(wait, "pending write does not satisfy the wait");
+            if (FAILED(queue->Wait(write->published.Get(), write->serial))) AbortValueWait(wait, "queue wait failed");
+            return;
+        }
+        std::uint64_t value = 0;
+        SIZE_T read = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(wait.address), &value, bytes, &read) ||
+            read != bytes)
+            AbortValueWait(wait, "address not readable");
+        if (!ValueSatisfies(value, wait)) AbortValueWait(wait, "no submitted producer satisfies the wait");
+    }
+    // Slot 73 (+0x248) Wait32BitValueX(Address, ComparisonFunction, ReferenceValue, MaskValue, Flags).
+    // Used by XboxBvhBuilder.dll to serialize its steps on one list. The engine selection
+    // in Flags does not change the ordering that a full sync provides.
+    static void WINAPI Wait32BitValueX(XboxCommandList* s, std::uint64_t address, D3D12_COMPARISON_FUNC func,
+                                       UINT reference, UINT mask, UINT /*flags*/) {
+        RecordValueWait(s, {static_cast<std::uintptr_t>(address), reference, mask, func, false, _ReturnAddress()});
+    }
+    // Slot 74 (+0x250) Wait64BitValueX(Address, ComparisonFunction, ReferenceValue, Flags).
+    static void WINAPI Wait64BitValueX(XboxCommandList* s, std::uint64_t address, D3D12_COMPARISON_FUNC func,
+                                       UINT64 reference, UINT /*flags*/) {
+        RecordValueWait(s, {static_cast<std::uintptr_t>(address), reference, UINT64_MAX, func, true, _ReturnAddress()});
+    }
+    // Slots 131/132 (+0x418/+0x420) Sync{Top,Bottom}OfPipeX(SyncFlags, ControlFlags, BaseAddress, SizeInBytes).
+    // Every combination of cache and stage flags is covered by waiting for all earlier work
+    // and making all of its writes visible; the address range only narrows the guest flush.
+    static void WINAPI SyncTopOfPipeX(XboxCommandList* s, UINT, UINT, std::uint64_t, SIZE_T) {
+        if (TraceOp(s, "SyncTopOfPipeX")) return;
+        if (EnsureOpen(s)) FullPipelineSync(s);
+    }
+    static void WINAPI SyncBottomOfPipeX(XboxCommandList* s, UINT, UINT, std::uint64_t, SIZE_T) {
+        if (TraceOp(s, "SyncBottomOfPipeX")) return;
+        if (EnsureOpen(s)) FullPipelineSync(s);
+    }
+    // Slot 146 (+0x490) Barrier(NumBarrierGroups, pBarrierGroups) of ID3D12GraphicsCommandList7.
+    // Resource states are tracked by this layer per use; the groups are not translated yet,
+    // only the global UAV ordering is issued (open item, see the PKT-25 audit).
+    static void WINAPI Barrier(XboxCommandList* s, UINT /*count*/, const void* /*groups*/) {
         if (EnsureOpen(s)) {
             D3D12_RESOURCE_BARRIER uav{};
             uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             uav.UAV.pResource = nullptr;
             s->native->ResourceBarrier(1u, &uav);
         }
-        return S_OK;
     }
-    // Xbox Slots 131/132/146 (+0x418/+0x420/+0x490): BarrierGroups -> global UAV barrier
-    static void WINAPI BarrierGroupsStub(XboxCommandList* s, UINT /*count*/, const void* /*groups*/) {
-        if (EnsureOpen(s)) {
-            D3D12_RESOURCE_BARRIER uav{};
-            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uav.UAV.pResource = nullptr;
-            s->native->ResourceBarrier(1u, &uav);
-        }
+    // Slot 140 (+0x460) ResourceBarrierX(NumBarriers, pBarriers, Flags, pActions).
+    // PREVENT_PIPELINE_SYNC only permits skipping a sync; syncing anyway is correct.
+    static void WINAPI ResourceBarrierX(XboxCommandList* s, UINT count, const D3D12_RESOURCE_BARRIER* barriers,
+                                        UINT flags, void* actions) {
+        constexpr UINT kPreventPipelineSync = 0x00010000u;
+        if (actions || (flags & ~kPreventPipelineSync))
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 140, "ResourceBarrierX with summary actions or unknown flags", _ReturnAddress());
+        ResourceBarrier(s, count, barriers);
     }
+    // Slot 147 (+0x498) OMSetFrontAndBackStencilRef(Front, Back).
+    static void WINAPI OMSetFrontAndBackStencilRef(XboxCommandList* s, UINT front, UINT back) {
+        if (front != back)
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 147, "OMSetFrontAndBackStencilRef with different references", _ReturnAddress());
+        OMSetStencilRef(s, front);
+    }
+    // Slot 114 (+0x390) SetProtectedResourceSession: no session leaves the list unprotected.
+    static void WINAPI SetProtectedResourceSession(XboxCommandList*, void* session) {
+        if (session)
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 114, "SetProtectedResourceSession with a session", _ReturnAddress());
+    }
+    // Slot 84 (+0x2A0) NopX(SizeBytes) only pads the guest command buffer.
+    static void WINAPI NopX(XboxCommandList*, UINT) {}
     static void WINAPI AtomicCopyBufferUINT(XboxCommandList* s, void* dst, UINT64 doff, void* src, UINT64 soff, UINT cnt, void* const* deps, const D3D12_SUBRESOURCE_RANGE_UINT64* ranges) {
         if (TraceOp(s, "AtomicCopyBufferUINT")) return;
         ID3D12GraphicsCommandList1* cl1 = nullptr;
@@ -9245,8 +9378,6 @@ struct XboxCommandList {
         }
         RecordMeshDispatchTelemetry(cl6 != nullptr);
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
-    static void WINAPI StubVoid() {}
 };
 
 // ---------------------------------------------------------------------------
@@ -9599,6 +9730,8 @@ struct XboxCommandQueue {
         std::vector<ID3D12CommandList*> nat;
         struct MarkedList { std::size_t end; std::vector<PipeMarker> marks; };
         std::vector<MarkedList> marked_lists;
+        struct WaitingList { std::size_t index; std::vector<XboxCommandList::ValueWait> waits; };
+        std::vector<WaitingList> waiting_lists;
         std::vector<XboxCommandList::LazyTextureSeedReq> lazy_seeds;
         TextureDescriptorUses texture_uses;
         LinearTextureUses linear_reads;
@@ -9697,6 +9830,8 @@ struct XboxCommandQueue {
                     texture_uses.unrestricted = true;
                     opaque_address_commands = true;
                 }
+                if (xcl->vtable == kCmdListVtable && !xcl->value_waits.empty())
+                    waiting_lists.push_back({nat.size() - 1, xcl->value_waits});
                 if (xcl->vtable == kCmdListVtable && !xcl->pipe_markers.empty())
                     marked_lists.push_back({nat.size(), xcl->pipe_markers});
                 if (xcl->vtable == kCmdListVtable) {
@@ -10230,15 +10365,28 @@ struct XboxCommandQueue {
             if (!probes.empty()) TrackDrawProbes(s->submit_fence, s->submit_fence_val + 1, std::move(probes));
             for (const auto& pass : world_passes) pass.MarkSubmitted();
 #endif
-            std::size_t submitted = 0;
-            for (auto& group : marked_lists) {
-                s->native->ExecuteCommandLists(static_cast<UINT>(group.end - submitted), nat.data() + submitted);
-                submitted = group.end;
-                if (FAILED(s->pipe_markers.Enqueue(s->owner->native, s->native, std::move(group.marks))))
-                    XSX_LOG_ERROR("D3D12", "Could not submit bottom-of-pipe markers");
+            std::size_t submitted = 0, next_mark = 0, next_wait = 0;
+            const auto submit_until = [&](std::size_t end) {
+                if (end > submitted)
+                    s->native->ExecuteCommandLists(static_cast<UINT>(end - submitted), nat.data() + submitted);
+                submitted = (std::max)(submitted, end);
+            };
+            // A list's external waits precede it on the queue; its bottom-of-pipe writes follow it.
+            while (next_mark < marked_lists.size() || next_wait < waiting_lists.size()) {
+                const bool wait_first = next_wait < waiting_lists.size() &&
+                    (next_mark >= marked_lists.size() || waiting_lists[next_wait].index < marked_lists[next_mark].end);
+                if (wait_first) {
+                    const auto& group = waiting_lists[next_wait++];
+                    submit_until(group.index);
+                    for (const auto& wait : group.waits) XboxCommandList::ResolveSubmittedValueWait(s->native, wait);
+                } else {
+                    auto& group = marked_lists[next_mark++];
+                    submit_until(group.end);
+                    if (FAILED(s->pipe_markers.Enqueue(s->owner->native, s->native, std::move(group.marks))))
+                        XSX_LOG_ERROR("D3D12", "Could not submit bottom-of-pipe markers");
+                }
             }
-            if (submitted < nat.size())
-                s->native->ExecuteCommandLists(static_cast<UINT>(nat.size() - submitted), nat.data() + submitted);
+            submit_until(nat.size());
 #ifdef XSX_ENABLE_TRACE_OP
             const bool sync_gpu_proof = ProveAliasCheckpointOnGpu() && (has_gpu_alias_proof || !checkpoint_program.empty());
 #else
@@ -11207,6 +11355,15 @@ void STDMETHODCALLTYPE DiagnosticsBridge::SetComputeAliasModeOverride(int mode) 
     if (dev && !dev->producer_uavs && TrackComputeAliasViews()) {
         dev->producer_uavs = std::make_shared<ProducerUavRegistry>();
     }
+}
+
+abi::SlotKind DescribeCommandListSlotKind(unsigned slot);
+
+HRESULT STDMETHODCALLTYPE DiagnosticsBridge::DescribeCommandListSlot(UINT slot, const char** method, UINT* kind) {
+    if (slot >= abi::kCommandListSlotCapacity || !method || !kind) return E_INVALIDARG;
+    *method = abi::CommandListMethod(slot).data();
+    *kind = static_cast<UINT>(DescribeCommandListSlotKind(slot));
+    return S_OK;
 }
 
 HRESULT WaitFenceValueStrict(ID3D12Device* native_dev,
@@ -17065,129 +17222,267 @@ const XboxCommandList::CommandMemoryBlock* XboxCommandList::FindCommandMemory(st
     return nullptr;
 }
 
-// vtable slot 148 (+0x4A0): the title's XboxBvhBuilder.dll takes (size, alignment) bytes from the
-// command list, writes them through the returned pointer and binds the same address as a root SRV
-// (XboxBvhBuilder.dll 0x180020EA0, 0x18001CE80, 0x180011498, 0x180014AF1).
-void* WINAPI CmdList_AllocateCommandMemory(XboxCommandList* s, std::uint64_t size, std::uint64_t alignment) {
+// vtable slot 148 (+0x4A0) AllocateFromCommandAllocatorX(UINT sizeBytes, UINT alignmentBytes): the title's
+// XboxBvhBuilder.dll takes bytes from the command list, writes them through the returned pointer and
+// binds the same address as a root SRV (XboxBvhBuilder.dll 0x180020EA0, 0x18001CE80, 0x180011498, 0x180014AF1).
+// Both parameters are 32-bit; the upper register halves are undefined.
+void* WINAPI CmdList_AllocateCommandMemory(XboxCommandList* s, UINT size, UINT alignment) {
     return s ? s->AllocateCommandMemory(size, alignment) : nullptr;
 }
 
-#define XSX_CL_STUB reinterpret_cast<const void*>(&XboxCommandList::StubOk)
-const void* const kCmdListVtable[192] = {
-    reinterpret_cast<const void*>(&XboxCommandList::Qi),                      // 0  +0x00
-    reinterpret_cast<const void*>(&XboxCommandList::AddRef),                  // 1  +0x08
-    reinterpret_cast<const void*>(&XboxCommandList::Release),                 // 2  +0x10
-    reinterpret_cast<const void*>(&XboxCommandList::GetPrivateData),          // 3  +0x18
-    reinterpret_cast<const void*>(&XboxCommandList::SetPrivateData),          // 4  +0x20
-    reinterpret_cast<const void*>(&XboxCommandList::SetPrivateDataInterface), // 5  +0x28
-    reinterpret_cast<const void*>(&XboxCommandList::SetName),                 // 6  +0x30
-    reinterpret_cast<const void*>(&XboxCommandList::GetDevice),               // 7  +0x38
-    reinterpret_cast<const void*>(&XboxCommandList::GetType),                 // 8  +0x40
-    reinterpret_cast<const void*>(&XboxCommandList::Close),                   // 9  +0x48
-    reinterpret_cast<const void*>(&XboxCommandList::Reset),                   // 10 +0x50
-    reinterpret_cast<const void*>(&XboxCommandList::ClearState),              // 11 +0x58
-    reinterpret_cast<const void*>(&XboxCommandList::DrawInstanced),           // 12 +0x60
-    reinterpret_cast<const void*>(&XboxCommandList::DrawIndexedInstanced),    // 13 +0x68
-    reinterpret_cast<const void*>(&XboxCommandList::Dispatch),                // 14 +0x70
-    reinterpret_cast<const void*>(&XboxCommandList::CopyBufferRegion),        // 15 +0x78
-    reinterpret_cast<const void*>(&XboxCommandList::CopyTextureRegion),       // 16 +0x80
-    reinterpret_cast<const void*>(&XboxCommandList::CopyResource),            // 17 +0x88
-    reinterpret_cast<const void*>(&XboxCommandList::CopyTiles),               // 18 +0x90
-    reinterpret_cast<const void*>(&XboxCommandList::ResolveSubresource),      // 19 +0x98
-    reinterpret_cast<const void*>(&XboxCommandList::IASetPrimitiveTopology),  // 20 +0xA0
-    reinterpret_cast<const void*>(&XboxCommandList::RSSetViewports),          // 21 +0xA8
-    reinterpret_cast<const void*>(&XboxCommandList::RSSetScissorRects),       // 22 +0xB0
-    reinterpret_cast<const void*>(&XboxCommandList::OMSetBlendFactor),        // 23 +0xB8
-    reinterpret_cast<const void*>(&XboxCommandList::OMSetStencilRef),         // 24 +0xC0
-    reinterpret_cast<const void*>(&XboxCommandList::SetPipelineState),        // 25 +0xC8
-    reinterpret_cast<const void*>(&XboxCommandList::ResourceBarrier),         // 26 +0xD0
-    reinterpret_cast<const void*>(&XboxCommandList::ExecuteBundle),           // 27 +0xD8
-    // 4 Xbox-Erweiterungsslots [28..31] (+0xE0..+0xF8) vor SetDescriptorHeaps (DEC-037)
-    XSX_CL_STUB,                                                              // 28 +0xE0
-    XSX_CL_STUB,                                                              // 29 +0xE8 (RAGE @ 0x142482B99)
-    XSX_CL_STUB,                                                              // 30 +0xF0 (RAGE @ 0x1424843B0)
-    XSX_CL_STUB,                                                              // 31 +0xF8
-    // Standard-Methoden um +0x20 (+4 Slots) verschoben [32..55] (+0x100..+0x1B8)
-    reinterpret_cast<const void*>(&XboxCommandList::SetDescriptorHeaps),              // 32 +0x100
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootSignature),         // 33 +0x108
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootSignature),        // 34 +0x110
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootDescriptorTable),   // 35 +0x118
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootDescriptorTable),  // 36 +0x120
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRoot32BitConstant),     // 37 +0x128
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRoot32BitConstant),    // 38 +0x130
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRoot32BitConstants),    // 39 +0x138
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRoot32BitConstants),   // 40 +0x140
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootCBV),               // 41 +0x148
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootCBV),              // 42 +0x150
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootSRV),               // 43 +0x158
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootSRV),              // 44 +0x160
-    reinterpret_cast<const void*>(&XboxCommandList::SetComputeRootUAV),               // 45 +0x168
-    reinterpret_cast<const void*>(&XboxCommandList::SetGraphicsRootUAV),              // 46 +0x170
-    reinterpret_cast<const void*>(&XboxCommandList::IASetIndexBuffer),                // 47 +0x178
-    reinterpret_cast<const void*>(&XboxCommandList::IASetVertexBuffers),              // 48 +0x180
-    reinterpret_cast<const void*>(&XboxCommandList::SOSetTargets),                    // 49 +0x188
-    reinterpret_cast<const void*>(&XboxCommandList::OMSetRenderTargets),              // 50 +0x190
-    reinterpret_cast<const void*>(&XboxCommandList::ClearDepthStencilView),           // 51 +0x198
-    reinterpret_cast<const void*>(&XboxCommandList::ClearRenderTargetView),           // 52 +0x1A0
-    reinterpret_cast<const void*>(&XboxCommandList::ClearUavUint),                    // 53 +0x1A8
-    reinterpret_cast<const void*>(&XboxCommandList::ClearUavFloat),                   // 54 +0x1B0
-    reinterpret_cast<const void*>(&XboxCommandList::DiscardResource),                 // 55 +0x1B8
-    // Xbox-Query/Predication/PIX/ExecuteIndirect [56..61] (+0x1C0..+0x1E8)
-    XSX_CL_STUB,                                                                      // 56 +0x1C0
-    reinterpret_cast<const void*>(&XboxCommandList::SetPredication),                  // 57 +0x1C8
-    reinterpret_cast<const void*>(&XboxCommandList::SetMarker),                       // 58 +0x1D0
-    reinterpret_cast<const void*>(&XboxCommandList::BeginEvent),                      // 59 +0x1D8
-    reinterpret_cast<const void*>(&XboxCommandList::EndEvent),                        // 60 +0x1E0
-    reinterpret_cast<const void*>(&XboxCommandList::ExecuteIndirect),                 // 61 +0x1E8
-    // Xbox-Basis-Tail + CommandList1/WriteValueBottomOfPipeX [62..71] (+0x1F0..+0x238)
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,     // 62..67 +0x1F0..+0x218
-    reinterpret_cast<const void*>(&XboxCommandList::AtomicCopyBufferUINT),            // 68 +0x220
-    reinterpret_cast<const void*>(&XboxCommandList::AtomicCopyBufferUINT64),          // 69 +0x228
-    reinterpret_cast<const void*>(&XboxCommandList::OMSetDepthBounds),                // 70 +0x230
-    reinterpret_cast<const void*>(&XboxCommandList::WriteValueBottomOfPipeX),         // 71 +0x238
-    // Xbox-CommandList-Erweiterungen [72..87] (+0x240..+0x2B8)
-    reinterpret_cast<const void*>(&XboxCommandList::WriteValueBottomOfPipe64X),       // 72 +0x240
-    reinterpret_cast<const void*>(&XboxCommandList::WaitValueBottomOfPipe),           // 73 +0x248
-    reinterpret_cast<const void*>(&XboxCommandList::WaitValueBottomOfPipe),           // 74 +0x250
-    XSX_CL_STUB,                                                                      // 75 +0x258
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                               // 76..79 +0x260..+0x278
-    reinterpret_cast<const void*>(&XboxCommandList::DispatchX),                       // 80 +0x280
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                            // 81..83 +0x288..+0x298
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                               // 84..87 +0x2A0..+0x2B8
-    // DXR / VRS / Mesh Shading [88..95] (+0x2C0..+0x2F8)
-    reinterpret_cast<const void*>(&XboxCommandList::BuildRaytracingAccelerationStructure), // 88 +0x2C0
-    reinterpret_cast<const void*>(&XboxCommandList::EmitRaytracingPostbuildInfo),          // 89 +0x2C8
-    reinterpret_cast<const void*>(&XboxCommandList::CopyRaytracingAccelerationStructure),  // 90 +0x2D0
-    reinterpret_cast<const void*>(&XboxCommandList::SetPipelineState1),                    // 91 +0x2D8
-    reinterpret_cast<const void*>(&XboxCommandList::DispatchRays),                         // 92 +0x2E0
-    reinterpret_cast<const void*>(&XboxCommandList::RSSetShadingRate),                     // 93 +0x2E8
-    reinterpret_cast<const void*>(&XboxCommandList::RSSetShadingRateImage),                // 94 +0x2F0
-    reinterpret_cast<const void*>(&XboxCommandList::DispatchMesh),                         // 95 +0x2F8
-    // Hohe Xbox/Scarlett-CommandList-Slots [96..191] (+0x300..+0x5F8, inkl. +0x458 ResetX @ 0x142474CCE)
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 96..103
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 104..111
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 112..119
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 120..127
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                                   // 128..130 (+0x400..+0x410)
-    reinterpret_cast<const void*>(&XboxCommandList::BarrierGroupsStub),                                      // 131 +0x418
-    reinterpret_cast<const void*>(&XboxCommandList::BarrierGroupsStub),                                      // 132 +0x420
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                                   // 133..135 (+0x428..+0x438)
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                                   // 136..138 (+0x440..+0x450)
-    reinterpret_cast<const void*>(&XboxCommandList::ResetX),                                                 // 139 +0x458 ResetX
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                      // 140..143 (+0x460..+0x478)
-    XSX_CL_STUB, XSX_CL_STUB,                                                                                // 144..145 (+0x480..+0x488)
-    reinterpret_cast<const void*>(&XboxCommandList::BarrierGroupsStub),                                      // 146 +0x490
-    XSX_CL_STUB,                                                                                             // 147 +0x498
-    reinterpret_cast<const void*>(&CmdList_AllocateCommandMemory),                                           // 148 +0x4A0
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB,                                                                   // 149..151 (+0x4A8..+0x4B8)
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 152..159
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 160..167
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 168..175
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 176..183
-    XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, XSX_CL_STUB, // 184..191
+// Command list slots that only steer guest performance, profiling or debugging. They have
+// no effect a title can observe, so the native device needs no equivalent. Logged once each.
+void NoteCommandListHint(unsigned slot) {
+    static std::array<std::atomic_bool, abi::kCommandListSlotsDefined> noted{};
+    if (slot < noted.size() && !noted[slot].exchange(true, std::memory_order_relaxed))
+        XSX_LOG_INFO("ABI", "Command list hint without native effect: " + std::string(abi::CommandListMethod(slot)));
+}
+void WINAPI CmdList_InsertGpuMarker(XboxCommandList*, UINT8, const void*, UINT) { NoteCommandListHint(59); }
+void WINAPI CmdList_InsertTimingMarker(XboxCommandList*, UINT8) { NoteCommandListHint(60); }
+void WINAPI CmdList_SetResourceCompressionStateX(XboxCommandList*, void*, UINT, UINT) { NoteCommandListHint(99); }
+UINT64 WINAPI CmdList_DriverHintX(XboxCommandList*, UINT64, UINT64) { NoteCommandListHint(101); return 0; }
+void WINAPI CmdList_StartCountersX(XboxCommandList*, void*) { NoteCommandListHint(102); }
+void WINAPI CmdList_SampleCountersX(XboxCommandList*, void*, UINT64) { NoteCommandListHint(103); }
+void WINAPI CmdList_StopCountersX(XboxCommandList*) { NoteCommandListHint(104); }
+void WINAPI CmdList_SetDeferredPrimitiveBatchBinningX(XboxCommandList*, const void*) { NoteCommandListHint(105); }
+void WINAPI CmdList_DeferredPrimitiveBreakBatchX(XboxCommandList*) { NoteCommandListHint(106); }
+void WINAPI CmdList_CpuValidateResultX(XboxCommandList*, const void*) { NoteCommandListHint(124); }
+void WINAPI CmdList_PrefetchMemoryX(XboxCommandList*, UINT64, UINT64, UINT) { NoteCommandListHint(135); }
+void WINAPI CmdList_PrefetchPipelineStateX(XboxCommandList*, void*, UINT64, UINT, UINT) { NoteCommandListHint(136); }
+
+// Every other slot stops the title with slot, offset, method and caller instead of dropping work.
+template <unsigned Slot>
+void WINAPI CommandListTrap(XboxCommandList*) {
+    xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", Slot, abi::CommandListMethod(Slot), _ReturnAddress());
+}
+template <std::size_t... Slots>
+std::array<const void*, sizeof...(Slots)> CommandListTraps(std::index_sequence<Slots...>) {
+    return {reinterpret_cast<const void*>(&CommandListTrap<static_cast<unsigned>(Slots)>)...};
+}
+
+#define XSX_CL_SLOT(fn) reinterpret_cast<const void*>(fn)
+#define XSX_CL_TRAP(slot) reinterpret_cast<const void*>(&CommandListTrap<slot>)
+const void* const kCmdListVtable[abi::kCommandListSlotCapacity] = {
+    XSX_CL_SLOT(&XboxCommandList::Qi),                           //   0 +0x000 QueryInterface
+    XSX_CL_SLOT(&XboxCommandList::AddRef),                       //   1 +0x008 AddRef
+    XSX_CL_SLOT(&XboxCommandList::Release),                      //   2 +0x010 Release
+    XSX_CL_SLOT(&XboxCommandList::GetPrivateData),               //   3 +0x018 GetPrivateData
+    XSX_CL_SLOT(&XboxCommandList::SetPrivateData),               //   4 +0x020 SetPrivateData
+    XSX_CL_SLOT(&XboxCommandList::SetPrivateDataInterface),      //   5 +0x028 SetPrivateDataInterface
+    XSX_CL_SLOT(&XboxCommandList::SetName),                      //   6 +0x030 SetName
+    XSX_CL_SLOT(&XboxCommandList::GetDevice),                    //   7 +0x038 GetDevice
+    XSX_CL_SLOT(&XboxCommandList::GetType),                      //   8 +0x040 GetType
+    XSX_CL_SLOT(&XboxCommandList::Close),                        //   9 +0x048 Close
+    XSX_CL_SLOT(&XboxCommandList::Reset),                        //  10 +0x050 Reset
+    XSX_CL_SLOT(&XboxCommandList::ClearState),                   //  11 +0x058 ClearState
+    XSX_CL_SLOT(&XboxCommandList::DrawInstanced),                //  12 +0x060 DrawInstanced
+    XSX_CL_SLOT(&XboxCommandList::DrawIndexedInstanced),         //  13 +0x068 DrawIndexedInstanced
+    XSX_CL_SLOT(&XboxCommandList::Dispatch),                     //  14 +0x070 Dispatch
+    XSX_CL_SLOT(&XboxCommandList::CopyBufferRegion),             //  15 +0x078 CopyBufferRegion
+    XSX_CL_SLOT(&XboxCommandList::CopyTextureRegion),            //  16 +0x080 CopyTextureRegion
+    XSX_CL_SLOT(&XboxCommandList::CopyResource),                 //  17 +0x088 CopyResource
+    XSX_CL_SLOT(&XboxCommandList::CopyTiles),                    //  18 +0x090 CopyTiles
+    XSX_CL_SLOT(&XboxCommandList::ResolveSubresource),           //  19 +0x098 ResolveSubresource
+    XSX_CL_SLOT(&XboxCommandList::IASetPrimitiveTopology),       //  20 +0x0A0 IASetPrimitiveTopology
+    XSX_CL_SLOT(&XboxCommandList::RSSetViewports),               //  21 +0x0A8 RSSetViewports
+    XSX_CL_SLOT(&XboxCommandList::RSSetScissorRects),            //  22 +0x0B0 RSSetScissorRects
+    XSX_CL_SLOT(&XboxCommandList::OMSetBlendFactor),             //  23 +0x0B8 OMSetBlendFactor
+    XSX_CL_SLOT(&XboxCommandList::OMSetStencilRef),              //  24 +0x0C0 OMSetStencilRef
+    XSX_CL_SLOT(&XboxCommandList::SetPipelineState),             //  25 +0x0C8 SetPipelineState
+    XSX_CL_SLOT(&XboxCommandList::ResourceBarrier),              //  26 +0x0D0 ResourceBarrier
+    XSX_CL_SLOT(&XboxCommandList::ExecuteBundle),                //  27 +0x0D8 ExecuteBundle
+    XSX_CL_SLOT(&XboxCommandList::BeginQuery),                   //  28 +0x0E0 BeginQuery
+    XSX_CL_SLOT(&XboxCommandList::EndQuery),                     //  29 +0x0E8 EndQuery
+    XSX_CL_SLOT(&XboxCommandList::ResolveQueryData),             //  30 +0x0F0 ResolveQueryData
+    XSX_CL_SLOT(&XboxCommandList::SetPredication),               //  31 +0x0F8 SetPredication
+    XSX_CL_SLOT(&XboxCommandList::SetDescriptorHeaps),           //  32 +0x100 SetDescriptorHeaps
+    XSX_CL_SLOT(&XboxCommandList::SetComputeRootSignature),      //  33 +0x108 SetComputeRootSignature
+    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRootSignature),     //  34 +0x110 SetGraphicsRootSignature
+    XSX_CL_SLOT(&XboxCommandList::SetComputeRootDescriptorTable), //  35 +0x118 SetComputeRootDescriptorTable
+    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRootDescriptorTable), //  36 +0x120 SetGraphicsRootDescriptorTable
+    XSX_CL_SLOT(&XboxCommandList::SetComputeRoot32BitConstant),  //  37 +0x128 SetComputeRoot32BitConstant
+    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRoot32BitConstant), //  38 +0x130 SetGraphicsRoot32BitConstant
+    XSX_CL_SLOT(&XboxCommandList::SetComputeRoot32BitConstants), //  39 +0x138 SetComputeRoot32BitConstants
+    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRoot32BitConstants), //  40 +0x140 SetGraphicsRoot32BitConstants
+    XSX_CL_SLOT(&XboxCommandList::SetComputeRootCBV),            //  41 +0x148 SetComputeRootConstantBufferView
+    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRootCBV),           //  42 +0x150 SetGraphicsRootConstantBufferView
+    XSX_CL_SLOT(&XboxCommandList::SetComputeRootSRV),            //  43 +0x158 SetComputeRootShaderResourceView
+    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRootSRV),           //  44 +0x160 SetGraphicsRootShaderResourceView
+    XSX_CL_SLOT(&XboxCommandList::SetComputeRootUAV),            //  45 +0x168 SetComputeRootUnorderedAccessView
+    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRootUAV),           //  46 +0x170 SetGraphicsRootUnorderedAccessView
+    XSX_CL_SLOT(&XboxCommandList::IASetIndexBuffer),             //  47 +0x178 IASetIndexBuffer
+    XSX_CL_SLOT(&XboxCommandList::IASetVertexBuffers),           //  48 +0x180 IASetVertexBuffers
+    XSX_CL_SLOT(&XboxCommandList::SOSetTargets),                 //  49 +0x188 SOSetTargets
+    XSX_CL_SLOT(&XboxCommandList::OMSetRenderTargets),           //  50 +0x190 OMSetRenderTargets
+    XSX_CL_SLOT(&XboxCommandList::ClearDepthStencilView),        //  51 +0x198 ClearDepthStencilView
+    XSX_CL_SLOT(&XboxCommandList::ClearRenderTargetView),        //  52 +0x1A0 ClearRenderTargetView
+    XSX_CL_SLOT(&XboxCommandList::ClearUavUint),                 //  53 +0x1A8 ClearUnorderedAccessViewUint
+    XSX_CL_SLOT(&XboxCommandList::ClearUavFloat),                //  54 +0x1B0 ClearUnorderedAccessViewFloat
+    XSX_CL_SLOT(&XboxCommandList::DiscardResource),              //  55 +0x1B8 DiscardResource
+    XSX_CL_SLOT(&XboxCommandList::SetMarker),                    //  56 +0x1C0 SetMarker
+    XSX_CL_SLOT(&XboxCommandList::BeginEvent),                   //  57 +0x1C8 BeginEvent
+    XSX_CL_SLOT(&XboxCommandList::EndEvent),                     //  58 +0x1D0 EndEvent
+    XSX_CL_SLOT(&CmdList_InsertGpuMarker),                       //  59 +0x1D8 InsertGpuMarker
+    XSX_CL_SLOT(&CmdList_InsertTimingMarker),                    //  60 +0x1E0 InsertTimingMarker
+    XSX_CL_SLOT(&XboxCommandList::ExecuteIndirect),              //  61 +0x1E8 ExecuteIndirect
+    XSX_CL_TRAP(62),                                             //  62 +0x1F0 CopyMemoryToMemoryX
+    XSX_CL_TRAP(63),                                             //  63 +0x1F8 FillMemoryWith32BitValueX
+    XSX_CL_TRAP(64),                                             //  64 +0x200 FillMemoryWith64BitValueX
+    XSX_CL_TRAP(65),                                             //  65 +0x208 FillMemoryWith128BitValueX
+    XSX_CL_TRAP(66),                                             //  66 +0x210 SetOcclusionQueryControlX
+    XSX_CL_TRAP(67),                                             //  67 +0x218 SetPerfectOcclusionQueriesX
+    XSX_CL_TRAP(68),                                             //  68 +0x220 SetHiStencilControlX
+    XSX_CL_TRAP(69),                                             //  69 +0x228 FlushPipelineX
+    XSX_CL_SLOT(&XboxCommandList::OMSetDepthBounds),             //  70 +0x230 OMSetDepthBoundsX
+    XSX_CL_SLOT(&XboxCommandList::Write32BitValueBottomOfPipeX), //  71 +0x238 Write32BitValueBottomOfPipeX
+    XSX_CL_SLOT(&XboxCommandList::Write64BitValueBottomOfPipeX), //  72 +0x240 Write64BitValueBottomOfPipeX
+    XSX_CL_SLOT(&XboxCommandList::Wait32BitValueX),              //  73 +0x248 Wait32BitValueX
+    XSX_CL_SLOT(&XboxCommandList::Wait64BitValueX),              //  74 +0x250 Wait64BitValueX
+    XSX_CL_TRAP(75),                                             //  75 +0x258 SetPixelShaderDepthForceZOrderX
+    XSX_CL_TRAP(76),                                             //  76 +0x260 ExecuteIndirectBundleX
+    XSX_CL_TRAP(77),                                             //  77 +0x268 SetupOrderedAppendCounterX
+    XSX_CL_TRAP(78),                                             //  78 +0x270 WriteGDSX
+    XSX_CL_TRAP(79),                                             //  79 +0x278 ReadGDSX
+    XSX_CL_SLOT(&XboxCommandList::DispatchX),                    //  80 +0x280 DispatchX
+    XSX_CL_TRAP(81),                                             //  81 +0x288 SetHiStencilStateX
+    XSX_CL_TRAP(82),                                             //  82 +0x290 RSSetMSAAParametersX
+    XSX_CL_TRAP(83),                                             //  83 +0x298 DrawIndexedX
+    XSX_CL_SLOT(&XboxCommandList::NopX),                         //  84 +0x2A0 NopX
+    XSX_CL_TRAP(85),                                             //  85 +0x2A8 CopyTextureRegionX
+    XSX_CL_TRAP(86),                                             //  86 +0x2B0 CopyResourceX
+    XSX_CL_TRAP(87),                                             //  87 +0x2B8 Deprecated_SetPredicationBufferX
+    XSX_CL_TRAP(88),                                             //  88 +0x2C0 Deprecated_AdvancePredicationX
+    XSX_CL_TRAP(89),                                             //  89 +0x2C8 ExecuteCommandListsX
+    XSX_CL_TRAP(90),                                             //  90 +0x2D0 Write32BitValueTopOfPipeX
+    XSX_CL_TRAP(91),                                             //  91 +0x2D8 Write64BitValueTopOfPipeX
+    XSX_CL_TRAP(92),                                             //  92 +0x2E0 Write32BitValueBottomOfShaderX
+    XSX_CL_TRAP(93),                                             //  93 +0x2E8 GetExecutionCommandSizeX
+    XSX_CL_TRAP(94),                                             //  94 +0x2F0 CloseBundleX
+    XSX_CL_TRAP(95),                                             //  95 +0x2F8 KickoffX
+    XSX_CL_TRAP(96),                                             //  96 +0x300 RSSetDepthBiasX
+    XSX_CL_TRAP(97),                                             //  97 +0x308 SetGraphicsShaderLimitsX
+    XSX_CL_TRAP(98),                                             //  98 +0x310 SetComputeShaderLimitsX
+    XSX_CL_SLOT(&CmdList_SetResourceCompressionStateX),          //  99 +0x318 SetResourceCompressionStateX
+    XSX_CL_TRAP(100),                                            // 100 +0x320 DispatchMeshX
+    XSX_CL_SLOT(&CmdList_DriverHintX),                           // 101 +0x328 DriverHintX
+    XSX_CL_SLOT(&CmdList_StartCountersX),                        // 102 +0x330 StartCountersX
+    XSX_CL_SLOT(&CmdList_SampleCountersX),                       // 103 +0x338 SampleCountersX
+    XSX_CL_SLOT(&CmdList_StopCountersX),                         // 104 +0x340 StopCountersX
+    XSX_CL_SLOT(&CmdList_SetDeferredPrimitiveBatchBinningX),     // 105 +0x348 SetDeferredPrimitiveBatchBinningX
+    XSX_CL_SLOT(&CmdList_DeferredPrimitiveBreakBatchX),          // 106 +0x350 DeferredPrimitiveBreakBatchX
+    XSX_CL_SLOT(&XboxCommandList::AtomicCopyBufferUINT),         // 107 +0x358 AtomicCopyBufferUINT
+    XSX_CL_SLOT(&XboxCommandList::AtomicCopyBufferUINT64),       // 108 +0x360 AtomicCopyBufferUINT64
+    XSX_CL_SLOT(&XboxCommandList::OMSetDepthBounds),             // 109 +0x368 OMSetDepthBounds
+    XSX_CL_SLOT(&XboxCommandList::SetSamplePositions),           // 110 +0x370 SetSamplePositions
+    XSX_CL_SLOT(&XboxCommandList::ResolveSubresourceRegion),     // 111 +0x378 ResolveSubresourceRegion
+    XSX_CL_SLOT(&XboxCommandList::SetViewInstanceMask),          // 112 +0x380 SetViewInstanceMask
+    XSX_CL_SLOT(&XboxCommandList::WriteBufferImmediate),         // 113 +0x388 WriteBufferImmediate
+    XSX_CL_SLOT(&XboxCommandList::SetProtectedResourceSession),  // 114 +0x390 SetProtectedResourceSession
+    XSX_CL_SLOT(&XboxCommandList::BeginRenderPass),              // 115 +0x398 BeginRenderPass
+    XSX_CL_SLOT(&XboxCommandList::EndRenderPass),                // 116 +0x3A0 EndRenderPass
+    XSX_CL_TRAP(117),                                            // 117 +0x3A8 InitializeMetaCommand
+    XSX_CL_TRAP(118),                                            // 118 +0x3B0 ExecuteMetaCommand
+    XSX_CL_SLOT(&XboxCommandList::BuildRaytracingAccelerationStructure), // 119 +0x3B8 BuildRaytracingAccelerationStructure
+    XSX_CL_SLOT(&XboxCommandList::EmitRaytracingPostbuildInfo),  // 120 +0x3C0 EmitRaytracingAccelerationStructurePostbuildInfo
+    XSX_CL_SLOT(&XboxCommandList::CopyRaytracingAccelerationStructure), // 121 +0x3C8 CopyRaytracingAccelerationStructure
+    XSX_CL_SLOT(&XboxCommandList::SetPipelineState1),            // 122 +0x3D0 SetPipelineState1
+    XSX_CL_SLOT(&XboxCommandList::DispatchRays),                 // 123 +0x3D8 DispatchRays
+    XSX_CL_SLOT(&CmdList_CpuValidateResultX),                    // 124 +0x3E0 CpuValidateResultX
+    XSX_CL_TRAP(125),                                            // 125 +0x3E8 BuildRaytracingAccelerationStructureFromCanonicalBVH
+    XSX_CL_SLOT(&XboxCommandList::RSSetShadingRate),             // 126 +0x3F0 RSSetShadingRate
+    XSX_CL_SLOT(&XboxCommandList::RSSetShadingRateImage),        // 127 +0x3F8 RSSetShadingRateImage
+    XSX_CL_TRAP(128),                                            // 128 +0x400 RSSetShadingRateX
+    XSX_CL_SLOT(&XboxCommandList::DispatchMesh),                 // 129 +0x408 DispatchMesh
+    XSX_CL_TRAP(130),                                            // 130 +0x410 BuildRaytracingAccelerationStructureBatchedX
+    XSX_CL_SLOT(&XboxCommandList::SyncTopOfPipeX),               // 131 +0x418 SyncTopOfPipeX
+    XSX_CL_SLOT(&XboxCommandList::SyncBottomOfPipeX),            // 132 +0x420 SyncBottomOfPipeX
+    XSX_CL_TRAP(133),                                            // 133 +0x428 BuildRaytracingAccelerationStructureBatched2X
+    XSX_CL_TRAP(134),                                            // 134 +0x430 DispatchRaysX
+    XSX_CL_SLOT(&CmdList_PrefetchMemoryX),                       // 135 +0x438 PrefetchMemoryX
+    XSX_CL_SLOT(&CmdList_PrefetchPipelineStateX),                // 136 +0x440 PrefetchPipelineStateX
+    XSX_CL_SLOT(&XboxCommandList::Write32BitValueBottomOfPipe2X), // 137 +0x448 Write32BitValueBottomOfPipe2X
+    XSX_CL_SLOT(&XboxCommandList::Write64BitValueBottomOfPipe2X), // 138 +0x450 Write64BitValueBottomOfPipe2X
+    XSX_CL_SLOT(&XboxCommandList::ResetX),                       // 139 +0x458 ResetX
+    XSX_CL_SLOT(&XboxCommandList::ResourceBarrierX),             // 140 +0x460 ResourceBarrierX
+    XSX_CL_TRAP(141),                                            // 141 +0x468 SetShaderScratchSpaceX
+    XSX_CL_TRAP(142),                                            // 142 +0x470 OMSetSampleMaskX
+    XSX_CL_TRAP(143),                                            // 143 +0x478 WritePRTLODStatisticsX
+    XSX_CL_TRAP(144),                                            // 144 +0x480 EnableLiveDebuggingX
+    XSX_CL_TRAP(145),                                            // 145 +0x488 SetComputeShaderLaunchParametersX
+    XSX_CL_SLOT(&XboxCommandList::Barrier),                      // 146 +0x490 Barrier
+    XSX_CL_SLOT(&XboxCommandList::OMSetFrontAndBackStencilRef),  // 147 +0x498 OMSetFrontAndBackStencilRef
+    XSX_CL_SLOT(&CmdList_AllocateCommandMemory),                 // 148 +0x4A0 AllocateFromCommandAllocatorX
+    XSX_CL_TRAP(149),                                            // 149 +0x4A8 RehydrateRaytracingAccelerationStructureBatchedX
+    XSX_CL_TRAP(150),                                            // 150 +0x4B0 <beyond guest table>
+    XSX_CL_TRAP(151),                                            // 151 +0x4B8 <beyond guest table>
+    XSX_CL_TRAP(152),                                            // 152 +0x4C0 <beyond guest table>
+    XSX_CL_TRAP(153),                                            // 153 +0x4C8 <beyond guest table>
+    XSX_CL_TRAP(154),                                            // 154 +0x4D0 <beyond guest table>
+    XSX_CL_TRAP(155),                                            // 155 +0x4D8 <beyond guest table>
+    XSX_CL_TRAP(156),                                            // 156 +0x4E0 <beyond guest table>
+    XSX_CL_TRAP(157),                                            // 157 +0x4E8 <beyond guest table>
+    XSX_CL_TRAP(158),                                            // 158 +0x4F0 <beyond guest table>
+    XSX_CL_TRAP(159),                                            // 159 +0x4F8 <beyond guest table>
+    XSX_CL_TRAP(160),                                            // 160 +0x500 <beyond guest table>
+    XSX_CL_TRAP(161),                                            // 161 +0x508 <beyond guest table>
+    XSX_CL_TRAP(162),                                            // 162 +0x510 <beyond guest table>
+    XSX_CL_TRAP(163),                                            // 163 +0x518 <beyond guest table>
+    XSX_CL_TRAP(164),                                            // 164 +0x520 <beyond guest table>
+    XSX_CL_TRAP(165),                                            // 165 +0x528 <beyond guest table>
+    XSX_CL_TRAP(166),                                            // 166 +0x530 <beyond guest table>
+    XSX_CL_TRAP(167),                                            // 167 +0x538 <beyond guest table>
+    XSX_CL_TRAP(168),                                            // 168 +0x540 <beyond guest table>
+    XSX_CL_TRAP(169),                                            // 169 +0x548 <beyond guest table>
+    XSX_CL_TRAP(170),                                            // 170 +0x550 <beyond guest table>
+    XSX_CL_TRAP(171),                                            // 171 +0x558 <beyond guest table>
+    XSX_CL_TRAP(172),                                            // 172 +0x560 <beyond guest table>
+    XSX_CL_TRAP(173),                                            // 173 +0x568 <beyond guest table>
+    XSX_CL_TRAP(174),                                            // 174 +0x570 <beyond guest table>
+    XSX_CL_TRAP(175),                                            // 175 +0x578 <beyond guest table>
+    XSX_CL_TRAP(176),                                            // 176 +0x580 <beyond guest table>
+    XSX_CL_TRAP(177),                                            // 177 +0x588 <beyond guest table>
+    XSX_CL_TRAP(178),                                            // 178 +0x590 <beyond guest table>
+    XSX_CL_TRAP(179),                                            // 179 +0x598 <beyond guest table>
+    XSX_CL_TRAP(180),                                            // 180 +0x5A0 <beyond guest table>
+    XSX_CL_TRAP(181),                                            // 181 +0x5A8 <beyond guest table>
+    XSX_CL_TRAP(182),                                            // 182 +0x5B0 <beyond guest table>
+    XSX_CL_TRAP(183),                                            // 183 +0x5B8 <beyond guest table>
+    XSX_CL_TRAP(184),                                            // 184 +0x5C0 <beyond guest table>
+    XSX_CL_TRAP(185),                                            // 185 +0x5C8 <beyond guest table>
+    XSX_CL_TRAP(186),                                            // 186 +0x5D0 <beyond guest table>
+    XSX_CL_TRAP(187),                                            // 187 +0x5D8 <beyond guest table>
+    XSX_CL_TRAP(188),                                            // 188 +0x5E0 <beyond guest table>
+    XSX_CL_TRAP(189),                                            // 189 +0x5E8 <beyond guest table>
+    XSX_CL_TRAP(190),                                            // 190 +0x5F0 <beyond guest table>
+    XSX_CL_TRAP(191),                                            // 191 +0x5F8 <beyond guest table>
 };
-static_assert(sizeof(kCmdListVtable) / sizeof(kCmdListVtable[0]) == 192u, "kCmdListVtable size");
-#undef XSX_CL_STUB
+static_assert(sizeof(kCmdListVtable) / sizeof(kCmdListVtable[0]) == abi::kCommandListSlotCapacity, "kCmdListVtable size");
+#undef XSX_CL_TRAP
+#undef XSX_CL_SLOT
+
+// Reads the live table: a slot is a trap when it holds its own trap, a hint when it holds
+// one of the hint functions above, and implemented otherwise.
+abi::SlotKind DescribeCommandListSlotKind(unsigned slot) {
+    static const auto traps = CommandListTraps(std::make_index_sequence<abi::kCommandListSlotCapacity>{});
+    static const std::pair<unsigned, const void*> hints[] = {
+        {59, reinterpret_cast<const void*>(&CmdList_InsertGpuMarker)},
+        {60, reinterpret_cast<const void*>(&CmdList_InsertTimingMarker)},
+        {99, reinterpret_cast<const void*>(&CmdList_SetResourceCompressionStateX)},
+        {101, reinterpret_cast<const void*>(&CmdList_DriverHintX)},
+        {102, reinterpret_cast<const void*>(&CmdList_StartCountersX)},
+        {103, reinterpret_cast<const void*>(&CmdList_SampleCountersX)},
+        {104, reinterpret_cast<const void*>(&CmdList_StopCountersX)},
+        {105, reinterpret_cast<const void*>(&CmdList_SetDeferredPrimitiveBatchBinningX)},
+        {106, reinterpret_cast<const void*>(&CmdList_DeferredPrimitiveBreakBatchX)},
+        {124, reinterpret_cast<const void*>(&CmdList_CpuValidateResultX)},
+        {135, reinterpret_cast<const void*>(&CmdList_PrefetchMemoryX)},
+        {136, reinterpret_cast<const void*>(&CmdList_PrefetchPipelineStateX)},
+    };
+    if (kCmdListVtable[slot] == traps[slot]) return abi::SlotKind::trap;
+    for (const auto& [index, fn] : hints)
+        if (index == slot && kCmdListVtable[slot] == fn) return abi::SlotKind::hint;
+    return abi::SlotKind::implemented;
+}
 
 const void* const kDeviceVtable[192] = {
     reinterpret_cast<const void*>(&XboxDevice::Qi),                    // 0   +0x000

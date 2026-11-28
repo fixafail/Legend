@@ -20,6 +20,7 @@ endif()
 
 add_library(xsx_core SHARED
     src/common/logger.cpp
+    src/common/api_abort.cpp
     src/common/telemetry.cpp
     src/common/pe_inspect.cpp
     src/common/audio_engine.cpp

@@ -1120,12 +1120,11 @@ bool TestHeaplessVaDirSpillAndDispatchX() {
                     Vtbl<void(WINAPI*)(void*, UINT, UINT, const void*, UINT)>(cl, 0x138)(cl, 0u, 20u, rc, 0u);
                     // Heapless DispatchX (+0x280) with flags=0x20 (64 threads -> 1 group)
                     Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(cl, 0x280)(cl, 64u, 1u, 1u, 0x20u);
-                    // BarrierGroups (+0x490) + WaitValueBottomOfPipe (+0x248) + WriteValueBottomOfPipe64X (+0x240)
+                    // Barrier (+0x490) + SyncBottomOfPipeX (+0x420) + Write64BitValueBottomOfPipeX (+0x240)
                     Vtbl<void(WINAPI*)(void*, UINT, const void*)>(cl, 0x490)(cl, 0u, nullptr);
-                    Vtbl<HRESULT(WINAPI*)(void*, std::uint64_t, UINT, std::uint64_t, std::uint64_t, UINT)>(cl, 0x248)(
-                        cl, 0ULL, 3u, 0ULL, 0ULL, 0u);
-                    Vtbl<HRESULT(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT, std::uint64_t)>(cl, 0x240)(
-                        cl, reinterpret_cast<std::uint64_t>(&bop64), 0x0123456789ABCDEFULL, 0u, 0ULL);
+                    Vtbl<void(WINAPI*)(void*, UINT, UINT, std::uint64_t, SIZE_T)>(cl, 0x420)(cl, 0u, 0u, 0ULL, 0u);
+                    Vtbl<void(WINAPI*)(void*, std::uint64_t, UINT64, UINT, UINT)>(cl, 0x240)(
+                        cl, reinterpret_cast<std::uint64_t>(&bop64), 0x0123456789ABCDEFULL, 0u, 0u);
                     // Direct >65,535 Dispatch fold validation
                     Vtbl<void(WINAPI*)(void*, void*)>(cl, 0xC8)(cl, fold_pso);
                     Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(cl, 0x70)(cl, 70000u, 1u, 1u);

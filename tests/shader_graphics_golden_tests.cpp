@@ -1081,7 +1081,7 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
         using DispatchMeshFn = void(WINAPI*)(void*, UINT, UINT, UINT);
         VtblCall<SetPipelineFn>(cl_raw, 0xC8)(cl_raw, mesh_pso);
         const auto mesh_before = xsx::GlobalTelemetry().mesh_dispatches_executed.load();
-        VtblCall<DispatchMeshFn>(cl_raw, 0x2F8)(cl_raw, 1u, 1u, 1u);
+        VtblCall<DispatchMeshFn>(cl_raw, 0x408)(cl_raw, 1u, 1u, 1u);
         if (xsx::GlobalTelemetry().mesh_dispatches_executed.load() != mesh_before + 1) {
             std::fprintf(stderr, "[FAIL] Mesh golden dispatch did not reach the native command list\n");
             return false;

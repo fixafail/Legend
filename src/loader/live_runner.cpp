@@ -1,5 +1,6 @@
 #include "loader/live_runner.h"
 #include "common/capture_checkpoint.h"
+#include "common/api_abort.h"
 #include "common/logger.h"
 #include "common/sse4a.h"
 #include "common/telemetry.h"
@@ -1262,6 +1263,8 @@ int RunControlled(const std::filesystem::path& exe_path,
     char msg[96]{};
     std::snprintf(msg, sizeof(msg), "Controlled process finished with exit_code=%d", exit_code);
     XSX_LOG_INFO("LIVE", msg);
+    if (!timed_out && exit_code == static_cast<int>(xsx::kUnimplementedApiExit))
+        XSX_LOG_ERROR("LIVE", "The title reached an unimplemented guest API slot; the ABI line above names it");
     return exit_code;
 }
 

@@ -1,5 +1,7 @@
+#include "common/api_abort.h"
 #include "common/telemetry.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
+#include "shims/d3d12_xs/d3d12_abi_slots.h"
 #include "shims/d3d12_xs/d3d12_page_pool.h"
 #include "shims/d3d12_xs/d3d12_gpu_va_index.h"
 #include "shims/d3d12_xs/d3d12_indirect_layout.h"
@@ -15,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 extern "C" {
@@ -177,7 +180,197 @@ HWND CreateHiddenTestWindow(UINT w, UINT h) {
 
 } // namespace
 
-int main() {
+// The command list table follows the Scarlett function table order. Slots without real
+// behaviour stop the title (trap) unless they are pure hints, and the moved methods,
+// value waits and bottom-of-pipe writes behave as the guest API defines them.
+DWORD RunAbortChild(const char* scenario);
+
+bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using xsx::d3d::abi::SlotKind;
+    struct Anchor { UINT slot; const char* method; SlotKind kind; };
+    const Anchor anchors[] = {
+        {28, "BeginQuery", SlotKind::implemented}, {31, "SetPredication", SlotKind::implemented},
+        {57, "BeginEvent", SlotKind::implemented}, {59, "InsertGpuMarker", SlotKind::hint},
+        {62, "CopyMemoryToMemoryX", SlotKind::trap}, {73, "Wait32BitValueX", SlotKind::implemented},
+        {95, "KickoffX", SlotKind::trap}, {100, "DispatchMeshX", SlotKind::trap},
+        {101, "DriverHintX", SlotKind::hint}, {107, "AtomicCopyBufferUINT", SlotKind::implemented},
+        {119, "BuildRaytracingAccelerationStructure", SlotKind::implemented},
+        {123, "DispatchRays", SlotKind::implemented}, {129, "DispatchMesh", SlotKind::implemented},
+        {131, "SyncTopOfPipeX", SlotKind::implemented}, {146, "Barrier", SlotKind::implemented},
+        {148, "AllocateFromCommandAllocatorX", SlotKind::implemented},
+        {149, "RehydrateRaytracingAccelerationStructureBatchedX", SlotKind::trap},
+        {150, "<slot beyond guest table>", SlotKind::trap}, {191, "<slot beyond guest table>", SlotKind::trap},
+    };
+    bool ok = true;
+    for (const auto& anchor : anchors) {
+        const char* method = nullptr;
+        UINT kind = 0;
+        ok &= Check(SUCCEEDED(diag->DescribeCommandListSlot(anchor.slot, &method, &kind)) && method &&
+                        std::strcmp(method, anchor.method) == 0 && kind == static_cast<UINT>(anchor.kind),
+                    "Command list slot does not follow the Scarlett table");
+        if (!ok) std::fprintf(stderr, "  slot %u: %s kind %u\n", anchor.slot, method ? method : "-", kind);
+    }
+    UINT hints = 0, traps = 0;
+    for (UINT slot = 0; slot < 192; ++slot) {
+        const char* method = nullptr;
+        UINT kind = 0;
+        ok &= Check(SUCCEEDED(diag->DescribeCommandListSlot(slot, &method, &kind)), "Slot description failed");
+        hints += kind == static_cast<UINT>(SlotKind::hint);
+        traps += kind == static_cast<UINT>(SlotKind::trap);
+    }
+    ok &= Check(hints == 12u && traps == 86u, "Unexpected number of hint or trap slots");
+    if (!ok) {
+        std::fprintf(stderr, "  hints=%u traps=%u\n", hints, traps);
+        return false;
+    }
+
+    using CreateAllocFn = HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateClFn = HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**);
+    using CreateQueueFn = HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+    using CreateFenceFn = HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**);
+    using Write32Fn = void(WINAPI*)(void*, std::uint64_t, UINT, UINT, UINT);
+    using Write64Fn = void(WINAPI*)(void*, std::uint64_t, UINT64, UINT, UINT);
+    using Wait32Fn = void(WINAPI*)(void*, std::uint64_t, D3D12_COMPARISON_FUNC, UINT, UINT, UINT);
+    using Wait64Fn = void(WINAPI*)(void*, std::uint64_t, D3D12_COMPARISON_FUNC, UINT64, UINT);
+    using ExecuteFn = void(WINAPI*)(void*, UINT, void* const*);
+    using SignalFn = HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64);
+    constexpr UINT kFlushBaseCoherency = 0x1u, kSystemTimestamp = 0x2u;
+
+    void* queue = nullptr;
+    void* alloc = nullptr;
+    ID3D12Fence* fence = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    if (!Check(SUCCEEDED(Slot<CreateQueueFn>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue)) && queue &&
+                   SUCCEEDED(Slot<CreateAllocFn>(dev, 0x48)(dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                            __uuidof(ID3D12CommandAllocator), &alloc)) && alloc &&
+                   SUCCEEDED(Slot<CreateFenceFn>(dev, 0x120)(dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                                                             reinterpret_cast<void**>(&fence))) && fence,
+               "Create command list ABI test objects")) return false;
+    // Several lists are open at once, each on its own allocator.
+    std::vector<void*> allocators{alloc};
+    const auto open_list = [&] {
+        void* list_alloc = nullptr;
+        void* cl = nullptr;
+        if (SUCCEEDED(Slot<CreateAllocFn>(dev, 0x48)(dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                     __uuidof(ID3D12CommandAllocator), &list_alloc)) && list_alloc) {
+            allocators.push_back(list_alloc);
+            Slot<CreateClFn>(dev, 0x60)(dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, list_alloc, nullptr,
+                                        xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+        }
+        return cl;
+    };
+    std::uint64_t fence_value = 0;
+    const auto run = [&](std::initializer_list<void*> lists) {
+        std::vector<void*> recorded(lists);
+        for (void* cl : recorded) Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+        Slot<ExecuteFn>(queue, 0x50)(queue, static_cast<UINT>(recorded.size()), recorded.data());
+        Slot<SignalFn>(queue, 0x80)(queue, fence, ++fence_value);
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const bool finished = done && SUCCEEDED(fence->SetEventOnCompletion(fence_value, done)) &&
+                              WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
+        if (done) CloseHandle(done);
+        return finished;
+    };
+
+    // Slot 129 reaches DispatchMesh; slot 148 takes two 32-bit arguments.
+    void* mesh_cl = open_list();
+    if (!Check(mesh_cl != nullptr, "Open command list")) return false;
+    xsx::d3d::XsxD3D12Telemetry before{}, after{};
+    diag->GetTelemetry(&before);
+    Slot<void(WINAPI*)(void*, UINT, UINT, UINT)>(mesh_cl, 0x408)(mesh_cl, 1u, 1u, 1u);
+    diag->GetTelemetry(&after);
+    ok &= Check(after.mesh_dispatch_calls == before.mesh_dispatch_calls + 1, "Slot 129 did not reach DispatchMesh");
+    void* memory = Slot<void*(WINAPI*)(void*, std::uint64_t, std::uint64_t)>(mesh_cl, 0x4A0)(
+        mesh_cl, 0xDEAD000000000040ULL, 0xBEEF000000000010ULL);
+    ok &= Check(memory && reinterpret_cast<std::uintptr_t>(memory) % 16u == 0u,
+                "AllocateFromCommandAllocatorX read the undefined upper register halves");
+    Slot<HRESULT(WINAPI*)(void*)>(mesh_cl, 0x48)(mesh_cl);
+    reinterpret_cast<IUnknown*>(mesh_cl)->Release();
+
+    // A wait on a value written earlier in the same list, a wait on a write from an earlier
+    // list of the same submission, and a wait on a value already published in memory.
+    alignas(8) static volatile std::uint32_t word = 0, follow = 0;
+    alignas(8) static volatile std::uint64_t literal = 0, stamp = 0;
+    void* producer = open_list();
+    if (!Check(producer != nullptr, "Open command list")) return false;
+    Slot<Write32Fn>(producer, 0x238)(producer, reinterpret_cast<std::uint64_t>(&word), 7u, kFlushBaseCoherency, 0u);
+    Slot<Wait32Fn>(producer, 0x248)(producer, reinterpret_cast<std::uint64_t>(&word), D3D12_COMPARISON_FUNC_EQUAL, 7u, ~0u, 0u);
+    Slot<Write64Fn>(producer, 0x240)(producer, reinterpret_cast<std::uint64_t>(&literal), 0x1122334455667788ULL,
+                                     kFlushBaseCoherency, 0u);
+    Slot<Write64Fn>(producer, 0x240)(producer, reinterpret_cast<std::uint64_t>(&stamp), 5ULL, 0u, kSystemTimestamp);
+    void* consumer = open_list();
+    if (!Check(consumer != nullptr, "Open command list")) return false;
+    Slot<Wait32Fn>(consumer, 0x248)(consumer, reinterpret_cast<std::uint64_t>(&word), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 6u, 0xFFu, 0u);
+    Slot<Write32Fn>(consumer, 0x238)(consumer, reinterpret_cast<std::uint64_t>(&follow), 9u, 0u, 0u);
+    LARGE_INTEGER qpc_before{}, qpc_after{};
+    QueryPerformanceCounter(&qpc_before);
+    ok &= Check(run({producer, consumer}), "Lists with value waits did not complete");
+    QueryPerformanceCounter(&qpc_after);
+    ok &= Check(word == 7u && follow == 9u, "Value wait across lists did not order the writes");
+    ok &= Check(literal == 0x1122334455667788ULL, "A Flush request turned a 64-bit write into a timestamp");
+    ok &= Check(stamp >= static_cast<std::uint64_t>(qpc_before.QuadPart) &&
+                    stamp <= static_cast<std::uint64_t>(qpc_after.QuadPart),
+                "System timestamp write did not store a QueryPerformanceCounter value");
+    void* published = open_list();
+    if (!Check(published != nullptr, "Open command list")) return false;
+    Slot<Wait64Fn>(published, 0x250)(published, reinterpret_cast<std::uint64_t>(&literal), D3D12_COMPARISON_FUNC_EQUAL,
+                                      0x1122334455667788ULL, 0u);
+    ok &= Check(run({published}), "Wait on a published value did not complete");
+    for (void* cl : {producer, consumer, published}) reinterpret_cast<IUnknown*>(cl)->Release();
+    fence->Release();
+    for (void* used : allocators) reinterpret_cast<IUnknown*>(used)->Release();
+    reinterpret_cast<IUnknown*>(queue)->Release();
+    ok &= Check(RunAbortChild("trap") == xsx::kUnimplementedApiExit, "A trap slot did not stop the title");
+    ok &= Check(RunAbortChild("wait") == xsx::kUnimplementedApiExit, "An unsatisfiable value wait did not stop the title");
+    return ok;
+}
+
+// Runs in a child process: both calls must stop the title with kUnimplementedApiExit.
+int RunAbortScenario(void* dev, const char* scenario) {
+    void* queue = nullptr;
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    if (FAILED(Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(
+            dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue)) ||
+        FAILED(Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc)) ||
+        FAILED(Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl)))
+        return 2;
+    if (std::strcmp(scenario, "trap") == 0) {
+        // CopyMemoryToMemoryX (+0x1F0) has no implementation yet.
+        Slot<void(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT64, UINT)>(cl, 0x1F0)(cl, 0x10000ULL, 0x20000ULL, 4u, 0u);
+    } else if (std::strcmp(scenario, "wait") == 0) {
+        // No submitted write and no memory value can satisfy this wait.
+        alignas(4) static volatile std::uint32_t never = 0;
+        Slot<void(WINAPI*)(void*, std::uint64_t, D3D12_COMPARISON_FUNC, UINT, UINT, UINT)>(cl, 0x248)(
+            cl, reinterpret_cast<std::uint64_t>(&never), D3D12_COMPARISON_FUNC_EQUAL, 1u, ~0u, 0u);
+        Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+        void* lists[] = {cl};
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, lists);
+    }
+    return 3;
+}
+
+// Starts this test executable with an abort scenario and returns its exit code.
+DWORD RunAbortChild(const char* scenario) {
+    wchar_t self[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return 0;
+    std::wstring command = L"\"" + std::wstring(self) + L"\" --abort-scenario ";
+    for (const char* c = scenario; *c; ++c) command.push_back(static_cast<wchar_t>(*c));
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return 0;
+    DWORD code = 0;
+    if (WaitForSingleObject(pi.hProcess, 60000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code;
+}
+
+int main(int argc, char** argv) {
     if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion() ||
         !TestAsyncPsoBindWaitHold()) return 1;
     // 1. VirtualMemoryX & D3D12XboxCreateDevice (IID_ID3D12Device11)
@@ -202,12 +395,15 @@ int main() {
         return 1;
     }
 
+    if (argc == 3 && std::strcmp(argv[1], "--abort-scenario") == 0) return RunAbortScenario(dev, argv[2]);
+
     xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
     auto fnDevQi = Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(dev, 0x00);
     if (!Check(SUCCEEDED(fnDevQi(dev, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag))) && diag != nullptr,
                "QueryInterface(kIidXsxD3D12Diagnostics) failed")) {
         return 1;
     }
+    if (!TestCommandListAbi(dev, diag)) return 1;
 
     // 2. Scarlett-Clang ABI Checks: 8-Byte Register Returns & invertiertes sret
     const std::uint64_t luid_u64 = Slot<std::uint64_t(WINAPI*)(void*)>(dev, 0x158)(dev);
@@ -878,7 +1074,7 @@ int main() {
         std::printf("[PASS] PKT-10 DXGI (+0xA8 120Hz), InfoQueue rejection, StateObjectProperties & Placed/Clamped DescHeap passed\n");
     }
 
-    // 7. PKT-11 Scarlett CommandList Vtable (+0x100 SetDescriptorHeaps, +0x238 WriteValueBottomOfPipeX),
+    // 7. PKT-11 Scarlett CommandList Vtable (+0x100 SetDescriptorHeaps, +0x238 Write32BitValueBottomOfPipeX),
     // Dev_CreateCBV VA-Uebersetzung + Null-CBV-Fallback, Shaderless PSO Stream, CreateCommandSignature Typ 105 & Allocator +0x458
     {
         void* pkt11_alloc = nullptr;
@@ -951,7 +1147,7 @@ int main() {
             return 1;
         }
 
-        // CommandListX (+0x248, startet geschlossen) -> Allocator::ResetX (+0x48) + CommandList::ResetX (+0x458) -> SetDescriptorHeaps (+0x100) + WriteValueBottomOfPipeX (+0x238)
+        // CommandListX (+0x248, startet geschlossen) -> Allocator::ResetX (+0x48) + CommandList::ResetX (+0x458) -> SetDescriptorHeaps (+0x100) + Write32BitValueBottomOfPipeX (+0x238)
         xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC clx_desc{};
         clx_desc.type = 0u;
         void* cl2 = nullptr;
