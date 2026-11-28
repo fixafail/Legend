@@ -54,7 +54,8 @@ void MarkTextureGpuAuthoritative(const void* owner_tag,
 bool LookupPlacedTextureByVa(std::uint64_t image_base_va,
                              Microsoft::WRL::ComPtr<ID3D12Resource>* out_native_res,
                              ResourceDataOrigin* out_origin,
-                             D3D12_RESOURCE_FLAGS* out_guest_flags = nullptr) noexcept;
+                             D3D12_RESOURCE_FLAGS* out_guest_flags = nullptr,
+                             const void** out_owner_tag = nullptr) noexcept;
 
 struct UmaTextureCacheStats {
     std::uint64_t textures_cached = 0;

@@ -2124,6 +2124,7 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     HRESULT STDMETHODCALLTYPE DescribeAbiSlot(UINT iface, UINT slot, const char** method, UINT* kind) override;
     HRESULT STDMETHODCALLTYPE GetTrackedResourceState(void* cmd_list, void* resource, UINT subresource,
                                                       UINT* state) override;
+    HRESULT STDMETHODCALLTYPE GetPlacedTextureOwnerByVa(UINT64 va, void** owner) override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -7053,6 +7054,23 @@ struct XboxCommandList {
             out.push_back(b);
         }
     }
+    // A placed texture that starts using its guest memory: guest-address lookups resolve to it from now
+    // on, and a lazy texture whose bytes come from guest memory drops cached UMA copies of that range.
+    // Legacy aliasing barriers name it as pResourceAfter, enhanced barriers by a transition from UNDEFINED.
+    static void ActivateAliasedPlacedTexture(XboxCommandList* s, void* resource) {
+        auto* xr = static_cast<XboxResource*>(resource);
+        if (!xr || xr->vtable != kResourceVtable || xr->xbox_va == 0ULL) return;
+        if (xr->lazy_tex) {
+            const auto origin = xr->lazy_tex->write_submitted.load(std::memory_order_acquire)
+                                    ? ResourceDataOrigin::GpuAuthoritative
+                                    : ResourceDataOrigin::UmaCpuOrStreamed;
+            ActivatePlacedTextureOwner(xr, origin);
+            if (s->owner && origin == ResourceDataOrigin::UmaCpuOrStreamed)
+                s->owner->uma_tex_cache->InvalidateUmaRange(xr->lazy_tex->clean_va, xr->lazy_tex->layout.total_byte_size);
+        } else if (xr->native && xr->native->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            ActivatePlacedTextureOwner(xr, ResourceDataOrigin::Unknown);
+        }
+    }
     // keep_split: a descriptor-derived shader read or write keeps a texture's subresource split when
     // one of its subresources is already in the wanted state (for example mip k read, mip k+1 written).
     static void TransitionNativeDefaultResource(XboxCommandList* s,
@@ -7270,24 +7288,7 @@ struct XboxCommandList {
                     if (b.Transition.StateBefore == b.Transition.StateAfter) continue;
                 }
             } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
-                if (b.Aliasing.pResourceAfter) {
-                    auto* after_xr = reinterpret_cast<XboxResource*>(b.Aliasing.pResourceAfter);
-                    if (after_xr->vtable == kResourceVtable && after_xr->xbox_va != 0ULL) {
-                        if (after_xr->lazy_tex) {
-                            const auto orig = after_xr->lazy_tex->write_submitted.load(std::memory_order_acquire)
-                                                  ? ResourceDataOrigin::GpuAuthoritative
-                                                  : ResourceDataOrigin::UmaCpuOrStreamed;
-                            ActivatePlacedTextureOwner(after_xr, orig);
-                            if (s->owner && orig == ResourceDataOrigin::UmaCpuOrStreamed) {
-                                s->owner->uma_tex_cache->InvalidateUmaRange(
-                                    after_xr->lazy_tex->clean_va, after_xr->lazy_tex->layout.total_byte_size);
-                            }
-                        } else if (after_xr->native &&
-                                   after_xr->native->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                            ActivatePlacedTextureOwner(after_xr, ResourceDataOrigin::Unknown);
-                        }
-                    }
-                }
+                if (b.Aliasing.pResourceAfter) ActivateAliasedPlacedTexture(s, b.Aliasing.pResourceAfter);
                 if (GpuAllocationTraceEnabled())
                     TraceGuestAliasingBarrier(UnwrapResource(b.Aliasing.pResourceBefore), UnwrapResource(b.Aliasing.pResourceAfter));
                 if (cl_type == D3D12_COMMAND_LIST_TYPE_COPY) continue;
@@ -9465,6 +9466,11 @@ struct XboxCommandList {
     // a buffer outside a DEFAULT heap becomes a global barrier with the same synchronization and access.
     // A texture barrier becomes a global barrier with its synchronization and access, and its layout
     // becomes the matching legacy state that this layer tracks per texture or per subresource.
+    // UNDEFINED (D3D12EnhancedBarriers.md): on both sides the barrier only orders memory accesses; as
+    // LayoutAfter it ends the contents (AccessAfter must be NO_ACCESS); as LayoutBefore it starts them
+    // (AccessBefore must be NO_ACCESS), which for a placed texture means it now owns the guest memory.
+    // Native textures keep their tracked state when the layout becomes UNDEFINED; the next barrier from
+    // UNDEFINED transitions them from that real state.
     static void WINAPI Barrier(XboxCommandList* s, UINT count, const D3D12_BARRIER_GROUP* groups) {
         const void* caller = _ReturnAddress();
         if (!EnsureOpen(s) || !count) return;
@@ -9511,33 +9517,39 @@ struct XboxCommandList {
                     const auto& b = group.pTextureBarriers[j];
                     if (b.Flags & ~D3D12_TEXTURE_BARRIER_FLAG_DISCARD) AbortTextureBarrier(b, nullptr, "with unknown flags", caller);
                     if (!b.pResource) AbortTextureBarrier(b, nullptr, "without resource", caller);
+                    const bool from_undefined = b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED;
+                    const bool to_undefined = b.LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED;
+                    if (to_undefined && !from_undefined && b.AccessAfter != D3D12_BARRIER_ACCESS_NO_ACCESS)
+                        AbortTextureBarrier(b, nullptr, "to UNDEFINED with access after", caller);
+                    if (from_undefined && !to_undefined && b.AccessBefore != D3D12_BARRIER_ACCESS_NO_ACCESS)
+                        AbortTextureBarrier(b, nullptr, "from UNDEFINED with access before", caller);
                     add_global(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter);
                     auto* xr = static_cast<XboxResource*>(static_cast<void*>(b.pResource));
                     const bool wrapped = xr->vtable == kResourceVtable;
                     ID3D12Resource* native = wrapped ? xr->native : b.pResource;
-                    if (wrapped && !native) {
+                    if (wrapped && !native && !xr->lazy_tex) AbortTextureBarrier(b, nullptr, "without native or lazy texture", caller);
+                    // Materialized and lazy placed textures alike become the owner of their guest memory.
+                    if (from_undefined && !to_undefined) ActivateAliasedPlacedTexture(s, b.pResource);
+                    if (wrapped && (xr->heap_type != D3D12_HEAP_TYPE_DEFAULT ||
+                                    (native && xr->tracked_state.load(std::memory_order_acquire) ==
+                                                   static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE))))
+                        continue; // no legacy transition exists for these; the global barrier synchronizes them
+                    const D3D12_RESOURCE_DESC rd = native ? native->GetDesc() : xr->lazy_tex->clean_desc;
+                    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) AbortTextureBarrier(b, &rd, "on a buffer", caller);
+                    D3D12_RESOURCE_STATES state{};
+                    if (!from_undefined && !LegacyStateForLayout(static_cast<UINT>(b.LayoutBefore), rd, b.AccessBefore, state))
+                        AbortTextureBarrier(b, &rd, "with an unsupported layout before", caller);
+                    const auto subs = BarrierSubresources(s->owner->native, b, rd, caller);
+                    if (to_undefined) continue; // the tracked state stays; the global barrier carries the accesses
+                    if (!LegacyStateForLayout(static_cast<UINT>(b.LayoutAfter), rd, b.AccessAfter, state))
+                        AbortTextureBarrier(b, &rd, "with an unsupported layout", caller);
+                    if (!native) {
                         // A placed texture that is not materialized yet keeps its state for the first use.
-                        if (!xr->lazy_tex) AbortTextureBarrier(b, nullptr, "without native or lazy texture", caller);
-                        if (xr->heap_type != D3D12_HEAP_TYPE_DEFAULT) continue;
-                        const auto& rd = xr->lazy_tex->clean_desc;
-                        D3D12_RESOURCE_STATES state{};
-                        if (!LegacyStateForLayout(static_cast<UINT>(b.LayoutAfter), rd, b.AccessAfter, state))
-                            AbortTextureBarrier(b, &rd, "with an unsupported layout", caller);
-                        if (BarrierSubresources(s->owner->native, b, rd, caller).empty())
+                        if (subs.empty())
                             xr->tracked_state.store(static_cast<std::uint32_t>(SanitizeStateForResource(state, rd, type)),
                                                     std::memory_order_relaxed);
                         continue;
                     }
-                    if (wrapped && (xr->heap_type != D3D12_HEAP_TYPE_DEFAULT ||
-                                    xr->tracked_state.load(std::memory_order_acquire) ==
-                                        static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)))
-                        continue; // no legacy transition exists for these; the global barrier synchronizes them
-                    const auto rd = native->GetDesc();
-                    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) AbortTextureBarrier(b, &rd, "on a buffer", caller);
-                    D3D12_RESOURCE_STATES state{};
-                    if (!LegacyStateForLayout(static_cast<UINT>(b.LayoutAfter), rd, b.AccessAfter, state))
-                        AbortTextureBarrier(b, &rd, "with an unsupported layout", caller);
-                    const auto subs = BarrierSubresources(s->owner->native, b, rd, caller);
                     if (subs.empty()) {
                         TransitionNativeDefaultResource(s, native, state);
                     } else {
@@ -12078,6 +12090,14 @@ void STDMETHODCALLTYPE DiagnosticsBridge::SetComputeAliasModeOverride(int mode) 
     if (dev && !dev->producer_uavs && TrackComputeAliasViews()) {
         dev->producer_uavs = std::make_shared<ProducerUavRegistry>();
     }
+}
+
+HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetPlacedTextureOwnerByVa(UINT64 va, void** owner) {
+    if (!owner) return E_INVALIDARG;
+    const void* tag = nullptr;
+    const bool found = LookupPlacedTextureByVa(va, nullptr, nullptr, nullptr, &tag) && tag;
+    *owner = const_cast<void*>(tag);
+    return found ? S_OK : S_FALSE;
 }
 
 HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetTrackedResourceState(void* cmd_list, void* resource, UINT subresource,

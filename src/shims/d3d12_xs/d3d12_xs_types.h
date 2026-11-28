@@ -174,6 +174,8 @@ struct IXsxD3D12Diagnostics : IUnknown {
     // Legacy state an open command list tracks for one subresource of a resource.
     virtual HRESULT STDMETHODCALLTYPE GetTrackedResourceState(void* cmd_list, void* resource, UINT subresource,
                                                               UINT* state) = 0;
+    // The placed texture that currently owns a guest address (the newest activated alias there).
+    virtual HRESULT STDMETHODCALLTYPE GetPlacedTextureOwnerByVa(UINT64 va, void** owner) = 0;
 };
 
 } // namespace xsx::d3d

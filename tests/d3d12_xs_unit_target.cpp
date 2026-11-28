@@ -469,7 +469,7 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         using CopyFn = void(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT64, UINT);
         enum : UINT {
             kCommon = 0, kGenericRead = 1, kRenderTarget = 2, kUav = 3, kDepthWrite = 4, kShaderResource = 6,
-            kCopySource = 7, kCopyDest = 8, kDirectGenericRead = 19, kPresent = 31
+            kCopySource = 7, kCopyDest = 8, kDirectGenericRead = 19, kPresent = 31, kUndefined = 0xFFFFFFFFu
         };
         ID3D12InfoQueue* info = nullptr;
         if (FAILED(diag->GetNativeDevice()->QueryInterface(IID_PPV_ARGS(&info)))) info = nullptr;
@@ -761,6 +761,102 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
             reinterpret_cast<IUnknown*>(cl)->Release();
         }
 
+        // Layouts from and to UNDEFINED (D3D12EnhancedBarriers.md). (a) The M5 run 4 barrier
+        // SHADER_RESOURCE -> UNDEFINED keeps the tracked state; (b) UNDEFINED -> RENDER_TARGET after shader
+        // work moves it; (c) UNDEFINED on both sides only orders accesses; (d) single mips and a lazy
+        // placed texture.
+        void* undefined_rt = texture(1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        ok &= Check(undefined_rt && storage && mipped && lazy, "Create UNDEFINED barrier fixtures");
+        if (undefined_rt && storage && mipped && lazy) {
+            void* cl = open_list();
+            barrier(cl, undefined_rt, kCommon, kShaderResource, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, kAll);
+            barrier(cl, undefined_rt, kShaderResource, kUndefined, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_NONE,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS, kAll);
+            ok &= Check(tracked(cl, undefined_rt, 0) == kSrvStates, "SHADER_RESOURCE -> UNDEFINED changed the tracked state");
+            barrier(cl, undefined_rt, kUndefined, kRenderTarget, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET, kAll);
+            ok &= Check(tracked(cl, undefined_rt, 0) == D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        "UNDEFINED -> RENDER_TARGET did not reach the render target state");
+            barrier(cl, storage, kCommon, kUav, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, kAll);
+            barrier(cl, storage, kUndefined, kUndefined, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, kAll);
+            ok &= Check(tracked(cl, storage, 0) == D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        "UNDEFINED -> UNDEFINED changed the tracked state");
+            barrier(cl, mipped, kCommon, kShaderResource, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, mip(1));
+            barrier(cl, mipped, kShaderResource, kUndefined, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_NONE,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS, mip(1));
+            ok &= Check(tracked(cl, mipped, 0) == D3D12_RESOURCE_STATE_COMMON && tracked(cl, mipped, 1) == kSrvStates,
+                        "SHADER_RESOURCE -> UNDEFINED on mip 1 changed a tracked state");
+            barrier(cl, mipped, kUndefined, kShaderResource, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, mip(1));
+            barrier(cl, mipped, kUndefined, kCopyDest, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST, mip(0));
+            ok &= Check(tracked(cl, mipped, 0) == D3D12_RESOURCE_STATE_COPY_DEST && tracked(cl, mipped, 1) == kSrvStates,
+                        "UNDEFINED -> SHADER_RESOURCE or COPY_DEST on single mips moved the wrong mip");
+            barrier(cl, lazy, kShaderResource, kUndefined, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_NONE,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS, kAll);
+            barrier(cl, lazy, kUndefined, kShaderResource, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, mip(1));
+            ok &= Check(run({cl}), "Barriers from and to UNDEFINED did not close or complete");
+            ok &= Check(!diag->UnwrapResourceNative(lazy), "A barrier from or to UNDEFINED created the lazy placed texture");
+            ok &= Check(!removed(), "Barriers from and to UNDEFINED removed the device");
+            reinterpret_cast<IUnknown*>(cl)->Release();
+        }
+
+        // (e) Two placed textures on one guest address, materialized and lazy: the newer one owns the
+        // address until a barrier from UNDEFINED starts the older one; UNDEFINED on both sides does not.
+        void* alias_memory = XMemVirtualAlloc(nullptr, 0x100000u, MEM_RESERVE, 0u, PAGE_NOACCESS);
+        void* lazy_alias_memory = XMemVirtualAlloc(nullptr, 0x100000u, MEM_RESERVE, 0u, PAGE_NOACCESS);
+        D3D12_RESOURCE_DESC1 target_desc{};
+        target_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        target_desc.Width = 128;
+        target_desc.Height = 128;
+        target_desc.DepthOrArraySize = 1;
+        target_desc.MipLevels = 1;
+        target_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        target_desc.SampleDesc = {1, 0};
+        target_desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100);
+        target_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        void* older = nullptr;
+        void* newer = nullptr;
+        void* lazy_older = nullptr;
+        void* lazy_newer = nullptr;
+        const auto place = [&](void* memory, const D3D12_RESOURCE_DESC1& desc, void** out) {
+            if (memory) Slot<CreatePlacedXFn>(dev, 0x428)(dev, va(memory), &desc, 0u, nullptr, xsx::d3d::kIidID3D12Resource, out);
+        };
+        place(alias_memory, target_desc, &older);
+        place(alias_memory, target_desc, &newer);
+        place(lazy_alias_memory, bc7, &lazy_older);
+        place(lazy_alias_memory, bc7, &lazy_newer);
+        const auto owner = [&](void* memory) {
+            void* found = nullptr;
+            return SUCCEEDED(diag->GetPlacedTextureOwnerByVa(va(memory), &found)) ? found : nullptr;
+        };
+        ok &= Check(older && newer && lazy_older && lazy_newer && !diag->UnwrapResourceNative(lazy_older) &&
+                        owner(alias_memory) == newer && owner(lazy_alias_memory) == lazy_newer,
+                    "The newer placed texture on a guest address does not own it");
+        if (older && newer && lazy_older && lazy_newer) {
+            void* cl = open_list();
+            barrier(cl, older, kUndefined, kUndefined, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, kAll);
+            ok &= Check(owner(alias_memory) == newer, "UNDEFINED -> UNDEFINED made the older placed texture the owner");
+            barrier(cl, older, kUndefined, kRenderTarget, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET, kAll);
+            ok &= Check(owner(alias_memory) == older && tracked(cl, older, 0) == D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        "UNDEFINED -> RENDER_TARGET did not make the older placed texture the owner");
+            barrier(cl, lazy_older, kUndefined, kShaderResource, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, kAll);
+            ok &= Check(owner(lazy_alias_memory) == lazy_older && !diag->UnwrapResourceNative(lazy_older),
+                        "UNDEFINED -> SHADER_RESOURCE did not make the older lazy placed texture the owner");
+            ok &= Check(run({cl}), "Placed alias barriers did not close or complete");
+            ok &= Check(!removed(), "Placed alias barriers removed the device");
+            reinterpret_cast<IUnknown*>(cl)->Release();
+        }
+        for (void* obj : {undefined_rt, older, newer, lazy_older, lazy_newer}) release(obj);
+
         if (info) {
             UINT errors = 0;
             for (UINT64 i = info_start; i < info->GetNumStoredMessages(); ++i) {
@@ -846,6 +942,12 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     ok &= Check(RunAbortChild("texturerange", &report) == xsx::kUnimplementedApiExit &&
                     report.find("Barrier texture subresource range out of range") != std::string::npos,
                 "A texture barrier beyond the mip chain did not stop the title");
+    ok &= Check(RunAbortChild("texturetoundefined", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("Barrier texture to UNDEFINED with access after (layout 6->4294967295") != std::string::npos,
+                "A texture barrier to UNDEFINED with an access after it did not stop the title");
+    ok &= Check(RunAbortChild("texturefromundefined", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("Barrier texture from UNDEFINED with access before (layout 4294967295->6") != std::string::npos,
+                "A texture barrier from UNDEFINED with an access before it did not stop the title");
     ok &= Check(RunAbortChild("zorder", &report) == xsx::kUnimplementedApiExit &&
                     report.find("slot 75 (+0x258) SetPixelShaderDepthForceZOrderX(TRUE)") != std::string::npos,
                 "A forced Z order with an unclassified pixel shader did not stop the title");
@@ -891,6 +993,19 @@ int RunAbortScenario(void* dev, const char* scenario) {
         if (std::strcmp(scenario, "texturelayout") == 0) texture.LayoutAfter = static_cast<D3D12_BARRIER_LAYOUT>(12);
         if (std::strcmp(scenario, "textureflags") == 0) texture.Flags = static_cast<D3D12_TEXTURE_BARRIER_FLAGS>(0x2);
         if (std::strcmp(scenario, "texturerange") == 0) texture.Subresources = {5, 1, 0, 1, 0, 1};
+        if (std::strcmp(scenario, "texturetoundefined") == 0) {
+            // SHADER_RESOURCE -> UNDEFINED that still names a shader read afterwards.
+            texture.SyncBefore = D3D12_BARRIER_SYNC_PIXEL_SHADING;
+            texture.AccessBefore = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+            texture.LayoutBefore = static_cast<D3D12_BARRIER_LAYOUT>(6);
+            texture.LayoutAfter = D3D12_BARRIER_LAYOUT_UNDEFINED;
+        }
+        if (std::strcmp(scenario, "texturefromundefined") == 0) {
+            // UNDEFINED -> SHADER_RESOURCE that names a shader read before it.
+            texture.SyncBefore = D3D12_BARRIER_SYNC_ALL_SHADING;
+            texture.AccessBefore = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+            texture.LayoutBefore = D3D12_BARRIER_LAYOUT_UNDEFINED;
+        }
         D3D12_BARRIER_GROUP group{};
         group.Type = D3D12_BARRIER_TYPE_TEXTURE;
         group.NumBarriers = 1;

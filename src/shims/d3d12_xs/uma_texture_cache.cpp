@@ -229,8 +229,10 @@ std::shared_ptr<LinearTextureSource> LookupLinearTextureInput(ID3D12Resource* re
 bool LookupPlacedTextureByVa(std::uint64_t image_base_va,
                              Microsoft::WRL::ComPtr<ID3D12Resource>* out_native_res,
                              ResourceDataOrigin* out_origin,
-                             D3D12_RESOURCE_FLAGS* out_guest_flags) noexcept {
+                             D3D12_RESOURCE_FLAGS* out_guest_flags,
+                             const void** out_owner_tag) noexcept {
     if (out_native_res) *out_native_res = nullptr;
+    if (out_owner_tag) *out_owner_tag = nullptr;
     if (out_origin) *out_origin = ResourceDataOrigin::Unknown;
     if (out_guest_flags) *out_guest_flags = D3D12_RESOURCE_FLAG_NONE;
     if (image_base_va == 0ULL) return false;
@@ -246,6 +248,7 @@ bool LookupPlacedTextureByVa(std::uint64_t image_base_va,
     if (out_origin) *out_origin = newest->reg.linear_input && newest->reg.linear_input->gpu_written.load(std::memory_order_acquire)
             ? ResourceDataOrigin::GpuAuthoritative : newest->origin;
     if (out_guest_flags) *out_guest_flags = newest->reg.guest_orig_flags;
+    if (out_owner_tag) *out_owner_tag = newest->reg.owner_tag;
     return true;
 }
 
