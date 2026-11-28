@@ -206,6 +206,16 @@ bool InputUploadBatch::Reserve(ID3D12Device* device, std::uint64_t size, Address
     return true;
 }
 
+bool InputUploadBatch::ReserveStaging(ID3D12Device* device, std::uint64_t size, ID3D12Resource*& resource,
+                                      std::uint64_t& offset, std::uint8_t*& mapped) {
+    AddressUpload upload{};
+    if (!Reserve(device, size, upload)) return false;
+    resource = upload.resource;
+    offset = upload.gpu - upload.resource->GetGPUVirtualAddress();
+    mapped = upload.mapped;
+    return true;
+}
+
 static bool ReadAddress(std::uint64_t address, void* destination, SIZE_T bytes) noexcept {
     SIZE_T copied = 0;
     return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),

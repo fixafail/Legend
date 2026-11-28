@@ -194,7 +194,8 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         {Interface::CommandList, 31, "SetPredication", SlotKind::implemented},
         {Interface::CommandList, 57, "BeginEvent", SlotKind::implemented},
         {Interface::CommandList, 59, "InsertGpuMarker", SlotKind::hint},
-        {Interface::CommandList, 62, "CopyMemoryToMemoryX", SlotKind::trap},
+        {Interface::CommandList, 62, "CopyMemoryToMemoryX", SlotKind::implemented},
+        {Interface::CommandList, 63, "FillMemoryWith32BitValueX", SlotKind::trap},
         {Interface::CommandList, 73, "Wait32BitValueX", SlotKind::implemented},
         {Interface::CommandList, 75, "SetPixelShaderDepthForceZOrderX", SlotKind::implemented},
         {Interface::CommandList, 95, "KickoffX", SlotKind::trap},
@@ -249,7 +250,7 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     // Slot counts per table: size, hints and traps.
     struct Count { Interface iface; UINT size, hints, traps; };
     const Count counts[] = {
-        {Interface::CommandList, 192, 11, 84}, {Interface::Device, 192, 17, 102}, {Interface::CommandQueue, 40, 8, 6},
+        {Interface::CommandList, 192, 11, 83}, {Interface::Device, 192, 17, 102}, {Interface::CommandQueue, 40, 8, 6},
         {Interface::PipelineState, 14, 1, 8}, {Interface::Resource, 20, 2, 2}, {Interface::Fence, 24, 0, 11},
         {Interface::DescriptorHeap, 16, 0, 5}, {Interface::CommandAllocator, 192, 0, 182},
         {Interface::StateObjectProperties, 8, 0, 1}, {Interface::DxgiOutput, 32, 0, 22},
@@ -371,6 +372,85 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         reinterpret_cast<IUnknown*>(state_cl)->Release();
     }
 
+    // Slot 62 CopyMemoryToMemoryX for every endpoint combination, and slot 146 Barrier with global and
+    // buffer groups on DEFAULT and UPLOAD buffers.
+    {
+        using CreateCommittedFn = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                   const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                                   const D3D12_CLEAR_VALUE*, REFIID, void**);
+        using CopyFn = void(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT64, UINT);
+        constexpr UINT64 kBytes = 65536, kHalf = 4096;
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kBytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        const auto create = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) {
+            D3D12_HEAP_PROPERTIES heap{type};
+            void* res = nullptr;
+            Slot<CreateCommittedFn>(dev, 0xD8)(dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                              xsx::d3d::kIidID3D12Resource, &res);
+            return res;
+        };
+        const auto gpu_va = [](void* res) { return Slot<std::uint64_t(WINAPI*)(void*)>(res, 0x58)(res); };
+        const auto map = [](void* res) {
+            void* data = nullptr;
+            Slot<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(res, 0x40)(res, 0u, nullptr, &data);
+            return static_cast<std::uint8_t*>(data);
+        };
+        void* upload = create(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* upload_dst = create(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* target = create(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        auto* host = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4 * kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        ok &= Check(upload && upload_dst && target && host && gpu_va(upload) && gpu_va(target), "Create memory copy endpoints");
+        if (upload && upload_dst && target && host) {
+            std::uint8_t* pattern_a = map(upload);
+            std::uint8_t* host_b = host;                 // host source
+            std::uint8_t* host_out = host + kBytes;      // native -> host destination
+            std::uint8_t* host_copy = host + 2 * kBytes; // host -> host destination
+            for (UINT64 i = 0; i < kHalf; ++i) {
+                pattern_a[i] = static_cast<std::uint8_t>(i * 7 + 1);
+                host_b[i] = static_cast<std::uint8_t>(i * 13 + 5);
+            }
+            alignas(4) static volatile std::uint32_t copied_marker = 0;
+            void* copies = open_list();
+            const auto va = [](const void* p) { return reinterpret_cast<std::uint64_t>(p); };
+            auto* copy = Slot<CopyFn>(copies, 0x1F0);
+            copy(copies, gpu_va(target), gpu_va(upload), kHalf, 0u);                        // native -> native
+            copy(copies, gpu_va(target) + kHalf, va(host_b), kHalf, 0u);                   // host -> native
+            copy(copies, va(host_out), gpu_va(target), 2 * kHalf, 0u);                     // native -> host
+            copy(copies, va(host_copy), va(host_b), kHalf, 0u);                            // host -> host
+            copy(copies, gpu_va(upload_dst) + 256, va(host_b), kHalf, 0u);                 // host -> upload heap
+            Slot<void(WINAPI*)(void*, std::uint64_t, UINT, UINT, UINT)>(copies, 0x238)(
+                copies, va(const_cast<std::uint32_t*>(&copied_marker)), 1u, 0u, 0u);
+            // Barrier groups: global, plus buffers in a DEFAULT and an UPLOAD heap.
+            D3D12_GLOBAL_BARRIER global{D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_DEST,
+                                        D3D12_BARRIER_ACCESS_COMMON};
+            D3D12_BUFFER_BARRIER buffers[2]{};
+            buffers[0] = {D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_DEST,
+                          D3D12_BARRIER_ACCESS_COMMON, static_cast<ID3D12Resource*>(target), 0, UINT64_MAX};
+            buffers[1] = {D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                          D3D12_BARRIER_ACCESS_COMMON, static_cast<ID3D12Resource*>(upload), 0, UINT64_MAX};
+            D3D12_BARRIER_GROUP groups[2]{};
+            groups[0].Type = D3D12_BARRIER_TYPE_GLOBAL;
+            groups[0].NumBarriers = 1;
+            groups[0].pGlobalBarriers = &global;
+            groups[1].Type = D3D12_BARRIER_TYPE_BUFFER;
+            groups[1].NumBarriers = 2;
+            groups[1].pBufferBarriers = buffers;
+            Slot<void(WINAPI*)(void*, UINT, const D3D12_BARRIER_GROUP*)>(copies, 0x490)(copies, 2u, groups);
+            ok &= Check(run({copies}), "Memory copies and barriers did not complete");
+            bool data_ok = copied_marker == 1u;
+            const std::uint8_t* upload_out = map(upload_dst) + 256;
+            for (UINT64 i = 0; i < kHalf; ++i) {
+                data_ok &= host_out[i] == pattern_a[i] && host_out[kHalf + i] == host_b[i] && host_copy[i] == host_b[i] &&
+                           upload_out[i] == host_b[i];
+            }
+            ok &= Check(data_ok, "CopyMemoryToMemoryX endpoints did not receive the source bytes before the fence");
+            ok &= Check(diag->GetNativeDevice()->GetDeviceRemovedReason() == S_OK, "Memory copies removed the device");
+            reinterpret_cast<IUnknown*>(copies)->Release();
+        }
+        for (void* res : {upload, upload_dst, target}) if (res) Slot<ULONG(WINAPI*)(void*)>(res, 0x10)(res);
+        if (host) VirtualFree(host, 0, MEM_RELEASE);
+    }
+
     // Slot 129 reaches DispatchMesh; slot 148 takes two 32-bit arguments.
     void* mesh_cl = open_list();
     if (!Check(mesh_cl != nullptr, "Open command list")) return false;
@@ -421,8 +501,16 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     reinterpret_cast<IUnknown*>(queue)->Release();
     std::string report;
     ok &= Check(RunAbortChild("trap", &report) == xsx::kUnimplementedApiExit &&
-                    report.find("slot 62 (+0x1F0) CopyMemoryToMemoryX (rdx=0x10000 r8=0x20000 r9=0x4)") != std::string::npos,
+                    report.find("slot 63 (+0x1F8) FillMemoryWith32BitValueX (rdx=0x10000 r8=0x20000 r9=0x4 stack0=0x55 stack1=0x66)") !=
+                        std::string::npos,
                 "A trap slot did not stop the title with its argument registers");
+    ok &= Check(RunAbortChild("copyflags", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("CopyMemoryToMemoryX(") != std::string::npos &&
+                    report.find("copy flags are not supported") != std::string::npos,
+                "CopyMemoryToMemoryX with flags did not stop the title");
+    ok &= Check(RunAbortChild("texturebarrier", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("Barrier with group type 1") != std::string::npos,
+                "A texture barrier group did not stop the title");
     ok &= Check(RunAbortChild("zorder", &report) == xsx::kUnimplementedApiExit &&
                     report.find("slot 75 (+0x258) SetPixelShaderDepthForceZOrderX(TRUE)") != std::string::npos,
                 "A forced Z order with an unclassified pixel shader did not stop the title");
@@ -444,8 +532,20 @@ int RunAbortScenario(void* dev, const char* scenario) {
             dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl)))
         return 2;
     if (std::strcmp(scenario, "trap") == 0) {
-        // CopyMemoryToMemoryX (+0x1F0) has no implementation yet.
-        Slot<void(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT64, UINT)>(cl, 0x1F0)(cl, 0x10000ULL, 0x20000ULL, 4u, 0u);
+        // FillMemoryWith32BitValueX (+0x1F8) has no implementation yet; six arguments fill both stack slots.
+        Slot<void(WINAPI*)(void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)>(cl, 0x1F8)(
+            cl, 0x10000ULL, 0x20000ULL, 4ULL, 0x55ULL, 0x66ULL);
+    } else if (std::strcmp(scenario, "copyflags") == 0) {
+        alignas(16) static std::uint8_t from[64], to[64];
+        Slot<void(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT64, UINT)>(cl, 0x1F0)(
+            cl, reinterpret_cast<std::uint64_t>(to), reinterpret_cast<std::uint64_t>(from), sizeof(to), 0x10u);
+    } else if (std::strcmp(scenario, "texturebarrier") == 0) {
+        D3D12_TEXTURE_BARRIER texture{};
+        D3D12_BARRIER_GROUP group{};
+        group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+        group.NumBarriers = 1;
+        group.pTextureBarriers = &texture;
+        Slot<void(WINAPI*)(void*, UINT, const D3D12_BARRIER_GROUP*)>(cl, 0x490)(cl, 1u, &group);
     } else if (std::strcmp(scenario, "zorder") == 0) {
         // A forced Z order with a pixel shader that cannot be proven free of memory writes.
         Slot<void(WINAPI*)(void*, BOOL)>(cl, 0x258)(cl, TRUE);

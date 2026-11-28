@@ -3883,6 +3883,21 @@ struct XboxCommandList {
         const void* caller = nullptr;
     };
     std::vector<ValueWait> value_waits;
+    // Slot 62: host bytes read into upload staging at submission, and GPU results written back
+    // to host memory or an upload-heap buffer after retirement.
+    struct HostCopyRead { std::uintptr_t source = 0; std::uint8_t* staging = nullptr; std::uint64_t bytes = 0; };
+    struct HostCopyWrite {
+        Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+        std::uint64_t bytes = 0;
+        std::uintptr_t host = 0;                        // guest host memory, or 0
+        Microsoft::WRL::ComPtr<ID3D12Resource> upload;  // upload-heap destination, or null
+        std::uint64_t upload_offset = 0;
+    };
+    std::vector<HostCopyRead> host_copy_reads;
+    std::vector<HostCopyWrite> host_copy_writes;
+    // The submission that last read this list's host staging.
+    Microsoft::WRL::ComPtr<ID3D12Fence> host_copy_fence;
+    std::uint64_t host_copy_value = 0;
     // Slot 75 forced pixel Z order; a bundle inherits it from the list that executes it.
     bool force_ps_z_order = false, force_ps_z_order_set = false, inherits_ps_z_order_draw = false;
     // Slot 128 coarse pixel centre offsets (1/16 px, 1x1/2x1/1x2/2x2) and native coarse shading state.
@@ -4978,6 +4993,10 @@ struct XboxCommandList {
             s->ResetCommandMemory();
             s->pipe_markers.clear();
             s->value_waits.clear();
+            s->host_copy_reads.clear();
+            s->host_copy_writes.clear();
+            s->host_copy_fence.Reset();
+            s->host_copy_value = 0;
             s->force_ps_z_order = s->force_ps_z_order_set = s->inherits_ps_z_order_draw = false;
             s->vrs_center_offsets = 0;
             s->vrs_rate_coarse = s->vrs_image_bound = s->bundle_has_draws = false;
@@ -5538,6 +5557,10 @@ struct XboxCommandList {
             s->ResetCommandMemory();
             s->pipe_markers.clear();
             s->value_waits.clear();
+            s->host_copy_reads.clear();
+            s->host_copy_writes.clear();
+            s->host_copy_fence.Reset();
+            s->host_copy_value = 0;
             s->force_ps_z_order = s->force_ps_z_order_set = s->inherits_ps_z_order_draw = false;
             s->vrs_center_offsets = 0;
             s->vrs_rate_coarse = s->vrs_image_bound = s->bundle_has_draws = false;
@@ -9166,15 +9189,58 @@ struct XboxCommandList {
         if (EnsureOpen(s)) FullPipelineSync(s);
     }
     // Slot 146 (+0x490) Barrier(NumBarrierGroups, pBarrierGroups) of ID3D12GraphicsCommandList7.
-    // Resource states are tracked by this layer per use; the groups are not translated yet,
-    // only the global UAV ordering is issued (open item, see the PKT-25 audit).
-    static void WINAPI Barrier(XboxCommandList* s, UINT /*count*/, const void* /*groups*/) {
-        if (EnsureOpen(s)) {
-            D3D12_RESOURCE_BARRIER uav{};
-            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uav.UAV.pResource = nullptr;
-            s->native->ResourceBarrier(1u, &uav);
+    // Global and buffer groups are forwarded with native resources; the guest groups stay untouched.
+    // A buffer outside a DEFAULT heap (upload or readback on this host) becomes a global barrier with
+    // the same synchronization and access, which covers it and every other resource.
+    // Texture groups would change layouts that this layer tracks as legacy states.
+    static void WINAPI Barrier(XboxCommandList* s, UINT count, const D3D12_BARRIER_GROUP* groups) {
+        if (!EnsureOpen(s) || !count) return;
+        if (!groups) xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier without groups", _ReturnAddress());
+        std::size_t total = 0;
+        for (UINT i = 0; i < count; ++i) total += groups[i].NumBarriers;
+        std::vector<D3D12_GLOBAL_BARRIER> globals;
+        std::vector<D3D12_BUFFER_BARRIER> buffers;
+        globals.reserve(total);
+        buffers.reserve(total);
+        for (UINT i = 0; i < count; ++i) {
+            const auto& group = groups[i];
+            if (group.Type == D3D12_BARRIER_TYPE_GLOBAL) {
+                globals.insert(globals.end(), group.pGlobalBarriers, group.pGlobalBarriers + group.NumBarriers);
+            } else if (group.Type == D3D12_BARRIER_TYPE_BUFFER) {
+                for (UINT j = 0; j < group.NumBarriers; ++j) {
+                    auto barrier = group.pBufferBarriers[j];
+                    auto* native = UnwrapResource(barrier.pResource);
+                    if (!native) xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier on a buffer without native resource", _ReturnAddress());
+                    D3D12_HEAP_PROPERTIES heap{};
+                    if (FAILED(native->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT) {
+                        globals.push_back({barrier.SyncBefore, barrier.SyncAfter, barrier.AccessBefore, barrier.AccessAfter});
+                        continue;
+                    }
+                    barrier.pResource = native;
+                    buffers.push_back(barrier);
+                }
+            } else {
+                char method[96];
+                std::snprintf(method, sizeof(method), "Barrier with group type %u", static_cast<unsigned>(group.Type));
+                xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, method, _ReturnAddress());
+            }
         }
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList7> cl7;
+        if (FAILED(s->native->QueryInterface(IID_PPV_ARGS(&cl7))))
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier without native enhanced barriers", _ReturnAddress());
+        D3D12_BARRIER_GROUP native_groups[2]{};
+        UINT used = 0;
+        if (!globals.empty()) {
+            native_groups[used].Type = D3D12_BARRIER_TYPE_GLOBAL;
+            native_groups[used].NumBarriers = static_cast<UINT32>(globals.size());
+            native_groups[used++].pGlobalBarriers = globals.data();
+        }
+        if (!buffers.empty()) {
+            native_groups[used].Type = D3D12_BARRIER_TYPE_BUFFER;
+            native_groups[used].NumBarriers = static_cast<UINT32>(buffers.size());
+            native_groups[used++].pBufferBarriers = buffers.data();
+        }
+        if (used) cl7->Barrier(used, native_groups);
     }
     // Slot 140 (+0x460) ResourceBarrierX(NumBarriers, pBarriers, Flags, pActions).
     // PREVENT_PIPELINE_SYNC only permits skipping a sync; syncing anyway is correct.
@@ -9195,6 +9261,147 @@ struct XboxCommandList {
     static void WINAPI SetProtectedResourceSession(XboxCommandList*, void* session) {
         if (session)
             xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 114, "SetProtectedResourceSession with a session", _ReturnAddress());
+    }
+    // A guest address range as a copy endpoint: a native buffer that holds it completely, and
+    // whether it is also committed host memory with the needed access.
+    struct CopyEndpoint {
+        Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+        UINT64 offset = 0;
+        D3D12_HEAP_TYPE heap = D3D12_HEAP_TYPE_DEFAULT;
+        bool host = false;
+    };
+    static bool HostRange(std::uintptr_t va, std::uint64_t bytes, bool write) noexcept {
+        const auto end = va + bytes;
+        for (auto at = va; at < end;) {
+            MEMORY_BASIC_INFORMATION info{};
+            if (!VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) || info.State != MEM_COMMIT ||
+                (info.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
+            const DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+            const DWORD readable = writable | PAGE_READONLY | PAGE_EXECUTE_READ;
+            if (!(info.Protect & (write ? writable : readable))) return false;
+            at = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+        }
+        return true;
+    }
+    static const char* ResolveCopyEndpoint(std::uint64_t va, std::uint64_t bytes, bool write, CopyEndpoint& out) {
+        UINT64 offset = 0;
+        if (auto* buffer = ResolveBufferGlobal(va, &offset)) {
+            const auto width = buffer->GetDesc().Width;
+            if (offset > width || bytes > width - offset) return "range crosses the end of its buffer";
+            D3D12_HEAP_PROPERTIES heap{};
+            if (FAILED(buffer->GetHeapProperties(&heap, nullptr)) || heap.Type == D3D12_HEAP_TYPE_CUSTOM)
+                return "buffer without a standard heap";
+            out.buffer = buffer;
+            out.offset = offset;
+            out.heap = heap.Type;
+        }
+        out.host = HostRange(static_cast<std::uintptr_t>(va), bytes, write);
+        return out.buffer || out.host ? nullptr : "range is not mapped";
+    }
+    [[noreturn]] static void AbortMemoryCopy(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const char* reason,
+                                             const void* caller) {
+        char method[224];
+        std::snprintf(method, sizeof(method), "CopyMemoryToMemoryX(0x%llX <- 0x%llX, 0x%llX bytes): %s",
+                      static_cast<unsigned long long>(dst), static_cast<unsigned long long>(src),
+                      static_cast<unsigned long long>(bytes), reason);
+        xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 62, method, caller);
+    }
+    // Slot 62 (+0x1F0) CopyMemoryToMemoryX(Destination, Source, SizeBytes, Flags). The copy is recorded
+    // in list order. A native source buffer is read directly; host bytes are read into upload staging
+    // when the list is submitted. A native destination in a DEFAULT or readback heap is written directly;
+    // host memory and upload-heap buffers (which a desktop copy cannot target) receive the bytes from a
+    // readback buffer once the submission retires, before later signals and work on that queue.
+    static void WINAPI CopyMemoryToMemoryX(XboxCommandList* s, std::uint64_t dst, std::uint64_t src, UINT64 bytes, UINT flags) {
+        const void* caller = _ReturnAddress();
+        if (flags) AbortMemoryCopy(dst, src, bytes, "copy flags are not supported", caller);
+        if (!EnsureOpen(s) || !bytes) return;
+        if (s->native->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE) AbortMemoryCopy(dst, src, bytes, "copy in a bundle", caller);
+        if (dst == src) return; // the bytes stay as they are
+        if (dst < src + bytes && src < dst + bytes) AbortMemoryCopy(dst, src, bytes, "overlapping ranges", caller);
+        CopyEndpoint from, to;
+        if (const auto reason = ResolveCopyEndpoint(src, bytes, false, from)) AbortMemoryCopy(dst, src, bytes, reason, caller);
+        if (const auto reason = ResolveCopyEndpoint(dst, bytes, true, to)) AbortMemoryCopy(dst, src, bytes, reason, caller);
+        if (from.buffer && from.heap == D3D12_HEAP_TYPE_READBACK)
+            AbortMemoryCopy(dst, src, bytes, "source in a readback heap", caller);
+        ID3D12Resource* source = from.buffer.Get();
+        UINT64 source_offset = from.offset;
+        if (!source) {
+            if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
+            std::uint8_t* staging = nullptr;
+            if (!s->input_upload->ReserveStaging(s->owner->native, bytes, source, source_offset, staging))
+                AbortMemoryCopy(dst, src, bytes, "upload staging unavailable", caller);
+            s->host_copy_reads.push_back({static_cast<std::uintptr_t>(src), staging, bytes});
+        } else if (from.heap == D3D12_HEAP_TYPE_DEFAULT) {
+            TransitionNativeDefaultResource(s, source, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+        const bool native_target = to.buffer && to.heap != D3D12_HEAP_TYPE_UPLOAD;
+        if (native_target) {
+            if (to.heap == D3D12_HEAP_TYPE_DEFAULT) TransitionNativeDefaultResource(s, to.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+            s->native->CopyBufferRegion(to.buffer.Get(), to.offset, source, source_offset, bytes);
+        }
+        // Host memory that also backs a DEFAULT buffer is written as well, so CPU reads after the fence see the copy.
+        const bool host_target = to.host && (!to.buffer || to.heap == D3D12_HEAP_TYPE_DEFAULT);
+        const bool upload_target = to.buffer && to.heap == D3D12_HEAP_TYPE_UPLOAD;
+        if (host_target || upload_target) {
+            D3D12_HEAP_PROPERTIES readback_heap{D3D12_HEAP_TYPE_READBACK};
+            const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            XboxCommandList::HostCopyWrite write{};
+            if (FAILED(s->owner->native->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&write.readback))))
+                AbortMemoryCopy(dst, src, bytes, "readback staging unavailable", caller);
+            s->native->CopyBufferRegion(write.readback.Get(), 0, source, source_offset, bytes);
+            write.bytes = bytes;
+            if (host_target) write.host = static_cast<std::uintptr_t>(dst);
+            if (upload_target) {
+                write.upload = to.buffer;
+                write.upload_offset = to.offset;
+            }
+            s->host_copy_writes.push_back(std::move(write));
+        }
+    }
+    // At submission: host source bytes into the list's upload staging. A previous submission of this
+    // list may still read that staging, so it has to finish first.
+    static void ReadHostCopySources(XboxCommandList* s, ID3D12Fence* fence, std::uint64_t value) {
+        if (!fence) xsx::AbortUnimplementedApi("ID3D12CommandQueue", 10, "memory copy submitted without a queue fence", nullptr);
+        if (s->host_copy_fence && s->host_copy_fence->GetCompletedValue() < s->host_copy_value)
+            s->host_copy_fence->SetEventOnCompletion(s->host_copy_value, nullptr);
+        for (const auto& read : s->host_copy_reads) {
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(read.source), read.staging,
+                                   static_cast<SIZE_T>(read.bytes), &got) || got != read.bytes)
+                AbortMemoryCopy(0, read.source, read.bytes, "source unmapped at submission", nullptr);
+        }
+        s->host_copy_fence = fence;
+        s->host_copy_value = value;
+    }
+    // After retirement: readback bytes into guest host memory and upload-heap buffers.
+    static void PublishHostCopies(const std::vector<HostCopyWrite>& writes) {
+        for (const auto& write : writes) {
+            void* data = nullptr;
+            const D3D12_RANGE read{0, static_cast<SIZE_T>(write.bytes)};
+            if (FAILED(write.readback->Map(0, &read, &data))) {
+                XSX_LOG_ERROR("D3D12", "A memory copy readback could not be mapped after GPU retirement");
+                continue;
+            }
+            if (write.host && !WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(write.host), data,
+                                                  static_cast<SIZE_T>(write.bytes), nullptr))
+                XSX_LOG_ERROR("D3D12", "A memory copy destination expired before GPU retirement");
+            if (write.upload) {
+                void* target = nullptr;
+                const D3D12_RANGE none{};
+                if (SUCCEEDED(write.upload->Map(0, &none, &target))) {
+                    std::memcpy(static_cast<std::uint8_t*>(target) + write.upload_offset, data, static_cast<std::size_t>(write.bytes));
+                    const D3D12_RANGE written{static_cast<SIZE_T>(write.upload_offset),
+                                              static_cast<SIZE_T>(write.upload_offset + write.bytes)};
+                    write.upload->Unmap(0, &written);
+                } else {
+                    XSX_LOG_ERROR("D3D12", "A memory copy upload-heap destination could not be mapped");
+                }
+            }
+            const D3D12_RANGE none{};
+            write.readback->Unmap(0, &none);
+        }
     }
     // Slot 84 (+0x2A0) NopX(SizeBytes) only pads the guest command buffer.
     static void WINAPI NopX(XboxCommandList*, UINT) {}
@@ -9878,7 +10085,11 @@ struct XboxCommandQueue {
         const bool trace = QueueTraceActive();
         std::string trace_lists;
         std::vector<ID3D12CommandList*> nat;
-        struct MarkedList { std::size_t end; std::vector<PipeMarker> marks; };
+        struct MarkedList {
+            std::size_t end;
+            std::vector<PipeMarker> marks;
+            std::vector<XboxCommandList::HostCopyWrite> writes;
+        };
         std::vector<MarkedList> marked_lists;
         struct WaitingList { std::size_t index; std::vector<XboxCommandList::ValueWait> waits; };
         std::vector<WaitingList> waiting_lists;
@@ -9982,8 +10193,8 @@ struct XboxCommandQueue {
                 }
                 if (xcl->vtable == kCmdListVtable && !xcl->value_waits.empty())
                     waiting_lists.push_back({nat.size() - 1, xcl->value_waits});
-                if (xcl->vtable == kCmdListVtable && !xcl->pipe_markers.empty())
-                    marked_lists.push_back({nat.size(), xcl->pipe_markers});
+                if (xcl->vtable == kCmdListVtable && (!xcl->pipe_markers.empty() || !xcl->host_copy_writes.empty()))
+                    marked_lists.push_back({nat.size(), xcl->pipe_markers, xcl->host_copy_writes});
                 if (xcl->vtable == kCmdListVtable) {
                     submitted_xcls.push_back(xcl);
                     if (xcl->active_compute_timing && xcl->active_compute_timing->recorded_count > 0u) {
@@ -10006,6 +10217,8 @@ struct XboxCommandQueue {
                     }
 #endif
                 }
+                if (xcl->vtable == kCmdListVtable && !xcl->host_copy_reads.empty())
+                    XboxCommandList::ReadHostCopySources(xcl, s->submit_fence, s->submit_fence_val + 1);
                 if (xcl->vtable == kCmdListVtable && xcl->input_upload)
                     uploads.push_back(xcl->input_upload);
                 if (xcl->vtable == kCmdListVtable && !xcl->staged_ring_constants.empty())
@@ -10532,6 +10745,11 @@ struct XboxCommandQueue {
                 } else {
                     auto& group = marked_lists[next_mark++];
                     submit_until(group.end);
+                    // Copy results reach host memory before this list's markers and later work.
+                    if (!group.writes.empty() &&
+                        FAILED(s->pipe_markers.AfterRetirement(s->owner->native, s->native,
+                            [writes = std::move(group.writes)] { XboxCommandList::PublishHostCopies(writes); })))
+                        xsx::AbortUnimplementedApi("ID3D12CommandQueue", 10, "ExecuteCommandLists could not order a memory copy write-back", nullptr);
                     if (FAILED(s->pipe_markers.Enqueue(s->owner->native, s->native, std::move(group.marks), s->owner->pipe_writes)))
                         XSX_LOG_ERROR("D3D12", "Could not submit bottom-of-pipe markers");
                 }
@@ -17686,7 +17904,7 @@ const void* const kCmdListVtable[192] = {
     XSX_ABI_HINT(CommandList, 59),                                   //  59 +0x1D8 InsertGpuMarker
     XSX_ABI_HINT(CommandList, 60),                                   //  60 +0x1E0 InsertTimingMarker
     XSX_ABI_SLOT(&XboxCommandList::ExecuteIndirect),                 //  61 +0x1E8 ExecuteIndirect
-    XSX_ABI_TRAP(CommandList, 62),                                   //  62 +0x1F0 CopyMemoryToMemoryX
+    XSX_ABI_SLOT(&XboxCommandList::CopyMemoryToMemoryX),             //  62 +0x1F0 CopyMemoryToMemoryX
     XSX_ABI_TRAP(CommandList, 63),                                   //  63 +0x1F8 FillMemoryWith32BitValueX
     XSX_ABI_TRAP(CommandList, 64),                                   //  64 +0x200 FillMemoryWith64BitValueX
     XSX_ABI_TRAP(CommandList, 65),                                   //  65 +0x208 FillMemoryWith128BitValueX
@@ -17833,26 +18051,27 @@ const abi::SlotKind kCmdListVtableKinds[192] = {
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::hint,
-    abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::hint,
+    abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint,
-    abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint,
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
@@ -17861,7 +18080,7 @@ const abi::SlotKind kCmdListVtableKinds[192] = {
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap,
 };
 
 // Device slots whose Scarlett signature extends a base method. Forms the base method covers

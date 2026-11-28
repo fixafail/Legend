@@ -126,6 +126,9 @@ public:
     std::uint64_t AddressRegionQueries() const noexcept { return region_queries_; }
     std::uint64_t DistinctSourceBytes() const noexcept;
     size_t CopiedAddressCount() const { return copied_count_; }
+    // Upload memory the caller fills later; lives as long as this batch.
+    bool ReserveStaging(ID3D12Device* device, std::uint64_t size, ID3D12Resource*& resource, std::uint64_t& offset,
+                        std::uint8_t*& mapped);
 private:
     struct AddressUpload {
         ID3D12Resource* resource;

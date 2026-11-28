@@ -14,15 +14,18 @@
 namespace xsx::d3d::abi {
 
 // A guest slot without real behaviour: stops the title instead of dropping work. The report
-// carries the first three integer argument registers (rdx, r8, r9). Floating-point arguments
-// arrive in xmm registers, and registers beyond the method's own parameters hold leftovers.
+// carries the integer argument registers rdx, r8, r9 and the first two stack arguments (the
+// 5th and 6th parameters at [rsp+0x28] and [rsp+0x30] of the call). Floating-point arguments
+// arrive in xmm registers, and slots beyond the method's own parameters hold leftovers.
 template <Interface I, unsigned Slot>
-void __stdcall TrapSlot(void*, std::uint64_t rdx, std::uint64_t r8, std::uint64_t r9) {
+void __stdcall TrapSlot(void*, std::uint64_t rdx, std::uint64_t r8, std::uint64_t r9, std::uint64_t stack0,
+                        std::uint64_t stack1) {
     const auto name = MethodName(I, Slot);
-    char method[192];
-    std::snprintf(method, sizeof(method), "%.*s (rdx=0x%llX r8=0x%llX r9=0x%llX)", static_cast<int>(name.size()),
-                  name.data(), static_cast<unsigned long long>(rdx), static_cast<unsigned long long>(r8),
-                  static_cast<unsigned long long>(r9));
+    char method[256];
+    std::snprintf(method, sizeof(method), "%.*s (rdx=0x%llX r8=0x%llX r9=0x%llX stack0=0x%llX stack1=0x%llX)",
+                  static_cast<int>(name.size()), name.data(), static_cast<unsigned long long>(rdx),
+                  static_cast<unsigned long long>(r8), static_cast<unsigned long long>(r9),
+                  static_cast<unsigned long long>(stack0), static_cast<unsigned long long>(stack1));
     xsx::AbortUnimplementedApi(InterfaceName(I), Slot, method, _ReturnAddress());
 }
 
