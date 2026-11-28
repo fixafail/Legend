@@ -15,6 +15,7 @@
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
 
 #include <atomic>
+#include <thread>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <windows.h>
@@ -1405,6 +1406,17 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     // The same wait with pending work on another queue that writes the word later.
     ok &= Check(RunAbortChild("waitotherqueue", &report, "XSX_VALUE_WAIT_DEADLOCK_MS", "50") == 0,
                 "A wait with a pending producer on another queue was taken for a deadlock");
+    // After 5 s the watcher reports the ticket, its queue and caller, and what every queue holds.
+    ok &= Check(RunAbortChild("waitstall", &report) == 0 &&
+                    report.find("mem=0x0: the queue has waited 5 s for guest memory) on queue ") != std::string::npos &&
+                    report.find(" (DIRECT), ticket 1, caller xsx_d3d12_xs_test_target.exe+0x") != std::string::npos &&
+                    report.find("same_queue_producer=0") != std::string::npos &&
+                    report.find("tickets=1 (oldest 0x") != std::string::npos &&
+                    report.find(" GREATER_EQUAL 0x1, reached) writes=0 (on the word 0) title_waits=0") != std::string::npos &&
+                    report.find("tickets=0 writes=1 (on the word 1, newest 0x1) title_waits=1 (oldest fence at 0 of 1)") !=
+                        std::string::npos,
+                "A value wait that stalled for 5 s was not reported with its queues");
+    if (report.find("the queue has waited 5 s") == std::string::npos) std::fprintf(stderr, "%s\n", report.c_str());
     return ok;
 }
 
@@ -1758,6 +1770,28 @@ int RunAbortScenario(void* dev, const char* scenario) {
             Slot<Wait32Fn>(cl, 0x248)(cl, reinterpret_cast<std::uint64_t>(reserved), D3D12_COMPARISON_FUNC_EQUAL, 1u, ~0u, 0u);
             close(cl);
             execute(queue, cl);
+        } else if (std::strcmp(scenario, "waitstall") == 0) {
+            // The second queue writes the word behind a fence that the CPU signals after 6 s.
+            void* second = nullptr;
+            const D3D12_COMMAND_QUEUE_DESC second_desc{};
+            void* writer = new_list();
+            ID3D12Fence* gate = new_fence();
+            ID3D12Fence* done = new_fence();
+            if (FAILED(Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(
+                    dev, &second_desc, xsx::d3d::kIidID3D12CommandQueue, &second)) || !second || !writer || !gate || !done)
+                return 2;
+            Slot<Write64Fn>(writer, 0x240)(writer, address, 1u, 0u, 0u);
+            close(writer);
+            Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64, const void*)>(second, 0x128)(second, gate, 1u, nullptr);
+            execute(second, writer);
+            Slot<Wait64Fn>(cl, 0x250)(cl, address, D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1u, 0u);
+            close(cl);
+            execute(queue, cl);
+            Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(queue, 0x80)(queue, done, 1u);
+            Sleep(6000);
+            gate->Signal(1u);
+            for (int i = 0; i < 200 && done->GetCompletedValue() < 1u; ++i) Sleep(25);
+            return done->GetCompletedValue() >= 1u && word == 1u ? 0 : 4;
         } else if (std::strcmp(scenario, "waitsamequeue") == 0 || std::strcmp(scenario, "waitotherqueue") == 0) {
             ID3D12Fence* gate = nullptr;
             if (std::strcmp(scenario, "waitotherqueue") == 0) {
@@ -1795,6 +1829,105 @@ int RunAbortScenario(void* dev, const char* scenario) {
         }
     }
     return 3;
+}
+
+// DEC-195: the thread that creates the buffer of a guest-VA base holds no device lock while the
+// driver imports guest memory, which can wait for running GPU queues. Threads with the same base
+// wait for that buffer instead of importing the pages again; other bases and placed buffers over
+// guest pages, which take the same lock, go on.
+bool TestGuestBackingConcurrency(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    struct Gate {
+        HANDLE entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::atomic<int> calls{0};
+    } gate;
+    if (!Check(gate.entered && gate.release, "Create guest backing gate events")) return false;
+    // Three mapped runs of two 64 KiB pages each: the contended one, an independent one, and one
+    // for a placed buffer.
+    std::uintptr_t n = 2, pfns_a[2]{}, pfns_b[2]{}, pfns_c[2]{};
+    if (!Check(XMemAllocatePhysicalPages(0, &n, pfns_a) && n == 2, "Allocate pages for guest backing") ||
+        !Check(XMemAllocatePhysicalPages(0, &n, pfns_b) && n == 2, "Allocate pages for guest backing") ||
+        !Check(XMemAllocatePhysicalPages(0, &n, pfns_c) && n == 2, "Allocate pages for guest backing")) return false;
+    auto* run_a = static_cast<std::uint8_t*>(XMemMapPhysicalPages(nullptr, 2, pfns_a));
+    auto* run_b = static_cast<std::uint8_t*>(XMemMapPhysicalPages(nullptr, 2, pfns_b));
+    auto* run_c = static_cast<std::uint8_t*>(XMemMapPhysicalPages(nullptr, 2, pfns_c));
+    if (!Check(run_a && run_b && run_c, "Map pages for guest backing")) return false;
+    const auto va_a = reinterpret_cast<std::uint64_t>(run_a), va_b = reinterpret_cast<std::uint64_t>(run_b);
+    const auto va_c = reinterpret_cast<std::uint64_t>(run_c);
+    // The first creation stops in the hook until the test releases it.
+    diag->SetGuestBackingCreateHook([](void* context, UINT64) {
+        auto* g = static_cast<Gate*>(context);
+        if (g->calls.fetch_add(1) == 0) {
+            SetEvent(g->entered);
+            WaitForSingleObject(g->release, 60000);
+        }
+    }, &gate);
+    const auto bind_uav = [dev](std::uint64_t va, std::atomic<bool>* done) {
+        void* alloc = nullptr;
+        void* cl = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+        if (alloc)
+            Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+                dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+        // SetComputeRootUnorderedAccessView (+0x168) backs an unregistered guest address.
+        if (cl) Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl, 0x168)(cl, 0u, va);
+        if (cl) {
+            Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+            reinterpret_cast<IUnknown*>(cl)->Release();
+        }
+        if (alloc) reinterpret_cast<IUnknown*>(alloc)->Release();
+        done->store(true);
+    };
+    const auto wait_for = [](const std::atomic<bool>& flag, DWORD ms) {
+        for (DWORD waited = 0; !flag.load() && waited < ms; waited += 5) Sleep(5);
+        return flag.load();
+    };
+    bool ok = true;
+    std::atomic<bool> first{false}, second{false}, other{false}, placed_done{false};
+    void* placed = nullptr;
+    std::thread creator(bind_uav, va_a + 0x40, &first);
+    const bool entered = WaitForSingleObject(gate.entered, 10000) == WAIT_OBJECT_0;
+    ok &= Check(entered, "Creating a guest-VA buffer did not reach the driver calls");
+    std::thread same_base(bind_uav, va_a + 0x80, &second);
+    std::thread other_base(bind_uav, va_b + 0x40, &other);
+    // CreatePlacedResourceX (+0x428) looks up and records the shared guest pages under the same lock.
+    std::thread placed_thread([&] {
+        D3D12_RESOURCE_DESC1 desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 65536;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        Slot<HRESULT(WINAPI*)(void*, std::uint64_t, const D3D12_RESOURCE_DESC1*, std::uint32_t, const D3D12_CLEAR_VALUE*,
+                              REFIID, void**)>(dev, 0x428)(dev, va_c, &desc, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &placed);
+        placed_done.store(true);
+    });
+    ok &= Check(wait_for(other, 10000), "Another guest-VA base waited for a creation in progress");
+    ok &= Check(wait_for(placed_done, 10000) && placed, "A placed buffer over guest pages waited for a creation in progress");
+    Sleep(50);
+    ok &= Check(!first.load() && !second.load() && gate.calls.load() == 2,
+                "A second thread imported the same guest-VA base again");
+    SetEvent(gate.release);
+    ok &= Check(wait_for(first, 10000) && wait_for(second, 10000), "Threads on one guest-VA base did not finish");
+    creator.join();
+    same_base.join();
+    other_base.join();
+    placed_thread.join();
+    if (placed) reinterpret_cast<IUnknown*>(placed)->Release();
+    diag->SetGuestBackingCreateHook(nullptr, nullptr);
+    std::uint64_t offset_first = 0, offset_second = 0;
+    ID3D12Resource* const res_first = diag->ResolveResourceFromGpuVa(va_a + 0x40, &offset_first);
+    ID3D12Resource* const res_second = diag->ResolveResourceFromGpuVa(va_a + 0x80, &offset_second);
+    ok &= Check(gate.calls.load() == 2 && res_first && res_first == res_second && offset_second == offset_first + 0x40,
+                "Threads on one guest-VA base did not share its buffer");
+    // The device keeps the buffers, so the pages stay mapped until the process ends.
+    CloseHandle(gate.entered);
+    CloseHandle(gate.release);
+    return ok;
 }
 
 // Starts this test executable with an abort scenario and returns its exit code and stderr.
@@ -1870,6 +2003,7 @@ int main(int argc, char** argv) {
     }
     if (!TestCommandListAbi(dev, diag)) return 1;
     if (!TestQuadSampleMask(dev, diag)) return 1;
+    if (!TestGuestBackingConcurrency(dev, diag)) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);

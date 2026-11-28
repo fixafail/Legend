@@ -2143,6 +2143,7 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     HRESULT STDMETHODCALLTYPE GetTrackedResourceState(void* cmd_list, void* resource, UINT subresource,
                                                       UINT* state) override;
     HRESULT STDMETHODCALLTYPE GetPlacedTextureOwnerByVa(UINT64 va, void** owner) override;
+    void STDMETHODCALLTYPE SetGuestBackingCreateHook(void (*hook)(void* context, UINT64 base), void* context) override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -2343,6 +2344,13 @@ struct XboxDevice {
     std::unordered_map<std::uint64_t, std::unique_ptr<AutoVaBackedBuffer>> auto_va_by_base;
     std::unordered_map<AutoVaRunKey, SharedPfnBuffer, AutoVaRunKeyHash> auto_va_by_pfn;
     std::unordered_map<ID3D12Resource*, std::uint32_t> pfn_placed_users;
+    // Bases whose guest-VA buffer one thread is creating. Importing guest memory can wait for
+    // the GPU, so that thread holds no auto_va_mutex; others creating the same base wait on auto_va_cv.
+    std::unordered_set<std::uint64_t> auto_va_creating;
+    std::condition_variable auto_va_cv;
+    // Diagnostics: runs on the creating thread right before its driver calls.
+    std::atomic<void (*)(void*, std::uint64_t)> guest_backing_hook{nullptr};
+    std::atomic<void*> guest_backing_hook_context{nullptr};
     std::mutex fold_indirect_mutex;
     bool fold_indirect_init_tried = false;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> fold_indirect_rs;
@@ -5894,51 +5902,110 @@ struct XboxCommandList {
         XboxDevice* d = s->owner;
         XboxDevice::AutoVaBackedBuffer* entry_ptr = nullptr;
         bool need_init_upload = false;
+        bool creating = false;
         {
-            std::lock_guard<std::mutex> lock(d->auto_va_mutex);
-            auto it = d->auto_va_by_base.find(base);
-            if (it == d->auto_va_by_base.end() || !it->second || !it->second->resource) {
-                Microsoft::WRL::ComPtr<ID3D12Resource> nat_res;
-                bool is_zero_copy = false;
-                XboxDevice::SharedPfnBuffer pfn_hit{};
-                if (FindSharedPfnBufferLocked(d, run.section, pfn_off, size, true, &pfn_hit, nullptr) &&
-                    pfn_hit.resource) {
-                    nat_res = pfn_hit.resource;
-                    if (!pfn_hit.owned_by_keepalive) {
-                        d->auto_va_keepalive.push_back(nat_res);
-                        for (auto& kv : d->auto_va_by_pfn) {
-                            if (kv.second.resource == nat_res.Get()) kv.second.owned_by_keepalive = true;
-                        }
-                    }
-                    is_zero_copy = true;
-                } else {
-                    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                                             D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-                    D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL, size, 1u, 1u, 1u,
-                                           DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
-                    if ((base & 0xFFFFULL) == 0ULL &&
-                        CreateGpuBackingBuffer(d->native, base, rd, &nat_res) == S_OK && nat_res) {
-                        is_zero_copy = true;
-                    } else if (FAILED(d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                   D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&nat_res))) || !nat_res) {
-                        return;
-                    }
-                    d->auto_va_keepalive.push_back(nat_res);
-                    d->auto_va_by_pfn[key] = {nat_res.Get(), is_zero_copy, true};
+            std::unique_lock<std::mutex> lock(d->auto_va_mutex);
+            for (;;) {
+                const auto it = d->auto_va_by_base.find(base);
+                if (it != d->auto_va_by_base.end() && it->second && it->second->resource) {
+                    entry_ptr = it->second.get();
+                    break;
                 }
-                auto rec = std::make_unique<XboxDevice::AutoVaBackedBuffer>();
-                rec->resource = nat_res;
-                rec->initialized = is_zero_copy;
-                entry_ptr = rec.get();
-                d->auto_va_by_base[base] = std::move(rec);
-                RegisterResourceVa(entry_ptr, base, nat_res.Get());
-            } else {
-                entry_ptr = it->second.get();
+                // One thread creates the buffer of a base; the others wait without holding the lock.
+                if (d->auto_va_creating.insert(base).second) {
+                    creating = true;
+                    break;
+                }
+                d->auto_va_cv.wait(lock);
             }
             if (entry_ptr && !entry_ptr->initialized) {
                 entry_ptr->initialized = true;
                 need_init_upload = true;
+            }
+        }
+        if (creating) {
+            // Releases the base on every exit and wakes the threads waiting for it.
+            struct CreatingClaim {
+                XboxDevice* d;
+                std::uint64_t base;
+                ~CreatingClaim() {
+                    {
+                        std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+                        d->auto_va_creating.erase(base);
+                    }
+                    d->auto_va_cv.notify_all();
+                }
+            } claim{d, base};
+            Microsoft::WRL::ComPtr<ID3D12Resource> nat_res;
+            bool is_zero_copy = false;
+            // A buffer already shared for these physical pages backs this base too. Call with auto_va_mutex held.
+            const auto attach_shared = [&]() {
+                XboxDevice::SharedPfnBuffer pfn_hit{};
+                if (!FindSharedPfnBufferLocked(d, run.section, pfn_off, size, true, &pfn_hit, nullptr) || !pfn_hit.resource)
+                    return false;
+                nat_res = pfn_hit.resource;
+                if (!pfn_hit.owned_by_keepalive) {
+                    d->auto_va_keepalive.push_back(nat_res);
+                    for (auto& kv : d->auto_va_by_pfn) {
+                        if (kv.second.resource == nat_res.Get()) kv.second.owned_by_keepalive = true;
+                    }
+                }
+                is_zero_copy = true;
+                return true;
+            };
+            bool shared = false;
+            {
+                std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+                shared = attach_shared();
+            }
+            if (!shared) {
+                if (const auto hook = d->guest_backing_hook.load(std::memory_order_acquire))
+                    hook(d->guest_backing_hook_context.load(std::memory_order_acquire), base);
+                // Without auto_va_mutex: importing guest memory can wait for running GPU queues.
+                D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+                D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0ULL, size, 1u, 1u, 1u,
+                                       DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+                Microsoft::WRL::ComPtr<ID3D12Resource> created;
+                const bool created_zero_copy = (base & 0xFFFFULL) == 0ULL &&
+                    CreateGpuBackingBuffer(d->native, base, rd, &created) == S_OK && created;
+                if (!created_zero_copy) {
+                    created.Reset();
+                    if (FAILED(d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+                                                                  nullptr, IID_PPV_ARGS(&created))) || !created)
+                        return;
+                }
+                std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+                // Only the claim holder adds this base, so it should still be absent. A placed resource
+                // may have shared these pages meanwhile; then that buffer backs the base.
+                const auto it = d->auto_va_by_base.find(base);
+                if (it != d->auto_va_by_base.end() && it->second && it->second->resource) {
+                    entry_ptr = it->second.get();
+                    if (!entry_ptr->initialized) {
+                        entry_ptr->initialized = true;
+                        need_init_upload = true;
+                    }
+                } else if (!attach_shared()) {
+                    nat_res = std::move(created);
+                    is_zero_copy = created_zero_copy;
+                    d->auto_va_keepalive.push_back(nat_res);
+                    d->auto_va_by_pfn[key] = {nat_res.Get(), is_zero_copy, true};
+                }
+            }
+            if (!entry_ptr) {
+                auto rec = std::make_unique<XboxDevice::AutoVaBackedBuffer>();
+                rec->resource = nat_res;
+                rec->initialized = is_zero_copy;
+                // Registered before other threads can find the base; RegisterResourceVa takes g_va_mutex.
+                RegisterResourceVa(rec.get(), base, nat_res.Get());
+                std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+                entry_ptr = rec.get();
+                d->auto_va_by_base[base] = std::move(rec);
+                if (!entry_ptr->initialized) {
+                    entry_ptr->initialized = true;
+                    need_init_upload = true;
+                }
             }
         }
 
@@ -12329,6 +12396,11 @@ void STDMETHODCALLTYPE DiagnosticsBridge::SetComputeAliasModeOverride(int mode) 
     }
 }
 
+void STDMETHODCALLTYPE DiagnosticsBridge::SetGuestBackingCreateHook(void (*hook)(void* context, UINT64 base), void* context) {
+    dev->guest_backing_hook_context.store(context, std::memory_order_release);
+    dev->guest_backing_hook.store(hook, std::memory_order_release);
+}
+
 HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetPlacedTextureOwnerByVa(UINT64 va, void** owner) {
     if (!owner) return E_INVALIDARG;
     const void* tag = nullptr;
@@ -13122,7 +13194,7 @@ HRESULT WrapQueue(XboxDevice* dev, ID3D12CommandQueue* nat, REFIID riid, void** 
     XboxDevice::AddRef(dev);
     xq->owner = dev;
     xq->native = nat;
-    xq->watch_id = dev->value_waits.AddQueue();
+    xq->watch_id = dev->value_waits.AddQueue(nat->GetDesc().Type);
     xq->pipe_markers.SetObserver(&dev->value_waits);
     {
         std::lock_guard lock(dev->all_queues_mutex);

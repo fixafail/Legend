@@ -182,6 +182,9 @@ struct IXsxD3D12Diagnostics : IUnknown {
                                                               UINT* state) = 0;
     // The placed texture that currently owns a guest address (the newest activated alias there).
     virtual HRESULT STDMETHODCALLTYPE GetPlacedTextureOwnerByVa(UINT64 va, void** owner) = 0;
+    // Called on the thread that creates the buffer of a guest-VA base, before its driver calls
+    // and without device locks held; nullptr removes the hook.
+    virtual void STDMETHODCALLTYPE SetGuestBackingCreateHook(void (*hook)(void* context, UINT64 base), void* context) = 0;
 };
 
 } // namespace xsx::d3d

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <exception>
 #include <utility>
 
@@ -165,6 +166,36 @@ void FormatValueWait(char* out, std::size_t capacity, const ValueWait& wait, con
                   static_cast<unsigned long long>(wait.reference), static_cast<unsigned long long>(wait.mask), memory, what);
 }
 
+const char* QueueTypeName(D3D12_COMMAND_LIST_TYPE type) noexcept {
+    switch (type) {
+        case D3D12_COMMAND_LIST_TYPE_DIRECT: return "DIRECT";
+        case D3D12_COMMAND_LIST_TYPE_BUNDLE: return "BUNDLE";
+        case D3D12_COMMAND_LIST_TYPE_COMPUTE: return "COMPUTE";
+        case D3D12_COMMAND_LIST_TYPE_COPY: return "COPY";
+        case D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE: return "VIDEO_DECODE";
+        case D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS: return "VIDEO_PROCESS";
+        case D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE: return "VIDEO_ENCODE";
+        default: return "unknown";
+    }
+}
+
+// Module and offset of a guest return address.
+void FormatCaller(char* out, std::size_t capacity, const void* caller) noexcept {
+    HMODULE module = nullptr;
+    wchar_t path[MAX_PATH]{};
+    if (caller &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(caller), &module) &&
+        module && GetModuleFileNameW(module, path, MAX_PATH)) {
+        const wchar_t* name = std::wcsrchr(path, L'\\');
+        std::snprintf(out, capacity, "%ls+0x%llX", name ? name + 1 : path,
+                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(caller) -
+                                                      reinterpret_cast<std::uintptr_t>(module)));
+    } else {
+        std::snprintf(out, capacity, "0x%llX", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(caller)));
+    }
+}
+
 constexpr auto kStallWarning = std::chrono::seconds(5);
 } // namespace
 
@@ -271,10 +302,10 @@ void ValueWaitWatcher::Notify() {
 
 void CALLBACK ValueWaitWatcher::OnReached(void* context, BOOLEAN) { static_cast<ValueWaitWatcher*>(context)->Notify(); }
 
-std::uint64_t ValueWaitWatcher::AddQueue() {
+std::uint64_t ValueWaitWatcher::AddQueue(D3D12_COMMAND_LIST_TYPE type) {
     std::lock_guard lock(mutex_);
     const auto id = ++next_queue_;
-    queues_[id];
+    queues_[id].type = type;
     return id;
 }
 
@@ -418,6 +449,53 @@ bool ValueWaitWatcher::OthersPending(std::uint64_t queue) const {
     return false;
 }
 
+void ValueWaitWatcher::LogStall(std::uint64_t queue, const Queue& owner, const Ticket& ticket) const {
+    char wait[320], caller[160], line[640];
+    FormatValueWait(wait, sizeof(wait), ticket.wait, "the queue has waited 5 s for guest memory");
+    FormatCaller(caller, sizeof(caller), ticket.wait.caller);
+    std::snprintf(line, sizeof(line), "%s on queue %llu (%s), ticket %llu, caller %s, same_queue_producer=%d", wait,
+                  static_cast<unsigned long long>(queue), QueueTypeName(owner.type),
+                  static_cast<unsigned long long>(ticket.value), caller, ticket.same_queue_producer ? 1 : 0);
+    XSX_LOG_WARN("D3D12", line);
+    const std::uint64_t bytes = ticket.wait.is_64bit ? 8u : 4u;
+    for (const auto& [id, q] : queues_) {
+        // Unpublished writes that touch the waited word; the newest one's value when it is a literal.
+        std::size_t hits = 0;
+        char newest[48] = "";
+        for (const auto& w : q.writes) {
+            if (w.write.address >= ticket.wait.address + bytes || ticket.wait.address >= w.write.address + w.write.bytes) continue;
+            ++hits;
+            if (w.write.copy) std::snprintf(newest, sizeof(newest), ", newest a copy");
+            else if (w.write.kind != PipeValue::literal) std::snprintf(newest, sizeof(newest), ", newest a timestamp");
+            else std::snprintf(newest, sizeof(newest), ", newest 0x%llX", static_cast<unsigned long long>(w.write.value));
+        }
+        char head[160] = "";
+        if (!q.tickets.empty()) {
+            const auto& first = q.tickets.front();
+            const char* func = ComparisonName(first.wait.func);
+            std::snprintf(head, sizeof(head), " (oldest 0x%llX %s 0x%llX, %s)", static_cast<unsigned long long>(first.wait.address),
+                          func ? func : "?", static_cast<unsigned long long>(first.wait.reference),
+                          first.reached ? "reached" : "not reached");
+        }
+        char title[96] = "";
+        if (!q.title_waits.empty()) {
+            const auto& first = q.title_waits.front();
+            std::snprintf(title, sizeof(title), " (oldest fence at %llu of %llu)",
+                          static_cast<unsigned long long>(first.fence->GetCompletedValue()),
+                          static_cast<unsigned long long>(first.value));
+        }
+        char entry[640];
+        std::snprintf(entry, sizeof(entry),
+                      "  value-wait queue %llu (%s%s): tickets=%zu%s writes=%zu (on the word %zu%s) title_waits=%zu%s "
+                      "published=%llu/%llu",
+                      static_cast<unsigned long long>(id), QueueTypeName(q.type), q.removed ? ", released" : "",
+                      q.tickets.size(), head, q.writes.size(), hits, newest, q.title_waits.size(), title,
+                      static_cast<unsigned long long>(q.published ? q.published->GetCompletedValue() : 0ULL),
+                      static_cast<unsigned long long>(q.last_serial));
+        XSX_LOG_WARN("D3D12", entry);
+    }
+}
+
 void ValueWaitWatcher::Evaluate() {
     const auto now = std::chrono::steady_clock::now();
     for (auto it = queues_.begin(); it != queues_.end();) {
@@ -444,9 +522,7 @@ void ValueWaitWatcher::Evaluate() {
             if (!ValueSatisfies(value, ticket.wait)) {
                 if (!ticket.warned && now - ticket.reached_at >= kStallWarning) {
                     ticket.warned = true;
-                    char line[320];
-                    FormatValueWait(line, sizeof(line), ticket.wait, "the queue has waited 5 s for guest memory");
-                    XSX_LOG_WARN("D3D12", line);
+                    LogStall(id, q, ticket);
                 }
                 // Only a write this queue submitted after the wait would satisfy it, and nothing
                 // else is left to write: the queue can never get there.

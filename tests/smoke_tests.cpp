@@ -300,7 +300,7 @@ int main() {
     const std::filesystem::path d3d_target = bin_dir / L"xsx_d3d12_xs_test_target.exe";
     if (std::filesystem::exists(d3d_target, ec)) {
         const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
-                                 d3d_target.wstring() + L"\" --timeout-ms 20000";
+                                 d3d_target.wstring() + L"\" --timeout-ms 45000";
         const int run_rc = RunProcessAndWait(cmd);
         if (run_rc != 0) {
             std::fprintf(stderr, "[FAIL] xsx_launcher --run-controlled xsx_d3d12_xs_test_target returned %d\n", run_rc);

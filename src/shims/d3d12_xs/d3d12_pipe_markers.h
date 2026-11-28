@@ -107,7 +107,7 @@ public:
     void Drain();
     // A publication may have changed guest memory.
     void Notify();
-    std::uint64_t AddQueue();
+    std::uint64_t AddQueue(D3D12_COMMAND_LIST_TYPE type);
     // The queue's state goes once its tickets are released and its writes published.
     void RemoveQueue(std::uint64_t queue);
     // Writes that the queue's marker queue publishes once published reaches serial.
@@ -140,6 +140,7 @@ private:
         std::uint64_t value = 0, order = 0;
     };
     struct Queue {
+        D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         bool removed = false, device_removed = false;
         Microsoft::WRL::ComPtr<ID3D12Fence> reached, watch, published;
         std::uint64_t next_ticket = 0, order = 0, last_serial = 0;
@@ -150,6 +151,8 @@ private:
     static void CALLBACK OnReached(void* context, BOOLEAN timed_out);
     static void Prune(Queue& queue);
     bool OthersPending(std::uint64_t queue) const;
+    // The stalled ticket, its queue and caller, and what every queue still holds.
+    void LogStall(std::uint64_t queue, const Queue& owner, const Ticket& ticket) const;
     void Evaluate();
     void Run();
     std::chrono::milliseconds deadlock_grace_{5000};
