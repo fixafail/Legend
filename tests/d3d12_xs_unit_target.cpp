@@ -9,9 +9,11 @@
 #include "shims/xg_xs/xg_types.h"
 #include "shims/xmem/xmem_types.h"
 #include "shims/d3d12_xs/d3d12_pso_library.h"
+#include "shims/d3d12_xs/gfx10_surface_layout.h"
 
 #include <atomic>
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <windows.h>
 
 #include <cstdint>
@@ -311,14 +313,16 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     std::uint64_t fence_value = 0;
     const auto run = [&](std::initializer_list<void*> lists) {
         std::vector<void*> recorded(lists);
-        for (void* cl : recorded) Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+        bool closed = true;
+        for (void* cl : recorded) closed &= SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl));
+        if (!closed) std::fprintf(stderr, "  a command list failed to close\n");
         Slot<ExecuteFn>(queue, 0x50)(queue, static_cast<UINT>(recorded.size()), recorded.data());
         Slot<SignalFn>(queue, 0x80)(queue, fence, ++fence_value);
         HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         const bool finished = done && SUCCEEDED(fence->SetEventOnCompletion(fence_value, done)) &&
                               WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
         if (done) CloseHandle(done);
-        return finished;
+        return closed && finished;
     };
 
     // Queue slots with the Scarlett signatures: GetDesc (28), SignalX (25), Signal2X (34), WaitX (37).
@@ -451,6 +455,330 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         if (host) VirtualFree(host, 0, MEM_RELEASE);
     }
 
+    // Slot 146 Barrier with texture groups in Scarlett layout values: whole textures, single mips and
+    // indices, texture GENERIC_READ, a lazy placed texture; slot 62 inside one DEFAULT buffer and into a
+    // placed UPLOAD buffer over guest memory. With the debug layer (XSX_D3D12_DEBUG=1) it must stay silent.
+    {
+        using CreateCommittedFn = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS,
+                                                   const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                                   const D3D12_CLEAR_VALUE*, REFIID, void**);
+        using CreatePlacedXFn = HRESULT(WINAPI*)(void*, std::uint64_t, const D3D12_RESOURCE_DESC1*, std::uint32_t,
+                                                 const D3D12_CLEAR_VALUE*, REFIID, void**);
+        using CopyTextureFn = void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                                            const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*);
+        using CopyFn = void(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT64, UINT);
+        enum : UINT {
+            kCommon = 0, kGenericRead = 1, kRenderTarget = 2, kUav = 3, kDepthWrite = 4, kShaderResource = 6,
+            kCopySource = 7, kCopyDest = 8, kDirectGenericRead = 19, kPresent = 31
+        };
+        ID3D12InfoQueue* info = nullptr;
+        if (FAILED(diag->GetNativeDevice()->QueryInterface(IID_PPV_ARGS(&info)))) info = nullptr;
+        const UINT64 info_start = info ? info->GetNumStoredMessages() : 0;
+        const auto release = [](void* obj) { if (obj) Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj); };
+        const auto gpu_va = [](void* res) { return Slot<std::uint64_t(WINAPI*)(void*)>(res, 0x58)(res); };
+        const auto va = [](const void* ptr) { return reinterpret_cast<std::uint64_t>(ptr); };
+        const auto map = [](void* res) {
+            void* data = nullptr;
+            Slot<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(res, 0x40)(res, 0u, nullptr, &data);
+            return static_cast<std::uint8_t*>(data);
+        };
+        const auto texture = [&](UINT16 mips, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags) {
+            const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+            const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, mips, format, {1, 0},
+                                           D3D12_TEXTURE_LAYOUT_UNKNOWN, flags};
+            void* res = nullptr;
+            Slot<CreateCommittedFn>(dev, 0xD8)(dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                              xsx::d3d::kIidID3D12Resource, &res);
+            return res;
+        };
+        const auto make_buffer = [&](D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STATES state) {
+            const D3D12_HEAP_PROPERTIES heap{type};
+            const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            void* res = nullptr;
+            Slot<CreateCommittedFn>(dev, 0xD8)(dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                              xsx::d3d::kIidID3D12Resource, &res);
+            return res;
+        };
+        constexpr D3D12_BARRIER_SUBRESOURCE_RANGE kAll{0xFFFFFFFFu, 0, 0, 0, 0, 0};
+        const auto mip = [](UINT first) { return D3D12_BARRIER_SUBRESOURCE_RANGE{first, 1, 0, 1, 0, 1}; };
+        const auto barrier = [](void* cl, void* res, UINT before, UINT after, D3D12_BARRIER_SYNC sync_before,
+                                D3D12_BARRIER_SYNC sync_after, D3D12_BARRIER_ACCESS access_before,
+                                D3D12_BARRIER_ACCESS access_after, D3D12_BARRIER_SUBRESOURCE_RANGE range) {
+            D3D12_TEXTURE_BARRIER b{sync_before, sync_after, access_before, access_after,
+                                    static_cast<D3D12_BARRIER_LAYOUT>(before), static_cast<D3D12_BARRIER_LAYOUT>(after),
+                                    static_cast<ID3D12Resource*>(res), range, D3D12_TEXTURE_BARRIER_FLAG_NONE};
+            D3D12_BARRIER_GROUP group{};
+            group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+            group.NumBarriers = 1;
+            group.pTextureBarriers = &b;
+            Slot<void(WINAPI*)(void*, UINT, const D3D12_BARRIER_GROUP*)>(cl, 0x490)(cl, 1u, &group);
+        };
+        const auto copy_to_readback = [](void* cl, void* readback, void* tex, UINT sub, UINT size) {
+            D3D12_TEXTURE_COPY_LOCATION to{static_cast<ID3D12Resource*>(readback), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            to.PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, size, size, 1, 256}};
+            D3D12_TEXTURE_COPY_LOCATION from{static_cast<ID3D12Resource*>(tex), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            from.SubresourceIndex = sub;
+            Slot<CopyTextureFn>(cl, 0x80)(cl, &to, 0, 0, 0, &from, nullptr);
+        };
+        const auto removed = [&] { return diag->GetNativeDevice()->GetDeviceRemovedReason() != S_OK; };
+        // Legacy states the open list tracks per subresource.
+        const auto tracked = [&](void* cl, void* res, UINT sub) {
+            UINT state = 0xFFFFFFFFu;
+            return SUCCEEDED(diag->GetTrackedResourceState(cl, res, sub, &state)) ? state : 0xFFFFFFFFu;
+        };
+        constexpr UINT kSrvStates = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+        // (a) RENDER_TARGET -> SHADER_RESOURCE on the whole texture; the cleared texels reach a readback buffer.
+        void* rt = texture(1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        void* readback = make_buffer(D3D12_HEAP_TYPE_READBACK, 64 * 256, D3D12_RESOURCE_STATE_COPY_DEST);
+        void* rtv_heap = nullptr;
+        const D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+            dev, &rtv_desc, xsx::d3d::kIidID3D12DescriptorHeap, &rtv_heap);
+        ok &= Check(rt && readback && rtv_heap, "Create render target barrier fixtures");
+        if (rt && readback && rtv_heap) {
+            const std::uint64_t rtv = Slot<std::uint64_t(WINAPI*)(void*)>(rtv_heap, 0x48)(rtv_heap);
+            Slot<void(WINAPI*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, std::uint64_t)>(dev, 0xA0)(dev, rt, nullptr, rtv);
+            void* cl = open_list();
+            barrier(cl, rt, kCommon, kRenderTarget, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET, kAll);
+            const FLOAT color[4] = {0.2f, 0.4f, 0.6f, 1.0f};
+            Slot<void(WINAPI*)(void*, std::uint64_t, const FLOAT*, UINT, const D3D12_RECT*)>(cl, 0x1A0)(cl, rtv, color, 0u, nullptr);
+            barrier(cl, rt, kRenderTarget, kShaderResource, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, kAll);
+            ok &= Check(tracked(cl, rt, 0) == kSrvStates, "RENDER_TARGET -> SHADER_RESOURCE did not reach the shader read state");
+            copy_to_readback(cl, readback, rt, 0, 64);
+            ok &= Check(run({cl}), "Render target texture barriers did not complete");
+            const auto* texels = reinterpret_cast<const std::uint32_t*>(map(readback));
+            bool cleared = texels != nullptr;
+            for (UINT i = 0; cleared && i < 64 * 64; ++i) cleared = texels[i] == 0xFF996633u;
+            ok &= Check(cleared, "Texels cleared before RENDER_TARGET -> SHADER_RESOURCE did not reach the readback");
+            ok &= Check(!removed(), "Render target texture barriers removed the device");
+            reinterpret_cast<IUnknown*>(cl)->Release();
+        }
+
+        // (b) UNORDERED_ACCESS -> UNORDERED_ACCESS keeps the layout and synchronizes the accesses.
+        void* storage = texture(1, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        // (c) mip 0 SHADER_RESOURCE beside mip 1 UNORDERED_ACCESS, joined by an index barrier, split again at Close.
+        void* mipped = texture(2, DXGI_FORMAT_R8G8B8A8_UNORM,
+                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        void* mip_rtv_heap = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+            dev, &rtv_desc, xsx::d3d::kIidID3D12DescriptorHeap, &mip_rtv_heap);
+        // (d) texture GENERIC_READ: shader reads and copy source, with depth read on a depth texture.
+        void* readable = texture(2, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        void* depth = texture(1, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        ok &= Check(storage && mipped && mip_rtv_heap && readable && depth, "Create texture barrier fixtures");
+        if (storage && mipped && mip_rtv_heap && readable && depth) {
+            void* uav = open_list();
+            barrier(uav, storage, kCommon, kUav, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, kAll);
+            barrier(uav, storage, kUav, kUav, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, kAll);
+            ok &= Check(tracked(uav, storage, 0) == D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "UAV -> UAV left the UAV state");
+            barrier(uav, storage, kUav, kPresent, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_NONE,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS, kAll);
+            ok &= Check(tracked(uav, storage, 0) == D3D12_RESOURCE_STATE_COMMON, "Scarlett PRESENT (31) did not map to COMMON");
+            ok &= Check(run({uav}), "UNORDERED_ACCESS texture barriers did not complete");
+            void* split = open_list();
+            barrier(split, mipped, kCommon, kShaderResource, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, mip(0));
+            barrier(split, mipped, kCommon, kUav, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, mip(1));
+            ok &= Check(tracked(split, mipped, 0) == kSrvStates && tracked(split, mipped, 1) == D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        "Mip 0 SHADER_RESOURCE and mip 1 UNORDERED_ACCESS were not tracked apart");
+            barrier(split, mipped, kUav, kShaderResource, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, {1, 0, 0, 0, 0, 0});
+            ok &= Check(tracked(split, mipped, 0) == kSrvStates && tracked(split, mipped, 1) == kSrvStates,
+                        "A subresource index barrier did not move mip 1");
+            barrier(split, mipped, kShaderResource, kCopyDest, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST, mip(1));
+            ok &= Check(tracked(split, mipped, 0) == kSrvStates && tracked(split, mipped, 1) == D3D12_RESOURCE_STATE_COPY_DEST,
+                        "Mip 1 COPY_DEST beside mip 0 SHADER_RESOURCE was not tracked");
+            // Clearing the render target view of mip 1 moves only mip 1.
+            D3D12_RENDER_TARGET_VIEW_DESC mip_view{DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RTV_DIMENSION_TEXTURE2D};
+            mip_view.Texture2D.MipSlice = 1;
+            const std::uint64_t mip_rtv = Slot<std::uint64_t(WINAPI*)(void*)>(mip_rtv_heap, 0x48)(mip_rtv_heap);
+            Slot<void(WINAPI*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, std::uint64_t)>(dev, 0xA0)(
+                dev, mipped, &mip_view, mip_rtv);
+            const FLOAT black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            Slot<void(WINAPI*)(void*, std::uint64_t, const FLOAT*, UINT, const D3D12_RECT*)>(split, 0x1A0)(
+                split, mip_rtv, black, 0u, nullptr);
+            ok &= Check(tracked(split, mipped, 0) == kSrvStates && tracked(split, mipped, 1) == D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        "Clearing the mip 1 render target view moved the whole split texture");
+            ok &= Check(run({split}), "Per-mip texture barriers did not complete");
+            // The next list starts from COMMON; a whole-texture copy joins a fresh split.
+            void* next = open_list();
+            barrier(next, mipped, kCommon, kCopyDest, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST, mip(0));
+            ok &= Check(tracked(next, mipped, 0) == D3D12_RESOURCE_STATE_COPY_DEST &&
+                            tracked(next, mipped, 1) == D3D12_RESOURCE_STATE_COMMON,
+                        "A new list did not start from COMMON after Close restored the split texture");
+            copy_to_readback(next, readback, mipped, 1, 32);
+            ok &= Check(tracked(next, mipped, 0) == D3D12_RESOURCE_STATE_COPY_SOURCE &&
+                            tracked(next, mipped, 1) == D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        "A whole-texture copy did not join the split texture");
+            ok &= Check(run({next}), "A copy from a split texture did not complete");
+            void* generic = open_list();
+            barrier(generic, readable, kCommon, kGenericRead, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_ALL_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, kAll);
+            barrier(generic, readable, kGenericRead, kCopySource, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE, mip(1));
+            ok &= Check(tracked(generic, readable, 0) == (kSrvStates | D3D12_RESOURCE_STATE_COPY_SOURCE) &&
+                            tracked(generic, readable, 1) == D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        "Texture GENERIC_READ is not shader reads plus copy source");
+            ok &= Check(run({generic}), "Texture GENERIC_READ barriers did not complete");
+            void* depth_read = open_list();
+            barrier(depth_read, depth, kCommon, kDepthWrite, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, kAll);
+            barrier(depth_read, depth, kDepthWrite, kGenericRead, D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_ALL_SHADING,
+                    D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, kAll);
+            barrier(depth_read, depth, kGenericRead, kDirectGenericRead, D3D12_BARRIER_SYNC_ALL_SHADING,
+                    D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, kAll);
+            // A guest global barrier from depth writes to shader reads (rejected by a desktop global barrier).
+            D3D12_GLOBAL_BARRIER depth_global{D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_ALL_SHADING,
+                                              D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE};
+            D3D12_BARRIER_GROUP global_group{};
+            global_group.Type = D3D12_BARRIER_TYPE_GLOBAL;
+            global_group.NumBarriers = 1;
+            global_group.pGlobalBarriers = &depth_global;
+            Slot<void(WINAPI*)(void*, UINT, const D3D12_BARRIER_GROUP*)>(depth_read, 0x490)(depth_read, 1u, &global_group);
+            ok &= Check(tracked(depth_read, depth, 0) ==
+                            (kSrvStates | D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_DEPTH_READ),
+                        "Depth texture GENERIC_READ is not shader reads, copy source and depth read");
+            ok &= Check(run({depth_read}), "Depth texture GENERIC_READ barriers did not complete");
+            ok &= Check(!removed(), "UAV, per-mip or GENERIC_READ texture barriers removed the device");
+            for (void* cl : {uav, split, next, generic, depth_read}) reinterpret_cast<IUnknown*>(cl)->Release();
+        }
+
+        // A compute list receives only compute stages and accesses: pixel shading becomes SYNC_ALL,
+        // render target and depth accesses fall away.
+        void* compute_queue = nullptr;
+        void* compute_alloc = nullptr;
+        void* compute_cl = nullptr;
+        D3D12_COMMAND_QUEUE_DESC compute_desc{D3D12_COMMAND_LIST_TYPE_COMPUTE};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(
+            dev, &compute_desc, xsx::d3d::kIidID3D12CommandQueue, &compute_queue);
+        Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+            dev, D3D12_COMMAND_LIST_TYPE_COMPUTE, __uuidof(ID3D12CommandAllocator), &compute_alloc);
+        if (compute_alloc)
+            Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+                dev, 0u, D3D12_COMMAND_LIST_TYPE_COMPUTE, compute_alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList,
+                &compute_cl);
+        ok &= Check(compute_queue && compute_cl && storage, "Create compute barrier fixtures");
+        if (compute_queue && compute_cl && storage) {
+            barrier(compute_cl, storage, kCommon, kUav, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, kAll);
+            const D3D12_GLOBAL_BARRIER graphics[2]{
+                {D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS},
+                {D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS}};
+            D3D12_BARRIER_GROUP group{};
+            group.Type = D3D12_BARRIER_TYPE_GLOBAL;
+            group.NumBarriers = 2;
+            group.pGlobalBarriers = graphics;
+            Slot<void(WINAPI*)(void*, UINT, const D3D12_BARRIER_GROUP*)>(compute_cl, 0x490)(compute_cl, 1u, &group);
+            ok &= Check(tracked(compute_cl, storage, 0) == D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        "A compute list texture barrier did not reach UNORDERED_ACCESS");
+            const bool closed = SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(compute_cl, 0x48)(compute_cl));
+            Slot<ExecuteFn>(compute_queue, 0x50)(compute_queue, 1u, &compute_cl);
+            Slot<SignalFn>(compute_queue, 0x80)(compute_queue, fence, ++fence_value);
+            HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            const bool finished = done && SUCCEEDED(fence->SetEventOnCompletion(fence_value, done)) &&
+                                  WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
+            if (done) CloseHandle(done);
+            ok &= Check(closed && finished, "Graphics stages in compute list barriers did not close or complete");
+            ok &= Check(!removed(), "Compute list barriers removed the device");
+        }
+        if (compute_cl) reinterpret_cast<IUnknown*>(compute_cl)->Release();
+        if (compute_alloc) reinterpret_cast<IUnknown*>(compute_alloc)->Release();
+        if (compute_queue) reinterpret_cast<IUnknown*>(compute_queue)->Release();
+
+        // (e) A lazy placed texture keeps its state for the first use; the barrier does not create it.
+        void* guest_texture = XMemVirtualAlloc(nullptr, 0x100000u, MEM_RESERVE, 0u, PAGE_NOACCESS);
+        D3D12_RESOURCE_DESC1 bc7{};
+        bc7.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        bc7.Width = 256;
+        bc7.Height = 256;
+        bc7.DepthOrArraySize = 1;
+        bc7.MipLevels = 9;
+        bc7.Format = DXGI_FORMAT_BC7_UNORM;
+        bc7.SampleDesc = {1, 0};
+        bc7.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | xsx::d3d::kGfx10Sw64KB_S_X);
+        void* lazy = nullptr;
+        if (guest_texture)
+            Slot<CreatePlacedXFn>(dev, 0x428)(dev, va(guest_texture), &bc7, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &lazy);
+        ok &= Check(lazy && !diag->UnwrapResourceNative(lazy), "Create a lazy placed texture");
+        if (lazy) {
+            void* cl = open_list();
+            barrier(cl, lazy, kCommon, kShaderResource, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, kAll);
+            barrier(cl, lazy, kShaderResource, kCopySource, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE, mip(1));
+            ok &= Check(run({cl}), "Texture barriers on a lazy placed texture did not complete");
+            ok &= Check(!diag->UnwrapResourceNative(lazy), "A texture barrier created the lazy placed texture");
+            ok &= Check(!removed(), "Texture barriers on a lazy placed texture removed the device");
+            reinterpret_cast<IUnknown*>(cl)->Release();
+        }
+
+        // (f) Slot 62 into a placed UPLOAD buffer over guest memory writes the guest memory and the native
+        // buffer; a copy inside one DEFAULT buffer goes through a second buffer.
+        constexpr UINT64 kBytes = 65536, kPart = 4096;
+        auto* guest = static_cast<std::uint8_t*>(XMemVirtualAlloc(nullptr, kBytes, MEM_RESERVE | MEM_COMMIT, 0u, PAGE_READWRITE));
+        D3D12_RESOURCE_DESC1 placed_desc{};
+        placed_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        placed_desc.Width = kBytes;
+        placed_desc.Height = 1;
+        placed_desc.DepthOrArraySize = 1;
+        placed_desc.MipLevels = 1;
+        placed_desc.SampleDesc.Count = 1;
+        placed_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        void* placed = nullptr;
+        if (guest)
+            Slot<CreatePlacedXFn>(dev, 0x428)(dev, va(guest), &placed_desc, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &placed);
+        void* pattern = make_buffer(D3D12_HEAP_TYPE_UPLOAD, kBytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* inner = make_buffer(D3D12_HEAP_TYPE_DEFAULT, kBytes, D3D12_RESOURCE_STATE_COMMON);
+        auto* host_out = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        ok &= Check(placed && pattern && inner && host_out, "Create slot 62 hardening endpoints");
+        if (placed && pattern && inner && host_out) {
+            std::uint8_t* bytes = map(pattern);
+            for (UINT64 i = 0; i < kPart; ++i) bytes[i] = static_cast<std::uint8_t>(i * 11 + 3);
+            void* cl = open_list();
+            auto* copy = Slot<CopyFn>(cl, 0x1F0);
+            copy(cl, gpu_va(inner), gpu_va(pattern), kPart, 0u);                      // native -> native
+            copy(cl, gpu_va(inner) + 0x8000, gpu_va(inner), kPart, 0u);              // inside one DEFAULT buffer
+            copy(cl, va(host_out), gpu_va(inner) + 0x8000, kPart, 0u);               // DEFAULT -> host
+            copy(cl, va(guest) + 256, gpu_va(inner) + 0x8000, kPart, 0u);            // DEFAULT -> placed UPLOAD
+            ok &= Check(run({cl}), "Slot 62 copies inside one buffer and into a placed upload buffer did not complete");
+            const std::uint8_t* native_view = map(placed);
+            bool same = native_view != nullptr;
+            for (UINT64 i = 0; same && i < kPart; ++i)
+                same = host_out[i] == bytes[i] && guest[256 + i] == bytes[i] && native_view[256 + i] == bytes[i];
+            ok &= Check(same, "A copy inside one DEFAULT buffer or into a placed upload buffer lost bytes");
+            ok &= Check(!removed(), "Slot 62 hardening copies removed the device");
+            reinterpret_cast<IUnknown*>(cl)->Release();
+        }
+
+        if (info) {
+            UINT errors = 0;
+            for (UINT64 i = info_start; i < info->GetNumStoredMessages(); ++i) {
+                SIZE_T length = 0;
+                if (FAILED(info->GetMessage(i, nullptr, &length)) || !length) continue;
+                std::vector<std::uint8_t> storage_bytes(length);
+                auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage_bytes.data());
+                if (FAILED(info->GetMessage(i, message, &length)) || message->Severity > D3D12_MESSAGE_SEVERITY_ERROR) continue;
+                ++errors;
+                std::fprintf(stderr, "  debug layer: %s\n", message->pDescription);
+            }
+            ok &= Check(errors == 0, "Texture barriers or slot 62 copies raised debug layer errors");
+            info->Release();
+        }
+        for (void* obj : {rt, readback, rtv_heap, mip_rtv_heap, storage, mipped, readable, depth, lazy, placed, pattern, inner}) release(obj);
+        if (host_out) VirtualFree(host_out, 0, MEM_RELEASE);
+    }
+
     // Slot 129 reaches DispatchMesh; slot 148 takes two 32-bit arguments.
     void* mesh_cl = open_list();
     if (!Check(mesh_cl != nullptr, "Open command list")) return false;
@@ -508,9 +836,16 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
                     report.find("CopyMemoryToMemoryX(") != std::string::npos &&
                     report.find("copy flags are not supported") != std::string::npos,
                 "CopyMemoryToMemoryX with flags did not stop the title");
-    ok &= Check(RunAbortChild("texturebarrier", &report) == xsx::kUnimplementedApiExit &&
-                    report.find("Barrier with group type 1") != std::string::npos,
-                "A texture barrier group did not stop the title");
+    ok &= Check(RunAbortChild("texturelayout", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("Barrier texture with an unsupported layout (layout 0->12, flags 0x0") != std::string::npos &&
+                    report.find("subresources 4294967295/0/0/0/0/0, dim 3 fmt 28 mips 1)") != std::string::npos,
+                "A texture barrier to a video layout did not stop the title with its fields");
+    ok &= Check(RunAbortChild("textureflags", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("Barrier texture with unknown flags (layout 0->6, flags 0x2") != std::string::npos,
+                "A texture barrier with unknown flags did not stop the title");
+    ok &= Check(RunAbortChild("texturerange", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("Barrier texture subresource range out of range") != std::string::npos,
+                "A texture barrier beyond the mip chain did not stop the title");
     ok &= Check(RunAbortChild("zorder", &report) == xsx::kUnimplementedApiExit &&
                     report.find("slot 75 (+0x258) SetPixelShaderDepthForceZOrderX(TRUE)") != std::string::npos,
                 "A forced Z order with an unclassified pixel shader did not stop the title");
@@ -539,8 +874,23 @@ int RunAbortScenario(void* dev, const char* scenario) {
         alignas(16) static std::uint8_t from[64], to[64];
         Slot<void(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT64, UINT)>(cl, 0x1F0)(
             cl, reinterpret_cast<std::uint64_t>(to), reinterpret_cast<std::uint64_t>(from), sizeof(to), 0x10u);
-    } else if (std::strcmp(scenario, "texturebarrier") == 0) {
-        D3D12_TEXTURE_BARRIER texture{};
+    } else if (std::strncmp(scenario, "texture", 7) == 0) {
+        // VIDEO_DECODE_READ (12), an unknown flag, or mip 5 of a single-mip texture.
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                       {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+        void* tex = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                              D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+            dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, xsx::d3d::kIidID3D12Resource, &tex);
+        if (!tex) return 2;
+        D3D12_TEXTURE_BARRIER texture{D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                                      D3D12_BARRIER_ACCESS_SHADER_RESOURCE, static_cast<D3D12_BARRIER_LAYOUT>(0),
+                                      static_cast<D3D12_BARRIER_LAYOUT>(6), static_cast<ID3D12Resource*>(tex),
+                                      {0xFFFFFFFFu, 0, 0, 0, 0, 0}, D3D12_TEXTURE_BARRIER_FLAG_NONE};
+        if (std::strcmp(scenario, "texturelayout") == 0) texture.LayoutAfter = static_cast<D3D12_BARRIER_LAYOUT>(12);
+        if (std::strcmp(scenario, "textureflags") == 0) texture.Flags = static_cast<D3D12_TEXTURE_BARRIER_FLAGS>(0x2);
+        if (std::strcmp(scenario, "texturerange") == 0) texture.Subresources = {5, 1, 0, 1, 0, 1};
         D3D12_BARRIER_GROUP group{};
         group.Type = D3D12_BARRIER_TYPE_TEXTURE;
         group.NumBarriers = 1;
@@ -631,6 +981,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!TestCommandListAbi(dev, diag)) return 1;
+    // Placed resources the ABI test created; main adds two more below.
+    xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
+    diag->GetTelemetry(&abi_telemetry);
 
     // 2. Scarlett-Clang ABI Checks: 8-Byte Register Returns & invertiertes sret
     const std::uint64_t luid_u64 = Slot<std::uint64_t(WINAPI*)(void*)>(dev, 0x158)(dev);
@@ -931,7 +1284,8 @@ int main(int argc, char** argv) {
     Slot<HRESULT(WINAPI*)(void*, std::uint64_t, UINT, UINT*, void*)>(dev, 0x288)(dev, frame_tok, 0u, &scount, fstats);
     xsx::d3d::XsxD3D12Telemetry tel{};
     diag->GetTelemetry(&tel);
-    if (!Check(fstats[0] == 1ULL && tel.present_count == 1ULL && tel.has_swap_chain && tel.placed_resource_x_count == 2ULL,
+    if (!Check(fstats[0] == 1ULL && tel.present_count == 1ULL && tel.has_swap_chain &&
+                   tel.placed_resource_x_count == abi_telemetry.placed_resource_x_count + 2ULL,
                "FrameStatisticsX / SwapChain telemetry mismatch")) {
         DestroyWindow(hwnd);
         return 1;

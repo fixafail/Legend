@@ -656,6 +656,11 @@ const AgilityRuntimeState& GetAgilityRuntime() noexcept {
                 (void)dbg0->QueryInterface(__uuidof(ID3D12Debug1), reinterpret_cast<void**>(&dbg1));
                 dbg0->EnableDebugLayer();
                 dbg0->Release();
+            } else {
+                char msg[96]{};
+                std::snprintf(msg, sizeof(msg), "Agility D3D12 debug layer unavailable hr=0x%08lX",
+                              static_cast<unsigned long>(dhr));
+                XSX_LOG_WARN("d3d12_xs.dll", msg);
             }
             if (dbg1) {
                 dbg1->EnableDebugLayer();
@@ -2117,6 +2122,8 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     void STDMETHODCALLTYPE ResetDetilerScratchPeakTelemetry() override;
     void STDMETHODCALLTYPE SetComputeAliasModeOverride(int mode) override;
     HRESULT STDMETHODCALLTYPE DescribeAbiSlot(UINT iface, UINT slot, const char** method, UINT* kind) override;
+    HRESULT STDMETHODCALLTYPE GetTrackedResourceState(void* cmd_list, void* resource, UINT subresource,
+                                                      UINT* state) override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -4017,6 +4024,9 @@ struct XboxCommandList {
     std::uint64_t bound_samp_placed_base = 0;
     std::uint64_t bound_samp_placed_size = 0;
     std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> local_states;
+    // Textures whose subresources hold different states after guest texture barriers; such a
+    // resource has no entry in local_states. Index: mip + slice * mips + plane * mips * slices.
+    std::unordered_map<ID3D12Resource*, std::vector<D3D12_RESOURCE_STATES>> subresource_states;
     std::vector<ID3D12Resource*> kept_resources;
     struct StagedRingConstant {
         XboxDescriptorHeap* heap{};
@@ -5034,6 +5044,7 @@ struct XboxCommandList {
             s->has_compute_rs = false;
             s->has_graphics_rs = false;
             s->local_states.clear();
+            s->subresource_states.clear();
             return true;
         }
         return false;
@@ -5315,7 +5326,7 @@ struct XboxCommandList {
             for (const auto& m : merged) {
                 if (!m.resource) continue;
                 if (m.writes) {
-                    TransitionNativeDefaultResource(s, m.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    TransitionNativeDefaultResource(s, m.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
                     if (compute) {
                         const auto rd = m.resource->GetDesc();
                         D3D12_HEAP_PROPERTIES hp{};
@@ -5346,7 +5357,7 @@ struct XboxCommandList {
                                                   D3D12_RESOURCE_STATE_COPY_SOURCE);
                         }
                     }
-                    TransitionNativeDefaultResource(s, m.resource, want);
+                    TransitionNativeDefaultResource(s, m.resource, want, true);
                 }
             }
         }
@@ -5439,9 +5450,22 @@ struct XboxCommandList {
         s->world_pass_rtv = nullptr;
         s->world_pass_subresource = 0;
 #endif
-        if (!s->local_states.empty()) {
+        if (!s->local_states.empty() || !s->subresource_states.empty()) {
             std::vector<D3D12_RESOURCE_BARRIER> restore;
             restore.reserve(s->local_states.size());
+            // Split textures return to COMMON one subresource at a time.
+            for (const auto& [resource, states] : s->subresource_states) {
+                for (UINT sub = 0; sub < states.size(); ++sub) {
+                    if (states[sub] == D3D12_RESOURCE_STATE_COMMON) continue;
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    b.Transition.pResource = resource;
+                    b.Transition.Subresource = sub;
+                    b.Transition.StateBefore = states[sub];
+                    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                    restore.push_back(b);
+                }
+            }
             for (const auto& kv : s->local_states) {
                 if (kv.first && kv.second != D3D12_RESOURCE_STATE_COMMON) {
                     D3D12_RESOURCE_BARRIER b{};
@@ -5454,6 +5478,7 @@ struct XboxCommandList {
                 }
             }
             s->local_states.clear();
+            s->subresource_states.clear();
             if (!restore.empty()) {
                 if ((BisectFlags() & kBisectLogBarriers) != 0u) LogBarriers(s, "CL", restore.data(), restore.size());
                 if ((BisectFlags() & kBisectSkipTransitions) == 0u)
@@ -5488,6 +5513,7 @@ struct XboxCommandList {
         std::lock_guard<std::mutex> lock(s->state_mutex);
         if (s->is_open) {
             s->local_states.clear();
+            s->subresource_states.clear();
             (void)s->native->Close();
             s->is_open = false;
             if (s->bound_xbox_alloc && s->bound_nat_alloc) {
@@ -5616,6 +5642,7 @@ struct XboxCommandList {
             s->bound_samp_placed_base = 0;
             s->bound_samp_placed_size = 0;
             s->local_states.clear();
+            s->subresource_states.clear();
         } else {
             s->has_valid_recording = false;
         }
@@ -6957,6 +6984,10 @@ struct XboxCommandList {
         if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) {
             bits &= ~static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ);
         }
+        if (rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) {
+            bits &= ~static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
         if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) {
             bits &= ~static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
                                                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
@@ -6982,9 +7013,52 @@ struct XboxCommandList {
         return static_cast<D3D12_RESOURCE_STATES>(bits);
     }
 
+    // Mip, array-slice and plane counts of a texture; subresource index mip + slice * mips + plane * mips * slices.
+    struct SubresourceShape {
+        UINT mips = 1, slices = 1, planes = 1;
+        UINT Total() const noexcept { return mips * slices * planes; }
+    };
+    static SubresourceShape ShapeOf(ID3D12Device* device, const D3D12_RESOURCE_DESC& rd) noexcept {
+        SubresourceShape shape;
+        shape.mips = rd.MipLevels ? rd.MipLevels : 1u;
+        shape.slices = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : (rd.DepthOrArraySize ? rd.DepthOrArraySize : 1u);
+        D3D12_FEATURE_DATA_FORMAT_INFO info{rd.Format, 0};
+        if (device && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info))) && info.PlaneCount)
+            shape.planes = info.PlaneCount;
+        return shape;
+    }
+    // Barriers that move every subresource of a split texture to one state. A UAV to UAV move
+    // still orders the earlier unordered accesses.
+    static void AppendSplitCollapse(ID3D12Resource* res, const std::vector<D3D12_RESOURCE_STATES>& states,
+                                    D3D12_RESOURCE_STATES after, const D3D12_RESOURCE_DESC& rd,
+                                    D3D12_COMMAND_LIST_TYPE cl_type, std::vector<D3D12_RESOURCE_BARRIER>& out) {
+        bool uav_kept = false;
+        for (UINT sub = 0; sub < states.size(); ++sub) {
+            if (states[sub] == after) {
+                uav_kept |= after == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                continue;
+            }
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = res;
+            b.Transition.Subresource = sub;
+            b.Transition.StateBefore = states[sub];
+            b.Transition.StateAfter = after;
+            out.push_back(b);
+        }
+        if (uav_kept && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && cl_type != D3D12_COMMAND_LIST_TYPE_COPY) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            b.UAV.pResource = res;
+            out.push_back(b);
+        }
+    }
+    // keep_split: a descriptor-derived shader read or write keeps a texture's subresource split when
+    // one of its subresources is already in the wanted state (for example mip k read, mip k+1 written).
     static void TransitionNativeDefaultResource(XboxCommandList* s,
                                                 ID3D12Resource* nat_res,
-                                                D3D12_RESOURCE_STATES raw_want) {
+                                                D3D12_RESOURCE_STATES raw_want,
+                                                bool keep_split = false) {
         if (!s || !s->native || !nat_res) return;
         const D3D12_RESOURCE_DESC rd = nat_res->GetDesc();
         if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -7005,6 +7079,20 @@ struct XboxCommandList {
             (after & D3D12_RESOURCE_STATE_COPY_SOURCE)) {
             if (auto source = LookupLinearTextureInput(nat_res))
                 IncludeLinearTexture(s->linear_reads, {nat_res, std::move(source)});
+        }
+        if (const auto split = s->subresource_states.find(nat_res); split != s->subresource_states.end()) {
+            auto& states = split->second;
+            if (keep_split && std::any_of(states.begin(), states.end(), [&](auto state) { return (state & after) == after; }))
+                return;
+            std::vector<D3D12_RESOURCE_BARRIER> collapse;
+            AppendSplitCollapse(nat_res, states, after, rd, cl_type, collapse);
+            s->subresource_states.erase(split);
+            s->local_states[nat_res] = after;
+            if ((BisectFlags() & kBisectLogBarriers) != 0u && !collapse.empty())
+                LogBarriers(s, "TR", collapse.data(), collapse.size());
+            if (!collapse.empty() && (BisectFlags() & kBisectSkipTransitions) == 0u)
+                s->native->ResourceBarrier(static_cast<UINT>(collapse.size()), collapse.data());
+            return;
         }
         if (before == after) return;
         D3D12_RESOURCE_BARRIER b{};
@@ -7149,6 +7237,13 @@ struct XboxCommandList {
                         continue;
                     }
                     const D3D12_RESOURCE_STATES after = SanitizeStateForResource(b.Transition.StateAfter, rd, cl_type);
+                    if (const auto split = s->subresource_states.find(nat_res); split != s->subresource_states.end()) {
+                        // A whole-resource transition joins a texture split by guest texture barriers.
+                        AppendSplitCollapse(nat_res, split->second, after, rd, cl_type, clean);
+                        s->subresource_states.erase(split);
+                        s->local_states[nat_res] = after;
+                        continue;
+                    }
                     const auto it = s->local_states.find(nat_res);
                     const D3D12_RESOURCE_STATES before =
                         (it != s->local_states.end()) ? it->second : D3D12_RESOURCE_STATE_COMMON;
@@ -8216,8 +8311,9 @@ struct XboxCommandList {
                     else if (rtd.SampleDesc.Count != ref_samples) continue;
                     max_rt_w = (std::max)(max_rt_w, rtd.Width);
                     max_rt_h = (std::max)(max_rt_h, rtd.Height);
-                    TransitionNativeDefaultResource(s, nr, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 }
+                // A second view of the same split texture names other subresources.
+                TransitionViewSubresources(s, nr, range, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if (LinearTextureInputsEnabled()) {
                     if (auto source = LookupLinearTextureInput(nr))
                         s->linear_targets.push_back({nr, std::move(source), true});
@@ -8337,7 +8433,8 @@ struct XboxCommandList {
         const std::uint64_t th = TranslateDescCpuHandle(h);
         ID3D12Resource* nrt = nullptr;
         std::uint64_t sh = 0ULL;
-        if (!LookupViewEntry(th, false, &nrt, &sh) || !nrt || sh == 0ULL) return;
+        RtvSubresources range{};
+        if (!LookupViewEntry(th, false, &nrt, &sh, &range) || !nrt || sh == 0ULL) return;
         const D3D12_RESOURCE_DESC rd = nrt->GetDesc();
         std::vector<D3D12_RECT> valid_rects;
         if (nr > 0u && r) {
@@ -8356,7 +8453,7 @@ struct XboxCommandList {
             if (valid_rects.empty()) return;
         }
         RecordTextureWrite(s, nullptr, nrt);
-        TransitionNativeDefaultResource(s, nrt, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        TransitionViewSubresources(s, nrt, range, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if ((BisectFlags() & kBisectLogBarriers) != 0u) {
             static std::atomic<std::uint32_t> clr_logs{0};
             if (clr_logs.fetch_add(1u, std::memory_order_relaxed) < 64u) {
@@ -9188,46 +9285,275 @@ struct XboxCommandList {
         if (TraceOp(s, "SyncBottomOfPipeX")) return;
         if (EnsureOpen(s)) FullPipelineSync(s);
     }
+    // Synchronization and access a command list of this type can express. Graphics accesses cannot
+    // occur on compute or copy queues and are removed; a stage the queue does not know becomes
+    // SYNC_ALL, which waits for more, never for less. Returns false when the stripped accesses leave
+    // nothing on either side: the dependency then concerns work this queue cannot run.
+    static bool QueueSyncAccess(D3D12_COMMAND_LIST_TYPE type, D3D12_BARRIER_SYNC& sync_before, D3D12_BARRIER_SYNC& sync_after,
+                                D3D12_BARRIER_ACCESS& access_before, D3D12_BARRIER_ACCESS& access_after) {
+        if (type == D3D12_COMMAND_LIST_TYPE_DIRECT || type == D3D12_COMMAND_LIST_TYPE_BUNDLE) return true;
+        const bool copy = type == D3D12_COMMAND_LIST_TYPE_COPY;
+        // ALL, COMPUTE_SHADING, RAYTRACING, COPY, EXECUTE_INDIRECT, ALL_SHADING, NON_PIXEL_SHADING,
+        // EMIT_RTAS_POSTBUILD, CLEAR_UAV, BUILD_RTAS, COPY_RTAS
+        constexpr UINT kComputeSync = 0x1u | 0x80u | 0x100u | 0x200u | 0x800u | 0x1000u | 0x2000u | 0x4000u | 0x8000u |
+                                      0x800000u | 0x1000000u;
+        constexpr UINT kCopySync = 0x1u | 0x200u;
+        // CONSTANT_BUFFER, UAV, SHADER_RESOURCE, INDIRECT_ARGUMENT, COPY_DEST, COPY_SOURCE, RTAS_READ, RTAS_WRITE
+        constexpr UINT kComputeAccess = 0x2u | 0x10u | 0x80u | 0x200u | 0x400u | 0x800u | 0x4000u | 0x8000u;
+        constexpr UINT kCopyAccess = 0x400u | 0x800u;
+        constexpr UINT kNoAccess = 0x80000000u;
+        const auto fix = [copy](D3D12_BARRIER_SYNC& sync, D3D12_BARRIER_ACCESS& access) {
+            UINT s = static_cast<UINT>(sync), a = static_cast<UINT>(access);
+            if (s & ~(copy ? kCopySync : kComputeSync)) s = 0x1u;
+            bool emptied = false;
+            if (a != kNoAccess && a != 0u) {
+                a &= copy ? kCopyAccess : kComputeAccess;
+                if (!a) {
+                    a = kNoAccess;
+                    s = 0u;
+                    emptied = true;
+                }
+            }
+            sync = static_cast<D3D12_BARRIER_SYNC>(s);
+            access = static_cast<D3D12_BARRIER_ACCESS>(a);
+            return emptied;
+        };
+        const bool emptied_before = fix(sync_before, access_before);
+        const bool emptied_after = fix(sync_after, access_after);
+        return !((emptied_before || emptied_after) && access_before == D3D12_BARRIER_ACCESS_NO_ACCESS &&
+                 access_after == D3D12_BARRIER_ACCESS_NO_ACCESS);
+    }
+    // A desktop global barrier with a depth-stencil write before any other access fails Close with
+    // E_INVALIDARG. Depth textures move between DEPTH_WRITE, DEPTH_READ and the read states through
+    // this layer's legacy transitions on every use, which order and publish their depth accesses, so
+    // global barriers keep the synchronization scopes and leave the depth-stencil access bits out.
+    static void WithoutDepthAccess(D3D12_BARRIER_ACCESS& access) {
+        constexpr UINT kDepth = 0x20u | 0x40u; // DEPTH_STENCIL_WRITE, DEPTH_STENCIL_READ
+        UINT bits = static_cast<UINT>(access);
+        if (bits == 0x80000000u || !(bits & kDepth)) return;
+        bits &= ~kDepth;
+        access = static_cast<D3D12_BARRIER_ACCESS>(bits ? bits : 0x80000000u);
+    }
+    // Scarlett D3D12_BARRIER_LAYOUT values (PRESENT is 31 there, not an alias of COMMON) as the
+    // legacy state this layer tracks. Texture GENERIC_READ excludes the buffer-only read states.
+    static bool LegacyStateForLayout(UINT layout, const D3D12_RESOURCE_DESC& rd, D3D12_BARRIER_ACCESS access_after,
+                                     D3D12_RESOURCE_STATES& state) {
+        constexpr auto kSrv = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const bool depth = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+        switch (layout) {
+            case 0: case 18: case 24: case 30: case 31: state = D3D12_RESOURCE_STATE_COMMON; return true;
+            case 1: case 19: case 25: case 32:
+                state = kSrv | D3D12_RESOURCE_STATE_COPY_SOURCE | (depth ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_COMMON);
+                return true;
+            case 2: state = D3D12_RESOURCE_STATE_RENDER_TARGET; return true;
+            case 3: case 20: case 26: state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; return true;
+            case 4: state = D3D12_RESOURCE_STATE_DEPTH_WRITE; return true;
+            case 5:
+                state = D3D12_RESOURCE_STATE_DEPTH_READ | ((access_after & D3D12_BARRIER_ACCESS_SHADER_RESOURCE) ? kSrv : D3D12_RESOURCE_STATE_COMMON);
+                return true;
+            case 6: case 21: case 27:
+                state = kSrv | (depth ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_COMMON);
+                return true;
+            case 7: case 22: case 28: state = D3D12_RESOURCE_STATE_COPY_SOURCE; return true;
+            case 8: case 23: case 29: state = D3D12_RESOURCE_STATE_COPY_DEST; return true;
+            case 9: state = D3D12_RESOURCE_STATE_RESOLVE_SOURCE; return true;
+            case 10: state = D3D12_RESOURCE_STATE_RESOLVE_DEST; return true;
+            case 11: state = D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE; return true;
+            default: return false; // UNDEFINED, video layouts and unknown values
+        }
+    }
+    [[noreturn]] static void AbortTextureBarrier(const D3D12_TEXTURE_BARRIER& b, const D3D12_RESOURCE_DESC* rd,
+                                                 const char* reason, const void* caller) {
+        char method[256];
+        std::snprintf(method, sizeof(method),
+            "Barrier texture %s (layout %u->%u, flags 0x%X, sync 0x%X->0x%X, access 0x%X->0x%X, subresources %u/%u/%u/%u/%u/%u, dim %d fmt %d mips %u)",
+            reason, static_cast<unsigned>(b.LayoutBefore), static_cast<unsigned>(b.LayoutAfter), static_cast<unsigned>(b.Flags),
+            static_cast<unsigned>(b.SyncBefore), static_cast<unsigned>(b.SyncAfter), static_cast<unsigned>(b.AccessBefore),
+            static_cast<unsigned>(b.AccessAfter), b.Subresources.IndexOrFirstMipLevel, b.Subresources.NumMipLevels,
+            b.Subresources.FirstArraySlice, b.Subresources.NumArraySlices, b.Subresources.FirstPlane, b.Subresources.NumPlanes,
+            rd ? static_cast<int>(rd->Dimension) : -1, rd ? static_cast<int>(rd->Format) : -1, rd ? rd->MipLevels : 0u);
+        xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, method, caller);
+    }
+    // The subresources a texture barrier names; an empty list means all of them.
+    static std::vector<UINT> BarrierSubresources(ID3D12Device* device, const D3D12_TEXTURE_BARRIER& b, const D3D12_RESOURCE_DESC& rd,
+                                                 const void* caller) {
+        const auto shape = ShapeOf(device, rd);
+        const UINT mips = shape.mips, slices = shape.slices, planes = shape.planes, total = shape.Total();
+        const auto& r = b.Subresources;
+        if (r.NumMipLevels == 0) {
+            if (r.IndexOrFirstMipLevel == 0xFFFFFFFFu) return {};
+            if (r.IndexOrFirstMipLevel >= total) AbortTextureBarrier(b, &rd, "subresource index out of range", caller);
+            if (total == 1) return {};
+            return {r.IndexOrFirstMipLevel};
+        }
+        if (r.IndexOrFirstMipLevel >= mips || r.NumMipLevels > mips - r.IndexOrFirstMipLevel ||
+            r.FirstArraySlice >= slices || r.NumArraySlices == 0 || r.NumArraySlices > slices - r.FirstArraySlice ||
+            r.FirstPlane >= planes || r.NumPlanes == 0 || r.NumPlanes > planes - r.FirstPlane)
+            AbortTextureBarrier(b, &rd, "subresource range out of range", caller);
+        if (r.NumMipLevels == mips && r.NumArraySlices == slices && r.NumPlanes == planes) return {};
+        std::vector<UINT> subs;
+        for (UINT plane = r.FirstPlane; plane < r.FirstPlane + r.NumPlanes; ++plane)
+            for (UINT slice = r.FirstArraySlice; slice < r.FirstArraySlice + r.NumArraySlices; ++slice)
+                for (UINT mip = r.IndexOrFirstMipLevel; mip < r.IndexOrFirstMipLevel + r.NumMipLevels; ++mip)
+                    subs.push_back(mip + slice * mips + plane * mips * slices);
+        return subs;
+    }
+    // Moves single subresources of a texture to a state; the texture keeps per-subresource states
+    // until all of them agree again.
+    static void TransitionSubresources(XboxCommandList* s, ID3D12Resource* res, UINT total, const std::vector<UINT>& subs,
+                                       D3D12_RESOURCE_STATES after) {
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+        {
+            std::lock_guard<std::mutex> lock(s->state_mutex);
+            s->KeepResourceAliveLocked(res);
+            if (LinearTextureInputsEnabled() && (after & D3D12_RESOURCE_STATE_COPY_SOURCE) &&
+                res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+                if (auto source = LookupLinearTextureInput(res))
+                    IncludeLinearTexture(s->linear_reads, {res, std::move(source)});
+            }
+            auto split = s->subresource_states.find(res);
+            if (split == s->subresource_states.end()) {
+                const auto whole = s->local_states.find(res);
+                const auto state = whole != s->local_states.end() ? whole->second : D3D12_RESOURCE_STATE_COMMON;
+                if (whole != s->local_states.end()) s->local_states.erase(whole);
+                split = s->subresource_states.emplace(res, std::vector<D3D12_RESOURCE_STATES>(total, state)).first;
+            }
+            auto& states = split->second;
+            for (const UINT sub : subs) {
+                if (states[sub] == after) continue;
+                D3D12_RESOURCE_BARRIER b{};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition.pResource = res;
+                b.Transition.Subresource = sub;
+                b.Transition.StateBefore = states[sub];
+                b.Transition.StateAfter = after;
+                barriers.push_back(b);
+                states[sub] = after;
+            }
+            if (std::all_of(states.begin(), states.end(), [&](auto state) { return state == states.front(); })) {
+                s->local_states[res] = states.front();
+                s->subresource_states.erase(split);
+            }
+        }
+        if ((BisectFlags() & kBisectLogBarriers) != 0u && !barriers.empty())
+            LogBarriers(s, "TS", barriers.data(), barriers.size());
+        if (!barriers.empty() && (BisectFlags() & kBisectSkipTransitions) == 0u)
+            s->native->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    }
+    // A render target view names one mip and plane and a slice range. On a texture split by guest
+    // texture barriers only those subresources become render targets; otherwise the whole texture.
+    static void TransitionViewSubresources(XboxCommandList* s, ID3D12Resource* res, const RtvSubresources& range,
+                                           D3D12_RESOURCE_STATES state) {
+        bool split = false;
+        {
+            std::lock_guard<std::mutex> lock(s->state_mutex);
+            split = s->subresource_states.count(res) != 0;
+        }
+        if (!split || !range.slices) return TransitionNativeDefaultResource(s, res, state);
+        const auto rd = res->GetDesc();
+        const auto shape = ShapeOf(s->owner->native, rd);
+        if (range.mip >= shape.mips || range.plane >= shape.planes || range.first_slice >= shape.slices ||
+            range.slices > shape.slices - range.first_slice)
+            return TransitionNativeDefaultResource(s, res, state);
+        std::vector<UINT> subs;
+        for (UINT slice = range.first_slice; slice < range.first_slice + range.slices; ++slice)
+            subs.push_back(range.mip + slice * shape.mips + range.plane * shape.mips * shape.slices);
+        TransitionSubresources(s, res, shape.Total(), subs, SanitizeStateForResource(state, rd, s->native->GetType()));
+    }
     // Slot 146 (+0x490) Barrier(NumBarrierGroups, pBarrierGroups) of ID3D12GraphicsCommandList7.
-    // Global and buffer groups are forwarded with native resources; the guest groups stay untouched.
-    // A buffer outside a DEFAULT heap (upload or readback on this host) becomes a global barrier with
-    // the same synchronization and access, which covers it and every other resource.
-    // Texture groups would change layouts that this layer tracks as legacy states.
+    // The guest groups stay untouched. Global and buffer groups are forwarded with native resources;
+    // a buffer outside a DEFAULT heap becomes a global barrier with the same synchronization and access.
+    // A texture barrier becomes a global barrier with its synchronization and access, and its layout
+    // becomes the matching legacy state that this layer tracks per texture or per subresource.
     static void WINAPI Barrier(XboxCommandList* s, UINT count, const D3D12_BARRIER_GROUP* groups) {
+        const void* caller = _ReturnAddress();
         if (!EnsureOpen(s) || !count) return;
-        if (!groups) xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier without groups", _ReturnAddress());
+        if (!groups) xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier without groups", caller);
+        const auto type = s->native->GetType();
         std::size_t total = 0;
         for (UINT i = 0; i < count; ++i) total += groups[i].NumBarriers;
         std::vector<D3D12_GLOBAL_BARRIER> globals;
         std::vector<D3D12_BUFFER_BARRIER> buffers;
         globals.reserve(total);
         buffers.reserve(total);
+        const auto add_global = [&](D3D12_BARRIER_SYNC sb, D3D12_BARRIER_SYNC sa, D3D12_BARRIER_ACCESS ab, D3D12_BARRIER_ACCESS aa) {
+            if ((static_cast<UINT>(sb) | static_cast<UINT>(sa)) & 0x80000000u)
+                xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier with split synchronization", caller);
+            WithoutDepthAccess(ab);
+            WithoutDepthAccess(aa);
+            if (QueueSyncAccess(type, sb, sa, ab, aa)) globals.push_back({sb, sa, ab, aa});
+        };
         for (UINT i = 0; i < count; ++i) {
             const auto& group = groups[i];
             if (group.Type == D3D12_BARRIER_TYPE_GLOBAL) {
-                globals.insert(globals.end(), group.pGlobalBarriers, group.pGlobalBarriers + group.NumBarriers);
+                for (UINT j = 0; j < group.NumBarriers; ++j) {
+                    const auto& g = group.pGlobalBarriers[j];
+                    add_global(g.SyncBefore, g.SyncAfter, g.AccessBefore, g.AccessAfter);
+                }
             } else if (group.Type == D3D12_BARRIER_TYPE_BUFFER) {
                 for (UINT j = 0; j < group.NumBarriers; ++j) {
                     auto barrier = group.pBufferBarriers[j];
                     auto* native = UnwrapResource(barrier.pResource);
-                    if (!native) xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier on a buffer without native resource", _ReturnAddress());
+                    if (!native) xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier on a buffer without native resource", caller);
                     D3D12_HEAP_PROPERTIES heap{};
                     if (FAILED(native->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT) {
-                        globals.push_back({barrier.SyncBefore, barrier.SyncAfter, barrier.AccessBefore, barrier.AccessAfter});
+                        add_global(barrier.SyncBefore, barrier.SyncAfter, barrier.AccessBefore, barrier.AccessAfter);
                         continue;
                     }
+                    if ((static_cast<UINT>(barrier.SyncBefore) | static_cast<UINT>(barrier.SyncAfter)) & 0x80000000u)
+                        xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier with split synchronization", caller);
+                    if (!QueueSyncAccess(type, barrier.SyncBefore, barrier.SyncAfter, barrier.AccessBefore, barrier.AccessAfter)) continue;
                     barrier.pResource = native;
                     buffers.push_back(barrier);
+                }
+            } else if (group.Type == D3D12_BARRIER_TYPE_TEXTURE) {
+                for (UINT j = 0; j < group.NumBarriers; ++j) {
+                    const auto& b = group.pTextureBarriers[j];
+                    if (b.Flags & ~D3D12_TEXTURE_BARRIER_FLAG_DISCARD) AbortTextureBarrier(b, nullptr, "with unknown flags", caller);
+                    if (!b.pResource) AbortTextureBarrier(b, nullptr, "without resource", caller);
+                    add_global(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter);
+                    auto* xr = static_cast<XboxResource*>(static_cast<void*>(b.pResource));
+                    const bool wrapped = xr->vtable == kResourceVtable;
+                    ID3D12Resource* native = wrapped ? xr->native : b.pResource;
+                    if (wrapped && !native) {
+                        // A placed texture that is not materialized yet keeps its state for the first use.
+                        if (!xr->lazy_tex) AbortTextureBarrier(b, nullptr, "without native or lazy texture", caller);
+                        if (xr->heap_type != D3D12_HEAP_TYPE_DEFAULT) continue;
+                        const auto& rd = xr->lazy_tex->clean_desc;
+                        D3D12_RESOURCE_STATES state{};
+                        if (!LegacyStateForLayout(static_cast<UINT>(b.LayoutAfter), rd, b.AccessAfter, state))
+                            AbortTextureBarrier(b, &rd, "with an unsupported layout", caller);
+                        if (BarrierSubresources(s->owner->native, b, rd, caller).empty())
+                            xr->tracked_state.store(static_cast<std::uint32_t>(SanitizeStateForResource(state, rd, type)),
+                                                    std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (wrapped && (xr->heap_type != D3D12_HEAP_TYPE_DEFAULT ||
+                                    xr->tracked_state.load(std::memory_order_acquire) ==
+                                        static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)))
+                        continue; // no legacy transition exists for these; the global barrier synchronizes them
+                    const auto rd = native->GetDesc();
+                    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) AbortTextureBarrier(b, &rd, "on a buffer", caller);
+                    D3D12_RESOURCE_STATES state{};
+                    if (!LegacyStateForLayout(static_cast<UINT>(b.LayoutAfter), rd, b.AccessAfter, state))
+                        AbortTextureBarrier(b, &rd, "with an unsupported layout", caller);
+                    const auto subs = BarrierSubresources(s->owner->native, b, rd, caller);
+                    if (subs.empty()) {
+                        TransitionNativeDefaultResource(s, native, state);
+                    } else {
+                        TransitionSubresources(s, native, ShapeOf(s->owner->native, rd).Total(), subs,
+                                               SanitizeStateForResource(state, rd, type));
+                    }
                 }
             } else {
                 char method[96];
                 std::snprintf(method, sizeof(method), "Barrier with group type %u", static_cast<unsigned>(group.Type));
-                xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, method, _ReturnAddress());
+                xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, method, caller);
             }
         }
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList7> cl7;
         if (FAILED(s->native->QueryInterface(IID_PPV_ARGS(&cl7))))
-            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier without native enhanced barriers", _ReturnAddress());
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier without native enhanced barriers", caller);
         D3D12_BARRIER_GROUP native_groups[2]{};
         UINT used = 0;
         if (!globals.empty()) {
@@ -9321,6 +9647,12 @@ struct XboxCommandList {
         CopyEndpoint from, to;
         if (const auto reason = ResolveCopyEndpoint(src, bytes, false, from)) AbortMemoryCopy(dst, src, bytes, reason, caller);
         if (const auto reason = ResolveCopyEndpoint(dst, bytes, true, to)) AbortMemoryCopy(dst, src, bytes, reason, caller);
+        // Different guest addresses can name the same native buffer.
+        if (from.buffer && from.buffer == to.buffer) {
+            if (from.offset == to.offset) return;
+            if (from.offset < to.offset + bytes && to.offset < from.offset + bytes)
+                AbortMemoryCopy(dst, src, bytes, "overlapping ranges", caller);
+        }
         if (from.buffer && from.heap == D3D12_HEAP_TYPE_READBACK)
             AbortMemoryCopy(dst, src, bytes, "source in a readback heap", caller);
         ID3D12Resource* source = from.buffer.Get();
@@ -9331,16 +9663,33 @@ struct XboxCommandList {
             if (!s->input_upload->ReserveStaging(s->owner->native, bytes, source, source_offset, staging))
                 AbortMemoryCopy(dst, src, bytes, "upload staging unavailable", caller);
             s->host_copy_reads.push_back({static_cast<std::uintptr_t>(src), staging, bytes});
-        } else if (from.heap == D3D12_HEAP_TYPE_DEFAULT) {
+        } else {
+            // DEFAULT heaps and GPU backings use tracked states; other heaps keep their fixed state.
             TransitionNativeDefaultResource(s, source, D3D12_RESOURCE_STATE_COPY_SOURCE);
         }
         const bool native_target = to.buffer && to.heap != D3D12_HEAP_TYPE_UPLOAD;
+        if (native_target && from.buffer == to.buffer) {
+            // One buffer cannot be copy source and destination at once: bounce through a second buffer.
+            Microsoft::WRL::ComPtr<ID3D12Resource> bounce;
+            D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+            const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            if (FAILED(s->owner->native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                                                 nullptr, IID_PPV_ARGS(&bounce))))
+                AbortMemoryCopy(dst, src, bytes, "bounce buffer unavailable", caller);
+            s->KeepResourceAlive(bounce.Get());
+            TransitionNativeDefaultResource(s, bounce.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+            s->native->CopyBufferRegion(bounce.Get(), 0, source, source_offset, bytes);
+            TransitionNativeDefaultResource(s, bounce.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+            source = bounce.Get();
+            source_offset = 0;
+        }
         if (native_target) {
-            if (to.heap == D3D12_HEAP_TYPE_DEFAULT) TransitionNativeDefaultResource(s, to.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+            TransitionNativeDefaultResource(s, to.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
             s->native->CopyBufferRegion(to.buffer.Get(), to.offset, source, source_offset, bytes);
         }
-        // Host memory that also backs a DEFAULT buffer is written as well, so CPU reads after the fence see the copy.
-        const bool host_target = to.host && (!to.buffer || to.heap == D3D12_HEAP_TYPE_DEFAULT);
+        // Mapped host memory at the destination is written as well, so CPU reads after the fence see the copy.
+        const bool host_target = to.host;
         const bool upload_target = to.buffer && to.heap == D3D12_HEAP_TYPE_UPLOAD;
         if (host_target || upload_target) {
             D3D12_HEAP_PROPERTIES readback_heap{D3D12_HEAP_TYPE_READBACK};
@@ -11729,6 +12078,22 @@ void STDMETHODCALLTYPE DiagnosticsBridge::SetComputeAliasModeOverride(int mode) 
     if (dev && !dev->producer_uavs && TrackComputeAliasViews()) {
         dev->producer_uavs = std::make_shared<ProducerUavRegistry>();
     }
+}
+
+HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetTrackedResourceState(void* cmd_list, void* resource, UINT subresource,
+                                                                    UINT* state) {
+    auto* cl = static_cast<XboxCommandList*>(cmd_list);
+    ID3D12Resource* native = UnwrapResource(resource);
+    if (!cl || cl->vtable != kCmdListVtable || !native || !state) return E_INVALIDARG;
+    std::lock_guard<std::mutex> lock(cl->state_mutex);
+    if (const auto split = cl->subresource_states.find(native); split != cl->subresource_states.end()) {
+        if (subresource >= split->second.size()) return E_INVALIDARG;
+        *state = static_cast<UINT>(split->second[subresource]);
+        return S_OK;
+    }
+    const auto whole = cl->local_states.find(native);
+    *state = static_cast<UINT>(whole != cl->local_states.end() ? whole->second : D3D12_RESOURCE_STATE_COMMON);
+    return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE DiagnosticsBridge::DescribeAbiSlot(UINT iface, UINT slot, const char** method, UINT* kind) {

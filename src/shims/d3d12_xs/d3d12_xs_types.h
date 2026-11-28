@@ -171,6 +171,9 @@ struct IXsxD3D12Diagnostics : IUnknown {
     virtual void STDMETHODCALLTYPE SetComputeAliasModeOverride(int mode) = 0;
     // Method name and abi::SlotKind of a guest vtable slot (iface is an abi::Interface).
     virtual HRESULT STDMETHODCALLTYPE DescribeAbiSlot(UINT iface, UINT slot, const char** method, UINT* kind) = 0;
+    // Legacy state an open command list tracks for one subresource of a resource.
+    virtual HRESULT STDMETHODCALLTYPE GetTrackedResourceState(void* cmd_list, void* resource, UINT subresource,
+                                                              UINT* state) = 0;
 };
 
 } // namespace xsx::d3d
