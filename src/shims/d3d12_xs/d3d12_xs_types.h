@@ -189,6 +189,8 @@ struct IXsxD3D12Diagnostics : IUnknown {
     // Called on the thread that creates the buffer of a guest-VA base, before its driver calls
     // and without device locks held; nullptr removes the hook.
     virtual void STDMETHODCALLTYPE SetGuestBackingCreateHook(void (*hook)(void* context, UINT64 base), void* context) = 0;
+    // Test-only: the unified upload queue waits for fence >= value before each copy (DEC-199b); nullptr ends it.
+    virtual void STDMETHODCALLTYPE SetUnifiedUploadHold(ID3D12Fence* fence, UINT64 value) = 0;
 };
 
 } // namespace xsx::d3d

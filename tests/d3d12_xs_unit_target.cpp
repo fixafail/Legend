@@ -2966,6 +2966,83 @@ bool TestCloseValidRecordings(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     return ok;
 }
 
+// --- DEC-199b: an Unmap upload reaches a title queue's next submission without a CPU wait ---
+bool TestUnifiedUploadOrdering(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    constexpr UINT64 kBytes = 256 * 1024;
+    void* buffer = MakeTitleBuffer(dev, kBytes);
+    void* readback = nullptr;
+    {
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, kBytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                              D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+            dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, xsx::d3d::kIidID3D12Resource, &readback);
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    void* queue = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(
+        dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue);
+    ID3D12Fence* fence = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+        dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
+    bool ok = Check(buffer && readback && queue && fence, "Create the unified upload fixtures");
+    // In the last round the upload queue is held until the test releases it: the title queue's copy must
+    // wait for the upload, not run before it.
+    Microsoft::WRL::ComPtr<ID3D12Fence> hold;
+    ok &= Check(SUCCEEDED(diag->GetNativeDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold))),
+                "Create the upload hold fence");
+    for (int round = 0; ok && round < 4; ++round) {
+        const bool held = round == 3;
+        if (held) diag->SetUnifiedUploadHold(hold.Get(), 1);
+        // The title writes the mapped DEFAULT buffer and unmaps it; the copy runs asynchronously.
+        std::uint32_t* words = nullptr;
+        ok &= Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(buffer, 0x40)(
+                        buffer, 0u, nullptr, reinterpret_cast<void**>(&words))) && words, "Map the DEFAULT buffer");
+        if (!ok) break;
+        for (UINT64 i = 0; i < kBytes / 4; ++i) words[i] = static_cast<std::uint32_t>(i * 2654435761u + round);
+        Slot<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(buffer, 0x48)(buffer, 0u, nullptr);
+        // At once, a compute queue of the title copies it out.
+        auto l = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        if (l.list)
+            Slot<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(l.list, 0x78)(l.list, readback, 0u, buffer, 0u, kBytes);
+        ok &= Check(l.list && SUCCEEDED(CloseTitleList(l.list)), "Record the copy out of the uploaded buffer");
+        if (ok) {
+            Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, &l.list);
+            const UINT64 value = static_cast<UINT64>(round) + 1;
+            Slot<HRESULT(WINAPI*)(void*, void*, UINT64)>(queue, 0x80)(queue, fence, value);
+            if (held) {
+                Sleep(200);
+                ok &= Check(fence->GetCompletedValue() < value, "A title queue copied a buffer before its held upload ran");
+                diag->SetUnifiedUploadHold(nullptr, 0);
+                ok &= Check(SUCCEEDED(hold->Signal(1)), "Release the held upload");
+            }
+            HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            ok &= Check(done && SUCCEEDED(fence->SetEventOnCompletion(value, done)) &&
+                        WaitForSingleObject(done, 10000) == WAIT_OBJECT_0, "The copy out of the uploaded buffer did not finish");
+            if (done) CloseHandle(done);
+            const std::uint32_t* read = nullptr;
+            const D3D12_RANGE whole{0, static_cast<SIZE_T>(kBytes)};
+            ok &= Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(readback, 0x40)(
+                            readback, 0u, &whole, reinterpret_cast<void**>(const_cast<std::uint32_t**>(&read)))) && read,
+                        "Map the readback buffer");
+            UINT64 mismatches = 0;
+            for (UINT64 i = 0; read && i < kBytes / 4; ++i)
+                mismatches += read[i] != static_cast<std::uint32_t>(i * 2654435761u + round);
+            const D3D12_RANGE none{};
+            if (read) Slot<void(WINAPI*)(void*, UINT, const D3D12_RANGE*)>(readback, 0x48)(readback, 0u, &none);
+            ok &= Check(mismatches == 0, "A title queue read the buffer before its Unmap upload landed");
+        }
+        ReleaseTitleList(l);
+    }
+    if (fence) fence->Release();
+    for (void* object : {queue, readback, buffer})
+        if (object) reinterpret_cast<IUnknown*>(object)->Release();
+    if (ok) std::printf("[PASS] DEC-199b Unmap uploads without a CPU wait reach the next submission of a title compute queue\n");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion() ||
         !TestAsyncPsoBindWaitHold() || !TestBulkGuestSnapshot() || !TestAddressBindings() ||
@@ -3011,6 +3088,7 @@ int main(int argc, char** argv) {
     if (!TestAddressUploadCache(diag->GetNativeDevice())) return 1;
     if (!TestPipelineLibraryVariantKeys(diag->GetNativeDevice())) return 1;
     if (!TestCloseValidRecordings(dev, diag)) return 1;
+    if (!TestUnifiedUploadOrdering(dev, diag)) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);

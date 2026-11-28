@@ -190,6 +190,7 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_page_pool.cpp
     src/shims/d3d12_xs/d3d12_pipe_markers.cpp
     src/shims/d3d12_xs/d3d12_input_upload.cpp
+    src/shims/d3d12_xs/d3d12_unified_upload.cpp
     src/shims/d3d12_xs/d3d12_allocation_trace.cpp
     src/shims/d3d12_xs/d3d12_guest_views.cpp
     src/shims/d3d12_xs/d3d12_descriptor_access.cpp

@@ -24,6 +24,7 @@ extern "C" BOOL WINAPI XMemQueryMappedRun(std::uintptr_t address, xsx::mem::XMem
 #include "shims/d3d12_xs/d3d12_pipeline_stream.h"
 #include "shims/d3d12_xs/d3d12_quad_sample_mask.h"
 #include "shims/d3d12_xs/d3d12_input_upload.h"
+#include "shims/d3d12_xs/d3d12_unified_upload.h"
 #include "shims/d3d12_xs/d3d12_allocation_trace.h"
 #include "shims/d3d12_xs/d3d12_page_pool.h"
 #include "shims/d3d12_xs/d3d12_gpu_va_index.h"
@@ -2176,6 +2177,7 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
                                                       UINT* state) override;
     HRESULT STDMETHODCALLTYPE GetPlacedTextureOwnerByVa(UINT64 va, void** owner) override;
     void STDMETHODCALLTYPE SetGuestBackingCreateHook(void (*hook)(void* context, UINT64 base), void* context) override;
+    void STDMETHODCALLTYPE SetUnifiedUploadHold(ID3D12Fence* fence, UINT64 value) override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -2278,6 +2280,8 @@ struct XboxDevice {
     std::shared_ptr<UmaTextureCache> uma_tex_cache;
     RegisteredPagePools page_pools;
     std::shared_ptr<InputUploadPool> input_pool = std::make_shared<InputUploadPool>();
+    // DEC-199b: CPU writes to mapped DEFAULT resources reach them without a CPU wait.
+    UnifiedUploadQueue unified_uploads;
     // Slots 73/74: waits on guest memory across this device's queues.
     ValueWaitWatcher value_waits;
     std::shared_ptr<GuestViewStore> guest_views = std::make_shared<GuestViewStore>();
@@ -2456,6 +2460,7 @@ struct XboxDevice {
             guest_views->Shutdown();
             guest_views.reset();
         }
+        unified_uploads.Shutdown();
         input_pool.reset();
 #ifdef XSX_ENABLE_TRACE_OP
         submitted_buffer_writes.clear();
@@ -11552,6 +11557,8 @@ struct XboxCommandQueue {
             if (!probes.empty()) TrackDrawProbes(s->submit_fence, s->submit_fence_val + 1, std::move(probes));
             for (const auto& pass : world_passes) pass.MarkSubmitted();
 #endif
+            // CPU writes to mapped DEFAULT resources before this call are copied first (DEC-199b).
+            s->owner->unified_uploads.OrderAfterUploads(s->native);
             std::size_t submitted = 0, next_mark = 0, next_wait = 0;
             const auto submit_until = [&](std::size_t end) {
                 if (end > submitted)
@@ -12582,6 +12589,10 @@ void STDMETHODCALLTYPE DiagnosticsBridge::SetGuestBackingCreateHook(void (*hook)
     dev->guest_backing_hook.store(hook, std::memory_order_release);
 }
 
+void STDMETHODCALLTYPE DiagnosticsBridge::SetUnifiedUploadHold(ID3D12Fence* fence, UINT64 value) {
+    dev->unified_uploads.SetHold(fence, value);
+}
+
 HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetPlacedTextureOwnerByVa(UINT64 va, void** owner) {
     if (!owner) return E_INVALIDARG;
     const void* tag = nullptr;
@@ -12724,13 +12735,10 @@ HRESULT UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE*
         }
     }
 
-    auto xq = AcquireDirectQueue(dev);
-    const bool ok = (xq && xq->native)
-                        ? UploadUnifiedCpuSubresourceToGpu(dev->native, xq->native, s->native, sub,
-                                                           local_copy.data(), local_copy.size(), &xq->present_mutex, dst_buffer_offset)
-                        : UploadUnifiedCpuSubresourceToGpu(dev->native, nullptr, s->native, sub,
-                                                           local_copy.data(), local_copy.size(), nullptr, dst_buffer_offset);
-    return ok ? S_OK : E_FAIL;
+    // DEC-199b: the copy runs on the device's upload queue without waiting for it; the next native
+    // submission of every title queue is ordered after it (UnifiedUploadQueue::OrderAfterUploads).
+    return dev->unified_uploads.Upload(dev->native, dev->input_pool, s->native, sub, local_copy.data(), local_copy.size(),
+                                       dst_buffer_offset);
 }
 
 // ---------------------------------------------------------------------------

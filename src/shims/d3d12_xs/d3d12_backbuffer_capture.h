@@ -24,17 +24,6 @@ struct BackbufferCaptureStats {
     std::uint8_t max_b = 0;
 };
 
-// Synchronisiert eine per XboxResource::Map/Unmap beschriebene CPU-/UMA-Subresource auf eine
-// native D3D12_HEAP_TYPE_DEFAULT-Ressource (Buffer oder Textur) ueber eine geordnete Queue-Kopie.
-bool UploadUnifiedCpuSubresourceToGpu(ID3D12Device* native_dev,
-                                      ID3D12CommandQueue* direct_queue,
-                                      ID3D12Resource* dst_default_res,
-                                      UINT subresource,
-                                      const std::uint8_t* src_subresource_bytes,
-                                      std::size_t src_avail_bytes,
-                                      std::mutex* submission_mutex = nullptr,
-                                      UINT64 dst_buffer_offset = 0) noexcept;
-
 // XSX_SCREENSHOT_DIR enables capture. XSX_SCREENSHOT_INTERVAL_MS selects a wall-clock
 // interval across loading and gameplay; otherwise XSX_SCREENSHOT_EVERY_N selects frames.
 // von src_tex (aus COMMON-Zustand) inkl. Log-Zeile mit quantitativer Pixelstatistik.
