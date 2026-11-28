@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace xsx::d3d {
 
@@ -68,6 +69,53 @@ inline void ForEachFoldedNativeRange(std::uint64_t logical_begin,
     if (off + len > window) {
         fn(keep, keep + (off + len - window));
     }
+}
+
+// Calls report(logical_a, logical_b, native_slot) for each native slot of the folded window
+// [keep, cap) that two different logical slots of `logical_ranges` (merged ranges with begin/end)
+// reach, when occupied(logical) holds for both. Slots below keep map 1:1 and never collide. Each
+// overlap is inspected for at most scan_limit native slots. Returns the number of reports.
+template <typename Ranges, typename Occupied, typename Report>
+std::uint64_t ForEachFoldedSlotCollision(const Ranges& logical_ranges, std::uint64_t native_count, Occupied&& occupied,
+                                         Report&& report, std::uint64_t scan_limit = 4096ULL) {
+    const std::uint64_t cap = PlacedDescriptorEffectiveCap(native_count);
+    const std::uint64_t keep = PlacedDescriptorFoldKeep(cap);
+    if (cap <= keep) return 0ULL;
+    const std::uint64_t window = cap - keep;
+    struct Piece { std::uint64_t native_begin, native_end, logical_begin; };
+    std::vector<Piece> pieces;
+    for (const auto& range : logical_ranges) {
+        std::uint64_t begin = (std::max)(static_cast<std::uint64_t>(range.begin), keep);
+        const std::uint64_t end = range.end;
+        while (begin < end) {
+            if (begin < cap) {
+                const std::uint64_t stop = (std::min)(end, cap);
+                pieces.push_back({begin, stop, begin});
+                begin = stop;
+                continue;
+            }
+            const std::uint64_t offset = (begin - keep) % window;
+            const std::uint64_t length = (std::min)(end - begin, window - offset);
+            pieces.push_back({keep + offset, keep + offset + length, begin});
+            begin += length;
+        }
+    }
+    std::sort(pieces.begin(), pieces.end(), [](const Piece& a, const Piece& b) { return a.native_begin < b.native_begin; });
+    std::uint64_t found = 0ULL;
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+        for (std::size_t j = i + 1; j < pieces.size() && pieces[j].native_begin < pieces[i].native_end; ++j) {
+            const std::uint64_t from = pieces[j].native_begin;
+            const std::uint64_t to = (std::min)((std::min)(pieces[i].native_end, pieces[j].native_end), from + scan_limit);
+            for (std::uint64_t native = from; native < to; ++native) {
+                const std::uint64_t a = pieces[i].logical_begin + (native - pieces[i].native_begin);
+                const std::uint64_t b = pieces[j].logical_begin + (native - pieces[j].native_begin);
+                if (a == b || !occupied(a) || !occupied(b)) continue;
+                report(a, b, native);
+                ++found;
+            }
+        }
+    }
+    return found;
 }
 
 struct PlacedHeapWatchStats {

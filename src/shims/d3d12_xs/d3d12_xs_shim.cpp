@@ -62,10 +62,15 @@ HRESULT WINAPI D3D12ConfigureVirtualMemoryX(void* config) {
 HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* root_signature,
                                                     ID3DBlob** blob,
                                                     ID3DBlob** error_blob) {
-    // Scarlett-only root signature flags (bits >= 0x1000; XboxBvhBuilder.dll passes 0x03000000) have no
-    // desktop counterpart and make the desktop serializer fail with E_INVALIDARG. Shader resource access is
-    // derived from the translated shaders, so only the desktop-defined flag bits are serialized.
+    // Scarlett-only root signature flags (bits >= 0x1000) have no desktop counterpart and make the
+    // desktop serializer fail with E_INVALIDARG. Values in the GDKX ABI:
+    //   0x01000000  root arguments through memory instead of user SGPRs (also the raytracing value)
+    //   0x02000000  the second compute spill area for root arguments
+    //   0x03000000  both, the console's internal DXR root signatures (XboxBvhBuilder.dll passes it)
+    // They choose how the console hands root arguments to its own shader code. The translated shaders
+    // read them through the desktop root signature, so only the desktop-defined bits are serialized.
     constexpr UINT kDesktopRootSignatureFlags = 0xFFFu;
+    constexpr UINT kMemoryBasedRootAbi = 0x01000000u, kComputeSpillArea2 = 0x02000000u;
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC desktop_desc{};
     if (root_signature) {
         desktop_desc = *root_signature;
@@ -86,8 +91,13 @@ HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_S
             }
             static std::atomic<std::uint32_t> console_flag_logs{0};
             if (console_flag_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                const UINT console = flags & ~kDesktopRootSignatureFlags;
+                const UINT unknown = console & ~(kMemoryBasedRootAbi | kComputeSpillArea2);
                 XSX_LOG_INFO("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature: console flags " +
-                                                 HrToHex(static_cast<HRESULT>(flags & ~kDesktopRootSignatureFlags)) +
+                                                 HrToHex(static_cast<HRESULT>(console)) +
+                                                 ((console & kMemoryBasedRootAbi) ? " (memory-based root ABI)" : "") +
+                                                 ((console & kComputeSpillArea2) ? " (compute spill area 2)" : "") +
+                                                 (unknown ? " (unknown bits " + HrToHex(static_cast<HRESULT>(unknown)) + ")" : std::string()) +
                                                  " not serialized for the desktop runtime");
             }
             root_signature = &desktop_desc;

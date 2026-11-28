@@ -5,8 +5,10 @@
 #include <intrin.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace xsx::mem {
 
@@ -148,6 +150,7 @@ ZenIsaPatchStats PatchZen2IsaSequenceInRamRegion(std::uint8_t* code_base,
                     std::memcpy(repl + 1u, &rel32, 4u);
                     if (PatchBytesInPlace(code_base + i, repl, 7u, need_virtual_protect)) {
                         ++stub_count;
+                        stats.Note('c', i);
                         ++stats.clzero_sites;
                         i += 7u;
                         continue;
@@ -171,6 +174,7 @@ ZenIsaPatchStats PatchZen2IsaSequenceInRamRegion(std::uint8_t* code_base,
                     std::memcpy(repl + 1u, &rel32, 4u);
                     if (PatchBytesInPlace(code_base + i, repl, 7u, need_virtual_protect)) {
                         ++stub_count;
+                        stats.Note('c', i);
                         ++stats.clzero_sites;
                         i += 7u;
                         continue;
@@ -186,6 +190,7 @@ ZenIsaPatchStats PatchZen2IsaSequenceInRamRegion(std::uint8_t* code_base,
             code_base[i - 2u] == 0x31u && code_base[i - 1u] == 0xD2u) {
             static constexpr std::uint8_t kNop3[3] = {0x0Fu, 0x1Fu, 0x00u};
             if (PatchBytesInPlace(code_base + i, kNop3, 3u, need_virtual_protect)) {
+                stats.Note('m', i);
                 ++stats.monitorx_sites;
                 i += 3u;
                 continue;
@@ -200,6 +205,7 @@ ZenIsaPatchStats PatchZen2IsaSequenceInRamRegion(std::uint8_t* code_base,
             code_base[i - 2u] == 0x31u && code_base[i - 1u] == 0xC0u) {
             static constexpr std::uint8_t kPauseNop[3] = {0xF3u, 0x90u, 0x90u};
             if (PatchBytesInPlace(code_base + i, kPauseNop, 3u, need_virtual_protect)) {
+                stats.Note('w', i);
                 ++stats.mwaitx_sites;
                 i += 3u;
                 continue;
@@ -255,6 +261,9 @@ ZenIsaPatchStats ApplyMainModuleZen2InRamPatches(HMODULE target_module) noexcept
         total.clzero_sites += st.clzero_sites;
         total.monitorx_sites += st.monitorx_sites;
         total.mwaitx_sites += st.mwaitx_sites;
+        for (std::uint32_t k = 0; k < st.site_count; ++k)
+            total.Note(k < ZenIsaPatchStats::kMaxSites ? st.site_kinds[k] : '?',
+                       sec[s].VirtualAddress + (k < ZenIsaPatchStats::kMaxSites ? st.site_offsets[k] : 0u));
         if (!total.trampoline_page) total.trampoline_page = st.trampoline_page;
     }
 
@@ -269,6 +278,16 @@ ZenIsaPatchStats ApplyMainModuleZen2InRamPatches(HMODULE target_module) noexcept
                       "Applied Zen2 ISA in-RAM CoW patch (disk untouched): clzero=%u monitorx=%u mwaitx=%u tramp=%p",
                       total.clzero_sites, total.monitorx_sites, total.mwaitx_sites, total.trampoline_page);
         XSX_LOG_INFO("xmem.dll", msg);
+        // The patched sequences as RVAs of the main module, once (c CLZERO, m MONITORX, w MWAITX).
+        std::string sites = "Zen2 in-RAM patch sites (RVA):";
+        const std::uint32_t listed = (std::min)(total.site_count, ZenIsaPatchStats::kMaxSites);
+        for (std::uint32_t k = 0; k < listed; ++k) {
+            char site[24]{};
+            std::snprintf(site, sizeof(site), " %c:0x%X", total.site_kinds[k], total.site_offsets[k]);
+            sites += site;
+        }
+        if (total.site_count > listed) sites += " (+" + std::to_string(total.site_count - listed) + " more)";
+        XSX_LOG_INFO("xmem.dll", sites);
     }
     return total;
 }

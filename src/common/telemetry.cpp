@@ -413,6 +413,15 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
                   static_cast<unsigned long long>(b.zen_patched_mwaitx.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(b.async_pso_bind_holds.load(std::memory_order_relaxed)));
     os << buf;
+    std::snprintf(buf, sizeof(buf),
+                  "  %-42s | ensure_open=%llu folded_collisions=%llu plib_rejects=%llu sampler_clamps=%llu cpp_exceptions=%llu\n",
+                  "Diagnostics (DEC-197)",
+                  static_cast<unsigned long long>(b.ensure_open_reopens.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(b.folded_heap_collisions.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(b.plib_load_rejects.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(b.sampler_heap_clamps.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(b.cpp_exceptions.load(std::memory_order_relaxed)));
+    os << buf;
     std::snprintf(buf, sizeof(buf), "  %-42s | %llu (last_hr=0x%08X)\n",
                   "Device-Removed / TDR",
                   static_cast<unsigned long long>(b.device_removed_count.load(std::memory_order_relaxed)),

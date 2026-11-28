@@ -12,6 +12,19 @@ struct ZenIsaPatchStats {
     std::uint32_t monitorx_sites = 0;
     std::uint32_t mwaitx_sites = 0;
     void* trampoline_page = nullptr;
+    // The first kMaxSites patched sequences: offset from the scanned region (an RVA for the main
+    // module) and kind ('c' CLZERO, 'm' MONITORX, 'w' MWAITX). site_count counts all of them.
+    static constexpr std::uint32_t kMaxSites = 64;
+    std::uint32_t site_count = 0;
+    std::uint32_t site_offsets[kMaxSites]{};
+    char site_kinds[kMaxSites]{};
+    void Note(char kind, std::size_t offset) noexcept {
+        if (site_count < kMaxSites) {
+            site_offsets[site_count] = static_cast<std::uint32_t>(offset);
+            site_kinds[site_count] = kind;
+        }
+        ++site_count;
+    }
 };
 
 // Patcht bekannte AMD-Zen-2-Instruktionssequenzen (CLZERO, MONITORX, MWAITX) rein im RAM

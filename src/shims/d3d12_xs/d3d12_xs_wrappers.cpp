@@ -2003,6 +2003,37 @@ const abi::SlotKind kDescHeapVtableKinds[16] = {
 
 // Guest descriptor bytes can be overwritten until submission. A recording can
 // use more than its last bound heap, including heaps recorded inside a bundle.
+// Whether the guest wrote a descriptor at a logical slot of a placed heap (any non-zero byte).
+bool PlacedSlotOccupied(std::uint64_t placed_base, std::uint32_t stride, std::uint64_t slot) noexcept {
+    const auto* bytes = reinterpret_cast<const volatile std::uint8_t*>(placed_base + slot * stride);
+    __try {
+        for (std::uint32_t i = 0; i < stride; ++i)
+            if (bytes[i]) return true;
+        return false;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+// Two descriptors one submission references can share a native slot of a folded heap; the native
+// heap then holds only one of them (AUD-004). Counts every collision, logs the first eight.
+void CountFoldedCollisions(const XboxDescriptorHeap* heap, const TextureDescriptorUses& ranges, std::uint64_t native_count) {
+    static std::atomic<std::uint32_t> logged{0};
+    const auto found = ForEachFoldedSlotCollision(ranges.ranges, native_count,
+        [heap](std::uint64_t slot) {
+            return slot < heap->logical_num_descriptors && PlacedSlotOccupied(heap->placed_cpu_base, heap->placed_stride, slot);
+        },
+        [heap](std::uint64_t logical_a, std::uint64_t logical_b, std::uint64_t native_slot) {
+            if (logged.fetch_add(1u, std::memory_order_relaxed) >= 8u) return;
+            char line[192];
+            std::snprintf(line, sizeof(line), "Folded descriptor collision: heap=%p logical slots %llu and %llu share native slot %llu",
+                          static_cast<const void*>(heap), static_cast<unsigned long long>(logical_a),
+                          static_cast<unsigned long long>(logical_b), static_cast<unsigned long long>(native_slot));
+            XSX_LOG_WARN("d3d12_xs.dll", line);
+        });
+    if (found) xsx::GlobalTelemetry().folded_heap_collisions.fetch_add(found, std::memory_order_relaxed);
+}
+
 struct PlacedHeapUses {
     struct Entry {
         XboxDescriptorHeap* heap;
@@ -2092,6 +2123,7 @@ struct PlacedHeapUses {
                 auto& explicit_ranges = verified ? entry.verified_slots : entry.explicit_slots;
                 if (!explicit_ranges.ranges.empty()) {
                     explicit_ranges.MergeRanges();
+                    if (entry.type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) CountFoldedCollisions(heap, explicit_ranges, native_num);
                     std::lock_guard lock(heap->sync_mutex);
                     SyncPlacedTableRanges(heap, explicit_ranges, static_cast<UINT>(fold_keep), cb, true);
                 }
@@ -3704,9 +3736,30 @@ bool QueryVaDirPerm(XboxDevice* d, std::uint64_t gva, std::uint32_t& out_perm) n
     return out_perm != 0u;
 }
 
+// AUD-002: auto_va_mutex is never held across a driver call or RegisterResourceVa (g_va_mutex). A
+// driver call can wait for running GPU queues, and every thread that binds tables or submits takes
+// this mutex. Each holder counts itself per thread; the calls out of the guest-VA paths check it.
+thread_local int t_holding_auto_va_mutex = 0;
+class AutoVaLock {
+public:
+    explicit AutoVaLock(std::mutex& mutex) : lock_(mutex) { ++t_holding_auto_va_mutex; }
+    ~AutoVaLock() { --t_holding_auto_va_mutex; }
+    AutoVaLock(const AutoVaLock&) = delete;
+    AutoVaLock& operator=(const AutoVaLock&) = delete;
+    std::unique_lock<std::mutex>& Native() noexcept { return lock_; }
+private:
+    std::unique_lock<std::mutex> lock_;
+};
+void RequireAutoVaUnlocked(const char* call) noexcept {
+    if (t_holding_auto_va_mutex == 0) return;
+    XSX_LOG_ERROR("d3d12_xs.dll", std::string("auto_va_mutex is held across ") + call);
+    xsx::FlushLogFile();
+    std::abort();
+}
+
 void ReleasePlacedPfnAlias(XboxDevice* d, ID3D12Resource* nat) noexcept {
     if (!d || !nat) return;
-    std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+    AutoVaLock lock(d->auto_va_mutex);
     auto uit = d->pfn_placed_users.find(nat);
     if (uit == d->pfn_placed_users.end() || uit->second == 0u) return;
     if (--uit->second == 0u) {
@@ -3773,7 +3826,7 @@ Microsoft::WRL::ComPtr<ID3D12Resource> FindSharedPfnResourceGlobal(std::uint64_t
     }
     for (XboxDevice* d : devs) {
         if (!d) continue;
-        std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+        AutoVaLock lock(d->auto_va_mutex);
         XboxDevice::SharedPfnBuffer hit{};
         std::uint64_t rel = 0ULL;
         if (FindSharedPfnBufferLocked(d, run.section, pfn_off, min_bytes, false, &hit, &rel) && hit.resource) {
@@ -5058,6 +5111,7 @@ struct XboxCommandList {
             s->graphics_tables.Clear();
             s->compute_tables.Clear();
             static std::atomic<std::uint32_t> eo_logs{0};
+            xsx::GlobalTelemetry().ensure_open_reopens.fetch_add(1u, std::memory_order_relaxed);
             if (eo_logs.fetch_add(1u, std::memory_order_relaxed) < 32u) {
                 char line[96]{};
                 std::snprintf(line, sizeof(line), "EnsureOpen implicit reopen cl=%p (fallback allocator)", static_cast<void*>(s));
@@ -5904,7 +5958,7 @@ struct XboxCommandList {
         bool need_init_upload = false;
         bool creating = false;
         {
-            std::unique_lock<std::mutex> lock(d->auto_va_mutex);
+            AutoVaLock lock(d->auto_va_mutex);
             for (;;) {
                 const auto it = d->auto_va_by_base.find(base);
                 if (it != d->auto_va_by_base.end() && it->second && it->second->resource) {
@@ -5916,7 +5970,7 @@ struct XboxCommandList {
                     creating = true;
                     break;
                 }
-                d->auto_va_cv.wait(lock);
+                d->auto_va_cv.wait(lock.Native());
             }
             if (entry_ptr && !entry_ptr->initialized) {
                 entry_ptr->initialized = true;
@@ -5930,7 +5984,7 @@ struct XboxCommandList {
                 std::uint64_t base;
                 ~CreatingClaim() {
                     {
-                        std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+                        AutoVaLock lock(d->auto_va_mutex);
                         d->auto_va_creating.erase(base);
                     }
                     d->auto_va_cv.notify_all();
@@ -5955,7 +6009,7 @@ struct XboxCommandList {
             };
             bool shared = false;
             {
-                std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+                AutoVaLock lock(d->auto_va_mutex);
                 shared = attach_shared();
             }
             if (!shared) {
@@ -5968,6 +6022,7 @@ struct XboxCommandList {
                                        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
                 Microsoft::WRL::ComPtr<ID3D12Resource> created;
+                RequireAutoVaUnlocked("CreateGpuBackingBuffer");
                 const bool created_zero_copy = (base & 0xFFFFULL) == 0ULL &&
                     CreateGpuBackingBuffer(d->native, base, rd, &created) == S_OK && created;
                 if (!created_zero_copy) {
@@ -5976,7 +6031,7 @@ struct XboxCommandList {
                                                                   nullptr, IID_PPV_ARGS(&created))) || !created)
                         return;
                 }
-                std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+                AutoVaLock lock(d->auto_va_mutex);
                 // Only the claim holder adds this base, so it should still be absent. A placed resource
                 // may have shared these pages meanwhile; then that buffer backs the base.
                 const auto it = d->auto_va_by_base.find(base);
@@ -5998,8 +6053,9 @@ struct XboxCommandList {
                 rec->resource = nat_res;
                 rec->initialized = is_zero_copy;
                 // Registered before other threads can find the base; RegisterResourceVa takes g_va_mutex.
+                RequireAutoVaUnlocked("RegisterResourceVa");
                 RegisterResourceVa(rec.get(), base, nat_res.Get());
-                std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+                AutoVaLock lock(d->auto_va_mutex);
                 entry_ptr = rec.get();
                 d->auto_va_by_base[base] = std::move(rec);
                 if (!entry_ptr->initialized) {
@@ -13901,6 +13957,8 @@ void LinkGraphicsStages(XboxDevice* device, XboxPipelineState& pso) {
     auto [it, first] = source->prepared_pixels.try_emplace(*owned);
     if (first) it->second = shader::PreparedNativePixel(device->native_pixel_cache, **owned);
     if (!it->second) return;
+    // Memory writes are classified from the guest program, never from the prepared native shader.
+    pso.ps_memory_writes = source->MemoryWrites();
     pso.optimized_pixel = it->second;
     const auto& bytes = pso.optimized_pixel->bytes;
     if (first) XSX_LOG_INFO("D3D12", "Using prepared pixel shader " + pso.classification.ps_entry + " (" +
@@ -14343,6 +14401,8 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
                 const unsigned long req_cap = std::strtoul(env_cap, nullptr, 0);
                 if (req_cap >= 64ul) hw_max = (std::min)(raw_num, static_cast<UINT>(req_cap));
             }
+            // D3D12's limit for shader-visible CBV/SRV/UAV heaps; asking for more only makes the runtime fail.
+            hw_max = (std::min)(hw_max, 1000000u);
         } else if (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
             hw_max = 2048u; // Reserviere Slots 2040..2047 fuer Inline-S#-StaticSampler-Presets
         }
@@ -14384,6 +14444,13 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
                       static_cast<unsigned long>(hr));
         XSX_LOG_ERROR("d3d12_xs.dll", msg);
         return hr;
+    }
+    if (is_shader_vis_samp && raw_num > used_num) {
+        xsx::GlobalTelemetry().sampler_heap_clamps.fetch_add(1u, std::memory_order_relaxed);
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "CreateDescriptorHeap clamped a shader-visible sampler heap: %u -> %u descriptors (placed=%p)",
+                      raw_num, used_num, reinterpret_cast<void*>(placed_ptr));
+        XSX_LOG_WARN("d3d12_xs.dll", msg);
     }
     if (is_shader_vis_samp && used_num >= 2048u) {
         const SIZE_T sbase = nat->GetCPUDescriptorHandleForHeapStart().ptr;
@@ -16339,36 +16406,18 @@ HRESULT WINAPI DevX_CreateSamplerX(XboxDevice* d, const D3D12_SAMPLER_DESC* desc
     return S_OK;
 }
 
-HRESULT WINAPI DevX_CreateCommandListX(XboxDevice* d, const D3D12XBOX_COMMAND_LIST_DESC* desc,
-                                       void* /*reserved*/, UINT /*flags*/, REFIID riid, void** ppv) {
-    if (!d || !desc || !ppv) return E_INVALIDARG;
-    *ppv = nullptr;
+// Slot 73 (+0x248) CreateCommandListX(pDesc, pCommandAllocator, pInitialState, riid, ppCommandList).
+// Like CreateCommandList, the list starts open on the title's allocator with the optional initial
+// pipeline. The allocator is required; the kickoff and chaining flags have no desktop counterpart.
+HRESULT WINAPI DevX_CreateCommandListX(XboxDevice* d, const D3D12XBOX_COMMAND_LIST_DESC* desc, ID3D12CommandAllocator* alloc,
+                                       void* init_pso, REFIID riid, void** ppv) {
+    if (ppv) *ppv = nullptr;
+    if (!d || !desc || !alloc || !ppv) return E_INVALIDARG;
     const D3D12_COMMAND_LIST_TYPE tp = (desc->type <= 3u)
                                            ? static_cast<D3D12_COMMAND_LIST_TYPE>(desc->type)
                                            : D3D12_COMMAND_LIST_TYPE_DIRECT;
-    ID3D12Device4* dev4 = nullptr;
-    if (SUCCEEDED(d->native->QueryInterface(__uuidof(ID3D12Device4), reinterpret_cast<void**>(&dev4))) && dev4) {
-        ID3D12GraphicsCommandList* nat = nullptr;
-        const HRESULT hr = dev4->CreateCommandList1(0, tp, D3D12_COMMAND_LIST_FLAG_NONE,
-                                                    __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&nat));
-        dev4->Release();
-        if (FAILED(hr) || !nat) return hr;
-        {
-            wchar_t clname[32]{};
-            swprintf_s(clname, L"GameCLX_T%u", static_cast<unsigned>(tp));
-            nat->SetName(clname);
-        }
-        auto* xcl = new XboxCommandList();
-        XboxDevice::AddRef(d);
-        xcl->owner = d;
-        xcl->native = nat;
-        xcl->is_open = false; // CreateCommandList1 startet geschlossen -> Close() bleibt idempotent!
-        xcl->has_valid_recording = false;
-        const HRESULT qhr = XboxCommandList::Qi(xcl, riid, ppv);
-        XboxCommandList::Release(xcl);
-        return qhr;
-    }
-    return E_NOINTERFACE;
+    // A single adapter accepts node masks 0 and 1.
+    return Dev_CreateCommandList(d, desc->node_mask <= 1u ? desc->node_mask : 0u, tp, alloc, init_pso, riid, ppv);
 }
 
 HRESULT WINAPI DevX_RegisterPagePoolX(XboxDevice* d, std::uintptr_t base, UINT count, HANDLE* handle) {
@@ -18493,7 +18542,7 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
             has_pfn_run = true;
             pfn_section = run.section;
             pfn_offset = run.section_offset + (gpu_va - run.linear_begin);
-            std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+            AutoVaLock lock(d->auto_va_mutex);
             XboxDevice::SharedPfnBuffer pfn_hit{};
             if (FindSharedPfnBufferLocked(d, pfn_section, pfn_offset, clean.Width, true, &pfn_hit, nullptr) &&
                 pfn_hit.resource) {
@@ -18514,6 +18563,7 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
     if (!nat && minimum && clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && clean.Width >= minimum &&
         clean.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS && init_st == D3D12_RESOURCE_STATE_COMMON &&
         gpu_va && !(gpu_va % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)) {
+        RequireAutoVaUnlocked("CreateGpuBackingBuffer");
         hr = CreateGpuBackingBuffer(d->native, gpu_va, clean, &nat);
         imported = hr == S_OK && nat;
         char message[160]{};
@@ -18523,10 +18573,11 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
         XSX_LOG_INFO("D3D12", message);
     }
     if (!nat) {
+        RequireAutoVaUnlocked("CreateCommittedResource");
         hr = d->native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &clean, init_st, use_cv,
                                                 IID_PPV_ARGS(&nat));
         if (SUCCEEDED(hr) && nat && has_pfn_run && (clean.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
-            std::lock_guard<std::mutex> lock(d->auto_va_mutex);
+            AutoVaLock lock(d->auto_va_mutex);
             const XboxDevice::AutoVaRunKey key{pfn_section, pfn_offset, clean.Width};
             auto [it, inserted] = d->auto_va_by_pfn.try_emplace(
                 key, XboxDevice::SharedPfnBuffer{nat, imported, false});
@@ -19462,19 +19513,12 @@ HRESULT CreateXboxDeviceObject(void* adapter,
             const bool is_emulator_test_bin =
                 (host_stem.rfind(L"xsx_", 0u) == 0u) || (host_stem.find(L"test") != std::wstring::npos);
             if (!is_emulator_test_bin) {
-                wchar_t sb_env[MAX_PATH]{};
-                const DWORD sblen = GetEnvironmentVariableW(L"XSX_VFS_SANDBOX_DIR", sb_env, MAX_PATH);
-                if (sblen > 0u && sblen < MAX_PATH) {
-                    corpus_dir = std::filesystem::path(std::wstring(sb_env, sblen)) / L"shader_corpus";
-                } else {
-                    std::error_code ec;
-                    const auto repo_cand = bin_dir.parent_path().parent_path();
-                    if (std::filesystem::exists(repo_cand / L"CMakeLists.txt", ec)) {
-                        corpus_dir = repo_cand / L"sandbox" / L"shader_corpus";
-                    } else {
-                        corpus_dir = bin_dir / L"shader_corpus";
-                    }
-                }
+                // Without XSX_SHADER_CORPUS_DIR: the repository's sandbox, or next to the binaries.
+                std::error_code ec;
+                const auto repo_cand = bin_dir.parent_path().parent_path();
+                corpus_dir = std::filesystem::exists(repo_cand / L"CMakeLists.txt", ec)
+                    ? repo_cand / L"sandbox" / L"shader_corpus"
+                    : bin_dir / L"shader_corpus";
             }
         }
         if (!corpus_dir.empty()) {

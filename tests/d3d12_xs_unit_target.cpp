@@ -3,6 +3,7 @@
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 #include "shims/d3d12_xs/d3d12_abi_slots.h"
 #include "shims/d3d12_xs/d3d12_page_pool.h"
+#include "shims/d3d12_xs/d3d12_placed_heap_watch.h"
 #include "shims/d3d12_xs/d3d12_gpu_va_index.h"
 #include "shims/d3d12_xs/d3d12_indirect_layout.h"
 #include "shims/d3d12_xs/d3d12_readable_region.h"
@@ -14,6 +15,7 @@
 #include "quad_mask_test_support.h"
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
 
+#include <array>
 #include <atomic>
 #include <thread>
 #include <bit>
@@ -21,6 +23,7 @@
 #include <wrl/client.h>
 #include <d3d12sdklayers.h>
 #include <windows.h>
+#include <dbghelp.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -300,6 +303,9 @@ void BeginQuadMaskPass(void* cl, void* rs, void* pso, const QuadMaskTarget& targ
         Slot<void(WINAPI*)(void*, std::uint64_t, const FLOAT*, UINT, const D3D12_RECT*)>(cl, 0x1A0)(cl, target.handle, blue, 0u, nullptr);
     }
 }
+// Device slot 73 CreateCommandListX(pDesc, pCommandAllocator, pInitialState, riid, ppCommandList).
+using CreateCommandListXFn = HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, void*, REFIID, void**);
+
 void SetQuadMask(void* cl, UINT64 mask) { Slot<void(WINAPI*)(void*, UINT64)>(cl, 0x470)(cl, mask); }
 void DrawFullScreen(void* cl) { Slot<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(cl, 0x60)(cl, 3u, 1u, 0u, 0u); }
 
@@ -2236,6 +2242,167 @@ bool TestGuestBackingConcurrency(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag
     return ok;
 }
 
+// AUD-001 (DEC-197): every one of the 150 Scarlett command list slots, checked against the function
+// the guest vtable really holds (resolved through d3d12_xs.pdb). A trap slot holds TrapSlot<0, slot>,
+// a hint slot HintSlot<0, slot>, and an implemented slot the method of kCommandListMethods; the few
+// implementations named differently are listed explicitly. The linker folds identical functions, so a
+// slot may also show the name of its folded twin.
+bool TestCommandListVtableContract(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using xsx::d3d::abi::SlotKind;
+    struct Alias { UINT slot; const char* function; const char* folded_twin; };
+    static const Alias kAliases[] = {
+        {0u, "Qi", nullptr},
+        {41u, "SetComputeRootCBV", nullptr},
+        {42u, "SetGraphicsRootCBV", nullptr},
+        {43u, "SetComputeRootSRV", nullptr},
+        {44u, "SetGraphicsRootSRV", nullptr},
+        {45u, "SetComputeRootUAV", nullptr},
+        {46u, "SetGraphicsRootUAV", nullptr},
+        {53u, "ClearUavUint", nullptr},
+        {54u, "ClearUavFloat", nullptr},
+        {70u, "OMSetDepthBounds", nullptr},
+        {84u, "NopX", "KickoffX"},                          // empty, like XboxCommandQueue::KickoffX
+        {120u, "EmitRaytracingPostbuildInfo", nullptr},
+        {131u, "SyncTopOfPipeX", "SyncBottomOfPipeX"},     // both a full pipeline sync
+        {132u, "SyncBottomOfPipeX", "SyncTopOfPipeX"},
+        {148u, "CmdList_AllocateCommandMemory", nullptr},
+    };
+    bool ok = true;
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+    if (alloc)
+        Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    HMODULE shim = GetModuleHandleW(L"d3d12_xs.dll");
+    wchar_t shim_path[MAX_PATH]{};
+    if (!Check(cl && shim && GetModuleFileNameW(shim, shim_path, MAX_PATH), "Create a command list for the vtable contract"))
+        return false;
+    const HANDLE process = GetCurrentProcess();
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAIL_CRITICAL_ERRORS);
+    const bool symbols = SymInitializeW(process, nullptr, FALSE) &&
+        SymLoadModuleExW(process, nullptr, shim_path, nullptr, reinterpret_cast<DWORD64>(shim), 0, nullptr, 0) != 0;
+    ok &= Check(symbols, "d3d12_xs.pdb could not be loaded for the vtable contract");
+    const auto* vtable = *static_cast<const void* const* const*>(cl);
+    UINT mismatches = 0;
+    for (UINT slot = 0; symbols && slot < xsx::d3d::abi::kCommandListMethods.size(); ++slot) {
+        const char* described = nullptr;
+        UINT kind = 0;
+        const bool known = SUCCEEDED(diag->DescribeAbiSlot(0u, slot, &described, &kind));
+        alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 1024]{};
+        auto* symbol = reinterpret_cast<SYMBOL_INFO*>(buffer);
+        symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+        symbol->MaxNameLen = 1024;
+        DWORD64 displacement = 0;
+        const bool resolved = SymFromAddr(process, reinterpret_cast<DWORD64>(vtable[slot]), &displacement, symbol) && displacement == 0;
+        const std::string full = resolved ? std::string(symbol->Name) : std::string("<unresolved>");
+        const auto last = full.rfind("::");
+        const std::string function = last == std::string::npos ? full : full.substr(last + 2);
+        std::string expected(xsx::d3d::abi::kCommandListMethods[slot]), twin;
+        if (kind == static_cast<UINT>(SlotKind::trap)) expected = "TrapSlot<0," + std::to_string(slot) + ">";
+        else if (kind == static_cast<UINT>(SlotKind::hint)) expected = "HintSlot<0," + std::to_string(slot) + ">";
+        else
+            for (const auto& alias : kAliases)
+                if (alias.slot == slot) {
+                    expected = alias.function;
+                    twin = alias.folded_twin ? alias.folded_twin : "";
+                }
+        const bool match = known && described && (expected == function || (!twin.empty() && twin == function)) &&
+                           std::string_view(described) == xsx::d3d::abi::kCommandListMethods[slot];
+        if (!match && mismatches++ < 40)
+            std::fprintf(stderr, "  slot %u %s (kind %u): vtable holds %s\n", slot,
+                         std::string(xsx::d3d::abi::kCommandListMethods[slot]).c_str(), kind, full.c_str());
+    }
+    ok &= Check(symbols && mismatches == 0, "A command list vtable slot does not hold the function of its Scarlett method");
+    if (symbols) SymCleanup(process);
+    reinterpret_cast<IUnknown*>(cl)->Release();
+    reinterpret_cast<IUnknown*>(alloc)->Release();
+    return ok;
+}
+
+// AUD-004 (DEC-197): within one submission, two written descriptors whose logical slots fold onto the
+// same native slot of a 1,000,000-descriptor heap collide. Slots below 393,216 map 1:1, slots from
+// 960,000 on fold into [393216, 960000).
+bool TestFoldedSlotCollisions() {
+    struct Range { std::uint64_t begin, end; };
+    constexpr std::uint64_t kNative = 1000000, kWindow = 960000 - 393216;
+    std::vector<std::array<std::uint64_t, 3>> reports;
+    const auto run = [&](std::vector<Range> ranges, auto occupied) {
+        reports.clear();
+        return xsx::d3d::ForEachFoldedSlotCollision(ranges, kNative, occupied, [&](std::uint64_t a, std::uint64_t b, std::uint64_t n) {
+            reports.push_back({(std::min)(a, b), (std::max)(a, b), n});
+        });
+    };
+    const auto written = [](std::uint64_t) { return true; };
+    bool ok = true;
+    ok &= Check(run({{400000, 400001}, {400000 + kWindow, 400001 + kWindow}}, written) == 1 && reports.size() == 1 &&
+                    reports[0] == std::array<std::uint64_t, 3>{400000, 400000 + kWindow, 400000},
+                "A folded slot sharing its native slot with a direct slot was not reported");
+    ok &= Check(run({{100, 200}, {970000, 970010}}, written) == 0, "Slots without a shared native slot were reported");
+    ok &= Check(run({{400000, 400001}, {400000 + kWindow, 400001 + kWindow}},
+                    [](std::uint64_t slot) { return slot != 400000 + kWindow; }) == 0,
+                "An empty descriptor was reported as a collision");
+    ok &= Check(run({{960000, 960000 + kWindow + 2}}, written) == 2 && reports.size() == 2 &&
+                    reports[0] == std::array<std::uint64_t, 3>{960000, 960000 + kWindow, 393216},
+                "A folded range longer than the window did not collide with itself");
+    ok &= Check(run({{393216, 960000}, {960000, 960000 + kWindow}}, written) == 4096,
+                "A large overlap was not limited to 4096 inspected slots");
+    return ok;
+}
+
+// AUD-007 (DEC-197): CreateCommandListX reads {type, flags, node_mask, batch size}, takes the title's
+// allocator and an optional initial pipeline, and returns an open list like CreateCommandList. Writing a
+// closed list still reopens it, and that is counted.
+bool TestCreateCommandListX(void* dev) {
+    bool ok = true;
+    using xsx::shader::ShaderStage;
+    const auto make_alloc = [dev] {
+        void* alloc = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+        return alloc;
+    };
+    void* alloc = make_alloc();
+    void* alloc2 = make_alloc();
+    void* rs = MakeTitleRootSignature(dev);
+    const auto vs = CompileTestShader(kFullScreenVs, ShaderStage::Vertex);
+    const auto red = CompileTestShader(kRedPs, ShaderStage::Pixel);
+    void* pso = rs ? MakeQuadMaskPso(dev, rs, vs, &red, 1u, 0xFFFFFFFFu, false) : nullptr;
+    if (!Check(alloc && alloc2 && pso, "Create CreateCommandListX fixtures")) return false;
+    auto& reopens = xsx::GlobalTelemetry().ensure_open_reopens;
+    const auto topology = [](void* cl) {
+        Slot<void(WINAPI*)(void*, D3D12_PRIMITIVE_TOPOLOGY)>(cl, 0xA0)(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    };
+    const auto close = [](void* cl) { return Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl); };
+    // The title's descriptor: a direct list, flags 0x2 (no automatic kickoffs), node mask 1.
+    const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC desc{0u, 0x2u, 1u, 0u};
+    void* cl = nullptr;
+    const auto before = reopens.load();
+    const HRESULT created = Slot<CreateCommandListXFn>(dev, 0x248)(dev, &desc, alloc, pso, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    ok &= Check(SUCCEEDED(created) && cl != nullptr, "CreateCommandListX with an allocator and an initial pipeline failed");
+    if (cl) {
+        topology(cl);
+        ok &= Check(SUCCEEDED(close(cl)) && reopens.load() == before, "CreateCommandListX did not return an open list");
+        // Recording into the closed list reopens it, and the reopen is counted.
+        topology(cl);
+        ok &= Check(reopens.load() == before + 1 && SUCCEEDED(close(cl)), "A reopened command list was not counted");
+        reinterpret_cast<IUnknown*>(cl)->Release();
+    }
+    void* plain = nullptr;
+    ok &= Check(SUCCEEDED(Slot<CreateCommandListXFn>(dev, 0x248)(dev, &desc, alloc2, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &plain)) &&
+                    plain && SUCCEEDED(close(plain)),
+                "CreateCommandListX without an initial pipeline failed");
+    if (plain) reinterpret_cast<IUnknown*>(plain)->Release();
+    void* missing = reinterpret_cast<void*>(1);
+    ok &= Check(Slot<CreateCommandListXFn>(dev, 0x248)(dev, &desc, nullptr, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &missing) ==
+                        E_INVALIDARG && missing == nullptr,
+                "CreateCommandListX without an allocator did not fail with E_INVALIDARG");
+    for (void* obj : {pso, rs, alloc, alloc2})
+        if (obj) Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj);
+    return ok;
+}
+
 // Starts this test executable with an abort scenario and returns its exit code and stderr.
 DWORD RunAbortChild(const char* scenario, std::string* report, const char* env_name, const char* env_value) {
     wchar_t self[MAX_PATH]{};
@@ -2309,6 +2476,9 @@ int main(int argc, char** argv) {
     }
     if (!TestCommandListAbi(dev, diag)) return 1;
     if (!TestQuadSampleMask(dev, diag)) return 1;
+    if (!TestCreateCommandListX(dev)) return 1;
+    if (!TestFoldedSlotCollisions()) return 1;
+    if (!TestCommandListVtableContract(dev, diag)) return 1;
     SampleMaskProbe probe;
     if (!TestQuadMaskMemoryWrites(diag, probe)) return 1;
     if (!TestGuestBackingConcurrency(dev, diag)) return 1;
@@ -2403,24 +2573,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC cl_desc{};
-    cl_desc.type = 0; // DIRECT
-    void* cmd_list = nullptr;
-    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
-                   dev, &cl_desc, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &cmd_list)) && cmd_list != nullptr,
-               "CreateCommandListX (+0x248) failed")) {
-        return 1;
-    }
-    // Idempotentes Close() wie in game_scarlett_master.exe @ 0x142478CC2
-    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(cmd_list, 0x48)(cmd_list)),
-               "Initial Close() after CreateCommandListX failed")) {
-        return 1;
-    }
-
     ID3D12CommandAllocator* cmd_alloc = nullptr;
     if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
                    dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&cmd_alloc))) && cmd_alloc != nullptr,
                "CreateCommandAllocator failed")) {
+        return 1;
+    }
+    xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC cl_desc{};
+    cl_desc.type = 0; // DIRECT
+    void* cmd_list = nullptr;
+    if (!Check(SUCCEEDED(Slot<CreateCommandListXFn>(dev, 0x248)(
+                   dev, &cl_desc, cmd_alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cmd_list)) && cmd_list != nullptr,
+               "CreateCommandListX (+0x248) failed")) {
+        return 1;
+    }
+    // The list starts open; the title closes it right away (game_scarlett_master.exe @ 0x142478CC2).
+    if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(cmd_list, 0x48)(cmd_list)),
+               "Initial Close() after CreateCommandListX failed")) {
         return 1;
     }
 
@@ -3054,16 +3223,17 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // CommandListX (+0x248, startet geschlossen) -> Allocator::ResetX (+0x48) + CommandList::ResetX (+0x458) -> SetDescriptorHeaps (+0x100) + Write32BitValueBottomOfPipeX (+0x238)
+        // CommandListX (+0x248, starts open) -> Close -> Allocator::ResetX (+0x48) + CommandList::ResetX (+0x458) -> SetDescriptorHeaps (+0x100) + Write32BitValueBottomOfPipeX (+0x238)
         xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC clx_desc{};
         clx_desc.type = 0u;
         void* cl2 = nullptr;
-        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
-                       dev, &clx_desc, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &cl2)) && cl2 != nullptr,
+        if (!Check(SUCCEEDED(Slot<CreateCommandListXFn>(dev, 0x248)(
+                       dev, &clx_desc, pkt11_alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl2)) && cl2 != nullptr,
                    "PKT-11 CreateCommandListX failed")) {
             DestroyWindow(hwnd);
             return 1;
         }
+        Slot<HRESULT(WINAPI*)(void*)>(cl2, 0x48)(cl2);
         Slot<HRESULT(WINAPI*)(void*)>(pkt11_alloc, 0x48)(pkt11_alloc);
         if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl2, 0x458)(cl2, pkt11_alloc, nullptr, 0u)),
                    "XboxCommandList::ResetX (+0x458) failed")) {
@@ -3243,8 +3413,8 @@ int main(int argc, char** argv) {
         Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
             dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &p12_alloc);
         xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC cld12{0u, 0u};
-        Slot<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
-            dev, &cld12, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &p12_cl);
+        Slot<CreateCommandListXFn>(dev, 0x248)(
+            dev, &cld12, p12_alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &p12_cl);
 
         D3D12_DESCRIPTOR_HEAP_DESC rhd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
         D3D12_DESCRIPTOR_HEAP_DESC dhd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
@@ -3512,8 +3682,8 @@ int main(int argc, char** argv) {
         Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
             dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &p14_alloc);
         xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC cld14{0u, 0u};
-        Slot<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
-            dev, &cld14, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &p14_cl);
+        Slot<CreateCommandListXFn>(dev, 0x248)(
+            dev, &cld14, p14_alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &p14_cl);
         Slot<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(p14_cl, 0x458)(p14_cl, p14_alloc, nullptr, 0u);
 
         void* heaps14[1] = {p14_heap};
@@ -3541,8 +3711,8 @@ int main(int argc, char** argv) {
         Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
             dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &p15_alloc);
         xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC cld15{0u, 0u};
-        Slot<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
-            dev, &cld15, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &p15_cl);
+        Slot<CreateCommandListXFn>(dev, 0x248)(
+            dev, &cld15, p15_alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &p15_cl);
         Slot<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(p15_cl, 0x458)(p15_cl, p15_alloc, nullptr, 0u);
         // Topologie 0x11 (RECTLIST -> exakter gs_6_6-Pfad, topo_approx bleibt 0) + unbekannte Xbox-Topologie 0x13 -> zaehlt topo_approx & draws_skipped
         const std::uint64_t topo_before_rect = xsx::GlobalTelemetry().workaround_topology_approx.load();

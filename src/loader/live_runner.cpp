@@ -1,6 +1,7 @@
 #include "loader/live_runner.h"
 #include "common/capture_checkpoint.h"
 #include "common/api_abort.h"
+#include "common/build_info.h"
 #include "common/logger.h"
 #include "common/sse4a.h"
 #include "common/telemetry.h"
@@ -10,12 +11,16 @@
 #include <tlhelp32.h>
 #include <winver.h>
 
+#include "xsx_build_info.h"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <cwchar>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -367,6 +372,68 @@ std::string DescribePathFromHandle(HANDLE hfile) {
     WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(n), utf8.data(), bytes, nullptr, nullptr);
     return utf8;
 }
+
+std::string Utf8(const wchar_t* text) {
+    if (!text) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) return {};
+    std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8.data(), bytes, nullptr, nullptr);
+    return utf8;
+}
+
+// PE header fields that identify a module image in a process (AUD-009).
+struct ImageIdentity {
+    DWORD time_date_stamp = 0;
+    DWORD size_of_image = 0;
+    bool valid = false;
+};
+ImageIdentity ReadImageIdentity(HANDLE proc, std::uintptr_t base) noexcept {
+    ImageIdentity id;
+    IMAGE_DOS_HEADER dos{};
+    SIZE_T got = 0;
+    if (!base || !ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base), &dos, sizeof(dos), &got) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE)
+        return id;
+    IMAGE_NT_HEADERS64 nt{};
+    if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(base + dos.e_lfanew), &nt, sizeof(nt), &got) ||
+        nt.Signature != IMAGE_NT_SIGNATURE)
+        return id;
+    id.time_date_stamp = nt.FileHeader.TimeDateStamp;
+    id.size_of_image = nt.OptionalHeader.SizeOfImage;
+    id.valid = true;
+    return id;
+}
+void LogImageIdentity(const char* role, const std::string& path, const ImageIdentity& id) {
+    char fields[80]{};
+    if (id.valid) {
+        std::snprintf(fields, sizeof(fields), " (TimeDateStamp=0x%08lX SizeOfImage=0x%lX)",
+                      static_cast<unsigned long>(id.time_date_stamp), static_cast<unsigned long>(id.size_of_image));
+    } else {
+        std::snprintf(fields, sizeof(fields), " (PE header unreadable)");
+    }
+    XSX_LOG_INFO("LIVE", std::string(role) + ": " + path + fields);
+}
+
+// The emulator's own shims; each must come from the launcher's directory (AUD-012). Lower case.
+bool IsEmulatorShim(const std::string& name) {
+    return name == "xsx_core.dll" || name == "xmem.dll" || name == "d3d12_xs.dll" || name == "xcrdapi.dll" ||
+           name == "xgameruntime.dll" || name == "xg_xs.dll" || (name.rfind("xsx_", 0) == 0 && name.ends_with(".dll"));
+}
+// Modules whose binaries identify a run (AUD-009): the shims and the D3D12 runtime core.
+bool IsIdentityModule(const std::string& name) { return IsEmulatorShim(name) || name == "d3d12core.dll"; }
+
+// AUD-005: title assertions (int 3) skipped at reviewed addresses only. RAGE asserts at
+// game_scarlett_master.exe+0x247AF2D when the emulated allocation info misses its backbuffer budget
+// (audit-paket-25); the title continues with the next instruction.
+struct SoftAssertSite {
+    const char* module; // lower case
+    std::uintptr_t rva;
+};
+constexpr SoftAssertSite kSoftAssertSites[] = {{"game_scarlett_master.exe", 0x247AF2Du}};
+
+// Exit code when an emulator shim was loaded from outside the launcher's directory.
+constexpr int kShimOutsideBinExit = 3;
 
 std::size_t ReadRemoteImageSize(HANDLE proc, std::uintptr_t base) noexcept {
     if (!base) return 0u;
@@ -765,6 +832,27 @@ int RunControlled(const std::filesystem::path& exe_path,
     if (prefer_desktop) si.lpAttributeList = runtime.list;
     PROCESS_INFORMATION pi{};
 
+    // AUD-009: the build, command line, timeout and XSX_* settings of this run.
+    {
+        wchar_t self_path[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+        XSX_LOG_INFO("LIVE", std::string("Launcher build ") + XSX_BUILD_COMMIT + (XSX_BUILD_DIRTY ? "-dirty" : "") +
+                                 ", xsx_core.dll build " + xsx::BuildIdentity());
+        LogImageIdentity("Launcher", Utf8(self_path),
+                         ReadImageIdentity(GetCurrentProcess(), reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr))));
+        HMODULE core = nullptr;
+        wchar_t core_path[MAX_PATH]{};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&xsx::BuildIdentity), &core) &&
+            GetModuleFileNameW(core, core_path, MAX_PATH))
+            LogImageIdentity("Launcher module", Utf8(core_path),
+                             ReadImageIdentity(GetCurrentProcess(), reinterpret_cast<std::uintptr_t>(core)));
+        XSX_LOG_INFO("LIVE", "Command line: " + Utf8(GetCommandLineW()));
+        XSX_LOG_INFO("LIVE", "timeout_ms=" + std::to_string(timeout_ms));
+        for (const wchar_t* entry = env_block.data(); entry && *entry; entry += std::wcslen(entry) + 1) {
+            if (_wcsnicmp(entry, L"XSX_", 4) == 0) XSX_LOG_INFO("LIVE", "Child environment " + Utf8(entry));
+        }
+    }
     XSX_LOG_INFO("LIVE", "Launching controlled process: " + exe_path.string());
     const BOOL created = CreateProcessW(
         app_path.c_str(),
@@ -798,12 +886,12 @@ int RunControlled(const std::filesystem::path& exe_path,
     bool timed_out = false;
     int exit_code = 1;
     std::vector<LoadedModuleInfo> mods;
-    constexpr std::size_t kMaxSoftAssertSkips = 4096u;
     std::size_t soft_assert_skips = 0u;
     std::unordered_map<std::uintptr_t, std::uint32_t> soft_assert_hits;
     int av_stack_scans = 0;
     std::uint64_t clzero_passes = 0u;
     std::uint64_t fc_cpp_exceptions = 0u;
+    std::uint64_t cpp_exception_total = 0u; // every first-chance C++ exception (AUD-009)
     WatchObjConfig watch_cfg = ParseWatchObjEnv();
     std::vector<DWORD> live_tids{pi.dwThreadId};
     bool saw_removing_device = false;
@@ -857,6 +945,7 @@ int RunControlled(const std::filesystem::path& exe_path,
         DWORD cont_status = DBG_CONTINUE;
         switch (ev.dwDebugEventCode) {
             case CREATE_PROCESS_DEBUG_EVENT: {
+                const std::string main_path = DescribePathFromHandle(ev.u.CreateProcessInfo.hFile);
                 if (ev.u.CreateProcessInfo.hFile) {
                     CloseHandle(ev.u.CreateProcessInfo.hFile);
                 }
@@ -864,6 +953,7 @@ int RunControlled(const std::filesystem::path& exe_path,
                 mods.push_back(LoadedModuleInfo{
                     base, ReadRemoteImageSize(pi.hProcess, base), exe_path.filename().string()});
                 XSX_LOG_INFO("LIVE", "Child process created (" + exe_path.filename().string() + ")");
+                LogImageIdentity("Main module", main_path, ReadImageIdentity(pi.hProcess, base));
                 break;
             }
 
@@ -888,13 +978,30 @@ int RunControlled(const std::filesystem::path& exe_path,
 
             case LOAD_DLL_DEBUG_EVENT: {
                 const std::string dll_path = DescribePathFromHandle(ev.u.LoadDll.hFile);
+                // AUD-012: an emulator shim must come from the launcher's directory.
+                const std::string short_name = std::filesystem::path(dll_path).filename().string();
+                const std::string lower_name = ToLowerAscii(short_name);
+                bool shim_outside_bin = false;
+                if (ev.u.LoadDll.hFile && IsEmulatorShim(lower_name)) {
+                    wchar_t wide_path[MAX_PATH * 2]{};
+                    const DWORD n = GetFinalPathNameByHandleW(ev.u.LoadDll.hFile, wide_path, static_cast<DWORD>(std::size(wide_path)),
+                                                              FILE_NAME_NORMALIZED);
+                    std::error_code dir_ec;
+                    shim_outside_bin = n == 0 || n >= std::size(wide_path) ||
+                        !std::filesystem::equivalent(std::filesystem::path(wide_path).parent_path(), bin_dir, dir_ec);
+                }
                 if (ev.u.LoadDll.hFile) {
                     CloseHandle(ev.u.LoadDll.hFile);
                 }
                 const auto base = reinterpret_cast<std::uintptr_t>(ev.u.LoadDll.lpBaseOfDll);
-                const std::string short_name = std::filesystem::path(dll_path).filename().string();
                 mods.push_back(LoadedModuleInfo{base, ReadRemoteImageSize(pi.hProcess, base), short_name});
                 XSX_LOG_INFO("LIVE", "Loaded DLL: " + dll_path);
+                if (IsIdentityModule(lower_name)) LogImageIdentity("Module", dll_path, ReadImageIdentity(pi.hProcess, base));
+                if (shim_outside_bin) {
+                    XSX_LOG_ERROR("LIVE", "Emulator shim " + short_name + " was loaded from " + dll_path + " instead of " +
+                                              bin_dir.string() + "; stopping the title");
+                    TerminateProcess(pi.hProcess, static_cast<UINT>(kShimOutsideBinExit));
+                }
                 break;
             }
 
@@ -1092,84 +1199,61 @@ int RunControlled(const std::filesystem::path& exe_path,
 
                 const auto addr = reinterpret_cast<std::uintptr_t>(ex.ExceptionRecord.ExceptionAddress);
 
-                // RAGE-Soft-Asserts & Clang-Tail-Traps: einzelnes int 3 (0xCC) im Spielmodul, dem kein
-                // weiteres 0xCC folgt (kein Padding), wird geloggt und uebersprungen (DEC-035).
-                // Folgt unmittelbar ein rueckwaertiger unbedingter Sprung (0xE9 rel32 < 0) eines kalten
-                // Clang-__builtin_trap()-Blocks, wird stattdessen der Funktionsepilog angesteuert.
-                if (code == EXCEPTION_BREAKPOINT && ex.dwFirstChance != 0 && !mods.empty() &&
-                    addr >= mods.front().base && addr < mods.front().base + mods.front().size &&
-                    soft_assert_skips < kMaxSoftAssertSkips) {
-                    unsigned char op[6]{};
-                    SIZE_T got = 0;
-                    if (ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, op, sizeof(op), &got) &&
-                        got >= 2 && op[0] == 0xCC && op[1] != 0xCC) {
-                        std::uintptr_t resume_rip = addr + 1u;
-                        bool zero_rax = false;
-                        if (got >= 6 && op[1] == 0xE9) {
-                            std::int32_t rel = 0;
-                            std::memcpy(&rel, &op[2], sizeof(rel));
-                            if (rel < 0 && addr >= mods.front().base + 256u) {
-                                unsigned char back[256]{};
-                                SIZE_T bgot = 0;
-                                const std::uintptr_t scan_base = addr - sizeof(back);
-                                if (ReadProcessMemory(pi.hProcess, reinterpret_cast<LPCVOID>(scan_base),
-                                                      back, sizeof(back), &bgot) && bgot == sizeof(back)) {
-                                    for (std::size_t i = sizeof(back) - 5u; i > 0u; --i) {
-                                        std::size_t k = 0u;
-                                        if (back[i] == 0x48u && back[i + 1u] == 0x83u && back[i + 2u] == 0xC4u) {
-                                            k = i + 4u;
-                                        } else if (i + 7u < sizeof(back) && back[i] == 0x48u &&
-                                                   back[i + 1u] == 0x81u && back[i + 2u] == 0xC4u) {
-                                            k = i + 7u;
-                                        }
-                                        if (k == 0u) continue;
-                                        for (int pops = 0; pops < 10 && k < sizeof(back); ++pops) {
-                                            if (back[k] >= 0x58u && back[k] <= 0x5Fu) {
-                                                ++k;
-                                            } else if (k + 1u < sizeof(back) && back[k] == 0x41u &&
-                                                       back[k + 1u] >= 0x58u && back[k + 1u] <= 0x5Fu) {
-                                                k += 2u;
-                                            } else {
-                                                break;
-                                            }
-                                        }
-                                        if (k < sizeof(back) && back[k] == 0xC3u) {
-                                            resume_rip = scan_base + i;
-                                            zero_rax = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, ev.dwThreadId);
-                        if (th) {
-                            CONTEXT ctx{};
-                            ctx.ContextFlags = zero_rax ? (CONTEXT_CONTROL | CONTEXT_INTEGER) : CONTEXT_CONTROL;
-                            if (GetThreadContext(th, &ctx)) {
-                                if (zero_rax) {
-                                    ctx.Rax = 0;
-                                }
-                                ctx.Rip = static_cast<DWORD64>(resume_rip);
-                                if (SetThreadContext(th, &ctx)) {
-                                    ++soft_assert_skips;
-                                    if (shm_telemetry) {
-                                        shm_telemetry->workaround_soft_assert_skip.fetch_add(1u, std::memory_order_relaxed);
-                                    }
-                                    if (++soft_assert_hits[addr] == 1u) {
-                                        XSX_LOG_WARN("LIVE", "Skipped RAGE soft assert (int 3) at " +
-                                                                 FormatRemoteAddress(mods, addr));
-                                    }
-                                    cont_status = DBG_CONTINUE;
-                                    CloseHandle(th);
-                                    break;
-                                }
-                            }
-                            CloseHandle(th);
+                // AUD-005: a title assertion (int 3) is skipped only at a reviewed address, by continuing
+                // with the next instruction. RAX and the stack slots [rsp+70h]/[rsp+78h] are logged, so the
+                // state after the skip stays traceable. Any other int 3 goes to the title, with diagnostics.
+                if (code == EXCEPTION_BREAKPOINT && ex.dwFirstChance != 0) {
+                    const LoadedModuleInfo* owner = nullptr;
+                    for (const auto& m : mods) {
+                        if (addr >= m.base && addr < m.base + m.size) {
+                            owner = &m;
+                            break;
                         }
                     }
+                    bool reviewed = false;
+                    for (const auto& site : kSoftAssertSites)
+                        reviewed |= owner && addr - owner->base == site.rva && ToLowerAscii(owner->name) == site.module;
+                    unsigned char op = 0;
+                    SIZE_T got = 0;
+                    if (reviewed && ReadProcessMemory(pi.hProcess, ex.ExceptionRecord.ExceptionAddress, &op, 1, &got) &&
+                        got == 1 && op == 0xCC) {
+                        HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, ev.dwThreadId);
+                        CONTEXT ctx{};
+                        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+                        if (th && GetThreadContext(th, &ctx)) {
+                            std::uint64_t slot70 = 0, slot78 = 0;
+                            (void)ReadProcessMemory(pi.hProcess, reinterpret_cast<LPCVOID>(ctx.Rsp + 0x70u), &slot70, sizeof(slot70), nullptr);
+                            (void)ReadProcessMemory(pi.hProcess, reinterpret_cast<LPCVOID>(ctx.Rsp + 0x78u), &slot78, sizeof(slot78), nullptr);
+                            ctx.Rip = static_cast<DWORD64>(addr + 1u);
+                            if (SetThreadContext(th, &ctx)) {
+                                ++soft_assert_skips;
+                                if (shm_telemetry) {
+                                    shm_telemetry->workaround_soft_assert_skip.fetch_add(1u, std::memory_order_relaxed);
+                                }
+                                if (++soft_assert_hits[addr] <= 8u) {
+                                    char regs[160]{};
+                                    std::snprintf(regs, sizeof(regs),
+                                                  ": RIP = address + 1, RAX=0x%llX [rsp+70h]=0x%llX [rsp+78h]=0x%llX (hit %u)",
+                                                  static_cast<unsigned long long>(ctx.Rax), static_cast<unsigned long long>(slot70),
+                                                  static_cast<unsigned long long>(slot78), soft_assert_hits[addr]);
+                                    XSX_LOG_WARN("LIVE", "Skipped reviewed title assertion (int 3) at " + FormatRemoteAddress(mods, addr) + regs);
+                                }
+                                cont_status = DBG_CONTINUE;
+                                CloseHandle(th);
+                                break;
+                            }
+                        }
+                        if (th) CloseHandle(th);
+                    }
+                    XSX_LOG_ERROR("LIVE", "Unhandled breakpoint (int 3) at " + FormatRemoteAddress(mods, addr) +
+                                              (reviewed ? " could not be skipped" : " is not a reviewed assertion") + "; passed to the title");
+                    DumpSymbolizedStackScan(pi.hProcess, ev.dwThreadId, mods, "breakpoint");
                 }
 
+                if (ex.dwFirstChance != 0 && code == 0xE06D7363u) {
+                    ++cpp_exception_total;
+                    if (shm_telemetry) shm_telemetry->cpp_exceptions.fetch_add(1u, std::memory_order_relaxed);
+                }
                 if (ex.dwFirstChance != 0 && (code == 0x406D1388u || code == 0xE06D7363u)) {
                     if (code == 0xE06D7363u && ex.ExceptionRecord.NumberParameters >= 4u) {
                         const auto throw_base = static_cast<std::uintptr_t>(ex.ExceptionRecord.ExceptionInformation[3]);
@@ -1260,9 +1344,14 @@ int RunControlled(const std::filesystem::path& exe_path,
     }
     xsx::CloseTelemetrySharedMemory(shm_handle, shm_telemetry);
 
-    char msg[96]{};
+    char msg[160]{};
+    std::snprintf(msg, sizeof(msg), "First-chance C++ exceptions: %llu (stack scans for the first 16)",
+                  static_cast<unsigned long long>(cpp_exception_total));
+    XSX_LOG_INFO("LIVE", msg);
     std::snprintf(msg, sizeof(msg), "Controlled process finished with exit_code=%d", exit_code);
     XSX_LOG_INFO("LIVE", msg);
+    if (exit_code == kShimOutsideBinExit)
+        XSX_LOG_ERROR("LIVE", "The title was stopped because an emulator shim came from outside the launcher's directory");
     if (!timed_out && exit_code == static_cast<int>(xsx::kUnimplementedApiExit))
         XSX_LOG_ERROR("LIVE", "The title reached an unimplemented guest API slot; the ABI line above names it");
     return exit_code;

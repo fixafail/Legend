@@ -19,6 +19,7 @@ if(MSVC)
 endif()
 
 add_library(xsx_core SHARED
+    src/common/build_info.cpp
     src/common/logger.cpp
     src/common/api_abort.cpp
     src/common/telemetry.cpp
@@ -72,6 +73,19 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(xsx_compiler_fingerprint_gen DEPENDS "${XSX_COMPILER_FINGERPRINT_HDR}")
+
+# Build identity for the launcher and xsx_core (AUD-009): the commit and whether tracked files differ.
+# Separate from the compiler fingerprint; the header changes only with that information.
+set(XSX_BUILD_INFO_HDR "${XSX_GENERATED_DIR}/xsx_build_info.h")
+add_custom_target(xsx_build_info
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUT=${XSX_BUILD_INFO_HDR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/gen_build_info.cmake"
+    BYPRODUCTS "${XSX_BUILD_INFO_HDR}"
+    COMMENT "Updating xsx_build_info.h"
+    VERBATIM
+)
+target_include_directories(xsx_core PRIVATE "${XSX_GENERATED_DIR}")
+add_dependencies(xsx_core xsx_build_info)
 
 include(FetchContent)
 set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "Use the static decoder" FORCE)
@@ -143,6 +157,8 @@ add_executable(xsx_launcher
     src/loader/veh_handler.cpp
 )
 target_link_libraries(xsx_launcher PRIVATE xsx_core dbghelp version)
+target_include_directories(xsx_launcher PRIVATE "${XSX_GENERATED_DIR}")
+add_dependencies(xsx_launcher xsx_build_info)
 
 function(add_xsx_shim target_name output_name def_file)
     add_library(${target_name} SHARED ${ARGN} "${def_file}")
@@ -294,7 +310,7 @@ add_executable(xsx_d3d12_xs_test_target
     src/shims/d3d12_xs/d3d12_pso_library.cpp
     src/shims/d3d12_xs/d3d12_quad_sample_mask.cpp
 )
-target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs shim_xg_xs)
+target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs shim_xg_xs dbghelp)
 add_test(NAME xsx_d3d12_xs_unit_test COMMAND xsx_d3d12_xs_test_target)
 
 add_executable(xsx_shader_test_target

@@ -117,20 +117,43 @@ void D3D12PsoLibrary::LoadSegmentLocked(const std::filesystem::path& path, bool 
         segment->backing.reset(MapPipelineFile(file, false, 0));
     CloseHandle(file);
     if (!sized) return;
-    bool invalid = size.QuadPart <= static_cast<LONGLONG>(sizeof(PlibDiskHeader));
+    // Why the segment is discarded; empty while it is usable.
+    char reason[192]{};
+    std::uint64_t fingerprint = 0;
+    if (size.QuadPart <= static_cast<LONGLONG>(sizeof(PlibDiskHeader)))
+        std::snprintf(reason, sizeof(reason), "size %lld holds no header", static_cast<long long>(size.QuadPart));
     if (segment->backing) {
         const auto* hdr = static_cast<const PlibDiskHeader*>(segment->backing.get());
         const auto bytes = static_cast<SIZE_T>(size.QuadPart) - sizeof(*hdr);
         const auto* data = reinterpret_cast<const BYTE*>(hdr + 1);
-        invalid = std::memcmp(hdr->magic, kPlibMagic, sizeof(kPlibMagic)) != 0 ||
-            hdr->version != (legacy ? 1u : kPlibVersion) || hdr->luid_high != adapter_luid_.HighPart ||
-            hdr->luid_low != adapter_luid_.LowPart || !hdr->payload_size || hdr->payload_size > bytes ||
-            hdr->index_bytes != bytes - hdr->payload_size || (legacy != (hdr->index_bytes == 0));
+        const std::uint32_t version = legacy ? 1u : kPlibVersion;
+        fingerprint = hdr->compiler_fingerprint;
+        if (std::memcmp(hdr->magic, kPlibMagic, sizeof(kPlibMagic)) != 0) {
+            const auto* magic = reinterpret_cast<const unsigned char*>(hdr->magic);
+            std::snprintf(reason, sizeof(reason), "magic %02X %02X %02X %02X %02X %02X %02X %02X", magic[0], magic[1], magic[2],
+                          magic[3], magic[4], magic[5], magic[6], magic[7]);
+        } else if (hdr->version != version) {
+            std::snprintf(reason, sizeof(reason), "version %u, expected %u", static_cast<unsigned>(hdr->version), version);
+        } else if (hdr->luid_high != adapter_luid_.HighPart || hdr->luid_low != adapter_luid_.LowPart) {
+            std::snprintf(reason, sizeof(reason), "adapter LUID %08lX:%08lX, expected %08lX:%08lX",
+                static_cast<unsigned long>(hdr->luid_high), static_cast<unsigned long>(hdr->luid_low),
+                static_cast<unsigned long>(adapter_luid_.HighPart), static_cast<unsigned long>(adapter_luid_.LowPart));
+        } else if (!hdr->payload_size || hdr->payload_size > bytes || hdr->index_bytes != bytes - hdr->payload_size ||
+                   (legacy != (hdr->index_bytes == 0))) {
+            std::snprintf(reason, sizeof(reason), "payload %llu and index %llu bytes in %llu",
+                static_cast<unsigned long long>(hdr->payload_size), static_cast<unsigned long long>(hdr->index_bytes),
+                static_cast<unsigned long long>(bytes));
+        }
         // Cache namespaces from another compiler can still be used by that build.
-        if (!invalid && hdr->compiler_fingerprint != compiler_fingerprint_ &&
+        if (!reason[0] && hdr->compiler_fingerprint != compiler_fingerprint_ &&
             (native_stage_names_.empty() || !compatible_compilers_.contains(hdr->compiler_fingerprint))) return;
-        if (!invalid) invalid = ComputeFnv1a64Plib(data, bytes) != hdr->payload_fnv1a64;
-        if (!invalid && !legacy) {
+        if (!reason[0]) {
+            const auto hash = ComputeFnv1a64Plib(data, bytes);
+            if (hash != hdr->payload_fnv1a64)
+                std::snprintf(reason, sizeof(reason), "payload hash 0x%016llX, expected 0x%016llX",
+                    static_cast<unsigned long long>(hash), static_cast<unsigned long long>(hdr->payload_fnv1a64));
+        }
+        if (!reason[0] && !legacy) {
             std::string_view names(reinterpret_cast<const char*>(data + hdr->payload_size), hdr->index_bytes);
             while (!names.empty()) {
                 const auto end = names.find('\n');
@@ -139,12 +162,16 @@ void D3D12PsoLibrary::LoadSegmentLocked(const std::filesystem::path& path, bool 
                     !name.starts_with("PSO_") || name[20] != '_' ||
                     name.substr(4,16).find_first_not_of("0123456789ABCDEF") != name.npos ||
                     name.substr(21,16).find_first_not_of("0123456789ABCDEF") != name.npos ||
-                    (name.size() == 40 && !name.ends_with("_RL"))) { invalid = true; break; }
+                    (name.size() == 40 && !name.ends_with("_RL"))) {
+                    std::snprintf(reason, sizeof(reason), "index entry %zu '%.*s'", segment->keys.size(),
+                        static_cast<int>((std::min)(name.size(), std::size_t{48})), name.data());
+                    break;
+                }
                 segment->keys.emplace_back(name.begin(), name.end());
                 names.remove_prefix(end + 1);
             }
         }
-        if (!invalid) {
+        if (!reason[0]) {
             const auto hr = device_->CreatePipelineLibrary(data, static_cast<SIZE_T>(hdr->payload_size), IID_PPV_ARGS(&segment->native));
             if (SUCCEEDED(hr)) {
                 segment->persisted = true;
@@ -156,15 +183,26 @@ void D3D12PsoLibrary::LoadSegmentLocked(const std::filesystem::path& path, bool 
                 }
                 return;
             }
-            invalid = hr == E_INVALIDARG || hr == D3D12_ERROR_ADAPTER_NOT_FOUND || hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+            if (hr == E_INVALIDARG || hr == D3D12_ERROR_ADAPTER_NOT_FOUND || hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH) {
+                std::snprintf(reason, sizeof(reason), "CreatePipelineLibrary hr=0x%08lX", static_cast<unsigned long>(hr));
+            } else {
+                char line[256]{};
+                std::snprintf(line, sizeof(line), "Native pipeline cache %s kept but not opened: CreatePipelineLibrary hr=0x%08lX",
+                              path.filename().string().c_str(), static_cast<unsigned long>(hr));
+                XSX_LOG_WARN("D3D12", line);
+            }
         }
     }
-    if (invalid) {
+    if (reason[0]) {
         segment.reset();
+        char line[384]{};
+        std::snprintf(line, sizeof(line), "Discarding invalid native pipeline cache %s: %s (size %lld, fingerprint 0x%016llX)",
+                      path.filename().string().c_str(), reason, static_cast<long long>(size.QuadPart),
+                      static_cast<unsigned long long>(fingerprint));
+        XSX_LOG_WARN("D3D12", line);
         std::error_code ec;
         std::filesystem::remove(path, ec);
         corrupt_resets_.fetch_add(1, std::memory_order_relaxed);
-        XSX_LOG_WARN("D3D12", "Discarding invalid native pipeline cache " + path.filename().string());
     }
 }
 
@@ -397,16 +435,18 @@ ID3D12PipelineState* D3D12PsoLibrary::TryLoad(const std::wstring& key, const cha
         ID3D12PipelineState* result = nullptr;
         const HRESULT hr = load(segment->native.Get(), &result);
         if (segment == indexed) {
+            // The key is in the index, so a refusal means the stored description differs: count each,
+            // log the first eight. Hits are logged only with XSX_TRACE_NATIVE_CACHE.
             static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_NATIVE_CACHE", nullptr, 0) != 0;
-            if (trace) {
-                const bool hit = SUCCEEDED(hr) && result;
-                const auto n = (hit ? indexed_hits_ : indexed_rejects_).fetch_add(1, std::memory_order_relaxed) + 1;
-                if (n <= 4 || (n & (n - 1)) == 0) {
-                    char msg[192]{};
-                    std::snprintf(msg, sizeof(msg), "Indexed pipeline %s %s #%llu hr=0x%08lX key=%ls", kind,
-                        hit ? "hit" : "rejected", static_cast<unsigned long long>(n), static_cast<unsigned long>(hr), key.c_str());
-                    XSX_LOG_INFO("D3D12", msg);
-                }
+            const bool hit = SUCCEEDED(hr) && result;
+            const auto n = (hit ? indexed_hits_ : indexed_rejects_).fetch_add(1, std::memory_order_relaxed) + 1;
+            if (!hit) xsx::GlobalTelemetry().plib_load_rejects.fetch_add(1, std::memory_order_relaxed);
+            if (hit ? trace && (n <= 4 || (n & (n - 1)) == 0) : n <= 8) {
+                char msg[192]{};
+                std::snprintf(msg, sizeof(msg), "Indexed pipeline %s %s #%llu hr=0x%08lX key=%ls", kind,
+                    hit ? "hit" : "rejected", static_cast<unsigned long long>(n), static_cast<unsigned long>(hr), key.c_str());
+                if (hit) XSX_LOG_INFO("D3D12", msg);
+                else XSX_LOG_WARN("D3D12", msg);
             }
         }
         if (SUCCEEDED(hr) && result) {
@@ -434,18 +474,17 @@ ID3D12PipelineState* D3D12PsoLibrary::TryLoadCompute(const std::wstring& key,
 
 ID3D12PipelineState* D3D12PsoLibrary::TryLoadStream(const std::wstring& key,
         const D3D12_PIPELINE_STATE_STREAM_DESC& desc) noexcept {
-    std::vector<std::uint8_t> normalized;
-    bool checked = false;
+    // A mesh stream without a topology is loaded with the topology its mesh shader outputs first;
+    // the driver refuses the implicit form with E_INVALIDARG. Entries stored from the original
+    // description are still reached through it afterwards.
+    std::vector<std::uint8_t> normalized = MeshStreamWithOutputTopology(desc);
+    const D3D12_PIPELINE_STATE_STREAM_DESC explicit_desc{normalized.size(), normalized.data()};
     return TryLoad(key, "stream", [&](ID3D12PipelineLibrary1* lib, ID3D12PipelineState** pso) {
-        const auto hr = lib->LoadPipeline(key.c_str(), &desc, IID_PPV_ARGS(pso));
-        if (hr != E_INVALIDARG) return hr;
-        if (!checked) {
-            normalized = MeshStreamWithOutputTopology(desc);
-            checked = true;
+        if (!normalized.empty()) {
+            const auto hr = lib->LoadPipeline(key.c_str(), &explicit_desc, IID_PPV_ARGS(pso));
+            if (hr != E_INVALIDARG) return hr;
         }
-        if (normalized.empty()) return hr;
-        const D3D12_PIPELINE_STATE_STREAM_DESC explicit_desc{normalized.size(), normalized.data()};
-        return lib->LoadPipeline(key.c_str(), &explicit_desc, IID_PPV_ARGS(pso));
+        return lib->LoadPipeline(key.c_str(), &desc, IID_PPV_ARGS(pso));
     });
 }
 

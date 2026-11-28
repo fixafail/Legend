@@ -9,7 +9,7 @@
 namespace xsx {
 
 inline constexpr std::uint32_t kTelemetryMagic = 0x58535854u; // "XSXT"
-inline constexpr std::uint32_t kTelemetryVersion = 2u;
+inline constexpr std::uint32_t kTelemetryVersion = 3u;
 inline constexpr std::size_t kFrameTimeRingCapacity = 4096u;
 
 #pragma warning(push)
@@ -89,6 +89,12 @@ struct alignas(64) TelemetrySharedBlock {
     // Device-Removed / TDR
     std::atomic<std::uint64_t> device_removed_count{0};
     std::atomic<std::uint32_t> last_device_removed_hr{0};
+    // Diagnostics that count every event instead of stopping after a few log lines (DEC-197)
+    std::atomic<std::uint64_t> ensure_open_reopens{0};      // closed command lists the shim reopened itself
+    std::atomic<std::uint64_t> folded_heap_collisions{0};   // two logical descriptors on one folded native slot
+    std::atomic<std::uint64_t> plib_load_rejects{0};        // indexed pipeline library entries the driver refused
+    std::atomic<std::uint64_t> sampler_heap_clamps{0};      // shader-visible sampler heaps capped at 2048
+    std::atomic<std::uint64_t> cpp_exceptions{0};           // first-chance C++ exceptions the launcher saw
     std::atomic<std::uint32_t> summary_logged{0};
     // 0 = idle, 1 = LogDredReportOnce collecting, 2 = DRED flushed to log
     std::atomic<std::uint32_t> dred_collection_state{0};

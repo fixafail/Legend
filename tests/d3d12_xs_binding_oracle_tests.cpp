@@ -1227,8 +1227,9 @@ bool TestPkt19DescriptorIndexAndWriteWatch() {
     Vtbl<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
         dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
     xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC xcld{0u, 0u, 0u, 0u};
-    Vtbl<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, UINT, REFIID, void**)>(dev, 0x248)(
-        dev, &xcld, nullptr, 0u, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    // CreateCommandListX(pDesc, pCommandAllocator, pInitialState, riid, ppCommandList) returns an open list.
+    Vtbl<HRESULT(WINAPI*)(void*, const xsx::d3d::D3D12XBOX_COMMAND_LIST_DESC*, void*, void*, REFIID, void**)>(dev, 0x248)(
+        dev, &xcld, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
     if (!q || !alloc || !cl) {
         std::fprintf(stderr, "[FAIL] PKT-19: Failed to create queue/allocator/cmdlist\n");
         return false;

@@ -69,12 +69,16 @@ struct D3D12XBOX_COMMAND_QUEUE_DESC {
     std::uint32_t node_mask;   // +0x0C
 };
 
+// CreateCommandListX (device slot 73). Flags 0x2 and 0x4 only steer the console's kickoffs and
+// indirect-buffer chaining. game_scarlett_master.exe passes {2, 2, 1, 0}.
 struct D3D12XBOX_COMMAND_LIST_DESC {
-    std::uint32_t type;        // +0x00
-    std::uint32_t node_mask;   // +0x04
-    std::uint32_t flags;       // +0x08
-    std::uint32_t reserved;    // +0x0C
+    std::uint32_t type;                         // +0x00 D3D12_COMMAND_LIST_TYPE
+    std::uint32_t flags;                        // +0x04
+    std::uint32_t node_mask;                    // +0x08
+    std::uint32_t resource_barrier_batch_size;  // +0x0C
 };
+static_assert(sizeof(D3D12XBOX_COMMAND_LIST_DESC) == 16);
+static_assert(offsetof(D3D12XBOX_COMMAND_LIST_DESC, flags) == 4 && offsetof(D3D12XBOX_COMMAND_LIST_DESC, node_mask) == 8);
 
 struct D3D12XBOX_PRESENT_PLANE_PARAMETERS {
     std::uint64_t token;        // +0x00

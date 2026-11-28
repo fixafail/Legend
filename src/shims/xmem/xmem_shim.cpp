@@ -6,8 +6,10 @@
 #include "shims/xmem/zen_isa_patcher.h"
 
 #include <windows.h>
+#include <winternl.h>
 
 #include <atomic>
+#include <mutex>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -39,6 +41,28 @@ void PreloadSiblingGameRuntime(HMODULE self_module) {
         auto fn = reinterpret_cast<AnchorFn>(GetProcAddress(g_preloaded_xgr, "XsxEnsureGameRuntimeLinked"));
         if (fn) fn();
     }
+}
+
+HMODULE g_self_module = nullptr;
+
+// Whether this thread holds the loader lock (the PEB of an x64 process points to it at +0x110).
+bool HoldsLoaderLock() noexcept {
+    const auto* peb = reinterpret_cast<const std::uint8_t*>(NtCurrentTeb()->ProcessEnvironmentBlock);
+    const auto* lock = *reinterpret_cast<RTL_CRITICAL_SECTION* const*>(peb + 0x110);
+    return lock && reinterpret_cast<DWORD_PTR>(lock->OwningThread) == GetCurrentThreadId();
+}
+
+// AUD-006: DllMain must not load libraries. The title's first XMem call made outside the loader lock
+// loads the sibling xgameruntime.dll instead, still before the title loads it with
+// LOAD_LIBRARY_SEARCH_SYSTEM32 (DEC-016). A call under the loader lock leaves it to a later one.
+void PreloadOnFirstUse() noexcept {
+    static std::atomic<bool> done{false};
+    static std::once_flag once;
+    if (done.load(std::memory_order_acquire) || HoldsLoaderLock()) return;
+    std::call_once(once, [] {
+        PreloadSiblingGameRuntime(g_self_module);
+        done.store(true, std::memory_order_release);
+    });
 }
 
 } // namespace
@@ -144,9 +168,11 @@ void LogXMemCall(const char* msg) noexcept {
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
+        g_self_module = hinst;
+        // Deliberate exceptions to the DllMain rules: the CPU-compatibility handler and the in-RAM patch
+        // must be in place before any title thread runs code, and no other title thread exists yet.
         AddVectoredExceptionHandler(1u, &XsxCpuCompatVeh);
         (void)xsx::mem::ApplyMainModuleZen2InRamPatches(nullptr);
-        PreloadSiblingGameRuntime(hinst);
         xsx::vfs::InitializeVfsFromEnvironment();
     } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
         if (g_preloaded_xgr) {
@@ -160,21 +186,25 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
 extern "C" {
 
 void* WINAPI XMemAllocDefault(std::size_t size, std::uint64_t attributes) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemAllocDefault");
     return xsx::mem::UnifiedMemoryManager::Instance().Alloc(size, attributes);
 }
 
 void* WINAPI XMemAlloc(std::size_t size, std::uint64_t attributes) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemAlloc");
     return xsx::mem::UnifiedMemoryManager::Instance().Alloc(size, attributes);
 }
 
 void WINAPI XMemFreeDefault(void* address, std::uint64_t attributes) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemFreeDefault");
     xsx::mem::UnifiedMemoryManager::Instance().Free(address, attributes);
 }
 
 void WINAPI XMemFree(void* address, std::uint64_t attributes) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemFree");
     xsx::mem::UnifiedMemoryManager::Instance().Free(address, attributes);
 }
@@ -182,6 +212,7 @@ void WINAPI XMemFree(void* address, std::uint64_t attributes) {
 BOOL WINAPI XMemAllocatePhysicalPages(std::uint32_t flags,
                                       std::uintptr_t* num_pages_inout,
                                       std::uintptr_t* page_array_out) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemAllocatePhysicalPages");
     return xsx::mem::UnifiedMemoryManager::Instance().AllocatePhysicalPages(
                flags, num_pages_inout, page_array_out)
@@ -190,6 +221,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(std::uint32_t flags,
 }
 
 BOOL WINAPI XMemFreePhysicalPages(std::uintptr_t num_pages, const std::uintptr_t* page_array) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemFreePhysicalPages");
     return xsx::mem::UnifiedMemoryManager::Instance().FreePhysicalPages(num_pages, page_array)
                ? TRUE
@@ -199,6 +231,7 @@ BOOL WINAPI XMemFreePhysicalPages(std::uintptr_t num_pages, const std::uintptr_t
 void* WINAPI XMemMapPhysicalPages(void* virtual_address,
                                   std::uintptr_t num_pages,
                                   const std::uintptr_t* page_array) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemMapPhysicalPages");
     void* result = xsx::mem::UnifiedMemoryManager::Instance().MapPhysicalPages(
         virtual_address, num_pages, page_array);
@@ -212,6 +245,7 @@ void* WINAPI XMemMapPhysicalPages(void* virtual_address,
 BOOL WINAPI XMemMapPhysicalPagesScatter(void* const* virtual_addresses,
                                         std::uintptr_t num_pages,
                                         const std::uintptr_t* page_array) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemMapPhysicalPagesScatter");
     const bool ok = xsx::mem::UnifiedMemoryManager::Instance().MapPhysicalPagesScatter(
         virtual_addresses, num_pages, page_array);
@@ -228,6 +262,7 @@ void* WINAPI XMemVirtualAlloc(void* address,
                               std::uint32_t allocation_type,
                               std::uint32_t mem_attributes,
                               std::uint32_t protect) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemVirtualAlloc");
     void* result = xsx::mem::UnifiedMemoryManager::Instance().VirtualAllocExXbox(
         address, size, allocation_type, mem_attributes, protect);
@@ -241,6 +276,7 @@ void* WINAPI XMemVirtualAlloc(void* address,
 BOOL WINAPI XMemVirtualQuery(HANDLE process,
                              const void* address,
                              xsx::mem::XMemMemoryBasicInformation* info_out) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemVirtualQuery");
     return xsx::mem::UnifiedMemoryManager::Instance().QueryVirtualMemory(process, address, info_out)
                ? TRUE
@@ -249,6 +285,7 @@ BOOL WINAPI XMemVirtualQuery(HANDLE process,
 
 BOOL WINAPI XMemGetWorkingSetStatistics(std::uint32_t pool_flags,
                                         xsx::mem::XMemWorkingSetStatistics* stats_out) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemGetWorkingSetStatistics");
     return xsx::mem::UnifiedMemoryManager::Instance().GetWorkingSetStatistics(pool_flags, stats_out)
                ? TRUE
@@ -256,11 +293,13 @@ BOOL WINAPI XMemGetWorkingSetStatistics(std::uint32_t pool_flags,
 }
 
 BOOL WINAPI XMemIsToolsMemAvailable() {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemIsToolsMemAvailable");
     return FALSE;
 }
 
 BOOL WINAPI XMemTransferMemory(std::uint32_t flags, std::size_t size_bytes) {
+    PreloadOnFirstUse();
     XSX_LOG_STUB("xmem.dll", "XMemTransferMemory");
     return xsx::mem::UnifiedMemoryManager::Instance().TransferMemory(flags, size_bytes)
                ? TRUE
@@ -268,23 +307,28 @@ BOOL WINAPI XMemTransferMemory(std::uint32_t flags, std::size_t size_bytes) {
 }
 
 BOOL WINAPI XMemGetMappedPhysicalPages(std::uintptr_t base, std::size_t count, std::uintptr_t* pfns) {
+    PreloadOnFirstUse();
     return xsx::mem::UnifiedMemoryManager::Instance().GetMappedPhysicalPages(base, count, pfns) ? TRUE : FALSE;
 }
 
 HRESULT WINAPI XMemAcquireGpuBacking(std::uintptr_t guest, std::size_t bytes, void** lease,
                                      void** stable_address, std::size_t* mapped_bytes) {
+    PreloadOnFirstUse();
     return xsx::mem::UnifiedMemoryManager::Instance().AcquireGpuBacking(guest, bytes, lease, stable_address, mapped_bytes);
 }
 
 void WINAPI XMemReleaseGpuBacking(void* lease) {
+    PreloadOnFirstUse();
     xsx::mem::UnifiedMemoryManager::Instance().ReleaseGpuBacking(lease);
 }
 
 BOOL WINAPI XMemGpuBackingsCurrent() {
+    PreloadOnFirstUse();
     return xsx::mem::UnifiedMemoryManager::Instance().GpuBackingsCurrent() ? TRUE : FALSE;
 }
 
 BOOL WINAPI XMemQueryMappedRun(std::uintptr_t address, xsx::mem::XMemMappedRun* run) {
+    PreloadOnFirstUse();
     return xsx::mem::UnifiedMemoryManager::Instance().QueryMappedRun(address, run);
 }
 
@@ -292,6 +336,7 @@ BOOL WINAPI XMemWritePhysicalPages(const std::uintptr_t* page_array,
                                    std::uint16_t page_offset,
                                    const void* src_data,
                                    std::size_t byte_count) {
+    PreloadOnFirstUse();
     return xsx::mem::UnifiedMemoryManager::Instance().WritePhysicalPages(
                page_array, page_offset, src_data, byte_count)
                ? TRUE
@@ -299,10 +344,12 @@ BOOL WINAPI XMemWritePhysicalPages(const std::uintptr_t* page_array,
 }
 
 void WINAPI XMemNotifyUmaWrite(const void* va, std::size_t byte_count) {
+    PreloadOnFirstUse();
     xsx::mem::UnifiedMemoryManager::Instance().NotifyUmaWrite(va, byte_count);
 }
 
 std::uint64_t WINAPI XMemGetUmaEpoch() {
+    PreloadOnFirstUse();
     return xsx::mem::UnifiedMemoryManager::Instance().UmaEpoch();
 }
 
@@ -311,6 +358,7 @@ BOOL WINAPI XMemQueryUmaRangeState(std::uint64_t base_va,
                                    std::uint64_t* page_resident_bits_out,
                                    std::size_t max_bit_qwords,
                                    std::uint64_t* max_epoch_out) {
+    PreloadOnFirstUse();
     return xsx::mem::UnifiedMemoryManager::Instance().QueryUmaRangeState(
                base_va, size_bytes, page_resident_bits_out, max_bit_qwords, max_epoch_out)
                ? TRUE
