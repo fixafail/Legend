@@ -7,10 +7,12 @@
 
 namespace xsx::mem {
 
+constexpr std::size_t kPageSize2M = 2u * 1024u * 1024u; // MEM_2MB_PAGES
+
 enum class PageSizeKind : std::uint8_t {
     Page4KB = 0,
     Page64KB = 1,
-    Page4MB = 2,
+    Page2MB = 2, // XALLOC_PAGESIZE_2MB
     Reserved = 3,
 };
 
@@ -38,8 +40,8 @@ union XAllocAttributes {
             case PageSizeKind::Page64KB:
                 if (align < 65536) align = 65536;
                 break;
-            case PageSizeKind::Page4MB:
-                if (align < (4u * 1024u * 1024u)) align = 4u * 1024u * 1024u;
+            case PageSizeKind::Page2MB:
+                if (align < kPageSize2M) align = kPageSize2M;
                 break;
             case PageSizeKind::Page4KB:
             case PageSizeKind::Reserved:
@@ -77,7 +79,6 @@ struct XMemMappedRun {
 };
 
 constexpr std::size_t kPageSize64K = 65536;
-constexpr std::size_t kPageSize4M = 4u * 1024u * 1024u;
 constexpr std::uint64_t kTitleMemoryBudgetBytes = 14495514624ULL; // 13.5 GiB (Series X retail)
 constexpr std::uint64_t kToolsMemoryBudgetBytes = 1073741824ULL;  // 1.0 GiB
 

@@ -38,9 +38,9 @@ struct PipeWrite {
     PipeValue kind = PipeValue::literal;
 };
 
+// Owned by the device: it holds queue fences, which must not outlive the native device.
 class PipeWriteLedger {
 public:
-    static PipeWriteLedger& Instance();
     void Record(ID3D12Fence* published, std::uint64_t serial, const std::vector<PipeMarker>& marks);
     // The write to exactly [address, address + bytes). A write that only partly
     // covers the range sets overlap; no exact write returns nullopt.
@@ -59,7 +59,8 @@ public:
     void Drain();
     HRESULT AfterRetirement(ID3D12Device* device, ID3D12CommandQueue* queue, std::function<void()> action,
                             std::uint64_t* serial_out = nullptr);
-    HRESULT Enqueue(ID3D12Device* device, ID3D12CommandQueue* queue, std::vector<PipeMarker> marks);
+    HRESULT Enqueue(ID3D12Device* device, ID3D12CommandQueue* queue, std::vector<PipeMarker> marks,
+                    PipeWriteLedger& ledger);
 private:
     struct Job { std::uint64_t serial; std::function<void()> publish; };
     void Run();

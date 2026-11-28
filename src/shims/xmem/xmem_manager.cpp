@@ -224,8 +224,9 @@ void* UnifiedMemoryManager::VirtualAllocExXbox(void* address,
     const std::size_t aligned_size = AlignUp(size == 0 ? kPageSize64K : size, kPageSize64K);
     const bool is_reserve = (alloc_type & MEM_RESERVE) != 0;
     const bool is_commit = (alloc_type & MEM_COMMIT) != 0;
-    const bool is_large_4mb = (alloc_type & 0x20000000u) != 0 || (mem_attributes & 0x20u) != 0;
-    const std::size_t align = is_large_4mb ? kPageSize4M : kPageSize64K;
+    // MEM_2MB_PAGES (0x20000000) requests 2 MiB pages; Scarlett has no 4 MiB pages.
+    const bool large_pages = (alloc_type & 0x20000000u) != 0 || (mem_attributes & 0x20u) != 0;
+    const std::size_t align = large_pages ? kPageSize2M : kPageSize64K;
 
     std::unique_lock lock(mutex_);
 

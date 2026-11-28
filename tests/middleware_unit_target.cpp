@@ -446,8 +446,10 @@ int main() {
     D3D12_DESCRIPTOR_HEAP_DESC uav_hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     ID3D12DescriptorHeap* sf_heap = nullptr;
     nat_dev->CreateDescriptorHeap(&uav_hd, IID_PPV_ARGS(&sf_heap));
-    using CreateSfFn = void(WINAPI*)(void*, void*, void*, std::uint64_t);
-    VtblCall<CreateSfFn>(dev_raw, 0x378)(dev_raw, in_tex, scratch_res, static_cast<std::uint64_t>(sf_heap->GetCPUDescriptorHandleForHeapStart().ptr));
+    // Scarlett CreateSamplerFeedbackUnorderedAccessViewX passes an optional view description before the destination.
+    using CreateSfFn = void(WINAPI*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*, std::uint64_t);
+    VtblCall<CreateSfFn>(dev_raw, 0x378)(dev_raw, in_tex, scratch_res, nullptr,
+                                         static_cast<std::uint64_t>(sf_heap->GetCPUDescriptorHandleForHeapStart().ptr));
 
     // Mesh Shading ueber +0x2B0 Stream PSO (DXBC/PSV0 Stage=13 MS + Stage=0 PS) falls Hardware Mesh Tier 1
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 opts7{};

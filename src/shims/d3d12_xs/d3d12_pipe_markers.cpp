@@ -43,11 +43,6 @@ bool Publish(const PipeMarker& mark, const GpuClock& clock) noexcept {
 }
 }
 
-PipeWriteLedger& PipeWriteLedger::Instance() {
-    static PipeWriteLedger ledger;
-    return ledger;
-}
-
 void PipeWriteLedger::Record(ID3D12Fence* published, std::uint64_t serial, const std::vector<PipeMarker>& marks) {
     std::lock_guard lock(mutex_);
     for (const auto& mark : marks) {
@@ -87,7 +82,8 @@ void PipeMarkerQueue::Drain() {
     if (worker_.joinable()) worker_.join();
 }
 
-HRESULT PipeMarkerQueue::Enqueue(ID3D12Device* device, ID3D12CommandQueue* queue, std::vector<PipeMarker> marks) {
+HRESULT PipeMarkerQueue::Enqueue(ID3D12Device* device, ID3D12CommandQueue* queue, std::vector<PipeMarker> marks,
+                                 PipeWriteLedger& ledger) {
     if (marks.empty()) return S_OK;
     GpuClock clock;
     if (std::any_of(marks.begin(), marks.end(), [](const PipeMarker& m) { return m.kind == PipeValue::gpu_timestamp; })) {
@@ -104,7 +100,7 @@ HRESULT PipeMarkerQueue::Enqueue(ID3D12Device* device, ID3D12CommandQueue* queue
             if (!Publish(mark, clock)) XSX_LOG_ERROR("D3D12", "A bottom-of-pipe destination expired before GPU retirement");
         }
     }, &serial);
-    if (SUCCEEDED(hr)) PipeWriteLedger::Instance().Record(published_.Get(), serial, recorded);
+    if (SUCCEEDED(hr)) ledger.Record(published_.Get(), serial, recorded);
     return hr;
 }
 

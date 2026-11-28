@@ -110,7 +110,7 @@ void ExecuteSingleBuild(XboxBvhBuilderImpl* impl,
     if (static_cast<void*>(nat_cl) != cmd_list) {
         using Build = void(WINAPI*)(void*, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*, UINT,
                                     const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*);
-        constexpr auto kBuild = xsx::d3d::abi::CommandListSlot("BuildRaytracingAccelerationStructure");
+        constexpr auto kBuild = xsx::d3d::abi::Slot(xsx::d3d::abi::Interface::CommandList, "BuildRaytracingAccelerationStructure");
         auto** table = *reinterpret_cast<void***>(cmd_list);
         reinterpret_cast<Build>(table[kBuild])(cmd_list, desc, num_postbuild, postbuild);
         if (impl->dxr_tier < D3D12_RAYTRACING_TIER_1_0) EmitFallbackBvhMarker(impl, nat_cl, *desc);

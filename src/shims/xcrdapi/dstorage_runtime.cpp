@@ -1,11 +1,13 @@
 #include "shims/xcrdapi/dstorage_runtime.h"
 #include "shims/xcrdapi/decompression.h"
+#include "common/api_abort.h"
 #include "common/logger.h"
 #include "common/vfs_sandbox.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <intrin.h>
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -676,7 +678,9 @@ struct DStorageQueueImpl {
 
     static HRESULT WINAPI Qi(DStorageQueueImpl* self, REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
-        if (GuidEqual(riid, __uuidof(IUnknown)) || GuidEqual(riid, kIidIDStorageQueueX1)) {
+        // The table below implements IDStorageQueueX2 and with it X1 and X.
+        if (GuidEqual(riid, __uuidof(IUnknown)) || GuidEqual(riid, kIidIDStorageQueueX) ||
+            GuidEqual(riid, kIidIDStorageQueueX1) || GuidEqual(riid, kIidIDStorageQueueX2)) {
             self->ref_count.fetch_add(1, std::memory_order_relaxed);
             *ppv = self;
             return S_OK;
@@ -785,6 +789,10 @@ struct DStorageQueueImpl {
         info_out->reserved = 0;
     }
 
+    // IDStorageQueueX2 slot 13: the extended queue information is not provided yet.
+    static void WINAPI Query1(DStorageQueueImpl*, void*) {
+        xsx::AbortUnimplementedApi("IDStorageQueueX2", 13, "Query1", _ReturnAddress());
+    }
     static void WINAPI EnqueueSetEvent(DStorageQueueImpl* self, HANDLE h) {
         if (!self || !h) return;
         QueueOp op;
@@ -794,7 +802,7 @@ struct DStorageQueueImpl {
     }
 };
 
-const void* const kQueueVtable[13] = {
+const void* const kQueueVtable[14] = {
     reinterpret_cast<const void*>(&DStorageQueueImpl::Qi),
     reinterpret_cast<const void*>(&DStorageQueueImpl::AddRef),
     reinterpret_cast<const void*>(&DStorageQueueImpl::Release),
@@ -808,24 +816,26 @@ const void* const kQueueVtable[13] = {
     reinterpret_cast<const void*>(&DStorageQueueImpl::RetrieveErrorRecord),
     reinterpret_cast<const void*>(&DStorageQueueImpl::Query),
     reinterpret_cast<const void*>(&DStorageQueueImpl::EnqueueSetEvent),
+    reinterpret_cast<const void*>(&DStorageQueueImpl::Query1),
 };
 
 // ---------------------------------------------------------------------------
-// IDStorageFactoryX1 (62959D11-D45F-4884-A0A3-F7862EA243AE)
+// IDStorageFactoryX2 (62959D11-D45F-4884-A0A3-F7862EA243AE) and its bases X1 and X
 // ---------------------------------------------------------------------------
 struct DStorageFactoryImpl {
     const void* const* vtable = nullptr;
     std::atomic<ULONG> ref_count{1};
     std::mutex mutex;
     std::uint32_t staging_buffer_size = 0x2000000u;
-    std::uint32_t scratch_buffer_size = 0x0400000u;
     std::uint32_t debug_flags = 0;
     std::uint64_t cpu_affinity = 0;
     std::vector<DStorageQueueImpl*> live_queues;
 
     static HRESULT WINAPI Qi(DStorageFactoryImpl* self, REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
-        if (GuidEqual(riid, __uuidof(IUnknown)) || GuidEqual(riid, kIidIDStorageFactoryX1)) {
+        // The table below implements IDStorageFactoryX2 and with it X1 and X.
+        if (GuidEqual(riid, __uuidof(IUnknown)) || GuidEqual(riid, kIidIDStorageFactoryX) ||
+            GuidEqual(riid, kIidIDStorageFactoryX1) || GuidEqual(riid, kIidIDStorageFactoryX2)) {
             self->ref_count.fetch_add(1, std::memory_order_relaxed);
             *ppv = self;
             return S_OK;
@@ -936,14 +946,13 @@ struct DStorageFactoryImpl {
     static HRESULT WINAPI SetStagingBufferSize(DStorageFactoryImpl* self, std::uint32_t size) {
         if (!self || size == 0) return E_INVALIDARG;
         self->staging_buffer_size = size;
-        XSX_LOG_INFO("XCRDAPI.dll", "IDStorageFactoryX1::SetStagingBufferSize bytes=" + std::to_string(size));
+        XSX_LOG_INFO("XCRDAPI.dll", "IDStorageFactoryX::SetStagingBufferSize bytes=" + std::to_string(size));
         return S_OK;
     }
 
-    static HRESULT WINAPI SetScratchBufferSize(DStorageFactoryImpl* self, std::uint32_t size) {
-        if (!self) return E_INVALIDARG;
-        self->scratch_buffer_size = size;
-        return S_OK;
+    // IDStorageFactoryX1 slot 9: the statistics are not collected yet.
+    static void WINAPI GetStats(DStorageFactoryImpl*, void*) {
+        xsx::AbortUnimplementedApi("IDStorageFactoryX1", 9, "GetStats", _ReturnAddress());
     }
 };
 
@@ -954,10 +963,10 @@ const void* const kFactoryVtable[11] = {
     reinterpret_cast<const void*>(&DStorageFactoryImpl::CreateQueue),
     reinterpret_cast<const void*>(&DStorageFactoryImpl::OpenFile),
     reinterpret_cast<const void*>(&DStorageFactoryImpl::CreateStatusArray),
-    reinterpret_cast<const void*>(&DStorageFactoryImpl::SetDebugFlags),
-    reinterpret_cast<const void*>(&DStorageFactoryImpl::SetCpuAffinity),
-    reinterpret_cast<const void*>(&DStorageFactoryImpl::SetStagingBufferSize),
-    reinterpret_cast<const void*>(&DStorageFactoryImpl::SetScratchBufferSize),
+    reinterpret_cast<const void*>(&DStorageFactoryImpl::SetCpuAffinity),       // 6
+    reinterpret_cast<const void*>(&DStorageFactoryImpl::SetDebugFlags),        // 7
+    reinterpret_cast<const void*>(&DStorageFactoryImpl::SetStagingBufferSize), // 8
+    reinterpret_cast<const void*>(&DStorageFactoryImpl::GetStats),             // 9 (X1)
     reinterpret_cast<const void*>(&DStorageFactoryImpl::CreateQueue1),
 };
 

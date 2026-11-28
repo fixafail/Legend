@@ -10,7 +10,7 @@
 #include "shims/d3d12_xs/d3d12_native_root_capture.h"
 #include "common/capture_checkpoint.h"
 #include "common/api_abort.h"
-#include "shims/d3d12_xs/d3d12_abi_slots.h"
+#include "shims/d3d12_xs/d3d12_abi_traps.h"
 #include "shims/d3d12_xs/d3d12_indirect_layout.h"
 #ifdef XSX_ENABLE_TRACE_OP
 #include "shims/d3d12_xs/d3d12_draw_probe.h"
@@ -717,11 +717,20 @@ bool StopBeforeTracedSubmit() noexcept {
 #endif
 
 extern const void* const kDeviceVtable[192];
+extern const abi::SlotKind kDeviceVtableKinds[192];
 extern const void* const kQueueVtable[40];
+extern const abi::SlotKind kQueueVtableKinds[40];
 extern const void* const kCmdListVtable[192];
+extern const abi::SlotKind kCmdListVtableKinds[192];
 extern const void* const kDescHeapVtable[16];
+extern const abi::SlotKind kDescHeapVtableKinds[16];
 extern const void* const kResourceVtable[20];
-extern const void* const kPsoVtable[12];
+extern const abi::SlotKind kResourceVtableKinds[20];
+extern const void* const kPsoVtable[14];
+struct XboxPipelineState;
+void WINAPI Pso_GetDevice(XboxPipelineState* s, REFIID riid, void** ppv);
+extern const abi::SlotKind kPsoVtableKinds[14];
+extern const abi::SlotKind kCmdAllocVtableKinds[192];
 
 ID3D12Resource* UnwrapResource(void* p) noexcept;
 ID3D12CommandAllocator* UnwrapCommandAllocator(void* p) noexcept;
@@ -849,6 +858,7 @@ bool UsableConstantBacking(ID3D12Resource* buffer, std::uint64_t offset) noexcep
 // ---------------------------------------------------------------------------
 struct XboxPipelineState;
 extern const void* const kStateObjPropsVtable[8];
+extern const abi::SlotKind kStateObjPropsVtableKinds[8];
 
 struct XboxStateObjectProperties {
     const void* const* vtable = kStateObjPropsVtable;
@@ -1029,7 +1039,6 @@ struct XboxPipelineState {
         if (r == 0) delete self;
         return r;
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
     ID3D12PipelineState* GetPreparedNative() noexcept {
         if (auto* result = ready_native.load(std::memory_order_acquire)) return result;
         return prewarmed_in_library.load(std::memory_order_acquire) ? EnsurePsoMaterialized(owner, this) : nullptr;
@@ -1062,29 +1071,41 @@ struct XboxPipelineState {
 };
 
 const void* const kStateObjPropsVtable[8] = {
-    reinterpret_cast<const void*>(&XboxPipelineState::PropsQi),                   // +0x00
-    reinterpret_cast<const void*>(&XboxPipelineState::PropsAddRef),               // +0x08
-    reinterpret_cast<const void*>(&XboxPipelineState::PropsRelease),              // +0x10
-    reinterpret_cast<const void*>(&XboxPipelineState::PropsGetShaderId),          // +0x18
-    reinterpret_cast<const void*>(&XboxPipelineState::PropsGetStackSize),         // +0x20
-    reinterpret_cast<const void*>(&XboxPipelineState::PropsGetPipelineStackSize), // +0x28
-    reinterpret_cast<const void*>(&XboxPipelineState::PropsSetPipelineStackSize), // +0x30
-    reinterpret_cast<const void*>(&XboxPipelineState::StubOk),                    // +0x38
+    XSX_ABI_SLOT(&XboxPipelineState::PropsQi),                       //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxPipelineState::PropsAddRef),                   //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxPipelineState::PropsRelease),                  //   2 +0x010 Release
+    XSX_ABI_SLOT(&XboxPipelineState::PropsGetShaderId),              //   3 +0x018 GetShaderIdentifier
+    XSX_ABI_SLOT(&XboxPipelineState::PropsGetStackSize),             //   4 +0x020 GetShaderStackSize
+    XSX_ABI_SLOT(&XboxPipelineState::PropsGetPipelineStackSize),     //   5 +0x028 GetPipelineStackSize
+    XSX_ABI_SLOT(&XboxPipelineState::PropsSetPipelineStackSize),     //   6 +0x030 SetPipelineStackSize
+    XSX_ABI_TRAP(StateObjectProperties, 7),                          //   7 +0x038 GetInformationX
+};
+const abi::SlotKind kStateObjPropsVtableKinds[8] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
 };
 
-const void* const kPsoVtable[12] = {
-    reinterpret_cast<const void*>(&XboxPipelineState::Qi),
-    reinterpret_cast<const void*>(&XboxPipelineState::AddRef),
-    reinterpret_cast<const void*>(&XboxPipelineState::Release),
-    reinterpret_cast<const void*>(&XboxPipelineState::StubOk),
-    reinterpret_cast<const void*>(&XboxPipelineState::StubOk),
-    reinterpret_cast<const void*>(&XboxPipelineState::StubOk),
-    reinterpret_cast<const void*>(&XboxPipelineState::StubOk),
-    reinterpret_cast<const void*>(&XboxPipelineState::StubOk),
-    reinterpret_cast<const void*>(&XboxPipelineState::GetCachedBlob),
-    reinterpret_cast<const void*>(&XboxPipelineState::StubOk),
-    reinterpret_cast<const void*>(&XboxPipelineState::StubOk),
-    reinterpret_cast<const void*>(&XboxPipelineState::StubOk),
+const void* const kPsoVtable[14] = {
+    XSX_ABI_SLOT(&XboxPipelineState::Qi),                            //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxPipelineState::AddRef),                        //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxPipelineState::Release),                       //   2 +0x010 Release
+    XSX_ABI_TRAP(PipelineState, 3),                                  //   3 +0x018 GetPrivateData
+    XSX_ABI_TRAP(PipelineState, 4),                                  //   4 +0x020 SetPrivateData
+    XSX_ABI_TRAP(PipelineState, 5),                                  //   5 +0x028 SetPrivateDataInterface
+    XSX_ABI_HINT(PipelineState, 6),                                  //   6 +0x030 SetName
+    XSX_ABI_SLOT(&Pso_GetDevice),                                    //   7 +0x038 GetDevice
+    XSX_ABI_SLOT(&XboxPipelineState::GetCachedBlob),                 //   8 +0x040 GetCachedBlob
+    XSX_ABI_TRAP(PipelineState, 9),                                  //   9 +0x048 GetGraphicsDesc
+    XSX_ABI_TRAP(PipelineState, 10),                                 //  10 +0x050 GetComputeDesc
+    XSX_ABI_TRAP(PipelineState, 11),                                 //  11 +0x058 GetInformationX
+    XSX_ABI_TRAP(PipelineState, 12),                                 //  12 +0x060 SetOptionX
+    XSX_ABI_TRAP(PipelineState, 13),                                 //  13 +0x068 PatchShadersX
+};
+const abi::SlotKind kPsoVtableKinds[14] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap,
 };
 
 // ---------------------------------------------------------------------------
@@ -1457,30 +1478,36 @@ struct XboxResource {
         }
         return hr;
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
 };
 
 const void* const kResourceVtable[20] = {
-    reinterpret_cast<const void*>(&XboxResource::Qi),                     // +0x00
-    reinterpret_cast<const void*>(&XboxResource::AddRef),                 // +0x08
-    reinterpret_cast<const void*>(&XboxResource::Release),                // +0x10
-    reinterpret_cast<const void*>(&XboxResource::GetPrivateData),         // +0x18
-    reinterpret_cast<const void*>(&XboxResource::SetPrivateData),         // +0x20
-    reinterpret_cast<const void*>(&XboxResource::SetPrivateDataInterface),// +0x28
-    reinterpret_cast<const void*>(&XboxResource::SetName),                // +0x30
-    reinterpret_cast<const void*>(&XboxResource::GetDevice),              // +0x38
-    reinterpret_cast<const void*>(&XboxResource::Map),                    // +0x40
-    reinterpret_cast<const void*>(&XboxResource::Unmap),                  // +0x48
-    reinterpret_cast<const void*>(&XboxResource::GetDesc),                // +0x50 (Dual-ABI sret)
-    reinterpret_cast<const void*>(&XboxResource::GetGPUVirtualAddress),   // +0x58
-    reinterpret_cast<const void*>(&XboxResource::WriteToSubresource),     // +0x60
-    reinterpret_cast<const void*>(&XboxResource::ReadFromSubresource),    // +0x68
-    reinterpret_cast<const void*>(&XboxResource::GetHeapProperties),      // +0x70
-    reinterpret_cast<const void*>(&XboxResource::StubOk),                 // +0x78
-    reinterpret_cast<const void*>(&XboxResource::GetDesc1),               // +0x80 (ID3D12Resource2::GetDesc1)
-    reinterpret_cast<const void*>(&XboxResource::StubOk),
-    reinterpret_cast<const void*>(&XboxResource::StubOk),
-    reinterpret_cast<const void*>(&XboxResource::StubOk),
+    XSX_ABI_SLOT(&XboxResource::Qi),                                 //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxResource::AddRef),                             //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxResource::Release),                            //   2 +0x010 Release
+    XSX_ABI_SLOT(&XboxResource::GetPrivateData),                     //   3 +0x018 GetPrivateData
+    XSX_ABI_SLOT(&XboxResource::SetPrivateData),                     //   4 +0x020 SetPrivateData
+    XSX_ABI_SLOT(&XboxResource::SetPrivateDataInterface),            //   5 +0x028 SetPrivateDataInterface
+    XSX_ABI_SLOT(&XboxResource::SetName),                            //   6 +0x030 SetName
+    XSX_ABI_SLOT(&XboxResource::GetDevice),                          //   7 +0x038 GetDevice
+    XSX_ABI_SLOT(&XboxResource::Map),                                //   8 +0x040 Map
+    XSX_ABI_SLOT(&XboxResource::Unmap),                              //   9 +0x048 Unmap
+    XSX_ABI_SLOT(&XboxResource::GetDesc),                            //  10 +0x050 GetDesc
+    XSX_ABI_SLOT(&XboxResource::GetGPUVirtualAddress),               //  11 +0x058 GetGPUVirtualAddress
+    XSX_ABI_SLOT(&XboxResource::WriteToSubresource),                 //  12 +0x060 WriteToSubresource
+    XSX_ABI_SLOT(&XboxResource::ReadFromSubresource),                //  13 +0x068 ReadFromSubresource
+    XSX_ABI_SLOT(&XboxResource::GetHeapProperties),                  //  14 +0x070 GetHeapProperties
+    XSX_ABI_TRAP(Resource, 15),                                      //  15 +0x078 GetPlacementDescX
+    XSX_ABI_HINT(Resource, 16),                                      //  16 +0x080 GetValidationFlagsX
+    XSX_ABI_HINT(Resource, 17),                                      //  17 +0x088 SetValidationFlagsX
+    XSX_ABI_TRAP(Resource, 18),                                      //  18 +0x090 GetProtectedResourceSession
+    XSX_ABI_SLOT(&XboxResource::GetDesc1),                           //  19 +0x098 GetDesc1
+};
+const abi::SlotKind kResourceVtableKinds[20] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::implemented,
 };
 
 // ---------------------------------------------------------------------------
@@ -1922,26 +1949,31 @@ struct XboxDescriptorHeap {
     static std::uint64_t WINAPI GetGPUStart(XboxDescriptorHeap* s) {
         return s->native->GetGPUDescriptorHandleForHeapStart().ptr;
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
 };
 
 const void* const kDescHeapVtable[16] = {
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::Qi),                     // +0x00
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::AddRef),                 // +0x08
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::Release),                // +0x10
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::GetPrivateData),         // +0x18
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::SetPrivateData),         // +0x20
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::SetPrivateDataInterface),// +0x28
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::SetName),                // +0x30
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::GetDevice),              // +0x38
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::GetDesc),                // +0x40 (sret)
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::GetCPUStart),            // +0x48 (RAX)
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::GetGPUStart),            // +0x50 (RAX)
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::StubOk),
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::StubOk),
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::StubOk),
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::StubOk),
-    reinterpret_cast<const void*>(&XboxDescriptorHeap::StubOk),
+    XSX_ABI_SLOT(&XboxDescriptorHeap::Qi),                           //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxDescriptorHeap::AddRef),                       //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxDescriptorHeap::Release),                      //   2 +0x010 Release
+    XSX_ABI_SLOT(&XboxDescriptorHeap::GetPrivateData),               //   3 +0x018 GetPrivateData
+    XSX_ABI_SLOT(&XboxDescriptorHeap::SetPrivateData),               //   4 +0x020 SetPrivateData
+    XSX_ABI_SLOT(&XboxDescriptorHeap::SetPrivateDataInterface),      //   5 +0x028 SetPrivateDataInterface
+    XSX_ABI_SLOT(&XboxDescriptorHeap::SetName),                      //   6 +0x030 SetName
+    XSX_ABI_SLOT(&XboxDescriptorHeap::GetDevice),                    //   7 +0x038 GetDevice
+    XSX_ABI_SLOT(&XboxDescriptorHeap::GetDesc),                      //   8 +0x040 GetDesc
+    XSX_ABI_SLOT(&XboxDescriptorHeap::GetCPUStart),                  //   9 +0x048 GetCPUDescriptorHandleForHeapStart
+    XSX_ABI_SLOT(&XboxDescriptorHeap::GetGPUStart),                  //  10 +0x050 GetGPUDescriptorHandleForHeapStart
+    XSX_ABI_TRAP(DescriptorHeap, 11),                                //  11 +0x058 GetSamplerBorderColorTableX
+    XSX_ABI_TRAP(DescriptorHeap, 12),                                //  12 +0x060 <slot beyond guest table>
+    XSX_ABI_TRAP(DescriptorHeap, 13),                                //  13 +0x068 <slot beyond guest table>
+    XSX_ABI_TRAP(DescriptorHeap, 14),                                //  14 +0x070 <slot beyond guest table>
+    XSX_ABI_TRAP(DescriptorHeap, 15),                                //  15 +0x078 <slot beyond guest table>
+};
+const abi::SlotKind kDescHeapVtableKinds[16] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
 };
 
 // Guest descriptor bytes can be overwritten until submission. A recording can
@@ -2082,7 +2114,7 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     HRESULT STDMETHODCALLTYPE GetDetilerScratchTelemetry(XsxDetilerScratchTelemetry* out) override;
     void STDMETHODCALLTYPE ResetDetilerScratchPeakTelemetry() override;
     void STDMETHODCALLTYPE SetComputeAliasModeOverride(int mode) override;
-    HRESULT STDMETHODCALLTYPE DescribeCommandListSlot(UINT slot, const char** method, UINT* kind) override;
+    HRESULT STDMETHODCALLTYPE DescribeAbiSlot(UINT iface, UINT slot, const char** method, UINT* kind) override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -2185,6 +2217,8 @@ struct XboxDevice {
     std::shared_ptr<UmaTextureCache> uma_tex_cache;
     RegisteredPagePools page_pools;
     std::shared_ptr<InputUploadPool> input_pool = std::make_shared<InputUploadPool>();
+    // Last bottom-of-pipe write per guest address across this device's queues.
+    PipeWriteLedger pipe_writes;
     std::shared_ptr<GuestViewStore> guest_views = std::make_shared<GuestViewStore>();
     std::once_flag alias_feature_once;
     bool alias_enhanced{};
@@ -2455,8 +2489,6 @@ struct XboxDevice {
         }
         return r;
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
-    static HRESULT WINAPI StubZero() { return 0; }
 };
 
 void AddRefXboxDevice(XboxDevice* d) noexcept {
@@ -2506,8 +2538,11 @@ SIZE RequestedDisplaySize() noexcept {
 }
 
 extern const void* const kDxgiOutputVtable[32];
+extern const abi::SlotKind kDxgiOutputVtableKinds[32];
 extern const void* const kDxgiAdapterVtable[24];
+extern const abi::SlotKind kDxgiAdapterVtableKinds[24];
 extern const void* const kDxgiDeviceVtable[24];
+extern const abi::SlotKind kDxgiDeviceVtableKinds[24];
 
 struct XboxDxgiOutput {
     const void* const* vtable = kDxgiOutputVtable;
@@ -2625,43 +2660,50 @@ struct XboxDxgiOutput {
         *num_modes = to_copy;
         return S_OK;
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
-    static HRESULT WINAPI StubZero() { return 0; }
 };
 
 const void* const kDxgiOutputVtable[32] = {
-    reinterpret_cast<const void*>(&XboxDxgiOutput::Qi),                     // 0  +0x00
-    reinterpret_cast<const void*>(&XboxDxgiOutput::AddRef),                 // 1  +0x08
-    reinterpret_cast<const void*>(&XboxDxgiOutput::Release),                // 2  +0x10
-    reinterpret_cast<const void*>(&XboxDxgiOutput::SetPrivateData),         // 3  +0x18
-    reinterpret_cast<const void*>(&XboxDxgiOutput::SetPrivateDataInterface),// 4  +0x20
-    reinterpret_cast<const void*>(&XboxDxgiOutput::GetPrivateData),         // 5  +0x28
-    reinterpret_cast<const void*>(&XboxDxgiOutput::GetParent),              // 6  +0x30
-    reinterpret_cast<const void*>(&XboxDxgiOutput::GetDesc),                // 7  +0x38
-    reinterpret_cast<const void*>(&XboxDxgiOutput::GetDisplayModeList),     // 8  +0x40
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 9  +0x48
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 10 +0x50
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 11 +0x58
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 12 +0x60
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 13 +0x68
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 14 +0x70
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 15 +0x78
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 16 +0x80
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 17 +0x88
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 18 +0x90
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 19 +0x98
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 20 +0xA0
-    reinterpret_cast<const void*>(&XboxDxgiOutput::GetDisplayModeListX),    // 21 +0xA8
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 22 +0xB0
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 23 +0xB8
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 24 +0xC0
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 25 +0xC8
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 26 +0xD0
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 27 +0xD8
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 28 +0xE0
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 29 +0xE8
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubOk),                 // 30 +0xF0
-    reinterpret_cast<const void*>(&XboxDxgiOutput::StubZero),               // 31 +0xF8
+    XSX_ABI_SLOT(&XboxDxgiOutput::Qi),                               //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxDxgiOutput::AddRef),                           //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxDxgiOutput::Release),                          //   2 +0x010 Release
+    XSX_ABI_SLOT(&XboxDxgiOutput::SetPrivateData),                   //   3 +0x018 SetPrivateData
+    XSX_ABI_SLOT(&XboxDxgiOutput::SetPrivateDataInterface),          //   4 +0x020 SetPrivateDataInterface
+    XSX_ABI_SLOT(&XboxDxgiOutput::GetPrivateData),                   //   5 +0x028 GetPrivateData
+    XSX_ABI_SLOT(&XboxDxgiOutput::GetParent),                        //   6 +0x030 GetParent
+    XSX_ABI_SLOT(&XboxDxgiOutput::GetDesc),                          //   7 +0x038 GetDesc
+    XSX_ABI_SLOT(&XboxDxgiOutput::GetDisplayModeList),               //   8 +0x040 GetDisplayModeList
+    XSX_ABI_TRAP(DxgiOutput, 9),                                     //   9 +0x048 FindClosestMatchingMode
+    XSX_ABI_TRAP(DxgiOutput, 10),                                    //  10 +0x050 WaitForVBlank
+    XSX_ABI_TRAP(DxgiOutput, 11),                                    //  11 +0x058 TakeOwnership
+    XSX_ABI_TRAP(DxgiOutput, 12),                                    //  12 +0x060 ReleaseOwnership
+    XSX_ABI_TRAP(DxgiOutput, 13),                                    //  13 +0x068 GetGammaControlCapabilities
+    XSX_ABI_TRAP(DxgiOutput, 14),                                    //  14 +0x070 SetGammaControl
+    XSX_ABI_TRAP(DxgiOutput, 15),                                    //  15 +0x078 GetGammaControl
+    XSX_ABI_TRAP(DxgiOutput, 16),                                    //  16 +0x080 SetDisplaySurface
+    XSX_ABI_TRAP(DxgiOutput, 17),                                    //  17 +0x088 GetDisplaySurfaceData
+    XSX_ABI_TRAP(DxgiOutput, 18),                                    //  18 +0x090 GetFrameStatistics
+    XSX_ABI_TRAP(DxgiOutput, 19),                                    //  19 +0x098 GetRefreshRate
+    XSX_ABI_TRAP(DxgiOutput, 20),                                    //  20 +0x0A0 GetAspectRatio
+    XSX_ABI_SLOT(&XboxDxgiOutput::GetDisplayModeListX),              //  21 +0x0A8 GetDisplayModeListX
+    XSX_ABI_TRAP(DxgiOutput, 22),                                    //  22 +0x0B0 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiOutput, 23),                                    //  23 +0x0B8 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiOutput, 24),                                    //  24 +0x0C0 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiOutput, 25),                                    //  25 +0x0C8 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiOutput, 26),                                    //  26 +0x0D0 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiOutput, 27),                                    //  27 +0x0D8 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiOutput, 28),                                    //  28 +0x0E0 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiOutput, 29),                                    //  29 +0x0E8 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiOutput, 30),                                    //  30 +0x0F0 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiOutput, 31),                                    //  31 +0x0F8 <slot beyond guest table>
+};
+const abi::SlotKind kDxgiOutputVtableKinds[32] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
 };
 
 struct XboxDxgiAdapter {
@@ -2786,34 +2828,41 @@ struct XboxDxgiAdapter {
         info->CurrentReservation = 0;
         return S_OK;
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
 };
 
 const void* const kDxgiAdapterVtable[24] = {
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::Qi),                     // 0  +0x00
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::AddRef),                 // 1  +0x08
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::Release),                // 2  +0x10
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::SetPrivateData),         // 3  +0x18
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::SetPrivateDataInterface),// 4  +0x20
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::GetPrivateData),         // 5  +0x28
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::GetParent),              // 6  +0x30
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::EnumOutputs),            // 7  +0x38
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::GetDesc),                // 8  +0x40
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::CheckInterfaceSupport),  // 9  +0x48
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::GetDesc1),               // 10 +0x50
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::GetDesc2),               // 11 +0x58
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 12 +0x60
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 13 +0x68
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::QueryVideoMemoryInfo),   // 14 +0x70
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 15 +0x78
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 16 +0x80
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 17 +0x88
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 18 +0x90
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 19 +0x98
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 20 +0xA0
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 21 +0xA8
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 22 +0xB0
-    reinterpret_cast<const void*>(&XboxDxgiAdapter::StubOk),                 // 23 +0xB8
+    XSX_ABI_SLOT(&XboxDxgiAdapter::Qi),                              //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxDxgiAdapter::AddRef),                          //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxDxgiAdapter::Release),                         //   2 +0x010 Release
+    XSX_ABI_SLOT(&XboxDxgiAdapter::SetPrivateData),                  //   3 +0x018 SetPrivateData
+    XSX_ABI_SLOT(&XboxDxgiAdapter::SetPrivateDataInterface),         //   4 +0x020 SetPrivateDataInterface
+    XSX_ABI_SLOT(&XboxDxgiAdapter::GetPrivateData),                  //   5 +0x028 GetPrivateData
+    XSX_ABI_SLOT(&XboxDxgiAdapter::GetParent),                       //   6 +0x030 GetParent
+    XSX_ABI_SLOT(&XboxDxgiAdapter::EnumOutputs),                     //   7 +0x038 EnumOutputs
+    XSX_ABI_SLOT(&XboxDxgiAdapter::GetDesc),                         //   8 +0x040 GetDesc
+    XSX_ABI_SLOT(&XboxDxgiAdapter::CheckInterfaceSupport),           //   9 +0x048 CheckInterfaceSupport
+    XSX_ABI_SLOT(&XboxDxgiAdapter::GetDesc1),                        //  10 +0x050 GetDesc1
+    XSX_ABI_SLOT(&XboxDxgiAdapter::GetDesc2),                        //  11 +0x058 GetDesc2
+    XSX_ABI_TRAP(DxgiAdapter, 12),                                   //  12 +0x060 RegisterHardwareContentProtectionTeardownStatusEvent
+    XSX_ABI_TRAP(DxgiAdapter, 13),                                   //  13 +0x068 UnregisterHardwareContentProtectionTeardownStatus
+    XSX_ABI_SLOT(&XboxDxgiAdapter::QueryVideoMemoryInfo),            //  14 +0x070 QueryVideoMemoryInfo
+    XSX_ABI_TRAP(DxgiAdapter, 15),                                   //  15 +0x078 SetVideoMemoryReservation
+    XSX_ABI_TRAP(DxgiAdapter, 16),                                   //  16 +0x080 RegisterVideoMemoryBudgetChangeNotificationEvent
+    XSX_ABI_TRAP(DxgiAdapter, 17),                                   //  17 +0x088 UnregisterVideoMemoryBudgetChangeNotification
+    XSX_ABI_TRAP(DxgiAdapter, 18),                                   //  18 +0x090 GetDesc3
+    XSX_ABI_TRAP(DxgiAdapter, 19),                                   //  19 +0x098 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiAdapter, 20),                                   //  20 +0x0A0 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiAdapter, 21),                                   //  21 +0x0A8 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiAdapter, 22),                                   //  22 +0x0B0 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiAdapter, 23),                                   //  23 +0x0B8 <slot beyond guest table>
+};
+const abi::SlotKind kDxgiAdapterVtableKinds[24] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap,
 };
 
 struct XboxDxgiDevice {
@@ -2853,7 +2902,6 @@ struct XboxDxgiDevice {
         if (r == 0) delete self;
         return r;
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
     static HRESULT WINAPI GetParent(XboxDxgiDevice* s, REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
@@ -2895,30 +2943,38 @@ struct XboxDxgiDevice {
 };
 
 const void* const kDxgiDeviceVtable[24] = {
-    reinterpret_cast<const void*>(&XboxDxgiDevice::Qi),                 // 0  +0x00
-    reinterpret_cast<const void*>(&XboxDxgiDevice::AddRef),             // 1  +0x08
-    reinterpret_cast<const void*>(&XboxDxgiDevice::Release),            // 2  +0x10
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 3  +0x18 SetPrivateData
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 4  +0x20 SetPrivateDataInterface
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 5  +0x28 GetPrivateData
-    reinterpret_cast<const void*>(&XboxDxgiDevice::GetParent),          // 6  +0x30
-    reinterpret_cast<const void*>(&XboxDxgiDevice::GetAdapter),         // 7  +0x38
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 8  +0x40 CreateSurface
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 9  +0x48 QueryResourceResidency
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 10 +0x50 SetGPUThreadPriority
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 11 +0x58 GetGPUThreadPriority
-    reinterpret_cast<const void*>(&XboxDxgiDevice::SetMaxFrameLatency), // 12 +0x60
-    reinterpret_cast<const void*>(&XboxDxgiDevice::GetMaxFrameLatency), // 13 +0x68
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 14 +0x70
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 15 +0x78
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 16 +0x80
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 17 +0x88
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 18 +0x90
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 19 +0x98
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 20 +0xA0
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 21 +0xA8
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 22 +0xB0
-    reinterpret_cast<const void*>(&XboxDxgiDevice::StubOk),             // 23 +0xB8
+    XSX_ABI_SLOT(&XboxDxgiDevice::Qi),                               //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxDxgiDevice::AddRef),                           //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxDxgiDevice::Release),                          //   2 +0x010 Release
+    XSX_ABI_TRAP(DxgiDevice, 3),                                     //   3 +0x018 SetPrivateData
+    XSX_ABI_TRAP(DxgiDevice, 4),                                     //   4 +0x020 SetPrivateDataInterface
+    XSX_ABI_TRAP(DxgiDevice, 5),                                     //   5 +0x028 GetPrivateData
+    XSX_ABI_SLOT(&XboxDxgiDevice::GetParent),                        //   6 +0x030 GetParent
+    XSX_ABI_SLOT(&XboxDxgiDevice::GetAdapter),                       //   7 +0x038 GetAdapter
+    XSX_ABI_TRAP(DxgiDevice, 8),                                     //   8 +0x040 CreateSurface
+    XSX_ABI_TRAP(DxgiDevice, 9),                                     //   9 +0x048 QueryResourceResidency
+    XSX_ABI_HINT(DxgiDevice, 10),                                    //  10 +0x050 SetGPUThreadPriority
+    XSX_ABI_TRAP(DxgiDevice, 11),                                    //  11 +0x058 GetGPUThreadPriority
+    XSX_ABI_SLOT(&XboxDxgiDevice::SetMaxFrameLatency),               //  12 +0x060 SetMaximumFrameLatency
+    XSX_ABI_SLOT(&XboxDxgiDevice::GetMaxFrameLatency),               //  13 +0x068 GetMaximumFrameLatency
+    XSX_ABI_TRAP(DxgiDevice, 14),                                    //  14 +0x070 OfferResources
+    XSX_ABI_TRAP(DxgiDevice, 15),                                    //  15 +0x078 ReclaimResources
+    XSX_ABI_TRAP(DxgiDevice, 16),                                    //  16 +0x080 EnqueueSetEvent
+    XSX_ABI_HINT(DxgiDevice, 17),                                    //  17 +0x088 Trim
+    XSX_ABI_TRAP(DxgiDevice, 18),                                    //  18 +0x090 OfferResources1
+    XSX_ABI_TRAP(DxgiDevice, 19),                                    //  19 +0x098 ReclaimResources1
+    XSX_ABI_TRAP(DxgiDevice, 20),                                    //  20 +0x0A0 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiDevice, 21),                                    //  21 +0x0A8 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiDevice, 22),                                    //  22 +0x0B0 <slot beyond guest table>
+    XSX_ABI_TRAP(DxgiDevice, 23),                                    //  23 +0x0B8 <slot beyond guest table>
+};
+const abi::SlotKind kDxgiDeviceVtableKinds[24] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap,
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept {
@@ -8967,7 +9023,7 @@ struct XboxCommandList {
             }
         }
         constexpr UINT kGpuTimestamp = 0x1u, kSystemTimestamp = 0x2u;
-        const auto method = abi::CommandListMethod(slot);
+        const auto method = abi::MethodName(abi::Interface::CommandList, slot);
         if ((flags && !is_64bit) || (flags & ~(kGpuTimestamp | kSystemTimestamp)) ||
             flags == (kGpuTimestamp | kSystemTimestamp))
             xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", slot, std::string(method) + " with unsupported flags", caller);
@@ -9050,10 +9106,10 @@ struct XboxCommandList {
     }
     // Before the list runs: a pending bottom-of-pipe write from an earlier submission becomes
     // a queue wait on its publication; without one, memory already holds what the GPU reads.
-    static void ResolveSubmittedValueWait(ID3D12CommandQueue* queue, const ValueWait& wait) {
+    static void ResolveSubmittedValueWait(ID3D12CommandQueue* queue, const PipeWriteLedger& ledger, const ValueWait& wait) {
         const std::size_t bytes = wait.is_64bit ? 8u : 4u;
         bool overlap = false;
-        const auto write = PipeWriteLedger::Instance().Last(wait.address, bytes, overlap);
+        const auto write = ledger.Last(wait.address, bytes, overlap);
         if (overlap) AbortValueWait(wait, "partly overlapping bottom-of-pipe write");
         if (write && write->published->GetCompletedValue() < write->serial) {
             if (write->kind != PipeValue::literal) AbortValueWait(wait, "producer writes a timestamp");
@@ -9384,6 +9440,7 @@ struct XboxCommandList {
 // XboxFence (Unified-Memory-Polling ueber Slot +0x60 GetCpuVirtualAddressX @ 0x144FB0AE6)
 // ---------------------------------------------------------------------------
 extern const void* const kFenceVtable[24];
+extern const abi::SlotKind kFenceVtableKinds[24];
 
 #pragma warning(push)
 #pragma warning(disable : 4324)
@@ -9524,35 +9581,42 @@ struct alignas(64) XboxFence {
         (void)s->SyncFromNative();
         return reinterpret_cast<const volatile UINT64*>(&s->cpu_completed_value);
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
 };
 #pragma warning(pop)
 
 const void* const kFenceVtable[24] = {
-    reinterpret_cast<const void*>(&XboxFence::Qi),                    // 0  +0x00
-    reinterpret_cast<const void*>(&XboxFence::AddRef),                // 1  +0x08
-    reinterpret_cast<const void*>(&XboxFence::Release),               // 2  +0x10
-    reinterpret_cast<const void*>(&XboxFence::GetPrivateData),        // 3  +0x18
-    reinterpret_cast<const void*>(&XboxFence::SetPrivateData),        // 4  +0x20
-    reinterpret_cast<const void*>(&XboxFence::SetPrivateDataInterface), // 5 +0x28
-    reinterpret_cast<const void*>(&XboxFence::SetName),               // 6  +0x30
-    reinterpret_cast<const void*>(&XboxFence::GetDevice),             // 7  +0x38
-    reinterpret_cast<const void*>(&XboxFence::GetCompletedValue),     // 8  +0x40
-    reinterpret_cast<const void*>(&XboxFence::SetEventOnCompletion),  // 9  +0x48
-    reinterpret_cast<const void*>(&XboxFence::Signal),                // 10 +0x50
-    reinterpret_cast<const void*>(&XboxFence::GetCreationFlags),      // 11 +0x58
-    reinterpret_cast<const void*>(&XboxFence::GetCpuVirtualAddressX), // 12 +0x60
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 13 +0x68
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 14 +0x70
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 15 +0x78
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 16 +0x80
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 17 +0x88
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 18 +0x90
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 19 +0x98
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 20 +0xA0
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 21 +0xA8
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 22 +0xB0
-    reinterpret_cast<const void*>(&XboxFence::StubOk),                // 23 +0xB8
+    XSX_ABI_SLOT(&XboxFence::Qi),                                    //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxFence::AddRef),                                //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxFence::Release),                               //   2 +0x010 Release
+    XSX_ABI_SLOT(&XboxFence::GetPrivateData),                        //   3 +0x018 GetPrivateData
+    XSX_ABI_SLOT(&XboxFence::SetPrivateData),                        //   4 +0x020 SetPrivateData
+    XSX_ABI_SLOT(&XboxFence::SetPrivateDataInterface),               //   5 +0x028 SetPrivateDataInterface
+    XSX_ABI_SLOT(&XboxFence::SetName),                               //   6 +0x030 SetName
+    XSX_ABI_SLOT(&XboxFence::GetDevice),                             //   7 +0x038 GetDevice
+    XSX_ABI_SLOT(&XboxFence::GetCompletedValue),                     //   8 +0x040 GetCompletedValue
+    XSX_ABI_SLOT(&XboxFence::SetEventOnCompletion),                  //   9 +0x048 SetEventOnCompletion
+    XSX_ABI_SLOT(&XboxFence::Signal),                                //  10 +0x050 Signal
+    XSX_ABI_SLOT(&XboxFence::GetCreationFlags),                      //  11 +0x058 GetCreationFlags
+    XSX_ABI_SLOT(&XboxFence::GetCpuVirtualAddressX),                 //  12 +0x060 GetGpuAddressX
+    XSX_ABI_TRAP(Fence, 13),                                         //  13 +0x068 <slot beyond guest table>
+    XSX_ABI_TRAP(Fence, 14),                                         //  14 +0x070 <slot beyond guest table>
+    XSX_ABI_TRAP(Fence, 15),                                         //  15 +0x078 <slot beyond guest table>
+    XSX_ABI_TRAP(Fence, 16),                                         //  16 +0x080 <slot beyond guest table>
+    XSX_ABI_TRAP(Fence, 17),                                         //  17 +0x088 <slot beyond guest table>
+    XSX_ABI_TRAP(Fence, 18),                                         //  18 +0x090 <slot beyond guest table>
+    XSX_ABI_TRAP(Fence, 19),                                         //  19 +0x098 <slot beyond guest table>
+    XSX_ABI_TRAP(Fence, 20),                                         //  20 +0x0A0 <slot beyond guest table>
+    XSX_ABI_TRAP(Fence, 21),                                         //  21 +0x0A8 <slot beyond guest table>
+    XSX_ABI_TRAP(Fence, 22),                                         //  22 +0x0B0 <slot beyond guest table>
+    XSX_ABI_TRAP(Fence, 23),                                         //  23 +0x0B8 <slot beyond guest table>
+};
+const abi::SlotKind kFenceVtableKinds[24] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap,
 };
 
 ID3D12Fence* UnwrapFence(void* p) noexcept {
@@ -10378,11 +10442,11 @@ struct XboxCommandQueue {
                 if (wait_first) {
                     const auto& group = waiting_lists[next_wait++];
                     submit_until(group.index);
-                    for (const auto& wait : group.waits) XboxCommandList::ResolveSubmittedValueWait(s->native, wait);
+                    for (const auto& wait : group.waits) XboxCommandList::ResolveSubmittedValueWait(s->native, s->owner->pipe_writes, wait);
                 } else {
                     auto& group = marked_lists[next_mark++];
                     submit_until(group.end);
-                    if (FAILED(s->pipe_markers.Enqueue(s->owner->native, s->native, std::move(group.marks))))
+                    if (FAILED(s->pipe_markers.Enqueue(s->owner->native, s->native, std::move(group.marks), s->owner->pipe_writes)))
                         XSX_LOG_ERROR("D3D12", "Could not submit bottom-of-pipe markers");
                 }
             }
@@ -10591,9 +10655,16 @@ struct XboxCommandQueue {
         if (out_desc && s && s->native) *out_desc = s->native->GetDesc();
         return out_desc;
     }
-    // Xbox SuspendX (+0xB8) & ResumeX (+0xC0)
-    static HRESULT WINAPI SuspendX(XboxCommandQueue* /*s*/, UINT /*flags*/) { return S_OK; }
-    static HRESULT WINAPI ResumeX(XboxCommandQueue* /*s*/) { return S_OK; }
+    // Slots 25/34/37 SignalX(Fence, Value, FlushFlags), Signal2X(Fence, Value, SyncBottom, SyncTop) and
+    // WaitX(Fence, Value, SyncTop). A native signal completes after all earlier work with its
+    // writes visible, and a native wait holds all later work, which covers every flush and sync request.
+    static HRESULT WINAPI SignalX(XboxCommandQueue* s, void* fence, UINT64 val, UINT) { return Signal(s, fence, val); }
+    static HRESULT WINAPI Signal2X(XboxCommandQueue* s, void* fence, UINT64 val, const void*, const void*) {
+        return Signal(s, fence, val);
+    }
+    static HRESULT WINAPI WaitX(XboxCommandQueue* s, void* fence, UINT64 val, const void*) { return Wait(s, fence, val); }
+    // Slot 27 KickoffX: ExecuteCommandLists already hands each submission to the native queue.
+    static void WINAPI KickoffX(XboxCommandQueue*) {}
 
     static UINT FitDesktopWindowMessage() noexcept {
         static const UINT message = RegisterWindowMessageW(L"XSX.FitDesktopPresentationWindow");
@@ -11127,7 +11198,6 @@ struct XboxCommandQueue {
         ExecuteCommandLists(s, count, lists);
         return S_OK;
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
 };
 
 // ---------------------------------------------------------------------------
@@ -11357,12 +11427,28 @@ void STDMETHODCALLTYPE DiagnosticsBridge::SetComputeAliasModeOverride(int mode) 
     }
 }
 
-abi::SlotKind DescribeCommandListSlotKind(unsigned slot);
-
-HRESULT STDMETHODCALLTYPE DiagnosticsBridge::DescribeCommandListSlot(UINT slot, const char** method, UINT* kind) {
-    if (slot >= abi::kCommandListSlotCapacity || !method || !kind) return E_INVALIDARG;
-    *method = abi::CommandListMethod(slot).data();
-    *kind = static_cast<UINT>(DescribeCommandListSlotKind(slot));
+HRESULT STDMETHODCALLTYPE DiagnosticsBridge::DescribeAbiSlot(UINT iface, UINT slot, const char** method, UINT* kind) {
+    if (!method || !kind) return E_INVALIDARG;
+    const abi::SlotKind* kinds = nullptr;
+    std::size_t count = 0;
+    switch (static_cast<abi::Interface>(iface)) {
+        case abi::Interface::CommandList: kinds = kCmdListVtableKinds; count = std::size(kCmdListVtableKinds); break;
+        case abi::Interface::Device: kinds = kDeviceVtableKinds; count = std::size(kDeviceVtableKinds); break;
+        case abi::Interface::CommandQueue: kinds = kQueueVtableKinds; count = std::size(kQueueVtableKinds); break;
+        case abi::Interface::PipelineState: kinds = kPsoVtableKinds; count = std::size(kPsoVtableKinds); break;
+        case abi::Interface::Resource: kinds = kResourceVtableKinds; count = std::size(kResourceVtableKinds); break;
+        case abi::Interface::Fence: kinds = kFenceVtableKinds; count = std::size(kFenceVtableKinds); break;
+        case abi::Interface::DescriptorHeap: kinds = kDescHeapVtableKinds; count = std::size(kDescHeapVtableKinds); break;
+        case abi::Interface::CommandAllocator: kinds = kCmdAllocVtableKinds; count = std::size(kCmdAllocVtableKinds); break;
+        case abi::Interface::StateObjectProperties: kinds = kStateObjPropsVtableKinds; count = std::size(kStateObjPropsVtableKinds); break;
+        case abi::Interface::DxgiOutput: kinds = kDxgiOutputVtableKinds; count = std::size(kDxgiOutputVtableKinds); break;
+        case abi::Interface::DxgiAdapter: kinds = kDxgiAdapterVtableKinds; count = std::size(kDxgiAdapterVtableKinds); break;
+        case abi::Interface::DxgiDevice: kinds = kDxgiDeviceVtableKinds; count = std::size(kDxgiDeviceVtableKinds); break;
+        default: return E_INVALIDARG;
+    }
+    if (slot >= count) return E_INVALIDARG;
+    *method = abi::MethodName(static_cast<abi::Interface>(iface), slot).data();
+    *kind = static_cast<UINT>(kinds[slot]);
     return S_OK;
 }
 
@@ -12145,6 +12231,7 @@ HRESULT WINAPI Dev_CreateCommandQueue(XboxDevice* d, const D3D12_COMMAND_QUEUE_D
 // (game_scarlett_master.exe ruft z. B. Slot +0x458 bei 0x142474CCE auf).
 // ---------------------------------------------------------------------------
 extern const void* const kCmdAllocVtable[192];
+extern const abi::SlotKind kCmdAllocVtableKinds[192];
 
 struct XboxCommandAllocator {
     struct PooledAlloc {
@@ -12235,7 +12322,6 @@ struct XboxCommandAllocator {
     static HRESULT WINAPI ConfigureChunkCallbackX(XboxCommandAllocator* /*s*/, const void* /*cb*/, void* /*ctx*/) {
         return S_OK;
     }
-    static HRESULT WINAPI StubOk() { return S_OK; }
 };
 
 void AcquireOpenAllocRef(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept {
@@ -12291,48 +12377,241 @@ void TagSubmittedAllocInFlight(void* raw_xa, ID3D12CommandAllocator* nat_alloc, 
     }
 }
 
-#define XSX_ALLOC_STUB reinterpret_cast<const void*>(&XboxCommandAllocator::StubOk)
 const void* const kCmdAllocVtable[192] = {
-    reinterpret_cast<const void*>(&XboxCommandAllocator::Qi),                      // 0 +0x00
-    reinterpret_cast<const void*>(&XboxCommandAllocator::AddRef),                  // 1 +0x08
-    reinterpret_cast<const void*>(&XboxCommandAllocator::Release),                 // 2 +0x10
-    reinterpret_cast<const void*>(&XboxCommandAllocator::GetPrivateData),          // 3 +0x18
-    reinterpret_cast<const void*>(&XboxCommandAllocator::SetPrivateData),          // 4 +0x20
-    reinterpret_cast<const void*>(&XboxCommandAllocator::SetPrivateDataInterface), // 5 +0x28
-    reinterpret_cast<const void*>(&XboxCommandAllocator::SetName),                 // 6 +0x30
-    reinterpret_cast<const void*>(&XboxCommandAllocator::GetDevice),               // 7 +0x38
-    reinterpret_cast<const void*>(&XboxCommandAllocator::Reset),                   // 8 +0x40
-    reinterpret_cast<const void*>(&XboxCommandAllocator::ConfigureChunkCallbackX), // 9 +0x48 (RAGE @ 0x1401884FE)
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB, XSX_ALLOC_STUB,
-    XSX_ALLOC_STUB,
+    XSX_ABI_SLOT(&XboxCommandAllocator::Qi),                         //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxCommandAllocator::AddRef),                     //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxCommandAllocator::Release),                    //   2 +0x010 Release
+    XSX_ABI_SLOT(&XboxCommandAllocator::GetPrivateData),             //   3 +0x018 GetPrivateData
+    XSX_ABI_SLOT(&XboxCommandAllocator::SetPrivateData),             //   4 +0x020 SetPrivateData
+    XSX_ABI_SLOT(&XboxCommandAllocator::SetPrivateDataInterface),    //   5 +0x028 SetPrivateDataInterface
+    XSX_ABI_SLOT(&XboxCommandAllocator::SetName),                    //   6 +0x030 SetName
+    XSX_ABI_SLOT(&XboxCommandAllocator::GetDevice),                  //   7 +0x038 GetDevice
+    XSX_ABI_SLOT(&XboxCommandAllocator::Reset),                      //   8 +0x040 Reset
+    XSX_ABI_SLOT(&XboxCommandAllocator::ConfigureChunkCallbackX),    //   9 +0x048 SetAllocatorCallbackX
+    XSX_ABI_TRAP(CommandAllocator, 10),                              //  10 +0x050 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 11),                              //  11 +0x058 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 12),                              //  12 +0x060 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 13),                              //  13 +0x068 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 14),                              //  14 +0x070 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 15),                              //  15 +0x078 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 16),                              //  16 +0x080 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 17),                              //  17 +0x088 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 18),                              //  18 +0x090 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 19),                              //  19 +0x098 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 20),                              //  20 +0x0A0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 21),                              //  21 +0x0A8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 22),                              //  22 +0x0B0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 23),                              //  23 +0x0B8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 24),                              //  24 +0x0C0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 25),                              //  25 +0x0C8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 26),                              //  26 +0x0D0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 27),                              //  27 +0x0D8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 28),                              //  28 +0x0E0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 29),                              //  29 +0x0E8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 30),                              //  30 +0x0F0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 31),                              //  31 +0x0F8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 32),                              //  32 +0x100 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 33),                              //  33 +0x108 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 34),                              //  34 +0x110 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 35),                              //  35 +0x118 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 36),                              //  36 +0x120 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 37),                              //  37 +0x128 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 38),                              //  38 +0x130 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 39),                              //  39 +0x138 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 40),                              //  40 +0x140 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 41),                              //  41 +0x148 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 42),                              //  42 +0x150 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 43),                              //  43 +0x158 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 44),                              //  44 +0x160 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 45),                              //  45 +0x168 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 46),                              //  46 +0x170 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 47),                              //  47 +0x178 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 48),                              //  48 +0x180 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 49),                              //  49 +0x188 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 50),                              //  50 +0x190 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 51),                              //  51 +0x198 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 52),                              //  52 +0x1A0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 53),                              //  53 +0x1A8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 54),                              //  54 +0x1B0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 55),                              //  55 +0x1B8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 56),                              //  56 +0x1C0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 57),                              //  57 +0x1C8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 58),                              //  58 +0x1D0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 59),                              //  59 +0x1D8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 60),                              //  60 +0x1E0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 61),                              //  61 +0x1E8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 62),                              //  62 +0x1F0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 63),                              //  63 +0x1F8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 64),                              //  64 +0x200 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 65),                              //  65 +0x208 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 66),                              //  66 +0x210 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 67),                              //  67 +0x218 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 68),                              //  68 +0x220 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 69),                              //  69 +0x228 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 70),                              //  70 +0x230 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 71),                              //  71 +0x238 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 72),                              //  72 +0x240 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 73),                              //  73 +0x248 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 74),                              //  74 +0x250 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 75),                              //  75 +0x258 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 76),                              //  76 +0x260 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 77),                              //  77 +0x268 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 78),                              //  78 +0x270 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 79),                              //  79 +0x278 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 80),                              //  80 +0x280 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 81),                              //  81 +0x288 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 82),                              //  82 +0x290 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 83),                              //  83 +0x298 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 84),                              //  84 +0x2A0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 85),                              //  85 +0x2A8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 86),                              //  86 +0x2B0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 87),                              //  87 +0x2B8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 88),                              //  88 +0x2C0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 89),                              //  89 +0x2C8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 90),                              //  90 +0x2D0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 91),                              //  91 +0x2D8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 92),                              //  92 +0x2E0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 93),                              //  93 +0x2E8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 94),                              //  94 +0x2F0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 95),                              //  95 +0x2F8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 96),                              //  96 +0x300 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 97),                              //  97 +0x308 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 98),                              //  98 +0x310 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 99),                              //  99 +0x318 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 100),                             // 100 +0x320 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 101),                             // 101 +0x328 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 102),                             // 102 +0x330 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 103),                             // 103 +0x338 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 104),                             // 104 +0x340 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 105),                             // 105 +0x348 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 106),                             // 106 +0x350 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 107),                             // 107 +0x358 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 108),                             // 108 +0x360 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 109),                             // 109 +0x368 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 110),                             // 110 +0x370 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 111),                             // 111 +0x378 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 112),                             // 112 +0x380 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 113),                             // 113 +0x388 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 114),                             // 114 +0x390 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 115),                             // 115 +0x398 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 116),                             // 116 +0x3A0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 117),                             // 117 +0x3A8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 118),                             // 118 +0x3B0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 119),                             // 119 +0x3B8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 120),                             // 120 +0x3C0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 121),                             // 121 +0x3C8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 122),                             // 122 +0x3D0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 123),                             // 123 +0x3D8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 124),                             // 124 +0x3E0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 125),                             // 125 +0x3E8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 126),                             // 126 +0x3F0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 127),                             // 127 +0x3F8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 128),                             // 128 +0x400 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 129),                             // 129 +0x408 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 130),                             // 130 +0x410 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 131),                             // 131 +0x418 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 132),                             // 132 +0x420 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 133),                             // 133 +0x428 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 134),                             // 134 +0x430 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 135),                             // 135 +0x438 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 136),                             // 136 +0x440 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 137),                             // 137 +0x448 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 138),                             // 138 +0x450 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 139),                             // 139 +0x458 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 140),                             // 140 +0x460 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 141),                             // 141 +0x468 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 142),                             // 142 +0x470 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 143),                             // 143 +0x478 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 144),                             // 144 +0x480 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 145),                             // 145 +0x488 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 146),                             // 146 +0x490 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 147),                             // 147 +0x498 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 148),                             // 148 +0x4A0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 149),                             // 149 +0x4A8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 150),                             // 150 +0x4B0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 151),                             // 151 +0x4B8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 152),                             // 152 +0x4C0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 153),                             // 153 +0x4C8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 154),                             // 154 +0x4D0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 155),                             // 155 +0x4D8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 156),                             // 156 +0x4E0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 157),                             // 157 +0x4E8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 158),                             // 158 +0x4F0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 159),                             // 159 +0x4F8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 160),                             // 160 +0x500 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 161),                             // 161 +0x508 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 162),                             // 162 +0x510 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 163),                             // 163 +0x518 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 164),                             // 164 +0x520 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 165),                             // 165 +0x528 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 166),                             // 166 +0x530 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 167),                             // 167 +0x538 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 168),                             // 168 +0x540 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 169),                             // 169 +0x548 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 170),                             // 170 +0x550 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 171),                             // 171 +0x558 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 172),                             // 172 +0x560 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 173),                             // 173 +0x568 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 174),                             // 174 +0x570 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 175),                             // 175 +0x578 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 176),                             // 176 +0x580 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 177),                             // 177 +0x588 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 178),                             // 178 +0x590 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 179),                             // 179 +0x598 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 180),                             // 180 +0x5A0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 181),                             // 181 +0x5A8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 182),                             // 182 +0x5B0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 183),                             // 183 +0x5B8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 184),                             // 184 +0x5C0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 185),                             // 185 +0x5C8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 186),                             // 186 +0x5D0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 187),                             // 187 +0x5D8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 188),                             // 188 +0x5E0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 189),                             // 189 +0x5E8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 190),                             // 190 +0x5F0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandAllocator, 191),                             // 191 +0x5F8 <slot beyond guest table>
 };
-static_assert(sizeof(kCmdAllocVtable) / sizeof(kCmdAllocVtable[0]) == 192u, "kCmdAllocVtable size");
-#undef XSX_ALLOC_STUB
+const abi::SlotKind kCmdAllocVtableKinds[192] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+};
 
 ID3D12CommandAllocator* UnwrapCommandAllocator(void* p) noexcept {
     if (!p) return nullptr;
@@ -16774,9 +17053,11 @@ void WINAPI Dev5_GetRaytracingPrebuildInfo(XboxDevice* d,
     }
 }
 
+// Slot 111 (+0x378) CreateSamplerFeedbackUnorderedAccessViewX(pTargetedResource, pFeedbackResource, pDesc, DestDescriptor).
 void WINAPI Dev8_CreateSamplerFeedbackUAV(XboxDevice* d,
                                           void* targeted_res,
                                           void* feedback_res,
+                                          const D3D12_UNORDERED_ACCESS_VIEW_DESC* view,
                                           std::uint64_t dest_cpu_handle) {
     if (!d) return;
     if (d->producer_uavs) ForgetProducerUav(d->guest_views->Resolve(dest_cpu_handle));
@@ -16796,6 +17077,11 @@ void WINAPI Dev8_CreateSamplerFeedbackUAV(XboxDevice* d,
             return;
         }
     }
+    // Without native sampler feedback the feedback resource is an ordinary UAV target.
+    if (view) {
+        d->native->CreateUnorderedAccessView(nat_fb, nullptr, view, cpu_h);
+        return;
+    }
     if (nat_fb && fb_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         uav.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -16803,7 +17089,10 @@ void WINAPI Dev8_CreateSamplerFeedbackUAV(XboxDevice* d,
         uav.Buffer.NumElements = static_cast<UINT>(nat_fb->GetDesc().Width / 4ULL);
         uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
         d->native->CreateUnorderedAccessView(nat_fb, nullptr, &uav, cpu_h);
+        return;
     }
+    xsx::AbortUnimplementedApi("ID3D12Device", 111,
+        "CreateSamplerFeedbackUnorderedAccessViewX for a texture without native feedback or view description", _ReturnAddress());
 }
 
 void WINAPI Dev8_GetCopyableFootprints1(XboxDevice* d,
@@ -17133,46 +17422,58 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
 // Vtables
 // ---------------------------------------------------------------------------
 const void* const kQueueVtable[40] = {
-    reinterpret_cast<const void*>(&XboxCommandQueue::Qi),                   // +0x00
-    reinterpret_cast<const void*>(&XboxCommandQueue::AddRef),               // +0x08
-    reinterpret_cast<const void*>(&XboxCommandQueue::Release),              // +0x10
-    reinterpret_cast<const void*>(&XboxCommandQueue::GetPrivateData),       // +0x18
-    reinterpret_cast<const void*>(&XboxCommandQueue::SetPrivateData),       // +0x20
-    reinterpret_cast<const void*>(&XboxCommandQueue::SetPrivateDataInterface), // +0x28
-    reinterpret_cast<const void*>(&XboxCommandQueue::SetName),              // +0x30
-    reinterpret_cast<const void*>(&XboxCommandQueue::GetDevice),            // +0x38
-    reinterpret_cast<const void*>(&XboxCommandQueue::UpdateTileMappings),   // +0x40
-    reinterpret_cast<const void*>(&XboxCommandQueue::CopyTileMappings),     // +0x48
-    reinterpret_cast<const void*>(&XboxCommandQueue::ExecuteCommandLists),  // +0x50
-    reinterpret_cast<const void*>(&XboxCommandQueue::SetMarker),            // +0x58
-    reinterpret_cast<const void*>(&XboxCommandQueue::BeginEvent),           // +0x60
-    reinterpret_cast<const void*>(&XboxCommandQueue::EndEvent),             // +0x68
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x70 (Xbox Queue Extension 0)
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x78 (Xbox Queue Extension 1)
-    reinterpret_cast<const void*>(&XboxCommandQueue::Signal),               // +0x80 (Xbox Slot 16 @ 0x142482605)
-    reinterpret_cast<const void*>(&XboxCommandQueue::Wait),                 // +0x88 (Xbox Slot 17)
-    reinterpret_cast<const void*>(&XboxCommandQueue::GetTimestampFrequency),// +0x90 (Xbox Slot 18 @ 0x1424841A6)
-    reinterpret_cast<const void*>(&XboxCommandQueue::GetClockCalibration),  // +0x98 (Xbox Slot 19)
-    reinterpret_cast<const void*>(&XboxCommandQueue::GetDesc),              // +0xA0 (Xbox Slot 20, sret)
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0xA8
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0xB0
-    reinterpret_cast<const void*>(&XboxCommandQueue::SuspendX),             // +0xB8
-    reinterpret_cast<const void*>(&XboxCommandQueue::ResumeX),              // +0xC0
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0xC8
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0xD0
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0xD8
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0xE0
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0xE8
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0xF0
-    reinterpret_cast<const void*>(&XboxCommandQueue::CopyPageMappingsBatchX), // +0xF8
-    reinterpret_cast<const void*>(&XboxCommandQueue::PresentX),             // +0x100
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x108
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x110
-    reinterpret_cast<const void*>(&XboxCommandQueue::ExecuteCommandListsX), // +0x118
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x120
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x128
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x130
-    reinterpret_cast<const void*>(&XboxCommandQueue::StubOk),               // +0x138
+    XSX_ABI_SLOT(&XboxCommandQueue::Qi),                             //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxCommandQueue::AddRef),                         //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxCommandQueue::Release),                        //   2 +0x010 Release
+    XSX_ABI_SLOT(&XboxCommandQueue::GetPrivateData),                 //   3 +0x018 GetPrivateData
+    XSX_ABI_SLOT(&XboxCommandQueue::SetPrivateData),                 //   4 +0x020 SetPrivateData
+    XSX_ABI_SLOT(&XboxCommandQueue::SetPrivateDataInterface),        //   5 +0x028 SetPrivateDataInterface
+    XSX_ABI_SLOT(&XboxCommandQueue::SetName),                        //   6 +0x030 SetName
+    XSX_ABI_SLOT(&XboxCommandQueue::GetDevice),                      //   7 +0x038 GetDevice
+    XSX_ABI_SLOT(&XboxCommandQueue::UpdateTileMappings),             //   8 +0x040 UpdateTileMappings
+    XSX_ABI_SLOT(&XboxCommandQueue::CopyTileMappings),               //   9 +0x048 CopyTileMappings
+    XSX_ABI_SLOT(&XboxCommandQueue::ExecuteCommandLists),            //  10 +0x050 ExecuteCommandLists
+    XSX_ABI_SLOT(&XboxCommandQueue::SetMarker),                      //  11 +0x058 SetMarker
+    XSX_ABI_SLOT(&XboxCommandQueue::BeginEvent),                     //  12 +0x060 BeginEvent
+    XSX_ABI_SLOT(&XboxCommandQueue::EndEvent),                       //  13 +0x068 EndEvent
+    XSX_ABI_HINT(CommandQueue, 14),                                  //  14 +0x070 InsertGpuMarker
+    XSX_ABI_HINT(CommandQueue, 15),                                  //  15 +0x078 InsertTimingMarker
+    XSX_ABI_SLOT(&XboxCommandQueue::Signal),                         //  16 +0x080 Signal
+    XSX_ABI_SLOT(&XboxCommandQueue::Wait),                           //  17 +0x088 Wait
+    XSX_ABI_SLOT(&XboxCommandQueue::GetTimestampFrequency),          //  18 +0x090 GetTimestampFrequency
+    XSX_ABI_SLOT(&XboxCommandQueue::GetClockCalibration),            //  19 +0x098 GetClockCalibration
+    XSX_ABI_HINT(CommandQueue, 20),                                  //  20 +0x0A0 PIXGpuCaptureNextFrame
+    XSX_ABI_HINT(CommandQueue, 21),                                  //  21 +0x0A8 PIXGpuBeginCapture
+    XSX_ABI_HINT(CommandQueue, 22),                                  //  22 +0x0B0 PIXGpuEndCapture
+    XSX_ABI_HINT(CommandQueue, 23),                                  //  23 +0x0B8 SuspendX
+    XSX_ABI_HINT(CommandQueue, 24),                                  //  24 +0x0C0 ResumeX
+    XSX_ABI_SLOT(&XboxCommandQueue::SignalX),                        //  25 +0x0C8 SignalX
+    XSX_ABI_HINT(CommandQueue, 26),                                  //  26 +0x0D0 InvalidateGraphicsTLBX
+    XSX_ABI_SLOT(&XboxCommandQueue::KickoffX),                       //  27 +0x0D8 KickoffX
+    XSX_ABI_SLOT(&XboxCommandQueue::GetDesc),                        //  28 +0x0E0 GetDesc
+    XSX_ABI_TRAP(CommandQueue, 29),                                  //  29 +0x0E8 CopyPageMappingsX
+    XSX_ABI_TRAP(CommandQueue, 30),                                  //  30 +0x0F0 ClearPageMappingsX
+    XSX_ABI_SLOT(&XboxCommandQueue::CopyPageMappingsBatchX),         //  31 +0x0F8 CopyPageMappingsBatchX
+    XSX_ABI_SLOT(&XboxCommandQueue::PresentX),                       //  32 +0x100 PresentX
+    XSX_ABI_TRAP(CommandQueue, 33),                                  //  33 +0x108 SetHDRToneMapperX
+    XSX_ABI_SLOT(&XboxCommandQueue::Signal2X),                       //  34 +0x110 Signal2X
+    XSX_ABI_SLOT(&XboxCommandQueue::ExecuteCommandListsX),           //  35 +0x118 ExecuteCommandLists2X
+    XSX_ABI_TRAP(CommandQueue, 36),                                  //  36 +0x120 EnableLiveDebuggingX
+    XSX_ABI_SLOT(&XboxCommandQueue::WaitX),                          //  37 +0x128 WaitX
+    XSX_ABI_TRAP(CommandQueue, 38),                                  //  38 +0x130 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandQueue, 39),                                  //  39 +0x138 <slot beyond guest table>
+};
+const abi::SlotKind kQueueVtableKinds[40] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::hint, abi::SlotKind::hint,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint,
+    abi::SlotKind::implemented, abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
 };
 
 void* XboxCommandList::AllocateCommandMemory(std::uint64_t size, std::uint64_t alignment) noexcept {
@@ -17230,429 +17531,528 @@ void* WINAPI CmdList_AllocateCommandMemory(XboxCommandList* s, UINT size, UINT a
     return s ? s->AllocateCommandMemory(size, alignment) : nullptr;
 }
 
-// Command list slots that only steer guest performance, profiling or debugging. They have
-// no effect a title can observe, so the native device needs no equivalent. Logged once each.
-void NoteCommandListHint(unsigned slot) {
-    static std::array<std::atomic_bool, abi::kCommandListSlotsDefined> noted{};
-    if (slot < noted.size() && !noted[slot].exchange(true, std::memory_order_relaxed))
-        XSX_LOG_INFO("ABI", "Command list hint without native effect: " + std::string(abi::CommandListMethod(slot)));
-}
-void WINAPI CmdList_InsertGpuMarker(XboxCommandList*, UINT8, const void*, UINT) { NoteCommandListHint(59); }
-void WINAPI CmdList_InsertTimingMarker(XboxCommandList*, UINT8) { NoteCommandListHint(60); }
-void WINAPI CmdList_SetResourceCompressionStateX(XboxCommandList*, void*, UINT, UINT) { NoteCommandListHint(99); }
-UINT64 WINAPI CmdList_DriverHintX(XboxCommandList*, UINT64, UINT64) { NoteCommandListHint(101); return 0; }
-void WINAPI CmdList_StartCountersX(XboxCommandList*, void*) { NoteCommandListHint(102); }
-void WINAPI CmdList_SampleCountersX(XboxCommandList*, void*, UINT64) { NoteCommandListHint(103); }
-void WINAPI CmdList_StopCountersX(XboxCommandList*) { NoteCommandListHint(104); }
-void WINAPI CmdList_SetDeferredPrimitiveBatchBinningX(XboxCommandList*, const void*) { NoteCommandListHint(105); }
-void WINAPI CmdList_DeferredPrimitiveBreakBatchX(XboxCommandList*) { NoteCommandListHint(106); }
-void WINAPI CmdList_CpuValidateResultX(XboxCommandList*, const void*) { NoteCommandListHint(124); }
-void WINAPI CmdList_PrefetchMemoryX(XboxCommandList*, UINT64, UINT64, UINT) { NoteCommandListHint(135); }
-void WINAPI CmdList_PrefetchPipelineStateX(XboxCommandList*, void*, UINT64, UINT, UINT) { NoteCommandListHint(136); }
-
-// Every other slot stops the title with slot, offset, method and caller instead of dropping work.
-template <unsigned Slot>
-void WINAPI CommandListTrap(XboxCommandList*) {
-    xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", Slot, abi::CommandListMethod(Slot), _ReturnAddress());
-}
-template <std::size_t... Slots>
-std::array<const void*, sizeof...(Slots)> CommandListTraps(std::index_sequence<Slots...>) {
-    return {reinterpret_cast<const void*>(&CommandListTrap<static_cast<unsigned>(Slots)>)...};
-}
-
-#define XSX_CL_SLOT(fn) reinterpret_cast<const void*>(fn)
-#define XSX_CL_TRAP(slot) reinterpret_cast<const void*>(&CommandListTrap<slot>)
-const void* const kCmdListVtable[abi::kCommandListSlotCapacity] = {
-    XSX_CL_SLOT(&XboxCommandList::Qi),                           //   0 +0x000 QueryInterface
-    XSX_CL_SLOT(&XboxCommandList::AddRef),                       //   1 +0x008 AddRef
-    XSX_CL_SLOT(&XboxCommandList::Release),                      //   2 +0x010 Release
-    XSX_CL_SLOT(&XboxCommandList::GetPrivateData),               //   3 +0x018 GetPrivateData
-    XSX_CL_SLOT(&XboxCommandList::SetPrivateData),               //   4 +0x020 SetPrivateData
-    XSX_CL_SLOT(&XboxCommandList::SetPrivateDataInterface),      //   5 +0x028 SetPrivateDataInterface
-    XSX_CL_SLOT(&XboxCommandList::SetName),                      //   6 +0x030 SetName
-    XSX_CL_SLOT(&XboxCommandList::GetDevice),                    //   7 +0x038 GetDevice
-    XSX_CL_SLOT(&XboxCommandList::GetType),                      //   8 +0x040 GetType
-    XSX_CL_SLOT(&XboxCommandList::Close),                        //   9 +0x048 Close
-    XSX_CL_SLOT(&XboxCommandList::Reset),                        //  10 +0x050 Reset
-    XSX_CL_SLOT(&XboxCommandList::ClearState),                   //  11 +0x058 ClearState
-    XSX_CL_SLOT(&XboxCommandList::DrawInstanced),                //  12 +0x060 DrawInstanced
-    XSX_CL_SLOT(&XboxCommandList::DrawIndexedInstanced),         //  13 +0x068 DrawIndexedInstanced
-    XSX_CL_SLOT(&XboxCommandList::Dispatch),                     //  14 +0x070 Dispatch
-    XSX_CL_SLOT(&XboxCommandList::CopyBufferRegion),             //  15 +0x078 CopyBufferRegion
-    XSX_CL_SLOT(&XboxCommandList::CopyTextureRegion),            //  16 +0x080 CopyTextureRegion
-    XSX_CL_SLOT(&XboxCommandList::CopyResource),                 //  17 +0x088 CopyResource
-    XSX_CL_SLOT(&XboxCommandList::CopyTiles),                    //  18 +0x090 CopyTiles
-    XSX_CL_SLOT(&XboxCommandList::ResolveSubresource),           //  19 +0x098 ResolveSubresource
-    XSX_CL_SLOT(&XboxCommandList::IASetPrimitiveTopology),       //  20 +0x0A0 IASetPrimitiveTopology
-    XSX_CL_SLOT(&XboxCommandList::RSSetViewports),               //  21 +0x0A8 RSSetViewports
-    XSX_CL_SLOT(&XboxCommandList::RSSetScissorRects),            //  22 +0x0B0 RSSetScissorRects
-    XSX_CL_SLOT(&XboxCommandList::OMSetBlendFactor),             //  23 +0x0B8 OMSetBlendFactor
-    XSX_CL_SLOT(&XboxCommandList::OMSetStencilRef),              //  24 +0x0C0 OMSetStencilRef
-    XSX_CL_SLOT(&XboxCommandList::SetPipelineState),             //  25 +0x0C8 SetPipelineState
-    XSX_CL_SLOT(&XboxCommandList::ResourceBarrier),              //  26 +0x0D0 ResourceBarrier
-    XSX_CL_SLOT(&XboxCommandList::ExecuteBundle),                //  27 +0x0D8 ExecuteBundle
-    XSX_CL_SLOT(&XboxCommandList::BeginQuery),                   //  28 +0x0E0 BeginQuery
-    XSX_CL_SLOT(&XboxCommandList::EndQuery),                     //  29 +0x0E8 EndQuery
-    XSX_CL_SLOT(&XboxCommandList::ResolveQueryData),             //  30 +0x0F0 ResolveQueryData
-    XSX_CL_SLOT(&XboxCommandList::SetPredication),               //  31 +0x0F8 SetPredication
-    XSX_CL_SLOT(&XboxCommandList::SetDescriptorHeaps),           //  32 +0x100 SetDescriptorHeaps
-    XSX_CL_SLOT(&XboxCommandList::SetComputeRootSignature),      //  33 +0x108 SetComputeRootSignature
-    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRootSignature),     //  34 +0x110 SetGraphicsRootSignature
-    XSX_CL_SLOT(&XboxCommandList::SetComputeRootDescriptorTable), //  35 +0x118 SetComputeRootDescriptorTable
-    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRootDescriptorTable), //  36 +0x120 SetGraphicsRootDescriptorTable
-    XSX_CL_SLOT(&XboxCommandList::SetComputeRoot32BitConstant),  //  37 +0x128 SetComputeRoot32BitConstant
-    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRoot32BitConstant), //  38 +0x130 SetGraphicsRoot32BitConstant
-    XSX_CL_SLOT(&XboxCommandList::SetComputeRoot32BitConstants), //  39 +0x138 SetComputeRoot32BitConstants
-    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRoot32BitConstants), //  40 +0x140 SetGraphicsRoot32BitConstants
-    XSX_CL_SLOT(&XboxCommandList::SetComputeRootCBV),            //  41 +0x148 SetComputeRootConstantBufferView
-    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRootCBV),           //  42 +0x150 SetGraphicsRootConstantBufferView
-    XSX_CL_SLOT(&XboxCommandList::SetComputeRootSRV),            //  43 +0x158 SetComputeRootShaderResourceView
-    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRootSRV),           //  44 +0x160 SetGraphicsRootShaderResourceView
-    XSX_CL_SLOT(&XboxCommandList::SetComputeRootUAV),            //  45 +0x168 SetComputeRootUnorderedAccessView
-    XSX_CL_SLOT(&XboxCommandList::SetGraphicsRootUAV),           //  46 +0x170 SetGraphicsRootUnorderedAccessView
-    XSX_CL_SLOT(&XboxCommandList::IASetIndexBuffer),             //  47 +0x178 IASetIndexBuffer
-    XSX_CL_SLOT(&XboxCommandList::IASetVertexBuffers),           //  48 +0x180 IASetVertexBuffers
-    XSX_CL_SLOT(&XboxCommandList::SOSetTargets),                 //  49 +0x188 SOSetTargets
-    XSX_CL_SLOT(&XboxCommandList::OMSetRenderTargets),           //  50 +0x190 OMSetRenderTargets
-    XSX_CL_SLOT(&XboxCommandList::ClearDepthStencilView),        //  51 +0x198 ClearDepthStencilView
-    XSX_CL_SLOT(&XboxCommandList::ClearRenderTargetView),        //  52 +0x1A0 ClearRenderTargetView
-    XSX_CL_SLOT(&XboxCommandList::ClearUavUint),                 //  53 +0x1A8 ClearUnorderedAccessViewUint
-    XSX_CL_SLOT(&XboxCommandList::ClearUavFloat),                //  54 +0x1B0 ClearUnorderedAccessViewFloat
-    XSX_CL_SLOT(&XboxCommandList::DiscardResource),              //  55 +0x1B8 DiscardResource
-    XSX_CL_SLOT(&XboxCommandList::SetMarker),                    //  56 +0x1C0 SetMarker
-    XSX_CL_SLOT(&XboxCommandList::BeginEvent),                   //  57 +0x1C8 BeginEvent
-    XSX_CL_SLOT(&XboxCommandList::EndEvent),                     //  58 +0x1D0 EndEvent
-    XSX_CL_SLOT(&CmdList_InsertGpuMarker),                       //  59 +0x1D8 InsertGpuMarker
-    XSX_CL_SLOT(&CmdList_InsertTimingMarker),                    //  60 +0x1E0 InsertTimingMarker
-    XSX_CL_SLOT(&XboxCommandList::ExecuteIndirect),              //  61 +0x1E8 ExecuteIndirect
-    XSX_CL_TRAP(62),                                             //  62 +0x1F0 CopyMemoryToMemoryX
-    XSX_CL_TRAP(63),                                             //  63 +0x1F8 FillMemoryWith32BitValueX
-    XSX_CL_TRAP(64),                                             //  64 +0x200 FillMemoryWith64BitValueX
-    XSX_CL_TRAP(65),                                             //  65 +0x208 FillMemoryWith128BitValueX
-    XSX_CL_TRAP(66),                                             //  66 +0x210 SetOcclusionQueryControlX
-    XSX_CL_TRAP(67),                                             //  67 +0x218 SetPerfectOcclusionQueriesX
-    XSX_CL_TRAP(68),                                             //  68 +0x220 SetHiStencilControlX
-    XSX_CL_TRAP(69),                                             //  69 +0x228 FlushPipelineX
-    XSX_CL_SLOT(&XboxCommandList::OMSetDepthBounds),             //  70 +0x230 OMSetDepthBoundsX
-    XSX_CL_SLOT(&XboxCommandList::Write32BitValueBottomOfPipeX), //  71 +0x238 Write32BitValueBottomOfPipeX
-    XSX_CL_SLOT(&XboxCommandList::Write64BitValueBottomOfPipeX), //  72 +0x240 Write64BitValueBottomOfPipeX
-    XSX_CL_SLOT(&XboxCommandList::Wait32BitValueX),              //  73 +0x248 Wait32BitValueX
-    XSX_CL_SLOT(&XboxCommandList::Wait64BitValueX),              //  74 +0x250 Wait64BitValueX
-    XSX_CL_TRAP(75),                                             //  75 +0x258 SetPixelShaderDepthForceZOrderX
-    XSX_CL_TRAP(76),                                             //  76 +0x260 ExecuteIndirectBundleX
-    XSX_CL_TRAP(77),                                             //  77 +0x268 SetupOrderedAppendCounterX
-    XSX_CL_TRAP(78),                                             //  78 +0x270 WriteGDSX
-    XSX_CL_TRAP(79),                                             //  79 +0x278 ReadGDSX
-    XSX_CL_SLOT(&XboxCommandList::DispatchX),                    //  80 +0x280 DispatchX
-    XSX_CL_TRAP(81),                                             //  81 +0x288 SetHiStencilStateX
-    XSX_CL_TRAP(82),                                             //  82 +0x290 RSSetMSAAParametersX
-    XSX_CL_TRAP(83),                                             //  83 +0x298 DrawIndexedX
-    XSX_CL_SLOT(&XboxCommandList::NopX),                         //  84 +0x2A0 NopX
-    XSX_CL_TRAP(85),                                             //  85 +0x2A8 CopyTextureRegionX
-    XSX_CL_TRAP(86),                                             //  86 +0x2B0 CopyResourceX
-    XSX_CL_TRAP(87),                                             //  87 +0x2B8 Deprecated_SetPredicationBufferX
-    XSX_CL_TRAP(88),                                             //  88 +0x2C0 Deprecated_AdvancePredicationX
-    XSX_CL_TRAP(89),                                             //  89 +0x2C8 ExecuteCommandListsX
-    XSX_CL_TRAP(90),                                             //  90 +0x2D0 Write32BitValueTopOfPipeX
-    XSX_CL_TRAP(91),                                             //  91 +0x2D8 Write64BitValueTopOfPipeX
-    XSX_CL_TRAP(92),                                             //  92 +0x2E0 Write32BitValueBottomOfShaderX
-    XSX_CL_TRAP(93),                                             //  93 +0x2E8 GetExecutionCommandSizeX
-    XSX_CL_TRAP(94),                                             //  94 +0x2F0 CloseBundleX
-    XSX_CL_TRAP(95),                                             //  95 +0x2F8 KickoffX
-    XSX_CL_TRAP(96),                                             //  96 +0x300 RSSetDepthBiasX
-    XSX_CL_TRAP(97),                                             //  97 +0x308 SetGraphicsShaderLimitsX
-    XSX_CL_TRAP(98),                                             //  98 +0x310 SetComputeShaderLimitsX
-    XSX_CL_SLOT(&CmdList_SetResourceCompressionStateX),          //  99 +0x318 SetResourceCompressionStateX
-    XSX_CL_TRAP(100),                                            // 100 +0x320 DispatchMeshX
-    XSX_CL_SLOT(&CmdList_DriverHintX),                           // 101 +0x328 DriverHintX
-    XSX_CL_SLOT(&CmdList_StartCountersX),                        // 102 +0x330 StartCountersX
-    XSX_CL_SLOT(&CmdList_SampleCountersX),                       // 103 +0x338 SampleCountersX
-    XSX_CL_SLOT(&CmdList_StopCountersX),                         // 104 +0x340 StopCountersX
-    XSX_CL_SLOT(&CmdList_SetDeferredPrimitiveBatchBinningX),     // 105 +0x348 SetDeferredPrimitiveBatchBinningX
-    XSX_CL_SLOT(&CmdList_DeferredPrimitiveBreakBatchX),          // 106 +0x350 DeferredPrimitiveBreakBatchX
-    XSX_CL_SLOT(&XboxCommandList::AtomicCopyBufferUINT),         // 107 +0x358 AtomicCopyBufferUINT
-    XSX_CL_SLOT(&XboxCommandList::AtomicCopyBufferUINT64),       // 108 +0x360 AtomicCopyBufferUINT64
-    XSX_CL_SLOT(&XboxCommandList::OMSetDepthBounds),             // 109 +0x368 OMSetDepthBounds
-    XSX_CL_SLOT(&XboxCommandList::SetSamplePositions),           // 110 +0x370 SetSamplePositions
-    XSX_CL_SLOT(&XboxCommandList::ResolveSubresourceRegion),     // 111 +0x378 ResolveSubresourceRegion
-    XSX_CL_SLOT(&XboxCommandList::SetViewInstanceMask),          // 112 +0x380 SetViewInstanceMask
-    XSX_CL_SLOT(&XboxCommandList::WriteBufferImmediate),         // 113 +0x388 WriteBufferImmediate
-    XSX_CL_SLOT(&XboxCommandList::SetProtectedResourceSession),  // 114 +0x390 SetProtectedResourceSession
-    XSX_CL_SLOT(&XboxCommandList::BeginRenderPass),              // 115 +0x398 BeginRenderPass
-    XSX_CL_SLOT(&XboxCommandList::EndRenderPass),                // 116 +0x3A0 EndRenderPass
-    XSX_CL_TRAP(117),                                            // 117 +0x3A8 InitializeMetaCommand
-    XSX_CL_TRAP(118),                                            // 118 +0x3B0 ExecuteMetaCommand
-    XSX_CL_SLOT(&XboxCommandList::BuildRaytracingAccelerationStructure), // 119 +0x3B8 BuildRaytracingAccelerationStructure
-    XSX_CL_SLOT(&XboxCommandList::EmitRaytracingPostbuildInfo),  // 120 +0x3C0 EmitRaytracingAccelerationStructurePostbuildInfo
-    XSX_CL_SLOT(&XboxCommandList::CopyRaytracingAccelerationStructure), // 121 +0x3C8 CopyRaytracingAccelerationStructure
-    XSX_CL_SLOT(&XboxCommandList::SetPipelineState1),            // 122 +0x3D0 SetPipelineState1
-    XSX_CL_SLOT(&XboxCommandList::DispatchRays),                 // 123 +0x3D8 DispatchRays
-    XSX_CL_SLOT(&CmdList_CpuValidateResultX),                    // 124 +0x3E0 CpuValidateResultX
-    XSX_CL_TRAP(125),                                            // 125 +0x3E8 BuildRaytracingAccelerationStructureFromCanonicalBVH
-    XSX_CL_SLOT(&XboxCommandList::RSSetShadingRate),             // 126 +0x3F0 RSSetShadingRate
-    XSX_CL_SLOT(&XboxCommandList::RSSetShadingRateImage),        // 127 +0x3F8 RSSetShadingRateImage
-    XSX_CL_TRAP(128),                                            // 128 +0x400 RSSetShadingRateX
-    XSX_CL_SLOT(&XboxCommandList::DispatchMesh),                 // 129 +0x408 DispatchMesh
-    XSX_CL_TRAP(130),                                            // 130 +0x410 BuildRaytracingAccelerationStructureBatchedX
-    XSX_CL_SLOT(&XboxCommandList::SyncTopOfPipeX),               // 131 +0x418 SyncTopOfPipeX
-    XSX_CL_SLOT(&XboxCommandList::SyncBottomOfPipeX),            // 132 +0x420 SyncBottomOfPipeX
-    XSX_CL_TRAP(133),                                            // 133 +0x428 BuildRaytracingAccelerationStructureBatched2X
-    XSX_CL_TRAP(134),                                            // 134 +0x430 DispatchRaysX
-    XSX_CL_SLOT(&CmdList_PrefetchMemoryX),                       // 135 +0x438 PrefetchMemoryX
-    XSX_CL_SLOT(&CmdList_PrefetchPipelineStateX),                // 136 +0x440 PrefetchPipelineStateX
-    XSX_CL_SLOT(&XboxCommandList::Write32BitValueBottomOfPipe2X), // 137 +0x448 Write32BitValueBottomOfPipe2X
-    XSX_CL_SLOT(&XboxCommandList::Write64BitValueBottomOfPipe2X), // 138 +0x450 Write64BitValueBottomOfPipe2X
-    XSX_CL_SLOT(&XboxCommandList::ResetX),                       // 139 +0x458 ResetX
-    XSX_CL_SLOT(&XboxCommandList::ResourceBarrierX),             // 140 +0x460 ResourceBarrierX
-    XSX_CL_TRAP(141),                                            // 141 +0x468 SetShaderScratchSpaceX
-    XSX_CL_TRAP(142),                                            // 142 +0x470 OMSetSampleMaskX
-    XSX_CL_TRAP(143),                                            // 143 +0x478 WritePRTLODStatisticsX
-    XSX_CL_TRAP(144),                                            // 144 +0x480 EnableLiveDebuggingX
-    XSX_CL_TRAP(145),                                            // 145 +0x488 SetComputeShaderLaunchParametersX
-    XSX_CL_SLOT(&XboxCommandList::Barrier),                      // 146 +0x490 Barrier
-    XSX_CL_SLOT(&XboxCommandList::OMSetFrontAndBackStencilRef),  // 147 +0x498 OMSetFrontAndBackStencilRef
-    XSX_CL_SLOT(&CmdList_AllocateCommandMemory),                 // 148 +0x4A0 AllocateFromCommandAllocatorX
-    XSX_CL_TRAP(149),                                            // 149 +0x4A8 RehydrateRaytracingAccelerationStructureBatchedX
-    XSX_CL_TRAP(150),                                            // 150 +0x4B0 <beyond guest table>
-    XSX_CL_TRAP(151),                                            // 151 +0x4B8 <beyond guest table>
-    XSX_CL_TRAP(152),                                            // 152 +0x4C0 <beyond guest table>
-    XSX_CL_TRAP(153),                                            // 153 +0x4C8 <beyond guest table>
-    XSX_CL_TRAP(154),                                            // 154 +0x4D0 <beyond guest table>
-    XSX_CL_TRAP(155),                                            // 155 +0x4D8 <beyond guest table>
-    XSX_CL_TRAP(156),                                            // 156 +0x4E0 <beyond guest table>
-    XSX_CL_TRAP(157),                                            // 157 +0x4E8 <beyond guest table>
-    XSX_CL_TRAP(158),                                            // 158 +0x4F0 <beyond guest table>
-    XSX_CL_TRAP(159),                                            // 159 +0x4F8 <beyond guest table>
-    XSX_CL_TRAP(160),                                            // 160 +0x500 <beyond guest table>
-    XSX_CL_TRAP(161),                                            // 161 +0x508 <beyond guest table>
-    XSX_CL_TRAP(162),                                            // 162 +0x510 <beyond guest table>
-    XSX_CL_TRAP(163),                                            // 163 +0x518 <beyond guest table>
-    XSX_CL_TRAP(164),                                            // 164 +0x520 <beyond guest table>
-    XSX_CL_TRAP(165),                                            // 165 +0x528 <beyond guest table>
-    XSX_CL_TRAP(166),                                            // 166 +0x530 <beyond guest table>
-    XSX_CL_TRAP(167),                                            // 167 +0x538 <beyond guest table>
-    XSX_CL_TRAP(168),                                            // 168 +0x540 <beyond guest table>
-    XSX_CL_TRAP(169),                                            // 169 +0x548 <beyond guest table>
-    XSX_CL_TRAP(170),                                            // 170 +0x550 <beyond guest table>
-    XSX_CL_TRAP(171),                                            // 171 +0x558 <beyond guest table>
-    XSX_CL_TRAP(172),                                            // 172 +0x560 <beyond guest table>
-    XSX_CL_TRAP(173),                                            // 173 +0x568 <beyond guest table>
-    XSX_CL_TRAP(174),                                            // 174 +0x570 <beyond guest table>
-    XSX_CL_TRAP(175),                                            // 175 +0x578 <beyond guest table>
-    XSX_CL_TRAP(176),                                            // 176 +0x580 <beyond guest table>
-    XSX_CL_TRAP(177),                                            // 177 +0x588 <beyond guest table>
-    XSX_CL_TRAP(178),                                            // 178 +0x590 <beyond guest table>
-    XSX_CL_TRAP(179),                                            // 179 +0x598 <beyond guest table>
-    XSX_CL_TRAP(180),                                            // 180 +0x5A0 <beyond guest table>
-    XSX_CL_TRAP(181),                                            // 181 +0x5A8 <beyond guest table>
-    XSX_CL_TRAP(182),                                            // 182 +0x5B0 <beyond guest table>
-    XSX_CL_TRAP(183),                                            // 183 +0x5B8 <beyond guest table>
-    XSX_CL_TRAP(184),                                            // 184 +0x5C0 <beyond guest table>
-    XSX_CL_TRAP(185),                                            // 185 +0x5C8 <beyond guest table>
-    XSX_CL_TRAP(186),                                            // 186 +0x5D0 <beyond guest table>
-    XSX_CL_TRAP(187),                                            // 187 +0x5D8 <beyond guest table>
-    XSX_CL_TRAP(188),                                            // 188 +0x5E0 <beyond guest table>
-    XSX_CL_TRAP(189),                                            // 189 +0x5E8 <beyond guest table>
-    XSX_CL_TRAP(190),                                            // 190 +0x5F0 <beyond guest table>
-    XSX_CL_TRAP(191),                                            // 191 +0x5F8 <beyond guest table>
+const void* const kCmdListVtable[192] = {
+    XSX_ABI_SLOT(&XboxCommandList::Qi),                              //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxCommandList::AddRef),                          //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxCommandList::Release),                         //   2 +0x010 Release
+    XSX_ABI_SLOT(&XboxCommandList::GetPrivateData),                  //   3 +0x018 GetPrivateData
+    XSX_ABI_SLOT(&XboxCommandList::SetPrivateData),                  //   4 +0x020 SetPrivateData
+    XSX_ABI_SLOT(&XboxCommandList::SetPrivateDataInterface),         //   5 +0x028 SetPrivateDataInterface
+    XSX_ABI_SLOT(&XboxCommandList::SetName),                         //   6 +0x030 SetName
+    XSX_ABI_SLOT(&XboxCommandList::GetDevice),                       //   7 +0x038 GetDevice
+    XSX_ABI_SLOT(&XboxCommandList::GetType),                         //   8 +0x040 GetType
+    XSX_ABI_SLOT(&XboxCommandList::Close),                           //   9 +0x048 Close
+    XSX_ABI_SLOT(&XboxCommandList::Reset),                           //  10 +0x050 Reset
+    XSX_ABI_SLOT(&XboxCommandList::ClearState),                      //  11 +0x058 ClearState
+    XSX_ABI_SLOT(&XboxCommandList::DrawInstanced),                   //  12 +0x060 DrawInstanced
+    XSX_ABI_SLOT(&XboxCommandList::DrawIndexedInstanced),            //  13 +0x068 DrawIndexedInstanced
+    XSX_ABI_SLOT(&XboxCommandList::Dispatch),                        //  14 +0x070 Dispatch
+    XSX_ABI_SLOT(&XboxCommandList::CopyBufferRegion),                //  15 +0x078 CopyBufferRegion
+    XSX_ABI_SLOT(&XboxCommandList::CopyTextureRegion),               //  16 +0x080 CopyTextureRegion
+    XSX_ABI_SLOT(&XboxCommandList::CopyResource),                    //  17 +0x088 CopyResource
+    XSX_ABI_SLOT(&XboxCommandList::CopyTiles),                       //  18 +0x090 CopyTiles
+    XSX_ABI_SLOT(&XboxCommandList::ResolveSubresource),              //  19 +0x098 ResolveSubresource
+    XSX_ABI_SLOT(&XboxCommandList::IASetPrimitiveTopology),          //  20 +0x0A0 IASetPrimitiveTopology
+    XSX_ABI_SLOT(&XboxCommandList::RSSetViewports),                  //  21 +0x0A8 RSSetViewports
+    XSX_ABI_SLOT(&XboxCommandList::RSSetScissorRects),               //  22 +0x0B0 RSSetScissorRects
+    XSX_ABI_SLOT(&XboxCommandList::OMSetBlendFactor),                //  23 +0x0B8 OMSetBlendFactor
+    XSX_ABI_SLOT(&XboxCommandList::OMSetStencilRef),                 //  24 +0x0C0 OMSetStencilRef
+    XSX_ABI_SLOT(&XboxCommandList::SetPipelineState),                //  25 +0x0C8 SetPipelineState
+    XSX_ABI_SLOT(&XboxCommandList::ResourceBarrier),                 //  26 +0x0D0 ResourceBarrier
+    XSX_ABI_SLOT(&XboxCommandList::ExecuteBundle),                   //  27 +0x0D8 ExecuteBundle
+    XSX_ABI_SLOT(&XboxCommandList::BeginQuery),                      //  28 +0x0E0 BeginQuery
+    XSX_ABI_SLOT(&XboxCommandList::EndQuery),                        //  29 +0x0E8 EndQuery
+    XSX_ABI_SLOT(&XboxCommandList::ResolveQueryData),                //  30 +0x0F0 ResolveQueryData
+    XSX_ABI_SLOT(&XboxCommandList::SetPredication),                  //  31 +0x0F8 SetPredication
+    XSX_ABI_SLOT(&XboxCommandList::SetDescriptorHeaps),              //  32 +0x100 SetDescriptorHeaps
+    XSX_ABI_SLOT(&XboxCommandList::SetComputeRootSignature),         //  33 +0x108 SetComputeRootSignature
+    XSX_ABI_SLOT(&XboxCommandList::SetGraphicsRootSignature),        //  34 +0x110 SetGraphicsRootSignature
+    XSX_ABI_SLOT(&XboxCommandList::SetComputeRootDescriptorTable),   //  35 +0x118 SetComputeRootDescriptorTable
+    XSX_ABI_SLOT(&XboxCommandList::SetGraphicsRootDescriptorTable),  //  36 +0x120 SetGraphicsRootDescriptorTable
+    XSX_ABI_SLOT(&XboxCommandList::SetComputeRoot32BitConstant),     //  37 +0x128 SetComputeRoot32BitConstant
+    XSX_ABI_SLOT(&XboxCommandList::SetGraphicsRoot32BitConstant),    //  38 +0x130 SetGraphicsRoot32BitConstant
+    XSX_ABI_SLOT(&XboxCommandList::SetComputeRoot32BitConstants),    //  39 +0x138 SetComputeRoot32BitConstants
+    XSX_ABI_SLOT(&XboxCommandList::SetGraphicsRoot32BitConstants),   //  40 +0x140 SetGraphicsRoot32BitConstants
+    XSX_ABI_SLOT(&XboxCommandList::SetComputeRootCBV),               //  41 +0x148 SetComputeRootConstantBufferView
+    XSX_ABI_SLOT(&XboxCommandList::SetGraphicsRootCBV),              //  42 +0x150 SetGraphicsRootConstantBufferView
+    XSX_ABI_SLOT(&XboxCommandList::SetComputeRootSRV),               //  43 +0x158 SetComputeRootShaderResourceView
+    XSX_ABI_SLOT(&XboxCommandList::SetGraphicsRootSRV),              //  44 +0x160 SetGraphicsRootShaderResourceView
+    XSX_ABI_SLOT(&XboxCommandList::SetComputeRootUAV),               //  45 +0x168 SetComputeRootUnorderedAccessView
+    XSX_ABI_SLOT(&XboxCommandList::SetGraphicsRootUAV),              //  46 +0x170 SetGraphicsRootUnorderedAccessView
+    XSX_ABI_SLOT(&XboxCommandList::IASetIndexBuffer),                //  47 +0x178 IASetIndexBuffer
+    XSX_ABI_SLOT(&XboxCommandList::IASetVertexBuffers),              //  48 +0x180 IASetVertexBuffers
+    XSX_ABI_SLOT(&XboxCommandList::SOSetTargets),                    //  49 +0x188 SOSetTargets
+    XSX_ABI_SLOT(&XboxCommandList::OMSetRenderTargets),              //  50 +0x190 OMSetRenderTargets
+    XSX_ABI_SLOT(&XboxCommandList::ClearDepthStencilView),           //  51 +0x198 ClearDepthStencilView
+    XSX_ABI_SLOT(&XboxCommandList::ClearRenderTargetView),           //  52 +0x1A0 ClearRenderTargetView
+    XSX_ABI_SLOT(&XboxCommandList::ClearUavUint),                    //  53 +0x1A8 ClearUnorderedAccessViewUint
+    XSX_ABI_SLOT(&XboxCommandList::ClearUavFloat),                   //  54 +0x1B0 ClearUnorderedAccessViewFloat
+    XSX_ABI_SLOT(&XboxCommandList::DiscardResource),                 //  55 +0x1B8 DiscardResource
+    XSX_ABI_SLOT(&XboxCommandList::SetMarker),                       //  56 +0x1C0 SetMarker
+    XSX_ABI_SLOT(&XboxCommandList::BeginEvent),                      //  57 +0x1C8 BeginEvent
+    XSX_ABI_SLOT(&XboxCommandList::EndEvent),                        //  58 +0x1D0 EndEvent
+    XSX_ABI_HINT(CommandList, 59),                                   //  59 +0x1D8 InsertGpuMarker
+    XSX_ABI_HINT(CommandList, 60),                                   //  60 +0x1E0 InsertTimingMarker
+    XSX_ABI_SLOT(&XboxCommandList::ExecuteIndirect),                 //  61 +0x1E8 ExecuteIndirect
+    XSX_ABI_TRAP(CommandList, 62),                                   //  62 +0x1F0 CopyMemoryToMemoryX
+    XSX_ABI_TRAP(CommandList, 63),                                   //  63 +0x1F8 FillMemoryWith32BitValueX
+    XSX_ABI_TRAP(CommandList, 64),                                   //  64 +0x200 FillMemoryWith64BitValueX
+    XSX_ABI_TRAP(CommandList, 65),                                   //  65 +0x208 FillMemoryWith128BitValueX
+    XSX_ABI_TRAP(CommandList, 66),                                   //  66 +0x210 SetOcclusionQueryControlX
+    XSX_ABI_TRAP(CommandList, 67),                                   //  67 +0x218 SetPerfectOcclusionQueriesX
+    XSX_ABI_TRAP(CommandList, 68),                                   //  68 +0x220 SetHiStencilControlX
+    XSX_ABI_TRAP(CommandList, 69),                                   //  69 +0x228 FlushPipelineX
+    XSX_ABI_SLOT(&XboxCommandList::OMSetDepthBounds),                //  70 +0x230 OMSetDepthBoundsX
+    XSX_ABI_SLOT(&XboxCommandList::Write32BitValueBottomOfPipeX),    //  71 +0x238 Write32BitValueBottomOfPipeX
+    XSX_ABI_SLOT(&XboxCommandList::Write64BitValueBottomOfPipeX),    //  72 +0x240 Write64BitValueBottomOfPipeX
+    XSX_ABI_SLOT(&XboxCommandList::Wait32BitValueX),                 //  73 +0x248 Wait32BitValueX
+    XSX_ABI_SLOT(&XboxCommandList::Wait64BitValueX),                 //  74 +0x250 Wait64BitValueX
+    XSX_ABI_TRAP(CommandList, 75),                                   //  75 +0x258 SetPixelShaderDepthForceZOrderX
+    XSX_ABI_TRAP(CommandList, 76),                                   //  76 +0x260 ExecuteIndirectBundleX
+    XSX_ABI_TRAP(CommandList, 77),                                   //  77 +0x268 SetupOrderedAppendCounterX
+    XSX_ABI_TRAP(CommandList, 78),                                   //  78 +0x270 WriteGDSX
+    XSX_ABI_TRAP(CommandList, 79),                                   //  79 +0x278 ReadGDSX
+    XSX_ABI_SLOT(&XboxCommandList::DispatchX),                       //  80 +0x280 DispatchX
+    XSX_ABI_TRAP(CommandList, 81),                                   //  81 +0x288 SetHiStencilStateX
+    XSX_ABI_TRAP(CommandList, 82),                                   //  82 +0x290 RSSetMSAAParametersX
+    XSX_ABI_TRAP(CommandList, 83),                                   //  83 +0x298 DrawIndexedX
+    XSX_ABI_SLOT(&XboxCommandList::NopX),                            //  84 +0x2A0 NopX
+    XSX_ABI_TRAP(CommandList, 85),                                   //  85 +0x2A8 CopyTextureRegionX
+    XSX_ABI_TRAP(CommandList, 86),                                   //  86 +0x2B0 CopyResourceX
+    XSX_ABI_TRAP(CommandList, 87),                                   //  87 +0x2B8 Deprecated_SetPredicationBufferX
+    XSX_ABI_TRAP(CommandList, 88),                                   //  88 +0x2C0 Deprecated_AdvancePredicationX
+    XSX_ABI_TRAP(CommandList, 89),                                   //  89 +0x2C8 ExecuteCommandListsX
+    XSX_ABI_TRAP(CommandList, 90),                                   //  90 +0x2D0 Write32BitValueTopOfPipeX
+    XSX_ABI_TRAP(CommandList, 91),                                   //  91 +0x2D8 Write64BitValueTopOfPipeX
+    XSX_ABI_TRAP(CommandList, 92),                                   //  92 +0x2E0 Write32BitValueBottomOfShaderX
+    XSX_ABI_TRAP(CommandList, 93),                                   //  93 +0x2E8 GetExecutionCommandSizeX
+    XSX_ABI_TRAP(CommandList, 94),                                   //  94 +0x2F0 CloseBundleX
+    XSX_ABI_TRAP(CommandList, 95),                                   //  95 +0x2F8 KickoffX
+    XSX_ABI_TRAP(CommandList, 96),                                   //  96 +0x300 RSSetDepthBiasX
+    XSX_ABI_TRAP(CommandList, 97),                                   //  97 +0x308 SetGraphicsShaderLimitsX
+    XSX_ABI_TRAP(CommandList, 98),                                   //  98 +0x310 SetComputeShaderLimitsX
+    XSX_ABI_HINT(CommandList, 99),                                   //  99 +0x318 SetResourceCompressionStateX
+    XSX_ABI_TRAP(CommandList, 100),                                  // 100 +0x320 DispatchMeshX
+    XSX_ABI_HINT(CommandList, 101),                                  // 101 +0x328 DriverHintX
+    XSX_ABI_HINT(CommandList, 102),                                  // 102 +0x330 StartCountersX
+    XSX_ABI_TRAP(CommandList, 103),                                  // 103 +0x338 SampleCountersX
+    XSX_ABI_HINT(CommandList, 104),                                  // 104 +0x340 StopCountersX
+    XSX_ABI_HINT(CommandList, 105),                                  // 105 +0x348 SetDeferredPrimitiveBatchBinningX
+    XSX_ABI_HINT(CommandList, 106),                                  // 106 +0x350 DeferredPrimitiveBreakBatchX
+    XSX_ABI_SLOT(&XboxCommandList::AtomicCopyBufferUINT),            // 107 +0x358 AtomicCopyBufferUINT
+    XSX_ABI_SLOT(&XboxCommandList::AtomicCopyBufferUINT64),          // 108 +0x360 AtomicCopyBufferUINT64
+    XSX_ABI_SLOT(&XboxCommandList::OMSetDepthBounds),                // 109 +0x368 OMSetDepthBounds
+    XSX_ABI_SLOT(&XboxCommandList::SetSamplePositions),              // 110 +0x370 SetSamplePositions
+    XSX_ABI_SLOT(&XboxCommandList::ResolveSubresourceRegion),        // 111 +0x378 ResolveSubresourceRegion
+    XSX_ABI_SLOT(&XboxCommandList::SetViewInstanceMask),             // 112 +0x380 SetViewInstanceMask
+    XSX_ABI_SLOT(&XboxCommandList::WriteBufferImmediate),            // 113 +0x388 WriteBufferImmediate
+    XSX_ABI_SLOT(&XboxCommandList::SetProtectedResourceSession),     // 114 +0x390 SetProtectedResourceSession
+    XSX_ABI_SLOT(&XboxCommandList::BeginRenderPass),                 // 115 +0x398 BeginRenderPass
+    XSX_ABI_SLOT(&XboxCommandList::EndRenderPass),                   // 116 +0x3A0 EndRenderPass
+    XSX_ABI_TRAP(CommandList, 117),                                  // 117 +0x3A8 InitializeMetaCommand
+    XSX_ABI_TRAP(CommandList, 118),                                  // 118 +0x3B0 ExecuteMetaCommand
+    XSX_ABI_SLOT(&XboxCommandList::BuildRaytracingAccelerationStructure), // 119 +0x3B8 BuildRaytracingAccelerationStructure
+    XSX_ABI_SLOT(&XboxCommandList::EmitRaytracingPostbuildInfo),     // 120 +0x3C0 EmitRaytracingAccelerationStructurePostbuildInfo
+    XSX_ABI_SLOT(&XboxCommandList::CopyRaytracingAccelerationStructure), // 121 +0x3C8 CopyRaytracingAccelerationStructure
+    XSX_ABI_SLOT(&XboxCommandList::SetPipelineState1),               // 122 +0x3D0 SetPipelineState1
+    XSX_ABI_SLOT(&XboxCommandList::DispatchRays),                    // 123 +0x3D8 DispatchRays
+    XSX_ABI_HINT(CommandList, 124),                                  // 124 +0x3E0 CpuValidateResultX
+    XSX_ABI_TRAP(CommandList, 125),                                  // 125 +0x3E8 BuildRaytracingAccelerationStructureFromCanonicalBVH
+    XSX_ABI_SLOT(&XboxCommandList::RSSetShadingRate),                // 126 +0x3F0 RSSetShadingRate
+    XSX_ABI_SLOT(&XboxCommandList::RSSetShadingRateImage),           // 127 +0x3F8 RSSetShadingRateImage
+    XSX_ABI_TRAP(CommandList, 128),                                  // 128 +0x400 RSSetShadingRateX
+    XSX_ABI_SLOT(&XboxCommandList::DispatchMesh),                    // 129 +0x408 DispatchMesh
+    XSX_ABI_TRAP(CommandList, 130),                                  // 130 +0x410 BuildRaytracingAccelerationStructureBatchedX
+    XSX_ABI_SLOT(&XboxCommandList::SyncTopOfPipeX),                  // 131 +0x418 SyncTopOfPipeX
+    XSX_ABI_SLOT(&XboxCommandList::SyncBottomOfPipeX),               // 132 +0x420 SyncBottomOfPipeX
+    XSX_ABI_TRAP(CommandList, 133),                                  // 133 +0x428 BuildRaytracingAccelerationStructureBatched2X
+    XSX_ABI_TRAP(CommandList, 134),                                  // 134 +0x430 DispatchRaysX
+    XSX_ABI_HINT(CommandList, 135),                                  // 135 +0x438 PrefetchMemoryX
+    XSX_ABI_HINT(CommandList, 136),                                  // 136 +0x440 PrefetchPipelineStateX
+    XSX_ABI_SLOT(&XboxCommandList::Write32BitValueBottomOfPipe2X),   // 137 +0x448 Write32BitValueBottomOfPipe2X
+    XSX_ABI_SLOT(&XboxCommandList::Write64BitValueBottomOfPipe2X),   // 138 +0x450 Write64BitValueBottomOfPipe2X
+    XSX_ABI_SLOT(&XboxCommandList::ResetX),                          // 139 +0x458 ResetX
+    XSX_ABI_SLOT(&XboxCommandList::ResourceBarrierX),                // 140 +0x460 ResourceBarrierX
+    XSX_ABI_TRAP(CommandList, 141),                                  // 141 +0x468 SetShaderScratchSpaceX
+    XSX_ABI_TRAP(CommandList, 142),                                  // 142 +0x470 OMSetSampleMaskX
+    XSX_ABI_TRAP(CommandList, 143),                                  // 143 +0x478 WritePRTLODStatisticsX
+    XSX_ABI_TRAP(CommandList, 144),                                  // 144 +0x480 EnableLiveDebuggingX
+    XSX_ABI_TRAP(CommandList, 145),                                  // 145 +0x488 SetComputeShaderLaunchParametersX
+    XSX_ABI_SLOT(&XboxCommandList::Barrier),                         // 146 +0x490 Barrier
+    XSX_ABI_SLOT(&XboxCommandList::OMSetFrontAndBackStencilRef),     // 147 +0x498 OMSetFrontAndBackStencilRef
+    XSX_ABI_SLOT(&CmdList_AllocateCommandMemory),                    // 148 +0x4A0 AllocateFromCommandAllocatorX
+    XSX_ABI_TRAP(CommandList, 149),                                  // 149 +0x4A8 RehydrateRaytracingAccelerationStructureBatchedX
+    XSX_ABI_TRAP(CommandList, 150),                                  // 150 +0x4B0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 151),                                  // 151 +0x4B8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 152),                                  // 152 +0x4C0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 153),                                  // 153 +0x4C8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 154),                                  // 154 +0x4D0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 155),                                  // 155 +0x4D8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 156),                                  // 156 +0x4E0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 157),                                  // 157 +0x4E8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 158),                                  // 158 +0x4F0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 159),                                  // 159 +0x4F8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 160),                                  // 160 +0x500 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 161),                                  // 161 +0x508 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 162),                                  // 162 +0x510 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 163),                                  // 163 +0x518 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 164),                                  // 164 +0x520 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 165),                                  // 165 +0x528 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 166),                                  // 166 +0x530 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 167),                                  // 167 +0x538 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 168),                                  // 168 +0x540 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 169),                                  // 169 +0x548 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 170),                                  // 170 +0x550 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 171),                                  // 171 +0x558 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 172),                                  // 172 +0x560 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 173),                                  // 173 +0x568 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 174),                                  // 174 +0x570 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 175),                                  // 175 +0x578 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 176),                                  // 176 +0x580 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 177),                                  // 177 +0x588 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 178),                                  // 178 +0x590 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 179),                                  // 179 +0x598 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 180),                                  // 180 +0x5A0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 181),                                  // 181 +0x5A8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 182),                                  // 182 +0x5B0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 183),                                  // 183 +0x5B8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 184),                                  // 184 +0x5C0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 185),                                  // 185 +0x5C8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 186),                                  // 186 +0x5D0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 187),                                  // 187 +0x5D8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 188),                                  // 188 +0x5E0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 189),                                  // 189 +0x5E8 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 190),                                  // 190 +0x5F0 <slot beyond guest table>
+    XSX_ABI_TRAP(CommandList, 191),                                  // 191 +0x5F8 <slot beyond guest table>
 };
-static_assert(sizeof(kCmdListVtable) / sizeof(kCmdListVtable[0]) == abi::kCommandListSlotCapacity, "kCmdListVtable size");
-#undef XSX_CL_TRAP
-#undef XSX_CL_SLOT
+const abi::SlotKind kCmdListVtableKinds[192] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::hint,
+    abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::trap,
+    abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap,
+};
 
-// Reads the live table: a slot is a trap when it holds its own trap, a hint when it holds
-// one of the hint functions above, and implemented otherwise.
-abi::SlotKind DescribeCommandListSlotKind(unsigned slot) {
-    static const auto traps = CommandListTraps(std::make_index_sequence<abi::kCommandListSlotCapacity>{});
-    static const std::pair<unsigned, const void*> hints[] = {
-        {59, reinterpret_cast<const void*>(&CmdList_InsertGpuMarker)},
-        {60, reinterpret_cast<const void*>(&CmdList_InsertTimingMarker)},
-        {99, reinterpret_cast<const void*>(&CmdList_SetResourceCompressionStateX)},
-        {101, reinterpret_cast<const void*>(&CmdList_DriverHintX)},
-        {102, reinterpret_cast<const void*>(&CmdList_StartCountersX)},
-        {103, reinterpret_cast<const void*>(&CmdList_SampleCountersX)},
-        {104, reinterpret_cast<const void*>(&CmdList_StopCountersX)},
-        {105, reinterpret_cast<const void*>(&CmdList_SetDeferredPrimitiveBatchBinningX)},
-        {106, reinterpret_cast<const void*>(&CmdList_DeferredPrimitiveBreakBatchX)},
-        {124, reinterpret_cast<const void*>(&CmdList_CpuValidateResultX)},
-        {135, reinterpret_cast<const void*>(&CmdList_PrefetchMemoryX)},
-        {136, reinterpret_cast<const void*>(&CmdList_PrefetchPipelineStateX)},
-    };
-    if (kCmdListVtable[slot] == traps[slot]) return abi::SlotKind::trap;
-    for (const auto& [index, fn] : hints)
-        if (index == slot && kCmdListVtable[slot] == fn) return abi::SlotKind::hint;
-    return abi::SlotKind::implemented;
+// Device slots whose Scarlett signature extends a base method. Forms the base method covers
+// exactly are forwarded; the rest stop the title instead of dropping arguments.
+HRESULT WINAPI DevX_CreateGraphicsPipelineStateX(XboxDevice* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+                                                 UINT extended_count, const void* extended, REFIID riid, void** ppv) {
+    if (extended_count || extended)
+        xsx::AbortUnimplementedApi("ID3D12Device", 60, "CreateGraphicsPipelineStateX with extended descriptions", _ReturnAddress());
+    return Dev_CreateGraphicsPipelineState(d, desc, riid, ppv);
+}
+HRESULT WINAPI Dev4_CreateCommittedResource1(XboxDevice* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
+                                             const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                                             const D3D12_CLEAR_VALUE* cv, void* session, REFIID riid, void** ppv) {
+    if (session) xsx::AbortUnimplementedApi("ID3D12Device", 92, "CreateCommittedResource1 with a protected session", _ReturnAddress());
+    return Dev_CreateCommittedResource(d, hp, hf, desc, state, cv, riid, ppv);
+}
+HRESULT WINAPI Dev4_CreateHeap1(XboxDevice* d, const D3D12_HEAP_DESC* desc, void* session, REFIID riid, void** ppv) {
+    if (session) xsx::AbortUnimplementedApi("ID3D12Device", 93, "CreateHeap1 with a protected session", _ReturnAddress());
+    return Dev_CreateHeap(d, desc, riid, ppv);
+}
+HRESULT WINAPI Dev4_CreateReservedResource1(XboxDevice* d, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                                            const D3D12_CLEAR_VALUE* cv, void* session, REFIID riid, void** ppv) {
+    if (session) xsx::AbortUnimplementedApi("ID3D12Device", 94, "CreateReservedResource1 with a protected session", _ReturnAddress());
+    return Dev_CreateReservedResource(d, desc, state, cv, riid, ppv);
+}
+// Returns the 16-byte info through a hidden pointer like Dev_GetResourceAllocInfo; the
+// per-resource array follows the descriptions on the stack.
+D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Dev4_GetResourceAllocInfo1(void* a1, void* a2, UINT visible_mask, UINT count,
+                                                                 const D3D12_RESOURCE_DESC* descs,
+                                                                 D3D12_RESOURCE_ALLOCATION_INFO1* per_resource) {
+    if (per_resource)
+        xsx::AbortUnimplementedApi("ID3D12Device", 95, "GetResourceAllocationInfo1 with per-resource information", _ReturnAddress());
+    return Dev_GetResourceAllocInfo(a1, a2, visible_mask, count, descs);
+}
+HRESULT WINAPI DevX_RegisterPagePool2X(XboxDevice* d, std::uintptr_t base, UINT count, UINT flags, HANDLE* handle) {
+    if (flags) xsx::AbortUnimplementedApi("ID3D12Device", 120, "RegisterPagePool2X with flags", _ReturnAddress());
+    return DevX_RegisterPagePoolX(d, base, count, handle);
+}
+// PSO slot 7 GetDevice(riid, ppDevice).
+void WINAPI Pso_GetDevice(XboxPipelineState* s, REFIID riid, void** ppv) {
+    if (!ppv) return;
+    *ppv = nullptr;
+    if (s && s->owner) XboxDevice::Qi(s->owner, riid, ppv);
 }
 
 const void* const kDeviceVtable[192] = {
-    reinterpret_cast<const void*>(&XboxDevice::Qi),                    // 0   +0x000
-    reinterpret_cast<const void*>(&XboxDevice::AddRef),                // 1   +0x008
-    reinterpret_cast<const void*>(&XboxDevice::Release),               // 2   +0x010
-    reinterpret_cast<const void*>(&Dev_GetPrivateData),                // 3   +0x018
-    reinterpret_cast<const void*>(&Dev_SetPrivateData),                // 4   +0x020
-    reinterpret_cast<const void*>(&Dev_SetPrivateDataInterface),       // 5   +0x028
-    reinterpret_cast<const void*>(&Dev_SetName),                       // 6   +0x030
-    reinterpret_cast<const void*>(&Dev_GetNodeCount),                  // 7   +0x038
-    reinterpret_cast<const void*>(&Dev_CreateCommandQueue),            // 8   +0x040
-    reinterpret_cast<const void*>(&Dev_CreateCommandAllocator),        // 9   +0x048
-    reinterpret_cast<const void*>(&Dev_CreateGraphicsPipelineState),   // 10  +0x050
-    reinterpret_cast<const void*>(&Dev_CreateComputePipelineState),    // 11  +0x058
-    reinterpret_cast<const void*>(&Dev_CreateCommandList),             // 12  +0x060
-    reinterpret_cast<const void*>(&Dev_CheckFeatureSupport),           // 13  +0x068
-    reinterpret_cast<const void*>(&Dev_CreateDescriptorHeap),          // 14  +0x070
-    reinterpret_cast<const void*>(&Dev_GetDescIncr),                   // 15  +0x078
-    reinterpret_cast<const void*>(&Dev_CreateRootSignature),           // 16  +0x080
-    reinterpret_cast<const void*>(&Dev_CreateCBV),                     // 17  +0x088
-    reinterpret_cast<const void*>(&Dev_CreateSRV),                     // 18  +0x090
-    reinterpret_cast<const void*>(&Dev_CreateUAV),                     // 19  +0x098
-    reinterpret_cast<const void*>(&Dev_CreateRTV),                     // 20  +0x0A0
-    reinterpret_cast<const void*>(&Dev_CreateDSV),                     // 21  +0x0A8
-    reinterpret_cast<const void*>(&Dev_CreateSampler),                 // 22  +0x0B0
-    reinterpret_cast<const void*>(&Dev_CopyDescriptors),               // 23  +0x0B8
-    reinterpret_cast<const void*>(&Dev_CopyDescriptorsSimple),         // 24  +0x0C0
-    reinterpret_cast<const void*>(&Dev_GetResourceAllocInfo),          // 25  +0x0C8 (Scarlett sret)
-    reinterpret_cast<const void*>(&Dev_GetCustomHeapProperties),       // 26  +0x0D0 (Scarlett sret)
-    reinterpret_cast<const void*>(&Dev_CreateCommittedResource),       // 27  +0x0D8
-    reinterpret_cast<const void*>(&Dev_CreateHeap),                    // 28  +0x0E0
-    reinterpret_cast<const void*>(&Dev_CreatePlacedResource),          // 29  +0x0E8
-    reinterpret_cast<const void*>(&Dev_CreateReservedResource),        // 30  +0x0F0
-    reinterpret_cast<const void*>(&Dev_CreateSharedHandle),            // 31  +0x0F8
-    reinterpret_cast<const void*>(&Dev_OpenSharedHandle),              // 32  +0x100
-    reinterpret_cast<const void*>(&Dev_OpenSharedHandleByName),        // 33  +0x108
-    reinterpret_cast<const void*>(&Dev_MakeResident),                  // 34  +0x110
-    reinterpret_cast<const void*>(&Dev_Evict),                         // 35  +0x118
-    reinterpret_cast<const void*>(&Dev_CreateFence),                   // 36  +0x120
-    reinterpret_cast<const void*>(&Dev_GetDeviceRemovedReason),        // 37  +0x128
-    reinterpret_cast<const void*>(&Dev_GetCopyableFootprints),         // 38  +0x130
-    reinterpret_cast<const void*>(&Dev_CreateQueryHeap),               // 39  +0x138
-    reinterpret_cast<const void*>(&Dev_SetStablePowerState),           // 40  +0x140
-    reinterpret_cast<const void*>(&Dev_CreateCommandSignature),        // 41  +0x148
-    reinterpret_cast<const void*>(&Dev_GetResourceTiling),             // 42  +0x150
-    reinterpret_cast<const void*>(&Dev_GetAdapterLuid),                // 43  +0x158 (RAX 8B)
-    // Xbox-Erweiterungen [44..82] (0x160..0x290)
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 44  +0x160
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 45  +0x168
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 46  +0x170
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 47  +0x178
-    reinterpret_cast<const void*>(&DevX_CreateCommandQueueX),          // 48  +0x180
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 49  +0x188 SetDriverHintX
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 50  +0x190 ConfigureDriverStateX
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 51  +0x198
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 52  +0x1A0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 53  +0x1A8
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 54  +0x1B0
-    reinterpret_cast<const void*>(&DevX_CreateDerivedPipelineStateX),    // 55  +0x1B8 CreateDerivedPipelineStateX
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 56  +0x1C0
-    reinterpret_cast<const void*>(&DevX_DeserializeDriverPsoX<0x1C8u>), // 57  +0x1C8 DeserializeGraphicsDriverPsoX
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 58  +0x1D0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 59  +0x1D8
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 60  +0x1E0
-    reinterpret_cast<const void*>(&DevX_CreateSamplerX),               // 61  +0x1E8
-    reinterpret_cast<const void*>(&DevX_CreateComputePipelineStateX),   // 62  +0x1F0 CreateComputePipelineStateX
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 63  +0x1F8
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 64  +0x200
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 65  +0x208
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 66  +0x210
-    reinterpret_cast<const void*>(&DevX_DeserializeDriverPsoX<0x218u>), // 67  +0x218 DeserializeComputeDriverPsoX
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 68  +0x220
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 69  +0x228
-    reinterpret_cast<const void*>(&DevX_CreatePlacedSrv),              // 70  +0x230 Create SRV from resource description and guest VA
-    reinterpret_cast<const void*>(&DevX_ObservePlacedUav),             // 71  +0x238
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 72  +0x240
-    reinterpret_cast<const void*>(&DevX_CreateCommandListX),           // 73  +0x248
-    reinterpret_cast<const void*>(&DevX_RegisterPagePoolX),              // 74  +0x250
-    reinterpret_cast<const void*>(&DevX_UnregisterPagePoolX),          // 75  +0x258
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 76  +0x260
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 77  +0x268
-    reinterpret_cast<const void*>(&DevX_RegisterFrameEventX),         // 78  +0x270 RegisterFrameEventX
-    reinterpret_cast<const void*>(&DevX_ScheduleFrameEventX),         // 79  +0x278 ScheduleFrameEventX
-    reinterpret_cast<const void*>(&DevX_WaitFrameEventX),             // 80  +0x280
-    reinterpret_cast<const void*>(&DevX_QueryFrameStatisticsX),        // 81  +0x288
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 82  +0x290
-    // ID3D12Device1..11 + Scarlett [83..139] (0x298..0x458)
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 83  +0x298
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 84  +0x2A0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 85  +0x2A8
-    reinterpret_cast<const void*>(&Dev2_CreatePipelineState),          // 86  +0x2B0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 87  +0x2B8
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 88  +0x2C0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 89  +0x2C8
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 90  +0x2D0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 91  +0x2D8
-    reinterpret_cast<const void*>(&Dev_CreateCommittedResource),       // 92  +0x2E0
-    reinterpret_cast<const void*>(&Dev_CreateHeap),                    // 93  +0x2E8
-    reinterpret_cast<const void*>(&Dev_CreateReservedResource),        // 94  +0x2F0
-    reinterpret_cast<const void*>(&Dev_GetResourceAllocInfo),          // 95  +0x2F8 (sret)
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 96  +0x300
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 97  +0x308
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 98  +0x310
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 99  +0x318
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 100 +0x320
-    reinterpret_cast<const void*>(&Dev5_CreateStateObject),            // 101 +0x328
-    reinterpret_cast<const void*>(&Dev5_GetRaytracingPrebuildInfo),    // 102 +0x330
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 103 +0x338 CheckDriverMatchingIdentifier
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 104 +0x340
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 105 +0x348
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 106 +0x350
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 107 +0x358
-    reinterpret_cast<const void*>(&Dev8_GetResourceAllocInfo2),        // 108 +0x360 (sret)
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 109 +0x368
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 110 +0x370
-    reinterpret_cast<const void*>(&Dev8_CreateSamplerFeedbackUAV),     // 111 +0x378
-    reinterpret_cast<const void*>(&Dev8_GetCopyableFootprints1),       // 112 +0x380
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 113 +0x388
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 114 +0x390
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 115 +0x398
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 116 +0x3A0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 117 +0x3A8
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 118 +0x3B0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 119 +0x3B8 ConfigureRingBufferX
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 120 +0x3C0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 121 +0x3C8
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 122 +0x3D0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 123 +0x3D8
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 124 +0x3E0
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 125 +0x3E8
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 126 +0x3F0
-    reinterpret_cast<const void*>(&Dev10_CreateCommittedResource3),    // 127 +0x3F8
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 128 +0x400
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 129 +0x408
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 130 +0x410
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 131 +0x418
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 132 +0x420 SetCeRamModeX
-    reinterpret_cast<const void*>(&DevX_CreatePlacedResourceX),        // 133 +0x428
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 134 +0x430
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 135 +0x438
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 136 +0x440
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 137 +0x448
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 138 +0x450
-    reinterpret_cast<const void*>(&XboxDevice::StubOk),                // 139 +0x458
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
-    reinterpret_cast<const void*>(&XboxDevice::StubOk), reinterpret_cast<const void*>(&XboxDevice::StubOk),
+    XSX_ABI_SLOT(&XboxDevice::Qi),                                   //   0 +0x000 QueryInterface
+    XSX_ABI_SLOT(&XboxDevice::AddRef),                               //   1 +0x008 AddRef
+    XSX_ABI_SLOT(&XboxDevice::Release),                              //   2 +0x010 Release
+    XSX_ABI_SLOT(&Dev_GetPrivateData),                               //   3 +0x018 GetPrivateData
+    XSX_ABI_SLOT(&Dev_SetPrivateData),                               //   4 +0x020 SetPrivateData
+    XSX_ABI_SLOT(&Dev_SetPrivateDataInterface),                      //   5 +0x028 SetPrivateDataInterface
+    XSX_ABI_SLOT(&Dev_SetName),                                      //   6 +0x030 SetName
+    XSX_ABI_SLOT(&Dev_GetNodeCount),                                 //   7 +0x038 GetNodeCount
+    XSX_ABI_SLOT(&Dev_CreateCommandQueue),                           //   8 +0x040 CreateCommandQueue
+    XSX_ABI_SLOT(&Dev_CreateCommandAllocator),                       //   9 +0x048 CreateCommandAllocator
+    XSX_ABI_SLOT(&Dev_CreateGraphicsPipelineState),                  //  10 +0x050 CreateGraphicsPipelineState
+    XSX_ABI_SLOT(&Dev_CreateComputePipelineState),                   //  11 +0x058 CreateComputePipelineState
+    XSX_ABI_SLOT(&Dev_CreateCommandList),                            //  12 +0x060 CreateCommandList
+    XSX_ABI_SLOT(&Dev_CheckFeatureSupport),                          //  13 +0x068 CheckFeatureSupport
+    XSX_ABI_SLOT(&Dev_CreateDescriptorHeap),                         //  14 +0x070 CreateDescriptorHeap
+    XSX_ABI_SLOT(&Dev_GetDescIncr),                                  //  15 +0x078 GetDescriptorHandleIncrementSize
+    XSX_ABI_SLOT(&Dev_CreateRootSignature),                          //  16 +0x080 CreateRootSignature
+    XSX_ABI_SLOT(&Dev_CreateCBV),                                    //  17 +0x088 CreateConstantBufferView
+    XSX_ABI_SLOT(&Dev_CreateSRV),                                    //  18 +0x090 CreateShaderResourceView
+    XSX_ABI_SLOT(&Dev_CreateUAV),                                    //  19 +0x098 CreateUnorderedAccessView
+    XSX_ABI_SLOT(&Dev_CreateRTV),                                    //  20 +0x0A0 CreateRenderTargetView
+    XSX_ABI_SLOT(&Dev_CreateDSV),                                    //  21 +0x0A8 CreateDepthStencilView
+    XSX_ABI_SLOT(&Dev_CreateSampler),                                //  22 +0x0B0 CreateSampler
+    XSX_ABI_SLOT(&Dev_CopyDescriptors),                              //  23 +0x0B8 CopyDescriptors
+    XSX_ABI_SLOT(&Dev_CopyDescriptorsSimple),                        //  24 +0x0C0 CopyDescriptorsSimple
+    XSX_ABI_SLOT(&Dev_GetResourceAllocInfo),                         //  25 +0x0C8 GetResourceAllocationInfo
+    XSX_ABI_SLOT(&Dev_GetCustomHeapProperties),                      //  26 +0x0D0 GetCustomHeapProperties
+    XSX_ABI_SLOT(&Dev_CreateCommittedResource),                      //  27 +0x0D8 CreateCommittedResource
+    XSX_ABI_SLOT(&Dev_CreateHeap),                                   //  28 +0x0E0 CreateHeap
+    XSX_ABI_SLOT(&Dev_CreatePlacedResource),                         //  29 +0x0E8 CreatePlacedResource
+    XSX_ABI_SLOT(&Dev_CreateReservedResource),                       //  30 +0x0F0 CreateReservedResource
+    XSX_ABI_SLOT(&Dev_CreateSharedHandle),                           //  31 +0x0F8 CreateSharedHandle
+    XSX_ABI_SLOT(&Dev_OpenSharedHandle),                             //  32 +0x100 OpenSharedHandle
+    XSX_ABI_SLOT(&Dev_OpenSharedHandleByName),                       //  33 +0x108 OpenSharedHandleByName
+    XSX_ABI_SLOT(&Dev_MakeResident),                                 //  34 +0x110 MakeResident
+    XSX_ABI_SLOT(&Dev_Evict),                                        //  35 +0x118 Evict
+    XSX_ABI_SLOT(&Dev_CreateFence),                                  //  36 +0x120 CreateFence
+    XSX_ABI_SLOT(&Dev_GetDeviceRemovedReason),                       //  37 +0x128 GetDeviceRemovedReason
+    XSX_ABI_SLOT(&Dev_GetCopyableFootprints),                        //  38 +0x130 GetCopyableFootprints
+    XSX_ABI_SLOT(&Dev_CreateQueryHeap),                              //  39 +0x138 CreateQueryHeap
+    XSX_ABI_SLOT(&Dev_SetStablePowerState),                          //  40 +0x140 SetStablePowerState
+    XSX_ABI_SLOT(&Dev_CreateCommandSignature),                       //  41 +0x148 CreateCommandSignature
+    XSX_ABI_SLOT(&Dev_GetResourceTiling),                            //  42 +0x150 GetResourceTiling
+    XSX_ABI_SLOT(&Dev_GetAdapterLuid),                               //  43 +0x158 GetAdapterLuid
+    XSX_ABI_TRAP(Device, 44),                                        //  44 +0x160 CreatePlacedResourceX
+    XSX_ABI_TRAP(Device, 45),                                        //  45 +0x168 CreateComponentPlacedResourceX
+    XSX_ABI_TRAP(Device, 46),                                        //  46 +0x170 CreatePlacedShaderResourceViewX
+    XSX_ABI_TRAP(Device, 47),                                        //  47 +0x178 CreatePlacedUnorderedAccessViewX
+    XSX_ABI_SLOT(&DevX_CreateCommandQueueX),                         //  48 +0x180 CreateCommandQueueX
+    XSX_ABI_HINT(Device, 49),                                        //  49 +0x188 SetDriverHintX
+    XSX_ABI_HINT(Device, 50),                                        //  50 +0x190 SetHangCallbacksX
+    XSX_ABI_HINT(Device, 51),                                        //  51 +0x198 ReportGpuHangX
+    XSX_ABI_HINT(Device, 52),                                        //  52 +0x1A0 SetDebugFlagsX
+    XSX_ABI_HINT(Device, 53),                                        //  53 +0x1A8 GetDebugFlagsX
+    XSX_ABI_HINT(Device, 54),                                        //  54 +0x1B0 SetDebugCallbackX
+    XSX_ABI_SLOT(&DevX_CreateDerivedPipelineStateX),                 //  55 +0x1B8 CreateDerivedGraphicsPipelineStateX
+    XSX_ABI_TRAP(Device, 56),                                        //  56 +0x1C0 SerializeGraphicsPipelineStateX
+    XSX_ABI_SLOT(&DevX_DeserializeDriverPsoX<0x1C8u>),               //  57 +0x1C8 DeserializeGraphicsPipelineStateX
+    XSX_ABI_HINT(Device, 58),                                        //  58 +0x1D0 EnableManualGraphicsTLBInvalidationX
+    XSX_ABI_TRAP(Device, 59),                                        //  59 +0x1D8 GetDefaultMSAAParametersX
+    XSX_ABI_SLOT(&DevX_CreateGraphicsPipelineStateX),                //  60 +0x1E0 CreateGraphicsPipelineStateX
+    XSX_ABI_SLOT(&DevX_CreateSamplerX),                              //  61 +0x1E8 CreateSamplerX
+    XSX_ABI_SLOT(&DevX_CreateComputePipelineStateX),                 //  62 +0x1F0 CreateComputePipelineStateX
+    XSX_ABI_TRAP(Device, 63),                                        //  63 +0x1F8 CreateDerivedComputePipelineStateX
+    XSX_ABI_HINT(Device, 64),                                        //  64 +0x200 RegisterCustomFenceLocationX
+    XSX_ABI_HINT(Device, 65),                                        //  65 +0x208 UnregisterCustomFenceLocationX
+    XSX_ABI_TRAP(Device, 66),                                        //  66 +0x210 SerializeComputePipelineStateX
+    XSX_ABI_SLOT(&DevX_DeserializeDriverPsoX<0x218u>),               //  67 +0x218 DeserializeComputePipelineStateX
+    XSX_ABI_TRAP(Device, 68),                                        //  68 +0x220 GetGpuHardwareConfigurationX
+    XSX_ABI_HINT(Device, 69),                                        //  69 +0x228 SetDebugErrorFilterX
+    XSX_ABI_SLOT(&DevX_CreatePlacedSrv),                             //  70 +0x230 CreatePlacedRawShaderResourceViewX
+    XSX_ABI_SLOT(&DevX_ObservePlacedUav),                            //  71 +0x238 CreatePlacedRawUnorderedAccessViewX
+    XSX_ABI_HINT(Device, 72),                                        //  72 +0x240 SetGpuMemoryPriorityX
+    XSX_ABI_SLOT(&DevX_CreateCommandListX),                          //  73 +0x248 CreateCommandListX
+    XSX_ABI_SLOT(&DevX_RegisterPagePoolX),                           //  74 +0x250 RegisterPagePoolX
+    XSX_ABI_SLOT(&DevX_UnregisterPagePoolX),                         //  75 +0x258 UnregisterPagePoolX
+    XSX_ABI_TRAP(Device, 76),                                        //  76 +0x260 CreateCommittedResourceX
+    XSX_ABI_TRAP(Device, 77),                                        //  77 +0x268 CreateComponentPlacedResourceX1
+    XSX_ABI_SLOT(&DevX_RegisterFrameEventX),                         //  78 +0x270 SetFrameIntervalX
+    XSX_ABI_SLOT(&DevX_ScheduleFrameEventX),                         //  79 +0x278 ScheduleFrameEventX
+    XSX_ABI_SLOT(&DevX_WaitFrameEventX),                             //  80 +0x280 WaitFrameEventX
+    XSX_ABI_SLOT(&DevX_QueryFrameStatisticsX),                       //  81 +0x288 GetFrameStatisticsX
+    XSX_ABI_TRAP(Device, 82),                                        //  82 +0x290 CreateCounterSetX
+    XSX_ABI_TRAP(Device, 83),                                        //  83 +0x298 CreatePipelineLibrary
+    XSX_ABI_TRAP(Device, 84),                                        //  84 +0x2A0 SetEventOnMultipleFenceCompletion
+    XSX_ABI_HINT(Device, 85),                                        //  85 +0x2A8 SetResidencyPriority
+    XSX_ABI_SLOT(&Dev2_CreatePipelineState),                         //  86 +0x2B0 CreatePipelineState
+    XSX_ABI_TRAP(Device, 87),                                        //  87 +0x2B8 OpenExistingHeapFromAddress
+    XSX_ABI_TRAP(Device, 88),                                        //  88 +0x2C0 OpenExistingHeapFromFileMapping
+    XSX_ABI_TRAP(Device, 89),                                        //  89 +0x2C8 EnqueueMakeResident
+    XSX_ABI_TRAP(Device, 90),                                        //  90 +0x2D0 CreateCommandList1
+    XSX_ABI_TRAP(Device, 91),                                        //  91 +0x2D8 CreateProtectedResourceSession
+    XSX_ABI_SLOT(&Dev4_CreateCommittedResource1),                    //  92 +0x2E0 CreateCommittedResource1
+    XSX_ABI_SLOT(&Dev4_CreateHeap1),                                 //  93 +0x2E8 CreateHeap1
+    XSX_ABI_SLOT(&Dev4_CreateReservedResource1),                     //  94 +0x2F0 CreateReservedResource1
+    XSX_ABI_SLOT(&Dev4_GetResourceAllocInfo1),                       //  95 +0x2F8 GetResourceAllocationInfo1
+    XSX_ABI_TRAP(Device, 96),                                        //  96 +0x300 CreateLifetimeTracker
+    XSX_ABI_TRAP(Device, 97),                                        //  97 +0x308 RemoveDevice
+    XSX_ABI_TRAP(Device, 98),                                        //  98 +0x310 EnumerateMetaCommands
+    XSX_ABI_TRAP(Device, 99),                                        //  99 +0x318 EnumerateMetaCommandParameters
+    XSX_ABI_TRAP(Device, 100),                                       // 100 +0x320 CreateMetaCommand
+    XSX_ABI_SLOT(&Dev5_CreateStateObject),                           // 101 +0x328 CreateStateObject
+    XSX_ABI_SLOT(&Dev5_GetRaytracingPrebuildInfo),                   // 102 +0x330 GetRaytracingAccelerationStructurePrebuildInfo
+    XSX_ABI_TRAP(Device, 103),                                       // 103 +0x338 CheckDriverMatchingIdentifier
+    XSX_ABI_TRAP(Device, 104),                                       // 104 +0x340 StoreDXRStateObjectDescX_DeprecatedUnused
+    XSX_ABI_TRAP(Device, 105),                                       // 105 +0x348 SetBackgroundProcessingMode
+    XSX_ABI_TRAP(Device, 106),                                       // 106 +0x350 AddToStateObject
+    XSX_ABI_TRAP(Device, 107),                                       // 107 +0x358 CreateProtectedResourceSession1
+    XSX_ABI_SLOT(&Dev8_GetResourceAllocInfo2),                       // 108 +0x360 GetResourceAllocationInfo2
+    XSX_ABI_TRAP(Device, 109),                                       // 109 +0x368 CreateCommittedResource2
+    XSX_ABI_TRAP(Device, 110),                                       // 110 +0x370 CreatePlacedResource1
+    XSX_ABI_SLOT(&Dev8_CreateSamplerFeedbackUAV),                    // 111 +0x378 CreateSamplerFeedbackUnorderedAccessViewX
+    XSX_ABI_SLOT(&Dev8_GetCopyableFootprints1),                      // 112 +0x380 GetCopyableFootprints1
+    XSX_ABI_TRAP(Device, 113),                                       // 113 +0x388 CreateMinMipShaderResourceViewX
+    XSX_ABI_TRAP(Device, 114),                                       // 114 +0x390 SerializeStateObjectX
+    XSX_ABI_TRAP(Device, 115),                                       // 115 +0x398 DeserializeStateObjectX
+    XSX_ABI_TRAP(Device, 116),                                       // 116 +0x3A0 GetRaytracingAccelerationStructurePrebuildInfoX
+    XSX_ABI_TRAP(Device, 117),                                       // 117 +0x3A8 GetShaderResourceViewPRTLODIndexX
+    XSX_ABI_TRAP(Device, 118),                                       // 118 +0x3B0 SetShaderResourceViewPRTLODIndexX
+    XSX_ABI_HINT(Device, 119),                                       // 119 +0x3B8 AddBlobToGpuHangDumpX
+    XSX_ABI_SLOT(&DevX_RegisterPagePool2X),                          // 120 +0x3C0 RegisterPagePool2X
+    XSX_ABI_HINT(Device, 121),                                       // 121 +0x3C8 SetShaderRecompileCallbackX
+    XSX_ABI_HINT(Device, 122),                                       // 122 +0x3D0 SetCompileTimeShaderPdbPathX
+    XSX_ABI_TRAP(Device, 123),                                       // 123 +0x3D8 XboxReserved1
+    XSX_ABI_TRAP(Device, 124),                                       // 124 +0x3E0 CreateCommandQueue1
+    XSX_ABI_TRAP(Device, 125),                                       // 125 +0x3E8 CreateShaderCacheSession
+    XSX_ABI_TRAP(Device, 126),                                       // 126 +0x3F0 ShaderCacheControl
+    XSX_ABI_SLOT(&Dev10_CreateCommittedResource3),                   // 127 +0x3F8 CreateCommittedResource3
+    XSX_ABI_TRAP(Device, 128),                                       // 128 +0x400 CreatePlacedResource2
+    XSX_ABI_TRAP(Device, 129),                                       // 129 +0x408 CreateReservedResource2
+    XSX_ABI_TRAP(Device, 130),                                       // 130 +0x410 CreateSampler2
+    XSX_ABI_TRAP(Device, 131),                                       // 131 +0x418 EnableLiveDebuggingX
+    XSX_ABI_HINT(Device, 132),                                       // 132 +0x420 ReportGpuHaltX
+    XSX_ABI_SLOT(&DevX_CreatePlacedResourceX),                       // 133 +0x428 CreatePlacedResourceX1
+    XSX_ABI_TRAP(Device, 134),                                       // 134 +0x430 CreateComponentPlacedResourceX2
+    XSX_ABI_HINT(Device, 135),                                       // 135 +0x438 IsLiveDebugServerActiveX
+    XSX_ABI_TRAP(Device, 136),                                       // 136 +0x440 RehydrateRaytracingAccelerationStructureX
+    XSX_ABI_TRAP(Device, 137),                                       // 137 +0x448 ValidateAccelerationStructureBuildDescCrc32X
+    XSX_ABI_TRAP(Device, 138),                                       // 138 +0x450 QueryBVHStatsCPUX
+    XSX_ABI_TRAP(Device, 139),                                       // 139 +0x458 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 140),                                       // 140 +0x460 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 141),                                       // 141 +0x468 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 142),                                       // 142 +0x470 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 143),                                       // 143 +0x478 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 144),                                       // 144 +0x480 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 145),                                       // 145 +0x488 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 146),                                       // 146 +0x490 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 147),                                       // 147 +0x498 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 148),                                       // 148 +0x4A0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 149),                                       // 149 +0x4A8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 150),                                       // 150 +0x4B0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 151),                                       // 151 +0x4B8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 152),                                       // 152 +0x4C0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 153),                                       // 153 +0x4C8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 154),                                       // 154 +0x4D0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 155),                                       // 155 +0x4D8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 156),                                       // 156 +0x4E0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 157),                                       // 157 +0x4E8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 158),                                       // 158 +0x4F0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 159),                                       // 159 +0x4F8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 160),                                       // 160 +0x500 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 161),                                       // 161 +0x508 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 162),                                       // 162 +0x510 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 163),                                       // 163 +0x518 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 164),                                       // 164 +0x520 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 165),                                       // 165 +0x528 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 166),                                       // 166 +0x530 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 167),                                       // 167 +0x538 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 168),                                       // 168 +0x540 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 169),                                       // 169 +0x548 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 170),                                       // 170 +0x550 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 171),                                       // 171 +0x558 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 172),                                       // 172 +0x560 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 173),                                       // 173 +0x568 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 174),                                       // 174 +0x570 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 175),                                       // 175 +0x578 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 176),                                       // 176 +0x580 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 177),                                       // 177 +0x588 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 178),                                       // 178 +0x590 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 179),                                       // 179 +0x598 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 180),                                       // 180 +0x5A0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 181),                                       // 181 +0x5A8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 182),                                       // 182 +0x5B0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 183),                                       // 183 +0x5B8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 184),                                       // 184 +0x5C0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 185),                                       // 185 +0x5C8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 186),                                       // 186 +0x5D0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 187),                                       // 187 +0x5D8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 188),                                       // 188 +0x5E0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 189),                                       // 189 +0x5E8 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 190),                                       // 190 +0x5F0 <slot beyond guest table>
+    XSX_ABI_TRAP(Device, 191),                                       // 191 +0x5F8 <slot beyond guest table>
+};
+const abi::SlotKind kDeviceVtableKinds[192] = {
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint,
+    abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint,
+    abi::SlotKind::implemented, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap,
 };
 
 } // namespace

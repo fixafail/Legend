@@ -133,6 +133,20 @@ int main() {
                "SetStagingBufferSize(32 MiB) failed")) {
         return 1;
     }
+    // The factory answers IDStorageFactoryX, X1 and X2; slot 6 is SetCpuAffinity (HRESULT).
+    for (const GUID& iid : {xsx::ds::kIidIDStorageFactoryX, xsx::ds::kIidIDStorageFactoryX1, xsx::ds::kIidIDStorageFactoryX2}) {
+        void* alias = nullptr;
+        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(factory, 0x00)(factory, iid, &alias)) &&
+                       alias == factory,
+                   "Factory QueryInterface for IDStorageFactoryX/X1/X2 failed")) {
+            return 1;
+        }
+        Slot<ULONG(WINAPI*)(void*)>(factory, 0x10)(factory);
+    }
+    if (!Check(Slot<HRESULT(WINAPI*)(void*, UINT64)>(factory, 0x30)(factory, 0x3ULL) == S_OK,
+               "SetCpuAffinity (slot 6) did not return S_OK")) {
+        return 1;
+    }
 
     // 2. Temporaere Testdatei mit Raw + Dynamic-Huffman Zlib + Stored Zlib + BCPack BC1
     const auto tmp_path = std::filesystem::temp_directory_path() / L"xsx_xcrdapi_unit_test.bin";

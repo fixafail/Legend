@@ -186,43 +186,88 @@ HWND CreateHiddenTestWindow(UINT w, UINT h) {
 DWORD RunAbortChild(const char* scenario);
 
 bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using xsx::d3d::abi::Interface;
     using xsx::d3d::abi::SlotKind;
-    struct Anchor { UINT slot; const char* method; SlotKind kind; };
+    struct Anchor { Interface iface; UINT slot; const char* method; SlotKind kind; };
     const Anchor anchors[] = {
-        {28, "BeginQuery", SlotKind::implemented}, {31, "SetPredication", SlotKind::implemented},
-        {57, "BeginEvent", SlotKind::implemented}, {59, "InsertGpuMarker", SlotKind::hint},
-        {62, "CopyMemoryToMemoryX", SlotKind::trap}, {73, "Wait32BitValueX", SlotKind::implemented},
-        {95, "KickoffX", SlotKind::trap}, {100, "DispatchMeshX", SlotKind::trap},
-        {101, "DriverHintX", SlotKind::hint}, {107, "AtomicCopyBufferUINT", SlotKind::implemented},
-        {119, "BuildRaytracingAccelerationStructure", SlotKind::implemented},
-        {123, "DispatchRays", SlotKind::implemented}, {129, "DispatchMesh", SlotKind::implemented},
-        {131, "SyncTopOfPipeX", SlotKind::implemented}, {146, "Barrier", SlotKind::implemented},
-        {148, "AllocateFromCommandAllocatorX", SlotKind::implemented},
-        {149, "RehydrateRaytracingAccelerationStructureBatchedX", SlotKind::trap},
-        {150, "<slot beyond guest table>", SlotKind::trap}, {191, "<slot beyond guest table>", SlotKind::trap},
+        {Interface::CommandList, 28, "BeginQuery", SlotKind::implemented},
+        {Interface::CommandList, 31, "SetPredication", SlotKind::implemented},
+        {Interface::CommandList, 57, "BeginEvent", SlotKind::implemented},
+        {Interface::CommandList, 59, "InsertGpuMarker", SlotKind::hint},
+        {Interface::CommandList, 62, "CopyMemoryToMemoryX", SlotKind::trap},
+        {Interface::CommandList, 73, "Wait32BitValueX", SlotKind::implemented},
+        {Interface::CommandList, 95, "KickoffX", SlotKind::trap},
+        {Interface::CommandList, 100, "DispatchMeshX", SlotKind::trap},
+        {Interface::CommandList, 101, "DriverHintX", SlotKind::hint},
+        {Interface::CommandList, 103, "SampleCountersX", SlotKind::trap},
+        {Interface::CommandList, 119, "BuildRaytracingAccelerationStructure", SlotKind::implemented},
+        {Interface::CommandList, 129, "DispatchMesh", SlotKind::implemented},
+        {Interface::CommandList, 131, "SyncTopOfPipeX", SlotKind::implemented},
+        {Interface::CommandList, 148, "AllocateFromCommandAllocatorX", SlotKind::implemented},
+        {Interface::CommandList, 150, "<slot beyond guest table>", SlotKind::trap},
+        {Interface::CommandQueue, 20, "PIXGpuCaptureNextFrame", SlotKind::hint},
+        {Interface::CommandQueue, 25, "SignalX", SlotKind::implemented},
+        {Interface::CommandQueue, 27, "KickoffX", SlotKind::implemented},
+        {Interface::CommandQueue, 28, "GetDesc", SlotKind::implemented},
+        {Interface::CommandQueue, 29, "CopyPageMappingsX", SlotKind::trap},
+        {Interface::CommandQueue, 32, "PresentX", SlotKind::implemented},
+        {Interface::CommandQueue, 37, "WaitX", SlotKind::implemented},
+        {Interface::Device, 44, "CreatePlacedResourceX", SlotKind::trap},
+        {Interface::Device, 49, "SetDriverHintX", SlotKind::hint},
+        {Interface::Device, 60, "CreateGraphicsPipelineStateX", SlotKind::implemented},
+        {Interface::Device, 63, "CreateDerivedComputePipelineStateX", SlotKind::trap},
+        {Interface::Device, 76, "CreateCommittedResourceX", SlotKind::trap},
+        {Interface::Device, 92, "CreateCommittedResource1", SlotKind::implemented},
+        {Interface::Device, 111, "CreateSamplerFeedbackUnorderedAccessViewX", SlotKind::implemented},
+        {Interface::Device, 128, "CreatePlacedResource2", SlotKind::trap},
+        {Interface::PipelineState, 7, "GetDevice", SlotKind::implemented},
+        {Interface::PipelineState, 13, "PatchShadersX", SlotKind::trap},
+        {Interface::Resource, 15, "GetPlacementDescX", SlotKind::trap},
+        {Interface::Resource, 16, "GetValidationFlagsX", SlotKind::hint},
+        {Interface::Resource, 19, "GetDesc1", SlotKind::implemented},
+        {Interface::Fence, 12, "GetGpuAddressX", SlotKind::implemented},
+        {Interface::DescriptorHeap, 11, "GetSamplerBorderColorTableX", SlotKind::trap},
+        {Interface::CommandAllocator, 9, "SetAllocatorCallbackX", SlotKind::implemented},
+        {Interface::DxgiOutput, 10, "WaitForVBlank", SlotKind::trap},
+        {Interface::DxgiAdapter, 14, "QueryVideoMemoryInfo", SlotKind::implemented},
+        {Interface::DxgiDevice, 17, "Trim", SlotKind::hint},
     };
     bool ok = true;
     for (const auto& anchor : anchors) {
         const char* method = nullptr;
         UINT kind = 0;
-        ok &= Check(SUCCEEDED(diag->DescribeCommandListSlot(anchor.slot, &method, &kind)) && method &&
-                        std::strcmp(method, anchor.method) == 0 && kind == static_cast<UINT>(anchor.kind),
-                    "Command list slot does not follow the Scarlett table");
-        if (!ok) std::fprintf(stderr, "  slot %u: %s kind %u\n", anchor.slot, method ? method : "-", kind);
+        const bool described = SUCCEEDED(diag->DescribeAbiSlot(static_cast<UINT>(anchor.iface), anchor.slot, &method, &kind));
+        const bool match = described && method && std::strcmp(method, anchor.method) == 0 &&
+                           kind == static_cast<UINT>(anchor.kind);
+        ok &= Check(match, "Guest vtable slot does not follow the Scarlett table");
+        if (!match) std::fprintf(stderr, "  interface %u slot %u: %s kind %u\n", static_cast<UINT>(anchor.iface),
+                                 anchor.slot, method ? method : "-", kind);
     }
-    UINT hints = 0, traps = 0;
-    for (UINT slot = 0; slot < 192; ++slot) {
-        const char* method = nullptr;
-        UINT kind = 0;
-        ok &= Check(SUCCEEDED(diag->DescribeCommandListSlot(slot, &method, &kind)), "Slot description failed");
-        hints += kind == static_cast<UINT>(SlotKind::hint);
-        traps += kind == static_cast<UINT>(SlotKind::trap);
+    // Slot counts per table: size, hints and traps.
+    struct Count { Interface iface; UINT size, hints, traps; };
+    const Count counts[] = {
+        {Interface::CommandList, 192, 11, 87}, {Interface::Device, 192, 17, 102}, {Interface::CommandQueue, 40, 8, 6},
+        {Interface::PipelineState, 14, 1, 8}, {Interface::Resource, 20, 2, 2}, {Interface::Fence, 24, 0, 11},
+        {Interface::DescriptorHeap, 16, 0, 5}, {Interface::CommandAllocator, 192, 0, 182},
+        {Interface::StateObjectProperties, 8, 0, 1}, {Interface::DxgiOutput, 32, 0, 22},
+        {Interface::DxgiAdapter, 24, 0, 11}, {Interface::DxgiDevice, 24, 2, 15},
+    };
+    for (const auto& count : counts) {
+        UINT hints = 0, traps = 0, slots = 0;
+        for (UINT slot = 0; slot < 256; ++slot) {
+            const char* method = nullptr;
+            UINT kind = 0;
+            if (FAILED(diag->DescribeAbiSlot(static_cast<UINT>(count.iface), slot, &method, &kind))) break;
+            ++slots;
+            hints += kind == static_cast<UINT>(SlotKind::hint);
+            traps += kind == static_cast<UINT>(SlotKind::trap);
+        }
+        const bool match = slots == count.size && hints == count.hints && traps == count.traps;
+        ok &= Check(match, "Unexpected slot, hint or trap count");
+        if (!match) std::fprintf(stderr, "  interface %u: slots=%u hints=%u traps=%u\n", static_cast<UINT>(count.iface),
+                                 slots, hints, traps);
     }
-    ok &= Check(hints == 12u && traps == 86u, "Unexpected number of hint or trap slots");
-    if (!ok) {
-        std::fprintf(stderr, "  hints=%u traps=%u\n", hints, traps);
-        return false;
-    }
+    if (!ok) return false;
 
     using CreateAllocFn = HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
     using CreateClFn = HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**);
@@ -271,6 +316,43 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         if (done) CloseHandle(done);
         return finished;
     };
+
+    // Queue slots with the Scarlett signatures: GetDesc (28), SignalX (25), Signal2X (34), WaitX (37).
+    D3D12_COMMAND_QUEUE_DESC described{};
+    described.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+    Slot<void(WINAPI*)(void*, D3D12_COMMAND_QUEUE_DESC*)>(queue, 0xE0)(queue, &described);
+    ok &= Check(described.Type == D3D12_COMMAND_LIST_TYPE_DIRECT, "Queue GetDesc (+0xE0) did not describe the queue");
+    const UINT64 signal_x = ++fence_value, signal_2x = ++fence_value;
+    ok &= Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64, UINT)>(queue, 0xC8)(queue, fence, signal_x, 0u)) &&
+                    SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64, const void*, const void*)>(queue, 0x110)(
+                        queue, fence, signal_2x, nullptr, nullptr)) &&
+                    SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64, const void*)>(queue, 0x128)(
+                        queue, fence, signal_2x, nullptr)),
+                "Queue SignalX, Signal2X or WaitX failed");
+    HANDLE signalled = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    ok &= Check(signalled && SUCCEEDED(fence->SetEventOnCompletion(signal_2x, signalled)) &&
+                    WaitForSingleObject(signalled, 5000) == WAIT_OBJECT_0,
+                "Queue SignalX/Signal2X did not signal the fence");
+    if (signalled) CloseHandle(signalled);
+
+    // Device slot 92 CreateCommittedResource1 takes the protected session before riid;
+    // resource slot 19 is GetDesc1 (returned through a hidden pointer).
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC buffer_desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 4096, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    void* buffer = nullptr;
+    ok &= Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                                D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, void*, REFIID, void**)>(dev, 0x2E0)(
+                    dev, &heap, D3D12_HEAP_FLAG_NONE, &buffer_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, nullptr,
+                    xsx::d3d::kIidID3D12Resource, &buffer)) && buffer,
+                "CreateCommittedResource1 (+0x2E0) failed");
+    if (buffer) {
+        D3D12_RESOURCE_DESC1 desc1{};
+        Slot<D3D12_RESOURCE_DESC1*(WINAPI*)(D3D12_RESOURCE_DESC1*, void*)>(buffer, 0x98)(&desc1, buffer);
+        ok &= Check(desc1.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc1.Width == 4096u,
+                    "Resource GetDesc1 (+0x98) did not describe the resource");
+        Slot<ULONG(WINAPI*)(void*)>(buffer, 0x10)(buffer);
+    }
 
     // Slot 129 reaches DispatchMesh; slot 148 takes two 32-bit arguments.
     void* mesh_cl = open_list();
@@ -1084,12 +1166,7 @@ int main(int argc, char** argv) {
             DestroyWindow(hwnd);
             return 1;
         }
-        // Hoher Xbox-Allocator-Slot +0x458 + GetDevice (+0x38) muss XboxDevice liefern
-        if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(pkt11_alloc, 0x458)(pkt11_alloc)),
-                   "XboxCommandAllocator high slot +0x458 failed")) {
-            DestroyWindow(hwnd);
-            return 1;
-        }
+        // GetDevice (+0x38) muss XboxDevice liefern. (+0x458 ist ResetX der Command List, kein Allocator-Slot.)
         void* got_dev = nullptr;
         if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(pkt11_alloc, 0x38)(
                        pkt11_alloc, xsx::d3d::kIidID3D12Device11, &got_dev)) && got_dev == dev,

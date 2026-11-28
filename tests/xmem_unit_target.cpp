@@ -202,23 +202,23 @@ bool TestGuestAddressLimit() {
         const auto va = reinterpret_cast<std::uintptr_t>(p);
         return p != nullptr && va + bytes <= xsx::mem::kGuestGpuVaLimit;
     };
-    xsx::mem::XAllocAttributes attr4m{};
-    attr4m.fields.page_size = 2;  // 4 MiB
+    xsx::mem::XAllocAttributes attr2m{};
+    attr2m.fields.page_size = 2;  // XALLOC_PAGESIZE_2MB
     void* heap64k = XMemAlloc(0x60000, 0xF0814000ULL);
-    void* heap4m = XMemAlloc(4096, attr4m.raw);
+    void* heap2m = XMemAlloc(4096, attr2m.raw);
     void* placeholder = XMemVirtualAlloc(nullptr, 4 * page, MEM_RESERVE, 0, PAGE_READWRITE);
     void* committed = XMemVirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE);
     void* top_down = XMemVirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, 0, PAGE_READWRITE);
     void* large = XMemVirtualAlloc(nullptr, 0x400000, MEM_RESERVE | MEM_COMMIT | 0x20000000u, 0, PAGE_READWRITE);
-    bool ok = AssertTrue(below(heap64k, 0x60000) && below(heap4m, 0x400000) &&
-                         (reinterpret_cast<std::uintptr_t>(heap4m) & 0x3FFFFFu) == 0u, "XMemAlloc stays below 2^40");
+    bool ok = AssertTrue(below(heap64k, 0x60000) && below(heap2m, 0x200000) &&
+                         (reinterpret_cast<std::uintptr_t>(heap2m) & 0x1FFFFFu) == 0u, "XMemAlloc stays below 2^40");
     ok &= AssertTrue(below(placeholder, 4 * page) && below(committed, 2 * page), "XMemVirtualAlloc stays below 2^40");
     ok &= AssertTrue(below(top_down, 2 * page), "MEM_TOP_DOWN guest memory stays below 2^40");
-    ok &= AssertTrue(below(large, 0x400000) && (reinterpret_cast<std::uintptr_t>(large) & 0x3FFFFFu) == 0u,
-                     "4 MiB pages stay aligned and below 2^40");
+    ok &= AssertTrue(below(large, 0x400000) && (reinterpret_cast<std::uintptr_t>(large) & 0x1FFFFFu) == 0u,
+                     "MEM_2MB_PAGES allocations stay 2-MiB aligned and below 2^40");
     if (committed) static_cast<volatile std::uint8_t*>(committed)[page] = 0x5A;
     if (heap64k) XMemFree(heap64k, 0xF0814000ULL);
-    if (heap4m) XMemFree(heap4m, attr4m.raw);
+    if (heap2m) XMemFree(heap2m, attr2m.raw);
     for (void* p : {placeholder, committed, top_down, large})
         if (p) VirtualFree(p, 0, MEM_RELEASE);
     return ok;
@@ -282,14 +282,16 @@ int main() {
         XMemFree(p64k, 0xF0814000ULL);
     }
 
-    xsx::mem::XAllocAttributes attr4m{};
-    attr4m.fields.page_size = 2; // 4 MiB
-    void* p4m = XMemAlloc(4096, attr4m.raw);
-    ok &= AssertTrue(p4m != nullptr, "XMemAlloc(4 MiB page_size) returned null");
-    ok &= AssertTrue((reinterpret_cast<std::uintptr_t>(p4m) & 0x3FFFFFu) == 0,
-                     "XMemAlloc(4 MiB page_size) must be 4-MiB aligned");
-    if (p4m) {
-        XMemFree(p4m, attr4m.raw);
+    xsx::mem::XAllocAttributes attr2m{};
+    attr2m.fields.page_size = 2; // XALLOC_PAGESIZE_2MB
+    ok &= AssertTrue(attr2m.GetEffectiveAlignment() == 2u * 1024u * 1024u,
+                     "XALLOC_PAGESIZE_2MB must select 2 MiB pages, not 4 MiB");
+    void* p2m = XMemAlloc(4096, attr2m.raw);
+    ok &= AssertTrue(p2m != nullptr, "XMemAlloc(2 MiB page_size) returned null");
+    ok &= AssertTrue((reinterpret_cast<std::uintptr_t>(p2m) & 0x1FFFFFu) == 0,
+                     "XMemAlloc(2 MiB page_size) must be 2-MiB aligned");
+    if (p2m) {
+        XMemFree(p2m, attr2m.raw);
     }
 
     // 2. Reserve 4 MiB (64 * 64 KiB) placeholder aperture matching GTA6 flags (0x20402000, 0x21, 0x2004)
