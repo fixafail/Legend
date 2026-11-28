@@ -11,5 +11,7 @@ namespace xsx::shader {
 // 3. Dev_CreateCommandSignature Pre-Translation fuer Xbox-Argumenttyp 105 (stride=12) ohne _com_error
 // 4. Stufenweise PSO-Allowlist (Stage 0 -> Stage 1 UiBlitClear -> Stage 2 Compute -> Stage 3 Scene3D)
 bool TestPkt20AllowlistRectListAndUnmap(const std::filesystem::path& bin_dir);
+// DEC-196: OMSetSampleMaskX with a guest pixel shader that writes memory, all 16 quad patterns.
+bool TestQuadMaskWritingGuestPixels();
 
 } // namespace xsx::shader

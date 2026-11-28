@@ -2,6 +2,7 @@
 
 #include "shader/dxc_compiler.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <sstream>
@@ -11,7 +12,7 @@ namespace {
 
 // Part of the cache key of every quad-mask shader: raise it with any change to MakeQuadSampleMaskPixelHlsl
 // (and the "_QSM" pipeline library suffix in d3d12_xs_wrappers.cpp with it).
-constexpr std::string_view kTransformVersion = "quad-mask-transform-1";
+constexpr std::string_view kTransformVersion = "quad-mask-transform-2";
 
 constexpr std::string_view kLaneMaskHlsl =
     "cbuffer _xsx_quad_sample_mask : register(b998, space31) { uint2 _xsx_quad_lanes; };\n"
@@ -30,6 +31,7 @@ std::string Upper(std::string_view text) {
 struct Member {
     std::string name;
     std::string semantic;  // upper case, without the semantic index
+    bool sample = false;   // declared with the sample interpolation modifier
 };
 
 // Members of "struct <name> {" ... "};" as the translator emits them, one per line.
@@ -52,7 +54,10 @@ bool ParseStruct(std::string_view src, std::string_view name, std::vector<Member
         semantic.remove_suffix(1);
         std::string upper = Upper(semantic);
         while (!upper.empty() && std::isdigit(static_cast<unsigned char>(upper.back()))) upper.pop_back();
-        members.push_back({std::string(left.substr(left.find_last_of(' ') + 1)), std::move(upper)});
+        const auto first = left.find_first_not_of(' ');
+        const auto declaration = first == std::string_view::npos ? std::string_view{} : left.substr(first);
+        const bool sample = declaration.starts_with("sample ") || declaration.find(" sample ") != std::string_view::npos;
+        members.push_back({std::string(left.substr(left.find_last_of(' ') + 1)), std::move(upper), sample});
     }
     return true;
 }
@@ -107,7 +112,10 @@ bool MakeQuadSampleMaskPixelHlsl(std::string_view src, std::string& out, std::st
     }
     const auto* in_position = FindSemantic(inputs, "SV_POSITION");
     const auto* in_coverage = FindSemantic(inputs, "SV_COVERAGE");
+    const auto* in_sample = FindSemantic(inputs, "SV_SAMPLEINDEX");
     const auto* out_coverage = FindSemantic(outputs, "SV_COVERAGE");
+    // The translator runs a pixel shader per sample with SV_SampleIndex or with a sample-interpolated input.
+    const bool per_sample = in_sample || std::any_of(inputs.begin(), inputs.end(), [](const Member& m) { return m.sample; });
 
     std::ostringstream os;
     os << src.substr(0, entry) << "_xsx_quad_body" << src.substr(entry + std::strlen("PSMain"));
@@ -120,19 +128,29 @@ bool MakeQuadSampleMaskPixelHlsl(std::string_view src, std::string& out, std::st
     };
     std::string position = in_position ? "input." + in_position->name : "_xsx_quad_position";
     std::string coverage = in_coverage ? "input." + in_coverage->name : "_xsx_quad_coverage";
+    std::string sample = in_sample ? "input." + in_sample->name : "_xsx_quad_sample";
     if (!in_position) add_param("float4 _xsx_quad_position : SV_Position");
     if (!in_coverage) add_param("uint _xsx_quad_coverage : SV_Coverage");
+    // Only a shader that already runs per sample may get SV_SampleIndex: it would make any other run per sample.
+    if (per_sample && !in_sample) add_param("uint _xsx_quad_sample : SV_SampleIndex");
     const std::string call = std::string("_xsx_quad_body(") + (has_input ? "input" : "") + ")";
-    const std::string mask = coverage + " & _xsx_quad_lane_mask(" + position + ")";
+    // An invocation whose pixel (or sample) the mask removes is discarded before the original shader
+    // runs. It continues as a helper invocation: its memory, render target and depth writes do not take
+    // place, while the shader stays in uniform control flow, so derivatives of its quad neighbours hold.
+    const std::string prologue = "    const uint _xsx_masked = " + coverage + " & _xsx_quad_lane_mask(" + position + ");\n" +
+        (per_sample ? "    if (((_xsx_masked >> " + sample + ") & 1u) == 0u) discard;\n"
+                    : std::string("    if (_xsx_masked == 0u) discard;\n"));
     if (!returns_struct) {
         os << "uint PSMain(" << params << ") : SV_Coverage {\n"
+           << prologue
            << "    " << call << ";\n"
-           << "    return " << mask << ";\n"
+           << "    return _xsx_masked;\n"
            << "}\n";
     } else if (out_coverage) {
         os << "PSOut PSMain(" << params << ") {\n"
+           << prologue
            << "    PSOut result = " << call << ";\n"
-           << "    result." << out_coverage->name << " &= " << mask << ";\n"
+           << "    result." << out_coverage->name << " &= _xsx_masked;\n"
            << "    return result;\n"
            << "}\n";
     } else {
@@ -141,9 +159,10 @@ bool MakeQuadSampleMaskPixelHlsl(std::string_view src, std::string& out, std::st
            << "    uint coverage : SV_Coverage;\n"
            << "};\n"
            << "_XsxQuadMaskOut PSMain(" << params << ") {\n"
+           << prologue
            << "    _XsxQuadMaskOut result;\n"
            << "    result.body = " << call << ";\n"
-           << "    result.coverage = " << mask << ";\n"
+           << "    result.coverage = _xsx_masked;\n"
            << "    return result;\n"
            << "}\n";
     }

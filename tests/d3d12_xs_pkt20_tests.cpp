@@ -1038,4 +1038,195 @@ bool TestPkt20AllowlistRectListAndUnmap(const std::filesystem::path& bin_dir) {
     return true;
 }
 
+// DEC-196: OMSetSampleMaskX with a translated guest pixel shader that writes memory. The shader adds 1
+// to its pixel's counter in a root UAV (global_atomic_add). Each of the 16 quad patterns counts into its
+// own 256 bytes, and a pixel the mask removes must not count. Different lanes take the quad-mask
+// pipeline (_QSM2); the all-off and all-on patterns take the pipeline sample mask.
+bool TestQuadMaskWritingGuestPixels() {
+    const auto fail = [](const char* what) {
+        std::fprintf(stderr, "[FAIL] DEC-196 %s\n", what);
+        return false;
+    };
+    xsx::d3d::D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.version = 0x20004u;
+    void* dev = nullptr;
+    if (FAILED(D3D12XboxCreateDevice(nullptr, &params, xsx::d3d::kIidID3D12Device11, &dev)) || !dev) return fail("device");
+    xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
+    Vtbl<HRESULT(WINAPI*)(void*, REFIID, void**)>(dev, 0x00)(dev, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag));
+    if (!diag) return fail("diagnostics");
+    diag->SetAllowGameRootSignatures(true);
+    void* queue = nullptr;
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    ID3D12Fence* fence = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    Vtbl<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue);
+    Vtbl<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+    if (alloc)
+        Vtbl<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    Vtbl<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+        dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
+    if (!queue || !cl || !fence) return fail("command objects");
+
+    // Root SRV t0: the vertex shader's corners. Root UAV u0: the pixel counters.
+    D3D12_ROOT_PARAMETER1 rps[2]{};
+    rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    rps[0].Descriptor = {0u, 0u, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    rps[1].Descriptor = {0u, 0u, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    rps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC vrs{};
+    vrs.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    vrs.Desc_1_1 = {2u, rps, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob* rs_blob = nullptr;
+    void* rs = nullptr;
+    if (SUCCEEDED(D3D12SerializeVersionedRootSignature(&vrs, &rs_blob, nullptr)) && rs_blob)
+        Vtbl<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+            dev, 0u, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(), __uuidof(ID3D12RootSignature), &rs);
+    if (rs_blob) rs_blob->Release();
+    if (!rs) return fail("root signature");
+
+    // VS: v1 = SV_VertexID * 16; global_load_dwordx4 v[4:7], v1, s[4:5] (root SRV); exp pos0.
+    const std::vector<std::uint32_t> vs_isa = {
+        EncVop2(26u, 1u, 0u, 132u),
+        EncGlobal0(14u, 0), EncGlobal1(1u, 4u, 4u, true),
+        EncExp0(12u, 0xFu, true), EncExp1(4u, 5u, 6u, 7u),
+        EncSopp(1u, 0)
+    };
+    // PS (v2 = POS_X, v3 = POS_Y): counter address (y * 8 + x) * 4; global_atomic_add 1 at s[4:5] (root UAV);
+    // exp mrt0 = red.
+    const std::vector<std::uint32_t> ps_isa = {
+        EncVop1(7u, 4u, 256u + 2u),                        // v_cvt_u32_f32 v4, v2
+        EncVop1(7u, 5u, 256u + 3u),                        // v_cvt_u32_f32 v5, v3
+        EncVop2(26u, 6u, 5u, 131u),                        // v_lshlrev_b32 v6, 3, v5
+        EncVop2(37u, 6u, 4u, 256u + 6u),                   // v_add_nc_u32 v6, v6, v4
+        EncVop2(26u, 6u, 6u, 130u),                        // v_lshlrev_b32 v6, 2, v6
+        EncVop1(1u, 7u, 129u),                             // v_mov_b32 v7, 1
+        EncGlobal0(50u, 0), EncGlobal1(6u, 4u, 7u, false), // global_atomic_add v6, v7, s[4:5]
+        EncVop1(1u, 8u, 242u),                             // v_mov_b32 v8, 1.0
+        EncVop1(1u, 9u, 128u),                             // v_mov_b32 v9, 0
+        EncVop1(1u, 10u, 128u),                            // v_mov_b32 v10, 0
+        EncVop1(1u, 11u, 242u),                            // v_mov_b32 v11, 1.0
+        EncExp0(0u, 0xFu, true), EncExp1(8u, 9u, 10u, 11u),
+        EncSopp(1u, 0)
+    };
+    const std::vector<SignatureElement> vs_in = {{"SV_VertexID", 0, 6, 1, 0, 1, 1, 0}};
+    const std::vector<SignatureElement> position = {{"SV_Position", 0, 1, 3, 0, 0xF, 0xF, 2}};
+    const std::vector<SignatureElement> target = {{"SV_Target", 0, 64, 3, 0, 0xF, 0xF, 0}};
+    const auto vs_dxbc = BuildXdatFssmDxbcWithName(ShaderStage::Vertex, "VS_QuadMaskCorners", vs_in, position,
+                                                   {{4u, 0u, 0u, 0u, 11u}}, {{1u, 0u, 2u, 0u, (0u << 8) | 4u}}, vs_isa);
+    const auto ps_dxbc = BuildXdatFssmDxbcWithName(ShaderStage::Pixel, "PS_QuadMaskCounter", position, target,
+                                                   {{7u, 0u, 0u, 0u, 11u}}, {{2u, 0u, 2u, 0u, (1u << 8) | 4u}}, ps_isa, 0x0302u);
+    struct Stream {
+        StreamSub<void*, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> rs;
+        StreamSub<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS> vs;
+        StreamSub<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS> ps;
+        StreamSub<D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY> topo;
+        StreamSub<D3D12_RT_FORMAT_ARRAY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS> rtvs;
+    } stream{};
+    stream.rs.inner = rs;
+    stream.vs.inner = {vs_dxbc.data(), vs_dxbc.size()};
+    stream.ps.inner = {ps_dxbc.data(), ps_dxbc.size()};
+    stream.topo.inner = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    stream.rtvs.inner.NumRenderTargets = 1u;
+    stream.rtvs.inner.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    D3D12_PIPELINE_STATE_STREAM_DESC sd{sizeof(stream), &stream};
+    void* pso = nullptr;
+    Vtbl<HRESULT(WINAPI*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**)>(dev, 0x2B0)(
+        dev, &sd, xsx::d3d::kIidID3D12PipelineState, &pso);
+    if (!pso) return fail("guest pipeline");
+
+    using CreateCommittedFn = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                               D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    const auto make_buffer = [&](D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
+        const D3D12_HEAP_PROPERTIES heap{type};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+        void* res = nullptr;
+        Vtbl<CreateCommittedFn>(dev, 0xD8)(dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, xsx::d3d::kIidID3D12Resource, &res);
+        return res;
+    };
+    void* counters = make_buffer(D3D12_HEAP_TYPE_DEFAULT, 16u * 256u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    void* readback = make_buffer(D3D12_HEAP_TYPE_READBACK, 16u * 256u, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    void* texture = nullptr;
+    void* rtv_heap = nullptr;
+    {
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 8, 8, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        Vtbl<CreateCommittedFn>(dev, 0xD8)(dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                           xsx::d3d::kIidID3D12Resource, &texture);
+        const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        Vtbl<HRESULT(WINAPI*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**)>(dev, 0x70)(
+            dev, &hd, xsx::d3d::kIidID3D12DescriptorHeap, &rtv_heap);
+    }
+    if (!counters || !readback || !texture || !rtv_heap) return fail("resources");
+    const std::uint64_t rtv = Vtbl<std::uint64_t(WINAPI*)(void*)>(rtv_heap, 0x48)(rtv_heap);
+    Vtbl<void(WINAPI*)(void*, void*, const void*, std::uint64_t)>(dev, 0xA0)(dev, texture, nullptr, rtv);
+
+    alignas(16) static const float corners[12] = {-1.0f, -1.0f, 0.5f, 1.0f, -1.0f, 3.0f, 0.5f, 1.0f, 3.0f, -1.0f, 0.5f, 1.0f};
+    using BarrierFn = void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*);
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {static_cast<ID3D12Resource*>(counters), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    Vtbl<BarrierFn>(cl, 0xD0)(cl, 1u, &barrier);
+    const auto counters_va = Vtbl<std::uint64_t(WINAPI*)(void*)>(counters, 0x58)(counters);
+    const auto lane_of = [](UINT x, UINT y) { return (x & 1u) | ((y & 1u) << 1u); };
+    for (UINT pattern = 0; pattern < 16u; ++pattern) {
+        UINT64 mask = 0;
+        for (UINT lane = 0; lane < 4u; ++lane)
+            if (pattern & (1u << lane)) mask |= 0xFFFFULL << (16u * lane);
+        Vtbl<void(WINAPI*)(void*, void*)>(cl, 0x110)(cl, rs);
+        Vtbl<void(WINAPI*)(void*, void*)>(cl, 0xC8)(cl, pso);
+        Vtbl<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl, 0x160)(cl, 0u, reinterpret_cast<UINT64>(corners));
+        Vtbl<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl, 0x170)(cl, 1u, counters_va + 256u * pattern);
+        Vtbl<void(WINAPI*)(void*, D3D12_PRIMITIVE_TOPOLOGY)>(cl, 0xA0)(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        const D3D12_VIEWPORT viewport{0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 1.0f};
+        const D3D12_RECT scissor{0, 0, 8, 8};
+        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_VIEWPORT*)>(cl, 0xA8)(cl, 1u, &viewport);
+        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_RECT*)>(cl, 0xB0)(cl, 1u, &scissor);
+        const D3D12_CPU_DESCRIPTOR_HANDLE handle{static_cast<SIZE_T>(rtv)};
+        Vtbl<void(WINAPI*)(void*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE*)>(cl, 0x190)(
+            cl, 1u, &handle, FALSE, nullptr);
+        Vtbl<void(WINAPI*)(void*, UINT64)>(cl, 0x470)(cl, mask);
+        Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(cl, 0x60)(cl, 3u, 1u, 0u, 0u);
+    }
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    Vtbl<BarrierFn>(cl, 0xD0)(cl, 1u, &barrier);
+    Vtbl<void(WINAPI*)(void*, void*, UINT64, void*, UINT64, UINT64)>(cl, 0x78)(cl, readback, 0ULL, counters, 0ULL, 16u * 256u);
+    const bool closed = SUCCEEDED(Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl));
+    Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, &cl);
+    Vtbl<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(queue, 0x80)(queue, fence, 1);
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const bool finished = done && SUCCEEDED(fence->SetEventOnCompletion(1, done)) && WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
+    if (done) CloseHandle(done);
+    if (!closed || !finished) return fail("guest draws with memory writes did not close or complete");
+
+    void* mapped = nullptr;
+    const D3D12_RANGE all{0, 16u * 256u};
+    Vtbl<HRESULT(WINAPI*)(void*, UINT, const D3D12_RANGE*, void**)>(readback, 0x40)(readback, 0u, &all, &mapped);
+    const auto* counts = static_cast<const std::uint32_t*>(mapped);
+    if (!counts) return fail("counter readback");
+    UINT bad = 0;
+    for (UINT pattern = 0; pattern < 16u; ++pattern)
+        for (UINT y = 0; y < 8u; ++y)
+            for (UINT x = 0; x < 8u; ++x) {
+                const UINT want = (pattern >> lane_of(x, y)) & 1u;
+                const UINT got = counts[pattern * 64u + y * 8u + x];
+                if (got != want && bad++ < 6u)
+                    std::fprintf(stderr, "  pattern %u pixel (%u,%u) counted %u, expected %u\n", pattern, x, y, got, want);
+            }
+    if (bad) return fail("a guest pixel shader that writes memory counted pixels the quad mask removes");
+    std::printf("[PASS] DEC-196 guest pixel shader with memory writes follows all 16 quad patterns\n");
+    for (void* obj : {pso, rs, counters, readback, texture, rtv_heap, cl, alloc, queue})
+        if (obj) Vtbl<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj);
+    fence->Release();
+    return true;
+}
+
 } // namespace xsx::shader

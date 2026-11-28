@@ -10036,9 +10036,11 @@ struct XboxCommandList {
         if (s->rectlist_pso_active) stop("with a DI_PT_RECTLIST draw");
         const XboxRootSignature* rs = s->bound_graphics_xrs;
         if (!uniform) {
-            if (pso->ps_memory_writes != shader::GuestMemoryWrites::none)
+            // The quad-mask shader discards removed pixels before the original shader runs, so its memory
+            // writes are limited like the hardware's; a shader that could not be classified stops.
+            if (pso->ps_memory_writes == shader::GuestMemoryWrites::unknown)
                 stop("with pixel shader '" + (pso->classification.ps_entry.empty() ? std::string("<unknown>") : pso->classification.ps_entry) +
-                     (pso->ps_memory_writes == shader::GuestMemoryWrites::writes ? "' that writes memory" : "' that could not be classified"));
+                     "' that could not be classified");
             if (!rs || rs->dispatch_meta_root_param == UINT_MAX) stop("without the root parameter for the quad mask");
         }
         std::string error;
@@ -17521,7 +17523,7 @@ ID3D12PipelineState* EnsureSampleMaskPsoMaterialized(XboxDevice* d, XboxPipeline
     }
     const UINT sample_mask = quad ? 0xFFFFFFFFu : variant;
     wchar_t suffix[16]{};
-    if (quad) std::swprintf(suffix, 16, L"_QSM1");  // follows kTransformVersion in d3d12_quad_sample_mask.cpp
+    if (quad) std::swprintf(suffix, 16, L"_QSM2");  // follows kTransformVersion in d3d12_quad_sample_mask.cpp
     else std::swprintf(suffix, 16, L"_SM%04X", variant);
     const std::wstring key = xpso->plib_key_name + suffix;
     auto native_build = d->pso_library.LockNativeBuild(key);

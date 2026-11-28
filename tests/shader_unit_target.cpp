@@ -1635,6 +1635,7 @@ int main() {
     ok &= xsx::shader::TestPkt17CpuVsGpuDifferentialOracle();
     ok &= xsx::shader::TestPkt18GraphicsIoAndGoldenImage();
     ok &= xsx::shader::TestQuadSampleMaskGuestPixels();
+    ok &= xsx::shader::TestQuadMaskWritingGuestPixels();
     ok &= xsx::shader::TestPkt19DescriptorIndexAndWriteWatch();
     ok &= xsx::shader::TestPkt20AllowlistRectListAndUnmap(bin_dir);
     ok &= xsx::shader::TestPkt21Gfx10DetilingAndUmaCache(bin_dir);
