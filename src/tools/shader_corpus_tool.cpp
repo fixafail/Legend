@@ -162,6 +162,57 @@ bool EmitWithAssumedHeapBases(const xsx::shader::ParsedShaderContainer& parsed, 
 
 // Disassembly in the audit's view: loose heap-indexing programs get the assumed heap bases, and
 // every scalar load through an untracked address is marked.
+xsx::shader::ShaderStage StageFromCorpusName(const std::filesystem::path& p) {
+    using xsx::shader::ShaderStage;
+    const std::string stem = p.stem().string();
+    const auto pos = stem.rfind('_');
+    const std::string suffix = pos == std::string::npos ? std::string() : stem.substr(pos + 1u);
+    if (suffix == "ps") return ShaderStage::Pixel;
+    if (suffix == "vs") return ShaderStage::Vertex;
+    if (suffix == "cs") return ShaderStage::Compute;
+    if (suffix == "ms") return ShaderStage::Mesh;
+    if (suffix == "as") return ShaderStage::Amplification;
+    if (suffix == "gs") return ShaderStage::Geometry;
+    if (suffix == "hs") return ShaderStage::Hull;
+    if (suffix == "ds") return ShaderStage::Domain;
+    return ShaderStage::Unknown;
+}
+
+// The runtime names a translation by its stage-1 cache key (DRED "shd=", cache file names). The
+// key depends on the root layout, so every blob is keyed with each layout recorded beside it.
+int FindCacheKey(std::string prefix, const std::vector<std::filesystem::path>& corpus_dirs) {
+    for (auto& ch : prefix) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    xsx::shader::ShaderRecompiler rec;
+    rec.Initialize("", 6u);
+    std::uint64_t blobs = 0, keys = 0, matches = 0;
+    for (const auto& dir : corpus_dirs) {
+        std::error_code ec;
+        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+            if (!ent.is_regular_file(ec) || ent.path().extension() != ".dxbc") continue;
+            std::ifstream in(ent.path(), std::ios::binary);
+            const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (bytes.empty()) continue;
+            ++blobs;
+            std::uint32_t rejected = 0;
+            const auto layouts = xsx::shader::LoadCorpusLayouts(ent.path(), rejected);
+            const auto stage = StageFromCorpusName(ent.path());
+            for (std::size_t i = 0; i <= layouts.size(); ++i) {
+                const xsx::shader::PipelineRootLayout* layout = i == 0 ? nullptr : &layouts[i - 1];
+                xsx::shader::QuickShaderMetadata meta{};
+                if (!rec.ExtractQuickMetadata(bytes.data(), bytes.size(), stage, meta, layout)) continue;
+                ++keys;
+                if (meta.cache_key_hex.compare(0, prefix.size(), prefix) != 0) continue;
+                ++matches;
+                std::printf("%s key=%s layout=%s\n", ent.path().filename().string().c_str(), meta.cache_key_hex.c_str(),
+                            layout ? xsx::shader::FormatCorpusLayoutLine(*layout).c_str() : "-");
+            }
+        }
+    }
+    std::printf("[INFO] %llu blobs, %llu keys, %llu matches for '%s'\n", static_cast<unsigned long long>(blobs),
+                static_cast<unsigned long long>(keys), static_cast<unsigned long long>(matches), prefix.c_str());
+    return matches ? 0 : 1;
+}
+
 int DumpIsa(const std::string& path) {
     using namespace xsx::shader;
     std::ifstream in(path, std::ios::binary);
@@ -428,6 +479,8 @@ int main(int argc, char** argv) {
     std::filesystem::path prepare_pixel_path;
     std::string dump_hlsl_target;
     std::string dump_isa_target;
+    std::string find_key_prefix;
+    int layout_index = 0;  // --dump-hlsl: 0 = no layout, n = n-th layout recorded beside the blob
     bool enable_recompile = true;
     bool emit_only = false;
     bool recompile_explicit = false;
@@ -453,6 +506,10 @@ int main(int argc, char** argv) {
             dump_hlsl_target = argv[++i];
         } else if (arg == "--dump-isa" && i + 1 < argc) {
             dump_isa_target = argv[++i];
+        } else if (arg == "--find-cache-key" && i + 1 < argc) {
+            find_key_prefix = argv[++i];
+        } else if (arg == "--layout-index" && i + 1 < argc) {
+            layout_index = std::atoi(argv[++i]);
         } else if (arg == "--no-recompile") {
             enable_recompile = false;
             recompile_explicit = true;
@@ -478,6 +535,11 @@ int main(int argc, char** argv) {
 
     if (!prepare_pixel_path.empty()) return PreparePixel(prepare_pixel_path, cache_dir, out_report_path);
     if (!dump_isa_target.empty()) return DumpIsa(dump_isa_target);
+    if (!find_key_prefix.empty()) {
+        return FindCacheKey(find_key_prefix, corpus_dirs.empty()
+                                                 ? std::vector<std::filesystem::path>{"sandbox/shader_corpus"}
+                                                 : corpus_dirs);
+    }
 
     if (!dump_hlsl_target.empty()) {
         std::ifstream in(dump_hlsl_target, std::ios::binary);
@@ -515,7 +577,18 @@ int main(int argc, char** argv) {
         }
         xsx::shader::ShaderRecompiler rec;
         rec.Initialize("", 6u);
-        const auto rr = rec.Recompile(bytes.data(), bytes.size(), xsx::shader::ShaderStage::Unknown);
+        std::uint32_t rejected = 0;
+        const auto layouts = xsx::shader::LoadCorpusLayouts(dump_hlsl_target, rejected);
+        const xsx::shader::PipelineRootLayout* layout = nullptr;
+        if (layout_index > 0) {
+            if (static_cast<std::size_t>(layout_index) > layouts.size()) {
+                std::fprintf(stderr, "[ERR] Layout %d not recorded (%zu layouts)\n", layout_index, layouts.size());
+                return 1;
+            }
+            layout = &layouts[static_cast<std::size_t>(layout_index) - 1u];
+            std::printf("// layout %d: %s\n", layout_index, xsx::shader::FormatCorpusLayoutLine(*layout).c_str());
+        }
+        const auto rr = rec.Recompile(bytes.data(), bytes.size(), StageFromCorpusName(dump_hlsl_target), layout);
         std::printf("// success=%d stage=%u debug='%s' dxil=%zu B dropped=%u flat_mask=0x%X\n%s\n",
                     rr.success ? 1 : 0, static_cast<unsigned>(rr.stage), rr.debug_entry_name.c_str(),
                     rr.dxil_bytecode.size(), rr.dropped_inst_count, rr.ps_flat_input_reg_mask,
