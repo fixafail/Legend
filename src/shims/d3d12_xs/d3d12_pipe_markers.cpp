@@ -48,7 +48,35 @@ bool Publish(const PipeMarker& mark, const GpuClock& clock) noexcept {
 }
 }
 
+void QueueGates::Wake() noexcept {
+    {
+        std::lock_guard lock(mutex_);
+        ++epoch_;
+    }
+    changed_.notify_all();
+}
+
+std::uint64_t QueueGates::Epoch() const noexcept {
+    std::lock_guard lock(mutex_);
+    return epoch_;
+}
+
+void QueueGates::WaitChanged(std::uint64_t seen) noexcept {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] { return epoch_ != seen; });
+}
+
 PipeMarkerQueue::~PipeMarkerQueue() { Drain(); }
+
+bool PipeMarkerQueue::PublishedThrough(std::uint64_t serial) const noexcept {
+    // UINT64_MAX after a device removal: nothing is published any more, nothing waits for it.
+    return !serial || (published_ && published_->GetCompletedValue() >= serial);
+}
+
+bool PipeMarkerQueue::Unpublished() noexcept {
+    std::lock_guard lock(mutex_);
+    return serial_ && !PublishedThrough(serial_);
+}
 
 void PipeMarkerQueue::Drain() {
     {
@@ -103,7 +131,8 @@ HRESULT PipeMarkerQueue::AfterRetirement(ID3D12Device* device, ID3D12CommandQueu
     if (serial_out) *serial_out = serial;
     lock.unlock();
     changed_.notify_one();
-    return queue->Wait(published_.Get(), serial);
+    // No queue wait on published_: the CPU signals it later (DEC-199a).
+    return S_OK;
 }
 
 void PipeMarkerQueue::Run() {
@@ -133,6 +162,7 @@ void PipeMarkerQueue::Run() {
         }
         (void)published_->Signal(job.serial);
         if (observer_) observer_->Notify();
+        if (gates_) gates_->Wake();
     }
 }
 namespace {
@@ -250,7 +280,7 @@ void AbortValueWait(const ValueWait& wait, const char* reason) noexcept {
     xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", wait.is_64bit ? 74u : 73u, method, wait.caller);
 }
 
-ValueWaitWatcher::ValueWaitWatcher() {
+ValueWaitWatcher::ValueWaitWatcher(QueueGates* gates) : gates_(gates) {
     char text[32]{};
     const DWORD length = GetEnvironmentVariableA("XSX_VALUE_WAIT_DEADLOCK_MS", text, sizeof(text));
     if (length == 0) return;
@@ -314,8 +344,34 @@ void ValueWaitWatcher::RemoveQueue(std::uint64_t queue) {
     const auto it = queues_.find(queue);
     if (it == queues_.end()) return;
     Prune(it->second);
+    it->second.deferred_writes.clear();
+    it->second.deferred_waits.clear();
     if (it->second.tickets.empty() && it->second.writes.empty()) queues_.erase(it);
     else it->second.removed = true;
+}
+
+// Writes the queue makes after its open tickets: a ticket that one of them satisfies has a producer
+// on its own queue.
+void ValueWaitWatcher::NoteLaterWrites(Queue& queue, const std::vector<GuestWrite>& writes) {
+    for (const auto& write : writes) {
+        if (write.copy || write.kind != PipeValue::literal) continue;
+        for (auto& ticket : queue.tickets) {
+            if (ticket.wait.address == write.address && write.bytes == (ticket.wait.is_64bit ? 8u : 4u) &&
+                ValueSatisfies(write.value, ticket.wait))
+                ticket.same_queue_producer = true;
+        }
+    }
+}
+
+void ValueWaitWatcher::SetDeferred(std::uint64_t queue, std::vector<GuestWrite> writes, std::vector<DeferredFenceWait> waits) {
+    std::lock_guard lock(mutex_);
+    const auto it = queues_.find(queue);
+    if (it == queues_.end()) return;
+    auto& q = it->second;
+    // Every held operation follows the queue's open tickets.
+    NoteLaterWrites(q, writes);
+    q.deferred_writes = std::move(writes);
+    q.deferred_waits = std::move(waits);
 }
 
 void ValueWaitWatcher::Prune(Queue& queue) {
@@ -335,16 +391,9 @@ void ValueWaitWatcher::RecordWrites(std::uint64_t queue, ID3D12Fence* published,
     auto& q = it->second;
     if (!q.published) q.published = published;
     q.last_serial = (std::max)(q.last_serial, serial);
-    for (const auto& write : writes) {
-        q.writes.push_back({++q.order, serial, write});
-        // Published only after every open ticket of this queue has been released.
-        if (write.copy || write.kind != PipeValue::literal) continue;
-        for (auto& ticket : q.tickets) {
-            if (ticket.wait.address == write.address && write.bytes == (ticket.wait.is_64bit ? 8u : 4u) &&
-                ValueSatisfies(write.value, ticket.wait))
-                ticket.same_queue_producer = true;
-        }
-    }
+    for (const auto& write : writes) q.writes.push_back({++q.order, serial, write});
+    // Published only after every open ticket of this queue has been released.
+    NoteLaterWrites(q, writes);
     Prune(q);
 }
 
@@ -356,7 +405,8 @@ void ValueWaitWatcher::RecordQueueWait(std::uint64_t queue, ID3D12Fence* fence, 
     it->second.title_waits.push_back({fence, value, ++it->second.order});
 }
 
-void ValueWaitWatcher::Submit(ID3D12Device* device, std::uint64_t queue, ID3D12CommandQueue* native, const ValueWait& wait) {
+ValueWaitGate ValueWaitWatcher::Submit(ID3D12Device* device, std::uint64_t queue, ID3D12CommandQueue* native,
+                                       const ValueWait& wait) {
     const std::uint64_t bytes = wait.is_64bit ? 8u : 4u;
     std::unique_lock lock(mutex_);
     if (closing_) AbortValueWait(wait, "the device is closing");
@@ -378,28 +428,24 @@ void ValueWaitWatcher::Submit(ID3D12Device* device, std::uint64_t queue, ID3D12C
     bool held = !q.tickets.empty() && q.tickets.back().order > after;
     for (const auto& title_wait : q.title_waits) held |= title_wait.order > after;
     if (!held && newest) {
-        // Published before the queue's later work, in submission order.
+        // The queue's later work waits for its publication (DEC-199a).
         const auto& w = newest->write;
         if (!w.copy && w.kind == PipeValue::literal && w.address == wait.address && w.bytes == bytes &&
             ValueSatisfies(w.value, wait)) {
             ++stats_.fifo;
-            return;
+            return {0, newest->serial};
         }
     } else if (!held) {
         std::uint64_t value = 0;
         if (!ReadGuestValue(wait.address, wait.is_64bit, value)) AbortValueWait(wait, "address not readable");
         if (ValueSatisfies(value, wait)) {
             ++stats_.immediate;
-            return;
+            return {};
         }
     }
-    if (!q.reached || !q.watch) {
-        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&q.reached))) ||
-            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&q.watch)))) {
-            q.reached.Reset();
-            q.watch.Reset();
-            AbortValueWait(wait, "the watch fences could not be created");
-        }
+    if (!q.reached && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&q.reached)))) {
+        q.reached.Reset();
+        AbortValueWait(wait, "the reached fence could not be created");
     }
     if (!reached_event_ && !(reached_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr)))
         AbortValueWait(wait, "the watcher event could not be created");
@@ -416,11 +462,14 @@ void ValueWaitWatcher::Submit(ID3D12Device* device, std::uint64_t queue, ID3D12C
         ticket.prerequisite = q.published;
         ticket.prerequisite_value = newest->serial;
     }
+    // Only a signal: the queue's later work stays in user mode until the watcher releases the ticket.
     if (FAILED(native->Signal(q.reached.Get(), ticket.value))) AbortValueWait(wait, "the queue could not signal the reached fence");
     if (FAILED(q.reached->SetEventOnCompletion(ticket.value, reached_event_)))
         AbortValueWait(wait, "the reached fence could not wake the watcher");
-    if (FAILED(native->Wait(q.watch.Get(), ticket.value))) AbortValueWait(wait, "queue wait failed");
+    const ValueWaitGate gate{ticket.value, 0};
     q.tickets.push_back(std::move(ticket));
+    // Operations the queue already holds come after the ticket.
+    NoteLaterWrites(q, q.deferred_writes);
     ++stats_.tickets;
     if (!worker_.joinable()) {
         try {
@@ -432,6 +481,38 @@ void ValueWaitWatcher::Submit(ID3D12Device* device, std::uint64_t queue, ID3D12C
     dirty_ = true;
     lock.unlock();
     changed_.notify_one();
+    return gate;
+}
+
+bool ValueWaitWatcher::Settled(std::uint64_t queue, std::span<const ValueWait> waits, std::span<const GuestWrite> pending) {
+    std::lock_guard lock(mutex_);
+    if (closing_) return false;
+    const auto it = queues_.find(queue);
+    if (it == queues_.end()) return false;
+    auto& q = it->second;
+    Prune(q);
+    if (!q.tickets.empty() || !q.title_waits.empty()) return false;
+    const auto overlaps = [](const GuestWrite& w, std::uintptr_t address, std::uint64_t bytes) {
+        return w.address < address + bytes && address < w.address + w.bytes;
+    };
+    for (const auto& wait : waits) {
+        const std::uint64_t bytes = wait.is_64bit ? 8u : 4u;
+        for (const auto& w : q.writes)
+            if (overlaps(w.write, wait.address, bytes)) return false;
+        for (const auto& w : pending)
+            if (overlaps(w, wait.address, bytes)) return false;
+        std::uint64_t value = 0;
+        // Submit reports an unreadable word.
+        if (!ReadGuestValue(wait.address, wait.is_64bit, value) || !ValueSatisfies(value, wait)) return false;
+    }
+    stats_.immediate += waits.size();
+    return true;
+}
+
+bool ValueWaitWatcher::Released(std::uint64_t queue, std::uint64_t ticket) const {
+    std::lock_guard lock(mutex_);
+    const auto it = queues_.find(queue);
+    return it == queues_.end() || it->second.released >= ticket;
 }
 
 ValueWaitWatcher::Stats ValueWaitWatcher::GetStats() const {
@@ -439,11 +520,12 @@ ValueWaitWatcher::Stats ValueWaitWatcher::GetStats() const {
     return stats_;
 }
 
-// Other queues that may still write guest memory: open tickets or unpublished writes.
+// Other queues that may still write guest memory: open tickets, unpublished writes or writes of
+// operations held in user mode.
 bool ValueWaitWatcher::OthersPending(std::uint64_t queue) const {
     for (const auto& [id, q] : queues_) {
         if (id == queue) continue;
-        if (!q.tickets.empty()) return true;
+        if (!q.tickets.empty() || !q.deferred_writes.empty()) return true;
         if (q.published && q.published->GetCompletedValue() < q.last_serial) return true;
     }
     return false;
@@ -459,16 +541,19 @@ void ValueWaitWatcher::LogStall(std::uint64_t queue, const Queue& owner, const T
     XSX_LOG_WARN("D3D12", line);
     const std::uint64_t bytes = ticket.wait.is_64bit ? 8u : 4u;
     for (const auto& [id, q] : queues_) {
-        // Unpublished writes that touch the waited word; the newest one's value when it is a literal.
+        // Unpublished writes that touch the waited word, the queue's held ones last; the newest one's
+        // value when it is a literal.
         std::size_t hits = 0;
         char newest[48] = "";
-        for (const auto& w : q.writes) {
-            if (w.write.address >= ticket.wait.address + bytes || ticket.wait.address >= w.write.address + w.write.bytes) continue;
+        const auto count = [&](const GuestWrite& w) {
+            if (w.address >= ticket.wait.address + bytes || ticket.wait.address >= w.address + w.bytes) return;
             ++hits;
-            if (w.write.copy) std::snprintf(newest, sizeof(newest), ", newest a copy");
-            else if (w.write.kind != PipeValue::literal) std::snprintf(newest, sizeof(newest), ", newest a timestamp");
-            else std::snprintf(newest, sizeof(newest), ", newest 0x%llX", static_cast<unsigned long long>(w.write.value));
-        }
+            if (w.copy) std::snprintf(newest, sizeof(newest), ", newest a copy");
+            else if (w.kind != PipeValue::literal) std::snprintf(newest, sizeof(newest), ", newest a timestamp");
+            else std::snprintf(newest, sizeof(newest), ", newest 0x%llX", static_cast<unsigned long long>(w.value));
+        };
+        for (const auto& w : q.writes) count(w.write);
+        for (const auto& w : q.deferred_writes) count(w);
         char head[160] = "";
         if (!q.tickets.empty()) {
             const auto& first = q.tickets.front();
@@ -478,26 +563,36 @@ void ValueWaitWatcher::LogStall(std::uint64_t queue, const Queue& owner, const T
                           first.reached ? "reached" : "not reached");
         }
         char title[96] = "";
+        ID3D12Fence* oldest_fence = nullptr;
+        std::uint64_t oldest_value = 0;
         if (!q.title_waits.empty()) {
-            const auto& first = q.title_waits.front();
-            std::snprintf(title, sizeof(title), " (oldest fence at %llu of %llu)",
-                          static_cast<unsigned long long>(first.fence->GetCompletedValue()),
-                          static_cast<unsigned long long>(first.value));
+            oldest_fence = q.title_waits.front().fence.Get();
+            oldest_value = q.title_waits.front().value;
+        } else if (!q.deferred_waits.empty()) {
+            oldest_fence = q.deferred_waits.front().fence.Get();
+            oldest_value = q.deferred_waits.front().value;
         }
-        char entry[640];
+        if (oldest_fence) {
+            std::snprintf(title, sizeof(title), " (oldest fence at %llu of %llu)",
+                          static_cast<unsigned long long>(oldest_fence->GetCompletedValue()),
+                          static_cast<unsigned long long>(oldest_value));
+        }
+        char entry[720];
         std::snprintf(entry, sizeof(entry),
                       "  value-wait queue %llu (%s%s): tickets=%zu%s writes=%zu (on the word %zu%s) title_waits=%zu%s "
-                      "published=%llu/%llu",
+                      "published=%llu/%llu held in user mode: writes=%zu title_waits=%zu",
                       static_cast<unsigned long long>(id), QueueTypeName(q.type), q.removed ? ", released" : "",
-                      q.tickets.size(), head, q.writes.size(), hits, newest, q.title_waits.size(), title,
+                      q.tickets.size(), head, q.writes.size() + q.deferred_writes.size(), hits, newest,
+                      q.title_waits.size() + q.deferred_waits.size(), title,
                       static_cast<unsigned long long>(q.published ? q.published->GetCompletedValue() : 0ULL),
-                      static_cast<unsigned long long>(q.last_serial));
+                      static_cast<unsigned long long>(q.last_serial), q.deferred_writes.size(), q.deferred_waits.size());
         XSX_LOG_WARN("D3D12", entry);
     }
 }
 
-void ValueWaitWatcher::Evaluate() {
+bool ValueWaitWatcher::Evaluate() {
     const auto now = std::chrono::steady_clock::now();
+    bool released = false;
     for (auto it = queues_.begin(); it != queues_.end();) {
         auto& [id, q] = *it;
         Prune(q);
@@ -536,20 +631,28 @@ void ValueWaitWatcher::Evaluate() {
                     AbortValueWait(ticket.wait, "deadlocked: only a later submission on the same queue writes a satisfying value");
                 break;
             }
-            if (FAILED(q.watch->Signal(ticket.value))) AbortValueWait(ticket.wait, "the watch fence could not be signaled");
+            // The queue submits its held work once the gates wake it.
+            q.released = ticket.value;
+            released = true;
             q.tickets.pop_front();
             ++stats_.satisfied;
         }
         if (q.removed && q.tickets.empty() && q.writes.empty()) it = queues_.erase(it);
         else ++it;
     }
+    return released;
 }
 
 void ValueWaitWatcher::Run() {
     std::unique_lock lock(mutex_);
     while (!closing_) {
         dirty_ = false;
-        Evaluate();
+        if (Evaluate() && gates_) {
+            // Outside mutex_: the woken queues take their own locks and then call back into the watcher.
+            lock.unlock();
+            gates_->Wake();
+            lock.lock();
+        }
         if (closing_ || dirty_) continue;
         const bool open = std::any_of(queues_.begin(), queues_.end(), [](const auto& entry) { return !entry.second.tickets.empty(); });
         // Polling covers words that the CPU writes; without open tickets nothing is polled.

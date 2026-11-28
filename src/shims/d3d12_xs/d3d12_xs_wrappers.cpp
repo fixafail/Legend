@@ -2178,6 +2178,7 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     HRESULT STDMETHODCALLTYPE GetPlacedTextureOwnerByVa(UINT64 va, void** owner) override;
     void STDMETHODCALLTYPE SetGuestBackingCreateHook(void (*hook)(void* context, UINT64 base), void* context) override;
     void STDMETHODCALLTYPE SetUnifiedUploadHold(ID3D12Fence* fence, UINT64 value) override;
+    ID3D12CommandQueue* STDMETHODCALLTYPE UnwrapCommandQueueNative(void* queue) override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -2282,8 +2283,10 @@ struct XboxDevice {
     std::shared_ptr<InputUploadPool> input_pool = std::make_shared<InputUploadPool>();
     // DEC-199b: CPU writes to mapped DEFAULT resources reach them without a CPU wait.
     UnifiedUploadQueue unified_uploads;
+    // DEC-199a: wakes the queues that hold operations behind a gate; outlives the watcher.
+    QueueGates queue_gates;
     // Slots 73/74: waits on guest memory across this device's queues.
-    ValueWaitWatcher value_waits;
+    ValueWaitWatcher value_waits{&queue_gates};
     std::shared_ptr<GuestViewStore> guest_views = std::make_shared<GuestViewStore>();
     std::once_flag alias_feature_once;
     bool alias_enhanced{};
@@ -3113,6 +3116,9 @@ void MaterializePlacedImage(XboxDevice* d, GuestView token, SIZE_T dest, const v
 void AcquireOpenAllocRef(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept;
 void ReleaseOpenAllocRef(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept;
 void TagSubmittedAllocInFlight(void* raw_xa, ID3D12CommandAllocator* nat_alloc, ID3D12Fence* fence, std::uint64_t val) noexcept;
+// DEC-199a: a submission held in user mode keeps the native allocator of its recording from being reset.
+void PinDeferredAlloc(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept;
+void UnpinDeferredAlloc(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept;
 
 FiniteDescriptorAccess PipelineDescriptorAccess(XboxDevice& device, const XboxPipelineState& pso,
                                               ComputeBufferAccess* compute = nullptr) {
@@ -3950,6 +3956,18 @@ struct XboxCommandList {
     void* bound_xbox_alloc = nullptr;
     ID3D12CommandAllocator* bound_nat_alloc = nullptr;
     std::mutex state_mutex;
+    // DEC-199a: a submission that a queue holds in user mode still reads this closed recording. Reset and
+    // an implicit reopen hand it to a detached list that the submission owns (DetachRecordingLocked).
+    struct DeferredRecording {
+        std::mutex mutex;                // held while the queue reads the recording
+        XboxCommandList* list = nullptr; // this list or its detached recording; holds a reference
+        DeferredRecording() = default;
+        DeferredRecording(const DeferredRecording&) = delete;
+        DeferredRecording& operator=(const DeferredRecording&) = delete;
+        ~DeferredRecording();
+    };
+    std::weak_ptr<DeferredRecording> deferred_recording; // under state_mutex
+    bool DetachRecordingLocked() noexcept;
     bool has_draw_input_capture = false;
     struct BoundIndexSlice {
         ID3D12Resource* resource{};
@@ -5061,6 +5079,7 @@ struct XboxCommandList {
         if (s->is_open) return true;
         std::lock_guard<std::mutex> lock(s->state_mutex);
         if (s->is_open) return true;
+        if (!s->DetachRecordingLocked()) return false;
         if (!s->fallback_alloc && s->owner && s->owner->native) {
             (void)s->owner->native->CreateCommandAllocator(
                 s->native->GetType(), __uuidof(ID3D12CommandAllocator),
@@ -5627,6 +5646,7 @@ struct XboxCommandList {
                 ReleaseOpenAllocRef(s->bound_xbox_alloc, s->bound_nat_alloc);
             }
         }
+        if (!s->DetachRecordingLocked()) return E_OUTOFMEMORY;
         s->bound_xbox_alloc = nullptr;
         s->bound_nat_alloc = nullptr;
         s->ReleaseKeptResources();
@@ -10562,6 +10582,88 @@ struct XboxCommandList {
     }
 };
 
+XboxCommandList::DeferredRecording::~DeferredRecording() {
+    if (list) XboxCommandList::Release(list);
+}
+
+// DEC-199a: under state_mutex, before Reset or an implicit reopen changes the recording. While a queue
+// still holds a submission of it, the recording moves to a detached list that the submission owns, and
+// this list records into a new native list. The command memory chunks stay here: the held submission
+// read their bytes when it was held.
+bool XboxCommandList::DetachRecordingLocked() noexcept {
+    const auto held = deferred_recording.lock();
+    deferred_recording.reset();
+    if (!held) return true;
+    std::lock_guard lock(held->mutex);
+    if (held->list != this) return true;
+    Microsoft::WRL::ComPtr<ID3D12Device4> device4;
+    ID3D12GraphicsCommandList* fresh = nullptr;
+    if (!owner || !owner->native || !native || FAILED(owner->native->QueryInterface(IID_PPV_ARGS(&device4))) ||
+        FAILED(device4->CreateCommandList1(0, native->GetType(), D3D12_COMMAND_LIST_FLAG_NONE, IID_PPV_ARGS(&fresh))) || !fresh) {
+        XSX_LOG_ERROR("d3d12_xs.dll", "A command list held by a queue could not get a new native list for its next recording");
+        deferred_recording = held;
+        return false;
+    }
+    XboxCommandList* detached = nullptr;
+    try {
+        detached = new XboxCommandList();
+    } catch (const std::bad_alloc&) {
+        fresh->Release();
+        deferred_recording = held;
+        return false;
+    }
+    wchar_t name[32]{};
+    swprintf_s(name, L"GameCL_T%u", static_cast<unsigned>(native->GetType()));
+    fresh->SetName(name);
+    XboxDevice::AddRef(owner);
+    detached->owner = owner;
+    detached->native = std::exchange(native, fresh);
+    detached->is_open = false;
+    // What ExecuteCommandLists reads of a recording.
+    detached->has_valid_recording = has_valid_recording;
+    detached->close_failed = close_failed;
+    detached->bound_xbox_alloc = bound_xbox_alloc;
+    detached->bound_nat_alloc = bound_nat_alloc;
+    detached->has_draw_input_capture = has_draw_input_capture;
+    detached->native_recording_exposed.store(native_recording_exposed.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    detached->dred_shader_markers = std::move(dred_shader_markers);
+    detached->traced_stage = std::move(traced_stage);
+    detached->lazy_texture_seeds = std::move(lazy_texture_seeds);
+    detached->texture_uses = std::move(texture_uses);
+    detached->linear_reads = std::move(linear_reads);
+    detached->placed_heap_uses = std::move(placed_heap_uses);
+    detached->value_waits = std::move(value_waits);
+    detached->pipe_markers = std::move(pipe_markers);
+    detached->host_copy_reads = std::move(host_copy_reads);
+    detached->host_copy_writes = std::move(host_copy_writes);
+    detached->host_copy_fence = std::move(host_copy_fence);
+    detached->host_copy_value = host_copy_value;
+    detached->active_compute_timing = std::move(active_compute_timing);
+    detached->compute_alias_plans = std::move(compute_alias_plans);
+    detached->prepare_failed_aliases = prepare_failed_aliases;
+    detached->last_alias_failure_reason = std::move(last_alias_failure_reason);
+    detached->release_alias_diags = std::move(release_alias_diags);
+    detached->input_upload = std::move(input_upload);
+    detached->staged_ring_constants = std::move(staged_ring_constants);
+    detached->live_command_memory = std::move(live_command_memory);
+    detached->bundle_uploads = std::move(bundle_uploads);
+    detached->kept_resources = std::move(kept_resources);
+    kept_resources.clear();
+#ifdef XSX_ENABLE_TRACE_OP
+    detached->has_alias_gpu_proof = has_alias_gpu_proof;
+    detached->buffer_writes = std::move(buffer_writes);
+    detached->alias_failures = std::move(alias_failures);
+    detached->probes = std::move(probes);
+    detached->checkpoint_compute_views = std::move(checkpoint_compute_views);
+    detached->list_mesh_draws = list_mesh_draws;
+    detached->world_pass_captures = std::move(world_pass_captures);
+#endif
+    held->list = detached;
+    Release(this); // the held submission's reference
+    return true;
+}
+
+
 // ---------------------------------------------------------------------------
 // XboxFence (Unified-Memory-Polling ueber Slot +0x60 GetCpuVirtualAddressX @ 0x144FB0AE6)
 // ---------------------------------------------------------------------------
@@ -10621,6 +10723,8 @@ struct alignas(64) XboxFence {
         auto* self = static_cast<XboxFence*>(context);
         if (self) {
             (void)self->SyncFromNative();
+            // A queue may hold a wait for the value that just completed (DEC-199a).
+            if (self->owner) self->owner->queue_gates.Wake();
         }
     }
 
@@ -10695,6 +10799,8 @@ struct alignas(64) XboxFence {
         if (SUCCEEDED(hr)) {
             s->AdvanceMaxSignaled(val);
             s->AdvanceCompletedValue(val);
+            // A queue may hold a wait for this value (DEC-199a).
+            if (s->owner) s->owner->queue_gates.Wake();
         }
         return hr;
     }
@@ -10805,6 +10911,179 @@ struct XboxCommandQueue {
     std::deque<SubmittedInputs> submitted_inputs;
     PipeMarkerQueue pipe_markers;
     std::uint64_t watch_id = 0; // this queue in owner->value_waits
+
+    // DEC-199a: a gate the native queue must not wait on yet (an open value wait, a title fence wait whose
+    // signal is not on a native queue, a publication that later work has to follow) holds the queue's
+    // operations from there on in user mode, in submission order. A worker thread runs them once the gate
+    // opens. The native queue never waits for a signal that is not yet submitted to a native queue or made
+    // by the CPU.
+    struct DeferredOp {
+        HRESULT result = S_OK;
+        bool held = false; // waited behind a gate: nobody receives result
+        DeferredOp() = default;
+        DeferredOp(const DeferredOp&) = delete;
+        DeferredOp& operator=(const DeferredOp&) = delete;
+        virtual ~DeferredOp() = default;
+        // Under present_mutex: false while the operation's gate is closed; it runs again later.
+        virtual bool Run(XboxCommandQueue* s) = 0;
+        // What the operation will still write and wait for, for the value-wait watcher.
+        virtual void Describe(std::vector<GuestWrite>&, std::vector<DeferredFenceWait>&) const {}
+    };
+    std::deque<std::unique_ptr<DeferredOp>> deferred; // under present_mutex
+    std::thread deferral_worker;
+    bool deferral_stop = false;    // under present_mutex
+    bool deferral_changed = false; // under present_mutex: the watcher has not seen the held state yet
+
+    // Keeps the native allocator of a held recording from being reset until the recording is on the
+    // native queue and tagged with its fence.
+    struct AllocatorPin {
+        void* xbox = nullptr;
+        ID3D12CommandAllocator* native = nullptr;
+        AllocatorPin() = default;
+        AllocatorPin(const AllocatorPin&) = delete;
+        AllocatorPin& operator=(const AllocatorPin&) = delete;
+        AllocatorPin(AllocatorPin&& other) noexcept
+            : xbox(std::exchange(other.xbox, nullptr)), native(std::exchange(other.native, nullptr)) {}
+        AllocatorPin& operator=(AllocatorPin&& other) noexcept {
+            if (this != &other) {
+                Release();
+                xbox = std::exchange(other.xbox, nullptr);
+                native = std::exchange(other.native, nullptr);
+            }
+            return *this;
+        }
+        ~AllocatorPin() { Release(); }
+        void Pin(void* xa, ID3D12CommandAllocator* na) noexcept {
+            Release();
+            if (!xa || !na) return;
+            PinDeferredAlloc(xa, na);
+            xbox = xa;
+            native = na;
+        }
+        void Release() noexcept {
+            if (xbox) UnpinDeferredAlloc(xbox, native);
+            xbox = nullptr;
+            native = nullptr;
+        }
+    };
+    // One list of a submission.
+    struct SubmitEntry {
+        XboxCommandList* xcl = nullptr; // the wrapper; nullptr for a native list
+        ID3D12CommandList* native = nullptr;
+        // Set once the submission is held:
+        std::shared_ptr<XboxCommandList::DeferredRecording> recording;
+        Microsoft::WRL::ComPtr<ID3D12CommandList> native_ref; // a native list
+        AllocatorPin allocator;
+        std::vector<GuestWrite> writes; // for the value-wait watcher
+        bool memory_refreshed = false;  // command memory was read when the submission was held
+    };
+    struct Submission {
+        std::vector<SubmitEntry> lists;
+        std::size_t next = 0;      // the first list not yet on the native queue
+        std::size_t next_wait = 0; // the first value wait of lists[next] not yet decided
+        ValueWaitGate gate;        // what the lists from next on wait for
+        bool held = false;
+    };
+    struct SubmissionOp final : DeferredOp {
+        Submission sub;
+        explicit SubmissionOp(Submission&& submission) : sub(std::move(submission)) {}
+        bool Run(XboxCommandQueue* s) override { return s->RunSubmission(sub); }
+        void Describe(std::vector<GuestWrite>& writes, std::vector<DeferredFenceWait>&) const override {
+            for (auto i = sub.next; i < sub.lists.size(); ++i)
+                writes.insert(writes.end(), sub.lists[i].writes.begin(), sub.lists[i].writes.end());
+        }
+    };
+    // A queue call without a gate of its own that keeps its place among the held operations.
+    struct CallOp final : DeferredOp {
+        std::function<void(XboxCommandQueue*)> call;
+        explicit CallOp(std::function<void(XboxCommandQueue*)> c) : call(std::move(c)) {}
+        bool Run(XboxCommandQueue* s) override {
+            call(s);
+            return true;
+        }
+    };
+    struct SignalOp final : DeferredOp {
+        Microsoft::WRL::ComPtr<IUnknown> fence; // an XboxFence or a native fence
+        UINT64 value;
+        SignalOp(void* f, UINT64 v) : fence(static_cast<IUnknown*>(f)), value(v) {}
+        bool Run(XboxCommandQueue* s) override {
+            result = s->SignalNow(fence.Get(), value);
+            if (FAILED(result) && held) {
+                char line[128];
+                std::snprintf(line, sizeof(line), "Queue::Signal of value %llu failed hr=0x%08lX",
+                              static_cast<unsigned long long>(value), static_cast<unsigned long>(result));
+                XSX_LOG_ERROR("D3D12", line);
+            }
+            return true;
+        }
+    };
+    // A title fence wait: the native queue waits once the fence's signal is submitted to a native queue or
+    // made by the CPU.
+    struct WaitOp final : DeferredOp {
+        Microsoft::WRL::ComPtr<IUnknown> fence; // an XboxFence or a native fence
+        UINT64 value;
+        bool armed = false;
+        WaitOp(void* f, UINT64 v) : fence(static_cast<IUnknown*>(f)), value(v) {}
+        bool Run(XboxCommandQueue* s) override {
+            auto* xf = static_cast<XboxFence*>(static_cast<void*>(fence.Get()));
+            if (xf->vtable == kFenceVtable) {
+                if (xf->SyncFromNative() >= value) return true;
+                if (xf->max_signaled_val.load(std::memory_order_acquire) < value) {
+                    // A signal made outside the wrapped queues and fences wakes the gates on completion.
+                    if (!armed && xf->sync_event) armed = SUCCEEDED(xf->native->SetEventOnCompletion(value, xf->sync_event));
+                    return false;
+                }
+            }
+            result = s->WaitNow(fence.Get(), value);
+            return true;
+        }
+        void Describe(std::vector<GuestWrite>&, std::vector<DeferredFenceWait>& waits) const override {
+            waits.push_back({UnwrapFence(fence.Get()), value});
+        }
+    };
+    // CopyPageMappingsBatchX: the new pages once the earlier work has retired; the later work sees them.
+    struct PageMappingOp final : DeferredOp {
+        RegisteredPagePools::Remap remap;
+        std::uint64_t serial = 0;
+        bool applied = false;
+        explicit PageMappingOp(RegisteredPagePools::Remap&& r) : remap(std::move(r)) {}
+        bool Run(XboxCommandQueue* s) override {
+            if (!applied) {
+                applied = true;
+                result = s->owner->page_pools.Apply(std::move(remap), s->pipe_markers, s->owner->native, s->native, &serial);
+                if (FAILED(result)) {
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "CopyPageMappingsBatchX could not queue its mapping hr=0x%08lX",
+                                  static_cast<unsigned long>(result));
+                    XSX_LOG_ERROR("D3D12", line);
+                    return true;
+                }
+            }
+            return s->pipe_markers.PublishedThrough(serial);
+        }
+    };
+    struct PresentRequest {
+        Microsoft::WRL::ComPtr<ID3D12Resource> source;
+        void* guest_source = nullptr; // for COLOR_PRESENT traces
+        bool transition_source = false;
+        HWND hwnd = nullptr;
+        std::uint64_t frame = 0;
+        UINT plane_count = 0, resource_count = 0, color_space = 0, flags = 0;
+    };
+    struct PresentOp final : DeferredOp {
+        PresentRequest request;
+        explicit PresentOp(PresentRequest&& r) : request(std::move(r)) {}
+        bool Run(XboxCommandQueue* s) override {
+            result = s->PresentNow(request);
+            if (FAILED(result) && held) {
+                char line[128];
+                std::snprintf(line, sizeof(line), "PresentX of frame %llu failed hr=0x%08lX",
+                              static_cast<unsigned long long>(request.frame), static_cast<unsigned long>(result));
+                XSX_LOG_ERROR("D3D12", line);
+            }
+            return true;
+        }
+    };
     std::unique_ptr<QueueFenceTrace> fence_trace;
 
     QueueFenceTrace* ActiveTrace() {
@@ -10819,6 +11098,7 @@ struct XboxCommandQueue {
     }
 
     ~XboxCommandQueue() {
+        if (owner) StopDeferral();
         pipe_markers.Drain();
         if (owner) owner->value_waits.RemoveQueue(watch_id);
         if (submit_fence && !submitted_inputs.empty()) {
@@ -10884,19 +11164,55 @@ struct XboxCommandQueue {
     static void WINAPI UpdateTileMappings(XboxCommandQueue* s, void* r, UINT nr, const D3D12_TILED_RESOURCE_COORDINATE* rc,
                                           const D3D12_TILE_REGION_SIZE* rsz, ID3D12Heap* h, UINT rng,
                                           const D3D12_TILE_RANGE_FLAGS* rf, const UINT* ho, const UINT* tc, D3D12_TILE_MAPPING_FLAGS fl) {
-        s->native->UpdateTileMappings(UnwrapResource(r), nr, rc, rsz, h, rng, rf, ho, tc, fl);
+        std::lock_guard lock(s->present_mutex);
+        if (!s->Holding()) {
+            s->native->UpdateTileMappings(UnwrapResource(r), nr, rc, rsz, h, rng, rf, ho, tc, fl);
+            return;
+        }
+        // Behind held work the mapping change follows it (DEC-199a).
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource(UnwrapResource(r));
+        Microsoft::WRL::ComPtr<ID3D12Heap> heap(h);
+        std::vector<D3D12_TILED_RESOURCE_COORDINATE> coords(rc, rc + (rc ? nr : 0u));
+        std::vector<D3D12_TILE_REGION_SIZE> sizes(rsz, rsz + (rsz ? nr : 0u));
+        std::vector<D3D12_TILE_RANGE_FLAGS> range_flags(rf, rf + (rf ? rng : 0u));
+        std::vector<UINT> offsets(ho, ho + (ho ? rng : 0u)), counts(tc, tc + (tc ? rng : 0u));
+        s->Defer(std::make_unique<CallOp>([resource, heap, nr, rng, fl, coords = std::move(coords), sizes = std::move(sizes),
+                                           range_flags = std::move(range_flags), offsets = std::move(offsets),
+                                           counts = std::move(counts)](XboxCommandQueue* q) {
+            q->native->UpdateTileMappings(resource.Get(), nr, coords.empty() ? nullptr : coords.data(),
+                                          sizes.empty() ? nullptr : sizes.data(), heap.Get(), rng,
+                                          range_flags.empty() ? nullptr : range_flags.data(),
+                                          offsets.empty() ? nullptr : offsets.data(), counts.empty() ? nullptr : counts.data(), fl);
+        }));
     }
     static void WINAPI CopyTileMappings(XboxCommandQueue* s, void* dr, const D3D12_TILED_RESOURCE_COORDINATE* dc,
                                         void* sr, const D3D12_TILED_RESOURCE_COORDINATE* sc, const D3D12_TILE_REGION_SIZE* rsz, D3D12_TILE_MAPPING_FLAGS fl) {
-        s->native->CopyTileMappings(UnwrapResource(dr), dc, UnwrapResource(sr), sc, rsz, fl);
+        std::lock_guard lock(s->present_mutex);
+        if (!s->Holding()) {
+            s->native->CopyTileMappings(UnwrapResource(dr), dc, UnwrapResource(sr), sc, rsz, fl);
+            return;
+        }
+        // Behind held work the mapping change follows it (DEC-199a); absent arguments stay absent.
+        Microsoft::WRL::ComPtr<ID3D12Resource> destination(UnwrapResource(dr)), source(UnwrapResource(sr));
+        std::optional<D3D12_TILED_RESOURCE_COORDINATE> d, c;
+        std::optional<D3D12_TILE_REGION_SIZE> size;
+        if (dc) d = *dc;
+        if (sc) c = *sc;
+        if (rsz) size = *rsz;
+        s->Defer(std::make_unique<CallOp>([destination, source, d, c, size, fl](XboxCommandQueue* q) {
+            q->native->CopyTileMappings(destination.Get(), d ? &*d : nullptr, source.Get(), c ? &*c : nullptr,
+                                        size ? &*size : nullptr, fl);
+        }));
     }
     static HRESULT WINAPI CopyPageMappingsBatchX(XboxCommandQueue* s, UINT count, const PageMappingBatch* batches,
                                                 std::uintptr_t source, UINT pages, UINT flags) {
         if (!s || !s->owner || !s->native) return E_INVALIDARG;
         if (flags) return E_NOTIMPL;
         std::lock_guard lock(s->present_mutex);
-        const auto hr = s->owner->page_pools.Copy(count, batches, source, pages, s->pipe_markers,
-                                                  s->owner->native, s->native);
+        RegisteredPagePools::Remap remap;
+        auto hr = s->owner->page_pools.Prepare(count, batches, source, pages, remap);
+        // The new pages take effect where the call stands on the queue; the later work sees them (DEC-199a).
+        if (SUCCEEDED(hr) && !remap.destinations.empty()) hr = s->RunOrDefer(std::make_unique<PageMappingOp>(std::move(remap)));
         static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_PAGE_POOLS", nullptr, 0) != 0;
         if (trace || FAILED(hr)) {
             static std::atomic_uint64_t calls{};
@@ -10917,50 +11233,13 @@ struct XboxCommandQueue {
         GraphicsCpuTimer timer(TimedPath::Submit);
         if (!s || !s->native || count == 0 || !lists) return;
         const D3D12_COMMAND_LIST_TYPE q_type = s->native->GetDesc().Type;
-        const bool trace = QueueTraceActive();
-        std::string trace_lists;
-        std::vector<ID3D12CommandList*> nat;
-        struct MarkedList {
-            std::size_t end;
-            std::vector<PipeMarker> marks;
-            std::vector<XboxCommandList::HostCopyWrite> writes;
-        };
-        std::vector<MarkedList> marked_lists;
-        struct WaitingList { std::size_t index; std::vector<XboxCommandList::ValueWait> waits; };
-        std::vector<WaitingList> waiting_lists;
-        std::vector<XboxCommandList::LazyTextureSeedReq> lazy_seeds;
-        TextureDescriptorUses texture_uses;
-        LinearTextureUses linear_reads;
-        PlacedHeapUses placed_heap_uses;
-        bool opaque_address_commands = false;
-        UINT input_capture_recordings{};
-        std::vector<Microsoft::WRL::ComPtr<IUnknown>> in_flight_heaps;
-        std::vector<std::shared_ptr<ComputeAliasPlan>> alias_plans;
-        std::vector<XboxCommandList*> submitted_xcls;
-        std::vector<std::shared_ptr<ComputeTimingBatch>> compute_timing_batches;
-#ifdef XSX_ENABLE_TRACE_OP
-        bool has_gpu_alias_proof = false;
-#endif
-        bool alias_failed{};
-        std::vector<std::shared_ptr<InputUploadBatch>> uploads;
-        std::vector<XboxCommandList::StagedRingConstant> staged_ring_constants;
-    std::vector<XboxCommandList::LiveCommandMemory> live_command_memory;
-#ifdef XSX_ENABLE_TRACE_OP
-        DrawProbes probes;
-        std::vector<WorldPassCapture> world_passes;
-        UINT world_mesh_draws{};
-        std::vector<std::pair<std::string, ProducerUavProbe>> checkpoint_compute_views;
-        std::string checkpoint_program;
-#endif
-        std::vector<std::pair<void*, ID3D12CommandAllocator*>> sub_allocs;
-        nat.reserve(count);
-        sub_allocs.reserve(count);
+        Submission sub;
+        sub.lists.reserve(count);
         for (UINT i = 0; i < count; ++i) {
             if (!lists[i]) continue;
             auto* xcl = static_cast<XboxCommandList*>(lists[i]);
-            void* xa_ptr = nullptr;
-            ID3D12CommandAllocator* na_ptr = nullptr;
-            if (xcl->vtable == kCmdListVtable) {
+            const bool wrapped = xcl->vtable == kCmdListVtable;
+            if (wrapped) {
                 const bool was_open = xcl->is_open;
                 if (xcl->is_open) {
                     (void)XboxCommandList::Close(xcl);
@@ -10987,683 +11266,920 @@ struct XboxCommandQueue {
                     }
                     continue;
                 }
-#ifdef XSX_ENABLE_TRACE_OP
-                if (StopBeforeTracedSubmit() && !xcl->traced_stage.empty() && checkpoint_program.empty())
-                    checkpoint_program = xcl->traced_stage;
-#endif
-                xa_ptr = xcl->bound_xbox_alloc;
-                na_ptr = xcl->bound_nat_alloc;
             }
-            auto* nl = static_cast<ID3D12GraphicsCommandList*>(UnwrapCommandList(lists[i]));
-            if (nl && nl->GetType() == q_type) {
-                nat.push_back(nl);
-                if (xcl->vtable == kCmdListVtable && xcl->has_draw_input_capture) ++input_capture_recordings;
-                if (trace) {
-                    char list_id[64]{};
-                    std::snprintf(list_id, sizeof(list_id), " list[%zu]=%p", nat.size() - 1, nl);
-                    trace_lists += list_id;
-                    if (xcl->vtable == kCmdListVtable && !xcl->dred_shader_markers.empty()) {
-                        const auto& marks = xcl->dred_shader_markers;
-                        trace_lists += " binds=" + std::to_string(marks.size()) + " first={" + marks.front() + "} last={" + marks.back() + "}";
-                        if (!xcl->traced_stage.empty()) trace_lists += " matched={" + xcl->traced_stage + "}";
-                    }
-                }
-                if (xcl->vtable == kCmdListVtable) {
-                    for (const auto& req : xcl->lazy_texture_seeds)
-                        XboxCommandList::AddLazySeedReq(lazy_seeds, req.state, req.for_write, req.needs_seed);
-                    texture_uses.Include(xcl->texture_uses);
-                    for (const auto& [_, use] : xcl->linear_reads) IncludeLinearTexture(linear_reads, use);
-                    // An externally exposed native list can bind arbitrary heaps.
-                    // Wrapper-recorded indirect actions and bundles have known heap identity.
-                    const bool exposed = xcl->native_recording_exposed.load(std::memory_order_relaxed);
-                    texture_uses.unrestricted |= exposed;
-                    opaque_address_commands |= exposed;
-                    placed_heap_uses.Include(xcl->placed_heap_uses);
-                    if (DredShaderMarkersEnabled() && !xcl->dred_shader_markers.empty())
-                        RecordSubmittedShaderMarkers(nl, xcl->dred_shader_markers);
-                }
-                else {
-                    texture_uses.unrestricted = true;
-                    opaque_address_commands = true;
-                }
-                if (xcl->vtable == kCmdListVtable && !xcl->value_waits.empty())
-                    waiting_lists.push_back({nat.size() - 1, xcl->value_waits});
-                if (xcl->vtable == kCmdListVtable && (!xcl->pipe_markers.empty() || !xcl->host_copy_writes.empty()))
-                    marked_lists.push_back({nat.size(), xcl->pipe_markers, xcl->host_copy_writes});
-                if (xcl->vtable == kCmdListVtable) {
-                    submitted_xcls.push_back(xcl);
-                    if (xcl->active_compute_timing && xcl->active_compute_timing->recorded_count > 0u) {
-                        compute_timing_batches.push_back(std::move(xcl->active_compute_timing));
-                    }
+            auto* nl = UnwrapCommandList(lists[i]);
+            if (nl && nl->GetType() == q_type) sub.lists.push_back({wrapped ? xcl : nullptr, nl});
+        }
+        if ((BisectFlags() & kBisectSkipSubmit) != 0u) sub.lists.clear();
+        if (!sub.lists.empty()) {
+            std::lock_guard<std::mutex> qlock(s->present_mutex);
+            // Behind held operations the lists wait their turn; otherwise they go now, up to a gate (DEC-199a).
+            if (s->Holding() || !s->RunSubmission(sub)) s->DeferSubmission(std::move(sub));
+        }
 #ifdef XSX_ENABLE_TRACE_OP
-                    has_gpu_alias_proof |= xcl->has_alias_gpu_proof;
-                    probes.insert(probes.end(), xcl->probes.begin(), xcl->probes.end());
-                    checkpoint_compute_views.insert(checkpoint_compute_views.end(), xcl->checkpoint_compute_views.begin(),
-                                                    xcl->checkpoint_compute_views.end());
+        PollDrawProbes();
 #endif
-                    alias_failed |= xcl->prepare_failed_aliases ||
-                        (!xcl->compute_alias_plans.empty() && xcl->native_recording_exposed.load(std::memory_order_relaxed));
-                    alias_plans.insert(alias_plans.end(),xcl->compute_alias_plans.begin(),xcl->compute_alias_plans.end());
-#ifdef XSX_ENABLE_TRACE_OP
-                    if (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
-                        (xcl->list_mesh_draws > 0 || !xcl->world_pass_captures.empty())) {
-                        world_mesh_draws += xcl->list_mesh_draws;
-                        world_passes.insert(world_passes.end(), xcl->world_pass_captures.begin(), xcl->world_pass_captures.end());
-                    }
-#endif
+        s->owner->execute_count.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // ---- DEC-199a: operations held in user mode ----
+    // Under present_mutex: whether operations still wait behind a closed gate after running those whose
+    // gates have opened.
+    bool Holding() { return !deferred.empty() && !Pump(); }
+
+    // Under present_mutex: runs op now unless earlier operations are held or op's own gate is closed;
+    // then op waits its turn. Returns op's result when it ran now.
+    HRESULT RunOrDefer(std::unique_ptr<DeferredOp> op) {
+        if (!Holding() && op->Run(this)) return op->result;
+        const auto result = op->result;
+        Defer(std::move(op));
+        return result;
+    }
+
+    // Under present_mutex.
+    void Defer(std::unique_ptr<DeferredOp> op) {
+        op->held = true;
+        deferred.push_back(std::move(op));
+        deferral_changed = true;
+        PublishDeferred();
+        if (deferral_worker.joinable()) return;
+        try {
+            deferral_worker = std::thread(&XboxCommandQueue::RunDeferral, this);
+        } catch (const std::exception&) {
+            xsx::AbortUnimplementedApi("ID3D12CommandQueue", 10, "the thread that submits held queue work could not start", nullptr);
+        }
+    }
+
+    // Under present_mutex: runs held operations in order while their gates are open. True once none is left.
+    bool Pump() {
+        while (!deferred.empty() && deferred.front()->Run(this)) {
+            deferred.pop_front();
+            deferral_changed = true;
+        }
+        PublishDeferred();
+        return deferred.empty();
+    }
+
+    // Under present_mutex: what the held operations will write and wait for, for the value-wait watcher.
+    void PublishDeferred() {
+        if (!deferral_changed || !owner) return;
+        deferral_changed = false;
+        std::vector<GuestWrite> writes;
+        std::vector<DeferredFenceWait> waits;
+        for (const auto& op : deferred) op->Describe(writes, waits);
+        owner->value_waits.SetDeferred(watch_id, std::move(writes), std::move(waits));
+    }
+
+    // Submits held operations whenever a gate may have opened.
+    void RunDeferral() {
+        for (;;) {
+            const auto seen = owner->queue_gates.Epoch();
+            {
+                std::lock_guard lock(present_mutex);
+                if (deferral_stop) return;
+                (void)Pump();
+            }
+            owner->queue_gates.WaitChanged(seen);
+        }
+    }
+
+    // Before the queue goes: what can still run, runs; what waits for a gate that can no longer open is dropped.
+    void StopDeferral() {
+        {
+            std::lock_guard lock(present_mutex);
+            deferral_stop = true;
+        }
+        if (deferral_worker.joinable()) {
+            owner->queue_gates.Wake();
+            deferral_worker.join();
+        }
+        std::lock_guard lock(present_mutex);
+        if (Pump()) return;
+        char line[160];
+        std::snprintf(line, sizeof(line), "A released queue dropped %zu operations that still waited behind a gate",
+                      deferred.size());
+        XSX_LOG_ERROR("D3D12", line);
+        deferred.clear();
+        deferral_changed = true;
+        PublishDeferred();
+    }
+
+    static XboxCommandList* RecordingOf(const SubmitEntry& entry) noexcept {
+        return entry.recording ? entry.recording->list : entry.xcl;
+    }
+
+    // Guest memory the list writes after it ran: bottom-of-pipe words and copy write-backs.
+    static void AppendListWrites(const XboxCommandList& list, std::vector<GuestWrite>& out) {
+        for (const auto& write : list.host_copy_writes) out.push_back({write.guest, write.bytes, 0, PipeValue::literal, true});
+        for (const auto& mark : list.pipe_markers)
+            out.push_back({reinterpret_cast<std::uintptr_t>(mark.destination), mark.is_64bit ? 8u : 4u, mark.value, mark.kind, false});
+    }
+
+    // The GPU reads command memory when the list executes; the title fills it after binding.
+    static void RefreshCommandMemory(XboxDevice* owner, const std::vector<XboxCommandList::LiveCommandMemory>& live_memory) {
+        for (const auto& live : live_memory) {
+            constexpr std::uint64_t kRefreshStep = 65536;
+            for (std::uint64_t pos = 0; pos < live.bytes; pos += kRefreshStep) {
+                const auto step = (std::min)(kRefreshStep, live.bytes - pos);
+                bool changed = false;
+                if (!owner->input_pool->RefreshLiveBytes(live.backing.Get(), live.offset + pos,
+                                                         live.guest_va + pos, step, changed)) {
+                    char msg[160]{};
+                    std::snprintf(msg, sizeof(msg), "Command memory refresh failed guest=0x%llx bytes=0x%llx",
+                                  static_cast<unsigned long long>(live.guest_va + pos),
+                                  static_cast<unsigned long long>(step));
+                    XSX_LOG_ERROR("D3D12", msg);
+                    break;
                 }
-                if (xcl->vtable == kCmdListVtable && !xcl->host_copy_reads.empty())
-                    XboxCommandList::ReadHostCopySources(xcl, s->submit_fence, s->submit_fence_val + 1);
-                if (xcl->vtable == kCmdListVtable && xcl->input_upload)
-                    uploads.push_back(xcl->input_upload);
-                if (xcl->vtable == kCmdListVtable && !xcl->staged_ring_constants.empty())
-                    staged_ring_constants.insert(staged_ring_constants.end(),
-                                                 xcl->staged_ring_constants.begin(),
-                                                 xcl->staged_ring_constants.end());
-                if (xcl->vtable == kCmdListVtable)
-                    live_command_memory.insert(live_command_memory.end(), xcl->live_command_memory.begin(),
-                                               xcl->live_command_memory.end());
-                if (xcl->vtable == kCmdListVtable)
-                    uploads.insert(uploads.end(), xcl->bundle_uploads.begin(), xcl->bundle_uploads.end());
-                if (xa_ptr && na_ptr) sub_allocs.emplace_back(xa_ptr, na_ptr);
             }
         }
-        if ((BisectFlags() & kBisectSkipSubmit) != 0u) nat.clear();
-        if (!nat.empty()) {
-            if (opaque_address_commands) {
-                for (auto& entry : placed_heap_uses.heaps) {
-                    entry.unverified_consumer = true;
-                    entry.address_slots.unrestricted = true;
-                    if (!entry.address_reason && ProfileSubmittedAddressSrvs())
-                        entry.address_reason = std::make_shared<const std::string>("external native command list");
-                }
+    }
+
+    // Under present_mutex, before ExecuteCommandLists returns: the title may reset the lists at once. Each
+    // held recording stays readable (a Reset detaches it), keeps its native allocator from being reset,
+    // and has its command memory read now, while its chunks still hold these bytes.
+    void DeferSubmission(Submission&& sub) {
+        const auto type = native->GetDesc().Type;
+        for (auto i = sub.next; i < sub.lists.size(); ++i) {
+            auto& entry = sub.lists[i];
+            if (!entry.xcl) {
+                entry.native_ref = entry.native;
+                continue;
             }
-            bool enqueued_lazy_seeds = false;
-            bool lazy_seed_failed = false;
-            std::vector<std::shared_ptr<LazyPlacedTextureState>> seeded_lazy_states;
-            struct PendingLazyWrite {
-                std::shared_ptr<LazyPlacedTextureState> state;
-                ID3D12Resource* nat_tex = nullptr;
-            };
-            std::vector<PendingLazyWrite> pending_lazy_writes;
-            if (s->owner && s->owner->native && !lazy_seeds.empty()) {
-                const std::uint64_t snap = s->owner->lazy_seed_snapshot.fetch_add(1ULL, std::memory_order_relaxed);
-                for (const auto& req : lazy_seeds) {
-                    if (!req.state) continue;
-                    ID3D12Resource* nat_tex = req.state->ready_native.load(std::memory_order_acquire);
-                    if (!nat_tex) {
+            if (entry.recording) continue;
+            auto* xcl = entry.xcl;
+            std::lock_guard lock(xcl->state_mutex);
+            entry.recording = xcl->deferred_recording.lock();
+            if (!entry.recording) {
+                entry.recording = std::make_shared<XboxCommandList::DeferredRecording>();
+                XboxCommandList::AddRef(xcl);
+                entry.recording->list = xcl;
+                xcl->deferred_recording = entry.recording;
+            }
+            entry.allocator.Pin(xcl->bound_xbox_alloc, xcl->bound_nat_alloc);
+            if (type == D3D12_COMMAND_LIST_TYPE_DIRECT || type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+                RefreshCommandMemory(owner, xcl->live_command_memory);
+            entry.memory_refreshed = true;
+            AppendListWrites(*xcl, entry.writes);
+        }
+        sub.held = true;
+        Defer(std::make_unique<SubmissionOp>(std::move(sub)));
+    }
+
+    // Under present_mutex. Submits the lists in order until a gate holds the queue: an open value wait or a
+    // publication that later work has to follow. True once every list is on the native queue and no gate
+    // is left.
+    bool RunSubmission(Submission& sub) {
+        // A Reset of a held list waits until its recording has been read here.
+        std::vector<std::unique_lock<std::mutex>> pinned;
+        for (auto i = sub.next; i < sub.lists.size(); ++i) {
+            auto* recording = sub.lists[i].recording.get();
+            bool seen = !recording;
+            for (auto j = sub.next; j < i && !seen; ++j) seen = sub.lists[j].recording.get() == recording;
+            if (!seen) pinned.emplace_back(recording->mutex);
+        }
+        auto& watcher = owner->value_waits;
+        const auto first = sub.next;
+        bool done = false;
+        for (;;) {
+            if (sub.gate.ticket) {
+                if (!watcher.Released(watch_id, sub.gate.ticket)) break;
+                sub.gate.ticket = 0;
+            }
+            if (sub.gate.publication) {
+                if (!pipe_markers.PublishedThrough(sub.gate.publication)) break;
+                sub.gate.publication = 0;
+            }
+            if (sub.next >= sub.lists.size()) {
+                done = true;
+                break;
+            }
+            // A list's waits precede it on the queue.
+            if (const auto* head = RecordingOf(sub.lists[sub.next]); head && sub.next_wait < head->value_waits.size()) {
+                sub.gate = watcher.Submit(owner->native, watch_id, native, head->value_waits[sub.next_wait++]);
+                continue;
+            }
+            const auto end = PlanSegment(sub);
+            if (!SubmitSegment(sub, end)) {
+                // Dropped like the whole submission before DEC-199a: the lists after it go with it.
+                sub.next = sub.lists.size();
+                sub.gate = {};
+                done = true;
+                break;
+            }
+            sub.next = end;
+            sub.next_wait = 0;
+        }
+        if (sub.held && sub.next != first) deferral_changed = true;
+        pinned.clear();
+        // Lists on the native queue no longer hold their recordings, allocators or native lists.
+        for (auto i = first; i < sub.next; ++i) {
+            auto& entry = sub.lists[i];
+            entry.allocator.Release();
+            entry.recording.reset();
+            entry.native_ref.Reset();
+            entry.writes.clear();
+        }
+        return done;
+    }
+
+    // The lists from sub.next on that go to the native queue together: up to the next list whose value
+    // waits memory does not settle now, and through the first list whose copies write host memory, which
+    // the work after it has to follow.
+    std::size_t PlanSegment(const Submission& sub) {
+        std::vector<GuestWrite> pending;
+        auto end = sub.next;
+        for (;;) {
+            const auto* recording = RecordingOf(sub.lists[end]);
+            ++end;
+            if (recording) {
+                AppendListWrites(*recording, pending);
+                if (!recording->host_copy_writes.empty()) break;
+            }
+            if (end == sub.lists.size()) break;
+            const auto* next = RecordingOf(sub.lists[end]);
+            if (next && !next->value_waits.empty() && !owner->value_waits.Settled(watch_id, next->value_waits, pending)) break;
+        }
+        return end;
+    }
+
+    // Under present_mutex: lists [sub.next, end) to the native queue, with their bottom-of-pipe writes and
+    // copy write-backs after them; a write-back leaves sub.gate.publication for the work after the lists.
+    // False when the submission is dropped (controlled checkpoints, failed uploads).
+    bool SubmitSegment(Submission& sub, std::size_t end) {
+        XboxCommandQueue* const s = this;
+        const D3D12_COMMAND_LIST_TYPE q_type = s->native->GetDesc().Type;
+        const bool trace = QueueTraceActive();
+        std::string trace_lists;
+        if (!s->submit_fence && s->owner && s->owner->native) {
+            const auto hr = s->owner->native->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s->submit_fence));
+            if (trace && FAILED(hr)) s->TraceFence("submit-without-fence", nullptr, 0, hr, trace_lists);
+        }
+        std::vector<ID3D12CommandList*> nat;
+        struct MarkedList {
+            std::size_t end;
+            std::vector<PipeMarker> marks;
+            std::vector<XboxCommandList::HostCopyWrite> writes;
+        };
+        std::vector<MarkedList> marked_lists;
+        std::vector<XboxCommandList::LazyTextureSeedReq> lazy_seeds;
+        TextureDescriptorUses texture_uses;
+        LinearTextureUses linear_reads;
+        PlacedHeapUses placed_heap_uses;
+        bool opaque_address_commands = false;
+        UINT input_capture_recordings{};
+        std::vector<Microsoft::WRL::ComPtr<IUnknown>> in_flight_heaps;
+        std::vector<std::shared_ptr<ComputeAliasPlan>> alias_plans;
+        std::vector<XboxCommandList*> submitted_xcls;
+        std::vector<std::shared_ptr<ComputeTimingBatch>> compute_timing_batches;
+#ifdef XSX_ENABLE_TRACE_OP
+        bool has_gpu_alias_proof = false;
+#endif
+        bool alias_failed{};
+        std::vector<std::shared_ptr<InputUploadBatch>> uploads;
+        std::vector<XboxCommandList::StagedRingConstant> staged_ring_constants;
+        std::vector<XboxCommandList::LiveCommandMemory> live_command_memory;
+#ifdef XSX_ENABLE_TRACE_OP
+        DrawProbes probes;
+        std::vector<WorldPassCapture> world_passes;
+        UINT world_mesh_draws{};
+        std::vector<std::pair<std::string, ProducerUavProbe>> checkpoint_compute_views;
+        std::string checkpoint_program;
+#endif
+        std::vector<std::pair<void*, ID3D12CommandAllocator*>> sub_allocs;
+        nat.reserve(end - sub.next);
+        sub_allocs.reserve(end - sub.next);
+        for (auto i = sub.next; i < end; ++i) {
+            const auto& entry = sub.lists[i];
+            auto* nl = entry.native;
+            nat.push_back(nl);
+            if (trace) {
+                char list_id[64]{};
+                std::snprintf(list_id, sizeof(list_id), " list[%zu]=%p", nat.size() - 1, static_cast<void*>(nl));
+                trace_lists += list_id;
+            }
+            XboxCommandList* const xcl = RecordingOf(entry);
+            if (!xcl) {
+                // An externally recorded native list can bind arbitrary heaps.
+                texture_uses.unrestricted = true;
+                opaque_address_commands = true;
+                continue;
+            }
+#ifdef XSX_ENABLE_TRACE_OP
+            if (StopBeforeTracedSubmit() && !xcl->traced_stage.empty() && checkpoint_program.empty())
+                checkpoint_program = xcl->traced_stage;
+#endif
+            if (xcl->has_draw_input_capture) ++input_capture_recordings;
+            if (trace && !xcl->dred_shader_markers.empty()) {
+                const auto& marks = xcl->dred_shader_markers;
+                trace_lists += " binds=" + std::to_string(marks.size()) + " first={" + marks.front() + "} last={" + marks.back() + "}";
+                if (!xcl->traced_stage.empty()) trace_lists += " matched={" + xcl->traced_stage + "}";
+            }
+            for (const auto& req : xcl->lazy_texture_seeds)
+                XboxCommandList::AddLazySeedReq(lazy_seeds, req.state, req.for_write, req.needs_seed);
+            texture_uses.Include(xcl->texture_uses);
+            for (const auto& [_, use] : xcl->linear_reads) IncludeLinearTexture(linear_reads, use);
+            // An externally exposed native list can bind arbitrary heaps.
+            // Wrapper-recorded indirect actions and bundles have known heap identity.
+            const bool exposed = xcl->native_recording_exposed.load(std::memory_order_relaxed);
+            texture_uses.unrestricted |= exposed;
+            opaque_address_commands |= exposed;
+            placed_heap_uses.Include(xcl->placed_heap_uses);
+            if (DredShaderMarkersEnabled() && !xcl->dred_shader_markers.empty())
+                RecordSubmittedShaderMarkers(static_cast<ID3D12GraphicsCommandList*>(nl), xcl->dred_shader_markers);
+            if (!xcl->pipe_markers.empty() || !xcl->host_copy_writes.empty())
+                marked_lists.push_back({nat.size(), xcl->pipe_markers, xcl->host_copy_writes});
+            submitted_xcls.push_back(xcl);
+            if (xcl->active_compute_timing && xcl->active_compute_timing->recorded_count > 0u) {
+                compute_timing_batches.push_back(std::move(xcl->active_compute_timing));
+            }
+#ifdef XSX_ENABLE_TRACE_OP
+            has_gpu_alias_proof |= xcl->has_alias_gpu_proof;
+            probes.insert(probes.end(), xcl->probes.begin(), xcl->probes.end());
+            checkpoint_compute_views.insert(checkpoint_compute_views.end(), xcl->checkpoint_compute_views.begin(),
+                                            xcl->checkpoint_compute_views.end());
+#endif
+            alias_failed |= xcl->prepare_failed_aliases || (!xcl->compute_alias_plans.empty() && exposed);
+            alias_plans.insert(alias_plans.end(), xcl->compute_alias_plans.begin(), xcl->compute_alias_plans.end());
+#ifdef XSX_ENABLE_TRACE_OP
+            if (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT && (xcl->list_mesh_draws > 0 || !xcl->world_pass_captures.empty())) {
+                world_mesh_draws += xcl->list_mesh_draws;
+                world_passes.insert(world_passes.end(), xcl->world_pass_captures.begin(), xcl->world_pass_captures.end());
+            }
+#endif
+            if (!xcl->host_copy_reads.empty())
+                XboxCommandList::ReadHostCopySources(xcl, s->submit_fence, s->submit_fence_val + 1);
+            if (xcl->input_upload) uploads.push_back(xcl->input_upload);
+            staged_ring_constants.insert(staged_ring_constants.end(), xcl->staged_ring_constants.begin(),
+                                         xcl->staged_ring_constants.end());
+            if (!entry.memory_refreshed)
+                live_command_memory.insert(live_command_memory.end(), xcl->live_command_memory.begin(),
+                                           xcl->live_command_memory.end());
+            uploads.insert(uploads.end(), xcl->bundle_uploads.begin(), xcl->bundle_uploads.end());
+            if (xcl->bound_xbox_alloc && xcl->bound_nat_alloc) sub_allocs.emplace_back(xcl->bound_xbox_alloc, xcl->bound_nat_alloc);
+        }
+        if (opaque_address_commands) {
+            for (auto& entry : placed_heap_uses.heaps) {
+                entry.unverified_consumer = true;
+                entry.address_slots.unrestricted = true;
+                if (!entry.address_reason && ProfileSubmittedAddressSrvs())
+                    entry.address_reason = std::make_shared<const std::string>("external native command list");
+            }
+        }
+        bool enqueued_lazy_seeds = false;
+        bool lazy_seed_failed = false;
+        std::vector<std::shared_ptr<LazyPlacedTextureState>> seeded_lazy_states;
+        struct PendingLazyWrite {
+            std::shared_ptr<LazyPlacedTextureState> state;
+            ID3D12Resource* nat_tex = nullptr;
+        };
+        std::vector<PendingLazyWrite> pending_lazy_writes;
+        if (s->owner && s->owner->native && !lazy_seeds.empty()) {
+            const std::uint64_t snap = s->owner->lazy_seed_snapshot.fetch_add(1ULL, std::memory_order_relaxed);
+            for (const auto& req : lazy_seeds) {
+                if (!req.state) continue;
+                ID3D12Resource* nat_tex = req.state->ready_native.load(std::memory_order_acquire);
+                if (!nat_tex) {
+                    lazy_seed_failed = true;
+                    continue;
+                }
+                in_flight_heaps.emplace_back(nat_tex);
+                if (req.needs_seed) {
+                    bool req_enqueued = false;
+                    const HRESULT shr = EnqueueLazyPlacedTextureSeed(
+                        s->owner->native, s->owner->gfx10_detiler, *req.state, snap, &req_enqueued);
+                    if (FAILED(shr)) {
+                        InvalidateLazyPlacedTextureSeedState(*req.state);
                         lazy_seed_failed = true;
                         continue;
                     }
-                    in_flight_heaps.emplace_back(nat_tex);
-                    if (req.needs_seed) {
-                        bool req_enqueued = false;
-                        const HRESULT shr = EnqueueLazyPlacedTextureSeed(
-                            s->owner->native, s->owner->gfx10_detiler, *req.state, snap, &req_enqueued);
-                        if (FAILED(shr)) {
-                            InvalidateLazyPlacedTextureSeedState(*req.state);
-                            lazy_seed_failed = true;
-                            continue;
-                        }
-                        if (req_enqueued) {
-                            enqueued_lazy_seeds = true;
-                            seeded_lazy_states.push_back(req.state);
-                        }
+                    if (req_enqueued) {
+                        enqueued_lazy_seeds = true;
+                        seeded_lazy_states.push_back(req.state);
                     }
-                    if (req.for_write) {
-                        pending_lazy_writes.push_back({req.state, nat_tex});
-                    }
+                }
+                if (req.for_write) {
+                    pending_lazy_writes.push_back({req.state, nat_tex});
                 }
             }
-            if (s->owner && s->owner->native &&
-                (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT || q_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
-                placed_heap_uses.Refresh(s->owner);
-                if (HeapSlotTraceEnabled()) {
-                    // Diagnostic only (XSX_TRACE_HEAP_SLOTS): highest guest and native descriptor
-                    // slot reached by the tables bound in this submission.
-                    for (const auto& hu : placed_heap_uses.heaps) {
-                        if (!hu.has_slot_stats || !hu.heap || hu.type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
-                        const UINT g_stride = (std::max)(1u, hu.heap->placed_stride);
-                        const std::uint64_t guest_cap = hu.heap->placed_byte_size / g_stride;
-                        const std::uint64_t nat_cap = hu.heap->native
-                            ? PlacedDescriptorEffectiveCap(hu.heap->native->GetDesc().NumDescriptors)
-                            : 0ULL;
-                        char smsg[240]{};
-                        std::snprintf(smsg, sizeof(smsg),
-                                      "Placed heap slot usage q=T%u lists=%zu max_logical=%llu/%llu max_native=%u/%llu folded_binds=%u",
-                                      static_cast<unsigned>(q_type), nat.size(),
-                                      static_cast<unsigned long long>(hu.max_logical_slot),
-                                      static_cast<unsigned long long>(guest_cap),
-                                      hu.max_native_slot, static_cast<unsigned long long>(nat_cap),
-                                      hu.folded_binds);
-                        XSX_LOG_INFO("D3D12", smsg);
-                    }
+        }
+        if (s->owner && s->owner->native &&
+            (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT || q_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
+            placed_heap_uses.Refresh(s->owner);
+            if (HeapSlotTraceEnabled()) {
+                // Diagnostic only (XSX_TRACE_HEAP_SLOTS): highest guest and native descriptor
+                // slot reached by the tables bound in this submission.
+                for (const auto& hu : placed_heap_uses.heaps) {
+                    if (!hu.has_slot_stats || !hu.heap || hu.type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
+                    const UINT g_stride = (std::max)(1u, hu.heap->placed_stride);
+                    const std::uint64_t guest_cap = hu.heap->placed_byte_size / g_stride;
+                    const std::uint64_t nat_cap = hu.heap->native
+                        ? PlacedDescriptorEffectiveCap(hu.heap->native->GetDesc().NumDescriptors)
+                        : 0ULL;
+                    char smsg[240]{};
+                    std::snprintf(smsg, sizeof(smsg),
+                                  "Placed heap slot usage q=T%u lists=%zu max_logical=%llu/%llu max_native=%u/%llu folded_binds=%u",
+                                  static_cast<unsigned>(q_type), nat.size(),
+                                  static_cast<unsigned long long>(hu.max_logical_slot),
+                                  static_cast<unsigned long long>(guest_cap),
+                                  hu.max_native_slot, static_cast<unsigned long long>(nat_cap),
+                                  hu.folded_binds);
+                    XSX_LOG_INFO("D3D12", smsg);
                 }
-                // The GPU reads command memory when the list executes; the title fills it after binding.
-                for (const auto& live : live_command_memory) {
-                    constexpr std::uint64_t kRefreshStep = 65536;
-                    for (std::uint64_t pos = 0; pos < live.bytes; pos += kRefreshStep) {
-                        const auto step = (std::min)(kRefreshStep, live.bytes - pos);
-                        bool changed = false;
-                        if (!s->owner->input_pool->RefreshLiveBytes(live.backing.Get(), live.offset + pos,
-                                                                    live.guest_va + pos, step, changed)) {
-                            char msg[160]{};
-                            std::snprintf(msg, sizeof(msg), "Command memory refresh failed guest=0x%llx bytes=0x%llx",
-                                          static_cast<unsigned long long>(live.guest_va + pos),
-                                          static_cast<unsigned long long>(step));
-                            XSX_LOG_ERROR("D3D12", msg);
-                            break;
-                        }
-                    }
-                }
-                if (!staged_ring_constants.empty()) {
-                    const auto cbv_stride = s->owner->native->GetDescriptorHandleIncrementSize(
-                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                    for (const auto& sc : staged_ring_constants) {
-                        if (!sc.heap || !sc.heap->native || !sc.heap->placed_cpu_base || !sc.backing || !cbv_stride)
-                            continue;
-                        const auto cap = sc.heap->native->GetDesc().NumDescriptors;
-                        if (sc.native_slot >= cap) continue;
-                        const UINT guest_stride = sc.heap->placed_stride;
-                        if (!guest_stride || sc.logical_slot >= sc.heap->placed_byte_size / guest_stride) continue;
-                        GuestView cur_tok{};
-                        SIZE_T copied = 0;
-                        if (!ReadProcessMemory(GetCurrentProcess(),
-                                reinterpret_cast<const void*>(sc.heap->placed_cpu_base + sc.logical_slot * guest_stride),
-                                &cur_tok, sizeof(cur_tok), &copied) || copied != sizeof(cur_tok)) continue;
-                        if (cur_tok.kind != sc.expected_token.kind || cur_tok.value != sc.expected_token.value ||
-                            cur_tok.size != sc.expected_token.size) continue;
-                        // The guest GPU reads this constant when the command executes. Guests fill ring
-                        // constants after binding them, so refresh the recorded copy with the bytes present
-                        // at submission. Resource and offset stay unchanged for recorded alias plans.
-                        bool ring_changed = false;
-                        if (s->owner->input_pool->RefreshLiveBytes(sc.backing.Get(), sc.byte_offset, sc.expected_token.value,
-                                (std::min)(65536u, sc.expected_token.size), ring_changed) && ring_changed) {
-                            static std::atomic<UINT64> refreshed{};
-                            const auto n = refreshed.fetch_add(1, std::memory_order_relaxed) + 1;
-                            if (n <= 16 || std::has_single_bit(n)) {
-                                char msg[160]{};
-                                std::snprintf(msg, sizeof(msg), "Ring constant refreshed at submission guest=0x%llx bytes=%u count=%llu",
-                                              static_cast<unsigned long long>(sc.expected_token.value),
-                                              (std::min)(65536u, sc.expected_token.size), static_cast<unsigned long long>(n));
-                                XSX_LOG_INFO("D3D12", msg);
-                            }
-                        }
-                        std::lock_guard hlock(sc.heap->sync_mutex);
-                        const D3D12_CPU_DESCRIPTOR_HANDLE dest{
-                            sc.heap->native->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(sc.native_slot) * cbv_stride};
-                        if (IsTracedComputeSlot(dest.ptr)) {
-                            char detail[96]{};
-                            std::snprintf(detail, sizeof(detail), "ring constant refreshed changed=%d", ring_changed ? 1 : 0);
-                            LogComputeTableTrace("submit", dest.ptr, detail, sc.expected_token.value,
-                                                 (std::min)(48u, sc.expected_token.size));
-                        }
-                        s->owner->guest_views->ForgetAddressSrv(dest.ptr);
-                        sc.heap->raw_offsets.Set(sc.native_slot, sc.displacement);
-                        s->owner->native->CreateShaderResourceView(sc.backing.Get(), &sc.view, dest);
-                        sc.heap->raw_offsets.ObserveSrv(sc.native_slot, sc.backing.Get(), sc.view, sc.displacement);
-                        NotePlacedSlotResident(sc.heap, sc.logical_slot, sc.native_slot);
-                    }
-                }
-                for (auto& entry : placed_heap_uses.heaps)
-                    in_flight_heaps.push_back(std::move(entry.lifetime));
-                {
-                    GraphicsCpuTimer refresh(TimedPath::TextureRefresh);
-                    s->owner->uma_tex_cache->RefreshDirtyBoundDescriptors(s->owner->native, &s->owner->gfx10_detiler, texture_uses);
-                }
-                const UmaTextureCacheStats ust = s->owner->uma_tex_cache->GetStats();
-                auto& tel = xsx::GlobalTelemetry();
-                tel.uma_textures_cached.store(ust.textures_cached, std::memory_order_relaxed);
-                tel.uma_mips_detiled.store(ust.mips_detiled, std::memory_order_relaxed);
-                tel.uma_cache_hits.store(ust.cache_hits, std::memory_order_relaxed);
-                tel.uma_gpu_auth_binds.store(ust.gpu_authoritative_binds, std::memory_order_relaxed);
-                tel.uma_sfs_clamped_views.store(ust.sfs_clamped_views, std::memory_order_relaxed);
-
             }
-            std::lock_guard<std::mutex> qlock(s->present_mutex);
-            if (!s->submit_fence && s->owner && s->owner->native) {
-                const auto hr = s->owner->native->CreateFence(0ULL, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s->submit_fence));
-                if (trace && FAILED(hr)) s->TraceFence("submit-without-fence", nullptr, 0, hr, trace_lists);
-            }
-            if (s->submit_fence && !s->submitted_inputs.empty()) {
-                const auto done = s->submit_fence->GetCompletedValue();
-                while (!s->submitted_inputs.empty() && s->submitted_inputs.front().fence_value <= done)
-                    s->submitted_inputs.pop_front();
-            }
-            if (s->owner && s->owner->guest_views->HasAddressSrvs())
-                SubmitAddressSrvs(s->owner, placed_heap_uses, in_flight_heaps,
-                                  {s->submit_fence, s->submit_fence_val + 1}, input_capture_recordings != 0);
-            const ComputeAliasPlan* failed_submit_plan = nullptr;
-#ifdef XSX_ENABLE_TRACE_OP
-            size_t verified_enhanced{}, verified_snapshot{};
-            UINT64 snapshot_bytes{};
-#endif
-            for (const auto& plan : alias_plans) {
-                if (!plan->Current(s->owner)) {
-                    const bool can_live_enhanced_fallback =
-                        ControlledComputeAliasMode() != ComputeAliasMode::snapshot &&
-                        s->owner && s->owner->SupportsEnhancedBufferBarriers() &&
-                        (plan->groups.empty() || plan->enhanced != nullptr) &&
-                        !plan->shadow && plan->scratch.empty() &&
-                        !plan->inputs[0].copy && !plan->inputs[1].copy &&
-                        QueueTraceProgram().empty() &&
-                        (IsDebuggerPresent() || !xsx::TracedSubmitCheckpointEnabled());
-                    if (can_live_enhanced_fallback) {
-                        static std::mutex s_live_warn_mutex;
-                        static std::unordered_set<std::string> s_live_warned;
-                        bool log_once = false;
-                        {
-                            std::lock_guard<std::mutex> lk(s_live_warn_mutex);
-                            if (s_live_warned.size() < 64u) log_once = s_live_warned.insert(plan->debug_program).second;
-                        }
-                        if (log_once) {
-                            XSX_LOG_WARN("D3D12",
-                                "Compute alias plan changed before submit (live heap + enhanced barriers active): " +
-                                plan->DescribeMismatch(s->owner));
-                        }
+            RefreshCommandMemory(s->owner, live_command_memory);
+            if (!staged_ring_constants.empty()) {
+                const auto cbv_stride = s->owner->native->GetDescriptorHandleIncrementSize(
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                for (const auto& sc : staged_ring_constants) {
+                    if (!sc.heap || !sc.heap->native || !sc.heap->placed_cpu_base || !sc.backing || !cbv_stride)
                         continue;
+                    const auto cap = sc.heap->native->GetDesc().NumDescriptors;
+                    if (sc.native_slot >= cap) continue;
+                    const UINT guest_stride = sc.heap->placed_stride;
+                    if (!guest_stride || sc.logical_slot >= sc.heap->placed_byte_size / guest_stride) continue;
+                    GuestView cur_tok{};
+                    SIZE_T copied = 0;
+                    if (!ReadProcessMemory(GetCurrentProcess(),
+                            reinterpret_cast<const void*>(sc.heap->placed_cpu_base + sc.logical_slot * guest_stride),
+                            &cur_tok, sizeof(cur_tok), &copied) || copied != sizeof(cur_tok)) continue;
+                    if (cur_tok.kind != sc.expected_token.kind || cur_tok.value != sc.expected_token.value ||
+                        cur_tok.size != sc.expected_token.size) continue;
+                    // The guest GPU reads this constant when the command executes. Guests fill ring
+                    // constants after binding them, so refresh the recorded copy with the bytes present
+                    // at submission. Resource and offset stay unchanged for recorded alias plans.
+                    bool ring_changed = false;
+                    if (s->owner->input_pool->RefreshLiveBytes(sc.backing.Get(), sc.byte_offset, sc.expected_token.value,
+                            (std::min)(65536u, sc.expected_token.size), ring_changed) && ring_changed) {
+                        static std::atomic<UINT64> refreshed{};
+                        const auto n = refreshed.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if (n <= 16 || std::has_single_bit(n)) {
+                            char msg[160]{};
+                            std::snprintf(msg, sizeof(msg), "Ring constant refreshed at submission guest=0x%llx bytes=%u count=%llu",
+                                          static_cast<unsigned long long>(sc.expected_token.value),
+                                          (std::min)(65536u, sc.expected_token.size), static_cast<unsigned long long>(n));
+                            XSX_LOG_INFO("D3D12", msg);
+                        }
                     }
-                    alias_failed = true;
-                    failed_submit_plan = plan.get();
-                    break;
-                }
-#ifdef XSX_ENABLE_TRACE_OP
-                if (!plan->groups.empty()) {
-                    if (plan->enhanced)
-                        ++verified_enhanced;
-                    else
-                        ++verified_snapshot;
-                    for (size_t i=0;i<plan->scratch.size();++i)
-                        if (plan->scratch[i]) snapshot_bytes+=plan->bindings[i].observation.view.extent-
-                            (plan->bindings[i].metadata & 0x3fffffffu);
-                }
-#endif
-                for (const auto& b : plan->bindings)
-                    if (!plan->groups.empty() && b.resource)
-                        in_flight_heaps.emplace_back(b.resource);
-                for (const auto& input : plan->inputs)
-                    if (input.copy) {
-#ifdef XSX_ENABLE_TRACE_OP
-                        snapshot_bytes += input.CopiedBytes();
-#endif
-                        in_flight_heaps.emplace_back(input.copy);
+                    std::lock_guard hlock(sc.heap->sync_mutex);
+                    const D3D12_CPU_DESCRIPTOR_HANDLE dest{
+                        sc.heap->native->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(sc.native_slot) * cbv_stride};
+                    if (IsTracedComputeSlot(dest.ptr)) {
+                        char detail[96]{};
+                        std::snprintf(detail, sizeof(detail), "ring constant refreshed changed=%d", ring_changed ? 1 : 0);
+                        LogComputeTableTrace("submit", dest.ptr, detail, sc.expected_token.value,
+                                             (std::min)(48u, sc.expected_token.size));
                     }
-                if (plan->shadow)
-                    in_flight_heaps.emplace_back(plan->shadow);
-                if (plan->metadata)
-                    in_flight_heaps.emplace_back(plan->metadata);
-                for (const auto& scratch : plan->scratch)
-                    if (scratch)
-                        in_flight_heaps.emplace_back(scratch);
+                    s->owner->guest_views->ForgetAddressSrv(dest.ptr);
+                    sc.heap->raw_offsets.Set(sc.native_slot, sc.displacement);
+                    s->owner->native->CreateShaderResourceView(sc.backing.Get(), &sc.view, dest);
+                    sc.heap->raw_offsets.ObserveSrv(sc.native_slot, sc.backing.Get(), sc.view, sc.displacement);
+                    NotePlacedSlotResident(sc.heap, sc.logical_slot, sc.native_slot);
+                }
+            }
+            for (auto& entry : placed_heap_uses.heaps)
+                in_flight_heaps.push_back(std::move(entry.lifetime));
+            {
+                GraphicsCpuTimer refresh(TimedPath::TextureRefresh);
+                s->owner->uma_tex_cache->RefreshDirtyBoundDescriptors(s->owner->native, &s->owner->gfx10_detiler, texture_uses);
+            }
+            const UmaTextureCacheStats ust = s->owner->uma_tex_cache->GetStats();
+            auto& tel = xsx::GlobalTelemetry();
+            tel.uma_textures_cached.store(ust.textures_cached, std::memory_order_relaxed);
+            tel.uma_mips_detiled.store(ust.mips_detiled, std::memory_order_relaxed);
+            tel.uma_cache_hits.store(ust.cache_hits, std::memory_order_relaxed);
+            tel.uma_gpu_auth_binds.store(ust.gpu_authoritative_binds, std::memory_order_relaxed);
+            tel.uma_sfs_clamped_views.store(ust.sfs_clamped_views, std::memory_order_relaxed);
+
+        }
+        if (s->submit_fence && !s->submitted_inputs.empty()) {
+            const auto done = s->submit_fence->GetCompletedValue();
+            while (!s->submitted_inputs.empty() && s->submitted_inputs.front().fence_value <= done)
+                s->submitted_inputs.pop_front();
+        }
+        if (s->owner && s->owner->guest_views->HasAddressSrvs())
+            SubmitAddressSrvs(s->owner, placed_heap_uses, in_flight_heaps,
+                              {s->submit_fence, s->submit_fence_val + 1}, input_capture_recordings != 0);
+        const ComputeAliasPlan* failed_submit_plan = nullptr;
+#ifdef XSX_ENABLE_TRACE_OP
+        size_t verified_enhanced{}, verified_snapshot{};
+        UINT64 snapshot_bytes{};
+#endif
+        for (const auto& plan : alias_plans) {
+            if (!plan->Current(s->owner)) {
+                const bool can_live_enhanced_fallback =
+                    ControlledComputeAliasMode() != ComputeAliasMode::snapshot &&
+                    s->owner && s->owner->SupportsEnhancedBufferBarriers() &&
+                    (plan->groups.empty() || plan->enhanced != nullptr) &&
+                    !plan->shadow && plan->scratch.empty() &&
+                    !plan->inputs[0].copy && !plan->inputs[1].copy &&
+                    QueueTraceProgram().empty() &&
+                    (IsDebuggerPresent() || !xsx::TracedSubmitCheckpointEnabled());
+                if (can_live_enhanced_fallback) {
+                    static std::mutex s_live_warn_mutex;
+                    static std::unordered_set<std::string> s_live_warned;
+                    bool log_once = false;
+                    {
+                        std::lock_guard<std::mutex> lk(s_live_warn_mutex);
+                        if (s_live_warned.size() < 64u) log_once = s_live_warned.insert(plan->debug_program).second;
+                    }
+                    if (log_once) {
+                        XSX_LOG_WARN("D3D12",
+                            "Compute alias plan changed before submit (live heap + enhanced barriers active): " +
+                            plan->DescribeMismatch(s->owner));
+                    }
+                    continue;
+                }
+                alias_failed = true;
+                failed_submit_plan = plan.get();
+                break;
             }
 #ifdef XSX_ENABLE_TRACE_OP
-            auto describe_last_writer = [&](std::size_t list_idx, UINT consumer_seq, ID3D12Resource* res, UINT64 first, UINT64 extent) -> std::string {
-                if (!res || !extent) return "none";
-                if (list_idx < submitted_xcls.size()) {
-                    const auto& wlist = submitted_xcls[list_idx]->buffer_writes;
-                    for (auto it = wlist.rbegin(); it != wlist.rend(); ++it) {
-                        if (it->cmd_seq < consumer_seq && it->resource == res && it->Overlaps(first, extent)) {
+            if (!plan->groups.empty()) {
+                if (plan->enhanced)
+                    ++verified_enhanced;
+                else
+                    ++verified_snapshot;
+                for (size_t i=0;i<plan->scratch.size();++i)
+                    if (plan->scratch[i]) snapshot_bytes+=plan->bindings[i].observation.view.extent-
+                        (plan->bindings[i].metadata & 0x3fffffffu);
+            }
+#endif
+            for (const auto& b : plan->bindings)
+                if (!plan->groups.empty() && b.resource)
+                    in_flight_heaps.emplace_back(b.resource);
+            for (const auto& input : plan->inputs)
+                if (input.copy) {
+#ifdef XSX_ENABLE_TRACE_OP
+                    snapshot_bytes += input.CopiedBytes();
+#endif
+                    in_flight_heaps.emplace_back(input.copy);
+                }
+            if (plan->shadow)
+                in_flight_heaps.emplace_back(plan->shadow);
+            if (plan->metadata)
+                in_flight_heaps.emplace_back(plan->metadata);
+            for (const auto& scratch : plan->scratch)
+                if (scratch)
+                    in_flight_heaps.emplace_back(scratch);
+        }
+#ifdef XSX_ENABLE_TRACE_OP
+        auto describe_last_writer = [&](std::size_t list_idx, UINT consumer_seq, ID3D12Resource* res, UINT64 first, UINT64 extent) -> std::string {
+            if (!res || !extent) return "none";
+            if (list_idx < submitted_xcls.size()) {
+                const auto& wlist = submitted_xcls[list_idx]->buffer_writes;
+                for (auto it = wlist.rbegin(); it != wlist.rend(); ++it) {
+                    if (it->cmd_seq < consumer_seq && it->resource == res && it->Overlaps(first, extent)) {
+                        std::ostringstream oss;
+                        oss << "SAME_LIST(cmd_seq=" << it->cmd_seq << ",native_list=" << it->native_list
+                            << ",op=" << it->op << ",prog=" << it->program
+                            << ",range=[" << it->first << ".." << (it->first + it->extent) << "))";
+                        return oss.str();
+                    }
+                }
+            }
+            for (std::size_t p_idx = list_idx; p_idx > 0; --p_idx) {
+                const auto& wlist = submitted_xcls[p_idx - 1]->buffer_writes;
+                for (auto it = wlist.rbegin(); it != wlist.rend(); ++it) {
+                    if (it->resource == res && it->Overlaps(first, extent)) {
+                        std::ostringstream oss;
+                        oss << "EARLIER_LIST_SAME_SUBMIT(list_idx=" << (p_idx - 1) << ",cmd_seq=" << it->cmd_seq
+                            << ",native_list=" << it->native_list << ",op=" << it->op << ",prog=" << it->program
+                            << ",range=[" << it->first << ".." << (it->first + it->extent) << "))";
+                        return oss.str();
+                    }
+                }
+            }
+            if (s->owner) {
+                std::lock_guard wlock(s->owner->write_history_mutex);
+                const auto found = s->owner->submitted_buffer_writes.find(res);
+                if (found != s->owner->submitted_buffer_writes.end()) {
+                    for (auto it = found->second.rbegin(); it != found->second.rend(); ++it) {
+                        if (it->Overlaps(first, extent)) {
                             std::ostringstream oss;
-                            oss << "SAME_LIST(cmd_seq=" << it->cmd_seq << ",native_list=" << it->native_list
+                            oss << "PRIOR_SUBMIT(submit_order=" << it->submit_order << ",list_type=" << UINT(it->list_type)
+                                << ",native_list=" << it->native_list << ",cmd_seq=" << it->cmd_seq
                                 << ",op=" << it->op << ",prog=" << it->program
                                 << ",range=[" << it->first << ".." << (it->first + it->extent) << "))";
                             return oss.str();
                         }
                     }
                 }
-                for (std::size_t p_idx = list_idx; p_idx > 0; --p_idx) {
-                    const auto& wlist = submitted_xcls[p_idx - 1]->buffer_writes;
-                    for (auto it = wlist.rbegin(); it != wlist.rend(); ++it) {
-                        if (it->resource == res && it->Overlaps(first, extent)) {
-                            std::ostringstream oss;
-                            oss << "EARLIER_LIST_SAME_SUBMIT(list_idx=" << (p_idx - 1) << ",cmd_seq=" << it->cmd_seq
-                                << ",native_list=" << it->native_list << ",op=" << it->op << ",prog=" << it->program
-                                << ",range=[" << it->first << ".." << (it->first + it->extent) << "))";
-                            return oss.str();
+            }
+            return "NO_PRIOR_GPU_WRITE_RECORDED(CPU_or_initial_contents)";
+        };
+        if (alias_failed || has_gpu_alias_proof || !checkpoint_program.empty()) {
+            if (failed_submit_plan) {
+                std::ostringstream fp;
+                fp << "Alias Current() failed at submit: bindings=" << failed_submit_plan->bindings.size()
+                   << " arg_source=" << failed_submit_plan->inputs[0].source.Get()
+                   << " arg_offset=" << failed_submit_plan->inputs[0].offset
+                   << " " << failed_submit_plan->DescribeMismatch(s->owner);
+                XSX_LOG_WARN("GPU_QUEUE", fp.str());
+            }
+            for (std::size_t li = 0; li < submitted_xcls.size(); ++li) {
+                auto* xcl = submitted_xcls[li];
+                for (const auto& rec : xcl->alias_failures) {
+                    const UINT64 arg_bytes = UINT64(rec.arg_maxc) * (rec.arg_maxc > 1 ? rec.arg_stride : rec.arg_payload);
+                    std::ostringstream hdr;
+                    hdr << "Indirect compute diagnostic list[" << li << "/" << submitted_xcls.size() << "] xcl=" << xcl
+                        << " native_list=" << xcl->native << " q_type=" << UINT(q_type)
+                        << " cmd_seq=" << rec.cmd_seq << " cs=" << rec.cs_entry
+                        << " pso=0x" << std::hex << rec.pso_hash << std::dec
+                        << " guest_ind=" << rec.guest_indirect_type << " native_ind=" << rec.native_indirect_type
+                        << " status=" << rec.reason;
+                    if (!xcl->dred_shader_markers.empty()) {
+                        hdr << " list_programs=[";
+                        for (std::size_t mi = 0; mi < xcl->dred_shader_markers.size() && mi < 16; ++mi) {
+                            if (mi) hdr << " -> ";
+                            hdr << xcl->dred_shader_markers[mi];
                         }
+                        hdr << "]";
                     }
-                }
-                if (s->owner) {
-                    std::lock_guard wlock(s->owner->write_history_mutex);
-                    const auto found = s->owner->submitted_buffer_writes.find(res);
-                    if (found != s->owner->submitted_buffer_writes.end()) {
-                        for (auto it = found->second.rbegin(); it != found->second.rend(); ++it) {
-                            if (it->Overlaps(first, extent)) {
-                                std::ostringstream oss;
-                                oss << "PRIOR_SUBMIT(submit_order=" << it->submit_order << ",list_type=" << UINT(it->list_type)
-                                    << ",native_list=" << it->native_list << ",cmd_seq=" << it->cmd_seq
-                                    << ",op=" << it->op << ",prog=" << it->program
-                                    << ",range=[" << it->first << ".." << (it->first + it->extent) << "))";
-                                return oss.str();
-                            }
-                        }
+                    XSX_LOG_WARN("GPU_QUEUE", hdr.str());
+                    if (rec.arg_resource) {
+                        std::ostringstream arg_ss;
+                        arg_ss << "  IndirectArg resource=" << rec.arg_resource
+                               << " width=" << rec.arg_resource->GetDesc().Width
+                               << " gpu_va=0x" << std::hex << rec.arg_resource->GetGPUVirtualAddress()
+                               << " guest_base=0x" << rec.arg_guest_base << std::dec
+                               << " range=[" << rec.arg_offset << ".." << (rec.arg_offset + arg_bytes) << ")"
+                               << " max=" << rec.arg_maxc << " stride=" << rec.arg_stride << " payload=" << rec.arg_payload
+                               << " last_writer=" << describe_last_writer(li, rec.cmd_seq, rec.arg_resource, rec.arg_offset, arg_bytes);
+                        XSX_LOG_WARN("GPU_QUEUE", arg_ss.str());
                     }
-                }
-                return "NO_PRIOR_GPU_WRITE_RECORDED(CPU_or_initial_contents)";
-            };
-            if (alias_failed || has_gpu_alias_proof || !checkpoint_program.empty()) {
-                if (failed_submit_plan) {
-                    std::ostringstream fp;
-                    fp << "Alias Current() failed at submit: bindings=" << failed_submit_plan->bindings.size()
-                       << " arg_source=" << failed_submit_plan->inputs[0].source.Get()
-                       << " arg_offset=" << failed_submit_plan->inputs[0].offset
-                       << " " << failed_submit_plan->DescribeMismatch(s->owner);
-                    XSX_LOG_WARN("GPU_QUEUE", fp.str());
-                }
-                for (std::size_t li = 0; li < submitted_xcls.size(); ++li) {
-                    auto* xcl = submitted_xcls[li];
-                    for (const auto& rec : xcl->alias_failures) {
-                        const UINT64 arg_bytes = UINT64(rec.arg_maxc) * (rec.arg_maxc > 1 ? rec.arg_stride : rec.arg_payload);
-                        std::ostringstream hdr;
-                        hdr << "Indirect compute diagnostic list[" << li << "/" << submitted_xcls.size() << "] xcl=" << xcl
-                            << " native_list=" << xcl->native << " q_type=" << UINT(q_type)
-                            << " cmd_seq=" << rec.cmd_seq << " cs=" << rec.cs_entry
-                            << " pso=0x" << std::hex << rec.pso_hash << std::dec
-                            << " guest_ind=" << rec.guest_indirect_type << " native_ind=" << rec.native_indirect_type
-                            << " status=" << rec.reason;
-                        if (!xcl->dred_shader_markers.empty()) {
-                            hdr << " list_programs=[";
-                            for (std::size_t mi = 0; mi < xcl->dred_shader_markers.size() && mi < 16; ++mi) {
-                                if (mi) hdr << " -> ";
-                                hdr << xcl->dred_shader_markers[mi];
+                    for (const auto& sd : rec.slots) {
+                        const auto& v = sd.obs.view;
+                        if (!sd.obs.known && !sd.guest_kind) continue;
+                        std::ostringstream sl_ss;
+                        sl_ss << "  Slot t" << sd.table << "s" << sd.offset << " (heap_slot=" << sd.heap_slot << ")"
+                              << " guest_kind=0x" << std::hex << sd.guest_kind << " guest_val=0x" << sd.guest_value << std::dec
+                              << " guest_size=" << sd.guest_size << " obs_known=" << sd.obs.known
+                              << " uav=" << v.writable << " res=" << v.resource
+                              << " range=[" << v.first << ".." << (v.first + v.extent) << ")";
+                        if (sd.guest_kind == GuestView::constant && sd.guest_value && sd.guest_size >= 4) {
+                            sl_ss << " deferred_cbv=1(SubmitAddressSrvs)";
+                            std::array<UINT, 4> cb_words{};
+                            SIZE_T cb_read{};
+                            const SIZE_T cb_want = (std::min<SIZE_T>)(sizeof(cb_words), sd.guest_size);
+                            if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(sd.guest_value),
+                                                  cb_words.data(), cb_want, &cb_read) && cb_read >= 4) {
+                                sl_ss << " cbv_cpu_dwords=" << std::hex;
+                                for (SIZE_T wi = 0; wi < cb_read / 4; ++wi)
+                                    sl_ss << (wi ? ",0x" : "0x") << cb_words[wi];
+                                sl_ss << std::dec;
                             }
-                            hdr << "]";
                         }
-                        XSX_LOG_WARN("GPU_QUEUE", hdr.str());
-                        if (rec.arg_resource) {
-                            std::ostringstream arg_ss;
-                            arg_ss << "  IndirectArg resource=" << rec.arg_resource
-                                   << " width=" << rec.arg_resource->GetDesc().Width
-                                   << " gpu_va=0x" << std::hex << rec.arg_resource->GetGPUVirtualAddress()
-                                   << " guest_base=0x" << rec.arg_guest_base << std::dec
-                                   << " range=[" << rec.arg_offset << ".." << (rec.arg_offset + arg_bytes) << ")"
-                                   << " max=" << rec.arg_maxc << " stride=" << rec.arg_stride << " payload=" << rec.arg_payload
-                                   << " last_writer=" << describe_last_writer(li, rec.cmd_seq, rec.arg_resource, rec.arg_offset, arg_bytes);
-                            XSX_LOG_WARN("GPU_QUEUE", arg_ss.str());
-                        }
-                        for (const auto& sd : rec.slots) {
-                            const auto& v = sd.obs.view;
-                            if (!sd.obs.known && !sd.guest_kind) continue;
-                            std::ostringstream sl_ss;
-                            sl_ss << "  Slot t" << sd.table << "s" << sd.offset << " (heap_slot=" << sd.heap_slot << ")"
-                                  << " guest_kind=0x" << std::hex << sd.guest_kind << " guest_val=0x" << sd.guest_value << std::dec
-                                  << " guest_size=" << sd.guest_size << " obs_known=" << sd.obs.known
-                                  << " uav=" << v.writable << " res=" << v.resource
-                                  << " range=[" << v.first << ".." << (v.first + v.extent) << ")";
-                            if (sd.guest_kind == GuestView::constant && sd.guest_value && sd.guest_size >= 4) {
-                                sl_ss << " deferred_cbv=1(SubmitAddressSrvs)";
-                                std::array<UINT, 4> cb_words{};
-                                SIZE_T cb_read{};
-                                const SIZE_T cb_want = (std::min<SIZE_T>)(sizeof(cb_words), sd.guest_size);
-                                if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(sd.guest_value),
-                                                      cb_words.data(), cb_want, &cb_read) && cb_read >= 4) {
-                                    sl_ss << " cbv_cpu_dwords=" << std::hex;
-                                    for (SIZE_T wi = 0; wi < cb_read / 4; ++wi)
-                                        sl_ss << (wi ? ",0x" : "0x") << cb_words[wi];
-                                    sl_ss << std::dec;
-                                }
-                            }
-                            if (v.resource && v.extent)
-                                sl_ss << " last_writer=" << describe_last_writer(li, rec.cmd_seq, v.resource, v.first, v.extent);
-                            XSX_LOG_WARN("GPU_QUEUE", sl_ss.str());
-                        }
+                        if (v.resource && v.extent)
+                            sl_ss << " last_writer=" << describe_last_writer(li, rec.cmd_seq, v.resource, v.first, v.extent);
+                        XSX_LOG_WARN("GPU_QUEUE", sl_ss.str());
                     }
                 }
             }
-            if (alias_failed) {
-                XSX_LOG_WARN("GPU_QUEUE",
-                             "Controlled checkpoint: mixed compute-buffer views changed or could not be synchronized");
-                FlushDrawProbes(3000);
-                if (failed_submit_plan || (checkpoint_program.empty() && !ProveAliasCheckpointOnGpu())) {
-                    OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
-                    return;
-                }
-            }
-            if (!alias_failed && !checkpoint_program.empty() && ControlledComputeAliasMode() != ComputeAliasMode::disabled) {
-                std::ostringstream out;
-                out << "Verified mixed compute-buffer bindings before submit: enhanced=" << verified_enhanced
-                    << " private_snapshot=" << verified_snapshot << " GPU_copy_bytes=" << snapshot_bytes;
-                XSX_LOG_INFO("GPU_QUEUE", out.str());
-            }
-            if (!checkpoint_program.empty() && !ProveAliasCheckpointOnGpu()) {
-                // Inline guest writes can change a closed list's descriptors.
-                // Inspect the refreshed heap without queuing a GPU readback or fence.
-                for (const auto& probe : probes) {
-                    if (probe->indirect) {
-                        const auto& indirect = *probe->indirect;
-                        std::ostringstream info;
-                        info << "Indirect arguments before-submit " << probe->ps
-                             << " resource=" << indirect.arguments.Get() << " offset=" << indirect.argument_offset
-                             << " max=" << indirect.maximum << " stride=" << indirect.layout.stride
-                             << " fields=" << indirect.layout.fields << " terminal=" << UINT(indirect.layout.terminal)
-                             << " count_resource=" << indirect.count.Get() << " count_offset=" << indirect.count_offset;
-                        XSX_LOG_INFO("D3D12", info.str());
-                        ReportGuestIndirectArguments(*probe);
-                    }
-                    if (probe->producer_uavs) probe->producer_uavs->Report(probe->ps, nullptr, 0);
-                }
-                for (const auto& [program, views] : checkpoint_compute_views) {
-                    views.Report(program, nullptr, 0);
-                    views.CaptureGuestBuffers(program, [](const ProducerUavRegistry::View& view) -> UINT64 {
-                        std::shared_lock lock(g_va_mutex);
-                        UINT64 guest{};
-                        bool ambiguous{};
-                        const auto match = g_va_mappings.Find(view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true, &guest, &ambiguous);
-                        return !ambiguous && match.resource == view.resource && !match.offset ? guest : 0;
-                    });
-                }
-                FlushDrawProbes(3000);
-                XSX_LOG_INFO("GPU_QUEUE", "Controlled checkpoint before native submission of " + checkpoint_program);
+        }
+        if (alias_failed) {
+            XSX_LOG_WARN("GPU_QUEUE",
+                         "Controlled checkpoint: mixed compute-buffer views changed or could not be synchronized");
+            FlushDrawProbes(3000);
+            if (failed_submit_plan || (checkpoint_program.empty() && !ProveAliasCheckpointOnGpu())) {
                 OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
-                return;
+                return false;
             }
+        }
+        if (!alias_failed && !checkpoint_program.empty() && ControlledComputeAliasMode() != ComputeAliasMode::disabled) {
+            std::ostringstream out;
+            out << "Verified mixed compute-buffer bindings before submit: enhanced=" << verified_enhanced
+                << " private_snapshot=" << verified_snapshot << " GPU_copy_bytes=" << snapshot_bytes;
+            XSX_LOG_INFO("GPU_QUEUE", out.str());
+        }
+        if (!checkpoint_program.empty() && !ProveAliasCheckpointOnGpu()) {
+            // Inline guest writes can change a closed list's descriptors.
+            // Inspect the refreshed heap without queuing a GPU readback or fence.
+            for (const auto& probe : probes) {
+                if (probe->indirect) {
+                    const auto& indirect = *probe->indirect;
+                    std::ostringstream info;
+                    info << "Indirect arguments before-submit " << probe->ps
+                         << " resource=" << indirect.arguments.Get() << " offset=" << indirect.argument_offset
+                         << " max=" << indirect.maximum << " stride=" << indirect.layout.stride
+                         << " fields=" << indirect.layout.fields << " terminal=" << UINT(indirect.layout.terminal)
+                         << " count_resource=" << indirect.count.Get() << " count_offset=" << indirect.count_offset;
+                    XSX_LOG_INFO("D3D12", info.str());
+                    ReportGuestIndirectArguments(*probe);
+                }
+                if (probe->producer_uavs) probe->producer_uavs->Report(probe->ps, nullptr, 0);
+            }
+            for (const auto& [program, views] : checkpoint_compute_views) {
+                views.Report(program, nullptr, 0);
+                views.CaptureGuestBuffers(program, [](const ProducerUavRegistry::View& view) -> UINT64 {
+                    std::shared_lock lock(g_va_mutex);
+                    UINT64 guest{};
+                    bool ambiguous{};
+                    const auto match = g_va_mappings.Find(view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true, &guest, &ambiguous);
+                    return !ambiguous && match.resource == view.resource && !match.offset ? guest : 0;
+                });
+            }
+            FlushDrawProbes(3000);
+            XSX_LOG_INFO("GPU_QUEUE", "Controlled checkpoint before native submission of " + checkpoint_program);
+            OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
+            return false;
+        }
 #else
-            if (alias_failed) {
-                if (failed_submit_plan) {
-                    XSX_LOG_ERROR("D3D12", "Compute alias Current() mismatch at submission: " +
-                                  failed_submit_plan->DescribeMismatch(s->owner));
-                }
-                for (std::size_t li = 0; li < submitted_xcls.size(); ++li) {
-                    auto* xcl = submitted_xcls[li];
-                    if (!xcl) continue;
-                    for (const auto& rec : xcl->release_alias_diags) {
-                        char hdr[512]{};
-                        std::snprintf(hdr, sizeof(hdr),
-                            "Compute alias failure list[%zu/%zu] cs=%s pso=0x%016llx guest_ind=%u native_ind=%u max=%u reason=%s",
-                            li, submitted_xcls.size(),
-                            rec.cs_entry.empty() ? "<nameless>" : rec.cs_entry.c_str(),
-                            static_cast<unsigned long long>(rec.pso_hash),
-                            rec.guest_indirect_type, rec.native_indirect_type, rec.max_count,
-                            rec.reason.c_str());
-                        XSX_LOG_ERROR("D3D12", hdr);
-                    }
-                    if (xcl->release_alias_diags.empty() && xcl->prepare_failed_aliases) {
-                        XSX_LOG_ERROR("D3D12", "Compute alias prepare failure on list: reason=" +
-                            (xcl->last_alias_failure_reason.empty() ? std::string("unknown") : xcl->last_alias_failure_reason));
-                    }
-                }
-                XSX_LOG_ERROR("D3D12", "Compute alias bindings could not be synchronized at submission");
-                if (IsDebuggerPresent() && xsx::TracedSubmitCheckpointEnabled() &&
-                    (!QueueTraceProgram().empty() || ControlledComputeAliasMode() == ComputeAliasMode::snapshot)) {
-                    OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
-                }
-                return;
+        if (alias_failed) {
+            if (failed_submit_plan) {
+                XSX_LOG_ERROR("D3D12", "Compute alias Current() mismatch at submission: " +
+                              failed_submit_plan->DescribeMismatch(s->owner));
             }
+            for (std::size_t li = 0; li < submitted_xcls.size(); ++li) {
+                auto* xcl = submitted_xcls[li];
+                if (!xcl) continue;
+                for (const auto& rec : xcl->release_alias_diags) {
+                    char hdr[512]{};
+                    std::snprintf(hdr, sizeof(hdr),
+                        "Compute alias failure list[%zu/%zu] cs=%s pso=0x%016llx guest_ind=%u native_ind=%u max=%u reason=%s",
+                        li, submitted_xcls.size(),
+                        rec.cs_entry.empty() ? "<nameless>" : rec.cs_entry.c_str(),
+                        static_cast<unsigned long long>(rec.pso_hash),
+                        rec.guest_indirect_type, rec.native_indirect_type, rec.max_count,
+                        rec.reason.c_str());
+                    XSX_LOG_ERROR("D3D12", hdr);
+                }
+                if (xcl->release_alias_diags.empty() && xcl->prepare_failed_aliases) {
+                    XSX_LOG_ERROR("D3D12", "Compute alias prepare failure on list: reason=" +
+                        (xcl->last_alias_failure_reason.empty() ? std::string("unknown") : xcl->last_alias_failure_reason));
+                }
+            }
+            XSX_LOG_ERROR("D3D12", "Compute alias bindings could not be synchronized at submission");
+            if (IsDebuggerPresent() && xsx::TracedSubmitCheckpointEnabled() &&
+                (!QueueTraceProgram().empty() || ControlledComputeAliasMode() == ComputeAliasMode::snapshot)) {
+                OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
+            }
+            return false;
+        }
 #endif
-            // Uploads target private textures exposed only through SRVs. Waiting
-            // on their producer from an unrelated queue can block the guest
-            // signal that the producer itself needs in order to make progress.
-            if (s->owner && (texture_uses.may_sample || texture_uses.unrestricted || enqueued_lazy_seeds)) {
-                if (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT || q_type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-                    GraphicsCpuTimer detile(TimedPath::Detile);
-                    const auto hr = s->owner->gfx10_detiler.SubmitPendingJobs(s->owner->native, s->native, s->ActiveTrace());
-                    if (FAILED(hr)) {
-                        for (const auto& st : seeded_lazy_states) {
-                            if (st) InvalidateLazyPlacedTextureSeedState(*st);
-                        }
-                        lazy_seed_failed = true;
-                        XSX_LOG_ERROR("D3D12", "GPU texture upload submission failed: " + std::to_string(hr));
-                        PollDeviceRemovedTelemetry(s->owner->native);
-                    }
-                } else if (enqueued_lazy_seeds) {
-                    GraphicsCpuTimer detile(TimedPath::Detile);
-                    HRESULT hr = E_FAIL;
-                    {
-                        std::lock_guard<std::mutex> cqlock(s->owner->lazy_seed_queue_mutex);
-                        if (!s->owner->lazy_seed_compute_queue) {
-                            D3D12_COMMAND_QUEUE_DESC cqd{D3D12_COMMAND_LIST_TYPE_COMPUTE, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
-                            (void)s->owner->native->CreateCommandQueue(&cqd, IID_PPV_ARGS(&s->owner->lazy_seed_compute_queue));
-                        }
-                        if (s->owner->lazy_seed_compute_queue) {
-                            hr = s->owner->gfx10_detiler.SubmitPendingJobs(
-                                s->owner->native, s->owner->lazy_seed_compute_queue.Get(), nullptr);
-                        }
-                    }
-                    if (SUCCEEDED(hr)) {
-                        hr = s->owner->gfx10_detiler.WaitForLastUpload(s->native, s->ActiveTrace());
-                    }
-                    if (FAILED(hr)) {
-                        for (const auto& st : seeded_lazy_states) {
-                            if (st) InvalidateLazyPlacedTextureSeedState(*st);
-                        }
-                        lazy_seed_failed = true;
-                        XSX_LOG_ERROR("D3D12", "GPU COPY-queue lazy texture seed failed: " + std::to_string(hr));
-                        PollDeviceRemovedTelemetry(s->owner->native);
-                    }
-                }
-            }
-            if (lazy_seed_failed && !pending_lazy_writes.empty()) {
-                XSX_LOG_ERROR("D3D12", "Aborting lazy placed texture GPU write after seed failure");
-                return;
-            }
-            if (!GpuBackingsReadyToSubmit()) return;
-            if (LinearTextureInputsEnabled())
-                s->owner->uma_tex_cache->CollectLinearDescriptors(texture_uses, linear_reads);
-            std::unique_lock<std::mutex> linear_lock;
-            if (!linear_reads.empty()) {
-                linear_lock = std::unique_lock(s->owner->linear_texture_submit_mutex);
-                const auto hr = PrepareLinearTextureReads(s->owner->native, s->native, s->submit_fence,
-                                                         linear_reads, s->linear_uploader, s->linear_scratch);
+        // Uploads target private textures exposed only through SRVs. Waiting
+        // on their producer from an unrelated queue can block the guest
+        // signal that the producer itself needs in order to make progress.
+        if (s->owner && (texture_uses.may_sample || texture_uses.unrestricted || enqueued_lazy_seeds)) {
+            if (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT || q_type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                GraphicsCpuTimer detile(TimedPath::Detile);
+                const auto hr = s->owner->gfx10_detiler.SubmitPendingJobs(s->owner->native, s->native, s->ActiveTrace());
                 if (FAILED(hr)) {
-                    XSX_LOG_ERROR("D3D12", "Linear texture upload failed hr=" + std::to_string(hr));
-                    return;
-                }
-                for (const auto& [_, read] : linear_reads) in_flight_heaps.emplace_back(read.texture.Get());
-            }
-            PollDrawInputCapture(input_capture_recordings);
-            bool signal_for_probe = false;
-#ifdef XSX_ENABLE_TRACE_OP
-            signal_for_probe = !probes.empty() || !world_passes.empty() || world_mesh_draws;
-            if (!probes.empty()) TrackDrawProbes(s->submit_fence, s->submit_fence_val + 1, std::move(probes));
-            for (const auto& pass : world_passes) pass.MarkSubmitted();
-#endif
-            // CPU writes to mapped DEFAULT resources before this call are copied first (DEC-199b).
-            s->owner->unified_uploads.OrderAfterUploads(s->native);
-            std::size_t submitted = 0, next_mark = 0, next_wait = 0;
-            const auto submit_until = [&](std::size_t end) {
-                if (end > submitted)
-                    s->native->ExecuteCommandLists(static_cast<UINT>(end - submitted), nat.data() + submitted);
-                submitted = (std::max)(submitted, end);
-            };
-            // A list's external waits precede it on the queue; its bottom-of-pipe writes follow it.
-            auto& value_waits = s->owner->value_waits;
-            while (next_mark < marked_lists.size() || next_wait < waiting_lists.size()) {
-                const bool wait_first = next_wait < waiting_lists.size() &&
-                    (next_mark >= marked_lists.size() || waiting_lists[next_wait].index < marked_lists[next_mark].end);
-                if (wait_first) {
-                    const auto& group = waiting_lists[next_wait++];
-                    submit_until(group.index);
-                    for (const auto& wait : group.waits) value_waits.Submit(s->owner->native, s->watch_id, s->native, wait);
-                } else {
-                    auto& group = marked_lists[next_mark++];
-                    submit_until(group.end);
-                    // Copy results reach host memory before this list's markers and later work.
-                    if (!group.writes.empty()) {
-                        std::vector<GuestWrite> copied;
-                        for (const auto& write : group.writes) copied.push_back({write.guest, write.bytes, 0, PipeValue::literal, true});
-                        std::uint64_t serial = 0;
-                        if (FAILED(s->pipe_markers.AfterRetirement(s->owner->native, s->native,
-                                [writes = std::move(group.writes)] { XboxCommandList::PublishHostCopies(writes); }, &serial)))
-                            xsx::AbortUnimplementedApi("ID3D12CommandQueue", 10, "ExecuteCommandLists could not order a memory copy write-back", nullptr);
-                        value_waits.RecordWrites(s->watch_id, s->pipe_markers.Published(), serial, copied);
+                    for (const auto& st : seeded_lazy_states) {
+                        if (st) InvalidateLazyPlacedTextureSeedState(*st);
                     }
-                    if (!group.marks.empty()) {
-                        std::vector<GuestWrite> written;
-                        for (const auto& mark : group.marks)
-                            written.push_back({reinterpret_cast<std::uintptr_t>(mark.destination), mark.is_64bit ? 8u : 4u,
-                                               mark.value, mark.kind, false});
-                        std::uint64_t serial = 0;
-                        if (FAILED(s->pipe_markers.Enqueue(s->owner->native, s->native, std::move(group.marks), &serial)))
-                            XSX_LOG_ERROR("D3D12", "Could not submit bottom-of-pipe markers");
-                        else
-                            value_waits.RecordWrites(s->watch_id, s->pipe_markers.Published(), serial, written);
+                    lazy_seed_failed = true;
+                    XSX_LOG_ERROR("D3D12", "GPU texture upload submission failed: " + std::to_string(hr));
+                    PollDeviceRemovedTelemetry(s->owner->native);
+                }
+            } else if (enqueued_lazy_seeds) {
+                GraphicsCpuTimer detile(TimedPath::Detile);
+                HRESULT hr = E_FAIL;
+                {
+                    std::lock_guard<std::mutex> cqlock(s->owner->lazy_seed_queue_mutex);
+                    if (!s->owner->lazy_seed_compute_queue) {
+                        D3D12_COMMAND_QUEUE_DESC cqd{D3D12_COMMAND_LIST_TYPE_COMPUTE, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+                        (void)s->owner->native->CreateCommandQueue(&cqd, IID_PPV_ARGS(&s->owner->lazy_seed_compute_queue));
+                    }
+                    if (s->owner->lazy_seed_compute_queue) {
+                        hr = s->owner->gfx10_detiler.SubmitPendingJobs(
+                            s->owner->native, s->owner->lazy_seed_compute_queue.Get(), nullptr);
                     }
                 }
-            }
-            submit_until(nat.size());
-#ifdef XSX_ENABLE_TRACE_OP
-            const bool sync_gpu_proof = ProveAliasCheckpointOnGpu() && (has_gpu_alias_proof || !checkpoint_program.empty());
-#else
-            constexpr bool sync_gpu_proof = false;
-#endif
-            const bool signal_for_compute_timing = !compute_timing_batches.empty();
-            if (s->submit_fence && (sync_gpu_proof || trace || signal_for_probe || signal_for_compute_timing || !pending_lazy_writes.empty() || !linear_reads.empty() || !sub_allocs.empty() || !uploads.empty() || !in_flight_heaps.empty())) {
-                const std::uint64_t fv = ++s->submit_fence_val;
-                const auto hr = s->native->Signal(s->submit_fence, fv);
-                if (trace) s->TraceFence("submit", s->submit_fence, fv, hr, trace_lists);
-                // The command lists have executed even if Signal reports failure.
-                // A later successful signal on this same fence covers this value.
-                FinishLinearTextureUses(linear_reads, s->submit_fence, fv, FAILED(hr) ? s->native : nullptr);
                 if (SUCCEEDED(hr)) {
-                    if (signal_for_compute_timing) {
-                        UINT64 ts_freq = 0ULL;
-                        (void)s->native->GetTimestampFrequency(&ts_freq);
-                        ComputeTimingMonitor::Instance().Enqueue(
-                            s->native, q_type, s->submit_fence, fv, ts_freq, std::move(compute_timing_batches));
+                    hr = s->owner->gfx10_detiler.WaitForLastUpload(s->native, s->ActiveTrace());
+                }
+                if (FAILED(hr)) {
+                    for (const auto& st : seeded_lazy_states) {
+                        if (st) InvalidateLazyPlacedTextureSeedState(*st);
                     }
+                    lazy_seed_failed = true;
+                    XSX_LOG_ERROR("D3D12", "GPU COPY-queue lazy texture seed failed: " + std::to_string(hr));
+                    PollDeviceRemovedTelemetry(s->owner->native);
+                }
+            }
+        }
+        if (lazy_seed_failed && !pending_lazy_writes.empty()) {
+            XSX_LOG_ERROR("D3D12", "Aborting lazy placed texture GPU write after seed failure");
+            return false;
+        }
+        if (!GpuBackingsReadyToSubmit()) return false;
+        if (LinearTextureInputsEnabled())
+            s->owner->uma_tex_cache->CollectLinearDescriptors(texture_uses, linear_reads);
+        std::unique_lock<std::mutex> linear_lock;
+        if (!linear_reads.empty()) {
+            linear_lock = std::unique_lock(s->owner->linear_texture_submit_mutex);
+            const auto hr = PrepareLinearTextureReads(s->owner->native, s->native, s->submit_fence,
+                                                     linear_reads, s->linear_uploader, s->linear_scratch);
+            if (FAILED(hr)) {
+                XSX_LOG_ERROR("D3D12", "Linear texture upload failed hr=" + std::to_string(hr));
+                return false;
+            }
+            for (const auto& [_, read] : linear_reads) in_flight_heaps.emplace_back(read.texture.Get());
+        }
+        PollDrawInputCapture(input_capture_recordings);
+        bool signal_for_probe = false;
 #ifdef XSX_ENABLE_TRACE_OP
-                    if (world_mesh_draws || !world_passes.empty()) {
-                        auto& wf = XboxCommandList::WorldFrameTracker();
-                        std::lock_guard lock(wf.mutex);
-                        wf.submitted_mesh_draws += world_mesh_draws;
-                        for (auto& pass : world_passes) {
-                            pass.fence = s->submit_fence;
-                            pass.completion = fv;
-                            wf.submitted_passes.push_back(std::move(pass));
-                        }
-                    }
+        signal_for_probe = !probes.empty() || !world_passes.empty() || world_mesh_draws;
+        if (!probes.empty()) TrackDrawProbes(s->submit_fence, s->submit_fence_val + 1, std::move(probes));
+        for (const auto& pass : world_passes) pass.MarkSubmitted();
 #endif
-                    if (!uploads.empty() || !in_flight_heaps.empty())
-                        s->submitted_inputs.push_back({fv, std::move(uploads), std::move(in_flight_heaps)});
-                    for (const auto& pr : sub_allocs) {
-                        TagSubmittedAllocInFlight(pr.first, pr.second, s->submit_fence, fv);
+        // CPU writes to mapped DEFAULT resources before this call are copied first (DEC-199b).
+        s->owner->unified_uploads.OrderAfterUploads(s->native);
+        std::size_t submitted = 0;
+        const auto submit_until = [&](std::size_t stop) {
+            if (stop > submitted)
+                s->native->ExecuteCommandLists(static_cast<UINT>(stop - submitted), nat.data() + submitted);
+            submitted = (std::max)(submitted, stop);
+        };
+        // A list's bottom-of-pipe writes and copy write-backs follow it. Its value waits were decided
+        // before the lists went here (RunSubmission, PlanSegment).
+        auto& value_waits = s->owner->value_waits;
+        for (auto& group : marked_lists) {
+            submit_until(group.end);
+            // Copy results reach host memory before this list's markers and later work.
+            if (!group.writes.empty()) {
+                std::vector<GuestWrite> copied;
+                for (const auto& write : group.writes) copied.push_back({write.guest, write.bytes, 0, PipeValue::literal, true});
+                std::uint64_t serial = 0;
+                if (FAILED(s->pipe_markers.AfterRetirement(s->owner->native, s->native,
+                        [writes = std::move(group.writes)] { XboxCommandList::PublishHostCopies(writes); }, &serial)))
+                    xsx::AbortUnimplementedApi("ID3D12CommandQueue", 10, "ExecuteCommandLists could not order a memory copy write-back", nullptr);
+                value_waits.RecordWrites(s->watch_id, s->pipe_markers.Published(), serial, copied);
+                // The work after these lists reads what the write-back stores (upload heaps, GPU backings).
+                sub.gate.publication = serial;
+            }
+            if (!group.marks.empty()) {
+                std::vector<GuestWrite> written;
+                for (const auto& mark : group.marks)
+                    written.push_back({reinterpret_cast<std::uintptr_t>(mark.destination), mark.is_64bit ? 8u : 4u,
+                                       mark.value, mark.kind, false});
+                std::uint64_t serial = 0;
+                if (FAILED(s->pipe_markers.Enqueue(s->owner->native, s->native, std::move(group.marks), &serial)))
+                    XSX_LOG_ERROR("D3D12", "Could not submit bottom-of-pipe markers");
+                else
+                    value_waits.RecordWrites(s->watch_id, s->pipe_markers.Published(), serial, written);
+            }
+        }
+        submit_until(nat.size());
+#ifdef XSX_ENABLE_TRACE_OP
+        const bool sync_gpu_proof = ProveAliasCheckpointOnGpu() && (has_gpu_alias_proof || !checkpoint_program.empty());
+#else
+        constexpr bool sync_gpu_proof = false;
+#endif
+        const bool signal_for_compute_timing = !compute_timing_batches.empty();
+        if (s->submit_fence && (sync_gpu_proof || trace || signal_for_probe || signal_for_compute_timing || !pending_lazy_writes.empty() || !linear_reads.empty() || !sub_allocs.empty() || !uploads.empty() || !in_flight_heaps.empty())) {
+            const std::uint64_t fv = ++s->submit_fence_val;
+            const auto hr = s->native->Signal(s->submit_fence, fv);
+            if (trace) s->TraceFence("submit", s->submit_fence, fv, hr, trace_lists);
+            // The command lists have executed even if Signal reports failure.
+            // A later successful signal on this same fence covers this value.
+            FinishLinearTextureUses(linear_reads, s->submit_fence, fv, FAILED(hr) ? s->native : nullptr);
+            if (SUCCEEDED(hr)) {
+                if (signal_for_compute_timing) {
+                    UINT64 ts_freq = 0ULL;
+                    (void)s->native->GetTimestampFrequency(&ts_freq);
+                    ComputeTimingMonitor::Instance().Enqueue(
+                        s->native, q_type, s->submit_fence, fv, ts_freq, std::move(compute_timing_batches));
+                }
+#ifdef XSX_ENABLE_TRACE_OP
+                if (world_mesh_draws || !world_passes.empty()) {
+                    auto& wf = XboxCommandList::WorldFrameTracker();
+                    std::lock_guard lock(wf.mutex);
+                    wf.submitted_mesh_draws += world_mesh_draws;
+                    for (auto& pass : world_passes) {
+                        pass.fence = s->submit_fence;
+                        pass.completion = fv;
+                        wf.submitted_passes.push_back(std::move(pass));
                     }
-                    if (!pending_lazy_writes.empty() && s->owner && s->owner->native) {
-                        const HRESULT whr = WaitFenceValueStrict(s->owner->native, s->submit_fence, fv, 10000u);
-                        if (SUCCEEDED(whr)) {
-                            for (const auto& pw : pending_lazy_writes) {
-                                if (!pw.state || !pw.nat_tex) continue;
-                                pw.state->write_submitted.store(true, std::memory_order_release);
-                                const void* tag = nullptr;
-                                {
-                                    std::lock_guard<std::mutex> llock(pw.state->mutex);
-                                    tag = pw.state->owner_tag;
-                                }
-                                MarkTextureGpuAuthoritative(tag, pw.nat_tex);
-                                s->owner->uma_tex_cache->RebindPlacedGpuAuthoritative(
-                                    s->owner->native, pw.state->clean_va, pw.nat_tex);
+                }
+#endif
+                if (!uploads.empty() || !in_flight_heaps.empty())
+                    s->submitted_inputs.push_back({fv, std::move(uploads), std::move(in_flight_heaps)});
+                for (const auto& pr : sub_allocs) {
+                    TagSubmittedAllocInFlight(pr.first, pr.second, s->submit_fence, fv);
+                }
+                if (!pending_lazy_writes.empty() && s->owner && s->owner->native) {
+                    const HRESULT whr = WaitFenceValueStrict(s->owner->native, s->submit_fence, fv, 10000u);
+                    if (SUCCEEDED(whr)) {
+                        for (const auto& pw : pending_lazy_writes) {
+                            if (!pw.state || !pw.nat_tex) continue;
+                            pw.state->write_submitted.store(true, std::memory_order_release);
+                            const void* tag = nullptr;
+                            {
+                                std::lock_guard<std::mutex> llock(pw.state->mutex);
+                                tag = pw.state->owner_tag;
                             }
-                        } else {
-                            for (const auto& pw : pending_lazy_writes) {
-                                if (pw.state) InvalidateLazyPlacedTextureSeedState(*pw.state);
-                            }
-                            XSX_LOG_ERROR("D3D12", "Lazy placed texture GPU write fence wait failed: " + std::to_string(whr));
-                            PollDeviceRemovedTelemetry(s->owner->native);
+                            MarkTextureGpuAuthoritative(tag, pw.nat_tex);
+                            s->owner->uma_tex_cache->RebindPlacedGpuAuthoritative(
+                                s->owner->native, pw.state->clean_va, pw.nat_tex);
                         }
-                    }
-                } else if (!pending_lazy_writes.empty()) {
-                    for (const auto& pw : pending_lazy_writes) {
-                        if (pw.state) InvalidateLazyPlacedTextureSeedState(*pw.state);
+                    } else {
+                        for (const auto& pw : pending_lazy_writes) {
+                            if (pw.state) InvalidateLazyPlacedTextureSeedState(*pw.state);
+                        }
+                        XSX_LOG_ERROR("D3D12", "Lazy placed texture GPU write fence wait failed: " + std::to_string(whr));
+                        PollDeviceRemovedTelemetry(s->owner->native);
                     }
                 }
             } else if (!pending_lazy_writes.empty()) {
@@ -11671,68 +12187,97 @@ struct XboxCommandQueue {
                     if (pw.state) InvalidateLazyPlacedTextureSeedState(*pw.state);
                 }
             }
-            // If the signal failed, the next successful signal on this queue also covers these uploads.
-            if (!uploads.empty() || !in_flight_heaps.empty())
-                s->submitted_inputs.push_back({s->submit_fence_val + 1, std::move(uploads), std::move(in_flight_heaps)});
+        } else if (!pending_lazy_writes.empty()) {
+            for (const auto& pw : pending_lazy_writes) {
+                if (pw.state) InvalidateLazyPlacedTextureSeedState(*pw.state);
+            }
+        }
+        // If the signal failed, the next successful signal on this queue also covers these uploads.
+        if (!uploads.empty() || !in_flight_heaps.empty())
+            s->submitted_inputs.push_back({s->submit_fence_val + 1, std::move(uploads), std::move(in_flight_heaps)});
 #ifdef XSX_ENABLE_TRACE_OP
-            if (s->owner && !submitted_xcls.empty()) {
-                std::lock_guard wlock(s->owner->write_history_mutex);
-                const UINT64 sub_ord = ++s->owner->next_submit_order;
-                for (auto* xcl : submitted_xcls) {
-                    for (auto w : xcl->buffer_writes) {
-                        w.submit_order = sub_ord;
-                        auto& vec = s->owner->submitted_buffer_writes[w.resource];
-                        if (vec.size() >= 32) vec.erase(vec.begin());
-                        vec.push_back(std::move(w));
-                    }
-                }
-            }
-            if (sync_gpu_proof && s->submit_fence) {
-                const UINT64 wait_val = s->submit_fence_val;
-                if (s->submit_fence->GetCompletedValue() < wait_val) {
-                    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                    if (ev && SUCCEEDED(s->submit_fence->SetEventOnCompletion(wait_val, ev))) {
-                        (void)WaitForSingleObject(ev, 5000u);
-                    }
-                    if (ev) CloseHandle(ev);
-                }
-                PollDrawProbes();
-                for (const auto& [program, views] : checkpoint_compute_views) {
-                    views.Report(program, s->submit_fence, wait_val);
-                }
-                if (alias_failed || !checkpoint_program.empty()) {
-                    XSX_LOG_INFO("GPU_QUEUE", "Controlled checkpoint after GPU proof of " +
-                        (checkpoint_program.empty() ? std::string("alias_failure") : checkpoint_program));
-                    OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
-                    return;
-                }
-            }
-#endif
-            if (s->owner) s->owner->PollUnboundTextureTelemetry();
-            if ((BisectFlags() & kBisectSyncSubmit) != 0u && s->submit_fence) {
-                const std::uint64_t sv = ++s->submit_fence_val;
-                if (SUCCEEDED(s->native->Signal(s->submit_fence, sv)) && s->submit_fence->GetCompletedValue() < sv) {
-                    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                    if (ev && SUCCEEDED(s->submit_fence->SetEventOnCompletion(sv, ev))) {
-                        if (WaitForSingleObject(ev, 3000u) == WAIT_TIMEOUT) {
-                            char line[128]{};
-                            std::snprintf(line, sizeof(line), "BISECT sync submit #%llu timed out (lists=%zu)",
-                                          static_cast<unsigned long long>(sv), nat.size());
-                            XSX_LOG_WARN("d3d12_xs.dll", line);
-                        }
-                    }
-                    if (ev) CloseHandle(ev);
+        if (s->owner && !submitted_xcls.empty()) {
+            std::lock_guard wlock(s->owner->write_history_mutex);
+            const UINT64 sub_ord = ++s->owner->next_submit_order;
+            for (auto* xcl : submitted_xcls) {
+                for (auto w : xcl->buffer_writes) {
+                    w.submit_order = sub_ord;
+                    auto& vec = s->owner->submitted_buffer_writes[w.resource];
+                    if (vec.size() >= 32) vec.erase(vec.begin());
+                    vec.push_back(std::move(w));
                 }
             }
         }
-#ifdef XSX_ENABLE_TRACE_OP
-        PollDrawProbes();
+        if (sync_gpu_proof && s->submit_fence) {
+            const UINT64 wait_val = s->submit_fence_val;
+            if (s->submit_fence->GetCompletedValue() < wait_val) {
+                HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (ev && SUCCEEDED(s->submit_fence->SetEventOnCompletion(wait_val, ev))) {
+                    (void)WaitForSingleObject(ev, 5000u);
+                }
+                if (ev) CloseHandle(ev);
+            }
+            PollDrawProbes();
+            for (const auto& [program, views] : checkpoint_compute_views) {
+                views.Report(program, s->submit_fence, wait_val);
+            }
+            if (alias_failed || !checkpoint_program.empty()) {
+                XSX_LOG_INFO("GPU_QUEUE", "Controlled checkpoint after GPU proof of " +
+                    (checkpoint_program.empty() ? std::string("alias_failure") : checkpoint_program));
+                OutputDebugStringA(xsx::kTracedSubmitCheckpoint);
+                return false;
+            }
+        }
 #endif
-        s->owner->execute_count.fetch_add(1, std::memory_order_relaxed);
+        if (s->owner) s->owner->PollUnboundTextureTelemetry();
+        if ((BisectFlags() & kBisectSyncSubmit) != 0u && s->submit_fence) {
+            const std::uint64_t sv = ++s->submit_fence_val;
+            if (SUCCEEDED(s->native->Signal(s->submit_fence, sv)) && s->submit_fence->GetCompletedValue() < sv) {
+                HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (ev && SUCCEEDED(s->submit_fence->SetEventOnCompletion(sv, ev))) {
+                    if (WaitForSingleObject(ev, 3000u) == WAIT_TIMEOUT) {
+                        char line[128]{};
+                        std::snprintf(line, sizeof(line), "BISECT sync submit #%llu timed out (lists=%zu)",
+                                      static_cast<unsigned long long>(sv), nat.size());
+                        XSX_LOG_WARN("d3d12_xs.dll", line);
+                    }
+                }
+                if (ev) CloseHandle(ev);
+            }
+        }
+        return true;
     }
-    static void WINAPI SetMarker(XboxCommandQueue* s, UINT meta, const void* d, UINT sz) { s->native->SetMarker(meta, d, sz); }
-    static void WINAPI BeginEvent(XboxCommandQueue* s, UINT meta, const void* d, UINT sz) { s->native->BeginEvent(meta, d, sz); }
-    static void WINAPI EndEvent(XboxCommandQueue* s) { s->native->EndEvent(); }
+
+    static void WINAPI SetMarker(XboxCommandQueue* s, UINT meta, const void* d, UINT sz) {
+        std::lock_guard lock(s->present_mutex);
+        if (!s->Holding()) {
+            s->native->SetMarker(meta, d, sz);
+            return;
+        }
+        std::vector<std::uint8_t> data(static_cast<const std::uint8_t*>(d), static_cast<const std::uint8_t*>(d) + (d ? sz : 0u));
+        s->Defer(std::make_unique<CallOp>([meta, data = std::move(data)](XboxCommandQueue* q) {
+            q->native->SetMarker(meta, data.empty() ? nullptr : data.data(), static_cast<UINT>(data.size()));
+        }));
+    }
+    static void WINAPI BeginEvent(XboxCommandQueue* s, UINT meta, const void* d, UINT sz) {
+        std::lock_guard lock(s->present_mutex);
+        if (!s->Holding()) {
+            s->native->BeginEvent(meta, d, sz);
+            return;
+        }
+        std::vector<std::uint8_t> data(static_cast<const std::uint8_t*>(d), static_cast<const std::uint8_t*>(d) + (d ? sz : 0u));
+        s->Defer(std::make_unique<CallOp>([meta, data = std::move(data)](XboxCommandQueue* q) {
+            q->native->BeginEvent(meta, data.empty() ? nullptr : data.data(), static_cast<UINT>(data.size()));
+        }));
+    }
+    static void WINAPI EndEvent(XboxCommandQueue* s) {
+        std::lock_guard lock(s->present_mutex);
+        if (!s->Holding()) {
+            s->native->EndEvent();
+            return;
+        }
+        s->Defer(std::make_unique<CallOp>([](XboxCommandQueue* q) { q->native->EndEvent(); }));
+    }
     static HRESULT WINAPI Signal(XboxCommandQueue* s, void* fence, UINT64 val) {
         if (!s || !s->native || !fence) return E_INVALIDARG;
         std::lock_guard<std::mutex> qlock(s->present_mutex);
@@ -11745,26 +12290,48 @@ struct XboxCommandQueue {
                           xf->vtable == kFenceVtable ? 1 : 0, static_cast<unsigned long long>(val));
             XSX_LOG_INFO("d3d12_xs.dll", line);
         }
-        if (xf->vtable == kFenceVtable) {
-            const HRESULT hr = s->native->Signal(xf->native, val);
-            s->TraceFence("signal", xf->native, val, hr);
-            if (SUCCEEDED(hr)) {
-                xf->NotifyGpuSignalQueued(val);
-            }
+        if (!s->Holding()) return s->SignalNow(fence, val);
+        s->Defer(std::make_unique<SignalOp>(fence, val));
+        return S_OK;
+    }
+    // Under present_mutex: the signal at the current end of the native queue.
+    HRESULT SignalNow(void* fence, UINT64 val) {
+        auto* xf = static_cast<XboxFence*>(fence);
+        const bool wrapped = xf->vtable == kFenceVtable;
+        ID3D12Fence* const nf = wrapped ? xf->native : static_cast<ID3D12Fence*>(fence);
+        if (pipe_markers.Unpublished()) {
+            // A bottom-of-pipe write before the signal reaches memory first: the CPU signals the fence once
+            // the earlier work has retired and the publications before it have run. The native queue does
+            // not wait for the publications (DEC-199a).
+            Microsoft::WRL::ComPtr<IUnknown> keep(static_cast<IUnknown*>(fence));
+            const auto hr = pipe_markers.AfterRetirement(owner->native, native, [keep, wrapped, nf, val] {
+                // A producer that the title orders after this signal waits for it (a queue wait on the value,
+                // which waits for max_signaled_val, a CPU wait, or a publication after this one). One that it
+                // does not order may already have moved the fence past val; the late signal must not undo
+                // that (UINT64_MAX: the device is lost).
+                if (nf->GetCompletedValue() >= val) return;
+                if (wrapped) (void)XboxFence::Signal(static_cast<XboxFence*>(static_cast<void*>(keep.Get())), val);
+                else (void)nf->Signal(val);
+            });
+            TraceFence("signal-after-publications", nf, val, hr);
             return hr;
         }
-        auto* nf = static_cast<ID3D12Fence*>(fence);
-        const auto hr = s->native->Signal(nf, val);
-        s->TraceFence("signal", nf, val, hr);
+        const HRESULT hr = native->Signal(nf, val);
+        TraceFence("signal", nf, val, hr);
+        if (SUCCEEDED(hr) && wrapped) {
+            xf->NotifyGpuSignalQueued(val);
+            // A queue that holds a wait for this value may now wait natively.
+            owner->queue_gates.Wake();
+        }
         return hr;
     }
     static HRESULT WINAPI Wait(XboxCommandQueue* s, void* fence, UINT64 val) {
         if (!s || !s->native || !fence) return E_INVALIDARG;
         auto* xf = static_cast<XboxFence*>(fence);
+        const bool wrapped = xf->vtable == kFenceVtable;
         static std::atomic<std::uint32_t> wait_logs{0};
         if ((BisectFlags() & kBisectTraceOps) != 0u && wait_logs.fetch_add(1u, std::memory_order_relaxed) < 96u) {
             char line[200]{};
-            const bool wrapped = xf->vtable == kFenceVtable;
             std::snprintf(line, sizeof(line), "Queue::Wait q=T%u fence=%p wrapped=%d val=%llu max_sig=%llu completed=%llu",
                           static_cast<unsigned>(s->native->GetDesc().Type), fence, wrapped ? 1 : 0,
                           static_cast<unsigned long long>(val),
@@ -11772,13 +12339,21 @@ struct XboxCommandQueue {
                           static_cast<unsigned long long>(wrapped ? xf->SyncFromNative() : UnwrapFence(fence)->GetCompletedValue()));
             XSX_LOG_INFO("d3d12_xs.dll", line);
         }
-        // A producer on a storage thread or a different queue may signal only after this call.
         std::lock_guard lock(s->present_mutex);
+        // A reached value needs no wait, whatever the queue still holds.
+        if (wrapped && xf->SyncFromNative() >= val) return S_OK;
+        // A producer on a storage thread or a different queue may signal only after this call: the native
+        // queue waits once the signal is on a native queue or made by the CPU (DEC-199a).
+        if (!s->Holding() && (!wrapped || xf->max_signaled_val.load(std::memory_order_acquire) >= val)) return s->WaitNow(fence, val);
+        return s->RunOrDefer(std::make_unique<WaitOp>(fence, val));
+    }
+    // Under present_mutex: the wait at the current end of the native queue; its signal is already submitted.
+    HRESULT WaitNow(void* fence, UINT64 val) {
         auto* nf = UnwrapFence(fence);
-        const auto hr = s->native->Wait(nf, val);
-        s->TraceFence("wait", nf, val, hr);
+        const auto hr = native->Wait(nf, val);
+        TraceFence("wait", nf, val, hr);
         // Value waits submitted after this one cannot be decided before the fence completes.
-        if (SUCCEEDED(hr) && s->owner) s->owner->value_waits.RecordQueueWait(s->watch_id, nf, val);
+        if (SUCCEEDED(hr) && owner) owner->value_waits.RecordQueueWait(watch_id, nf, val);
         return hr;
     }
     static HRESULT WINAPI GetTimestampFrequency(XboxCommandQueue* s, UINT64* freq_out) {
@@ -12048,7 +12623,29 @@ struct XboxCommandQueue {
             }
         }
 
+        PresentRequest request;
+        request.source = src_tex;
+        const auto* xr = static_cast<XboxResource*>(planes[0].pp_resources[0]);
+        request.transition_source = xr->vtable == kResourceVtable && xr->heap_type == D3D12_HEAP_TYPE_DEFAULT;
+        request.guest_source = planes[0].pp_resources[0];
+        request.hwnd = hwnd;
+        request.frame = cur_frame;
+        request.plane_count = plane_count;
+        request.resource_count = planes[0].resource_count;
+        request.color_space = planes[0].color_space;
+        request.flags = planes[0].flags;
         std::lock_guard<std::mutex> plock(s->present_mutex);
+        // Behind held work the present follows it (DEC-199a).
+        return s->RunOrDefer(std::make_unique<PresentOp>(std::move(request)));
+    }
+
+    // Under present_mutex: the present copy and the desktop Present.
+    HRESULT PresentNow(const PresentRequest& request) {
+        XboxCommandQueue* const s = this;
+        ID3D12Resource* const src_tex = request.source.Get();
+        const std::uint64_t cur_frame = request.frame;
+        const HWND hwnd = request.hwnd;
+        const UINT plane_count = request.plane_count;
         const D3D12_RESOURCE_DESC src_desc = src_tex->GetDesc();
         // Ueberspringe SwapChain-Anlage waehrend RAGEs 1x1-Dummy-Boot-Plane (Frame 1), damit die
         // SwapChain erst auf dem eigentlichen Backbuffer-Format (z. B. R10G10B10A2_UNORM) erzeugt wird.
@@ -12124,8 +12721,7 @@ struct XboxCommandQueue {
         }
         if (FAILED(hr)) return hr;
         slot.source = src_tex;
-        const auto* xr = static_cast<XboxResource*>(planes[0].pp_resources[0]);
-        const bool transition_source = xr->vtable == kResourceVtable && xr->heap_type == D3D12_HEAP_TYPE_DEFAULT;
+        const bool transition_source = request.transition_source;
         D3D12_RESOURCE_BARRIER barriers[2]{};
         barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barriers[0].Transition = {backbuffer.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -12145,6 +12741,8 @@ struct XboxCommandQueue {
         hr = slot.list->Close();
         if (FAILED(hr)) return hr;
         ID3D12CommandList* lists[] = {slot.list.Get()};
+        // The source may have been written through Map/Unmap since the last submission (DEC-199b).
+        s->owner->unified_uploads.OrderAfterUploads(s->native);
         s->native->ExecuteCommandLists(1, lists);
         const auto value = s->copy_fence_val + 1;
         hr = s->native->Signal(s->copy_fence, value);
@@ -12297,7 +12895,7 @@ struct XboxCommandQueue {
                 DXGI_FORMAT source_fmt, swap_fmt;
                 bool operator==(const ColorKey&) const = default;
             };
-            const ColorKey key{src_tex,plane_count,planes[0].resource_count,planes[0].color_space,planes[0].flags,src_desc.Format,sc_fmt};
+            const ColorKey key{src_tex,plane_count,request.resource_count,request.color_space,request.flags,src_desc.Format,sc_fmt};
             static std::mutex trace_mutex;
             static std::array<ColorKey,64> known{};
             static size_t count{};
@@ -12317,9 +12915,9 @@ struct XboxCommandQueue {
                 const auto swap_hr=s->swap_chain->GetDesc1(&swap);
                 char text[600]{};
                 std::snprintf(text,sizeof(text),"frame=%llu capture=%u plane_count=%u first_resource_count=%u source_guest=%p source_native=%p native_extent=%llux%u native_format=%u native_layout=%u native_flags=%x guest_known=%u guest_extent=%llux%u guest_format=%u guest_layout=%x guest_flags=%x color_space=%u plane_flags=%x swap=%p swap_index=%u buffer=%p buffer_format=%u swap_hr=%08lx swap_fmt=%u",
-                    cur_frame,UINT(captured),plane_count,planes[0].resource_count,planes[0].pp_resources[0],static_cast<void*>(src_tex),
+                    cur_frame,UINT(captured),plane_count,request.resource_count,request.guest_source,static_cast<void*>(src_tex),
                     src_desc.Width,src_desc.Height,UINT(src_desc.Format),UINT(src_desc.Layout),UINT(src_desc.Flags),UINT(guest_known),
-                    guest.Width,guest.Height,UINT(guest.Format),UINT(guest.Layout),UINT(guest.Flags),planes[0].color_space,planes[0].flags,
+                    guest.Width,guest.Height,UINT(guest.Format),UINT(guest.Layout),UINT(guest.Flags),request.color_space,request.flags,
                     static_cast<void*>(s->swap_chain),index,static_cast<void*>(backbuffer.Get()),UINT(backbuffer->GetDesc().Format),swap_hr,UINT(swap.Format));
                 XSX_LOG_INFO("COLOR_PRESENT",text);
             }
@@ -12461,6 +13059,9 @@ ID3D12GraphicsCommandList* STDMETHODCALLTYPE DiagnosticsBridge::UnwrapCommandLis
 ID3D12Resource* STDMETHODCALLTYPE DiagnosticsBridge::UnwrapResourceNative(void* resource) {
     return UnwrapResource(resource);
 }
+ID3D12CommandQueue* STDMETHODCALLTYPE DiagnosticsBridge::UnwrapCommandQueueNative(void* queue) {
+    return UnwrapCommandQueue(queue);
+}
 D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE DiagnosticsBridge::TranslateGpuVirtualAddress(D3D12_GPU_VIRTUAL_ADDRESS va) {
     return TranslateGpuVaGlobal(va);
 }
@@ -12533,8 +13134,10 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::CaptureTextureToBmp(void* xbox_or_n
     const D3D12_RESOURCE_STATES cur_st = D3D12_RESOURCE_STATE_COMMON;
     if (xq) {
         std::lock_guard<std::mutex> qlock(xq->present_mutex);
+        dev->unified_uploads.OrderAfterUploads(use_q);
         ok = CaptureTexture2DToBmpFile(dev->native, use_q, nat_tex, cur_st, bmp_path, &st);
     } else {
+        dev->unified_uploads.OrderAfterUploads(use_q);
         ok = CaptureTexture2DToBmpFile(dev->native, use_q, nat_tex, cur_st, bmp_path, &st);
     }
     if (temp_q) temp_q->Release();
@@ -13214,6 +13817,8 @@ HRESULT WriteBoxToDefaultTexture(XboxResource* s, UINT dst_sub, const D3D12_BOX*
 
     auto submit_and_wait = [&]() -> HRESULT {
         ID3D12CommandList* lists[1] = {cl.Get()};
+        // An earlier Map/Unmap write of the texture lands first (DEC-199b).
+        d->unified_uploads.OrderAfterUploads(q);
         q->ExecuteCommandLists(1u, lists);
         const HRESULT shr = q->Signal(fence.Get(), 1ULL);
         if (FAILED(shr)) return shr;
@@ -13384,7 +13989,7 @@ HRESULT WrapQueue(XboxDevice* dev, ID3D12CommandQueue* nat, REFIID riid, void** 
     xq->owner = dev;
     xq->native = nat;
     xq->watch_id = dev->value_waits.AddQueue(nat->GetDesc().Type);
-    xq->pipe_markers.SetObserver(&dev->value_waits);
+    xq->pipe_markers.SetObserver(&dev->value_waits, &dev->queue_gates);
     {
         std::lock_guard lock(dev->all_queues_mutex);
         dev->all_queues.push_back(xq);
@@ -13428,6 +14033,7 @@ struct XboxCommandAllocator {
         ID3D12Fence* fence = nullptr;
         std::uint64_t fence_val = 0;
         int open_cl_count = 0;
+        int deferred_submissions = 0; // held submissions of recordings in this allocator (DEC-199a)
     };
 
     const void* const* vtable = kCmdAllocVtable;
@@ -13485,7 +14091,7 @@ struct XboxCommandAllocator {
         const bool fresh_only = (BisectFlags() & kBisectFreshAllocators) != 0u;
         for (auto& e : s->pool) {
             if (fresh_only) break;
-            if (!e.nat || e.open_cl_count > 0) continue;
+            if (!e.nat || e.open_cl_count > 0 || e.deferred_submissions > 0) continue;
             if (!e.fence || e.fence->GetCompletedValue() >= e.fence_val) {
                 if (SUCCEEDED(e.nat->Reset())) {
                     s->native = e.nat;
@@ -13564,6 +14170,36 @@ void TagSubmittedAllocInFlight(void* raw_xa, ID3D12CommandAllocator* nat_alloc, 
             return;
         }
     }
+}
+
+void PinDeferredAlloc(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept {
+    if (!raw_xa || !nat_alloc) return;
+    auto* xa = static_cast<XboxCommandAllocator*>(raw_xa);
+    if (xa->vtable != kCmdAllocVtable) return;
+    XboxCommandAllocator::AddRef(xa);
+    std::lock_guard<std::mutex> lock(xa->pool_mutex);
+    for (auto& e : xa->pool) {
+        if (e.nat == nat_alloc) {
+            ++e.deferred_submissions;
+            return;
+        }
+    }
+}
+
+void UnpinDeferredAlloc(void* raw_xa, ID3D12CommandAllocator* nat_alloc) noexcept {
+    if (!raw_xa || !nat_alloc) return;
+    auto* xa = static_cast<XboxCommandAllocator*>(raw_xa);
+    if (xa->vtable != kCmdAllocVtable) return;
+    {
+        std::lock_guard<std::mutex> lock(xa->pool_mutex);
+        for (auto& e : xa->pool) {
+            if (e.nat == nat_alloc) {
+                if (e.deferred_submissions > 0) --e.deferred_submissions;
+                break;
+            }
+        }
+    }
+    XboxCommandAllocator::Release(xa);
 }
 
 const void* const kCmdAllocVtable[192] = {

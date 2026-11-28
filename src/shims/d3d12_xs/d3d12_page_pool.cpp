@@ -37,8 +37,9 @@ void RegisteredPagePools::Unregister(HANDLE handle) {
     if (it != pools_.end()) pools_.erase(it);
 }
 
-HRESULT RegisteredPagePools::Copy(UINT count, const PageMappingBatch* batches, std::uintptr_t source, UINT pages,
-                                  PipeMarkerQueue& timeline, ID3D12Device* device, ID3D12CommandQueue* queue) {
+HRESULT RegisteredPagePools::Prepare(UINT count, const PageMappingBatch* batches, std::uintptr_t source, UINT pages,
+                                     Remap& out) {
+    out = {};
     if (!count) return S_OK;
     if (!batches || !pages || (source & (kPage - 1))) return E_INVALIDARG;
     std::shared_ptr<Pool> pool;
@@ -53,8 +54,8 @@ HRESULT RegisteredPagePools::Copy(UINT count, const PageMappingBatch* batches, s
         if (first > pool->size() || pages > pool->size() - first) return E_INVALIDARG;
     }
     try {
-        std::vector<void*> destinations;
-        std::vector<std::uintptr_t> pfns;
+        auto& destinations = out.destinations;
+        auto& pfns = out.pfns;
         for (UINT i = 0; i < count; ++i) {
             auto address = batches[i].destination;
             if (!address || (address & (kPage - 1)) || (!batches[i].ranges && batches[i].range_count))
@@ -71,12 +72,23 @@ HRESULT RegisteredPagePools::Copy(UINT count, const PageMappingBatch* batches, s
                 }
             }
         }
-        if (pfns.empty()) return S_OK;
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        out = {};
+        return E_OUTOFMEMORY;
+    }
+}
+
+HRESULT RegisteredPagePools::Apply(Remap remap, PipeMarkerQueue& timeline, ID3D12Device* device, ID3D12CommandQueue* queue,
+                                   std::uint64_t* serial_out) {
+    if (serial_out) *serial_out = 0;
+    if (remap.pfns.empty()) return S_OK;
+    try {
         return timeline.AfterRetirement(device, queue,
-            [va = std::move(destinations), backing = std::move(pfns)] {
+            [va = std::move(remap.destinations), backing = std::move(remap.pfns)] {
                 if (!XMemMapPhysicalPagesScatter(va.data(), va.size(), backing.data()))
                     XSX_LOG_ERROR("D3D12", "Could not apply a queued GPU page mapping to its UMA view");
-            });
+            }, serial_out);
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
     }

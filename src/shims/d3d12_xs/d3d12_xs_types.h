@@ -191,6 +191,8 @@ struct IXsxD3D12Diagnostics : IUnknown {
     virtual void STDMETHODCALLTYPE SetGuestBackingCreateHook(void (*hook)(void* context, UINT64 base), void* context) = 0;
     // Test-only: the unified upload queue waits for fence >= value before each copy (DEC-199b); nullptr ends it.
     virtual void STDMETHODCALLTYPE SetUnifiedUploadHold(ID3D12Fence* fence, UINT64 value) = 0;
+    // The native queue of a title queue (no reference added), e.g. to check that it does not wait (DEC-199a).
+    virtual ID3D12CommandQueue* STDMETHODCALLTYPE UnwrapCommandQueueNative(void* queue) = 0;
 };
 
 } // namespace xsx::d3d

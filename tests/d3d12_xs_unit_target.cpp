@@ -1297,13 +1297,14 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         xsx::d3d::XsxD3D12Telemetry before_f{}, after_fifo{};
         diag->GetTelemetry(&before_f);
         ok &= Check(submit_on(queue, fence, fence_value, {pl, fl}), "A waiting list failed to close");
+        // The queue decides the wait when it gets there, behind the title fence wait (DEC-199a).
+        gate_f->Signal(1u);
+        ok &= Check(completes(fence, fence_value, 5000) && ordered == 3u && after_f == 1u,
+                    "A wait on the queue's own pending write did not complete");
         diag->GetTelemetry(&after_fifo);
         ok &= Check(after_fifo.value_wait_fifo == before_f.value_wait_fifo + 1 &&
                         after_fifo.value_wait_tickets == before_f.value_wait_tickets,
                     "A wait on the queue's own pending write did not follow submission order");
-        gate_f->Signal(1u);
-        ok &= Check(completes(fence, fence_value, 5000) && ordered == 3u && after_f == 1u,
-                    "A wait on the queue's own pending write did not complete");
 
         // (g) Memory satisfies the wait at submission, but a title fence wait holds the queue
         // while the word changes: the wait is decided once the queue gets there.
@@ -3043,6 +3044,334 @@ bool TestUnifiedUploadOrdering(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) 
     return ok;
 }
 
+// --- DEC-199a: no native queue waits for a signal that is not yet submitted ---
+namespace dec199a {
+using Wait64Fn = void(WINAPI*)(void*, std::uint64_t, D3D12_COMPARISON_FUNC, UINT64, UINT);
+using Write32Fn = void(WINAPI*)(void*, std::uint64_t, UINT, UINT, UINT);
+using Write64Fn = void(WINAPI*)(void*, std::uint64_t, UINT64, UINT, UINT);
+using CopyFn = void(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT64, UINT);
+using QueueFenceFn = HRESULT(WINAPI*)(void*, void*, UINT64);
+std::uint64_t Va(const volatile void* p) { return reinterpret_cast<std::uint64_t>(p); }
+void* MakeQueue(void* dev, D3D12_COMMAND_LIST_TYPE type) {
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = type;
+    void* queue = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(
+        dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue);
+    return queue;
+}
+ID3D12Fence* MakeFence(void* dev) {
+    ID3D12Fence* fence = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+        dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
+    return fence;
+}
+void Execute(void* queue, void* list) {
+    void* lists[] = {list};
+    Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, lists);
+}
+HRESULT QueueSignal(void* queue, ID3D12Fence* fence, UINT64 value) { return Slot<QueueFenceFn>(queue, 0x80)(queue, fence, value); }
+HRESULT QueueWait(void* queue, ID3D12Fence* fence, UINT64 value) { return Slot<QueueFenceFn>(queue, 0x88)(queue, fence, value); }
+bool Completes(ID3D12Fence* fence, UINT64 value, DWORD ms) {
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const bool finished = done && SUCCEEDED(fence->SetEventOnCompletion(value, done)) && WaitForSingleObject(done, ms) == WAIT_OBJECT_0;
+    if (done) CloseHandle(done);
+    return finished;
+}
+// The native queue of a title queue runs a signal at its end at once: nothing on it waits.
+bool NativeQueueRuns(xsx::d3d::IXsxD3D12Diagnostics* diag, void* queue) {
+    ID3D12CommandQueue* native = diag->UnwrapCommandQueueNative(queue);
+    Microsoft::WRL::ComPtr<ID3D12Fence> probe;
+    return native && SUCCEEDED(diag->GetNativeDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&probe))) &&
+           SUCCEEDED(native->Signal(probe.Get(), 1)) && Completes(probe.Get(), 1, 3000);
+}
+} // namespace dec199a
+
+// A compute list waits for a frame counter that a direct queue writes only later. Meanwhile the title
+// resets the same list on another allocator and submits more work, a guest-VA buffer is imported
+// (OpenExistingHeapFromAddress1, which waits for the GPU queues), and the CPU writes the bytes the
+// waiting list copies. The native compute queue must keep running, nothing behind the wait may run
+// before the counter, and the copy must read the bytes written before the counter.
+bool TestDeferredValueWait(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using namespace dec199a;
+    constexpr UINT64 kBytes = 65536;
+    constexpr std::uint64_t kFrame = 0x100B;
+    alignas(8) static volatile std::uint64_t frame = 0;
+    alignas(4) static volatile std::uint32_t after_reset = 0;
+    auto* host = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    std::uint8_t* const late = host;            // the CPU writes it after the submission
+    std::uint8_t* const result = host + kBytes; // the waiting list copies the bytes here
+    void* compute = MakeQueue(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    void* direct = MakeQueue(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    ID3D12Fence* compute_done = MakeFence(dev);
+    ID3D12Fence* direct_done = MakeFence(dev);
+    void* target = MakeTitleBuffer(dev, kBytes);
+    auto waiting = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    void* other_alloc = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, D3D12_COMMAND_LIST_TYPE_COMPUTE, __uuidof(ID3D12CommandAllocator), &other_alloc);
+    auto producer = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    bool ok = Check(host && compute && direct && compute_done && direct_done && target && waiting.list && other_alloc &&
+                        producer.list, "Create the deferred value wait fixtures");
+    std::uintptr_t pages = 2, pfns[2]{};
+    std::uint8_t* guest = nullptr;
+    if (ok) {
+        ok &= Check(XMemAllocatePhysicalPages(0, &pages, pfns) && pages == 2, "Allocate pages for a guest-VA buffer");
+        guest = ok ? static_cast<std::uint8_t*>(XMemMapPhysicalPages(nullptr, 2, pfns)) : nullptr;
+        ok &= Check(guest != nullptr, "Map pages for a guest-VA buffer");
+    }
+    if (ok) {
+        std::memset(late, 0x11, 16);
+        std::memset(result, 0, 16);
+        const auto target_va = Slot<std::uint64_t(WINAPI*)(void*)>(target, 0x58)(target);
+        // [wait frame >= 0x100B] [target <- late] [result <- target]
+        Slot<Wait64Fn>(waiting.list, 0x250)(waiting.list, Va(&frame), D3D12_COMPARISON_FUNC_GREATER_EQUAL, kFrame, 0u);
+        Slot<CopyFn>(waiting.list, 0x1F0)(waiting.list, target_va, Va(late), 16u, 0u);
+        Slot<CopyFn>(waiting.list, 0x1F0)(waiting.list, Va(result), target_va, 16u, 0u);
+        ok &= Check(SUCCEEDED(CloseTitleList(waiting.list)), "Close the waiting list");
+        Execute(compute, waiting.list);
+        ok &= Check(SUCCEEDED(QueueSignal(compute, compute_done, 1)), "Signal after the waiting list");
+        // The title resets the list on another allocator at once and submits more work behind the wait.
+        ok &= Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, void*, void*)>(waiting.list, 0x50)(waiting.list, other_alloc, nullptr)),
+                    "Reset a list that its queue still holds");
+        Slot<Write32Fn>(waiting.list, 0x238)(waiting.list, Va(&after_reset), 1u, 0u, 0u);
+        ok &= Check(SUCCEEDED(CloseTitleList(waiting.list)), "Close the list recorded after the reset");
+        Execute(compute, waiting.list);
+        ok &= Check(SUCCEEDED(QueueSignal(compute, compute_done, 2)), "Signal after the second list");
+        // The native compute queue does not wait for the counter.
+        ok &= Check(NativeQueueRuns(diag, compute), "The native compute queue waits for a value that no signal produces yet");
+        // Importing a guest-VA buffer waits for the GPU queues; it must not wait for the counter.
+        std::atomic<bool> imported{false};
+        std::thread importer([&] {
+            auto l = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            if (l.list) Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(l.list, 0x168)(l.list, 0u, Va(guest + 0x40));
+            if (l.list) (void)CloseTitleList(l.list);
+            ReleaseTitleList(l);
+            imported.store(true);
+        });
+        for (int i = 0; i < 2000 && !imported.load(); ++i) Sleep(5);
+        ok &= Check(imported.load(), "Importing a guest-VA buffer waited for a held value wait");
+        importer.join();
+        std::uint64_t offset = 0;
+        ok &= Check(diag->ResolveResourceFromGpuVa(Va(guest + 0x40), &offset) != nullptr, "The guest-VA buffer was not imported");
+        // Negative control: nothing behind the wait ran.
+        Sleep(50);
+        ok &= Check(compute_done->GetCompletedValue() == 0 && result[0] == 0 && after_reset == 0u,
+                    "Work behind an open value wait ran before its counter");
+        // The CPU writes the bytes before it raises the counter; the held copy reads them.
+        std::memset(late, 0x5A, 16);
+        Slot<Write64Fn>(producer.list, 0x240)(producer.list, Va(&frame), kFrame, 0u, 0u);
+        ok &= Check(SUCCEEDED(CloseTitleList(producer.list)), "Close the producer list");
+        Execute(direct, producer.list);
+        ok &= Check(SUCCEEDED(QueueSignal(direct, direct_done, 1)), "Signal after the producer");
+        ok &= Check(Completes(compute_done, 2, 10000), "The held compute work did not run after its counter");
+        bool copied = true;
+        for (int i = 0; i < 16; ++i) copied &= result[i] == 0x5A;
+        ok &= Check(copied && after_reset == 1u && frame == kFrame,
+                    "The held list did not read the bytes written before its counter, or the reset list did not run");
+        ok &= Check(Completes(direct_done, 1, 5000), "The producer queue did not finish");
+    }
+    ok &= Check(diag->GetNativeDevice()->GetDeviceRemovedReason() == S_OK, "The deferred value wait removed the device");
+    ReleaseTitleList(waiting);
+    ReleaseTitleList(producer);
+    for (void* object : {other_alloc, target, compute, direct})
+        if (object) reinterpret_cast<IUnknown*>(object)->Release();
+    for (ID3D12Fence* fence : {compute_done, direct_done})
+        if (fence) fence->Release();
+    if (host) VirtualFree(host, 0, MEM_RELEASE);
+    if (ok) std::printf("[PASS] DEC-199a a held value wait leaves its native queue running, survives a reset and reads late bytes\n");
+    return ok;
+}
+
+// A title fence wait whose signal comes later: the native queue does not wait yet, the work behind it
+// holds, and a signal from another queue or from the CPU releases it.
+bool TestGatedFenceWait(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using namespace dec199a;
+    alignas(4) static volatile std::uint32_t after_wait[2] = {0, 0};
+    void* waiter = MakeQueue(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    void* signaler = MakeQueue(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    bool ok = Check(waiter && signaler, "Create the gated fence wait queues");
+    for (int round = 0; ok && round < 2; ++round) {
+        const bool from_queue = round == 0;
+        ID3D12Fence* gate = MakeFence(dev);
+        ID3D12Fence* done = MakeFence(dev);
+        auto l = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        ok &= Check(gate && done && l.list, "Create the gated fence wait fixtures");
+        if (ok) {
+            ok &= Check(SUCCEEDED(QueueWait(waiter, gate, 1)), "Queue Wait on a fence without a signal");
+            Slot<Write32Fn>(l.list, 0x238)(l.list, Va(&after_wait[round]), 1u, 0u, 0u);
+            ok &= Check(SUCCEEDED(CloseTitleList(l.list)), "Close the list behind the wait");
+            Execute(waiter, l.list);
+            ok &= Check(SUCCEEDED(QueueSignal(waiter, done, 1)), "Signal behind the wait");
+            ok &= Check(NativeQueueRuns(diag, waiter), "A queue waits natively for a fence that no queue signals yet");
+            Sleep(50);
+            // Negative control: the work behind the wait holds.
+            ok &= Check(done->GetCompletedValue() == 0 && after_wait[round] == 0u, "Work behind a fence wait ran before its signal");
+            if (from_queue) ok &= Check(SUCCEEDED(QueueSignal(signaler, gate, 1)), "Signal the gate from another queue");
+            else ok &= Check(SUCCEEDED(gate->Signal(1)), "Signal the gate from the CPU");
+            ok &= Check(Completes(done, 1, 5000) && after_wait[round] == 1u,
+                        from_queue ? "A signal from another queue did not release the fence wait"
+                                   : "A CPU signal did not release the fence wait");
+        }
+        ReleaseTitleList(l);
+        for (ID3D12Fence* fence : {gate, done})
+            if (fence) fence->Release();
+    }
+    for (void* queue : {waiter, signaler})
+        if (queue) reinterpret_cast<IUnknown*>(queue)->Release();
+    if (ok) std::printf("[PASS] DEC-199a a fence wait waits natively only once its signal is submitted\n");
+    return ok;
+}
+
+// A fence signaled after a bottom-of-pipe write completes only once the write is in memory, although
+// the native queue does not wait for the publication.
+bool TestMarkerBeforeSignal(void* dev) {
+    using namespace dec199a;
+    alignas(8) static volatile std::uint64_t marker = 0;
+    void* queue = MakeQueue(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    ID3D12Fence* done = MakeFence(dev);
+    auto l = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    bool ok = Check(queue && done && l.list, "Create the marker ordering fixtures");
+    UINT64 early = 0;
+    for (UINT64 i = 1; ok && i <= 200; ++i) {
+        if (i > 1) ResetTitleList(l);
+        Slot<Write64Fn>(l.list, 0x240)(l.list, Va(&marker), i, 0u, 0u);
+        ok &= Check(SUCCEEDED(CloseTitleList(l.list)), "Close the marker list");
+        Execute(queue, l.list);
+        ok &= Check(SUCCEEDED(QueueSignal(queue, done, i)), "Signal after the marker");
+        ok &= Check(Completes(done, i, 5000), "The signal after a marker did not complete");
+        early += marker != i;
+    }
+    ok &= Check(early == 0, "A fence completed before the bottom-of-pipe write before it was in memory");
+    ReleaseTitleList(l);
+    if (done) done->Release();
+    if (queue) reinterpret_cast<IUnknown*>(queue)->Release();
+    if (ok) std::printf("[PASS] DEC-199a a signal after a bottom-of-pipe write completes after the write\n");
+    return ok;
+}
+
+// A signal behind an unpublished bottom-of-pipe write is made by the CPU after the write. A producer that
+// the title does not order against it can move the fence further first; the late signal must not take
+// the fence back. A test fence wait on the native queue keeps the write unpublished meanwhile.
+bool TestLateSignalKeepsHigherValue(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using namespace dec199a;
+    alignas(8) static volatile std::uint64_t marker = 0;
+    void* queue = MakeQueue(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    ID3D12Fence* fence = MakeFence(dev);
+    ID3D12Fence* done = MakeFence(dev);
+    auto l = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    Microsoft::WRL::ComPtr<ID3D12Fence> slow;
+    ID3D12CommandQueue* const native_queue = queue ? diag->UnwrapCommandQueueNative(queue) : nullptr;
+    bool ok = Check(queue && fence && done && l.list && native_queue &&
+                        SUCCEEDED(diag->GetNativeDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slow))),
+                    "Create the late signal fixtures");
+    if (ok) {
+        Slot<Write64Fn>(l.list, 0x240)(l.list, Va(&marker), 1u, 0u, 0u);
+        ok &= Check(SUCCEEDED(CloseTitleList(l.list)), "Close the marker list");
+        ok &= Check(SUCCEEDED(native_queue->Wait(slow.Get(), 1)), "Hold the native queue");
+        Execute(queue, l.list);
+        ok &= Check(SUCCEEDED(QueueSignal(queue, fence, 5)) && SUCCEEDED(QueueSignal(queue, done, 1)), "Signal behind the marker");
+        // Another producer, not ordered against the queue, moves the fence to 6 first.
+        ok &= Check(SUCCEEDED(fence->Signal(6)), "Signal the fence from the CPU");
+        ok &= Check(SUCCEEDED(slow->Signal(1)) && Completes(done, 1, 5000), "The queue did not finish after its hold");
+        // A waiter for 6 sees the native fence; the wrapper's completed value only rises.
+        ok &= Check(marker == 1u && Completes(fence, 6, 2000), "A late signal behind a marker moved the fence back");
+    } else if (slow) {
+        (void)slow->Signal(1);
+    }
+    ReleaseTitleList(l);
+    for (ID3D12Fence* f : {fence, done})
+        if (f) f->Release();
+    if (queue) reinterpret_cast<IUnknown*>(queue)->Release();
+    if (ok) std::printf("[PASS] DEC-199a a late signal behind a marker does not move its fence back\n");
+    return ok;
+}
+
+// The native queue does not wait for host publications (DEC-199a), so the queue holds the lists that
+// have to see one: a list behind a value wait that the queue's own earlier write satisfies, and a list
+// after a copy into host memory, read what was written. A test fence wait on the native queue keeps the
+// first list from running until the shim has decided the second, so a missing gate always reads early.
+bool TestOwnWriteGate(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using namespace dec199a;
+    alignas(8) static volatile std::uint64_t word = 0;
+    auto* host = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    void* queue = MakeQueue(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    ID3D12Fence* done = MakeFence(dev);
+    void* target = MakeTitleBuffer(dev, 65536);
+    void* second = MakeTitleBuffer(dev, 65536);
+    auto first_list = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    auto next_list = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    Microsoft::WRL::ComPtr<ID3D12Fence> slow;
+    ID3D12CommandQueue* const native_queue = queue ? diag->UnwrapCommandQueueNative(queue) : nullptr;
+    bool ok = Check(host && queue && done && target && second && first_list.list && next_list.list && native_queue &&
+                        SUCCEEDED(diag->GetNativeDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&slow))),
+                    "Create the own-write gate fixtures");
+    UINT64 slow_value = 0;
+    // The native queue runs the first list only after the shim has handled both.
+    const auto hold_gpu = [&] { return SUCCEEDED(native_queue->Wait(slow.Get(), ++slow_value)); };
+    const auto release_gpu = [&] {
+        Sleep(20);
+        return SUCCEEDED(slow->Signal(slow_value));
+    };
+    const auto gpu_va = [](void* res) { return Slot<std::uint64_t(WINAPI*)(void*)>(res, 0x58)(res); };
+    std::uint8_t* const pattern = host;            // the CPU's bytes
+    std::uint8_t* const written = host + 4096;     // a copy writes them back here
+    std::uint8_t* const after_wait = host + 8192;  // read behind the value wait
+    std::uint8_t* const after_copy = host + 12288; // read after the write-back
+    UINT64 value = 0;
+    std::uint32_t wrong_wait = 0, wrong_copy = 0;
+    for (std::uint32_t round = 1; ok && round <= 20; ++round) {
+        const auto a = first_list.list, b = next_list.list;
+        if (round > 1) {
+            ResetTitleList(first_list);
+            ResetTitleList(next_list);
+        }
+        // [word := round]  [wait word == round] [target <- word] [after_wait <- target]
+        Slot<Write64Fn>(a, 0x240)(a, Va(&word), round, 0u, 0u);
+        Slot<Wait64Fn>(b, 0x250)(b, Va(&word), D3D12_COMPARISON_FUNC_EQUAL, round, 0u);
+        Slot<CopyFn>(b, 0x1F0)(b, gpu_va(target), Va(&word), 8u, 0u);
+        Slot<CopyFn>(b, 0x1F0)(b, Va(after_wait), gpu_va(target), 8u, 0u);
+        ok &= Check(SUCCEEDED(CloseTitleList(a)) && SUCCEEDED(CloseTitleList(b)), "Close the own-write lists");
+        void* lists[] = {a, b};
+        ok &= Check(hold_gpu(), "Hold the native queue");
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 2u, lists);
+        const bool signaled = SUCCEEDED(QueueSignal(queue, done, ++value));
+        const bool released = release_gpu();
+        ok &= Check(signaled && released && Completes(done, value, 5000), "The own-write lists did not finish");
+        std::uint64_t seen = 0;
+        std::memcpy(&seen, after_wait, sizeof(seen));
+        wrong_wait += seen != round;
+        // [target <- pattern] [written <- target]  [second <- written] [after_copy <- second]
+        ResetTitleList(first_list);
+        ResetTitleList(next_list);
+        std::memset(pattern, static_cast<int>(round), 16);
+        Slot<CopyFn>(a, 0x1F0)(a, gpu_va(target), Va(pattern), 16u, 0u);
+        Slot<CopyFn>(a, 0x1F0)(a, Va(written), gpu_va(target), 16u, 0u);
+        Slot<CopyFn>(b, 0x1F0)(b, gpu_va(second), Va(written), 16u, 0u);
+        Slot<CopyFn>(b, 0x1F0)(b, Va(after_copy), gpu_va(second), 16u, 0u);
+        ok &= Check(SUCCEEDED(CloseTitleList(a)) && SUCCEEDED(CloseTitleList(b)), "Close the write-back lists");
+        ok &= Check(hold_gpu(), "Hold the native queue");
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 2u, lists);
+        const bool signaled_back = SUCCEEDED(QueueSignal(queue, done, ++value));
+        const bool released_back = release_gpu();
+        ok &= Check(signaled_back && released_back && Completes(done, value, 5000), "The write-back lists did not finish");
+        bool same = true;
+        for (int i = 0; i < 16; ++i) same &= after_copy[i] == static_cast<std::uint8_t>(round);
+        wrong_copy += !same;
+    }
+    ok &= Check(wrong_wait == 0, "A list behind a wait on its queue's own write read the word before the write");
+    ok &= Check(wrong_copy == 0, "A list after a copy into host memory read the bytes before the copy");
+    if (!ok) std::fprintf(stderr, "  own-write gate: %u of 20 waits and %u of 20 write-backs read early\n", wrong_wait, wrong_copy);
+    ReleaseTitleList(first_list);
+    ReleaseTitleList(next_list);
+    for (void* object : {target, second, queue})
+        if (object) reinterpret_cast<IUnknown*>(object)->Release();
+    if (done) done->Release();
+    if (host) VirtualFree(host, 0, MEM_RELEASE);
+    if (ok) std::printf("[PASS] DEC-199a lists behind a publication of their own queue read what it wrote\n");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion() ||
         !TestAsyncPsoBindWaitHold() || !TestBulkGuestSnapshot() || !TestAddressBindings() ||
@@ -3089,6 +3418,8 @@ int main(int argc, char** argv) {
     if (!TestPipelineLibraryVariantKeys(diag->GetNativeDevice())) return 1;
     if (!TestCloseValidRecordings(dev, diag)) return 1;
     if (!TestUnifiedUploadOrdering(dev, diag)) return 1;
+    if (!TestDeferredValueWait(dev, diag) || !TestGatedFenceWait(dev, diag) || !TestMarkerBeforeSignal(dev) ||
+        !TestLateSignalKeepsHigherValue(dev, diag) || !TestOwnWriteGate(dev, diag)) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);
