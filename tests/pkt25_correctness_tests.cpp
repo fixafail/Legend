@@ -786,6 +786,155 @@ bool TestImageAtomicWidth() {
     return ok;
 }
 
+// Runs the structured AST for fixed branch outcomes and records the blocks it executes. The outcome
+// of the n-th visit of a conditional block is decisions[block][n] (false once the list ends).
+enum class AstFlow { Normal, Break, Continue, Return };
+using BranchDecisions = std::vector<std::vector<bool>>;
+
+struct AstWalker {
+    const SsaProgram& prog;
+    const BranchDecisions& decisions;
+    std::vector<std::uint32_t> visits;
+    std::vector<std::int32_t> blocks;
+    std::int32_t tgt = -1;
+    std::uint32_t steps = 0;
+
+    bool Taken(std::int32_t block) {
+        const auto n = visits[static_cast<std::size_t>(block)]++;
+        const auto& d = decisions[static_cast<std::size_t>(block)];
+        return n < d.size() && d[n];
+    }
+    AstFlow Run(const std::vector<StructuredStmt>& stmts) {
+        for (const auto& st : stmts) {
+            if (++steps > 100000u) return AstFlow::Return;
+            switch (st.kind) {
+                case StructuredStmtKind::ExecBlock: blocks.push_back(st.block_id); break;
+                case StructuredStmtKind::SetTarget: tgt = st.target_pos; break;
+                case StructuredStmtKind::ReturnShader: return AstFlow::Return;
+                case StructuredStmtKind::LoopBreak: return AstFlow::Break;
+                case StructuredStmtKind::LoopContinue: return AstFlow::Continue;
+                case StructuredStmtKind::IfCond: {
+                    const auto& blk = prog.blocks[static_cast<std::size_t>(st.block_id)];
+                    const bool taken = Taken(st.block_id);
+                    bool cond = st.cond == blk.branch_cond ? taken : !taken;
+                    if (st.invert_cond) cond = !cond;
+                    const auto flow = Run(cond ? st.then_body : st.else_body);
+                    if (flow != AstFlow::Normal) return flow;
+                    break;
+                }
+                case StructuredStmtKind::IfTargetEq:
+                    if (tgt == st.target_pos) {
+                        const auto flow = Run(st.then_body);
+                        if (flow != AstFlow::Normal) return flow;
+                    }
+                    break;
+                case StructuredStmtKind::NaturalLoop:
+                    for (;;) {
+                        if (++steps > 100000u) return AstFlow::Return;
+                        const auto flow = Run(st.then_body);
+                        if (flow == AstFlow::Break) break;
+                        if (flow == AstFlow::Return) return flow;
+                    }
+                    break;
+            }
+        }
+        return AstFlow::Normal;
+    }
+};
+
+// The same outcomes applied to the control-flow graph: the reference block order.
+std::vector<std::int32_t> WalkCfg(const SsaProgram& prog, const BranchDecisions& decisions) {
+    std::vector<std::uint32_t> visits(prog.blocks.size(), 0u);
+    std::vector<std::int32_t> order;
+    std::int32_t b = prog.topo_order.empty() ? -1 : prog.topo_order.front();
+    while (b >= 0 && order.size() < 100000u) {
+        order.push_back(b);
+        const auto& blk = prog.blocks[static_cast<std::size_t>(b)];
+        if (blk.ends_with_program_end) break;
+        if (blk.ends_with_uncond_branch) {
+            b = blk.branch_block;
+        } else if (blk.has_branch_inst && blk.branch_block >= 0) {
+            const auto n = visits[static_cast<std::size_t>(b)]++;
+            const auto& d = decisions[static_cast<std::size_t>(b)];
+            b = (n < d.size() && d[n]) ? blk.branch_block : blk.fallthrough_block;
+        } else {
+            b = blk.fallthrough_block;
+        }
+    }
+    return order;
+}
+
+// A block inside a structured if/else branch that jumps to the merge point skips the rest of
+// the branch. Before the fix only the branch's last block reached the merge correctly; an
+// earlier jump fell through into the remaining blocks, here into a counting loop that never
+// meets its exit (blob 91491565..., GPU hang 0x887A0006).
+bool TestStructuredMergeSkips() {
+    const auto check = [](const char* name, const std::vector<std::uint32_t>& words,
+                          const std::vector<std::pair<std::uint32_t, std::vector<bool>>>& by_pc_list) {
+        const auto prog = BuildSsaProgram(ShaderStage::Compute, DecodeRdna2Program(words, false));
+        if (prog.has_irreducible_cfg || prog.structured_ast.empty()) return Expect(false, name);
+        bool ok = true;
+        // Every combination of outcomes for the first visit of each conditional block; listed
+        // loop latches keep their outcome sequence.
+        std::vector<std::int32_t> conditional;
+        for (const auto& blk : prog.blocks)
+            if (blk.reachable && blk.has_branch_inst && !blk.ends_with_uncond_branch && blk.branch_block >= 0)
+                conditional.push_back(blk.id);
+        for (std::uint32_t mask = 0; mask < (1u << conditional.size()); ++mask) {
+            BranchDecisions decisions(prog.blocks.size());
+            for (std::size_t i = 0; i < conditional.size(); ++i)
+                decisions[static_cast<std::size_t>(conditional[i])] = {((mask >> i) & 1u) != 0u};
+            for (const auto& [pc, seq] : by_pc_list)
+                for (const auto& blk : prog.blocks)
+                    if (blk.reachable && pc >= blk.start_pc && pc <= blk.end_pc) decisions[static_cast<std::size_t>(blk.id)] = seq;
+            AstWalker walker{prog, decisions, std::vector<std::uint32_t>(prog.blocks.size(), 0u)};
+            walker.Run(prog.structured_ast);
+            const auto reference = WalkCfg(prog, decisions);
+            if (walker.blocks != reference) {
+                std::fprintf(stderr, "[FAIL] PKT-25 %s: outcomes 0x%x run %zu blocks, CFG %zu\n", name, mask,
+                             walker.blocks.size(), reference.size());
+                ok = false;
+            }
+        }
+        return ok;
+    };
+    // if (s20 != 1) { if (s20 == 0) goto merge; v2 += 1; } else { v2 += 2; } merge:
+    const std::vector<std::uint32_t> if_else = {
+        EncSop1(3u, 20u, 128u),           // 0: s_mov_b32 s20, 0
+        EncVop1(1u, 2u, 128u),            // 1: v_mov_b32 v2, 0
+        EncSopc(6u, 129u, 20u),           // 2: s_cmp_eq_u32 s20, 1
+        EncSopp(5u, 4),                   // 3: s_cbranch_scc1 -> 8 (else)
+        EncSopc(6u, 128u, 20u),           // 4: s_cmp_eq_u32 s20, 0
+        EncSopp(5u, 3),                   // 5: s_cbranch_scc1 -> 9 (merge, skips 6..7)
+        EncVop2(37u, 2u, 2u, 129u),       // 6: v_add_nc_u32 v2, 1, v2
+        EncSopp(2u, 1),                   // 7: s_branch -> 9
+        EncVop2(37u, 2u, 2u, 130u),       // 8: v_add_nc_u32 v2, 2, v2
+        EncVop1(1u, 3u, 258u),            // 9: v_mov_b32 v3, v2
+        EncSopp(1u, 0)                    // 10: s_endpgm
+    };
+    // if (s20 != 1) { if (!(1 < s20)) goto merge; s30 = 1; do { ++s30; } while (s30 != s20); v2 = 7; }
+    // else { v2 = 3; } merge:  (the shape of the hung shader)
+    const std::vector<std::uint32_t> loop_skip = {
+        EncSop1(3u, 20u, 128u),           // 0: s_mov_b32 s20, 0
+        EncSopc(6u, 129u, 20u),           // 1: s_cmp_eq_u32 s20, 1
+        EncSopp(5u, 8),                   // 2: s_cbranch_scc1 -> 11 (else)
+        EncSopc(10u, 20u, 129u),          // 3: s_cmp_lt_u32 1, s20
+        EncSopp(4u, 7),                   // 4: s_cbranch_scc0 -> 12 (merge, skips the loop)
+        EncSop1(3u, 30u, 129u),           // 5: s_mov_b32 s30, 1
+        EncSop2(0u, 30u, 129u, 30u),      // 6: s_add_u32 s30, s30, 1
+        EncSopc(6u, 20u, 30u),            // 7: s_cmp_eq_u32 s30, s20
+        EncSopp(4u, -3),                  // 8: s_cbranch_scc0 -> 6
+        EncVop1(1u, 2u, 135u),            // 9: v_mov_b32 v2, 7
+        EncSopp(2u, 1),                   // 10: s_branch -> 12
+        EncVop1(1u, 2u, 131u),            // 11: v_mov_b32 v2, 3
+        EncVop1(1u, 3u, 258u),            // 12: v_mov_b32 v3, v2
+        EncSopp(1u, 0)                    // 13: s_endpgm
+    };
+    bool ok = check("structured branch jump to merge skips the rest", if_else, {});
+    ok &= check("jump to merge skips a following loop", loop_skip, {{8u, {true, true, false}}});
+    return ok;
+}
+
 } // namespace
 
 bool TestPkt25CorrectnessFixes(const std::filesystem::path& bin_dir) {
@@ -799,6 +948,7 @@ bool TestPkt25CorrectnessFixes(const std::filesystem::path& bin_dir) {
     ok &= TestImageAtomicWidth();
     ok &= TestUavTableLoadsAndBarrierScope();
     ok &= TestFspxHeapBaseLayout();
+    ok &= TestStructuredMergeSkips();
     if (ok) std::printf("[PASS] PKT-25 correctness fixes (PSO identity, FSPX root map, wave64 split, bpermute)\n");
     return ok;
 }

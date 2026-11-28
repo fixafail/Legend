@@ -738,7 +738,9 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                                 for (std::int32_t sk = l_hi + 1; sk <= svp && sk <= hi; ++sk) {
                                     needs_guard[static_cast<std::size_t>(sk - lo)] = true;
                                 }
-                            } else if (svp > hi && svp != sub_merge_pos) {
+                            } else if (svp > hi && (svp != sub_merge_pos || l_hi < hi)) {
+                                // An exit to the merge point skips the blocks after the loop in
+                                // this interval unless the loop ends the interval.
                                 exits_beyond_next = true;
                                 for (std::int32_t sk = l_hi + 1; sk <= hi; ++sk) {
                                     needs_guard[static_cast<std::size_t>(sk - lo)] = true;
@@ -873,7 +875,9 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                     for (std::int32_t k = pos + 1; k <= tp; ++k) {
                         needs_guard[static_cast<std::size_t>(k - lo)] = true;
                     }
-                } else if (tp > hi && tp != sub_merge_pos && !(cur_loop_hdr >= 0 && tp > loop_hi)) {
+                } else if (tp > hi && (tp != sub_merge_pos || pos < hi) && !(cur_loop_hdr >= 0 && tp > loop_hi)) {
+                    // Only the last block reaches the merge point by falling off the interval; a jump
+                    // to it from an earlier block skips the remaining blocks.
                     any_skip_in_interval = true;
                     for (std::int32_t k = pos + 1; k <= hi; ++k) {
                         needs_guard[static_cast<std::size_t>(k - lo)] = true;
@@ -888,7 +892,8 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                 const std::int32_t tp = (blk.branch_block >= 0)
                                             ? prog.blocks[static_cast<std::size_t>(blk.branch_block)].topo_pos
                                             : -1;
-                const bool force_set = guarded || (any_skip_in_interval && tp != sub_merge_pos);
+                const bool force_set = guarded || (any_skip_in_interval && tp != sub_merge_pos) ||
+                                       (tp == sub_merge_pos && pos < hi);
                 emit_edge_action(pos, blk.branch_block, cur_loop_hdr, loop_lo, loop_hi, sub_merge_pos, force_set, blk_stmts);
             } else if (blk.has_branch_inst && blk.branch_block >= 0) {
                 mark_forward_skips(blk.branch_block);
