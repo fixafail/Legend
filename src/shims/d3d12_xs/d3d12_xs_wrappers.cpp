@@ -6234,52 +6234,147 @@ struct XboxCommandList {
         out_rd = static_cast<ID3D12Resource*>(const_cast<void*>(guest_or_nat))->GetDesc();
         return true;
     }
-    static void WINAPI CopyTextureRegion(XboxCommandList* s,
-                                         const D3D12_TEXTURE_COPY_LOCATION* dst,
-                                         UINT dx, UINT dy, UINT dz,
-                                         const D3D12_TEXTURE_COPY_LOCATION* src,
-                                         const D3D12_BOX* box) {
-        if (!dst || !src || !dst->pResource || !src->pResource || !EnsureOpen(s)) return;
+    // Resource and copy-location descriptions for stop reports.
+    static void DescribeCopyResource(char* out, std::size_t size, const D3D12_RESOURCE_DESC* rd) {
+        if (!rd) {
+            std::snprintf(out, size, "unknown resource");
+            return;
+        }
+        std::snprintf(out, size, "dim %d fmt %d %llux%ux%u m%u", static_cast<int>(rd->Dimension), static_cast<int>(rd->Format),
+                      static_cast<unsigned long long>(rd->Width), rd->Height, static_cast<unsigned>(rd->DepthOrArraySize),
+                      static_cast<unsigned>(rd->MipLevels));
+    }
+    static void DescribeCopyLocation(char* out, std::size_t size, const D3D12_TEXTURE_COPY_LOCATION* loc,
+                                     const D3D12_RESOURCE_DESC* rd) {
+        char res[72];
+        DescribeCopyResource(res, sizeof(res), rd);
+        if (!loc) {
+            std::snprintf(out, size, "none");
+        } else if (loc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+            std::snprintf(out, size, "sub %u of %s", loc->SubresourceIndex, res);
+        } else if (loc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+            const auto& f = loc->PlacedFootprint.Footprint;
+            std::snprintf(out, size, "+0x%llX fmt %d %ux%ux%u pitch %u in %s",
+                          static_cast<unsigned long long>(loc->PlacedFootprint.Offset), static_cast<int>(f.Format), f.Width,
+                          f.Height, f.Depth, f.RowPitch, res);
+        } else {
+            std::snprintf(out, size, "type %d of %s", static_cast<int>(loc->Type), res);
+        }
+    }
+    // A texture copy whose arguments cannot be executed exactly stops the title instead of being dropped.
+    [[noreturn]] static void AbortTextureCopy(UINT slot, const char* method, const char* reason,
+                                              const D3D12_TEXTURE_COPY_LOCATION* dst, const D3D12_RESOURCE_DESC* dst_rd,
+                                              UINT dx, UINT dy, UINT dz, const D3D12_TEXTURE_COPY_LOCATION* src,
+                                              const D3D12_RESOURCE_DESC* src_rd, const D3D12_BOX* box, const void* caller) {
+        char to[128], from[128], region[64] = "none";
+        DescribeCopyLocation(to, sizeof(to), dst, dst_rd);
+        DescribeCopyLocation(from, sizeof(from), src, src_rd);
+        if (box)
+            std::snprintf(region, sizeof(region), "%u,%u,%u-%u,%u,%u", box->left, box->top, box->front, box->right, box->bottom,
+                          box->back);
+        char text[352];
+        std::snprintf(text, sizeof(text), "%s %s: dst %s at %u,%u,%u; src %s; box %s", method, reason, to, dx, dy, dz, from,
+                      region);
+        xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", slot, text, caller);
+    }
+    // A copy location names one subresource. On a texture split by guest texture barriers, or when source
+    // and destination are subresources of one texture, only that subresource moves; otherwise the whole
+    // resource moves as for any other copy. Lazy placed textures and other heaps keep their handling.
+    static void TransitionCopyLocation(XboxCommandList* s, const D3D12_TEXTURE_COPY_LOCATION& loc,
+                                       D3D12_RESOURCE_STATES want, bool per_subresource) {
+        auto* xr = static_cast<XboxResource*>(static_cast<void*>(loc.pResource));
+        if (xr->vtable != kResourceVtable || xr->heap_type != D3D12_HEAP_TYPE_DEFAULT || !xr->native) return;
+        if (xr->tracked_state.load(std::memory_order_relaxed) ==
+            static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE))
+            return;
+        if (loc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+            bool split = per_subresource;
+            if (!split) {
+                std::lock_guard<std::mutex> lock(s->state_mutex);
+                split = s->subresource_states.count(xr->native) != 0;
+            }
+            if (split) {
+                const auto rd = xr->native->GetDesc();
+                TransitionSubresources(s, xr->native, ShapeOf(s->owner->native, rd).Total(), {loc.SubresourceIndex},
+                                       SanitizeStateForResource(want, rd, s->native->GetType()));
+                return;
+            }
+        }
+        TransitionNativeDefaultResource(s, xr->native, want);
+    }
+    // Shared by slot 16 CopyTextureRegion and slot 85 CopyTextureRegionX. An empty source box copies
+    // nothing; every other argument the native copy cannot execute exactly stops the title.
+    static void CopyTextureRegionOnList(XboxCommandList* s, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT dx, UINT dy, UINT dz,
+                                        const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box, UINT slot,
+                                        const char* method, const void* caller) {
         D3D12_RESOURCE_DESC dst_rd{}, src_rd{};
-        if (!PeekResourceDesc(dst->pResource, dst_rd) || !PeekResourceDesc(src->pResource, src_rd)) return;
+        bool dst_known = false, src_known = false;
+        const auto stop = [&](const char* reason) {
+            AbortTextureCopy(slot, method, reason, dst, dst_known ? &dst_rd : nullptr, dx, dy, dz, src,
+                             src_known ? &src_rd : nullptr, box, caller);
+        };
+        if (!dst || !src || !dst->pResource || !src->pResource) stop("without a copy location or resource");
+        if (!EnsureOpen(s)) return;
+        dst_known = PeekResourceDesc(dst->pResource, dst_rd);
+        src_known = PeekResourceDesc(src->pResource, src_rd);
+        if (!dst_known) stop("with an unknown destination resource");
+        if (!src_known) stop("with an unknown source resource");
 
-        const auto loc_dims = [](const D3D12_TEXTURE_COPY_LOCATION& loc, const D3D12_RESOURCE_DESC& rd,
-                                 UINT& w, UINT& h, UINT& d_out, DXGI_FORMAT& fmt) noexcept -> bool {
+        ID3D12Device* device = s->owner->native;
+        const auto loc_dims = [device](const D3D12_TEXTURE_COPY_LOCATION& loc, const D3D12_RESOURCE_DESC& rd,
+                                       UINT& w, UINT& h, UINT& d_out, DXGI_FORMAT& fmt) noexcept -> const char* {
             if (loc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
-                if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
-                const std::uint64_t row_pitch = loc.PlacedFootprint.Footprint.RowPitch;
-                if (row_pitch == 0ULL || (row_pitch & 0xFFULL) != 0ULL) return false;
-                if (loc.PlacedFootprint.Offset >= rd.Width) return false;
-                w = loc.PlacedFootprint.Footprint.Width;
-                h = loc.PlacedFootprint.Footprint.Height;
-                d_out = loc.PlacedFootprint.Footprint.Depth;
-                fmt = loc.PlacedFootprint.Footprint.Format;
-                return w > 0u && h > 0u && d_out > 0u;
+                if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return "footprint in a texture";
+                const auto& f = loc.PlacedFootprint.Footprint;
+                if (f.RowPitch == 0u || (f.RowPitch & 0xFFu) != 0u) return "row pitch not 256-byte aligned";
+                // Scarlett places footprints on 256 bytes, desktop D3D12 on 512
+                // (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT); the desktop copy would fail Close.
+                if (loc.PlacedFootprint.Offset & 0x1FFULL) return "footprint offset not 512-byte aligned";
+                if (loc.PlacedFootprint.Offset >= rd.Width) return "footprint offset beyond the buffer";
+                if (!f.Width || !f.Height || !f.Depth) return "empty footprint";
+                // Byte span of the footprint by the desktop rules for its format.
+                const D3D12_RESOURCE_DESC shape{f.Depth > 1u ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                                0, f.Width, f.Height, static_cast<UINT16>(f.Depth), 1, f.Format, {1, 0},
+                                                D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+                UINT rows = 0;
+                UINT64 row_bytes = 0, total = 0;
+                device->GetCopyableFootprints(&shape, 0, 1, 0, &layout, &rows, &row_bytes, &total);
+                if (total == UINT64_MAX || !rows) return "footprint the desktop cannot describe";
+                if (f.RowPitch < row_bytes) return "row pitch below the row size";
+                const UINT64 span = UINT64{f.RowPitch} * rows * (f.Depth - 1u) + UINT64{f.RowPitch} * (rows - 1u) + row_bytes;
+                if (span > rd.Width - loc.PlacedFootprint.Offset) return "footprint beyond the buffer";
+                w = f.Width;
+                h = f.Height;
+                d_out = f.Depth;
+                fmt = f.Format;
+                return nullptr;
             }
             if (loc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
-                if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return false;
-                const UINT planes = (rd.Format == DXGI_FORMAT_R24G8_TYPELESS || rd.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
-                                     rd.Format == DXGI_FORMAT_R32G8X24_TYPELESS || rd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
-                                        ? 2u : 1u;
+                if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return "subresource index in a buffer";
                 const bool vol = (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
                 const UINT mips = (std::max<UINT>)(1u, rd.MipLevels);
-                const UINT arr = vol ? 1u : (std::max<UINT>)(1u, rd.DepthOrArraySize);
-                if (loc.SubresourceIndex >= mips * arr * planes) return false;
+                if (loc.SubresourceIndex >= ShapeOf(device, rd).Total()) return "subresource index out of range";
                 const UINT mip = loc.SubresourceIndex % mips;
                 w = static_cast<UINT>((std::max<UINT64>)(1ULL, rd.Width >> mip));
                 h = (std::max<UINT>)(1u, rd.Height >> mip);
                 d_out = vol ? (std::max<UINT>)(1u, static_cast<UINT>(rd.DepthOrArraySize) >> mip) : 1u;
                 fmt = rd.Format;
-                return true;
+                return nullptr;
             }
-            return false;
+            return "unknown copy location type";
         };
 
         UINT dst_w = 0u, dst_h = 0u, dst_d = 0u, src_w = 0u, src_h = 0u, src_d = 0u;
         DXGI_FORMAT dst_fmt = DXGI_FORMAT_UNKNOWN, src_fmt = DXGI_FORMAT_UNKNOWN;
-        if (!loc_dims(*dst, dst_rd, dst_w, dst_h, dst_d, dst_fmt) ||
-            !loc_dims(*src, src_rd, src_w, src_h, src_d, src_fmt)) {
-            return;
+        char reason[80];
+        if (const char* why = loc_dims(*dst, dst_rd, dst_w, dst_h, dst_d, dst_fmt)) {
+            std::snprintf(reason, sizeof(reason), "destination %s", why);
+            stop(reason);
+        }
+        if (const char* why = loc_dims(*src, src_rd, src_w, src_h, src_d, src_fmt)) {
+            std::snprintf(reason, sizeof(reason), "source %s", why);
+            stop(reason);
         }
 
         const Gfx10FormatInfo sfi = ClassifyGfx10Format(src_fmt);
@@ -6297,17 +6392,12 @@ struct XboxCommandList {
         const UINT sx1 = box ? box->right : src_w;
         const UINT sy1 = box ? box->bottom : src_h;
         const UINT sz1 = box ? box->back : src_d;
-        if (sx0 >= sx1 || sy0 >= sy1 || sz0 >= sz1 ||
-            sx1 > src_phys_w || sy1 > src_phys_h || sz1 > src_d) {
-            return;
-        }
+        if (sx0 >= sx1 || sy0 >= sy1 || sz0 >= sz1) return; // an empty box copies nothing
+        if (sx1 > src_phys_w || sy1 > src_phys_h || sz1 > src_d) stop("source box outside the source");
         if (src_bc && ((sx0 & 3u) != 0u || (sy0 & 3u) != 0u ||
-                       ((sx1 & 3u) != 0u && sx1 != src_w) || ((sy1 & 3u) != 0u && sy1 != src_h))) {
-            return;
-        }
-        if (dst_bc && ((dx & 3u) != 0u || (dy & 3u) != 0u)) {
-            return;
-        }
+                       ((sx1 & 3u) != 0u && sx1 != src_w) || ((sy1 & 3u) != 0u && sy1 != src_h)))
+            stop("source box not block aligned");
+        if (dst_bc && ((dx & 3u) != 0u || (dy & 3u) != 0u)) stop("destination offset not block aligned");
         UINT cw = sx1 - sx0;
         UINT ch = sy1 - sy0;
         const UINT cd = sz1 - sz0;
@@ -6318,63 +6408,126 @@ struct XboxCommandList {
             cw *= 4u;
             ch *= 4u;
         }
-        if (dx + cw > dst_phys_w || dy + ch > dst_phys_h || dz + cd > dst_d) {
-            return;
-        }
+        if (dx + cw > dst_phys_w || dy + ch > dst_phys_h || dz + cd > dst_d) stop("copy exceeds the destination");
 
         D3D12_TEXTURE_COPY_LOCATION d = *dst;
         D3D12_TEXTURE_COPY_LOCATION sr = *src;
         std::shared_ptr<LazyPlacedTextureState> dst_lazy, src_lazy;
         d.pResource = MaterializeForCmdList(d.pResource, &dst_lazy);
         sr.pResource = MaterializeForCmdList(sr.pResource, &src_lazy);
-        if (!d.pResource || !sr.pResource) return;
+        if (!d.pResource) stop("destination could not be created");
+        if (!sr.pResource) stop("source could not be created");
+        // Two subresources of one texture: each moves on its own, so the second transition does not undo
+        // the first. One subresource onto itself is not a desktop copy.
+        const bool same_texture = dst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+                                  src->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && d.pResource == sr.pResource;
+        if (same_texture && dst->SubresourceIndex == src->SubresourceIndex) stop("within one subresource");
         if (src_lazy || dst_lazy) {
             std::lock_guard<std::mutex> lock(s->state_mutex);
             if (src_lazy) AddLazySeedReq(s->lazy_texture_seeds, src_lazy, false, true);
             if (dst_lazy) AddLazySeedReq(s->lazy_texture_seeds, dst_lazy, true, true);
         }
-        RecordTextureWrite(s, dst->pResource, d.pResource);
-        TransitionWrappedResource(s, dst->pResource, D3D12_RESOURCE_STATE_COPY_DEST);
-        TransitionWrappedResource(s, src->pResource, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (dst_rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            RecordTextureWrite(s, dst->pResource, d.pResource);
+        } else {
+#ifdef XSX_ENABLE_TRACE_OP
+            s->NoteBufferWrite(++s->cmd_seq, method, "", d.pResource, dst->PlacedFootprint.Offset,
+                               dst_rd.Width - dst->PlacedFootprint.Offset);
+#endif
+        }
+        TransitionCopyLocation(s, *dst, D3D12_RESOURCE_STATE_COPY_DEST, same_texture);
+        TransitionCopyLocation(s, *src, D3D12_RESOURCE_STATE_COPY_SOURCE, same_texture);
         s->native->CopyTextureRegion(&d, dx, dy, dz, &sr, box);
     }
-    static void WINAPI CopyResource(XboxCommandList* s, void* dst, void* src) {
-        if (TraceOp(s, "CopyResource")) return;
-        if (!dst || !src || !EnsureOpen(s)) return;
-        D3D12_RESOURCE_DESC pre_dd{}, pre_sd{};
-        if (!PeekResourceDesc(dst, pre_dd) || !PeekResourceDesc(src, pre_sd) || pre_dd.Dimension != pre_sd.Dimension) {
-            return;
+    static void WINAPI CopyTextureRegion(XboxCommandList* s,
+                                         const D3D12_TEXTURE_COPY_LOCATION* dst,
+                                         UINT dx, UINT dy, UINT dz,
+                                         const D3D12_TEXTURE_COPY_LOCATION* src,
+                                         const D3D12_BOX* box) {
+        CopyTextureRegionOnList(s, dst, dx, dy, dz, src, box, 16, "CopyTextureRegion", _ReturnAddress());
+    }
+    // Slot 85 (+0x2A8) CopyTextureRegionX(pDst, DstX, DstY, DstZ, pSrc, pSrcBox, Flags). The Scarlett
+    // CopyTextureRegion method itself calls this slot with Flags NONE. Other flags change how the copy treats
+    // compression metadata or which channels receive depth and stencil samples, and several values share
+    // one bit; they stop the title until a use is understood.
+    static void WINAPI CopyTextureRegionX(XboxCommandList* s,
+                                          const D3D12_TEXTURE_COPY_LOCATION* dst,
+                                          UINT dx, UINT dy, UINT dz,
+                                          const D3D12_TEXTURE_COPY_LOCATION* src,
+                                          const D3D12_BOX* box, UINT flags) {
+        const void* caller = _ReturnAddress();
+        if (flags) {
+            char method[64];
+            std::snprintf(method, sizeof(method), "CopyTextureRegionX with copy flags 0x%X", flags);
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 85, method, caller);
         }
+        CopyTextureRegionOnList(s, dst, dx, dy, dz, src, box, 85, "CopyTextureRegionX", caller);
+    }
+    // Shared by slot 17 CopyResource and slot 86 CopyResourceX.
+    static void CopyResourceOnList(XboxCommandList* s, void* dst, void* src, UINT slot, const char* method,
+                                   const void* caller) {
+        if (TraceOp(s, "CopyResource")) return;
+        D3D12_RESOURCE_DESC pre_dd{}, pre_sd{};
+        bool dst_known = false, src_known = false;
+        const auto stop = [&](const char* reason) {
+            char to[72], from[72], text[320];
+            DescribeCopyResource(to, sizeof(to), dst_known ? &pre_dd : nullptr);
+            DescribeCopyResource(from, sizeof(from), src_known ? &pre_sd : nullptr);
+            std::snprintf(text, sizeof(text), "%s %s: dst %p (%s), src %p (%s)", method, reason, dst, to, src, from);
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", slot, text, caller);
+        };
+        if (!dst || !src) stop("without a resource");
+        if (!EnsureOpen(s)) return;
+        dst_known = PeekResourceDesc(dst, pre_dd);
+        src_known = PeekResourceDesc(src, pre_sd);
+        if (!dst_known) stop("with an unknown destination resource");
+        if (!src_known) stop("with an unknown source resource");
+        if (pre_dd.Dimension != pre_sd.Dimension) stop("between different dimensions");
         if (pre_dd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            if (pre_dd.Width != pre_sd.Width) return;
+            if (pre_dd.Width != pre_sd.Width) stop("between buffers of different sizes");
         } else if (pre_dd.Width != pre_sd.Width || pre_dd.Height != pre_sd.Height ||
                    pre_dd.DepthOrArraySize != pre_sd.DepthOrArraySize || pre_dd.MipLevels != pre_sd.MipLevels) {
-            return;
+            stop("between textures of different sizes");
         }
         std::shared_ptr<LazyPlacedTextureState> dst_lazy, src_lazy;
         auto* nd = MaterializeForCmdList(dst, &dst_lazy);
         auto* ns = MaterializeForCmdList(src, &src_lazy);
-        if (nd && ns) {
-            const auto dd = nd->GetDesc();
-            const auto sd = ns->GetDesc();
-            const bool full_tex_match = (dd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-                                         dd.Dimension == sd.Dimension && dd.Width == sd.Width &&
-                                         dd.Height == sd.Height && dd.DepthOrArraySize == sd.DepthOrArraySize &&
-                                         dd.MipLevels == sd.MipLevels);
-            if (src_lazy || dst_lazy) {
-                std::lock_guard<std::mutex> lock(s->state_mutex);
-                if (src_lazy) AddLazySeedReq(s->lazy_texture_seeds, src_lazy, false, true);
-                if (dst_lazy) AddLazySeedReq(s->lazy_texture_seeds, dst_lazy, true, !full_tex_match);
-            }
-#ifdef XSX_ENABLE_TRACE_OP
-            if (dd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-                s->NoteBufferWrite(++s->cmd_seq, "CopyResource", "", nd, 0, dd.Width);
-#endif
-            RecordTextureWrite(s, dst, nd);
-            TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_COPY_DEST);
-            TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            s->native->CopyResource(nd, ns);
+        if (!nd) stop("destination could not be created");
+        if (!ns) stop("source could not be created");
+        if (nd == ns) stop("of a resource onto itself");
+        const auto dd = nd->GetDesc();
+        const auto sd = ns->GetDesc();
+        const bool full_tex_match = (dd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+                                     dd.Dimension == sd.Dimension && dd.Width == sd.Width &&
+                                     dd.Height == sd.Height && dd.DepthOrArraySize == sd.DepthOrArraySize &&
+                                     dd.MipLevels == sd.MipLevels);
+        if (src_lazy || dst_lazy) {
+            std::lock_guard<std::mutex> lock(s->state_mutex);
+            if (src_lazy) AddLazySeedReq(s->lazy_texture_seeds, src_lazy, false, true);
+            if (dst_lazy) AddLazySeedReq(s->lazy_texture_seeds, dst_lazy, true, !full_tex_match);
         }
+#ifdef XSX_ENABLE_TRACE_OP
+        if (dd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+            s->NoteBufferWrite(++s->cmd_seq, "CopyResource", "", nd, 0, dd.Width);
+#endif
+        if (dd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) RecordTextureWrite(s, dst, nd);
+        TransitionWrappedResource(s, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        TransitionWrappedResource(s, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        s->native->CopyResource(nd, ns);
+    }
+    static void WINAPI CopyResource(XboxCommandList* s, void* dst, void* src) {
+        CopyResourceOnList(s, dst, src, 17, "CopyResource", _ReturnAddress());
+    }
+    // Slot 86 (+0x2B0) CopyResourceX(pDstResource, pSrcResource, Flags); the Scarlett CopyResource method
+    // calls it with Flags NONE. Other flags stop the title as for slot 85.
+    static void WINAPI CopyResourceX(XboxCommandList* s, void* dst, void* src, UINT flags) {
+        const void* caller = _ReturnAddress();
+        if (flags) {
+            char method[64];
+            std::snprintf(method, sizeof(method), "CopyResourceX with copy flags 0x%X", flags);
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 86, method, caller);
+        }
+        CopyResourceOnList(s, dst, src, 86, "CopyResourceX", caller);
     }
     static void WINAPI CopyTiles(XboxCommandList* s, void* res, const D3D12_TILED_RESOURCE_COORDINATE* c,
                                  const D3D12_TILE_REGION_SIZE* sz, void* buf, UINT64 off, D3D12_TILE_COPY_FLAGS f) {
@@ -18312,8 +18465,8 @@ const void* const kCmdListVtable[192] = {
     XSX_ABI_TRAP(CommandList, 82),                                   //  82 +0x290 RSSetMSAAParametersX
     XSX_ABI_TRAP(CommandList, 83),                                   //  83 +0x298 DrawIndexedX
     XSX_ABI_SLOT(&XboxCommandList::NopX),                            //  84 +0x2A0 NopX
-    XSX_ABI_TRAP(CommandList, 85),                                   //  85 +0x2A8 CopyTextureRegionX
-    XSX_ABI_TRAP(CommandList, 86),                                   //  86 +0x2B0 CopyResourceX
+    XSX_ABI_SLOT(&XboxCommandList::CopyTextureRegionX),              //  85 +0x2A8 CopyTextureRegionX
+    XSX_ABI_SLOT(&XboxCommandList::CopyResourceX),                   //  86 +0x2B0 CopyResourceX
     XSX_ABI_TRAP(CommandList, 87),                                   //  87 +0x2B8 Deprecated_SetPredicationBufferX
     XSX_ABI_TRAP(CommandList, 88),                                   //  88 +0x2C0 Deprecated_AdvancePredicationX
     XSX_ABI_TRAP(CommandList, 89),                                   //  89 +0x2C8 ExecuteCommandListsX
@@ -18441,22 +18594,22 @@ const abi::SlotKind kCmdListVtableKinds[192] = {
     abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::hint,
-    abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::trap,
+    abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint,
+    abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::implemented,
-    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::hint, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
@@ -18465,7 +18618,7 @@ const abi::SlotKind kCmdListVtableKinds[192] = {
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap,
 };
 
 // Device slots whose Scarlett signature extends a base method. Forms the base method covers

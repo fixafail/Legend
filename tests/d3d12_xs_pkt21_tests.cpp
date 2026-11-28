@@ -2268,28 +2268,8 @@ bool TestPkt21Gfx10DetilingAndUmaCache(const std::filesystem::path& bin_dir) {
                              diag->UnwrapResourceNative(l6_tex));
                 return false;
             }
-            // Abgewiesenes CopyTextureRegion mit unausgerichtetem BC-Zieloffset dx=2
-            Vtbl<HRESULT(WINAPI*)(void*)>(alloc, 0x40)(alloc);
-            Vtbl<HRESULT(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x458)(cl, alloc, nullptr, 0u);
-            D3D12_TEXTURE_COPY_LOCATION dst_bad{};
-            dst_bad.pResource = static_cast<ID3D12Resource*>(l6_tex);
-            dst_bad.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dst_bad.SubresourceIndex = 0u;
-            D3D12_TEXTURE_COPY_LOCATION src_bad{};
-            src_bad.pResource = static_cast<ID3D12Resource*>(patch_up);
-            src_bad.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            src_bad.PlacedFootprint.Footprint = {DXGI_FORMAT_BC7_UNORM, 16u, 16u, 1u, 256u};
-            const D3D12_BOX box_16{0u, 0u, 0u, 16u, 16u, 1u};
-            Vtbl<void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
-                               const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*)>(cl, 0x80)(
-                cl, &dst_bad, 2u, 0u, 0u, &src_bad, &box_16);
-            Vtbl<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
-            void* cls_arr[1] = {cl};
-            Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, cls_arr);
-            if (!WaitQueueIdle(nat_dev, q) || diag->UnwrapResourceNative(l6_tex) != nullptr) {
-                std::fprintf(stderr, "[FAIL] L6 rejected CopyTextureRegion materialized or broke queue\n");
-                return false;
-            }
+            // A CopyTextureRegion at an unaligned BC destination offset stops the title before the
+            // texture is created (DEC-192); xsx_d3d12_xs_test_target covers it in a child process.
         }
         // Alle urspruenglichen Bytes und unberuehrten Mips 0..8 muessen bytegenau erhalten sein
         for (UINT m = 0u; m < 9u; ++m) {

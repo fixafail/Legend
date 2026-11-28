@@ -200,6 +200,8 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         {Interface::CommandList, 63, "FillMemoryWith32BitValueX", SlotKind::trap},
         {Interface::CommandList, 73, "Wait32BitValueX", SlotKind::implemented},
         {Interface::CommandList, 75, "SetPixelShaderDepthForceZOrderX", SlotKind::implemented},
+        {Interface::CommandList, 85, "CopyTextureRegionX", SlotKind::implemented},
+        {Interface::CommandList, 86, "CopyResourceX", SlotKind::implemented},
         {Interface::CommandList, 95, "KickoffX", SlotKind::trap},
         {Interface::CommandList, 128, "RSSetShadingRateX", SlotKind::implemented},
         {Interface::CommandList, 142, "OMSetSampleMaskX", SlotKind::implemented},
@@ -252,7 +254,7 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     // Slot counts per table: size, hints and traps.
     struct Count { Interface iface; UINT size, hints, traps; };
     const Count counts[] = {
-        {Interface::CommandList, 192, 11, 83}, {Interface::Device, 192, 17, 102}, {Interface::CommandQueue, 40, 8, 6},
+        {Interface::CommandList, 192, 11, 81}, {Interface::Device, 192, 17, 102}, {Interface::CommandQueue, 40, 8, 6},
         {Interface::PipelineState, 14, 1, 8}, {Interface::Resource, 20, 2, 2}, {Interface::Fence, 24, 0, 11},
         {Interface::DescriptorHeap, 16, 0, 5}, {Interface::CommandAllocator, 192, 0, 182},
         {Interface::StateObjectProperties, 8, 0, 1}, {Interface::DxgiOutput, 32, 0, 22},
@@ -608,7 +610,7 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
             ok &= Check(tracked(split, mipped, 0) == kSrvStates && tracked(split, mipped, 1) == D3D12_RESOURCE_STATE_RENDER_TARGET,
                         "Clearing the mip 1 render target view moved the whole split texture");
             ok &= Check(run({split}), "Per-mip texture barriers did not complete");
-            // The next list starts from COMMON; a whole-texture copy joins a fresh split.
+            // The next list starts from COMMON; a copy from mip 1 of the split texture moves only mip 1.
             void* next = open_list();
             barrier(next, mipped, kCommon, kCopyDest, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST, mip(0));
@@ -616,9 +618,9 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
                             tracked(next, mipped, 1) == D3D12_RESOURCE_STATE_COMMON,
                         "A new list did not start from COMMON after Close restored the split texture");
             copy_to_readback(next, readback, mipped, 1, 32);
-            ok &= Check(tracked(next, mipped, 0) == D3D12_RESOURCE_STATE_COPY_SOURCE &&
+            ok &= Check(tracked(next, mipped, 0) == D3D12_RESOURCE_STATE_COPY_DEST &&
                             tracked(next, mipped, 1) == D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        "A whole-texture copy did not join the split texture");
+                        "A copy from mip 1 of a split texture moved mip 0");
             ok &= Check(run({next}), "A copy from a split texture did not complete");
             void* generic = open_list();
             barrier(generic, readable, kCommon, kGenericRead, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_ALL_SHADING,
@@ -857,6 +859,111 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         }
         for (void* obj : {undefined_rt, older, newer, lazy_older, lazy_newer}) release(obj);
 
+        // Slot 85 CopyTextureRegionX and slot 86 CopyResourceX with Flags 0, which the Scarlett
+        // CopyTextureRegion and CopyResource methods call: footprints into a mip chain, the title's mip loop
+        // from texture to texture with and without a box, readbacks, two mips of one texture, a copy into one
+        // mip of a split texture, an empty box, and whole textures and buffers.
+        using CopyRegionXFn = void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+                                            const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*, UINT);
+        using CopyResourceXFn = void(WINAPI*)(void*, void*, void*, UINT);
+        const auto sub_loc = [](void* res, UINT sub) {
+            D3D12_TEXTURE_COPY_LOCATION loc{static_cast<ID3D12Resource*>(res), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            loc.SubresourceIndex = sub;
+            return loc;
+        };
+        const auto foot_loc = [](void* res, UINT64 offset, UINT size) {
+            D3D12_TEXTURE_COPY_LOCATION loc{static_cast<ID3D12Resource*>(res), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            loc.PlacedFootprint = {offset, {DXGI_FORMAT_R8G8B8A8_UNORM, size, size, 1, 256}};
+            return loc;
+        };
+        const auto copy_region = [](void* cl, const D3D12_TEXTURE_COPY_LOCATION& to, UINT x, UINT y,
+                                    const D3D12_TEXTURE_COPY_LOCATION& from, const D3D12_BOX* box) {
+            Slot<CopyRegionXFn>(cl, 0x2A8)(cl, &to, x, y, 0u, &from, box, 0u);
+        };
+        const auto texel = [](UINT m, UINT x, UINT y) { return 0xFF000000u | (m << 16) | (y << 8) | x; };
+        constexpr UINT64 kMipOffset[3] = {0, 16384, 24576}; // 512-byte aligned, rows of 256 bytes
+        constexpr UINT64 kChainBytes = 28672;
+        void* pixels = make_buffer(D3D12_HEAP_TYPE_UPLOAD, kChainBytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* chain_back = make_buffer(D3D12_HEAP_TYPE_READBACK, 3 * kChainBytes, D3D12_RESOURCE_STATE_COPY_DEST);
+        void* buffer_back = make_buffer(D3D12_HEAP_TYPE_READBACK, kChainBytes, D3D12_RESOURCE_STATE_COPY_DEST);
+        void* buffer_copy = make_buffer(D3D12_HEAP_TYPE_DEFAULT, kChainBytes, D3D12_RESOURCE_STATE_COMMON);
+        void* src_tex = texture(3, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        void* dst_tex = texture(3, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        void* copy_tex = texture(3, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        void* self_tex = texture(2, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        void* split_tex = texture(2, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        void* empty_tex = texture(1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        const bool copy_fixtures = pixels && chain_back && buffer_back && buffer_copy && src_tex && dst_tex && copy_tex &&
+                                   self_tex && split_tex && empty_tex;
+        ok &= Check(copy_fixtures, "Create slot 85/86 copy fixtures");
+        if (copy_fixtures) {
+            auto* upload_texels = reinterpret_cast<std::uint32_t*>(map(pixels));
+            for (UINT m = 0; m < 3; ++m)
+                for (UINT y = 0; y < (64u >> m); ++y)
+                    for (UINT x = 0; x < (64u >> m); ++x) upload_texels[(kMipOffset[m] + y * 256) / 4 + x] = texel(m, x, y);
+            void* cl = open_list();
+            for (UINT m = 0; m < 3; ++m) copy_region(cl, sub_loc(src_tex, m), 0, 0, foot_loc(pixels, kMipOffset[m], 64u >> m), nullptr);
+            // The title's loop: each mip of one texture into another, the last one with a box over the whole mip.
+            const D3D12_BOX whole_mip2{0, 0, 0, 16, 16, 1};
+            for (UINT m = 0; m < 3; ++m)
+                copy_region(cl, sub_loc(dst_tex, m), 0, 0, sub_loc(src_tex, m), m == 2 ? &whole_mip2 : nullptr);
+            // A box inside mip 1: texels 8..23 land at 0..15.
+            const D3D12_BOX inner_box{8, 8, 0, 24, 24, 1};
+            copy_region(cl, sub_loc(dst_tex, 1), 0, 0, sub_loc(src_tex, 1), &inner_box);
+            for (UINT m = 0; m < 3; ++m) copy_region(cl, foot_loc(chain_back, kMipOffset[m], 64u >> m), 0, 0, sub_loc(dst_tex, m), nullptr);
+            // Slot 86: a whole texture and whole buffers.
+            Slot<CopyResourceXFn>(cl, 0x2B0)(cl, copy_tex, src_tex, 0u);
+            Slot<CopyResourceXFn>(cl, 0x2B0)(cl, buffer_copy, pixels, 0u);
+            Slot<CopyResourceXFn>(cl, 0x2B0)(cl, buffer_back, buffer_copy, 0u);
+            for (UINT m = 0; m < 3; ++m)
+                copy_region(cl, foot_loc(chain_back, kChainBytes + kMipOffset[m], 64u >> m), 0, 0, sub_loc(copy_tex, m), nullptr);
+            // Two mips of one texture: the top-left quarter of mip 0 into mip 1.
+            copy_region(cl, sub_loc(self_tex, 0), 0, 0, foot_loc(pixels, 0, 64), nullptr);
+            const D3D12_BOX quarter{0, 0, 0, 32, 32, 1};
+            copy_region(cl, sub_loc(self_tex, 1), 0, 0, sub_loc(self_tex, 0), &quarter);
+            ok &= Check(tracked(cl, self_tex, 0) == D3D12_RESOURCE_STATE_COPY_SOURCE &&
+                            tracked(cl, self_tex, 1) == D3D12_RESOURCE_STATE_COPY_DEST,
+                        "A copy between two mips of one texture did not move each mip on its own");
+            copy_region(cl, foot_loc(chain_back, 2 * kChainBytes, 32), 0, 0, sub_loc(self_tex, 1), nullptr);
+            // A texture split by a texture barrier: the copy moves only its destination mip.
+            barrier(cl, split_tex, kCommon, kShaderResource, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, mip(0));
+            copy_region(cl, sub_loc(split_tex, 1), 0, 0, foot_loc(pixels, kMipOffset[1], 32), nullptr);
+            ok &= Check(tracked(cl, split_tex, 0) == kSrvStates && tracked(cl, split_tex, 1) == D3D12_RESOURCE_STATE_COPY_DEST,
+                        "A copy into one mip of a split texture moved the other mip");
+            // A whole-resource copy from the split texture joins its mips.
+            Slot<CopyResourceXFn>(cl, 0x2B0)(cl, self_tex, split_tex, 0u);
+            ok &= Check(tracked(cl, split_tex, 0) == D3D12_RESOURCE_STATE_COPY_SOURCE &&
+                            tracked(cl, split_tex, 1) == D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        "A whole-resource copy did not join the split texture");
+            // An empty box copies nothing.
+            const D3D12_BOX empty{4, 4, 0, 4, 8, 1};
+            copy_region(cl, sub_loc(empty_tex, 0), 0, 0, sub_loc(src_tex, 0), &empty);
+            ok &= Check(tracked(cl, empty_tex, 0) == D3D12_RESOURCE_STATE_COMMON, "An empty box moved the destination");
+            ok &= Check(run({cl}), "Slot 85/86 copies did not close or complete");
+            const auto* back = reinterpret_cast<const std::uint32_t*>(map(chain_back));
+            const auto* whole = reinterpret_cast<const std::uint32_t*>(map(buffer_back));
+            bool chain_ok = back != nullptr, copy_ok = back != nullptr, self_ok = back != nullptr;
+            bool buffers_ok = whole != nullptr && upload_texels != nullptr;
+            for (UINT m = 0; back && m < 3; ++m)
+                for (UINT y = 0; y < (64u >> m); ++y)
+                    for (UINT x = 0; x < (64u >> m); ++x) {
+                        const bool moved = m == 1 && x < 16 && y < 16;
+                        chain_ok &= back[(kMipOffset[m] + y * 256) / 4 + x] == (moved ? texel(1, x + 8, y + 8) : texel(m, x, y));
+                        copy_ok &= back[(kChainBytes + kMipOffset[m] + y * 256) / 4 + x] == texel(m, x, y);
+                    }
+            for (UINT y = 0; back && y < 32; ++y)
+                for (UINT x = 0; x < 32; ++x) self_ok &= back[(2 * kChainBytes + y * 256) / 4 + x] == texel(0, x, y);
+            for (UINT64 i = 0; buffers_ok && i < kChainBytes / 4; ++i) buffers_ok = whole[i] == upload_texels[i];
+            ok &= Check(chain_ok, "The mip loop of slot 85 did not copy the texels (with and without a box)");
+            ok &= Check(copy_ok && buffers_ok, "Slot 86 did not copy the whole texture or buffer");
+            ok &= Check(self_ok, "A copy between two mips of one texture lost texels");
+            ok &= Check(!removed(), "Slot 85/86 copies removed the device");
+            reinterpret_cast<IUnknown*>(cl)->Release();
+        }
+        for (void* obj : {pixels, chain_back, buffer_back, buffer_copy, src_tex, dst_tex, copy_tex, self_tex, split_tex, empty_tex})
+            release(obj);
+
         if (info) {
             UINT errors = 0;
             for (UINT64 i = info_start; i < info->GetNumStoredMessages(); ++i) {
@@ -948,6 +1055,29 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     ok &= Check(RunAbortChild("texturefromundefined", &report) == xsx::kUnimplementedApiExit &&
                     report.find("Barrier texture from UNDEFINED with access before (layout 4294967295->6") != std::string::npos,
                 "A texture barrier from UNDEFINED with an access before it did not stop the title");
+    ok &= Check(RunAbortChild("regionflags", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("slot 85 (+0x2A8) CopyTextureRegionX with copy flags 0x10") != std::string::npos,
+                "CopyTextureRegionX with copy flags did not stop the title");
+    ok &= Check(RunAbortChild("resourceflags", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("slot 86 (+0x2B0) CopyResourceX with copy flags 0x20") != std::string::npos,
+                "CopyResourceX with copy flags did not stop the title");
+    ok &= Check(RunAbortChild("regionsubresource", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("slot 85 (+0x2A8) CopyTextureRegionX source subresource index out of range") != std::string::npos,
+                "A copy from a subresource outside the texture did not stop the title");
+    ok &= Check(RunAbortChild("regionfootprint", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("CopyTextureRegionX destination footprint offset not 512-byte aligned: dst +0x100") !=
+                        std::string::npos,
+                "A footprint at a 256-byte offset did not stop the title");
+    ok &= Check(RunAbortChild("regionblock", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("slot 85 (+0x2A8) CopyTextureRegionX destination offset not block aligned: dst sub 0 of dim 3 fmt 98") !=
+                        std::string::npos,
+                "A copy to an unaligned BC destination offset did not stop the title");
+    ok &= Check(RunAbortChild("regionself", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("slot 85 (+0x2A8) CopyTextureRegionX within one subresource") != std::string::npos,
+                "A copy of a subresource onto itself did not stop the title");
+    ok &= Check(RunAbortChild("resourceself", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("slot 86 (+0x2B0) CopyResourceX of a resource onto itself") != std::string::npos,
+                "CopyResourceX of a resource onto itself did not stop the title");
     ok &= Check(RunAbortChild("zorder", &report) == xsx::kUnimplementedApiExit &&
                     report.find("slot 75 (+0x258) SetPixelShaderDepthForceZOrderX(TRUE)") != std::string::npos,
                 "A forced Z order with an unclassified pixel shader did not stop the title");
@@ -1011,6 +1141,59 @@ int RunAbortScenario(void* dev, const char* scenario) {
         group.NumBarriers = 1;
         group.pTextureBarriers = &texture;
         Slot<void(WINAPI*)(void*, UINT, const D3D12_BARRIER_GROUP*)>(cl, 0x490)(cl, 1u, &group);
+    } else if (std::strncmp(scenario, "region", 6) == 0 || std::strncmp(scenario, "resource", 8) == 0) {
+        // Slot 85/86 copies the desktop cannot execute exactly.
+        using CreateFn = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                          D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_HEAP_PROPERTIES readback_heap{D3D12_HEAP_TYPE_READBACK};
+        const bool block = std::strcmp(scenario, "regionblock") == 0;
+        const D3D12_RESOURCE_DESC tex_desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1,
+                                           block ? DXGI_FORMAT_BC7_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM,
+                                           {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+        const D3D12_RESOURCE_DESC buf_desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 65536, 1, 1, 1, DXGI_FORMAT_UNKNOWN,
+                                           {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        void* a = nullptr;
+        void* b = nullptr;
+        void* rb = nullptr;
+        Slot<CreateFn>(dev, 0xD8)(dev, &heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                  xsx::d3d::kIidID3D12Resource, &a);
+        Slot<CreateFn>(dev, 0xD8)(dev, &heap, D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                  xsx::d3d::kIidID3D12Resource, &b);
+        Slot<CreateFn>(dev, 0xD8)(dev, &readback_heap, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                  xsx::d3d::kIidID3D12Resource, &rb);
+        if (!a || !b || !rb) return 2;
+        D3D12_TEXTURE_COPY_LOCATION to{static_cast<ID3D12Resource*>(a), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION from{static_cast<ID3D12Resource*>(b), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        to.SubresourceIndex = 0;
+        from.SubresourceIndex = 0;
+        UINT flags = 0;
+        if (std::strcmp(scenario, "regionflags") == 0) flags = 0x10;
+        if (std::strcmp(scenario, "regionsubresource") == 0) from.SubresourceIndex = 5;
+        if (std::strcmp(scenario, "regionself") == 0) from.pResource = static_cast<ID3D12Resource*>(a);
+        UINT dst_x = 0;
+        const D3D12_BOX block_box{0, 0, 0, 16, 16, 1};
+        if (block) {
+            // BC7 blocks are 4x4 texels: a destination at x = 2 is not a block boundary.
+            from.pResource = static_cast<ID3D12Resource*>(rb);
+            from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            from.PlacedFootprint = {0, {DXGI_FORMAT_BC7_UNORM, 16, 16, 1, 256}};
+            dst_x = 2;
+        }
+        if (std::strcmp(scenario, "regionfootprint") == 0) {
+            // Scarlett allows 256-byte footprint placement, desktop D3D12 needs 512.
+            to.pResource = static_cast<ID3D12Resource*>(rb);
+            to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            to.PlacedFootprint = {0x100, {DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 256}};
+        }
+        if (std::strcmp(scenario, "resourceflags") == 0)
+            Slot<void(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x2B0)(cl, a, b, 0x20u);
+        else if (std::strcmp(scenario, "resourceself") == 0)
+            Slot<void(WINAPI*)(void*, void*, void*, UINT)>(cl, 0x2B0)(cl, a, a, 0u);
+        else
+            Slot<void(WINAPI*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT, const D3D12_TEXTURE_COPY_LOCATION*,
+                               const D3D12_BOX*, UINT)>(cl, 0x2A8)(cl, &to, dst_x, 0u, 0u, &from, block ? &block_box : nullptr,
+                                                                   flags);
     } else if (std::strcmp(scenario, "zorder") == 0) {
         // A forced Z order with a pixel shader that cannot be proven free of memory writes.
         Slot<void(WINAPI*)(void*, BOOL)>(cl, 0x258)(cl, TRUE);
