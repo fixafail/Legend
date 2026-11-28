@@ -2245,8 +2245,8 @@ struct XboxDevice {
     std::shared_ptr<UmaTextureCache> uma_tex_cache;
     RegisteredPagePools page_pools;
     std::shared_ptr<InputUploadPool> input_pool = std::make_shared<InputUploadPool>();
-    // Last bottom-of-pipe write per guest address across this device's queues.
-    PipeWriteLedger pipe_writes;
+    // Slots 73/74: waits on guest memory across this device's queues.
+    ValueWaitWatcher value_waits;
     std::shared_ptr<GuestViewStore> guest_views = std::make_shared<GuestViewStore>();
     std::once_flag alias_feature_once;
     bool alias_enhanced{};
@@ -2391,6 +2391,7 @@ struct XboxDevice {
             std::lock_guard<std::mutex> dlock(g_devices_mutex);
             std::erase(g_devices, this);
         }
+        value_waits.Drain();
         async_pso_pool.Shutdown();
         pso_library.Shutdown();
         pending_unbound_fences.clear();
@@ -3904,13 +3905,7 @@ struct XboxCommandList {
     bool close_failed = false; // the last Close() returned a failure to the caller
     std::vector<PipeMarker> pipe_markers;
     // A guest wait whose producer lies outside this list; resolved when the list is submitted.
-    struct ValueWait {
-        std::uintptr_t address = 0;
-        std::uint64_t reference = 0, mask = 0;
-        D3D12_COMPARISON_FUNC func = D3D12_COMPARISON_FUNC_ALWAYS;
-        bool is_64bit = false;
-        const void* caller = nullptr;
-    };
+    using ValueWait = ::xsx::d3d::ValueWait;
     std::vector<ValueWait> value_waits;
     // Slot 62: host bytes read into upload staging at submission, and GPU results written back
     // to host memory or an upload-heap buffer after retirement.
@@ -3918,6 +3913,7 @@ struct XboxCommandList {
     struct HostCopyWrite {
         Microsoft::WRL::ComPtr<ID3D12Resource> readback;
         std::uint64_t bytes = 0;
+        std::uintptr_t guest = 0;                       // the guest destination address
         std::uintptr_t host = 0;                        // guest host memory, or 0
         Microsoft::WRL::ComPtr<ID3D12Resource> upload;  // upload-heap destination, or null
         std::uint64_t upload_offset = 0;
@@ -9395,27 +9391,6 @@ struct XboxCommandList {
         barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
         s->native->ResourceBarrier(2u, barriers);
     }
-    // Guest wait condition: (value & mask) <func> reference.
-    static bool ValueSatisfies(std::uint64_t value, const ValueWait& wait) noexcept {
-        const auto v = value & wait.mask, r = wait.reference;
-        switch (wait.func) {
-            case D3D12_COMPARISON_FUNC_NEVER: return false;
-            case D3D12_COMPARISON_FUNC_LESS: return v < r;
-            case D3D12_COMPARISON_FUNC_EQUAL: return v == r;
-            case D3D12_COMPARISON_FUNC_LESS_EQUAL: return v <= r;
-            case D3D12_COMPARISON_FUNC_GREATER: return v > r;
-            case D3D12_COMPARISON_FUNC_NOT_EQUAL: return v != r;
-            case D3D12_COMPARISON_FUNC_GREATER_EQUAL: return v >= r;
-            case D3D12_COMPARISON_FUNC_ALWAYS: return true;
-            default: return false;
-        }
-    }
-    [[noreturn]] static void AbortValueWait(const ValueWait& wait, const char* reason) {
-        char method[160];
-        std::snprintf(method, sizeof(method), "%s (address 0x%llX: %s)", wait.is_64bit ? "Wait64BitValueX" : "Wait32BitValueX",
-                      static_cast<unsigned long long>(wait.address), reason);
-        xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", wait.is_64bit ? 74u : 73u, method, wait.caller);
-    }
     // The newest bottom-of-pipe write recorded in this list before the wait decides it:
     // it lands once every earlier command has completed, so the wait becomes a full sync.
     // Returns false when this list holds no write to the address.
@@ -9438,29 +9413,10 @@ struct XboxCommandList {
         if (!EnsureOpen(s)) return;
         if (wait.address < 0x10000u || (wait.address & (wait.is_64bit ? 7u : 3u)))
             AbortValueWait(wait, "invalid address");
+        if (const char* reason = UnsatisfiableReason(wait)) AbortValueWait(wait, reason);
         if (ResolveValueWaitInList(s, wait)) return;
         // Producers outside this list are resolved when the list is submitted.
         s->value_waits.push_back(wait);
-    }
-    // Before the list runs: a pending bottom-of-pipe write from an earlier submission becomes
-    // a queue wait on its publication; without one, memory already holds what the GPU reads.
-    static void ResolveSubmittedValueWait(ID3D12CommandQueue* queue, const PipeWriteLedger& ledger, const ValueWait& wait) {
-        const std::size_t bytes = wait.is_64bit ? 8u : 4u;
-        bool overlap = false;
-        const auto write = ledger.Last(wait.address, bytes, overlap);
-        if (overlap) AbortValueWait(wait, "partly overlapping bottom-of-pipe write");
-        if (write && write->published->GetCompletedValue() < write->serial) {
-            if (write->kind != PipeValue::literal) AbortValueWait(wait, "producer writes a timestamp");
-            if (!ValueSatisfies(write->value, wait)) AbortValueWait(wait, "pending write does not satisfy the wait");
-            if (FAILED(queue->Wait(write->published.Get(), write->serial))) AbortValueWait(wait, "queue wait failed");
-            return;
-        }
-        std::uint64_t value = 0;
-        SIZE_T read = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(wait.address), &value, bytes, &read) ||
-            read != bytes)
-            AbortValueWait(wait, "address not readable");
-        if (!ValueSatisfies(value, wait)) AbortValueWait(wait, "no submitted producer satisfies the wait");
     }
     // Slot 73 (+0x248) Wait32BitValueX(Address, ComparisonFunction, ReferenceValue, MaskValue, Flags).
     // Used by XboxBvhBuilder.dll to serialize its steps on one list. The engine selection
@@ -9912,6 +9868,7 @@ struct XboxCommandList {
                 AbortMemoryCopy(dst, src, bytes, "readback staging unavailable", caller);
             s->native->CopyBufferRegion(write.readback.Get(), 0, source, source_offset, bytes);
             write.bytes = bytes;
+            write.guest = static_cast<std::uintptr_t>(dst);
             if (host_target) write.host = static_cast<std::uintptr_t>(dst);
             if (upload_target) {
                 write.upload = to.buffer;
@@ -10588,6 +10545,7 @@ struct XboxCommandQueue {
     };
     std::deque<SubmittedInputs> submitted_inputs;
     PipeMarkerQueue pipe_markers;
+    std::uint64_t watch_id = 0; // this queue in owner->value_waits
     std::unique_ptr<QueueFenceTrace> fence_trace;
 
     QueueFenceTrace* ActiveTrace() {
@@ -10603,6 +10561,7 @@ struct XboxCommandQueue {
 
     ~XboxCommandQueue() {
         pipe_markers.Drain();
+        if (owner) owner->value_waits.RemoveQueue(watch_id);
         if (submit_fence && !submitted_inputs.empty()) {
             const auto last = submitted_inputs.back().fence_value;
             if (last <= submit_fence_val && submit_fence->GetCompletedValue() < last)
@@ -11352,23 +11311,38 @@ struct XboxCommandQueue {
                 submitted = (std::max)(submitted, end);
             };
             // A list's external waits precede it on the queue; its bottom-of-pipe writes follow it.
+            auto& value_waits = s->owner->value_waits;
             while (next_mark < marked_lists.size() || next_wait < waiting_lists.size()) {
                 const bool wait_first = next_wait < waiting_lists.size() &&
                     (next_mark >= marked_lists.size() || waiting_lists[next_wait].index < marked_lists[next_mark].end);
                 if (wait_first) {
                     const auto& group = waiting_lists[next_wait++];
                     submit_until(group.index);
-                    for (const auto& wait : group.waits) XboxCommandList::ResolveSubmittedValueWait(s->native, s->owner->pipe_writes, wait);
+                    for (const auto& wait : group.waits) value_waits.Submit(s->owner->native, s->watch_id, s->native, wait);
                 } else {
                     auto& group = marked_lists[next_mark++];
                     submit_until(group.end);
                     // Copy results reach host memory before this list's markers and later work.
-                    if (!group.writes.empty() &&
-                        FAILED(s->pipe_markers.AfterRetirement(s->owner->native, s->native,
-                            [writes = std::move(group.writes)] { XboxCommandList::PublishHostCopies(writes); })))
-                        xsx::AbortUnimplementedApi("ID3D12CommandQueue", 10, "ExecuteCommandLists could not order a memory copy write-back", nullptr);
-                    if (FAILED(s->pipe_markers.Enqueue(s->owner->native, s->native, std::move(group.marks), s->owner->pipe_writes)))
-                        XSX_LOG_ERROR("D3D12", "Could not submit bottom-of-pipe markers");
+                    if (!group.writes.empty()) {
+                        std::vector<GuestWrite> copied;
+                        for (const auto& write : group.writes) copied.push_back({write.guest, write.bytes, 0, PipeValue::literal, true});
+                        std::uint64_t serial = 0;
+                        if (FAILED(s->pipe_markers.AfterRetirement(s->owner->native, s->native,
+                                [writes = std::move(group.writes)] { XboxCommandList::PublishHostCopies(writes); }, &serial)))
+                            xsx::AbortUnimplementedApi("ID3D12CommandQueue", 10, "ExecuteCommandLists could not order a memory copy write-back", nullptr);
+                        value_waits.RecordWrites(s->watch_id, s->pipe_markers.Published(), serial, copied);
+                    }
+                    if (!group.marks.empty()) {
+                        std::vector<GuestWrite> written;
+                        for (const auto& mark : group.marks)
+                            written.push_back({reinterpret_cast<std::uintptr_t>(mark.destination), mark.is_64bit ? 8u : 4u,
+                                               mark.value, mark.kind, false});
+                        std::uint64_t serial = 0;
+                        if (FAILED(s->pipe_markers.Enqueue(s->owner->native, s->native, std::move(group.marks), &serial)))
+                            XSX_LOG_ERROR("D3D12", "Could not submit bottom-of-pipe markers");
+                        else
+                            value_waits.RecordWrites(s->watch_id, s->pipe_markers.Published(), serial, written);
+                    }
                 }
             }
             submit_until(nat.size());
@@ -11548,6 +11522,8 @@ struct XboxCommandQueue {
         auto* nf = UnwrapFence(fence);
         const auto hr = s->native->Wait(nf, val);
         s->TraceFence("wait", nf, val, hr);
+        // Value waits submitted after this one cannot be decided before the fence completes.
+        if (SUCCEEDED(hr) && s->owner) s->owner->value_waits.RecordQueueWait(s->watch_id, nf, val);
         return hr;
     }
     static HRESULT WINAPI GetTimestampFrequency(XboxCommandQueue* s, UINT64* freq_out) {
@@ -12210,6 +12186,11 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::GetTelemetry(XsxD3D12Telemetry* out
     out->vrs_calls = dev->vrs_calls.load(std::memory_order_relaxed);
     out->mesh_dispatch_calls = dev->mesh_dispatch_calls.load(std::memory_order_relaxed);
     out->sampler_feedback_views = dev->sampler_feedback_views.load(std::memory_order_relaxed);
+    const auto waits = dev->value_waits.GetStats();
+    out->value_wait_immediate = waits.immediate;
+    out->value_wait_fifo = waits.fifo;
+    out->value_wait_tickets = waits.tickets;
+    out->value_wait_satisfied = waits.satisfied;
     out->using_warp = dev->using_warp;
     out->has_swap_chain = dev->has_swap_chain.load(std::memory_order_acquire);
     return S_OK;
@@ -13141,6 +13122,8 @@ HRESULT WrapQueue(XboxDevice* dev, ID3D12CommandQueue* nat, REFIID riid, void** 
     XboxDevice::AddRef(dev);
     xq->owner = dev;
     xq->native = nat;
+    xq->watch_id = dev->value_waits.AddQueue();
+    xq->pipe_markers.SetObserver(&dev->value_waits);
     {
         std::lock_guard lock(dev->all_queues_mutex);
         dev->all_queues.push_back(xq);

@@ -103,6 +103,12 @@ struct XsxD3D12Telemetry {
     std::uint64_t vrs_calls;
     std::uint64_t mesh_dispatch_calls;
     std::uint64_t sampler_feedback_views;
+    // Slots 73/74: waits that memory or the queue's own pending write settled at submission,
+    // waits left to the watcher, and those the watcher released.
+    std::uint64_t value_wait_immediate;
+    std::uint64_t value_wait_fifo;
+    std::uint64_t value_wait_tickets;
+    std::uint64_t value_wait_satisfied;
     bool using_warp;
     bool has_swap_chain;
 };

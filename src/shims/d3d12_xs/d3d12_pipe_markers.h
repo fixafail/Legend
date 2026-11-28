@@ -3,13 +3,13 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
-#include <optional>
 #include <thread>
 #include <vector>
 
@@ -29,41 +29,26 @@ struct PipeMarker {
     PipeValue kind = PipeValue::literal;
 };
 
-// The last bottom-of-pipe write enqueued for a guest address, in submission order.
-struct PipeWrite {
-    Microsoft::WRL::ComPtr<ID3D12Fence> published; // reaches serial once the value is in memory
-    std::uint64_t serial = 0;
-    std::uint64_t value = 0;
-    bool is_64bit = false;
-    PipeValue kind = PipeValue::literal;
-};
-
-// Owned by the device: it holds queue fences, which must not outlive the native device.
-class PipeWriteLedger {
-public:
-    void Record(ID3D12Fence* published, std::uint64_t serial, const std::vector<PipeMarker>& marks);
-    // The write to exactly [address, address + bytes). A write that only partly
-    // covers the range sets overlap; no exact write returns nullopt.
-    std::optional<PipeWrite> Last(std::uintptr_t address, std::size_t bytes, bool& overlap) const;
-private:
-    struct Entry { PipeWrite write; std::size_t bytes = 0; };
-    mutable std::mutex mutex_;
-    std::map<std::uintptr_t, Entry> writes_;
-};
-
 // Host-only UMA words cannot be supplied to a desktop driver as GPU addresses.
 // Publish them after retirement, before later signals or work on the same queue.
+class ValueWaitWatcher;
 class PipeMarkerQueue {
 public:
     ~PipeMarkerQueue();
     void Drain();
+    // Told after every publication; set before the first job.
+    void SetObserver(ValueWaitWatcher* observer) noexcept { observer_ = observer; }
+    // Runs action once the queue's earlier work has retired; later work on the queue waits for it.
+    // serial_out receives the value Published() reaches once action has run.
     HRESULT AfterRetirement(ID3D12Device* device, ID3D12CommandQueue* queue, std::function<void()> action,
                             std::uint64_t* serial_out = nullptr);
     HRESULT Enqueue(ID3D12Device* device, ID3D12CommandQueue* queue, std::vector<PipeMarker> marks,
-                    PipeWriteLedger& ledger);
+                    std::uint64_t* serial_out = nullptr);
+    ID3D12Fence* Published() const noexcept { return published_.Get(); }
 private:
     struct Job { std::uint64_t serial; std::function<void()> publish; };
     void Run();
+    ValueWaitWatcher* observer_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Fence> retired_, published_;
     std::mutex mutex_;
     std::condition_variable changed_;
@@ -71,6 +56,111 @@ private:
     std::thread worker_;
     std::uint64_t serial_ = 0;
     bool closing_ = false;
+};
+
+// A guest wait (slots 73/74): the queue holds later work until (value & mask) <func> reference
+// holds for the aligned 32- or 64-bit word at address.
+struct ValueWait {
+    std::uintptr_t address = 0;
+    std::uint64_t reference = 0, mask = 0;
+    D3D12_COMPARISON_FUNC func = D3D12_COMPARISON_FUNC_ALWAYS;
+    bool is_64bit = false;
+    const void* caller = nullptr;
+};
+
+bool ValueSatisfies(std::uint64_t value, const ValueWait& wait) noexcept;
+// Why no word value can satisfy the wait, or nullptr.
+const char* UnsatisfiableReason(const ValueWait& wait) noexcept;
+// An aligned volatile load of the guest word; false when the address cannot be read.
+bool ReadGuestValue(std::uintptr_t address, bool is_64bit, std::uint64_t& value) noexcept;
+// Stops the title with the wait, its condition and the word's current value.
+[[noreturn]] void AbortValueWait(const ValueWait& wait, const char* reason) noexcept;
+
+// Guest memory that a later host publication writes: a bottom-of-pipe word or a copy write-back.
+struct GuestWrite {
+    std::uintptr_t address = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t value = 0;
+    PipeValue kind = PipeValue::literal;
+    bool copy = false; // the bytes come from a GPU copy; value is unknown
+};
+
+// Value waits whose producer is not known at submission. Owned by the device; each queue
+// registers once. A wait that neither memory nor the queue's own pending write settles becomes
+// a ticket: the queue signals a reached fence at the wait and then waits on a watch fence. A host
+// thread signals the watch fence once the queue has reached the ticket and guest memory satisfies
+// the wait. The thread wakes after every publication and every reached signal, and polls every
+// millisecond while tickets are open, which covers producers on the CPU.
+class ValueWaitWatcher {
+public:
+    struct Stats {
+        std::uint64_t immediate = 0; // memory satisfied the wait at submission
+        std::uint64_t fifo = 0;      // the queue's own pending write satisfies it
+        std::uint64_t tickets = 0;   // left to the watcher
+        std::uint64_t satisfied = 0; // tickets the watcher released
+    };
+    ValueWaitWatcher();
+    ~ValueWaitWatcher();
+    ValueWaitWatcher(const ValueWaitWatcher&) = delete;
+    ValueWaitWatcher& operator=(const ValueWaitWatcher&) = delete;
+    // Stops the thread; called before the device releases its native device.
+    void Drain();
+    // A publication may have changed guest memory.
+    void Notify();
+    std::uint64_t AddQueue();
+    // The queue's state goes once its tickets are released and its writes published.
+    void RemoveQueue(std::uint64_t queue);
+    // Writes that the queue's marker queue publishes once published reaches serial.
+    void RecordWrites(std::uint64_t queue, ID3D12Fence* published, std::uint64_t serial,
+                      const std::vector<GuestWrite>& writes);
+    // A title fence wait holds the queue's later work until fence reaches value.
+    void RecordQueueWait(std::uint64_t queue, ID3D12Fence* fence, std::uint64_t value);
+    // Orders the wait at the current end of the native queue, before work submitted after it.
+    // Stops the title when the wait cannot be placed.
+    void Submit(ID3D12Device* device, std::uint64_t queue, ID3D12CommandQueue* native, const ValueWait& wait);
+    Stats GetStats() const;
+private:
+    struct Write {
+        std::uint64_t order = 0, serial = 0;
+        GuestWrite write;
+    };
+    struct Ticket {
+        std::uint64_t value = 0, order = 0;
+        ValueWait wait;
+        // The queue's newest pending write to the word at submission: the ticket is evaluated
+        // only after its publication.
+        Microsoft::WRL::ComPtr<ID3D12Fence> prerequisite;
+        std::uint64_t prerequisite_value = 0;
+        bool same_queue_producer = false; // a later write on this queue satisfies the wait
+        bool reached = false, warned = false, deadlocked = false;
+        std::chrono::steady_clock::time_point reached_at{}, deadlocked_since{};
+    };
+    struct TitleWait {
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        std::uint64_t value = 0, order = 0;
+    };
+    struct Queue {
+        bool removed = false, device_removed = false;
+        Microsoft::WRL::ComPtr<ID3D12Fence> reached, watch, published;
+        std::uint64_t next_ticket = 0, order = 0, last_serial = 0;
+        std::deque<Ticket> tickets;          // open, in submission order
+        std::deque<Write> writes;            // not yet published, in submission order
+        std::vector<TitleWait> title_waits;  // not yet completed
+    };
+    static void CALLBACK OnReached(void* context, BOOLEAN timed_out);
+    static void Prune(Queue& queue);
+    bool OthersPending(std::uint64_t queue) const;
+    void Evaluate();
+    void Run();
+    std::chrono::milliseconds deadlock_grace_{5000};
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    std::map<std::uint64_t, Queue> queues_;
+    std::uint64_t next_queue_ = 0;
+    Stats stats_;
+    HANDLE reached_event_ = nullptr, reached_wait_ = nullptr;
+    std::thread worker_;
+    bool dirty_ = false, closing_ = false;
 };
 
 } // namespace xsx::d3d

@@ -305,7 +305,8 @@ void DrawFullScreen(void* cl) { Slot<void(WINAPI*)(void*, UINT, UINT, UINT, UINT
 // The command list table follows the Scarlett function table order. Slots without real
 // behaviour stop the title (trap) unless they are pure hints, and the moved methods,
 // value waits and bottom-of-pipe writes behave as the guest API defines them.
-DWORD RunAbortChild(const char* scenario, std::string* report = nullptr);
+DWORD RunAbortChild(const char* scenario, std::string* report = nullptr, const char* env_name = nullptr,
+                    const char* env_value = nullptr);
 
 bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     using xsx::d3d::abi::Interface;
@@ -1146,6 +1147,189 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     Slot<Wait64Fn>(published, 0x250)(published, reinterpret_cast<std::uint64_t>(&literal), D3D12_COMPARISON_FUNC_EQUAL,
                                       0x1122334455667788ULL, 0u);
     ok &= Check(run({published}), "Wait on a published value did not complete");
+
+    // Waits that neither memory nor the queue's own pending write settles at submission: the
+    // watcher releases the queue once it has reached the wait and guest memory satisfies it.
+    {
+        const auto addr = [](const volatile void* p) { return reinterpret_cast<std::uint64_t>(p); };
+        void* other = nullptr;
+        ID3D12Fence* other_fence = nullptr;
+        std::uint64_t other_value = 0;
+        if (!Check(SUCCEEDED(Slot<CreateQueueFn>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &other)) && other &&
+                       SUCCEEDED(Slot<CreateFenceFn>(dev, 0x120)(dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                                                                 reinterpret_cast<void**>(&other_fence))) && other_fence,
+                   "Create a second queue")) return false;
+        const auto submit_on = [&](void* q, ID3D12Fence* f, std::uint64_t& value, std::initializer_list<void*> lists) {
+            std::vector<void*> recorded(lists);
+            bool closed = true;
+            for (void* cl : recorded) closed &= SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl));
+            Slot<ExecuteFn>(q, 0x50)(q, static_cast<UINT>(recorded.size()), recorded.data());
+            Slot<SignalFn>(q, 0x80)(q, f, ++value);
+            return closed;
+        };
+        const auto completes = [](ID3D12Fence* f, std::uint64_t value, DWORD ms) {
+            HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            const bool finished = done && SUCCEEDED(f->SetEventOnCompletion(value, done)) &&
+                                  WaitForSingleObject(done, ms) == WAIT_OBJECT_0;
+            if (done) CloseHandle(done);
+            return finished;
+        };
+        const auto title_wait = [&](ID3D12Fence* gate) {
+            return SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64, const void*)>(queue, 0x128)(queue, gate, 1u, nullptr));
+        };
+        const auto make_gate = [&] {
+            ID3D12Fence* gate = nullptr;
+            Slot<CreateFenceFn>(dev, 0x120)(dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&gate));
+            return gate;
+        };
+        std::vector<void*> lists;
+        const auto list = [&] {
+            void* cl = open_list();
+            if (cl) lists.push_back(cl);
+            return cl;
+        };
+        xsx::d3d::XsxD3D12Telemetry start{};
+        diag->GetTelemetry(&start);
+
+        // (a) The waiting list B is submitted before the producer list A on another queue.
+        alignas(8) static volatile std::uint64_t counter = 0;
+        alignas(4) static volatile std::uint32_t after_b = 0;
+        void* b = list();
+        void* a = list();
+        if (!Check(b && a, "Open command list")) return false;
+        Slot<Wait64Fn>(b, 0x250)(b, addr(&counter), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1u, 0u);
+        Slot<Write32Fn>(b, 0x238)(b, addr(&after_b), 1u, 0u, 0u);
+        ok &= Check(submit_on(queue, fence, fence_value, {b}), "A waiting list failed to close");
+        const auto b_done = fence_value;
+        Sleep(30);
+        ok &= Check(fence->GetCompletedValue() < b_done && after_b == 0u, "A wait without a producer did not hold its queue");
+        Slot<Write64Fn>(a, 0x240)(a, addr(&counter), 1u, 0u, 0u);
+        ok &= Check(submit_on(other, other_fence, other_value, {a}), "A producer list failed to close");
+        ok &= Check(completes(fence, b_done, 5000) && after_b == 1u && counter == 1u,
+                    "A producer on another queue submitted later did not release the wait");
+
+        // (b) Two queues wait on one word: graphics [>= 5, write 6] first, then compute [>= 4, write 5]
+        // with 4 in memory. Compute must not wait for the graphics write.
+        alignas(8) static volatile std::uint64_t shared = 4;
+        void* gfx = list();
+        void* cmp = list();
+        if (!Check(gfx && cmp, "Open command list")) return false;
+        Slot<Wait64Fn>(gfx, 0x250)(gfx, addr(&shared), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 5u, 0u);
+        Slot<Write64Fn>(gfx, 0x240)(gfx, addr(&shared), 6u, 0u, 0u);
+        Slot<Wait64Fn>(cmp, 0x250)(cmp, addr(&shared), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 4u, 0u);
+        Slot<Write64Fn>(cmp, 0x240)(cmp, addr(&shared), 5u, 0u, 0u);
+        ok &= Check(submit_on(queue, fence, fence_value, {gfx}), "A waiting list failed to close");
+        const auto gfx_done = fence_value;
+        ok &= Check(submit_on(other, other_fence, other_value, {cmp}), "A waiting list failed to close");
+        ok &= Check(completes(other_fence, other_value, 5000) && completes(fence, gfx_done, 5000) && shared == 6u,
+                    "Waits on one word from two queues deadlocked or ran out of order");
+
+        // (c) The CPU writes the word; the mask limits the comparison to the low byte.
+        alignas(4) static volatile std::uint32_t flag = 0, after_c = 0;
+        void* c = list();
+        if (!Check(c != nullptr, "Open command list")) return false;
+        Slot<Wait32Fn>(c, 0x248)(c, addr(&flag), D3D12_COMPARISON_FUNC_EQUAL, 7u, 0xFFu, 0u);
+        Slot<Write32Fn>(c, 0x238)(c, addr(&after_c), 1u, 0u, 0u);
+        ok &= Check(submit_on(queue, fence, fence_value, {c}), "A waiting list failed to close");
+        const auto c_done = fence_value;
+        Sleep(30);
+        ok &= Check(fence->GetCompletedValue() < c_done && after_c == 0u, "A wait for a CPU write did not hold its queue");
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&flag), 0x107);
+        ok &= Check(completes(fence, c_done, 5000) && after_c == 1u, "A CPU write did not release the wait");
+
+        // (d) The queue's own earlier write resets a word that satisfies the wait at submission:
+        // the wait sees the reset value and holds until the CPU raises the word.
+        alignas(8) static volatile std::uint64_t level = 5;
+        alignas(4) static volatile std::uint32_t after_d = 0;
+        void* reset = list();
+        void* dl = list();
+        if (!Check(reset && dl, "Open command list")) return false;
+        Slot<Write64Fn>(reset, 0x240)(reset, addr(&level), 0u, 0u, 0u);
+        Slot<Wait64Fn>(dl, 0x250)(dl, addr(&level), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 5u, 0u);
+        Slot<Write32Fn>(dl, 0x238)(dl, addr(&after_d), 1u, 0u, 0u);
+        ok &= Check(submit_on(queue, fence, fence_value, {reset, dl}), "A waiting list failed to close");
+        const auto d_done = fence_value;
+        Sleep(30);
+        ok &= Check(fence->GetCompletedValue() < d_done && level == 0u && after_d == 0u,
+                    "A wait behind its queue's own reset passed on the earlier value");
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&level), 9);
+        ok &= Check(completes(fence, d_done, 5000) && after_d == 1u && level == 9u, "A CPU write did not release the wait");
+
+        // (e) A pending timestamp of the same queue is compared once it is in memory.
+        ID3D12Fence* gate_e = make_gate();
+        alignas(8) static volatile std::uint64_t stamped = 0;
+        void* ts = list();
+        void* el = list();
+        if (!Check(gate_e && ts && el, "Open command list")) return false;
+        Slot<Write64Fn>(ts, 0x240)(ts, addr(&stamped), 0u, 0u, kSystemTimestamp);
+        Slot<Wait64Fn>(el, 0x250)(el, addr(&stamped), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1u, 0u);
+        ok &= Check(title_wait(gate_e), "Queue WaitX failed");
+        ok &= Check(submit_on(queue, fence, fence_value, {ts, el}), "A waiting list failed to close");
+        gate_e->Signal(1u);
+        ok &= Check(completes(fence, fence_value, 5000) && stamped != 0u, "A wait on the queue's own timestamp did not complete");
+
+        // (f) The queue's own pending write satisfies the wait: submission order decides it.
+        ID3D12Fence* gate_f = make_gate();
+        alignas(8) static volatile std::uint64_t ordered = 0;
+        alignas(4) static volatile std::uint32_t after_f = 0;
+        void* pl = list();
+        void* fl = list();
+        if (!Check(gate_f && pl && fl, "Open command list")) return false;
+        Slot<Write64Fn>(pl, 0x240)(pl, addr(&ordered), 3u, 0u, 0u);
+        Slot<Wait64Fn>(fl, 0x250)(fl, addr(&ordered), D3D12_COMPARISON_FUNC_EQUAL, 3u, 0u);
+        Slot<Write32Fn>(fl, 0x238)(fl, addr(&after_f), 1u, 0u, 0u);
+        ok &= Check(title_wait(gate_f), "Queue WaitX failed");
+        xsx::d3d::XsxD3D12Telemetry before_f{}, after_fifo{};
+        diag->GetTelemetry(&before_f);
+        ok &= Check(submit_on(queue, fence, fence_value, {pl, fl}), "A waiting list failed to close");
+        diag->GetTelemetry(&after_fifo);
+        ok &= Check(after_fifo.value_wait_fifo == before_f.value_wait_fifo + 1 &&
+                        after_fifo.value_wait_tickets == before_f.value_wait_tickets,
+                    "A wait on the queue's own pending write did not follow submission order");
+        gate_f->Signal(1u);
+        ok &= Check(completes(fence, fence_value, 5000) && ordered == 3u && after_f == 1u,
+                    "A wait on the queue's own pending write did not complete");
+
+        // (g) Memory satisfies the wait at submission, but a title fence wait holds the queue
+        // while the word changes: the wait is decided once the queue gets there.
+        ID3D12Fence* gate_g = make_gate();
+        alignas(8) static volatile std::uint64_t held = 1;
+        alignas(4) static volatile std::uint32_t after_g = 0;
+        void* gl = list();
+        if (!Check(gate_g && gl, "Open command list")) return false;
+        Slot<Wait64Fn>(gl, 0x250)(gl, addr(&held), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1u, 0u);
+        Slot<Write32Fn>(gl, 0x238)(gl, addr(&after_g), 1u, 0u, 0u);
+        ok &= Check(title_wait(gate_g), "Queue WaitX failed");
+        ok &= Check(submit_on(queue, fence, fence_value, {gl}), "A waiting list failed to close");
+        const auto g_done = fence_value;
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&held), 0);
+        gate_g->Signal(1u);
+        Sleep(30);
+        ok &= Check(fence->GetCompletedValue() < g_done && after_g == 0u,
+                    "A wait behind a title fence wait was decided at submission");
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&held), 2);
+        ok &= Check(completes(fence, g_done, 5000) && after_g == 1u, "A CPU write did not release the wait");
+
+        xsx::d3d::XsxD3D12Telemetry end{};
+        diag->GetTelemetry(&end);
+        // Tickets: (a), graphics in (b), (c), (d), (e), (g); compute in (b) is settled by memory.
+        ok &= Check(end.value_wait_tickets == start.value_wait_tickets + 6 &&
+                        end.value_wait_satisfied == start.value_wait_satisfied + 6 &&
+                        end.value_wait_immediate == start.value_wait_immediate + 1 &&
+                        end.value_wait_fifo == start.value_wait_fifo + 1,
+                    "Value waits took unexpected paths");
+        if (!ok) {
+            std::fprintf(stderr, "  value waits: tickets %llu satisfied %llu immediate %llu fifo %llu\n",
+                         static_cast<unsigned long long>(end.value_wait_tickets - start.value_wait_tickets),
+                         static_cast<unsigned long long>(end.value_wait_satisfied - start.value_wait_satisfied),
+                         static_cast<unsigned long long>(end.value_wait_immediate - start.value_wait_immediate),
+                         static_cast<unsigned long long>(end.value_wait_fifo - start.value_wait_fifo));
+        }
+        for (void* cl : lists) reinterpret_cast<IUnknown*>(cl)->Release();
+        for (ID3D12Fence* gate : {gate_e, gate_f, gate_g}) gate->Release();
+        other_fence->Release();
+        reinterpret_cast<IUnknown*>(other)->Release();
+    }
     for (void* cl : {producer, consumer, published}) reinterpret_cast<IUnknown*>(cl)->Release();
     fence->Release();
     for (void* used : allocators) reinterpret_cast<IUnknown*>(used)->Release();
@@ -1201,7 +1385,26 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     ok &= Check(RunAbortChild("zorder", &report) == xsx::kUnimplementedApiExit &&
                     report.find("slot 75 (+0x258) SetPixelShaderDepthForceZOrderX(TRUE)") != std::string::npos,
                 "A forced Z order with an unclassified pixel shader did not stop the title");
-    ok &= Check(RunAbortChild("wait") == xsx::kUnimplementedApiExit, "An unsatisfiable value wait did not stop the title");
+    ok &= Check(RunAbortChild("wait", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("Wait32BitValueX (address 0x") != std::string::npos &&
+                    report.find(", EQUAL reference 0x1 mask 0x0, mem=0x0: the reference has bits outside the mask)") !=
+                        std::string::npos,
+                "A value wait that no word can satisfy did not stop the title at recording");
+    ok &= Check(RunAbortChild("waitnever", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("Wait64BitValueX (address 0x") != std::string::npos &&
+                    report.find(", NEVER reference 0x0 mask 0xFFFFFFFFFFFFFFFF, mem=0x0: NEVER is never satisfied)") !=
+                        std::string::npos,
+                "A NEVER value wait did not stop the title");
+    ok &= Check(RunAbortChild("waitunreadable", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("mem=<unreadable>: address not readable)") != std::string::npos,
+                "A value wait on unreadable memory did not stop the title");
+    ok &= Check(RunAbortChild("waitsamequeue", &report, "XSX_VALUE_WAIT_DEADLOCK_MS", "50") == xsx::kUnimplementedApiExit &&
+                    report.find("GREATER_EQUAL reference 0x1 mask 0xFFFFFFFFFFFFFFFF, mem=0x0: deadlocked: only a later "
+                                "submission on the same queue writes a satisfying value)") != std::string::npos,
+                "A wait that only a later write of its own queue satisfies did not stop the title");
+    // The same wait with pending work on another queue that writes the word later.
+    ok &= Check(RunAbortChild("waitotherqueue", &report, "XSX_VALUE_WAIT_DEADLOCK_MS", "50") == 0,
+                "A wait with a pending producer on another queue was taken for a deadlock");
     return ok;
 }
 
@@ -1515,20 +1718,87 @@ int RunAbortScenario(void* dev, const char* scenario) {
         // A forced Z order with a pixel shader that cannot be proven free of memory writes.
         Slot<void(WINAPI*)(void*, BOOL)>(cl, 0x258)(cl, TRUE);
         Slot<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(cl, 0x60)(cl, 3u, 1u, 0u, 0u);
-    } else if (std::strcmp(scenario, "wait") == 0) {
-        // No submitted write and no memory value can satisfy this wait.
-        alignas(4) static volatile std::uint32_t never = 0;
-        Slot<void(WINAPI*)(void*, std::uint64_t, D3D12_COMPARISON_FUNC, UINT, UINT, UINT)>(cl, 0x248)(
-            cl, reinterpret_cast<std::uint64_t>(&never), D3D12_COMPARISON_FUNC_EQUAL, 1u, ~0u, 0u);
-        Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
-        void* lists[] = {cl};
-        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, lists);
+    } else if (std::strncmp(scenario, "wait", 4) == 0) {
+        using Wait32Fn = void(WINAPI*)(void*, std::uint64_t, D3D12_COMPARISON_FUNC, UINT, UINT, UINT);
+        using Wait64Fn = void(WINAPI*)(void*, std::uint64_t, D3D12_COMPARISON_FUNC, UINT64, UINT);
+        using Write64Fn = void(WINAPI*)(void*, std::uint64_t, UINT64, UINT, UINT);
+        using ExecuteFn = void(WINAPI*)(void*, UINT, void* const*);
+        const auto close = [](void* list) { return Slot<HRESULT(WINAPI*)(void*)>(list, 0x48)(list); };
+        const auto execute = [](void* q, void* list) {
+            void* lists[] = {list};
+            Slot<ExecuteFn>(q, 0x50)(q, 1u, lists);
+        };
+        const auto new_list = [&] {
+            void* list_alloc = nullptr;
+            void* list = nullptr;
+            Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+                dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &list_alloc);
+            if (list_alloc)
+                Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+                    dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, list_alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &list);
+            return list;
+        };
+        const auto new_fence = [&] {
+            ID3D12Fence* f = nullptr;
+            Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+                dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&f));
+            return f;
+        };
+        alignas(8) static volatile std::uint64_t word = 0;
+        const auto address = reinterpret_cast<std::uint64_t>(&word);
+        if (std::strcmp(scenario, "wait") == 0) {
+            // The mask leaves only 0, which never equals 1: stops at recording.
+            Slot<Wait32Fn>(cl, 0x248)(cl, address, D3D12_COMPARISON_FUNC_EQUAL, 1u, 0u, 0u);
+        } else if (std::strcmp(scenario, "waitnever") == 0) {
+            Slot<Wait64Fn>(cl, 0x250)(cl, address, D3D12_COMPARISON_FUNC_NEVER, 0u, 0u);
+        } else if (std::strcmp(scenario, "waitunreadable") == 0) {
+            // Reserved address space without committed pages.
+            void* reserved = VirtualAlloc(nullptr, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+            if (!reserved) return 2;
+            Slot<Wait32Fn>(cl, 0x248)(cl, reinterpret_cast<std::uint64_t>(reserved), D3D12_COMPARISON_FUNC_EQUAL, 1u, ~0u, 0u);
+            close(cl);
+            execute(queue, cl);
+        } else if (std::strcmp(scenario, "waitsamequeue") == 0 || std::strcmp(scenario, "waitotherqueue") == 0) {
+            ID3D12Fence* gate = nullptr;
+            if (std::strcmp(scenario, "waitotherqueue") == 0) {
+                // First a second queue that writes the word after a fence the CPU signals well past the grace period.
+                void* second = nullptr;
+                const D3D12_COMMAND_QUEUE_DESC second_desc{};
+                void* writer = new_list();
+                gate = new_fence();
+                if (FAILED(Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(
+                        dev, &second_desc, xsx::d3d::kIidID3D12CommandQueue, &second)) || !second || !writer || !gate)
+                    return 2;
+                Slot<Write64Fn>(writer, 0x240)(writer, address, 1u, 0u, 0u);
+                close(writer);
+                Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64, const void*)>(second, 0x128)(second, gate, 1u, nullptr);
+                execute(second, writer);
+            }
+            // [wait >= 1] and then [write 1] on the same queue: the write is published only after the wait.
+            void* producer = new_list();
+            ID3D12Fence* done = new_fence();
+            if (!producer || !done) return 2;
+            Slot<Wait64Fn>(cl, 0x250)(cl, address, D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1u, 0u);
+            Slot<Write64Fn>(producer, 0x240)(producer, address, 1u, 0u, 0u);
+            close(cl);
+            close(producer);
+            execute(queue, cl);
+            execute(queue, producer);
+            Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(queue, 0x80)(queue, done, 1u);
+            if (gate) {
+                Sleep(500);
+                gate->Signal(1u);
+            }
+            // The watcher stops the title within its grace period, or the second queue releases the wait.
+            for (int i = 0; i < 200 && done->GetCompletedValue() < 1u; ++i) Sleep(25);
+            return gate && done->GetCompletedValue() >= 1u && word == 1u ? 0 : 4;
+        }
     }
     return 3;
 }
 
 // Starts this test executable with an abort scenario and returns its exit code and stderr.
-DWORD RunAbortChild(const char* scenario, std::string* report) {
+DWORD RunAbortChild(const char* scenario, std::string* report, const char* env_name, const char* env_value) {
     wchar_t self[MAX_PATH]{};
     if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return 0;
     std::wstring command = L"\"" + std::wstring(self) + L"\" --abort-scenario ";
@@ -1542,7 +1812,10 @@ DWORD RunAbortChild(const char* scenario, std::string* report) {
     si.hStdError = write_end;
     si.hStdOutput = write_end;
     PROCESS_INFORMATION pi{};
+    // The child inherits the variable; this process read its settings when it created its device.
+    if (env_name) SetEnvironmentVariableA(env_name, env_value);
     const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    if (env_name) SetEnvironmentVariableA(env_name, nullptr);
     CloseHandle(write_end);
     if (!started) {
         CloseHandle(read_end);
