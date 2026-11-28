@@ -17,6 +17,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,6 +52,9 @@ public:
     bool RecordSlowBind(const PsoClassification& pipeline) noexcept;
 
     static std::wstring BuildPsoKeyName(std::uint64_t hash_lo, std::uint64_t hash_hi) noexcept;
+    // A stored pipeline name: BuildPsoKeyName, optionally followed by one variant suffix
+    // (_RL rect-list expansion, _QSM<digits> quad sample mask transform, _SM<4 hex> sample mask).
+    static bool IsPipelineKeyName(std::string_view name) noexcept;
 
     std::unique_lock<std::mutex> LockNativeBuild(const std::wstring& key);
     const std::string& NativeStageKey(const std::string& shader_cache_key) const noexcept;

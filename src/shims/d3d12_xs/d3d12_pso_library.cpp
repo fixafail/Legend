@@ -158,11 +158,7 @@ void D3D12PsoLibrary::LoadSegmentLocked(const std::filesystem::path& path, bool 
             while (!names.empty()) {
                 const auto end = names.find('\n');
                 const auto name = names.substr(0, end);
-                if (end == names.npos || (name.size() != 37 && name.size() != 40) ||
-                    !name.starts_with("PSO_") || name[20] != '_' ||
-                    name.substr(4,16).find_first_not_of("0123456789ABCDEF") != name.npos ||
-                    name.substr(21,16).find_first_not_of("0123456789ABCDEF") != name.npos ||
-                    (name.size() == 40 && !name.ends_with("_RL"))) {
+                if (end == names.npos || !IsPipelineKeyName(name)) {
                     std::snprintf(reason, sizeof(reason), "index entry %zu '%.*s'", segment->keys.size(),
                         static_cast<int>((std::min)(name.size(), std::size_t{48})), name.data());
                     break;
@@ -408,6 +404,24 @@ std::wstring D3D12PsoLibrary::BuildPsoKeyName(std::uint64_t hash_lo, std::uint64
                static_cast<unsigned long long>(hash_hi),
                static_cast<unsigned long long>(hash_lo));
     return std::wstring(buf);
+}
+
+bool D3D12PsoLibrary::IsPipelineKeyName(std::string_view name) noexcept {
+    constexpr std::string_view hex = "0123456789ABCDEF";
+    if (name.size() < 37 || !name.starts_with("PSO_") || name[20] != '_' ||
+        name.substr(4, 16).find_first_not_of(hex) != name.npos || name.substr(21, 16).find_first_not_of(hex) != name.npos)
+        return false;
+    const auto suffix = name.substr(37);
+    if (suffix.empty() || suffix == "_RL") return true;
+    if (suffix.starts_with("_QSM")) {
+        const auto version = suffix.substr(4);
+        return !version.empty() && version.size() <= 8 && version.find_first_not_of("0123456789") == name.npos;
+    }
+    if (suffix.starts_with("_SM")) {
+        const auto mask = suffix.substr(3);
+        return mask.size() == 4 && mask.find_first_not_of(hex) == name.npos;
+    }
+    return false;
 }
 
 std::unique_lock<std::mutex> D3D12PsoLibrary::LockNativeBuild(const std::wstring& key) {

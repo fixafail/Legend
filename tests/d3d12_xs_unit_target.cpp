@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -2717,6 +2718,254 @@ bool TestNamelessProgramHash() {
     return ok;
 }
 
+// --- DEC-199d: pipeline library keys with variant suffixes survive a reload ---
+Microsoft::WRL::ComPtr<ID3D12PipelineState> MakeNativeComputePso(ID3D12Device* device,
+                                                                 Microsoft::WRL::ComPtr<ID3D12RootSignature>& root,
+                                                                 D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+                                                                 std::vector<std::uint8_t>& code) {
+    D3D12_ROOT_PARAMETER uav{};
+    uav.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    uav.Descriptor = {0, 0};
+    const D3D12_ROOT_SIGNATURE_DESC rs{1, &uav, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    const auto serialize = d3d12 ? reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
+    Microsoft::WRL::ComPtr<ID3DBlob> blob;
+    if (!serialize || FAILED(serialize(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) ||
+        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)))) return {};
+    code = CompileTestShader("RWByteAddressBuffer o : register(u0);\n"
+                             "[numthreads(1, 1, 1)] void main() { o.Store(0, 7u); }\n", xsx::shader::ShaderStage::Compute);
+    if (code.empty()) return {};
+    desc = {};
+    desc.pRootSignature = root.Get();
+    desc.CS = {code.data(), code.size()};
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+    if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)))) return {};
+    return pso;
+}
+
+bool TestPipelineLibraryVariantKeys(ID3D12Device* device) {
+    using Library = xsx::d3d::D3D12PsoLibrary;
+    const std::string base = "PSO_0ED6F219182D7DF2_73D3BF1731B8E856";
+    bool ok = Check(Library::IsPipelineKeyName(base) && Library::IsPipelineKeyName(base + "_RL") &&
+                    Library::IsPipelineKeyName(base + "_QSM2") && Library::IsPipelineKeyName(base + "_QSM10") &&
+                    Library::IsPipelineKeyName(base + "_SM00FF"), "A valid pipeline key with a variant suffix was refused");
+    ok &= Check(!Library::IsPipelineKeyName(base + "_BAD") && !Library::IsPipelineKeyName(base + "_QSM") &&
+                !Library::IsPipelineKeyName(base + "_SM0FF") && !Library::IsPipelineKeyName(base + "_SM00fg") &&
+                !Library::IsPipelineKeyName(base + "_RL_QSM2") && !Library::IsPipelineKeyName("PSO_0ED6F219182D7DF2_73D3BF1731B8E85"),
+                "A malformed pipeline key was accepted");
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    std::vector<std::uint8_t> code;
+    const auto pso = MakeNativeComputePso(device, root, desc, code);
+    if (!Check(pso != nullptr, "Create a native compute pipeline for the library")) return false;
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    const auto dir = std::filesystem::path(temp) / ("xsx_plib_keys_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    const auto store_and_reload = [&](const std::vector<std::wstring>& names, std::uint64_t& resets, std::size_t& hits) {
+        Library library;
+        library.Initialize(device, dir, 0x1234ULL);
+        bool stored = true;
+        for (const auto& name : names) stored &= library.Store(name, pso.Get());
+        stored &= library.FlushToDisk(true);
+        library.Shutdown();
+        Library reloaded;
+        reloaded.Initialize(device, dir, 0x1234ULL);
+        hits = 0;
+        for (const auto& name : names) {
+            if (auto* loaded = reloaded.TryLoadCompute(name, desc)) {
+                ++hits;
+                loaded->Release();
+            }
+        }
+        resets = reloaded.GetStats().corrupt_resets;
+        reloaded.Shutdown();
+        return stored;
+    };
+    const std::wstring wide(base.begin(), base.end());
+    std::uint64_t resets = 0;
+    std::size_t hits = 0;
+    ok &= Check(store_and_reload({wide + L"_QSM2", wide + L"_SM00FF", wide + L"_RL"}, resets, hits) && resets == 0 && hits == 3,
+                "Pipelines stored under variant keys did not survive a reload");
+    std::filesystem::remove_all(dir, ec);
+    ok &= Check(store_and_reload({wide + L"_BAD"}, resets, hits) && resets == 1 && hits == 0,
+                "A segment with a malformed key was loaded");
+    std::filesystem::remove_all(dir, ec);
+    if (ok) std::printf("[PASS] DEC-199d pipeline library keeps _QSM2, _SM00FF and _RL entries across a reload\n");
+    return ok;
+}
+
+// --- DEC-199c: guest recordings that the desktop runtime refuses at Close ---
+struct TitleList {
+    void* alloc = nullptr;
+    void* list = nullptr;
+};
+TitleList MakeTitleList(void* dev, D3D12_COMMAND_LIST_TYPE type) {
+    TitleList l;
+    Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, type, __uuidof(ID3D12CommandAllocator), &l.alloc);
+    if (l.alloc)
+        Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, type, l.alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &l.list);
+    return l;
+}
+void ReleaseTitleList(TitleList& l) {
+    if (l.list) reinterpret_cast<IUnknown*>(l.list)->Release();
+    if (l.alloc) reinterpret_cast<IUnknown*>(l.alloc)->Release();
+    l = {};
+}
+HRESULT CloseTitleList(void* list) { return Slot<HRESULT(WINAPI*)(void*)>(list, 0x48)(list); }
+void ResetTitleList(TitleList& l) { Slot<HRESULT(WINAPI*)(void*, void*, void*)>(l.list, 0x50)(l.list, l.alloc, nullptr); }
+void* MakeTitleBuffer(void* dev, UINT64 bytes, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                   D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+    void* resource = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                          D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+        dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, xsx::d3d::kIidID3D12Resource, &resource);
+    return resource;
+}
+
+// Every pairing of these stages and accesses, as a global and as a buffer barrier, closes on direct,
+// compute and copy lists: SYNC_NONE with an access, an access without its stage, graphics accesses on
+// compute and copy queues and COMMON facing SYNC_NONE all fail a desktop Close without normalization.
+bool TestBarrierCombinationsClose(void* dev) {
+    // Single stages and accesses plus multi-bit scopes (PIXEL|COMPUTE, ALL_SHADING|COMPUTE, CLEAR_UAV|COMPUTE)
+    // and access sets (UAV|SRV, COPY_DEST|UAV, SHADING_RATE|SRV).
+    static constexpr UINT kSyncs[] = {0x0u, 0x1u, 0x2u, 0x10u, 0x40u, 0x80u, 0x200u, 0x800u, 0x2000u, 0x8000u,
+                                      0x90u, 0x1080u, 0x8080u};
+    static constexpr UINT kAccesses[] = {0x0u, 0x80000000u, 0x1u, 0x2u, 0x8u, 0x10u, 0x20u, 0x80u, 0x200u, 0x400u, 0x800u,
+                                         0x2000u, 0x10000u, 0x90u, 0x410u, 0x10080u};
+    void* buffer = MakeTitleBuffer(dev, 65536, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (!Check(buffer != nullptr, "Create a buffer for the barrier combinations")) return false;
+    bool ok = true;
+    std::size_t recordings = 0, failures = 0;
+    for (const auto type : {D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY}) {
+        auto l = MakeTitleList(dev, type);
+        if (!Check(l.list != nullptr, "Create a list for the barrier combinations")) {
+            ReleaseTitleList(l);
+            ok = false;
+            continue;
+        }
+        (void)CloseTitleList(l.list);
+        for (const bool as_buffer : {false, true}) {
+            for (const UINT sb : kSyncs) for (const UINT ab : kAccesses) for (const UINT sa : kSyncs) for (const UINT aa : kAccesses) {
+                if (!l.list) continue;
+                if ((++recordings & 1023u) == 0u) Slot<HRESULT(WINAPI*)(void*)>(l.alloc, 0x40)(l.alloc);
+                if (FAILED(Slot<HRESULT(WINAPI*)(void*, void*, void*)>(l.list, 0x50)(l.list, l.alloc, nullptr))) {
+                    // A recording that failed Close leaves its allocator unusable for this list.
+                    ReleaseTitleList(l);
+                    l = MakeTitleList(dev, type);
+                    if (!l.list) continue;
+                }
+                D3D12_BARRIER_GROUP group{};
+                D3D12_GLOBAL_BARRIER global{static_cast<D3D12_BARRIER_SYNC>(sb), static_cast<D3D12_BARRIER_SYNC>(sa),
+                                            static_cast<D3D12_BARRIER_ACCESS>(ab), static_cast<D3D12_BARRIER_ACCESS>(aa)};
+                D3D12_BUFFER_BARRIER buf{static_cast<D3D12_BARRIER_SYNC>(sb), static_cast<D3D12_BARRIER_SYNC>(sa),
+                                         static_cast<D3D12_BARRIER_ACCESS>(ab), static_cast<D3D12_BARRIER_ACCESS>(aa),
+                                         static_cast<ID3D12Resource*>(buffer), 0, UINT64_MAX};
+                group.Type = as_buffer ? D3D12_BARRIER_TYPE_BUFFER : D3D12_BARRIER_TYPE_GLOBAL;
+                group.NumBarriers = 1;
+                if (as_buffer) group.pBufferBarriers = &buf;
+                else group.pGlobalBarriers = &global;
+                Slot<void(WINAPI*)(void*, UINT, const D3D12_BARRIER_GROUP*)>(l.list, 0x490)(l.list, 1u, &group);
+                const HRESULT hr = CloseTitleList(l.list);
+                if (FAILED(hr)) {
+                    ReleaseTitleList(l);
+                    l = MakeTitleList(dev, type);
+                    if (l.list) (void)CloseTitleList(l.list);
+                }
+                if (FAILED(hr) && failures++ < 8)
+                    std::fprintf(stderr, "  barrier list %d %s sync 0x%X->0x%X access 0x%X->0x%X: Close hr=0x%08lX\n",
+                                 static_cast<int>(type), as_buffer ? "buffer" : "global", sb, sa, ab, aa, static_cast<unsigned long>(hr));
+            }
+        }
+        ok &= Check(l.list != nullptr, "A list for the barrier combinations could not be created again");
+        ReleaseTitleList(l);
+    }
+    reinterpret_cast<IUnknown*>(buffer)->Release();
+    ok &= Check(failures == 0, "A normalized barrier failed Close");
+    if (ok) std::printf("[PASS] DEC-199c %zu global and buffer barrier combinations close on direct, compute and copy lists\n", recordings);
+    return ok;
+}
+
+bool TestCloseValidRecordings(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    bool ok = TestBarrierCombinationsClose(dev);
+    // A texture in GENERIC_READ on a compute list: the buffer-only INDIRECT_ARGUMENT bit fails Close.
+    void* texture = nullptr;
+    {
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                              D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0xD8)(
+            dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, xsx::d3d::kIidID3D12Resource, &texture);
+    }
+    ok &= Check(texture != nullptr, "Create a texture for the legacy barrier");
+    for (const auto type : {D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT}) {
+        if (!texture) break;
+        auto l = MakeTitleList(dev, type);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = static_cast<ID3D12Resource*>(texture);
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
+        if (l.list) Slot<void(WINAPI*)(void*, UINT, const D3D12_RESOURCE_BARRIER*)>(l.list, 0xD0)(l.list, 1u, &b);
+        ok &= Check(l.list && SUCCEEDED(CloseTitleList(l.list)),
+                    type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "GENERIC_READ on a texture failed Close on a compute list"
+                                                            : "GENERIC_READ on a texture failed Close on a direct list");
+        ReleaseTitleList(l);
+    }
+    if (texture) reinterpret_cast<IUnknown*>(texture)->Release();
+    // ExecuteIndirect with MaxCommandCount 4096 and a count buffer in a 64-byte argument buffer.
+    void* rs = MakeTitleRootSignature(dev);
+    const auto code = CompileTestShader("RWByteAddressBuffer o : register(u0);\n"
+                                        "[numthreads(1, 1, 1)] void main() { o.Store(0, 7u); }\n", xsx::shader::ShaderStage::Compute);
+    void* pso = nullptr;
+    if (rs && !code.empty()) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+        cd.pRootSignature = static_cast<ID3D12RootSignature*>(rs);
+        cd.CS = {code.data(), code.size()};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**)>(dev, 0x58)(
+            dev, &cd, xsx::d3d::kIidID3D12PipelineState, &pso);
+    }
+    D3D12_INDIRECT_ARGUMENT_DESC arg{};
+    arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    const D3D12_COMMAND_SIGNATURE_DESC sig_desc{12, 1, &arg, 0};
+    void* sig = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void**)>(dev, 0x148)(
+        dev, &sig_desc, nullptr, __uuidof(ID3D12CommandSignature), &sig);
+    void* args = MakeTitleBuffer(dev, 64);
+    void* count = MakeTitleBuffer(dev, 64);
+    ok &= Check(rs && pso && sig && args && count, "Create the ExecuteIndirect fixtures");
+    if (rs && pso && sig && args && count) {
+        // Title root signatures execute only with the allowlist open; otherwise ExecuteIndirect records nothing.
+        diag->SetAllowGameRootSignatures(true);
+        const auto executed_before = xsx::GlobalTelemetry().indirect_executed.load();
+        auto l = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        if (l.list) {
+            Slot<void(WINAPI*)(void*, void*)>(l.list, 0x108)(l.list, rs);
+            Slot<void(WINAPI*)(void*, void*)>(l.list, 0xC8)(l.list, pso);
+            Slot<void(WINAPI*)(void*, ID3D12CommandSignature*, UINT, void*, UINT64, void*, UINT64)>(l.list, 0x1E8)(
+                l.list, static_cast<ID3D12CommandSignature*>(sig), 4096u, args, 0u, count, 0u);
+        }
+        ok &= Check(l.list && SUCCEEDED(CloseTitleList(l.list)),
+                    "ExecuteIndirect with MaxCommandCount 4096 in a 64-byte argument buffer failed Close");
+        ok &= Check(xsx::GlobalTelemetry().indirect_executed.load() == executed_before + 1,
+                    "The ExecuteIndirect fixture did not execute");
+        diag->SetAllowGameRootSignatures(false);
+        ReleaseTitleList(l);
+    }
+    for (void* object : {pso, sig, args, count, rs})
+        if (object) reinterpret_cast<IUnknown*>(object)->Release();
+    if (ok) std::printf("[PASS] DEC-199c texture GENERIC_READ on compute and direct lists, ExecuteIndirect beyond its argument buffer\n");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion() ||
         !TestAsyncPsoBindWaitHold() || !TestBulkGuestSnapshot() || !TestAddressBindings() ||
@@ -2760,6 +3009,8 @@ int main(int argc, char** argv) {
     if (!TestQuadMaskMemoryWrites(diag, probe)) return 1;
     if (!TestGuestBackingConcurrency(dev, diag)) return 1;
     if (!TestAddressUploadCache(diag->GetNativeDevice())) return 1;
+    if (!TestPipelineLibraryVariantKeys(diag->GetNativeDevice())) return 1;
+    if (!TestCloseValidRecordings(dev, diag)) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);

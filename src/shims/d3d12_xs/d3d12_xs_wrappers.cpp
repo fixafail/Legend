@@ -3089,6 +3089,7 @@ ID3D12PipelineState* EnsurePsoMaterializedForBind(XboxDevice* d, XboxPipelineSta
 void RecordUsedPipeline(XboxDevice* d, XboxPipelineState* pso) noexcept;
 void WriteGuestView(XboxDevice* d, std::uint64_t dest, GuestView token, [[maybe_unused]] UINT64 copied_from = 0);
 GuestView ReadGuestView(XboxDevice* d, std::uint64_t src);
+void DumpPendingInfoQueueErrors(ID3D12Device* nat_dev, const char* context_tag) noexcept;
 Microsoft::WRL::ComPtr<ID3D12Resource> LateAddressBacking(GuestView token, UINT64& offset);
 UINT WriteRawAddressSrv(XboxDevice* device, D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* buffer,
                         UINT64 offset, UINT64 bytes, const RawBufferOffsets* offsets = nullptr, UINT slot = 0);
@@ -3963,6 +3964,7 @@ struct XboxCommandList {
     bool is_open = true;
     bool has_valid_recording = true;
     bool close_failed = false; // the last Close() returned a failure to the caller
+    const char* last_op = nullptr; // name of the newest recorded method, for a Close() failure report
     std::vector<PipeMarker> pipe_markers;
     // A guest wait whose producer lies outside this list; resolved when the list is submitted.
     using ValueWait = ::xsx::d3d::ValueWait;
@@ -5534,6 +5536,7 @@ struct XboxCommandList {
     static D3D12_COMMAND_LIST_TYPE WINAPI GetType(XboxCommandList* s) { return s->native->GetType(); }
 
     static HRESULT WINAPI Close(XboxCommandList* s) {
+        const char* const last_recorded = s ? s->last_op : nullptr;
         if (TraceOp(s, "Close")) return S_OK;
         std::lock_guard<std::mutex> lock(s->state_mutex);
         if (!s->is_open) return S_OK;
@@ -5591,10 +5594,16 @@ struct XboxCommandList {
             static std::atomic<std::uint64_t> close_err_cnt{0};
             const auto n = close_err_cnt.fetch_add(1, std::memory_order_relaxed) + 1u;
             if (n <= 16u || (n % 256u) == 0u) {
-                char msg[160]{};
-                std::snprintf(msg, sizeof(msg), "CommandList::Close failed hr=0x%08lX (#%llu); the recording cannot be submitted",
-                              static_cast<unsigned long>(hr), static_cast<unsigned long long>(n));
+                static constexpr const char* kTypes[] = {"DIRECT", "BUNDLE", "COMPUTE", "COPY"};
+                const auto type = static_cast<UINT>(s->native->GetType());
+                char msg[640]{};
+                std::snprintf(msg, sizeof(msg),
+                              "CommandList::Close failed hr=0x%08lX (#%llu) on a %s list after %s with %s; the recording cannot be submitted",
+                              static_cast<unsigned long>(hr), static_cast<unsigned long long>(n), type < 4 ? kTypes[type] : "?",
+                              last_recorded ? last_recorded : "no traced method",
+                              s->bound_xpso ? DescribePsoProgram(s->bound_xpso->classification).c_str() : "no pipeline");
                 XSX_LOG_ERROR("d3d12_xs.dll", msg);
+                if (s->owner) DumpPendingInfoQueueErrors(s->owner->native, "CommandList::Close");
             }
             return hr;
         }
@@ -7296,6 +7305,14 @@ struct XboxCommandList {
                                                           const D3D12_RESOURCE_DESC& rd,
                                                           D3D12_COMMAND_LIST_TYPE cl_type) noexcept {
         std::uint32_t bits = static_cast<std::uint32_t>(raw_st) & 0x01403FFFu;
+        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            // Vertex, constant and index buffers, stream output, indirect arguments and acceleration
+            // structures are buffer uses. A compute list refuses INDIRECT_ARGUMENT on a texture at Close.
+            bits &= ~static_cast<std::uint32_t>(
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
+                D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+        }
         if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) {
             bits &= ~static_cast<std::uint32_t>(D3D12_RESOURCE_STATE_RENDER_TARGET);
         }
@@ -7442,6 +7459,7 @@ struct XboxCommandList {
     }
 
     static bool TraceOp(XboxCommandList* s, const char* name, std::uint64_t a = 0ULL, std::uint64_t b = 0ULL) noexcept {
+        if (s) s->last_op = name;
 #ifdef XSX_ENABLE_TRACE_OP
         static const std::string skip_list = [] {
             char buf[512]{};
@@ -8920,6 +8938,37 @@ struct XboxCommandList {
         if (TraceOp(s, "EndEvent")) return;
         if (EnsureOpen(s)) s->native->EndEvent();
     }
+    // D3D12 refuses at Close an ExecuteIndirect whose argument buffer cannot hold MaxCommandCount commands
+    // after ArgumentBufferOffset, also when a count buffer limits how many run. A Scarlett title may pass a
+    // large MaxCommandCount with a count buffer; no command lies beyond the end of its argument buffer, so
+    // the native maximum is the number that fits. A count that is not a whole, aligned UINT inside its
+    // buffer has no native form.
+    static UINT IndirectCommandsThatFit(UINT stride, ID3D12Resource* args, UINT64 offset, UINT max, ID3D12Resource* count,
+                                        UINT64 count_offset, const void* caller) {
+        if (count && ((count_offset & 3u) || count_offset > count->GetDesc().Width ||
+                      count->GetDesc().Width - count_offset < sizeof(UINT))) {
+            char method[160];
+            std::snprintf(method, sizeof(method), "ExecuteIndirect count at offset %llu of a %llu-byte buffer",
+                          static_cast<unsigned long long>(count_offset), static_cast<unsigned long long>(count->GetDesc().Width));
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 61, method, caller);
+        }
+        if (!stride || !args) return max;
+        const UINT64 width = args->GetDesc().Width;
+        const UINT64 fit64 = offset < width ? (width - offset) / stride : 0u;
+        const UINT fit = static_cast<UINT>((std::min<UINT64>)(max, fit64));
+        if (fit != max) {
+            static std::atomic<std::uint32_t> logged{0};
+            if (logged.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                char msg[224]{};
+                std::snprintf(msg, sizeof(msg),
+                              "ExecuteIndirect MaxCommandCount %u at offset %llu of a %llu-byte argument buffer (stride %u): %u fit%s",
+                              max, static_cast<unsigned long long>(offset), static_cast<unsigned long long>(width), stride, fit,
+                              count ? ", the count buffer decides how many run" : "");
+                XSX_LOG_WARN("D3D12", msg);
+            }
+        }
+        return fit;
+    }
     static void WINAPI ExecuteIndirect(XboxCommandList* s, ID3D12CommandSignature* cs, UINT maxc, void* arg, UINT64 aoff, void* cnt, UINT64 coff) {
         if (TraceOp(s, "ExecuteIndirect")) return;
         const bool open_ok = EnsureOpen(s);
@@ -9398,7 +9447,9 @@ struct XboxCommandList {
                     TraceComputeRootState(s, "indirect");
                 }
                 if (!is_comp) ApplyQuadSampleMask(s, _ReturnAddress());
-                s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
+                if (const UINT fit = IndirectCommandsThatFit(known ? action.probe_layout.stride : 0u, nat_arg, aoff, maxc, nat_count, coff,
+                                                             _ReturnAddress()))
+                    s->native->ExecuteIndirect(cs, fit, nat_arg, aoff, nat_count, coff);
                 EndComputeOpTiming(s, ind_timing_idx);
                 if (s->bound_xpso && s->bound_xpso->is_compute_pso) {
                     s->NoteWorldComputeActivity();
@@ -9419,7 +9470,9 @@ struct XboxCommandList {
                     TraceComputeRootState(s, "indirect");
                 }
                 if (!is_comp) ApplyQuadSampleMask(s, _ReturnAddress());
-                s->native->ExecuteIndirect(cs, maxc, nat_arg, aoff, nat_count, coff);
+                if (const UINT fit = IndirectCommandsThatFit(known ? action.probe_layout.stride : 0u, nat_arg, aoff, maxc, nat_count, coff,
+                                                             _ReturnAddress()))
+                    s->native->ExecuteIndirect(cs, fit, nat_arg, aoff, nat_count, coff);
                 EndComputeOpTiming(s, ind_timing_idx);
             }
 #endif
@@ -9570,34 +9623,90 @@ struct XboxCommandList {
         if (TraceOp(s, "SyncBottomOfPipeX")) return;
         if (EnsureOpen(s)) FullPipelineSync(s);
     }
-    // Synchronization and access a command list of this type can express. Graphics accesses cannot
-    // occur on compute or copy queues and are removed; a stage the queue does not know becomes
-    // SYNC_ALL, which waits for more, never for less. Returns false when the stripped accesses leave
-    // nothing on either side: the dependency then concerns work this queue cannot run.
-    static bool QueueSyncAccess(D3D12_COMMAND_LIST_TYPE type, D3D12_BARRIER_SYNC& sync_before, D3D12_BARRIER_SYNC& sync_after,
-                                D3D12_BARRIER_ACCESS& access_before, D3D12_BARRIER_ACCESS& access_after) {
-        if (type == D3D12_COMMAND_LIST_TYPE_DIRECT || type == D3D12_COMMAND_LIST_TYPE_BUNDLE) return true;
-        const bool copy = type == D3D12_COMMAND_LIST_TYPE_COPY;
+    // Stages that may synchronize each access on the desktop runtime, measured with Agility SDK 1.614 by
+    // closing one global barrier per stage and access (a missing pairing fails Close with E_INVALIDARG).
+    static UINT StagesForAccess(UINT access_bit) {
+        constexpr UINT kAll = 0x1u, kDraw = 0x2u, kIndexInput = 0x4u, kVertex = 0x8u, kPixel = 0x10u, kDepth = 0x20u,
+                       kRenderTarget = 0x40u, kCompute = 0x80u, kRaytracing = 0x100u, kCopy = 0x200u, kResolve = 0x400u,
+                       kIndirect = 0x800u, kAllShading = 0x1000u, kNonPixel = 0x2000u, kEmitPostbuild = 0x4000u,
+                       kClearUav = 0x8000u, kBuildRtas = 0x800000u, kCopyRtas = 0x1000000u;
+        switch (access_bit) {
+            case 0x1u: case 0x100u: return kAll | kDraw | kVertex | kAllShading | kNonPixel;            // VERTEX_BUFFER, STREAM_OUTPUT
+            case 0x2u: return kAll | kDraw | kVertex | kPixel | kCompute | kAllShading | kNonPixel;     // CONSTANT_BUFFER
+            case 0x4u: return kAll | kDraw | kIndexInput;                                              // INDEX_BUFFER
+            case 0x8u: return kAll | kDraw | kRenderTarget;                                            // RENDER_TARGET
+            case 0x10u: return kAll | kDraw | kVertex | kPixel | kCompute | kRaytracing | kAllShading | kNonPixel |
+                               kEmitPostbuild | kClearUav | kBuildRtas | kCopyRtas;                    // UNORDERED_ACCESS
+            case 0x20u: case 0x40u: return kAll | kDraw | kDepth;                                      // DEPTH_STENCIL_WRITE/READ
+            case 0x80u: return kAll | kDraw | kVertex | kPixel | kCompute | kRaytracing | kAllShading | kNonPixel |
+                               kBuildRtas;                                                             // SHADER_RESOURCE
+            case 0x200u: return kAll | kDraw | kIndirect;                                              // INDIRECT_ARGUMENT
+            case 0x400u: case 0x800u: return kAll | kCopy;                                             // COPY_DEST/SOURCE
+            case 0x1000u: case 0x2000u: return kAll | kResolve;                                        // RESOLVE_DEST/SOURCE
+            case 0x4000u: return kAll | kCompute | kRaytracing | kAllShading | kNonPixel | kEmitPostbuild | kBuildRtas |
+                                 kCopyRtas;                                                            // RTAS_READ
+            case 0x8000u: return kAll | kCompute | kRaytracing | kAllShading | kNonPixel | kBuildRtas | kCopyRtas; // RTAS_WRITE
+            case 0x10000u: return kAll | kDraw | kPixel | kAllShading;                                 // SHADING_RATE_SOURCE
+            default: return kAll;
+        }
+    }
+    // Every stage of the scope may synchronize every access. A multi-stage scope is accepted only when
+    // each pairing is; otherwise the caller widens it to SYNC_ALL, which waits for more, never for less.
+    static bool StagesFitAccesses(UINT sync, UINT access) {
+        for (UINT bits = access; bits; bits &= bits - 1)
+            if (sync & ~StagesForAccess(bits & (0u - bits))) return false;
+        return true;
+    }
+    // Synchronization and access as a desktop command list of this type accepts them (measured with
+    // Agility SDK 1.614; D3D12EnhancedBarriers for the SYNC_NONE rule). Close fails with E_INVALIDARG for a
+    // stage or access the queue type lacks, an access on a SYNC_NONE side, a stage that cannot synchronize
+    // an access, SYNC_CLEAR_UNORDERED_ACCESS_VIEW without UNORDERED_ACCESS, and ACCESS_COMMON before unless
+    // COMMON also follows. Graphics accesses cannot occur on compute or copy queues and a buffer has no
+    // texture-only accesses, so those bits leave; every other repair widens a scope to SYNC_ALL or a
+    // COMMON side to a full barrier, which waits for more, never for less. Returns false when nothing is
+    // left to order: no side synchronizes, or a side lost all its accesses while the other has none.
+    static bool NormalizeBarrier(D3D12_COMMAND_LIST_TYPE type, bool buffer, D3D12_BARRIER_SYNC& sync_before,
+                                 D3D12_BARRIER_SYNC& sync_after, D3D12_BARRIER_ACCESS& access_before,
+                                 D3D12_BARRIER_ACCESS& access_after) {
+        constexpr UINT kAll = 0x1u, kCommon = 0u, kNoAccess = 0x80000000u, kClearUav = 0x8000u;
+        // Every stage but the video ones: ALL through CLEAR_UAV, BUILD_RTAS, COPY_RTAS.
+        constexpr UINT kDirectSync = 0xFFFFu | 0x800000u | 0x1000000u;
         // ALL, COMPUTE_SHADING, RAYTRACING, COPY, EXECUTE_INDIRECT, ALL_SHADING, NON_PIXEL_SHADING,
         // EMIT_RTAS_POSTBUILD, CLEAR_UAV, BUILD_RTAS, COPY_RTAS
         constexpr UINT kComputeSync = 0x1u | 0x80u | 0x100u | 0x200u | 0x800u | 0x1000u | 0x2000u | 0x4000u | 0x8000u |
                                       0x800000u | 0x1000000u;
+        // ALL, COPY. The runtime also accepts EXECUTE_INDIRECT with INDIRECT_ARGUMENT on a copy list, but a
+        // copy queue runs no indirect commands, and the NVIDIA driver faults on such a buffer barrier.
         constexpr UINT kCopySync = 0x1u | 0x200u;
+        // VERTEX_BUFFER through SHADING_RATE_SOURCE (no video accesses)
+        constexpr UINT kDirectAccess = 0x1FFFFu;
         // CONSTANT_BUFFER, UAV, SHADER_RESOURCE, INDIRECT_ARGUMENT, COPY_DEST, COPY_SOURCE, RTAS_READ, RTAS_WRITE
         constexpr UINT kComputeAccess = 0x2u | 0x10u | 0x80u | 0x200u | 0x400u | 0x800u | 0x4000u | 0x8000u;
-        constexpr UINT kCopyAccess = 0x400u | 0x800u;
-        constexpr UINT kNoAccess = 0x80000000u;
-        const auto fix = [copy](D3D12_BARRIER_SYNC& sync, D3D12_BARRIER_ACCESS& access) {
+        constexpr UINT kCopyAccess = 0x400u | 0x800u; // COPY_DEST, COPY_SOURCE
+        // RENDER_TARGET, DEPTH_STENCIL_WRITE/READ, RESOLVE_DEST/SOURCE, SHADING_RATE_SOURCE
+        constexpr UINT kTextureOnlyAccess = 0x8u | 0x20u | 0x40u | 0x1000u | 0x2000u | 0x10000u;
+        const bool copy = type == D3D12_COMMAND_LIST_TYPE_COPY;
+        const bool compute = type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        const UINT queue_sync = copy ? kCopySync : compute ? kComputeSync : kDirectSync;
+        const UINT queue_access = (copy ? kCopyAccess : compute ? kComputeAccess : kDirectAccess) & ~(buffer ? kTextureOnlyAccess : 0u);
+        const auto fix = [&](D3D12_BARRIER_SYNC& sync, D3D12_BARRIER_ACCESS& access) {
             UINT s = static_cast<UINT>(sync), a = static_cast<UINT>(access);
-            if (s & ~(copy ? kCopySync : kComputeSync)) s = 0x1u;
             bool emptied = false;
-            if (a != kNoAccess && a != 0u) {
-                a &= copy ? kCopyAccess : kComputeAccess;
+            if (s & ~queue_sync) s = kAll;
+            if (a != kNoAccess && a != kCommon) {
+                a &= queue_access;
                 if (!a) {
+                    // Only accesses this queue never performs.
                     a = kNoAccess;
                     s = 0u;
                     emptied = true;
                 }
+            }
+            if (!s) a = kNoAccess; // SYNC_NONE pairs with NO_ACCESS only
+            else if (a == kNoAccess || a == kCommon) {
+                if (s & kClearUav) s = kAll;
+            } else if (!StagesFitAccesses(s, a)) {
+                s = kAll;
             }
             sync = static_cast<D3D12_BARRIER_SYNC>(s);
             access = static_cast<D3D12_BARRIER_ACCESS>(a);
@@ -9605,8 +9714,15 @@ struct XboxCommandList {
         };
         const bool emptied_before = fix(sync_before, access_before);
         const bool emptied_after = fix(sync_after, access_after);
-        return !((emptied_before || emptied_after) && access_before == D3D12_BARRIER_ACCESS_NO_ACCESS &&
-                 access_after == D3D12_BARRIER_ACCESS_NO_ACCESS);
+        if (!sync_before && !sync_after) return false;
+        if ((emptied_before || emptied_after) && access_before == D3D12_BARRIER_ACCESS_NO_ACCESS &&
+            access_after == D3D12_BARRIER_ACCESS_NO_ACCESS) return false;
+        // COMMON before (any earlier access) closes only against COMMON after; a full barrier orders both.
+        if (access_before == D3D12_BARRIER_ACCESS_COMMON) {
+            sync_before = sync_after = D3D12_BARRIER_SYNC_ALL;
+            access_before = access_after = D3D12_BARRIER_ACCESS_COMMON;
+        }
+        return true;
     }
     // A desktop global barrier with a depth-stencil write before any other access fails Close with
     // E_INVALIDARG. Depth textures move between DEPTH_WRITE, DEPTH_READ and the read states through
@@ -9757,7 +9873,7 @@ struct XboxCommandList {
     // UNDEFINED transitions them from that real state.
     static void WINAPI Barrier(XboxCommandList* s, UINT count, const D3D12_BARRIER_GROUP* groups) {
         const void* caller = _ReturnAddress();
-        if (!EnsureOpen(s) || !count) return;
+        if (TraceOp(s, "Barrier") || !EnsureOpen(s) || !count) return;
         if (!groups) xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier without groups", caller);
         const auto type = s->native->GetType();
         std::size_t total = 0;
@@ -9771,7 +9887,7 @@ struct XboxCommandList {
                 xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier with split synchronization", caller);
             WithoutDepthAccess(ab);
             WithoutDepthAccess(aa);
-            if (QueueSyncAccess(type, sb, sa, ab, aa)) globals.push_back({sb, sa, ab, aa});
+            if (NormalizeBarrier(type, false, sb, sa, ab, aa)) globals.push_back({sb, sa, ab, aa});
         };
         for (UINT i = 0; i < count; ++i) {
             const auto& group = groups[i];
@@ -9792,7 +9908,14 @@ struct XboxCommandList {
                     }
                     if ((static_cast<UINT>(barrier.SyncBefore) | static_cast<UINT>(barrier.SyncAfter)) & 0x80000000u)
                         xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 146, "Barrier with split synchronization", caller);
-                    if (!QueueSyncAccess(type, barrier.SyncBefore, barrier.SyncAfter, barrier.AccessBefore, barrier.AccessAfter)) continue;
+                    if (!NormalizeBarrier(type, true, barrier.SyncBefore, barrier.SyncAfter, barrier.AccessBefore, barrier.AccessAfter)) continue;
+                    if (type == D3D12_COMMAND_LIST_TYPE_COPY) {
+                        // The NVIDIA driver faults on any enhanced buffer barrier in a copy list (a fresh native
+                        // list with ALL/COPY_DEST -> COPY/COPY_DEST is enough). A buffer has no layout, so a
+                        // global barrier with the same stages and accesses orders the same work.
+                        globals.push_back({barrier.SyncBefore, barrier.SyncAfter, barrier.AccessBefore, barrier.AccessAfter});
+                        continue;
+                    }
                     barrier.pResource = native;
                     buffers.push_back(barrier);
                 }
