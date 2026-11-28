@@ -183,7 +183,7 @@ HWND CreateHiddenTestWindow(UINT w, UINT h) {
 // The command list table follows the Scarlett function table order. Slots without real
 // behaviour stop the title (trap) unless they are pure hints, and the moved methods,
 // value waits and bottom-of-pipe writes behave as the guest API defines them.
-DWORD RunAbortChild(const char* scenario);
+DWORD RunAbortChild(const char* scenario, std::string* report = nullptr);
 
 bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     using xsx::d3d::abi::Interface;
@@ -196,7 +196,10 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         {Interface::CommandList, 59, "InsertGpuMarker", SlotKind::hint},
         {Interface::CommandList, 62, "CopyMemoryToMemoryX", SlotKind::trap},
         {Interface::CommandList, 73, "Wait32BitValueX", SlotKind::implemented},
+        {Interface::CommandList, 75, "SetPixelShaderDepthForceZOrderX", SlotKind::implemented},
         {Interface::CommandList, 95, "KickoffX", SlotKind::trap},
+        {Interface::CommandList, 128, "RSSetShadingRateX", SlotKind::implemented},
+        {Interface::CommandList, 142, "OMSetSampleMaskX", SlotKind::implemented},
         {Interface::CommandList, 100, "DispatchMeshX", SlotKind::trap},
         {Interface::CommandList, 101, "DriverHintX", SlotKind::hint},
         {Interface::CommandList, 103, "SampleCountersX", SlotKind::trap},
@@ -246,7 +249,7 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     // Slot counts per table: size, hints and traps.
     struct Count { Interface iface; UINT size, hints, traps; };
     const Count counts[] = {
-        {Interface::CommandList, 192, 11, 87}, {Interface::Device, 192, 17, 102}, {Interface::CommandQueue, 40, 8, 6},
+        {Interface::CommandList, 192, 11, 84}, {Interface::Device, 192, 17, 102}, {Interface::CommandQueue, 40, 8, 6},
         {Interface::PipelineState, 14, 1, 8}, {Interface::Resource, 20, 2, 2}, {Interface::Fence, 24, 0, 11},
         {Interface::DescriptorHeap, 16, 0, 5}, {Interface::CommandAllocator, 192, 0, 182},
         {Interface::StateObjectProperties, 8, 0, 1}, {Interface::DxgiOutput, 32, 0, 22},
@@ -354,6 +357,20 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         Slot<ULONG(WINAPI*)(void*)>(buffer, 0x10)(buffer);
     }
 
+    // Slots 75/128/142 with values whose result the native pipeline reproduces exactly: no forced
+    // Z order, an all-ones sample mask, and coarse pixel centres without coarse shading.
+    {
+        void* state_cl = open_list();
+        if (!Check(state_cl != nullptr, "Open command list")) return false;
+        struct ShadingRateSettingsX { UINT type; UINT value; } centres{1u, 0x00001100u};
+        Slot<void(WINAPI*)(void*, BOOL)>(state_cl, 0x258)(state_cl, FALSE);
+        Slot<void(WINAPI*)(void*, UINT64)>(state_cl, 0x470)(state_cl, ~0ULL);
+        Slot<void(WINAPI*)(void*, const ShadingRateSettingsX*)>(state_cl, 0x400)(state_cl, &centres);
+        Slot<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(state_cl, 0x60)(state_cl, 3u, 1u, 0u, 0u);
+        ok &= Check(run({state_cl}), "Draw with exact slot 75/128/142 state did not complete");
+        reinterpret_cast<IUnknown*>(state_cl)->Release();
+    }
+
     // Slot 129 reaches DispatchMesh; slot 148 takes two 32-bit arguments.
     void* mesh_cl = open_list();
     if (!Check(mesh_cl != nullptr, "Open command list")) return false;
@@ -402,7 +419,13 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     fence->Release();
     for (void* used : allocators) reinterpret_cast<IUnknown*>(used)->Release();
     reinterpret_cast<IUnknown*>(queue)->Release();
-    ok &= Check(RunAbortChild("trap") == xsx::kUnimplementedApiExit, "A trap slot did not stop the title");
+    std::string report;
+    ok &= Check(RunAbortChild("trap", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("slot 62 (+0x1F0) CopyMemoryToMemoryX (rdx=0x10000 r8=0x20000 r9=0x4)") != std::string::npos,
+                "A trap slot did not stop the title with its argument registers");
+    ok &= Check(RunAbortChild("zorder", &report) == xsx::kUnimplementedApiExit &&
+                    report.find("slot 75 (+0x258) SetPixelShaderDepthForceZOrderX(TRUE)") != std::string::npos,
+                "A forced Z order with an unclassified pixel shader did not stop the title");
     ok &= Check(RunAbortChild("wait") == xsx::kUnimplementedApiExit, "An unsatisfiable value wait did not stop the title");
     return ok;
 }
@@ -423,6 +446,10 @@ int RunAbortScenario(void* dev, const char* scenario) {
     if (std::strcmp(scenario, "trap") == 0) {
         // CopyMemoryToMemoryX (+0x1F0) has no implementation yet.
         Slot<void(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT64, UINT)>(cl, 0x1F0)(cl, 0x10000ULL, 0x20000ULL, 4u, 0u);
+    } else if (std::strcmp(scenario, "zorder") == 0) {
+        // A forced Z order with a pixel shader that cannot be proven free of memory writes.
+        Slot<void(WINAPI*)(void*, BOOL)>(cl, 0x258)(cl, TRUE);
+        Slot<void(WINAPI*)(void*, UINT, UINT, UINT, UINT)>(cl, 0x60)(cl, 3u, 1u, 0u, 0u);
     } else if (std::strcmp(scenario, "wait") == 0) {
         // No submitted write and no memory value can satisfy this wait.
         alignas(4) static volatile std::uint32_t never = 0;
@@ -435,18 +462,36 @@ int RunAbortScenario(void* dev, const char* scenario) {
     return 3;
 }
 
-// Starts this test executable with an abort scenario and returns its exit code.
-DWORD RunAbortChild(const char* scenario) {
+// Starts this test executable with an abort scenario and returns its exit code and stderr.
+DWORD RunAbortChild(const char* scenario, std::string* report) {
     wchar_t self[MAX_PATH]{};
     if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return 0;
     std::wstring command = L"\"" + std::wstring(self) + L"\" --abort-scenario ";
     for (const char* c = scenario; *c; ++c) command.push_back(static_cast<wchar_t>(*c));
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    HANDLE read_end = nullptr, write_end = nullptr;
+    if (!CreatePipe(&read_end, &write_end, &inherit, 0)) return 0;
+    SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdError = write_end;
+    si.hStdOutput = write_end;
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return 0;
+    const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    CloseHandle(write_end);
+    if (!started) {
+        CloseHandle(read_end);
+        return 0;
+    }
+    std::string output;
+    char chunk[4096];
+    DWORD got = 0;
+    while (ReadFile(read_end, chunk, sizeof(chunk), &got, nullptr) && got) output.append(chunk, got);
+    CloseHandle(read_end);
     DWORD code = 0;
     if (WaitForSingleObject(pi.hProcess, 60000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
     GetExitCodeProcess(pi.hProcess, &code);
+    if (report) *report = std::move(output);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return code;

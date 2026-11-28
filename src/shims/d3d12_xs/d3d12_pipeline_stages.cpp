@@ -416,4 +416,11 @@ std::pair<PipelineStage::Result, PipelineStage::Result> PipelineStages::LinkMesh
     return pair_res;
 }
 
+shader::GuestMemoryWrites PipelineStage::MemoryWrites() {
+    std::call_once(memory_writes_once_, [this] {
+        memory_writes_ = shader::ClassifyGuestMemoryWrites(source.data(), source.size(), kind);
+    });
+    return memory_writes_;
+}
+
 } // namespace xsx::d3d

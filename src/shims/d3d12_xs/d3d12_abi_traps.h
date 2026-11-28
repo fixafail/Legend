@@ -8,14 +8,22 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 namespace xsx::d3d::abi {
 
-// A guest slot without real behaviour: stops the title instead of dropping work.
+// A guest slot without real behaviour: stops the title instead of dropping work. The report
+// carries the first three integer argument registers (rdx, r8, r9). Floating-point arguments
+// arrive in xmm registers, and registers beyond the method's own parameters hold leftovers.
 template <Interface I, unsigned Slot>
-void __stdcall TrapSlot(void*) {
-    xsx::AbortUnimplementedApi(InterfaceName(I), Slot, MethodName(I, Slot), _ReturnAddress());
+void __stdcall TrapSlot(void*, std::uint64_t rdx, std::uint64_t r8, std::uint64_t r9) {
+    const auto name = MethodName(I, Slot);
+    char method[192];
+    std::snprintf(method, sizeof(method), "%.*s (rdx=0x%llX r8=0x%llX r9=0x%llX)", static_cast<int>(name.size()),
+                  name.data(), static_cast<unsigned long long>(rdx), static_cast<unsigned long long>(r8),
+                  static_cast<unsigned long long>(r9));
+    xsx::AbortUnimplementedApi(InterfaceName(I), Slot, method, _ReturnAddress());
 }
 
 // A pure performance, debug or profiling hint without observable effect. The zero

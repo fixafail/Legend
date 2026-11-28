@@ -3,6 +3,7 @@
 #include "shader/shader_recompiler.h"
 #include "shader/native_compute_optimizer.h"
 #include "shader/texture_access.h"
+#include "shader/guest_effects.h"
 #include <array>
 #include <map>
 #include <optional>
@@ -38,6 +39,11 @@ struct PipelineStage {
     std::unique_ptr<PixelLinks> links;
     std::unique_ptr<MeshPixelLinks> mesh_links;
     std::atomic<bool> keep_all_inputs{false};
+    // Guest stores, atomics or GDS operations with effects outside the invocation (decoded once).
+    shader::GuestMemoryWrites MemoryWrites();
+private:
+    std::once_flag memory_writes_once_;
+    shader::GuestMemoryWrites memory_writes_ = shader::GuestMemoryWrites::unknown;
 };
 
 class PipelineStages {

@@ -944,6 +944,8 @@ struct XboxPipelineState {
     std::vector<DeferredShaderStage> deferred_stages;
     std::shared_ptr<PipelineStage> mesh_source;
     std::shared_ptr<PipelineStage> pixel_source;
+    // Whether the guest pixel shader writes memory (decides slot 75 SetPixelShaderDepthForceZOrderX).
+    shader::GuestMemoryWrites ps_memory_writes = shader::GuestMemoryWrites::unknown;
     std::shared_ptr<PipelineStage> compute_source;
     std::shared_ptr<const shader::NativeShaderBinary> optimized_compute, optimized_pixel;
     std::wstring plib_key_name;
@@ -3881,6 +3883,11 @@ struct XboxCommandList {
         const void* caller = nullptr;
     };
     std::vector<ValueWait> value_waits;
+    // Slot 75 forced pixel Z order; a bundle inherits it from the list that executes it.
+    bool force_ps_z_order = false, force_ps_z_order_set = false, inherits_ps_z_order_draw = false;
+    // Slot 128 coarse pixel centre offsets (1/16 px, 1x1/2x1/1x2/2x2) and native coarse shading state.
+    std::uint32_t vrs_center_offsets = 0;
+    bool vrs_rate_coarse = false, vrs_image_bound = false, bundle_has_draws = false;
     std::vector<std::string> dred_shader_markers;
     std::string traced_stage;
     D3D12_VIEWPORT draw_viewport{};
@@ -4971,6 +4978,9 @@ struct XboxCommandList {
             s->ResetCommandMemory();
             s->pipe_markers.clear();
             s->value_waits.clear();
+            s->force_ps_z_order = s->force_ps_z_order_set = s->inherits_ps_z_order_draw = false;
+            s->vrs_center_offsets = 0;
+            s->vrs_rate_coarse = s->vrs_image_bound = s->bundle_has_draws = false;
             s->bundle_uploads.clear();
             s->lazy_texture_seeds.clear();
             s->texture_uses.Clear();
@@ -5528,6 +5538,9 @@ struct XboxCommandList {
             s->ResetCommandMemory();
             s->pipe_markers.clear();
             s->value_waits.clear();
+            s->force_ps_z_order = s->force_ps_z_order_set = s->inherits_ps_z_order_draw = false;
+            s->vrs_center_offsets = 0;
+            s->vrs_rate_coarse = s->vrs_image_bound = s->bundle_has_draws = false;
             s->bundle_uploads.clear();
             s->lazy_texture_seeds.clear();
             s->texture_uses.Clear();
@@ -5629,6 +5642,7 @@ struct XboxCommandList {
     static void WINAPI DrawInstanced(XboxCommandList* s, UINT vc, UINT ic, UINT sv, UINT si) {
         if (TraceOp(s, "DrawInstanced")) return;
         const bool open_ok = EnsureOpen(s);
+        if (open_ok) CheckPixelDrawState(s, _ReturnAddress());
         if (open_ok) EnsureBoundPsoReady(s);
         const bool can_placed = (s->bound_cbv_placed_base == 0ULL) || IsAnyGamePsoAllowlistActive();
         const bool exec = open_ok && s->has_bound_pso && s->bound_pso_allowed && s->has_graphics_rs &&
@@ -5652,6 +5666,7 @@ struct XboxCommandList {
     static void WINAPI DrawIndexedInstanced(XboxCommandList* s, UINT idx, UINT ic, UINT si, INT bv, UINT inst) {
         if (TraceOp(s, "DrawIndexedInstanced")) return;
         const bool open_ok = EnsureOpen(s);
+        if (open_ok) CheckPixelDrawState(s, _ReturnAddress());
         if (open_ok) EnsureBoundPsoReady(s);
         const bool can_placed = (s->bound_cbv_placed_base == 0ULL) || IsAnyGamePsoAllowlistActive();
         const bool exec = open_ok && s->has_bound_pso && s->bound_pso_allowed && s->has_graphics_rs &&
@@ -7204,6 +7219,8 @@ struct XboxCommandList {
                 s->live_command_memory.insert(s->live_command_memory.end(), xb->live_command_memory.begin(),
                                               xb->live_command_memory.end());
             if (xb->vtable == kCmdListVtable) {
+                CheckBundlePixelState(s, xb, _ReturnAddress());
+                if (xb->force_ps_z_order_set) s->force_ps_z_order = xb->force_ps_z_order;
                 // A write recorded in this list before the bundle can satisfy a wait inside it.
                 for (const auto& wait : xb->value_waits)
                     if (!ResolveValueWaitInList(s, wait)) s->value_waits.push_back(wait);
@@ -8463,6 +8480,7 @@ struct XboxCommandList {
     static void WINAPI ExecuteIndirect(XboxCommandList* s, ID3D12CommandSignature* cs, UINT maxc, void* arg, UINT64 aoff, void* cnt, UINT64 coff) {
         if (TraceOp(s, "ExecuteIndirect")) return;
         const bool open_ok = EnsureOpen(s);
+        if (open_ok) CheckPixelDrawState(s, _ReturnAddress());
         if (open_ok) EnsureBoundPsoReady(s);
         auto* nat_arg = UnwrapResource(arg);
         const bool is_comp = (s && s->bound_xpso) ? s->bound_xpso->is_compute_pso : false;
@@ -9180,6 +9198,69 @@ struct XboxCommandList {
     }
     // Slot 84 (+0x2A0) NopX(SizeBytes) only pads the guest command buffer.
     static void WINAPI NopX(XboxCommandList*, UINT) {}
+    // Slot 75 SetPixelShaderDepthForceZOrderX(ForceOrder): the guest pixel shader's own early/late Z
+    // directive then decides which pixels run. Depth, stencil and colour results are the same for every
+    // order; only a pixel shader that writes memory observes the difference.
+    static void WINAPI SetPixelShaderDepthForceZOrderX(XboxCommandList* s, BOOL force) {
+        if (!s) return;
+        s->force_ps_z_order = force != FALSE;
+        s->force_ps_z_order_set = true;
+    }
+    // Slot 142 OMSetSampleMaskX(QuadSampleMask): an all-ones mask leaves every sample enabled.
+    static void WINAPI OMSetSampleMaskX(XboxCommandList*, UINT64 mask) {
+        if (mask == UINT64_MAX) return;
+        char method[96];
+        std::snprintf(method, sizeof(method), "OMSetSampleMaskX(0x%016llX)", static_cast<unsigned long long>(mask));
+        xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 142, method, _ReturnAddress());
+    }
+    // D3D12XBOX_SHADING_RATE_SETTINGS: a type and a 32-bit union of bit fields.
+    struct ShadingRateSettingsX { UINT type; UINT value; };
+    // Slot 128 RSSetShadingRateX(pSettings). Type 1 programs the centres of coarse pixels in 1/16 px.
+    // Offsets for 1x1 would move the sample of every pixel; the native pipeline shades pixel centres.
+    static void WINAPI RSSetShadingRateX(XboxCommandList* s, const ShadingRateSettingsX* settings) {
+        constexpr UINT kPixelCenterOffsets = 1u;
+        if (!s) return;
+        if (!settings || settings->type != kPixelCenterOffsets || (settings->value & 0xFFu)) {
+            char method[96];
+            std::snprintf(method, sizeof(method), "RSSetShadingRateX(type %u, value 0x%08X)",
+                          settings ? settings->type : 0u, settings ? settings->value : 0u);
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 128, method, _ReturnAddress());
+        }
+        s->vrs_center_offsets = settings->value;
+    }
+    // Before a draw: state the native pipeline cannot express must not change the result.
+    static void CheckPixelDrawState(XboxCommandList* s, const void* caller) {
+        const bool bundle = s->native->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE;
+        if (bundle) s->bundle_has_draws = true;
+        const auto* pso = s->bound_xpso;
+        if (pso && pso->is_compute_pso) return;
+        const auto writes = pso ? pso->ps_memory_writes : shader::GuestMemoryWrites::unknown;
+        if (writes != shader::GuestMemoryWrites::none) {
+            if (s->force_ps_z_order) {
+                char method[256];
+                std::snprintf(method, sizeof(method), "SetPixelShaderDepthForceZOrderX(TRUE) with pixel shader '%s' that %s",
+                              pso && !pso->classification.ps_entry.empty() ? pso->classification.ps_entry.c_str() : "<unknown>",
+                              writes == shader::GuestMemoryWrites::writes ? "writes memory" : "could not be classified");
+                xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 75, method, caller);
+            }
+            if (bundle && !s->force_ps_z_order_set) s->inherits_ps_z_order_draw = true;
+        }
+        if ((s->vrs_center_offsets & 0xFFFFFF00u) && (s->vrs_rate_coarse || s->vrs_image_bound)) {
+            char method[128];
+            std::snprintf(method, sizeof(method), "RSSetShadingRateX coarse pixel centres 0x%08X while shading coarse pixels",
+                          s->vrs_center_offsets);
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 128, method, caller);
+        }
+    }
+    // A bundle's draws run with the calling list's inherited state.
+    static void CheckBundlePixelState(XboxCommandList* s, const XboxCommandList* bundle, const void* caller) {
+        if (bundle->inherits_ps_z_order_draw && s->force_ps_z_order)
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 75,
+                "SetPixelShaderDepthForceZOrderX(TRUE) inherited by a bundle drawing with a memory-writing pixel shader", caller);
+        if (bundle->bundle_has_draws && (s->vrs_center_offsets & 0xFFFFFF00u) && (s->vrs_rate_coarse || s->vrs_image_bound))
+            xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 128,
+                "RSSetShadingRateX coarse pixel centres inherited by a bundle while shading coarse pixels", caller);
+    }
     static void WINAPI AtomicCopyBufferUINT(XboxCommandList* s, void* dst, UINT64 doff, void* src, UINT64 soff, UINT cnt, void* const* deps, const D3D12_SUBRESOURCE_RANGE_UINT64* ranges) {
         if (TraceOp(s, "AtomicCopyBufferUINT")) return;
         ID3D12GraphicsCommandList1* cl1 = nullptr;
@@ -9390,6 +9471,9 @@ struct XboxCommandList {
         if (TraceOp(s, "RSSetShadingRate")) return;
         if (!s) return;
         if (s->owner) s->owner->vrs_calls.fetch_add(1, std::memory_order_relaxed);
+        s->vrs_rate_coarse = base_rate != D3D12_SHADING_RATE_1X1 ||
+            (combiners && (combiners[0] != D3D12_SHADING_RATE_COMBINER_PASSTHROUGH ||
+                           combiners[1] != D3D12_SHADING_RATE_COMBINER_PASSTHROUGH));
         if (!s->owner || s->owner->vrs_tier < D3D12_VARIABLE_SHADING_RATE_TIER_1) return;
         ID3D12GraphicsCommandList5* cl5 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList5), reinterpret_cast<void**>(&cl5))) && cl5) {
@@ -9401,6 +9485,7 @@ struct XboxCommandList {
         if (TraceOp(s, "RSSetShadingRateImage")) return;
         if (!s) return;
         if (s->owner) s->owner->vrs_calls.fetch_add(1, std::memory_order_relaxed);
+        s->vrs_image_bound = image != nullptr;
         if (!s->owner || s->owner->vrs_tier < D3D12_VARIABLE_SHADING_RATE_TIER_2) return;
         ID3D12GraphicsCommandList5* cl5 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList5), reinterpret_cast<void**>(&cl5))) && cl5) {
@@ -9413,6 +9498,7 @@ struct XboxCommandList {
         if (!s) return;
         if (s->owner) s->owner->mesh_dispatch_calls.fetch_add(1, std::memory_order_relaxed);
         const bool open_ok = EnsureOpen(s);
+        if (open_ok) CheckPixelDrawState(s, _ReturnAddress());
         if (open_ok) EnsureBoundPsoReady(s);
         const bool can_placed = (s->bound_cbv_placed_base == 0ULL) || IsAnyGamePsoAllowlistActive();
         const bool can_exec = open_ok && s->owner && s->owner->mesh_tier >= D3D12_MESH_SHADER_TIER_1 &&
@@ -13086,6 +13172,8 @@ HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHI
         };
         const auto vs = prepare(xsx::shader::ShaderStage::Vertex, desc->VS, translated.VS);
         const auto ps = prepare(xsx::shader::ShaderStage::Pixel, desc->PS, translated.PS);
+        xpso->ps_memory_writes = !desc->PS.pShaderBytecode || !desc->PS.BytecodeLength ? shader::GuestMemoryWrites::none :
+            xpso->pixel_source ? xpso->pixel_source->MemoryWrites() : shader::GuestMemoryWrites::unknown;
         prepare(xsx::shader::ShaderStage::Domain, desc->DS, translated.DS);
         prepare(xsx::shader::ShaderStage::Hull, desc->HS, translated.HS);
         prepare(xsx::shader::ShaderStage::Geometry, desc->GS, translated.GS);
@@ -16449,6 +16537,7 @@ HRESULT WINAPI DevX_CreateDerivedPipelineStateX(XboxDevice* d,
             out_pso->cached_stage_dxil = base_xpso->cached_stage_dxil;
             out_pso->mesh_source = base_xpso->mesh_source;
             out_pso->pixel_source = base_xpso->pixel_source;
+            out_pso->ps_memory_writes = base_xpso->ps_memory_writes;
             out_pso->compute_source = base_xpso->compute_source;
             out_pso->optimized_compute = base_xpso->optimized_compute;
             out_pso->optimized_pixel = base_xpso->optimized_pixel;
@@ -16936,6 +17025,9 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
     xpso->cached_stream = std::move(final_stream);
     xpso->cached_stage_dxil = std::move(final_stage_dxil);
     xpso->mesh_source = std::move(final_mesh_source);
+    // Without a pixel stage the stream has no pixel shader; a stage that failed to prepare stays unknown.
+    xpso->ps_memory_writes = final_pixel_source ? final_pixel_source->MemoryWrites() :
+        final_shaders_ok ? shader::GuestMemoryWrites::none : shader::GuestMemoryWrites::unknown;
     xpso->pixel_source = std::move(final_pixel_source);
     xpso->compute_source = std::move(final_compute_source);
     if (final_cs_meta_stage) {
@@ -17607,7 +17699,7 @@ const void* const kCmdListVtable[192] = {
     XSX_ABI_SLOT(&XboxCommandList::Write64BitValueBottomOfPipeX),    //  72 +0x240 Write64BitValueBottomOfPipeX
     XSX_ABI_SLOT(&XboxCommandList::Wait32BitValueX),                 //  73 +0x248 Wait32BitValueX
     XSX_ABI_SLOT(&XboxCommandList::Wait64BitValueX),                 //  74 +0x250 Wait64BitValueX
-    XSX_ABI_TRAP(CommandList, 75),                                   //  75 +0x258 SetPixelShaderDepthForceZOrderX
+    XSX_ABI_SLOT(&XboxCommandList::SetPixelShaderDepthForceZOrderX), //  75 +0x258 SetPixelShaderDepthForceZOrderX
     XSX_ABI_TRAP(CommandList, 76),                                   //  76 +0x260 ExecuteIndirectBundleX
     XSX_ABI_TRAP(CommandList, 77),                                   //  77 +0x268 SetupOrderedAppendCounterX
     XSX_ABI_TRAP(CommandList, 78),                                   //  78 +0x270 WriteGDSX
@@ -17660,7 +17752,7 @@ const void* const kCmdListVtable[192] = {
     XSX_ABI_TRAP(CommandList, 125),                                  // 125 +0x3E8 BuildRaytracingAccelerationStructureFromCanonicalBVH
     XSX_ABI_SLOT(&XboxCommandList::RSSetShadingRate),                // 126 +0x3F0 RSSetShadingRate
     XSX_ABI_SLOT(&XboxCommandList::RSSetShadingRateImage),           // 127 +0x3F8 RSSetShadingRateImage
-    XSX_ABI_TRAP(CommandList, 128),                                  // 128 +0x400 RSSetShadingRateX
+    XSX_ABI_SLOT(&XboxCommandList::RSSetShadingRateX),               // 128 +0x400 RSSetShadingRateX
     XSX_ABI_SLOT(&XboxCommandList::DispatchMesh),                    // 129 +0x408 DispatchMesh
     XSX_ABI_TRAP(CommandList, 130),                                  // 130 +0x410 BuildRaytracingAccelerationStructureBatchedX
     XSX_ABI_SLOT(&XboxCommandList::SyncTopOfPipeX),                  // 131 +0x418 SyncTopOfPipeX
@@ -17674,7 +17766,7 @@ const void* const kCmdListVtable[192] = {
     XSX_ABI_SLOT(&XboxCommandList::ResetX),                          // 139 +0x458 ResetX
     XSX_ABI_SLOT(&XboxCommandList::ResourceBarrierX),                // 140 +0x460 ResourceBarrierX
     XSX_ABI_TRAP(CommandList, 141),                                  // 141 +0x468 SetShaderScratchSpaceX
-    XSX_ABI_TRAP(CommandList, 142),                                  // 142 +0x470 OMSetSampleMaskX
+    XSX_ABI_SLOT(&XboxCommandList::OMSetSampleMaskX),                // 142 +0x470 OMSetSampleMaskX
     XSX_ABI_TRAP(CommandList, 143),                                  // 143 +0x478 WritePRTLODStatisticsX
     XSX_ABI_TRAP(CommandList, 144),                                  // 144 +0x480 EnableLiveDebuggingX
     XSX_ABI_TRAP(CommandList, 145),                                  // 145 +0x488 SetComputeShaderLaunchParametersX
@@ -17744,22 +17836,22 @@ const abi::SlotKind kCmdListVtableKinds[192] = {
     abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
-    abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::trap,
-    abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint,
+    abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::hint,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
-    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
+    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,

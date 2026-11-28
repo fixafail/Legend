@@ -2,6 +2,7 @@
 #include "common/telemetry.h"
 #include "shader/dxbc_container.h"
 #include "shader/dxc_compiler.h"
+#include "shader/guest_effects.h"
 #include "shader/hlsl_emitter.h"
 #include "shader/llvm_isa_diff.h"
 #include "shader/native_compute_optimizer.h"
@@ -1499,6 +1500,24 @@ bool TestPkt16Gfx10DecoderAndLlvmOracle(const std::filesystem::path& bin_dir) {
 
 } // namespace
 
+// Stores, atomics and GDS operations have effects outside the invocation; exports and LDS do not.
+static bool TestGuestMemoryWrites() {
+    using xsx::shader::GuestMemoryWrites;
+    const auto classify = [](std::vector<std::uint32_t> words) {
+        return xsx::shader::ClassifyGuestMemoryWrites(xsx::shader::DecodeRdna2Program(words, true));
+    };
+    constexpr std::uint32_t kDsAddU32 = 0x36u << 26;        // ds_add_u32, LDS
+    constexpr std::uint32_t kGds = 1u << 17;                 // DS GDS bit
+    const bool ok =
+        classify({EncMubuf0(28u, true, 0u), EncMubuf1(3u, 4u, 0u), EncSopp(1u, 0)}) == GuestMemoryWrites::writes &&
+        classify({EncExp0(0u, 0xFu, false, true), EncExp1(0u, 1u, 2u, 3u), EncSopp(1u, 0)}) == GuestMemoryWrites::none &&
+        classify({kDsAddU32, 0u, EncSopp(1u, 0)}) == GuestMemoryWrites::none &&
+        classify({kDsAddU32 | kGds, 0u, EncSopp(1u, 0)}) == GuestMemoryWrites::writes &&
+        classify({}) == GuestMemoryWrites::unknown;
+    if (!ok) std::fprintf(stderr, "[FAIL] Guest memory write classification\n");
+    return ok;
+}
+
 static bool TestTextureAccessBounds() {
     ParsedShaderContainer shader;
     shader.kind = ContainerKind::ScarlettXdatFssm;
@@ -1602,6 +1621,7 @@ int main() {
     const auto bin_dir = std::filesystem::path(std::wstring(buf, len)).parent_path();
 
     bool ok = true;
+    ok &= TestGuestMemoryWrites();
     ok &= TestTextureAccessBounds();
     ok &= TestRealGta6ContainersAndCache(bin_dir);
     ok &= TestGpuComputeAndGraphicsPsos();

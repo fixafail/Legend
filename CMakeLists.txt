@@ -92,6 +92,7 @@ target_link_libraries(xsx_decompression PRIVATE libdeflate::libdeflate_static xs
 
 add_library(xsx_shader STATIC
     src/shader/dxbc_container.cpp
+    src/shader/guest_effects.cpp
     src/shader/rdna2_decoder.cpp
     src/shader/llvm_isa_diff.cpp
     src/shader/ssa_ir.cpp
