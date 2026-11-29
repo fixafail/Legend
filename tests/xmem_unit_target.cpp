@@ -779,6 +779,8 @@ int main() {
         ok &= AssertTrue(XMemFreePhysicalPages(2, p_pfns) == TRUE, "FreePhysicalPages after XMemFree aperture test");
     }
 
-    std::printf("[PASS] xsx_xmem_test_target completed all PKT-02 + PKT-10 + PKT-11 + PKT-12 + XMemFree-Aperture assertions\n");
+    // PKT-34 (RA D-09): the summary reports the result instead of PASS in every case.
+    std::printf(ok ? "[PASS] xsx_xmem_test_target completed all PKT-02 + PKT-10 + PKT-11 + PKT-12 + XMemFree-Aperture assertions\n"
+                   : "[FAIL] xsx_xmem_test_target: at least one PKT-02/10/11/12/XMemFree-Aperture assertion failed\n");
     return ok ? 0 : 1;
 }

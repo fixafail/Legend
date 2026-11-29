@@ -811,7 +811,8 @@ struct AstWalker {
     const BranchDecisions& decisions;
     std::vector<std::uint32_t> visits;
     std::vector<std::int32_t> blocks;
-    std::int32_t tgt = -1;
+    // PKT-34 (RA S-04): as the emitter: `int _tgt = 0;`, and each loop iteration starts with `_tgt = target_pos`.
+    std::int32_t tgt = 0;
     std::uint32_t steps = 0;
 
     bool Taken(std::int32_t block) {
@@ -846,6 +847,7 @@ struct AstWalker {
                 case StructuredStmtKind::NaturalLoop:
                     for (;;) {
                         if (++steps > 100000u) return AstFlow::Return;
+                        if (prog.uses_target_var) tgt = st.target_pos;
                         const auto flow = Run(st.then_body);
                         if (flow == AstFlow::Break) break;
                         if (flow == AstFlow::Return) return flow;
@@ -952,6 +954,59 @@ bool TestStructuredMergeSkips() {
 
 } // namespace
 
+// PKT-34 (RA S-04): the structured program and the control-flow graph visit the same blocks for every world shader
+// under random branch outcomes (8 sets each). Runs that reach the step bound on either side are not compared.
+bool TestWalkerCorpusDifferential(const std::filesystem::path& bin_dir) {
+    const auto dir = bin_dir / ".." / ".." / "sandbox" / "shader_corpus_hydra";
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec)) {
+        std::printf("[SKIP] PKT-34 walker differential: sandbox/shader_corpus_hydra not present\n");
+        return true;
+    }
+    std::uint32_t programs = 0, runs = 0, compared = 0, mismatches = 0;
+    std::uint64_t rng = 0x5045434B33343033ULL;
+    const auto next = [&rng] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (entry.path().extension() != ".dxbc") continue;
+        std::vector<std::uint8_t> bytes;
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, entry.path().c_str(), L"rb") != 0 || !f) continue;
+        std::fseek(f, 0, SEEK_END);
+        bytes.resize(static_cast<std::size_t>(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        bytes.resize(std::fread(bytes.data(), 1u, bytes.size(), f));
+        std::fclose(f);
+        ParsedShaderContainer c{};
+        if (!ParseShaderContainer(bytes.data(), bytes.size(), ShaderStage::Unknown, c) || c.rdna2_words.empty()) continue;
+        const auto prog = BuildSsaProgram(c.stage, DecodeRdna2Program(c.rdna2_words, c.is_wave32 || c.root_abi.is_wave32));
+        if (prog.has_irreducible_cfg || prog.structured_ast.empty()) continue;
+        ++programs;
+        for (int set = 0; set < 8; ++set) {
+            BranchDecisions decisions(prog.blocks.size());
+            for (auto& d : decisions) {
+                d.resize(64u);
+                const std::uint64_t bits = next();
+                for (std::size_t i = 0; i < d.size(); ++i) d[i] = ((bits >> i) & 1u) != 0u;
+            }
+            AstWalker walker{prog, decisions, std::vector<std::uint32_t>(prog.blocks.size(), 0u)};
+            walker.Run(prog.structured_ast);
+            const auto reference = WalkCfg(prog, decisions);
+            ++runs;
+            if (walker.steps > 100000u || reference.size() >= 100000u) continue;
+            ++compared;
+            if (walker.blocks != reference) {
+                if (mismatches < 8)
+                    std::fprintf(stderr, "[FAIL] PKT-34 walker differential: %ls set %d runs %zu blocks, CFG %zu\n",
+                                 entry.path().filename().c_str(), set, walker.blocks.size(), reference.size());
+                ++mismatches;
+            }
+        }
+    }
+    std::printf("[%s] PKT-34 walker differential over the world corpus: %u programs, %u runs, %u compared, %u mismatches\n",
+                mismatches == 0u ? "PASS" : "FAIL", programs, runs, compared, mismatches);
+    return mismatches == 0u && compared > 0u;
+}
+
 bool TestPkt25CorrectnessFixes(const std::filesystem::path& bin_dir) {
     (void)bin_dir;
     bool ok = TestPsoHashFieldBoundaries();
@@ -964,6 +1019,7 @@ bool TestPkt25CorrectnessFixes(const std::filesystem::path& bin_dir) {
     ok &= TestUavTableLoadsAndBarrierScope();
     ok &= TestFspxHeapBaseLayout();
     ok &= TestStructuredMergeSkips();
+    ok &= TestWalkerCorpusDifferential(bin_dir);
     if (ok) std::printf("[PASS] PKT-25 correctness fixes (PSO identity, FSPX root map, wave64 split, bpermute)\n");
     return ok;
 }

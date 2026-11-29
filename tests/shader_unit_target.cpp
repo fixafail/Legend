@@ -1500,7 +1500,9 @@ bool TestPkt16Gfx10DecoderAndLlvmOracle(const std::filesystem::path& bin_dir) {
         std::printf("[PASS] PKT-16 gfx10 decoder & live llvm-mc oracle verified (%llu insts, 0 diffs)\n",
                     static_cast<unsigned long long>(rep.total_instructions_checked));
     } else {
+        // PKT-34 (RA D-09): without the tool only the structural checks ran; the live oracle is skipped, not passed.
         std::printf("[PASS] PKT-16 gfx10 decoder structural & disassembly checks verified\n");
+        std::printf("[SKIP] PKT-16 live llvm-mc oracle: %ls not found\n", llvm_mc.c_str());
     }
     return true;
 }

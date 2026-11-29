@@ -45,7 +45,7 @@ Boot, profile selection (`PlayerOne`), settings persistence, local saves, and th
 | **Profile selection (`PlayerOne`), settings & `XGameSave`** | Works persistently with a local `2 GB` save container (`xgameruntime.dll`) and an isolated copy of existing user settings |
 | **Loading screens & character artworks** | Runs all the way through to the fade-to-black before world entry (`3,038` frames in `pkt25_m5_world_1795780018105`, avg `45.79 ms`) |
 | **RPF9 / DirectStorage streaming (`XCRDAPI.dll`)** | Loads and decompresses archives (`libdeflate` + `BCPack`) in parallel, including shader, mesh, and texture packs |
-| **RDNA2 decoder & shader coverage** | `0` diffs against `llvm-mc` (`494,291` insts across `952` base shaders); `19,060 / 19,060` static world corpus coverage (`8aef219`); live world run `pkt25_m5_world_1795780018105` still hit `10` dropped instructions across `3` shaders (`--strict` gate active before next run); Hydra's world/cutscene capture (`1,842` shaders, all but `1` already in the own corpus) translates `1,841 / 1,842` under `--strict` (`PKT-32`), both fixed in `PKT-33` together with the bundled shader findings (reporting loop safety net, exact `_xsx_va_dir` intervals, scalar loads through title addresses, group-decided barrier branches, all DPP16 controls, MODE/binary16, irreducible CFGs); world-corpus `--strict` rebuild after the fingerprint change pending |
+| **RDNA2 decoder & shader coverage** | `0` diffs against `llvm-mc` (`494,291` insts across `952` base shaders); `19,060 / 19,060` static world corpus coverage (`f8f3a1e`); live world run `pkt25_m5_world_1795780018105` still hit `10` dropped instructions across `3` shaders (`--strict` gate active before next run); Hydra's world/cutscene capture (`1,842` shaders, all but `1` already in the own corpus) translates `1,841 / 1,842` under `--strict` (`PKT-32`), both fixed in `PKT-33` together with the bundled shader findings (reporting loop safety net, exact `_xsx_va_dir` intervals, scalar loads through title addresses, group-decided barrier branches, all DPP16 controls, MODE/binary16, irreducible CFGs); world-corpus `--strict` rebuild after the fingerprint change pending |
 | **Isolated offscreen world targets (terrain / objects)** | Initial trees, palms, and object geometry verified in offscreen render targets (`565,707` and `305,218` non-black pixels); geometry distortion still open |
 | **Open world (3D frame presented to window)** | **Open:** the last runs failed at the first world frame with a GPU page fault (`DXGI_ERROR_DEVICE_HUNG`, `0x887A0006`) caused by untranslated title addresses in an Octa draw; fixed in `PKT-27` (`ef20433`), not yet verified by a run. Earlier causes: compute `DISPATCH` without bound `_xsx_root_tables` in loose `FSPX` shaders, a trailing title watchdog abort (`+0x23CF683`); heavy `Address-SRV` copy overhead (~`884–933 MiB/submit`) and peak VRAM pressure (`14.7–15.7 GiB`) remain the primary performance bottlenecks afterward |
 
@@ -70,23 +70,24 @@ Boot, profile selection (`PlayerOne`), settings persistence, local saves, and th
 
 ---
 
-## Recent Engineering Log (`PKT-25`–`PKT-33`)
+## Recent Engineering Log (`PKT-25`–`PKT-34`)
 
-* **World-entry packages (`PKT-27`–`PKT-33` · 2026-11-29, built; shader, D3D12 and middleware tests green; world run pending):**
+* **World-entry packages (`PKT-27`–`PKT-34` · 2026-11-29, built; shader, D3D12 and middleware tests green; world run pending):**
   * `PKT-27` (`ef20433`): one resolution rule for title GPU addresses (native buffer, staged CPU input or a reported null binding, never a raw address); textures registered with their real guest extent; safety-net counters in the end-of-run table (`RUN INVALID` when any fires).
   * `PKT-28` (`1afb81a`): retirement signals behind work held in user mode, null views for released descriptors, `EnqueueMakeResident`, deferred `Evict`.
   * `PKT-29` (`fc31e5e`): XMem remap log and re-import of guest-VA buffers after a remap, staging behind queued `CopyPageMappingsBatchX`, atomic physical-page frees, small blocks below `2^40`, guarded `CLZERO`.
   * `PKT-30` (`30b4632`): remaining D3D12.X/GDK slots with real semantics (GDK fallback `E_NOTIMPL`, XAccessibility with SAPI speech).
   * `PKT-32`: offline world-corpus check (`tools/import_dxbc_corpus.py`, `tools/corpus_isa_census.py`) that fixes the scope of the shader package `PKT-33`.
+  * `PKT-34`: documentation and test honesty: commit hashes on `main`, current status header with corrections of earlier claims, `llvm-mc` oracle reported as `SKIP` without the tool, AST/CFG walker checked against all `1,842` world shaders (`0` mismatches).
   * `PKT-33`: bundled shader package (one compiler-fingerprint change): reporting loop safety net (report UAV in heap slot `999999`, every trip logged, `RUN INVALID`), guest descriptor indices folded like the host heap, exact `_xsx_va_dir` intervals for sub-page and unaligned buffers (loop-free block table), scalar loads through title addresses, constant pool only for PC-relative loads, barrier branches decided per guest wave or per group (all world mesh shaders), all gfx10 DPP16 controls, MODE rounding for binary16, node splitting for irreducible CFGs, root-constant pointers from a shader analysis (compute, graphics, mesh).
   * `PKT-31`: task queues on the Windows thread pool, DirectStorage manual-submit and batch-error fixes, APU arena reserved below 4 GiB at load, no 64 KiB stack buffers on title threads, throwing pipeline jobs reported instead of `std::terminate`, bounds-checked XG `CopyMapped`, first-bind wait telemetry, device-loss pipeline loads no longer counted as library refusals.
 * **Earlier Focus (`PKT-25` · 2026-11-27):**
   * **Root-cause diagnosis of world TDR (`pkt25_m5_world_1795780018105`):** After running `3,038` frames (`178.15 s`) through all loading artworks, the RTX 4080 hung with `0x887A0006` at DRED Op `#93` (`DISPATCH`). DXIL disassembly confirmed that loose `FSPX` compute shaders (`+0x218`) index descriptors via literal heap handles (`createHandleFromHeap`) without bound `_xsx_root_tables`. Ongoing work targets `_xsx_root_tables` wiring, `dropped_instructions = 0` under live execution, conservative Wave64 barrier safety, and a two-level HLSL→DXIL cache.
-* **Earlier Commits (`0878266`, `581df65`, `91f0821`):**
-  * Fixed loose `FSPX` compute scope, `PSV0` descriptor bindings, `ClearUnorderedAccessView` slot sync, and async `ExecuteIndirect` fallback (`0878266`).
-  * Added `1M` descriptor heap split, `RTV+UAV` format promotion, indirect count folding `> 65535`, and `xmem` PFN alias sharing (`581df65`).
-  * Enabled live `XboxBvhBuilder` runtime (`xsx_bvh.dll`), `_xsx_va_dir`, `_xsx_user_spill`, `DispatchX`, and loose `FSPX` (`+0x218`) routing (`91f0821`).
-* **World Shader Coverage & Raytracing Resolve (`8aef219`, `9ca5398`):**
+* **Earlier Commits (`903ebac`, `215e5b6`, `081af1c`):**
+  * Fixed loose `FSPX` compute scope, `PSV0` descriptor bindings, `ClearUnorderedAccessView` slot sync, and async `ExecuteIndirect` fallback (`903ebac`).
+  * Added `1M` descriptor heap split, `RTV+UAV` format promotion, indirect count folding `> 65535`, and `xmem` PFN alias sharing (`215e5b6`).
+  * Enabled live `XboxBvhBuilder` runtime (`xsx_bvh.dll`), `_xsx_va_dir`, `_xsx_user_spill`, `DispatchX`, and loose `FSPX` (`+0x218`) routing (`081af1c`).
+* **World Shader Coverage & Raytracing Resolve (`f8f3a1e`, `8476280`):**
   * Reached `19,060 / 19,060` static world shader corpus coverage with `0` drops, `V_MUL_HI_I32` and `V_LSHRREV_B16` support for lighting/resolve passes verified on RTX 4080 & WARP (`DEC-160`), BVH ray stub, and float MRT clamping.
 * **First Offscreen World Geometry & Memory Tuning (`DEC-149`–`DEC-159`):**
   * Captured initial non-black terrain/palm (`audit_pkt25_orch_foldedtable_1795690878079`: `565,707` pixels, `879,134` depth values) and object-pass (`305,218` pixels) render targets prior to window presentation (with open geometry distortion).
