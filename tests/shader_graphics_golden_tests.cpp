@@ -1,4 +1,6 @@
 #include "shader_graphics_golden_tests.h"
+#include "test_title_buffer.h"
+#include "test_root_signature.h"
 
 #include "shader/dxbc_container.h"
 #include "shader/dxc_compiler.h"
@@ -990,9 +992,8 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
     rs_desc.pStaticSamplers = &ss;
     rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
-    HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
-    auto p_ser = reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+    auto p_ser = reinterpret_cast<PfnSer>(reinterpret_cast<FARPROC>(&xsx::test::SerializeRootSignatureAsTitle));
     ID3DBlob* rs_blob = nullptr;
     p_ser(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, nullptr);
     ID3D12RootSignature* rs = nullptr;
@@ -1188,8 +1189,10 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
     buf_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     buf_desc.SampleDesc = {1, 0};
 
-    ID3D12Resource* up_buf = nullptr;
-    nat_dev->CreateCommittedResource(&hp_up, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&up_buf));
+    // The vertex buffer is bound through the title command list: a title buffer (PKT-27, RA P1-02).
+    auto up_title = xsx::test::CreateTitleBuffer(dev_raw, diag, D3D12_HEAP_TYPE_UPLOAD, buf_desc.Width, buf_desc.Flags,
+                                                 D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource* up_buf = up_title.native;
 
     std::uint8_t* up_ptr = nullptr;
     up_buf->Map(0, nullptr, reinterpret_cast<void**>(&up_ptr));
@@ -1347,7 +1350,7 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
     VtblCall<SetGTableFn>(cl_raw, 0x120)(cl_raw, 0u, srv_heap->GetGPUDescriptorHandleForHeapStart());
     VtblCall<SetTopoFn>(cl_raw, 0xA0)(cl_raw, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    D3D12_VERTEX_BUFFER_VIEW vbv{up_buf->GetGPUVirtualAddress() + vb_off, sizeof(verts), sizeof(Vertex)};
+    D3D12_VERTEX_BUFFER_VIEW vbv{up_title.va + vb_off, sizeof(verts), sizeof(Vertex)};
     VtblCall<SetVbFn>(cl_raw, 0x180)(cl_raw, 0u, 1u, &vbv);
 
     D3D12_VIEWPORT vp{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
@@ -1458,7 +1461,7 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
         const auto f_ps = BuildScarlettFssmDxbc(f_ps_spec);
 
         D3D12_ROOT_SIGNATURE_DESC f_rs_d{0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
-        auto p_ser_f = reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+        auto p_ser_f = reinterpret_cast<PfnSer>(reinterpret_cast<FARPROC>(&xsx::test::SerializeRootSignatureAsTitle));
         ID3DBlob* f_rs_blob = nullptr;
         p_ser_f(&f_rs_d, D3D_ROOT_SIGNATURE_VERSION_1, &f_rs_blob, nullptr);
         ID3D12RootSignature* f_rs = nullptr;
@@ -1519,8 +1522,9 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
         const FVert f_verts[3] = {{{-1.0f, 1.0f, 0.5f, 1.0f}}, {{3.0f, 1.0f, 0.5f, 1.0f}}, {{-1.0f, -3.0f, 0.5f, 1.0f}}};
         D3D12_RESOURCE_DESC vb_f_desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, sizeof(f_verts), 1u, 1u, 1u,
                                       DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-        ID3D12Resource* f_vb = nullptr;
-        nat_dev->CreateCommittedResource(&f_hp_up, D3D12_HEAP_FLAG_NONE, &vb_f_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&f_vb));
+        auto f_vb_title = xsx::test::CreateTitleBuffer(dev_raw, diag, D3D12_HEAP_TYPE_UPLOAD, vb_f_desc.Width, vb_f_desc.Flags,
+                                                       D3D12_RESOURCE_STATE_GENERIC_READ);
+        ID3D12Resource* f_vb = f_vb_title.native;
         void* vb_map = nullptr;
         f_vb->Map(0u, nullptr, &vb_map);
         std::memcpy(vb_map, f_verts, sizeof(f_verts));
@@ -1554,7 +1558,7 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
         VtblCall<SetTopoFn>(f_cl, 0xA0)(f_cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         VtblCall<ClearRtvFn>(f_cl, 0x1A0)(f_cl, f_rtv_h, f_clear.Color, 0u, nullptr);
         VtblCall<SetRtFn>(f_cl, 0x190)(f_cl, 1u, &f_rtv_h, TRUE, nullptr);
-        const D3D12_VERTEX_BUFFER_VIEW f_vbv{f_vb->GetGPUVirtualAddress(), sizeof(f_verts), sizeof(FVert)};
+        const D3D12_VERTEX_BUFFER_VIEW f_vbv{f_vb_title.va, sizeof(f_verts), sizeof(FVert)};
         VtblCall<SetVbFn>(f_cl, 0x180)(f_cl, 0u, 1u, &f_vbv);
         VtblCall<DrawFn>(f_cl, 0x60)(f_cl, 3u, 1u, 0u, 0u);
         D3D12_RESOURCE_BARRIER f_bar{};
@@ -1595,7 +1599,7 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
         VtblCall<RelObjFn>(f_cl, 0x10)(f_cl);
         f_alloc->Release();
         f_rb->Release();
-        f_vb->Release();
+        xsx::test::ReleaseTitleBuffer(f_vb_title);
         VtblCall<RelObjFn>(f_rtv_heap, 0x10)(f_rtv_heap);
         VtblCall<RelObjFn>(rt_f, 0x10)(rt_f);
         VtblCall<RelObjFn>(f_pso, 0x10)(f_pso);
@@ -1727,7 +1731,7 @@ bool TestPkt18GraphicsIoAndGoldenImage() {
     rb_buf->Release();
     VtblCall<RelFn>(ds_tex, 0x10)(ds_tex);
     VtblCall<RelFn>(rt, 0x10)(rt);
-    up_buf->Release();
+    xsx::test::ReleaseTitleBuffer(up_title);
     mip_tex->Release();
     rs->Release();
     alloc->Release();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shader/dxbc_container.h"
+#include "shader/root_pointer_uses.h"
 #include "shader/shader_cache.h"
 #include "shader/texture_access.h"
 
@@ -40,6 +41,7 @@ struct RecompileResult {
     bool images_within_root_tables = false;
     FixedTableAccess fixed_table_access;
     std::vector<std::uint32_t> table_slots;
+    std::vector<RootPointerUse> root_pointer_uses; // PKT-33 (RA P1-05, P1-06)
     std::string debug_entry_name;
     std::string hlsl_source;
     std::string cache_key_hex;
@@ -56,6 +58,7 @@ struct QuickShaderMetadata {
     bool bounded_resource_tables = false;
     bool may_access_textures = true;
     std::vector<std::uint32_t> table_slots;
+    std::vector<RootPointerUse> root_pointer_uses; // PKT-33 (RA P1-05, P1-06)
     std::string debug_entry_name;
     std::string cache_key_hex;
 };

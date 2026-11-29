@@ -1,6 +1,7 @@
 #include "shader/scarlett_root_abi.h"
 #include "common/dxgi_format.h"
 #include "shader/dxbc_container.h"
+#include "shader/rdna2_decoder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -393,12 +394,34 @@ bool ParseFssmModule(const std::uint8_t* fssm_bytes,
             break;
         }
     }
-    for (std::size_t i = isa_start; i < total_code_dwords; ++i) {
-        const std::uint32_t w = ReadU32(fssm_bytes + code_abs + i * 4u);
-        if (w == 0xBF9F0000u) break; // s_code_end padding
-        if (i > isa_start && (w >> 16) == 0xD580u) break; // Sekundaere Epilog-Praeambel
-        out_isa_words.push_back(w);
+    // PKT-33 (RA S-06): the end marks (s_code_end padding 0xBF9F0000, a secondary 0xD580 preamble) are looked for at
+    // instruction boundaries of the program, never inside a literal; behind its final s_endpgm (the s_getpc constant
+    // pool, data without instructions) at each dword as before. Before, a literal equal to a mark cut the program.
+    std::vector<std::uint32_t> all_words;
+    all_words.reserve(total_code_dwords - (std::min)(isa_start, total_code_dwords));
+    for (std::size_t i = isa_start; i < total_code_dwords; ++i) all_words.push_back(ReadU32(fssm_bytes + code_abs + i * 4u));
+    std::size_t cut = all_words.size();
+    std::size_t code_end = 0u;
+    for (const auto& ins : DecodeRdna2Program(all_words, (stage_flags & 0x20u) != 0u)) {
+        const std::size_t at = ins.pc_dword;
+        if (at >= all_words.size()) break;
+        const std::uint32_t w = all_words[at];
+        if (w == 0xBF9F0000u || (at > 0u && (w >> 16) == 0xD580u)) {
+            cut = at;
+            break;
+        }
+        code_end = (std::min)(all_words.size(), at + (std::max<std::size_t>)(1u, ins.word_count));
     }
+    if (cut == all_words.size()) {
+        for (std::size_t i = code_end; i < all_words.size(); ++i) {
+            const std::uint32_t w = all_words[i];
+            if (w == 0xBF9F0000u || (i > 0u && (w >> 16) == 0xD580u)) {
+                cut = i;
+                break;
+            }
+        }
+    }
+    out_isa_words.assign(all_words.begin(), all_words.begin() + static_cast<std::ptrdiff_t>(cut));
     if (out_isa_words.empty()) {
         return false;
     }

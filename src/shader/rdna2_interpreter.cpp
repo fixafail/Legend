@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <string_view>
 
 namespace xsx::shader {
 
@@ -23,7 +24,36 @@ inline std::uint32_t F32ToBits(float f) noexcept {
     return u;
 }
 
-std::uint16_t FloatToHalfBits(float value) noexcept {
+std::uint16_t FloatToHalfBitsRtz(float value) noexcept;
+float HalfBitsToFloat(std::uint16_t h) noexcept;
+
+// PKT-33 (RA S-07): binary16 conversion with the rounding of the hardware MODE (default: nearest even), like the
+// translated shaders (Rdna2_F32ToF16Rm); V_CVT_PKRTZ always rounds toward zero (FloatToHalfBitsRtz).
+std::uint16_t FloatToHalfBitsRm(float value, unsigned rm) noexcept {
+    const std::uint32_t f = F32ToBits(value);
+    if (((f >> 23) & 0xFFu) == 0xFFu && (f & 0x007FFFFFu) != 0u) return FloatToHalfBitsRtz(value);
+    const std::uint16_t t = FloatToHalfBitsRtz(value); // magnitude never above |value| (overflow handled below)
+    const float at = std::fabs(HalfBitsToFloat(t));
+    const float av = std::fabs(value);
+    if (at == av || rm == 3u) return t;
+    const bool neg = (f >> 31) != 0u;
+    const std::uint16_t up = static_cast<std::uint16_t>(t + 1u);
+    bool pick_up;
+    if (rm == 0u) {
+        if ((up & 0x7FFFu) == 0x7C00u) pick_up = av >= 65520.0f;
+        else {
+            const float dl = av - at, dh = std::fabs(HalfBitsToFloat(up)) - av;
+            pick_up = dh < dl || (dh == dl && (up & 1u) == 0u);
+        }
+    } else {
+        pick_up = (rm == 1u) ? !neg : neg;
+    }
+    return pick_up ? up : t;
+}
+
+std::uint16_t FloatToHalfBits(float value) noexcept { return FloatToHalfBitsRm(value, 0u); }
+
+std::uint16_t FloatToHalfBitsRtz(float value) noexcept {
     const std::uint32_t f = F32ToBits(value);
     const std::uint32_t sign = (f >> 16) & 0x8000u;
     const std::int32_t exp = static_cast<std::int32_t>((f >> 23) & 0xFFu) - 127 + 15;
@@ -41,7 +71,7 @@ std::uint16_t FloatToHalfBits(float value) noexcept {
         return static_cast<std::uint16_t>(sign | (mant >> shift));
     }
     if (exp >= 31) {
-        return static_cast<std::uint16_t>(sign | 0x7C00u);
+        return static_cast<std::uint16_t>(sign | 0x7BFFu); // toward zero: the largest finite magnitude
     }
     return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) | (mant >> 13));
 }
@@ -1072,6 +1102,11 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                                 }
                             }
                         }
+                    } else if (m.starts_with("global_store_byte") || m.starts_with("global_store_short")) {
+                        // PKT-33 (RA P0-03): 1 or 2 bytes; _d16_hi stores the high half.
+                        const std::uint32_t size = m.starts_with("global_store_byte") ? 1u : 2u;
+                        const std::uint32_t v = state.vgpr[l][ins.ds_data0] >> (m.ends_with("_d16_hi") ? 16u : 0u);
+                        if (ea + size <= state.uav0_bytes.size()) std::memcpy(state.uav0_bytes.data() + ea, &v, size);
                     } else if (m.starts_with("global_store_")) {
                         for (std::uint32_t k = 0u; k < ins.mem_vdata_width; ++k) {
                             if (ea + k * 4ULL + 4ULL <= state.uav0_bytes.size()) {
@@ -1161,7 +1196,33 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
 
                     const bool is_store = ins.mnemonic.find("store") != std::string::npos;
                     const bool is_load = ins.mnemonic.find("load") != std::string::npos;
-                    if (is_store) {
+                    // PKT-33 (RA P0-03): byte and short accesses move 1 or 2 bytes (RDNA2 ISA, MUBUF); _D16_HI
+                    // stores take the high half, D16 loads fill one half and keep the other. Before, every access
+                    // moved a whole dword, so a byte store overwrote the three bytes after it.
+                    const std::string_view mn = ins.mnemonic;
+                    const bool sub_byte = mn.find("byte") != std::string_view::npos;
+                    const bool sub_short = mn.find("short") != std::string_view::npos;
+                    if ((is_store || is_load) && (sub_byte || sub_short) && mn.find("format") == std::string_view::npos) {
+                        const std::uint32_t size = sub_byte ? 1u : 2u;
+                        const bool d16 = mn.find("_d16") != std::string_view::npos;
+                        const bool hi = mn.ends_with("_d16_hi");
+                        if (is_store) {
+                            if (std::uint64_t(addr) + size > state.uav0_bytes.size()) continue;
+                            const std::uint32_t v = state.vgpr[l][ins.mem_vdata] >> (hi ? 16u : 0u);
+                            std::memcpy(state.uav0_bytes.data() + addr, &v, size);
+                        } else {
+                            const auto& src_b = state.srv0_bytes.empty() ? state.uav0_bytes : state.srv0_bytes;
+                            std::uint32_t raw = 0u;
+                            if (std::uint64_t(addr) + size <= src_b.size()) std::memcpy(&raw, src_b.data() + addr, size);
+                            const bool sign = mn.find("sbyte") != std::string_view::npos || mn.find("sshort") != std::string_view::npos;
+                            if (sign) raw = sub_byte ? static_cast<std::uint32_t>(static_cast<std::int8_t>(raw))
+                                                     : static_cast<std::uint32_t>(static_cast<std::int16_t>(raw));
+                            auto& dst = state.vgpr[l][ins.mem_vdata];
+                            if (!d16) dst = raw;
+                            else if (hi) dst = (dst & 0x0000FFFFu) | ((raw & 0xFFFFu) << 16);
+                            else dst = (dst & 0xFFFF0000u) | (raw & 0xFFFFu);
+                        }
+                    } else if (is_store) {
                         for (std::uint32_t k = 0u; k < ins.mem_vdata_width; ++k) {
                             if (addr + k * 4u + 4u <= state.uav0_bytes.size()) {
                                 std::memcpy(state.uav0_bytes.data() + addr + k * 4u, &state.vgpr[l][ins.mem_vdata + k], 4u);
@@ -1294,11 +1355,25 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                                 const std::uint32_t sh = ins.dpp_ctrl & 0xFu;
                                 valid = (rl >= sh);
                                 tgt = row_base | (valid ? (rl - sh) : 0u);
+                            } else if (ins.dpp_ctrl >= 0x121u && ins.dpp_ctrl <= 0x12Fu) {
+                                // PKT-33 (RA P1-12): row_ror, row_half_mirror, row_share and row_xmask (RDNA2 ISA,
+                                // DPP16), as Rdna2_Dpp16Src in the translated shaders.
+                                tgt = row_base | ((rl + 16u - (ins.dpp_ctrl & 0xFu)) & 15u);
+                            } else if (ins.dpp_ctrl == 0x141u) {
+                                tgt = row_base | (rl & 8u) | (7u - (rl & 7u));
+                            } else if (ins.dpp_ctrl >= 0x150u && ins.dpp_ctrl <= 0x15Fu) {
+                                tgt = row_base | (ins.dpp_ctrl & 0xFu);
+                            } else if (ins.dpp_ctrl >= 0x160u && ins.dpp_ctrl <= 0x16Fu) {
+                                tgt = row_base | (rl ^ (ins.dpp_ctrl & 0xFu));
                             }
+                            // A source lane outside the row or (without FI) inactive is invalid: BOUND_CTRL=1 reads 0,
+                            // BOUND_CTRL=0 leaves the destination of this lane unwritten.
+                            valid = valid && (ins.dpp_fi || ((state.exec >> tgt) & 1ULL) != 0ULL);
                             dpp_write_en[l] = (((ins.dpp_row_mask >> (in32 >> 4)) & 1u) != 0u) &&
-                                              (((ins.dpp_bank_mask >> ((in32 >> 2) & 3u)) & 1u) != 0u);
+                                              (((ins.dpp_bank_mask >> ((in32 >> 2) & 3u)) & 1u) != 0u) &&
+                                              (valid || ins.dpp_bound_ctrl);
                             dpp_lane_valid[l] = valid;
-                            dpp_src0[l] = valid ? raw0[tgt] : (ins.dpp_bound_ctrl ? 0u : raw0[l]);
+                            dpp_src0[l] = valid ? raw0[tgt] : 0u;
                         } else {
                             const std::uint32_t grp = base32 | (in32 & ~7u);
                             const std::uint32_t sel = ins.dpp8_lanes[in32 & 7u] & 7u;
@@ -1593,8 +1668,8 @@ bool ExecuteRdna2Wave(const std::vector<std::uint32_t>& raw_program_words,
                         res_u = (state.vgpr[l][vd] & ~(0xffffu << shift)) | ((std::uint32_t(source) >> count) << shift);
                     }
                     else if (m == "v_cvt_pkrtz_f16_f32") {
-                        res_u = static_cast<std::uint32_t>(FloatToHalfBits(f0)) |
-                                (static_cast<std::uint32_t>(FloatToHalfBits(f1)) << 16);
+                        res_u = static_cast<std::uint32_t>(FloatToHalfBitsRtz(f0)) |
+                                (static_cast<std::uint32_t>(FloatToHalfBitsRtz(f1)) << 16);
                     } else if (m == "v_pack_b32_f16") {
                         std::uint16_t lo = ((ins.vop3_opsel & 1u) != 0u) ? static_cast<std::uint16_t>(u0 >> 16) : static_cast<std::uint16_t>(u0 & 0xFFFFu);
                         std::uint16_t hi = ((ins.vop3_opsel & 2u) != 0u) ? static_cast<std::uint16_t>(u1 >> 16) : static_cast<std::uint16_t>(u1 & 0xFFFFu);

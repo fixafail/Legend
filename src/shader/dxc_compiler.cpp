@@ -289,6 +289,8 @@ private:
 
 } // namespace
 
+const std::string& DxcCompilerIdentity() { return DxcBinaryIdentity(); }
+
 const wchar_t* SelectDxcOptimizationFlag(std::size_t hlsl_bytes) noexcept {
     return (hlsl_bytes > 256u * 1024u) ? L"-O0" : ((hlsl_bytes > 96u * 1024u) ? L"-O1" : L"-O2");
 }

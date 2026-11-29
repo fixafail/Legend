@@ -45,6 +45,8 @@ void RecordFormatSanitizeTelemetry(DXGI_FORMAT before_fmt, DXGI_FORMAT after_fmt
 void RecordTopologyApproxTelemetry() noexcept;
 void LogDredReportOnce(ID3D12Device* dev) noexcept;
 void PollDeviceRemovedTelemetry(ID3D12Device* native_dev) noexcept;
+// PKT-33 (RA N-01): logs the shader loop safety-net records of the device (d3d12_xs_wrappers.cpp).
+void DrainNetReportsForNative(ID3D12Device* native_dev, const char* when) noexcept;
 // Diagnostic only (XSX_TRACE_COMPUTE_TABLES): folded indirect arguments recorded for the traced shader.
 void DumpTracedIndirectFolds() noexcept;
 // Logs DRED as soon as the device is removed, independent of the API call that notices it first.

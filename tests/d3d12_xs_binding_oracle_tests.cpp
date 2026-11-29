@@ -36,6 +36,20 @@ namespace xsx::shader {
 
 namespace {
 
+// PKT-33 (RA N-02): guest descriptor indices pass through Rdna2_HeapSlot(sN, pc). Tests of the view class read the
+// source with the bare register again.
+std::string StripHeapSlot(std::string s) {
+    for (std::size_t p = s.find("Rdna2_HeapSlot(s"); p != std::string::npos; p = s.find("Rdna2_HeapSlot(s", p)) {
+        const std::size_t a = p + 15u;
+        const std::size_t c = s.find(", ", a);
+        const std::size_t e = c == std::string::npos ? c : s.find("u)", c);
+        if (c == std::string::npos || e == std::string::npos || c - a > 4u) { ++p; continue; }
+        s = s.substr(0, p) + s.substr(a, c - a) + s.substr(e + 2u);
+    }
+    return s;
+}
+
+
 template <typename T>
 T Vtbl(void* obj, std::size_t byte_off) {
     auto** vt = *reinterpret_cast<void***>(obj);
@@ -535,11 +549,12 @@ bool TestRawUavLoadClass() {
         if (!ParseShaderContainer(blob.data(), blob.size(), stage, container)) return false;
         const auto code = DecodeRdna2Program(container.rdna2_words, container.is_wave32);
         const auto result = EmitHlslFromSsa(container, BuildSsaProgram(stage, code), 6);
-        const auto& source = result.source;
+        const auto source = StripHeapSlot(result.source);
         const auto has = [&](const char* declaration) { return source.find(declaration) != std::string::npos; };
+        // PKT-33 (RA P0-04): the s_buffer_load of the raw UAV V# keeps the RW view in its heap-index branch.
         if (result.dropped_instructions ||
             !has("{ RWByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s4)]") ||
-            !has("{ RWByteAddressBuffer _sbuf = ResourceDescriptorHeap[NonUniformResourceIndex(s4)]") ||
+            !has("uint _sl = s4;") || !has("RWByteAddressBuffer _sbuf = ResourceDescriptorHeap[NonUniformResourceIndex(_hs)]") ||
             !has("{ ByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s0)]") ||
             !has("{ ByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s16)]") ||
             !has("{ ByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s20)]")) {
@@ -576,7 +591,7 @@ bool TestImageUavLoadClass() {
         if (!ParseShaderContainer(blob.data(), blob.size(), stage, container)) return false;
         const auto code = DecodeRdna2Program(container.rdna2_words, container.is_wave32);
         const auto result = EmitHlslFromSsa(container, BuildSsaProgram(stage, code), 6);
-        const auto& source = result.source;
+        const auto source = StripHeapSlot(result.source);
         const auto has = [&](const char* snippet) { return source.find(snippet) != std::string::npos; };
         if (result.dropped_instructions ||
             !has("{ RWTexture2D<float4> _btex = ResourceDescriptorHeap[NonUniformResourceIndex(s16)]; { uint _tw = 0u, _th = 1u, _td = 1u, _tl = 1u; _btex.GetDimensions(_tw, _th);") ||

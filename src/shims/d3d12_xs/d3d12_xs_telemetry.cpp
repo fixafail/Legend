@@ -378,6 +378,7 @@ void PollDeviceRemovedTelemetry(ID3D12Device* native_dev) noexcept {
         if (prev != hr_u) {
             t.device_removed_count.fetch_add(1u, std::memory_order_relaxed);
             LogDredReportOnce(native_dev);
+            DrainNetReportsForNative(native_dev, "device removed");
             DumpTracedIndirectFolds();
 #ifdef XSX_ENABLE_TRACE_OP
             PollDrawProbes();

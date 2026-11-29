@@ -1,4 +1,5 @@
 #include "shader/shader_cache.h"
+#include "shader/dxc_compiler.h"
 #include "xsx_compiler_fingerprint.h"
 
 #include <windows.h>
@@ -167,6 +168,9 @@ std::string ShaderDiskCache::BuildKeyHex(const void* source_bytes,
         const auto* key = reinterpret_cast<const std::uint8_t*>(&binding_key);
         preimage.insert(preimage.end(), key, key + sizeof(binding_key));
     }
+    // PKT-33 (RA S-09): the compiler and validator binaries decide the DXIL as much as the translator does.
+    const std::string& dxc = DxcCompilerIdentity();
+    preimage.insert(preimage.end(), dxc.begin(), dxc.end());
     return Sha256ToHex(ComputeSha256(preimage.data(), preimage.size()));
 }
 

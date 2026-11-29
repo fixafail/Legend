@@ -199,6 +199,12 @@ struct IXsxD3D12Diagnostics : IUnknown {
     // PKT-27: how a title GPU address resolves for a host binding. kind: 0 null, 1 native, 2 CPU input, 3 unresolved;
     // reason: 0 none, 1 under a GPU-written texture, 2 not committed, 3 not readable for staging.
     virtual HRESULT STDMETHODCALLTYPE ResolveTitleAddress(UINT64 va, UINT* kind, UINT* reason, UINT64* native) = 0;
+    // PKT-33 (RA K-04): what a translated shader finds for a title address in _xsx_va_dir, read from the published
+    // directory exactly as Rdna2_VaDirResolve does. S_FALSE when nothing holds the address.
+    virtual HRESULT STDMETHODCALLTYPE ResolveVaDirAddress(UINT64 va, UINT* srv_slot, UINT* uav_slot, UINT* byte_offset,
+                                                          UINT* perm) = 0;
+    // PKT-33 (RA N-01): logs the pending shader safety-net records; returns the number recorded so far.
+    virtual UINT STDMETHODCALLTYPE DrainShaderNetReports() = 0;
 };
 
 } // namespace xsx::d3d

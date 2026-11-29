@@ -44,6 +44,8 @@ extern "C" std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t
 #include "shader/shader_corpus.h"
 #include "shader/dxc_compiler.h"
 #include "shader/shader_recompiler.h"
+#include "shader/net_report.h"
+#include "shader/root_pointer_uses.h"
 #include "common/logger.h"
 #include "common/dxgi_format.h"
 #include "common/texture_layout_trace.h"
@@ -58,6 +60,7 @@ extern "C" std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <array>
 #include <deque>
 #include <cctype>
 #include <unordered_set>
@@ -1173,6 +1176,17 @@ void MergeTableSizes(std::vector<UINT>& dest, const std::vector<UINT>& source) {
     for (size_t i = 0; i < source.size(); ++i) dest[i] = (std::max)(dest[i], source[i]);
 }
 
+// PKT-33 (RA P1-05, P1-06): the union of the stages' address uses; a pointer written by any stage is writable.
+void MergeRootPointerUses(std::vector<shader::RootPointerUse>& dest, const std::vector<shader::RootPointerUse>& source) {
+    for (const auto& use : source) {
+        auto it = std::find_if(dest.begin(), dest.end(), [&](const shader::RootPointerUse& d) {
+            return d.from_spill == use.from_spill && d.root_param_index == use.root_param_index && d.dword == use.dword;
+        });
+        if (it == dest.end()) dest.push_back(use);
+        else it->write = it->write || use.write;
+    }
+}
+
 struct XboxPipelineState {
     // Keep the guest COM vtable first.
     const void* const* vtable = kPsoVtable;
@@ -1201,6 +1215,8 @@ struct XboxPipelineState {
     shader::FixedTableAccess signed_buffer_tables;
     bool may_access_textures = true;
     std::vector<UINT> table_slots;
+    // PKT-33 (RA P1-05, P1-06): root-constant dwords the shaders use as title addresses (all stages).
+    std::vector<shader::RootPointerUse> root_pointer_uses;
     std::atomic<bool> async_enqueued{false};
     std::vector<std::uint8_t> cached_stream;
     ShaderStageStorage cached_stage_dxil;
@@ -2388,6 +2404,9 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     void STDMETHODCALLTYPE SetGuestBackingCreateHook(void (*hook)(void* context, UINT64 base), void* context) override;
     void STDMETHODCALLTYPE SetUnifiedUploadHold(ID3D12Fence* fence, UINT64 value) override;
     ID3D12CommandQueue* STDMETHODCALLTYPE UnwrapCommandQueueNative(void* queue) override;
+    HRESULT STDMETHODCALLTYPE ResolveVaDirAddress(UINT64 va, UINT* srv_slot, UINT* uav_slot, UINT* byte_offset,
+                                                  UINT* perm) override;
+    UINT STDMETHODCALLTYPE DrainShaderNetReports() override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -2471,6 +2490,8 @@ struct XboxDevice {
                 }
                 va_dir_fallback_cbv_heap = nullptr;
             }
+            CreateNetReportBuffer(device);
+            if (va_dir_fallback_cbv_heap) CopyNetReportDescriptor(va_dir_fallback_cbv_heap, va_dir_fallback_num_descriptors);
             (void)indirect_rewriter.Initialize(device);
         }
         {
@@ -2586,6 +2607,121 @@ struct XboxDevice {
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> va_dir_staging_heap;
     ID3D12DescriptorHeap* va_dir_fallback_cbv_heap = nullptr;
     UINT va_dir_fallback_num_descriptors = 0u;
+    // PKT-33 (RA N-01): report buffer of the shader loop safety net (shader/net_report.h). CPU-visible system memory
+    // (custom heap, write-back, L0), so its records stay readable after a device removal; its raw UAV is copied into
+    // slot kNetReportHeapSlot of every shader-visible heap. Without the buffer the slot holds a null UAV and the
+    // telemetry marks the run invalid.
+    Microsoft::WRL::ComPtr<ID3D12Resource> net_report_buffer;
+    volatile std::uint32_t* net_report_cpu = nullptr;
+    // Two descriptors, copied as one run to slots kNetNullHeapSlot (a null raw UAV, RA N-02) and kNetReportHeapSlot.
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> net_report_staging_heap;
+    std::mutex net_report_mutex;
+    std::uint32_t net_report_read = 0u;     // records already logged
+    std::uint32_t net_report_counted = 0u;  // trips already counted (records and lost ones)
+
+    void CreateNetReportBuffer(ID3D12Device* device) noexcept {
+        namespace sh = xsx::shader;
+        static_assert(sh::kNetNullHeapSlot + 1u == sh::kNetReportHeapSlot, "the two net slots are copied as one run");
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&net_report_staging_heap))) || !net_report_staging_heap) {
+            XSX_LOG_ERROR("d3d12_xs.dll", "SAFETY NET: no descriptor heap for the shader loop report; shader-visible heaps "
+                                          "keep slots 999998/999999 unwritten and the run is not valid");
+            xsx::GlobalTelemetry().net_shader_reports_lost.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+        const D3D12_CPU_DESCRIPTOR_HANDLE null_h = net_report_staging_heap->GetCPUDescriptorHandleForHeapStart();
+        const D3D12_CPU_DESCRIPTOR_HANDLE report_h{null_h.ptr + va_dir_incr};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R32_TYPELESS;
+        ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = sh::kNetReportBytes / 4u;
+        ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        device->CreateUnorderedAccessView(nullptr, nullptr, &ud, null_h);
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0, 1u, 1u};
+        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, sh::kNetReportBytes, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN,
+                               {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        HRESULT hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                     nullptr, IID_PPV_ARGS(&net_report_buffer));
+        void* mapped = nullptr;
+        if (SUCCEEDED(hr) && net_report_buffer) hr = net_report_buffer->Map(0u, nullptr, &mapped);
+        if (SUCCEEDED(hr) && mapped) {
+            std::memset(mapped, 0, sh::kNetReportBytes);
+            net_report_cpu = static_cast<volatile std::uint32_t*>(mapped);
+            net_report_cpu[1] = sh::kHeapNativeCap; // no logical slot past the native cap yet (RA N-02)
+            device->CreateUnorderedAccessView(net_report_buffer.Get(), nullptr, &ud, report_h);
+            return;
+        }
+        char msg[200]{};
+        std::snprintf(msg, sizeof(msg),
+                      "SAFETY NET: shader loop report buffer not created (hr=0x%08lX); slot 999999 holds a null UAV, a "
+                      "loop stopped at the cap leaves no record and the run is not valid",
+                      static_cast<unsigned long>(hr));
+        XSX_LOG_ERROR("d3d12_xs.dll", msg);
+        xsx::GlobalTelemetry().net_shader_reports_lost.fetch_add(1u, std::memory_order_relaxed);
+        net_report_buffer.Reset();
+        device->CreateUnorderedAccessView(nullptr, nullptr, &ud, report_h);
+    }
+
+    // RA N-02: the shaders fold logical descriptor slots below the largest logical shader-visible heap and report the
+    // ones past it (Rdna2_HeapSlot reads header y).
+    void NoteShaderVisibleHeapSize(UINT logical_num) noexcept {
+        if (!net_report_cpu) return;
+        std::lock_guard<std::mutex> lock(net_report_mutex);
+        if (logical_num > net_report_cpu[1]) net_report_cpu[1] = logical_num;
+    }
+
+    void CopyNetReportDescriptor(ID3D12DescriptorHeap* heap, UINT num_descriptors) noexcept {
+        if (!native || !heap || !net_report_staging_heap) return;
+        if (num_descriptors <= xsx::shader::kNetReportHeapSlot) {
+            char msg[200]{};
+            std::snprintf(msg, sizeof(msg),
+                          "SAFETY NET: shader-visible heap %p has %u descriptors, the safety-net slots 999998/999999 are "
+                          "outside it", static_cast<void*>(heap), num_descriptors);
+            XSX_LOG_ERROR("d3d12_xs.dll", msg);
+            xsx::GlobalTelemetry().net_shader_reports_lost.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+        const D3D12_CPU_DESCRIPTOR_HANDLE dst{heap->GetCPUDescriptorHandleForHeapStart().ptr +
+                                              static_cast<SIZE_T>(xsx::shader::kNetNullHeapSlot) * va_dir_incr};
+        native->CopyDescriptorsSimple(2u, dst, net_report_staging_heap->GetCPUDescriptorHandleForHeapStart(),
+                                      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+
+    // Logs every new record and counts each trip once. Called at each present, when the device is lost and when it
+    // is released. The GPU may still be writing: a record whose kind is still 0 (reserved by the counter, not stored
+    // yet; every kind is >= 1) is left for the next call.
+    void DrainNetReports(const char* when) noexcept {
+        namespace sh = xsx::shader;
+        if (!net_report_cpu) return;
+        std::lock_guard<std::mutex> lock(net_report_mutex);
+        const std::uint32_t written = net_report_cpu[0];
+        while (net_report_read < written && net_report_read < sh::kNetReportCapacity) {
+            const volatile std::uint32_t* rec = net_report_cpu + 4u + static_cast<std::size_t>(net_report_read) * 4u;
+            const std::uint32_t id = rec[0], site = rec[1], kind = rec[2], count = rec[3];
+            if (kind == 0u) break; // reserved by the shader, not written yet
+            ++net_report_read;
+            std::string line = "SAFETY NET: shader loop stopped at the TDR cap (" + std::string(when) + "): " +
+                               sh::NetShaderLabel(id);
+            char tail[160]{};
+            std::snprintf(tail, sizeof(tail), " site=0x%X (guest dword %u) kind=%s iterations=%u; the run is not valid",
+                          site * 4u, site, sh::NetSiteKindName(kind), count);
+            line += tail;
+            XSX_LOG_ERROR("d3d12_xs.dll", line);
+        }
+        if (written > net_report_counted) {
+            const std::uint32_t recorded_now = (std::min)(written, sh::kNetReportCapacity);
+            const std::uint32_t recorded_before = (std::min)(net_report_counted, sh::kNetReportCapacity);
+            auto& gt = xsx::GlobalTelemetry();
+            gt.net_shader_loop_trips.fetch_add(recorded_now - recorded_before, std::memory_order_relaxed);
+            if (written > sh::kNetReportCapacity) {
+                const std::uint32_t lost_before = net_report_counted > sh::kNetReportCapacity
+                                                      ? net_report_counted - sh::kNetReportCapacity : 0u;
+                gt.net_shader_reports_lost.fetch_add((written - sh::kNetReportCapacity) - lost_before,
+                                                     std::memory_order_relaxed);
+            }
+            net_report_counted = written;
+        }
+    }
     UINT va_dir_incr = 32u;
     std::mutex va_dir_mutex;
     std::uint32_t va_dir_next_l2_dword = kVaDirL1Dwords;
@@ -2600,7 +2736,30 @@ struct XboxDevice {
         std::uint64_t num_pages = 0ULL;
     };
     std::unordered_map<const void*, VaDirTagRec> va_dir_tags;
-    std::unordered_map<std::uint64_t, const void*> va_dir_page_owner;
+    // PKT-33 (RA K-04): what each 64-KiB page of title addresses holds, exactly. Most title buffers are smaller than a
+    // page or start inside one (run #10e: 3,246 of 3,661 buffers lie within one page, 1,666 are only 16-byte aligned).
+    // A page held by one buffer from its first to its last byte keeps the single directory entry; any other page gets
+    // a sorted table of intervals in the directory buffer (see PublishVaDirPageLocked). Before, a page named one
+    // buffer: sub-page buffers and the head of unaligned buffers were left out, and of several buffers in a page the
+    // last one registered took the whole page.
+    struct VaDirInterval {
+        std::uint32_t begin = 0u;    // byte offset in the page
+        std::uint32_t end = 0u;      // exclusive, at most 0x10000
+        const void* tag = nullptr;
+        std::uint32_t srv_slot = 0u;
+        std::uint32_t uav_slot = 0u;
+        std::uint32_t buf_off = 0u;  // byte offset in the buffer of the interval's first byte
+        std::uint32_t perm = 0u;     // 1 read, 2 write
+    };
+    std::unordered_map<std::uint64_t, std::vector<VaDirInterval>> va_dir_pages;
+    struct VaDirTable {
+        std::uint32_t dword_off = 0u;
+        std::uint32_t size_class = 0u; // capacity 256 << size_class dwords
+    };
+    std::unordered_map<std::uint64_t, VaDirTable> va_dir_page_tables;
+    std::array<std::vector<std::uint32_t>, 13> va_dir_table_free{};
+    std::deque<std::pair<VaDirTable, GpuRetirement::Stamp>> va_dir_cooling_tables;
+    std::uint32_t va_dir_table_top = static_cast<std::uint32_t>(kVaDirBufferBytes / 4ULL); // tables grow downward
     struct ShaderVisHeapRec {
         const XboxDescriptorHeap* xh = nullptr;
         ID3D12DescriptorHeap* native = nullptr;
@@ -2735,7 +2894,10 @@ struct XboxDevice {
             std::lock_guard<std::mutex> vlock(va_dir_mutex);
             va_dir_live_heaps.clear();
             va_dir_tags.clear();
-            va_dir_page_owner.clear();
+            va_dir_pages.clear();
+            va_dir_page_tables.clear();
+            for (auto& free_list : va_dir_table_free) free_list.clear();
+            va_dir_cooling_tables.clear();
             va_dir_free_pairs.clear();
             va_dir_cooling_pairs.clear();
         }
@@ -2744,6 +2906,11 @@ struct XboxDevice {
             va_dir_fallback_cbv_heap = nullptr;
         }
         va_dir_staging_heap.Reset();
+        DrainNetReports("device release");
+        if (net_report_buffer && net_report_cpu) net_report_buffer->Unmap(0u, nullptr);
+        net_report_cpu = nullptr;
+        net_report_buffer.Reset();
+        net_report_staging_heap.Reset();
         if (va_dir_buffer) {
             if (va_dir_cpu) {
                 va_dir_buffer->Unmap(0u, nullptr);
@@ -3493,6 +3660,180 @@ void CopyVaDirPairToHeapLocked(XboxDevice* d, std::uint32_t pair_idx, ID3D12Desc
     d->native->CopyDescriptorsSimple(2u, dst_h, src_h, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 }
 
+void ReportVaDirCapacity(const char* what, std::uint64_t xbox_va, std::uint64_t bytes) noexcept;
+
+// One directory entry {srv, uav, offset, perm} in one 16-byte store: the GPU never reads a torn entry.
+void StoreVaDirEntryLocked(XboxDevice* d, std::uint32_t dword_off, std::uint32_t x, std::uint32_t y, std::uint32_t z,
+                           std::uint32_t w) noexcept {
+    const __m128i v = _mm_set_epi32(static_cast<int>(w), static_cast<int>(z), static_cast<int>(y), static_cast<int>(x));
+    _mm_store_si128(reinterpret_cast<__m128i*>(d->va_dir_cpu + dword_off), v);
+}
+
+// Interval tables of split pages. Freed tables wait until GPU work submitted before their release has completed.
+bool AllocVaDirTableLocked(XboxDevice* d, std::uint32_t dwords_needed, XboxDevice::VaDirTable& out) noexcept {
+    std::uint32_t cls = 0u;
+    while ((256u << cls) < dwords_needed) ++cls;
+    if (cls >= d->va_dir_table_free.size()) return false;
+    while (!d->va_dir_cooling_tables.empty() && GlobalGpuRetirement().Completed(d->va_dir_cooling_tables.front().second)) {
+        const auto t = d->va_dir_cooling_tables.front().first;
+        d->va_dir_table_free[t.size_class].push_back(t.dword_off);
+        d->va_dir_cooling_tables.pop_front();
+    }
+    auto& free_list = d->va_dir_table_free[cls];
+    if (!free_list.empty()) {
+        out = {free_list.back(), cls};
+        free_list.pop_back();
+        return true;
+    }
+    const std::uint32_t dwords = 256u << cls;
+    if (d->va_dir_table_top < d->va_dir_next_l2_dword + dwords) return false;
+    d->va_dir_table_top -= dwords;
+    out = {d->va_dir_table_top, cls};
+    return true;
+}
+
+// Writes the directory entry of one page from its intervals. Shader side: Rdna2_VaDirResolve (hlsl_alu_helpers.h),
+// a lookup of constant depth without a loop.
+//   one interval over the whole page: {srv, uav, offset of the page start in the buffer, perm}
+//   otherwise (split page):           {table dword offset, 256, interval count, 4}. The table holds
+//     dwords [0, 256)        one entry per 256-byte block: 0 nothing, i + 1 interval i, or 0x80000000 | the offset of
+//                            a cell table (16 entries, one per 16-byte cell: 0 or i + 1) when intervals share it
+//     dwords [256, 256 + 4n) the intervals {begin | (end - 1) << 16, srv | perm << 24, uav, buf_off - begin}
+//     then the cell tables.
+//   The shader checks the interval's bounds, so a gap inside a block or cell reads as nothing. Title buffers start at
+//   16-byte boundaries (run #10e); a cell two intervals share keeps the later and is reported.
+void PublishVaDirPageLocked(XboxDevice* d, std::uint64_t pg, std::uint64_t report_va, std::uint64_t report_bytes) noexcept {
+    const std::uint32_t l1_idx = static_cast<std::uint32_t>((pg >> 14) & 0x3FFFu);
+    std::uint32_t l2_base = d->va_dir_cpu[l1_idx];
+    const auto pit = d->va_dir_pages.find(pg);
+    const bool empty = pit == d->va_dir_pages.end() || pit->second.empty();
+    if (l2_base == 0u) {
+        if (empty) return;
+        if (d->va_dir_next_l2_dword + XboxDevice::kVaDirL2ChunkDwords > d->va_dir_table_top) {
+            ReportVaDirCapacity("level-2 chunks", report_va, report_bytes);
+            return;
+        }
+        l2_base = d->va_dir_next_l2_dword;
+        d->va_dir_next_l2_dword += XboxDevice::kVaDirL2ChunkDwords;
+        std::memset(d->va_dir_cpu + l2_base, 0, XboxDevice::kVaDirL2ChunkDwords * sizeof(std::uint32_t));
+        std::atomic_thread_fence(std::memory_order_release);
+        d->va_dir_cpu[l1_idx] = l2_base;
+    }
+    const std::uint32_t l2_off = l2_base + static_cast<std::uint32_t>(pg & 0x3FFFu) * 4u;
+    const auto retire_old_table = [&] {
+        const auto tit = d->va_dir_page_tables.find(pg);
+        if (tit == d->va_dir_page_tables.end()) return;
+        d->va_dir_cooling_tables.emplace_back(tit->second, GlobalGpuRetirement().Now());
+        d->va_dir_page_tables.erase(tit);
+    };
+    if (empty) {
+        StoreVaDirEntryLocked(d, l2_off, 0u, 0u, 0u, 0u);
+        retire_old_table();
+        if (pit != d->va_dir_pages.end()) d->va_dir_pages.erase(pit);
+        return;
+    }
+    const auto& ivs = pit->second;
+    if (ivs.size() == 1u && ivs[0].begin == 0u && ivs[0].end == 0x10000u) {
+        StoreVaDirEntryLocked(d, l2_off, ivs[0].srv_slot, ivs[0].uav_slot, ivs[0].buf_off, ivs[0].perm);
+        retire_old_table();
+        return;
+    }
+    // Block and cell entries (intervals are sorted and do not overlap).
+    const auto n = static_cast<std::uint32_t>(ivs.size());
+    std::array<std::uint32_t, 256> blocks{};
+    std::vector<std::array<std::uint32_t, 16>> cells;
+    std::uint32_t shared_cells = 0u;
+    std::size_t first = 0u;
+    for (std::uint32_t b = 0u; b < 256u; ++b) {
+        const std::uint32_t lo = b * 256u, hi = lo + 256u;
+        while (first < ivs.size() && ivs[first].end <= lo) ++first;
+        std::size_t last = first;
+        while (last < ivs.size() && ivs[last].begin < hi) ++last;
+        if (last == first) continue;
+        if (last - first == 1u) {
+            blocks[b] = static_cast<std::uint32_t>(first) + 1u;
+            continue;
+        }
+        std::array<std::uint32_t, 16> cell{};
+        for (std::uint32_t c = 0u; c < 16u; ++c) {
+            const std::uint32_t clo = lo + c * 16u, chi = clo + 16u;
+            std::uint32_t holders = 0u;
+            for (std::size_t i = first; i < last; ++i) {
+                if (ivs[i].begin < chi && ivs[i].end > clo) {
+                    cell[c] = static_cast<std::uint32_t>(i) + 1u;
+                    ++holders;
+                }
+            }
+            if (holders > 1u) ++shared_cells;
+        }
+        blocks[b] = 0x80000000u | (256u + 4u * n + static_cast<std::uint32_t>(cells.size()) * 16u);
+        cells.push_back(cell);
+    }
+    if (shared_cells != 0u) {
+        // Two buffers in one 16-byte cell: the earlier one's bytes there read as nothing (reported by the shader).
+        xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(shared_cells, std::memory_order_relaxed);
+        static std::atomic<std::uint32_t> logged{0};
+        if (logged.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+            char line[200]{};
+            std::snprintf(line, sizeof(line),
+                          "SAFETY NET: _xsx_va_dir page 0x%llX has %u 16-byte cells shared by two buffers; the earlier "
+                          "buffer's bytes there are not reachable from shaders, the run is invalid",
+                          static_cast<unsigned long long>(pg << 16), shared_cells);
+            XSX_LOG_ERROR("d3d12_xs.dll", line);
+        }
+    }
+    const std::uint32_t total = 256u + 4u * n + static_cast<std::uint32_t>(cells.size()) * 16u;
+    XboxDevice::VaDirTable table{};
+    if (!AllocVaDirTableLocked(d, total, table)) {
+        ReportVaDirCapacity("interval tables", report_va, report_bytes);
+        return; // the page keeps its previous entry; the report marks the run invalid
+    }
+    for (std::uint32_t b = 0u; b < 256u; b += 4u)
+        StoreVaDirEntryLocked(d, table.dword_off + b, blocks[b], blocks[b + 1u], blocks[b + 2u], blocks[b + 3u]);
+    for (std::uint32_t i = 0u; i < n; ++i) {
+        const auto& iv = ivs[i];
+        StoreVaDirEntryLocked(d, table.dword_off + 256u + i * 4u, iv.begin | ((iv.end - 1u) << 16),
+                              iv.srv_slot | (iv.perm << 24), iv.uav_slot, iv.buf_off - iv.begin);
+    }
+    for (std::size_t k = 0u; k < cells.size(); ++k) {
+        const std::uint32_t at = table.dword_off + 256u + 4u * n + static_cast<std::uint32_t>(k) * 16u;
+        for (std::uint32_t c = 0u; c < 16u; c += 4u)
+            StoreVaDirEntryLocked(d, at + c, cells[k][c], cells[k][c + 1u], cells[k][c + 2u], cells[k][c + 3u]);
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    StoreVaDirEntryLocked(d, l2_off, table.dword_off, 256u, n, 4u);
+    retire_old_table();
+    d->va_dir_page_tables[pg] = table;
+}
+
+// Removes [begin, end) of a page from the intervals of other buffers (the newest registration owns shared bytes, as
+// before for whole pages), then inserts the new interval in order.
+void InsertVaDirIntervalLocked(XboxDevice* d, std::uint64_t pg, const XboxDevice::VaDirInterval& add) {
+    auto& ivs = d->va_dir_pages[pg];
+    std::vector<XboxDevice::VaDirInterval> out;
+    out.reserve(ivs.size() + 2u);
+    for (const auto& iv : ivs) {
+        if (iv.end <= add.begin || iv.begin >= add.end) {
+            out.push_back(iv);
+            continue;
+        }
+        if (iv.begin < add.begin) {
+            auto head = iv;
+            head.end = add.begin;
+            out.push_back(head);
+        }
+        if (iv.end > add.end) {
+            auto tail = iv;
+            tail.buf_off = iv.buf_off + (add.end - iv.begin);
+            tail.begin = add.end;
+            out.push_back(tail);
+        }
+    }
+    out.push_back(add);
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
+    ivs = std::move(out);
+}
+
 void UnregisterVaDirTagLocked(XboxDevice* d, const void* tag) noexcept {
     if (!d || !tag) return;
     const auto it = d->va_dir_tags.find(tag);
@@ -3501,19 +3842,11 @@ void UnregisterVaDirTagLocked(XboxDevice* d, const void* tag) noexcept {
     if (d->va_dir_cpu) {
         const std::uint64_t end_page = rec.first_page + rec.num_pages;
         for (std::uint64_t pg = rec.first_page; pg < end_page; ++pg) {
-            auto oit = d->va_dir_page_owner.find(pg);
-            if (oit != d->va_dir_page_owner.end() && oit->second == tag) {
-                const std::uint32_t l1_idx = static_cast<std::uint32_t>((pg >> 14) & 0x3FFFu);
-                const std::uint32_t l2_base = d->va_dir_cpu[l1_idx];
-                if (l2_base != 0u) {
-                    const std::uint32_t l2_off = l2_base + static_cast<std::uint32_t>(pg & 0x3FFFu) * 4u;
-                    d->va_dir_cpu[l2_off + 0u] = 0u;
-                    d->va_dir_cpu[l2_off + 1u] = 0u;
-                    d->va_dir_cpu[l2_off + 2u] = 0u;
-                    d->va_dir_cpu[l2_off + 3u] = 0u;
-                }
-                d->va_dir_page_owner.erase(oit);
-            }
+            const auto pit = d->va_dir_pages.find(pg);
+            if (pit == d->va_dir_pages.end()) continue;
+            const auto before = pit->second.size();
+            std::erase_if(pit->second, [tag](const XboxDevice::VaDirInterval& iv) { return iv.tag == tag; });
+            if (pit->second.size() != before) PublishVaDirPageLocked(d, pg, 0ULL, 0ULL);
         }
     }
     d->va_dir_cooling_pairs.emplace_back(rec.pair_idx, GlobalGpuRetirement().Now());
@@ -3542,8 +3875,7 @@ void RegisterVaDirBufferForDevice(XboxDevice* d,
     const D3D12_RESOURCE_DESC desc = nat_res->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width == 0ULL) return;
 
-    const std::uint64_t sub_off = xbox_va & 0xFFFFULL;
-    if (sub_off != 0ULL && desc.Width <= (0x10000ULL - sub_off)) return;
+    if (xbox_va + desc.Width > (1ULL << 44) || xbox_va + desc.Width < xbox_va) return; // the directory spans 44 bits
 
     D3D12_HEAP_PROPERTIES hp{};
     const bool allow_uav = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
@@ -3598,44 +3930,39 @@ void RegisterVaDirBufferForDevice(XboxDevice* d,
         CopyVaDirPairToHeapLocked(d, pair_idx, h.native, h.num_descriptors);
     }
 
-    const std::uint64_t aligned_va = (sub_off == 0ULL) ? xbox_va : ((xbox_va + 0xFFFFULL) & ~0xFFFFULL);
-    const std::uint64_t skip_bytes = aligned_va - xbox_va;
-    const std::uint64_t cover_bytes = (desc.Width > skip_bytes) ? (desc.Width - skip_bytes) : 0ULL;
-    const std::uint64_t first_page = aligned_va >> 16;
-    const std::uint64_t num_pages = (cover_bytes + 0xFFFFULL) >> 16;
+    const std::uint64_t first_page = xbox_va >> 16;
+    const std::uint64_t last_page = (xbox_va + desc.Width - 1ULL) >> 16;
     const std::uint32_t srv_slot = XboxDevice::kVaDirSlotStart + pair_idx * 2u;
     const std::uint32_t uav_slot = srv_slot + 1u;
     const std::uint32_t perm_flags = 1u | (allow_uav ? 2u : 0u);
-    const std::uint32_t total_dir_dwords = static_cast<std::uint32_t>(XboxDevice::kVaDirBufferBytes / 4ULL);
 
+    // PKT-33 (RA K-04): every byte of the buffer, including a head before its first page boundary and a buffer within
+    // one page.
     std::uint64_t mapped_pages = 0ULL;
-    for (std::uint64_t i = 0ULL; i < num_pages; ++i) {
-        const std::uint64_t pg = first_page + i;
-        const std::uint32_t l1_idx = static_cast<std::uint32_t>((pg >> 14) & 0x3FFFu);
-        std::uint32_t l2_base = d->va_dir_cpu[l1_idx];
-        if (l2_base == 0u) {
-            if (d->va_dir_next_l2_dword + XboxDevice::kVaDirL2ChunkDwords > total_dir_dwords) {
-                ReportVaDirCapacity("level-2 chunks", xbox_va, desc.Width);
+    try {
+        for (std::uint64_t pg = first_page; pg <= last_page; ++pg) {
+            const std::uint64_t page_va = pg << 16;
+            const std::uint64_t lo = (std::max)(page_va, xbox_va);
+            const std::uint64_t hi = (std::min)(page_va + 0x10000ULL, xbox_va + desc.Width);
+            const std::uint64_t buf_off = lo - xbox_va;
+            if (buf_off > 0x7FFFFFFFULL) {
+                ReportVaDirCapacity("31-bit buffer offsets", xbox_va, desc.Width);
                 break;
             }
-            l2_base = d->va_dir_next_l2_dword;
-            d->va_dir_next_l2_dword += XboxDevice::kVaDirL2ChunkDwords;
-            std::memset(d->va_dir_cpu + l2_base, 0, XboxDevice::kVaDirL2ChunkDwords * sizeof(std::uint32_t));
-            std::atomic_thread_fence(std::memory_order_release);
-            d->va_dir_cpu[l1_idx] = l2_base;
+            XboxDevice::VaDirInterval iv{};
+            iv.begin = static_cast<std::uint32_t>(lo - page_va);
+            iv.end = static_cast<std::uint32_t>(hi - page_va);
+            iv.tag = tag;
+            iv.srv_slot = srv_slot;
+            iv.uav_slot = uav_slot;
+            iv.buf_off = static_cast<std::uint32_t>(buf_off);
+            iv.perm = perm_flags;
+            InsertVaDirIntervalLocked(d, pg, iv);
+            mapped_pages = pg - first_page + 1ULL;
+            PublishVaDirPageLocked(d, pg, xbox_va, desc.Width);
         }
-        const std::uint64_t byte_off64 = skip_bytes + (i << 16);
-        if (byte_off64 > 0x7FFFFFFFULL) {
-            ReportVaDirCapacity("31-bit page offsets", xbox_va, desc.Width);
-            break;
-        }
-        const std::uint32_t l2_off = l2_base + static_cast<std::uint32_t>(pg & 0x3FFFu) * 4u;
-        d->va_dir_cpu[l2_off + 0u] = srv_slot;
-        d->va_dir_cpu[l2_off + 1u] = uav_slot;
-        d->va_dir_cpu[l2_off + 2u] = static_cast<std::uint32_t>(byte_off64);
-        d->va_dir_cpu[l2_off + 3u] = perm_flags;
-        d->va_dir_page_owner[pg] = tag;
-        mapped_pages = i + 1ULL;
+    } catch (...) {
+        ReportVaDirCapacity("host memory for intervals", xbox_va, desc.Width);
     }
     if (mapped_pages > 0ULL) {
         d->va_dir_tags[tag] = {pair_idx, first_page, mapped_pages};
@@ -4019,6 +4346,7 @@ void RegisterAndPopulateShaderVisHeapForVaDir(XboxDevice* d,
                                               ID3D12DescriptorHeap* nat,
                                               UINT num_descriptors) noexcept {
     if (!d || !xh || !nat || num_descriptors <= XboxDevice::kVaDirSlotStart) return;
+    d->CopyNetReportDescriptor(nat, num_descriptors);
     std::lock_guard<std::mutex> lock(d->va_dir_mutex);
     d->va_dir_live_heaps.push_back({xh, nat, num_descriptors});
     if (!d->native || !d->va_dir_staging_heap) return;
@@ -4035,16 +4363,21 @@ void RegisterAndPopulateShaderVisHeapForVaDir(XboxDevice* d,
     }
 }
 
+// PKT-33 (RA K-04): the permissions of the exact address (the interval that holds it), not of its page.
 bool QueryVaDirPerm(XboxDevice* d, std::uint64_t gva, std::uint32_t& out_perm) noexcept {
     out_perm = 0u;
     if (!d || !d->va_dir_cpu) return false;
     std::lock_guard<std::mutex> lock(d->va_dir_mutex);
-    const std::uint32_t l1_idx = static_cast<std::uint32_t>((gva >> 30) & 0x3FFFu);
-    const std::uint32_t l2_base = d->va_dir_cpu[l1_idx];
-    if (l2_base == 0u) return false;
-    const std::uint32_t l2_off = l2_base + static_cast<std::uint32_t>((gva >> 16) & 0x3FFFu) * 4u;
-    out_perm = d->va_dir_cpu[l2_off + 3u];
-    return out_perm != 0u;
+    const auto pit = d->va_dir_pages.find(gva >> 16);
+    if (pit == d->va_dir_pages.end()) return false;
+    const auto off = static_cast<std::uint32_t>(gva & 0xFFFFULL);
+    for (const auto& iv : pit->second) {
+        if (off >= iv.begin && off < iv.end) {
+            out_perm = iv.perm;
+            return true;
+        }
+    }
+    return false;
 }
 
 // AUD-002: auto_va_mutex is never held across a driver call or RegisterResourceVa (g_va_mutex). A
@@ -4461,6 +4794,10 @@ struct XboxCommandList {
     bool has_graphics_rs = false;
     bool compute_rs_is_fallback = false;
     bool graphics_rs_is_fallback = false;
+    // PKT-33: a blocked title root signature (game root signatures not allowed) is never set on the native list, so
+    // the root setters must not reach it either; the fallback slots apply only to the natively bound fallback.
+    bool compute_rs_blocked = false;
+    bool graphics_rs_blocked = false;
     std::uint32_t current_raw_topology = 0u;
     XboxPipelineState* bound_xpso = nullptr;
     const XboxRootSignature* bound_compute_xrs = nullptr;
@@ -4633,6 +4970,8 @@ struct XboxCommandList {
         live_command_memory.clear();
     }
     std::array<std::uint32_t, 256> compute_root_sgprs{};
+    // PKT-33 (RA P1-06): the graphics root constants in the root dword layout, for pointers the shaders read in them.
+    std::array<std::uint32_t, 256> graphics_root_sgprs{};
     struct ShadowComputeRootParam {
         D3D12_ROOT_PARAMETER_TYPE type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         bool bound = false;
@@ -6243,6 +6582,8 @@ struct XboxCommandList {
             s->has_graphics_rs = false;
             s->compute_rs_is_fallback = false;
             s->graphics_rs_is_fallback = false;
+            s->compute_rs_blocked = false;
+            s->graphics_rs_blocked = false;
             s->bound_compute_xrs = nullptr;
             s->bound_graphics_xrs = nullptr;
             s->bound_cbv_xh = nullptr;
@@ -6424,6 +6765,36 @@ struct XboxCommandList {
             ID3D12DescriptorHeap* heaps[2] = {fb_cbv, fb_samp};
             s->native->SetDescriptorHeaps(2u, heaps);
             s->fallback_heaps_bound = true;
+        }
+    }
+
+    static void RecordRootDwords(std::array<std::uint32_t, 256>& sgprs, const XboxRootSignature* rs, UINT param_idx,
+                                 UINT dword_off, const UINT* vals, UINT count) noexcept {
+        if (!rs || param_idx >= kMaxTrackedRootParams || !vals) return;
+        const std::uint32_t base = rs->param_sgpr_offset[param_idx] + dword_off;
+        for (UINT i = 0u; i < count && (base + i) < sgprs.size(); ++i) sgprs[base + i] = vals[i];
+    }
+
+    // PKT-33 (RA P1-05, P1-06): title memory behind the root-constant pairs the bound shaders use as addresses gets a
+    // guest-VA buffer (only mapped title memory that no buffer holds yet). Before, compute treated every constant
+    // pair as a writable pointer (spilled user data only) and graphics and mesh pointers were never backed.
+    static void EnsureRootConstantPointersBacked(XboxCommandList* s, const XboxRootSignature* rs,
+                                                 const std::array<std::uint32_t, 256>& sgprs,
+                                                 const XboxPipelineState* pso) noexcept {
+        if (!s || !rs || !pso) return;
+        const UINT n_params = (std::min<UINT>)(rs->num_game_params, kMaxTrackedRootParams);
+        for (const auto& use : pso->root_pointer_uses) {
+            std::uint32_t idx = use.dword;
+            if (!use.from_spill) {
+                if (use.root_param_index >= n_params) continue;
+                const auto& p = rs->params[use.root_param_index];
+                if (p.type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS || use.dword + 1u >= p.num_32bit_values) continue;
+                idx = rs->param_sgpr_offset[use.root_param_index] + use.dword;
+            }
+            if (idx + 1u >= sgprs.size()) continue;
+            const std::uint64_t gva = (static_cast<std::uint64_t>(sgprs[idx]) |
+                                       (static_cast<std::uint64_t>(sgprs[idx + 1u]) << 32)) & 0x0000FFFFFFFFFFFFULL;
+            EnsureGuestVaDirBacked(s, gva, use.write);
         }
     }
 
@@ -6649,16 +7020,10 @@ struct XboxCommandList {
                                               (static_cast<std::uint64_t>(s->compute_root_sgprs[off + 1u]) << 32);
                     EnsureGuestVaDirBacked(s, gva, p.type == D3D12_ROOT_PARAMETER_TYPE_UAV);
                 }
-            } else if (p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && p.num_32bit_values >= 2u) {
-                // Any constant pair can be a GPU address. EnsureGuestVaDirBacked accepts it only if it
-                // lies in mapped guest memory; guest addresses below 256 MiB are real and stay included.
-                for (UINT k = 0u; k + 1u < p.num_32bit_values && (off + k + 1u) < s->compute_root_sgprs.size(); ++k) {
-                    const std::uint32_t lo = s->compute_root_sgprs[off + k];
-                    const std::uint32_t hi = s->compute_root_sgprs[off + k + 1u];
-                    EnsureGuestVaDirBacked(s, static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32), true);
-                }
             }
         }
+        // Root constants: only the pairs the program uses as addresses (RA P1-05).
+        EnsureRootConstantPointersBacked(s, rs, s->compute_root_sgprs, s->bound_xpso);
     }
 
     static void EnsureComputeSystemBuffersBound(XboxCommandList* s, D3D12_GPU_VIRTUAL_ADDRESS override_meta_va) {
@@ -6679,6 +7044,9 @@ struct XboxCommandList {
             if (const auto zva = s->owner->ZeroMetaGpuVa()) {
                 s->native->SetComputeRootShaderResourceView(rs->raw_offsets_root_param, zva);
             }
+        }
+        if (pso && !(pso->has_spilled_user_data && rs->user_spill_root_param != UINT_MAX && s->input_upload)) {
+            EnsureRootConstantPointersBacked(s, rs, s->compute_root_sgprs, pso);
         }
         if (pso && pso->has_spilled_user_data && rs->user_spill_root_param != UINT_MAX && s->input_upload) {
             EnsureComputeRootPointersBacked(s, rs);
@@ -8527,6 +8895,7 @@ struct XboxCommandList {
         s->shadow_compute_params.fill({});
         s->shadow_compute_table_bases.fill(0u);
         s->shadow_compute_table_bases_bound = false;
+        s->compute_rs_blocked = nat_rs != nullptr && blocked_game;
         s->compute_rs_is_fallback = nat_rs != nullptr &&
                                     (blocked_game ||
                                      (s->owner && (nat_rs == s->owner->fallback_root_sig || nat_rs == s->owner->fallback_mesh_root_sig)));
@@ -8548,6 +8917,8 @@ struct XboxCommandList {
         s->has_graphics_rs = (nat_rs != nullptr);
         if (s->bound_graphics_xrs != xrs) s->graphics_tables.Clear();
         s->bound_graphics_xrs = xrs;
+        s->graphics_root_sgprs.fill(0u);
+        s->graphics_rs_blocked = nat_rs != nullptr && blocked_game;
         s->graphics_rs_is_fallback = nat_rs != nullptr &&
                                      (blocked_game ||
                                       (s->owner && (nat_rs == s->owner->fallback_root_sig || nat_rs == s->owner->fallback_mesh_root_sig)));
@@ -8884,7 +9255,7 @@ struct XboxCommandList {
         std::uint32_t slot_idx = 0u;
         UINT64 logical_slot = UINT64_MAX;
         const std::uint64_t th = TranslateBoundGpuDescHandle(s, h, is_samp, &slot_idx, &logical_slot);
-        if (s->has_compute_rs && th != 0ULL && (!s->compute_rs_is_fallback || idx == 3u)) {
+        if (s->has_compute_rs && !s->compute_rs_blocked && th != 0ULL && (!s->compute_rs_is_fallback || idx == 3u)) {
             auto& tables = s->compute_tables;
             if (!is_samp && idx < tables.bindings.size()) {
                 if (!(tables.used & (UINT64{1} << idx)) || tables.bindings[idx].handle != h)
@@ -8919,7 +9290,7 @@ struct XboxCommandList {
         std::uint32_t slot_idx = 0u;
         UINT64 logical_slot = UINT64_MAX;
         const std::uint64_t th = TranslateBoundGpuDescHandle(s, h, is_samp, &slot_idx, &logical_slot);
-        if (s->has_graphics_rs && th != 0ULL && (!s->graphics_rs_is_fallback || idx == 3u)) {
+        if (s->has_graphics_rs && !s->graphics_rs_blocked && th != 0ULL && (!s->graphics_rs_is_fallback || idx == 3u)) {
             auto& tables = s->graphics_tables;
             if (!is_samp && idx < tables.bindings.size()) {
                 if (!(tables.used & (UINT64{1} << idx)) || tables.bindings[idx].handle != h)
@@ -8960,6 +9331,7 @@ struct XboxCommandList {
         if (TraceOp(s, "SetGraphicsRoot32BitConstant")) return;
         if (s->has_graphics_rs && !s->graphics_rs_is_fallback) {
             NoteTableBaseWrite(s, s->bound_graphics_xrs, idx);
+            RecordRootDwords(s->graphics_root_sgprs, s->bound_graphics_xrs, idx, off, &v, 1u);
             s->native->SetGraphicsRoot32BitConstant(idx, v, off);
             if (s->native_root_capture) s->native_root_capture->Constants(false, idx, off, 1, &v);
         }
@@ -8988,6 +9360,7 @@ struct XboxCommandList {
         if (TraceOp(s, "SetGraphicsRoot32BitConstants")) return;
         if (s->has_graphics_rs && !s->graphics_rs_is_fallback && d && n > 0u) {
             NoteTableBaseWrite(s, s->bound_graphics_xrs, idx);
+            RecordRootDwords(s->graphics_root_sgprs, s->bound_graphics_xrs, idx, off, static_cast<const UINT*>(d), n);
             s->native->SetGraphicsRoot32BitConstants(idx, n, d, off);
             if (s->native_root_capture) s->native_root_capture->Constants(false, idx, off, n, d);
         }
@@ -9074,7 +9447,7 @@ struct XboxCommandList {
     static void WINAPI SetComputeRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetComputeRootCBV")) return;
         RecordComputeRootPointer(s, s->bound_compute_xrs, idx, va);
-        if (!s->has_compute_rs || (s->compute_rs_is_fallback && idx != 2u)) return;
+        if (!s->has_compute_rs || s->compute_rs_blocked || (s->compute_rs_is_fallback && idx != 2u)) return;
         const auto tr = ResolveRootCbv(s, true, idx, va, _ReturnAddress());
         if (tr == 0ULL) return;
         if (idx < s->shadow_compute_params.size()) {
@@ -9085,7 +9458,7 @@ struct XboxCommandList {
     }
     static void WINAPI SetGraphicsRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetGraphicsRootCBV")) return;
-        if (!s->has_graphics_rs || (s->graphics_rs_is_fallback && idx != 2u)) return;
+        if (!s->has_graphics_rs || s->graphics_rs_blocked || (s->graphics_rs_is_fallback && idx != 2u)) return;
         const auto tr = ResolveRootCbv(s, false, idx, va, _ReturnAddress());
         if (tr == 0ULL) return;
         s->native->SetGraphicsRootConstantBufferView(idx, tr);
@@ -9105,7 +9478,7 @@ struct XboxCommandList {
     static void WINAPI SetComputeRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetComputeRootSRV")) return;
         RecordComputeRootPointer(s, s->bound_compute_xrs, idx, va);
-        if (!s->has_compute_rs || (s->compute_rs_is_fallback && idx != 1u)) return;
+        if (!s->has_compute_rs || s->compute_rs_blocked || (s->compute_rs_is_fallback && idx != 1u)) return;
         const auto tr = ResolveRootSrv(s, idx, va, false, nullptr, nullptr, _ReturnAddress());
         if (tr == 0ULL) return;
         if (idx < s->shadow_compute_params.size()) {
@@ -9116,7 +9489,7 @@ struct XboxCommandList {
     }
     static void WINAPI SetGraphicsRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetGraphicsRootSRV")) return;
-        if (!s->has_graphics_rs || (s->graphics_rs_is_fallback && idx != 1u)) return;
+        if (!s->has_graphics_rs || s->graphics_rs_blocked || (s->graphics_rs_is_fallback && idx != 1u)) return;
         UINT staged_bytes{};
         const std::uint8_t* staged_data{};
         const bool probe = NativeRootCapture::MeshSrvProbeEnabled();
@@ -9165,7 +9538,7 @@ struct XboxCommandList {
     static void WINAPI SetComputeRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetComputeRootUAV")) return;
         RecordComputeRootPointer(s, s->bound_compute_xrs, idx, va);
-        if (!s->has_compute_rs || (s->compute_rs_is_fallback && idx != 0u)) return;
+        if (!s->has_compute_rs || s->compute_rs_blocked || (s->compute_rs_is_fallback && idx != 0u)) return;
         const auto tr = ResolveRootUav(s, idx, va, _ReturnAddress());
         if (tr == 0ULL) return;
         if (idx < s->shadow_compute_params.size()) {
@@ -9176,7 +9549,7 @@ struct XboxCommandList {
     }
     static void WINAPI SetGraphicsRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetGraphicsRootUAV")) return;
-        if (!s->has_graphics_rs || (s->graphics_rs_is_fallback && idx != 0u)) return;
+        if (!s->has_graphics_rs || s->graphics_rs_blocked || (s->graphics_rs_is_fallback && idx != 0u)) return;
         const auto tr = ResolveRootUav(s, idx, va, _ReturnAddress());
         if (tr == 0ULL) return;
         s->native->SetGraphicsRootUnorderedAccessView(idx, tr);
@@ -9278,6 +9651,7 @@ struct XboxCommandList {
                                BoundIndexSlice* captured_indices = nullptr) {
         GraphicsCpuTimer timer(TimedPath::BindInput);
         ReportUnresolvedDrawInputs(s, indexed);
+        EnsureRootConstantPointersBacked(s, s->bound_graphics_xrs, s->graphics_root_sgprs, s->bound_xpso);
         RefreshUnalignedRootCbvs(s, false);
         if (!s->cpu_vertex_mask && !(indexed && s->cpu_indices.BufferLocation)) return first;
         if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
@@ -11513,6 +11887,7 @@ struct XboxCommandList {
         ID3D12GraphicsCommandList6* cl6 = nullptr;
         if (can_exec && SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList6), reinterpret_cast<void**>(&cl6))) && cl6) {
             PrepareResourceHeap(s, "DispatchMesh");
+            EnsureRootConstantPointersBacked(s, s->bound_graphics_xrs, s->graphics_root_sgprs, s->bound_xpso);
             RefreshUnalignedRootCbvs(s, false);
 #ifdef XSX_ENABLE_TRACE_OP
             const bool probe = s->BeginProbe(x);
@@ -13743,6 +14118,7 @@ struct XboxCommandQueue {
     // Under present_mutex: the present copy and the desktop Present.
     HRESULT PresentNow(const PresentRequest& request) {
         XboxCommandQueue* const s = this;
+        if (s->owner) s->owner->DrainNetReports("present");
         ID3D12Resource* const src_tex = request.source.Get();
         const std::uint64_t cur_frame = request.frame;
         const HWND hwnd = request.hwnd;
@@ -14171,6 +14547,42 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::ResolveTitleAddress(UINT64 va, UINT
     *reason = static_cast<UINT>(resolved.reason);
     *native = resolved.native;
     return S_OK;
+}
+HRESULT STDMETHODCALLTYPE DiagnosticsBridge::ResolveVaDirAddress(UINT64 va, UINT* srv_slot, UINT* uav_slot, UINT* byte_offset,
+                                                                 UINT* perm) {
+    if (!srv_slot || !uav_slot || !byte_offset || !perm) return E_POINTER;
+    *srv_slot = *uav_slot = *byte_offset = *perm = 0u;
+    if (!dev || !dev->va_dir_cpu || (va >> 44) != 0u) return S_FALSE;
+    std::lock_guard<std::mutex> lock(dev->va_dir_mutex);
+    const std::uint32_t* d = dev->va_dir_cpu;
+    const std::uint32_t l1 = d[(va >> 30) & 0x3FFFu];
+    if (l1 == 0u) return S_FALSE;
+    const std::uint32_t* pe = d + l1 + static_cast<std::uint32_t>((va >> 16) & 0x3FFFu) * 4u;
+    const auto po = static_cast<std::uint32_t>(va & 0xFFFFu);
+    if ((pe[3] & 4u) == 0u) {
+        if ((pe[3] & 1u) == 0u) return S_FALSE;
+        *srv_slot = pe[0];
+        *uav_slot = pe[1];
+        *byte_offset = pe[2] + po;
+        *perm = pe[3];
+        return S_OK;
+    }
+    std::uint32_t be = d[pe[0] + (po >> 8)];
+    if ((be & 0x80000000u) != 0u) be = d[pe[0] + (be & 0x7FFFFFFFu) + ((po >> 4) & 15u)];
+    if (be == 0u) return S_FALSE;
+    const std::uint32_t* e = d + pe[0] + pe[1] + (be - 1u) * 4u;
+    if (po < (e[0] & 0xFFFFu) || po > (e[0] >> 16)) return S_FALSE;
+    *srv_slot = e[1] & 0xFFFFFFu;
+    *uav_slot = e[2];
+    *byte_offset = e[3] + po;
+    *perm = (e[1] >> 24) | 4u;
+    return S_OK;
+}
+UINT STDMETHODCALLTYPE DiagnosticsBridge::DrainShaderNetReports() {
+    if (!dev) return 0u;
+    dev->DrainNetReports("diagnostics");
+    std::lock_guard<std::mutex> lock(dev->net_report_mutex);
+    return dev->net_report_counted;
 }
 D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE DiagnosticsBridge::TranslateGpuVirtualAddress(D3D12_GPU_VIRTUAL_ADDRESS va) {
     return TranslateGpuVaGlobal(va);
@@ -16022,6 +16434,7 @@ HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHI
                 xpso->fixed_table_access.Merge(result->fixed_table_access);
                 xpso->may_access_textures |= result->may_access_textures;
                 MergeTableSizes(xpso->table_slots, result->table_slots);
+                MergeRootPointerUses(xpso->root_pointer_uses, result->root_pointer_uses);
             }
             return result;
         };
@@ -16136,6 +16549,7 @@ HRESULT WINAPI Dev_CreateComputePipelineState(XboxDevice* d, const D3D12_COMPUTE
         xpso->images_within_root_tables = ok_cs && rr_cs.images_within_root_tables;
         if (ok_cs) xpso->fixed_table_access = rr_cs.fixed_table_access;
         xpso->table_slots = rr_cs.table_slots;
+        xpso->root_pointer_uses = rr_cs.root_pointer_uses;
         if (!ok_cs) pso_failed = true;
 
         const bool eager = !use_async && (!xbox_rs || IsGameRootSigExecutionAllowed());
@@ -16420,6 +16834,7 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
         xh->view_store = d->guest_views;
         xh->view_store->AddHeap(xh, native_cpu_base, xh->placed_cpu_base, xh->placed_byte_size,
                                 guest_vis_num, incr, placed_stride, (clean.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0);
+        if (is_shader_vis_cbv) d->NoteShaderVisibleHeapSize(raw_num);
         if (is_shader_vis_cbv && used_num > XboxDevice::kVaDirSlotStart) {
             RegisterAndPopulateShaderVisHeapForVaDir(d, xh, nat, used_num);
         }
@@ -18933,6 +19348,7 @@ bool MaterializeDeferredStagesLocked(XboxDevice* d, XboxPipelineState* xpso) noe
             xpso->fixed_table_access = rr.fixed_table_access;
             if (!rr.table_slots.empty()) xpso->table_slots = rr.table_slots;
         }
+        MergeRootPointerUses(xpso->root_pointer_uses, rr.root_pointer_uses);
         if (def.input->kind == xsx::shader::ShaderStage::Pixel && rr.ps_flat_input_reg_mask != 0u) {
             xpso->ps_flat_reg_mask |= rr.ps_flat_input_reg_mask;
         }
@@ -19676,6 +20092,7 @@ HRESULT WINAPI DevX_CreateDerivedPipelineStateX(XboxDevice* d,
             out_pso->fixed_table_access = base_xpso->fixed_table_access;
             out_pso->is_compute_pso = base_xpso->is_compute_pso;
             out_pso->table_slots = base_xpso->table_slots;
+            out_pso->root_pointer_uses = base_xpso->root_pointer_uses;
             out_pso->may_access_textures = base_xpso->may_access_textures;
             out_pso->owned_input_layout = base_xpso->owned_input_layout;
             out_pso->cached_owned_rs = base_xpso->cached_owned_rs;
@@ -19842,6 +20259,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
     fixed_table_access.proven = true;
     bool may_access_textures = false;
     std::vector<UINT> final_table_slots;
+    std::vector<shader::RootPointerUse> final_root_pointer_uses;
     std::shared_ptr<OwnedInputLayout> final_owned_il;
     ID3D12RootSignature* final_owned_rs = nullptr;
     bool final_has_xbox_rs = false;
@@ -20023,6 +20441,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
                         if (stage_result) fixed_table_access.Merge(rr.fixed_table_access);
                         may_access_textures |= rr.may_access_textures;
                         MergeTableSizes(final_table_slots, rr.table_slots);
+                        MergeRootPointerUses(final_root_pointer_uses, rr.root_pointer_uses);
                         if (stage == xsx::shader::ShaderStage::Vertex) {
                             vs_entry = rr.debug_entry_name;
                             vs_hash = d->pso_library.NativeStageKey(rr.cache_key_hex);
@@ -20169,6 +20588,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
     if (final_shaders_ok) xpso->fixed_table_access = std::move(fixed_table_access);
     xpso->may_access_textures = may_access_textures || !final_shaders_ok;
     xpso->table_slots = std::move(final_table_slots);
+    xpso->root_pointer_uses = std::move(final_root_pointer_uses);
     xpso->owned_input_layout = std::move(final_owned_il);
     xpso->cached_owned_rs = final_owned_rs;
     xpso->has_xbox_game_rs = final_has_xbox_rs;
@@ -21327,6 +21747,13 @@ const abi::SlotKind kDeviceVtableKinds[192] = {
 };
 
 } // namespace
+
+void DrainNetReportsForNative(ID3D12Device* native_dev, const char* when) noexcept {
+    std::lock_guard<std::mutex> dlock(g_devices_mutex);
+    for (XboxDevice* d : g_devices) {
+        if (d && d->native == native_dev) d->DrainNetReports(when);
+    }
+}
 
 // PKT-27 (K-06): what the emulator knows about a GPU address the device faulted on. The address is looked up as a
 // title address and as a native address (they share number ranges), in the title's mapped memory and in the

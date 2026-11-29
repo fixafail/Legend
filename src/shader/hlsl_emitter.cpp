@@ -1,5 +1,6 @@
 #include "shader/hlsl_emitter.h"
 #include "shader/hlsl_alu_helpers.h"
+#include "shader/net_report.h"
 #include "shader/wave64_classifier.h"
 
 #include <algorithm>
@@ -750,6 +751,10 @@ struct EmitCtx {
     bool inject_lds_raw_barriers = false;
     bool split_wave_single_half = false; // wave64 program whose group fits into one wave32 half
     bool has_any_barrier = false;
+    // PKT-33 (RA P1-11): EXEC/VCC branches are decided for the whole guest wave (host wave = guest wave).
+    bool wave_uniform_branches = false;
+    // PKT-33 (RA P1-11): the branches the whole thread group decides in a split wave64 program (see EmitHlslFromSsa).
+    std::vector<const StructuredStmt*> group_vote_ifs;
     bool writes_global_memory = false;
     bool uses_lds = false;
     bool has_code_pool = false;
@@ -1086,7 +1091,7 @@ bool EmitHalfInterpolation(std::ostringstream& os, const EmitCtx& ctx, const Rdn
                     (ins.clamp ? "true" : "false") + ")";
         }
         const std::string old = VgprName(static_cast<UINT>(ins.dst.reg_index), ctx.max_v);
-        const std::string half = "f32tof16(" + value + ")";
+        const std::string half = "Rdna2_F32ToF16(" + value + ")";
         const auto merged = (ins.vop3_opsel & 8u) ? "(" + old + " & 65535u) | (" + half + " << 16)"
                                                   : "(" + old + " & 0xffff0000u) | " + half;
         os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, merged, dt) << "\n";
@@ -1222,6 +1227,16 @@ const char* IntegerAtomicIntrinsic(std::string_view op) noexcept {
     return UnsignedAtomicIntrinsic(op);
 }
 
+// PKT-33 (RA N-01): head of a compare-exchange retry loop under the reporting safety net (shader/net_report.h).
+// Each failed exchange observes a newer value, so the loop ends after at most as many retries as there are competing
+// writers; the cap only protects the host GPU from a timeout, and reaching it writes a record (the run is not valid).
+// Before, three loops stopped silently after 65,536 retries and two had no bound.
+std::string NetCasLoopHead(std::uint32_t site_pc, NetSiteKind kind, bool uav_condition) {
+    return std::string(uav_condition ? "[allow_uav_condition] " : "") + "[loop] for (uint _it = 0u;; ++_it) { if (_it >= " +
+           std::to_string(kNetLoopCap) + "u) { Rdna2_NetReport(" + std::to_string(site_pc) + "u, " +
+           std::to_string(static_cast<std::uint32_t>(kind)) + "u, _it); break; } ";
+}
+
 bool EmitVaDirAccess(std::ostringstream& os,
                      const EmitCtx& ctx,
                      const Rdna2Instruction& ins,
@@ -1234,10 +1249,16 @@ bool EmitVaDirAccess(std::ostringstream& os,
                      std::uint32_t data_reg) {
     const std::string_view m = ins.mnemonic;
     const std::string vd = VgprName(ins.mem_vdata, ctx.max_v);
+    // PKT-33 (RA K-04): Rdna2_VaDirResolve finds the exact buffer (also within a page several buffers share) and
+    // reports an address nothing holds; a write to a buffer kept without UAV access is reported as well.
+    const std::string site = std::to_string(ins.pc_dword) + "u";
     os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint64_t _gva = " << gva_expr << "; "
-       << "uint _l1 = _xsx_va_dir.Load(uint((_gva >> 30) & 0x3FFFu) * 4u); "
-       << "uint4 _pe = (_l1 != 0u) ? _xsx_va_dir.Load4((_l1 * 4u) + (uint((_gva >> 16) & 0x3FFFu) * 16u)) : uint4(0u, 0u, 0u, 0u); "
-       << "uint _pgo = uint(_gva & 0xFFFFu); uint _pbo = _pe.z + _pgo; ";
+       << "uint4 _pe = Rdna2_VaDirResolve(_gva, " << site << "); "
+       << "uint _pgo = uint(_gva & 0xFFFFu); uint _pbo = _pe.z; ";
+    if (store_ok || atomic_ok) {
+        os << "if ((_pe.w & 3u) == 1u) Rdna2_NetReport(" << site << ", "
+           << static_cast<std::uint32_t>(NetSiteKind::VaDirReadOnlyWrite) << "u, uint(_gva)); ";
+    }
     bool handled = false;
     if (load_ok) {
         if (m.ends_with("_ubyte") || m.ends_with("_sbyte") || m.ends_with("_ushort") || m.ends_with("_sshort")) {
@@ -1269,17 +1290,16 @@ bool EmitVaDirAccess(std::ostringstream& os,
         } else {
             os << "uint _ld_v[" << eff_cnt << "]; ";
             for (std::uint32_t k = 0u; k < eff_cnt; ++k) os << "_ld_v[" << k << "] = 0u; ";
-            os << "if ((_pe.w & 1u) != 0u && _pgo <= " << (65536u - eff_cnt * 4u) << "u) { "
+            os << "if ((_pe.w & 5u) == 1u && _pgo <= " << (65536u - eff_cnt * 4u) << "u) { "
                << "ByteAddressBuffer _gsrv = ResourceDescriptorHeap[NonUniformResourceIndex(_pe.x)]; "
                << "uint" << eff_cnt << " _ldv = _gsrv.Load" << eff_cnt << "(_pbo); ";
             static const char* const kXyzw[4] = {"x", "y", "z", "w"};
             for (std::uint32_t k = 0u; k < eff_cnt; ++k) os << "_ld_v[" << k << "] = _ldv." << kXyzw[k] << "; ";
             os << "} else { [unroll] for (uint _k = 0u; _k < " << eff_cnt << "u; ++_k) { "
                << "uint64_t _kva = _gva + uint64_t(_k * 4u); "
-               << "uint _kl1 = _xsx_va_dir.Load(uint((_kva >> 30) & 0x3FFFu) * 4u); "
-               << "uint4 _kpe = (_kl1 != 0u) ? _xsx_va_dir.Load4((_kl1 * 4u) + (uint((_kva >> 16) & 0x3FFFu) * 16u)) : uint4(0u, 0u, 0u, 0u); "
+               << "uint4 _kpe = Rdna2_VaDirResolve(_kva, " << site << "); "
                << "if ((_kpe.w & 1u) != 0u) { ByteAddressBuffer _ksrv = ResourceDescriptorHeap[NonUniformResourceIndex(_kpe.x)]; "
-               << "_ld_v[_k] = _ksrv.Load(_kpe.z + uint(_kva & 0xFFFFu)); } } } ";
+               << "_ld_v[_k] = _ksrv.Load(_kpe.z); } } } ";
             for (std::uint32_t k = 0u; k < eff_cnt; ++k) {
                 os << VgprName(ins.mem_vdata + k, ctx.max_v) << " = _ld_v[" << k << "]; ";
             }
@@ -1287,20 +1307,22 @@ bool EmitVaDirAccess(std::ostringstream& os,
         handled = true;
     } else if (store_ok) {
         const std::string sv = VgprName(data_reg, ctx.max_v);
-        if (m.ends_with("_byte") || m.ends_with("_short")) {
-            const bool is_b = m.ends_with("_byte");
+        if (m.ends_with("_byte") || m.ends_with("_short") || m.ends_with("_byte_d16_hi") || m.ends_with("_short_d16_hi")) {
+            // PKT-33 (RA P0-03): _D16_HI stores take the high half of the register.
+            const bool is_b = m.find("_byte") != std::string_view::npos;
+            const std::string src = m.ends_with("_d16_hi") ? "(" + sv + " >> 16)" : sv;
             os << "if ((_pe.w & 2u) != 0u) { RWByteAddressBuffer _guav = ResourceDescriptorHeap[NonUniformResourceIndex(_pe.y)]; "
                << "uint _ao = _pbo & ~3u; uint _sh = (_pgo & " << (is_b ? "3u" : "2u") << ") * 8u; "
-               << "uint _msk = ~(" << (is_b ? "0xFFu" : "0xFFFFu") << " << _sh); uint _ins = (" << sv << " & "
+               << "uint _msk = ~(" << (is_b ? "0xFFu" : "0xFFFFu") << " << _sh); uint _ins = (" << src << " & "
                << (is_b ? "0xFFu" : "0xFFFFu") << ") << _sh; uint _cur = _guav.Load(_ao); "
-               << "[allow_uav_condition] [loop] for (uint _it = 0u; _it < 65536u; ++_it) { "
+               << NetCasLoopHead(ins.pc_dword, NetSiteKind::UavSubDwordCas, true)
                << "uint _want = (_cur & _msk) | _ins; uint _prev = 0u; _guav.InterlockedCompareExchange(_ao, _cur, _want, _prev); "
                << "if (_prev == _cur) break; _cur = _prev; } }";
         } else if (eff_cnt == 1u) {
             os << "if ((_pe.w & 2u) != 0u) { RWByteAddressBuffer _guav = ResourceDescriptorHeap[NonUniformResourceIndex(_pe.y)]; "
                << "_guav.Store(_pbo, " << sv << "); }";
         } else {
-            os << "if ((_pe.w & 2u) != 0u && _pgo <= " << (65536u - eff_cnt * 4u) << "u) { "
+            os << "if ((_pe.w & 6u) == 2u && _pgo <= " << (65536u - eff_cnt * 4u) << "u) { "
                << "RWByteAddressBuffer _guav = ResourceDescriptorHeap[NonUniformResourceIndex(_pe.y)]; "
                << "_guav.Store" << eff_cnt << "(_pbo, uint" << eff_cnt << "(";
             for (std::uint32_t k = 0u; k < eff_cnt; ++k) {
@@ -1314,10 +1336,11 @@ bool EmitVaDirAccess(std::ostringstream& os,
             }
             os << " }; [unroll] for (uint _k = 0u; _k < " << eff_cnt << "u; ++_k) { "
                << "uint64_t _kva = _gva + uint64_t(_k * 4u); "
-               << "uint _kl1 = _xsx_va_dir.Load(uint((_kva >> 30) & 0x3FFFu) * 4u); "
-               << "uint4 _kpe = (_kl1 != 0u) ? _xsx_va_dir.Load4((_kl1 * 4u) + (uint((_kva >> 16) & 0x3FFFu) * 16u)) : uint4(0u, 0u, 0u, 0u); "
+               << "uint4 _kpe = Rdna2_VaDirResolve(_kva, " << site << "); "
+               << "if ((_kpe.w & 3u) == 1u) Rdna2_NetReport(" << site << ", "
+               << static_cast<std::uint32_t>(NetSiteKind::VaDirReadOnlyWrite) << "u, uint(_kva)); "
                << "if ((_kpe.w & 2u) != 0u) { RWByteAddressBuffer _kuav = ResourceDescriptorHeap[NonUniformResourceIndex(_kpe.y)]; "
-               << "_kuav.Store(_kpe.z + uint(_kva & 0xFFFFu), _st_v[_k]); } } }";
+               << "_kuav.Store(_kpe.z, _st_v[_k]); } } }";
         }
         handled = true;
     } else if (atomic_ok) {
@@ -1326,7 +1349,7 @@ bool EmitVaDirAccess(std::ostringstream& os,
         if (atomic_op == "fmin" || atomic_op == "fmax") {
             const char* fn = (atomic_op == "fmin") ? "min" : "max";
             os << "uint _cur = _guav.Load(_pbo); uint _orig = _cur; "
-               << "[allow_uav_condition] [loop] for (uint _it = 0u; _it < 65536u; ++_it) { "
+               << NetCasLoopHead(ins.pc_dword, NetSiteKind::UavFloatMinMaxCas, true)
                << "uint _want = asuint(" << fn << "(asfloat(_cur), asfloat(" << arg_v << "))); "
                << "uint _prev = 0u; _guav.InterlockedCompareExchange(_pbo, _cur, _want, _prev); "
                << "_orig = _prev; if (_prev == _cur) break; _cur = _prev; }";
@@ -1379,7 +1402,8 @@ bool EmitRawIntegerAtomic(std::ostringstream& os, const EmitCtx& ctx, const Rdna
 
 // D3D12 takes the signedness of a typed min/max from the UAV. RDNA2 takes it
 // from the instruction. Only opposite signedness requires a compare/exchange.
-void EmitTypedAtomicBranch(std::ostringstream& os, std::string_view op, const char* intrinsic, bool signed_view) {
+void EmitTypedAtomicBranch(std::ostringstream& os, std::string_view op, const char* intrinsic, bool signed_view,
+                           std::uint32_t site_pc) {
     const char* scalar = signed_view ? "int" : "uint";
     const char* bits = signed_view ? "asint" : "asuint";
     os << "RWBuffer<" << scalar << "> _buf = ResourceDescriptorHeap[NonUniformResourceIndex(_slot)]; "
@@ -1389,7 +1413,7 @@ void EmitTypedAtomicBranch(std::ostringstream& os, std::string_view op, const ch
         const char* order = signed_view ? "asuint" : "asint";
         const char* select = op == "smin" || op == "umin" ? "min" : "max";
         os << "InterlockedOr(_buf[_idx], (" << scalar << ")0, _old); "
-           << "[allow_uav_condition] [loop] for (;;) { uint _next = asuint(" << select
+           << NetCasLoopHead(site_pc, NetSiteKind::TypedMinMaxCas, true) << "uint _next = asuint(" << select
            << "(" << order << "(_old), " << order << "(_arg))); if (_next == asuint(_old)) break; "
            << scalar << " _prev; InterlockedCompareExchange(_buf[_idx], _old, " << bits
            << "(_next), _prev); if (_prev == _old) break; _old = _prev; } ";
@@ -1410,14 +1434,14 @@ bool EmitHeapBufferAtomic(std::ostringstream& os, const EmitCtx& ctx, const Rdna
     const char* intrinsic = IntegerAtomicIntrinsic(op);
     const auto data = ins.mem_vdata;
     if (!intrinsic || (op == "cmpswap" && unsigned(data) + 1 >= ctx.max_v)) return false;
-    os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _slot = " << slot
-       << "; uint _idx = (" << byte_address << ") >> 2u; uint _arg = " << VgprName(data, ctx.max_v)
+    os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _slot = Rdna2_HeapSlot(" << slot << ", " << ins.pc_dword
+       << "u); uint _idx = (" << byte_address << ") >> 2u; uint _arg = " << VgprName(data, ctx.max_v)
        << "; uint _prior; ";
     if (op == "cmpswap") os << "uint _cmp = " << VgprName(data + 1, ctx.max_v) << "; ";
     os << "if ((_xsx_raw_offsets.Load(_slot * 4u) >> 30u) == 2u) { ";
-    EmitTypedAtomicBranch(os, op, intrinsic, true);
+    EmitTypedAtomicBranch(os, op, intrinsic, true, ins.pc_dword);
     os << "} else { ";
-    EmitTypedAtomicBranch(os, op, intrinsic, false);
+    EmitTypedAtomicBranch(os, op, intrinsic, false, ins.pc_dword);
     os << "} ";
     if (ins.mem_glc) os << VgprName(data, ctx.max_v) << " = _prior; ";
     os << "}\n";
@@ -1427,8 +1451,8 @@ bool EmitHeapBufferAtomic(std::ostringstream& os, const EmitCtx& ctx, const Rdna
 void EmitHeapTypedBuffer(std::ostringstream& os, const EmitCtx& ctx, const Rdna2Instruction& ins,
                          const std::string& slot, const std::string& element, bool writable, bool store) {
     const auto count = (std::min)(unsigned(ins.mem_vdata_width), 4u);
-    os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _slot = " << slot
-       << "; uint _idx = " << element << "; uint _type = _xsx_raw_offsets.Load(_slot * 4u) >> 30u; uint4 _bits";
+    os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _slot = Rdna2_HeapSlot(" << slot << ", " << ins.pc_dword
+       << "u); uint _idx = " << element << "; uint _type = _xsx_raw_offsets.Load(_slot * 4u) >> 30u; uint4 _bits";
     if (store) {
         os << " = uint4(";
         for (unsigned i = 0; i < 4; ++i) {
@@ -1919,11 +1943,19 @@ bool EmitInstructionHlsl(std::ostringstream& os,
         os << "bool _dpp_we_" << ins.pc_dword << " = Rdna2_Dpp16We("
            << static_cast<unsigned>(ins.dpp_row_mask) << "u, "
            << static_cast<unsigned>(ins.dpp_bank_mask) << "u);\n";
-        os << "bool _dpp_dummy_" << ins.pc_dword << " = true;\n";
+        // PKT-33 (RA P1-12): a control the gfx10 encoding does not define (the GFX9 wave shifts and row broadcasts)
+        // is refused with a report instead of running as identity.
+        const std::uint32_t dc = ins.dpp_ctrl;
+        const bool known_ctrl = dc < 0x100u || (dc >= 0x101u && dc <= 0x10Fu) || (dc >= 0x111u && dc <= 0x11Fu) ||
+                                (dc >= 0x121u && dc <= 0x12Fu) || dc == 0x140u || dc == 0x141u ||
+                                (dc >= 0x150u && dc <= 0x16Fu);
+        if (!known_ctrl) dt.Drop(ins, "DPP16 control not defined for gfx10");
+        os << "bool _dpp_ok_" << ins.pc_dword << " = true;\n";
         os << "uint _dpp_s0_" << ins.pc_dword << " = Rdna2_Dpp16Src(" << raw0 << ", " << ins.dpp_ctrl << "u, "
-           << (ins.dpp_bound_ctrl ? "true" : "false") << ", _dpp_dummy_" << ins.pc_dword << ");\n";
+           << (ins.dpp_bound_ctrl ? "true" : "false") << ", " << (ins.dpp_fi ? "true" : "false") << ", "
+           << EmitLaneActiveExpr(ctx) << ", _dpp_ok_" << ins.pc_dword << ");\n";
         s0u = "_dpp_s0_" + std::to_string(ins.pc_dword);
-        dpp_extra_cond = "_dpp_we_" + std::to_string(ins.pc_dword);
+        dpp_extra_cond = "(_dpp_we_" + std::to_string(ins.pc_dword) + " && _dpp_ok_" + std::to_string(ins.pc_dword) + ")";
     } else if (ins.sub_encoding == InstSubEncoding::Dpp8 || ins.sub_encoding == InstSubEncoding::Dpp8Fi) {
         std::uint32_t sel24 = 0u;
         for (int i = 0; i < 8; ++i) sel24 |= (static_cast<std::uint32_t>(ins.dpp8_lanes[i] & 7u) << (i * 3));
@@ -2081,7 +2113,11 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                                         "0x50430000u", dt) << "\n";
                 handled = true;
             } else if (m == "s_swappc_b64") {
-                handled = true; // VS Fetch-Shader-Prolog bereits im Funktionskopf ausgefuehrt
+                // VS Fetch-Shader-Prolog bereits im Funktionskopf ausgefuehrt. PKT-33 (RA S-02): anywhere else it
+                // calls a subroutine that is not translated; refused with a report instead of skipped.
+                if (ctx.stage != ShaderStage::Vertex || ins.pc_dword != 0u)
+                    dt.Drop(ins, "s_swappc_b64 outside the vertex fetch prologue");
+                handled = true;
             } else if (m == "s_setpc_b64" && ins.branch_target_dword >= 0) {
                 handled = true; // Statisch aufgeloester PC-relativer Langsprung (als echte CFG-Kante strukturiert)
             } else if (m.find("saveexec") != std::string::npos || m.find("wrexec") != std::string::npos) {
@@ -2288,10 +2324,38 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 else if (m == "s_cmpk_le_u32") cmp = "(" + cur + ") <= " + iu_str;
                 os << "scc = (" << cmp << ") ? 1u : 0u;\n";
                 handled = true;
-            } else if (m == "s_setreg_imm32_b32" || m == "s_setreg_b32" || m == "s_waitcnt_vscnt") {
+            } else if (m == "s_waitcnt_vscnt") {
+                handled = true;
+            } else if (m == "s_setreg_imm32_b32" || m == "s_setreg_b32") {
+                // PKT-33 (RA S-07): hwreg(id, offset, size) in SIMM16. MODE is kept in _xsx_mode (its rounding bits
+                // steer the half-precision results). FLAT_SCR_LO/HI set the base of flat accesses to the private
+                // aperture, which no translated access uses. Any other register is refused with a report.
+                const std::uint32_t hid = ins.uimm16 & 0x3Fu;
+                const std::uint32_t off = (ins.uimm16 >> 6) & 0x1Fu;
+                const std::uint32_t sz = ((ins.uimm16 >> 11) & 0x1Fu) + 1u;
+                const std::uint32_t field = (sz >= 32u) ? 0xFFFFFFFFu : ((1u << sz) - 1u);
+                const std::string value = (m == "s_setreg_imm32_b32")
+                    ? (std::to_string(ins.src0.literal_u32) + "u")
+                    : EmitOperandAsU32(ctx, ins, ins.dst, dt);
+                if (hid == 1u) {
+                    char mask[16]{};
+                    std::snprintf(mask, sizeof(mask), "0x%08Xu", (field << off));
+                    os << "_xsx_mode[0] = (_xsx_mode[0] & ~" << mask << ") | (((" << value << ") << " << off << "u) & " << mask << ");\n";
+                } else if (hid != 20u && hid != 21u) {
+                    dt.Drop(ins, "s_setreg of a hardware register without translation");
+                }
                 handled = true;
             } else if (m == "s_getreg_b32") {
-                os << EmitScalarAssignU32(ctx, ins, ins.dst, "0u", dt) << "\n";
+                const std::uint32_t hid = ins.uimm16 & 0x3Fu;
+                const std::uint32_t off = (ins.uimm16 >> 6) & 0x1Fu;
+                const std::uint32_t sz = ((ins.uimm16 >> 11) & 0x1Fu) + 1u;
+                const std::uint32_t field = (sz >= 32u) ? 0xFFFFFFFFu : ((1u << sz) - 1u);
+                if (hid == 1u) {
+                    os << EmitScalarAssignU32(ctx, ins, ins.dst, "((_xsx_mode[0] >> " + std::to_string(off) + "u) & " +
+                                              std::to_string(field) + "u)", dt) << "\n";
+                } else {
+                    dt.Drop(ins, "s_getreg of a hardware register without translation");
+                }
                 handled = true;
             }
             break;
@@ -2383,10 +2447,17 @@ bool EmitInstructionHlsl(std::ostringstream& os,
 
             // 1. s_getpc_b64 Inline-Konstantenpool-Load!
             if (ctx.has_code_pool && sbase < 128u && pre_prov.is_pc_pool[sbase] && sgpr_range_valid(sdata, dwords)) {
+                // PKT-33 (RA P1-17): an access that starts outside the pool is reported. The dwords of a wide load past
+                // the end of the program read 0 (the console reads the bytes behind the program there, which the
+                // program does not use). Before, every index was clamped to the last pool dword without a report.
                 os << "{ uint _pidx = (((" << SgprName(sbase, ctx.max_s) << " + " << soff_part << ins.smem_imm_offset
-                   << "u) >> 2) - " << ctx.code_pool_base_dw << "u);";
+                   << "u) >> 2) - " << ctx.code_pool_base_dw << "u); if (_pidx >= " << ctx.code_pool_count
+                   << "u) Rdna2_NetReport(" << ins.pc_dword << "u, "
+                   << static_cast<std::uint32_t>(NetSiteKind::CodePoolOutOfRange) << "u, _pidx + " << ctx.code_pool_base_dw
+                   << "u);";
                 for (std::uint32_t k = 0u; k < dwords; ++k) {
-                    os << " uint _t" << k << " = kCodePool[min(_pidx + " << k << "u, " << (ctx.code_pool_count - 1u) << "u)];";
+                    os << " uint _t" << k << " = (_pidx + " << k << "u < " << ctx.code_pool_count << "u) ? kCodePool[_pidx + "
+                       << k << "u] : 0u;";
                 }
                 for (std::uint32_t k = 0u; k < dwords; ++k) {
                     os << " " << SgprName(sdata + k, ctx.max_s) << " = _t" << k << ";";
@@ -2474,14 +2545,55 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 }
             }
 
-            // 4. SM 6.6 Bindless ByteAddressBuffer-Zugriff fuer dynamische/indirekte V#-Deskriptoren (voller 32-Bit-Index)
-            if (ctx.max_sm_minor >= 6u && sgpr_range_valid(sbase, 1u) && sgpr_range_valid(sdata, dwords)) {
+            // 4. A load whose address no provenance explains. PKT-33 (RA P0-04): a real title address (s_load: the
+            // 48-bit pointer in s[sbase:sbase+1]; s_buffer_load: the base of the V# in s[sbase:sbase+3], range-checked
+            // against NUM_RECORDS) is read through _xsx_va_dir, each dword on its own, an address nothing holds is
+            // reported. Only a value no title buffer holds whose high dword is 0 and whose low dword is below 2 MiB
+            // (the heap slots and table bases of the emulator's heap-index model; no title memory lies there) keeps
+            // the heap-index model. Before, every such load indexed the heap and _xsx_raw_offsets with the low 32
+            // address bits: far past both for a real address (DEC-179).
+            const bool smem_buffer = ins.opcode >= 8u;
+            const bool smem_va = ctx.has_fssm_va_dir && ctx.max_sm_minor >= 6u &&
+                                 sgpr_range_valid(sbase, smem_buffer ? 3u : 2u) && sgpr_range_valid(sdata, dwords);
+            if (smem_va) {
+                const std::string site = std::to_string(ins.pc_dword) + "u";
+                os << "{ uint _sl = " << SgprName(sbase, ctx.max_s) << "; uint _sh = " << SgprName(sbase + 1u, ctx.max_s)
+                   << "; uint _soff = " << soff_part << ins.smem_imm_offset << "u; "
+                   << "uint64_t _sva = (((uint64_t(_sh & 0xFFFFu) << 32) | uint64_t(_sl)) + uint64_t(_soff)) & ~3ULL; ";
+                if (smem_buffer) {
+                    os << "uint _snr = " << SgprName(sbase + 2u, ctx.max_s) << "; uint _sst = (_sh >> 16) & 0x3FFFu; "
+                       << "uint _slim = (_sst == 0u) ? _snr : _snr * _sst; ";
+                }
+                os << "bool _sidx = _sh == 0u && _sl < 0x200000u && (Rdna2_VaDirResolve(_sva, 0xFFFFFFFFu).w & 1u) == 0u;";
+                for (std::uint32_t k = 0u; k < dwords; ++k) os << " uint _t" << k << " = 0u;";
+                os << " if (!_sidx) {";
+                for (std::uint32_t k = 0u; k < dwords; ++k) {
+                    os << " {";
+                    if (smem_buffer) os << " if (_soff + " << (k * 4u) << "u < _slim)";
+                    os << " { uint4 _kp = Rdna2_VaDirResolve(_sva + " << (k * 4u) << "ULL, " << site << "); "
+                       << "if ((_kp.w & 1u) != 0u) { ByteAddressBuffer _kb = ResourceDescriptorHeap[NonUniformResourceIndex(_kp.x)]; "
+                       << "_t" << k << " = _kb.Load(_kp.z & ~3u); } } }";
+                }
+                os << " } else {";
+                os << " uint _hs = Rdna2_HeapSlot(_sl, " << site << "); "
+                   << (pre_prov.IsRawUav(sbase) ? "RWByteAddressBuffer " : "ByteAddressBuffer ")
+                   << "_sbuf = ResourceDescriptorHeap[NonUniformResourceIndex(_hs)]; uint _bbo = _soff";
+                if (ctx.container->root_abi.has_fssm_abi) os << " + _xsx_raw_offsets.Load(_hs * 4u)";
+                os << ";";
+                for (std::uint32_t k = 0u; k < dwords; ++k) os << " _t" << k << " = _sbuf.Load(_bbo + " << (k * 4u) << "u);";
+                os << " }";
+                for (std::uint32_t k = 0u; k < dwords; ++k) os << " " << SgprName(sdata + k, ctx.max_s) << " = _t" << k << ";";
+                os << " }\n";
                 if (ins.opcode < 8u) dt.untracked_address_load_pcs.push_back(ins.pc_dword);
-                os << (pre_prov.IsRawUav(sbase) ? "{ RWByteAddressBuffer " : "{ ByteAddressBuffer ")
-                   << "_sbuf = ResourceDescriptorHeap[NonUniformResourceIndex("
-                   << SgprName(sbase, ctx.max_s) << ")]; uint _bbo = " << soff_part << ins.smem_imm_offset << "u";
+                handled = true;
+            } else if (ctx.max_sm_minor >= 6u && sgpr_range_valid(sbase, 1u) && sgpr_range_valid(sdata, dwords)) {
+                if (ins.opcode < 8u) dt.untracked_address_load_pcs.push_back(ins.pc_dword);
+                os << "{ uint _hs = Rdna2_HeapSlot(" << SgprName(sbase, ctx.max_s) << ", " << ins.pc_dword << "u); "
+                   << (pre_prov.IsRawUav(sbase) ? "RWByteAddressBuffer " : "ByteAddressBuffer ")
+                   << "_sbuf = ResourceDescriptorHeap[NonUniformResourceIndex(_hs)]; uint _bbo = " << soff_part
+                   << ins.smem_imm_offset << "u";
                 if (ctx.container->root_abi.has_fssm_abi)
-                    os << " + _xsx_raw_offsets.Load(" << SgprName(sbase, ctx.max_s) << " * 4u)";
+                    os << " + _xsx_raw_offsets.Load(_hs * 4u)";
                 os << ";";
                 for (std::uint32_t k = 0u; k < dwords; ++k) {
                     os << " uint _t" << k << " = _sbuf.Load(_bbo + " << (k * 4u) << "u);";
@@ -2610,7 +2722,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 const std::string cf = (ins.omod != 0u || ins.clamp != 0u)
                                            ? ("Rdna2_OmodClamp((" + s0f + "), " + std::to_string(ins.omod) + "u, " + (ins.clamp ? "true" : "false") + ")")
                                            : s0f;
-                os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "f32tof16(" + cf + ") & 0xFFFFu", dt, dpp_extra_cond) << "\n";
+                os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "Rdna2_F32ToF16(" + cf + ") & 0xFFFFu", dt, dpp_extra_cond) << "\n";
             } else if (m == "v_cvt_f32_f16") {
                 const bool hi = (is_vop3 && (ins.vop3_opsel & 1u) != 0u);
                 std::string fv = "f16tof32((" + s0u + (hi ? " >> 16" : "") + ") & 0xFFFFu)";
@@ -2669,7 +2781,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 if (ins.omod != 0u || ins.clamp != 0u) {
                     opf = "Rdna2_OmodClamp((" + opf + "), " + std::to_string(ins.omod) + "u, " + (ins.clamp ? "true" : "false") + ")";
                 }
-                const std::string hval = EmitHalfPreserveMerge(ctx, ins, "f32tof16(" + opf + ")", is_vop3);
+                const std::string hval = EmitHalfPreserveMerge(ctx, ins, "Rdna2_F32ToF16(" + opf + ")", is_vop3);
                 os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, hval, dt, dpp_extra_cond) << "\n";
             } else if (m == "v_not_b32") {
                 os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "~(" + s0u + ")", dt, dpp_extra_cond) << "\n";
@@ -2742,12 +2854,12 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     hr = "mad(" + h0 + ", " + h1 + ", f16tof32(" + dv + " & 0xFFFFu))";
                 }
                 if (ins.clamp) hr = "saturate(" + hr + ")";
-                os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "f32tof16(" + hr + ") & 0xFFFFu", dt, dpp_extra_cond) << "\n";
+                os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "Rdna2_F32ToF16(" + hr + ") & 0xFFFFu", dt, dpp_extra_cond) << "\n";
             } else if (m == "v_pk_fmac_f16") {
                 const std::string dv = VgprName(static_cast<std::uint32_t>(ins.dst.reg_index), ctx.max_v);
                 os << "{ float _r0 = mad(f16tof32((" << s0u << ") & 0xFFFFu), f16tof32((" << s1u << ") & 0xFFFFu), f16tof32(" << dv << " & 0xFFFFu)); "
                    << "float _r1 = mad(f16tof32((" << s0u << ") >> 16), f16tof32((" << s1u << ") >> 16), f16tof32(" << dv << " >> 16)); "
-                   << dv << " = (" << EmitLaneActiveExpr(ctx) << ") ? ((f32tof16(_r0) & 0xFFFFu) | ((f32tof16(_r1) & 0xFFFFu) << 16)) : " << dv << "; }\n";
+                   << dv << " = (" << EmitLaneActiveExpr(ctx) << ") ? ((Rdna2_F32ToF16(_r0) & 0xFFFFu) | ((Rdna2_F32ToF16(_r1) & 0xFFFFu) << 16)) : " << dv << "; }\n";
             } else if (m == "v_min_i32") {
                 os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "asuint(min(asint(" + s0u + "), asint(" + s1u + ")))", dt, dpp_extra_cond) << "\n";
             } else if (m == "v_max_i32") {
@@ -2783,7 +2895,8 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             } else if (m == "v_mul_i32_i24") {
                 os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "asuint((asint((" + s0u + ") << 8) >> 8) * (asint((" + s1u + ") << 8) >> 8))", dt, dpp_extra_cond) << "\n";
             } else if (m == "v_cvt_pkrtz_f16_f32") {
-                os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(f32tof16(" + s0f + ") & 0xFFFFu) | ((f32tof16(" + s1f + ") & 0xFFFFu) << 16)", dt, dpp_extra_cond) << "\n";
+                // PKT-33: V_CVT_PKRTZ rounds toward zero whatever MODE says (before: nearest even).
+                os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "Rdna2_F32ToF16Rm(" + s0f + ", 3u) | (Rdna2_F32ToF16Rm(" + s1f + ", 3u) << 16)", dt, dpp_extra_cond) << "\n";
             } else if (m == "v_dot4c_i32_i8") {
                 const std::string dv = VgprName(static_cast<std::uint32_t>(ins.dst.reg_index), ctx.max_v);
                 os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "Rdna2_Dot4I8(" + s0u + ", " + s1u + ", " + dv + ")", dt, dpp_extra_cond) << "\n";
@@ -2873,7 +2986,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     };
                     std::string r = "mad(" + f16s(s0u, ins.src0, 0) + ", " + f16s(s1u, ins.src1, 1) + ", " + f16s(s2u, ins.src2, 2) + ")";
                     if (ins.clamp) r = "saturate(" + r + ")";
-                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "f32tof16(" + r + ") & 0xFFFFu", dt) << "\n";
+                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "Rdna2_F32ToF16(" + r + ") & 0xFFFFu", dt) << "\n";
                 } else if (m == "v_mad_u32_u24") {
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(((" + s0u + ") & 0xFFFFFFu) * ((" + s1u + ") & 0xFFFFFFu) + (" + s2u + "))", dt) << "\n";
                 } else if (m == "v_mad_i32_i24") {
@@ -3105,7 +3218,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     if (ins.omod != 0u || ins.clamp != 0u) {
                         rf = "Rdna2_OmodClamp((" + rf + "), " + std::to_string(ins.omod) + "u, " + (ins.clamp ? "true" : "false") + ")";
                     }
-                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, EmitHalfPreserveMerge(ctx, ins, "f32tof16(" + rf + ")", true), dt) << "\n";
+                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, EmitHalfPreserveMerge(ctx, ins, "Rdna2_F32ToF16(" + rf + ")", true), dt) << "\n";
                 } else if (m == "v_add_f64" || m == "v_mul_f64") {
                     if (ins.dst.kind == OperandKind::Vgpr && ins.dst.reg_index >= 0 &&
                         static_cast<std::uint32_t>(ins.dst.reg_index) + 1u < ctx.max_v) {
@@ -3181,9 +3294,9 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 } else {
                     const std::string dv = VgprName(static_cast<std::uint32_t>(ins.dst.reg_index), ctx.max_v);
                     if (m == "v_fma_mixlo_f16") {
-                        os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(" + dv + " & 0xFFFF0000u) | (f32tof16(" + mr + ") & 0xFFFFu)", dt) << "\n";
+                        os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(" + dv + " & 0xFFFF0000u) | (Rdna2_F32ToF16(" + mr + ") & 0xFFFFu)", dt) << "\n";
                     } else {
-                        os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(" + dv + " & 0x0000FFFFu) | ((f32tof16(" + mr + ") & 0xFFFFu) << 16)", dt) << "\n";
+                        os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "(" + dv + " & 0x0000FFFFu) | ((Rdna2_F32ToF16(" + mr + ") & 0xFFFFu) << 16)", dt) << "\n";
                     }
                 }
                 handled = true;
@@ -3243,7 +3356,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             if (!r0.empty()) {
                 if (ins.clamp) { r0 = "saturate(" + r0 + ")"; r1 = "saturate(" + r1 + ")"; }
                 os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst,
-                    "(f32tof16(" + r0 + ") & 0xFFFFu) | ((f32tof16(" + r1 + ") & 0xFFFFu) << 16)", dt) << "\n";
+                    "(Rdna2_F32ToF16(" + r0 + ") & 0xFFFFu) | ((Rdna2_F32ToF16(" + r1 + ") & 0xFFFFu) << 16)", dt) << "\n";
                 handled = true;
             }
             break;
@@ -3403,11 +3516,11 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 handled = true;
             } else if (m == "ds_min_i32" || m == "ds_min_rtn_i32" || m == "ds_max_i32" || m == "ds_max_rtn_i32") {
                 // Signed min/max on the uint g_lds array: compare-exchange until the value is current.
-                // Each failed exchange observes a newer value, so the loop terminates without a bound.
+                // Each failed exchange observes a newer value; the loop is under the safety net (NetCasLoopHead).
                 const bool returns = m.find("_rtn_") != std::string::npos;
                 const char* fn = (m.find("_min_") != std::string::npos) ? "min" : "max";
                 os << "if (" << act << ") { uint _li = " << base_idx << "; uint _orig = 0u; if (_li < " << lds_n
-                   << ") { uint _cur = g_lds[_li]; [loop] for (;;) { "
+                   << ") { uint _cur = g_lds[_li]; " << NetCasLoopHead(ins.pc_dword, NetSiteKind::LdsMinMaxCas, false)
                    << "uint _want = asuint(" << fn << "(asint(_cur), asint(" << d0 << "))); "
                    << "if (_want == _cur) { _orig = _cur; break; } "
                    << "uint _prev = 0u; InterlockedCompareExchange(g_lds[_li], _cur, _want, _prev); "
@@ -3561,17 +3674,35 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 }
             }
 
-            if (ctx.has_code_pool && (m == "global_load_dword" || m == "global_load_ushort")) {
-                os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _ba = " << b_addr
-                   << "; uint _dw = kCodePool[min((_ba >> 2) - " << ctx.code_pool_base_dw << "u, "
-                   << (ctx.code_pool_count - 1u) << "u)]; ";
-                if (m == "global_load_ushort") {
-                    os << vd << " = (_dw >> ((_ba & 2u) * 8u)) & 0xFFFFu; }\n";
+            // PKT-33 (RA P1-17): a load reads the s_getpc constant pool only when its address comes from s_getpc_b64
+            // (high dword 0x50430000, the mark that instruction writes); every other load takes the memory path below.
+            // The address is the full one (SADDR + VADDR + offset). Before, every global_load_dword/ushort of such a
+            // program read the pool, the SADDR part was left out and an index outside the pool was clamped silently.
+            const bool pool_candidate = ctx.has_code_pool && (m == "global_load_dword" || m == "global_load_ushort") &&
+                                        ins.mem_vdata < ctx.max_v &&
+                                        ((ins.flat_saddr < 0x7Du) ? (ins.flat_saddr + 1u < ctx.max_s && ins.mem_vaddr < ctx.max_v)
+                                                                 : (ins.mem_vaddr + 1u < ctx.max_v));
+            if (pool_candidate) {
+                std::string pva;
+                if (ins.flat_saddr < 0x7Du) {
+                    pva = "uint64_t(int64_t((uint64_t(" + SgprName(ins.flat_saddr + 1u, ctx.max_s) + ") << 32) | uint64_t(" +
+                          SgprName(ins.flat_saddr, ctx.max_s) + ")) + int64_t(uint64_t(" + va + ")) + int64_t(" +
+                          std::to_string(ins.flat_offset) + "))";
                 } else {
-                    os << vd << " = _dw; }\n";
+                    pva = "uint64_t(int64_t((uint64_t(" + VgprName(ins.mem_vaddr + 1u, ctx.max_v) + ") << 32) | uint64_t(" + va +
+                          ")) + int64_t(" + std::to_string(ins.flat_offset) + "))";
                 }
-                handled = true;
-            } else {
+                os << "{ uint64_t _pva = " << pva << "; if (uint(_pva >> 32) == 0x50430000u) { if ("
+                   << EmitLaneActiveExpr(ctx) << ") { uint _ba = uint(_pva); uint _pi = (_ba >> 2) - " << ctx.code_pool_base_dw
+                   << "u; uint _dw = 0u; if (_pi < " << ctx.code_pool_count << "u) _dw = kCodePool[_pi]; else Rdna2_NetReport("
+                   << ins.pc_dword << "u, " << static_cast<std::uint32_t>(NetSiteKind::CodePoolOutOfRange) << "u, _ba >> 2); ";
+                if (m == "global_load_ushort") {
+                    os << vd << " = (_dw >> ((_ba & 2u) * 8u)) & 0xFFFFu; } } else {\n";
+                } else {
+                    os << vd << " = _dw; } } else {\n";
+                }
+            }
+            {
                 const bool has_saddr = (ins.flat_saddr < 0x7Du);
                 const bool saddr_ok = !has_saddr || (ins.flat_saddr + 1u < ctx.max_s);
                 const bool vaddr_ok = has_saddr ? (ins.mem_vaddr < ctx.max_v) : (ins.mem_vaddr + 1u < ctx.max_v);
@@ -3654,7 +3785,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                                 const char* fn = (atomic_op == "fmin") ? "min" : "max";
                                 os << "if (" << EmitLaneActiveExpr(ctx) << ") { uint _ba = uint(" << gva_expr
                                    << "); uint _cur = g_uav0.Load(_ba); uint _orig = _cur; "
-                                   << "[allow_uav_condition] [loop] for (uint _it = 0u; _it < 65536u; ++_it) { "
+                                   << NetCasLoopHead(ins.pc_dword, NetSiteKind::RawUavFloatMinMaxCas, true)
                                    << "uint _want = asuint(" << fn << "(asfloat(_cur), asfloat(" << VgprName(ins.ds_data0, ctx.max_v)
                                    << "))); uint _prev = 0u; g_uav0.InterlockedCompareExchange(_ba, _cur, _want, _prev); "
                                    << "_orig = _prev; if (_prev == _cur) break; _cur = _prev; }";
@@ -3668,6 +3799,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     }
                 }
             }
+            if (pool_candidate) os << "} }\n";
             break;
         }
 
@@ -3699,9 +3831,8 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                        << "float _btmax = " << tmax_e << "; float3 _borig = " << orig_e << "; float3 _bdir = " << dir_e
                        << "; float3 _binv = " << inv_e << "; uint4 _bres = uint4(0x7F800000u, 0x3F800000u, 0u, 0u); ";
                     if (ctx.has_fssm_va_dir) {
-                        os << "uint _l1 = _xsx_va_dir.Load(uint((_nva >> 30) & 0x3FFFu) * 4u); "
-                           << "uint4 _pe = (_l1 != 0u) ? _xsx_va_dir.Load4((_l1 * 4u) + (uint((_nva >> 16) & 0x3FFFu) * 16u)) : uint4(0u, 0u, 0u, 0u); "
-                           << "uint _bo = _pe.z + uint(_nva & 0xFFFFu); uint _ok0 = (_pe.w & 1u); ";
+                        os << "uint4 _pe = Rdna2_VaDirResolve(_nva, " << ins.pc_dword << "u); "
+                           << "uint _bo = _pe.z; uint _ok0 = (_pe.w & 1u); ";
                     } else {
                         os << "uint _bo = uint(_nva); uint _ok0 = 1u; ";
                     }
@@ -3718,11 +3849,10 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     os << "if (_bkind == 5u) { ";
                     if (ctx.has_fssm_va_dir) {
                         os << "uint64_t _nva2 = _nva + 64ULL; "
-                           << "uint _l1_2 = _xsx_va_dir.Load(uint((_nva2 >> 30) & 0x3FFFu) * 4u); "
-                           << "uint4 _pe2 = (_l1_2 != 0u) ? _xsx_va_dir.Load4((_l1_2 * 4u) + (uint((_nva2 >> 16) & 0x3FFFu) * 16u)) : uint4(0u, 0u, 0u, 0u); "
+                           << "uint4 _pe2 = Rdna2_VaDirResolve(_nva2, " << ins.pc_dword << "u); "
                            << "_ok1 = (_pe2.w & 1u); "
                            << "if (_ok1 != 0u) { ByteAddressBuffer _nb1 = ResourceDescriptorHeap[NonUniformResourceIndex(_pe2.x)]; "
-                           << "uint _bo2 = _pe2.z + uint(_nva2 & 0xFFFFu); _w3 = _nb1.Load4(_bo2); _w4 = _nb1.Load4(_bo2 + 16u); _w5 = _nb1.Load4(_bo2 + 32u); } ";
+                           << "uint _bo2 = _pe2.z; _w3 = _nb1.Load4(_bo2); _w4 = _nb1.Load4(_bo2 + 16u); _w5 = _nb1.Load4(_bo2 + 32u); } ";
                     } else {
                         os << "_ok1 = 1u; _w3 = g_srv0.Load4(_bo + 64u); _w4 = g_srv0.Load4(_bo + 80u); _w5 = g_srv0.Load4(_bo + 96u); ";
                     }
@@ -3801,8 +3931,10 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             std::string samp_idx_expr = "2043u";
             std::string cmp_samp_idx_expr = "2046u";
             if (has_dyn_samp) {
-                samp_idx_expr = "NonUniformResourceIndex(" + SgprName(ins.mimg_ssamp, ctx.max_s) + ")";
-                cmp_samp_idx_expr = samp_idx_expr;
+                samp_idx_expr = "NonUniformResourceIndex(Rdna2_SamplerSlot(" + SgprName(ins.mimg_ssamp, ctx.max_s) + ", " +
+                                std::to_string(ins.pc_dword) + "u, 2043u))";
+                cmp_samp_idx_expr = "NonUniformResourceIndex(Rdna2_SamplerSlot(" + SgprName(ins.mimg_ssamp, ctx.max_s) +
+                                    ", " + std::to_string(ins.pc_dword) + "u, 2046u))";
             } else if (ins.mimg_ssamp + 2u < ctx.max_s) {
                 // Inline gfx10 S# StaticSampler in s[ssamp..ssamp+2]: dekodiere Filter + Clamp + CompareFunc
                 // auf die reservierten Presets SamplerDescriptorHeap[2040..2047].
@@ -3874,8 +4006,8 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                         else if (b_kind == 8u) bty = "Texture2DMSArray<float4>";
                         else if (b_kind == 9u) bty = "TextureCubeArray<float4>";
                     }
-                    os << "{ " << bty << " _btex = ResourceDescriptorHeap[NonUniformResourceIndex("
-                       << SgprName(ins.mem_srsrc, ctx.max_s) << ")]; ";
+                    os << "{ " << bty << " _btex = ResourceDescriptorHeap[NonUniformResourceIndex(Rdna2_HeapSlot("
+                       << SgprName(ins.mem_srsrc, ctx.max_s) << ", " << ins.pc_dword << "u))]; ";
                     if (synth_std) {
                         os << "SamplerState _bsmp = SamplerDescriptorHeap[" << samp_idx_expr << "]; ";
                     }
@@ -3891,6 +4023,14 @@ bool EmitInstructionHlsl(std::ostringstream& os,
 
         case InstEncoding::Mubuf:
         case InstEncoding::Mtbuf: {
+            // PKT-33 (RA P0-02): BUFFER_GL0_INV/GL1_INV invalidate the per-CU / shader-array caches so later loads see
+            // other waves' writes; they have no operands. Before, they ran as a load into v0 (destroying the thread id
+            // of a compute shader). The host equivalent is a device-scope memory barrier without a group sync.
+            if (ins.mnemonic == "buffer_gl0_inv" || ins.mnemonic == "buffer_gl1_inv") {
+                os << "DeviceMemoryBarrier();\n";
+                handled = true;
+                break;
+            }
             if (ins.mem_vdata >= ctx.max_v) {
                 dt.Drop(ins, "MUBUF/MTBUF vdata out of range");
                 break;
@@ -4038,24 +4178,39 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             if (raw_srv.empty()) raw_srv = raw_uav;
 
             std::string bindless_decl;
+            const std::string heap_slot = ins.mem_srsrc < ctx.max_s
+                ? "Rdna2_HeapSlot(" + SgprName(ins.mem_srsrc, ctx.max_s) + ", " + std::to_string(ins.pc_dword) + "u)"
+                : std::string("0u");
             if ((is_store || is_atomic) && raw_uav.empty() && ctx.max_sm_minor >= 6u && ins.mem_srsrc < ctx.max_s) {
-                bindless_decl = "RWByteAddressBuffer _buav = ResourceDescriptorHeap[NonUniformResourceIndex(" +
-                                SgprName(ins.mem_srsrc, ctx.max_s) + ")]; ";
+                bindless_decl = "RWByteAddressBuffer _buav = ResourceDescriptorHeap[NonUniformResourceIndex(" + heap_slot +
+                                ")]; ";
                 raw_uav = "_buav";
             } else if (!is_store && !is_atomic && raw_srv.empty() && ctx.max_sm_minor >= 6u && ins.mem_srsrc < ctx.max_s) {
                 bindless_decl = pre_prov.IsRawUav(ins.mem_srsrc) ? "RWByteAddressBuffer " : "ByteAddressBuffer ";
-                bindless_decl += "_bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(" +
-                                SgprName(ins.mem_srsrc, ctx.max_s) + ")]; ";
+                bindless_decl += "_bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(" + heap_slot + ")]; ";
                 raw_srv = "_bsrv";
             }
 
             if (!bindless_decl.empty() && ctx.container->root_abi.has_fssm_abi) {
-                byte_addr = "(" + byte_addr + " + _xsx_raw_offsets.Load(" +
-                            SgprName(ins.mem_srsrc, ctx.max_s) + " * 4u))";
+                byte_addr = "(" + byte_addr + " + _xsx_raw_offsets.Load(" + heap_slot + " * 4u))";
             }
 
             if (is_atomic && !raw_uav.empty()) {
                 handled = EmitRawIntegerAtomic(os, ctx, ins, bindless_decl, raw_uav, byte_addr, vd, VgprName(vd, ctx.max_v));
+            } else if (is_store && !raw_uav.empty() &&
+                       (m.find("store_byte") != std::string::npos || m.find("store_short") != std::string::npos)) {
+                // PKT-33 (RA P0-03): a byte or short store changes only its bytes. Each byte is merged into its
+                // dword with an atomic AND/OR pair, so neighbouring bytes another lane or wave writes stay intact
+                // (before, the whole dword was stored). _D16_HI variants store the high half of the register.
+                const bool is_byte = m.find("store_byte") != std::string::npos;
+                const bool d16_hi = m.find("_d16_hi") != std::string::npos;
+                const std::string data = d16_hi ? "(" + VgprName(vd, ctx.max_v) + " >> 16)" : VgprName(vd, ctx.max_v);
+                os << "if (" << EmitLaneActiveExpr(ctx) << ") { " << bindless_decl << "uint _sa = " << byte_addr
+                   << "; uint _sv = " << data << "; [unroll] for (uint _sb = 0u; _sb < " << (is_byte ? 1u : 2u)
+                   << "u; ++_sb) { uint _ba = _sa + _sb; uint _sh = (_ba & 3u) * 8u; uint _so = 0u; " << raw_uav
+                   << ".InterlockedAnd(_ba & ~3u, ~(0xFFu << _sh), _so); " << raw_uav
+                   << ".InterlockedOr(_ba & ~3u, ((_sv >> (_sb * 8u)) & 0xFFu) << _sh, _so); } }\n";
+                handled = true;
             } else if (is_store && !raw_uav.empty()) {
                 os << "if (" << EmitLaneActiveExpr(ctx) << ") { " << bindless_decl;
                 if (cnt == 1u) os << raw_uav << ".Store(" << byte_addr << ", " << VgprName(vd, ctx.max_v) << ");";
@@ -4480,8 +4635,14 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     }
 
     // Deklariere _xsx_root_tables (b999, space31) fuer alle Heap-Indexed-Tabellen bzw. dynamischen SMEM-Loads.
+    // PKT-33 (RA P0-04): scalar loads of untracked addresses read title memory through _xsx_va_dir as well.
+    const bool any_scalar_load = std::any_of(ssa.blocks.begin(), ssa.blocks.end(), [](const SsaBlock& b) {
+        return std::any_of(b.insts.begin(), b.insts.end(), [](const SsaInst& si) {
+            return si.isa && si.isa->encoding == InstEncoding::Smem && si.isa->opcode <= 12u;
+        });
+    });
     ctx.has_fssm_va_dir = (container.root_abi.has_fssm_abi && max_sm_minor >= 6u &&
-                           (ssa.uses_bvh_op || ssa.uses_global_load || ctx.has_spilled_user_data));
+                           (ssa.uses_bvh_op || ssa.uses_global_load || ctx.has_spilled_user_data || any_scalar_load));
     if (container.root_abi.has_fssm_abi && max_sm_minor >= 6u)
         os << "ByteAddressBuffer _xsx_raw_offsets : register(t999, space31);\n";
     if (ctx.has_fssm_va_dir)
@@ -4576,17 +4737,26 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     }
 
     bool lds_exceeds_host = false;
+    std::uint32_t lds_borrow_base = UINT32_MAX;
     if ((ssa.uses_lds || w64.required_lds_dwords > 0u) && res.stage == ShaderStage::Compute) {
         // Host groupshared memory is D3D12_CS_TGSM_REGISTER_COUNT (8192) dwords. The guest LDS keeps its
-        // exact size; if it does not fit next to the wave64 bridge storage the program cannot run here.
+        // exact size; a guest LDS larger than that cannot run here.
         std::uint32_t bridge_dw = 0u;
+        std::uint32_t borrow_dw = 0u;
         if (ctx.is_class_c) {
             const bool serial = w64.serial_independent_waves && max_sm_minor >= 6u;
             const std::uint32_t max_vw = serial ? 1u : (std::max<std::uint32_t>)(1u, w64.virtual_wave64_count);
             bridge_dw = 4u * max_vw + (ssa.uses_ds_bpermute ? 64u * max_vw : 0u);
+            borrow_dw = 2u * max_vw + (ssa.uses_ds_bpermute ? 64u * max_vw : 0u);
         }
-        if (static_cast<std::uint64_t>(ctx.lds_dwords) + bridge_dw > 8192u) {
+        if (ctx.lds_dwords > 8192u) {
             lds_exceeds_host = true;
+        } else if (static_cast<std::uint64_t>(ctx.lds_dwords) + bridge_dw > 8192u) {
+            // PKT-33 (W-01): the guest LDS fits, the wave64 bridge mailboxes beside it do not
+            // (CS_ComputeHitDetectionSkinnedResults: 32 KiB guest LDS, 1,024 threads). The bridge borrows the top
+            // guest LDS dwords and restores them (EmitRdna2HlslRuntimeHelpers). Before, the program was refused.
+            if (borrow_dw <= ctx.lds_dwords) lds_borrow_base = ctx.lds_dwords - borrow_dw;
+            else lds_exceeds_host = true;
         }
     }
 
@@ -4595,7 +4765,8 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
     }
 
     std::ostringstream runtime_helpers;
-    EmitRdna2HlslRuntimeHelpers(runtime_helpers, res.stage, w64, max_sm_minor, ssa.uses_ds_bpermute, ssa.uses_bvh_op);
+    EmitRdna2HlslRuntimeHelpers(runtime_helpers, res.stage, w64, max_sm_minor, ssa.uses_ds_bpermute, ssa.uses_bvh_op,
+                                lds_borrow_base, NetShaderId(container.rdna2_words));
     os << kRuntimeHelperSentinel;
 
     // Sortierte Attribut-/Parameter-Tabellen fuer VS (EXP param0..31) & PS (VINTRP attr0..31 + SPI_PS_INPUT_ADDR)
@@ -4854,7 +5025,16 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                << w64.orig_threads[2] << "u) + gtid;\n"
                << "    }\n";
         }
-        os << "    if (_xsx_dispatch_threads_x != 0u && dtid.x >= _xsx_dispatch_threads_x) { exec_lo = 0u; exec_hi = 0u; }\n";
+        // PKT-33 (RA P0-01): the bound is in guest thread coordinates (groups x guest numthreads.x). A linearized group
+        // (numthreads = tx*ty*tz) has dtid.x = gid.x*(tx*ty*tz) + gidx, so comparing dtid.x switched off 7/8 of the
+        // columns of an 8x8 shader. The guest x coordinate is gid.x*tx + gidx % tx.
+        const bool linearized = !(w64.serial_independent_waves && max_sm_minor >= 6u) &&
+            (w64.emitted_threads[0] != w64.orig_threads[0] || w64.emitted_threads[1] != w64.orig_threads[1] ||
+             w64.emitted_threads[2] != w64.orig_threads[2]);
+        const std::string guest_x = linearized
+            ? "(gid.x * " + std::to_string(w64.orig_threads[0]) + "u + gidx % " + std::to_string(w64.orig_threads[0]) + "u)"
+            : std::string("dtid.x");
+        os << "    if (_xsx_dispatch_threads_x != 0u && " << guest_x << " >= _xsx_dispatch_threads_x) { exec_lo = 0u; exec_hi = 0u; }\n";
     }
     if (ctx.is_class_c) {
         os << "    W64Context _w64 = W64_Init(gidx, exec_lo, exec_hi);\n";
@@ -5088,6 +5268,15 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
 
     DropTracker drop_tracker{};
     if (lds_exceeds_host) drop_tracker.Fail("<lds-capacity>", "guest LDS does not fit into the 32 KiB host groupshared memory");
+    // PKT-33 (RA P1-10): an irreducible control-flow graph is not structured (SsaProgram), and its body came out
+    // empty while the translation reported success. It is a refusal with a report until it is made reducible.
+    if (!ssa.unresolved_branch_pcs.empty()) {
+        char why[96]{};
+        std::snprintf(why, sizeof(why), "branch at program dword %u has no target instruction (%zu such branches)",
+                      ssa.unresolved_branch_pcs.front(), ssa.unresolved_branch_pcs.size());
+        drop_tracker.Fail("<unresolved-branch>", why);
+    }
+    if (ssa.has_irreducible_cfg) drop_tracker.Fail("<irreducible-cfg>", "irreducible control flow is not structured");
     if (ssa.blocks.empty() || container.kind == ContainerKind::OpaqueSignatureOnly) {
         res.used_signature_fallback = true;
         if (res.stage == ShaderStage::Compute && ctx.has_uav_u0) {
@@ -5097,6 +5286,10 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         if (ssa.uses_target_var) {
             os << "    int _tgt = 0;\n";
         }
+        // PKT-33 (RA N-01, N-03): set where the guest wave ends (s_endpgm) but the host lane has to stay in the program
+        // (barrier compute, quad-WQM pixel): loops test it at the head of each iteration and end, as the hardware wave
+        // ends. Before, such a lane only had EXEC cleared and every loop it was in ran on to a 65,536-iteration bound.
+        if (!ctx.is_multi_vw64_sync) os << "    bool _xsx_ret = false;\n";
 
         const std::string ret_stmt = (res.stage != ShaderStage::Compute && !outputs.empty()) ? "return output;" : "return;";
         bool lds_dirty = false;
@@ -5207,6 +5400,13 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                             for (const auto& si : blk.insts) {
                                 if (!si.isa) continue;
                                 drop_tracker.BeginInst();
+                                // PKT-33 (RA S-08): a buffer, image or flat access with LDS, TFE or LWE semantics
+                                // (data into LDS, an extra residency status register, LOD warning) has no
+                                // translation; it is refused with a report instead of running as a plain access.
+                                if (si.isa->mem_lds || si.isa->mem_tfe || si.isa->mem_lwe) {
+                                    drop_tracker.Drop(*si.isa, si.isa->mem_lds ? "LDS-destination memory access is not translated"
+                                                               : "TFE/LWE residency status is not translated");
+                                }
                                 std::ostringstream line_os;
                                 (void)EmitInstructionHlsl(line_os, ctx, *si.isa, cur_prov, lds_dirty, drop_tracker, inside_varying);
                                 const std::string ls = line_os.str();
@@ -5260,7 +5460,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                             } else if ((ctx.has_any_barrier && inside_varying) || inside_quad_wqm) {
                                 // In Barrier-CS oder Quad-WQM-PS darf keine einzelne Lane das Quad/Workgroup verlassen:
                                 // stattdessen EXEC loeschen und falls _tgt aktiv, ans Ende setzen!
-                                os << pad << "exec_lo = 0u; exec_hi = 0u;";
+                                os << pad << "exec_lo = 0u; exec_hi = 0u; _xsx_ret = true;";
                                 if (ssa.uses_target_var) {
                                     os << " _tgt = " << static_cast<int>(ssa.topo_order.size()) << ";";
                                 }
@@ -5348,7 +5548,22 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                 }
                                 os << pad << "}\n";
                             } else {
-                                os << pad << "if (" << cexpr << ") {\n";
+                                // PKT-33 (RA P1-11): in a program with a workgroup barrier whose host wave is the guest
+                                // wave, s_cbranch_execz/vccz is taken when no lane of the wave has the bit and
+                                // execnz/vccnz when any has it, and the body runs with the lanes' EXEC as on the
+                                // hardware. Before, each lane decided by its own mask and skipped barriers the wave
+                                // executes.
+                                std::string uexpr = cexpr;
+                                const bool zero = st.cond == BranchCondKind::ExecZero || st.cond == BranchCondKind::VccZero;
+                                if (cond_varies && ctx.wave_uniform_branches) {
+                                    uexpr = zero ? "!Rdna2_GuestWaveAny(!(" + cexpr + "))" : "Rdna2_GuestWaveAny(" + cexpr + ")";
+                                } else if (cond_varies && std::find(ctx.group_vote_ifs.begin(), ctx.group_vote_ifs.end(), &st) !=
+                                                              ctx.group_vote_ifs.end()) {
+                                    // Split wave64 program: the group decides (the hardware waves agree here, or the
+                                    // barrier in the branch or loop would not be reached by all of them).
+                                    uexpr = zero ? "!Rdna2_GroupAny(!(" + cexpr + "))" : "Rdna2_GroupAny(" + cexpr + ")";
+                                }
+                                os << pad << "if (" << uexpr << ") {\n";
                                 emit_stmts(st.then_body, indent + 1, inside_varying || cond_varies, inside_quad_wqm, -1, false);
                                 if (!st.else_body.empty()) {
                                     os << pad << "} else {\n";
@@ -5384,14 +5599,38 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                             break;
                         }
                         case StructuredStmtKind::NaturalLoop: {
+                            // PKT-33 (RA N-01): every loop counts its iterations under the reporting safety net
+                            // (shader/net_report.h); the site is the guest program offset of the loop header.
+                            const std::uint32_t net_site =
+                                (st.block_id >= 0 && static_cast<std::size_t>(st.block_id) < ssa.blocks.size())
+                                    ? ssa.blocks[static_cast<std::size_t>(st.block_id)].start_pc
+                                    : 0u;
+                            const std::string end_tgt =
+                                ssa.uses_target_var ? " _tgt = " + std::to_string(ssa.topo_order.size()) + ";" : "";
+                            // Head of the iteration: past the cap the loop writes a record, the lane ends, the loop stops.
+                            const auto net_check = [&](const std::string& counter, bool has_exit, const std::string& end_lane) {
+                                return "if (" + counter + " >= " + std::to_string(kNetLoopCap) + "u) { Rdna2_NetReport(" +
+                                       std::to_string(net_site) + "u, " +
+                                       std::to_string(static_cast<std::uint32_t>(has_exit ? NetSiteKind::LoopWithExit
+                                                                                            : NetSiteKind::LoopWithoutExit)) +
+                                       "u, " + counter + "); " + end_lane + end_tgt + " break; }\n";
+                            };
                             if (ctx.is_multi_vw64_sync) {
+                                const std::string w64_end_lane =
+                                    "_w64_ret = true; _w64_act = false; exec_lo = 0u; exec_hi = 0u;" +
+                                    (cur_unif_loop >= 0 ? " _w64_lrun_" + std::to_string(cur_unif_loop) + " = false;"
+                                                        : std::string());
                                 if (stmts_have_wg_barrier(st.then_body)) {
                                     const int lid = static_cast<int>(++wqm_uid);
+                                    // The group votes each iteration, so the counter is the same in every lane.
+                                    const std::string cnt = "_xsx_ln_" + std::to_string(lid);
                                     os << pad << "{\n"
                                        << pad << "    bool _wprev_l_" << lid << " = _w64_act;\n"
                                        << pad << "    bool _w64_lrun_" << lid << " = _wprev_l_" << lid << ";\n"
                                        << pad << "    if (W64_GroupVote(_w64, _w64_lrun_" << lid << ", false).x != 0u) {\n"
-                                       << pad << "        [loop] for (;;) {\n"
+                                       << pad << "        [loop] for (uint " << cnt << " = 0u;; ++" << cnt << ") {\n"
+                                       << pad << "            "
+                                       << net_check(cnt, true, "_w64_ret = true; _w64_act = false; exec_lo = 0u; exec_hi = 0u;")
                                        << pad << "            bool _w64_lcont_" << lid << " = false;\n"
                                        << pad << "            _w64_act = _w64_lrun_" << lid << ";\n";
                                     if (ssa.uses_target_var) {
@@ -5405,14 +5644,10 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                        << pad << "}\n";
                                 } else {
                                     const bool has_exit = stmts_have_loop_exit(st.then_body, true);
-                                    os << pad << "if (_w64_act) {\n";
-                                    if (has_exit) {
-                                        os << pad << "    [loop] for (;;) {\n";
-                                    } else {
-                                        const std::uint32_t lg = ++wqm_uid;
-                                        os << pad << "    [loop] for (uint _xsx_lg_" << lg << " = 0u; _xsx_lg_" << lg
-                                           << " < 65536u; ++_xsx_lg_" << lg << ") {\n";
-                                    }
+                                    const std::string cnt = "_xsx_ln_" + std::to_string(++wqm_uid);
+                                    os << pad << "if (_w64_act) {\n"
+                                       << pad << "    [loop] for (uint " << cnt << " = 0u;; ++" << cnt << ") {\n"
+                                       << pad << "        " << net_check(cnt, has_exit, w64_end_lane);
                                     if (ssa.uses_target_var) {
                                         os << pad << "        _tgt = " << st.target_pos << ";\n";
                                     }
@@ -5434,14 +5669,33 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                     os << pad << "}\n";
                                 }
                             } else {
-                                const bool has_exit = stmts_have_loop_exit(
-                                    st.then_body, !ctx.has_any_barrier && !inside_quad_wqm);
-                                if (has_exit) {
-                                    os << pad << "[loop] for (;;) {\n";
-                                } else {
-                                    const std::uint32_t lg = ++wqm_uid;
-                                    os << pad << "[loop] for (uint _xsx_lg_" << lg << " = 0u; _xsx_lg_" << lg
-                                       << " < 65536u; ++_xsx_lg_" << lg << ") {\n";
+                                // In barrier compute and quad-WQM pixel code s_endpgm does not leave the program
+                                // (ReturnShader sets _xsx_ret); the loop ends where the hardware wave would end.
+                                const bool return_exits = !ctx.has_any_barrier && !inside_quad_wqm;
+                                const bool has_exit = stmts_have_loop_exit(st.then_body, return_exits);
+                                const std::uint32_t ln = ++wqm_uid;
+                                const std::string cnt = "_xsx_ln_" + std::to_string(ln);
+                                // A loop whose body synchronizes the group and that only ends where the guest waves
+                                // end: the group ends it together once no lane is left (one vote per iteration, two
+                                // alternating words so that a vote is never cleared while it is read).
+                                const bool group_vote = !return_exits && !has_exit && stmts_have_wg_barrier(st.then_body);
+                                const std::string lv = "_xsx_lv_" + std::to_string(ln);
+                                if (group_vote) {
+                                    runtime_helpers << "groupshared uint " << lv << "[2];\n";
+                                    os << pad << lv << "[0] = 0u; " << lv << "[1] = 0u;\n"
+                                       << pad << "GroupMemoryBarrierWithGroupSync();\n";
+                                }
+                                os << pad << "[loop] for (uint " << cnt << " = 0u;; ++" << cnt << ") {\n"
+                                   << pad << "    " << net_check(cnt, has_exit, "exec_lo = 0u; exec_hi = 0u; _xsx_ret = true;");
+                                if (group_vote) {
+                                    os << pad << "    if (!_xsx_ret) InterlockedOr(" << lv << "[" << cnt << " & 1u], 1u);\n"
+                                       << pad << "    GroupMemoryBarrierWithGroupSync();\n"
+                                       << pad << "    uint _xsx_la_" << ln << " = " << lv << "[" << cnt << " & 1u]; " << lv << "[(" << cnt
+                                       << " + 1u) & 1u] = 0u;\n"
+                                       << pad << "    GroupMemoryBarrierWithGroupSync();\n"
+                                       << pad << "    if (_xsx_la_" << ln << " == 0u) break;\n";
+                                } else if (!return_exits && !stmts_have_wg_barrier(st.then_body)) {
+                                    os << pad << "    if (_xsx_ret) break;\n";
                                 }
                                 if (ssa.uses_target_var) {
                                     os << pad << "    _tgt = " << st.target_pos << ";\n";
@@ -5462,25 +5716,64 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                 }
             };
 
-        if (!ctx.is_class_c && !ctx.is_wave32 && res.stage == ShaderStage::Compute &&
-            w64.orig_threads[0] * w64.orig_threads[1] * w64.orig_threads[2] > 32u &&
-            stmts_have_wg_barrier(ssa.structured_ast)) {
-            // Each wave32 half evaluates EXEC/VCC branches on its own mask. With a workgroup
-            // barrier in the program the classifier must have selected the wave64 bridge.
-            std::function<bool(const std::vector<StructuredStmt>&)> has_half_varying_branch =
+        // PKT-33 (RA P1-11): programs with a workgroup barrier whose host wave is the guest wave decide EXEC/VCC
+        // branches for the guest wave (emit_stmts, IfCond). A split wave64 program (each wave32 half on its own mask)
+        // needs the wave64 bridge; compute and, since PKT-33, mesh programs without it are refused below.
+        const std::uint32_t group_threads = w64.orig_threads[0] * w64.orig_threads[1] * w64.orig_threads[2];
+        const bool barrier_program = stmts_have_wg_barrier(ssa.structured_ast);
+        ctx.wave_uniform_branches = barrier_program && !ctx.is_class_c && (res.stage == ShaderStage::Compute || mesh) &&
+                                    (ctx.is_wave32 || group_threads <= 32u);
+        if (!ctx.is_class_c && !ctx.is_wave32 && (res.stage == ShaderStage::Compute || mesh) &&
+            group_threads > 32u && barrier_program) {
+            // Each wave32 half would evaluate EXEC/VCC branches on its own mask. The group decides every branch that
+            // encloses a workgroup barrier, and every branch that leaves or continues a loop holding one. Before,
+            // compute programs of this form were refused and mesh programs ran with divergent barriers.
+            const auto varies = [](BranchCondKind c) {
+                return c == BranchCondKind::ExecZero || c == BranchCondKind::ExecNonZero || c == BranchCondKind::VccZero ||
+                       c == BranchCondKind::VccNonZero;
+            };
+            std::function<bool(const std::vector<StructuredStmt>&)> has_loop_transfer =
                 [&](const std::vector<StructuredStmt>& list) -> bool {
                     for (const auto& s : list) {
-                        if (s.kind == StructuredStmtKind::IfCond &&
-                            (s.cond == BranchCondKind::ExecZero || s.cond == BranchCondKind::ExecNonZero ||
-                             s.cond == BranchCondKind::VccZero || s.cond == BranchCondKind::VccNonZero)) {
-                            return true;
-                        }
-                        if (has_half_varying_branch(s.then_body) || has_half_varying_branch(s.else_body)) return true;
+                        if (s.kind == StructuredStmtKind::LoopBreak || s.kind == StructuredStmtKind::LoopContinue) return true;
+                        if (s.kind == StructuredStmtKind::NaturalLoop) continue; // its transfers stay inside it
+                        if (has_loop_transfer(s.then_body) || has_loop_transfer(s.else_body)) return true;
                     }
                     return false;
                 };
-            if (has_half_varying_branch(ssa.structured_ast)) {
-                drop_tracker.Fail("<control-flow>", "workgroup barrier with EXEC/VCC branches in a split wave64 program");
+            // A branch that sets the jump target (_tgt) decides later _tgt branches, which may hold a barrier; it is
+            // decided by the group too, except inside a loop without a barrier (lanes reach it unequally often).
+            std::function<bool(const std::vector<StructuredStmt>&)> has_set_target =
+                [&](const std::vector<StructuredStmt>& list) -> bool {
+                    for (const auto& s : list) {
+                        if (s.kind == StructuredStmtKind::SetTarget) return true;
+                        if (has_set_target(s.then_body) || has_set_target(s.else_body)) return true;
+                    }
+                    return false;
+                };
+            std::function<void(const std::vector<StructuredStmt>&, bool, bool)> mark =
+                [&](const std::vector<StructuredStmt>& list, bool in_barrier_loop, bool in_plain_loop) {
+                    for (const auto& s : list) {
+                        if (s.kind == StructuredStmtKind::NaturalLoop) {
+                            const bool barrier_loop = stmts_have_wg_barrier(s.then_body);
+                            mark(s.then_body, barrier_loop, in_plain_loop || !barrier_loop);
+                            continue;
+                        }
+                        if (s.kind == StructuredStmtKind::IfCond && varies(s.cond) &&
+                            (stmts_have_wg_barrier(s.then_body) || stmts_have_wg_barrier(s.else_body) ||
+                             (in_barrier_loop && (has_loop_transfer(s.then_body) || has_loop_transfer(s.else_body))) ||
+                             (ssa.uses_target_var && !in_plain_loop &&
+                              (has_set_target(s.then_body) || has_set_target(s.else_body))))) {
+                            ctx.group_vote_ifs.push_back(&s);
+                        }
+                        mark(s.then_body, in_barrier_loop, in_plain_loop);
+                        mark(s.else_body, in_barrier_loop, in_plain_loop);
+                    }
+                };
+            mark(ssa.structured_ast, false, false);
+            if (!ctx.group_vote_ifs.empty()) {
+                // The vote words start cleared; every thread of the group arrives here.
+                os << "    if (gidx < 2u) _xsx_gv[gidx] = 0u;\n    GroupMemoryBarrierWithGroupSync();\n";
             }
         }
         emit_stmts(ssa.structured_ast, 1, false, false, -1, false);

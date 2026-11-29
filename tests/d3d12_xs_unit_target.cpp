@@ -444,8 +444,10 @@ bool TestCommandListAbi(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     // Slot counts per table: size, hints and traps.
     struct Count { Interface iface; UINT size, hints, traps; };
     const Count counts[] = {
-        {Interface::CommandList, 192, 11, 81}, {Interface::Device, 192, 17, 102}, {Interface::CommandQueue, 40, 8, 6},
-        {Interface::PipelineState, 14, 1, 8}, {Interface::Resource, 20, 2, 2}, {Interface::Fence, 24, 0, 11},
+        // PKT-28 implemented EnqueueMakeResident (one device trap less); PKT-30 (RA R-04) gave the pipeline-state and
+        // resource slots their semantics (pipeline state: the hint and three traps, resource: one trap).
+        {Interface::CommandList, 192, 11, 81}, {Interface::Device, 192, 17, 101}, {Interface::CommandQueue, 40, 8, 6},
+        {Interface::PipelineState, 14, 0, 5}, {Interface::Resource, 20, 2, 1}, {Interface::Fence, 24, 0, 11},
         {Interface::DescriptorHeap, 16, 0, 5}, {Interface::CommandAllocator, 192, 0, 182},
         {Interface::StateObjectProperties, 8, 0, 1}, {Interface::DxgiOutput, 32, 0, 22},
         {Interface::DxgiAdapter, 24, 0, 11}, {Interface::DxgiDevice, 24, 2, 15},
@@ -2302,6 +2304,25 @@ bool TestQuadMaskMemoryWrites(xsx::d3d::IXsxD3D12Diagnostics* diag, SampleMaskPr
     return ok;
 }
 
+// A title root signature with one root UAV (u0). Root views bind only under a root signature (PKT-27, RA P1-01).
+void* MakeTitleUavRootSignature(void* dev) {
+    D3D12_ROOT_PARAMETER uav_param{};
+    uav_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    uav_param.Descriptor = {0, 0};
+    const D3D12_ROOT_SIGNATURE_DESC rs_desc{1, &uav_param, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+    const auto serialize = d3d12 ? reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
+    ID3DBlob* blob = nullptr;
+    void* rs = nullptr;
+    if (serialize && SUCCEEDED(serialize(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) && blob) {
+        Slot<HRESULT(WINAPI*)(void*, UINT, const void*, SIZE_T, REFIID, void**)>(dev, 0x80)(
+            dev, 0u, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), &rs);
+    }
+    if (blob) blob->Release();
+    return rs;
+}
+
 // DEC-195: the thread that creates the buffer of a guest-VA base holds no device lock while the
 // driver imports guest memory, which can wait for running GPU queues. Threads with the same base
 // wait for that buffer instead of importing the pages again; other bases and placed buffers over
@@ -2333,7 +2354,11 @@ bool TestGuestBackingConcurrency(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag
             WaitForSingleObject(g->release, 60000);
         }
     }, &gate);
-    const auto bind_uav = [dev](std::uint64_t va, std::atomic<bool>* done) {
+    void* uav_rs = MakeTitleUavRootSignature(dev);
+    if (!Check(uav_rs != nullptr, "Title root signature with a root UAV")) return false;
+    // Title root signatures run only when allowed (as in the world runs, XSX_ALLOW_GAME_ROOT_SIG=1).
+    diag->SetAllowGameRootSignatures(true);
+    const auto bind_uav = [dev, uav_rs](std::uint64_t va, std::atomic<bool>* done) {
         void* alloc = nullptr;
         void* cl = nullptr;
         Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
@@ -2341,7 +2366,9 @@ bool TestGuestBackingConcurrency(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag
         if (alloc)
             Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
                 dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
-        // SetComputeRootUnorderedAccessView (+0x168) backs an unregistered guest address.
+        // SetComputeRootSignature (+0x108), then SetComputeRootUnorderedAccessView (+0x168) backs an unregistered
+        // guest address.
+        if (cl) Slot<void(WINAPI*)(void*, void*)>(cl, 0x108)(cl, uav_rs);
         if (cl) Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl, 0x168)(cl, 0u, va);
         if (cl) {
             Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
@@ -2398,6 +2425,8 @@ bool TestGuestBackingConcurrency(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag
     // The device keeps the buffers, so the pages stay mapped until the process ends.
     CloseHandle(gate.entered);
     CloseHandle(gate.release);
+    Slot<ULONG(WINAPI*)(void*)>(uav_rs, 0x10)(uav_rs);
+    diag->SetAllowGameRootSignatures(false);
     return ok;
 }
 
@@ -3294,8 +3323,12 @@ bool TestDeferredValueWait(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         ok &= Check(NativeQueueRuns(diag, compute), "The native compute queue waits for a value that no signal produces yet");
         // Importing a guest-VA buffer waits for the GPU queues; it must not wait for the counter.
         std::atomic<bool> imported{false};
+        // The root UAV binds under a title root signature (PKT-27, RA P1-01); title root signatures are allowed.
+        void* import_rs = MakeTitleUavRootSignature(dev);
+        diag->SetAllowGameRootSignatures(true);
         std::thread importer([&] {
             auto l = MakeTitleList(dev, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            if (l.list && import_rs) Slot<void(WINAPI*)(void*, void*)>(l.list, 0x108)(l.list, import_rs);
             if (l.list) Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(l.list, 0x168)(l.list, 0u, Va(guest + 0x40));
             if (l.list) (void)CloseTitleList(l.list);
             ReleaseTitleList(l);
@@ -3304,6 +3337,8 @@ bool TestDeferredValueWait(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         for (int i = 0; i < 2000 && !imported.load(); ++i) Sleep(5);
         ok &= Check(imported.load(), "Importing a guest-VA buffer waited for a held value wait");
         importer.join();
+        diag->SetAllowGameRootSignatures(false);
+        if (import_rs) Slot<ULONG(WINAPI*)(void*)>(import_rs, 0x10)(import_rs);
         std::uint64_t offset = 0;
         ok &= Check(diag->ResolveResourceFromGpuVa(Va(guest + 0x40), &offset) != nullptr, "The guest-VA buffer was not imported");
         // Negative control: nothing behind the wait ran.
@@ -4597,6 +4632,10 @@ bool TestTitleAddressResolution(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag)
     tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     tex.SampleDesc.Count = 1;
     tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET; // render targets are GPU-authoritative
+    // As the title creates it in #10e: an explicit gfx10 4 KiB swizzle (layout 0x100 | mode) and 4 KiB placement; 40,960
+    // bytes in the run's allocation trace (10 blocks of 32x32 texels). Without them the desktop driver's 64 KiB applies.
+    tex.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | 6u);
+    tex.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT; // the title places it at 4 KiB granularity
     D3D12_RESOURCE_DESC1 buf{};
     buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     buf.Height = 1;
@@ -4652,6 +4691,88 @@ bool TestTitleAddressResolution(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag)
     return ok;
 }
 
+// PKT-33 (RA K-04): the shader directory holds every byte of sub-page buffers and of the head of an unaligned buffer,
+// several buffers in one page included (run #10e: three buffers behind a texture in one page). Negative controls: the
+// gap between them and an unregistered page resolve to nothing; after a release the page shows the remaining ones.
+bool TestVaDirIntervals(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using CreatePlacedX = HRESULT(WINAPI*)(void*, std::uint64_t, const D3D12_RESOURCE_DESC1*, std::uint32_t, const D3D12_CLEAR_VALUE*,
+                                           REFIID, void**);
+    using Release = ULONG(WINAPI*)(void*);
+    MEM_ADDRESS_REQUIREMENTS req{};
+    req.HighestEndingAddress = reinterpret_cast<void*>(xsx::mem::kGuestGpuVaLimit - 1u);
+    req.Alignment = 0x10000;
+    MEM_EXTENDED_PARAMETER ext{};
+    ext.Type = MemExtendedParameterAddressRequirements;
+    ext.Pointer = &req;
+    auto* region = static_cast<std::uint8_t*>(VirtualAlloc2(GetCurrentProcess(), nullptr, 0x40000, MEM_RESERVE | MEM_COMMIT,
+                                                            PAGE_READWRITE, &ext, 1));
+    if (!Check(region != nullptr, "PKT-33: title test region below 2^40")) return false;
+    const auto x = reinterpret_cast<std::uint64_t>(region);
+    const auto create = Slot<CreatePlacedX>(dev, 0x428);
+    D3D12_RESOURCE_DESC1 buf{};
+    buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buf.Height = 1;
+    buf.DepthOrArraySize = 1;
+    buf.MipLevels = 1;
+    buf.SampleDesc.Count = 1;
+    buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    buf.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    void* a = nullptr;
+    void* b = nullptr;
+    void* c = nullptr;
+    void* span = nullptr;
+    bool ok = true;
+    buf.Width = 7168;
+    ok &= Check(SUCCEEDED(create(dev, x + 0xD8E0, &buf, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &a)) && a, "PKT-33: 7168 B buffer");
+    buf.Width = 1024;
+    ok &= Check(SUCCEEDED(create(dev, x + 0xF4E0, &buf, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &b)) && b, "PKT-33: 1024 B buffer");
+    buf.Width = 1088;
+    buf.Flags = D3D12_RESOURCE_FLAG_NONE;
+    ok &= Check(SUCCEEDED(create(dev, x + 0xF8E0, &buf, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &c)) && c, "PKT-33: 1088 B buffer");
+    // An unaligned buffer over two page boundaries: its head (in page 1) was left out before.
+    buf.Width = 0x18000;
+    buf.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ok &= Check(SUCCEEDED(create(dev, x + 0x1C010, &buf, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &span)) && span,
+                "PKT-33: unaligned buffer over page boundaries");
+    UINT srv_a = 0, srv_b = 0, srv_c = 0, srv_s = 0, uav = 0, off = 0, perm = 0;
+    if (ok) {
+        ok &= Check(diag->ResolveVaDirAddress(x + 0xD8E0 + 0x1720, &srv_a, &uav, &off, &perm) == S_OK && off == 0x1720u &&
+                        (perm & 3u) == 3u,
+                    "PKT-33: an address in the first sub-page buffer reaches it at its own offset, writable");
+        ok &= Check(diag->ResolveVaDirAddress(x + 0xF4E0 + 0x10, &srv_b, &uav, &off, &perm) == S_OK && off == 0x10u && srv_b != srv_a,
+                    "PKT-33: the second buffer of the same page is its own interval");
+        ok &= Check(diag->ResolveVaDirAddress(x + 0xF8E0 + 0x43C, &srv_c, &uav, &off, &perm) == S_OK && off == 0x43Cu &&
+                        (perm & 3u) == 1u && srv_c != srv_b,
+                    "PKT-33: the third (no UAV access) is read-only in the directory");
+        ok &= Check(diag->ResolveVaDirAddress(x + 0xFD20, &srv_s, &uav, &off, &perm) == S_FALSE,
+                    "PKT-33 negative control: the gap after the sub-page buffers holds nothing");
+        ok &= Check(diag->ResolveVaDirAddress(x + 0x1C010 + 4u, &srv_s, &uav, &off, &perm) == S_OK && off == 4u,
+                    "PKT-33: the head of an unaligned buffer before its first page boundary is held");
+        UINT srv_t = 0;
+        ok &= Check(diag->ResolveVaDirAddress(x + 0x1C010 + 0x17FF0, &srv_t, &uav, &off, &perm) == S_OK && off == 0x17FF0u &&
+                        srv_t == srv_s,
+                    "PKT-33: its tail in the last page is held at the right offset");
+        ok &= Check(diag->ResolveVaDirAddress(x + 0x1C010 + 0x18000, &srv_t, &uav, &off, &perm) == S_FALSE,
+                    "PKT-33 negative control: the byte after the buffer holds nothing");
+        ok &= Check(diag->ResolveVaDirAddress(x + 0x38000, &srv_t, &uav, &off, &perm) == S_FALSE,
+                    "PKT-33 negative control: an unregistered page holds nothing");
+    }
+    if (b) Slot<Release>(b, 0x10)(b);
+    b = nullptr;
+    if (ok) {
+        UINT s1 = 0;
+        ok &= Check(diag->ResolveVaDirAddress(x + 0xF4E0 + 0x10, &s1, &uav, &off, &perm) == S_FALSE,
+                    "PKT-33: a released buffer leaves its interval");
+        ok &= Check(diag->ResolveVaDirAddress(x + 0xD8E0 + 0x20, &s1, &uav, &off, &perm) == S_OK && s1 == srv_a && off == 0x20u,
+                    "PKT-33: the other buffers of the page stay");
+    }
+    for (void* r : {span, c, b, a})
+        if (r) Slot<Release>(r, 0x10)(r);
+    VirtualFree(region, 0, MEM_RELEASE);
+    if (ok) std::printf("[PASS] PKT-33 _xsx_va_dir holds sub-page buffers, unaligned heads and several buffers per page exactly\n");
+    return ok;
+}
+
 // PKT-29 (M-01): a remap under a guest-VA buffer withdraws it, so the next binding imports the current pages; a placed
 // buffer keeps its native storage and its later address bindings are counted. Negative control: a redundant mapping of
 // the same page changes nothing.
@@ -4664,7 +4785,11 @@ bool TestTitleRemaps(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     void* placed_slot = XMemMapPhysicalPages(nullptr, 1, pfns + 2);
     if (!Check(slot && placed_slot, "PKT-29 remaps: map one page each")) return false;
     const auto va = reinterpret_cast<std::uint64_t>(slot);
-    const auto bind_uav = [dev](std::uint64_t address) {
+    // The root UAV binds under a title root signature (PKT-27, RA P1-01); title root signatures are allowed.
+    void* remap_rs = MakeTitleUavRootSignature(dev);
+    if (!Check(remap_rs != nullptr, "PKT-29 remaps: title root signature")) return false;
+    diag->SetAllowGameRootSignatures(true);
+    const auto bind_uav = [dev, remap_rs](std::uint64_t address) {
         void* alloc = nullptr;
         void* cl = nullptr;
         Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
@@ -4672,7 +4797,9 @@ bool TestTitleRemaps(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         if (alloc)
             Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
                 dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
-        // SetComputeRootUnorderedAccessView (+0x168) backs an unregistered guest address with a guest-VA buffer.
+        // SetComputeRootSignature (+0x108), then SetComputeRootUnorderedAccessView (+0x168) backs an unregistered guest
+        // address with a guest-VA buffer.
+        if (cl) Slot<void(WINAPI*)(void*, void*)>(cl, 0x108)(cl, remap_rs);
         if (cl) Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl, 0x168)(cl, 0u, address);
         if (cl) {
             Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
@@ -4730,6 +4857,8 @@ bool TestTitleRemaps(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     XMemMapPhysicalPages(placed_slot, 1, nullptr);
     XMemFreePhysicalPages(n, pfns);
     if (ok) std::printf("[PASS] PKT-29 a remap withdraws guest-VA buffers of the previous pages and counts placed buffer uses\n");
+    diag->SetAllowGameRootSignatures(false);
+    Slot<ULONG(WINAPI*)(void*)>(remap_rs, 0x10)(remap_rs);
     return ok;
 }
 
@@ -4987,6 +5116,7 @@ int main(int argc, char** argv) {
     if (!TestIndirectAddressRewrite(dev, diag) || !TestIndirectRewriteSharedBuffers(dev, diag)) return 1;
     if (!TestGpuRetirement(diag->GetNativeDevice()) || !TestUmaTextureBudget(diag->GetNativeDevice())) return 1;
     if (!TestTitleAddressResolution(dev, diag)) return 1;
+    if (!TestVaDirIntervals(dev, diag)) return 1;
     if (!TestGpuRetirementHeldWork(diag->GetNativeDevice()) || !TestStaleViewNull(diag->GetNativeDevice()) ||
         !TestEnqueueMakeResident(dev)) return 1;
     if (!TestTitleRemaps(dev, diag) || !TestPendingPageMapping(dev, diag)) return 1;

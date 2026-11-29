@@ -1,4 +1,5 @@
 #include "shader/shader_recompiler.h"
+#include "shader/net_report.h"
 #include "common/logger.h"
 #include "common/telemetry.h"
 #include "shader/dxc_compiler.h"
@@ -230,12 +231,14 @@ bool ShaderRecompiler::ExtractQuickMetadata(const void* bytecode,
                                       !parsed.root_abi.uses_resource_heap;
     out_meta.may_access_textures = MayAccessTextures(parsed);
     out_meta.table_slots = DescriptorTableSizes(parsed.root_abi);
+    out_meta.root_pointer_uses = AnalyzeRootPointerUses(parsed);
     out_meta.debug_entry_name = std::move(parsed.root_abi.debug_entry_name);
     if (out_meta.stage == ShaderStage::Pixel) {
         out_meta.ps_flat_input_reg_mask = ComputePsFlatMaskHelper(parsed, 0u);
     }
     out_meta.cache_key_hex = ShaderDiskCache::BuildKeyHex(
         bytecode, bytecode_size, static_cast<std::uint8_t>(out_meta.stage), max_sm_minor_, ApplyPipelineBindings(parsed, layout));
+    NoteNetShader(NetShaderId(parsed.rdna2_words), out_meta.debug_entry_name, out_meta.cache_key_hex);
     return true;
 }
 
@@ -308,8 +311,10 @@ bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
     built.bounded_resource_tables = parsed.root_abi.has_fssm_abi && DxilLimitsResourcesToRootTables(built.dxil_bytecode);
     built.may_access_textures = MayAccessTextures(parsed);
     built.table_slots = DescriptorTableSizes(parsed.root_abi);
+    built.root_pointer_uses = AnalyzeRootPointerUses(parsed);
     built.debug_entry_name = std::move(parsed.root_abi.debug_entry_name);
     built.cache_key_hex = key_hex;
+    NoteNetShader(NetShaderId(parsed.rdna2_words), built.debug_entry_name, key_hex);
     built.diagnostic = "Shader-Cache Treffer (" + key_hex.substr(0, 12) + ")";
     if (stage == ShaderStage::Pixel) {
         built.ps_flat_input_reg_mask = ComputePsFlatMaskHelper(parsed, 0u);
@@ -395,6 +400,7 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
                                  !parsed.root_abi.uses_resource_heap;
     out.may_access_textures = MayAccessTextures(parsed);
     out.table_slots = DescriptorTableSizes(parsed.root_abi);
+    out.root_pointer_uses = AnalyzeRootPointerUses(parsed);
     out.debug_entry_name = parsed.root_abi.debug_entry_name;
     if (out.stage == ShaderStage::Pixel) {
         out.ps_flat_input_reg_mask = ComputePsFlatMaskHelper(parsed, 0u);
@@ -413,6 +419,8 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
     // 2. Cache-Schluessel pruefen (RAM + Disk)
     out.cache_key_hex = ShaderDiskCache::BuildKeyHex(
         bytecode, bytecode_size, static_cast<std::uint8_t>(out.stage), max_sm_minor_, ApplyPipelineBindings(parsed, layout));
+    // PKT-33 (RA N-01): a safety-net record names the shader by this id (shader/net_report.h).
+    NoteNetShader(NetShaderId(parsed.rdna2_words), out.debug_entry_name, out.cache_key_hex);
     if (!omitted_pixel_inputs.empty() || !full_width_pixel_inputs.empty() || !omitted_outputs.empty()) {
         std::string identity = out.cache_key_hex + "/linked-stages-v3/";
         std::size_t next = 0;
@@ -477,10 +485,13 @@ RecompileResult ShaderRecompiler::Recompile(const void* bytecode,
                 next = std::size_t(index) + 1;
                 identity += std::to_string(index) + '/';
             }
-            for (auto it = omitted_outputs.rbegin(); it != omitted_outputs.rend(); ++it) {
-                parsed.outputs.erase(parsed.outputs.begin() + *it);
-            }
+            // PKT-33 (RA P1-13): the emitter removes the omitted outputs from the container's list itself
+            // (EmitHlslFromSsa, omitted_outputs); here only the reported signature is shortened. Before, both
+            // removed the same indices, so a second omitted index past the first took away a kept output.
             out.output_signature = parsed.outputs;
+            for (auto it = omitted_outputs.rbegin(); it != omitted_outputs.rend(); ++it) {
+                out.output_signature.erase(out.output_signature.begin() + *it);
+            }
         }
         for (auto it = omitted_pixel_inputs.rbegin(); it != omitted_pixel_inputs.rend(); ++it)
             parsed.inputs.erase(parsed.inputs.begin() + *it);

@@ -61,6 +61,12 @@ set(XSX_COMPILER_FINGERPRINT_INPUTS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/hlsl_emitter.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/hlsl_emitter.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/hlsl_alu_helpers.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/net_report.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/net_report.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/shader_cache.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/common/dxgi_format.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shims/xcrdapi/decompression.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shims/xcrdapi/decompression.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/dxc_compiler.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/shader/shader_recompiler.cpp"
 )
@@ -112,6 +118,8 @@ add_library(xsx_shader STATIC
     src/shader/ssa_ir.cpp
     src/shader/wave64_classifier.cpp
     src/shader/hlsl_emitter.cpp
+    src/shader/net_report.cpp
+    src/shader/root_pointer_uses.cpp
     src/shader/rdna2_interpreter.cpp
     src/shader/dxc_compiler.cpp
     src/shader/native_compute_optimizer.cpp
@@ -344,6 +352,7 @@ add_executable(xsx_shader_test_target
     tests/d3d12_xs_pkt21_tests.cpp
     tests/d3d12_xs_pkt22_tests.cpp
     tests/pkt25_correctness_tests.cpp
+    tests/pkt33_shader_tests.cpp
     src/shims/d3d12_xs/d3d12_pipeline_stages.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
     src/shims/xmem/zen_isa_patcher.cpp

@@ -426,12 +426,16 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
         const auto unresolved = b.net_unresolved_bindings.load(std::memory_order_relaxed);
         const auto dropped = b.net_dropped_gpu_work.load(std::memory_order_relaxed);
         const auto incoherent = b.net_incoherent_backings.load(std::memory_order_relaxed);
+        const auto loop_trips = b.net_shader_loop_trips.load(std::memory_order_relaxed);
+        const auto reports_lost = b.net_shader_reports_lost.load(std::memory_order_relaxed);
         std::snprintf(buf, sizeof(buf),
-                      "  %-42s | %s unresolved_bindings=%llu dropped_gpu_work=%llu incoherent_backings=%llu\n",
+                      "  %-42s | %s unresolved_bindings=%llu dropped_gpu_work=%llu incoherent_backings=%llu "
+                      "shader_loop_trips=%llu shader_reports_lost=%llu\n",
                       "Safety nets (PKT-27+)",
-                      (unresolved || dropped || incoherent) ? "RUN INVALID" : "clean",
+                      (unresolved || dropped || incoherent || loop_trips || reports_lost) ? "RUN INVALID" : "clean",
                       static_cast<unsigned long long>(unresolved), static_cast<unsigned long long>(dropped),
-                      static_cast<unsigned long long>(incoherent));
+                      static_cast<unsigned long long>(incoherent), static_cast<unsigned long long>(loop_trips),
+                      static_cast<unsigned long long>(reports_lost));
         os << buf;
         std::snprintf(buf, sizeof(buf),
                       "  %-42s | root_cbv_copies=%llu root_staged_bytes=%llu stale_views_nulled=%llu held_retire_signals=%llu\n",

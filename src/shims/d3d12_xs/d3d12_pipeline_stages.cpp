@@ -180,6 +180,7 @@ PipelineStage::Result PipelineStages::Prepare(shader::ShaderRecompiler& compiler
                 info->bounded_resource_tables = qm.bounded_resource_tables;
                 info->may_access_textures = qm.may_access_textures;
                 info->table_slots = std::move(qm.table_slots);
+                info->root_pointer_uses = std::move(qm.root_pointer_uses);
                 info->debug_entry_name = std::move(qm.debug_entry_name);
                 info->cache_key_hex = std::move(qm.cache_key_hex);
                 SetResourceAccess(stage, *info);

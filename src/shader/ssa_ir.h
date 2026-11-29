@@ -90,6 +90,9 @@ struct SsaProgram {
     std::vector<StructuredStmt> structured_ast;
     bool uses_target_var = false;
     bool has_irreducible_cfg = false;
+    // PKT-33 (RA S-01): program dword offsets of branches whose target is no instruction of the program (outside it
+    // or inside an instruction). The emitter refuses such a program with a report.
+    std::vector<std::uint32_t> unresolved_branch_pcs;
 
     std::uint32_t max_vgpr_used = 16;
     std::uint32_t max_sgpr_used = 16;

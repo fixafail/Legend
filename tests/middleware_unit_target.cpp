@@ -1,4 +1,5 @@
 #include "common/logger.h"
+#include "test_root_signature.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
@@ -480,7 +481,7 @@ int main() {
         D3D12_ROOT_SIGNATURE_DESC rs_empty{};
         HMODULE h_d3d12 = GetModuleHandleW(L"d3d12.dll");
         using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
-        auto p_ser = h_d3d12 ? reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature")) : nullptr;
+        auto p_ser = h_d3d12 ? reinterpret_cast<PfnSer>(reinterpret_cast<FARPROC>(&xsx::test::SerializeRootSignatureAsTitle)) : nullptr;
         ID3DBlob* rs_blob = nullptr;
         if (p_ser && SUCCEEDED(p_ser(&rs_empty, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, nullptr)) && rs_blob) {
             nat_dev->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(), IID_PPV_ARGS(&mesh_rs));

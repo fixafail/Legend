@@ -51,6 +51,9 @@ private:
 const wchar_t* SelectDxcOptimizationFlag(std::size_t hlsl_bytes) noexcept;
 // Target profile (for example cs_6_6) for a stage and the highest supported SM 6 minor version.
 std::string DxcTargetProfile(ShaderStage stage, std::uint32_t max_sm_minor);
+// PKT-33 (RA S-09): SHA-256 of the loaded dxcompiler.dll and dxil.dll. Part of the stage-1 cache key, so DXIL
+// cached with another compiler or validator is not used.
+const std::string& DxcCompilerIdentity();
 // Everything besides the HLSL text that determines the signed DXIL: compiler and validator
 // binaries and the exact DXC arguments. Used for the HLSL-keyed DXIL cache.
 std::string DescribeDxcInvocation(std::size_t hlsl_bytes, std::string_view entry_point,

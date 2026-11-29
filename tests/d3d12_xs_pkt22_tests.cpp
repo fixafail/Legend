@@ -1,4 +1,6 @@
 #include "d3d12_xs_pkt22_tests.h"
+#include "test_title_buffer.h"
+#include "test_root_signature.h"
 
 #include "common/telemetry.h"
 #include "shader/dxbc_container.h"
@@ -335,9 +337,8 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
         rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         rp.Descriptor = {0, 0};
         D3D12_ROOT_SIGNATURE_DESC rs_d{1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-        HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         auto p_ser = reinterpret_cast<HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**)>(
-            GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+            reinterpret_cast<FARPROC>(&xsx::test::SerializeRootSignatureAsTitle));
         ID3DBlob* rs_blob = nullptr;
         p_ser(&rs_d, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, nullptr);
         ID3D12RootSignature* rs = nullptr;
@@ -383,12 +384,15 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
         rdesc.Flags = D3D12_RESOURCE_FLAG_NONE;
         ID3D12Resource* uav = nullptr;
         ID3D12Resource* rb = nullptr;
-        nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &bdesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uav));
+        // Bound through the title command list: a title buffer and its title address (PKT-27, RA P1-02).
+        auto uav_title = xsx::test::CreateTitleBuffer(dev, diag, D3D12_HEAP_TYPE_DEFAULT, bdesc.Width, bdesc.Flags,
+                                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        uav = uav_title.native;
         nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb));
 
         Vtbl<SetPsoFn>(cl, 0xC8)(cl, psos[15]);
         Vtbl<SetCRsFn>(cl, 0x108)(cl, rs);
-        Vtbl<SetCUavFn>(cl, 0x168)(cl, 0u, uav->GetGPUVirtualAddress());
+        Vtbl<SetCUavFn>(cl, 0x168)(cl, 0u, uav_title.va);
         Vtbl<DispatchFn>(cl, 0x70)(cl, 4u, 1u, 1u);
         D3D12_RESOURCE_BARRIER bar{};
         bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -441,7 +445,7 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
         Vtbl<RelFn>(alloc, 0x10)(alloc);
         Vtbl<RelFn>(q, 0x10)(q);
         rb->Release();
-        uav->Release();
+        xsx::test::ReleaseTitleBuffer(uav_title);
         rs->Release();
         diag->Release();
         Vtbl<RelFn>(dev, 0x10)(dev);
@@ -544,9 +548,8 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
         rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         rp.Descriptor = {0, 0};
         D3D12_ROOT_SIGNATURE_DESC rs_d{1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-        HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         auto p_ser = reinterpret_cast<HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**)>(
-            GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+            reinterpret_cast<FARPROC>(&xsx::test::SerializeRootSignatureAsTitle));
         ID3DBlob* rs_blob = nullptr;
         p_ser(&rs_d, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, nullptr);
         ID3D12RootSignature* rs2 = nullptr;
@@ -1145,6 +1148,48 @@ bool TestHeaplessVaDirSpillAndDispatchX() {
                     } else {
                         std::printf("[PASS] Heapless spilled CS (_xsx_user_spill + _xsx_va_dir + DispatchX + Write64 + >65535 fold) verified\n");
                     }
+                    // PKT-33 (RA N-01): a loop without exit (s_branch to itself) stops at the cap in every lane and
+                    // leaves a record each; the device stays intact. Negative control: the program above left none.
+                    const UINT records_before = diag->DrainShaderNetReports();
+                    const auto loop_dxbc = make_spilled_fspx_dxbc({EncSopp(0u, 0), EncSopp(2u, -1), EncSopp(1u, 0)}, 64u, 1u, 1u, 20u);
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC loop_cd{};
+                    loop_cd.pRootSignature = rs;
+                    loop_cd.CS = {loop_dxbc.data(), loop_dxbc.size()};
+                    void* loop_pso = nullptr;
+                    void* loop_alloc = nullptr;
+                    void* loop_cl = nullptr;
+                    if (ok && SUCCEEDED(Vtbl<CreateCsPsoFn>(dev, 0x58)(dev, &loop_cd, xsx::d3d::kIidID3D12PipelineState, &loop_pso)) &&
+                        loop_pso &&
+                        SUCCEEDED(Vtbl<CreateAllocFn>(dev, 0x48)(dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                                                                 &loop_alloc)) && loop_alloc &&
+                        SUCCEEDED(Vtbl<CreateClFn>(dev, 0x60)(dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, loop_alloc, nullptr,
+                                                              xsx::d3d::kIidID3D12GraphicsCommandList, &loop_cl)) && loop_cl) {
+                        Vtbl<void(WINAPI*)(void*, ID3D12RootSignature*)>(loop_cl, 0x108)(loop_cl, rs);
+                        Vtbl<void(WINAPI*)(void*, void*)>(loop_cl, 0xC8)(loop_cl, loop_pso);
+                        Vtbl<void(WINAPI*)(void*, UINT, UINT, const void*, UINT)>(loop_cl, 0x138)(loop_cl, 0u, 20u, rc, 0u);
+                        Vtbl<void(WINAPI*)(void*, UINT, UINT, UINT)>(loop_cl, 0x70)(loop_cl, 1u, 1u, 1u);
+                        Vtbl<HRESULT(WINAPI*)(void*)>(loop_cl, 0x48)(loop_cl);
+                        void* loop_lists[1] = {loop_cl};
+                        Vtbl<void(WINAPI*)(void*, UINT, void* const*)>(q, 0x50)(q, 1u, loop_lists);
+                        Vtbl<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(q, 0x80)(q, gate, 2ULL);
+                        gate->SetEventOnCompletion(2ULL, nullptr);
+                        const UINT records_after = diag->DrainShaderNetReports();
+                        const HRESULT removed = diag->GetNativeDevice()->GetDeviceRemovedReason();
+                        if (records_before != 0u || records_after < records_before + 64u || removed != S_OK) {
+                            std::fprintf(stderr, "[FAIL] PKT-33 loop net: records before=%u after=%u removed=0x%08lX\n", records_before,
+                                         records_after, static_cast<unsigned long>(removed));
+                            ok = false;
+                        } else {
+                            std::printf("[PASS] PKT-33 a loop without exit stops at the cap and reports each lane (%u records)\n",
+                                        records_after - records_before);
+                        }
+                    } else {
+                        std::fprintf(stderr, "[FAIL] PKT-33 loop net setup failed\n");
+                        ok = false;
+                    }
+                    if (loop_cl) Vtbl<RelFn>(loop_cl, 0x10)(loop_cl);
+                    if (loop_alloc) Vtbl<RelFn>(loop_alloc, 0x10)(loop_alloc);
+                    if (loop_pso) Vtbl<RelFn>(loop_pso, 0x10)(loop_pso);
                 } else {
                     std::fprintf(stderr, "[FAIL] Setup for HeaplessVaDirSpillAndDispatchX failed\n");
                     ok = false;

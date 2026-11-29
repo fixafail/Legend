@@ -1,4 +1,6 @@
 #include "common/logger.h"
+#include "test_title_buffer.h"
+#include "test_root_signature.h"
 #include "common/telemetry.h"
 #include "shader/dxbc_container.h"
 #include "shader/dxc_compiler.h"
@@ -19,6 +21,7 @@
 #include "d3d12_xs_pkt21_tests.h"
 #include "d3d12_xs_pkt22_tests.h"
 #include "pkt25_correctness_tests.h"
+#include "pkt33_shader_tests.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
@@ -426,7 +429,10 @@ bool TestGpuComputeAndGraphicsPsos() {
     D3D12_RESOURCE_DESC bdesc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     D3D12_RESOURCE_DESC rdesc = bdesc;
     rdesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &bdesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uav_buf));
+    // The UAV is bound through the title command list: a title buffer and its title address (PKT-27, RA P1-02).
+    auto uav_title = xsx::test::CreateTitleBuffer(dev_raw, diag, D3D12_HEAP_TYPE_DEFAULT, bdesc.Width, bdesc.Flags,
+                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    uav_buf = uav_title.native;
     nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb_buf));
 
     // Root Signature fuer u0 erstellen & ausfuehren
@@ -434,9 +440,8 @@ bool TestGpuComputeAndGraphicsPsos() {
     rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     rp.Descriptor = {0, 0};
     D3D12_ROOT_SIGNATURE_DESC rs_d{1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
-    auto p_ser = reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+    auto p_ser = reinterpret_cast<PfnSer>(reinterpret_cast<FARPROC>(&xsx::test::SerializeRootSignatureAsTitle));
     ID3DBlob* rs_blob = nullptr;
     p_ser(&rs_d, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, nullptr);
     ID3D12RootSignature* rs = nullptr;
@@ -453,7 +458,7 @@ bool TestGpuComputeAndGraphicsPsos() {
     using ExecFn = void(WINAPI*)(void*, UINT, void* const*);
 
     VtblCall<SetCRsFn>(cl_raw, 0x108)(cl_raw, rs);
-    VtblCall<SetCUavFn>(cl_raw, 0x168)(cl_raw, 0u, uav_buf->GetGPUVirtualAddress());
+    VtblCall<SetCUavFn>(cl_raw, 0x168)(cl_raw, 0u, uav_title.va);
     VtblCall<DispatchFn>(cl_raw, 0x70)(cl_raw, 4u, 1u, 1u);
 
     D3D12_RESOURCE_BARRIER bar{};
@@ -662,7 +667,7 @@ bool TestGpuComputeAndGraphicsPsos() {
     if (rt) VtblCall<RelFn>(rt, 0x10)(rt);
     rs->Release();
     rb_buf->Release();
-    uav_buf->Release();
+    xsx::test::ReleaseTitleBuffer(uav_title);
     alloc->Release();
     if (diag) diag->Release();
     VtblCall<RelFn>(dev_raw, 0x10)(dev_raw);
@@ -782,16 +787,18 @@ bool TestPkt11Rdna2Extensions() {
     rdesc.Flags = D3D12_RESOURCE_FLAG_NONE;
     ID3D12Resource* uav_buf = nullptr;
     ID3D12Resource* rb_buf = nullptr;
-    nat_dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &bdesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&uav_buf));
+    // The UAV is bound through the title command list: a title buffer and its title address (PKT-27, RA P1-02).
+    auto uav_title = xsx::test::CreateTitleBuffer(dev_raw, diag, D3D12_HEAP_TYPE_DEFAULT, bdesc.Width, bdesc.Flags,
+                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    uav_buf = uav_title.native;
     nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb_buf));
 
     D3D12_ROOT_PARAMETER rp{};
     rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     rp.Descriptor = {0, 0};
     D3D12_ROOT_SIGNATURE_DESC rs_d{1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
-    auto p_ser = reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+    auto p_ser = reinterpret_cast<PfnSer>(reinterpret_cast<FARPROC>(&xsx::test::SerializeRootSignatureAsTitle));
     ID3DBlob* rs_blob = nullptr;
     p_ser(&rs_d, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, nullptr);
     ID3D12RootSignature* rs = nullptr;
@@ -799,7 +806,7 @@ bool TestPkt11Rdna2Extensions() {
     rs_blob->Release();
 
     VtblCall<void(WINAPI*)(void*, ID3D12RootSignature*)>(cl_raw, 0x108)(cl_raw, rs);
-    VtblCall<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl_raw, 0x168)(cl_raw, 0u, uav_buf->GetGPUVirtualAddress());
+    VtblCall<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl_raw, 0x168)(cl_raw, 0u, uav_title.va);
     VtblCall<void(WINAPI*)(void*, UINT, UINT, UINT)>(cl_raw, 0x70)(cl_raw, 1u, 1u, 1u);
 
     D3D12_RESOURCE_BARRIER bar{};
@@ -840,7 +847,7 @@ bool TestPkt11Rdna2Extensions() {
     VtblCall<RelFn>(q_raw, 0x10)(q_raw);
     rs->Release();
     rb_buf->Release();
-    uav_buf->Release();
+    xsx::test::ReleaseTitleBuffer(uav_title);
     alloc->Release();
     if (diag) diag->Release();
     VtblCall<RelFn>(dev_raw, 0x10)(dev_raw);
@@ -1642,5 +1649,6 @@ int main() {
     ok &= xsx::shader::TestPkt21Gfx10DetilingAndUmaCache(bin_dir);
     ok &= xsx::shader::TestPkt22AsyncPsoLibraryAndClzeroPatch(bin_dir);
     ok &= xsx::shader::TestPkt25CorrectnessFixes(bin_dir);
+    ok &= xsx::shader::TestPkt33ShaderBundle(bin_dir);
     return ok ? 0 : 1;
 }

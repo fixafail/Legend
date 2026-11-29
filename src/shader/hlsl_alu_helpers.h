@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shader/net_report.h"
 #include "shader/rdna2_decoder.h"
 #include "shader/wave64_classifier.h"
 
@@ -17,7 +18,113 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
                                         const Wave64AnalysisResult& w64,
                                         std::uint32_t max_sm_minor = 6u,
                                         bool needs_bpermute = false,
-                                        bool needs_bvh_helpers = false) {
+                                        bool needs_bvh_helpers = false,
+                                        std::uint32_t lds_borrow_base = UINT32_MAX,
+                                        std::uint32_t net_shader_id = 0u) {
+    // PKT-33 (RA N-01): one record of the reporting loop safety net (shader/net_report.h). Only the shaders that
+    // reference it carry it (KeepReferencedHelpers), so the HLSL of every other shader stays the same.
+    {
+        char net_id[16]{};
+        std::snprintf(net_id, sizeof(net_id), "0x%08Xu", net_shader_id);
+        os << "void Rdna2_NetReport(uint site, uint kind, uint count) {\n"
+           << "    RWByteAddressBuffer net = ResourceDescriptorHeap[" << kNetReportHeapSlot << "];\n"
+           << "    uint n = 0u; net.InterlockedAdd(0u, 1u, n);\n"
+           << "    if (n < " << kNetReportCapacity << "u) net.Store4(16u + n * 16u, uint4(" << net_id << ", site, kind, count));\n"
+           << "}\n";
+        // PKT-33 (RA N-02): a resource descriptor index from guest data. Slots past the native cap are folded as the
+        // host folds them; an index past the largest logical heap (header y) is reported and replaced by a null UAV.
+        // Before, the shader indexed the logical slot: slots 960000..999999 hit the _xsx_va_dir descriptors and
+        // slots from 1,000,000 (the title heap has 1,245,184) lay outside the heap.
+        os << "uint Rdna2_HeapSlot(uint s, uint site) {\n"
+           << "    if (s < " << kHeapNativeCap << "u) return s;\n"
+           << "    RWByteAddressBuffer net = ResourceDescriptorHeap[" << kNetReportHeapSlot << "];\n"
+           << "    if (s < net.Load(4u)) return " << kHeapFoldKeep << "u + (s - " << kHeapFoldKeep << "u) % "
+           << (kHeapNativeCap - kHeapFoldKeep) << "u;\n"
+           << "    Rdna2_NetReport(site, " << static_cast<std::uint32_t>(NetSiteKind::HeapIndexOutOfRange) << "u, s);\n"
+           << "    return " << kNetNullHeapSlot << "u;\n"
+           << "}\n";
+        // PKT-33 (RA K-04): the exact buffer behind a title address: {srv slot, uav slot, byte in the buffer, perm}
+        // (perm 1 read, 2 write, 4 split page). A page held by one buffer has one entry; any other page a block table
+        // of 256-byte blocks and, where buffers share a block, 16-byte cells (d3d12_xs_wrappers.cpp
+        // PublishVaDirPageLocked): at most three loads and no loop, then the interval's bounds are checked. An address
+        // nothing holds is reported (unless site is 0xFFFFFFFF, a probe) and reads as perm 0. Only shaders that declare
+        // _xsx_va_dir reference it.
+        os << "uint4 Rdna2_VaDirResolve(uint64_t va, uint site) {\n"
+           << "    uint4 r = uint4(0u, 0u, 0u, 0u);\n"
+           << "    uint l1 = ((va >> 44) == 0u) ? _xsx_va_dir.Load(uint((va >> 30) & 0x3FFFu) * 4u) : 0u;\n"
+           << "    if (l1 != 0u) {\n"
+           << "        uint4 pe = _xsx_va_dir.Load4((l1 * 4u) + (uint((va >> 16) & 0x3FFFu) * 16u));\n"
+           << "        uint po = uint(va & 0xFFFFu);\n"
+           << "        if ((pe.w & 4u) == 0u) {\n"
+           << "            if ((pe.w & 1u) != 0u) r = uint4(pe.x, pe.y, pe.z + po, pe.w);\n"
+           << "        } else {\n"
+           << "            uint be = _xsx_va_dir.Load((pe.x + (po >> 8)) * 4u);\n"
+           << "            if ((be & 0x80000000u) != 0u) be = _xsx_va_dir.Load((pe.x + (be & 0x7FFFFFFFu) + ((po >> 4) & 15u)) * 4u);\n"
+           << "            if (be != 0u) {\n"
+           << "                uint4 e = _xsx_va_dir.Load4((pe.x + pe.y + (be - 1u) * 4u) * 4u);\n"
+           << "                if (po >= (e.x & 0xFFFFu) && po <= (e.x >> 16)) r = uint4(e.y & 0xFFFFFFu, e.z, e.w + po, (e.y >> 24) | 4u);\n"
+           << "            }\n"
+           << "        }\n"
+           << "    }\n"
+           << "    if ((r.w & 1u) == 0u && site != 0xFFFFFFFFu) Rdna2_NetReport(site, "
+           << static_cast<std::uint32_t>(NetSiteKind::VaDirMiss) << "u, uint(va));\n"
+           << "    return r;\n"
+           << "}\n";
+        // PKT-33 (RA P1-11): whether any lane of this guest wave32 (or of a group of at most 32 threads) holds c: the
+        // ballot half of the lane, so a host wave of 64 lanes holding two guest waves answers for each separately.
+        os << "bool Rdna2_GuestWaveAny(bool c) {\n"
+           << "    uint4 b = WaveActiveBallot(c);\n"
+           << "    return (((WaveGetLaneIndex() & 32u) != 0u) ? b.y : b.x) != 0u;\n"
+           << "}\n";
+        // PKT-33 (RA P1-11): a decision of the whole thread group (any thread holds c) for a wave64 program split into
+        // wave32 halves without the bridge. Called where every thread of the group arrives (the branch encloses a
+        // workgroup barrier or steers a loop that holds one): two words alternate, so a vote is never cleared while
+        // a thread still reads it. The parity counter advances alike in every thread.
+        os << "groupshared uint _xsx_gv[2];\n"
+           << "static uint _xsx_gvp[1] = { 0u };\n"
+           << "bool Rdna2_GroupAny(bool c) {\n"
+           << "    uint p = _xsx_gvp[0] & 1u; _xsx_gvp[0] += 1u;\n"
+           << "    if (c) InterlockedOr(_xsx_gv[p], 1u);\n"
+           << "    GroupMemoryBarrierWithGroupSync();\n"
+           << "    bool r = _xsx_gv[p] != 0u;\n"
+           << "    _xsx_gv[p ^ 1u] = 0u;\n"
+           << "    GroupMemoryBarrierWithGroupSync();\n"
+           << "    return r;\n"
+           << "}\n";
+        // A sampler index from guest data on the inline presets or past the heap is reported; past the heap the
+        // preset of the same kind is used.
+        os << "uint Rdna2_SamplerSlot(uint s, uint site, uint preset) {\n"
+           << "    if (s < " << kSamplerPresetFirst << "u) return s;\n"
+           << "    Rdna2_NetReport(site, " << static_cast<std::uint32_t>(NetSiteKind::SamplerIndexReserved) << "u, s);\n"
+           << "    return s < 2048u ? s : preset;\n"
+           << "}\n";
+    }
+    // PKT-33 (RA S-07): the MODE hardware register as the program sets it (s_setreg) and reads it (s_getreg).
+    // FP_ROUND bits 3:2 select the rounding of half- and double-precision results: 0 nearest even, 1 +inf,
+    // 2 -inf, 3 toward zero. Before, s_setreg was ignored and s_getreg read 0. An array, so that only the shaders
+    // that use it carry it (KeepReferencedHelpers keeps definitions by the name before '(' or '[').
+    os << "static uint _xsx_mode[1] = { 0x000000F0u };\n"
+       // Exact for every mode, whatever rounding f32tof16 itself uses: the two binary16 neighbours of x (same sign,
+       // one magnitude step apart) are found from f32tof16's result and chosen by the mode.
+       << "uint Rdna2_F32ToF16Rm(float x, uint rm) {\n"
+       << "    if (isnan(x)) return (f32tof16(x) & 0xFFFFu) | 0x0200u;\n"
+       << "    uint r = f32tof16(x) & 0xFFFFu;\n"
+       << "    float ax = abs(x);\n"
+       << "    float ab = abs(f16tof32(r));\n"
+       << "    if (ab == ax) return r;\n"
+       << "    uint lo = (ab > ax) ? r - 1u : r;\n"
+       << "    uint hi = (ab > ax) ? r : r + 1u;\n"
+       << "    bool neg = (asuint(x) >> 31) != 0u;\n"
+       << "    bool pick_hi;\n"
+       << "    if (rm == 0u) {\n"
+       << "        if ((hi & 0x7FFFu) == 0x7C00u) pick_hi = ax >= 65520.0f;\n"
+       << "        else { float dl = ax - abs(f16tof32(lo)); float dh = abs(f16tof32(hi)) - ax; pick_hi = dh < dl || (dh == dl && (hi & 1u) == 0u); }\n"
+       << "    } else if (rm == 3u) pick_hi = false;\n"
+       << "    else if (rm == 1u) pick_hi = !neg;\n"
+       << "    else pick_hi = neg;\n"
+       << "    return (pick_hi ? hi : lo) & 0xFFFFu;\n"
+       << "}\n"
+       << "uint Rdna2_F32ToF16(float x) { return Rdna2_F32ToF16Rm(x, (_xsx_mode[0] >> 2) & 3u); }\n";
     // V_LDEXP_F32 (RDNA 2 ISA 12.12): D = S0 * 2^S1.i with one IEEE round-to-nearest-even step,
     // computed on the bits so that no intermediate power of two overflows or underflows.
     os << "uint Rdna2_LdexpF32(uint x, int n) {\n"
@@ -169,19 +276,29 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
            << "    uint xor_m = (offset16 >> 10) & 0x1Fu;\n"
            << "    return WaveReadLaneAt(val, ((lane & and_m) | or_m) ^ xor_m);\n"
            << "}\n"
-           << "uint Rdna2_Dpp16Src(uint src_val, uint dpp_ctrl, bool bound_ctrl, out bool out_we) {\n"
+           // PKT-33 (RA P1-12, H-02): every gfx10 DPP16 control (RDNA2 ISA, DPP16): quad_perm, row_shl/shr/ror 1-15,
+           // row_mirror, row_half_mirror, row_share and row_xmask. A source lane outside the row or (without FI) inactive
+           // is invalid: BOUND_CTRL=1 reads 0, BOUND_CTRL=0 disables the write of this lane (out_we = false). Before,
+           // four controls ran as identity and an invalid source wrote the lane's own value.
+           << "uint Rdna2_Dpp16Src(uint src_val, uint dpp_ctrl, bool bound_ctrl, bool fi, bool lane_active, out bool out_we) {\n"
            << "    uint lane = WaveGetLaneIndex() & 31u;\n"
            << "    uint row_base = lane & ~15u;\n"
            << "    uint rl = lane & 15u;\n"
            << "    uint target = lane;\n"
            << "    bool valid = true;\n"
            << "    if (dpp_ctrl < 0x100u) target = (lane & ~3u) | ((dpp_ctrl >> ((lane & 3u) * 2u)) & 3u);\n"
-           << "    else if (dpp_ctrl == 0x140u) target = row_base | (15u - rl);\n"
            << "    else if (dpp_ctrl >= 0x101u && dpp_ctrl <= 0x10Fu) { uint sh = dpp_ctrl & 0xFu; valid = (rl + sh < 16u); target = row_base | min(15u, rl + sh); }\n"
            << "    else if (dpp_ctrl >= 0x111u && dpp_ctrl <= 0x11Fu) { uint sh = dpp_ctrl & 0xFu; valid = (rl >= sh); target = row_base | (valid ? (rl - sh) : 0u); }\n"
-           << "    out_we = true;\n"
+           << "    else if (dpp_ctrl >= 0x121u && dpp_ctrl <= 0x12Fu) { uint sh = dpp_ctrl & 0xFu; target = row_base | ((rl + 16u - sh) & 15u); }\n"
+           << "    else if (dpp_ctrl == 0x140u) target = row_base | (15u - rl);\n"
+           << "    else if (dpp_ctrl == 0x141u) target = row_base | (rl & 8u) | (7u - (rl & 7u));\n"
+           << "    else if (dpp_ctrl >= 0x150u && dpp_ctrl <= 0x15Fu) target = row_base | (dpp_ctrl & 0xFu);\n"
+           << "    else if (dpp_ctrl >= 0x160u && dpp_ctrl <= 0x16Fu) target = row_base | (rl ^ (dpp_ctrl & 0xFu));\n"
            << "    uint shuf = WaveReadLaneAt(src_val, target);\n"
-           << "    return valid ? shuf : (bound_ctrl ? 0u : src_val);\n"
+           << "    bool src_active = WaveReadLaneAt(lane_active ? 1u : 0u, target) != 0u;\n"
+           << "    valid = valid && (fi || src_active);\n"
+           << "    out_we = valid || bound_ctrl;\n"
+           << "    return valid ? shuf : 0u;\n"
            << "}\n"
            << "bool Rdna2_Dpp16We(uint row_mask, uint bank_mask) {\n"
            << "    uint lane = WaveGetLaneIndex() & 31u;\n"
@@ -269,8 +386,13 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
         const std::uint32_t orig_total = w64.orig_threads[0] * w64.orig_threads[1] * w64.orig_threads[2];
         const bool serial = w64.serial_independent_waves && max_sm_minor >= 6u;
         const auto max_vw = serial ? 1u : (std::max<std::uint32_t>)(1u, w64.virtual_wave64_count);
-        os << "groupshared uint g_w64_half[2][" << max_vw << "][2];\n"
-           << "struct W64Context { uint vwave_id; uint half_id; uint hw_lane; uint vlane; uint parity; };\n"
+        // PKT-33 (W-01): a guest LDS that fills the 32 KiB host groupshared memory leaves no room for the bridge
+        // mailboxes. Then the bridge borrows guest LDS dwords from lds_borrow_base: every bridge call is made by all
+        // threads of the group in uniform control flow (enforced by the emitter), so between its group syncs no guest
+        // LDS access is in flight. The borrowed dwords are saved, used and restored inside four syncs.
+        const bool borrow = lds_borrow_base != UINT32_MAX;
+        if (!borrow) os << "groupshared uint g_w64_half[2][" << max_vw << "][2];\n";
+        os << "struct W64Context { uint vwave_id; uint half_id; uint hw_lane; uint vlane; uint parity; };\n"
            << "W64Context W64_Init(uint gtid_lin, out uint exec_lo_out, out uint exec_hi_out) {\n"
            << "    W64Context c;\n"
            << "    c.vwave_id = gtid_lin >> 6;\n"
@@ -293,13 +415,28 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
            << "}\n"
            << "void W64_Ballot(inout W64Context ctx, bool cond, uint exec_lo, uint exec_hi, out uint out_lo, out uint out_hi) {\n"
            << "    bool act = cond && W64_LaneActive(exec_lo, exec_hi, ctx.vlane);\n"
-           << "    uint hb = WaveActiveBallot(act).x;\n"
-           << "    uint p = ctx.parity; ctx.parity ^= 1u;\n"
-           << "    if (ctx.hw_lane == 0u) g_w64_half[p][ctx.vwave_id][ctx.half_id] = hb;\n"
-           << "    GroupMemoryBarrierWithGroupSync();\n"
-           << "    out_lo = g_w64_half[p][ctx.vwave_id][0];\n"
-           << "    out_hi = g_w64_half[p][ctx.vwave_id][1];\n"
-           << "}\n"
+           << "    uint hb = WaveActiveBallot(act).x;\n";
+        if (!borrow) {
+            os << "    uint p = ctx.parity; ctx.parity ^= 1u;\n"
+               << "    if (ctx.hw_lane == 0u) g_w64_half[p][ctx.vwave_id][ctx.half_id] = hb;\n"
+               << "    GroupMemoryBarrierWithGroupSync();\n"
+               << "    out_lo = g_w64_half[p][ctx.vwave_id][0];\n"
+               << "    out_hi = g_w64_half[p][ctx.vwave_id][1];\n"
+               << "}\n";
+        } else {
+            os << "    uint slot = " << lds_borrow_base << "u + ctx.vwave_id * 2u + ctx.half_id;\n"
+               << "    uint saved = 0u;\n"
+               << "    GroupMemoryBarrierWithGroupSync();\n"
+               << "    if (ctx.hw_lane == 0u) { saved = g_lds[slot]; g_lds[slot] = hb; }\n"
+               << "    GroupMemoryBarrierWithGroupSync();\n"
+               << "    out_lo = g_lds[" << lds_borrow_base << "u + ctx.vwave_id * 2u];\n"
+               << "    out_hi = g_lds[" << lds_borrow_base << "u + ctx.vwave_id * 2u + 1u];\n"
+               << "    GroupMemoryBarrierWithGroupSync();\n"
+               << "    if (ctx.hw_lane == 0u) g_lds[slot] = saved;\n"
+               << "    GroupMemoryBarrierWithGroupSync();\n"
+               << "}\n";
+        }
+        os
            << "uint W64_MbcntLo(W64Context ctx, uint mask_lo, uint addend) {\n"
            << "    uint pm = (ctx.vlane >= 32u) ? 0xFFFFFFFFu : ((ctx.vlane == 0u) ? 0u : ((1u << ctx.vlane) - 1u));\n"
            << "    return countbits(mask_lo & pm) + addend;\n"
@@ -319,36 +456,81 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
            << "    return 0xFFFFFFFFu;\n"
            << "}\n"
            << "uint W64_ReadLaneUniform(inout W64Context ctx, uint vgpr_val, uint target_lane) {\n"
-           << "    uint tgt = target_lane & 63u;\n"
-           << "    uint p = ctx.parity; ctx.parity ^= 1u;\n"
-           << "    if (ctx.half_id == (tgt >> 5)) {\n"
-           << "        uint picked = WaveReadLaneAt(vgpr_val, tgt & 31u);\n"
-           << "        if (ctx.hw_lane == 0u) g_w64_half[p][ctx.vwave_id][0] = picked;\n"
-           << "    }\n"
-           << "    GroupMemoryBarrierWithGroupSync();\n"
-           << "    return g_w64_half[p][ctx.vwave_id][0];\n"
-           << "}\n";
-        if (!serial && max_vw > 1u) {
-            os << "uint2 W64_GroupVote(inout W64Context ctx, bool b0, bool b1) {\n"
-               << "    uint p = ctx.parity; ctx.parity ^= 1u;\n"
-               << "    if (ctx.vlane == 0u) g_w64_half[p][ctx.vwave_id][0] = (b0 ? 1u : 0u) | (b1 ? 2u : 0u);\n"
+           << "    uint tgt = target_lane & 63u;\n";
+        if (!borrow) {
+            os << "    uint p = ctx.parity; ctx.parity ^= 1u;\n"
+               << "    if (ctx.half_id == (tgt >> 5)) {\n"
+               << "        uint picked = WaveReadLaneAt(vgpr_val, tgt & 31u);\n"
+               << "        if (ctx.hw_lane == 0u) g_w64_half[p][ctx.vwave_id][0] = picked;\n"
+               << "    }\n"
                << "    GroupMemoryBarrierWithGroupSync();\n"
-               << "    uint acc = 0u;\n"
-               << "    [unroll] for (uint w = 0u; w < " << max_vw << "u; ++w) acc |= g_w64_half[p][w][0];\n"
-               << "    return uint2(acc & 1u, (acc >> 1u) & 1u);\n"
+               << "    return g_w64_half[p][ctx.vwave_id][0];\n"
                << "}\n";
-        }
-        if (needs_bpermute) {
-            os << "groupshared uint g_w64_perm[" << max_vw << "][64];\n"
-               // GFX10 wave64 executes ds_bpermute_b32 per 32-lane half: the source lane is
-               // (address >> 2) & 31 within the half of the reading lane.
-               << "uint W64_Bpermute(inout W64Context ctx, uint val, uint target_lane) {\n"
-               << "    g_w64_perm[ctx.vwave_id][ctx.vlane] = val;\n"
+        } else {
+            os << "    uint slot = " << lds_borrow_base << "u + ctx.vwave_id * 2u;\n"
+               << "    uint picked = WaveReadLaneAt(vgpr_val, tgt & 31u);\n"
+               << "    bool writer = ctx.half_id == (tgt >> 5) && ctx.hw_lane == 0u;\n"
+               << "    uint saved = 0u;\n"
                << "    GroupMemoryBarrierWithGroupSync();\n"
-               << "    uint r = g_w64_perm[ctx.vwave_id][(ctx.vlane & 32u) | (target_lane & 31u)];\n"
+               << "    if (writer) { saved = g_lds[slot]; g_lds[slot] = picked; }\n"
+               << "    GroupMemoryBarrierWithGroupSync();\n"
+               << "    uint r = g_lds[slot];\n"
+               << "    GroupMemoryBarrierWithGroupSync();\n"
+               << "    if (writer) g_lds[slot] = saved;\n"
                << "    GroupMemoryBarrierWithGroupSync();\n"
                << "    return r;\n"
                << "}\n";
+        }
+        if (!serial && max_vw > 1u) {
+            os << "uint2 W64_GroupVote(inout W64Context ctx, bool b0, bool b1) {\n";
+            if (!borrow) {
+                os << "    uint p = ctx.parity; ctx.parity ^= 1u;\n"
+                   << "    if (ctx.vlane == 0u) g_w64_half[p][ctx.vwave_id][0] = (b0 ? 1u : 0u) | (b1 ? 2u : 0u);\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n"
+                   << "    uint acc = 0u;\n"
+                   << "    [unroll] for (uint w = 0u; w < " << max_vw << "u; ++w) acc |= g_w64_half[p][w][0];\n";
+            } else {
+                os << "    uint slot = " << lds_borrow_base << "u + ctx.vwave_id * 2u;\n"
+                   << "    uint saved = 0u;\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n"
+                   << "    if (ctx.vlane == 0u) { saved = g_lds[slot]; g_lds[slot] = (b0 ? 1u : 0u) | (b1 ? 2u : 0u); }\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n"
+                   << "    uint acc = 0u;\n"
+                   << "    [unroll] for (uint w = 0u; w < " << max_vw << "u; ++w) acc |= g_lds[" << lds_borrow_base << "u + w * 2u];\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n"
+                   << "    if (ctx.vlane == 0u) g_lds[slot] = saved;\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n";
+            }
+            os << "    return uint2(acc & 1u, (acc >> 1u) & 1u);\n"
+               << "}\n";
+        }
+        if (needs_bpermute) {
+            // GFX10 wave64 executes ds_bpermute_b32 per 32-lane half: the source lane is
+            // (address >> 2) & 31 within the half of the reading lane.
+            if (!borrow) {
+                os << "groupshared uint g_w64_perm[" << max_vw << "][64];\n"
+                   << "uint W64_Bpermute(inout W64Context ctx, uint val, uint target_lane) {\n"
+                   << "    g_w64_perm[ctx.vwave_id][ctx.vlane] = val;\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n"
+                   << "    uint r = g_w64_perm[ctx.vwave_id][(ctx.vlane & 32u) | (target_lane & 31u)];\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n"
+                   << "    return r;\n"
+                   << "}\n";
+            } else {
+                const std::uint32_t perm_base = lds_borrow_base + 2u * max_vw;
+                os << "uint W64_Bpermute(inout W64Context ctx, uint val, uint target_lane) {\n"
+                   << "    uint slot = " << perm_base << "u + ctx.vwave_id * 64u + ctx.vlane;\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n"
+                   << "    uint saved = g_lds[slot];\n"
+                   << "    g_lds[slot] = val;\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n"
+                   << "    uint r = g_lds[" << perm_base << "u + ctx.vwave_id * 64u + ((ctx.vlane & 32u) | (target_lane & 31u))];\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n"
+                   << "    g_lds[slot] = saved;\n"
+                   << "    GroupMemoryBarrierWithGroupSync();\n"
+                   << "    return r;\n"
+                   << "}\n";
+            }
         }
     }
 }

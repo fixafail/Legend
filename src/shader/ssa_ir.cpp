@@ -95,6 +95,161 @@ bool IsVaryingCond(BranchCondKind c) noexcept {
 
 } // namespace
 
+// PKT-33 (RA P1-10): makes an irreducible control-flow graph reducible by node splitting. The strongly connected
+// components are examined hierarchically: a component with one entry is a natural loop; without its header its
+// remaining blocks are examined again (an inner loop entered at two places is irreducible too). In a component with
+// more than one entry, the entry first in reverse post-order stays the header; for the next entry X the part of the
+// component reachable from X without passing the header is copied, and X's predecessors outside the component branch
+// to the copy of X. The copied region is entered only through X's copy; the component keeps one entry fewer. Copies
+// share the instructions of their originals. Returns false when the graph is still irreducible at the size bound
+// (the caller keeps has_irreducible_cfg and the emitter refuses the program with a report).
+static bool MakeReducibleByNodeSplitting(std::vector<SsaBlock>& blocks) noexcept {
+    const std::size_t original = blocks.size();
+    const std::size_t bound = (std::max<std::size_t>)(original * 8u, original + 1024u);
+    bool bound_hit = false;
+    for (;;) {
+        const auto n = static_cast<std::int32_t>(blocks.size());
+        const auto at = [](auto& v, std::int32_t i) -> auto& { return v[static_cast<std::size_t>(i)]; };
+        // Reachability and reverse post-order from block 0.
+        std::vector<std::int32_t> rpo_idx(static_cast<std::size_t>(n), -1), post;
+        std::vector<std::uint8_t> seen(static_cast<std::size_t>(n), 0u);
+        {
+            std::vector<std::pair<std::int32_t, std::size_t>> stack{{0, 0u}};
+            seen[0] = 1u;
+            while (!stack.empty()) {
+                auto& [u, next] = stack.back();
+                const auto& succs = at(blocks, u).succs;
+                if (next < succs.size()) {
+                    const std::int32_t v = succs[next++];
+                    if (!at(seen, v)) {
+                        at(seen, v) = 1u;
+                        stack.push_back({v, 0u});
+                    }
+                } else {
+                    post.push_back(u);
+                    stack.pop_back();
+                }
+            }
+            for (std::size_t i = 0; i < post.size(); ++i)
+                at(rpo_idx, post[post.size() - 1u - i]) = static_cast<std::int32_t>(i);
+        }
+        // Strongly connected components (Tarjan, iterative) of the blocks with allowed[b] != 0, ignoring edges into
+        // blocks outside that set. Only components that contain a cycle are returned.
+        const auto components = [&](const std::vector<std::uint8_t>& allowed) {
+            std::vector<std::vector<std::int32_t>> out;
+            std::vector<std::int32_t> index(static_cast<std::size_t>(n), -1), low(static_cast<std::size_t>(n), 0);
+            std::vector<std::uint8_t> on_stack(static_cast<std::size_t>(n), 0u);
+            std::vector<std::int32_t> scc_stack;
+            std::int32_t counter = 0;
+            for (std::int32_t root = 0; root < n; ++root) {
+                if (!at(allowed, root) || at(index, root) >= 0) continue;
+                std::vector<std::pair<std::int32_t, std::size_t>> work{{root, 0u}};
+                at(index, root) = at(low, root) = counter++;
+                scc_stack.push_back(root);
+                at(on_stack, root) = 1u;
+                while (!work.empty()) {
+                    auto& [u, next] = work.back();
+                    const auto& succs = at(blocks, u).succs;
+                    if (next < succs.size()) {
+                        const std::int32_t v = succs[next++];
+                        if (!at(allowed, v)) continue;
+                        if (at(index, v) < 0) {
+                            at(index, v) = at(low, v) = counter++;
+                            scc_stack.push_back(v);
+                            at(on_stack, v) = 1u;
+                            work.push_back({v, 0u});
+                        } else if (at(on_stack, v)) {
+                            at(low, u) = (std::min)(at(low, u), at(index, v));
+                        }
+                    } else {
+                        const std::int32_t done = u;
+                        work.pop_back();
+                        if (!work.empty()) at(low, work.back().first) = (std::min)(at(low, work.back().first), at(low, done));
+                        if (at(low, done) == at(index, done)) {
+                            std::vector<std::int32_t> scc;
+                            for (;;) {
+                                const std::int32_t w = scc_stack.back();
+                                scc_stack.pop_back();
+                                at(on_stack, w) = 0u;
+                                scc.push_back(w);
+                                if (w == done) break;
+                            }
+                            const auto& s0 = at(blocks, scc[0]).succs;
+                            if (scc.size() > 1u || std::find(s0.begin(), s0.end(), scc[0]) != s0.end()) out.push_back(std::move(scc));
+                        }
+                    }
+                }
+            }
+            return out;
+        };
+        // Finds and splits one multi-entry component; true when the graph changed.
+        std::function<bool(const std::vector<std::uint8_t>&)> split_one = [&](const std::vector<std::uint8_t>& allowed) -> bool {
+            for (const auto& scc : components(allowed)) {
+                std::vector<std::uint8_t> in_scc(static_cast<std::size_t>(n), 0u);
+                for (const std::int32_t b : scc) at(in_scc, b) = 1u;
+                std::vector<std::int32_t> entries;
+                for (const std::int32_t b : scc) {
+                    bool entered = (b == 0);
+                    for (const std::int32_t p : at(blocks, b).preds) entered |= at(seen, p) && !at(in_scc, p);
+                    if (entered) entries.push_back(b);
+                }
+                std::sort(entries.begin(), entries.end(), [&](std::int32_t a, std::int32_t b) { return at(rpo_idx, a) < at(rpo_idx, b); });
+                if (entries.empty()) continue;
+                const std::int32_t header = entries.front();
+                if (entries.size() == 1u) {
+                    // A natural loop: its body without the header may hold an irreducible inner loop.
+                    std::vector<std::uint8_t> inner = in_scc;
+                    at(inner, header) = 0u;
+                    if (split_one(inner)) return true;
+                    continue;
+                }
+                const std::int32_t x = entries[1];
+                std::vector<std::int32_t> region{x};
+                std::vector<std::uint8_t> in_region(static_cast<std::size_t>(n), 0u);
+                at(in_region, x) = 1u;
+                for (std::size_t i = 0; i < region.size(); ++i) {
+                    for (const std::int32_t s : at(blocks, region[i]).succs) {
+                        if (s == header || !at(in_scc, s) || at(in_region, s)) continue;
+                        at(in_region, s) = 1u;
+                        region.push_back(s);
+                    }
+                }
+                if (blocks.size() + region.size() > bound) { bound_hit = true; return false; }
+                std::vector<std::int32_t> copy_of(static_cast<std::size_t>(n), -1);
+                for (const std::int32_t b : region) {
+                    SsaBlock dup = at(blocks, b);
+                    dup.id = static_cast<std::int32_t>(blocks.size());
+                    dup.preds.clear();
+                    dup.succs.clear();
+                    at(copy_of, b) = dup.id;
+                    blocks.push_back(std::move(dup));
+                }
+                const auto remap = [&](std::int32_t t) { return (t >= 0 && at(copy_of, t) >= 0) ? at(copy_of, t) : t; };
+                for (const std::int32_t b : region) {
+                    auto& dup = at(blocks, at(copy_of, b));
+                    dup.fallthrough_block = remap(dup.fallthrough_block);
+                    dup.branch_block = remap(dup.branch_block);
+                    for (const std::int32_t s : at(blocks, b).succs) dup.succs.push_back(remap(s));
+                }
+                const std::int32_t x_copy = at(copy_of, x);
+                for (const std::int32_t p : std::vector<std::int32_t>(at(blocks, x).preds)) {
+                    if (!at(seen, p) || at(in_scc, p)) continue;
+                    auto& pb = at(blocks, p);
+                    if (pb.fallthrough_block == x) pb.fallthrough_block = x_copy;
+                    if (pb.branch_block == x) pb.branch_block = x_copy;
+                    for (auto& s : pb.succs) if (s == x) s = x_copy;
+                }
+                for (auto& blk : blocks) blk.preds.clear();
+                for (auto& blk : blocks)
+                    for (const std::int32_t s : blk.succs) at(blocks, s).preds.push_back(blk.id);
+                return true;
+            }
+            return false;
+        };
+        if (!split_one(seen)) return !bound_hit;
+    }
+}
+
 SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction>& insts) noexcept {
     SsaProgram prog{};
     prog.stage = stage;
@@ -347,7 +502,7 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
     }
     flush_block();
 
-    const std::int32_t num_blocks = static_cast<std::int32_t>(prog.blocks.size());
+    std::int32_t num_blocks = static_cast<std::int32_t>(prog.blocks.size());
     if (num_blocks == 0) return prog;
 
     // 3. Kanten verknuepfen
@@ -365,10 +520,15 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
         const auto* last = blk.insts.empty() ? nullptr : blk.insts.back().isa;
         if (!last) continue;
 
-        if (IsBranchInstruction(*last) && last->branch_target_dword >= 0) {
-            auto it = pc_to_block.find(static_cast<std::uint32_t>(last->branch_target_dword));
+        if (IsBranchInstruction(*last)) {
+            const auto it = last->branch_target_dword >= 0
+                                ? pc_to_block.find(static_cast<std::uint32_t>(last->branch_target_dword))
+                                : pc_to_block.end();
             if (it != pc_to_block.end()) {
                 blk.branch_block = it->second;
+            } else {
+                // Before, an unconditional branch then ended the program and a conditional one was never taken.
+                prog.unresolved_branch_pcs.push_back(last->pc_dword);
             }
         }
         if (!blk.ends_with_program_end && !blk.ends_with_uncond_branch && (b + 1) < num_blocks) {
@@ -382,27 +542,45 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
         }
     }
 
+    // 3b. PKT-33 (RA P1-10): irreducible control flow made reducible before the analysis below. A graph still
+    // irreducible at the size bound keeps has_irreducible_cfg (the emitter refuses it with a report).
+    (void)MakeReducibleByNodeSplitting(prog.blocks);
+    num_blocks = static_cast<std::int32_t>(prog.blocks.size());
+
     // 4. Erreichbarkeit & DFS-RPO bestimmen
     std::vector<std::int32_t> dfs_post;
     dfs_post.reserve(static_cast<std::size_t>(num_blocks));
     std::vector<std::uint8_t> color(static_cast<std::size_t>(num_blocks), 0u);
     std::vector<std::pair<std::int32_t, std::int32_t>> retreating_edges;
 
-    std::function<void(std::int32_t)> dfs = [&](std::int32_t u) {
-        color[static_cast<std::size_t>(u)] = 1u;
-        prog.blocks[static_cast<std::size_t>(u)].reachable = true;
-        for (const std::int32_t v : prog.blocks[static_cast<std::size_t>(u)].succs) {
-            const auto cv = color[static_cast<std::size_t>(v)];
-            if (cv == 0u) {
-                dfs(v);
-            } else if (cv == 1u) {
-                retreating_edges.emplace_back(u, v);
+    // PKT-33 (RA S-03): iterative, in the order of the former recursion (same post-order and retreating edges). The
+    // recursion was as deep as the program has blocks, on the stack of whichever title thread created the pipeline.
+    {
+        std::vector<std::pair<std::int32_t, std::size_t>> stack;
+        stack.reserve(static_cast<std::size_t>(num_blocks));
+        color[0] = 1u;
+        prog.blocks[0].reachable = true;
+        stack.emplace_back(0, 0u);
+        while (!stack.empty()) {
+            const std::int32_t u = stack.back().first;
+            const auto& succs = prog.blocks[static_cast<std::size_t>(u)].succs;
+            if (stack.back().second < succs.size()) {
+                const std::int32_t v = succs[stack.back().second++];
+                const auto cv = color[static_cast<std::size_t>(v)];
+                if (cv == 0u) {
+                    color[static_cast<std::size_t>(v)] = 1u;
+                    prog.blocks[static_cast<std::size_t>(v)].reachable = true;
+                    stack.emplace_back(v, 0u);
+                } else if (cv == 1u) {
+                    retreating_edges.emplace_back(u, v);
+                }
+            } else {
+                color[static_cast<std::size_t>(u)] = 2u;
+                dfs_post.push_back(u);
+                stack.pop_back();
             }
         }
-        color[static_cast<std::size_t>(u)] = 2u;
-        dfs_post.push_back(u);
-    };
-    dfs(0);
+    }
 
     std::vector<std::int32_t> rpo(dfs_post.rbegin(), dfs_post.rend());
     std::vector<std::int32_t> rpo_idx(static_cast<std::size_t>(num_blocks), -1);
@@ -651,7 +829,7 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
     };
 
     // 9. Rekursiver Strukturierer ohne switch(_bb)
-    std::function<void(std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t, bool, std::vector<StructuredStmt>&)> emit_interval;
+    std::function<void(std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::vector<StructuredStmt>&)> emit_interval;
 
     auto emit_edge_action = [&](std::int32_t u_pos,
                                 std::int32_t target_blk,
@@ -691,10 +869,10 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                         std::int32_t loop_lo,
                         std::int32_t loop_hi,
                         std::int32_t sub_merge_pos,
-                        bool parent_may_skip,
                         std::vector<StructuredStmt>& out_stmts) {
         std::vector<bool> needs_guard(static_cast<std::size_t>(hi - lo + 2), false);
-        bool any_skip_in_interval = parent_may_skip;
+        // PKT-33 (RA S-05): the former parameter parent_may_skip was false at every call and is gone.
+        bool any_skip_in_interval = false;
 
         std::int32_t pos = lo;
         while (pos <= hi) {
@@ -710,7 +888,7 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                 loop_node.kind = StructuredStmtKind::NaturalLoop;
                 loop_node.block_id = blk_id;
                 loop_node.target_pos = pos;
-                emit_interval(pos, l_hi, blk_id, pos, l_hi, -1, false, loop_node.then_body);
+                emit_interval(pos, l_hi, blk_id, pos, l_hi, -1, loop_node.then_body);
 
                 if (needs_guard[static_cast<std::size_t>(pos - lo)]) {
                     StructuredStmt g{};
@@ -812,14 +990,14 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                             prog.uses_target_var = true;
                             full_if.then_body.push_back({StructuredStmtKind::SetTarget, -1, br_pos});
                             full_if.then_body.push_back({StructuredStmtKind::LoopBreak});
-                            emit_interval(pos + 1, br_pos - 1, cur_loop_hdr, loop_lo, loop_hi, br_pos, false, full_if.else_body);
+                            emit_interval(pos + 1, br_pos - 1, cur_loop_hdr, loop_lo, loop_hi, br_pos, full_if.else_body);
                             out_stmts.push_back(std::move(full_if));
                         } else {
                             StructuredStmt if_st{};
                             if_st.kind = StructuredStmtKind::IfCond;
                             if_st.block_id = blk_id;
                             if_st.cond = NegateCond(blk.branch_cond);
-                            emit_interval(pos + 1, br_pos - 1, cur_loop_hdr, loop_lo, loop_hi, br_pos, false, if_st.then_body);
+                            emit_interval(pos + 1, br_pos - 1, cur_loop_hdr, loop_lo, loop_hi, br_pos, if_st.then_body);
                             out_stmts.push_back(std::move(if_st));
                             if (any_skip_in_interval && br_pos <= hi) {
                                 out_stmts.push_back({StructuredStmtKind::SetTarget, -1, br_pos});
@@ -848,8 +1026,8 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
                                 if_else.kind = StructuredStmtKind::IfCond;
                                 if_else.block_id = blk_id;
                                 if_else.cond = NegateCond(blk.branch_cond);
-                                emit_interval(pos + 1, br_pos - 1, cur_loop_hdr, loop_lo, loop_hi, merge_pos, false, if_else.then_body);
-                                emit_interval(br_pos, merge_pos - 1, cur_loop_hdr, loop_lo, loop_hi, merge_pos, false, if_else.else_body);
+                                emit_interval(pos + 1, br_pos - 1, cur_loop_hdr, loop_lo, loop_hi, merge_pos, if_else.then_body);
+                                emit_interval(br_pos, merge_pos - 1, cur_loop_hdr, loop_lo, loop_hi, merge_pos, if_else.else_body);
                                 out_stmts.push_back(std::move(if_else));
                                 if (any_skip_in_interval && merge_pos <= hi) {
                                     out_stmts.push_back({StructuredStmtKind::SetTarget, -1, merge_pos});
@@ -934,7 +1112,7 @@ SsaProgram BuildSsaProgram(ShaderStage stage, const std::vector<Rdna2Instruction
     };
 
     if (!prog.has_irreducible_cfg) {
-        emit_interval(0, R - 1, -1, 0, R - 1, R, false, prog.structured_ast);
+        emit_interval(0, R - 1, -1, 0, R - 1, R, prog.structured_ast);
     }
 
     return prog;

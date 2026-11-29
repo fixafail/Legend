@@ -1,4 +1,5 @@
 #include "shader_diff_oracle_tests.h"
+#include "test_root_signature.h"
 
 #include "shader/dxbc_container.h"
 #include "shader/dxc_compiler.h"
@@ -311,9 +312,8 @@ struct GpuDiffHarness {
         rps[1].Descriptor = {0u, 0u};
         D3D12_ROOT_SIGNATURE_DESC rsd{2u, rps, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
 
-        HMODULE h_d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         using PfnSer = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
-        auto p_ser = reinterpret_cast<PfnSer>(GetProcAddress(h_d3d12, "D3D12SerializeRootSignature"));
+        auto p_ser = reinterpret_cast<PfnSer>(reinterpret_cast<FARPROC>(&xsx::test::SerializeRootSignatureAsTitle));
         ID3DBlob* blob = nullptr;
         if (!p_ser || FAILED(p_ser(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) || !blob) return false;
         const HRESULT hr = nat_dev->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs));
@@ -1871,6 +1871,93 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
         lds_2blk.lds_blocks = 2u; // 32 lanes x 16 bytes at stride 0 and 512
         ok &= h.RunBatchAndCompare("PKT25_DsWrite2St64B64AndReadB96", 32u, true, k_st64, rand_inputs, 8u, 0.0f,
                                    GpuDiffHarness::NativeCompute::Default, lds_2blk);
+    }
+
+    // PKT-33 (RA P1-12): every gfx10 DPP16 control against the interpreter (RDNA2 ISA, DPP16), in wave32 and wave64.
+    for (const std::uint16_t ctrl : {std::uint16_t{0x123u}, std::uint16_t{0x12Fu}, std::uint16_t{0x141u},
+                                     std::uint16_t{0x155u}, std::uint16_t{0x15Au}, std::uint16_t{0x167u},
+                                     std::uint16_t{0x16Bu}, std::uint16_t{0x1Bu}}) {
+        const std::vector<std::uint32_t> k_dpp = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[v0]
+            EncVop1(1u, 2u, 0xFAu), EncDpp16W1(1u, ctrl, true),                     // v_mov_b32_dpp v2, v1
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),                 // uav[v0] = v2
+            EncSopp(1u, 0)};
+        char name[64]{};
+        std::snprintf(name, sizeof(name), "PKT33_Dpp16_0x%03X_w32", static_cast<unsigned>(ctrl));
+        ok &= h.RunBatchAndCompare(name, 32u, true, k_dpp, rand_inputs, 1u, 0.0f);
+        std::snprintf(name, sizeof(name), "PKT33_Dpp16_0x%03X_w64", static_cast<unsigned>(ctrl));
+        ok &= h.RunBatchAndCompare(name, 64u, false, k_dpp, rand_inputs, 1u, 0.0f);
+    }
+    // Inactive source lanes (odd lanes off): BOUND_CTRL=1 reads 0, BOUND_CTRL=0 leaves the lane unwritten; an
+    // out-of-row source (row_shr:1, lane 0 of each row) the same.
+    for (const bool bound : {true, false}) {
+        for (const std::uint16_t ctrl : {std::uint16_t{0x121u}, std::uint16_t{0x111u}}) {
+            const std::vector<std::uint32_t> k_inactive = {
+                EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),             // v1 = srv[v0]
+                EncVop2(27u, 3u, 0u, 129u),                                         // v3 = 1 & v0
+                EncVopc(0xD2u, 3u, 128u),                                           // v_cmpx_eq_u32 0, v3 (even lanes)
+                EncVop1(1u, 2u, 0xFAu), EncDpp16W1(1u, ctrl, bound),                // v_mov_b32_dpp v2, v1
+                EncSop1(4u, 126u, 193u),                                            // exec = -1
+                EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+                EncSopp(1u, 0)};
+            char name[64]{};
+            std::snprintf(name, sizeof(name), "PKT33_Dpp16_0x%03X_inactive_bound%d", static_cast<unsigned>(ctrl), bound ? 1 : 0);
+            ok &= h.RunBatchAndCompare(name, 64u, false, k_inactive, rand_inputs, 1u, 0.0f);
+        }
+    }
+
+    // PKT-33 (RA S-07): binary16 conversion, nearest even (v_cvt_f16_f32) and toward zero (v_cvt_pkrtz_f16_f32), on
+    // ties between neighbouring binary16 values and around the overflow threshold.
+    {
+        const auto half_to_float = [](std::uint32_t h) {
+            const std::uint32_t sign = (h & 0x8000u) << 16, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
+            float v = 0.0f;
+            if (exp == 0u) v = std::ldexp(static_cast<float>(man), -24);
+            else v = std::ldexp(static_cast<float>(man | 0x400u), static_cast<int>(exp) - 25);
+            std::uint32_t b = 0u;
+            std::memcpy(&b, &v, 4u);
+            return b | sign;
+        };
+        std::vector<std::vector<std::uint32_t>> f16_inputs(16u, std::vector<std::uint32_t>(80u, 0u));
+        for (auto& seed : f16_inputs) {
+            for (std::size_t i = 0u; i < seed.size(); ++i) {
+                const std::uint32_t h0 = rng() % 0x7BFFu;
+                float a = 0.0f, b = 0.0f;
+                const std::uint32_t ba = half_to_float(h0), bb = half_to_float(h0 + 1u);
+                std::memcpy(&a, &ba, 4u);
+                std::memcpy(&b, &bb, 4u);
+                float v = (i % 3u == 0u) ? 0.5f * (a + b) : (i % 3u == 1u) ? a + (b - a) * 0.25f : a;
+                if ((rng() & 1u) != 0u) v = -v;
+                std::memcpy(&seed[i], &v, 4u);
+            }
+            seed[0] = F32Bits(65520.0f);
+            seed[1] = F32Bits(-65520.0f);
+            seed[2] = F32Bits(65519.0f);
+            seed[3] = F32Bits(1.0e9f);
+            seed[4] = 0x7F800000u;
+        }
+        const std::vector<std::uint32_t> k_f16 = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[v0]
+            EncVop1(10u, 2u, 257u),                                                 // v_cvt_f16_f32 v2, v1
+            EncVop2(47u, 3u, 1u, 257u),                                             // v_cvt_pkrtz_f16_f32 v3, v1, v1
+            EncVop2(27u, 2u, 2u, 255u), 0x0000FFFFu,                                // v2 &= 0xFFFF
+            EncVop2(27u, 3u, 3u, 255u), 0xFFFF0000u,                                // v3 &= 0xFFFF0000
+            EncVop2(28u, 2u, 3u, 258u),                                             // v2 |= v3
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),                 // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("PKT33_F16NearestEvenAndTowardZero", 64u, false, k_f16, f16_inputs, 1u, 0.0f);
+    }
+
+    // PKT-33 (RA P0-03): byte and short stores of neighbouring lanes into the same dwords keep each other's bytes.
+    {
+        const std::vector<std::uint32_t> k_bytes = {
+            EncVop2(27u, 2u, 0u, 255u), 0x000000FFu,                                // v2 = v0 & 0xFF
+            EncVop2(26u, 4u, 0u, 129u),                                             // v4 = v0 << 1
+            EncMubuf0(24u, true, false, 0u), EncMubuf1(0u, 2u, 0u),                 // buffer_store_byte v2, v0 offen
+            EncVop2(29u, 5u, 2u, 255u), 0x0000A500u,                                // v5 = v2 ^ 0xA500
+            EncMubuf0(26u, true, false, 128u), EncMubuf1(4u, 5u, 0u),               // buffer_store_short v5, v4 offen +128
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("PKT33_ByteAndShortStoresKeepNeighbours", 64u, false, k_bytes, rand_inputs, 1u, 0.0f);
     }
     return ok;
 }

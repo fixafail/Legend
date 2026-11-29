@@ -1240,13 +1240,18 @@ std::vector<Rdna2Instruction> DecodeRdna2Program(const std::vector<std::uint32_t
                 ins.mnemonic = tbl_m;
                 ins.word_count = 2u;
                 ins.raw_words[1] = w1;
-                ins.mem_dlc = ((w0 >> 13) & 1u) != 0u;
+                // PKT-33 (RA H-01): the gfx10 FLAT layout (LLVM FLAT_Real_gfx10): OFFSET in bits 11:0, DLC bit 12,
+                // LDS bit 13. GLOBAL and SCRATCH offsets are 12-bit signed (bit 11), FLAT offsets unsigned. Before,
+                // the GFX9 layout was decoded: a 13-bit offset signed by bit 12 (which is DLC) and DLC from bit 13
+                // (which is LDS); offsets -32/-16 of world shaders came out as +4064/+4080.
+                ins.mem_dlc = ((w0 >> 12) & 1u) != 0u;
+                ins.mem_lds = ((w0 >> 13) & 1u) != 0u;
                 ins.mem_glc = ((w0 >> 16) & 1u) != 0u;
                 ins.mem_slc = ((w0 >> 17) & 1u) != 0u;
 
-                const std::uint32_t raw_off = w0 & ((seg == 0u) ? 0xFFFu : 0x1FFFu);
-                ins.flat_offset = (seg != 0u && (raw_off & 0x1000u) != 0u)
-                                      ? static_cast<std::int16_t>(static_cast<std::int32_t>(raw_off) - 0x2000)
+                const std::uint32_t raw_off = w0 & 0xFFFu;
+                ins.flat_offset = (seg != 0u && (raw_off & 0x800u) != 0u)
+                                      ? static_cast<std::int16_t>(static_cast<std::int32_t>(raw_off) - 0x1000)
                                       : static_cast<std::int16_t>(raw_off);
                 ins.mem_vaddr = static_cast<std::uint8_t>(w1 & 0xFFu);
                 ins.ds_data0 = static_cast<std::uint8_t>((w1 >> 8) & 0xFFu); // store/atomic vdata

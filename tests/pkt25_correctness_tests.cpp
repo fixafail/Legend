@@ -84,6 +84,19 @@ constexpr std::uint32_t EncMimg1(std::uint32_t vaddr, std::uint32_t vdata, std::
     return ((srsrc_div4 & 0x1Fu) << 16) | ((vdata & 0xFFu) << 8) | (vaddr & 0xFFu);
 }
 
+// PKT-33 (RA N-02): guest descriptor indices pass through Rdna2_HeapSlot(sN, pc). Tests of the view class read the
+// source with the bare register again.
+std::string StripHeapSlot(std::string s) {
+    for (std::size_t p = s.find("Rdna2_HeapSlot(s"); p != std::string::npos; p = s.find("Rdna2_HeapSlot(s", p)) {
+        const std::size_t a = p + 15u;
+        const std::size_t c = s.find(", ", a);
+        const std::size_t e = c == std::string::npos ? c : s.find("u)", c);
+        if (c == std::string::npos || e == std::string::npos || c - a > 4u) { ++p; continue; }
+        s = s.substr(0, p) + s.substr(a, c - a) + s.substr(e + 2u);
+    }
+    return s;
+}
+
 bool TestPsoHashFieldBoundaries() {
     using xsx::d3d::ComputePsoStagesHash;
     // vs, ps, cs, ms entry and ms hash of a mesh pipeline. The concatenated bytes are equal.
@@ -591,7 +604,7 @@ bool TestUavTableLoadsAndBarrierScope() {
         return EmitHlslFromSsa(c, BuildSsaProgram(ShaderStage::Compute, DecodeRdna2Program(c.rdna2_words, true)), 6u);
     };
     const auto rw = build(true);
-    const auto has = [](const auto& h, const char* text) { return h.source.find(text) != std::string::npos; };
+    const auto has = [](const auto& h, const char* text) { return StripHeapSlot(h.source).find(text) != std::string::npos; };
     bool ok = Expect(rw.dropped_instructions == 0u &&
                          has(rw, "RWByteAddressBuffer _bsrv = ResourceDescriptorHeap[NonUniformResourceIndex(s8)]") &&
                          !has(rw, "{ ByteAddressBuffer _bsrv") && has(rw, "AllMemoryBarrierWithGroupSync();") &&
@@ -666,9 +679,11 @@ bool TestFspxHeapBaseLayout() {
                      EncSopp(1u, 0)};
     const auto hlsl = EmitHlslFromSsa(c, BuildSsaProgram(ShaderStage::Compute, DecodeRdna2Program(c.rdna2_words, true)), 6u);
     const auto has = [&](const char* text) { return hlsl.source.find(text) != std::string::npos; };
+    // PKT-33 (RA P0-04): the s_buffer_load reads its V# (s20 = heap index, s21 = 0) through the heap-index branch.
     ok &= Expect(hlsl.dropped_instructions == 0u && has("s20 = ((s16 + ") && has(">> 5u);") &&
                      !has("ResourceDescriptorHeap[NonUniformResourceIndex(s16)]") &&
-                     has("ResourceDescriptorHeap[NonUniformResourceIndex(s20)]") && !has("s7 = rc_s0_b501_2"),
+                     has("uint _sl = s20; uint _sh = s21;") && has("uint _hs = Rdna2_HeapSlot(_sl, 5u);") &&
+                     has("_sbuf = ResourceDescriptorHeap[NonUniformResourceIndex(_hs)]") && !has("s7 = rc_s0_b501_2"),
                  "a descriptor load through the FSPX heap base becomes a heap index (no raw read of slot s16)");
     if (!ok) std::fprintf(stderr, "%s\n", hlsl.source.c_str());
 
@@ -773,7 +788,7 @@ bool TestImageAtomicWidth() {
                      EncMimg0(17u, 3u, 1u, true), EncMimg1(13u, 16u, 2u), // image_atomic_add v[16:17], v[13:14], s[8:15] glc (64-bit)
                      EncSopp(1u, 0)};
     auto hlsl = EmitHlslFromSsa(c, BuildSsaProgram(ShaderStage::Compute, DecodeRdna2Program(c.rdna2_words, true)), 6u);
-    const auto has = [&](const char* text) { return hlsl.source.find(text) != std::string::npos; };
+    const auto has = [&](const char* text) { return StripHeapSlot(hlsl.source).find(text) != std::string::npos; };
     bool ok = Expect(hlsl.dropped_instructions == 0u &&
                          has("{ RWTexture2D<uint> _btex = ResourceDescriptorHeap[NonUniformResourceIndex(s8)]; ") &&
                          has("InterlockedCompareExchange(_btex[uint2(") && has("], v11, v10, _orig); v10 = _orig;"),
