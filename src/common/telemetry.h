@@ -73,6 +73,9 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> uma_cache_hits{0};
     std::atomic<std::uint64_t> uma_gpu_auth_binds{0};
     std::atomic<std::uint64_t> uma_sfs_clamped_views{0};
+    // PKT-28 (L-06): bound textures whose stored top mip the DEC-200 budget removed. A quality reduction that needs a
+    // decision of the user; reported, never silent.
+    std::atomic<std::uint64_t> uma_mip_trims{0};
 
     // Async-PSO-Pool, PipelineLibrary & In-RAM Zen-ISA-Patch (PKT-22)
     std::atomic<std::uint64_t> plib_hits{0};
@@ -103,6 +106,9 @@ struct alignas(64) TelemetrySharedBlock {
     // Informational counters of PKT-27 (not faults).
     std::atomic<std::uint64_t> root_cbv_aligned_copies{0};  // unaligned root CBVs copied on the GPU before a draw
     std::atomic<std::uint64_t> root_view_staged_bytes{0};   // title bytes staged for root CBV/SRV bindings
+    // Informational counters of PKT-28 (not faults).
+    std::atomic<std::uint64_t> stale_views_nulled{0};       // native slots of released views written as null views
+    std::atomic<std::uint64_t> retirement_signals_held{0};  // snapshot signals placed behind held queue work
     std::atomic<std::uint32_t> summary_logged{0};
     // 0 = idle, 1 = LogDredReportOnce collecting, 2 = DRED flushed to log
     std::atomic<std::uint32_t> dred_collection_state{0};

@@ -1815,7 +1815,7 @@ int RunAbortScenario(void* dev, const char* scenario) {
             signature(12, nullptr);
             return 3;
         }
-        // indirectmiss: a root SRV record with an address no buffer holds; the next submission stops.
+        // indirectmiss: a root SRV record with an address no buffer holds; the next submission reports it (PKT-28).
         xsx::d3d::IXsxD3D12Diagnostics* diag = nullptr;
         Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(dev, 0x00)(dev, xsx::d3d::kIidXsxD3D12Diagnostics, reinterpret_cast<void**>(&diag));
         D3D12_ROOT_PARAMETER params[2]{};
@@ -3821,10 +3821,11 @@ bool TestIndirectAddressRewrite(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag)
                     report.find("CreateCommandSignature stride=12 [DESCRIPTOR_TABLE(r0) DISPATCH]: an indirect descriptor table has no "
                                 "desktop equivalent (argument type 102)") != std::string::npos,
                 "An indirect descriptor table did not stop the title with its signature");
-    ok &= Check(RunAbortChild("indirectmiss", &report) == xsx::kUnimplementedApiExit &&
-                    report.find("ExecuteIndirect read a root CBV or SRV address 0x7DEAD0000 from its argument records that no "
-                                "registered buffer holds") != std::string::npos,
-                "An argument record with an unknown address did not stop the title");
+    // PKT-28: the rewrite reads zeros for the unknown address; the safety net reports it and the title runs on.
+    ok &= Check(RunAbortChild("indirectmiss", &report) == 3u &&
+                    report.find("SAFETY NET: ExecuteIndirect read a root CBV or SRV address 0x7DEAD0000 from its argument records "
+                                "that no registered buffer holds") != std::string::npos,
+                "An argument record with an unknown address was not reported by the safety net");
     if (ok) std::printf("[PASS] DEC-200 indirect records are rewritten on the GPU: guest addresses, count, thread counts, refusals\n");
     return ok;
 }
@@ -4273,6 +4274,132 @@ bool TestGpuRetirement(ID3D12Device* device) {
     return ok;
 }
 
+// PKT-28 (L-01): a queue that holds work in user mode places the snapshot signal behind that work. The signaller
+// models a held submission: while it refuses, the snapshot cannot complete; an object retired before it is released
+// only once the signal is placed and has completed. Negative control: without a signaller the snapshot signals at once.
+namespace pkt28 {
+struct HeldQueue {
+    ID3D12CommandQueue* queue = nullptr;
+    std::atomic<bool> holding{true};
+    std::atomic<int> refused{0}, placed{0};
+};
+bool PlaceBehindHeldWork(void* context, ID3D12Fence* fence, std::uint64_t value) noexcept {
+    auto* q = static_cast<HeldQueue*>(context);
+    if (q->holding.load()) {
+        ++q->refused;
+        return false;
+    }
+    ++q->placed;
+    return SUCCEEDED(q->queue->Signal(fence, value));
+}
+} // namespace pkt28
+
+bool TestGpuRetirementHeldWork(ID3D12Device* device) {
+    using namespace dec200b;
+    const D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    if (!Check(device && SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))), "PKT-28 retirement: setup failed"))
+        return false;
+    bool ok = true;
+    pkt28::HeldQueue held{queue.Get()};
+    xsx::d3d::GpuRetirement retirement;
+    ok &= Check(retirement.AddQueue(queue.Get(), &pkt28::PlaceBehindHeldWork, &held), "PKT-28 retirement: AddQueue failed");
+    std::atomic<bool> released{false};
+    retirement.Retire(new ReleaseProbe(&released));
+    for (int i = 0; i < 4; ++i) {
+        retirement.Poll();
+        Sleep(5);
+    }
+    ok &= Check(!released.load() && held.refused.load() >= 2 && held.placed.load() == 0,
+                "PKT-28 retirement: an object was released while the queue still held the work before its retirement");
+    held.holding = false; // the held work reached the native queue; the signal follows it
+    retirement.Poll();
+    ok &= Check(held.placed.load() == 1 && WaitQueueIdle(device, queue.Get()), "PKT-28 retirement: the signal was not placed");
+    retirement.Poll();
+    ok &= Check(released.load() && retirement.RetiredCount() == 0,
+                "PKT-28 retirement: the placed signal did not release the object");
+    retirement.RemoveQueue(queue.Get());
+    // Negative control: a queue without a signaller is signalled directly (the DEC-200 behaviour).
+    xsx::d3d::GpuRetirement direct;
+    ok &= Check(direct.AddQueue(queue.Get()), "PKT-28 retirement: direct AddQueue failed");
+    std::atomic<bool> direct_released{false};
+    direct.Retire(new ReleaseProbe(&direct_released));
+    direct.Poll();
+    ok &= Check(WaitQueueIdle(device, queue.Get()), "PKT-28 retirement: direct idle wait failed");
+    direct.Poll();
+    ok &= Check(direct_released.load(), "PKT-28 retirement negative control: a queue without held work was not signalled");
+    direct.RemoveQueue(queue.Get());
+    if (ok) std::printf("[PASS] PKT-28 retirement signals follow work a queue holds in user mode\n");
+    return ok;
+}
+
+// PKT-28 (L-02): a native slot that showed a view whose resource is gone gets a null view of the view's description.
+bool TestStaleViewNull(ID3D12Device* device) {
+    using namespace xsx::d3d;
+    if (!Check(device != nullptr, "PKT-28 stale views: no device")) return false;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 4096, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                   D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> target;
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    if (!Check(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                         IID_PPV_ARGS(&buffer))) &&
+                   SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&target))),
+               "PKT-28 stale views: setup failed")) return false;
+    GuestViewStore store;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.NumElements = 1024;
+    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    bool created = false;
+    const GuestView token = store.Intern(device, buffer.Get(), nullptr, &srv, sizeof(srv), false, created);
+    const SIZE_T dest = target->GetCPUDescriptorHandleForHeapStart().ptr;
+    bool ok = Check(token.Valid() && store.Source(token) != 0, "PKT-28 stale views: the view was not interned");
+    ok &= Check(!store.WriteNullForStaleView(device, token, dest), "PKT-28 stale views: a live view was nulled");
+    store.Forget(buffer.Get());
+    ok &= Check(store.Source(token) == 0, "PKT-28 stale views: the released view still has a source");
+    ok &= Check(store.WriteNullForStaleView(device, token, dest), "PKT-28 stale views: the stale slot was not written as a null view");
+    store.Shutdown();
+    if (ok) std::printf("[PASS] PKT-28 slots of released views are written as null views of their description\n");
+    return ok;
+}
+
+// PKT-28 (L-05): EnqueueMakeResident (device slot 89, +0x2C8) signals its fence once the objects are resident.
+bool TestEnqueueMakeResident(void* dev) {
+    using EnqueueFn = HRESULT(WINAPI*)(void*, D3D12_RESIDENCY_FLAGS, UINT, ID3D12Pageable* const*, ID3D12Fence*, UINT64);
+    using CreateCommitted = HRESULT(WINAPI*)(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                             D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using EvictFn = HRESULT(WINAPI*)(void*, UINT, ID3D12Pageable* const*);
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 65536, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                   D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+    void* resource = nullptr;
+    ID3D12Fence* fence = nullptr;
+    bool ok = Check(SUCCEEDED(Slot<CreateCommitted>(dev, 0xD8)(dev, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                                              nullptr, xsx::d3d::kIidID3D12Resource, &resource)) && resource &&
+                        SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+                            dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence))) && fence,
+                    "PKT-28 residency: setup failed");
+    if (ok) {
+        auto* pageable = static_cast<ID3D12Pageable*>(resource);
+        // A deferred eviction, then the title makes the object resident again: the eviction is cancelled.
+        ok &= Check(SUCCEEDED(Slot<EvictFn>(dev, 0x118)(dev, 1u, &pageable)), "PKT-28 residency: Evict failed");
+        ok &= Check(SUCCEEDED(Slot<EnqueueFn>(dev, 0x2C8)(dev, D3D12_RESIDENCY_FLAG_NONE, 1u, &pageable, fence, 7u)),
+                    "PKT-28 residency: EnqueueMakeResident failed");
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        ok &= Check(event && SUCCEEDED(fence->SetEventOnCompletion(7u, event)) && WaitForSingleObject(event, 10000) == WAIT_OBJECT_0,
+                    "PKT-28 residency: EnqueueMakeResident did not signal its fence");
+        if (event) CloseHandle(event);
+    }
+    if (fence) fence->Release();
+    if (resource) Slot<ULONG(WINAPI*)(void*)>(resource, 0x10)(resource);
+    if (ok) std::printf("[PASS] PKT-28 EnqueueMakeResident signals its fence; a later residency request cancels a pending Evict\n");
+    return ok;
+}
+
 // DEC-200: the texture cache keeps its VRAM budget with bound textures: a block-compressed texture loses its
 // top mip once the smaller storage has been uploaded on the GPU, the previous storage is retired behind the
 // GPU work that may still sample it, other formats and the 256 floor stay, unbound textures leave first, and
@@ -4561,6 +4688,8 @@ int main(int argc, char** argv) {
     if (!TestIndirectAddressRewrite(dev, diag) || !TestIndirectRewriteSharedBuffers(dev, diag)) return 1;
     if (!TestGpuRetirement(diag->GetNativeDevice()) || !TestUmaTextureBudget(diag->GetNativeDevice())) return 1;
     if (!TestTitleAddressResolution(dev, diag)) return 1;
+    if (!TestGpuRetirementHeldWork(diag->GetNativeDevice()) || !TestStaleViewNull(diag->GetNativeDevice()) ||
+        !TestEnqueueMakeResident(dev)) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);

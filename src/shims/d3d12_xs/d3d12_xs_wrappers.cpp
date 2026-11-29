@@ -2541,6 +2541,9 @@ struct XboxDevice {
     std::uint32_t va_dir_next_l2_dword = kVaDirL1Dwords;
     std::uint32_t va_dir_next_pair = 0u;
     std::vector<std::uint32_t> va_dir_free_pairs;
+    // PKT-28 (RA P1-04): pairs of unregistered buffers wait until GPU work submitted before the unregistration has
+    // completed; work in flight may still read the pair's descriptors through its directory pages.
+    std::deque<std::pair<std::uint32_t, GpuRetirement::Stamp>> va_dir_cooling_pairs;
     struct VaDirTagRec {
         std::uint32_t pair_idx = 0u;
         std::uint64_t first_page = 0ULL;
@@ -2681,6 +2684,7 @@ struct XboxDevice {
             va_dir_tags.clear();
             va_dir_page_owner.clear();
             va_dir_free_pairs.clear();
+            va_dir_cooling_pairs.clear();
         }
         if (va_dir_fallback_cbv_heap) {
             va_dir_fallback_cbv_heap->Release();
@@ -3459,8 +3463,21 @@ void UnregisterVaDirTagLocked(XboxDevice* d, const void* tag) noexcept {
             }
         }
     }
-    d->va_dir_free_pairs.push_back(rec.pair_idx);
+    d->va_dir_cooling_pairs.emplace_back(rec.pair_idx, GlobalGpuRetirement().Now());
     d->va_dir_tags.erase(it);
+}
+
+// PKT-28 (RA P1-04): the directory ran out of room for a buffer; shader reads of its title memory then see zeros and
+// its writes are lost. A safety-net fault, never silent.
+void ReportVaDirCapacity(const char* what, std::uint64_t xbox_va, std::uint64_t bytes) noexcept {
+    xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(1u, std::memory_order_relaxed);
+    static std::atomic<std::uint32_t> logged{0};
+    if (logged.fetch_add(1u, std::memory_order_relaxed) >= 32u) return;
+    char line[200]{};
+    std::snprintf(line, sizeof(line),
+                  "SAFETY NET: _xsx_va_dir has no %s left for buffer title=0x%llX bytes=0x%llX; shaders cannot reach it, "
+                  "the run is invalid", what, static_cast<unsigned long long>(xbox_va), static_cast<unsigned long long>(bytes));
+    XSX_LOG_ERROR("d3d12_xs.dll", line);
 }
 
 void RegisterVaDirBufferForDevice(XboxDevice* d,
@@ -3483,6 +3500,11 @@ void RegisterVaDirBufferForDevice(XboxDevice* d,
     std::lock_guard<std::mutex> lock(d->va_dir_mutex);
     UnregisterVaDirTagLocked(d, tag);
 
+    // Cooled pairs (every reader before their unregistration has completed) become free again.
+    while (!d->va_dir_cooling_pairs.empty() && GlobalGpuRetirement().Completed(d->va_dir_cooling_pairs.front().second)) {
+        d->va_dir_free_pairs.push_back(d->va_dir_cooling_pairs.front().first);
+        d->va_dir_cooling_pairs.pop_front();
+    }
     std::uint32_t pair_idx = 0u;
     if (!d->va_dir_free_pairs.empty()) {
         pair_idx = d->va_dir_free_pairs.back();
@@ -3490,6 +3512,8 @@ void RegisterVaDirBufferForDevice(XboxDevice* d,
     } else if (d->va_dir_next_pair < XboxDevice::kVaDirPairCount) {
         pair_idx = d->va_dir_next_pair++;
     } else {
+        // PKT-28 (RA P1-04): no pair left; shaders cannot reach this buffer through the directory.
+        ReportVaDirCapacity("descriptor pairs", xbox_va, desc.Width);
         return;
     }
 
@@ -3537,7 +3561,10 @@ void RegisterVaDirBufferForDevice(XboxDevice* d,
         const std::uint32_t l1_idx = static_cast<std::uint32_t>((pg >> 14) & 0x3FFFu);
         std::uint32_t l2_base = d->va_dir_cpu[l1_idx];
         if (l2_base == 0u) {
-            if (d->va_dir_next_l2_dword + XboxDevice::kVaDirL2ChunkDwords > total_dir_dwords) break;
+            if (d->va_dir_next_l2_dword + XboxDevice::kVaDirL2ChunkDwords > total_dir_dwords) {
+                ReportVaDirCapacity("level-2 chunks", xbox_va, desc.Width);
+                break;
+            }
             l2_base = d->va_dir_next_l2_dword;
             d->va_dir_next_l2_dword += XboxDevice::kVaDirL2ChunkDwords;
             std::memset(d->va_dir_cpu + l2_base, 0, XboxDevice::kVaDirL2ChunkDwords * sizeof(std::uint32_t));
@@ -3545,7 +3572,10 @@ void RegisterVaDirBufferForDevice(XboxDevice* d,
             d->va_dir_cpu[l1_idx] = l2_base;
         }
         const std::uint64_t byte_off64 = skip_bytes + (i << 16);
-        if (byte_off64 > 0x7FFFFFFFULL) break;
+        if (byte_off64 > 0x7FFFFFFFULL) {
+            ReportVaDirCapacity("31-bit page offsets", xbox_va, desc.Width);
+            break;
+        }
         const std::uint32_t l2_off = l2_base + static_cast<std::uint32_t>(pg & 0x3FFFu) * 4u;
         d->va_dir_cpu[l2_off + 0u] = srv_slot;
         d->va_dir_cpu[l2_off + 1u] = uav_slot;
@@ -5387,10 +5417,16 @@ struct XboxCommandList {
             s->compute_tables.Clear();
             static std::atomic<std::uint32_t> eo_logs{0};
             xsx::GlobalTelemetry().ensure_open_reopens.fetch_add(1u, std::memory_order_relaxed);
+            // PKT-28 (RA P1-08): the title recorded into a closed list. The reopened list has no root signature, heaps
+            // or pipeline, so the commands until the title binds them again do not run as recorded: a safety-net fault.
+            xsx::GlobalTelemetry().net_dropped_gpu_work.fetch_add(1u, std::memory_order_relaxed);
             if (eo_logs.fetch_add(1u, std::memory_order_relaxed) < 32u) {
-                char line[96]{};
-                std::snprintf(line, sizeof(line), "EnsureOpen implicit reopen cl=%p (fallback allocator)", static_cast<void*>(s));
-                XSX_LOG_WARN("d3d12_xs.dll", line);
+                char line[200]{};
+                std::snprintf(line, sizeof(line),
+                              "SAFETY NET: EnsureOpen implicit reopen cl=%p (fallback allocator) after %s; bound state is lost, "
+                              "the run is invalid",
+                              static_cast<void*>(s), s->last_op ? s->last_op : "no traced method");
+                XSX_LOG_ERROR("d3d12_xs.dll", line);
             }
             s->is_open = true;
             s->has_valid_recording = true;
@@ -5927,8 +5963,13 @@ struct XboxCommandList {
                                   static_cast<unsigned long>(hr), static_cast<void*>(s), static_cast<void*>(alloc));
                     XSX_LOG_WARN("d3d12_xs.dll", line);
                 }
-                (void)s->fallback_alloc->Reset();
-                hr = s->native->Reset(s->fallback_alloc, nat_pso);
+                // PKT-28 (RA P1-08): earlier recordings on the fallback allocator may still run on the GPU; resetting
+                // it would free their command memory. The old allocator retires behind that work, a new one records.
+                GlobalGpuRetirement().Retire(s->fallback_alloc);
+                s->fallback_alloc = nullptr;
+                (void)s->owner->native->CreateCommandAllocator(s->native->GetType(), __uuidof(ID3D12CommandAllocator),
+                                                               reinterpret_cast<void**>(&s->fallback_alloc));
+                hr = s->fallback_alloc ? s->native->Reset(s->fallback_alloc, nat_pso) : E_OUTOFMEMORY;
                 if (SUCCEEDED(hr)) nat_alloc = s->fallback_alloc;
             }
         }
@@ -8303,6 +8344,22 @@ struct XboxCommandList {
         const UINT root_span = rs->params[idx].table_size;
         const UINT span = root_span == UINT_MAX ? shader_span : (std::max)(root_span, shader_span);
         const auto accessible = (std::min<std::uint64_t>)(span, count - native_slot);
+        // PKT-28 (RA R-08b): the shader indexes a table linearly from its native base. A table that reaches past the
+        // title-visible cap (960000) would read the _xsx_va_dir slots or past the heap, while the host folds the
+        // logical slots behind the cap elsewhere: the descriptors the shader reads are not the title's.
+        if (const auto cap = PlacedDescriptorEffectiveCap(count); native_slot < cap && span && UINT64(native_slot) + span > cap) {
+            xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(1u, std::memory_order_relaxed);
+            static std::atomic<std::uint32_t> logged{0};
+            if (logged.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+                char line[224]{};
+                std::snprintf(line, sizeof(line),
+                              "SAFETY NET: descriptor table %u at native slot %u (logical %llu) spans %u slots past the folding cap "
+                              "%llu; its last descriptors are not the title's, the run is invalid",
+                              idx, native_slot, static_cast<unsigned long long>(logical_slot), span,
+                              static_cast<unsigned long long>(cap));
+                XSX_LOG_ERROR("d3d12_xs.dll", line);
+            }
+        }
         const auto base = s->bound_cbv_cpu_begin + native_slot * SIZE_T(stride);
         const auto* pso = s->bound_xpso;
         const auto* fixed = !unknown_access && pso && pso->is_compute_pso == compute ? &pso->fixed_table_access : nullptr;
@@ -8429,7 +8486,13 @@ struct XboxCommandList {
             if (token.kind == GuestView::view) {
                 Microsoft::WRL::ComPtr<ID3D12Resource> resource;
                 bool uav = false;
-                if (const auto src = s->owner->guest_views->Source(token, &resource, &uav)) {
+                const auto src = s->owner->guest_views->Source(token, &resource, &uav);
+                if (!src && s->owner->guest_views->WriteNullForStaleView(s->owner->native, token, dest.ptr)) {
+                    // PKT-28 (L-02): the view's resource is gone; the slot no longer names it.
+                    heap.raw_offsets.Set(slot, 0);
+                    xsx::GlobalTelemetry().stale_views_nulled.fetch_add(1u, std::memory_order_relaxed);
+                }
+                if (src) {
                     trace(uav ? "view-uav" : "view-srv", resource.Get(), 0);
                     if (LinearTextureInputsEnabled() && !uav) s->owner->uma_tex_cache->BindLinearDescriptor(dest.ptr, resource.Get());
                     s->owner->native->CopyDescriptorsSimple(1, dest, {src}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -11507,13 +11570,37 @@ ID3D12Fence* UnwrapFence(void* p) noexcept {
 // ---------------------------------------------------------------------------
 // XboxCommandQueue (40 Slots + PresentX + SwapChain + ExecuteCommandListsX)
 // ---------------------------------------------------------------------------
+// PKT-28 (L-01): a mutex that knows its owning thread, so a call that may run inside the owner's locked section
+// (a retirement snapshot started by a submission) can tell instead of locking again.
+class OwnerTrackingMutex {
+public:
+    void lock() {
+        mutex_.lock();
+        owner_.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    }
+    bool try_lock() {
+        if (!mutex_.try_lock()) return false;
+        owner_.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        return true;
+    }
+    void unlock() {
+        owner_.store(0u, std::memory_order_relaxed);
+        mutex_.unlock();
+    }
+    bool HeldByThisThread() const noexcept { return owner_.load(std::memory_order_relaxed) == GetCurrentThreadId(); }
+
+private:
+    std::mutex mutex_;
+    std::atomic<DWORD> owner_{0u};
+};
+
 struct XboxCommandQueue {
     const void* const* vtable = kQueueVtable;
     std::atomic<ULONG> ref_count{1};
     XboxDevice* owner = nullptr;
     ID3D12CommandQueue* native = nullptr;
 
-    std::mutex present_mutex;
+    OwnerTrackingMutex present_mutex;
     D3D12Gfx10Detiler linear_uploader;
     std::vector<std::byte> linear_scratch;
     IDXGISwapChain3* swap_chain = nullptr;
@@ -11923,7 +12010,7 @@ struct XboxCommandQueue {
         }
         if ((BisectFlags() & kBisectSkipSubmit) != 0u) sub.lists.clear();
         if (!sub.lists.empty()) {
-            std::lock_guard<std::mutex> qlock(s->present_mutex);
+            std::lock_guard qlock(s->present_mutex);
             // Behind held operations the lists wait their turn; otherwise they go now, up to a gate (DEC-199a).
             if (s->Holding() || !s->RunSubmission(sub)) s->DeferSubmission(std::move(sub));
         }
@@ -11948,6 +12035,30 @@ struct XboxCommandQueue {
     }
 
     // Under present_mutex.
+    // PKT-28 (L-01): the retirement snapshot's signal on this queue, behind every operation the title submitted to
+    // it so far. Held operations were submitted before the retirement and may still use what it releases, so the
+    // signal follows them; without held work it goes to the native queue at once.
+    static bool RetirementSignal(void* context, ID3D12Fence* fence, std::uint64_t value) noexcept {
+        auto* q = static_cast<XboxCommandQueue*>(context);
+        if (!q || !fence) return false;
+        if (q->present_mutex.HeldByThisThread()) return q->PlaceRetirementSignalLocked(fence, value);
+        std::unique_lock lock(q->present_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return false; // a submission runs now; the snapshot tries again at the next Poll
+        return q->PlaceRetirementSignalLocked(fence, value);
+    }
+    bool PlaceRetirementSignalLocked(ID3D12Fence* fence, std::uint64_t value) noexcept {
+        // deferred.empty(), not Holding(): Holding pumps, and this may run inside Pump on this thread.
+        if (deferred.empty() || deferral_stop) return SUCCEEDED(native->Signal(fence, value));
+        try {
+            Microsoft::WRL::ComPtr<ID3D12Fence> held(fence);
+            Defer(std::make_unique<CallOp>([held, value](XboxCommandQueue* s) { (void)s->native->Signal(held.Get(), value); }));
+            xsx::GlobalTelemetry().retirement_signals_held.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     void Defer(std::unique_ptr<DeferredOp> op) {
         op->held = true;
         deferred.push_back(std::move(op));
@@ -12160,11 +12271,18 @@ struct XboxCommandQueue {
         const auto miss = owner->indirect_rewriter.ReportedMiss();
         if (!miss) return;
         static constexpr const char* kKinds[] = {"field", "buffer view", "root CBV or SRV", "root UAV", "shader table"};
-        char method[256];
-        std::snprintf(method, sizeof(method),
-                      "ExecuteIndirect read a %s address 0x%llX from its argument records that no registered buffer holds (%u times)",
+        // PKT-28: the rewrite already replaced the address with the zero buffer (reads) or the sink (writes), so the
+        // GPU stayed safe. Like every other unresolved title address (PKT-27) it is a safety-net fault that marks the
+        // run invalid, instead of stopping the title at the first one; a run then reports all of them.
+        xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(miss->count ? miss->count : 1u, std::memory_order_relaxed);
+        static std::atomic<std::uint32_t> logged{0};
+        if (logged.fetch_add(1u, std::memory_order_relaxed) >= 64u) return;
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "SAFETY NET: ExecuteIndirect read a %s address 0x%llX from its argument records that no registered buffer "
+                      "holds (%u times); it read zeros or wrote to the sink, the run is invalid",
                       miss->kind < 5 ? kKinds[miss->kind] : "field", static_cast<unsigned long long>(miss->address), miss->count);
-        xsx::AbortUnimplementedApi("ID3D12GraphicsCommandList", 61, method, nullptr);
+        XSX_LOG_ERROR("d3d12_xs.dll", line);
     }
 
     // Under present_mutex: lists [sub.next, end) to the native queue, with their bottom-of-pipe writes and
@@ -12417,6 +12535,7 @@ struct XboxCommandQueue {
             tel.uma_cache_hits.store(ust.cache_hits, std::memory_order_relaxed);
             tel.uma_gpu_auth_binds.store(ust.gpu_authoritative_binds, std::memory_order_relaxed);
             tel.uma_sfs_clamped_views.store(ust.sfs_clamped_views, std::memory_order_relaxed);
+            tel.uma_mip_trims.store(ust.trims, std::memory_order_relaxed);
 
         }
         if (s->submit_fence && !s->submitted_inputs.empty()) {
@@ -12957,7 +13076,7 @@ struct XboxCommandQueue {
     }
     static HRESULT WINAPI Signal(XboxCommandQueue* s, void* fence, UINT64 val) {
         if (!s || !s->native || !fence) return E_INVALIDARG;
-        std::lock_guard<std::mutex> qlock(s->present_mutex);
+        std::lock_guard qlock(s->present_mutex);
         auto* xf = static_cast<XboxFence*>(fence);
         static std::atomic<std::uint32_t> sig_logs{0};
         if ((BisectFlags() & kBisectTraceOps) != 0u && sig_logs.fetch_add(1u, std::memory_order_relaxed) < 96u) {
@@ -13311,7 +13430,7 @@ struct XboxCommandQueue {
         request.resource_count = planes[0].resource_count;
         request.color_space = planes[0].color_space;
         request.flags = planes[0].flags;
-        std::lock_guard<std::mutex> plock(s->present_mutex);
+        std::lock_guard plock(s->present_mutex);
         // Behind held work the present follows it (DEC-199a).
         return s->RunOrDefer(std::make_unique<PresentOp>(std::move(request)));
     }
@@ -13819,7 +13938,7 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::CaptureTextureToBmp(void* xbox_or_n
     bool ok = false;
     const D3D12_RESOURCE_STATES cur_st = D3D12_RESOURCE_STATE_COMMON;
     if (xq) {
-        std::lock_guard<std::mutex> qlock(xq->present_mutex);
+        std::lock_guard qlock(xq->present_mutex);
         dev->unified_uploads.OrderAfterUploads(use_q);
         ok = CaptureTexture2DToBmpFile(dev->native, use_q, nat_tex, cur_st, bmp_path, &st);
     } else {
@@ -14513,7 +14632,7 @@ HRESULT WriteBoxToDefaultTexture(XboxResource* s, UINT dst_sub, const D3D12_BOX*
     };
     HRESULT submit_hr = S_OK;
     if (xq) {
-        std::lock_guard<std::mutex> qlock(xq->present_mutex);
+        std::lock_guard qlock(xq->present_mutex);
         submit_hr = submit_and_wait();
     } else {
         submit_hr = submit_and_wait();
@@ -14669,17 +14788,17 @@ HRESULT WrapQueue(XboxDevice* dev, ID3D12CommandQueue* nat, REFIID riid, void** 
     wchar_t qname[32]{};
     swprintf_s(qname, L"GameQueue_T%u", static_cast<unsigned>(nat->GetDesc().Type));
     nat->SetName(qname);
-    // DEC-200: retirement snapshots cover the work of every game queue.
-    if (!GlobalGpuRetirement().AddQueue(nat)) {
-        nat->Release();
-        return E_OUTOFMEMORY;
-    }
     auto* xq = new XboxCommandQueue();
     XboxDevice::AddRef(dev);
     xq->owner = dev;
     xq->native = nat;
     xq->watch_id = dev->value_waits.AddQueue(nat->GetDesc().Type);
     xq->pipe_markers.SetObserver(&dev->value_waits, &dev->queue_gates);
+    // DEC-200: retirement snapshots cover the work of every game queue; PKT-28 (L-01): including held work.
+    if (!GlobalGpuRetirement().AddQueue(nat, &XboxCommandQueue::RetirementSignal, xq)) {
+        XboxCommandQueue::Release(xq);
+        return E_OUTOFMEMORY;
+    }
     {
         std::lock_guard lock(dev->all_queues_mutex);
         dev->all_queues.push_back(xq);
@@ -16796,6 +16915,10 @@ void WriteGuestView(XboxDevice* d, std::uint64_t dest, GuestView token, [[maybe_
             if (track && !uav) d->uma_tex_cache->BindLinearDescriptor(out.native, resource.Get());
             d->native->CopyDescriptorsSimple(1, {out.native}, {src}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             SetHeapRawOffset(out, token.size, token.value);
+        } else if (d->guest_views->WriteNullForStaleView(d->native, token, out.native)) {
+            // PKT-28 (L-02): the view's resource is gone; the slot no longer names it.
+            SetHeapRawOffset(out, 0);
+            xsx::GlobalTelemetry().stale_views_nulled.fetch_add(1u, std::memory_order_relaxed);
         }
     }
 }
@@ -17709,6 +17832,81 @@ ID3D12Pageable* UnwrapPageable(ID3D12Pageable* p) noexcept {
     return p;
 }
 
+// PKT-28 (L-05): an Evict runs once the GPU work submitted before it has completed (GpuRetirement); evicting an object
+// that in-flight work still reads would page-fault on a desktop GPU. A later MakeResident of the same object cancels
+// the pending eviction, so the order the title asked for holds.
+class PendingEvict final : public IUnknown {
+public:
+    PendingEvict(ID3D12Device* device, std::vector<Microsoft::WRL::ComPtr<ID3D12Pageable>> objects)
+        : device_(device), objects_(std::move(objects)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (riid != __uuidof(IUnknown)) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    // The retirement releases it once its stamp has completed: the eviction runs then.
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --refs_;
+        if (n == 0) {
+            Run();
+            delete this;
+        }
+        return n;
+    }
+    // Under PendingEvicts().mutex: objects the title made resident again leave the eviction.
+    void Cancel(ID3D12Pageable* object) {
+        std::erase_if(objects_, [&](const auto& o) { return o.Get() == object; });
+    }
+
+private:
+    void Run();
+    Microsoft::WRL::ComPtr<ID3D12Device> device_;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Pageable>> objects_;
+    std::atomic<ULONG> refs_{1};
+};
+
+struct PendingEvictRegistry {
+    std::mutex mutex;
+    std::unordered_multimap<ID3D12Pageable*, PendingEvict*> by_object;
+};
+PendingEvictRegistry& PendingEvicts() {
+    static PendingEvictRegistry registry;
+    return registry;
+}
+
+void PendingEvict::Run() {
+    std::vector<ID3D12Pageable*> native;
+    {
+        auto& registry = PendingEvicts();
+        std::lock_guard lock(registry.mutex);
+        for (const auto& object : objects_) {
+            const auto [first, last] = registry.by_object.equal_range(object.Get());
+            for (auto it = first; it != last; ++it) {
+                if (it->second == this) {
+                    registry.by_object.erase(it);
+                    break;
+                }
+            }
+            native.push_back(object.Get());
+        }
+    }
+    if (!native.empty() && device_) (void)device_->Evict(static_cast<UINT>(native.size()), native.data());
+}
+
+void CancelPendingEvicts(const std::vector<ID3D12Pageable*>& objects) {
+    auto& registry = PendingEvicts();
+    std::lock_guard lock(registry.mutex);
+    for (ID3D12Pageable* object : objects) {
+        const auto [first, last] = registry.by_object.equal_range(object);
+        for (auto it = first; it != last; ++it) it->second->Cancel(object);
+        registry.by_object.erase(first, last);
+    }
+}
+
 HRESULT WINAPI Dev_MakeResident(XboxDevice* d, UINT n, ID3D12Pageable* const* objs) {
     if (!d || !d->native) return E_INVALIDARG;
     if (n == 0u || !objs) return S_OK;
@@ -17717,7 +17915,28 @@ HRESULT WINAPI Dev_MakeResident(XboxDevice* d, UINT n, ID3D12Pageable* const* ob
     for (UINT i = 0; i < n; ++i) {
         if (ID3D12Pageable* up = UnwrapPageable(objs[i])) nat.push_back(up);
     }
+    CancelPendingEvicts(nat);
     return nat.empty() ? S_OK : d->native->MakeResident(static_cast<UINT>(nat.size()), nat.data());
+}
+
+// PKT-28 (L-05): ID3D12Device3::EnqueueMakeResident (GDKX d3d12_xs.h: Flags, NumObjects, ppObjects, pFenceToSignal,
+// FenceValueToSignal). The driver signals the fence once the objects are resident; a title queue waiting for that value
+// is held in user mode until then (the fence's signal is not on a queue).
+HRESULT WINAPI Dev_EnqueueMakeResident(XboxDevice* d, D3D12_RESIDENCY_FLAGS flags, UINT n, ID3D12Pageable* const* objs,
+                                       ID3D12Fence* fence, UINT64 value) {
+    if (!d || !d->native || !fence) return E_INVALIDARG;
+    std::vector<ID3D12Pageable*> nat;
+    nat.reserve(n);
+    for (UINT i = 0; objs && i < n; ++i) {
+        if (ID3D12Pageable* up = UnwrapPageable(objs[i])) nat.push_back(up);
+    }
+    CancelPendingEvicts(nat);
+    Microsoft::WRL::ComPtr<ID3D12Device3> device3;
+    if (FAILED(d->native->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) return E_NOINTERFACE;
+    ID3D12Fence* native_fence = UnwrapFence(fence);
+    if (!native_fence) return E_INVALIDARG;
+    return device3->EnqueueMakeResident(flags, static_cast<UINT>(nat.size()), nat.empty() ? nullptr : nat.data(), native_fence,
+                                        value);
 }
 HRESULT WINAPI Dev_Evict(XboxDevice* d, UINT n, ID3D12Pageable* const* objs) {
     if (!d || !d->native) return E_INVALIDARG;
@@ -17729,12 +17948,21 @@ HRESULT WINAPI Dev_Evict(XboxDevice* d, UINT n, ID3D12Pageable* const* objs) {
         XSX_LOG_INFO("d3d12_xs.dll", line);
     }
     if ((BisectFlags() & kBisectSkipEvict) != 0u) return S_OK;
-    std::vector<ID3D12Pageable*> nat;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Pageable>> nat;
     nat.reserve(n);
     for (UINT i = 0; i < n; ++i) {
-        if (ID3D12Pageable* up = UnwrapPageable(objs[i])) nat.push_back(up);
+        if (ID3D12Pageable* up = UnwrapPageable(objs[i])) nat.emplace_back(up);
     }
-    return nat.empty() ? S_OK : d->native->Evict(static_cast<UINT>(nat.size()), nat.data());
+    if (nat.empty()) return S_OK;
+    auto* pending = new (std::nothrow) PendingEvict(d->native, nat);
+    if (!pending) return E_OUTOFMEMORY;
+    {
+        auto& registry = PendingEvicts();
+        std::lock_guard lock(registry.mutex);
+        for (const auto& object : nat) registry.by_object.emplace(object.Get(), pending);
+    }
+    GlobalGpuRetirement().Retire(pending); // takes over the reference; runs the eviction once in-flight work is done
+    return S_OK;
 }
 HRESULT WINAPI Dev_CreateFence(XboxDevice* d, UINT64 val, D3D12_FENCE_FLAGS fl, REFIID riid, void** ppv) {
     if (!d || !d->native || !ppv) return E_INVALIDARG;
@@ -20588,7 +20816,7 @@ const void* const kDeviceVtable[192] = {
     XSX_ABI_SLOT(&Dev2_CreatePipelineState),                         //  86 +0x2B0 CreatePipelineState
     XSX_ABI_TRAP(Device, 87),                                        //  87 +0x2B8 OpenExistingHeapFromAddress
     XSX_ABI_TRAP(Device, 88),                                        //  88 +0x2C0 OpenExistingHeapFromFileMapping
-    XSX_ABI_TRAP(Device, 89),                                        //  89 +0x2C8 EnqueueMakeResident
+    XSX_ABI_SLOT(&Dev_EnqueueMakeResident),                          //  89 +0x2C8 EnqueueMakeResident
     XSX_ABI_TRAP(Device, 90),                                        //  90 +0x2D0 CreateCommandList1
     XSX_ABI_TRAP(Device, 91),                                        //  91 +0x2D8 CreateProtectedResourceSession
     XSX_ABI_SLOT(&Dev4_CreateCommittedResource1),                    //  92 +0x2E0 CreateCommittedResource1
@@ -20714,7 +20942,7 @@ const abi::SlotKind kDeviceVtableKinds[192] = {
     abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::trap, abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
     abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,

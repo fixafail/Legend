@@ -70,6 +70,10 @@ public:
                   bool* uav = nullptr, DescriptorSnapshot* snapshot = nullptr) const;
     void SetRawOffset(GuestView& token, UINT bytes);
     void Forget(ID3D12Resource* resource);
+    // PKT-28 (L-02): a view token whose resource is gone. A native slot that showed it would keep naming the
+    // released resource; this writes a null view of the token's original description there instead (a generic
+    // null 2D SRV when the description is no longer known). False when the token is live or not a view.
+    bool WriteNullForStaleView(ID3D12Device* device, GuestView token, SIZE_T dest) const;
     void Remember(SIZE_T handle, GuestView token, ID3D12Resource* resident = nullptr, bool cpu_constant = false);
     // DEC-200: the texture cache moved the image at handle from previous to replacement storage.
     void ReplaceResident(SIZE_T handle, ID3D12Resource* previous, ID3D12Resource* replacement);
@@ -120,6 +124,14 @@ private:
     std::vector<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>> pages_;
     std::unordered_multimap<ID3D12Resource*, UINT> by_resource_;
     std::vector<Slot> slots_;
+    // The description of the last view that died in each slot, for WriteNullForStaleView.
+    struct Tombstone {
+        std::array<std::uint8_t, sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC)> desc{};
+        size_t size = 0;
+        UINT generation = 0;
+        bool uav = false, valid = false;
+    };
+    std::vector<Tombstone> tombstones_;
     std::vector<UINT> free_;
     UINT stride_{};
     static constexpr UINT per_page = 256;

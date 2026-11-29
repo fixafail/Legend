@@ -133,11 +133,44 @@ void GuestViewStore::Forget(ID3D12Resource* resource) {
             auto reverse = std::find_if(first, last, [&](const auto& entry) { return entry.second == index; });
             if (reverse != last) by_resource_.erase(reverse);
         }
+        if (tombstones_.size() <= index) tombstones_.resize(slots_.size());
+        tombstones_[index] = {s.desc, s.size, s.generation, s.uav, true};
         s.live = false;
         ++s.generation;
         free_.push_back(index);
         by_resource_.erase(it);
     }
+}
+
+bool GuestViewStore::WriteNullForStaleView(ID3D12Device* device, GuestView token, SIZE_T dest) const {
+    if (!device || !dest || token.kind != GuestView::view) return false;
+    std::lock_guard lock(mutex_);
+    const UINT i = static_cast<UINT>(token.value);
+    const UINT generation = static_cast<UINT>(token.value >> 32);
+    if (i < slots_.size() && slots_[i].live && slots_[i].generation == generation) return false;
+    if (i < tombstones_.size() && tombstones_[i].valid && tombstones_[i].generation == generation) {
+        const auto& t = tombstones_[i];
+        if (t.uav && t.size == sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC)) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            std::memcpy(&uav, t.desc.data(), sizeof(uav));
+            device->CreateUnorderedAccessView(nullptr, nullptr, &uav, {dest});
+            return true;
+        }
+        if (!t.uav && t.size == sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC)) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            std::memcpy(&srv, t.desc.data(), sizeof(srv));
+            device->CreateShaderResourceView(nullptr, &srv, {dest});
+            return true;
+        }
+    }
+    // The slot was reused since; its original dimension is unknown. A null 2D SRV names no memory.
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    device->CreateShaderResourceView(nullptr, &srv, {dest});
+    return true;
 }
 
 GuestView GuestViewStore::InternImage(UINT64 address, const D3D12_RESOURCE_DESC& rd,

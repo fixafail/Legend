@@ -29,8 +29,13 @@ public:
     GpuRetirement(const GpuRetirement&) = delete;
     GpuRetirement& operator=(const GpuRetirement&) = delete;
 
-    // The queue takes part in every later snapshot. False when its progress fence cannot be created.
-    bool AddQueue(ID3D12CommandQueue* queue);
+    // Puts a signal of fence to value on a queue behind every operation submitted to it so far, including
+    // operations the queue holds in user mode (DEC-199a). False when that cannot be done right now; the
+    // snapshot then tries again at the next Poll (PKT-28, L-01).
+    using Signaller = bool (*)(void* context, ID3D12Fence* fence, std::uint64_t value) noexcept;
+    // The queue takes part in every later snapshot. False when its progress fence cannot be created. Without a
+    // signaller the snapshot signals the native queue directly.
+    bool AddQueue(ID3D12CommandQueue* queue, Signaller signaller = nullptr, void* context = nullptr);
     // Waits until the queue has finished the work of every snapshot it took part in, then forgets it.
     void RemoveQueue(ID3D12CommandQueue* queue);
     // The epoch of what is retired now: everything the caller did before this call. Requests a snapshot.
@@ -51,6 +56,9 @@ private:
         Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
         std::uint64_t value = 0;
+        Signaller signaller = nullptr;
+        void* context = nullptr;
+        bool unsignaled = false; // the current snapshot's signal is not placed yet
     };
     struct Signal {
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -61,6 +69,8 @@ private:
         Stamp stamp = 0;
     };
     void TakeSnapshotLocked();
+    // Places the current snapshot's signals that could not be placed yet. True once every queue has one.
+    bool PlaceSignalsLocked();
     void CollectLocked(std::vector<IUnknown*>& ready);
 
     mutable std::mutex mutex_;

@@ -13,7 +13,7 @@ GpuRetirement::~GpuRetirement() {
     retired_.clear();
 }
 
-bool GpuRetirement::AddQueue(ID3D12CommandQueue* queue) {
+bool GpuRetirement::AddQueue(ID3D12CommandQueue* queue, Signaller signaller, void* context) {
     if (!queue) return false;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -21,7 +21,7 @@ bool GpuRetirement::AddQueue(ID3D12CommandQueue* queue) {
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
     fence->SetName(L"xsx GPU retirement progress");
     std::lock_guard lock(mutex_);
-    queues_.push_back({queue, std::move(fence), 0});
+    queues_.push_back({queue, std::move(fence), 0, signaller, context, false});
     return true;
 }
 
@@ -61,26 +61,37 @@ void GpuRetirement::TakeSnapshotLocked() {
     // Closing the epoch before the signals: every stamp up to it was taken before any of them.
     snapshot_epoch_ = epoch_.fetch_add(1, std::memory_order_seq_cst);
     pending_.clear();
+    for (auto& q : queues_) q.unsignaled = true;
+    snapshot_active_ = true;
+    snapshots_.fetch_add(1, std::memory_order_relaxed);
+    (void)PlaceSignalsLocked();
+}
+
+bool GpuRetirement::PlaceSignalsLocked() {
+    bool all = true;
     for (auto& q : queues_) {
+        if (!q.unsignaled) continue;
         const std::uint64_t value = q.value + 1;
-        const HRESULT hr = q.queue->Signal(q.fence.Get(), value);
-        if (FAILED(hr)) {
-            // A later snapshot closes a newer epoch, which covers this one.
-            if (!signal_failure_logged_) {
+        HRESULT hr = S_OK;
+        // PKT-28 (L-01): a wrapped queue places the signal behind the work it still holds in user mode, which was
+        // submitted by the title before the retirement and may use the retired objects.
+        const bool placed = q.signaller ? q.signaller(q.context, q.fence.Get(), value)
+                                        : SUCCEEDED(hr = q.queue->Signal(q.fence.Get(), value));
+        if (!placed) {
+            if (FAILED(hr) && !signal_failure_logged_) {
                 signal_failure_logged_ = true;
                 char msg[96];
                 std::snprintf(msg, sizeof(msg), "GPU retirement snapshot signal failed hr=0x%08lX", static_cast<unsigned long>(hr));
                 XSX_LOG_ERROR("d3d12_xs.dll", msg);
             }
-            pending_.clear();
-            snapshot_active_ = false;
-            return;
+            all = false;
+            continue;
         }
         q.value = value;
+        q.unsignaled = false;
         pending_.push_back({q.fence, value});
     }
-    snapshot_active_ = true;
-    snapshots_.fetch_add(1, std::memory_order_relaxed);
+    return all;
 }
 
 void GpuRetirement::CollectLocked(std::vector<IUnknown*>& ready) {
@@ -96,7 +107,10 @@ void GpuRetirement::Poll() {
     {
         std::unique_lock lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return;
-        if (snapshot_active_ && std::all_of(pending_.begin(), pending_.end(), [](const Signal& s) {
+        // Signals that could not be placed at the snapshot (a queue was busy) are placed now; the snapshot
+        // completes only once every queue has its signal and all of them have completed.
+        const bool placed = !snapshot_active_ || PlaceSignalsLocked();
+        if (snapshot_active_ && placed && std::all_of(pending_.begin(), pending_.end(), [](const Signal& s) {
                 return s.fence->GetCompletedValue() >= s.value;
             })) {
             completed_.store(snapshot_epoch_, std::memory_order_release);
@@ -126,6 +140,7 @@ void GpuRetirement::Drain() {
             if (s.fence->GetCompletedValue() < s.value) (void)s.fence->SetEventOnCompletion(s.value, nullptr);
         pending_.clear();
         snapshot_active_ = false;
+        for (auto& q : queues_) q.unsignaled = false;
         completed_.store(closed, std::memory_order_release);
         for (const auto& item : retired_) ready.push_back(item.object);
         retired_.clear();
