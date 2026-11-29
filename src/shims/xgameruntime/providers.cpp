@@ -4,6 +4,9 @@
 #include "shims/xgameruntime/gamesave_provider.h"
 #include "shims/xgameruntime/task_queue.h"
 #include "common/logger.h"
+#include "common/api_abort.h"
+#include "common/vfs_sandbox.h"
+#include <intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -139,8 +142,63 @@ ULONG WINAPI BaseRelease(InterfaceView* self) {
     return self->owner->references.fetch_sub(1, std::memory_order_relaxed) - 1;
 }
 
+// AUD-30 (A30-01): GDK APIs whose result is not an HRESULT, by provider (GUID Data1) and slot, from the GDKX thunk
+// library (whose slots the title's own thunks call, verified against game_scarlett_master.exe) and its headers. The
+// thunks of a bool API keep only AL: E_NOTIMPL (0x80004001) there read as true, and a value API got 0x80004001. A
+// listed bool or value slot that reaches the fallback therefore stops the title with a report; a void one is logged.
+// Every listed slot the title or its libraries call has an implementation (AUD-F2), so the stop is a guard.
+struct TypedSlot {
+    std::uint32_t provider;
+    std::uint16_t offset;
+    char kind; // 'b' bool or value, 'v' void
+    const char* api;
+};
+constexpr TypedSlot kTypedSlots[] = {
+    {0x073B7DCBu, 0x80, 'b', "XTaskQueueDispatch"}, {0x073B7DCBu, 0x88, 'v', "XTaskQueueCloseHandle"},
+    {0x073B7DCBu, 0xA8, 'v', "XTaskQueueUnregisterWaiter"}, {0x073B7DCBu, 0xC0, 'v', "XTaskQueueUnregisterMonitor"},
+    {0x073B7DCBu, 0xC8, 'b', "XTaskQueueGetCurrentProcessTaskQueue"},
+    {0x073B7DCBu, 0xD0, 'v', "XTaskQueueSetCurrentProcessTaskQueue"}, {0x073B7DCBu, 0x28, 'v', "XAsyncCancel"},
+    {0x073B7DCBu, 0x50, 'v', "XAsyncComplete"}, {0x073B7DCBu, 0xE8, 'v', "XThreadAssertNotTimeSensitive"},
+    {0x073B7DCBu, 0xF0, 'b', "XThreadIsTimeSensitive"},
+    {0x186D5592u, 0x18, 'b', "XAppBroadcastIsAppBroadcasting"},
+    {0x186D5592u, 0x38, 'b', "XAppBroadcastUnregisterIsAppBroadcastingChanged"},
+    {0x186D5592u, 0x90, 'b', "XAppCaptureUnRegisterMetadataPurged"},
+    {0x1B339674u, 0x28, 'v', "XDisplayCloseTimeoutDeferralHandle"},
+    {0x0651AAE2u, 0x20, 'b', "XGameInviteUnregisterForEvent"},
+    {0x704C3F58u, 0x30, 'v', "XGameSaveCloseProvider"}, {0x704C3F58u, 0x88, 'v', "XGameSaveCloseContainer"},
+    {0x704C3F58u, 0xC0, 'v', "XGameSaveCloseUpdate"},
+    {0xDFCD4649u, 0x118, 'v', "XGameUiTextEntryClose"},
+    {0x973A344Eu, 0x20, 'v', "XLaunchNewGame"},
+    {0x37E56907u, 0x38, 'b', "XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged"},
+    {0x37E56907u, 0x88, 'b', "XNetworkingUnregisterConnectivityHintChanged"},
+    {0xAF406016u, 0x20, 'b', "XPackageIsPackagedProcess"}, {0xAF406016u, 0x30, 'v', "XPackageCloseInstallationMonitorHandle"},
+    {0xAF406016u, 0x38, 'v', "XPackageGetInstallationProgress"}, {0xAF406016u, 0x40, 'b', "XPackageUpdateInstallationMonitor"},
+    {0xAF406016u, 0x50, 'b', "XPackageUnregisterInstallationProgressChanged"},
+    {0xAF406016u, 0xB0, 'b', "XPackageUnregisterPackageInstalled"}, {0xAF406016u, 0x110, 'b', "XPackageUninstallPackage"},
+    {0x0DD112ACu, 0x80, 'b', "XStoreProductsQueryHasMorePages"}, {0x0DD112ACu, 0x98, 'v', "XStoreCloseProductsQueryHandle"},
+    {0x0DD112ACu, 0xB0, 'b', "XStoreIsLicenseValid"}, {0x0DD112ACu, 0xB8, 'v', "XStoreCloseLicenseHandle"},
+    {0x0DD112ACu, 0x218, 'b', "XStoreUnregisterGameLicenseChanged"},
+    {0x0DD112ACu, 0x228, 'b', "XStoreUnregisterPackageLicenseLost"},
+    {0xE349BD1Au, 0x38, 'b', "XSystemIsHandleValid"}, {0xE349BD1Au, 0x40, 'v', "XSystemAllowFullDownloadBandwidth"},
+    {0x01ACD177u, 0x120, 'v', "XUserCloseSignOutDeferralHandle"},
+    {0x8836FE87u, 0x18, 'b', "XGameRuntimeIsFeatureAvailable"},
+};
+
 template <std::size_t SlotOffset>
 HRESULT WINAPI FallbackStub(InterfaceView* self) {
+    for (const auto& typed : kTypedSlots) {
+        if (typed.provider != self->owner->id.Data1 || typed.offset != SlotOffset) continue;
+        if (typed.kind == 'b') {
+            char method[160]{};
+            std::snprintf(method, sizeof(method), "%s (+0x%zX) has no implementation and no HRESULT to report it", typed.api,
+                          SlotOffset);
+            xsx::AbortUnimplementedApi(self->owner->name, static_cast<unsigned>(SlotOffset / 8u), method, _ReturnAddress());
+        }
+        static std::atomic<std::uint32_t> void_logs{0};
+        if (void_logs.fetch_add(1u, std::memory_order_relaxed) < 64u)
+            XSX_LOG_WARN("QueryApiImpl", std::string(typed.api) + " (void) has no implementation; the call does nothing");
+        return S_OK; // a void API: the thunk ignores the value
+    }
     static std::mutex log_m;
     static std::unordered_set<std::string> logged;
     const std::string key = std::string(self->owner->name) +
@@ -172,6 +230,118 @@ const void* const* BuildFallbackVtableImpl(std::index_sequence<Is...>) {
 const void* const* GetFallbackVtable() {
     static const void* const* tbl = BuildFallbackVtableImpl(std::make_index_sequence<93>{});
     return tbl;
+}
+
+// AUD-30: registrations for state that never changes in this runtime (licenses, connectivity, broadcasting, invites,
+// package installs). Register hands out a token and keeps it, the callback never runs; Unregister reports whether
+// the token was registered, as the GDK's registration tables do.
+std::mutex g_no_event_mutex;
+std::unordered_set<std::uint64_t> g_no_event_tokens;
+std::uint64_t g_no_event_next = 0x4E4F45560000ull;
+
+HRESULT RegisterNoEventToken(XTaskQueueRegistrationToken* token) {
+    if (!token) return E_POINTER;
+    std::lock_guard<std::mutex> lock(g_no_event_mutex);
+    token->token = ++g_no_event_next;
+    g_no_event_tokens.insert(token->token);
+    return S_OK;
+}
+bool UnregisterNoEventToken(std::uint64_t token) {
+    std::lock_guard<std::mutex> lock(g_no_event_mutex);
+    return g_no_event_tokens.erase(token) != 0;
+}
+// (queue, context, callback, token)
+HRESULT WINAPI VtRegisterNoEvent(void* /*self*/, void* /*queue*/, void* /*context*/, void* callback,
+                                 XTaskQueueRegistrationToken* token) {
+    if (!callback) return E_INVALIDARG;
+    return RegisterNoEventToken(token);
+}
+// (token, wait)
+bool WINAPI VtUnregisterNoEvent(void* /*self*/, XTaskQueueRegistrationToken token, bool /*wait*/) {
+    return UnregisterNoEventToken(token.token);
+}
+// XStore: (storeContext or license, queue, context, callback, token) and (storeContext or license, token, wait)
+HRESULT WINAPI VtRegisterNoEventWithOwner(void* /*self*/, void* owner, void* /*queue*/, void* /*context*/, void* callback,
+                                          XTaskQueueRegistrationToken* token) {
+    if (!owner || !callback) return E_INVALIDARG;
+    return RegisterNoEventToken(token);
+}
+bool WINAPI VtUnregisterNoEventWithOwner(void* /*self*/, void* /*owner*/, XTaskQueueRegistrationToken token, bool /*wait*/) {
+    return UnregisterNoEventToken(token.token);
+}
+
+// AUD-30: XAppBroadcast (186D5592): nothing broadcasts this title. XGameInvite (0651AAE2): no invites arrive.
+bool WINAPI VtAppBroadcastIsAppBroadcasting(void* /*self*/) {
+    return false;
+}
+const void* const* GetXAppBroadcastVtable() {
+    static const void* vt[96]{};
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3]  = reinterpret_cast<const void*>(&VtAppBroadcastIsAppBroadcasting); // +0x18
+        vt[6]  = reinterpret_cast<const void*>(&VtRegisterNoEvent);               // +0x30 RegisterIsAppBroadcastingChanged
+        vt[7]  = reinterpret_cast<const void*>(&VtUnregisterNoEvent);             // +0x38
+        vt[17] = reinterpret_cast<const void*>(&VtRegisterNoEvent);               // +0x88 XAppCaptureRegisterMetadataPurged
+        vt[18] = reinterpret_cast<const void*>(&VtUnregisterNoEvent);             // +0x90 XAppCaptureUnRegisterMetadataPurged
+    });
+    return vt;
+}
+const void* const* GetXGameInviteVtable() {
+    static const void* vt[96]{};
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[3] = reinterpret_cast<const void*>(&VtRegisterNoEvent);   // +0x18 XGameInviteRegisterForEvent
+        vt[4] = reinterpret_cast<const void*>(&VtUnregisterNoEvent); // +0x20 XGameInviteUnregisterForEvent
+    });
+    return vt;
+}
+
+// AUD-30: provider 1B339674: XLaunchUri (+0x18), XDisplayAcquireTimeoutDeferral (+0x20) and its close (+0x28), all
+// called by the title. A deferral keeps the display on, as a Windows display-required power request does.
+struct DisplayDeferral {
+    std::uint64_t magic = 0x444953504445464Cull;
+    HANDLE request = nullptr;
+};
+HRESULT WINAPI VtDisplayAcquireTimeoutDeferral(void* /*self*/, void** handle) {
+    if (!handle) return E_POINTER;
+    *handle = nullptr;
+    REASON_CONTEXT reason{};
+    reason.Version = POWER_REQUEST_CONTEXT_VERSION;
+    reason.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+    reason.Reason.SimpleReasonString = const_cast<wchar_t*>(L"XDisplayAcquireTimeoutDeferral");
+    auto* deferral = new DisplayDeferral();
+    deferral->request = PowerCreateRequest(&reason);
+    if (deferral->request == INVALID_HANDLE_VALUE || !PowerSetRequest(deferral->request, PowerRequestDisplayRequired)) {
+        const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+        if (deferral->request != INVALID_HANDLE_VALUE) CloseHandle(deferral->request);
+        delete deferral;
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    *handle = deferral;
+    return S_OK;
+}
+void WINAPI VtDisplayCloseTimeoutDeferralHandle(void* /*self*/, void* handle) {
+    auto* deferral = static_cast<DisplayDeferral*>(handle);
+    if (!deferral || deferral->magic != DisplayDeferral{}.magic) {
+        if (handle) XSX_LOG_WARN("XDisplay", "XDisplayCloseTimeoutDeferralHandle with a handle that is no deferral");
+        return;
+    }
+    PowerClearRequest(deferral->request, PowerRequestDisplayRequired);
+    CloseHandle(deferral->request);
+    deferral->magic = 0;
+    delete deferral;
+}
+const void* const* GetXGameAppVtable() {
+    static const void* vt[96]{};
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
+        vt[4] = reinterpret_cast<const void*>(&VtDisplayAcquireTimeoutDeferral);     // +0x20
+        vt[5] = reinterpret_cast<const void*>(&VtDisplayCloseTimeoutDeferralHandle); // +0x28
+    });
+    return vt;
 }
 
 // ---------------------------------------------------------------------------
@@ -256,9 +426,6 @@ bool WINAPI VtTqDispatch(void* /*self*/, XTaskQueueHandle q, XTaskQueuePort port
 void WINAPI VtTqClose(void* /*self*/, XTaskQueueHandle q) {
     TaskQueueEngine::Instance().CloseTaskQueue(q);
 }
-HRESULT WINAPI VtTqTermSimple(void* /*self*/, XTaskQueueHandle q, bool wait) {
-    return TaskQueueEngine::Instance().Terminate(q, wait, nullptr, nullptr);
-}
 HRESULT WINAPI VtTqTerm(void* /*self*/, XTaskQueueHandle q, bool wait, void* ctx, XTaskQueueTerminatedCallback cb) {
     return TaskQueueEngine::Instance().Terminate(q, wait, ctx, cb);
 }
@@ -273,6 +440,10 @@ HRESULT WINAPI VtTqSubmitCallback(void* /*self*/, XTaskQueueHandle q, XTaskQueue
 }
 HRESULT WINAPI VtTqRegisterWaiter(void* /*self*/, XTaskQueueHandle q, XTaskQueuePort port, HANDLE h, void* ctx, XTaskQueueCallback cb, XTaskQueueRegistrationToken* tok) {
     return TaskQueueEngine::Instance().RegisterWaiter(q, port, h, ctx, cb, tok);
+}
+HRESULT WINAPI VtTqRegisterMonitor(void* /*self*/, XTaskQueueHandle q, void* ctx, XTaskQueueMonitorCallback cb,
+                                   XTaskQueueRegistrationToken* tok) {
+    return TaskQueueEngine::Instance().RegisterMonitor(q, ctx, cb, tok);
 }
 void WINAPI VtTqUnregMonitor(void* /*self*/, XTaskQueueHandle q, XTaskQueueRegistrationToken tok) {
     TaskQueueEngine::Instance().UnregisterMonitor(q, tok);
@@ -297,6 +468,20 @@ void WINAPI VtThreadAssertNotTimeSensitive(void* /*self*/) {
         XSX_LOG_WARN("XThread", "A GDK API that may block was called on a thread marked time sensitive");
     }
 }
+// XThreadSetTimeSensitive (+0xD8), XThreadIsTimeSensitive (+0xF0) and the GDK-internal XThreadVerifyNotTimeSensitive
+// (+0xE0, an HRESULT without arguments, used by the GDK's own blocking APIs) on the XAsync/XTaskQueue provider.
+HRESULT WINAPI VtThreadSetTimeSensitive(void* /*self*/, bool ts) {
+    t_time_sensitive = ts;
+    return S_OK;
+}
+bool WINAPI VtThreadIsTimeSensitive(void* /*self*/) {
+    return t_time_sensitive;
+}
+HRESULT WINAPI VtThreadVerifyNotTimeSensitive(void* self) {
+    // The console's release runtime reports a time-sensitive caller in its debug output only; the call succeeds.
+    VtThreadAssertNotTimeSensitive(self);
+    return S_OK;
+}
 
 const void* const* GetAsyncTaskQueueVtable() {
     static const void* vt[96]{};
@@ -310,27 +495,34 @@ const void* const* GetAsyncTaskQueueVtable() {
         vt[4]  = reinterpret_cast<const void*>(&VtAsyncGetResultSize);  // +0x20
         vt[5]  = reinterpret_cast<const void*>(&VtAsyncCancel);         // +0x28
         vt[6]  = reinterpret_cast<const void*>(&VtAsyncRun);            // +0x30
-        vt[7]  = reinterpret_cast<const void*>(&VtAsyncGetResult);      // +0x38
-        vt[8]  = reinterpret_cast<const void*>(&VtAsyncBeginAlloc);     // +0x40
+        // AUD-30 (A30-02/03): slots as the GDKX thunks call them; the title's thunks are the same code (XTaskQueue-
+        // Terminate +0xB0 at RVA 0x55DDA98, SubmitDelayedCallback +0x98 at 0x55DDB3C, XAsyncBegin +0x38 at 0x55DDDA8,
+        // GetPort +0x70 at 0x55DD8B0). Before, +0x38/+0x58 and +0x68/+0x70 were swapped and +0x90..+0xB8 shifted:
+        // a title Terminate ran its callback as a submitted callback, a SubmitDelayedCallback terminated the queue.
+        vt[7]  = reinterpret_cast<const void*>(&VtAsyncBegin);          // +0x38 XAsyncBegin
+        vt[8]  = reinterpret_cast<const void*>(&VtAsyncBeginAlloc);     // +0x40 (no GDKX thunk; kept for the shim's own callers)
         vt[9]  = reinterpret_cast<const void*>(&VtAsyncSchedule);       // +0x48
         vt[10] = reinterpret_cast<const void*>(&VtAsyncComplete);       // +0x50
-        vt[11] = reinterpret_cast<const void*>(&VtAsyncBegin);          // +0x58
+        vt[11] = reinterpret_cast<const void*>(&VtAsyncGetResult);      // +0x58 XAsyncGetResult
         vt[12] = reinterpret_cast<const void*>(&VtTqCreate);            // +0x60
-        vt[13] = reinterpret_cast<const void*>(&VtTqGetPort);           // +0x68
-        vt[14] = reinterpret_cast<const void*>(&VtTqCreateComposite);   // +0x70
+        vt[13] = reinterpret_cast<const void*>(&VtTqCreateComposite);   // +0x68
+        vt[14] = reinterpret_cast<const void*>(&VtTqGetPort);           // +0x70
         vt[15] = reinterpret_cast<const void*>(&VtTqDupHandle);         // +0x78
         vt[16] = reinterpret_cast<const void*>(&VtTqDispatch);          // +0x80
         vt[17] = reinterpret_cast<const void*>(&VtTqClose);             // +0x88
-        vt[18] = reinterpret_cast<const void*>(&VtTqTermSimple);        // +0x90
-        vt[19] = reinterpret_cast<const void*>(&VtTqTerm);              // +0x98
-        vt[20] = reinterpret_cast<const void*>(&VtTqSubmitDelayed);     // +0xA0
+        vt[18] = reinterpret_cast<const void*>(&VtTqSubmitCallback);    // +0x90
+        vt[19] = reinterpret_cast<const void*>(&VtTqSubmitDelayed);     // +0x98
+        vt[20] = reinterpret_cast<const void*>(&VtTqRegisterWaiter);    // +0xA0
         vt[21] = reinterpret_cast<const void*>(&VtTqUnregWaiter);       // +0xA8
-        vt[22] = reinterpret_cast<const void*>(&VtTqSubmitCallback);    // +0xB0
-        vt[23] = reinterpret_cast<const void*>(&VtTqRegisterWaiter);    // +0xB8
+        vt[22] = reinterpret_cast<const void*>(&VtTqTerm);              // +0xB0
+        vt[23] = reinterpret_cast<const void*>(&VtTqRegisterMonitor);   // +0xB8
         vt[24] = reinterpret_cast<const void*>(&VtTqUnregMonitor);      // +0xC0
         vt[25] = reinterpret_cast<const void*>(&VtTqGetProcessQueue);   // +0xC8
         vt[26] = reinterpret_cast<const void*>(&VtTqSetProcessQueue);   // +0xD0
+        vt[27] = reinterpret_cast<const void*>(&VtThreadSetTimeSensitive);       // +0xD8
+        vt[28] = reinterpret_cast<const void*>(&VtThreadVerifyNotTimeSensitive); // +0xE0
         vt[29] = reinterpret_cast<const void*>(&VtThreadAssertNotTimeSensitive); // +0xE8 (0x1455DE023)
+        vt[30] = reinterpret_cast<const void*>(&VtThreadIsTimeSensitive);        // +0xF0
         built = true;
     }
     return vt;
@@ -590,10 +782,10 @@ const void* const* GetXUserVtable() {
         vt[6]  = reinterpret_cast<const void*>(&VtUserGetMaxUsers);              // +0x30
         vt[7]  = reinterpret_cast<const void*>(&VtUserAddAsync);                 // +0x38
         vt[8]  = reinterpret_cast<const void*>(&VtUserAddResult);                // +0x40
-        vt[9]  = reinterpret_cast<const void*>(&VtUserGetId);                    // +0x48
-        vt[10] = reinterpret_cast<const void*>(&VtUserFindById);                 // +0x50
-        vt[11] = reinterpret_cast<const void*>(&VtUserGetLocalId);               // +0x58
-        vt[12] = reinterpret_cast<const void*>(&VtUserFindByLocalId);            // +0x60
+        vt[9]  = reinterpret_cast<const void*>(&VtUserGetLocalId);                    // +0x48
+        vt[10] = reinterpret_cast<const void*>(&VtUserFindByLocalId);                 // +0x50
+        vt[11] = reinterpret_cast<const void*>(&VtUserGetId);               // +0x58
+        vt[12] = reinterpret_cast<const void*>(&VtUserFindById);            // +0x60
         vt[13] = reinterpret_cast<const void*>(&VtUserGetIsGuest);               // +0x68
         vt[14] = reinterpret_cast<const void*>(&VtUserGetState);                 // +0x70
         vt[15] = reinterpret_cast<const void*>(&VtUserGetGamertag);              // +0x78
@@ -632,11 +824,23 @@ void WINAPI VtStoreCloseContext(void* /*self*/, XStoreContextHandle ctx) {
         delete ctx;
     }
 }
-HRESULT WINAPI VtStoreDupContext(void* /*self*/, XStoreContextHandle ctx, XStoreContextHandle* dup_out) {
+// AUD-30 (A30-03): +0x28 is XStoreQueryAssociatedProductsAsync(context, productKinds, maxItems, async) in the GDKX
+// thunks; this duplicate wrote a handle into productKinds. It has no slot any more.
+[[maybe_unused]] HRESULT WINAPI VtStoreDupContext(void* /*self*/, XStoreContextHandle ctx, XStoreContextHandle* dup_out) {
     if (!ctx || !dup_out) return E_INVALIDARG;
     ctx->ref_count.fetch_add(1, std::memory_order_relaxed);
     *dup_out = ctx;
     return S_OK;
+}
+// No call creates a products query (the query APIs report E_NOTIMPL), so no handle exists to page or close; a call
+// with one is logged.
+bool WINAPI VtStoreProductsQueryHasMorePages(void* /*self*/, void* query) {
+    XSX_LOG_WARN("XStore", "XStoreProductsQueryHasMorePages with a handle no query created: no pages");
+    (void)query;
+    return false;
+}
+void WINAPI VtStoreCloseProductsQueryHandle(void* /*self*/, void* query) {
+    if (query) XSX_LOG_WARN("XStore", "XStoreCloseProductsQueryHandle with a handle no query created");
 }
 void WINAPI VtStoreCloseLicenseHandle(void* /*self*/, XStoreLicenseHandle lic) {
     if (lic && lic->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -727,11 +931,12 @@ const void* const* GetXStoreVtable() {
         std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
         vt[3]  = reinterpret_cast<const void*>(&VtStoreCreateContext);           // +0x18
         vt[4]  = reinterpret_cast<const void*>(&VtStoreCloseContext);            // +0x20
-        vt[5]  = reinterpret_cast<const void*>(&VtStoreDupContext);              // +0x28
-        vt[19] = reinterpret_cast<const void*>(&VtStoreCloseLicenseHandle);      // +0x98
+        vt[16] = reinterpret_cast<const void*>(&VtStoreProductsQueryHasMorePages); // +0x80
+        vt[19] = reinterpret_cast<const void*>(&VtStoreCloseProductsQueryHandle);  // +0x98
         vt[20] = reinterpret_cast<const void*>(&VtStoreAcquireLicForPkgAsync);   // +0xA0
         vt[21] = reinterpret_cast<const void*>(&VtStoreAcquireLicForPkgResult);  // +0xA8
         vt[22] = reinterpret_cast<const void*>(&VtStoreIsLicenseValid);          // +0xB0
+        vt[23] = reinterpret_cast<const void*>(&VtStoreCloseLicenseHandle);      // +0xB8 (AUD-30: was at +0x98)
         vt[28] = reinterpret_cast<const void*>(&VtStoreQueryGameLicenseAsync);   // +0xE0
         vt[29] = reinterpret_cast<const void*>(&VtStoreQueryGameLicenseResult);  // +0xE8
         vt[30] = reinterpret_cast<const void*>(&VtStoreQueryAddOnLicensesAsync); // +0xF0
@@ -741,6 +946,10 @@ const void* const* GetXStoreVtable() {
         vt[50] = reinterpret_cast<const void*>(&VtStoreGenericAsyncResult);      // +0x190
         vt[51] = reinterpret_cast<const void*>(&VtStoreGenericAsync2);           // +0x198
         vt[52] = reinterpret_cast<const void*>(&VtStoreGenericAsyncResult);      // +0x1A0
+        vt[66] = reinterpret_cast<const void*>(&VtRegisterNoEventWithOwner);     // +0x210 RegisterGameLicenseChanged
+        vt[67] = reinterpret_cast<const void*>(&VtUnregisterNoEventWithOwner);   // +0x218
+        vt[68] = reinterpret_cast<const void*>(&VtRegisterNoEventWithOwner);     // +0x220 RegisterPackageLicenseLost
+        vt[69] = reinterpret_cast<const void*>(&VtUnregisterNoEventWithOwner);   // +0x228
         vt[71] = reinterpret_cast<const void*>(&VtStoreAcquireDurableAsync);     // +0x238
         vt[72] = reinterpret_cast<const void*>(&VtStoreAcquireDurableResult);    // +0x240
         built = true;
@@ -827,6 +1036,78 @@ void WINAPI VtPkgCloseMountHandle(void* /*self*/, XPackageMountHandle m) {
     }
 }
 
+// AUD-30 (A30-03): installation monitors (+0x28..+0x50; the title creates, polls and closes them). The package is
+// installed completely, so a monitor reports all bytes installed, launchable and completed, and never changes.
+// Before, +0x48 RegisterInstallationProgressChanged was the package enumeration, which called the token as a callback.
+struct XPackageMonitor {
+    std::uint64_t magic = 0x584D4F4E49544F52ull;
+};
+struct XPackageProgress {
+    std::uint64_t totalBytes, installedBytes, launchBytes;
+    bool launchable, completed;
+};
+std::uint64_t InstalledPackageBytes() {
+    static const std::uint64_t bytes = [] {
+        std::uint64_t total = 0;
+        std::error_code ec;
+        // Only the game directory the VFS maps G:\ to; without a mapping (no title sandbox) there is nothing to count.
+        const std::wstring mapped = xsx::vfs::ResolveVfsPath(L"G:\\", false);
+        if (mapped == L"G:\\") return total;
+        const std::filesystem::path root = mapped;
+        for (std::filesystem::recursive_directory_iterator it(root, ec), end; it != end && !ec; it.increment(ec))
+            if (it->is_regular_file(ec)) total += it->file_size(ec);
+        return total;
+    }();
+    return bytes;
+}
+bool IsPackageMonitor(const void* handle) {
+    return handle && static_cast<const XPackageMonitor*>(handle)->magic == XPackageMonitor{}.magic;
+}
+HRESULT WINAPI VtPkgCreateInstallationMonitor(void* /*self*/, const char* id, std::uint32_t /*selector_count*/,
+                                              const void* /*selectors*/, std::uint32_t /*interval_ms*/, void* /*queue*/,
+                                              void** monitor) {
+    if (!monitor) return E_POINTER;
+    *monitor = nullptr;
+    if (!id) return E_INVALIDARG;
+    *monitor = new XPackageMonitor();
+    return S_OK;
+}
+void WINAPI VtPkgCloseInstallationMonitor(void* /*self*/, void* monitor) {
+    if (IsPackageMonitor(monitor)) {
+        static_cast<XPackageMonitor*>(monitor)->magic = 0;
+        delete static_cast<XPackageMonitor*>(monitor);
+    } else if (monitor) {
+        XSX_LOG_WARN("XPackage", "XPackageCloseInstallationMonitorHandle with a handle that is no monitor");
+    }
+}
+void WINAPI VtPkgGetInstallationProgress(void* /*self*/, void* monitor, XPackageProgress* progress) {
+    if (!progress) return;
+    if (!IsPackageMonitor(monitor)) {
+        char method[128]{};
+        std::snprintf(method, sizeof(method), "XPackageGetInstallationProgress(%p) with a handle that is no monitor", monitor);
+        xsx::AbortUnimplementedApi("XPackage", 7u, method, _ReturnAddress());
+    }
+    const std::uint64_t bytes = InstalledPackageBytes();
+    *progress = {bytes, bytes, bytes, true, true};
+}
+bool WINAPI VtPkgUpdateInstallationMonitor(void* /*self*/, void* monitor) {
+    (void)monitor;
+    return false; // the progress never changes
+}
+HRESULT WINAPI VtPkgRegisterInstallationProgressChanged(void* /*self*/, void* monitor, void* /*context*/, void* callback,
+                                                        XTaskQueueRegistrationToken* token) {
+    if (!IsPackageMonitor(monitor) || !callback) return E_INVALIDARG;
+    return RegisterNoEventToken(token);
+}
+bool WINAPI VtPkgUnregisterInstallationProgressChanged(void* /*self*/, void* /*monitor*/, XTaskQueueRegistrationToken token,
+                                                       bool /*wait*/) {
+    return UnregisterNoEventToken(token.token);
+}
+bool WINAPI VtPkgUninstallPackage(void* /*self*/, const char* id) {
+    XSX_LOG_WARN("XPackage", std::string("XPackageUninstallPackage refused: ") + (id ? id : "<null>"));
+    return false;
+}
+
 const void* const* GetXPackageVtable() {
     static const void* vt[96]{};
     static bool built = false;
@@ -836,7 +1117,14 @@ const void* const* GetXPackageVtable() {
         std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
         vt[3]  = reinterpret_cast<const void*>(&VtPkgGetCurrentId);       // +0x18
         vt[4]  = reinterpret_cast<const void*>(&VtPkgIsPackagedProcess);  // +0x20
-        vt[9]  = reinterpret_cast<const void*>(&VtPkgEnumerate);          // +0x48
+        vt[5]  = reinterpret_cast<const void*>(&VtPkgCreateInstallationMonitor);              // +0x28
+        vt[6]  = reinterpret_cast<const void*>(&VtPkgCloseInstallationMonitor);               // +0x30
+        vt[7]  = reinterpret_cast<const void*>(&VtPkgGetInstallationProgress);                // +0x38
+        vt[8]  = reinterpret_cast<const void*>(&VtPkgUpdateInstallationMonitor);              // +0x40
+        vt[9]  = reinterpret_cast<const void*>(&VtPkgRegisterInstallationProgressChanged);    // +0x48
+        vt[10] = reinterpret_cast<const void*>(&VtPkgUnregisterInstallationProgressChanged);  // +0x50
+        vt[22] = reinterpret_cast<const void*>(&VtUnregisterNoEvent);                         // +0xB0 UnregisterPackageInstalled
+        vt[34] = reinterpret_cast<const void*>(&VtPkgUninstallPackage);                       // +0x110
         vt[12] = reinterpret_cast<const void*>(&VtPkgFindChunkAvail);     // +0x60
         vt[24] = reinterpret_cast<const void*>(&VtPkgGetMountPathSize);   // +0xC0
         vt[25] = reinterpret_cast<const void*>(&VtPkgGetMountPath);       // +0xC8
@@ -844,6 +1132,7 @@ const void* const* GetXPackageVtable() {
         vt[37] = reinterpret_cast<const void*>(&VtPkgMountWithUiAsync);   // +0x128
         vt[38] = reinterpret_cast<const void*>(&VtPkgMountWithUiResult);  // +0x130
         vt[39] = reinterpret_cast<const void*>(&VtPkgEnumerate);          // +0x138 (0x1455E06EE)
+        vt[40] = reinterpret_cast<const void*>(&VtRegisterNoEvent);       // +0x140 RegisterPackageInstalled
         built = true;
     }
     return vt;
@@ -917,6 +1206,14 @@ HRESULT WINAPI VtGameGetXboxTitleId(void* /*self*/, std::uint32_t* title_id_out)
     return S_OK;
 }
 
+// AUD-30: XLaunchNewGame (+0x20, called by the title) replaces this title with another program on the console. This
+// runtime runs one title; the call stops it with a report instead of returning as if the other game started.
+void WINAPI VtLaunchNewGame(void* /*self*/, const char* exe, const char* args, void* /*user*/) {
+    char method[200]{};
+    std::snprintf(method, sizeof(method), "XLaunchNewGame(\"%s\", \"%s\")", exe ? exe : "", args ? args : "");
+    xsx::AbortUnimplementedApi("XGameTitle", 4u, method, _ReturnAddress());
+}
+
 const void* const* GetXGameTitleVtable() {
     static const void* vt[96]{};
     static bool built = false;
@@ -925,6 +1222,7 @@ const void* const* GetXGameTitleVtable() {
     if (!built) {
         std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
         vt[3] = reinterpret_cast<const void*>(&VtGameGetXboxTitleId); // +0x18
+        vt[4] = reinterpret_cast<const void*>(&VtLaunchNewGame);      // +0x20 XLaunchNewGame
         built = true;
     }
     return vt;
@@ -933,12 +1231,32 @@ const void* const* GetXGameTitleVtable() {
 // ---------------------------------------------------------------------------
 // 6. XThread / XError / XNetworking / XDisplay / GameEnvironment
 // ---------------------------------------------------------------------------
-bool WINAPI VtThreadIsTimeSensitive(void* /*self*/) {
-    return t_time_sensitive;
-}
-HRESULT WINAPI VtThreadSetTimeSensitive(void* /*self*/, bool ts) {
-    t_time_sensitive = ts;
-    return S_OK;
+// AUD-30 (A30-02): provider 8836FE87 holds XGameRuntimeIsFeatureAvailable at +0x18 (GDKX thunk; called by the title),
+// not the XThread time-sensitivity calls. Before, it answered with the thread's time-sensitive flag: every feature
+// unavailable. A feature is available when this runtime provides its API set; the providers that only report
+// E_NOTIMPL (app capture, invites, game UI, launcher, game events, streaming) are not.
+bool WINAPI VtGameRuntimeIsFeatureAvailable(void* /*self*/, std::uint32_t feature) {
+    switch (feature) {
+    case 0:  // XAccessibility
+    case 2:  // XAsync
+    case 3:  // XAsyncProvider
+    case 4:  // XDisplay
+    case 5:  // XGame
+    case 7:  // XGameSave
+    case 10: // XNetworking
+    case 11: // XPackage
+    case 12: // XPersistentLocalStorage
+    case 13: // XSpeechSynthesizer
+    case 14: // XStore
+    case 15: // XSystem
+    case 16: // XTaskQueue
+    case 17: // XThread
+    case 18: // XUser
+    case 19: // XError
+        return true;
+    default:
+        return false;
+    }
 }
 const void* const* GetXThreadVtable() {
     static const void* vt[96]{};
@@ -947,8 +1265,7 @@ const void* const* GetXThreadVtable() {
     std::lock_guard<std::mutex> lock(m);
     if (!built) {
         std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
-        vt[3] = reinterpret_cast<const void*>(&VtThreadIsTimeSensitive);  // +0x18
-        vt[4] = reinterpret_cast<const void*>(&VtThreadSetTimeSensitive); // +0x20
+        vt[3] = reinterpret_cast<const void*>(&VtGameRuntimeIsFeatureAvailable); // +0x18
         built = true;
     }
     return vt;
@@ -995,6 +1312,28 @@ HRESULT WINAPI VtNetQueryUdpPortResult(void* /*self*/, XAsyncBlock* async, std::
 HRESULT WINAPI VtNetQuerySecurityAsync(void* /*self*/, const char* url, XAsyncBlock* async) {
     return SandboxNetworkingQuerySecurityForUrlAsync(async, url);
 }
+// AUD-30 (A30-03): the slots of the GDKX thunks (XCurl.dll calls +0x58..+0x80). Every request is refused offline;
+// its result calls report the request's status.
+HRESULT WINAPI VtNetQueryUdpPort(void* /*self*/, std::uint16_t* port_out) {
+    if (!port_out) return E_POINTER;
+    *port_out = 0;
+    return HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
+}
+HRESULT WINAPI VtNetQuerySecurityUtf16Async(void* /*self*/, const wchar_t* url, XAsyncBlock* async) {
+    std::string narrow;
+    for (const wchar_t* c = url; c && *c; ++c) narrow.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+    return SandboxNetworkingQuerySecurityForUrlAsync(async, narrow.c_str());
+}
+HRESULT WINAPI VtNetQuerySecurityResultSize(void* /*self*/, XAsyncBlock* async, std::size_t* size_out) {
+    if (size_out) *size_out = 0;
+    return TaskQueueEngine::Instance().AsyncGetResultSize(async, size_out);
+}
+HRESULT WINAPI VtNetQuerySecurityResult(void* /*self*/, XAsyncBlock* async, std::size_t size, void* buffer, void** info_out,
+                                        std::size_t* used) {
+    if (info_out) *info_out = nullptr;
+    if (used) *used = 0;
+    return TaskQueueEngine::Instance().AsyncGetResult(async, nullptr, size, buffer, used);
+}
 
 const void* const* GetXNetworkingVtable() {
     static const void* vt[96]{};
@@ -1003,10 +1342,20 @@ const void* const* GetXNetworkingVtable() {
     std::lock_guard<std::mutex> lock(m);
     if (!built) {
         std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
-        vt[3]  = reinterpret_cast<const void*>(&VtNetQuerySecurityAsync);  // +0x18
-        vt[11] = reinterpret_cast<const void*>(&VtNetQueryUdpPortAsync);   // +0x58
-        vt[12] = reinterpret_cast<const void*>(&VtNetQueryUdpPortResult);  // +0x60
-        vt[15] = reinterpret_cast<const void*>(&VtNetGetConnectivityHint); // +0x78
+        vt[3]  = reinterpret_cast<const void*>(&VtNetQueryUdpPort);            // +0x18 QueryPreferredLocalUdpMultiplayerPort
+        vt[4]  = reinterpret_cast<const void*>(&VtNetQueryUdpPortAsync);       // +0x20
+        vt[5]  = reinterpret_cast<const void*>(&VtNetQueryUdpPortResult);      // +0x28
+        vt[6]  = reinterpret_cast<const void*>(&VtRegisterNoEvent);            // +0x30 ...PortChanged
+        vt[7]  = reinterpret_cast<const void*>(&VtUnregisterNoEvent);          // +0x38
+        vt[8]  = reinterpret_cast<const void*>(&VtNetQuerySecurityAsync);      // +0x40 QuerySecurityInformationForUrlAsync
+        vt[9]  = reinterpret_cast<const void*>(&VtNetQuerySecurityResultSize); // +0x48
+        vt[10] = reinterpret_cast<const void*>(&VtNetQuerySecurityResult);     // +0x50
+        vt[11] = reinterpret_cast<const void*>(&VtNetQuerySecurityUtf16Async); // +0x58 (Utf16)
+        vt[12] = reinterpret_cast<const void*>(&VtNetQuerySecurityResultSize); // +0x60
+        vt[13] = reinterpret_cast<const void*>(&VtNetQuerySecurityResult);     // +0x68
+        vt[15] = reinterpret_cast<const void*>(&VtNetGetConnectivityHint);     // +0x78
+        vt[16] = reinterpret_cast<const void*>(&VtRegisterNoEvent);            // +0x80 RegisterConnectivityHintChanged
+        vt[17] = reinterpret_cast<const void*>(&VtUnregisterNoEvent);          // +0x88
         built = true;
     }
     return vt;
@@ -1035,8 +1384,63 @@ const void* const* GetXDisplayVtable() {
     return vt;
 }
 
-std::uint32_t WINAPI VtEnvGetDeviceType(void* /*self*/) {
-    return SandboxGetDeviceType();
+// AUD-30 (A30-03): provider F4FAF4D4 is persistent local storage (GDKX thunks; the title calls +0x20 and +0x28).
+// Before, both slots returned the device type (7) and left the path and space unwritten. The path is the console's
+// "T:\", which the VFS maps into the sandbox; the quota is the title's <PersistentLocalStorage><SizeMB>.
+constexpr char kPlsPath[] = "T:\\";
+std::uint64_t PlsQuotaBytes() {
+    static const std::uint64_t quota = [] {
+        std::uint64_t mb = 0;
+        const std::wstring config = xsx::vfs::ResolveVfsPath(L"G:\\MicrosoftGame.config", false);
+        if (FILE* f = _wfopen(config.c_str(), L"rb")) {
+            std::string text;
+            char chunk[4096];
+            for (std::size_t n; (n = std::fread(chunk, 1, sizeof(chunk), f)) > 0;) text.append(chunk, n);
+            std::fclose(f);
+            const auto pls = text.find("<PersistentLocalStorage>");
+            const auto size = pls == std::string::npos ? std::string::npos : text.find("<SizeMB>", pls);
+            if (size != std::string::npos) mb = std::strtoull(text.c_str() + size + 8, nullptr, 10);
+        }
+        if (!mb) XSX_LOG_WARN("PLS", "MicrosoftGame.config names no PersistentLocalStorage size; the quota is 0");
+        return mb << 20;
+    }();
+    return quota;
+}
+HRESULT WINAPI VtPlsGetPathSize(void* /*self*/, std::size_t* size_out) {
+    if (!size_out) return E_POINTER;
+    *size_out = sizeof(kPlsPath);
+    return S_OK;
+}
+HRESULT WINAPI VtPlsGetPath(void* /*self*/, std::size_t size, char* path, std::size_t* used) {
+    if (used) *used = sizeof(kPlsPath);
+    if (!path || size < sizeof(kPlsPath)) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    std::memcpy(path, kPlsPath, sizeof(kPlsPath));
+    return S_OK;
+}
+struct PlsSpaceInfo {
+    std::uint64_t availableFreeBytes, totalFreeBytes, usedBytes, totalBytes;
+};
+static_assert(sizeof(PlsSpaceInfo) == 32);
+HRESULT WINAPI VtPlsGetSpaceInfo(void* /*self*/, PlsSpaceInfo* info) {
+    if (!info) return E_POINTER;
+    *info = {};
+    const std::wstring mapped = xsx::vfs::ResolveVfsPath(L"T:\\", true);
+    const bool sandboxed = mapped != L"T:\\"; // without a VFS mapping no host drive is scanned
+    const std::filesystem::path root = mapped;
+    std::error_code ec;
+    std::uint64_t used = 0;
+    if (sandboxed) {
+        std::filesystem::create_directories(root, ec);
+        for (std::filesystem::recursive_directory_iterator it(root, ec), end; it != end && !ec; it.increment(ec))
+            if (it->is_regular_file(ec)) used += it->file_size(ec);
+    }
+    ULARGE_INTEGER disk_free{};
+    if (sandboxed) (void)GetDiskFreeSpaceExW(root.c_str(), &disk_free, nullptr, nullptr);
+    info->totalBytes = PlsQuotaBytes();
+    info->usedBytes = used;
+    info->totalFreeBytes = info->totalBytes > used ? info->totalBytes - used : 0u;
+    info->availableFreeBytes = (std::min)(info->totalFreeBytes, static_cast<std::uint64_t>(disk_free.QuadPart));
+    return S_OK;
 }
 const void* const* GetGameEnvVtable() {
     static const void* vt[96]{};
@@ -1045,8 +1449,9 @@ const void* const* GetGameEnvVtable() {
     std::lock_guard<std::mutex> lock(m);
     if (!built) {
         std::memcpy(vt, GetFallbackVtable(), sizeof(vt));
-        vt[4] = reinterpret_cast<const void*>(&VtEnvGetDeviceType); // +0x20
-        vt[5] = reinterpret_cast<const void*>(&VtEnvGetDeviceType); // +0x28
+        vt[3] = reinterpret_cast<const void*>(&VtPlsGetPathSize);  // +0x18 XPersistentLocalStorageGetPathSize
+        vt[4] = reinterpret_cast<const void*>(&VtPlsGetPath);      // +0x20 XPersistentLocalStorageGetPath
+        vt[5] = reinterpret_cast<const void*>(&VtPlsGetSpaceInfo); // +0x28 XPersistentLocalStorageGetSpaceInfo
         built = true;
     }
     return vt;
@@ -1116,12 +1521,12 @@ HRESULT QuerySandboxApiImpl(const GUID* provider_guid, REFIID iid, void** ppv) {
         {kGuidXDisplay, "XDisplay", GetXDisplayVtable(), {{kIidXDisplay}}},
         {kGuidXGameUi, "XGameUi", GetFallbackVtable(), {{kIidXGameUi}}},
         {kGuidXAccessibility, "XAccessibility", GetXAccessibilityVtable(GetFallbackVtable()), {{kIidXAccessibility}}},
-        {kGuidXGameApp, "XGameApplication", GetFallbackVtable()},
+        {kGuidXGameApp, "XGameApplication", GetXGameAppVtable()},
         {kGuidXAppCapture1, "XAppCapture", GetFallbackVtable(), {{kIidXAppCapture}}},
-        {kGuidXAppCapture2, "XAppCaptureEx", GetFallbackVtable()},
+        {kGuidXAppCapture2, "XAppBroadcast", GetXAppBroadcastVtable()},
         {kGuidXGameEvent, "XGameEvent", GetFallbackVtable()},
         {kGuidXGameStream, "XGameStreaming", GetFallbackVtable()},
-        {kGuidXGameInvite, "XGameInvite", GetFallbackVtable()},
+        {kGuidXGameInvite, "XGameInvite", GetXGameInviteVtable()},
         {kGuidUnknown7D82, "XStoreCatalogExt", GetFallbackVtable()},
         {kGuidUnknown95FD, "XAppCaptureExt2", GetFallbackVtable()},
     };

@@ -710,6 +710,7 @@ struct XboxPipelineState;
 void AddRefXboxDevice(XboxDevice* d) noexcept;
 void ReleaseXboxDevice(XboxDevice* d) noexcept;
 ID3D12PipelineState* EnsurePsoMaterialized(XboxDevice* d, XboxPipelineState* xpso, bool prewarm_only = false) noexcept;
+void ApplyPsoDebugName(XboxPipelineState& pso, ID3D12PipelineState* native) noexcept;
 ID3D12PipelineState* EnsureRectListPsoMaterialized(XboxDevice* d, XboxPipelineState* xpso) noexcept;
 // OMSetSampleMaskX pipelines: a uniform sample mask (0..0xFFFF) or the quad-mask pixel shader.
 constexpr std::uint32_t kQuadMaskVariant = 0x10000u;
@@ -1458,6 +1459,9 @@ struct LazyPlacedTextureState {
     std::wstring debug_name;
 };
 
+// AUD-30 (A30-09): what the driver answers for a resource created without a protected session, asked once from a
+// small committed buffer of the title's device.
+HRESULT SessionlessProtectedSessionAnswer(XboxDevice* device, REFIID riid, void** ppv) noexcept;
 ID3D12Resource* MaterializeLazyPlacedTexture(XboxResource* xr) noexcept;
 void InvalidateLazyPlacedTextureSeedState(LazyPlacedTextureState& st) noexcept;
 HRESULT EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
@@ -1671,9 +1675,12 @@ struct XboxResource {
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
         if (!s) return E_INVALIDARG;
-        ID3D12Resource* native = s->native ? s->native : MaterializeLazyPlacedTexture(s);
+        // AUD-30 (A30-09): a query does not materialize a lazy texture (before, it allocated the texture and answered
+        // E_NOINTERFACE when that failed). No title resource is created with a protected session, so a resource
+        // without its native object answers as the driver answers for a resource without a session.
+        if (!s->native) return SessionlessProtectedSessionAnswer(s->owner, riid, ppv);
         Microsoft::WRL::ComPtr<ID3D12Resource1> resource1;
-        if (!native || FAILED(native->QueryInterface(IID_PPV_ARGS(&resource1)))) return E_NOINTERFACE;
+        if (FAILED(s->native->QueryInterface(IID_PPV_ARGS(&resource1)))) return E_NOINTERFACE;
         return resource1->GetProtectedResourceSession(riid, ppv);
     }
     static D3D12_RESOURCE_DESC1* WINAPI GetDesc1(void* a1, void* a2) {
@@ -19695,6 +19702,7 @@ static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPi
         }
         xpso->native = created;
         xpso->ready_native.store(created, std::memory_order_release);
+        ApplyPsoDebugName(*xpso, created); // AUD-30 (A30-08): a name set before the build was published
         d->native_pso_count.fetch_add(1, std::memory_order_relaxed);
         gt.psos_native.fetch_add(1u, std::memory_order_relaxed);
         if (xpso->counted_as_dummy) {
@@ -21574,7 +21582,8 @@ HRESULT WINAPI DevX_RegisterPagePool2X(XboxDevice* d, std::uintptr_t base, UINT 
     return DevX_RegisterPagePoolX(d, base, count, handle);
 }
 // PSO slot 7 GetDevice(riid, ppDevice).
-// PKT-30 (R-04): the HRESULT the title checks (before, RAX held whatever the last call left).
+// PKT-30 (R-04): d3d12_xs.h declares the device-child GetDevice as void; the HRESULT is for callers that test it
+// (AUD-30, A30-11: corrected reason).
 HRESULT WINAPI Pso_GetDevice(XboxPipelineState* s, REFIID riid, void** ppv) {
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
@@ -21590,17 +21599,48 @@ HRESULT WINAPI Pso_SetPrivateData(XboxPipelineState* s, REFGUID guid, UINT size,
 HRESULT WINAPI Pso_SetPrivateDataInterface(XboxPipelineState* s, REFGUID guid, const IUnknown* object) {
     return s ? s->private_data.SetInterface(guid, object) : E_INVALIDARG;
 }
+HRESULT SessionlessProtectedSessionAnswer(XboxDevice* device, REFIID riid, void** ppv) noexcept {
+    static std::once_flag once;
+    static HRESULT answer = E_NOINTERFACE;
+    std::call_once(once, [device] {
+        if (!device || !device->native) return;
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 65536, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                       D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        Microsoft::WRL::ComPtr<ID3D12Resource1> probe;
+        if (FAILED(device->native->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                                           nullptr, IID_PPV_ARGS(&probe)))) return;
+        void* session = nullptr;
+        answer = probe->GetProtectedResourceSession(__uuidof(ID3D12ProtectedResourceSession), &session);
+        if (session) static_cast<IUnknown*>(session)->Release();
+    });
+    (void)riid;
+    *ppv = nullptr;
+    return answer;
+}
+
 // SetName is the debug-name private data (WKPDID_D3DDebugObjectNameW); a native object that exists now gets it too.
+// AUD-30 (A30-08): only the published native object is named here (its pointer is atomic); a native object built
+// later takes the name from the private data when it is published (ApplyPsoDebugName). Before, SetName read the
+// unpublished native pointer while the build wrote it, and a later native object never got the name.
+constexpr GUID kPsoDebugObjectNameW = {0x4cca5fd8, 0x921f, 0x42c8, {0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41}};
 HRESULT WINAPI Pso_SetName(XboxPipelineState* s, LPCWSTR name) {
     if (!s) return E_INVALIDARG;
-    static constexpr GUID kDebugObjectNameW = {0x4cca5fd8, 0x921f, 0x42c8, {0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41}};
     const UINT bytes = name ? static_cast<UINT>((std::wcslen(name) + 1u) * sizeof(wchar_t)) : 0u;
-    const HRESULT hr = s->private_data.Set(kDebugObjectNameW, bytes, name);
+    const HRESULT hr = s->private_data.Set(kPsoDebugObjectNameW, bytes, name);
     if (SUCCEEDED(hr) && name) {
         if (ID3D12PipelineState* ready = s->ready_native.load(std::memory_order_acquire)) ready->SetName(name);
-        else if (s->native) s->native->SetName(name);
     }
     return hr;
+}
+void ApplyPsoDebugName(XboxPipelineState& pso, ID3D12PipelineState* native) noexcept {
+    UINT bytes = 0;
+    if (!native || FAILED(pso.private_data.Get(kPsoDebugObjectNameW, &bytes, nullptr)) || bytes < sizeof(wchar_t)) return;
+    try {
+        std::wstring name(bytes / sizeof(wchar_t), L'\0');
+        if (SUCCEEDED(pso.private_data.Get(kPsoDebugObjectNameW, &bytes, name.data()))) native->SetName(name.c_str());
+    } catch (...) {
+    }
 }
 
 const void* const kDeviceVtable[192] = {

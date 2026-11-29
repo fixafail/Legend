@@ -13,6 +13,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -73,7 +75,10 @@ public:
     ComScope() noexcept : hr_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {
         static const bool mta_held = [] {
             CO_MTA_USAGE_COOKIE cookie{};
-            return SUCCEEDED(CoIncrementMTAUsage(&cookie));
+            const bool held = SUCCEEDED(CoIncrementMTAUsage(&cookie));
+            // Without the held MTA a voice can outlive its apartment between two calls (AUD-30, A30-05).
+            if (!held) XSX_LOG_ERROR("XAccessibility", "CoIncrementMTAUsage failed; speech objects may lose their apartment between calls");
+            return held;
         }();
         (void)mta_held;
     }
@@ -119,19 +124,42 @@ HRESULT EnumVoiceTokens(ComPtr<IEnumSpObjectTokens>& tokens) {
     return hr;
 }
 
+// AUD-30 (A30-04/05/06): handles own their objects through shared pointers. A call takes a reference under the
+// handle lock and works outside it, so a concurrent close cannot free the object under it (before, the lock was
+// released before the use). One voice speaks for one caller at a time: SetOutput and Speak of two threads on the
+// same voice no longer redirect or purge each other's speech. A closed object is released outside the handle lock.
 struct Synthesizer {
     ComPtr<ISpVoice> voice;
+    std::mutex speak_mutex;
 };
 struct SynthesisStream {
     std::vector<std::uint8_t> wave; // a RIFF/WAVE file: 16-bit PCM, 22,050 Hz, mono
 };
 
 std::mutex g_handles_mutex;
-std::unordered_set<const void*> g_synthesizers, g_streams;
+std::unordered_map<const void*, std::shared_ptr<Synthesizer>> g_synthesizers;
+std::unordered_map<const void*, std::shared_ptr<SynthesisStream>> g_streams;
 
-bool Live(const std::unordered_set<const void*>& set, const void* handle) {
+template <class T>
+std::shared_ptr<T> Acquire(const std::unordered_map<const void*, std::shared_ptr<T>>& map, const void* handle) {
     std::lock_guard lock(g_handles_mutex);
-    return handle && set.contains(handle);
+    const auto it = handle ? map.find(handle) : map.end();
+    return it == map.end() ? nullptr : it->second;
+}
+
+// SAPI objects live in the multithreaded apartment, where every title thread may use them. A call from a thread in
+// a single-threaded apartment (CoInitializeEx reported RPC_E_CHANGED_MODE) runs on a helper thread in the MTA
+// instead of creating or using the objects in that STA without marshaling.
+template <class F>
+HRESULT InMta(const ComScope& com, F&& work) {
+    if (com.Result() != RPC_E_CHANGED_MODE) return work();
+    HRESULT hr = E_FAIL;
+    std::thread helper([&] {
+        ComScope mta;
+        hr = mta.Usable() && mta.Result() != RPC_E_CHANGED_MODE ? work() : mta.Result();
+    });
+    helper.join();
+    return hr;
 }
 
 // ---- closed captions and high contrast ----
@@ -179,6 +207,7 @@ HRESULT WINAPI VtSttSendString(void*, const char* speaker, const char* content, 
     return S_OK;
 }
 HRESULT WINAPI VtSttBeginHypothesis(void*, const char* speaker, const char* content, std::uint32_t type, std::uint32_t* id) {
+    if (id) *id = 0u; // AUD-30 (A30-10): written on every path
     if (!speaker || !content || type > 1u || !id) return E_INVALIDARG;
     *id = g_next_hypothesis.fetch_add(1u, std::memory_order_relaxed);
     LogTranscript("hypothesis", speaker, content);
@@ -202,6 +231,7 @@ HRESULT WINAPI VtTtsEnumerateInstalledVoices(void*, void* context, InstalledVoic
     if (!callback) return E_INVALIDARG;
     ComScope com;
     if (!com.Usable()) return com.Result();
+    return InMta(com, [&]() -> HRESULT {
     ComPtr<IEnumSpObjectTokens> tokens;
     const HRESULT hr = EnumVoiceTokens(tokens);
     if (FAILED(hr)) return hr;
@@ -222,14 +252,17 @@ HRESULT WINAPI VtTtsEnumerateInstalledVoices(void*, void* context, InstalledVoic
         if (!callback(&info, context)) break;
     }
     return S_OK;
+    });
 }
 HRESULT WINAPI VtTtsCreate(void*, void** handle) {
     if (!handle) return E_POINTER;
     *handle = nullptr;
     ComScope com;
     if (!com.Usable()) return com.Result();
-    auto synthesizer = std::make_unique<Synthesizer>();
-    const HRESULT hr = CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&synthesizer->voice));
+    auto synthesizer = std::make_shared<Synthesizer>();
+    const HRESULT hr = InMta(com, [&] {
+        return CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&synthesizer->voice));
+    });
     if (FAILED(hr)) {
         char line[96]{};
         std::snprintf(line, sizeof(line), "XSpeechSynthesizerCreate: no Windows speech engine (hr=0x%08lX)", static_cast<unsigned long>(hr));
@@ -237,63 +270,86 @@ HRESULT WINAPI VtTtsCreate(void*, void** handle) {
         return hr;
     }
     std::lock_guard lock(g_handles_mutex);
-    g_synthesizers.insert(synthesizer.get());
-    *handle = synthesizer.release();
+    g_synthesizers.emplace(synthesizer.get(), synthesizer);
+    *handle = synthesizer.get();
     return S_OK;
 }
 HRESULT WINAPI VtTtsCloseHandle(void*, void* handle) {
     if (!handle) return S_OK;
-    std::lock_guard lock(g_handles_mutex);
-    if (!g_synthesizers.erase(handle)) return E_INVALIDARG;
-    delete static_cast<Synthesizer*>(handle);
+    std::shared_ptr<Synthesizer> closed;
+    {
+        std::lock_guard lock(g_handles_mutex);
+        const auto it = g_synthesizers.find(handle);
+        if (it == g_synthesizers.end()) return E_INVALIDARG;
+        closed = std::move(it->second);
+        g_synthesizers.erase(it);
+    }
+    // The voice is released in COM, outside the handle lock; a call still using it holds its own reference.
+    ComScope com;
+    (void)InMta(com, [&] {
+        closed.reset();
+        return S_OK;
+    });
     return S_OK;
 }
 HRESULT WINAPI VtTtsSetDefaultVoice(void*, void* handle) {
-    if (!Live(g_synthesizers, handle)) return E_INVALIDARG;
+    const auto synthesizer = Acquire(g_synthesizers, handle);
+    if (!synthesizer) return E_INVALIDARG;
     ComScope com;
     if (!com.Usable()) return com.Result();
-    return static_cast<Synthesizer*>(handle)->voice->SetVoice(nullptr);
+    return InMta(com, [&] {
+        std::lock_guard speak(synthesizer->speak_mutex);
+        return synthesizer->voice->SetVoice(nullptr);
+    });
 }
 HRESULT WINAPI VtTtsSetCustomVoice(void*, void* handle, const char* voice_id) {
-    if (!Live(g_synthesizers, handle) || !voice_id) return E_INVALIDARG;
+    const auto synthesizer = Acquire(g_synthesizers, handle);
+    if (!synthesizer || !voice_id) return E_INVALIDARG;
     ComScope com;
     if (!com.Usable()) return com.Result();
-    ComPtr<ISpObjectToken> token;
-    HRESULT hr = CoCreateInstance(CLSID_SpObjectToken, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&token));
-    if (SUCCEEDED(hr)) hr = token->SetId(nullptr, Wide(voice_id).c_str(), FALSE);
-    if (SUCCEEDED(hr)) hr = static_cast<Synthesizer*>(handle)->voice->SetVoice(token.Get());
-    return hr;
+    return InMta(com, [&] {
+        ComPtr<ISpObjectToken> token;
+        HRESULT hr = CoCreateInstance(CLSID_SpObjectToken, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&token));
+        if (SUCCEEDED(hr)) hr = token->SetId(nullptr, Wide(voice_id).c_str(), FALSE);
+        std::lock_guard speak(synthesizer->speak_mutex);
+        if (SUCCEEDED(hr)) hr = synthesizer->voice->SetVoice(token.Get());
+        return hr;
+    });
 }
 
 // Speaks into memory and returns a RIFF/WAVE file the title plays itself.
 HRESULT Synthesize(void* handle, const char* text, bool ssml, void** stream_out) {
     if (!stream_out) return E_POINTER;
     *stream_out = nullptr;
-    if (!Live(g_synthesizers, handle) || !text) return E_INVALIDARG;
+    const auto synthesizer = Acquire(g_synthesizers, handle);
+    if (!synthesizer || !text) return E_INVALIDARG;
     ComScope com;
     if (!com.Usable()) return com.Result();
-    auto* synthesizer = static_cast<Synthesizer*>(handle);
     WAVEFORMATEX format{WAVE_FORMAT_PCM, 1, 22050, 22050 * 2, 2, 16, 0};
     ComPtr<IStream> memory;
-    ComPtr<ISpStream> sp_stream;
-    HRESULT hr = CreateStreamOnHGlobal(nullptr, TRUE, &memory);
-    if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_SpStream, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&sp_stream));
-    if (SUCCEEDED(hr)) hr = sp_stream->SetBaseStream(memory.Get(), SPDFID_WaveFormatEx, &format);
-    if (SUCCEEDED(hr)) hr = synthesizer->voice->SetOutput(sp_stream.Get(), TRUE);
-    const std::wstring wide = Wide(text);
-    if (SUCCEEDED(hr)) {
-        const DWORD flags = ssml ? (SPF_IS_XML | SPF_PARSE_SSML) : (SPF_IS_NOT_XML | SPF_PURGEBEFORESPEAK);
-        hr = synthesizer->voice->Speak(wide.c_str(), flags, nullptr);
-        (void)synthesizer->voice->SetOutput(nullptr, TRUE);
-    }
-    if (FAILED(hr)) return hr;
     HGLOBAL global = nullptr;
     STATSTG stat{};
-    hr = GetHGlobalFromStream(memory.Get(), &global);
-    if (SUCCEEDED(hr)) hr = memory->Stat(&stat, STATFLAG_NONAME);
+    const std::wstring wide = Wide(text);
+    HRESULT hr = InMta(com, [&] {
+        ComPtr<ISpStream> sp_stream;
+        HRESULT r = CreateStreamOnHGlobal(nullptr, TRUE, &memory);
+        if (SUCCEEDED(r)) r = CoCreateInstance(CLSID_SpStream, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&sp_stream));
+        if (SUCCEEDED(r)) r = sp_stream->SetBaseStream(memory.Get(), SPDFID_WaveFormatEx, &format);
+        std::lock_guard speak(synthesizer->speak_mutex);
+        if (SUCCEEDED(r)) r = synthesizer->voice->SetOutput(sp_stream.Get(), TRUE);
+        if (SUCCEEDED(r)) {
+            // Speech of this voice is serialized above; purging only drops this caller's own queued text.
+            const DWORD flags = ssml ? (SPF_IS_XML | SPF_PARSE_SSML) : (SPF_IS_NOT_XML | SPF_PURGEBEFORESPEAK);
+            r = synthesizer->voice->Speak(wide.c_str(), flags, nullptr);
+            (void)synthesizer->voice->SetOutput(nullptr, TRUE);
+        }
+        if (SUCCEEDED(r)) r = GetHGlobalFromStream(memory.Get(), &global);
+        if (SUCCEEDED(r)) r = memory->Stat(&stat, STATFLAG_NONAME);
+        return r;
+    });
     if (FAILED(hr)) return hr;
     const auto pcm_bytes = static_cast<std::uint32_t>(stat.cbSize.QuadPart);
-    auto stream = std::make_unique<SynthesisStream>();
+    auto stream = std::make_shared<SynthesisStream>();
     stream->wave.resize(44u + pcm_bytes);
     auto* w = stream->wave.data();
     const auto put32 = [](std::uint8_t* at, std::uint32_t v) { std::memcpy(at, &v, 4); };
@@ -317,8 +373,8 @@ HRESULT Synthesize(void* handle, const char* text, bool ssml, void** stream_out)
         GlobalUnlock(global);
     }
     std::lock_guard lock(g_handles_mutex);
-    g_streams.insert(stream.get());
-    *stream_out = stream.release();
+    g_streams.emplace(stream.get(), stream);
+    *stream_out = stream.get();
     return S_OK;
 }
 HRESULT WINAPI VtTtsCreateStreamFromText(void*, void* handle, const char* text, void** stream) {
@@ -328,21 +384,29 @@ HRESULT WINAPI VtTtsCreateStreamFromSsml(void*, void* handle, const char* ssml, 
     return Synthesize(handle, ssml, true, stream);
 }
 HRESULT WINAPI VtTtsCloseStreamHandle(void*, void* stream) {
-    std::lock_guard lock(g_handles_mutex);
-    if (!stream || !g_streams.erase(stream)) return E_INVALIDARG;
-    delete static_cast<SynthesisStream*>(stream);
-    return S_OK;
+    std::shared_ptr<SynthesisStream> closed;
+    {
+        std::lock_guard lock(g_handles_mutex);
+        const auto it = stream ? g_streams.find(stream) : g_streams.end();
+        if (it == g_streams.end()) return E_INVALIDARG;
+        closed = std::move(it->second);
+        g_streams.erase(it);
+    }
+    return S_OK; // freed here, outside the handle lock, unless a reader still holds it
 }
 HRESULT WINAPI VtTtsGetStreamDataSize(void*, void* stream, std::size_t* size) {
     if (!size) return E_POINTER;
-    if (!Live(g_streams, stream)) return E_INVALIDARG;
-    *size = static_cast<SynthesisStream*>(stream)->wave.size();
+    *size = 0; // AUD-30 (A30-10): written on every path
+    const auto data = Acquire(g_streams, stream);
+    if (!data) return E_INVALIDARG;
+    *size = data->wave.size();
     return S_OK;
 }
 HRESULT WINAPI VtTtsGetStreamData(void*, void* stream, std::size_t size, void* buffer, std::size_t* used) {
     if (used) *used = 0;
-    if (!Live(g_streams, stream) || !buffer) return E_INVALIDARG;
-    const auto& wave = static_cast<SynthesisStream*>(stream)->wave;
+    const auto data = Acquire(g_streams, stream);
+    if (!data || !buffer) return E_INVALIDARG;
+    const auto& wave = data->wave;
     if (size < wave.size()) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
     std::memcpy(buffer, wave.data(), wave.size());
     if (used) *used = wave.size();

@@ -48,35 +48,45 @@ public:
         return S_OK;
     }
 
+    // AUD-30 (A30-07): a replaced or removed entry is released after the lock: releasing a title interface can run
+    // its destructor, which may hold the last reference of this object (and with it of this lock).
     HRESULT Set(REFGUID guid, UINT size, const void* data) {
-        std::lock_guard lock(mutex_);
-        if (!data) {
-            if (size) return E_INVALIDARG;
-            entries_.erase(Key(guid));
-            return S_OK;
-        }
-        try {
-            Entry entry;
-            entry.bytes.assign(static_cast<const std::uint8_t*>(data), static_cast<const std::uint8_t*>(data) + size);
-            entries_[Key(guid)] = std::move(entry);
-        } catch (...) {
-            return E_OUTOFMEMORY;
+        Entry replaced;
+        {
+            std::lock_guard lock(mutex_);
+            if (!data) {
+                if (size) return E_INVALIDARG;
+                TakeLocked(guid, replaced);
+                return S_OK;
+            }
+            try {
+                Entry entry;
+                entry.bytes.assign(static_cast<const std::uint8_t*>(data), static_cast<const std::uint8_t*>(data) + size);
+                TakeLocked(guid, replaced);
+                entries_[Key(guid)] = std::move(entry);
+            } catch (...) {
+                return E_OUTOFMEMORY;
+            }
         }
         return S_OK;
     }
 
     HRESULT SetInterface(REFGUID guid, const IUnknown* object) {
-        std::lock_guard lock(mutex_);
-        if (!object) {
-            entries_.erase(Key(guid));
-            return S_OK;
-        }
-        try {
-            Entry entry;
-            entry.object = const_cast<IUnknown*>(object);
-            entries_[Key(guid)] = std::move(entry);
-        } catch (...) {
-            return E_OUTOFMEMORY;
+        Entry replaced;
+        {
+            std::lock_guard lock(mutex_);
+            if (!object) {
+                TakeLocked(guid, replaced);
+                return S_OK;
+            }
+            try {
+                Entry entry;
+                entry.object = const_cast<IUnknown*>(object);
+                TakeLocked(guid, replaced);
+                entries_[Key(guid)] = std::move(entry);
+            } catch (...) {
+                return E_OUTOFMEMORY;
+            }
         }
         return S_OK;
     }
@@ -92,6 +102,12 @@ private:
         std::vector<std::uint8_t> bytes;
         Microsoft::WRL::ComPtr<IUnknown> object;
     };
+    void TakeLocked(REFGUID guid, Entry& out) {
+        const auto it = entries_.find(Key(guid));
+        if (it == entries_.end()) return;
+        out = std::move(it->second);
+        entries_.erase(it);
+    }
     mutable std::mutex mutex_;
     std::map<GuidKey, Entry> entries_;
 };

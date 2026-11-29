@@ -10,6 +10,7 @@
 #include "common/logger.h"
 
 #include <atomic>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -184,6 +185,40 @@ int main() {
                             std::memcmp(wave.data(), "RIFF", 4) == 0 && std::memcmp(wave.data() + 8, "WAVE", 4) == 0,
                         "PKT-30 C-06: the speech stream is a RIFF/WAVE file");
             Slot<HRESULT(WINAPI*)(void*, void*)>(acc, 0x70)(acc, stream);
+            // AUD-30 (A30-04/05/06): a voice created on a thread in a single-threaded apartment serves other threads;
+            // two threads speak on one voice while a third closes it. Every call returns S_OK or E_INVALIDARG for a
+            // closed handle, every stream is a complete file, and nothing faults.
+            void* shared = nullptr;
+            std::thread sta([&] {
+                (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                (void)Slot<HRESULT(WINAPI*)(void*, void**)>(acc, 0x48)(acc, &shared);
+                CoUninitialize();
+            });
+            sta.join();
+            ok &= Check(shared != nullptr, "AUD-30: a voice created on an STA thread");
+            std::atomic<int> bad{0}, spoken{0};
+            const auto speaker = [&] {
+                for (int i = 0; i < 4; ++i) {
+                    void* out = nullptr;
+                    const HRESULT hr = Slot<HRESULT(WINAPI*)(void*, void*, const char*, void**)>(acc, 0x68)(acc, shared, "Race", &out);
+                    if (hr == S_OK && out) {
+                        std::size_t n = 0;
+                        if (Slot<HRESULT(WINAPI*)(void*, void*, std::size_t*)>(acc, 0x78)(acc, out, &n) != S_OK || n <= 44u) ++bad;
+                        Slot<HRESULT(WINAPI*)(void*, void*)>(acc, 0x70)(acc, out);
+                        ++spoken;
+                    } else if (hr != E_INVALIDARG) {
+                        ++bad;
+                    }
+                }
+            };
+            std::thread a(speaker), b(speaker);
+            Sleep(30);
+            std::thread closer([&] { (void)Slot<HRESULT(WINAPI*)(void*, void*)>(acc, 0x50)(acc, shared); });
+            a.join();
+            b.join();
+            closer.join();
+            ok &= Check(bad.load() == 0, "AUD-30: concurrent speech on one voice returned a failure or an empty stream");
+            std::printf("[INFO] AUD-30 speech race: %d streams spoken before the close\n", spoken.load());
         } else {
             std::printf("[INFO] PKT-30 C-06: no SAPI voice installed (%d); synthesis not checked\n", voices);
         }
@@ -229,7 +264,7 @@ int main() {
         xsx::xgr::XTaskQueueRegistrationToken wtok{};
         const HRESULT hr_wait = Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, xsx::xgr::XTaskQueuePort,
                                                       HANDLE, void*, xsx::xgr::XTaskQueueCallback,
-                                                      xsx::xgr::XTaskQueueRegistrationToken*)>(tq_obj, 0xB8)(
+                                                      xsx::xgr::XTaskQueueRegistrationToken*)>(tq_obj, 0xA0)(
             tq_obj, manual_q, xsx::xgr::XTaskQueuePort::Work, ev, &waiter_hits,
             [](void* ctx, bool canceled) {
                 if (!canceled && ctx) {
@@ -265,7 +300,7 @@ int main() {
         using Submit = HRESULT(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, xsx::xgr::XTaskQueuePort, void*, xsx::xgr::XTaskQueueCallback);
         using Close = void(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle);
         const auto create = Slot<Create>(tq_obj, 0x60);
-        const auto submit = Slot<Submit>(tq_obj, 0xB0);
+        const auto submit = Slot<Submit>(tq_obj, 0x90);
         const auto close = Slot<Close>(tq_obj, 0x88);
         xsx::xgr::XTaskQueueHandle pool_q = nullptr, serial_a = nullptr, serial_b = nullptr;
         bool ok = Check(SUCCEEDED(create(tq_obj, Mode::ThreadPool, Mode::ThreadPool, &pool_q)) &&
@@ -350,9 +385,9 @@ int main() {
         using Terminate = HRESULT(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, bool, void*, xsx::xgr::XTaskQueueTerminatedCallback);
         using Close = void(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle);
         const auto create = Slot<Create>(tq_obj, 0x60);
-        const auto submit = Slot<Submit>(tq_obj, 0xB0);
+        const auto submit = Slot<Submit>(tq_obj, 0x90);
         const auto dispatch = Slot<Dispatch>(tq_obj, 0x80);
-        const auto terminate = Slot<Terminate>(tq_obj, 0x98);
+        const auto terminate = Slot<Terminate>(tq_obj, 0xB0);
         const auto close = Slot<Close>(tq_obj, 0x88);
         struct TermState {
             std::atomic<int> canceled{0}, uncanceled{0}, terminated{0};
@@ -428,6 +463,94 @@ int main() {
         }
         if (!ok) return 1;
         std::printf("[PASS] AUD-31 task queue termination: items run canceled on their port, callback behind them, E_ABORT after\n");
+    }
+
+    // AUD-30 (A30-01/02/03): the slots the title's own thunks call (game_scarlett_master.exe, XCurl.dll and
+    // libHttpClient.GDK.dll hold the GDKX thunk code with these offsets) reach the APIs of those names. Before,
+    // XUser +0x48..+0x60 were swapped, XStore +0x28 duplicated a context into a product-kind argument, XNetworking
+    // +0x18 started a security query, persistent local storage returned 7 without its outputs, XPackage +0x48 called
+    // the token as a callback, provider 8836FE87 answered every feature with "unavailable", and bool APIs without an
+    // implementation returned true (the low byte of E_NOTIMPL).
+    {
+        bool ok = true;
+        const auto view = [&](int index) {
+            void* obj = nullptr;
+            pQuery(&kAllProviders[index], kAllProviders[index], &obj);
+            return obj;
+        };
+        // XUser: GetLocalId +0x48, FindUserByLocalId +0x50, GetId +0x58, FindUserById +0x60.
+        void* usr = view(1);
+        xsx::xgr::XAsyncBlock add{};
+        xsx::xgr::XUserHandle user = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, std::uint32_t, xsx::xgr::XAsyncBlock*)>(usr, 0x38)(usr, 1, &add);
+        Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, xsx::xgr::XUserHandle*)>(usr, 0x40)(usr, &add, &user);
+        std::uint64_t local = 0, xuid = 0;
+        ok &= Check(user && Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XUserHandle, std::uint64_t*)>(usr, 0x48)(usr, user, &local) == S_OK &&
+                        local == 1u, "AUD-30: XUser +0x48 is XUserGetLocalId");
+        ok &= Check(Slot<HRESULT(WINAPI*)(void*, xsx::xgr::XUserHandle, std::uint64_t*)>(usr, 0x58)(usr, user, &xuid) == S_OK &&
+                        xuid == 0x000901F9F8A7B6C5ULL, "AUD-30: XUser +0x58 is XUserGetId");
+        // XThread provider: XGameRuntimeIsFeatureAvailable(XTaskQueue = 16) and (XGameStreaming = 21).
+        void* thr = view(8);
+        using Feature = bool(WINAPI*)(void*, std::uint32_t);
+        ok &= Check(Slot<Feature>(thr, 0x18)(thr, 16u) && !Slot<Feature>(thr, 0x18)(thr, 21u),
+                    "AUD-30: 8836FE87 +0x18 is XGameRuntimeIsFeatureAvailable");
+        // XThread time sensitivity on the XAsync/XTaskQueue provider: Set +0xD8, Verify +0xE0, Is +0xF0.
+        using SetTs = HRESULT(WINAPI*)(void*, bool);
+        using IsTs = bool(WINAPI*)(void*);
+        ok &= Check(Slot<SetTs>(tq_obj, 0xD8)(tq_obj, true) == S_OK && Slot<IsTs>(tq_obj, 0xF0)(tq_obj) &&
+                        Slot<HRESULT(WINAPI*)(void*)>(tq_obj, 0xE0)(tq_obj) == S_OK &&
+                        Slot<SetTs>(tq_obj, 0xD8)(tq_obj, false) == S_OK && !Slot<IsTs>(tq_obj, 0xF0)(tq_obj),
+                    "AUD-30: XThreadSetTimeSensitive/IsTimeSensitive are +0xD8/+0xF0 of 073B7DCB");
+        // XNetworking +0x18: QueryPreferredLocalUdpMultiplayerPort(port*) writes the port and reports offline.
+        void* net = view(10);
+        std::uint16_t port = 0xFFFF;
+        ok &= Check(Slot<HRESULT(WINAPI*)(void*, std::uint16_t*)>(net, 0x18)(net, &port) == HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE) &&
+                        port == 0u, "AUD-30: XNetworking +0x18 is QueryPreferredLocalUdpMultiplayerPort");
+        xsx::xgr::XTaskQueueRegistrationToken hint{};
+        using Reg = HRESULT(WINAPI*)(void*, void*, void*, void*, xsx::xgr::XTaskQueueRegistrationToken*);
+        using Unreg = bool(WINAPI*)(void*, xsx::xgr::XTaskQueueRegistrationToken, bool);
+        ok &= Check(Slot<Reg>(net, 0x80)(net, nullptr, nullptr, reinterpret_cast<void*>(&OnAsyncComplete), &hint) == S_OK &&
+                        Slot<Unreg>(net, 0x88)(net, hint, false) && !Slot<Unreg>(net, 0x88)(net, hint, false),
+                    "AUD-30: XNetworking connectivity-hint registration (+0x80/+0x88)");
+        // Persistent local storage: +0x18 size, +0x20 path "T:\", +0x28 space within the title's 2048 MB quota.
+        void* pls = view(17);
+        std::size_t pls_size = 0, used = 0;
+        char path[16]{};
+        struct Space { std::uint64_t available, total_free, used, total; } space{};
+        ok &= Check(Slot<HRESULT(WINAPI*)(void*, std::size_t*)>(pls, 0x18)(pls, &pls_size) == S_OK && pls_size == 4u &&
+                        Slot<HRESULT(WINAPI*)(void*, std::size_t, char*, std::size_t*)>(pls, 0x20)(pls, sizeof(path), path, &used) == S_OK &&
+                        std::strcmp(path, "T:\\") == 0 && used == 4u,
+                    "AUD-30: persistent local storage path (+0x18/+0x20) is T:\\");
+        ok &= Check(Slot<HRESULT(WINAPI*)(void*, Space*)>(pls, 0x28)(pls, &space) == S_OK &&
+                        space.total_free <= space.total && space.available <= space.total_free,
+                    "AUD-30: persistent local storage space (+0x28)");
+        // XPackage: an installation monitor reports the installed package; +0x48 registers for its progress.
+        void* pkg = view(4);
+        void* monitor = nullptr;
+        struct Progress { std::uint64_t total, installed, launch; bool launchable, completed; } progress{};
+        ok &= Check(Slot<HRESULT(WINAPI*)(void*, const char*, std::uint32_t, const void*, std::uint32_t, void*, void**)>(pkg, 0x28)(
+                        pkg, "GTA6", 0u, nullptr, 0u, nullptr, &monitor) == S_OK && monitor, "AUD-30: XPackage +0x28 monitor");
+        if (monitor) {
+            Slot<void(WINAPI*)(void*, void*, Progress*)>(pkg, 0x38)(pkg, monitor, &progress);
+            xsx::xgr::XTaskQueueRegistrationToken prog{};
+            ok &= Check(progress.completed && progress.launchable && progress.installed == progress.total,
+                        "AUD-30: XPackage +0x38 progress of the installed package");
+            ok &= Check(Slot<HRESULT(WINAPI*)(void*, void*, void*, void*, xsx::xgr::XTaskQueueRegistrationToken*)>(pkg, 0x48)(
+                            pkg, monitor, nullptr, reinterpret_cast<void*>(&OnAsyncComplete), &prog) == S_OK &&
+                            Slot<bool(WINAPI*)(void*, void*, xsx::xgr::XTaskQueueRegistrationToken, bool)>(pkg, 0x50)(pkg, monitor, prog, false),
+                        "AUD-30: XPackage +0x48/+0x50 progress registration");
+            Slot<void(WINAPI*)(void*, void*)>(pkg, 0x30)(pkg, monitor);
+        }
+        // XStore: +0x80 no further pages, bool APIs no longer read true from E_NOTIMPL.
+        void* store = view(2);
+        ok &= Check(!Slot<bool(WINAPI*)(void*, void*)>(store, 0x80)(store, nullptr), "AUD-30: XStoreProductsQueryHasMorePages read true");
+        // XAppBroadcast (186D5592): not broadcasting.
+        void* broadcast = view(15);
+        ok &= Check(!Slot<bool(WINAPI*)(void*)>(broadcast, 0x18)(broadcast), "AUD-30: XAppBroadcastIsAppBroadcasting read true");
+        for (void* obj : {usr, thr, net, pls, pkg, store, broadcast})
+            if (obj) Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj);
+        if (!ok) return 1;
+        std::printf("[PASS] AUD-30 GDK slots as the title's thunks call them (XUser, XThread, XNetworking, PLS, XPackage, XStore)\n");
     }
 
     if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(tq_obj, 0xE8)(tq_obj)), "XAsyncTaskQueue+0xE8 failed")) return 1;
@@ -662,7 +785,7 @@ int main() {
         rbuf.assign(required, 0);
         out_blobs = reinterpret_cast<xsx::xgr::XGameSaveBlob*>(rbuf.data());
         using GenericResult = HRESULT(WINAPI*)(void*, xsx::xgr::XAsyncBlock*, const void*, std::size_t, void*, std::size_t*);
-        const auto generic_result = Slot<GenericResult>(tq_obj, 0x38);
+        const auto generic_result = Slot<GenericResult>(tq_obj, 0x58);
         if (!Check(generic_result(tq_obj, &read_ab, &read_ab, required, out_blobs, nullptr) == E_INVALIDARG,
                    "A mismatched async result must leave the save payload available to its provider")) return 1;
         if (!Check(FAILED(finish_read(gs_obj, &read_ab, required - 1, out_blobs, &bcnt)) &&
