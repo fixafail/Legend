@@ -1,6 +1,9 @@
 #include "shims/d3d12_xs/d3d12_ray_geometry.h"
 #include "shims/d3d12_xs/d3d12_abi_slots.h"
 #include "common/logger.h"
+#include "common/api_abort.h"
+#include "common/telemetry.h"
+#include <intrin.h>
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 
 #include <d3d12.h>
@@ -67,6 +70,18 @@ ID3D12GraphicsCommandList* UnwrapCmdList(XboxBvhBuilderImpl* impl, void* cmd_lis
     return static_cast<ID3D12GraphicsCommandList*>(cmd_list);
 }
 
+// AUD-27 (A27-03): a build or copy whose addresses do not all translate is reported as dropped GPU work (the run is
+// invalid) instead of being skipped silently or reaching the driver with title addresses.
+void ReportDroppedBvhWork(const char* what, std::uint64_t va) noexcept {
+    xsx::GlobalTelemetry().net_dropped_gpu_work.fetch_add(1u, std::memory_order_relaxed);
+    static std::atomic<std::uint32_t> logged{0};
+    if (logged.fetch_add(1u, std::memory_order_relaxed) >= 32u) return;
+    char line[200]{};
+    std::snprintf(line, sizeof(line), "SAFETY NET: XboxBvhBuilder %s: title address 0x%llX has no native buffer; not run, "
+                  "the run is invalid", what, static_cast<unsigned long long>(va));
+    XSX_LOG_ERROR("XboxBvhBuilder", line);
+}
+
 bool TranslateBuildDesc(XboxBvhBuilderImpl* impl,
                         const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC& in,
                         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC& out,
@@ -75,12 +90,31 @@ bool TranslateBuildDesc(XboxBvhBuilderImpl* impl,
     out.DestAccelerationStructureData = TranslateVa(impl, in.DestAccelerationStructureData);
     out.SourceAccelerationStructureData = TranslateVa(impl, in.SourceAccelerationStructureData);
     out.ScratchAccelerationStructureData = TranslateVa(impl, in.ScratchAccelerationStructureData);
+    if (!out.DestAccelerationStructureData || !out.ScratchAccelerationStructureData ||
+        (in.SourceAccelerationStructureData && !out.SourceAccelerationStructureData)) {
+        ReportDroppedBvhWork("build", !out.DestAccelerationStructureData ? in.DestAccelerationStructureData
+                                      : !out.ScratchAccelerationStructureData ? in.ScratchAccelerationStructureData
+                                                                              : in.SourceAccelerationStructureData);
+        return false;
+    }
 
     if (in.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
-        out.Inputs.InstanceDescs = TranslateVa(impl, in.Inputs.InstanceDescs);
-        return !in.Inputs.NumDescs || out.Inputs.InstanceDescs;
+        // The instance descriptors name bottom-level structures by title address; only a command list of this layer
+        // rewrites them on the GPU (AUD-27, A27-01). A build on a native list stops with a report.
+        if (in.Inputs.NumDescs)
+            xsx::AbortUnimplementedApi("XboxBvhBuilder", 0u, "a top-level build on a native command list (instance "
+                                       "descriptors would keep the title's bottom-level addresses)", _ReturnAddress());
+        out.Inputs.InstanceDescs = 0ULL;
+        return true;
     }
-    return xsx::d3d::TranslateBlasGeometry(out.Inputs, geom_storage, [&](auto va) { return TranslateVa(impl, va); });
+    std::uint64_t failed = 0;
+    const bool ok = xsx::d3d::TranslateBlasGeometry(out.Inputs, geom_storage, [&](auto va) {
+        const auto native = TranslateVa(impl, va);
+        if (!native && !failed) failed = va;
+        return native;
+    });
+    if (!ok) ReportDroppedBvhWork("geometry", failed);
+    return ok;
 }
 
 void EmitFallbackBvhMarker(XboxBvhBuilderImpl* impl,
@@ -123,11 +157,20 @@ void ExecuteSingleBuild(XboxBvhBuilderImpl* impl,
             std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometry;
             if (TranslateBuildDesc(impl, *desc, translated, geometry)) {
                 std::vector<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC> outputs;
+                bool outputs_ok = true;
                 if (postbuild && num_postbuild) {
                     outputs.assign(postbuild, postbuild + num_postbuild);
-                    for (auto& output : outputs) output.DestBuffer = TranslateVa(impl, output.DestBuffer);
+                    for (auto& output : outputs) {
+                        const auto title = output.DestBuffer;
+                        output.DestBuffer = TranslateVa(impl, title);
+                        if (!output.DestBuffer && outputs_ok) {
+                            ReportDroppedBvhWork("postbuild output", title);
+                            outputs_ok = false;
+                        }
+                    }
                 }
-                cl4->BuildRaytracingAccelerationStructure(&translated, static_cast<UINT>(outputs.size()), outputs.data());
+                if (outputs_ok)
+                    cl4->BuildRaytracingAccelerationStructure(&translated, static_cast<UINT>(outputs.size()), outputs.data());
             }
             cl4->Release();
             return;
@@ -229,9 +272,12 @@ void XboxBvhBuilder_Copy(void* self, void* cmd_list, std::uint64_t dst, std::uin
     if (impl->dxr_tier >= D3D12_RAYTRACING_TIER_1_0) {
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(nat_cl->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
-            cl4->CopyRaytracingAccelerationStructure(
-                TranslateVa(impl, dst), TranslateVa(impl, src),
-                static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
+            const auto native_dst = TranslateVa(impl, dst), native_src = TranslateVa(impl, src);
+            if (native_dst && native_src)
+                cl4->CopyRaytracingAccelerationStructure(native_dst, native_src,
+                                                         static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
+            else
+                ReportDroppedBvhWork("copy", native_dst ? src : dst);
             cl4->Release();
             return;
         }

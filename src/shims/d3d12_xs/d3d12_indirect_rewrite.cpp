@@ -103,6 +103,16 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID) {
                 if (!known && ((kind == 1u && k == 2u) || (kind == 4u && k <= 3u))) v = 0u;
                 g_records.Store(d + k * 4u, v);
             }
+        } else if (kind == 7u) {
+            // AUD-27 (A27-01): the bottom-level structure of a ray-tracing instance. An address no registered
+            // buffer holds becomes 0, which makes the instance inactive, and is reported.
+            uint2 va = g_args.Load2(s);
+            uint2 native = uint2(0u, 0u);
+            if ((va.x | va.y) != 0u && !Translate(va, native)) {
+                Miss(va, kind);
+                native = uint2(0u, 0u);
+            }
+            g_records.Store2(d, native);
         } else if (kind == 5u) {
             uint3 t = g_args.Load3(s);
             g_records.Store3(d, uint3(Groups(t.x, g_group_x), Groups(t.y, g_group_y), Groups(t.z, g_group_z)));

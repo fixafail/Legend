@@ -65,6 +65,7 @@ public:
     ID3D12PipelineState* Pipeline() const noexcept { return pipeline_.Get(); }
     D3D12_GPU_VIRTUAL_ADDRESS TableAddress() const noexcept { return table_buffer_ ? table_buffer_->GetGPUVirtualAddress() : 0; }
     D3D12_GPU_VIRTUAL_ADDRESS ZeroAddress() const noexcept { return zero_ ? zero_->GetGPUVirtualAddress() : 0; }
+    ID3D12Resource* ZeroBuffer() const noexcept { return zero_.Get(); } // kZeroBytes of zeros (AUD-27, A27-11)
     D3D12_GPU_VIRTUAL_ADDRESS SinkAddress() const noexcept { return sink_ ? sink_->GetGPUVirtualAddress() : 0; }
     D3D12_GPU_VIRTUAL_ADDRESS FeedbackAddress() const noexcept { return feedback_ ? feedback_->GetGPUVirtualAddress() : 0; }
 

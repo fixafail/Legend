@@ -134,6 +134,9 @@ struct PlacedMaterializeCallbacks {
     void (*forget_descriptor)(void* user_ctx, std::uint64_t handle, bool cleared) noexcept = nullptr;
     void (*write_portable_view)(void* ctx, SIZE_T dest, const GuestView& view) = nullptr;
     ID3D12Resource* (*resolve_resource)(std::uint64_t gpu_va, std::uint64_t* byte_offset_out) noexcept = nullptr;
+    // AUD-27 (A27-04): a V# resolves among buffers only and a T# among textures only (title memory aliases both).
+    ID3D12Resource* (*resolve_buffer)(std::uint64_t gpu_va, std::uint64_t* byte_offset_out) noexcept = nullptr;
+    ID3D12Resource* (*resolve_texture)(std::uint64_t gpu_va, std::uint64_t* byte_offset_out) noexcept = nullptr;
     void (*create_srv)(void* user_ctx,
                        ID3D12Resource* nat_res,
                        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,

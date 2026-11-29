@@ -733,8 +733,9 @@ void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb,
             cb.resolve_tsharp_srv(cb.user_ctx, dimg, dest, owner, slot)) {
             return;
         }
-        if (cb.resolve_resource && cb.create_srv) {
-            ID3D12Resource* nat_res = cb.resolve_resource(dimg.gpu_va, nullptr);
+        if ((cb.resolve_texture || cb.resolve_resource) && cb.create_srv) {
+            ID3D12Resource* nat_res = cb.resolve_texture ? cb.resolve_texture(dimg.gpu_va, nullptr)
+                                                         : cb.resolve_resource(dimg.gpu_va, nullptr);
             if (nat_res && nat_res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) nat_res = nullptr;
             if (!nat_res) ReportUnresolvedRawView("T#", slot, dimg.gpu_va);
             // A null resource with the T#'s view description is a valid null SRV of that dimension.
@@ -744,13 +745,17 @@ void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb,
     }
 
     xsx::shader::DecodedGfx10BufferDesc dbuf{};
-    if (!xsx::shader::DecodeGfx10VSharp(words, dbuf) || !cb.resolve_resource || !cb.create_srv) return;
+    if (!xsx::shader::DecodeGfx10VSharp(words, dbuf) || !(cb.resolve_buffer || cb.resolve_resource) || !cb.create_srv) return;
     UINT64 byte_off = 0;
-    auto* resource = cb.resolve_resource(dbuf.gpu_va, &byte_off);
+    auto* resource = cb.resolve_buffer ? cb.resolve_buffer(dbuf.gpu_va, &byte_off) : cb.resolve_resource(dbuf.gpu_va, &byte_off);
     // A V# names buffer memory: a texture at the same title address cannot back a buffer view (RA: ResolveBufferGlobal).
     if (resource && resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) resource = nullptr;
     if (!resource && dbuf.gpu_va) ReportUnresolvedRawView("V#", slot, dbuf.gpu_va);
     const UINT64 width = resource ? resource->GetDesc().Width : 0;
+    // AUD-27 (A27-10): a view past the buffer's end is cut to it; on the console it read the title memory after the
+    // buffer. Reported as a safety-net fault, as is a view that cannot be made at all below.
+    if (resource && dbuf.byte_size && byte_off + dbuf.byte_size > width) ReportUnresolvedRawView("V# (past its buffer)", slot, dbuf.gpu_va);
+    ID3D12Resource* const found = resource;
     auto srv = dbuf.srv_desc;
     UINT displacement = 0;
     if (dbuf.is_structured || dbuf.is_raw) {
@@ -766,6 +771,7 @@ void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb,
             resource = nullptr;
     }
     if (!resource) {
+        if (found) ReportUnresolvedRawView("V# (no view of its range)", slot, dbuf.gpu_va);
         srv.Buffer.FirstElement = 0;
         srv.Buffer.NumElements = 1;
         displacement = 0;
