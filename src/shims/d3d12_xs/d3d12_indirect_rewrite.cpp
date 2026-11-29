@@ -326,11 +326,15 @@ std::optional<IndirectRewriter::Miss> IndirectRewriter::ReportedMiss() noexcept 
     if (!feedback_memory_) return std::nullopt;
     const std::uint32_t misses = feedback_memory_[0];
     if (misses == reported_misses_) return std::nullopt;
+    // AUD-28 (A28-09): the feedback word counts every miss since the start; the report carries the new ones only
+    // (before, the running total was added again at every report, so the safety-net count grew quadratically).
+    const std::uint32_t fresh = misses - reported_misses_;
     reported_misses_ = misses;
     Miss miss;
     miss.address = feedback_memory_[1] | (std::uint64_t{feedback_memory_[2]} << 32);
     miss.kind = feedback_memory_[3];
-    miss.count = misses;
+    miss.count = fresh;
+    miss.total = misses;
     return miss;
 }
 

@@ -38,7 +38,8 @@ public:
     };
     struct Miss {
         std::uint64_t address = 0;
-        std::uint32_t kind = 0, count = 0;
+        std::uint32_t kind = 0, count = 0; // count: misses since the previous report
+        std::uint32_t total = 0;           // misses since the rewriter started
     };
     // The table's root constants: rows of four dwords, then the field operations.
     static constexpr UINT kHeaderDwords = 12, kConstantDwords = kHeaderDwords + kMaxIndirectFieldOps;

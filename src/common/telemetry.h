@@ -112,6 +112,7 @@ struct alignas(64) TelemetrySharedBlock {
     // Informational counters of PKT-28 (not faults).
     std::atomic<std::uint64_t> stale_views_nulled{0};       // native slots of released views written as null views
     std::atomic<std::uint64_t> retirement_signals_held{0};  // snapshot signals placed behind held queue work
+    std::atomic<std::uint64_t> retirement_signal_failures{0}; // AUD-28: retirement signals the queue refused
     // Informational counters of PKT-29 (not faults).
     std::atomic<std::uint64_t> xmem_live_remaps{0};         // mapped 64-KiB slots that got another page or none
     std::atomic<std::uint64_t> xmem_remap_retries{0};       // CPU accesses retried after racing a remap of their slot

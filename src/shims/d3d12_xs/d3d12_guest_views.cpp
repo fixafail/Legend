@@ -1,3 +1,5 @@
+#include "common/telemetry.h"
+#include "shims/d3d12_xs/d3d12_gpu_retirement.h"
 #include "shims/d3d12_xs/d3d12_guest_views.h"
 #include "shims/d3d12_xs/d3d12_placed_heap_watch.h"
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
@@ -121,12 +123,91 @@ SIZE_T GuestViewStore::Source(GuestView token, Microsoft::WRL::ComPtr<ID3D12Reso
     return pages_[i / per_page]->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(i % per_page) * stride_;
 }
 
+// AUD-28 (A28-07): released through the GPU retirement once the work submitted before the resource went is done; it
+// then writes null views into the native slots that still show the resource's views.
+struct StaleViewNullWriter final : IUnknown {
+    std::weak_ptr<GuestViewStore> store;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    std::vector<std::pair<SIZE_T, GuestView>> shown;
+    std::atomic<ULONG> refs{1};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (riid != __uuidof(IUnknown)) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --refs;
+        if (n == 0) {
+            if (auto s = store.lock()) s->WriteNullsIfStillShown(device.Get(), shown);
+            delete this;
+        }
+        return n;
+    }
+};
+
+void GuestViewStore::SetNullViewDevice(ID3D12Device* device) {
+    std::lock_guard lock(mutex_);
+    null_view_device_ = device;
+}
+
+void GuestViewStore::EraseShownLocked(SIZE_T dest) {
+    const auto it = shown_.find(dest);
+    if (it == shown_.end()) return;
+    const auto [first, last] = shown_by_view_.equal_range(static_cast<UINT>(it->second.value));
+    for (auto r = first; r != last; ++r) {
+        if (r->second == dest) {
+            shown_by_view_.erase(r);
+            break;
+        }
+    }
+    shown_.erase(it);
+}
+
+void GuestViewStore::NoteShown(SIZE_T dest, GuestView token) {
+    std::lock_guard lock(mutex_);
+    EraseShownLocked(dest);
+    if (token.kind != GuestView::view) return;
+    try {
+        shown_.emplace(dest, token);
+        shown_by_view_.emplace(static_cast<UINT>(token.value), dest);
+    } catch (...) {
+        shown_.erase(dest); // untracked: the slot keeps what the next bind writes
+    }
+}
+
+void GuestViewStore::WriteNullsIfStillShown(ID3D12Device* device, const std::vector<std::pair<SIZE_T, GuestView>>& shown) {
+    std::lock_guard lock(mutex_);
+    for (const auto& [dest, token] : shown) {
+        const auto it = shown_.find(dest);
+        if (it == shown_.end() || it->second.kind != token.kind || it->second.value != token.value) continue;
+        if (WriteNullForStaleViewLocked(device, token, dest)) {
+            EraseShownLocked(dest);
+            xsx::GlobalTelemetry().stale_views_nulled.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+}
+
 void GuestViewStore::Forget(ID3D12Resource* resource) {
     if (!resource) return;
+    std::vector<std::pair<SIZE_T, GuestView>> shown;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    {
     std::lock_guard lock(mutex_);
+    device = null_view_device_;
     for (auto it = by_resource_.find(resource); it != by_resource_.end(); it = by_resource_.find(resource)) {
         const auto index = it->second;
         auto& s = slots_[index];
+        // The native slots that show this view now, before its generation moves on.
+        const auto [first_shown, last_shown] = shown_by_view_.equal_range(index);
+        for (auto r = first_shown; r != last_shown; ++r) {
+            const auto shown_it = shown_.find(r->second);
+            if (shown_it != shown_.end() && static_cast<UINT>(shown_it->second.value >> 32) == s.generation)
+                shown.emplace_back(r->second, shown_it->second);
+        }
         auto* other = s.resource == resource ? s.counter : s.resource;
         if (other != resource && (other || s.resource != resource)) {
             const auto [first, last] = by_resource_.equal_range(other);
@@ -140,19 +221,40 @@ void GuestViewStore::Forget(ID3D12Resource* resource) {
         free_.push_back(index);
         by_resource_.erase(it);
     }
+    }
+    if (shown.empty() || !device) return;
+    auto* writer = new (std::nothrow) StaleViewNullWriter();
+    if (!writer) return;
+    writer->store = weak_from_this();
+    writer->device = device;
+    writer->shown = std::move(shown);
+    GlobalGpuRetirement().Retire(writer); // takes over the reference
 }
 
 bool GuestViewStore::WriteNullForStaleView(ID3D12Device* device, GuestView token, SIZE_T dest) const {
-    if (!device || !dest || token.kind != GuestView::view) return false;
     std::lock_guard lock(mutex_);
+    return WriteNullForStaleViewLocked(device, token, dest);
+}
+
+bool GuestViewStore::WriteNullForStaleViewLocked(ID3D12Device* device, GuestView token, SIZE_T dest) const {
+    if (!device || !dest || token.kind != GuestView::view) return false;
     const UINT i = static_cast<UINT>(token.value);
     const UINT generation = static_cast<UINT>(token.value >> 32);
     if (i < slots_.size() && slots_[i].live && slots_[i].generation == generation) return false;
     if (i < tombstones_.size() && tombstones_[i].valid && tombstones_[i].generation == generation) {
         const auto& t = tombstones_[i];
-        if (t.uav && t.size == sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC)) {
+        if (t.uav) {
+            // AUD-28 (A28-06): a UAV slot keeps a UAV-typed null view (before, a view created without a description
+            // got a 2D SRV in its UAV range), and a null view has no counter (the title's counter offset made the
+            // description invalid and the write did nothing).
             D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-            std::memcpy(&uav, t.desc.data(), sizeof(uav));
+            if (t.size == sizeof(uav)) {
+                std::memcpy(&uav, t.desc.data(), sizeof(uav));
+                if (uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) uav.Buffer.CounterOffsetInBytes = 0;
+            } else {
+                uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            }
             device->CreateUnorderedAccessView(nullptr, nullptr, &uav, {dest});
             return true;
         }
@@ -296,6 +398,7 @@ void GuestViewStore::Remember(SIZE_T handle, GuestView token, ID3D12Resource* re
     // Each caller writes the native descriptor at handle or resets its raw offset,
     // so the next submission has to write an address view there again.
     slot_bindings_.erase(handle);
+    EraseShownLocked(handle);
     if (token.IsAddressSrv() || cpu_constant) {
         address_srvs_[handle] = token;
         has_address_srvs_.store(true, std::memory_order_relaxed);
@@ -326,6 +429,7 @@ bool GuestViewStore::ForgetAddressSrv(SIZE_T handle) {
     if (!address_srvs_.erase(handle)) return false;
     slot_bindings_.erase(handle);
     registered_.erase(handle);
+    EraseShownLocked(handle);
     has_address_srvs_.store(!address_srvs_.empty(), std::memory_order_relaxed);
     return true;
 }
@@ -347,6 +451,7 @@ void GuestViewStore::ReleaseAddressUpload(const UploadKey& key) {
 
 bool GuestViewStore::ClaimAddressBinding(SIZE_T dest, std::uint64_t allocation, std::uint64_t bytes) {
     std::lock_guard lock(mutex_);
+    EraseShownLocked(dest);
     const auto [it, added] = slot_bindings_.try_emplace(dest, SlotBinding{allocation, bytes});
     if (added) return true;
     if (it->second.allocation == allocation && it->second.bytes == bytes) return false;
@@ -357,6 +462,7 @@ bool GuestViewStore::ClaimAddressBinding(SIZE_T dest, std::uint64_t allocation, 
 void GuestViewStore::ForgetAddressBinding(SIZE_T dest) {
     std::lock_guard lock(mutex_);
     slot_bindings_.erase(dest);
+    EraseShownLocked(dest);
 }
 
 } // namespace xsx::d3d

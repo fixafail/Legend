@@ -3,6 +3,7 @@
 #include "common/logger.h"
 
 #include <algorithm>
+#include <windows.h>
 #include <cstdio>
 
 namespace xsx::d3d {
@@ -110,18 +111,40 @@ void GpuRetirement::Poll() {
         // Signals that could not be placed at the snapshot (a queue was busy) are placed now; the snapshot
         // completes only once every queue has its signal and all of them have completed.
         const bool placed = !snapshot_active_ || PlaceSignalsLocked();
+        // AUD-28 (A28-04): a snapshot waits for every queue, also for title work held behind a gate; while it waits,
+        // nothing retired after it is released. That is the required order (the held work was submitted before the
+        // retirement); a wait of more than 10 s is reported so that a gate that never opens is seen.
+        if (snapshot_active_) {
+            const ULONGLONG now = GetTickCount64();
+            if (!snapshot_started_) snapshot_started_ = now;
+            if (now - snapshot_started_ > 10000u && now - snapshot_reported_ > 10000u) {
+                snapshot_reported_ = now;
+                char msg[160]{};
+                std::snprintf(msg, sizeof(msg), "GPU retirement snapshot open for %llu ms (%zu signals pending, %zu objects waiting)",
+                              static_cast<unsigned long long>(now - snapshot_started_), pending_.size(), retired_.size());
+                XSX_LOG_WARN("d3d12_xs.dll", msg);
+            }
+        }
         if (snapshot_active_ && placed && std::all_of(pending_.begin(), pending_.end(), [](const Signal& s) {
                 return s.fence->GetCompletedValue() >= s.value;
             })) {
             completed_.store(snapshot_epoch_, std::memory_order_release);
             pending_.clear();
             snapshot_active_ = false;
+            snapshot_started_ = 0;
         }
         if (!snapshot_active_ && wanted_.load(std::memory_order_acquire) > completed_.load(std::memory_order_relaxed))
             TakeSnapshotLocked();
         CollectLocked(ready);
     }
     for (IUnknown* object : ready) object->Release();
+}
+
+bool GpuRetirement::Superseded(ID3D12Fence* fence, std::uint64_t value) const {
+    std::lock_guard lock(mutex_);
+    for (const auto& q : queues_)
+        if (q.fence.Get() == fence) return value <= q.drained;
+    return false;
 }
 
 void GpuRetirement::Drain() {
@@ -133,6 +156,7 @@ void GpuRetirement::Drain() {
             const std::uint64_t value = q.value + 1;
             if (SUCCEEDED(q.queue->Signal(q.fence.Get(), value))) {
                 q.value = value;
+                q.drained = value; // AUD-28 (A28-11): a held signal of a lower value must not lower the fence again
                 if (q.fence->GetCompletedValue() < value) (void)q.fence->SetEventOnCompletion(value, nullptr);
             }
         }

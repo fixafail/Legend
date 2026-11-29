@@ -43,7 +43,7 @@ struct GuestView {
 };
 static_assert(sizeof(GuestView) == 16);
 
-class GuestViewStore {
+class GuestViewStore : public std::enable_shared_from_this<GuestViewStore> {
 public:
     struct Address {
         SIZE_T native = 0;
@@ -74,6 +74,11 @@ public:
     // released resource; this writes a null view of the token's original description there instead (a generic
     // null 2D SRV when the description is no longer known). False when the token is live or not a view.
     bool WriteNullForStaleView(ID3D12Device* device, GuestView token, SIZE_T dest) const;
+    // AUD-28 (A28-07): the native shader-visible slot dest shows the view token now (an invalid token: something
+    // else). Forget hands the slots still showing a view of the released resource to the GPU retirement, which writes
+    // their null views once the work submitted so far is done; a slot the title rewrote meanwhile keeps its view.
+    void NoteShown(SIZE_T dest, GuestView token);
+    void SetNullViewDevice(ID3D12Device* device);
     void Remember(SIZE_T handle, GuestView token, ID3D12Resource* resident = nullptr, bool cpu_constant = false);
     // DEC-200: the texture cache moved the image at handle from previous to replacement storage.
     void ReplaceResident(SIZE_T handle, ID3D12Resource* previous, ID3D12Resource* replacement);
@@ -106,7 +111,14 @@ private:
         UINT raw_offset = 0;
         bool uav{}, live{};
     };
+    void WriteNullsIfStillShown(ID3D12Device* device, const std::vector<std::pair<SIZE_T, GuestView>>& shown);
+    bool WriteNullForStaleViewLocked(ID3D12Device* device, GuestView token, SIZE_T dest) const;
+    friend struct StaleViewNullWriter;
     mutable std::mutex mutex_;
+    std::unordered_map<SIZE_T, GuestView> shown_; // native slot -> view token it shows (AUD-28, A28-07)
+    std::unordered_multimap<UINT, SIZE_T> shown_by_view_; // view index -> native slots showing it
+    void EraseShownLocked(SIZE_T dest);
+    Microsoft::WRL::ComPtr<ID3D12Device> null_view_device_;
     std::vector<Heap> heaps_;
     std::unordered_map<SIZE_T, GuestView> registered_;
     std::map<SIZE_T, GuestView> address_srvs_;

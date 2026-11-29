@@ -48,6 +48,8 @@ public:
     void Poll();
     // Waits for every registered queue to finish its work and releases every retired object.
     void Drain();
+    // AUD-28 (A28-11): whether a Drain already signaled this retirement fence to `value` or beyond.
+    bool Superseded(ID3D12Fence* fence, std::uint64_t value) const;
     std::size_t RetiredCount() const;
     std::uint64_t Snapshots() const noexcept { return snapshots_.load(std::memory_order_relaxed); }
 
@@ -59,6 +61,7 @@ private:
         Signaller signaller = nullptr;
         void* context = nullptr;
         bool unsignaled = false; // the current snapshot's signal is not placed yet
+        std::uint64_t drained = 0; // the value a Drain signaled natively
     };
     struct Signal {
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -77,6 +80,8 @@ private:
     std::vector<Queue> queues_;
     std::vector<Signal> pending_;
     bool snapshot_active_ = false;
+    unsigned long long snapshot_started_ = 0;  // GetTickCount64 when the open snapshot began (AUD-28, A28-04)
+    unsigned long long snapshot_reported_ = 0;
     Stamp snapshot_epoch_ = 0;
     bool signal_failure_logged_ = false;
     std::deque<Retired> retired_;

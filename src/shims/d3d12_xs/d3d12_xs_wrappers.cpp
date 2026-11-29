@@ -9075,6 +9075,8 @@ struct XboxCommandList {
             }
             // Materialize every descriptor. An unused SRV alias must not transition a buffer needed as a UAV.
             const bool needs_state = i < state_limit && (i >= 64 || (state_slots & (std::uint64_t{1} << i)));
+            // AUD-28 (A28-07): what this native slot shows from now on (only views are tracked).
+            s->owner->guest_views->NoteShown(dest.ptr, token.kind == GuestView::view ? token : GuestView{});
             if (token.kind == GuestView::image) {
                 trace("image", nullptr, 0);
                 heap.raw_offsets.Set(slot, 0);
@@ -9095,6 +9097,7 @@ struct XboxCommandList {
                 const auto src = s->owner->guest_views->Source(token, &resource, &uav);
                 if (!src && s->owner->guest_views->WriteNullForStaleView(s->owner->native, token, dest.ptr)) {
                     // PKT-28 (L-02): the view's resource is gone; the slot no longer names it.
+                    s->owner->guest_views->NoteShown(dest.ptr, GuestView{});
                     heap.raw_offsets.Set(slot, 0);
                     xsx::GlobalTelemetry().stale_views_nulled.fetch_add(1u, std::memory_order_relaxed);
                 }
@@ -12290,8 +12293,11 @@ struct XboxCommandQueue {
         virtual bool Run(XboxCommandQueue* s) = 0;
         // What the operation will still write and wait for, for the value-wait watcher.
         virtual void Describe(std::vector<GuestWrite>&, std::vector<DeferredFenceWait>&) const {}
+        // AUD-28 (A28-01): runs even when the queue goes and drops the held work in front of it.
+        virtual bool RunsWhenDropped() const { return false; }
     };
     std::deque<std::unique_ptr<DeferredOp>> deferred; // under present_mutex
+    std::atomic<DWORD> submitting_thread{0};          // AUD-28 (A28-05): the thread inside RunSubmission
     std::thread deferral_worker;
     bool deferral_stop = false;    // under present_mutex
     bool deferral_changed = false; // under present_mutex: the watcher has not seen the held state yet
@@ -12364,6 +12370,32 @@ struct XboxCommandQueue {
             return true;
         }
     };
+    // PKT-28 (L-01): the retirement snapshot's signal behind held work. AUD-28 (A28-01): a released queue that drops
+    // the held work in front of it still signals: the dropped work never reaches the GPU, so nothing it would have read
+    // stays in use (before, the signal was dropped too, RemoveQueue waited for it for ever and no snapshot completed
+    // again). (A28-08): a failed signal is reported; (A28-11) one that a Drain already passed is not sent again.
+    struct RetirementSignalOp final : DeferredOp {
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        std::uint64_t value;
+        RetirementSignalOp(ID3D12Fence* f, std::uint64_t v) : fence(f), value(v) {}
+        bool Run(XboxCommandQueue* s) override {
+            if (GlobalGpuRetirement().Superseded(fence.Get(), value)) return true;
+            result = s->native->Signal(fence.Get(), value);
+            if (FAILED(result)) ReportRetirementSignalFailure(result, value);
+            return true;
+        }
+        bool RunsWhenDropped() const override { return true; }
+    };
+    static void ReportRetirementSignalFailure(HRESULT hr, std::uint64_t value) noexcept {
+        xsx::GlobalTelemetry().retirement_signal_failures.fetch_add(1u, std::memory_order_relaxed);
+        static std::atomic<std::uint32_t> logs{0};
+        if (logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+            char line[160]{};
+            std::snprintf(line, sizeof(line), "GPU retirement signal %llu failed hr=0x%08lX; objects behind it stay alive",
+                          static_cast<unsigned long long>(value), static_cast<unsigned long>(hr));
+            XSX_LOG_ERROR("D3D12", line);
+        }
+    }
     struct SignalOp final : DeferredOp {
         Microsoft::WRL::ComPtr<IUnknown> fence; // an XboxFence or a native fence
         UINT64 value;
@@ -12669,6 +12701,9 @@ struct XboxCommandQueue {
     static bool RetirementSignal(void* context, ID3D12Fence* fence, std::uint64_t value) noexcept {
         auto* q = static_cast<XboxCommandQueue*>(context);
         if (!q || !fence) return false;
+        // AUD-28 (A28-05): inside a submission on this thread the signal waits for the next Poll: the rest of the same
+        // ExecuteCommandLists call may still be held behind a gate after this segment and must come before it.
+        if (q->submitting_thread.load(std::memory_order_relaxed) == GetCurrentThreadId()) return false;
         if (q->present_mutex.HeldByThisThread()) return q->PlaceRetirementSignalLocked(fence, value);
         std::unique_lock lock(q->present_mutex, std::try_to_lock);
         if (!lock.owns_lock()) return false; // a submission runs now; the snapshot tries again at the next Poll
@@ -12676,10 +12711,13 @@ struct XboxCommandQueue {
     }
     bool PlaceRetirementSignalLocked(ID3D12Fence* fence, std::uint64_t value) noexcept {
         // deferred.empty(), not Holding(): Holding pumps, and this may run inside Pump on this thread.
-        if (deferred.empty() || deferral_stop) return SUCCEEDED(native->Signal(fence, value));
+        if (deferred.empty() || deferral_stop) {
+            const HRESULT hr = native->Signal(fence, value);
+            if (FAILED(hr)) ReportRetirementSignalFailure(hr, value);
+            return SUCCEEDED(hr);
+        }
         try {
-            Microsoft::WRL::ComPtr<ID3D12Fence> held(fence);
-            Defer(std::make_unique<CallOp>([held, value](XboxCommandQueue* s) { (void)s->native->Signal(held.Get(), value); }));
+            Defer(std::make_unique<RetirementSignalOp>(fence, value));
             xsx::GlobalTelemetry().retirement_signals_held.fetch_add(1u, std::memory_order_relaxed);
             return true;
         } catch (...) {
@@ -12749,6 +12787,8 @@ struct XboxCommandQueue {
         std::snprintf(line, sizeof(line), "A released queue dropped %zu operations that still waited behind a gate",
                       deferred.size());
         XSX_LOG_ERROR("D3D12", line);
+        for (const auto& op : deferred)
+            if (op->RunsWhenDropped()) (void)op->Run(this);
         deferred.clear();
         deferral_changed = true;
         PublishDeferred();
@@ -12874,6 +12914,12 @@ struct XboxCommandQueue {
     // publication that later work has to follow. True once every list is on the native queue and no gate
     // is left.
     bool RunSubmission(Submission& sub) {
+        struct SubmittingScope {
+            std::atomic<DWORD>& owner;
+            DWORD outer;
+            explicit SubmittingScope(std::atomic<DWORD>& o) : owner(o), outer(o.exchange(GetCurrentThreadId())) {}
+            ~SubmittingScope() { owner.store(outer); }
+        } submitting(submitting_thread);
         // A Reset of a held list waits until its recording has been read here.
         std::vector<std::unique_lock<std::mutex>> pinned;
         for (auto i = sub.next; i < sub.lists.size(); ++i) {
@@ -12962,8 +13008,9 @@ struct XboxCommandQueue {
         char line[256];
         std::snprintf(line, sizeof(line),
                       "SAFETY NET: ExecuteIndirect read a %s address 0x%llX from its argument records that no registered buffer "
-                      "holds (%u times); it read zeros or wrote to the sink, the run is invalid",
-                      miss->kind < 5 ? kKinds[miss->kind] : "field", static_cast<unsigned long long>(miss->address), miss->count);
+                      "holds (%u new, %u in all); it read zeros or wrote to the sink, the run is invalid",
+                      miss->kind < 5 ? kKinds[miss->kind] : "field", static_cast<unsigned long long>(miss->address), miss->count,
+                      miss->total);
         XSX_LOG_ERROR("d3d12_xs.dll", line);
     }
 
@@ -17647,6 +17694,7 @@ void WriteGuestView(XboxDevice* d, std::uint64_t dest, GuestView token, [[maybe_
             if (track && !uav) d->uma_tex_cache->BindLinearDescriptor(out.native, resource.Get());
             d->native->CopyDescriptorsSimple(1, {out.native}, {src}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             SetHeapRawOffset(out, token.size, token.value);
+            if (out.shader_visible) d->guest_views->NoteShown(out.native, token); // AUD-28 (A28-07)
         } else if (d->guest_views->WriteNullForStaleView(d->native, token, out.native)) {
             // PKT-28 (L-02): the view's resource is gone; the slot no longer names it.
             SetHeapRawOffset(out, 0);
@@ -18589,10 +18637,6 @@ public:
         }
         return n;
     }
-    // Under PendingEvicts().mutex: objects the title made resident again leave the eviction.
-    void Cancel(ID3D12Pageable* object) {
-        std::erase_if(objects_, [&](const auto& o) { return o.Get() == object; });
-    }
 
 private:
     void Run();
@@ -18601,42 +18645,10 @@ private:
     std::atomic<ULONG> refs_{1};
 };
 
-struct PendingEvictRegistry {
-    std::mutex mutex;
-    std::unordered_multimap<ID3D12Pageable*, PendingEvict*> by_object;
-};
-PendingEvictRegistry& PendingEvicts() {
-    static PendingEvictRegistry registry;
-    return registry;
-}
-
 void PendingEvict::Run() {
     std::vector<ID3D12Pageable*> native;
-    {
-        auto& registry = PendingEvicts();
-        std::lock_guard lock(registry.mutex);
-        for (const auto& object : objects_) {
-            const auto [first, last] = registry.by_object.equal_range(object.Get());
-            for (auto it = first; it != last; ++it) {
-                if (it->second == this) {
-                    registry.by_object.erase(it);
-                    break;
-                }
-            }
-            native.push_back(object.Get());
-        }
-    }
+    for (const auto& object : objects_) native.push_back(object.Get());
     if (!native.empty() && device_) (void)device_->Evict(static_cast<UINT>(native.size()), native.data());
-}
-
-void CancelPendingEvicts(const std::vector<ID3D12Pageable*>& objects) {
-    auto& registry = PendingEvicts();
-    std::lock_guard lock(registry.mutex);
-    for (ID3D12Pageable* object : objects) {
-        const auto [first, last] = registry.by_object.equal_range(object);
-        for (auto it = first; it != last; ++it) it->second->Cancel(object);
-        registry.by_object.erase(first, last);
-    }
 }
 
 HRESULT WINAPI Dev_MakeResident(XboxDevice* d, UINT n, ID3D12Pageable* const* objs) {
@@ -18647,7 +18659,9 @@ HRESULT WINAPI Dev_MakeResident(XboxDevice* d, UINT n, ID3D12Pageable* const* ob
     for (UINT i = 0; i < n; ++i) {
         if (ID3D12Pageable* up = UnwrapPageable(objs[i])) nat.push_back(up);
     }
-    CancelPendingEvicts(nat);
+    // AUD-28 (A28-03): residency is counted per object. A deferred Evict that the title follows with MakeResident
+    // needs no cancel: MakeResident now and the Evict later leave the count where the title's calls leave it (before,
+    // the cancel dropped the Evict and kept the extra MakeResident, so the object stayed resident for good).
     return nat.empty() ? S_OK : d->native->MakeResident(static_cast<UINT>(nat.size()), nat.data());
 }
 
@@ -18657,18 +18671,34 @@ HRESULT WINAPI Dev_MakeResident(XboxDevice* d, UINT n, ID3D12Pageable* const* ob
 HRESULT WINAPI Dev_EnqueueMakeResident(XboxDevice* d, D3D12_RESIDENCY_FLAGS flags, UINT n, ID3D12Pageable* const* objs,
                                        ID3D12Fence* fence, UINT64 value) {
     if (!d || !d->native || !fence) return E_INVALIDARG;
-    std::vector<ID3D12Pageable*> nat;
-    nat.reserve(n);
-    for (UINT i = 0; objs && i < n; ++i) {
-        if (ID3D12Pageable* up = UnwrapPageable(objs[i])) nat.push_back(up);
-    }
-    CancelPendingEvicts(nat);
     Microsoft::WRL::ComPtr<ID3D12Device3> device3;
     if (FAILED(d->native->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) return E_NOINTERFACE;
     ID3D12Fence* native_fence = UnwrapFence(fence);
     if (!native_fence) return E_INVALIDARG;
-    return device3->EnqueueMakeResident(flags, static_cast<UINT>(nat.size()), nat.empty() ? nullptr : nat.data(), native_fence,
-                                        value);
+    std::vector<ID3D12Pageable*> nat;
+    nat.reserve(n);
+    for (UINT i = 0; objs && i < n; ++i) {
+        if (ID3D12Pageable* up = UnwrapPageable(objs[i])) {
+            nat.push_back(up);
+        } else if (objs[i]) {
+            // AUD-28 (A28-10): an object without a native pageable is reported, not dropped silently.
+            char line[128]{};
+            std::snprintf(line, sizeof(line), "EnqueueMakeResident: object %u (%p) has no native pageable", i, static_cast<void*>(objs[i]));
+            XSX_LOG_WARN("D3D12", line);
+        }
+    }
+    auto* xf = static_cast<XboxFence*>(static_cast<void*>(fence));
+    const bool wrapped = xf->vtable == kFenceVtable;
+    if (nat.empty()) {
+        // AUD-28 (A28-10): nothing to make resident: the fence is signaled at once (the driver may refuse an empty
+        // list, and then the title would wait for the value for ever).
+        return wrapped ? XboxFence::Signal(xf, value) : native_fence->Signal(value);
+    }
+    const HRESULT hr = device3->EnqueueMakeResident(flags, static_cast<UINT>(nat.size()), nat.data(), native_fence, value);
+    // AUD-28 (A28-02): the driver signals the native fence; the title's fence learns the value is coming, so its CPU
+    // word and completion event follow it, as for a queue Signal (before, a title polling the word waited for ever).
+    if (SUCCEEDED(hr) && wrapped) xf->NotifyGpuSignalQueued(value);
+    return hr;
 }
 HRESULT WINAPI Dev_Evict(XboxDevice* d, UINT n, ID3D12Pageable* const* objs) {
     if (!d || !d->native) return E_INVALIDARG;
@@ -18688,11 +18718,6 @@ HRESULT WINAPI Dev_Evict(XboxDevice* d, UINT n, ID3D12Pageable* const* objs) {
     if (nat.empty()) return S_OK;
     auto* pending = new (std::nothrow) PendingEvict(d->native, nat);
     if (!pending) return E_OUTOFMEMORY;
-    {
-        auto& registry = PendingEvicts();
-        std::lock_guard lock(registry.mutex);
-        for (const auto& object : nat) registry.by_object.emplace(object.Get(), pending);
-    }
     GlobalGpuRetirement().Retire(pending); // takes over the reference; runs the eviction once in-flight work is done
     return S_OK;
 }
@@ -22153,6 +22178,7 @@ HRESULT CreateXboxDeviceObject(void* adapter,
     if (xdev->use_prepared_pixels) xdev->native_pixel_cache.SetDirectory(cache_dir / L"native_pixel");
     xdev->pso_library.Initialize(nat_dev, cache_dir, xsx::shader::GetEffectiveCompilerFingerprint64());
     xdev->async_pso_pool.Start();
+    xdev->guest_views->SetNullViewDevice(nat_dev); // AUD-28 (A28-07): null views after a released resource
 
     {
         wchar_t corpus_env[MAX_PATH]{};

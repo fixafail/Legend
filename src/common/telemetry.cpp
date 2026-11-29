@@ -439,12 +439,14 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
                       static_cast<unsigned long long>(reports_lost), static_cast<unsigned long long>(pso_throws));
         os << buf;
         std::snprintf(buf, sizeof(buf),
-                      "  %-42s | root_cbv_copies=%llu root_staged_bytes=%llu stale_views_nulled=%llu held_retire_signals=%llu\n",
+                      "  %-42s | root_cbv_copies=%llu root_staged_bytes=%llu stale_views_nulled=%llu held_retire_signals=%llu "
+                      "retire_signal_failures=%llu\n",
                       "Informational (PKT-27+)",
                       static_cast<unsigned long long>(b.root_cbv_aligned_copies.load(std::memory_order_relaxed)),
                       static_cast<unsigned long long>(b.root_view_staged_bytes.load(std::memory_order_relaxed)),
                       static_cast<unsigned long long>(b.stale_views_nulled.load(std::memory_order_relaxed)),
-                      static_cast<unsigned long long>(b.retirement_signals_held.load(std::memory_order_relaxed)));
+                      static_cast<unsigned long long>(b.retirement_signals_held.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.retirement_signal_failures.load(std::memory_order_relaxed)));
         os << buf;
         std::snprintf(buf, sizeof(buf),
                       "  %-42s | live_remaps=%llu remap_retries=%llu freed_mapped=%llu above_40bit=%llu clzero_faults=%llu "

@@ -4560,7 +4560,8 @@ bool TestEnqueueMakeResident(void* dev) {
                     "PKT-28 residency: setup failed");
     if (ok) {
         auto* pageable = static_cast<ID3D12Pageable*>(resource);
-        // A deferred eviction, then the title makes the object resident again: the eviction is cancelled.
+        // A deferred eviction, then the title makes the object resident again: both run (AUD-28, A28-03: residency
+        // is counted, so the later Evict leaves the object resident once, as the title's two calls do).
         ok &= Check(SUCCEEDED(Slot<EvictFn>(dev, 0x118)(dev, 1u, &pageable)), "PKT-28 residency: Evict failed");
         ok &= Check(SUCCEEDED(Slot<EnqueueFn>(dev, 0x2C8)(dev, D3D12_RESIDENCY_FLAG_NONE, 1u, &pageable, fence, 7u)),
                     "PKT-28 residency: EnqueueMakeResident failed");
@@ -4568,10 +4569,88 @@ bool TestEnqueueMakeResident(void* dev) {
         ok &= Check(event && SUCCEEDED(fence->SetEventOnCompletion(7u, event)) && WaitForSingleObject(event, 10000) == WAIT_OBJECT_0,
                     "PKT-28 residency: EnqueueMakeResident did not signal its fence");
         if (event) CloseHandle(event);
+        // AUD-28 (A28-02): the title's fence word follows the driver's signal without a call on the fence (a title
+        // polls it through GetCpuVirtualAddressX); (A28-10): an empty request signals its fence at once.
+        ID3D12Fence* polled = nullptr;
+        ID3D12Fence* empty = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+            dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&polled));
+        Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+            dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&empty));
+        ok &= Check(polled && empty, "AUD-28 residency: fences");
+        if (polled && empty) {
+            const auto* word = Slot<const volatile UINT64*(WINAPI*)(void*)>(polled, 0x60)(polled);
+            ok &= Check(word && SUCCEEDED(Slot<EnqueueFn>(dev, 0x2C8)(dev, D3D12_RESIDENCY_FLAG_NONE, 1u, &pageable, polled, 9u)),
+                        "AUD-28 residency: EnqueueMakeResident with a polled fence failed");
+            bool seen = false;
+            for (int i = 0; word && i < 500 && !seen; ++i) {
+                seen = *word >= 9u;
+                if (!seen) Sleep(10);
+            }
+            ok &= Check(seen, "AUD-28 A28-02: the fence word never showed the value EnqueueMakeResident signaled");
+            ok &= Check(SUCCEEDED(Slot<EnqueueFn>(dev, 0x2C8)(dev, D3D12_RESIDENCY_FLAG_NONE, 0u, nullptr, empty, 3u)) &&
+                            empty->GetCompletedValue() == 3u,
+                        "AUD-28 A28-10: an empty EnqueueMakeResident did not signal its fence");
+        }
+        if (polled) polled->Release();
+        if (empty) empty->Release();
     }
     if (fence) fence->Release();
     if (resource) Slot<ULONG(WINAPI*)(void*)>(resource, 0x10)(resource);
-    if (ok) std::printf("[PASS] PKT-28 EnqueueMakeResident signals its fence; a later residency request cancels a pending Evict\n");
+    if (ok) std::printf("[PASS] PKT-28/AUD-28 EnqueueMakeResident signals its fence and its word; Evict and MakeResident count\n");
+    return ok;
+}
+
+// AUD-28 (A28-01): a queue that holds work behind a gate that never opens carries the retirement snapshot's signal
+// behind that work. Releasing the queue drops the held work; the signal still goes, so the release returns and later
+// snapshots complete. Before, the release waited for the dropped signal for ever.
+bool TestQueueReleaseWithHeldRetirement(void* dev) {
+    void* held_queue = nullptr;
+    void* other_queue = nullptr;
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    void* gate = nullptr;
+    void* done = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &held_queue);
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &other_queue);
+    Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+    if (alloc)
+        Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    using CreateFence = HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**);
+    Slot<CreateFence>(dev, 0x120)(dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), &gate);
+    Slot<CreateFence>(dev, 0x120)(dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), &done);
+    bool ok = Check(held_queue && other_queue && cl && gate && done, "AUD-28 A28-01: setup");
+    if (ok) {
+        // The held queue waits for a value nobody signals; work behind it stays in user mode.
+        Slot<HRESULT(WINAPI*)(void*, void*, UINT64)>(held_queue, 0x88)(held_queue, gate, 1u);
+        Slot<HRESULT(WINAPI*)(void*, void*, UINT64)>(held_queue, 0x80)(held_queue, done, 1u);
+        // A released resource asks for a retirement snapshot; a submission on the other queue starts it, and its
+        // signal on the held queue goes behind the held work.
+        void* buffer = MakeTitleBuffer(dev, 65536, D3D12_RESOURCE_FLAG_NONE);
+        if (buffer) Slot<ULONG(WINAPI*)(void*)>(buffer, 0x10)(buffer);
+        Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+        for (int i = 0; i < 3; ++i) {
+            Slot<void(WINAPI*)(void*, UINT, void* const*)>(other_queue, 0x50)(other_queue, 1u, &cl);
+            Sleep(20);
+        }
+        HANDLE released = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::thread releaser([&] {
+            Slot<ULONG(WINAPI*)(void*)>(held_queue, 0x10)(held_queue);
+            SetEvent(released);
+        });
+        const bool returned = WaitForSingleObject(released, 15000) == WAIT_OBJECT_0;
+        ok &= Check(returned, "AUD-28 A28-01: releasing a queue with held work and a retirement signal did not return");
+        if (returned) releaser.join();
+        else releaser.detach();
+        held_queue = nullptr;
+        CloseHandle(released);
+    }
+    for (void* obj : {held_queue, other_queue, cl, alloc, gate, done})
+        if (obj) Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj);
+    if (ok) std::printf("[PASS] AUD-28 a released queue signals the retirement behind the work it drops\n");
     return ok;
 }
 
@@ -5252,7 +5331,7 @@ int main(int argc, char** argv) {
     if (!TestTitleAddressResolution(dev, diag)) return 1;
     if (!TestVaDirIntervals(dev, diag)) return 1;
     if (!TestGpuRetirementHeldWork(diag->GetNativeDevice()) || !TestStaleViewNull(diag->GetNativeDevice()) ||
-        !TestEnqueueMakeResident(dev)) return 1;
+        !TestEnqueueMakeResident(dev) || !TestQueueReleaseWithHeldRetirement(dev)) return 1;
     if (!TestTitleRemaps(dev, diag) || !TestPendingPageMapping(dev, diag)) return 1;
     if (!TestPkt30Slots(dev)) return 1;
     // Placed resources the ABI test created; main adds two more below.
