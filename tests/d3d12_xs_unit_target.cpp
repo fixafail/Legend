@@ -4795,6 +4795,129 @@ bool TestPendingPageMapping(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     return ok;
 }
 
+// PKT-30: slots that stopped the title or returned without their outputs.
+// (P1-14) GetResourceAllocationInfo1 fills each resource's offset, alignment and size; the total matches the call
+// without the array (negative control). (R-04) pipeline-state private data, SetName and GetDevice with an HRESULT.
+// (F-04) CopyMemoryToMemoryX into a zero-copy guest-VA buffer lands in the title's page (it stopped the title before).
+bool TestPkt30Slots(void* dev) {
+    bool ok = true;
+    {
+        using AllocInfo1 = D3D12_RESOURCE_ALLOCATION_INFO*(WINAPI*)(void*, D3D12_RESOURCE_ALLOCATION_INFO*, UINT, UINT,
+                                                                     const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_ALLOCATION_INFO1*);
+        using AllocInfo = D3D12_RESOURCE_ALLOCATION_INFO*(WINAPI*)(void*, D3D12_RESOURCE_ALLOCATION_INFO*, UINT, UINT,
+                                                                    const D3D12_RESOURCE_DESC*);
+        D3D12_RESOURCE_DESC descs[2]{};
+        for (auto& d : descs) {
+            d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            d.Height = 1;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.SampleDesc.Count = 1;
+            d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        }
+        descs[0].Width = 100000;
+        descs[1].Width = 300;
+        D3D12_RESOURCE_ALLOCATION_INFO1 each[2]{};
+        D3D12_RESOURCE_ALLOCATION_INFO total{}, plain{};
+        Slot<AllocInfo1>(dev, 0x2F8)(dev, &total, 0u, 2u, descs, each);
+        Slot<AllocInfo>(dev, 0xC8)(dev, &plain, 0u, 2u, descs);
+        ok &= Check(each[0].Offset == 0 && each[0].SizeInBytes >= 100000 && each[1].Offset >= each[0].SizeInBytes &&
+                        each[1].Alignment && each[1].Offset % each[1].Alignment == 0 && each[1].SizeInBytes >= 300 &&
+                        total.SizeInBytes >= each[1].Offset + each[1].SizeInBytes,
+                    "PKT-30 P1-14: GetResourceAllocationInfo1 did not fill the per-resource information");
+        ok &= Check(total.SizeInBytes == plain.SizeInBytes && total.Alignment == plain.Alignment,
+                    "PKT-30 P1-14: the total differs from GetResourceAllocationInfo");
+    }
+    {
+        struct alignas(void*) TopologyOnlyStream {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY;
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE topo = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        } stream;
+        D3D12_PIPELINE_STATE_STREAM_DESC sdesc{sizeof(stream), &stream};
+        void* pso = nullptr;
+        ok &= Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**)>(dev, 0x2B0)(
+                        dev, &sdesc, xsx::d3d::kIidID3D12PipelineState, &pso)) && pso,
+                    "PKT-30 R-04: pipeline state");
+        if (pso) {
+            constexpr GUID key = {0x1234abcd, 0x1, 0x2, {3, 4, 5, 6, 7, 8, 9, 10}};
+            constexpr GUID debug_name = {0x4cca5fd8, 0x921f, 0x42c8, {0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41}};
+            const auto get = Slot<HRESULT(WINAPI*)(void*, REFGUID, UINT*, void*)>(pso, 0x18);
+            const auto set = Slot<HRESULT(WINAPI*)(void*, REFGUID, UINT, const void*)>(pso, 0x20);
+            UINT size = 99;
+            std::uint32_t value = 0xA5A5F00Du, read = 0, tiny = 0;
+            ok &= Check(get(pso, key, &size, &read) == DXGI_ERROR_NOT_FOUND && size == 0,
+                        "PKT-30 R-04: missing private data must be DXGI_ERROR_NOT_FOUND");
+            ok &= Check(set(pso, key, sizeof(value), &value) == S_OK, "PKT-30 R-04: SetPrivateData");
+            size = 0;
+            ok &= Check(get(pso, key, &size, nullptr) == S_OK && size == sizeof(value), "PKT-30 R-04: private data size query");
+            size = 2;
+            ok &= Check(get(pso, key, &size, &tiny) == DXGI_ERROR_MORE_DATA && size == sizeof(value),
+                        "PKT-30 R-04: a short buffer must be DXGI_ERROR_MORE_DATA");
+            size = sizeof(read);
+            ok &= Check(get(pso, key, &size, &read) == S_OK && read == value, "PKT-30 R-04: GetPrivateData");
+            ok &= Check(set(pso, key, 0, nullptr) == S_OK && get(pso, key, &size, &read) == DXGI_ERROR_NOT_FOUND,
+                        "PKT-30 R-04: SetPrivateData without data removes the entry");
+            wchar_t name[16]{};
+            size = sizeof(name);
+            ok &= Check(Slot<HRESULT(WINAPI*)(void*, LPCWSTR)>(pso, 0x30)(pso, L"pkt30") == S_OK &&
+                            get(pso, debug_name, &size, name) == S_OK && std::wcscmp(name, L"pkt30") == 0,
+                        "PKT-30 R-04: SetName stores the debug name");
+            void* device = nullptr;
+            ok &= Check(Slot<HRESULT(WINAPI*)(void*, REFIID, void**)>(pso, 0x38)(pso, xsx::d3d::kIidID3D12Device11, &device) == S_OK &&
+                            device == dev, "PKT-30 R-04: GetDevice must return S_OK and the device");
+            if (device) Slot<ULONG(WINAPI*)(void*)>(device, 0x10)(device);
+            Slot<ULONG(WINAPI*)(void*)>(pso, 0x10)(pso);
+        }
+    }
+    {
+        constexpr std::uintptr_t page = 65536;
+        std::uintptr_t n = 1, pfn = 0;
+        void* slot = nullptr;
+        ok &= Check(XMemAllocatePhysicalPages(0, &n, &pfn) && (slot = XMemMapPhysicalPages(nullptr, 1, &pfn)) != nullptr,
+                    "PKT-30 F-04: title page");
+        void* queue = nullptr;
+        ID3D12Fence* fence = nullptr;
+        void* alloc = nullptr;
+        void* cl = nullptr;
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue);
+        Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+            dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
+        Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+        if (alloc)
+            Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+                dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+        ok &= Check(slot && queue && fence && cl, "PKT-30 F-04: queue, fence, list");
+        auto* source = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (ok && source) {
+            for (unsigned i = 0; i < 256; ++i) source[i] = static_cast<std::uint8_t>(i ^ 0x5A);
+            const auto title = reinterpret_cast<std::uint64_t>(slot);
+            // A root UAV backs the title page with a zero-copy guest-VA buffer (custom heap).
+            Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl, 0x168)(cl, 0u, title);
+            Slot<void(WINAPI*)(void*, std::uint64_t, std::uint64_t, UINT64, UINT)>(cl, 0x1F0)(
+                cl, title + 0x100, reinterpret_cast<std::uint64_t>(source), 256u, 0u);
+            Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+            void* lists[] = {cl};
+            Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1, lists);
+            Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(queue, 0x80)(queue, fence, 1);
+            ok &= Check(SUCCEEDED(fence->SetEventOnCompletion(1, nullptr)) &&
+                            std::memcmp(static_cast<std::uint8_t*>(slot) + 0x100, source, 256) == 0,
+                        "PKT-30 F-04: CopyMemoryToMemoryX into a zero-copy guest-VA buffer did not reach the title page");
+        }
+        if (source) VirtualFree(source, 0, MEM_RELEASE);
+        if (cl) reinterpret_cast<IUnknown*>(cl)->Release();
+        if (alloc) reinterpret_cast<IUnknown*>(alloc)->Release();
+        if (fence) fence->Release();
+        if (queue) Slot<ULONG(WINAPI*)(void*)>(queue, 0x10)(queue);
+        if (slot) XMemMapPhysicalPages(slot, 1, nullptr);
+        if (pfn) XMemFreePhysicalPages(1, &pfn);
+        (void)page;
+    }
+    if (ok) std::printf("[PASS] PKT-30 GetResourceAllocationInfo1, pipeline-state private data, copy into a guest-VA buffer\n");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (!TestIndirectSignaturePlan() || !TestGuestAddressTable()) return 1;
     if (!TestGpuVaIndexSpaces()) return 1;
@@ -4851,6 +4974,7 @@ int main(int argc, char** argv) {
     if (!TestGpuRetirementHeldWork(diag->GetNativeDevice()) || !TestStaleViewNull(diag->GetNativeDevice()) ||
         !TestEnqueueMakeResident(dev)) return 1;
     if (!TestTitleRemaps(dev, diag) || !TestPendingPageMapping(dev, diag)) return 1;
+    if (!TestPkt30Slots(dev)) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);

@@ -136,6 +136,64 @@ int main() {
     }
     std::printf("[PASS] QueryApiImpl succeeded across all %zu providers\n", std::size(kAllProviders));
 
+    // PKT-30 (RA C-06): the XAccessibility provider. Closed captions keep their state, high contrast and speech to text
+    // answer, the speech synthesizer speaks through SAPI into a RIFF/WAVE stream. Negative control: a slot no GDK API
+    // uses reports E_NOTIMPL instead of S_OK.
+    {
+        void* acc = nullptr;
+        pQuery(&kAllProviders[12], kAllProviders[12], &acc);
+        if (!Check(acc != nullptr, "PKT-30 XAccessibility provider")) return 1;
+        struct Captions { std::uint8_t colors[12]; std::uint32_t edge, style; float scale; bool enabled; } captions{};
+        const auto get_captions = Slot<HRESULT(WINAPI*)(void*, Captions*)>(acc, 0x18);
+        bool ok = Check(get_captions(acc, &captions) == S_OK && !captions.enabled && captions.scale == 1.0f,
+                        "PKT-30 C-06: closed caption defaults");
+        ok &= Check(Slot<HRESULT(WINAPI*)(void*, bool)>(acc, 0x20)(acc, true) == S_OK && get_captions(acc, &captions) == S_OK &&
+                        captions.enabled, "PKT-30 C-06: closed captions keep the enabled state");
+        Slot<HRESULT(WINAPI*)(void*, bool)>(acc, 0x20)(acc, false);
+        std::uint32_t contrast = 99u, hypothesis = 0u;
+        ok &= Check(Slot<HRESULT(WINAPI*)(void*, std::uint32_t*)>(acc, 0x28)(acc, &contrast) == S_OK && contrast <= 3u,
+                    "PKT-30 C-06: high contrast mode");
+        ok &= Check(Slot<HRESULT(WINAPI*)(void*, const char*, const char*, std::uint32_t, std::uint32_t*)>(acc, 0x88)(
+                        acc, "Player", "hello", 0u, &hypothesis) == S_OK && hypothesis != 0u &&
+                        Slot<HRESULT(WINAPI*)(void*, std::uint32_t, const char*)>(acc, 0x98)(acc, hypothesis, "hello world") == S_OK,
+                    "PKT-30 C-06: speech-to-text hypothesis");
+        struct Voice { const char *description, *display_name; std::uint32_t gender; const char *voice_id, *language; };
+        int voices = 0;
+        using VoiceCallback = bool(CALLBACK*)(const Voice*, void*);
+        const VoiceCallback count_voice = [](const Voice* v, void* context) -> bool {
+            if (v && v->voice_id && *v->voice_id) ++*static_cast<int*>(context);
+            return true;
+        };
+        ok &= Check(Slot<HRESULT(WINAPI*)(void*, void*, VoiceCallback)>(acc, 0x40)(acc, &voices, count_voice) == S_OK,
+                    "PKT-30 C-06: voice enumeration");
+        void* synth = nullptr;
+        const HRESULT created = Slot<HRESULT(WINAPI*)(void*, void**)>(acc, 0x48)(acc, &synth);
+        ok &= Check(SUCCEEDED(created) && synth, "PKT-30 C-06: XSpeechSynthesizerCreate returns a handle");
+        if (synth && voices > 0) {
+            void* stream = nullptr;
+            std::size_t size = 0, used = 0;
+            ok &= Check(Slot<HRESULT(WINAPI*)(void*, void*)>(acc, 0x58)(acc, synth) == S_OK &&
+                            Slot<HRESULT(WINAPI*)(void*, void*, const char*, void**)>(acc, 0x68)(acc, synth, "Test", &stream) == S_OK &&
+                            stream && Slot<HRESULT(WINAPI*)(void*, void*, std::size_t*)>(acc, 0x78)(acc, stream, &size) == S_OK &&
+                            size > 44u, "PKT-30 C-06: text to speech produced no audio");
+            std::vector<std::uint8_t> wave(size);
+            const auto get_data = Slot<HRESULT(WINAPI*)(void*, void*, std::size_t, void*, std::size_t*)>(acc, 0x80);
+            ok &= Check(size && get_data(acc, stream, size - 1, wave.data(), &used) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) &&
+                            get_data(acc, stream, size, wave.data(), &used) == S_OK && used == size &&
+                            std::memcmp(wave.data(), "RIFF", 4) == 0 && std::memcmp(wave.data() + 8, "WAVE", 4) == 0,
+                        "PKT-30 C-06: the speech stream is a RIFF/WAVE file");
+            Slot<HRESULT(WINAPI*)(void*, void*)>(acc, 0x70)(acc, stream);
+        } else {
+            std::printf("[INFO] PKT-30 C-06: no SAPI voice installed (%d); synthesis not checked\n", voices);
+        }
+        if (synth) Slot<HRESULT(WINAPI*)(void*, void*)>(acc, 0x50)(acc, synth);
+        ok &= Check(Slot<HRESULT(WINAPI*)(void*)>(acc, 0xB0)(acc) == E_NOTIMPL,
+                    "PKT-30 C-06: negative control, an unused slot must report E_NOTIMPL");
+        Slot<ULONG(WINAPI*)(void*)>(acc, 0x10)(acc);
+        if (!ok) return 1;
+        std::printf("[PASS] PKT-30 XAccessibility provider (captions, contrast, speech to text, SAPI speech synthesis)\n");
+    }
+
     // 3. XTaskQueue (Manual + ThreadPool) & XAsync test
     void* tq_obj = nullptr;
     pQuery(&kAllProviders[0], kAllProviders[0], &tq_obj);

@@ -1,4 +1,5 @@
 #include "shims/xgameruntime/providers.h"
+#include "shims/xgameruntime/accessibility_provider.h"
 #include "shims/xgameruntime/profile_picker.h"
 #include "shims/xgameruntime/gamesave_provider.h"
 #include "shims/xgameruntime/task_queue.h"
@@ -152,7 +153,9 @@ HRESULT WINAPI FallbackStub(InterfaceView* self) {
     if (logged.insert(key).second) {
         XSX_LOG_STUB("QueryApiImpl", key);
     }
-    return S_OK;
+    // PKT-30 (RA C-06): a slot without an implementation reports that, instead of S_OK with its outputs unwritten.
+    // Every slot the title was seen to call is implemented (XAccessibility, XThread assert, XStore, XPackage, XDisplay).
+    return E_NOTIMPL;
 }
 
 template <std::size_t... Is>
@@ -281,8 +284,18 @@ void WINAPI VtTqSetProcessQueue(void* /*self*/, XTaskQueueHandle q) {
     TaskQueueEngine::Instance().SetCurrentProcessTaskQueue(q);
 }
 
-HRESULT WINAPI VtTqEnsureInitialized(void* /*self*/) {
-    return S_OK;
+// XThread time-sensitivity is per thread (XThreadSetTimeSensitive / XThreadIsTimeSensitive).
+thread_local bool t_time_sensitive = false;
+
+// +0xE8 is XThreadAssertNotTimeSensitive (GDKX xgameruntime.lib: QueryApiImpl 073B7DCB-..., [rax+0E8h]), called at the
+// start of every GDK API thunk. The console asserts in debug builds; here a time-sensitive caller is logged once per
+// thread.
+void WINAPI VtThreadAssertNotTimeSensitive(void* /*self*/) {
+    thread_local bool reported = false;
+    if (t_time_sensitive && !reported) {
+        reported = true;
+        XSX_LOG_WARN("XThread", "A GDK API that may block was called on a thread marked time sensitive");
+    }
 }
 
 const void* const* GetAsyncTaskQueueVtable() {
@@ -317,7 +330,7 @@ const void* const* GetAsyncTaskQueueVtable() {
         vt[24] = reinterpret_cast<const void*>(&VtTqUnregMonitor);      // +0xC0
         vt[25] = reinterpret_cast<const void*>(&VtTqGetProcessQueue);   // +0xC8
         vt[26] = reinterpret_cast<const void*>(&VtTqSetProcessQueue);   // +0xD0
-        vt[29] = reinterpret_cast<const void*>(&VtTqEnsureInitialized); // +0xE8 (0x1455DE023)
+        vt[29] = reinterpret_cast<const void*>(&VtThreadAssertNotTimeSensitive); // +0xE8 (0x1455DE023)
         built = true;
     }
     return vt;
@@ -921,9 +934,10 @@ const void* const* GetXGameTitleVtable() {
 // 6. XThread / XError / XNetworking / XDisplay / GameEnvironment
 // ---------------------------------------------------------------------------
 bool WINAPI VtThreadIsTimeSensitive(void* /*self*/) {
-    return false;
+    return t_time_sensitive;
 }
-HRESULT WINAPI VtThreadSetTimeSensitive(void* /*self*/, bool /*ts*/) {
+HRESULT WINAPI VtThreadSetTimeSensitive(void* /*self*/, bool ts) {
+    t_time_sensitive = ts;
     return S_OK;
 }
 const void* const* GetXThreadVtable() {
@@ -1101,7 +1115,7 @@ HRESULT QuerySandboxApiImpl(const GUID* provider_guid, REFIID iid, void** ppv) {
         {kGuidGameEnv, "GameEnvironment", GetGameEnvVtable(), {{kIidGameEnv}}},
         {kGuidXDisplay, "XDisplay", GetXDisplayVtable(), {{kIidXDisplay}}},
         {kGuidXGameUi, "XGameUi", GetFallbackVtable(), {{kIidXGameUi}}},
-        {kGuidXAccessibility, "XAccessibility", GetFallbackVtable(), {{kIidXAccessibility}}},
+        {kGuidXAccessibility, "XAccessibility", GetXAccessibilityVtable(GetFallbackVtable()), {{kIidXAccessibility}}},
         {kGuidXGameApp, "XGameApplication", GetFallbackVtable()},
         {kGuidXAppCapture1, "XAppCapture", GetFallbackVtable(), {{kIidXAppCapture}}},
         {kGuidXAppCapture2, "XAppCaptureEx", GetFallbackVtable()},

@@ -32,6 +32,7 @@ extern "C" std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t
 #include "shims/d3d12_xs/d3d12_gpu_retirement.h"
 #include "shims/d3d12_xs/d3d12_allocation_trace.h"
 #include "shims/d3d12_xs/d3d12_page_pool.h"
+#include "shims/d3d12_xs/d3d12_private_data.h"
 #include "shims/d3d12_xs/d3d12_gpu_va_index.h"
 #include "shims/d3d12_xs/d3d12_desktop_window.h"
 #include "shims/d3d12_xs/d3d12_gpu_backing.h"
@@ -749,7 +750,11 @@ extern const void* const kResourceVtable[20];
 extern const abi::SlotKind kResourceVtableKinds[20];
 extern const void* const kPsoVtable[14];
 struct XboxPipelineState;
-void WINAPI Pso_GetDevice(XboxPipelineState* s, REFIID riid, void** ppv);
+HRESULT WINAPI Pso_GetDevice(XboxPipelineState* s, REFIID riid, void** ppv);
+HRESULT WINAPI Pso_GetPrivateData(XboxPipelineState* s, REFGUID guid, UINT* size, void* data);
+HRESULT WINAPI Pso_SetPrivateData(XboxPipelineState* s, REFGUID guid, UINT size, const void* data);
+HRESULT WINAPI Pso_SetPrivateDataInterface(XboxPipelineState* s, REFGUID guid, const IUnknown* object);
+HRESULT WINAPI Pso_SetName(XboxPipelineState* s, LPCWSTR name);
 extern const abi::SlotKind kPsoVtableKinds[14];
 extern const abi::SlotKind kCmdAllocVtableKinds[192];
 
@@ -1173,6 +1178,7 @@ struct XboxPipelineState {
     const void* const* vtable = kPsoVtable;
     std::atomic<ULONG> ref_count{1};
     XboxDevice* owner = nullptr;
+    GuestPrivateData private_data; // PKT-30 (R-04): slots 3-6; the native object may not exist yet
     std::atomic<ID3D12PipelineState*> ready_native{nullptr};
     std::atomic<bool> prewarmed_in_library{false};
     ID3D12PipelineState* native = nullptr;
@@ -1335,10 +1341,10 @@ const void* const kPsoVtable[14] = {
     XSX_ABI_SLOT(&XboxPipelineState::Qi),                            //   0 +0x000 QueryInterface
     XSX_ABI_SLOT(&XboxPipelineState::AddRef),                        //   1 +0x008 AddRef
     XSX_ABI_SLOT(&XboxPipelineState::Release),                       //   2 +0x010 Release
-    XSX_ABI_TRAP(PipelineState, 3),                                  //   3 +0x018 GetPrivateData
-    XSX_ABI_TRAP(PipelineState, 4),                                  //   4 +0x020 SetPrivateData
-    XSX_ABI_TRAP(PipelineState, 5),                                  //   5 +0x028 SetPrivateDataInterface
-    XSX_ABI_HINT(PipelineState, 6),                                  //   6 +0x030 SetName
+    XSX_ABI_SLOT(&Pso_GetPrivateData),                               //   3 +0x018 GetPrivateData
+    XSX_ABI_SLOT(&Pso_SetPrivateData),                               //   4 +0x020 SetPrivateData
+    XSX_ABI_SLOT(&Pso_SetPrivateDataInterface),                      //   5 +0x028 SetPrivateDataInterface
+    XSX_ABI_SLOT(&Pso_SetName),                                      //   6 +0x030 SetName
     XSX_ABI_SLOT(&Pso_GetDevice),                                    //   7 +0x038 GetDevice
     XSX_ABI_SLOT(&XboxPipelineState::GetCachedBlob),                 //   8 +0x040 GetCachedBlob
     XSX_ABI_TRAP(PipelineState, 9),                                  //   9 +0x048 GetGraphicsDesc
@@ -1348,8 +1354,8 @@ const void* const kPsoVtable[14] = {
     XSX_ABI_TRAP(PipelineState, 13),                                 //  13 +0x068 PatchShadersX
 };
 const abi::SlotKind kPsoVtableKinds[14] = {
-    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
-    abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::hint, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
+    abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap, abi::SlotKind::trap,
     abi::SlotKind::trap,
 };
@@ -1643,6 +1649,17 @@ struct XboxResource {
         }
         return out_desc;
     }
+    // Slot 18 (+0x90) GetProtectedResourceSession(riid, ppv). PKT-30 (R-04): the native resource answers; no resource
+    // is created with a session (CreateCommittedResource1 stops the title for one), so it reports none.
+    static HRESULT WINAPI GetProtectedResourceSession(XboxResource* s, REFIID riid, void** ppv) {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (!s) return E_INVALIDARG;
+        ID3D12Resource* native = s->native ? s->native : MaterializeLazyPlacedTexture(s);
+        Microsoft::WRL::ComPtr<ID3D12Resource1> resource1;
+        if (!native || FAILED(native->QueryInterface(IID_PPV_ARGS(&resource1)))) return E_NOINTERFACE;
+        return resource1->GetProtectedResourceSession(riid, ppv);
+    }
     static D3D12_RESOURCE_DESC1* WINAPI GetDesc1(void* a1, void* a2) {
         XboxResource* s = nullptr;
         D3D12_RESOURCE_DESC1* out_desc = nullptr;
@@ -1754,7 +1771,7 @@ const void* const kResourceVtable[20] = {
     XSX_ABI_TRAP(Resource, 15),                                      //  15 +0x078 GetPlacementDescX
     XSX_ABI_HINT(Resource, 16),                                      //  16 +0x080 GetValidationFlagsX
     XSX_ABI_HINT(Resource, 17),                                      //  17 +0x088 SetValidationFlagsX
-    XSX_ABI_TRAP(Resource, 18),                                      //  18 +0x090 GetProtectedResourceSession
+    XSX_ABI_SLOT(&XboxResource::GetProtectedResourceSession),        //  18 +0x090 GetProtectedResourceSession
     XSX_ABI_SLOT(&XboxResource::GetDesc1),                           //  19 +0x098 GetDesc1
 };
 const abi::SlotKind kResourceVtableKinds[20] = {
@@ -1762,7 +1779,7 @@ const abi::SlotKind kResourceVtableKinds[20] = {
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented,
     abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::implemented, abi::SlotKind::trap,
-    abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::trap, abi::SlotKind::implemented,
+    abi::SlotKind::hint, abi::SlotKind::hint, abi::SlotKind::implemented, abi::SlotKind::implemented,
 };
 
 // ---------------------------------------------------------------------------
@@ -10916,17 +10933,22 @@ struct XboxCommandList {
     }
     static const char* ResolveCopyEndpoint(std::uint64_t va, std::uint64_t bytes, bool write, CopyEndpoint& out) {
         UINT64 offset = 0;
+        bool imported = false;
         if (auto* buffer = ResolveBufferGlobal(va, &offset)) {
             const auto width = buffer->GetDesc().Width;
             if (offset > width || bytes > width - offset) return "range crosses the end of its buffer";
             D3D12_HEAP_PROPERTIES heap{};
-            if (FAILED(buffer->GetHeapProperties(&heap, nullptr)) || heap.Type == D3D12_HEAP_TYPE_CUSTOM)
-                return "buffer without a standard heap";
+            if (FAILED(buffer->GetHeapProperties(&heap, nullptr))) return "buffer without heap properties";
+            // PKT-30 (F-04): a zero-copy import of title pages (guest-VA buffer, GPU backing) lives in a custom heap
+            // and uses DEFAULT buffer states. The GPU reads and writes the title's own pages through it.
+            imported = heap.Type == D3D12_HEAP_TYPE_CUSTOM && UsesDefaultBufferStates(buffer, heap.Type);
+            if (heap.Type == D3D12_HEAP_TYPE_CUSTOM && !imported) return "buffer in a custom heap that is not a title import";
             out.buffer = buffer;
             out.offset = offset;
-            out.heap = heap.Type;
+            out.heap = imported ? D3D12_HEAP_TYPE_DEFAULT : heap.Type;
         }
-        out.host = HostRange(static_cast<std::uintptr_t>(va), bytes, write);
+        // The GPU copy into an import already lands in the title's memory; no write-back of the same bytes follows.
+        out.host = !imported && HostRange(static_cast<std::uintptr_t>(va), bytes, write);
         return out.buffer || out.host ? nullptr : "range is not mapped";
     }
     [[noreturn]] static void AbortMemoryCopy(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, const char* reason,
@@ -20990,19 +21012,60 @@ HRESULT WINAPI Dev4_CreateReservedResource1(XboxDevice* d, const D3D12_RESOURCE_
 D3D12_RESOURCE_ALLOCATION_INFO* WINAPI Dev4_GetResourceAllocInfo1(void* a1, void* a2, UINT visible_mask, UINT count,
                                                                  const D3D12_RESOURCE_DESC* descs,
                                                                  D3D12_RESOURCE_ALLOCATION_INFO1* per_resource) {
-    if (per_resource)
-        xsx::AbortUnimplementedApi("ID3D12Device", 95, "GetResourceAllocationInfo1 with per-resource information", _ReturnAddress());
-    return Dev_GetResourceAllocInfo(a1, a2, visible_mask, count, descs);
+    if (!per_resource) return Dev_GetResourceAllocInfo(a1, a2, visible_mask, count, descs);
+    // PKT-30 (RA P1-14): each resource's offset, alignment and size inside the shared allocation, from the same guest
+    // layouts as the total (GuestResourceAllocations places them in order at their alignments). Entries after an
+    // invalid description keep UINT64_MAX.
+    XboxDevice* d = nullptr;
+    D3D12_RESOURCE_ALLOCATION_INFO* sret_out = nullptr;
+    if (a1 && *reinterpret_cast<const void* const* const*>(a1) == kDeviceVtable) {
+        d = static_cast<XboxDevice*>(a1);
+        sret_out = static_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(a2);
+    } else {
+        sret_out = static_cast<D3D12_RESOURCE_ALLOCATION_INFO*>(a1);
+        d = static_cast<XboxDevice*>(a2);
+    }
+    if (!sret_out) return nullptr;
+    for (UINT i = 0; i < count; ++i) per_resource[i] = {UINT64_MAX, 0, UINT64_MAX};
+    if (!d || !descs || !count) {
+        *sret_out = {UINT64_MAX, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
+        return sret_out;
+    }
+    *sret_out = GuestResourceAllocations(d, visible_mask, count, descs, per_resource);
+    return sret_out;
 }
 HRESULT WINAPI DevX_RegisterPagePool2X(XboxDevice* d, std::uintptr_t base, UINT count, UINT flags, HANDLE* handle) {
     if (flags) xsx::AbortUnimplementedApi("ID3D12Device", 120, "RegisterPagePool2X with flags", _ReturnAddress());
     return DevX_RegisterPagePoolX(d, base, count, handle);
 }
 // PSO slot 7 GetDevice(riid, ppDevice).
-void WINAPI Pso_GetDevice(XboxPipelineState* s, REFIID riid, void** ppv) {
-    if (!ppv) return;
+// PKT-30 (R-04): the HRESULT the title checks (before, RAX held whatever the last call left).
+HRESULT WINAPI Pso_GetDevice(XboxPipelineState* s, REFIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
     *ppv = nullptr;
-    if (s && s->owner) XboxDevice::Qi(s->owner, riid, ppv);
+    if (!s || !s->owner) return E_FAIL;
+    return XboxDevice::Qi(s->owner, riid, ppv);
+}
+HRESULT WINAPI Pso_GetPrivateData(XboxPipelineState* s, REFGUID guid, UINT* size, void* data) {
+    return s ? s->private_data.Get(guid, size, data) : E_INVALIDARG;
+}
+HRESULT WINAPI Pso_SetPrivateData(XboxPipelineState* s, REFGUID guid, UINT size, const void* data) {
+    return s ? s->private_data.Set(guid, size, data) : E_INVALIDARG;
+}
+HRESULT WINAPI Pso_SetPrivateDataInterface(XboxPipelineState* s, REFGUID guid, const IUnknown* object) {
+    return s ? s->private_data.SetInterface(guid, object) : E_INVALIDARG;
+}
+// SetName is the debug-name private data (WKPDID_D3DDebugObjectNameW); a native object that exists now gets it too.
+HRESULT WINAPI Pso_SetName(XboxPipelineState* s, LPCWSTR name) {
+    if (!s) return E_INVALIDARG;
+    static constexpr GUID kDebugObjectNameW = {0x4cca5fd8, 0x921f, 0x42c8, {0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41}};
+    const UINT bytes = name ? static_cast<UINT>((std::wcslen(name) + 1u) * sizeof(wchar_t)) : 0u;
+    const HRESULT hr = s->private_data.Set(kDebugObjectNameW, bytes, name);
+    if (SUCCEEDED(hr) && name) {
+        if (ID3D12PipelineState* ready = s->ready_native.load(std::memory_order_acquire)) ready->SetName(name);
+        else if (s->native) s->native->SetName(name);
+    }
+    return hr;
 }
 
 const void* const kDeviceVtable[192] = {

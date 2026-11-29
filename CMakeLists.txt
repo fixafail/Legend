@@ -250,10 +250,11 @@ add_xsx_shim(shim_xgameruntime xgameruntime src/shims/xgameruntime/xgameruntime.
     src/shims/xgameruntime/task_queue.cpp
     src/shims/xgameruntime/gamesave_provider.cpp
     src/shims/xgameruntime/providers.cpp
+    src/shims/xgameruntime/accessibility_provider.cpp
     src/shims/xgameruntime/profile_picker.cpp
     src/shims/xgameruntime/profile_picker.rc
 )
-target_link_libraries(shim_xgameruntime PRIVATE Xinput9_1_0)
+target_link_libraries(shim_xgameruntime PRIVATE Xinput9_1_0 sapi ole32)
 
 add_xsx_shim(shim_httpclient libHttpClient.GDK src/shims/network/libHttpClient.GDK.def
     src/shims/network/httpclient_shim.cpp
