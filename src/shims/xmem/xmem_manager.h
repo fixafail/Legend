@@ -157,10 +157,16 @@ private:
 
     bool EnsureSectionCapacityLocked(std::size_t additional_pages);
     void* ReservePlaceholderApertureLocked(void* desired_addr, std::size_t aligned_size, std::size_t alignment);
+    // AUD-29 (A29-12): gives back an aperture this manager reserved and that maps no slot.
+    void ReleaseApertureLocked(void* base) noexcept;
     void RegisterReservationLocked(std::uintptr_t start, std::size_t bytes);
     bool EnsureStandalone64KPlaceholderLocked(std::uintptr_t slot_va);
     void CoalescePlaceholdersLocked(std::uintptr_t slot_va);
     bool MapSingle64KSlotLocked(std::uintptr_t slot_va, std::uintptr_t pfn_entry);
+    // AUD-29 (A29-08): maps every (slot, page) of a batch or none: a Windows mapping call that fails part way puts the
+    // slots changed before it back on their previous pages (and tries the failed slot too). False when it failed.
+    bool MapSlotsAtomicLocked(const std::uintptr_t* slots, std::uintptr_t base, std::uintptr_t count,
+                              const std::uintptr_t* page_array);
     void PreferLinearBackingLocked(std::uintptr_t slot_va, std::size_t page_id);
     // PKT-29: a mapping batch is checked whole before any slot changes, so a refused batch changes nothing.
     bool MappingBatchValidLocked(const std::uintptr_t* slots, std::uintptr_t base, std::uintptr_t count,
@@ -185,6 +191,9 @@ private:
     std::size_t remap_log_next_ = 0;
     std::uint64_t remap_log_lost_through_ = 0; // remaps up to this generation have no record
     std::atomic<std::uint64_t> remap_generation_{0};
+    // AUD-29 (A29-10): live remaps that began (raised before the slot becomes a placeholder); the fault handler's
+    // fast path for "no remap ever" uses it, as the generation moves only after the placeholder window opened.
+    std::atomic<std::uint64_t> remaps_begun_{0};
     struct GpuBacking {
         ~GpuBacking();
         HANDLE section = nullptr;

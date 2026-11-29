@@ -1,3 +1,4 @@
+#include "shims/d3d12_xs/d3d12_guest_read.h"
 #include "shims/d3d12_xs/d3d12_input_upload.h"
 #include "shims/d3d12_xs/d3d12_readable_region.h"
 #include "shims/d3d12_xs/d3d12_allocation_trace.h"
@@ -18,7 +19,7 @@ constexpr std::uint64_t kPlacement = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 
 bool ReadAddress(std::uint64_t address, void* destination, SIZE_T bytes) noexcept {
     SIZE_T copied = 0;
-    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+    return ReadGuestMemory(reinterpret_cast<const void*>(address),
                              destination, bytes, &copied) && copied == bytes;
 }
 
@@ -98,7 +99,7 @@ bool InputUploadPool::RefreshLiveBytes(ID3D12Resource* resource, std::uint64_t f
     scratch.resize(static_cast<size_t>(bytes));
     auto* current = scratch.data();
     SIZE_T read = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(guest_va), current,
+    if (!ReadGuestMemory(reinterpret_cast<const void*>(guest_va), current,
                            static_cast<SIZE_T>(bytes), &read) || read != bytes) return false;
     std::lock_guard lock(mutex_);
     const auto it = live_pages_.find(resource);

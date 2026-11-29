@@ -286,6 +286,20 @@ void* UnifiedMemoryManager::ReservePlaceholderApertureLocked(void* desired_addr,
     return base;
 }
 
+void UnifiedMemoryManager::ReleaseApertureLocked(void* base) noexcept {
+    const auto start = reinterpret_cast<std::uintptr_t>(base);
+    const auto ap = std::find_if(apertures_.begin(), apertures_.end(), [start](const ApertureRecord& a) { return a.base == start; });
+    if (ap == apertures_.end()) return;
+    const auto end = start + ap->size;
+    for (std::uintptr_t slot = start; slot < end; slot += kPageSize64K)
+        if (mapped_slots_.contains(slot)) return; // still maps a page: kept
+    // The slots may be split into 64-KiB placeholders; they are joined before the reservation goes.
+    (void)VirtualFree(base, ap->size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+    if (!VirtualFree(base, 0, MEM_RELEASE)) return;
+    free_placeholders_.erase(free_placeholders_.lower_bound(start), free_placeholders_.lower_bound(end));
+    apertures_.erase(ap);
+}
+
 void UnifiedMemoryManager::RegisterReservationLocked(std::uintptr_t start, std::size_t bytes) {
     const auto end = start + bytes;
     // Callers can release their placeholders directly through Win32. A new
@@ -545,9 +559,15 @@ bool UnifiedMemoryManager::FreePhysicalPages(std::uintptr_t num_pages, const std
         } catch (const std::bad_alloc&) {
             return false;
         }
-        for (const auto slot_va : slots) {
-            if (!MapSingle64KSlotLocked(slot_va, 0)) return false; // reported by the unmap; no page freed yet
+        // AUD-29 (A29-08): every slot is unmapped or none (a failure puts the earlier slots back on their pages).
+        std::vector<std::uintptr_t> none;
+        try {
+            none.assign(slots.size(), 0u);
+        } catch (const std::bad_alloc&) {
+            return false;
         }
+        if (!MapSlotsAtomicLocked(slots.data(), 0, slots.size(), none.data())) return false; // no page freed
+
         xsx::GlobalTelemetry().xmem_freed_mapped_pages.fetch_add(slots.size(), std::memory_order_relaxed);
         static std::atomic<std::uint32_t> logged{0};
         if (logged.fetch_add(1u, std::memory_order_relaxed) < 16u) {
@@ -732,6 +752,7 @@ bool UnifiedMemoryManager::MapSingle64KSlotLocked(std::uintptr_t slot_va, std::u
         if (mapped_it == mapped_slots_.end()) {
             return true; // Already unmapped
         }
+        remaps_begun_.fetch_add(1u, std::memory_order_acq_rel); // before the placeholder window (A29-10)
         if (!UnmapViewOfFile2(GetCurrentProcess(), reinterpret_cast<PVOID>(slot_va), MEM_PRESERVE_PLACEHOLDER)) {
             char msg[160]{};
             std::snprintf(msg, sizeof(msg), "UnmapViewOfFile2 failed at 0x%llX err=%lu",
@@ -761,6 +782,7 @@ bool UnifiedMemoryManager::MapSingle64KSlotLocked(std::uintptr_t slot_va, std::u
         }
         // PKT-29 (C-03): from here until MapViewOfFile3 the slot is a placeholder. A concurrent access faults there;
         // the fault handler waits for this remap and retries it (AccessRacedRemap).
+        remaps_begun_.fetch_add(1u, std::memory_order_acq_rel); // before the placeholder window (A29-10)
         if (!UnmapViewOfFile2(GetCurrentProcess(), reinterpret_cast<PVOID>(slot_va), MEM_PRESERVE_PLACEHOLDER)) {
             char msg[160]{};
             std::snprintf(msg, sizeof(msg), "UnmapViewOfFile2 for a remap failed at 0x%llX err=%lu",
@@ -865,7 +887,7 @@ std::size_t UnifiedMemoryManager::CopyRemaps(std::uint64_t after, std::uintptr_t
 
 bool UnifiedMemoryManager::AccessRacedRemap(std::uintptr_t address) const noexcept {
     // A thread that holds a lock of the manager is never made to wait for it (it faulted for another reason).
-    if (t_xmem_lock_depth != 0 || remap_generation_.load(std::memory_order_acquire) == 0) return false;
+    if (t_xmem_lock_depth != 0 || remaps_begun_.load(std::memory_order_acquire) == 0) return false;
     SharedXMemLock lock(mutex_); // waits for a remap in progress
     return mapped_slots_.contains(address & ~(static_cast<std::uintptr_t>(kPageSize64K) - 1u));
 }
@@ -888,12 +910,14 @@ void* UnifiedMemoryManager::MapPhysicalPages(void* virtual_address,
 
     const std::uintptr_t base_va = reinterpret_cast<std::uintptr_t>(base);
     // PKT-29: a batch with an invalid entry changes no slot (before, the slots ahead of it were already remapped).
-    if (!MappingBatchValidLocked(nullptr, base_va, num_pages, page_array)) return nullptr;
-    for (std::uintptr_t i = 0; i < num_pages; ++i) {
-        const std::uintptr_t pfn = page_array ? page_array[i] : 0;
-        if (!MapSingle64KSlotLocked(base_va + i * kPageSize64K, pfn)) {
-            return nullptr; // a Windows mapping call failed; it was reported
-        }
+    if (!MappingBatchValidLocked(nullptr, base_va, num_pages, page_array)) {
+        // AUD-29 (A29-12): the aperture reserved for this call goes back when the batch is refused.
+        if (!virtual_address) ReleaseApertureLocked(base);
+        return nullptr;
+    }
+    if (!MapSlotsAtomicLocked(nullptr, base_va, num_pages, page_array)) {
+        if (!virtual_address) ReleaseApertureLocked(base);
+        return nullptr; // a Windows mapping call failed; it was reported and the batch rolled back
     }
     static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_BUFFER_BACKING", nullptr, 0) != 0;
     if (trace && page_array && num_pages > 1) {
@@ -955,11 +979,36 @@ bool UnifiedMemoryManager::MapPhysicalPagesScatter(void* const* virtual_addresse
         return false;
     }
     if (!MappingBatchValidLocked(slots.data(), 0, num_pages, page_array)) return false;
-    for (std::uintptr_t i = 0; i < num_pages; ++i) {
-        const std::uintptr_t pfn = page_array ? page_array[i] : 0;
-        if (!MapSingle64KSlotLocked(slots[i], pfn)) {
-            return false; // a Windows mapping call failed; it was reported
+    return MapSlotsAtomicLocked(slots.data(), 0, num_pages, page_array); // rolled back when a mapping call failed
+}
+
+bool UnifiedMemoryManager::MapSlotsAtomicLocked(const std::uintptr_t* slots, std::uintptr_t base, std::uintptr_t count,
+                                                const std::uintptr_t* page_array) {
+    const auto slot_at = [&](std::uintptr_t i) { return slots ? slots[i] : base + i * kPageSize64K; };
+    std::vector<std::uintptr_t> previous;
+    try {
+        previous.reserve(static_cast<std::size_t>(count));
+        for (std::uintptr_t i = 0; i < count; ++i) {
+            const auto it = mapped_slots_.find(slot_at(i));
+            previous.push_back(it == mapped_slots_.end() ? 0u : it->second.pfn);
         }
+    } catch (const std::bad_alloc&) {
+        return false; // nothing changed yet
+    }
+    for (std::uintptr_t i = 0; i < count; ++i) {
+        if (MapSingle64KSlotLocked(slot_at(i), page_array ? page_array[i] : 0)) continue;
+        bool restored = true;
+        for (std::uintptr_t j = i + 1; j-- > 0;) {
+            const auto now = mapped_slots_.find(slot_at(j));
+            const std::uintptr_t current = now == mapped_slots_.end() ? 0u : now->second.pfn;
+            if (current != previous[j]) restored &= MapSingle64KSlotLocked(slot_at(j), previous[j]);
+        }
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "XMem mapping batch of %llu slots failed at slot %llu; %s",
+                      static_cast<unsigned long long>(count), static_cast<unsigned long long>(i),
+                      restored ? "the batch was rolled back" : "the rollback failed too, the slots are inconsistent");
+        XSX_LOG_ERROR("xmem.dll", msg);
+        return false;
     }
     return true;
 }

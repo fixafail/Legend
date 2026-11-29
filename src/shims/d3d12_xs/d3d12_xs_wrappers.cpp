@@ -26,6 +26,7 @@ extern "C" std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t
 #include "shims/d3d12_xs/d3d12_pipeline_stages.h"
 #include "shims/d3d12_xs/d3d12_pipeline_stream.h"
 #include "shims/d3d12_xs/d3d12_quad_sample_mask.h"
+#include "shims/d3d12_xs/d3d12_guest_read.h"
 #include "shims/d3d12_xs/d3d12_input_upload.h"
 #include "shims/d3d12_xs/d3d12_unified_upload.h"
 #include "shims/d3d12_xs/d3d12_indirect_rewrite.h"
@@ -793,6 +794,7 @@ GpuVaIndex g_va_mappings;
 struct RemappedOwner {
     std::uint64_t generation = 0;
     std::atomic<bool> reported{false};
+    bool incoherent_reported = false; // AUD-29 (A29-05): under g_va_mutex
 };
 std::unordered_map<const void*, RemappedOwner> g_remapped_owners;
 void ProcessTitleRemaps() noexcept;
@@ -964,16 +966,28 @@ const char* TitleVaReasonName(TitleVa::Reason reason) noexcept {
     }
 }
 
+// AUD-29 (A29-01): a registration whose native memory is the title's guest pages: a guest-VA import or a placed
+// buffer over imported pages or a PFN alias. A queued page mapping over its address changes what those bytes are; the
+// GPU must read them after the mapping, not the native buffer of the previous pages.
+bool OwnerShowsGuestPages(const void* owner) noexcept; // defined after XboxResource
+
 TitleVa ResolveTitleVa(D3D12_GPU_VIRTUAL_ADDRESS va) noexcept {
     TitleVa out{};
     if (va == 0ULL) return out;
     ProcessTitleRemaps(); // PKT-29 (M-01): registrations follow the title's current page mappings
     ID3D12Resource* texture = nullptr;
+    const bool pending = GlobalPendingPageDestinations().Overlaps(va, 1u);
     {
         std::shared_lock lock(g_va_mutex);
         // A buffer with a native address at this title address. Buffers win over textures that alias the
         // same title memory, because only a buffer can serve a buffer binding.
         if (const auto hit = g_va_mappings.FindTitle(va, D3D12_RESOURCE_DIMENSION_BUFFER, true); hit.resource) {
+            if (pending && OwnerShowsGuestPages(hit.owner)) {
+                out.kind = TitleVa::Kind::CpuInput;
+                out.pending_mapping = true;
+                out.resource = hit.resource;
+                return out;
+            }
             out.kind = TitleVa::Kind::Native;
             out.native = hit.translated;
             out.resource = hit.resource;
@@ -993,6 +1007,11 @@ TitleVa ResolveTitleVa(D3D12_GPU_VIRTUAL_ADDRESS va) noexcept {
     std::uint64_t pfn_off = 0ULL;
     if (const auto res = FindSharedPfnResourceGlobal(va, 1ULL, &pfn_off);
         res && res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (pending) { // a PFN alias shows the pages before the queued mapping (AUD-29, A29-01)
+            out.kind = TitleVa::Kind::CpuInput;
+            out.pending_mapping = true;
+            return out;
+        }
         out.kind = TitleVa::Kind::Native;
         out.native = res->GetGPUVirtualAddress() + pfn_off;
         out.resource = res.Get();
@@ -1007,13 +1026,13 @@ TitleVa ResolveTitleVa(D3D12_GPU_VIRTUAL_ADDRESS va) noexcept {
     }
     out.resource = texture;
     // PKT-29 (M-03): a queued page mapping decides what these bytes are; they are staged after it.
-    if (GlobalPendingPageDestinations().Overlaps(va, 1u)) {
+    if (pending) {
         out.kind = TitleVa::Kind::CpuInput;
         out.pending_mapping = true;
         return out;
     }
     std::uint8_t byte = 0u;
-    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(va), &byte, 1, nullptr)) {
+    if (ReadGuestMemory(reinterpret_cast<LPCVOID>(va), &byte, 1, nullptr)) {
         out.kind = TitleVa::Kind::CpuInput;
         return out;
     }
@@ -4100,7 +4119,7 @@ void LogComputeTableTrace(const char* stage, SIZE_T dest, const char* detail, UI
     std::uint32_t words[12]{};
     SIZE_T copied = 0;
     const SIZE_T want = (std::min<SIZE_T>)(sizeof(words), guest_bytes);
-    if (guest_va && want) ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(guest_va), words, want, &copied);
+    if (guest_va && want) ReadGuestMemory(reinterpret_cast<const void*>(guest_va), words, want, &copied);
     char hex[12 * 9 + 1]{};
     for (SIZE_T k = 0; k < copied / 4; ++k) std::snprintf(hex + k * 9, 10, "%08X ", words[k]);
     char msg[640]{};
@@ -4449,6 +4468,16 @@ void ReportRemappedBufferBinding(const void* owner, RemappedOwner& state, D3D12_
     XSX_LOG_ERROR("d3d12_xs.dll", line);
 }
 
+// AUD-29 (A29-12): a withdrawn guest-VA record whose native is a private copy no longer serves the PFN keys of the
+// previous pages: a page that XMem hands out again would otherwise be found with the old copy's bytes. A zero-copy
+// import keeps its keys (it shows those pages, wherever they are mapped). Under auto_va_mutex.
+void ForgetPrivateCopyPfnKeysLocked(XboxDevice* d, const ID3D12Resource* native) noexcept {
+    for (auto it = d->auto_va_by_pfn.begin(); it != d->auto_va_by_pfn.end();) {
+        if (it->second.resource == native && !it->second.imported) it = d->auto_va_by_pfn.erase(it);
+        else ++it;
+    }
+}
+
 void ProcessTitleRemaps() noexcept {
     const auto current = XMemGetRemapGeneration();
     if (current == g_remaps_seen.load(std::memory_order_acquire)) return;
@@ -4522,6 +4551,7 @@ void ProcessTitleRemaps() noexcept {
                 // The record stays alive (a binding in progress may still hold a pointer to it). Its native stays alive
                 // through auto_va_keepalive for GPU work that already uses it, and keeps serving other title addresses
                 // of the previous pages through auto_va_by_pfn.
+                ForgetPrivateCopyPfnKeysLocked(d, it->second->resource.Get());
                 d->auto_va_retired.push_back(std::move(it->second));
                 d->auto_va_by_base.erase(it);
                 withdrawn.push_back(c.owner);
@@ -4538,6 +4568,18 @@ void ProcessTitleRemaps() noexcept {
             if (c.dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
                 auto& state = g_remapped_owners[c.owner];
                 state.generation = seen;
+                if (OwnerShowsGuestPages(c.owner) && !state.incoherent_reported) {
+                    // AUD-29 (A29-05): its native memory is the previous pages (an import or a PFN alias), so every
+                    // later GPU access sees them; a safety-net fault, the run is invalid.
+                    state.incoherent_reported = true;
+                    xsx::GlobalTelemetry().net_incoherent_backings.fetch_add(1u, std::memory_order_relaxed);
+                    char line[220]{};
+                    std::snprintf(line, sizeof(line),
+                                  "SAFETY NET: the title remapped pages under the placed buffer %p at 0x%llX, whose native "
+                                  "memory is the previous pages; the GPU sees them, the run is invalid",
+                                  c.owner, static_cast<unsigned long long>(c.guest));
+                    XSX_LOG_ERROR("d3d12_xs.dll", line);
+                }
             } else {
                 static std::atomic<std::uint32_t> logged{0};
                 if (logged.fetch_add(1u, std::memory_order_relaxed) < 16u) {
@@ -4976,6 +5018,28 @@ struct XboxCommandList {
         for (auto& chunk : command_memory) chunk.used = 0;
         command_memory_blocks.clear();
         live_command_memory.clear();
+        title_slots.clear();
+        title_slots_overflow = false;
+        remap_generation_at_record = XMemGetRemapGeneration();
+    }
+    // AUD-29 (A29-03): the 64-KiB title slots this recording bound (native or staged) and the remap generation it began
+    // at. A list recorded before the title remapped one of them and submitted after keeps the previous pages' buffers
+    // and bytes; the submission reports it (a safety-net fault) instead of running it silently.
+    std::unordered_set<std::uint64_t> title_slots;
+    bool title_slots_overflow = false;
+    std::uint64_t remap_generation_at_record = 0;
+    void NoteTitleRange(std::uint64_t va, std::uint64_t bytes) noexcept {
+        if (!va || title_slots_overflow) return;
+        const std::uint64_t first = va >> 16, last = (va + (bytes ? bytes : 1u) - 1u) >> 16;
+        if (last - first >= 65536u) { // a binding over 4 GiB: not tracked slot by slot
+            title_slots_overflow = true;
+            return;
+        }
+        try {
+            for (std::uint64_t slot = first; slot <= last; ++slot) title_slots.insert(slot);
+        } catch (...) {
+            title_slots_overflow = true;
+        }
     }
     std::array<std::uint32_t, 256> compute_root_sgprs{};
     // PKT-33 (RA P1-06): the graphics root constants in the root dword layout, for pointers the shaders read in them.
@@ -5639,7 +5703,7 @@ struct XboxCommandList {
                         SIZE_T copied{};
                         auto& words = table.guest_words[k];
                         const auto address = table.guest_address + UINT64(k) * table.guest_stride;
-                        if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                        if (ReadGuestMemory(reinterpret_cast<const void*>(address),
                             words.data(), sizeof(words), &copied) && copied == sizeof(words))
                             table.guest_read |= 1u << k;
                         if (ProducerUavRegistry::TracePlacedCalls()) {
@@ -6834,10 +6898,14 @@ struct XboxCommandList {
         if (!s || !s->native || !s->owner || !s->owner->native) return;
         // No Windows allocation starts below 64 KiB; the directory covers 44 address bits.
         if (gva < 0x10000ULL || gva >= (1ULL << 44)) return;
+        ProcessTitleRemaps(); // AUD-29 (A29-02): a remapped import leaves the directory before it is asked
         std::uint32_t perm = 0u;
         if (QueryVaDirPerm(s->owner, gva, perm) && (perm & 1u) != 0u && (!writable || (perm & 2u) != 0u)) {
             return;
         }
+        // AUD-29 (A29-04): the remap generation before the page query; a remap between the query and the
+        // registration below would leave an import of the previous pages registered for good.
+        const std::uint64_t generation_at_query = XMemGetRemapGeneration();
         xsx::mem::XMemMappedRun run{};
         if (!XMemQueryMappedRun(static_cast<std::uintptr_t>(gva), &run) ||
             gva < run.linear_begin || gva >= run.linear_end) {
@@ -6984,6 +7052,43 @@ struct XboxCommandList {
             }
         }
 
+        // AUD-29 (A29-04): a remap of these pages after the page query and before the registration was processed
+        // without seeing this record; the import shows the previous pages. It is withdrawn and the binding imports the
+        // current pages once more.
+        if (entry_ptr && XMemGetRemapGeneration() != generation_at_query) {
+            std::uintptr_t remapped[256]{};
+            std::uint64_t newest = 0;
+            BOOL lost = FALSE;
+            const auto count = XMemCopyRemaps(generation_at_query, remapped, std::size(remapped), &newest, &lost);
+            bool stale = lost != FALSE || count == std::size(remapped);
+            for (std::size_t i = 0; i < count && !stale; ++i)
+                stale = remapped[i] < base + size && remapped[i] + 0x10000ULL > base;
+            if (stale) {
+                const void* withdrawn = nullptr;
+                {
+                    AutoVaLock lock(d->auto_va_mutex);
+                    const auto it = d->auto_va_by_base.find(base);
+                    if (it != d->auto_va_by_base.end() && it->second.get() == entry_ptr) {
+                        withdrawn = entry_ptr;
+                        ForgetPrivateCopyPfnKeysLocked(d, it->second->resource.Get());
+                        d->auto_va_retired.push_back(std::move(it->second));
+                        d->auto_va_by_base.erase(it);
+                    }
+                }
+                if (withdrawn) {
+                    UnregisterResourceVa(withdrawn);
+                    xsx::GlobalTelemetry().remapped_backings_retired.fetch_add(1u, std::memory_order_relaxed);
+                    thread_local int retry_depth = 0;
+                    if (retry_depth < 2) {
+                        ++retry_depth;
+                        EnsureGuestVaDirBacked(s, gva, writable);
+                        --retry_depth;
+                    }
+                    return;
+                }
+            }
+        }
+
         if (need_init_upload && entry_ptr && entry_ptr->resource) {
             D3D12_HEAP_PROPERTIES up_hp{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
@@ -6996,7 +7101,7 @@ struct XboxCommandList {
                 void* mapped = nullptr;
                 if (SUCCEEDED(up_res->Map(0u, nullptr, &mapped)) && mapped) {
                     SIZE_T copied = 0u;
-                    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(base),
+                    if (!ReadGuestMemory(reinterpret_cast<LPCVOID>(base),
                             mapped, static_cast<SIZE_T>(size), &copied) || copied < size) {
                         std::memset(static_cast<std::uint8_t*>(mapped) + copied, 0, static_cast<std::size_t>(size - copied));
                     }
@@ -7828,7 +7933,7 @@ struct XboxCommandList {
             if (cpu_indices.BufferLocation && index_bytes && index_bytes <= cpu_limit) {
                 snapshot.resize(static_cast<size_t>(index_bytes));
                 SIZE_T read{};
-                if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(cpu_indices.BufferLocation + offset),
+                if (ReadGuestMemory(reinterpret_cast<const void*>(cpu_indices.BufferLocation + offset),
                         snapshot.data(), snapshot.size(), &read) && read == snapshot.size())
                     std::ofstream(dir / "indices.bin", std::ios::binary).write(snapshot.data(), static_cast<std::streamsize>(read));
             } else if (capture_native && !cpu_indices.BufferLocation && index_bytes) {
@@ -7857,7 +7962,7 @@ struct XboxCommandList {
                 std::array<UINT, 8> words{};
                 SIZE_T copied{};
                 const auto descriptor_bytes = (std::min<SIZE_T>)(sizeof(words), bound_cbv_xh->placed_stride);
-                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr), words.data(),
+                if (!ReadGuestMemory(reinterpret_cast<const void*>(addr), words.data(),
                     descriptor_bytes, &copied) || copied != descriptor_bytes) continue;
                 GuestView token{};
                 std::memcpy(&token, words.data(), sizeof(token));
@@ -7972,7 +8077,7 @@ struct XboxCommandList {
                 }
                 const auto size = (std::min<UINT64>)(bytes, cpu_limit);
                 if (data && size > snapshot.size()) snapshot.resize(static_cast<size_t>(size));
-                if (data && size && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(data),
+                if (data && size && ReadGuestMemory(reinterpret_cast<const void*>(data),
                     snapshot.data(), static_cast<SIZE_T>(size), &copied) && copied == size)
                     std::ofstream(dir / (std::to_string(table) + "_" + std::to_string(i) + ".bin"),
                         std::ios::binary).write(snapshot.data(), static_cast<std::streamsize>(copied));
@@ -8812,6 +8917,7 @@ struct XboxCommandList {
             GraphicsCpuTimer measure(TimedPath::Address);
             const auto resolved = ResolveTitleVa(va);
             if (resolution) *resolution = resolved;
+            if (resolved.kind != TitleVa::Kind::Unresolved) s->NoteTitleRange(va, size); // AUD-29 (A29-03)
             if (resolved.kind == TitleVa::Kind::Native) return resolved.native;
             // PKT-29 (M-03): any byte of the binding under a queued page mapping stages the binding after it.
             if ((resolved.kind == TitleVa::Kind::CpuInput ||
@@ -9041,7 +9147,7 @@ struct XboxCommandList {
                 batch_end = i + (std::min)(slots_per_batch, n - i);
                 const SIZE_T bytes = static_cast<SIZE_T>((batch_end - i - 1) * guest_stride + slot_bytes);
                 SIZE_T copied = 0;
-                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va + i * guest_stride),
+                if (!ReadGuestMemory(reinterpret_cast<const void*>(va + i * guest_stride),
                                        snapshot.data(), bytes, &copied) || copied != bytes) return;
                 if (mirror_table)
                     RememberPlacedTableBytes(&heap, logical_slot + i, native_slot + static_cast<UINT>(i),
@@ -9183,8 +9289,7 @@ struct XboxCommandList {
                         while (pos < bytes) {
                             const UINT step = (std::min<UINT>)(static_cast<UINT>(chunk.size()), bytes - pos);
                             SIZE_T copied = 0;
-                            if (!ReadProcessMemory(GetCurrentProcess(),
-                                                   reinterpret_cast<const void*>(token.value + pos),
+                            if (!ReadGuestMemory(reinterpret_cast<const void*>(token.value + pos),
                                                    chunk.data(), step, &copied) ||
                                 copied != step || std::memcmp(chunk.data(), prev->mapped + pos, step) != 0) {
                                 same = false;
@@ -9683,7 +9788,7 @@ struct XboxCommandList {
                 // PKT-29 (M-03): indices behind a queued page mapping are not known yet; the vertices are then staged whole.
                 const bool indices_pending = GlobalPendingPageDestinations().Overlaps(view.BufferLocation, view.SizeInBytes);
                 if (s->cpu_vertex_mask && !indices_pending &&
-                    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(view.BufferLocation),
+                    ReadGuestMemory(reinterpret_cast<const void*>(view.BufferLocation),
                                       s->index_scratch.data(), view.SizeInBytes, nullptr)) {
                     view.BufferLocation = reinterpret_cast<UINT64>(s->index_scratch.data());
                     GraphicsCpuTimer scan(TimedPath::IndexScan);
@@ -10408,7 +10513,7 @@ struct XboxCommandList {
                                 if (const auto va = s->PlacedTableAddress(s->compute_tables, t, base, k)) {
                                     GuestView gv{};
                                     SIZE_T copied{};
-                                    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va),
+                                    if (ReadGuestMemory(reinterpret_cast<const void*>(va),
                                             &gv, sizeof(gv), &copied) && copied == sizeof(gv)) {
                                         sd.guest_kind = gv.kind;
                                         sd.guest_size = gv.size;
@@ -10569,7 +10674,7 @@ struct XboxCommandList {
                         for (UINT i = 0; i < table.guest_count && i < 16 && table.base + i < observation.slots->count; ++i) {
                             std::array<UINT, 4> words{};
                             SIZE_T copied{};
-                            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(table.guest_address +
+                            if (!ReadGuestMemory(reinterpret_cast<const void*>(table.guest_address +
                                     UINT64(i) * table.guest_stride), words.data(), sizeof(words), &copied) ||
                                 copied != sizeof(words)) continue;
                             GuestView token{};
@@ -11434,7 +11539,7 @@ struct XboxCommandList {
             s->host_copy_fence->SetEventOnCompletion(s->host_copy_value, nullptr);
         for (const auto& read : s->host_copy_reads) {
             SIZE_T got = 0;
-            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(read.source), read.staging,
+            if (!ReadGuestMemory(reinterpret_cast<const void*>(read.source), read.staging,
                                    static_cast<SIZE_T>(read.bytes), &got) || got != read.bytes)
                 AbortMemoryCopy(0, read.source, read.bytes, "source unmapped at submission", nullptr);
         }
@@ -12446,9 +12551,12 @@ struct XboxCommandQueue {
                 applied = true;
                 result = s->owner->page_pools.Apply(std::move(remap), s->pipe_markers, s->owner->native, s->native, &serial);
                 if (FAILED(result)) {
-                    char line[128];
-                    std::snprintf(line, sizeof(line), "CopyPageMappingsBatchX could not queue its mapping hr=0x%08lX",
-                                  static_cast<unsigned long>(result));
+                    // AUD-29 (A29-11): the bytes staged behind this mapping come from the previous pages; a safety-net
+                    // fault (the title already had S_OK when the mapping was held).
+                    xsx::GlobalTelemetry().net_incoherent_backings.fetch_add(1u, std::memory_order_relaxed);
+                    char line[160];
+                    std::snprintf(line, sizeof(line), "SAFETY NET: CopyPageMappingsBatchX could not queue its mapping hr=0x%08lX; "
+                                  "the run is invalid", static_cast<unsigned long>(result));
                     XSX_LOG_ERROR("D3D12", line);
                     return true;
                 }
@@ -12624,6 +12732,46 @@ struct XboxCommandQueue {
         }
         return hr;
     }
+    // AUD-29 (A29-03): see XboxCommandList::title_ranges.
+    static void ReportRemapsSinceRecording(XboxCommandList* xcl) noexcept {
+        if (xcl->title_slots.empty() && !xcl->title_slots_overflow) return;
+        if (XMemGetRemapGeneration() == xcl->remap_generation_at_record) return;
+        std::uintptr_t remapped[512]{};
+        std::uint64_t after = xcl->remap_generation_at_record;
+        bool hit = false, unknown = xcl->title_slots_overflow;
+        std::uint64_t first = 0;
+        for (;;) {
+            std::uint64_t newest = after;
+            BOOL lost = FALSE;
+            const auto n = XMemCopyRemaps(after, remapped, std::size(remapped), &newest, &lost);
+            if (lost) unknown = true;
+            for (std::size_t i = 0; i < n && !hit; ++i) {
+                if (xcl->title_slots.contains(remapped[i] >> 16)) {
+                    hit = true;
+                    first = remapped[i];
+                }
+            }
+            after = (std::max)(after, newest);
+            if (hit || lost || n < std::size(remapped)) break;
+        }
+        xcl->remap_generation_at_record = after; // each remap is reported once per list
+        if (!hit && !unknown) return;
+        xsx::GlobalTelemetry().net_incoherent_backings.fetch_add(1u, std::memory_order_relaxed);
+        static std::atomic<std::uint32_t> logged{0};
+        if (logged.fetch_add(1u, std::memory_order_relaxed) >= 32u) return;
+        char line[240]{};
+        if (hit)
+            std::snprintf(line, sizeof(line),
+                          "SAFETY NET: list %p was recorded before the title remapped the slot 0x%llX it binds and runs after; "
+                          "it shows the previous pages, the run is invalid", static_cast<void*>(xcl),
+                          static_cast<unsigned long long>(first));
+        else
+            std::snprintf(line, sizeof(line),
+                          "SAFETY NET: list %p was recorded before page remaps that cannot be checked against its bindings "
+                          "(remap log or binding beyond 4 GiB); the run is invalid", static_cast<void*>(xcl));
+        XSX_LOG_ERROR("d3d12_xs.dll", line);
+    }
+
     static void WINAPI ExecuteCommandLists(XboxCommandQueue* s, UINT count, void* const* lists) {
 #ifdef XSX_ENABLE_TRACE_OP
         PollDrawProbes();
@@ -12666,6 +12814,7 @@ struct XboxCommandQueue {
                 }
             }
             auto* nl = UnwrapCommandList(lists[i]);
+            if (wrapped) ReportRemapsSinceRecording(xcl);
             if (nl && nl->GetType() == q_type) sub.lists.push_back({wrapped ? xcl : nullptr, nl});
         }
         if ((BisectFlags() & kBisectSkipSubmit) != 0u) sub.lists.clear();
@@ -12867,14 +13016,16 @@ struct XboxCommandQueue {
         // Pages a native buffer also holds (PFN alias): GPU writes to that buffer are not in the title bytes.
         std::uint64_t alias_offset = 0;
         if (FindSharedPfnResourceGlobal(live.guest_va, 1ULL, &alias_offset)) {
+            // AUD-29 (A29-11): GPU writes to that buffer are not in the staged copy; a safety-net fault.
+            xsx::GlobalTelemetry().net_incoherent_backings.fetch_add(1u, std::memory_order_relaxed);
             static std::atomic<std::uint32_t> logged{0};
             if (logged.fetch_add(1u, std::memory_order_relaxed) < 16u) {
                 char msg[220]{};
                 std::snprintf(msg, sizeof(msg),
-                              "Title bytes 0x%llX staged after a queued page mapping lie on pages a native buffer also holds; "
-                              "GPU writes to that buffer are not in the staged copy",
+                              "SAFETY NET: title bytes 0x%llX staged after a queued page mapping lie on pages a native buffer "
+                              "also holds; GPU writes to that buffer are not in the staged copy, the run is invalid",
                               static_cast<unsigned long long>(live.guest_va));
-                XSX_LOG_WARN("D3D12", msg);
+                XSX_LOG_ERROR("D3D12", msg);
             }
         }
     }
@@ -13220,8 +13371,7 @@ struct XboxCommandQueue {
                     if (!guest_stride || sc.logical_slot >= sc.heap->placed_byte_size / guest_stride) continue;
                     GuestView cur_tok{};
                     SIZE_T copied = 0;
-                    if (!ReadProcessMemory(GetCurrentProcess(),
-                            reinterpret_cast<const void*>(sc.heap->placed_cpu_base + sc.logical_slot * guest_stride),
+                    if (!ReadGuestMemory(reinterpret_cast<const void*>(sc.heap->placed_cpu_base + sc.logical_slot * guest_stride),
                             &cur_tok, sizeof(cur_tok), &copied) || copied != sizeof(cur_tok)) continue;
                     if (cur_tok.kind != sc.expected_token.kind || cur_tok.value != sc.expected_token.value ||
                         cur_tok.size != sc.expected_token.size) continue;
@@ -13443,7 +13593,7 @@ struct XboxCommandQueue {
                             std::array<UINT, 4> cb_words{};
                             SIZE_T cb_read{};
                             const SIZE_T cb_want = (std::min<SIZE_T>)(sizeof(cb_words), sd.guest_size);
-                            if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(sd.guest_value),
+                            if (ReadGuestMemory(reinterpret_cast<const void*>(sd.guest_value),
                                                   cb_words.data(), cb_want, &cb_read) && cb_read >= 4) {
                                 sl_ss << " cbv_cpu_dwords=" << std::hex;
                                 for (SIZE_T wi = 0; wi < cb_read / 4; ++wi)
@@ -14912,7 +15062,7 @@ HRESULT UploadResourceUnifiedSlice(XboxResource* s, UINT sub, const D3D12_RANGE*
         if (buffer && base != s->cpu_shadow_ptr) {
             local_copy.resize(bytes);
             SIZE_T copied = 0;
-            if (!ReadProcessMemory(GetCurrentProcess(), base + sub_off, local_copy.data(), bytes, &copied)
+            if (!ReadGuestMemory(base + sub_off, local_copy.data(), bytes, &copied)
                 || copied != bytes) return E_FAIL;
         } else {
             local_copy.assign(base + sub_off, base + sub_off + bytes);
@@ -14980,7 +15130,7 @@ std::size_t ReadLazyTexSample(const void* data, std::size_t byte_len,
     std::size_t size = 0;
     const auto copy = [&](std::size_t offset, std::size_t count) {
         SIZE_T got = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), bytes + offset, sample.data() + size, count, &got) || got != count)
+        if (!ReadGuestMemory(bytes + offset, sample.data() + size, count, &got) || got != count)
             return false;
         size += count;
         return true;
@@ -17432,6 +17582,8 @@ void CreateNativeUav(XboxDevice* d, void* res, void* cnt, const D3D12_UNORDERED_
     }
 }
 Microsoft::WRL::ComPtr<ID3D12Resource> LateAddressBacking(GuestView token, UINT64& offset) {
+    // AUD-29 (A29-02): the submission path follows remaps too (before, only the four resolve functions did).
+    ProcessTitleRemaps();
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
     {
         std::shared_lock lock(g_va_mutex);
@@ -17439,6 +17591,11 @@ Microsoft::WRL::ComPtr<ID3D12Resource> LateAddressBacking(GuestView token, UINT6
         if (hit.resource) {
             buffer = hit.resource;
             offset = hit.offset;
+            // AUD-29 (A29-06): a use of a placed buffer whose pages were remapped is counted here as well.
+            if (!g_remapped_owners.empty()) {
+                if (const auto remapped = g_remapped_owners.find(hit.owner); remapped != g_remapped_owners.end())
+                    ReportRemappedBufferBinding(hit.owner, remapped->second, token.value);
+            }
         }
     }
     if (!buffer) {
@@ -17483,6 +17640,7 @@ UINT WriteRawAddressSrv(XboxDevice* d, D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12R
 // cache. Unchanged bytes keep their upload, and a slot that already shows its upload is not written again.
 void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<Microsoft::WRL::ComPtr<IUnknown>>& retained,
                        const GuestViewStore::Consumer& consumer, bool capture_inputs) {
+    ProcessTitleRemaps(); // AUD-29 (A29-02): address views of this submission see the current page mappings
     const bool profile = ProfileSubmittedAddressSrvs();
     const auto start = profile ? xsx::QueryQpcNow() : 0;
     UINT scoped_heaps = 0, full_heaps = 0, constants = 0, late = 0, writes = 0, kept = 0;
@@ -17930,8 +18088,8 @@ HRESULT WINAPI DevX_ObservePlacedUav(XboxDevice* d, const D3D12_RESOURCE_DESC* r
     PlacedUavDesc extended{};
     SIZE_T read{};
     const bool readable =
-        ReadProcessMemory(GetCurrentProcess(), placed, &extended, sizeof(extended), &read) && read == sizeof(extended) &&
-        ReadProcessMemory(GetCurrentProcess(), resource_desc, &resource, sizeof(resource), &read) && read == sizeof(resource);
+        ReadGuestMemory(placed, &extended, sizeof(extended), &read) && read == sizeof(extended) &&
+        ReadGuestMemory(resource_desc, &resource, sizeof(resource), &read) && read == sizeof(resource);
     HRESULT materialized = S_FALSE;
     GuestView token{};
     if (apply) {
@@ -18897,7 +19055,7 @@ const GUID* MatchReadablePsoGuid(std::uint64_t ptr) noexcept {
 inline bool SafeReadGuestBytes(std::uint64_t addr, void* dst, std::size_t bytes) noexcept {
     if (addr < 0x10000ULL || !dst || bytes == 0u || bytes > (16u << 20)) return false;
     SIZE_T got = 0u;
-    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), dst, bytes, &got) && got == bytes;
+    return ReadGuestMemory(reinterpret_cast<LPCVOID>(addr), dst, bytes, &got) && got == bytes;
 }
 
 inline std::uint32_t ReadLe32(const std::uint8_t* p) noexcept {
@@ -21624,6 +21782,14 @@ HRESULT WINAPI Pso_SetPrivateData(XboxPipelineState* s, REFGUID guid, UINT size,
 HRESULT WINAPI Pso_SetPrivateDataInterface(XboxPipelineState* s, REFGUID guid, const IUnknown* object) {
     return s ? s->private_data.SetInterface(guid, object) : E_INVALIDARG;
 }
+bool OwnerShowsGuestPages(const void* owner) noexcept {
+    if (!owner) return false;
+    const bool placed = *static_cast<const void* const* const*>(owner) == kResourceVtable;
+    if (!placed) return true; // a guest-VA buffer record
+    const auto* xr = static_cast<const XboxResource*>(owner);
+    return xr->imported_backing || xr->tracks_pfn_alias;
+}
+
 HRESULT SessionlessProtectedSessionAnswer(XboxDevice* device, REFIID riid, void** ppv) noexcept {
     static std::once_flag once;
     static HRESULT answer = E_NOINTERFACE;

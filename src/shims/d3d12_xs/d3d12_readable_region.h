@@ -1,5 +1,7 @@
 #pragma once
 
+#include "shims/d3d12_xs/d3d12_guest_read.h"
+
 #include <windows.h>
 #include <algorithm>
 #include <cstdint>
@@ -18,10 +20,14 @@ public:
             if (cursor < begin_ || cursor >= end_) {
                 MEMORY_BASIC_INFORMATION info{};
                 ++queries_;
-                if (!VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) ||
-                    info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) ||
-                    !(info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                                      PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) break;
+                const auto readable = [&] {
+                    return VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) &&
+                           info.State == MEM_COMMIT && !(info.Protect & PAGE_GUARD) &&
+                           (info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+                };
+                // AUD-29 (A29-07): a slot in the middle of an XMem remap is a placeholder for a moment.
+                if (!readable() && !(WaitForGuestRemap(cursor) && readable())) break;
                 const auto base = reinterpret_cast<std::uint64_t>(info.BaseAddress);
                 if (info.RegionSize > UINT64_MAX - base || base + info.RegionSize <= cursor) break;
                 begin_ = base;

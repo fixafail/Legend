@@ -58,6 +58,9 @@ struct WatchedHeapEntry {
     std::vector<std::uint16_t> nonzero_slots_per_block;
     std::vector<std::uint32_t> resident_logical_slot;
     std::vector<PVOID> scratch_pages;
+    // AUD-29 (A29-09): dirty pages another heap's GetWriteWatch reset: small XMem blocks share 4-KiB pages, and a
+    // reset for one heap cleared the dirty bit of a second heap in the same page. They are inspected at its next sync.
+    std::vector<std::uint64_t> inherited_dirty_pages;
 };
 
 std::mutex g_watch_mutex;
@@ -540,14 +543,33 @@ void SyncPlacedDescriptorHeapWatched(const void* owner,
                                              &page_cnt,
                                              &gran);
             if (ww_rc == 0u) {
-                if (page_cnt == 0u) {
+                const std::uint64_t psize = (gran >= 4096u) ? gran : 4096u;
+                // Pages this reset also cleared for other watched heaps go to them (AUD-29, A29-09).
+                for (ULONG_PTR p = 0u; p < page_cnt; ++p) {
+                    const auto page_va = reinterpret_cast<std::uint64_t>(ent->scratch_pages[p]);
+                    for (auto& other : g_watched_heaps) {
+                        if (&other == ent || !other.supports_write_watch) continue;
+                        const auto other_end = other.placed_base + other.logical_slot_count * static_cast<std::uint64_t>(other.placed_stride);
+                        if (page_va < other_end && page_va + psize > other.placed_base) {
+                            try {
+                                other.inherited_dirty_pages.push_back(page_va);
+                            } catch (...) {
+                                other.supports_write_watch = false; // falls back to full scans
+                            }
+                        }
+                    }
+                }
+                std::vector<std::uint64_t> inherited;
+                inherited.swap(ent->inherited_dirty_pages);
+                if (page_cnt == 0u && inherited.empty()) {
                     g_stat_idle_exits.fetch_add(1u, std::memory_order_relaxed);
                     return;
                 }
-                g_stat_dirty_pages.fetch_add(static_cast<std::uint64_t>(page_cnt), std::memory_order_relaxed);
-                const std::uint64_t psize = (gran >= 4096u) ? gran : 4096u;
-                for (ULONG_PTR p = 0u; p < page_cnt; ++p) {
-                    const auto page_va = reinterpret_cast<std::uint64_t>(ent->scratch_pages[p]);
+                g_stat_dirty_pages.fetch_add(static_cast<std::uint64_t>(page_cnt + inherited.size()), std::memory_order_relaxed);
+                const auto total = page_cnt + static_cast<ULONG_PTR>(inherited.size());
+                for (ULONG_PTR p = 0u; p < total; ++p) {
+                    const auto page_va = p < page_cnt ? reinterpret_cast<std::uint64_t>(ent->scratch_pages[p])
+                                                      : inherited[static_cast<std::size_t>(p - page_cnt)];
                     const std::uint64_t page_end = page_va + psize;
                     if (page_end <= ent->placed_base || page_va >= ent->placed_base + watch_bytes) continue;
                     if (!IsReadableRange(page_va, static_cast<std::size_t>(psize))) continue;

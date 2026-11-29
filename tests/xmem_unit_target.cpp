@@ -351,6 +351,50 @@ bool TestRemapLogAndBatches() {
     return ok;
 }
 
+// AUD-29 (A29-07): readers that do not fault but ask the kernel (ReadProcessMemory, as the D3D12 shim reads title
+// bytes) fail in the moment a remap holds the slot as a placeholder. A failed read that asks XMem for the slot waits for
+// the remap and reads one of the two pages; no read fails. Without the wait (negative control) some reads fail.
+bool TestRemapRaceKernelReads() {
+    std::uintptr_t n = 2, pfns[2]{};
+    if (!AssertTrue(XMemAllocatePhysicalPages(0, &n, pfns) && n == 2, "AUD-29 A29-07: pages")) return false;
+    const std::uint32_t words[2] = {0xC0DE0001u, 0xC0DE0002u};
+    bool ok = AssertTrue(XMemWritePhysicalPages(pfns, 0, words, 4) && XMemWritePhysicalPages(pfns + 1, 0, words + 1, 4),
+                         "AUD-29 A29-07: page markers");
+    void* slot = XMemMapPhysicalPages(nullptr, 1, pfns);
+    if (!AssertTrue(slot != nullptr, "AUD-29 A29-07: map")) return false;
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> reads{0}, failed{0}, wrong{0}, unguarded_failed{0};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            std::uint32_t value = 0;
+            SIZE_T got = 0;
+            bool done = ReadProcessMemory(GetCurrentProcess(), slot, &value, 4, &got) && got == 4;
+            if (!done) {
+                unguarded_failed.fetch_add(1u, std::memory_order_relaxed);
+                xsx::mem::XMemMappedRun run{};
+                done = XMemQueryMappedRun(reinterpret_cast<std::uintptr_t>(slot), &run) &&
+                       ReadProcessMemory(GetCurrentProcess(), slot, &value, 4, &got) && got == 4;
+            }
+            if (!done) failed.fetch_add(1u, std::memory_order_relaxed);
+            else if (value != words[0] && value != words[1]) wrong.fetch_add(1u, std::memory_order_relaxed);
+            reads.fetch_add(1u, std::memory_order_relaxed);
+        }
+    });
+    const auto started = GetTickCount64();
+    while (reads.load() == 0u && GetTickCount64() - started < 30000u) SwitchToThread();
+    for (int i = 0; ok && i < 4000; ++i) ok &= XMemMapPhysicalPagesScatter(&slot, 1, pfns + ((i + 1) & 1)) != FALSE;
+    stop.store(true);
+    reader.join();
+    ok &= AssertTrue(reads.load() > 0u && failed.load() == 0u && wrong.load() == 0u,
+                     "AUD-29 A29-07: a kernel read during a remap failed or saw neither page after waiting");
+    std::printf("[INFO] AUD-29 A29-07: %llu kernel reads, %llu hit the remap window and waited\n",
+                static_cast<unsigned long long>(reads.load()), static_cast<unsigned long long>(unguarded_failed.load()));
+    XMemMapPhysicalPages(slot, 1, nullptr);
+    XMemFree(slot, 0);
+    ok &= AssertTrue(XMemFreePhysicalPages(n, pfns) != FALSE, "AUD-29 A29-07: cleanup");
+    return ok;
+}
+
 // PKT-29 (C-03): a CPU read of a slot while another thread remaps it between two pages faulted in the moment the slot
 // was a placeholder. The fault handler now waits for the remap and retries the read; every read sees one of the pages.
 bool TestRemapRaceRetry() {
@@ -474,6 +518,7 @@ int main() {
     ok &= TestFreePhysicalPagesAtomic();
     ok &= TestRemapLogAndBatches();
     ok &= TestRemapRaceRetry();
+    ok &= TestRemapRaceKernelReads();
     ok &= TestClzeroFault();
     ok &= TestAboveGpuLimitReport();
 
