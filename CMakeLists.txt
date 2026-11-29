@@ -331,7 +331,7 @@ add_executable(xsx_d3d12_xs_test_target
     src/shims/d3d12_xs/d3d12_xs_telemetry_base.cpp
     src/shims/d3d12_xs/gfx10_surface_layout.cpp
 )
-target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs shim_xg_xs dbghelp)
+target_link_libraries(xsx_d3d12_xs_test_target PRIVATE xsx_core xsx_shader shim_xmem shim_d3d12_xs shim_xg_xs dbghelp onecore)
 add_test(NAME xsx_d3d12_xs_unit_test COMMAND xsx_d3d12_xs_test_target)
 
 add_executable(xsx_shader_test_target

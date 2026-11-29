@@ -24,6 +24,15 @@ struct GpuVaMatch {
     D3D12_GPU_VIRTUAL_ADDRESS translated = 0;
 };
 
+// Which base of a registration an address is compared with (PKT-27). Title and native GPU addresses
+// are both below 2^40 and overlap as numbers; an address the title passes is a title address and must
+// never match a native range only because the numbers coincide.
+enum class GpuVaSpace : std::uint8_t {
+    Any,    // either base (internal lookups that may hold either kind)
+    Title,  // the title's GPU address of the registration
+    Native, // the host GPU address of the registration
+};
+
 // The caller holds the resource registry lock. A range occupies at most two
 // address buckets per address space, even for multi-gigabyte allocations.
 class GpuVaIndex {
@@ -53,6 +62,25 @@ public:
     GpuVaMatch Find(UINT64 va, D3D12_RESOURCE_DIMENSION placed = D3D12_RESOURCE_DIMENSION_UNKNOWN,
                     bool require_native_address = false, UINT64* guest_base = nullptr,
                     bool* ambiguous = nullptr) const noexcept {
+        return Find(GpuVaSpace::Any, va, placed, require_native_address, guest_base, ambiguous);
+    }
+
+    // A title address: only the title base of each registration is compared.
+    GpuVaMatch FindTitle(UINT64 va, D3D12_RESOURCE_DIMENSION placed = D3D12_RESOURCE_DIMENSION_UNKNOWN,
+                         bool require_native_address = false, UINT64* guest_base = nullptr,
+                         bool* ambiguous = nullptr) const noexcept {
+        return Find(GpuVaSpace::Title, va, placed, require_native_address, guest_base, ambiguous);
+    }
+
+    // A host GPU address: only the native base of each registration is compared.
+    GpuVaMatch FindNative(UINT64 va, D3D12_RESOURCE_DIMENSION placed = D3D12_RESOURCE_DIMENSION_UNKNOWN,
+                          bool require_native_address = false, UINT64* guest_base = nullptr,
+                          bool* ambiguous = nullptr) const noexcept {
+        return Find(GpuVaSpace::Native, va, placed, require_native_address, guest_base, ambiguous);
+    }
+
+    GpuVaMatch Find(GpuVaSpace space, UINT64 va, D3D12_RESOURCE_DIMENSION placed,
+                    bool require_native_address, UINT64* guest_base, bool* ambiguous) const noexcept {
         GpuVaMatch hit{};
         if (guest_base) *guest_base = 0;
         if (ambiguous) *ambiguous = false;
@@ -66,7 +94,9 @@ public:
                 const auto& m = entry->mapping;
                 if (require_native_address && !m.native) continue;
                 if (placed != D3D12_RESOURCE_DIMENSION_UNKNOWN && placed != m.dimension) continue;
-                const auto base = m.guest && va >= m.guest && va - m.guest < m.bytes ? m.guest : m.native;
+                const auto base = space == GpuVaSpace::Title  ? m.guest
+                                : space == GpuVaSpace::Native ? m.native
+                                : (m.guest && va >= m.guest && va - m.guest < m.bytes ? m.guest : m.native);
                 if (!base || va < base || va - base >= m.bytes) continue;
                 const UINT64 offset = va - base;
                 const bool placed_view = placed != D3D12_RESOURCE_DIMENSION_UNKNOWN;

@@ -247,7 +247,7 @@ struct ComputeAliasPlan {
             {
                 std::shared_lock lock(g_va_mutex);
                 bool ambiguous{};
-                const auto hit = g_va_mappings.Find(obs.view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true,
+                const auto hit = g_va_mappings.FindNative(obs.view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true,
                                                     nullptr, &ambiguous);
                 if (!ambiguous && !hit.offset && hit.resource == obs.view.resource && hit.resource &&
                     hit.resource->GetGPUVirtualAddress() == obs.view.address) {

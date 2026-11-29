@@ -1,4 +1,5 @@
 #include "shims/d3d12_xs/d3d12_xs_telemetry.h"
+#include "shims/d3d12_xs/d3d12_allocation_trace.h"
 #include "shims/d3d12_xs/draw_input_capture.h"
 #ifdef XSX_ENABLE_TRACE_OP
 #include "shims/d3d12_xs/d3d12_draw_probe.h"
@@ -174,6 +175,24 @@ static void LogBreadcrumbs(const Node* node) {
         " partially executed=" + std::to_string(active) + " pending=" + std::to_string(pending));
 }
 
+// PKT-27 (K-06): what the emulator knows about a faulting GPU address (d3d12_xs_wrappers.cpp).
+std::string DescribeFaultAddress(std::uint64_t va) noexcept;
+
+namespace {
+// Names, types and objects of a DRED allocation list (the first 16).
+void LogDredAllocations(const char* list, const D3D12_DRED_ALLOCATION_NODE1* node) noexcept {
+    for (unsigned i = 0; node && i < 16u; ++i, node = node->pNext) {
+        char name[160] = "";
+        if (node->ObjectNameA) std::snprintf(name, sizeof(name), "%s", node->ObjectNameA);
+        else if (node->ObjectNameW) WideCharToMultiByte(CP_UTF8, 0, node->ObjectNameW, -1, name, sizeof(name), nullptr, nullptr);
+        char line[256]{};
+        std::snprintf(line, sizeof(line), "DRED page fault %s allocation #%u type=%u object=%p name=%s", list, i,
+                      static_cast<unsigned>(node->AllocationType), static_cast<const void*>(node->pObject), name[0] ? name : "-");
+        XSX_LOG_ERROR("d3d12_xs.dll", line);
+    }
+}
+} // namespace
+
 void LogDredReportOnce(ID3D12Device* dev) noexcept {
     PollDrawInputCapture();
     static std::atomic<bool> done{false};
@@ -183,6 +202,7 @@ void LogDredReportOnce(ID3D12Device* dev) noexcept {
     struct DredFlushGuard {
         xsx::TelemetrySharedBlock& blk;
         ~DredFlushGuard() noexcept {
+            FlushGpuAllocationTrace();
             xsx::FlushLogFile();
             blk.dred_collection_state.store(2u, std::memory_order_release);
         }
@@ -204,16 +224,30 @@ void LogDredReportOnce(ID3D12Device* dev) noexcept {
         D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
         if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bc))) LogBreadcrumbs(bc.pHeadAutoBreadcrumbNode);
     }
-    if (dred1) dred1->Release();
-    D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
-    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf))) {
+    D3D12_DRED_PAGE_FAULT_OUTPUT1 pf1{};
+    if (dred1 && SUCCEEDED(dred1->GetPageFaultAllocationOutput1(&pf1))) {
         char line[128]{};
         std::snprintf(line, sizeof(line), "DRED page fault VA=0x%llX existing=%p freed=%p",
-                      static_cast<unsigned long long>(pf.PageFaultVA),
-                      static_cast<const void*>(pf.pHeadExistingAllocationNode),
-                      static_cast<const void*>(pf.pHeadRecentFreedAllocationNode));
+                      static_cast<unsigned long long>(pf1.PageFaultVA),
+                      static_cast<const void*>(pf1.pHeadExistingAllocationNode),
+                      static_cast<const void*>(pf1.pHeadRecentFreedAllocationNode));
         XSX_LOG_ERROR("d3d12_xs.dll", line);
+        LogDredAllocations("existing", pf1.pHeadExistingAllocationNode);
+        LogDredAllocations("recently freed", pf1.pHeadRecentFreedAllocationNode);
+        if (pf1.PageFaultVA) XSX_LOG_ERROR("d3d12_xs.dll", "DRED page fault address: " + DescribeFaultAddress(pf1.PageFaultVA));
+    } else {
+        D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
+        if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf))) {
+            char line[128]{};
+            std::snprintf(line, sizeof(line), "DRED page fault VA=0x%llX existing=%p freed=%p",
+                          static_cast<unsigned long long>(pf.PageFaultVA),
+                          static_cast<const void*>(pf.pHeadExistingAllocationNode),
+                          static_cast<const void*>(pf.pHeadRecentFreedAllocationNode));
+            XSX_LOG_ERROR("d3d12_xs.dll", line);
+            if (pf.PageFaultVA) XSX_LOG_ERROR("d3d12_xs.dll", "DRED page fault address: " + DescribeFaultAddress(pf.PageFaultVA));
+        }
     }
+    if (dred1) dred1->Release();
     dred->Release();
 }
 

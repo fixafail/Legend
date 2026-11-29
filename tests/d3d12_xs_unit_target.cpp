@@ -98,6 +98,39 @@ bool TestGpuVaIndex() {
     return ok;
 }
 
+// PKT-27 (K-03): a title address is never compared with native ranges. Run #10e's buffer: title 0xCA2ECD8E0, native
+// 0x2E0200000; a title address that equals a native address by number must not resolve to that buffer.
+bool TestGpuVaIndexSpaces() {
+    using namespace xsx::d3d;
+    GpuVaIndex index;
+    char owners[2]{};
+    auto* buffer = reinterpret_cast<ID3D12Resource*>(&owners[0]);
+    auto* texture = reinterpret_cast<ID3D12Resource*>(&owners[1]);
+    index.Insert(buffer, {0xCA2ECD8E0ULL, 0x2E0200000ULL, 7168, buffer, D3D12_RESOURCE_DIMENSION_BUFFER});
+    bool ok = true;
+    ok &= Check(!index.FindTitle(0x2E0200800ULL).resource, "PKT-27: a title address matched a native range by number");
+    ok &= Check(index.Find(0x2E0200800ULL).resource == buffer, "PKT-27 negative control: the Any space matches the native range");
+    const auto native = index.FindNative(0x2E0200800ULL);
+    ok &= Check(native.resource == buffer && native.offset == 0x800, "PKT-27: native lookup lost its range");
+    const auto title = index.FindTitle(0xCA2ECD8E0ULL + 0x1720, D3D12_RESOURCE_DIMENSION_BUFFER, true);
+    ok &= Check(title.resource == buffer && title.translated == 0x2E0200000ULL + 0x1720, "PKT-27: title lookup of a sub-page buffer");
+    ok &= Check(!index.FindNative(0xCA2ECD8E0ULL).resource, "PKT-27: a native lookup matched a title range");
+    // A texture whose view base carries XOR bits: the head before the view base is its memory too.
+    index.Insert(texture, {0x40020100ULL, 0, 0xFF00, texture, D3D12_RESOURCE_DIMENSION_TEXTURE2D});
+    index.Insert(texture, {0x40020000ULL, 0, 0x100, texture, D3D12_RESOURCE_DIMENSION_TEXTURE2D});
+    ok &= Check(index.FindTitle(0x40020080ULL).resource == texture && index.FindTitle(0x4002FFFFULL).resource == texture &&
+                    !index.FindTitle(0x40030000ULL).resource,
+                "PKT-27: texture head and body ranges");
+    ok &= Check(index.FindTitle(0x40020100ULL, D3D12_RESOURCE_DIMENSION_TEXTURE2D).resource == texture,
+                "PKT-27: the exact view base of a texture");
+    index.Remove(texture);
+    index.Remove(buffer);
+    ok &= Check(!index.FindTitle(0x40020080ULL).resource && !index.FindTitle(0xCA2ECD8E0ULL).resource,
+                "PKT-27: owner removal left a range");
+    if (ok) std::printf("[PASS] PKT-27 GPU VA index keeps title and native address spaces apart\n");
+    return ok;
+}
+
 bool TestIndirectBindingInheritance() {
     using namespace xsx::d3d;
     D3D12_INDIRECT_ARGUMENT_DESC args[2]{};
@@ -4392,8 +4425,92 @@ bool TestUmaTextureBudget(ID3D12Device* device) {
     return ok;
 }
 
+// PKT-27 (K-01, K-02): the memory layout of runs #10d/#10e. A 64x150 render target, then three sub-page buffers
+// (7168 B UAV, 1024 B UAV, 1088 B upload) and a gap before the next 64 KiB page. Before PKT-27 the texture claimed a
+// fixed 64 KiB, so an address in the gap matched it and went to the GPU as a raw title address.
+bool TestTitleAddressResolution(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using CreatePlacedX = HRESULT(WINAPI*)(void*, std::uint64_t, const D3D12_RESOURCE_DESC1*, std::uint32_t, const D3D12_CLEAR_VALUE*,
+                                           REFIID, void**);
+    using Release = ULONG(WINAPI*)(void*);
+    MEM_ADDRESS_REQUIREMENTS req{};
+    req.HighestEndingAddress = reinterpret_cast<void*>(xsx::mem::kGuestGpuVaLimit - 1u);
+    req.Alignment = 0x10000;
+    MEM_EXTENDED_PARAMETER ext{};
+    ext.Type = MemExtendedParameterAddressRequirements;
+    ext.Pointer = &req;
+    auto* region = static_cast<std::uint8_t*>(VirtualAlloc2(GetCurrentProcess(), nullptr, 0x40000, MEM_RESERVE, PAGE_NOACCESS, &ext, 1));
+    if (!Check(region != nullptr, "PKT-27: title test region below 2^40")) return false;
+    // The first page is committed title memory; the second stays reserved (uncommitted).
+    bool ok = Check(VirtualAlloc(region, 0x10000, MEM_COMMIT, PAGE_READWRITE) != nullptr, "PKT-27: commit the first page");
+    const auto x = reinterpret_cast<std::uint64_t>(region);
+    const auto create = Slot<CreatePlacedX>(dev, 0x428);
+    D3D12_RESOURCE_DESC1 tex{};
+    tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    tex.Width = 64;
+    tex.Height = 150;
+    tex.DepthOrArraySize = 1;
+    tex.MipLevels = 1;
+    tex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    tex.SampleDesc.Count = 1;
+    tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET; // render targets are GPU-authoritative
+    D3D12_RESOURCE_DESC1 buf{};
+    buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buf.Height = 1;
+    buf.DepthOrArraySize = 1;
+    buf.MipLevels = 1;
+    buf.SampleDesc.Count = 1;
+    buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* target = nullptr;
+    void* first = nullptr;
+    void* second = nullptr;
+    void* third = nullptr;
+    ok &= Check(SUCCEEDED(create(dev, x + 0x1000, &tex, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &target)) && target,
+                "PKT-27: CreatePlacedResourceX(64x150 render target)");
+    buf.Width = 7168;
+    buf.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ok &= Check(SUCCEEDED(create(dev, x + 0xD8E0, &buf, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &first)) && first,
+                "PKT-27: CreatePlacedResourceX(7168 B UAV buffer)");
+    buf.Width = 1024;
+    ok &= Check(SUCCEEDED(create(dev, x + 0xF4E0, &buf, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &second)) && second,
+                "PKT-27: CreatePlacedResourceX(1024 B UAV buffer)");
+    buf.Width = 1088;
+    buf.Flags = D3D12_RESOURCE_FLAG_NONE;
+    ok &= Check(SUCCEEDED(create(dev, x + 0xF8E0, &buf, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &third)) && third,
+                "PKT-27: CreatePlacedResourceX(1088 B upload buffer)");
+    if (ok) {
+        UINT kind = 0, reason = 0;
+        UINT64 native = 0;
+        // The fault page of #10e: inside the 7168 B buffer, at +0x1720.
+        ID3D12Resource* first_native = diag->UnwrapResourceNative(first);
+        ok &= Check(SUCCEEDED(diag->ResolveTitleAddress(x + 0xD8E0 + 0x1720, &kind, &reason, &native)) && kind == 1u &&
+                        first_native && native == first_native->GetGPUVirtualAddress() + 0x1720,
+                    "PKT-27: an address in a sub-page buffer resolves to that buffer's native address");
+        // The gap after the third buffer: no resource holds it, the page is committed, so the title's bytes are the data.
+        ok &= Check(SUCCEEDED(diag->ResolveTitleAddress(x + 0xFD20, &kind, &reason, &native)) && kind == 2u && native == 0,
+                    "PKT-27: the gap after the sub-page buffers is CPU input, never a raw GPU address");
+        std::uint64_t offset = 0;
+        ok &= Check(diag->ResolveResourceFromGpuVa(x + 0xFD20, &offset) == nullptr,
+                    "PKT-27 regression: the texture no longer claims a fixed 64 KiB (the gap matched it in #10e)");
+        // Inside the render target, outside every buffer: its title bytes are stale, nothing can serve a buffer binding.
+        ok &= Check(SUCCEEDED(diag->ResolveTitleAddress(x + 0x2000, &kind, &reason, &native)) && kind == 3u && reason == 1u &&
+                        native == 0,
+                    "PKT-27: title memory under a GPU-written texture is unresolved");
+        // Reserved but not committed title memory.
+        ok &= Check(SUCCEEDED(diag->ResolveTitleAddress(x + 0x18000, &kind, &reason, &native)) && kind == 3u && reason == 2u &&
+                        native == 0,
+                    "PKT-27: uncommitted title memory is unresolved");
+        ok &= Check(SUCCEEDED(diag->ResolveTitleAddress(0, &kind, &reason, &native)) && kind == 0u, "PKT-27: address 0 is null");
+    }
+    for (void* r : {third, second, first, target})
+        if (r) Slot<Release>(r, 0x10)(r);
+    VirtualFree(region, 0, MEM_RELEASE);
+    if (ok) std::printf("[PASS] PKT-27 title addresses resolve to native buffers, CPU input or a reported fault, never a raw address\n");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (!TestIndirectSignaturePlan() || !TestGuestAddressTable()) return 1;
+    if (!TestGpuVaIndexSpaces()) return 1;
     if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion() ||
         !TestAsyncPsoBindWaitHold() || !TestBulkGuestSnapshot() || !TestAddressBindings() ||
         !TestNamelessProgramHash()) return 1;
@@ -4443,6 +4560,7 @@ int main(int argc, char** argv) {
         !TestLateSignalKeepsHigherValue(dev, diag) || !TestOwnWriteGate(dev, diag)) return 1;
     if (!TestIndirectAddressRewrite(dev, diag) || !TestIndirectRewriteSharedBuffers(dev, diag)) return 1;
     if (!TestGpuRetirement(diag->GetNativeDevice()) || !TestUmaTextureBudget(diag->GetNativeDevice())) return 1;
+    if (!TestTitleAddressResolution(dev, diag)) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);

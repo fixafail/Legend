@@ -788,6 +788,26 @@ void DumpSymbolizedStackScan(HANDLE proc, DWORD tid, const std::vector<LoadedMod
     }
 }
 
+// PKT-27 (RA P1-09, C-10): a small dump of the title (thread stacks, modules, handles) next to the run's log, written
+// before the launcher ends the run on a device loss or a timeout. A full-memory dump of the title would be tens of GB.
+void WriteRunDump(HANDLE process, DWORD pid, const std::filesystem::path& log_file, const char* reason) {
+    std::filesystem::path dump = log_file.empty() ? std::filesystem::path("xsx_run") : log_file;
+    dump.replace_extension();
+    dump += std::string("_") + reason + ".dmp";
+    const HANDLE file = CreateFileW(dump.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        XSX_LOG_ERROR("LIVE", "Run dump could not be created: " + dump.string());
+        return;
+    }
+    const auto type = static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
+                                                 MiniDumpWithHandleData | MiniDumpWithProcessThreadData);
+    const BOOL ok = MiniDumpWriteDump(process, pid, file, type, nullptr, nullptr, nullptr);
+    const DWORD err = ok ? 0u : GetLastError();
+    CloseHandle(file);
+    if (ok) XSX_LOG_INFO("LIVE", "Run dump written: " + dump.string());
+    else XSX_LOG_ERROR("LIVE", "Run dump failed (error " + std::to_string(err) + "): " + dump.string());
+}
+
 } // namespace
 
 int RunControlled(const std::filesystem::path& exe_path,
@@ -896,6 +916,7 @@ int RunControlled(const std::filesystem::path& exe_path,
     std::vector<DWORD> live_tids{pi.dwThreadId};
     bool saw_removing_device = false;
     bool dred_grace_used = false;
+    bool device_loss_ended = false;
     HANDLE dred_paused_thread = nullptr;
     std::chrono::steady_clock::time_point dred_grace_deadline{};
     char sample_at[24]{};
@@ -913,6 +934,8 @@ int RunControlled(const std::filesystem::path& exe_path,
         if (timeout_ms > 0 && elapsed >= static_cast<long long>(timeout_ms)) {
             timed_out = true;
             XSX_LOG_WARN("LIVE", "Controlled execution timeout reached; terminating child process");
+            SampleTitleThreads(pi.hProcess, live_tids, mods);
+            WriteRunDump(pi.hProcess, pi.dwProcessId, log_file, "timeout");
             TerminateProcess(pi.hProcess, 124);
             DebugActiveProcessStop(pi.dwProcessId);
             break;
@@ -931,6 +954,18 @@ int RunControlled(const std::filesystem::path& exe_path,
                 CloseHandle(dred_paused_thread);
                 dred_paused_thread = nullptr;
             }
+        }
+
+        // PKT-27 (RA P1-09): a removed device ends the run once its DRED report and the allocation trace are flushed.
+        // The title cannot recover from it, and waiting for fences that never complete only costs the timeout.
+        if (!device_loss_ended && dred_paused_thread == nullptr && shm_telemetry &&
+            shm_telemetry->device_removed_count.load(std::memory_order_acquire) > 0u &&
+            shm_telemetry->dred_collection_state.load(std::memory_order_acquire) == 2u) {
+            device_loss_ended = true;
+            XSX_LOG_ERROR("LIVE", "Device removed and its DRED report flushed; ending the run with exit code 0x887A0006");
+            SampleTitleThreads(pi.hProcess, live_tids, mods);
+            WriteRunDump(pi.hProcess, pi.dwProcessId, log_file, "device_removed");
+            TerminateProcess(pi.hProcess, 0x887A0006u);
         }
 
         DEBUG_EVENT ev{};

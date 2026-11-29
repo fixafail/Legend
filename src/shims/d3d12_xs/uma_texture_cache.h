@@ -52,6 +52,9 @@ void ActivatePlacedTextureOwner(const void* owner_tag,
                                 ResourceDataOrigin origin) noexcept;
 void MarkTextureGpuAuthoritative(const void* owner_tag,
                                  ID3D12Resource* native_res = nullptr) noexcept;
+// The data origin of a registered native texture (PKT-27). GpuAuthoritative once GPU work may have written
+// it; title memory under such a texture is stale, so a buffer binding there cannot be served from it.
+ResourceDataOrigin LookupTextureOrigin(ID3D12Resource* native_res) noexcept;
 bool LookupPlacedTextureByVa(std::uint64_t image_base_va,
                              Microsoft::WRL::ComPtr<ID3D12Resource>* out_native_res,
                              ResourceDataOrigin* out_origin,

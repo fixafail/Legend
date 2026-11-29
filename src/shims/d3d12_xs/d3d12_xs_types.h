@@ -196,6 +196,9 @@ struct IXsxD3D12Diagnostics : IUnknown {
     virtual void STDMETHODCALLTYPE SetUnifiedUploadHold(ID3D12Fence* fence, UINT64 value) = 0;
     // The native queue of a title queue (no reference added), e.g. to check that it does not wait (DEC-199a).
     virtual ID3D12CommandQueue* STDMETHODCALLTYPE UnwrapCommandQueueNative(void* queue) = 0;
+    // PKT-27: how a title GPU address resolves for a host binding. kind: 0 null, 1 native, 2 CPU input, 3 unresolved;
+    // reason: 0 none, 1 under a GPU-written texture, 2 not committed, 3 not readable for staging.
+    virtual HRESULT STDMETHODCALLTYPE ResolveTitleAddress(UINT64 va, UINT* kind, UINT* reason, UINT64* native) = 0;
 };
 
 } // namespace xsx::d3d

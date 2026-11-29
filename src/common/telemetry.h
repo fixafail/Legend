@@ -95,6 +95,14 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> plib_load_rejects{0};        // indexed pipeline library entries the driver refused
     std::atomic<std::uint64_t> sampler_heap_clamps{0};      // shader-visible sampler heaps capped at 2048
     std::atomic<std::uint64_t> cpp_exceptions{0};           // first-chance C++ exceptions the launcher saw
+    // Safety nets (PKT-27 and later). Each counts a fault that was caught before it reached the GPU instead of
+    // changing the result silently. A run with any net above zero is invalid; every trigger is investigated.
+    std::atomic<std::uint64_t> net_unresolved_bindings{0};  // title GPU addresses nothing could serve, bound as null
+    std::atomic<std::uint64_t> net_dropped_gpu_work{0};     // GPU work without any valid target (reported, not run)
+    std::atomic<std::uint64_t> net_incoherent_backings{0};  // guest memory backed by a private copy, not zero-copy
+    // Informational counters of PKT-27 (not faults).
+    std::atomic<std::uint64_t> root_cbv_aligned_copies{0};  // unaligned root CBVs copied on the GPU before a draw
+    std::atomic<std::uint64_t> root_view_staged_bytes{0};   // title bytes staged for root CBV/SRV bindings
     std::atomic<std::uint32_t> summary_logged{0};
     // 0 = idle, 1 = LogDredReportOnce collecting, 2 = DRED flushed to log
     std::atomic<std::uint32_t> dred_collection_state{0};

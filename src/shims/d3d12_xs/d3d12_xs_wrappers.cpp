@@ -778,18 +778,52 @@ void SyncIndirectAddressesOnRegister(const void* tag, D3D12_GPU_VIRTUAL_ADDRESS 
                                      std::uint64_t bytes, ID3D12Resource* nat_res) noexcept;
 void SyncIndirectAddressesOnUnregister(const void* tag) noexcept;
 
+std::atomic<std::uint64_t> g_textures_without_extent{0};
+
+// PKT-27: a texture covers the title address space of its guest layout, not a fixed 64 KiB. The fixed
+// extent covered neighbouring buffers and gaps (runs #10d/#10e: a 64x150 texture of 40 KiB claimed the
+// tail of its 64 KiB page, and an address there came back untranslated).
+// A swizzled texture's title address can carry pipe/bank XOR bits below its block size
+// (SplitGfx10SwizzledVa); its memory then starts at memory_base and spans guest_extent bytes from there.
 void RegisterResourceVa(const void* tag,
                         D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
-                        ID3D12Resource* nat_res) noexcept {
+                        ID3D12Resource* nat_res,
+                        std::uint64_t guest_extent = 0ULL,
+                        std::uint64_t memory_base = 0ULL) noexcept {
     if (!nat_res) return;
     const D3D12_RESOURCE_DESC desc = nat_res->GetDesc();
     const bool is_buf = (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
     if (!is_buf && xbox_va == 0ULL) return;
     const D3D12_GPU_VIRTUAL_ADDRESS nat_va = is_buf ? nat_res->GetGPUVirtualAddress() : 0ULL;
-    const std::uint64_t sz = is_buf ? (std::max<std::uint64_t>)(1ULL, desc.Width) : 0x10000ULL;
+    if (is_buf || memory_base == 0ULL || memory_base > xbox_va) memory_base = xbox_va;
+    std::uint64_t sz = is_buf ? (std::max<std::uint64_t>)(1ULL, desc.Width) : guest_extent;
+    if (!is_buf && sz == 0ULL) {
+        // Every caller passes the guest layout. A texture without one is a caller defect; it is counted and
+        // registered with its native allocation size, the best available bound for its title memory.
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+        if (SUCCEEDED(nat_res->GetDevice(IID_PPV_ARGS(&device))) && device) {
+            const auto info = device->GetResourceAllocationInfo(0u, 1u, &desc);
+            if (info.SizeInBytes != UINT64_MAX) sz = info.SizeInBytes;
+        }
+        if (sz == 0ULL) sz = 0x10000ULL;
+        if (g_textures_without_extent.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+            char line[160]{};
+            std::snprintf(line, sizeof(line), "Texture registered without a guest extent: title=0x%llX native bytes=0x%llX",
+                          static_cast<unsigned long long>(xbox_va), static_cast<unsigned long long>(sz));
+            XSX_LOG_ERROR("d3d12_xs.dll", line);
+        }
+    }
     {
         std::unique_lock lock(g_va_mutex);
-        g_va_mappings.Insert(tag, {xbox_va, nat_va, sz, nat_res, desc.Dimension});
+        if (is_buf || memory_base == xbox_va) {
+            g_va_mappings.Insert(tag, {xbox_va, nat_va, sz, nat_res, desc.Dimension});
+        } else {
+            // The view base keeps exact-base matches of texture views; the head before it is still the
+            // texture's memory and is registered as a second range of the same owner.
+            const std::uint64_t head = xbox_va - memory_base;
+            if (sz > head) g_va_mappings.Insert(tag, {xbox_va, 0ULL, sz - head, nat_res, desc.Dimension});
+            g_va_mappings.Insert(tag, {memory_base, 0ULL, head, nat_res, desc.Dimension});
+        }
     }
     if (is_buf && xbox_va != 0ULL) {
         SyncDeviceVaDirOnRegister(tag, xbox_va, nat_res);
@@ -815,7 +849,7 @@ D3D12_GPU_VIRTUAL_ADDRESS TranslateGpuVaGlobal(D3D12_GPU_VIRTUAL_ADDRESS va) noe
     if (va == 0ULL) return 0ULL;
     {
         std::shared_lock lock(g_va_mutex);
-        const auto hit = g_va_mappings.Find(va, D3D12_RESOURCE_DIMENSION_UNKNOWN, true);
+        const auto hit = g_va_mappings.FindTitle(va, D3D12_RESOURCE_DIMENSION_UNKNOWN, true);
         if (hit.resource) return hit.translated;
     }
     std::uint64_t pfn_off = 0ULL;
@@ -830,8 +864,8 @@ ID3D12Resource* ResolveResourceGlobal(D3D12_GPU_VIRTUAL_ADDRESS va, std::uint64_
     if (va == 0ULL) return nullptr;
     {
         std::shared_lock lock(g_va_mutex);
-        auto hit = g_va_mappings.Find(va);
-        if (!hit.resource) hit = g_va_mappings.Find(va, D3D12_RESOURCE_DIMENSION_UNKNOWN, true);
+        auto hit = g_va_mappings.FindTitle(va);
+        if (!hit.resource) hit = g_va_mappings.FindTitle(va, D3D12_RESOURCE_DIMENSION_UNKNOWN, true);
         if (hit.resource) {
             if (offset_out) *offset_out = hit.offset;
             return hit.resource;
@@ -853,8 +887,8 @@ ID3D12Resource* ResolveBufferGlobal(D3D12_GPU_VIRTUAL_ADDRESS va, std::uint64_t*
     if (va == 0ULL) return nullptr;
     {
         std::shared_lock lock(g_va_mutex);
-        auto hit = g_va_mappings.Find(va, D3D12_RESOURCE_DIMENSION_BUFFER);
-        if (!hit.resource) hit = g_va_mappings.Find(va, D3D12_RESOURCE_DIMENSION_BUFFER, true);
+        auto hit = g_va_mappings.FindTitle(va, D3D12_RESOURCE_DIMENSION_BUFFER);
+        if (!hit.resource) hit = g_va_mappings.FindTitle(va, D3D12_RESOURCE_DIMENSION_BUFFER, true);
         if (hit.resource) {
             if (offset_out) *offset_out = hit.offset;
             return hit.resource;
@@ -867,6 +901,151 @@ ID3D12Resource* ResolveBufferGlobal(D3D12_GPU_VIRTUAL_ADDRESS va, std::uint64_t*
         return res.Get();
     }
     return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// PKT-27: one resolution rule for a GPU address the title passes, and no raw title address to the GPU.
+// ---------------------------------------------------------------------------
+// The four outcomes of resolving a title GPU address for a host binding:
+// - Native: a host buffer holds the bytes; bind its native address.
+// - CpuInput: no host resource holds the bytes and the title's memory is readable, so the title's bytes are
+//   the data (no GPU work can have written them); stage a copy.
+// - Unresolved: nothing can serve the binding. The title memory is not committed, or it lies under a texture
+//   that GPU work wrote, whose title bytes are stale. The binding becomes a null resource and is reported;
+//   a run with any report is invalid (safety net, see ReportUnresolvedTitleAddress).
+// - Null: the title bound address 0.
+struct TitleVa {
+    enum class Kind : std::uint8_t { Null, Native, CpuInput, Unresolved };
+    enum class Reason : std::uint8_t { None, GpuWrittenTexture, Uncommitted, Unreadable };
+    Kind kind = Kind::Null;
+    Reason reason = Reason::None;
+    D3D12_GPU_VIRTUAL_ADDRESS native = 0ULL;
+    ID3D12Resource* resource = nullptr; // the host buffer (Native) or the texture covering the address
+    std::uint64_t offset = 0ULL;
+};
+
+const char* TitleVaReasonName(TitleVa::Reason reason) noexcept {
+    switch (reason) {
+    case TitleVa::Reason::GpuWrittenTexture: return "under a GPU-written texture";
+    case TitleVa::Reason::Uncommitted: return "not committed";
+    case TitleVa::Reason::Unreadable: return "committed but not readable for staging";
+    default: return "none";
+    }
+}
+
+TitleVa ResolveTitleVa(D3D12_GPU_VIRTUAL_ADDRESS va) noexcept {
+    TitleVa out{};
+    if (va == 0ULL) return out;
+    ID3D12Resource* texture = nullptr;
+    {
+        std::shared_lock lock(g_va_mutex);
+        // A buffer with a native address at this title address. Buffers win over textures that alias the
+        // same title memory, because only a buffer can serve a buffer binding.
+        if (const auto hit = g_va_mappings.FindTitle(va, D3D12_RESOURCE_DIMENSION_BUFFER, true); hit.resource) {
+            out.kind = TitleVa::Kind::Native;
+            out.native = hit.translated;
+            out.resource = hit.resource;
+            out.offset = hit.offset;
+            return out;
+        }
+        if (const auto any = g_va_mappings.FindTitle(va); any.resource &&
+            any.resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            texture = any.resource;
+            out.offset = any.offset;
+        }
+    }
+    std::uint64_t pfn_off = 0ULL;
+    if (const auto res = FindSharedPfnResourceGlobal(va, 1ULL, &pfn_off);
+        res && res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        out.kind = TitleVa::Kind::Native;
+        out.native = res->GetGPUVirtualAddress() + pfn_off;
+        out.resource = res.Get();
+        out.offset = pfn_off;
+        return out;
+    }
+    if (texture && LookupTextureOrigin(texture) == ResourceDataOrigin::GpuAuthoritative) {
+        out.kind = TitleVa::Kind::Unresolved;
+        out.reason = TitleVa::Reason::GpuWrittenTexture;
+        out.resource = texture;
+        return out;
+    }
+    out.resource = texture;
+    std::uint8_t byte = 0u;
+    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(va), &byte, 1, nullptr)) {
+        out.kind = TitleVa::Kind::CpuInput;
+        return out;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT) {
+        // Committed but not readable now (a guard page or a protection change); staging tells the caller.
+        out.kind = TitleVa::Kind::CpuInput;
+        return out;
+    }
+    out.kind = TitleVa::Kind::Unresolved;
+    out.reason = TitleVa::Reason::Uncommitted;
+    return out;
+}
+
+// The bindings a title address can reach the GPU through (names for the report).
+enum class TitleBinding : std::uint8_t {
+    RootCbv, RootSrv, RootUav, VertexBuffer, IndexBuffer, StreamOutput, StreamOutputFilled,
+    WriteImmediate, AccelerationStructure, ShaderTable, Count
+};
+
+const char* TitleBindingName(TitleBinding binding) noexcept {
+    switch (binding) {
+    case TitleBinding::RootCbv: return "root CBV";
+    case TitleBinding::RootSrv: return "root SRV";
+    case TitleBinding::RootUav: return "root UAV";
+    case TitleBinding::VertexBuffer: return "vertex buffer";
+    case TitleBinding::IndexBuffer: return "index buffer";
+    case TitleBinding::StreamOutput: return "stream-output buffer";
+    case TitleBinding::StreamOutputFilled: return "stream-output filled-size location";
+    case TitleBinding::WriteImmediate: return "WriteBufferImmediate destination";
+    case TitleBinding::AccelerationStructure: return "acceleration-structure address";
+    case TitleBinding::ShaderTable: return "shader table";
+    default: return "binding";
+    }
+}
+
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(TitleBinding::Count)> g_unresolved_by_binding{};
+
+// Safety net (PKT-27): a title address that nothing can serve was caught before the GPU read it. Each one
+// is a fault to investigate; the run is invalid (telemetry: net_unresolved_bindings). The first 32 of each
+// binding kind are logged with their context, then every 1024th.
+void ReportUnresolvedTitleAddress(TitleBinding binding, UINT slot, D3D12_GPU_VIRTUAL_ADDRESS va, const TitleVa& resolved,
+                                  const char* program, const void* caller) noexcept {
+    xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(1u, std::memory_order_relaxed);
+    const auto n = g_unresolved_by_binding[static_cast<std::size_t>(binding)].fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n > 32u && (n % 1024u) != 0u) return;
+    MEMORY_BASIC_INFORMATION mbi{};
+    const bool queried = VirtualQuery(reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi)) != 0;
+    xsx::mem::XMemMappedRun run{};
+    const bool mapped = XMemQueryMappedRun(static_cast<std::uintptr_t>(va), &run);
+    HMODULE module = nullptr;
+    char caller_text[96] = "?";
+    if (caller && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                     static_cast<LPCSTR>(caller), &module) && module) {
+        char path[MAX_PATH]{};
+        GetModuleFileNameA(module, path, MAX_PATH);
+        const char* name = std::strrchr(path, '\\');
+        std::snprintf(caller_text, sizeof(caller_text), "%s+0x%llX", name ? name + 1 : path,
+                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(caller) -
+                                                      reinterpret_cast<std::uintptr_t>(module)));
+    }
+    char line[512]{};
+    std::snprintf(line, sizeof(line),
+                  "SAFETY NET: unresolved title address #%llu %s slot=%u va=0x%llX (%s) program=%s caller=%s "
+                  "state=%s protect=0x%lX region=[0x%llX,+0x%llX) xmem_run=%s texture=%p+0x%llX; bound as a null resource, "
+                  "the run is invalid",
+                  static_cast<unsigned long long>(n), TitleBindingName(binding), slot, static_cast<unsigned long long>(va),
+                  TitleVaReasonName(resolved.reason), program ? program : "?", caller_text,
+                  !queried ? "?" : mbi.State == MEM_COMMIT ? "commit" : mbi.State == MEM_RESERVE ? "reserve" : "free",
+                  queried ? static_cast<unsigned long>(mbi.Protect) : 0ul,
+                  queried ? static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(mbi.BaseAddress)) : 0ull,
+                  queried ? static_cast<unsigned long long>(mbi.RegionSize) : 0ull, mapped ? "yes" : "no",
+                  static_cast<void*>(resolved.resource), static_cast<unsigned long long>(resolved.offset));
+    XSX_LOG_ERROR("d3d12_xs.dll", line);
 }
 
 // A buffer range a raw SRV can expose to a constant read.
@@ -1262,6 +1441,9 @@ struct XboxResource {
     // Address-space reservation that gives a resource without guest memory its GPU VA (see
     // ReserveGuestResourceVa). Released with the resource.
     void* reserved_guest_va = nullptr;
+    // Bytes of title address space the resource occupies from xbox_va (PKT-27): the guest layout of a
+    // texture, the width of a buffer, the reservation of a resource without title memory.
+    std::uint64_t guest_extent = 0;
 
     std::weak_ptr<GuestViewStore> view_store;
     XboxDevice* owner = nullptr;
@@ -1450,10 +1632,16 @@ struct XboxResource {
         }
         return out_desc;
     }
+    // PKT-27 (RA R-09): the title only ever sees title GPU addresses. Every wrapped resource has one (WrapResource
+    // reserves it below 2^40, DEC-181); a native address handed out here would later be resolved as a title
+    // address and match nothing, or an unrelated range.
     static D3D12_GPU_VIRTUAL_ADDRESS WINAPI GetGPUVirtualAddress(XboxResource* s) {
         if (!s) return 0ULL;
         if (s->xbox_va) return s->xbox_va;
-        return s->native ? s->native->GetGPUVirtualAddress() : 0ULL;
+        static std::atomic<std::uint32_t> missing{0};
+        if (s->native && missing.fetch_add(1u, std::memory_order_relaxed) < 16u)
+            XSX_LOG_ERROR("d3d12_xs.dll", "GetGPUVirtualAddress on a resource without a title GPU address; returning 0");
+        return 0ULL;
     }
     static HRESULT WINAPI WriteToSubresource(XboxResource* s, UINT dst, const D3D12_BOX* b, const void* src, UINT rp, UINT dp) {
         if (!s || !src) return E_INVALIDARG;
@@ -2126,6 +2314,7 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     ID3D12GraphicsCommandList* STDMETHODCALLTYPE UnwrapCommandListNative(void* cmd_list) override;
     ID3D12Resource* STDMETHODCALLTYPE UnwrapResourceNative(void* resource) override;
     D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE TranslateGpuVirtualAddress(D3D12_GPU_VIRTUAL_ADDRESS va) override;
+    HRESULT STDMETHODCALLTYPE ResolveTitleAddress(UINT64 va, UINT* kind, UINT* reason, UINT64* native) override;
     ID3D12Resource* STDMETHODCALLTYPE ResolveResourceFromGpuVa(D3D12_GPU_VIRTUAL_ADDRESS va,
                                                                std::uint64_t* byte_offset_out) override;
     void STDMETHODCALLTYPE SetAllowGameRootSignatures(bool allow) override;
@@ -2245,6 +2434,38 @@ struct XboxDevice {
     D3D12_GPU_VIRTUAL_ADDRESS VaDirGpuVa() const noexcept {
         return va_dir_buffer ? va_dir_buffer->GetGPUVirtualAddress() : ZeroMetaGpuVa();
     }
+    // PKT-27: the null resources a binding gets when nothing can serve its title address (safety net). Root
+    // descriptors have no bounds, so the buffers are large enough for typical indexed reads and writes; they are
+    // created on the first unresolved binding. Reads see zeros; writes land in the sink and are discarded.
+    static constexpr UINT64 kNullViewBytes = 16ULL << 20;
+    D3D12_GPU_VIRTUAL_ADDRESS NullReadAddress() noexcept {
+        EnsureNullViewBuffers();
+        return null_read_buffer ? null_read_buffer->GetGPUVirtualAddress() : ZeroMetaGpuVa();
+    }
+    D3D12_GPU_VIRTUAL_ADDRESS NullWriteAddress() noexcept {
+        EnsureNullViewBuffers();
+        return null_write_buffer ? null_write_buffer->GetGPUVirtualAddress() : 0ULL;
+    }
+    void EnsureNullViewBuffers() noexcept {
+        std::call_once(null_view_once, [this] {
+            if (!native) return;
+            D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+            D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, kNullViewBytes, 1u, 1u, 1u,
+                                   DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+            // Committed DEFAULT resources are zero-initialized (no D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).
+            if (FAILED(native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                       IID_PPV_ARGS(&null_read_buffer))))
+                null_read_buffer.Reset();
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(native->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                       IID_PPV_ARGS(&null_write_buffer))))
+                null_write_buffer.Reset();
+            if (null_read_buffer) (void)null_read_buffer->SetName(L"xsx.null_read (PKT-27 safety net)");
+            if (null_write_buffer) (void)null_write_buffer->SetName(L"xsx.null_write (PKT-27 safety net)");
+            if (!null_read_buffer || !null_write_buffer)
+                XSX_LOG_ERROR("d3d12_xs.dll", "The PKT-27 null view buffers could not be created");
+        });
+    }
     const void* const* vtable = kDeviceVtable;
     std::atomic<ULONG> ref_count{1};
     ID3D12Device* native = nullptr;
@@ -2308,6 +2529,8 @@ struct XboxDevice {
     ID3D12RootSignature* fallback_mesh_root_sig = nullptr;
     ID3D12DescriptorHeap* fallback_sampler_heap = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Resource> zero_meta_buffer;
+    std::once_flag null_view_once;
+    Microsoft::WRL::ComPtr<ID3D12Resource> null_read_buffer, null_write_buffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> va_dir_buffer;
     std::uint32_t* va_dir_cpu = nullptr;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> va_dir_staging_heap;
@@ -2473,6 +2696,8 @@ struct XboxDevice {
         }
         indirect_rewriter.Shutdown();
         zero_meta_buffer.Reset();
+        null_read_buffer.Reset();
+        null_write_buffer.Reset();
         if (native) {
             UnwatchDeviceRemoval(native);
             native->Release();
@@ -4132,6 +4357,24 @@ struct XboxCommandList {
     std::vector<std::shared_ptr<IndirectRewriter::Slab>> rewrite_slabs;
     UINT64 rewrite_cursor = 0;
     bool reads_address_table = false;
+    // PKT-27 (K-05): root CBVs at a title address that is not 256-byte aligned. Their bytes are copied on the
+    // GPU to an aligned place in cbv_copy_slabs before each draw or dispatch that may read them.
+    struct UnalignedRootCbv {
+        UINT index = 0;
+        ID3D12Resource* source = nullptr;
+        UINT64 source_offset = 0, bytes = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS title = 0;
+    };
+    std::vector<UnalignedRootCbv> graphics_unaligned_cbvs, compute_unaligned_cbvs;
+    std::vector<std::shared_ptr<IndirectRewriter::Slab>> cbv_copy_slabs;
+    UINT64 cbv_copy_cursor = 0;
+    // PKT-27: vertex and index buffers whose title address nothing could serve. They are bound as null views and
+    // reported at the first draw that fetches them (an unused slot with a stale address is not a fault).
+    struct UnresolvedInput { D3D12_GPU_VIRTUAL_ADDRESS title = 0; TitleVa resolved{}; const void* caller = nullptr; };
+    std::array<UnresolvedInput, 16> unresolved_vertices{};
+    std::uint32_t unresolved_vertex_mask = 0;
+    UnresolvedInput unresolved_indices{};
+    bool unresolved_index_buffer = false;
     struct StagedRingConstant {
         XboxDescriptorHeap* heap{};
         Microsoft::WRL::ComPtr<IUnknown> heap_lifetime;
@@ -4227,7 +4470,7 @@ struct XboxCommandList {
             const auto index = static_cast<UINT>(std::countr_zero(mask));
             const auto& uav = root.direct_uavs[index];
             std::shared_lock va_lock(g_va_mutex);
-            const auto hit = g_va_mappings.Find(uav.native, D3D12_RESOURCE_DIMENSION_BUFFER, true);
+            const auto hit = g_va_mappings.FindNative(uav.native, D3D12_RESOURCE_DIMENSION_BUFFER, true);
             if (hit.resource && hit.resource->GetGPUVirtualAddress() + hit.offset == uav.native) {
                 const auto w = hit.resource->GetDesc().Width;
                 if (hit.offset < w)
@@ -4791,7 +5034,7 @@ struct XboxCommandList {
                 const auto index = static_cast<UINT>(std::countr_zero(mask));
                 const auto& uav = root.direct_uavs[index];
                 std::shared_lock va_lock(g_va_mutex);
-                const auto hit = g_va_mappings.Find(uav.native, D3D12_RESOURCE_DIMENSION_BUFFER, true);
+                const auto hit = g_va_mappings.FindNative(uav.native, D3D12_RESOURCE_DIMENSION_BUFFER, true);
                 const bool matched = hit.resource && hit.resource->GetGPUVirtualAddress() + hit.offset == uav.native;
                 observation.roots.push_back({index, uav.guest, uav.native, matched ? hit.offset : 0,
                                              matched ? hit.resource : nullptr});
@@ -4950,7 +5193,7 @@ struct XboxCommandList {
                         !sample.source || view.resource != sample.source.Get()) continue;
                 } else if (slot_obs.direct) {
                     std::shared_lock va_lock(g_va_mutex);
-                    const auto hit = g_va_mappings.Find(view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true);
+                    const auto hit = g_va_mappings.FindNative(view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true);
                     if (!hit.resource || hit.offset || hit.resource != view.resource) continue;
                     sample.source = hit.resource;
                     sample.direct_write = true;
@@ -4975,7 +5218,7 @@ struct XboxCommandList {
                 {
                     std::shared_lock va_lock(g_va_mutex);
                     UINT64 guest{};
-                    const auto match = g_va_mappings.Find(view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true, &guest);
+                    const auto match = g_va_mappings.FindNative(view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true, &guest);
                     if (match.resource == view.resource && !match.offset) sample.guest_base = guest;
                 }
                 sample.writable = view.writable;
@@ -5119,6 +5362,12 @@ struct XboxCommandList {
             s->bundle_uploads.clear();
             s->rewrite_slabs.clear();
             s->rewrite_cursor = 0;
+            s->cbv_copy_slabs.clear();
+            s->cbv_copy_cursor = 0;
+            s->graphics_unaligned_cbvs.clear();
+            s->compute_unaligned_cbvs.clear();
+            s->unresolved_vertex_mask = 0;
+            s->unresolved_index_buffer = false;
             s->reads_address_table = false;
             s->lazy_texture_seeds.clear();
             s->texture_uses.Clear();
@@ -5721,6 +5970,12 @@ struct XboxCommandList {
             s->bundle_uploads.clear();
             s->rewrite_slabs.clear();
             s->rewrite_cursor = 0;
+            s->cbv_copy_slabs.clear();
+            s->cbv_copy_cursor = 0;
+            s->graphics_unaligned_cbvs.clear();
+            s->compute_unaligned_cbvs.clear();
+            s->unresolved_vertex_mask = 0;
+            s->unresolved_index_buffer = false;
             s->reads_address_table = false;
             s->lazy_texture_seeds.clear();
             s->texture_uses.Clear();
@@ -6088,6 +6343,20 @@ struct XboxCommandList {
                 } else if (!attach_shared()) {
                     nat_res = std::move(created);
                     is_zero_copy = created_zero_copy;
+                    if (!is_zero_copy) {
+                        // PKT-27 (RA P1-05): a private copy of title memory. GPU writes never reach the title and
+                        // later CPU writes never reach the copy, so every such backing is a safety-net fault.
+                        xsx::GlobalTelemetry().net_incoherent_backings.fetch_add(1u, std::memory_order_relaxed);
+                        static std::atomic<std::uint32_t> logged{0};
+                        if (logged.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+                            char line[200]{};
+                            std::snprintf(line, sizeof(line),
+                                          "SAFETY NET: title memory [0x%llX,+0x%llX) is backed by a private copy (zero-copy import "
+                                          "failed); GPU writes stay invisible to the title, the run is invalid",
+                                          static_cast<unsigned long long>(base), static_cast<unsigned long long>(size));
+                            XSX_LOG_ERROR("d3d12_xs.dll", line);
+                        }
+                    }
                     d->auto_va_keepalive.push_back(nat_res);
                     d->auto_va_by_pfn[key] = {nat_res.Get(), is_zero_copy, true};
                 }
@@ -6167,6 +6436,7 @@ struct XboxCommandList {
 
     static void EnsureComputeSystemBuffersBound(XboxCommandList* s, D3D12_GPU_VIRTUAL_ADDRESS override_meta_va) {
         if (!s || !s->native || !s->owner) return;
+        RefreshUnalignedRootCbvs(s, true);
         if (!s->bound_cbv_xh) EnsureFallbackHeapsBound(s);
         const XboxRootSignature* rs = s->bound_compute_xrs;
         const XboxPipelineState* pso = s->bound_xpso;
@@ -6959,7 +7229,7 @@ struct XboxCommandList {
                 UINT64 buffer_offset{};
                 {
                     std::shared_lock va_lock(g_va_mutex);
-                    const auto hit = g_va_mappings.Find(draw_indices.BufferLocation, D3D12_RESOURCE_DIMENSION_BUFFER);
+                    const auto hit = g_va_mappings.FindTitle(draw_indices.BufferLocation, D3D12_RESOURCE_DIMENSION_BUFFER);
                     resource = hit.resource;
                     buffer_offset = hit.offset;
                 }
@@ -7860,41 +8130,37 @@ struct XboxCommandList {
         }
         return 0ULL;
     }
+    // The native address of a host buffer at a title address, or 0. Never the title address itself (PKT-27,
+    // K-01): a 0 is either CPU input to stage or an unresolved address; ResolveTitleVa tells which.
     static D3D12_GPU_VIRTUAL_ADDRESS TranslateSafeGpuVa(D3D12_GPU_VIRTUAL_ADDRESS va) noexcept {
-        if (va == 0ULL) return 0ULL;
-        {
-            std::shared_lock lock(g_va_mutex);
-            const auto hit = g_va_mappings.Find(va);
-            if (hit.translated) return hit.translated;
-            if (hit.resource) {
-                const auto alias = g_va_mappings.Find(va, D3D12_RESOURCE_DIMENSION_UNKNOWN, true);
-                return alias.resource ? alias.translated : va;
-            }
-        }
-        {
-            std::uint64_t pfn_off = 0ULL;
-            if (const auto res = FindSharedPfnResourceGlobal(va, 1ULL, &pfn_off)) {
-                return res->GetGPUVirtualAddress() + pfn_off;
-            }
-        }
-        std::uint8_t byte;
-        if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(va), &byte, 1, nullptr)) return 0;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi)) != 0 &&
-            mbi.State == MEM_COMMIT) {
-            return 0ULL; // Unregistrierte CPU-VA niemals roh an Desktop-GPU reichen
-        }
-        return va;
+        const auto resolved = ResolveTitleVa(va);
+        return resolved.kind == TitleVa::Kind::Native ? resolved.native : 0ULL;
+    }
+    // The bound program, for safety-net reports.
+    static std::string BoundProgramName(const XboxCommandList* s) {
+        if (!s || !s->bound_xpso) return "no pipeline";
+        return DescribePsoProgram(s->bound_xpso->classification);
     }
     static D3D12_GPU_VIRTUAL_ADDRESS TranslateOrStageBufferVa(XboxCommandList* s,
                                                               D3D12_GPU_VIRTUAL_ADDRESS va,
                                                               UINT size, bool explicit_size = true, UINT* staged_bytes = nullptr,
                                                               const std::uint8_t** staged_data = nullptr,
-                                                              bool graphics_root_srv = false) noexcept {
+                                                              bool graphics_root_srv = false,
+                                                              TitleVa* resolution = nullptr) noexcept {
         GraphicsCpuTimer timer(TimedPath::Stage);
         if (staged_bytes) *staged_bytes = 0;
         if (staged_data) *staged_data = nullptr;
+        if (resolution) *resolution = {};
         if (va == 0ULL) return 0ULL;
+        if (resolution) resolution->kind = TitleVa::Kind::CpuInput;
+        // CPU input: the title's bytes are the data. A failed copy below leaves the binding unresolved.
+        const auto unreadable = [&]() noexcept {
+            if (resolution) {
+                resolution->kind = TitleVa::Kind::Unresolved;
+                resolution->reason = TitleVa::Reason::Unreadable;
+            }
+            return D3D12_GPU_VIRTUAL_ADDRESS{0};
+        };
         if (const auto* block = s->FindCommandMemory(va)) {
             // Command memory has a known extent. The title may fill it after binding, so the staged
             // copy reaches to the block's end and is refreshed at submission.
@@ -7903,7 +8169,7 @@ struct XboxCommandList {
             if (bytes > UINT_MAX) return 0ULL;
             ID3D12Resource* staged = nullptr;
             const auto gpu_va = s->input_upload->Copy(s->owner->native, va, static_cast<UINT>(bytes), &staged, staged_data);
-            if (!gpu_va || !staged) return 0ULL;
+            if (!gpu_va || !staged) return unreadable();
             s->live_command_memory.push_back({staged, gpu_va - staged->GetGPUVirtualAddress(), va, bytes});
             if (staged_bytes) *staged_bytes = static_cast<UINT>(bytes);
             return gpu_va;
@@ -7914,8 +8180,10 @@ struct XboxCommandList {
                                    va - s->bound_cbv_placed_base < s->bound_cbv_placed_size;
         if (!in_guest_ring) {
             GraphicsCpuTimer measure(TimedPath::Address);
-            const auto translated = TranslateSafeGpuVa(va);
-            if (translated) return translated;
+            const auto resolved = ResolveTitleVa(va);
+            if (resolution) *resolution = resolved;
+            if (resolved.kind == TitleVa::Kind::Native) return resolved.native;
+            if (resolved.kind == TitleVa::Kind::Unresolved) return 0ULL;
         }
         if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
         static const bool compare_root_spans = [] {
@@ -7927,20 +8195,26 @@ struct XboxCommandList {
             if (XMemQueryMappedRun(va, &run)) {
                 const auto result = s->input_upload->CopyMappedRoot(s->owner->native, va, run.guest_begin, run.guest_end, staged_data);
                 if (result && staged_bytes) *staged_bytes = static_cast<UINT>((std::min<UINT64>)(UINT_MAX, run.guest_end - va));
-                if (!result) XSX_LOG_ERROR("D3D12", "Failed to snapshot a mapped graphics root SRV");
+                if (!result) {
+                    XSX_LOG_ERROR("D3D12", "Failed to snapshot a mapped graphics root SRV");
+                    return unreadable();
+                }
                 return result;
             }
         }
         const auto gpu_va = s->input_upload->Copy(s->owner->native, va, size, nullptr, staged_data);
         if (gpu_va) {
             if (staged_bytes) *staged_bytes = size;
+            xsx::GlobalTelemetry().root_view_staged_bytes.fetch_add(size, std::memory_order_relaxed);
             return gpu_va;
         }
-        if (explicit_size) return 0;
+        if (explicit_size) return unreadable();
         const auto readable = static_cast<UINT>(ReadableInputBytes(va, size));
-        if (!readable || readable >= size) return 0;
+        if (!readable || readable >= size) return unreadable();
         const auto partial = s->input_upload->Copy(s->owner->native, va, readable, nullptr, staged_data);
-        if (staged_bytes && partial) *staged_bytes = readable;
+        if (!partial) return unreadable();
+        if (staged_bytes) *staged_bytes = readable;
+        xsx::GlobalTelemetry().root_view_staged_bytes.fetch_add(readable, std::memory_order_relaxed);
         return partial;
     }
     static void BindRawOffsets(XboxCommandList* s, const XboxRootSignature* rs, bool compute) {
@@ -8433,114 +8707,216 @@ struct XboxCommandList {
         // descriptor-table handles recorded by SetGraphics/ComputeRootDescriptorTable.
         if (rs && parameter == rs->table_base_root_param_idx) InvalidateAddressBases(s, "explicit table-base write");
     }
+    // PKT-27: a root CBV, SRV or UAV is always bound. A title address nothing can serve becomes a null resource
+    // (zeros to read, a sink to write) with a safety-net report; the previous binding never stays (RA P1-01).
+    // A root CBV keeps its exact address (K-05): a staged copy is aligned by construction, and a host buffer at an
+    // unaligned title address is copied to an aligned place before each draw or dispatch (RefreshUnalignedRootCbvs).
+    static constexpr UINT kRootCbvBytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u; // 64 KiB, the CBV limit
+    static constexpr UINT kRootSrvStageBytes = 65536u;
+
+    static D3D12_GPU_VIRTUAL_ADDRESS NullRootView(XboxCommandList* s, bool writable) {
+        return s->owner ? (writable ? s->owner->NullWriteAddress() : s->owner->NullReadAddress()) : 0ULL;
+    }
+
+    static D3D12_GPU_VIRTUAL_ADDRESS ResolveRootCbv(XboxCommandList* s, bool compute, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va,
+                                                    const void* caller) {
+        auto& unaligned = compute ? s->compute_unaligned_cbvs : s->graphics_unaligned_cbvs;
+        std::erase_if(unaligned, [&](const auto& u) { return u.index == idx; });
+        if (va == 0ULL) return NullRootView(s, false);
+        TitleVa resolved{};
+        const auto tr = TranslateOrStageBufferVa(s, va, kRootCbvBytes, false, nullptr, nullptr, false, &resolved);
+        if (tr == 0ULL) {
+            ReportUnresolvedTitleAddress(TitleBinding::RootCbv, idx, va, resolved, BoundProgramName(s).c_str(), caller);
+            return NullRootView(s, false);
+        }
+        if ((tr & (D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1u)) == 0ULL) return tr;
+        // Staged copies are aligned, so an unaligned result is a host buffer: copy it before the draws.
+        const UINT64 width = resolved.resource ? resolved.resource->GetDesc().Width : 0ULL;
+        if (resolved.kind != TitleVa::Kind::Native || !resolved.resource || resolved.offset >= width) {
+            resolved.kind = TitleVa::Kind::Unresolved;
+            ReportUnresolvedTitleAddress(TitleBinding::RootCbv, idx, va, resolved, BoundProgramName(s).c_str(), caller);
+            return NullRootView(s, false);
+        }
+        unaligned.push_back({idx, resolved.resource, resolved.offset,
+                             (std::min<UINT64>)(kRootCbvBytes, width - resolved.offset), va});
+        return NullRootView(s, false); // replaced by the aligned copy before the next draw or dispatch
+    }
+
+    // Before a draw or dispatch: the aligned copies of unaligned root CBVs (K-05). The copy runs at the place of the
+    // draw in the list, after every earlier write the title ordered with its own barriers, and is bound for it.
+    static void RefreshUnalignedRootCbvs(XboxCommandList* s, bool compute) {
+        auto& list = compute ? s->compute_unaligned_cbvs : s->graphics_unaligned_cbvs;
+        if (list.empty() || !s->owner || !s->native) return;
+        auto& rewriter = s->owner->indirect_rewriter;
+        for (const auto& u : list) {
+            if (s->cbv_copy_slabs.empty() || s->cbv_copy_cursor + u.bytes > s->cbv_copy_slabs.back()->bytes) {
+                auto slab = rewriter.AcquireSlab(u.bytes);
+                if (!slab) {
+                    TitleVa failed{};
+                    failed.kind = TitleVa::Kind::Unresolved;
+                    failed.reason = TitleVa::Reason::Unreadable;
+                    ReportUnresolvedTitleAddress(TitleBinding::RootCbv, u.index, u.title, failed, BoundProgramName(s).c_str(), nullptr);
+                    continue;
+                }
+                s->cbv_copy_slabs.push_back(std::move(slab));
+                s->cbv_copy_cursor = 0;
+            }
+            ID3D12Resource* slab = s->cbv_copy_slabs.back()->buffer.Get();
+            const UINT64 offset = s->cbv_copy_cursor;
+            s->cbv_copy_cursor = (offset + u.bytes + (D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1u)) &
+                                 ~UINT64(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1u);
+            TransitionBufferReadBit(s, u.source, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            TransitionNativeDefaultResource(s, slab, D3D12_RESOURCE_STATE_COPY_DEST);
+            s->native->CopyBufferRegion(slab, offset, u.source, u.source_offset, u.bytes);
+            TransitionNativeDefaultResource(s, slab, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+            const auto address = slab->GetGPUVirtualAddress() + offset;
+            if (compute) {
+                if (u.index < s->shadow_compute_params.size())
+                    s->shadow_compute_params[u.index] = {D3D12_ROOT_PARAMETER_TYPE_CBV, true, address};
+                s->native->SetComputeRootConstantBufferView(u.index, address);
+            } else {
+                s->native->SetGraphicsRootConstantBufferView(u.index, address);
+            }
+            xsx::GlobalTelemetry().root_cbv_aligned_copies.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
     static void WINAPI SetComputeRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetComputeRootCBV")) return;
         RecordComputeRootPointer(s, s->bound_compute_xrs, idx, va);
-        const auto tr = TranslateOrStageBufferVa(s, va & ~0xFFULL, 4096u, false) & ~0xFFULL;
-        if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 2u)) {
-            if (idx < s->shadow_compute_params.size()) {
-                s->shadow_compute_params[idx] = {D3D12_ROOT_PARAMETER_TYPE_CBV, true, tr};
-            }
-            s->native->SetComputeRootConstantBufferView(idx, tr);
-            if (s->native_root_capture) s->native_root_capture->OtherRootView(true, idx);
+        if (!s->has_compute_rs || (s->compute_rs_is_fallback && idx != 2u)) return;
+        const auto tr = ResolveRootCbv(s, true, idx, va, _ReturnAddress());
+        if (tr == 0ULL) return;
+        if (idx < s->shadow_compute_params.size()) {
+            s->shadow_compute_params[idx] = {D3D12_ROOT_PARAMETER_TYPE_CBV, true, tr};
         }
+        s->native->SetComputeRootConstantBufferView(idx, tr);
+        if (s->native_root_capture) s->native_root_capture->OtherRootView(true, idx);
     }
     static void WINAPI SetGraphicsRootCBV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetGraphicsRootCBV")) return;
-        const auto tr = TranslateOrStageBufferVa(s, va & ~0xFFULL, 4096u, false) & ~0xFFULL;
-        if (s->has_graphics_rs && tr != 0ULL && (!s->graphics_rs_is_fallback || idx == 2u)) {
-            s->native->SetGraphicsRootConstantBufferView(idx, tr);
-            if (s->native_root_capture) s->native_root_capture->OtherRootView(false, idx);
-        }
+        if (!s->has_graphics_rs || (s->graphics_rs_is_fallback && idx != 2u)) return;
+        const auto tr = ResolveRootCbv(s, false, idx, va, _ReturnAddress());
+        if (tr == 0ULL) return;
+        s->native->SetGraphicsRootConstantBufferView(idx, tr);
+        if (s->native_root_capture) s->native_root_capture->OtherRootView(false, idx);
+    }
+    // Root SRVs: raw and structured buffers need 4-byte alignment only.
+    static D3D12_GPU_VIRTUAL_ADDRESS ResolveRootSrv(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va, bool graphics,
+                                                    UINT* staged_bytes, const std::uint8_t** staged_data, const void* caller) {
+        if (va == 0ULL) return NullRootView(s, false);
+        TitleVa resolved{};
+        const auto tr = TranslateOrStageBufferVa(s, va & ~0x3ULL, kRootSrvStageBytes, false, staged_bytes, staged_data,
+                                                 graphics, &resolved);
+        if (tr != 0ULL) return tr;
+        ReportUnresolvedTitleAddress(TitleBinding::RootSrv, idx, va, resolved, BoundProgramName(s).c_str(), caller);
+        return NullRootView(s, false);
     }
     static void WINAPI SetComputeRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetComputeRootSRV")) return;
         RecordComputeRootPointer(s, s->bound_compute_xrs, idx, va);
-        const auto tr = TranslateOrStageBufferVa(s, va & ~0x3ULL, 4096u, false);
-        if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 1u)) {
-            if (idx < s->shadow_compute_params.size()) {
-                s->shadow_compute_params[idx] = {D3D12_ROOT_PARAMETER_TYPE_SRV, true, tr};
-            }
-            s->native->SetComputeRootShaderResourceView(idx, tr);
-            if (s->native_root_capture) s->native_root_capture->Srv(true, idx, tr);
+        if (!s->has_compute_rs || (s->compute_rs_is_fallback && idx != 1u)) return;
+        const auto tr = ResolveRootSrv(s, idx, va, false, nullptr, nullptr, _ReturnAddress());
+        if (tr == 0ULL) return;
+        if (idx < s->shadow_compute_params.size()) {
+            s->shadow_compute_params[idx] = {D3D12_ROOT_PARAMETER_TYPE_SRV, true, tr};
         }
+        s->native->SetComputeRootShaderResourceView(idx, tr);
+        if (s->native_root_capture) s->native_root_capture->Srv(true, idx, tr);
     }
     static void WINAPI SetGraphicsRootSRV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetGraphicsRootSRV")) return;
+        if (!s->has_graphics_rs || (s->graphics_rs_is_fallback && idx != 1u)) return;
         UINT staged_bytes{};
         const std::uint8_t* staged_data{};
         const bool probe = NativeRootCapture::MeshSrvProbeEnabled();
-        const auto tr = TranslateOrStageBufferVa(s, va & ~0x3ULL, 4096u, false,
-            probe ? &staged_bytes : nullptr, probe ? &staged_data : nullptr, true);
-        if (s->has_graphics_rs && tr != 0ULL && (!s->graphics_rs_is_fallback || idx == 1u)) {
-            s->native->SetGraphicsRootShaderResourceView(idx, tr);
-            if (s->native_root_capture) {
-                s->native_root_capture->Srv(false, idx, tr);
+        const auto tr = ResolveRootSrv(s, idx, va, true, probe ? &staged_bytes : nullptr, probe ? &staged_data : nullptr,
+                                       _ReturnAddress());
+        if (tr == 0ULL) return;
+        s->native->SetGraphicsRootShaderResourceView(idx, tr);
+        if (s->native_root_capture) {
+            s->native_root_capture->Srv(false, idx, tr);
 #ifdef XSX_ENABLE_TRACE_OP
-                if (probe && idx < 64) {
-                    auto& srv = s->native_root_capture->graphics.last_srv;
-                    srv = {idx, staged_bytes, va & ~0x3ULL, tr};
-                    if (staged_data)
-                        std::memcpy(srv.staged_header.data(), staged_data, (std::min)(sizeof(srv.staged_header), size_t(staged_bytes)));
-                }
-#endif
+            if (probe && idx < 64) {
+                auto& srv = s->native_root_capture->graphics.last_srv;
+                srv = {idx, staged_bytes, va & ~0x3ULL, tr};
+                if (staged_data)
+                    std::memcpy(srv.staged_header.data(), staged_data, (std::min)(sizeof(srv.staged_header), size_t(staged_bytes)));
             }
+#endif
         }
+    }
+    // Root UAVs: GPU writes must reach the title's memory, so a staged copy cannot serve them. Mapped title memory
+    // without a buffer gets a guest-VA buffer (EnsureGuestVaDirBacked), for graphics as for compute (RA P1-06).
+    static D3D12_GPU_VIRTUAL_ADDRESS ResolveRootUav(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va, const void* caller) {
+        if (va == 0ULL) return NullRootView(s, true);
+        auto resolved = ResolveTitleVa(va);
+        if (resolved.kind == TitleVa::Kind::CpuInput) {
+            EnsureGuestVaDirBacked(s, va, true);
+            resolved = ResolveTitleVa(va);
+        }
+        if (resolved.kind == TitleVa::Kind::Native) {
+            if (ID3D12Resource* backing = resolved.resource) {
+                const auto bd = backing->GetDesc();
+                if (bd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                    (bd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
+                    TransitionNativeDefaultResource(s, backing, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+            }
+            return resolved.native;
+        }
+        if (resolved.kind == TitleVa::Kind::CpuInput) {
+            resolved.kind = TitleVa::Kind::Unresolved;
+            resolved.reason = TitleVa::Reason::Unreadable;
+        }
+        ReportUnresolvedTitleAddress(TitleBinding::RootUav, idx, va, resolved, BoundProgramName(s).c_str(), caller);
+        return NullRootView(s, true);
     }
     static void WINAPI SetComputeRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetComputeRootUAV")) return;
         RecordComputeRootPointer(s, s->bound_compute_xrs, idx, va);
-        auto tr = TranslateSafeGpuVa(va);
-        if (tr == 0ULL && va != 0ULL) {
-            EnsureGuestVaDirBacked(s, va, true);
-            tr = TranslateSafeGpuVa(va);
+        if (!s->has_compute_rs || (s->compute_rs_is_fallback && idx != 0u)) return;
+        const auto tr = ResolveRootUav(s, idx, va, _ReturnAddress());
+        if (tr == 0ULL) return;
+        if (idx < s->shadow_compute_params.size()) {
+            s->shadow_compute_params[idx] = {D3D12_ROOT_PARAMETER_TYPE_UAV, true, tr};
         }
-        if (s->has_compute_rs && tr != 0ULL && (!s->compute_rs_is_fallback || idx == 0u)) {
-            if (ID3D12Resource* backing = ResolveBufferGlobal(va, nullptr)) {
-                const auto bd = backing->GetDesc();
-                if (bd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                    (bd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
-                    TransitionNativeDefaultResource(s, backing, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                }
-            }
-            if (idx < s->shadow_compute_params.size()) {
-                s->shadow_compute_params[idx] = {D3D12_ROOT_PARAMETER_TYPE_UAV, true, tr};
-            }
-            s->native->SetComputeRootUnorderedAccessView(idx, tr);
-            if (s->native_root_capture) s->native_root_capture->Uav(true, idx, va, tr);
-        }
+        s->native->SetComputeRootUnorderedAccessView(idx, tr);
+        if (s->native_root_capture) s->native_root_capture->Uav(true, idx, va, tr);
     }
     static void WINAPI SetGraphicsRootUAV(XboxCommandList* s, UINT idx, D3D12_GPU_VIRTUAL_ADDRESS va) {
         if (TraceOp(s, "SetGraphicsRootUAV")) return;
-        const auto tr = TranslateSafeGpuVa(va);
-        if (s->has_graphics_rs && tr != 0ULL && (!s->graphics_rs_is_fallback || idx == 0u)) {
-            if (ID3D12Resource* backing = ResolveBufferGlobal(va, nullptr)) {
-                const auto bd = backing->GetDesc();
-                if (bd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                    (bd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
-                    TransitionNativeDefaultResource(s, backing, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                }
-            }
-            s->native->SetGraphicsRootUnorderedAccessView(idx, tr);
-            if (s->native_root_capture) s->native_root_capture->Uav(false, idx, va, tr);
-        }
+        if (!s->has_graphics_rs || (s->graphics_rs_is_fallback && idx != 0u)) return;
+        const auto tr = ResolveRootUav(s, idx, va, _ReturnAddress());
+        if (tr == 0ULL) return;
+        s->native->SetGraphicsRootUnorderedAccessView(idx, tr);
+        if (s->native_root_capture) s->native_root_capture->Uav(false, idx, va, tr);
     }
-    static bool IsCpuInput(XboxCommandList* s, UINT64 va) {
-        return va && ((s->bound_cbv_placed_base && va >= s->bound_cbv_placed_base &&
-                       va - s->bound_cbv_placed_base < s->bound_cbv_placed_size) || !TranslateSafeGpuVa(va));
+    static bool InGuestRing(const XboxCommandList* s, UINT64 va) {
+        return s->bound_cbv_placed_base && va >= s->bound_cbv_placed_base &&
+               va - s->bound_cbv_placed_base < s->bound_cbv_placed_size;
     }
 
+    // PKT-27: an input buffer resolves to a host buffer (bound natively), to CPU input (staged at the draw), or to
+    // nothing (bound as a null view and reported at the first draw that fetches it).
     static void WINAPI IASetIndexBuffer(XboxCommandList* s, const D3D12_INDEX_BUFFER_VIEW* v) {
         if (TraceOp(s, "IASetIndexBuffer") || !EnsureOpen(s)) return;
         s->draw_indices = v ? *v : D3D12_INDEX_BUFFER_VIEW{};
         s->cpu_indices = {};
-        if (!v) { s->native->IASetIndexBuffer(nullptr); return; }
-        if (IsCpuInput(s, v->BufferLocation)) { s->cpu_indices = *v; return; }
-        if (ID3D12Resource* backing = ResolveBufferGlobal(v->BufferLocation, nullptr)) {
-            TransitionBufferReadBit(s, backing, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        s->unresolved_index_buffer = false;
+        if (!v || v->BufferLocation == 0ULL) { s->native->IASetIndexBuffer(nullptr); return; }
+        if (InGuestRing(s, v->BufferLocation)) { s->cpu_indices = *v; return; }
+        const auto resolved = ResolveTitleVa(v->BufferLocation);
+        if (resolved.kind == TitleVa::Kind::CpuInput) { s->cpu_indices = *v; return; }
+        if (resolved.kind != TitleVa::Kind::Native) {
+            s->unresolved_indices = {v->BufferLocation, resolved, _ReturnAddress()};
+            s->unresolved_index_buffer = true;
+            s->native->IASetIndexBuffer(nullptr);
+            return;
         }
+        TransitionBufferReadBit(s, resolved.resource, D3D12_RESOURCE_STATE_INDEX_BUFFER);
         auto view = *v;
-        view.BufferLocation = TranslateSafeGpuVa(view.BufferLocation);
+        view.BufferLocation = resolved.native;
         s->native->IASetIndexBuffer(&view);
     }
     static void WINAPI IASetVertexBuffers(XboxCommandList* s, UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) {
@@ -8549,20 +8925,59 @@ struct XboxCommandList {
         for (UINT i = 0; i < n; ++i) {
             const UINT slot = start + i;
             const UINT mask = 1u << slot;
-            if (v && IsCpuInput(s, v[i].BufferLocation)) {
-                s->cpu_vertices[slot] = v[i];
-                s->cpu_vertex_mask |= mask;
-            } else {
-                s->cpu_vertex_mask &= ~mask;
-                if (v && v[i].BufferLocation != 0ULL) {
-                    if (ID3D12Resource* backing = ResolveBufferGlobal(v[i].BufferLocation, nullptr)) {
-                        TransitionBufferReadBit(s, backing, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-                    }
-                }
-                auto view = v ? v[i] : D3D12_VERTEX_BUFFER_VIEW{};
-                view.BufferLocation = TranslateSafeGpuVa(view.BufferLocation);
+            s->cpu_vertex_mask &= ~mask;
+            s->unresolved_vertex_mask &= ~mask;
+            auto view = v ? v[i] : D3D12_VERTEX_BUFFER_VIEW{};
+            if (view.BufferLocation == 0ULL) {
                 s->native->IASetVertexBuffers(slot, 1, &view);
+                continue;
             }
+            TitleVa resolved{};
+            if (InGuestRing(s, view.BufferLocation)) resolved.kind = TitleVa::Kind::CpuInput;
+            else resolved = ResolveTitleVa(view.BufferLocation);
+            if (resolved.kind == TitleVa::Kind::CpuInput) {
+                s->cpu_vertices[slot] = view;
+                s->cpu_vertex_mask |= mask;
+                continue;
+            }
+            if (resolved.kind != TitleVa::Kind::Native) {
+                if (slot < s->unresolved_vertices.size()) {
+                    s->unresolved_vertices[slot] = {view.BufferLocation, resolved, _ReturnAddress()};
+                    s->unresolved_vertex_mask |= mask;
+                }
+                const D3D12_VERTEX_BUFFER_VIEW null_view{};
+                s->native->IASetVertexBuffers(slot, 1, &null_view);
+                continue;
+            }
+            TransitionBufferReadBit(s, resolved.resource, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+            view.BufferLocation = resolved.native;
+            s->native->IASetVertexBuffers(slot, 1, &view);
+        }
+    }
+
+    // At a draw: vertex and index buffers the draw fetches whose title address nothing could serve (reported once
+    // per binding). A slot the input layout does not read is not fetched.
+    static void ReportUnresolvedDrawInputs(XboxCommandList* s, bool indexed) {
+        if (indexed && s->unresolved_index_buffer) {
+            s->unresolved_index_buffer = false;
+            ReportUnresolvedTitleAddress(TitleBinding::IndexBuffer, 0u, s->unresolved_indices.title, s->unresolved_indices.resolved,
+                                         BoundProgramName(s).c_str(), s->unresolved_indices.caller);
+        }
+        if (!s->unresolved_vertex_mask) return;
+        std::uint32_t fetched = 0xFFFFFFFFu;
+        if (s->bound_xpso && s->bound_xpso->owned_input_layout) {
+            fetched = 0u;
+            for (const auto& e : s->bound_xpso->owned_input_layout->elements)
+                if (e.InputSlot < 32u) fetched |= 1u << e.InputSlot;
+        }
+        auto mask = s->unresolved_vertex_mask & fetched;
+        s->unresolved_vertex_mask &= ~mask;
+        while (mask) {
+            const auto slot = static_cast<UINT>(std::countr_zero(mask));
+            mask &= mask - 1;
+            const auto& input = s->unresolved_vertices[slot];
+            ReportUnresolvedTitleAddress(TitleBinding::VertexBuffer, slot, input.title, input.resolved, BoundProgramName(s).c_str(),
+                                         input.caller);
         }
     }
 
@@ -8572,6 +8987,8 @@ struct XboxCommandList {
                                INT base_vertex, UINT instances, UINT first_instance, bool indirect = false,
                                BoundIndexSlice* captured_indices = nullptr) {
         GraphicsCpuTimer timer(TimedPath::BindInput);
+        ReportUnresolvedDrawInputs(s, indexed);
+        RefreshUnalignedRootCbvs(s, false);
         if (!s->cpu_vertex_mask && !(indexed && s->cpu_indices.BufferLocation)) return first;
         if (!s->input_upload) s->input_upload = std::make_shared<InputUploadBatch>(s->owner->input_pool);
         UINT64 vertex_end = indirect || indexed ? UINT64_MAX : UINT64(first) + count;
@@ -8608,6 +9025,13 @@ struct XboxCommandList {
             if (upload && UINT64(first) + count <= view.SizeInBytes / element)
                 *captured_indices = {upload, view.BufferLocation - upload->GetGPUVirtualAddress() + UINT64(first) * element,
                                      UINT64(count) * element};
+            if (!view.BufferLocation) {
+                TitleVa failed{};
+                failed.kind = TitleVa::Kind::Unresolved;
+                failed.reason = TitleVa::Reason::Unreadable;
+                ReportUnresolvedTitleAddress(TitleBinding::IndexBuffer, 0u, s->cpu_indices.BufferLocation, failed,
+                                             BoundProgramName(s).c_str(), nullptr);
+            }
             s->native->IASetIndexBuffer(view.BufferLocation ? &view : nullptr);
         }
         auto mask = s->cpu_vertex_mask;
@@ -8628,15 +9052,61 @@ struct XboxCommandList {
             }
             if (view.StrideInBytes && end <= UINT_MAX / view.StrideInBytes)
                 view.SizeInBytes = (std::min)(view.SizeInBytes, static_cast<UINT>(end) * view.StrideInBytes);
-            view.BufferLocation = s->input_upload->Copy(s->owner->native, view.BufferLocation, view.SizeInBytes);
-            if (!view.BufferLocation) view.SizeInBytes = 0;
+            const auto title = view.BufferLocation;
+            view.BufferLocation = view.SizeInBytes ? s->input_upload->Copy(s->owner->native, view.BufferLocation, view.SizeInBytes) : 0ULL;
+            if (!view.BufferLocation) {
+                if (view.SizeInBytes) {
+                    TitleVa failed{};
+                    failed.kind = TitleVa::Kind::Unresolved;
+                    failed.reason = TitleVa::Reason::Unreadable;
+                    ReportUnresolvedTitleAddress(TitleBinding::VertexBuffer, slot, title, failed, BoundProgramName(s).c_str(), nullptr);
+                }
+                view.SizeInBytes = 0;
+            }
             s->native->IASetVertexBuffers(slot, 1, &view);
         }
         return first;
     }
+    // PKT-27 (RA P1-07): stream-output buffers and their filled-size locations are written by the GPU. Each title
+    // address resolves to a host buffer (mapped title memory gets a guest-VA buffer); one nothing can serve becomes
+    // a null target with a safety-net report.
+    static D3D12_GPU_VIRTUAL_ADDRESS ResolveGpuWriteTarget(XboxCommandList* s, D3D12_GPU_VIRTUAL_ADDRESS va, TitleBinding binding,
+                                                           UINT slot, const void* caller) {
+        if (va == 0ULL) return 0ULL;
+        auto resolved = ResolveTitleVa(va);
+        if (resolved.kind == TitleVa::Kind::CpuInput) {
+            EnsureGuestVaDirBacked(s, va, true);
+            resolved = ResolveTitleVa(va);
+        }
+        if (resolved.kind == TitleVa::Kind::Native) return resolved.native;
+        if (resolved.kind == TitleVa::Kind::CpuInput) {
+            resolved.kind = TitleVa::Kind::Unresolved;
+            resolved.reason = TitleVa::Reason::Unreadable;
+        }
+        ReportUnresolvedTitleAddress(binding, slot, va, resolved, BoundProgramName(s).c_str(), caller);
+        return 0ULL;
+    }
     static void WINAPI SOSetTargets(XboxCommandList* s, UINT start, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW* v) {
         if (TraceOp(s, "SOSetTargets")) return;
-        if (EnsureOpen(s)) s->native->SOSetTargets(start, n, v);
+        if (!EnsureOpen(s)) return;
+        if (!v || n == 0u) {
+            s->native->SOSetTargets(start, n, v);
+            return;
+        }
+        std::vector<D3D12_STREAM_OUTPUT_BUFFER_VIEW> views(v, v + n);
+        for (UINT i = 0; i < n; ++i) {
+            auto& view = views[i];
+            const auto caller = _ReturnAddress();
+            const auto buffer = ResolveGpuWriteTarget(s, view.BufferLocation, TitleBinding::StreamOutput, start + i, caller);
+            const auto filled = ResolveGpuWriteTarget(s, view.BufferFilledSizeLocation, TitleBinding::StreamOutputFilled, start + i, caller);
+            if ((view.BufferLocation && !buffer) || (view.BufferFilledSizeLocation && !filled)) {
+                view = {}; // a null target writes nothing
+                continue;
+            }
+            view.BufferLocation = buffer;
+            view.BufferFilledSizeLocation = filled;
+        }
+        s->native->SOSetTargets(start, n, views.data());
     }
     static void WINAPI OMSetRenderTargets(XboxCommandList* s, UINT num_rtv, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs, BOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
         if (TraceOp(s, "OMSetRenderTargets")) return;
@@ -9431,7 +9901,7 @@ struct XboxCommandList {
                             IndirectProbeSource guest_source{}, view_source{};
                             {
                                 std::shared_lock va_lock(g_va_mutex);
-                                const auto hit = g_va_mappings.Find(token.value, D3D12_RESOURCE_DIMENSION_BUFFER);
+                                const auto hit = g_va_mappings.FindTitle(token.value, D3D12_RESOURCE_DIMENSION_BUFFER);
                                 guest_source.resource = hit.resource;
                                 guest_source.offset = hit.offset;
                             }
@@ -10506,11 +10976,25 @@ struct XboxCommandList {
         std::vector<D3D12_WRITEBUFFERIMMEDIATE_MODE> modes;
         if (m) modes.reserve(cnt);
         for (UINT i = 0; i < cnt; ++i) {
-            const auto tr = TranslateSafeGpuVa(p[i].Dest);
-            if (tr != 0ULL) {
-                copy.push_back({tr, p[i].Value});
+            // PKT-27: a host buffer is written by the GPU. Committed title memory without one (a CPU-visible marker
+            // word) is written like a bottom-of-pipe value, once the submission has retired. Nothing else is silent.
+            auto resolved = ResolveTitleVa(p[i].Dest);
+            if (resolved.kind == TitleVa::Kind::Native) {
+                copy.push_back({resolved.native, p[i].Value});
                 if (m) modes.push_back(m[i]);
+                continue;
             }
+            if (resolved.kind == TitleVa::Kind::CpuInput && WritablePipeDestination(p[i].Dest, 4u)) {
+                s->pipe_markers.push_back({reinterpret_cast<void*>(p[i].Dest), p[i].Value, false, PipeValue::literal});
+                continue;
+            }
+            if (resolved.kind == TitleVa::Kind::CpuInput) {
+                resolved.kind = TitleVa::Kind::Unresolved;
+                resolved.reason = TitleVa::Reason::Unreadable;
+            }
+            xsx::GlobalTelemetry().net_dropped_gpu_work.fetch_add(1u, std::memory_order_relaxed);
+            ReportUnresolvedTitleAddress(TitleBinding::WriteImmediate, i, p[i].Dest, resolved, BoundProgramName(s).c_str(),
+                                         _ReturnAddress());
         }
         if (copy.empty()) return;
         ID3D12GraphicsCommandList2* cl2 = nullptr;
@@ -10544,26 +11028,41 @@ struct XboxCommandList {
         if (!s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0 || !EnsureOpen(s)) return;
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tr = *desc;
+        const auto caller = _ReturnAddress();
+        // PKT-27 (RA R-05): a build without a valid destination, scratch, source or input is not run; it is reported
+        // as dropped GPU work instead of returning silently.
+        const auto drop = [&](D3D12_GPU_VIRTUAL_ADDRESS title, UINT slot) {
+            xsx::GlobalTelemetry().net_dropped_gpu_work.fetch_add(1u, std::memory_order_relaxed);
+            ReportUnresolvedTitleAddress(TitleBinding::AccelerationStructure, slot, title, ResolveTitleVa(title),
+                                         "BuildRaytracingAccelerationStructure", caller);
+        };
         tr.DestAccelerationStructureData = TranslateSafeGpuVa(desc->DestAccelerationStructureData);
         tr.SourceAccelerationStructureData = TranslateSafeGpuVa(desc->SourceAccelerationStructureData);
         tr.ScratchAccelerationStructureData = TranslateSafeGpuVa(desc->ScratchAccelerationStructureData);
-        if (tr.DestAccelerationStructureData == 0ULL || tr.ScratchAccelerationStructureData == 0ULL ||
-            (desc->SourceAccelerationStructureData != 0ULL && tr.SourceAccelerationStructureData == 0ULL)) {
-            return;
-        }
+        if (tr.DestAccelerationStructureData == 0ULL) return drop(desc->DestAccelerationStructureData, 0u);
+        if (tr.ScratchAccelerationStructureData == 0ULL) return drop(desc->ScratchAccelerationStructureData, 1u);
+        if (desc->SourceAccelerationStructureData != 0ULL && tr.SourceAccelerationStructureData == 0ULL)
+            return drop(desc->SourceAccelerationStructureData, 2u);
         std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geom_copy;
         if (desc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
             tr.Inputs.InstanceDescs = TranslateSafeGpuVa(desc->Inputs.InstanceDescs);
-            if (desc->Inputs.NumDescs > 0u && tr.Inputs.InstanceDescs == 0ULL) return;
-        } else if (!TranslateBlasGeometry(tr.Inputs, geom_copy, TranslateSafeGpuVa)) {
-            return;
+            if (desc->Inputs.NumDescs > 0u && tr.Inputs.InstanceDescs == 0ULL) return drop(desc->Inputs.InstanceDescs, 3u);
+        } else {
+            D3D12_GPU_VIRTUAL_ADDRESS failed = 0ULL;
+            const auto translate = [&failed](D3D12_GPU_VIRTUAL_ADDRESS va) {
+                const auto native = TranslateSafeGpuVa(va);
+                if (!native && !failed) failed = va;
+                return native;
+            };
+            if (!TranslateBlasGeometry(tr.Inputs, geom_copy, translate)) return drop(failed, 4u);
         }
         std::vector<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC> pb_copy;
         if (postbuild && num_postbuild > 0u) {
             pb_copy.reserve(num_postbuild);
             for (UINT i = 0; i < num_postbuild; ++i) {
                 const auto db = TranslateSafeGpuVa(postbuild[i].DestBuffer);
-                if (db != 0ULL) pb_copy.push_back({db, postbuild[i].InfoType});
+                if (db == 0ULL) return drop(postbuild[i].DestBuffer, 5u + i);
+                pb_copy.push_back({db, postbuild[i].InfoType});
             }
         }
         ID3D12GraphicsCommandList4* cl4 = nullptr;
@@ -10578,15 +11077,23 @@ struct XboxCommandList {
                                                    const D3D12_GPU_VIRTUAL_ADDRESS* src_as) {
         if (!s || !desc || !src_as || num_as == 0u || !s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0 || !EnsureOpen(s)) return;
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC tr_d = *desc;
+        const auto caller = _ReturnAddress();
+        // PKT-27 (RA R-05): one result per source, in order. A source that does not translate would shift every later
+        // result, so the whole call is reported as dropped GPU work instead.
+        const auto drop = [&](D3D12_GPU_VIRTUAL_ADDRESS title, UINT slot) {
+            xsx::GlobalTelemetry().net_dropped_gpu_work.fetch_add(1u, std::memory_order_relaxed);
+            ReportUnresolvedTitleAddress(TitleBinding::AccelerationStructure, slot, title, ResolveTitleVa(title),
+                                         "EmitRaytracingAccelerationStructurePostbuildInfo", caller);
+        };
         tr_d.DestBuffer = TranslateSafeGpuVa(desc->DestBuffer);
-        if (tr_d.DestBuffer == 0ULL) return;
+        if (tr_d.DestBuffer == 0ULL) return drop(desc->DestBuffer, 0u);
         std::vector<D3D12_GPU_VIRTUAL_ADDRESS> vas;
         vas.reserve(num_as);
         for (UINT i = 0; i < num_as; ++i) {
             const auto va = TranslateSafeGpuVa(src_as[i]);
-            if (va != 0ULL) vas.push_back(va);
+            if (va == 0ULL) return drop(src_as[i], 1u + i);
+            vas.push_back(va);
         }
-        if (vas.empty()) return;
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
             cl4->EmitRaytracingAccelerationStructurePostbuildInfo(&tr_d, static_cast<UINT>(vas.size()), vas.data());
@@ -10600,7 +11107,13 @@ struct XboxCommandList {
         if (!s || !s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0 || !EnsureOpen(s)) return;
         const auto td = TranslateSafeGpuVa(dst);
         const auto ts = TranslateSafeGpuVa(src);
-        if (td == 0ULL || ts == 0ULL) return;
+        if (td == 0ULL || ts == 0ULL) {
+            xsx::GlobalTelemetry().net_dropped_gpu_work.fetch_add(1u, std::memory_order_relaxed);
+            const auto title = td == 0ULL ? dst : src;
+            ReportUnresolvedTitleAddress(TitleBinding::AccelerationStructure, td == 0ULL ? 0u : 1u, title, ResolveTitleVa(title),
+                                         "CopyRaytracingAccelerationStructure", _ReturnAddress());
+            return;
+        }
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
             cl4->CopyRaytracingAccelerationStructure(td, ts, mode);
@@ -10626,14 +11139,28 @@ struct XboxCommandList {
         if (s->owner) s->owner->dxr_dispatch_rays_calls.fetch_add(1, std::memory_order_relaxed);
         if (!s->owner || s->owner->dxr_tier < D3D12_RAYTRACING_TIER_1_0 || !EnsureOpen(s)) return;
         D3D12_DISPATCH_RAYS_DESC tr = *desc;
-        tr.RayGenerationShaderRecord.StartAddress = TranslateSafeGpuVa(tr.RayGenerationShaderRecord.StartAddress);
-        if (tr.RayGenerationShaderRecord.StartAddress == 0ULL) return;
-        tr.MissShaderTable.StartAddress = TranslateSafeGpuVa(tr.MissShaderTable.StartAddress);
-        tr.HitGroupTable.StartAddress = TranslateSafeGpuVa(tr.HitGroupTable.StartAddress);
-        tr.CallableShaderTable.StartAddress = TranslateSafeGpuVa(tr.CallableShaderTable.StartAddress);
+        // PKT-27 (RA R-05): every shader table the title names is translated; one that does not is reported and the
+        // dispatch is not run (a table at address 0 stays unused).
+        const D3D12_GPU_VIRTUAL_ADDRESS titles[4] = {desc->RayGenerationShaderRecord.StartAddress, desc->MissShaderTable.StartAddress,
+                                                     desc->HitGroupTable.StartAddress, desc->CallableShaderTable.StartAddress};
+        tr.RayGenerationShaderRecord.StartAddress = TranslateSafeGpuVa(titles[0]);
+        tr.MissShaderTable.StartAddress = TranslateSafeGpuVa(titles[1]);
+        tr.HitGroupTable.StartAddress = TranslateSafeGpuVa(titles[2]);
+        tr.CallableShaderTable.StartAddress = TranslateSafeGpuVa(titles[3]);
+        const D3D12_GPU_VIRTUAL_ADDRESS natives[4] = {tr.RayGenerationShaderRecord.StartAddress, tr.MissShaderTable.StartAddress,
+                                                      tr.HitGroupTable.StartAddress, tr.CallableShaderTable.StartAddress};
+        for (UINT i = 0; i < 4u; ++i) {
+            if ((i == 0u || titles[i] != 0ULL) && natives[i] == 0ULL) {
+                xsx::GlobalTelemetry().net_dropped_gpu_work.fetch_add(1u, std::memory_order_relaxed);
+                ReportUnresolvedTitleAddress(TitleBinding::ShaderTable, i, titles[i], ResolveTitleVa(titles[i]), "DispatchRays",
+                                             _ReturnAddress());
+                return;
+            }
+        }
         ID3D12GraphicsCommandList4* cl4 = nullptr;
         if (SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), reinterpret_cast<void**>(&cl4))) && cl4) {
             PrepareResourceHeap(s, "DispatchRays", true);
+            RefreshUnalignedRootCbvs(s, true);
             cl4->DispatchRays(&tr);
             cl4->Release();
         }
@@ -10678,6 +11205,7 @@ struct XboxCommandList {
         ID3D12GraphicsCommandList6* cl6 = nullptr;
         if (can_exec && SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList6), reinterpret_cast<void**>(&cl6))) && cl6) {
             PrepareResourceHeap(s, "DispatchMesh");
+            RefreshUnalignedRootCbvs(s, false);
 #ifdef XSX_ENABLE_TRACE_OP
             const bool probe = s->BeginProbe(x);
             if (probe) s->probes.back()->direct_groups = D3D12_DISPATCH_ARGUMENTS{x, y, z};
@@ -10761,6 +11289,8 @@ bool XboxCommandList::DetachRecordingLocked() noexcept {
     detached->bundle_uploads = std::move(bundle_uploads);
     detached->rewrite_slabs = std::move(rewrite_slabs);
     detached->rewrite_cursor = rewrite_cursor;
+    detached->cbv_copy_slabs = std::move(cbv_copy_slabs);
+    detached->cbv_copy_cursor = cbv_copy_cursor;
     detached->reads_address_table = reads_address_table;
     detached->kept_resources = std::move(kept_resources);
     detached->kept_set = std::move(kept_set);
@@ -12112,7 +12642,7 @@ struct XboxCommandQueue {
                     std::shared_lock lock(g_va_mutex);
                     UINT64 guest{};
                     bool ambiguous{};
-                    const auto match = g_va_mappings.Find(view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true, &guest, &ambiguous);
+                    const auto match = g_va_mappings.FindNative(view.address, D3D12_RESOURCE_DIMENSION_BUFFER, true, &guest, &ambiguous);
                     return !ambiguous && match.resource == view.resource && !match.offset ? guest : 0;
                 });
             }
@@ -12301,6 +12831,9 @@ struct XboxCommandQueue {
                     for (auto* xcl : submitted_xcls)
                         if (xcl->reads_address_table) s->owner->indirect_rewriter.AddReaders(s->submit_fence, fv, xcl->rewrite_slabs);
                 }
+                // PKT-27: the aligned root CBV copies stay until fv.
+                for (auto* xcl : submitted_xcls)
+                    if (!xcl->cbv_copy_slabs.empty()) s->owner->indirect_rewriter.AddReaders(s->submit_fence, fv, xcl->cbv_copy_slabs);
                 if (!pending_lazy_writes.empty() && s->owner && s->owner->native) {
                     const HRESULT whr = WaitFenceValueStrict(s->owner->native, s->submit_fence, fv, 10000u);
                     if (SUCCEEDED(whr)) {
@@ -13207,6 +13740,14 @@ ID3D12Resource* STDMETHODCALLTYPE DiagnosticsBridge::UnwrapResourceNative(void* 
 ID3D12CommandQueue* STDMETHODCALLTYPE DiagnosticsBridge::UnwrapCommandQueueNative(void* queue) {
     return UnwrapCommandQueue(queue);
 }
+HRESULT STDMETHODCALLTYPE DiagnosticsBridge::ResolveTitleAddress(UINT64 va, UINT* kind, UINT* reason, UINT64* native) {
+    if (!kind || !reason || !native) return E_POINTER;
+    const auto resolved = ResolveTitleVa(va);
+    *kind = static_cast<UINT>(resolved.kind);
+    *reason = static_cast<UINT>(resolved.reason);
+    *native = resolved.native;
+    return S_OK;
+}
 D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE DiagnosticsBridge::TranslateGpuVirtualAddress(D3D12_GPU_VIRTUAL_ADDRESS va) {
     return TranslateGpuVaGlobal(va);
 }
@@ -13601,7 +14142,8 @@ ID3D12Resource* MaterializeLazyPlacedTexture(XboxResource* xr) noexcept {
     xr->native = nat;
     xr->lazy_tex->native_hold = nat;
     AttachPlacedTextureNative(xr, nat);
-    RegisterResourceVa(xr, xr->xbox_va, nat);
+    xr->guest_extent = xr->lazy_tex->guest_extent;
+    RegisterResourceVa(xr, xr->xbox_va, nat, xr->lazy_tex->guest_extent, xr->lazy_tex->clean_va);
     xr->lazy_tex->ready_native.store(nat, std::memory_order_release);
     return nat;
 }
@@ -13997,7 +14539,9 @@ HRESULT WINAPI XboxResource::GetDevice(XboxResource* s, REFIID riid, void** ppv)
 // A resource without guest memory (committed, reserved, or placed in a native heap) still has a
 // title GPU VA. Reserving address space of its size below the 40-bit limit gives it one that no
 // guest allocation can overlap; GetGPUVirtualAddress never hands out a native VA.
-void* ReserveGuestResourceVa(ID3D12Device* dev, const D3D12_RESOURCE_DESC& desc) noexcept {
+void* ReserveGuestResourceVa(ID3D12Device* dev, const D3D12_RESOURCE_DESC& desc,
+                             std::uint64_t* reserved_bytes = nullptr) noexcept {
+    if (reserved_bytes) *reserved_bytes = 0ULL;
     UINT64 bytes = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
                        ? desc.Width
                        : dev->GetResourceAllocationInfo(0u, 1u, &desc).SizeInBytes;
@@ -14015,6 +14559,7 @@ void* ReserveGuestResourceVa(ID3D12Device* dev, const D3D12_RESOURCE_DESC& desc)
                       static_cast<unsigned long long>(bytes), static_cast<unsigned>(desc.Dimension), GetLastError());
         XSX_LOG_ERROR("d3d12_xs.dll", msg);
     }
+    if (va && reserved_bytes) *reserved_bytes = bytes;
     return va;
 }
 
@@ -14026,7 +14571,8 @@ HRESULT WrapResource(XboxDevice* dev, ID3D12Resource* nat,
                      D3D12_RESOURCE_STATES init_state = D3D12_RESOURCE_STATE_COMMON,
                      D3D12_RESOURCE_FLAGS guest_orig_flags = D3D12_RESOURCE_FLAG_NONE,
                      std::uint32_t guest_swizzle_mode = 0u,
-                     bool has_explicit_placed_va = false, bool imported_backing = false) {
+                     bool has_explicit_placed_va = false, bool imported_backing = false,
+                     std::uint64_t guest_extent = 0ULL) {
     if (!nat || !ppv) return E_INVALIDARG;
     const D3D12_RESOURCE_DESC ndesc = nat->GetDesc();
     static const bool trace_sizes = GetEnvironmentVariableW(L"XSX_TRACE_RENDER_SIZES", nullptr, 0) != 0;
@@ -14048,7 +14594,7 @@ HRESULT WrapResource(XboxDevice* dev, ID3D12Resource* nat,
     }
     void* reserved_va = nullptr;
     if (xbox_va == 0ULL) {
-        reserved_va = ReserveGuestResourceVa(dev->native, ndesc);
+        reserved_va = ReserveGuestResourceVa(dev->native, ndesc, &guest_extent);
         if (!reserved_va) {
             TraceGuestResourceRelease(nat);
             nat->Release();
@@ -14068,7 +14614,26 @@ HRESULT WrapResource(XboxDevice* dev, ID3D12Resource* nat,
     xr->guest_orig_flags = guest_orig_flags;
     xr->guest_swizzle_mode = guest_swizzle_mode;
     xr->tracked_state.store(static_cast<std::uint32_t>(init_state), std::memory_order_relaxed);
-    RegisterResourceVa(xr, xbox_va, nat);
+    if (ndesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) guest_extent = ndesc.Width;
+    xr->guest_extent = guest_extent;
+    std::uint64_t texture_memory_base = xbox_va;
+    if (ndesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && xbox_va != 0ULL) {
+        D3D12_RESOURCE_DESC sw_desc = ndesc;
+        sw_desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(guest_swizzle_mode);
+        std::uint32_t mode = 0u;
+        const bool swizzled = ExtractGuestTextureSwizzle(sw_desc, mode);
+        std::uint8_t xor_bits = 0u;
+        SplitGfx10SwizzledVa(xbox_va, mode, swizzled, texture_memory_base, xor_bits);
+    }
+    RegisterResourceVa(xr, xbox_va, nat, guest_extent, texture_memory_base);
+    {
+        // PKT-27 (K-06): DRED allocation lists name the title range of a faulting allocation. A name the title sets
+        // later replaces this one.
+        wchar_t name[80]{};
+        swprintf_s(name, L"xsx title 0x%llX +0x%llX", static_cast<unsigned long long>(xbox_va),
+                   static_cast<unsigned long long>(guest_extent));
+        (void)nat->SetName(name);
+    }
     if (ndesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && xbox_va != 0ULL) {
         const bool is_gpu_auth = !has_explicit_placed_va ||
             ((guest_orig_flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
@@ -14086,7 +14651,7 @@ HRESULT WrapResource(XboxDevice* dev, ID3D12Resource* nat,
         preg.owner_tag = xr;
         preg.base_va = clean_va;
         preg.exact_va = xbox_va;
-        preg.byte_size = 0x10000ULL;
+        preg.byte_size = guest_extent ? guest_extent : 0x10000ULL;
         preg.native_res = nat;
         preg.guest_orig_flags = guest_orig_flags;
         preg.guest_swizzle_mode = guest_swizzle_mode;
@@ -15288,10 +15853,18 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
     if ((clean.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0) {
         if (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
             char env_cap[32]{};
+            bool explicit_cap = false;
             if (GetEnvironmentVariableA("XSX_MAX_CBV_HEAP_DESCRIPTORS", env_cap, sizeof(env_cap)) > 0) {
                 const unsigned long req_cap = std::strtoul(env_cap, nullptr, 0);
-                if (req_cap >= 64ul) hw_max = (std::min)(raw_num, static_cast<UINT>(req_cap));
+                if (req_cap >= 64ul) {
+                    hw_max = (std::min)(raw_num, static_cast<UINT>(req_cap));
+                    explicit_cap = true;
+                }
             }
+            // PKT-27 (RA R-08): every translated shader may read the _xsx_va_dir descriptors at slots 960000..999999
+            // of the bound heap, so a shader-visible heap the title asks to be smaller still gets the full size;
+            // a smaller native heap would let those shaders index past its end.
+            if (!explicit_cap) hw_max = (std::max)(hw_max, XboxDevice::kVaDirSlotEnd + 2u);
             // D3D12's limit for shader-visible CBV/SRV/UAV heaps; asking for more only makes the runtime fail.
             hw_max = (std::min)(hw_max, 1000000u);
         } else if (clean.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
@@ -15326,6 +15899,15 @@ HRESULT WINAPI Dev_CreateDescriptorHeap(XboxDevice* d, const D3D12_DESCRIPTOR_HE
         nat = nullptr;
     }
 
+    if (SUCCEEDED(hr) && nat && is_shader_vis_cbv && used_num < XboxDevice::kVaDirSlotEnd + 2u) {
+        char msg[200]{};
+        std::snprintf(msg, sizeof(msg),
+                      "SAFETY NET: shader-visible CBV/SRV/UAV heap created with %u descriptors (requested %u); the _xsx_va_dir "
+                      "slots 960000..999999 do not exist in it and shaders that read title memory through it are not valid",
+                      used_num, raw_num);
+        XSX_LOG_ERROR("d3d12_xs.dll", msg);
+        xsx::GlobalTelemetry().net_dropped_gpu_work.fetch_add(1u, std::memory_order_relaxed);
+    }
     if (FAILED(hr) || !nat) {
         char msg[160]{};
         std::snprintf(msg, sizeof(msg),
@@ -15955,7 +16537,7 @@ Microsoft::WRL::ComPtr<ID3D12Resource> LateAddressBacking(GuestView token, UINT6
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
     {
         std::shared_lock lock(g_va_mutex);
-        const auto hit = g_va_mappings.Find(token.value, D3D12_RESOURCE_DIMENSION_BUFFER);
+        const auto hit = g_va_mappings.FindTitle(token.value, D3D12_RESOURCE_DIMENSION_BUFFER);
         if (hit.resource) {
             buffer = hit.resource;
             offset = hit.offset;
@@ -16014,8 +16596,10 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<Microsof
         const RawBufferOffsets* offsets;
         UINT slot;
         std::size_t key;
+        bool used; // a slot an observed shader command reads (scoped), not only a slot of a broad refresh
     };
     std::vector<View> views;
+    bool refreshing_used_slots = false;
     std::vector<GuestViewStore::UploadKey> keys, natively_backed;
     std::unordered_map<GuestViewStore::UploadKey, std::size_t, AddressUploadCache::KeyHash> key_index;
     for (auto& entry : uses.heaps) {
@@ -16051,10 +16635,11 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<Microsof
                 if (token.kind == GuestView::constant) ++constants;
                 const auto [it, added] = key_index.try_emplace(key, keys.size());
                 if (added) keys.push_back(key);
-                views.push_back({dest, token, offsets, slot, it->second});
+                views.push_back({dest, token, offsets, slot, it->second, refreshing_used_slots});
             }
         };
         const bool scoped = !capture_inputs && entry.address_consumer && !entry.address_slots.unrestricted;
+        refreshing_used_slots = scoped;
         if (profile) {
             (scoped ? scoped_heaps : full_heaps)++;
             if (!scoped && !first_broad) {
@@ -16091,9 +16676,24 @@ void SubmitAddressSrvs(XboxDevice* d, PlacedHeapUses& uses, std::vector<Microsof
             const auto bytes = keys[view.key].bytes;
             bool written = true;
             if (!location.resource) {
-                // Unreadable guest memory reads as a null view, as on a missing allocation.
+                // Unreadable guest memory reads as a null view, as on a missing allocation. PKT-27: in a slot an
+                // observed shader command reads, that is a safety-net fault; a broad refresh also visits stale slots.
                 d->guest_views->ForgetAddressBinding(view.dest);
                 WriteRawAddressSrv(d, {view.dest}, nullptr, 0, bytes, view.offsets, view.slot);
+                if (view.used) {
+                    xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(1u, std::memory_order_relaxed);
+                    static std::atomic<std::uint64_t> used_unreadable{0};
+                    const auto n = used_unreadable.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if (n <= 32u || (n % 1024u) == 0u) {
+                        char line[200]{};
+                        std::snprintf(line, sizeof(line),
+                                      "SAFETY NET: address view in used slot %u names unreadable title memory 0x%llX (%llu bytes); "
+                                      "written as a null view, the run is invalid (#%llu)",
+                                      view.slot, static_cast<unsigned long long>(view.token.value),
+                                      static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(n));
+                        XSX_LOG_ERROR("d3d12_xs.dll", line);
+                    }
+                }
             } else if (d->guest_views->ClaimAddressBinding(view.dest, location.allocation, bytes)) {
                 WriteRawAddressSrv(d, {view.dest}, location.resource, location.offset, bytes, view.offsets, view.slot);
             } else {
@@ -16360,12 +16960,12 @@ HRESULT MaterializePlacedUav(XboxDevice* d, const D3D12_RESOURCE_DESC& guest, co
     if (!empty) {
         std::shared_lock lock(g_va_mutex);
         bool ambiguous{};
-        const auto hit = g_va_mappings.Find(placed.address, guest.Dimension, false, nullptr, &ambiguous);
+        const auto hit = g_va_mappings.FindTitle(placed.address, guest.Dimension, false, nullptr, &ambiguous);
         if (ambiguous) return HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION);
         data = hit.resource;
         offset = hit.offset;
         if (placed.counter_address) {
-            const auto cnt = g_va_mappings.Find(placed.counter_address, D3D12_RESOURCE_DIMENSION_BUFFER,
+            const auto cnt = g_va_mappings.FindTitle(placed.counter_address, D3D12_RESOURCE_DIMENSION_BUFFER,
                                                 false, nullptr, &ambiguous);
             if (ambiguous) return HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION);
             counter = cnt.resource;
@@ -16478,7 +17078,7 @@ void WINAPI DevX_CreatePlacedSrv(XboxDevice* d, const D3D12_RESOURCE_DESC* resou
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     if (resource_desc->Dimension != D3D12_RESOURCE_DIMENSION_UNKNOWN) {
         std::shared_lock lock(g_va_mutex);
-        const auto hit = g_va_mappings.Find(va, resource_desc->Dimension);
+        const auto hit = g_va_mappings.FindTitle(va, resource_desc->Dimension);
         resource = hit.resource;
         offset = hit.offset;
     }
@@ -19487,7 +20087,13 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
         TraceGpuResource(d->native, nat, "guest.placed_x", imported ? AllocationStorage::External : AllocationStorage::Committed,
                          gpu_va, extent, nullptr, 0, &guest);
     }
-    const HRESULT whr = WrapResource(d, nat, gpu_va, riid, ppv, hp.Type, init_st, guest_orig_flags, guest_swizzle, gpu_va != 0ULL, imported);
+    std::uint64_t guest_extent = 0ULL;
+    if (clean.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        const auto layout = GuestResourceAllocation(d, 0, ResourceDescFromDesc1(*desc1));
+        if (layout.SizeInBytes != UINT64_MAX) guest_extent = layout.SizeInBytes;
+    }
+    const HRESULT whr = WrapResource(d, nat, gpu_va, riid, ppv, hp.Type, init_st, guest_orig_flags, guest_swizzle, gpu_va != 0ULL,
+                                     imported, guest_extent);
     if (SUCCEEDED(whr) && attached_pfn_alias && ppv && *ppv) {
         static_cast<XboxResource*>(*ppv)->tracks_pfn_alias = true;
     }
@@ -20133,6 +20739,61 @@ const abi::SlotKind kDeviceVtableKinds[192] = {
 };
 
 } // namespace
+
+// PKT-27 (K-06): what the emulator knows about a GPU address the device faulted on. The address is looked up as a
+// title address and as a native address (they share number ranges), in the title's mapped memory and in the
+// process's address space, so the next fault names its owner instead of only its page.
+std::string DescribeFaultAddress(std::uint64_t va) noexcept {
+    try {
+        std::string out;
+        char text[256]{};
+        {
+            std::shared_lock lock(g_va_mutex);
+            UINT64 base = 0;
+            const auto title = g_va_mappings.FindTitle(va, D3D12_RESOURCE_DIMENSION_UNKNOWN, false, &base);
+            if (title.resource) {
+                std::snprintf(text, sizeof(text), "title range of %p (dim %u) base=0x%llX +0x%llX; ",
+                              static_cast<void*>(title.resource), static_cast<unsigned>(title.resource->GetDesc().Dimension),
+                              static_cast<unsigned long long>(base), static_cast<unsigned long long>(title.offset));
+                out += text;
+            } else {
+                out += "no title range; ";
+            }
+            const auto native = g_va_mappings.FindNative(va, D3D12_RESOURCE_DIMENSION_UNKNOWN, false, &base);
+            if (native.resource) {
+                std::snprintf(text, sizeof(text), "native range of %p title=0x%llX +0x%llX; ", static_cast<void*>(native.resource),
+                              static_cast<unsigned long long>(base), static_cast<unsigned long long>(native.offset));
+                out += text;
+            } else {
+                out += "no native range; ";
+            }
+        }
+        xsx::mem::XMemMappedRun run{};
+        if (XMemQueryMappedRun(static_cast<std::uintptr_t>(va), &run)) {
+            std::snprintf(text, sizeof(text), "xmem run [0x%llX,0x%llX) section=%zu; ",
+                          static_cast<unsigned long long>(run.guest_begin), static_cast<unsigned long long>(run.guest_end),
+                          static_cast<std::size_t>(run.section));
+            out += text;
+        } else {
+            out += "no xmem run; ";
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(va), &mbi, sizeof(mbi))) {
+            std::snprintf(text, sizeof(text), "process memory %s protect=0x%lX region=[0x%llX,+0x%llX); ",
+                          mbi.State == MEM_COMMIT ? "commit" : mbi.State == MEM_RESERVE ? "reserve" : "free",
+                          static_cast<unsigned long>(mbi.Protect),
+                          static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(mbi.BaseAddress)),
+                          static_cast<unsigned long long>(mbi.RegionSize));
+            out += text;
+        }
+        std::snprintf(text, sizeof(text), "safety-net unresolved bindings so far=%llu",
+                      static_cast<unsigned long long>(xsx::GlobalTelemetry().net_unresolved_bindings.load(std::memory_order_relaxed)));
+        out += text;
+        return out;
+    } catch (...) {
+        return "(fault address could not be described)";
+    }
+}
 
 void DumpTracedIndirectFolds() noexcept {
     auto& t = TracedIndirectFolds();

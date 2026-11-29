@@ -226,6 +226,20 @@ std::shared_ptr<LinearTextureSource> LookupLinearTextureInput(ID3D12Resource* re
     return first->second->reg.linear_input;
 }
 
+ResourceDataOrigin LookupTextureOrigin(ID3D12Resource* native_res) noexcept {
+    if (!native_res) return ResourceDataOrigin::Unknown;
+    std::shared_lock lock(g_tex_va_mutex);
+    const auto [first, end] = g_textures_by_resource.equal_range(native_res);
+    const RegisteredTexEntry* newest = nullptr;
+    for (auto it = first; it != end; ++it) {
+        if (!newest || it->second->order > newest->order) newest = it->second;
+    }
+    if (!newest) return ResourceDataOrigin::Unknown;
+    if (newest->reg.linear_input && newest->reg.linear_input->gpu_written.load(std::memory_order_acquire))
+        return ResourceDataOrigin::GpuAuthoritative;
+    return newest->origin;
+}
+
 bool LookupPlacedTextureByVa(std::uint64_t image_base_va,
                              Microsoft::WRL::ComPtr<ID3D12Resource>* out_native_res,
                              ResourceDataOrigin* out_origin,

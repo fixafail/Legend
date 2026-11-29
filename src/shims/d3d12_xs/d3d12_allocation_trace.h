@@ -11,6 +11,7 @@ bool ReadColorGuestDesc(ID3D12Resource* resource, D3D12_RESOURCE_DESC& desc) noe
 void TraceColorView(const char* kind, ID3D12Resource* resource, const D3D12_RESOURCE_DESC& native_desc,
                     DXGI_FORMAT requested, DXGI_FORMAT effective, UINT64 handle) noexcept;
 bool GpuAllocationTraceEnabled() noexcept;
+void FlushGpuAllocationTrace() noexcept;
 struct TracedTexturePlacement {
     UINT64 address{}, bytes{};
     UINT layout{}, flags{};

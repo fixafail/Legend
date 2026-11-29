@@ -422,6 +422,21 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
                   static_cast<unsigned long long>(b.sampler_heap_clamps.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(b.cpp_exceptions.load(std::memory_order_relaxed)));
     os << buf;
+    {
+        const auto unresolved = b.net_unresolved_bindings.load(std::memory_order_relaxed);
+        const auto dropped = b.net_dropped_gpu_work.load(std::memory_order_relaxed);
+        const auto incoherent = b.net_incoherent_backings.load(std::memory_order_relaxed);
+        std::snprintf(buf, sizeof(buf),
+                      "  %-42s | %s unresolved_bindings=%llu dropped_gpu_work=%llu incoherent_backings=%llu "
+                      "| root_cbv_copies=%llu root_staged_bytes=%llu\n",
+                      "Safety nets (PKT-27)",
+                      (unresolved || dropped || incoherent) ? "RUN INVALID" : "clean",
+                      static_cast<unsigned long long>(unresolved), static_cast<unsigned long long>(dropped),
+                      static_cast<unsigned long long>(incoherent),
+                      static_cast<unsigned long long>(b.root_cbv_aligned_copies.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.root_view_staged_bytes.load(std::memory_order_relaxed)));
+        os << buf;
+    }
     std::snprintf(buf, sizeof(buf), "  %-42s | %llu (last_hr=0x%08X)\n",
                   "Device-Removed / TDR",
                   static_cast<unsigned long long>(b.device_removed_count.load(std::memory_order_relaxed)),

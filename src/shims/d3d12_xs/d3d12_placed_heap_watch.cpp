@@ -4,12 +4,15 @@
 #include "shims/d3d12_xs/d3d12_raw_buffer_view.h"
 #include "shims/d3d12_xs/uma_texture_cache.h"
 #include "shader/scarlett_root_abi.h"
+#include "common/logger.h"
+#include "common/telemetry.h"
 
 #include <windows.h>
 #include <immintrin.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -674,6 +677,23 @@ void SyncPlacedTableRanges(const void* owner, const TextureDescriptorUses& logic
         MaterializeRawView(owner, cb, slot.slot_index, slot.native_cpu_handle, slot.words);
 }
 
+namespace {
+// PKT-27: a raw T# or V# the title wrote whose memory nothing can serve gets a null view of its dimension instead of
+// keeping the previous descriptor (RA P1-01 for descriptors). Each is a safety-net fault; the run is invalid.
+void ReportUnresolvedRawView(const char* kind, UINT slot, std::uint64_t va) noexcept {
+    xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(1u, std::memory_order_relaxed);
+    static std::atomic<std::uint64_t> reports{0};
+    const auto n = reports.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n > 32u && (n % 1024u) != 0u) return;
+    char line[200]{};
+    std::snprintf(line, sizeof(line),
+                  "SAFETY NET: raw %s in descriptor slot %u names title memory 0x%llX that no resource holds; written as a null "
+                  "view, the run is invalid (#%llu)",
+                  kind, slot, static_cast<unsigned long long>(va), static_cast<unsigned long long>(n));
+    XSX_LOG_ERROR("d3d12_xs.dll", line);
+}
+} // namespace
+
 void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb, UINT slot,
                         SIZE_T dest, const std::uint32_t* words) noexcept {
     xsx::shader::DecodedGfx10ImageDesc dimg{};
@@ -692,9 +712,11 @@ void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb,
             return;
         }
         if (cb.resolve_resource && cb.create_srv) {
-            if (ID3D12Resource* nat_res = cb.resolve_resource(dimg.gpu_va, nullptr)) {
-                cb.create_srv(cb.user_ctx, nat_res, &dimg.srv_desc, dest, 0, nullptr, 0);
-            }
+            ID3D12Resource* nat_res = cb.resolve_resource(dimg.gpu_va, nullptr);
+            if (nat_res && nat_res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) nat_res = nullptr;
+            if (!nat_res) ReportUnresolvedRawView("T#", slot, dimg.gpu_va);
+            // A null resource with the T#'s view description is a valid null SRV of that dimension.
+            cb.create_srv(cb.user_ctx, nat_res, &dimg.srv_desc, dest, 0, nullptr, 0);
         }
         return;
     }
@@ -703,6 +725,9 @@ void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb,
     if (!xsx::shader::DecodeGfx10VSharp(words, dbuf) || !cb.resolve_resource || !cb.create_srv) return;
     UINT64 byte_off = 0;
     auto* resource = cb.resolve_resource(dbuf.gpu_va, &byte_off);
+    // A V# names buffer memory: a texture at the same title address cannot back a buffer view (RA: ResolveBufferGlobal).
+    if (resource && resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) resource = nullptr;
+    if (!resource && dbuf.gpu_va) ReportUnresolvedRawView("V#", slot, dbuf.gpu_va);
     const UINT64 width = resource ? resource->GetDesc().Width : 0;
     auto srv = dbuf.srv_desc;
     UINT displacement = 0;

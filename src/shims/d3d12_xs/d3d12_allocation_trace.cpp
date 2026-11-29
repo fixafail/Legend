@@ -161,6 +161,15 @@ void TraceColorView(const char* kind, ID3D12Resource* resource, const D3D12_RESO
 
 bool GpuAllocationTraceEnabled() noexcept { return TraceSink() != nullptr; }
 
+// PKT-27 (K-06): rows written since the last periodic flush reach the file before a device-loss report ends the run.
+void FlushGpuAllocationTrace() noexcept {
+    Sink* sink = TraceSink();
+    if (!sink) return;
+    std::lock_guard lock(sink->write_mutex);
+    std::fflush(sink->file);
+    sink->last_flush = GetTickCount64();
+}
+
 bool ReadTracedTexturePlacement(ID3D12Resource* resource, TracedTexturePlacement& placement) noexcept {
     UINT size = sizeof(placement);
     return resource && SUCCEEDED(resource->GetPrivateData(capture_placement_key, &size, &placement)) &&
