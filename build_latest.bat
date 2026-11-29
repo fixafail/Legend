@@ -15,7 +15,8 @@ cd /d "%~dp0"
 
 if not exist "build\build.ninja" (
     echo [INFO] Konfiguriere CMake Ninja Build in "%cd%\build"...
-    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    rem Release with debug information: CMakeLists.txt adds /Z7 and /DEBUG:FULL (the existing build tree is Release too).
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
     if errorlevel 1 (
         echo [FEHLER] CMake-Konfiguration fehlgeschlagen.
         if /i not "%~1"=="--no-pause" pause

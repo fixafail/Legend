@@ -50,7 +50,7 @@ Boot, profile selection (`PlayerOne`), settings persistence, local saves, and th
 | **Open world (3D frame presented to window)** | **Open:** the last runs failed at the first world frame with a GPU page fault (`DXGI_ERROR_DEVICE_HUNG`, `0x887A0006`) caused by untranslated title addresses in an Octa draw; fixed in `PKT-27` (`ef20433`), not yet verified by a run. Earlier causes: compute `DISPATCH` without bound `_xsx_root_tables` in loose `FSPX` shaders, a trailing title watchdog abort (`+0x23CF683`); heavy `Address-SRV` copy overhead (~`884–933 MiB/submit`) and peak VRAM pressure (`14.7–15.7 GiB`) remain the primary performance bottlenecks afterward |
 
 > [!WARNING]
-> **Hardware, TDR & Memory Warning:** Entering the 3D world on real GPU hardware currently still triggers WDDM TDRs (`DXGI_ERROR_DEVICE_HUNG`), causing Windows to briefly reset the display driver. During world streaming, local WDDM budget usage spikes past `14.7–15.7 GiB` alongside heavy host memory commit.
+> **Hardware, TDR & Memory Warning:** The last world runs (#10d/#10e, 2026-11-28) ended in WDDM TDRs (`DXGI_ERROR_DEVICE_HUNG`), causing Windows to briefly reset the display driver; the causes found since are fixed in `PKT-27`–`PKT-33` but not yet verified by a world run, so expect a TDR until then. During world streaming, local WDDM budget usage spikes past `14.7–15.7 GiB` alongside heavy host memory commit.
 
 ---
 
