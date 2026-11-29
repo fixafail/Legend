@@ -337,6 +337,99 @@ int main() {
         std::printf("[PASS] PKT-31 task queues: thread-pool ports grow, serialized ports are independent and ordered\n");
     }
 
+    // AUD-31 (A31-03/04/05): termination as in the GDK's TaskQueue. Pending items run on the port's own dispatch with
+    // canceled set, the termination callback runs behind them on the ports, and a terminated queue refuses new items
+    // with E_ABORT without calling them. Before, Terminate ran the pending items and the callback on its own thread at
+    // once, and a submission after it called the callback on the submitting thread and returned S_OK.
+    {
+        using Mode = xsx::xgr::XTaskQueueDispatchMode;
+        using Port = xsx::xgr::XTaskQueuePort;
+        using Create = HRESULT(WINAPI*)(void*, Mode, Mode, xsx::xgr::XTaskQueueHandle*);
+        using Submit = HRESULT(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, Port, void*, xsx::xgr::XTaskQueueCallback);
+        using Dispatch = bool(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, Port, std::uint32_t);
+        using Terminate = HRESULT(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, bool, void*, xsx::xgr::XTaskQueueTerminatedCallback);
+        using Close = void(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle);
+        const auto create = Slot<Create>(tq_obj, 0x60);
+        const auto submit = Slot<Submit>(tq_obj, 0xB0);
+        const auto dispatch = Slot<Dispatch>(tq_obj, 0x80);
+        const auto terminate = Slot<Terminate>(tq_obj, 0x98);
+        const auto close = Slot<Close>(tq_obj, 0x88);
+        struct TermState {
+            std::atomic<int> canceled{0}, uncanceled{0}, terminated{0};
+            std::atomic<int> items_before_term{-1};
+            DWORD term_thread = 0;
+            HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            std::atomic<bool> blocker_done{false};
+        };
+        static TermState ts;
+        const xsx::xgr::XTaskQueueCallback count = [](void*, bool canceled) {
+            (canceled ? ts.canceled : ts.uncanceled).fetch_add(1);
+        };
+        const xsx::xgr::XTaskQueueTerminatedCallback on_term = [](void*) {
+            ts.items_before_term = ts.canceled.load() + ts.uncanceled.load();
+            ts.term_thread = GetCurrentThreadId();
+            ts.terminated.fetch_add(1);
+        };
+        bool ok = true;
+        // Manual queue: nothing runs until the title dispatches; the items come canceled, then the termination.
+        xsx::xgr::XTaskQueueHandle mq = nullptr;
+        ok &= Check(SUCCEEDED(create(tq_obj, Mode::Manual, Mode::Manual, &mq)), "AUD-31: manual queue creation failed");
+        if (ok) {
+            submit(tq_obj, mq, Port::Work, nullptr, count);
+            submit(tq_obj, mq, Port::Work, nullptr, count);
+            ok &= Check(SUCCEEDED(terminate(tq_obj, mq, false, nullptr, on_term)), "AUD-31: Terminate(no wait) failed");
+            ok &= Check(ts.canceled.load() == 0 && ts.uncanceled.load() == 0 && ts.terminated.load() == 0,
+                        "AUD-31 A31-05: Terminate ran a manual port's items or its callback on the terminating thread");
+            ok &= Check(submit(tq_obj, mq, Port::Work, nullptr, count) == E_ABORT,
+                        "AUD-31 A31-04: a submission to a terminating queue did not return E_ABORT");
+            for (int i = 0; i < 8 && ts.terminated.load() == 0; ++i) {
+                (void)dispatch(tq_obj, mq, Port::Work, 0);
+                (void)dispatch(tq_obj, mq, Port::Completion, 0);
+            }
+            ok &= Check(ts.canceled.load() == 2 && ts.uncanceled.load() == 0,
+                        "AUD-31: the pending items of a terminated manual port did not run canceled on Dispatch");
+            ok &= Check(ts.terminated.load() == 1 && ts.items_before_term.load() == 2 && ts.term_thread == GetCurrentThreadId(),
+                        "AUD-31 A31-03: the termination callback did not run once, behind the items, on the dispatching thread");
+            close(tq_obj, mq);
+        }
+        // Serialized queue: the termination waits for the running item; a waiting Terminate returns after the callback.
+        ts.canceled = 0;
+        ts.uncanceled = 0;
+        ts.terminated = 0;
+        xsx::xgr::XTaskQueueHandle sq = nullptr;
+        ok &= Check(SUCCEEDED(create(tq_obj, Mode::SerializedThreadPool, Mode::SerializedThreadPool, &sq)),
+                    "AUD-31: serialized queue creation failed");
+        if (ok) {
+            submit(tq_obj, sq, Port::Work, nullptr, [](void*, bool) {
+                WaitForSingleObject(ts.release, 10000);
+                ts.blocker_done = true;
+            });
+            Sleep(20);
+            ok &= Check(SUCCEEDED(terminate(tq_obj, sq, false, nullptr, on_term)), "AUD-31: Terminate(no wait) failed");
+            Sleep(20);
+            ok &= Check(ts.terminated.load() == 0, "AUD-31 A31-03: the termination callback ran while an item still ran");
+            SetEvent(ts.release);
+            for (int i = 0; i < 500 && ts.terminated.load() == 0; ++i) Sleep(10);
+            ok &= Check(ts.terminated.load() == 1 && ts.blocker_done.load(), "AUD-31: the serialized queue did not terminate after its item");
+            close(tq_obj, sq);
+        }
+        // Thread-pool queue: Terminate(wait) returns after the callback; later submissions are refused.
+        ts.terminated = 0;
+        xsx::xgr::XTaskQueueHandle pq = nullptr;
+        ok &= Check(SUCCEEDED(create(tq_obj, Mode::ThreadPool, Mode::ThreadPool, &pq)), "AUD-31: pool queue creation failed");
+        if (ok) {
+            ok &= Check(SUCCEEDED(terminate(tq_obj, pq, true, nullptr, on_term)) && ts.terminated.load() == 1,
+                        "AUD-31: Terminate(wait) returned before its callback");
+            const int before = ts.canceled.load() + ts.uncanceled.load();
+            ok &= Check(submit(tq_obj, pq, Port::Work, nullptr, count) == E_ABORT, "AUD-31 A31-04: a terminated queue took an item");
+            Sleep(20);
+            ok &= Check(ts.canceled.load() + ts.uncanceled.load() == before, "AUD-31 A31-04: a refused item was called");
+            close(tq_obj, pq);
+        }
+        if (!ok) return 1;
+        std::printf("[PASS] AUD-31 task queue termination: items run canceled on their port, callback behind them, E_ABORT after\n");
+    }
+
     if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(tq_obj, 0xE8)(tq_obj)), "XAsyncTaskQueue+0xE8 failed")) return 1;
     Slot<void(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle)>(tq_obj, 0x88)(tq_obj, manual_q);
     std::printf("[PASS] XTaskQueue Manual, RegisterWaiter, +0xE8 & XAsyncRun passed\n");

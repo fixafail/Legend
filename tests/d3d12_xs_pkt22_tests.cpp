@@ -65,6 +65,16 @@ std::vector<std::uint32_t> BuildSimpleComputeIsa(std::int16_t addend) {
 // ---------------------------------------------------------------------------
 // 1. In-RAM CLZERO / MONITORX / MWAITX Patch-Verifikation (100.000 Iterationen)
 // ---------------------------------------------------------------------------
+// Calls the patched zeroing function on a no-access page; true when the fault reached this handler (AUD-22, A22-04).
+bool CallPatchedZeroExpectingFault(std::uint64_t (*fn)(std::uint8_t*, std::uint64_t), std::uint8_t* target) {
+    __try {
+        (void)fn(target, 2ULL);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return true;
+    }
+    return false;
+}
+
 bool TestInRamClzeroAndZenPatch() {
     void* exec_mem = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     if (!exec_mem) return false;
@@ -112,12 +122,12 @@ bool TestInRamClzeroAndZenPatch() {
     const std::uint64_t veh_mon_before = xsx::GlobalTelemetry().veh_monitorx.load(std::memory_order_relaxed);
     const std::uint64_t veh_mw_before = xsx::GlobalTelemetry().veh_mwaitx.load(std::memory_order_relaxed);
 
-    const xsx::mem::ZenIsaPatchStats pst =
+    xsx::mem::ZenIsaPatchStats pst =
         xsx::mem::PatchZen2IsaSequenceInRamRegion(fn_bytes, sizeof(code_template), true);
     if (pst.clzero_sites != 2u || pst.monitorx_sites != 1u || pst.mwaitx_sites != 1u || !pst.trampoline_page) {
         std::fprintf(stderr, "[FAIL] PKT-22 ZenIsaPatcher unexpected match counts: clz=%u mon=%u mw=%u\n",
                      pst.clzero_sites, pst.monitorx_sites, pst.mwaitx_sites);
-        if (pst.trampoline_page) VirtualFree(pst.trampoline_page, 0u, MEM_RELEASE);
+        xsx::mem::ReleaseZenTrampoline(pst);
         VirtualFree(exec_mem, 0u, MEM_RELEASE);
         return false;
     }
@@ -153,8 +163,36 @@ bool TestInRamClzeroAndZenPatch() {
     const std::uint64_t veh_mon_delta = xsx::GlobalTelemetry().veh_monitorx.load(std::memory_order_relaxed) - veh_mon_before;
     const std::uint64_t veh_mw_delta = xsx::GlobalTelemetry().veh_mwaitx.load(std::memory_order_relaxed) - veh_mw_before;
 
-    VirtualFree(pst.trampoline_page, 0u, MEM_RELEASE);
+    // AUD-22 (A22-04): a fault in a stub's stores (here a line in a no-access page) reaches the caller's handler: the
+    // stubs' unwind data describe their two pushes. Without it the unwinder took the saved RDX as the return address.
+    void* no_access = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    const bool unwound = no_access && pst.function_table &&
+                         CallPatchedZeroExpectingFault(fn, static_cast<std::uint8_t*>(no_access));
+    if (no_access) VirtualFree(no_access, 0u, MEM_RELEASE);
+    xsx::mem::ReleaseZenTrampoline(pst);
     VirtualFree(exec_mem, 0u, MEM_RELEASE);
+    if (!unwound) {
+        std::fprintf(stderr, "[FAIL] AUD-22 a fault in a CLZERO stub did not unwind to the caller's handler\n");
+        return false;
+    }
+
+    // AUD-22 (A22-06): a prefix in front of a sequence makes it another instruction; such a site stays unpatched.
+    {
+        void* buf = VirtualAlloc(nullptr, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        if (!buf) return false;
+        auto* b = static_cast<std::uint8_t*>(buf);
+        static constexpr std::uint8_t kPrefixed[] = {0x90, 0x67, 0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0xC3};
+        std::memcpy(b, kPrefixed, sizeof(kPrefixed));
+        xsx::mem::ZenIsaPatchStats prefixed = xsx::mem::PatchZen2IsaSequenceInRamRegion(b, sizeof(kPrefixed), false);
+        const bool untouched = prefixed.clzero_sites == 0u && prefixed.rejected_sites == 1u &&
+                               std::memcmp(b, kPrefixed, sizeof(kPrefixed)) == 0 && !prefixed.trampoline_page;
+        xsx::mem::ReleaseZenTrampoline(prefixed);
+        VirtualFree(buf, 0u, MEM_RELEASE);
+        if (!untouched) {
+            std::fprintf(stderr, "[FAIL] AUD-22 a CLZERO behind an address-size prefix was patched\n");
+            return false;
+        }
+    }
 
     if (!mem_ok || veh_clz_delta != 0ULL || veh_mon_delta != 0ULL || veh_mw_delta != 0ULL) {
         std::fprintf(stderr, "[FAIL] PKT-22 In-RAM CLZERO execution check failed (mem_ok=%d veh_delta=%llu/%llu/%llu)\n",

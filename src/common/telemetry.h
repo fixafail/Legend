@@ -105,6 +105,7 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> net_incoherent_backings{0};  // guest memory backed by a private copy, not zero-copy
     std::atomic<std::uint64_t> net_shader_loop_trips{0};    // PKT-33: shader loops stopped at the TDR cap (records)
     std::atomic<std::uint64_t> net_shader_reports_lost{0};  // PKT-33: trips beyond the report buffer (no record)
+    std::atomic<std::uint64_t> pso_build_exceptions{0};     // AUD-31: pipeline builds that threw (pipeline fails)
     // Informational counters of PKT-27 (not faults).
     std::atomic<std::uint64_t> root_cbv_aligned_copies{0};  // unaligned root CBVs copied on the GPU before a draw
     std::atomic<std::uint64_t> root_view_staged_bytes{0};   // title bytes staged for root CBV/SRV bindings

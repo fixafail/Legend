@@ -148,9 +148,18 @@ int RunProcessAndWait(const std::wstring& cmdline) {
     if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
         return -1;
     }
-    WaitForSingleObject(pi.hProcess, 60000);
+    // The launcher bounds each run with --timeout-ms (up to 45 min for the shader target). The driver waited only
+    // 60 s and then read STILL_ACTIVE (259) of a run still in progress, which it left running. It now waits past the
+    // longest launcher bound; a process still running then is ended and reported as such.
     DWORD exit_code = 1;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
+    if (WaitForSingleObject(pi.hProcess, 3000000) != WAIT_OBJECT_0) {
+        std::fprintf(stderr, "[FAIL] a test process did not end within 50 min and was terminated: %ls\n", cmdline.c_str());
+        TerminateProcess(pi.hProcess, 124);
+        WaitForSingleObject(pi.hProcess, 10000);
+        exit_code = 124;
+    } else if (!GetExitCodeProcess(pi.hProcess, &exit_code)) {
+        exit_code = 1;
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return static_cast<int>(exit_code);
@@ -300,7 +309,7 @@ int main() {
     const std::filesystem::path d3d_target = bin_dir / L"xsx_d3d12_xs_test_target.exe";
     if (std::filesystem::exists(d3d_target, ec)) {
         const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
-                                 d3d_target.wstring() + L"\" --timeout-ms 45000";
+                                 d3d_target.wstring() + L"\" --timeout-ms 900000"; // PKT-27..34 device tests run minutes
         const int run_rc = RunProcessAndWait(cmd);
         if (run_rc != 0) {
             std::fprintf(stderr, "[FAIL] xsx_launcher --run-controlled xsx_d3d12_xs_test_target returned %d\n", run_rc);
@@ -313,7 +322,7 @@ int main() {
     const std::filesystem::path shader_target = bin_dir / L"xsx_shader_test_target.exe";
     if (std::filesystem::exists(shader_target, ec)) {
         const std::wstring cmd = L"\"" + launcher.wstring() + L"\" --run-controlled \"" +
-                                 shader_target.wstring() + L"\" --timeout-ms 45000";
+                                 shader_target.wstring() + L"\" --timeout-ms 2700000"; // GPU oracles, world-corpus walker and mesh compiles
         const int run_rc = RunProcessAndWait(cmd);
         if (run_rc != 0) {
             std::fprintf(stderr, "[FAIL] xsx_launcher --run-controlled xsx_shader_test_target returned %d\n", run_rc);

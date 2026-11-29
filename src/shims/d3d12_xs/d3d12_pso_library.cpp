@@ -7,6 +7,7 @@
 #include "common/telemetry.h"
 
 #include <algorithm>
+#include <dxgi1_4.h>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -16,14 +17,16 @@ namespace xsx::d3d {
 namespace {
 
 inline constexpr char kPlibMagic[8] = {'X', 'S', 'X', 'P', 'L', 'I', 'B', '1'};
-inline constexpr std::uint32_t kPlibVersion = 2u;
+// Version 3 (AUD-22, A22-02): the header and the file name carry the adapter's PCI identity (vendor and device in the
+// high word, subsystem in the low word) instead of its LUID, which Windows keeps only until the next restart.
+inline constexpr std::uint32_t kPlibVersion = 3u;
 
 #pragma pack(push, 1)
 struct PlibDiskHeader {
     char magic[8];
     std::uint32_t version;
-    std::int32_t luid_high;
-    std::uint32_t luid_low;
+    std::int32_t luid_high; // adapter identity: (vendor << 16) | device
+    std::uint32_t luid_low; // adapter identity: subsystem
     std::uint32_t index_bytes;
     std::uint64_t compiler_fingerprint;
     std::uint64_t payload_size;
@@ -31,6 +34,73 @@ struct PlibDiskHeader {
 };
 #pragma pack(pop)
 static_assert(sizeof(PlibDiskHeader) == 48, "PlibDiskHeader must be 48 bytes");
+
+// AUD-22 (A22-02): the adapter's PCI identity, which stays the same across restarts. The driver itself refuses a library
+// of another adapter or driver (CreatePipelineLibrary), so this only keeps libraries of different GPUs apart.
+LUID StableAdapterIdentity(ID3D12Device* dev) noexcept {
+    const LUID luid = dev->GetAdapterLuid();
+    LUID id{};
+    HMODULE h_dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    using PfnCreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+    const auto create = h_dxgi ? reinterpret_cast<PfnCreateDXGIFactory1>(GetProcAddress(h_dxgi, "CreateDXGIFactory1")) : nullptr;
+    IDXGIFactory4* factory = nullptr;
+    IDXGIAdapter1* adapter = nullptr;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (create && SUCCEEDED(create(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) && factory &&
+        SUCCEEDED(factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter))) && adapter &&
+        SUCCEEDED(adapter->GetDesc1(&desc))) {
+        id.HighPart = static_cast<LONG>((desc.VendorId << 16) | (desc.DeviceId & 0xFFFFu));
+        id.LowPart = desc.SubSysId;
+    } else {
+        // No DXGI view of the adapter: its LUID is still a valid namespace for this boot.
+        id = luid;
+        XSX_LOG_WARN("D3D12", "Native pipeline cache: the adapter's PCI identity is unavailable; the cache is keyed by its LUID");
+    }
+    if (adapter) adapter->Release();
+    if (factory) factory->Release();
+    return id;
+}
+
+// AUD-22 (A22-02): files no build can load any more: segments written with an older header version (the LUID-keyed
+// files of version 2 and earlier, whose name no later restart matches) and the .tmp files a crash left behind. Files of
+// other adapters in the current version stay. Each removal is logged.
+void RemoveObsoletePipelineFilesUnguarded(const std::filesystem::path& dir, const std::wstring& own_stem) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> obsolete;
+    for (std::filesystem::directory_iterator it(dir, ec), end; it != end && !ec; it.increment(ec)) {
+        const auto& path = it->path();
+        const auto name = path.filename().wstring();
+        if (!name.starts_with(L"pso_library_")) continue;
+        if (path.extension() == L".tmp") {
+            obsolete.push_back(path);
+            continue;
+        }
+        if (path.extension() != L".plib" || name.starts_with(own_stem)) continue;
+        PlibDiskHeader hdr{};
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) continue;
+        DWORD got = 0;
+        const bool read = ReadFile(file, &hdr, sizeof(hdr), &got, nullptr) && got == sizeof(hdr);
+        CloseHandle(file);
+        if (read && std::memcmp(hdr.magic, kPlibMagic, sizeof(kPlibMagic)) == 0 && hdr.version < kPlibVersion)
+            obsolete.push_back(path);
+    }
+    for (const auto& path : obsolete) {
+        std::filesystem::remove(path, ec);
+        try {
+            XSX_LOG_INFO("D3D12", "Removed obsolete native pipeline cache file " + path.filename().string());
+        } catch (...) {
+        }
+    }
+}
+
+void RemoveObsoletePipelineFiles(const std::filesystem::path& dir, const std::wstring& own_stem) noexcept {
+    try {
+        RemoveObsoletePipelineFilesUnguarded(dir, own_stem);
+    } catch (...) {
+        // Cleanup only; a failure leaves the files for the next start.
+    }
+}
 
 void* MapPipelineFile(HANDLE file, bool write, std::uint64_t size) noexcept {
     const HANDLE mapping = CreateFileMappingW(file, nullptr, write ? PAGE_READWRITE : PAGE_READONLY,
@@ -135,7 +205,7 @@ void D3D12PsoLibrary::LoadSegmentLocked(const std::filesystem::path& path, bool 
         } else if (hdr->version != version) {
             std::snprintf(reason, sizeof(reason), "version %u, expected %u", static_cast<unsigned>(hdr->version), version);
         } else if (hdr->luid_high != adapter_luid_.HighPart || hdr->luid_low != adapter_luid_.LowPart) {
-            std::snprintf(reason, sizeof(reason), "adapter LUID %08lX:%08lX, expected %08lX:%08lX",
+            std::snprintf(reason, sizeof(reason), "adapter %08lX:%08lX, expected %08lX:%08lX",
                 static_cast<unsigned long>(hdr->luid_high), static_cast<unsigned long>(hdr->luid_low),
                 static_cast<unsigned long>(adapter_luid_.HighPart), static_cast<unsigned long>(adapter_luid_.LowPart));
         } else if (!hdr->payload_size || hdr->payload_size > bytes || hdr->index_bytes != bytes - hdr->payload_size ||
@@ -146,7 +216,9 @@ void D3D12PsoLibrary::LoadSegmentLocked(const std::filesystem::path& path, bool 
         }
         // Cache namespaces from another compiler can still be used by that build.
         if (!reason[0] && hdr->compiler_fingerprint != compiler_fingerprint_ &&
-            (native_stage_names_.empty() || !compatible_compilers_.contains(hdr->compiler_fingerprint))) return;
+            (native_stage_names_.empty() || !compatible_compilers_.contains(hdr->compiler_fingerprint)))
+            std::snprintf(reason, sizeof(reason), "compiler fingerprint 0x%016llX is not this build's chain (AUD-22)",
+                          static_cast<unsigned long long>(hdr->compiler_fingerprint));
         if (!reason[0]) {
             const auto hash = ComputeFnv1a64Plib(data, bytes);
             if (hash != hdr->payload_fnv1a64)
@@ -222,7 +294,7 @@ void D3D12PsoLibrary::Initialize(ID3D12Device* dev,
 
     native_stage_names_.clear();
     compatible_compilers_.clear();
-    adapter_luid_ = dev->GetAdapterLuid();
+    adapter_luid_ = StableAdapterIdentity(dev);
     if (!cache_dir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(cache_dir, ec);
@@ -280,6 +352,7 @@ void D3D12PsoLibrary::Initialize(ID3D12Device* dev,
         }
         std::sort(files.begin(), files.end());
         for (const auto& path : files) LoadSegmentLocked(path, false);
+        RemoveObsoletePipelineFiles(cache_dir, plib_path_.stem().wstring());
         XSX_LOG_INFO("D3D12", "Native pipeline cache loaded " + std::to_string(index_.size()) +
             " indexed states, legacy library=" + (legacy_ ? "yes" : "no"));
         writer_wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -682,6 +755,11 @@ void AsyncPsoCompilerPool::Start(std::uint32_t worker_count) noexcept {
     }
 }
 
+// AUD-22 (A22-01): a job can hold the last reference of its pipeline and through it of the device; releasing it on a
+// worker destroys the device and with it this pool. Shutdown, then running on that worker, marks the thread, and the
+// worker leaves its loop without touching the freed pool again.
+thread_local bool t_worker_pool_released = false;
+
 void AsyncPsoCompilerPool::Shutdown() noexcept {
     std::vector<std::thread> to_join;
     {
@@ -693,10 +771,12 @@ void AsyncPsoCompilerPool::Shutdown() noexcept {
         to_join.swap(workers_);
     }
     work_cv_.notify_all();
+    idle_cv_.notify_all(); // AUD-22 (A22-08): WaitForIdle returns once the pool stops
     for (auto& t : to_join) {
         if (t.joinable()) {
             if (t.get_id() == std::this_thread::get_id()) {
                 t.detach();
+                t_worker_pool_released = true;
             } else {
                 t.join();
             }
@@ -785,17 +865,30 @@ void AsyncPsoCompilerPool::WorkerLoop() noexcept {
 
         // PKT-31 (R-06): an exception from a job (out of memory, a compiler error the job did not expect) left this
         // noexcept loop and ended the process through std::terminate. The pipeline stays unbuilt; its first bind
-        // builds it on the binding thread (EnsurePsoMaterializedForBind), which reports a failure there.
+        // builds it on the binding thread (EnsurePsoMaterializedForBind), which reports a failure there. An exception
+        // inside the build itself is caught by EnsurePsoMaterialized (AUD-31, A31-01); this handler sees the rest of
+        // the job. Reporting allocates, so it is guarded too: out of memory here must not end the process either.
+        char what[160]{};
+        bool threw = false;
         try {
             job();
         } catch (const std::exception& e) {
-            failed_jobs_.fetch_add(1u, std::memory_order_relaxed);
-            XSX_LOG_ERROR("D3D12", std::string("Async pipeline job threw: ") + e.what() + "; its first bind builds it");
+            threw = true;
+            strncpy_s(what, e.what(), _TRUNCATE);
         } catch (...) {
+            threw = true;
+        }
+        if (threw) {
             failed_jobs_.fetch_add(1u, std::memory_order_relaxed);
-            XSX_LOG_ERROR("D3D12", "Async pipeline job threw a non-standard exception; its first bind builds it");
+            try {
+                XSX_LOG_ERROR("D3D12", std::string("Async pipeline job threw: ") + (what[0] ? what : "non-standard exception") +
+                                           "; its first bind builds it");
+            } catch (...) {
+                // The counter above records the failure.
+            }
         }
         job = nullptr; // Freigabe etwaiger Pso/Device-Referenzen vor Idle-Signal!
+        if (t_worker_pool_released) return; // the release destroyed the device and this pool (A22-01)
 
         completed_total_.fetch_add(1u, std::memory_order_relaxed);
         xsx::GlobalTelemetry().async_pso_completed.fetch_add(1u, std::memory_order_relaxed);

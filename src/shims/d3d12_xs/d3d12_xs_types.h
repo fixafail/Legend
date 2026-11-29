@@ -205,6 +205,9 @@ struct IXsxD3D12Diagnostics : IUnknown {
                                                           UINT* perm) = 0;
     // PKT-33 (RA N-01): logs the pending shader safety-net records; returns the number recorded so far.
     virtual UINT STDMETHODCALLTYPE DrainShaderNetReports() = 0;
+    // AUD-31 (A31-01): the next `count` pipeline builds throw inside the build, as an allocation or compiler failure
+    // would; the build must fail and be counted (pso_build_exceptions) instead of ending the process.
+    virtual void STDMETHODCALLTYPE InjectPsoBuildFaults(UINT count) = 0;
 };
 
 } // namespace xsx::d3d

@@ -240,22 +240,30 @@ struct XGTextureComputerImpl {
         // PKT-31 (R-07): every tiled offset is checked against the resource layout before it is touched, as the
         // generic path does (before, an element outside the layout read or wrote past the title's allocation).
         const UINT64 resource_bytes = layout.size_bytes;
+        // AUD-31 (A31-12): the first pass checks every offset and the second copies, so an E_BOUNDS leaves the
+        // destination untouched (before, the rows ahead of the first bad offset were already written).
+        bool copying = false;
         auto copy = [&](std::uint64_t linear, std::uint64_t tiled, UINT length) {
             if (tiled == UINT64_MAX || tiled > resource_bytes || length > resource_bytes - tiled) return false;
+            if (!copying) return true;
             if (into) std::memcpy(write + tiled, read + linear, length);
             else std::memcpy(write + linear, read + tiled, length);
             return true;
         };
-        for (UINT z = 0; z < mip.texel_depth; ++z) {
-            for (UINT y = 0; y < mip.elem_height; ++y) {
-                const auto row = UINT64(z) * slice_stride + UINT64(y) * pitch;
-                if (gfx.swizzle_mode == d3d::kGfx10SwLinear) {
-                    if (!copy(row, d3d::ComputeGfx10ElementByteOffset(gfx, mip_idx, slice + z, 0, y, 0), row_bytes)) return E_BOUNDS;
-                    continue;
-                }
-                for (UINT x = 0; x < mip.elem_width; ++x) {
-                    const auto tiled = d3d::ComputeGfx10ElementByteOffset(gfx, mip_idx, slice + z, x, y, 0);
-                    if (!copy(row + x * bpe, tiled, bpe)) return E_BOUNDS;
+        for (int pass = 0; pass < 2; ++pass) {
+            copying = pass == 1;
+            for (UINT z = 0; z < mip.texel_depth; ++z) {
+                for (UINT y = 0; y < mip.elem_height; ++y) {
+                    const auto row = UINT64(z) * slice_stride + UINT64(y) * pitch;
+                    if (gfx.swizzle_mode == d3d::kGfx10SwLinear) {
+                        if (!copy(row, d3d::ComputeGfx10ElementByteOffset(gfx, mip_idx, slice + z, 0, y, 0), row_bytes))
+                            return E_BOUNDS;
+                        continue;
+                    }
+                    for (UINT x = 0; x < mip.elem_width; ++x) {
+                        const auto tiled = d3d::ComputeGfx10ElementByteOffset(gfx, mip_idx, slice + z, x, y, 0);
+                        if (!copy(row + x * bpe, tiled, bpe)) return E_BOUNDS;
+                    }
                 }
             }
         }

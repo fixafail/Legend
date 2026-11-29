@@ -1,4 +1,6 @@
 #include "common/audio_engine.h"
+#include "common/api_abort.h"
+#include <intrin.h>
 #include "common/logger.h"
 #include "common/telemetry.h"
 
@@ -391,21 +393,19 @@ bool ApuHeapIsValid(const void* virtual_addr, std::uint32_t alignment) noexcept 
     return (addr >= base && addr < base + kApuArenaSize) || (addr > 0x10000ULL);
 }
 
+// AUD-31 (A31-N1): an APU address is the CPU address itself (the title zero-extends it). An address that does not fit
+// in 32 bits, an arena above 4 GiB included, has no APU address; before, its offset or low half came back and the
+// title's pointer from it was silently wrong. That stops the title with a report instead.
 std::uint32_t ApuHeapMapTo32(const void* virtual_addr) noexcept {
     if (!virtual_addr) return 0u;
-    auto& s = GetState();
-    std::lock_guard<std::mutex> lock(s.apu_mutex);
-    if (s.apu_base) {
-        const auto base = reinterpret_cast<std::uintptr_t>(s.apu_base);
-        const auto addr = reinterpret_cast<std::uintptr_t>(virtual_addr);
-        if (addr >= base && addr < base + kApuArenaSize) {
-            if (base + kApuArenaSize <= 0xFFFFFFFFULL) {
-                return static_cast<std::uint32_t>(addr);
-            }
-            return static_cast<std::uint32_t>(addr - base);
-        }
+    const auto addr = reinterpret_cast<std::uintptr_t>(virtual_addr);
+    if (addr > 0xFFFFFFFFULL) {
+        char method[128]{};
+        std::snprintf(method, sizeof(method), "ApuHeapMapTo32(%p): the address is above 4 GiB and has no 32-bit APU address",
+                      virtual_addr);
+        xsx::AbortUnimplementedApi("AcpHal", 0u, method, _ReturnAddress());
     }
-    return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(virtual_addr) & 0xFFFFFFFFu);
+    return static_cast<std::uint32_t>(addr);
 }
 
 void* ApuHeapMapTo64(std::uint32_t apu_addr) noexcept {

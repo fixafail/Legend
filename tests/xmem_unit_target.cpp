@@ -370,10 +370,21 @@ bool TestRemapRaceRetry() {
             reads.fetch_add(1u, std::memory_order_relaxed);
         }
     });
-    for (int i = 0; i < 4000 && ok; ++i) ok &= XMemMapPhysicalPagesScatter(&slot, 1, pfns + ((i + 1) & 1)) != FALSE;
+    // The remaps start once the reader runs; under a debugger (--run-controlled) a new thread starts late, and the
+    // remaps alone could finish before its first read. They go on until the reader has read during them.
+    const auto started = GetTickCount64();
+    while (reads.load() == 0u && GetTickCount64() - started < 30000u) SwitchToThread();
+    const auto reads_before = reads.load();
+    ok &= AssertTrue(reads_before > 0u, "PKT-29 C-03: the reader thread did not start within 30 s");
+    std::uint64_t remaps = 0;
+    for (int i = 0; ok && (i < 4000 || (reads.load() - reads_before < 1000u && GetTickCount64() - started < 60000u));
+         ++i, ++remaps)
+        ok &= XMemMapPhysicalPagesScatter(&slot, 1, pfns + ((i + 1) & 1)) != FALSE;
     stop.store(true);
     reader.join();
-    ok &= AssertTrue(reads.load() > 0 && wrong.load() == 0, "PKT-29 C-03: a read during a remap saw neither page");
+    ok &= AssertTrue(reads.load() - reads_before >= 1000u, "PKT-29 C-03: fewer than 1000 reads ran during the remaps");
+    ok &= AssertTrue(wrong.load() == 0, "PKT-29 C-03: a read during a remap saw neither page");
+    std::printf("[INFO] PKT-29 C-03: %llu remaps\n", static_cast<unsigned long long>(remaps));
     std::printf("[INFO] PKT-29 C-03: %llu reads, %llu retried after a remap race\n",
                 static_cast<unsigned long long>(reads.load()),
                 static_cast<unsigned long long>(xsx::GlobalTelemetry().xmem_remap_retries.load()));

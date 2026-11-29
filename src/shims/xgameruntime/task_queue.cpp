@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <system_error>
@@ -53,7 +54,11 @@ struct XTaskQueueObject {
     XTaskQueuePortObject* work_port = nullptr;
     XTaskQueuePortObject* completion_port = nullptr;
     std::atomic<std::uint32_t> ref_count{1};
+    // AUD-31 (A31-03): termination as in the GDK's TaskQueue: a termination entry runs behind the pending items on the
+    // work port, then one on the completion port; the title's callback runs there, and Terminate(wait) returns after it.
     std::mutex term_mutex;
+    std::condition_variable term_cv;
+    bool terminating = false;
     bool terminated = false;
 };
 
@@ -111,6 +116,8 @@ struct WaiterContext {
 };
 
 thread_local XTaskQueuePortObject* g_executing_port = nullptr;
+// AUD-31 (A31-09): set while this thread runs a task-queue pool job; Shutdown does not wait for its own job.
+thread_local bool t_in_pool_job = false;
 
 struct EngineState {
     std::mutex mutex;
@@ -124,6 +131,12 @@ struct EngineState {
     std::mutex pool_mutex;
     std::condition_variable pool_idle_cv;
     std::size_t pool_outstanding = 0;
+    // AUD-31 (A31-10): the title's callbacks run on a thread pool of their own, not on the process's default pool,
+    // which D3D12, DXGI and Windows components share: thread state a callback changes (MXCSR, priority, affinity,
+    // description) stays with the title's threads.
+    PTP_POOL tp_pool = nullptr;
+    TP_CALLBACK_ENVIRON tp_env{};
+    bool tp_ready = false;
 
     std::mutex timer_mutex;
     std::condition_variable timer_cv;
@@ -176,7 +189,13 @@ void RunPortItem(XTaskQueuePortObject* port, XTaskQueuePortObject::Item& item) {
     if (item.fn) {
         XTaskQueuePortObject* const outer = g_executing_port;
         g_executing_port = port;
-        item.fn(exec_canceled);
+        // AUD-31 (A31-08): an exception from an item (an internal step out of memory) left the Windows thread pool's
+        // callback and ended the process; the bookkeeping below never ran and the port stayed busy for good.
+        try {
+            item.fn(exec_canceled);
+        } catch (...) {
+            XSX_LOG_ERROR("xgameruntime.dll", "A task queue item threw; it ends, the port goes on");
+        }
         g_executing_port = outer;
     }
     {
@@ -201,6 +220,8 @@ void FinishPoolJob() {
 
 void RunPoolJob(PoolJob* raw) {
     std::unique_ptr<PoolJob> job(raw);
+    const bool outer_in_job = t_in_pool_job;
+    t_in_pool_job = true;
     if (!job->serialized) {
         RunPortItem(job->port, job->item);
     } else {
@@ -220,19 +241,40 @@ void RunPoolJob(PoolJob* raw) {
         }
         PortRelease(port);
     }
+    t_in_pool_job = outer_in_job;
     FinishPoolJob();
 }
 
-void CALLBACK PoolCallback(PTP_CALLBACK_INSTANCE, void* context) {
+void CALLBACK PoolCallback(PTP_CALLBACK_INSTANCE instance, void* context) {
+    // Title callbacks may block for long (waits, I/O); the pool adds threads instead of queuing behind them.
+    CallbackMayRunLong(instance);
     RunPoolJob(static_cast<PoolJob*>(context));
 }
 
+void EnsureTitleThreadPoolLocked() {
+    if (g_engine.tp_ready) return;
+    g_engine.tp_pool = CreateThreadpool(nullptr);
+    if (g_engine.tp_pool) {
+        // As many threads as the process's default pool allows; callbacks that block do not starve the others (C-05).
+        SetThreadpoolThreadMaximum(g_engine.tp_pool, 512u);
+        (void)SetThreadpoolThreadMinimum(g_engine.tp_pool, 2u);
+        InitializeThreadpoolEnvironment(&g_engine.tp_env);
+        SetThreadpoolCallbackPool(&g_engine.tp_env, g_engine.tp_pool);
+    } else {
+        XSX_LOG_ERROR("xgameruntime.dll", "CreateThreadpool failed; task queue callbacks use the process's default pool");
+    }
+    g_engine.tp_ready = true;
+}
+
+// The job is counted in pool_outstanding before it is handed on; every path below runs it exactly once.
 void SubmitPoolJob(std::unique_ptr<PoolJob> job) {
     {
         std::lock_guard<std::mutex> lock(g_engine.pool_mutex);
         ++g_engine.pool_outstanding;
+        EnsureTitleThreadPoolLocked();
     }
-    if (TrySubmitThreadpoolCallback(&PoolCallback, job.get(), nullptr)) {
+    PTP_CALLBACK_ENVIRON env = g_engine.tp_pool ? &g_engine.tp_env : nullptr;
+    if (TrySubmitThreadpoolCallback(&PoolCallback, job.get(), env)) {
         job.release();
         return;
     }
@@ -241,15 +283,19 @@ void SubmitPoolJob(std::unique_ptr<PoolJob> job) {
     try {
         std::thread([raw = job.get()] { RunPoolJob(raw); }).detach();
         job.release();
-    } catch (const std::system_error&) {
-        RunPoolJob(job.release()); // last resort: on the submitting thread
+        return;
+    } catch (...) {
+        // AUD-31 (A31-07): std::thread throws system_error or bad_alloc; either way the job has no thread.
     }
+    XSX_LOG_ERROR("xgameruntime.dll", "No thread for a task queue item; it runs on the submitting thread");
+    RunPoolJob(job.release()); // last resort, so that the port, in_flight and Shutdown stay consistent
 }
 
-void EnqueueToPort(XTaskQueueObject* queue,
-                   XTaskQueuePortObject* port,
-                   XTaskQueuePort port_kind,
-                   std::function<void(bool canceled)> fn);
+HRESULT EnqueueToPort(XTaskQueueObject* queue,
+                      XTaskQueuePortObject* port,
+                      XTaskQueuePort port_kind,
+                      std::function<void(bool canceled)> fn,
+                      bool after_termination = false);
 
 void TimerWorkerLoop() {
     while (true) {
@@ -280,7 +326,7 @@ void TimerWorkerLoop() {
             }
         }
         if (has_ready && ready.port) {
-            EnqueueToPort(nullptr, ready.port, XTaskQueuePort::Work, std::move(ready.fn));
+            (void)EnqueueToPort(nullptr, ready.port, XTaskQueuePort::Work, std::move(ready.fn), true);
             PortRelease(ready.port);
         } else if (!cancelled_timers.empty()) {
             for (auto& t : cancelled_timers) {
@@ -301,7 +347,8 @@ void CALLBACK WaiterOsCallback(PVOID param, BOOLEAN /*timer_or_wait_fired*/) {
     }
     XTaskQueueCallback cb = ctx->callback;
     void* user_ctx = ctx->context;
-    EnqueueToPort(ctx->queue, ctx->port, ctx->port_kind, [cb, user_ctx](bool canceled) {
+    // A terminated port takes no new item (E_ABORT); Terminate already delivered this waiter's canceled callback.
+    (void)EnqueueToPort(ctx->queue, ctx->port, ctx->port_kind, [cb, user_ctx](bool canceled) {
         if (cb) {
             cb(user_ctx, canceled);
         }
@@ -360,66 +407,86 @@ void NotifyMonitors(XTaskQueuePortObject* port, XTaskQueueObject* queue, XTaskQu
     }
 }
 
-void EnqueueToPort(XTaskQueueObject* queue,
-                   XTaskQueuePortObject* port,
-                   XTaskQueuePort port_kind,
-                   std::function<void(bool canceled)> fn) {
-    if (!port || !fn) return;
-    bool rejected = false;
+// Queues one item. A terminating or terminated port refuses new items with E_ABORT and does not call them, as the
+// GDK's TaskQueuePortImpl::QueueItem does (AUD-31, A31-04). Items the engine itself owes the title after a termination
+// began (a timer that came due, an XAsync completion, a waiter's cancellation) pass after_termination: they run on the
+// port's normal dispatch with canceled set, never on the caller's thread.
+HRESULT EnqueueToPort(XTaskQueueObject* queue,
+                      XTaskQueuePortObject* port,
+                      XTaskQueuePort port_kind,
+                      std::function<void(bool canceled)> fn,
+                      bool after_termination) {
+    if (!port || !fn) return E_INVALIDARG;
+    std::unique_ptr<PoolJob> job;
     XTaskQueueDispatchMode mode;
     {
         std::lock_guard<std::mutex> lock(port->mutex);
-        if (port->terminating || port->terminated) {
-            rejected = true;
-        }
         mode = port->mode;
     }
-    if (rejected) {
-        fn(true);
-        return;
-    }
-
-    if (mode == XTaskQueueDispatchMode::Immediate) {
-        fn(false);
-        return;
-    }
-    if (mode == XTaskQueueDispatchMode::Manual) {
-        {
-            std::lock_guard<std::mutex> lock(port->mutex);
-            port->queue.push_back(XTaskQueuePortObject::Item{std::move(fn), false});
-            port->cv.notify_one();
+    if (mode == XTaskQueueDispatchMode::ThreadPool || mode == XTaskQueueDispatchMode::SerializedThreadPool) {
+        // Allocated before any state changes, so that out of memory leaves the port as it was (AUD-31, A31-07).
+        try {
+            job = std::make_unique<PoolJob>();
+        } catch (...) {
+            return E_OUTOFMEMORY;
         }
-        NotifyMonitors(port, queue, port_kind);
-        return;
+        EnsureWorkersStarted();
     }
-
-    EnsureWorkersStarted();
-    PortAddRef(port);
+    bool run_inline = false;
+    bool start_drain = false;
     {
+        // AUD-31 (A31-06): the termination check and the in_flight count are one step; a Terminate that starts
+        // between them would otherwise finish before this item runs.
         std::lock_guard<std::mutex> lock(port->mutex);
-        ++port->in_flight;
-    }
-    if (mode == XTaskQueueDispatchMode::SerializedThreadPool) {
-        bool start_drain = false;
-        {
-            std::lock_guard<std::mutex> lock(port->mutex);
-            port->serial_pending.push_back(XTaskQueuePortObject::Item{std::move(fn), false});
+        if ((port->terminating || port->terminated) && !after_termination) return E_ABORT;
+        const bool canceled = port->terminating || port->terminated;
+        switch (mode) {
+        case XTaskQueueDispatchMode::Immediate:
+            run_inline = true;
+            break;
+        case XTaskQueueDispatchMode::Manual:
+            port->queue.push_back(XTaskQueuePortObject::Item{std::move(fn), canceled});
+            port->cv.notify_one();
+            break;
+        case XTaskQueueDispatchMode::SerializedThreadPool:
+            ++port->in_flight;
+            port->serial_pending.push_back(XTaskQueuePortObject::Item{std::move(fn), canceled});
             start_drain = !port->serial_running;
             port->serial_running = true;
+            break;
+        default:
+            ++port->in_flight;
+            job->item = XTaskQueuePortObject::Item{std::move(fn), canceled};
+            break;
         }
+    }
+    if (run_inline) {
+        bool canceled = false;
+        {
+            std::lock_guard<std::mutex> lock(port->mutex);
+            canceled = port->terminating || port->terminated;
+        }
+        fn(canceled);
+        return S_OK;
+    }
+    if (mode == XTaskQueueDispatchMode::Manual) {
+        NotifyMonitors(port, queue, port_kind);
+        return S_OK;
+    }
+    if (mode == XTaskQueueDispatchMode::SerializedThreadPool) {
+        PortAddRef(port); // the item's reference
         if (start_drain) {
             PortAddRef(port); // the drain's own reference
-            auto job = std::make_unique<PoolJob>();
             job->port = port;
             job->serialized = true;
             SubmitPoolJob(std::move(job));
         }
-    } else {
-        auto job = std::make_unique<PoolJob>();
-        job->port = port;
-        job->item = XTaskQueuePortObject::Item{std::move(fn), false};
-        SubmitPoolJob(std::move(job));
+        return S_OK;
     }
+    PortAddRef(port);
+    job->port = port;
+    SubmitPoolJob(std::move(job));
+    return S_OK;
 }
 
 std::shared_ptr<AsyncState> LookupAsyncState(XAsyncBlock* async) {
@@ -466,10 +533,10 @@ void FinalizeCompletionOnQueue(const std::shared_ptr<AsyncState>& st, HRESULT hr
     }
     TraceAsync("complete", *st, hr);
     if (queue) {
-        EnqueueToPort(queue, queue->completion_port, XTaskQueuePort::Completion, [st, callback, hr](bool) {
+        (void)EnqueueToPort(queue, queue->completion_port, XTaskQueuePort::Completion, [st, callback, hr](bool) {
             TraceAsync("callback", *st, hr);
             callback(st->async);
-        });
+        }, true);
         QueueRelease(queue);
     }
 }
@@ -553,10 +620,12 @@ void TaskQueueEngine::Shutdown() {
     if (should_join) {
         if (g_engine.timer_worker.joinable()) g_engine.timer_worker.join();
     }
-    // Every queued item still runs (with its canceled flag), as the joined workers did before.
+    // Every queued item still runs (with its canceled flag), as the joined workers did before. A shutdown from a
+    // task-queue callback (XGameRuntimeUninitialize there) does not wait for its own job (AUD-31, A31-09).
     {
+        const std::size_t own = t_in_pool_job ? 1u : 0u;
         std::unique_lock<std::mutex> lock(g_engine.pool_mutex);
-        g_engine.pool_idle_cv.wait(lock, [] { return g_engine.pool_outstanding == 0; });
+        g_engine.pool_idle_cv.wait(lock, [own] { return g_engine.pool_outstanding <= own; });
     }
 
     if (def_q) {
@@ -628,7 +697,15 @@ bool TaskQueueEngine::Dispatch(XTaskQueueHandle queue, XTaskQueuePort port_kind,
     }
 
     if (found && item.fn) {
-        item.fn(item.canceled);
+        bool canceled = item.canceled;
+        {
+            std::lock_guard<std::mutex> lock(port->mutex);
+            canceled = canceled || port->terminating || port->terminated;
+        }
+        XTaskQueuePortObject* const outer = g_executing_port;
+        g_executing_port = port;
+        item.fn(canceled);
+        g_executing_port = outer;
     }
     QueueRelease(q);
     return found;
@@ -654,9 +731,16 @@ HRESULT TaskQueueEngine::SubmitDelayedCallback(XTaskQueueHandle queue,
     };
 
     if (delay_ms == 0) {
-        EnqueueToPort(q, port, port_kind, std::move(fn));
+        const HRESULT hr = EnqueueToPort(q, port, port_kind, std::move(fn));
         QueueRelease(q);
-        return S_OK;
+        return hr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(port->mutex);
+        if (port->terminating || port->terminated) {
+            QueueRelease(q);
+            return E_ABORT; // AUD-31 (A31-04)
+        }
     }
 
     EnsureWorkersStarted();
@@ -674,41 +758,105 @@ HRESULT TaskQueueEngine::SubmitDelayedCallback(XTaskQueueHandle queue,
     return S_OK;
 }
 
+namespace {
+
+// AUD-31 (A31-03/05): marks a port terminating. Its queued items stay where they are and run on the port's own
+// dispatch (thread pool, or XTaskQueueDispatch for a manual port) with canceled set; its delayed items and waiters are
+// moved onto it, canceled, as the GDK's CancelPendingEntries appends them.
+void BeginPortTermination(XTaskQueueObject* queue, XTaskQueuePortObject* port, XTaskQueuePort port_kind) {
+    {
+        std::lock_guard<std::mutex> lock(port->mutex);
+        if (port->terminating) return; // a port shared by composite queues terminates once
+        port->terminating = true;
+        port->cv.notify_all();
+    }
+    std::vector<DelayedWork> due;
+    {
+        std::lock_guard<std::mutex> lock(g_engine.timer_mutex);
+        auto it = std::stable_partition(g_engine.timers.begin(), g_engine.timers.end(),
+                                        [port](const DelayedWork& w) { return w.port != port; });
+        std::move(it, g_engine.timers.end(), std::back_inserter(due));
+        g_engine.timers.erase(it, g_engine.timers.end());
+    }
+    for (auto& w : due) {
+        (void)EnqueueToPort(queue, port, port_kind, std::move(w.fn), true);
+        PortRelease(w.port);
+    }
+    std::vector<std::pair<XTaskQueueCallback, void*>> waiters;
+    {
+        std::lock_guard<std::mutex> lock(g_engine.token_mutex);
+        for (auto* w : g_engine.waiters) {
+            bool expected = true;
+            if (w->port == port && w->active.compare_exchange_strong(expected, false))
+                waiters.emplace_back(w->callback, w->context);
+        }
+    }
+    for (const auto& [cb, ctx] : waiters)
+        (void)EnqueueToPort(queue, port, port_kind, [cb = cb, ctx = ctx](bool canceled) { cb(ctx, canceled); }, true);
+}
+
+void FinishQueueTermination(XTaskQueueObject* queue, void* context, XTaskQueueTerminatedCallback callback) {
+    {
+        std::lock_guard<std::mutex> lock(queue->completion_port->mutex);
+        queue->completion_port->terminated = true;
+    }
+    if (callback) callback(context);
+    {
+        std::lock_guard<std::mutex> lock(queue->term_mutex);
+        queue->terminated = true;
+    }
+    queue->term_cv.notify_all();
+    QueueRelease(queue);
+}
+
+} // namespace
+
 HRESULT TaskQueueEngine::Terminate(XTaskQueueHandle queue,
                                    bool wait,
                                    void* callback_context,
                                    XTaskQueueTerminatedCallback callback) {
     if (!queue) return E_INVALIDARG;
-    auto term_port = [wait](XTaskQueuePortObject* port) {
-        if (!port) return;
-        std::deque<XTaskQueuePortObject::Item> pending;
-        {
-            std::lock_guard<std::mutex> lock(port->mutex);
-            port->terminating = true;
-            pending.swap(port->queue);
-            port->cv.notify_all();
-        }
-        for (auto& item : pending) {
-            if (item.fn) item.fn(true);
-        }
-        if (wait) {
-            std::unique_lock<std::mutex> lock(port->mutex);
-            port->empty_cv.wait(lock, [port] {
-                return port->in_flight <= (g_executing_port == port ? std::size_t{1} : std::size_t{0});
-            });
-        }
-        std::lock_guard<std::mutex> lock(port->mutex);
-        port->terminated = true;
-    };
-
-    term_port(queue->work_port);
-    term_port(queue->completion_port);
+    bool first = false;
     {
         std::lock_guard<std::mutex> lock(queue->term_mutex);
-        queue->terminated = true;
+        if (!queue->terminating) {
+            queue->terminating = true;
+            first = true;
+        } else if (!wait) {
+            return S_OK; // a second Terminate of the same queue only waits like the first
+        }
     }
-    if (callback) {
-        callback(callback_context);
+    if (first) {
+        QueueAddRef(queue); // released by FinishQueueTermination
+        BeginPortTermination(queue, queue->work_port, XTaskQueuePort::Work);
+        BeginPortTermination(queue, queue->completion_port, XTaskQueuePort::Completion);
+        // The work port's termination entry runs behind its pending items; it then puts the completion port's entry
+        // behind that port's items, and the title's callback runs there (GDK: OnTerminationCallback, Work then
+        // Completion level). Entries run on the ports' own dispatch: a manual port needs XTaskQueueDispatch for them.
+        auto completion_entry = [queue, callback_context, callback](bool) {
+            FinishQueueTermination(queue, callback_context, callback);
+        };
+        auto work_entry = [queue, completion_entry](bool) mutable {
+            {
+                std::lock_guard<std::mutex> lock(queue->work_port->mutex);
+                queue->work_port->terminated = true;
+            }
+            if (FAILED(EnqueueToPort(queue, queue->completion_port, XTaskQueuePort::Completion, std::move(completion_entry), true)))
+                FinishQueueTermination(queue, nullptr, nullptr);
+        };
+        if (FAILED(EnqueueToPort(queue, queue->work_port, XTaskQueuePort::Work, std::move(work_entry), true))) {
+            XSX_LOG_ERROR("xgameruntime.dll", "XTaskQueueTerminate could not queue its termination entry (out of memory)");
+            return E_OUTOFMEMORY;
+        }
+    }
+    if (wait) {
+        if (g_executing_port == queue->work_port || g_executing_port == queue->completion_port) {
+            // The termination entries run behind this callback; the console's TaskQueue waits here for ever as well.
+            XSX_LOG_ERROR("xgameruntime.dll", "XTaskQueueTerminate(wait) from a callback of the same queue waits for its own "
+                                              "termination, which runs only after this callback (as on the console)");
+        }
+        std::unique_lock<std::mutex> lock(queue->term_mutex);
+        queue->term_cv.wait(lock, [queue] { return queue->terminated; });
     }
     return S_OK;
 }
@@ -976,9 +1124,25 @@ HRESULT TaskQueueEngine::AsyncSchedule(XAsyncBlock* async, std::uint32_t delay_m
     };
 
     if (delay_ms == 0) {
-        EnqueueToPort(queue, queue->work_port, XTaskQueuePort::Work, std::move(work_fn));
+        // AUD-31 (A31-04): a terminated queue refuses the schedule (E_ABORT), as XAsyncSchedule does on the console.
+        const HRESULT hr = EnqueueToPort(queue, queue->work_port, XTaskQueuePort::Work, std::move(work_fn));
+        if (FAILED(hr)) {
+            std::lock_guard<std::mutex> lock(st->mutex);
+            st->scheduled = false;
+        }
         QueueRelease(queue);
-        return S_OK;
+        return hr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(queue->work_port->mutex);
+        if (queue->work_port->terminating || queue->work_port->terminated) {
+            {
+                std::lock_guard<std::mutex> slock(st->mutex);
+                st->scheduled = false;
+            }
+            QueueRelease(queue);
+            return E_ABORT;
+        }
     }
 
     EnsureWorkersStarted();
@@ -1027,10 +1191,20 @@ HRESULT TaskQueueEngine::AsyncRun(XAsyncBlock* async, XAsyncWork work) {
     bi.state_ptr = st.get();
     std::memcpy(async->internal, &bi, sizeof(bi));
 
-    EnqueueToPort(st->queue, st->queue->work_port, XTaskQueuePort::Work, [st, work](bool canceled) {
+    const HRESULT queued = EnqueueToPort(st->queue, st->queue->work_port, XTaskQueuePort::Work, [st, work](bool canceled) {
         const HRESULT hr = canceled ? E_ABORT : work(st->async);
         FinalizeCompletionOnQueue(st, hr, 0);
     });
+    if (FAILED(queued)) {
+        // AUD-31 (A31-04): a terminated queue refuses the call (E_ABORT); the block is not started, no callback comes.
+        {
+            std::lock_guard<std::mutex> lock(g_engine.async_mutex);
+            auto it = g_engine.async_map.find(async);
+            if (it != g_engine.async_map.end() && it->second == st) g_engine.async_map.erase(it);
+        }
+        std::memset(async->internal, 0, sizeof(async->internal));
+        return queued;
+    }
     return S_OK;
 }
 
@@ -1227,7 +1401,9 @@ HRESULT TaskQueueEngine::StartWork(XAsyncBlock* async, const void* identity, con
         FinalizeCompletionOnQueue(st, hr, sz);
     };
     if (!separate_thread) {
-        EnqueueToPort(st->queue, st->queue->work_port, XTaskQueuePort::Work, std::move(run));
+        // The provider already reported the call as started; a terminated queue completes it with E_ABORT.
+        if (FAILED(EnqueueToPort(st->queue, st->queue->work_port, XTaskQueuePort::Work, std::move(run))))
+            FinalizeCompletionOnQueue(st, E_ABORT, 0);
     } else {
         using Work = decltype(run);
         auto* work = new Work(std::move(run));

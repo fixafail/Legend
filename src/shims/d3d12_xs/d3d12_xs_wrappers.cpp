@@ -2407,6 +2407,7 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
     HRESULT STDMETHODCALLTYPE ResolveVaDirAddress(UINT64 va, UINT* srv_slot, UINT* uav_slot, UINT* byte_offset,
                                                   UINT* perm) override;
     UINT STDMETHODCALLTYPE DrainShaderNetReports() override;
+    void STDMETHODCALLTYPE InjectPsoBuildFaults(UINT count) override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -14578,6 +14579,10 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::ResolveVaDirAddress(UINT64 va, UINT
     *perm = (e[1] >> 24) | 4u;
     return S_OK;
 }
+extern std::atomic<std::uint32_t> g_pso_build_faults;
+void STDMETHODCALLTYPE DiagnosticsBridge::InjectPsoBuildFaults(UINT count) {
+    g_pso_build_faults.store(count, std::memory_order_relaxed);
+}
 UINT STDMETHODCALLTYPE DiagnosticsBridge::DrainShaderNetReports() {
     if (!dev) return 0u;
     dev->DrainNetReports("diagnostics");
@@ -16263,7 +16268,7 @@ void LinkGraphicsStages(XboxDevice* device, XboxPipelineState& pso) {
 
 void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warmup = PsoWarmup::Observed) noexcept;
 
-std::wstring BuildDeterministicPsoKey(const XboxPipelineState& xpso, std::uint64_t* variant = nullptr) noexcept;
+std::wstring BuildDeterministicPsoKey(const XboxPipelineState& xpso, std::uint64_t* variant = nullptr);
 ID3D12PipelineState* PrepareNativeCompute(XboxDevice* device, XboxPipelineState& pso);
 
 std::string ReadProgramFilter(const char* variable) {
@@ -19178,7 +19183,7 @@ void EnforceStreamDepthFormatConsistency(std::vector<std::uint8_t>& stream) noex
     }
 }
 
-std::wstring BuildDeterministicPsoKey(const XboxPipelineState& xpso, std::uint64_t* variant) noexcept {
+std::wstring BuildDeterministicPsoKey(const XboxPipelineState& xpso, std::uint64_t* variant) {
     std::uint64_t h1 = 14695981039346656037ULL;
     // Warm-up predicts use of a guest pipeline across compiler revisions. The
     // native library still keys the translated binaries and the compiler build.
@@ -19326,7 +19331,29 @@ ID3D12PipelineState* PrepareNativeCompute(XboxDevice* device, XboxPipelineState&
     return nullptr;
 }
 
-bool MaterializeDeferredStagesLocked(XboxDevice* d, XboxPipelineState* xpso) noexcept {
+// AUD-31 (A31-01): the translation and compile steps below allocate and call DXC; an exception there crossed the
+// noexcept boundary of the materializers and ended the process before the PSO worker's handler saw it. The guards
+// below turn it into a failed pipeline: counted, logged, and reported at its bind like any other failed pipeline.
+static void NotePsoBuildException(const XboxPipelineState* xpso, const char* where, const char* what) noexcept {
+    xsx::GlobalTelemetry().pso_build_exceptions.fetch_add(1u, std::memory_order_relaxed);
+    try {
+        XSX_LOG_ERROR("d3d12_xs.dll", std::string("Pipeline build threw in ") + where + ": " + (what[0] ? what : "non-standard exception") +
+                                          "; the pipeline fails (" + DescribePsoProgram(xpso->classification) + ")");
+    } catch (...) {
+        // Out of memory while reporting: the counter above still records the failure.
+    }
+}
+
+std::atomic<std::uint32_t> g_pso_build_faults{0}; // AUD-31: test hook (DiagnosticsBridge::InjectPsoBuildFaults)
+
+static void MaybeThrowInjectedPsoBuildFault() {
+    std::uint32_t n = g_pso_build_faults.load(std::memory_order_relaxed);
+    while (n != 0u && !g_pso_build_faults.compare_exchange_weak(n, n - 1u, std::memory_order_relaxed)) {}
+    if (n != 0u) throw std::runtime_error("injected pipeline build fault (test)");
+}
+
+static bool MaterializeDeferredStagesUnguarded(XboxDevice* d, XboxPipelineState* xpso) {
+    MaybeThrowInjectedPsoBuildFault();
     if (xpso->deferred_stages.empty()) {
         if (xpso->shaders_ok) LinkGraphicsStages(d, *xpso);
         return xpso->shaders_ok;
@@ -19371,6 +19398,21 @@ bool MaterializeDeferredStagesLocked(XboxDevice* d, XboxPipelineState* xpso) noe
     xpso->deferred_stages.shrink_to_fit();
     LinkGraphicsStages(d, *xpso);
     return true;
+}
+
+bool MaterializeDeferredStagesLocked(XboxDevice* d, XboxPipelineState* xpso) noexcept {
+    if (!xpso) return false;
+    char what[160]{};
+    try {
+        return MaterializeDeferredStagesUnguarded(d, xpso);
+    } catch (const std::exception& e) {
+        strncpy_s(what, e.what(), _TRUNCATE);
+    } catch (...) {
+    }
+    NotePsoBuildException(xpso, "stage translation", what);
+    xpso->shaders_ok = false;
+    xpso->deferred_stages.clear();
+    return false;
 }
 
 void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warmup) noexcept {
@@ -19425,15 +19467,8 @@ ID3D12PipelineState* EnsurePsoMaterializedForBind(XboxDevice* d, XboxPipelineSta
     if (!d) d = xpso->owner;
     if (!d || !d->native) return nullptr;
 
-    static const bool s_skip_pending = []() {
-        wchar_t b[8]{};
-        return GetEnvironmentVariableW(L"XSX_ASYNC_PSO_SKIP_PENDING", b, 8u) > 0u && b[0] == L'1';
-    }();
-    if (s_skip_pending && !xpso->is_compute_pso && xpso->classification.category == PsoCategory::Scene3D) {
-        if (xpso->prewarmed_in_library.load(std::memory_order_acquire)) return EnsurePsoMaterialized(d, xpso);
-        EnqueueAsyncPsoBuild(d, xpso);
-        return xpso->ready_native.load(std::memory_order_acquire);
-    }
+    // AUD-22 (A22-09): the opt-in XSX_ASYNC_PSO_SKIP_PENDING returned no pipeline for a Scene3D state still building,
+    // so its draws were skipped. Removed: a bind always waits for its pipeline (bind_holds), it never skips a draw.
     static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_COLD_BINDS", nullptr, 0) != 0;
     const auto& c = xpso->classification;
     if (trace) {
@@ -19547,7 +19582,28 @@ void CaptureNativePipeline(const XboxPipelineState& pso, bool include_state) noe
     }
 }
 
+static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPipelineState* xpso, bool prewarm_only);
+
 ID3D12PipelineState* EnsurePsoMaterialized(XboxDevice* d, XboxPipelineState* xpso, bool prewarm_only) noexcept {
+    if (!xpso) return nullptr;
+    char what[160]{};
+    try {
+        return EnsurePsoMaterializedUnguarded(d, xpso, prewarm_only);
+    } catch (const std::exception& e) {
+        strncpy_s(what, e.what(), _TRUNCATE);
+    } catch (...) {
+    }
+    NotePsoBuildException(xpso, "native pipeline build", what);
+    {
+        // A speculative build that threw leaves the pipeline to its first bind (AUD-22, A22-03); a bind's build is final.
+        std::lock_guard<std::mutex> lock(xpso->materialize_mutex);
+        xpso->native_attempted = !prewarm_only || xpso->recorded_use.load(std::memory_order_acquire);
+    }
+    xsx::GlobalTelemetry().psos_failed.fetch_add(1u, std::memory_order_relaxed);
+    return xpso->ready_native.load(std::memory_order_acquire);
+}
+
+static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPipelineState* xpso, bool prewarm_only) {
     if (!xpso) return nullptr;
     if (ID3D12PipelineState* r = xpso->ready_native.load(std::memory_order_acquire)) return r;
     if (!d) d = xpso->owner;
@@ -19743,10 +19799,31 @@ ID3D12PipelineState* EnsurePsoMaterialized(XboxDevice* d, XboxPipelineState* xps
         }
         DumpPendingInfoQueueErrors(d->native, "[ALLOWLIST] D3D12 Validation");
     }
+    // AUD-22 (A22-03): a speculative build (a sibling or requested warm-up) that failed, out of memory with up to eight
+    // driver builds in flight for example, does not decide the pipeline's real use: its first bind builds it again,
+    // and only a failure there is final.
+    if (prewarm_only && !xpso->recorded_use.load(std::memory_order_acquire)) xpso->native_attempted = false;
     return nullptr;
 }
 
+static ID3D12PipelineState* EnsureRectListPsoMaterializedUnguarded(XboxDevice* d, XboxPipelineState* xpso);
+
 ID3D12PipelineState* EnsureRectListPsoMaterialized(XboxDevice* d, XboxPipelineState* xpso) noexcept {
+    if (!xpso) return nullptr;
+    char what[160]{};
+    try {
+        return EnsureRectListPsoMaterializedUnguarded(d, xpso);
+    } catch (const std::exception& e) {
+        strncpy_s(what, e.what(), _TRUNCATE);
+    } catch (...) {
+    }
+    NotePsoBuildException(xpso, "rect-list pipeline build", what);
+    std::lock_guard<std::mutex> lock(xpso->materialize_mutex);
+    xpso->rectlist_attempted = true;
+    return xpso->native_rectlist;
+}
+
+static ID3D12PipelineState* EnsureRectListPsoMaterializedUnguarded(XboxDevice* d, XboxPipelineState* xpso) {
     if (!xpso) return nullptr;
     if (!d) d = xpso->owner;
     if (!d || !d->native) return nullptr;
@@ -19900,8 +19977,28 @@ PipelineSampleState SampleStateOf(const XboxPipelineState& pso) noexcept {
 // A pipeline for OMSetSampleMaskX. A uniform mask (variant 0..0xFFFF) becomes the pipeline's sample mask.
 // kQuadMaskVariant enables every sample in the pipeline, as the override replaces the pipeline's mask, and
 // replaces or adds the pixel shader with the quad-mask pixel shader, which limits the coverage per pixel.
+static ID3D12PipelineState* EnsureSampleMaskPsoMaterializedUnguarded(XboxDevice* d, XboxPipelineState* xpso,
+                                                                     std::uint32_t variant, std::string& error);
+
 ID3D12PipelineState* EnsureSampleMaskPsoMaterialized(XboxDevice* d, XboxPipelineState* xpso, std::uint32_t variant,
                                                      std::string& error) noexcept {
+    char what[160]{};
+    try {
+        return EnsureSampleMaskPsoMaterializedUnguarded(d, xpso, variant, error);
+    } catch (const std::exception& e) {
+        strncpy_s(what, e.what(), _TRUNCATE);
+    } catch (...) {
+    }
+    if (xpso) NotePsoBuildException(xpso, "sample-mask pipeline build", what);
+    try {
+        error = std::string("the build threw: ") + (what[0] ? what : "non-standard exception");
+    } catch (...) {
+    }
+    return nullptr;
+}
+
+static ID3D12PipelineState* EnsureSampleMaskPsoMaterializedUnguarded(XboxDevice* d, XboxPipelineState* xpso,
+                                                                     std::uint32_t variant, std::string& error) {
     if (!xpso) {
         error = "no pipeline";
         return nullptr;

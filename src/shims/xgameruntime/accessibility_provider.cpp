@@ -64,9 +64,19 @@ std::wstring Wide(const char* text) {
 }
 
 // COM on the calling title thread for the duration of one call; an apartment the thread already has is kept.
+// The synthesizer objects outlive the scope that created them and are used from other title threads. The
+// process-wide multithreaded apartment is held for the life of the process (CoIncrementMTAUsage), so the
+// CoUninitialize at the end of a scope never tears down the apartment of a live object. Before, the first scope
+// ended COM on its thread and the next call on the voice failed with an access violation (AUD-27..34 test run).
 class ComScope {
 public:
-    ComScope() noexcept : hr_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+    ComScope() noexcept : hr_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {
+        static const bool mta_held = [] {
+            CO_MTA_USAGE_COOKIE cookie{};
+            return SUCCEEDED(CoIncrementMTAUsage(&cookie));
+        }();
+        (void)mta_held;
+    }
     ~ComScope() {
         if (SUCCEEDED(hr_)) CoUninitialize();
     }
@@ -241,6 +251,7 @@ HRESULT WINAPI VtTtsCloseHandle(void*, void* handle) {
 HRESULT WINAPI VtTtsSetDefaultVoice(void*, void* handle) {
     if (!Live(g_synthesizers, handle)) return E_INVALIDARG;
     ComScope com;
+    if (!com.Usable()) return com.Result();
     return static_cast<Synthesizer*>(handle)->voice->SetVoice(nullptr);
 }
 HRESULT WINAPI VtTtsSetCustomVoice(void*, void* handle, const char* voice_id) {

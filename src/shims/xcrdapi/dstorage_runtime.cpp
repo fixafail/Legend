@@ -352,6 +352,9 @@ struct DStorageQueueImpl {
     std::condition_variable cv;
     std::deque<QueueOp> staged;
     std::deque<QueueOp> submitted;
+    // AUD-31 (A31-11): the operation the worker runs right now; the queue's capacity counts staged, submitted and
+    // running operations, so a full queue holds the title back until the worker frees a place.
+    std::size_t executing = 0;
     bool closed = false;
     bool worker_started = false;
     std::thread worker;
@@ -550,16 +553,23 @@ struct DStorageQueueImpl {
         std::uint64_t transferred = 0;
         std::uint64_t batch = 0;
         const bool trace_batches = GetEnvironmentVariableW(L"XSX_TRACE_STORAGE_RANGES", nullptr, 0) != 0;
+        bool finished_one = false;
         while (true) {
             QueueOp op;
             {
                 std::unique_lock<std::mutex> lock(mutex);
+                if (finished_one) {
+                    if (executing > 0) --executing;
+                    cv.notify_all(); // a title thread may wait for a place in the queue
+                }
                 cv.wait(lock, [this]() { return closed || !submitted.empty(); });
                 if (closed && submitted.empty()) {
                     return;
                 }
                 op = std::move(submitted.front());
                 submitted.pop_front();
+                ++executing;
+                finished_one = true;
             }
 
             if (op.kind == QueueOp::Kind::Request) {
@@ -665,7 +675,8 @@ struct DStorageQueueImpl {
         // PKT-31 (C-07): a full queue with auto-submit disabled submits what it holds instead of waiting: only the
         // calling thread could submit, so the wait never ended. The requests keep their order; only their submission
         // comes earlier than the title's own Submit.
-        if (auto_submit_disabled && !closed && staged.size() >= static_cast<std::size_t>(desc.capacity - 1u)) {
+        const auto outstanding = [this] { return staged.size() + submitted.size() + executing; };
+        if (auto_submit_disabled && !closed && !staged.empty() && outstanding() >= static_cast<std::size_t>(desc.capacity - 1u)) {
             ++forced_submits;
             if (forced_submits <= 8u || (forced_submits % 1024u) == 0u) {
                 char line[160]{};
@@ -675,7 +686,7 @@ struct DStorageQueueImpl {
             }
             SubmitLocked();
         }
-        cv.wait(lock, [this] { return closed || staged.size() < static_cast<std::size_t>(desc.capacity - 1u); });
+        cv.wait(lock, [&] { return closed || outstanding() < static_cast<std::size_t>(desc.capacity - 1u); });
         if (closed) {
             if (op.pinned_file) DStorageFileImpl::Release(op.pinned_file);
             if (op.status_array) {
@@ -795,7 +806,10 @@ struct DStorageQueueImpl {
         std::lock_guard<std::mutex> lock(self->mutex);
         info_out->desc = self->desc;
         const auto staged_count = static_cast<std::uint16_t>(self->staged.size());
-        info_out->empty_slot_count = static_cast<std::uint16_t>(self->desc.capacity - 1u - staged_count);
+        // AUD-31 (A31-11): the empty slots are those no staged, submitted or running operation holds.
+        const std::size_t outstanding = self->staged.size() + self->submitted.size() + self->executing;
+        const std::size_t usable = static_cast<std::size_t>(self->desc.capacity - 1u);
+        info_out->empty_slot_count = static_cast<std::uint16_t>(outstanding < usable ? usable - outstanding : 0u);
         info_out->request_count_until_auto_submit = self->auto_submit_disabled ? 0u :
             static_cast<std::uint16_t>(self->desc.capacity / 2u - staged_count);
         info_out->reserved = 0;

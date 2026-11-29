@@ -1,4 +1,5 @@
 #include "common/api_abort.h"
+#include "common/audio_engine.h"
 #include "common/telemetry.h"
 #include "shims/d3d12_xs/d3d12_xs_types.h"
 #include "shims/d3d12_xs/d3d12_abi_slots.h"
@@ -230,6 +231,53 @@ bool TestAsyncPsoBindWaitHold() {
 
 // PKT-31 (RA R-06): a pipeline job that throws is reported and counted; the worker goes on with the next job
 // (before, the exception left the noexcept worker loop and ended the process through std::terminate).
+// AUD-22 (A22-01): a job holding the last reference of the device destroys the device, and with it the pool, when the
+// worker releases the job. The worker must not touch the freed pool afterwards. (A22-08): WaitForIdle returns once the
+// pool shuts down, also while a bind wait holds queued jobs back.
+bool TestAsyncPsoPoolLifetime() {
+    struct Owner {
+        xsx::d3d::AsyncPsoCompilerPool* pool;
+        HANDLE released;
+        Owner(xsx::d3d::AsyncPsoCompilerPool* p, HANDLE e) : pool(p), released(e) {}
+        Owner(const Owner&) = delete;
+        Owner& operator=(const Owner&) = delete;
+        ~Owner() {
+            pool->Shutdown(); // runs on the worker, as ~XboxDevice does
+            delete pool;
+            SetEvent(released);
+        }
+    };
+    bool ok = true;
+    for (int round = 0; round < 32 && ok; ++round) {
+        auto* pool = new xsx::d3d::AsyncPsoCompilerPool();
+        pool->Start(2u);
+        HANDLE released = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        {
+            auto owner = std::make_shared<Owner>(pool, released);
+            pool->Enqueue(xsx::d3d::AsyncPsoPriority::Prewarm, [owner] { (void)owner; });
+        }
+        ok &= Check(WaitForSingleObject(released, 10000) == WAIT_OBJECT_0,
+                    "AUD-22: a job holding the pool's last owner did not release it");
+        CloseHandle(released);
+    }
+    xsx::d3d::AsyncPsoCompilerPool held;
+    held.Start(1u);
+    std::atomic<bool> idle_returned{false};
+    std::thread waiter;
+    {
+        xsx::d3d::AsyncPsoCompilerPool::BindWait hold(held);
+        held.Enqueue(xsx::d3d::AsyncPsoPriority::Graphics, [] {});
+        waiter = std::thread([&] { held.WaitForIdle(); idle_returned.store(true); });
+        Sleep(50);
+        held.Shutdown();
+        for (int i = 0; i < 200 && !idle_returned.load(); ++i) Sleep(10);
+        ok &= Check(idle_returned.load(), "AUD-22: WaitForIdle did not return after Shutdown with held jobs");
+    }
+    if (!idle_returned.load()) waiter.detach(); else waiter.join();
+    if (ok) std::printf("[PASS] AUD-22 pool lifetime: a worker releasing the last owner, WaitForIdle after Shutdown\n");
+    return ok;
+}
+
 bool TestAsyncPsoJobException() {
     xsx::d3d::AsyncPsoCompilerPool pool;
     pool.Start(1u);
@@ -1684,10 +1732,85 @@ bool TestQuadSampleMask(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     return ok;
 }
 
+// AUD-31 (A31-01): an exception inside the pipeline build (DXC or the driver out of memory) crossed the noexcept
+// materializers and ended the process. With a build fault injected, the first pipeline fails: the process lives, the
+// failure is counted as a safety net, and its draw does not run. A pipeline built afterwards draws again.
+bool TestPsoBuildException(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using xsx::shader::ShaderStage;
+    diag->SetAllowGameRootSignatures(true);
+    void* queue = nullptr;
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    ID3D12Fence* fence = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue);
+    Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+    if (alloc)
+        Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+        dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
+    const auto vs = CompileTestShader(kFullScreenVs, ShaderStage::Vertex);
+    const auto red = CompileTestShader(kRedPs, ShaderStage::Pixel);
+    void* rs = MakeTitleRootSignature(dev);
+    auto& throws = xsx::GlobalTelemetry().pso_build_exceptions;
+    const auto throws_before = throws.load();
+    diag->InjectPsoBuildFaults(1u);
+    void* failing = rs ? MakeQuadMaskPso(dev, rs, vs, &red, 1u, 0xFFFFFFFFu, false) : nullptr;
+    QuadMaskTarget failed_target = MakeQuadMaskTarget(dev, 1u, false);
+    QuadMaskTarget good_target = MakeQuadMaskTarget(dev, 1u, false);
+    bool ok = Check(queue && cl && fence && !vs.empty() && !red.empty() && rs && failing && failed_target.texture &&
+                        good_target.texture, "AUD-31 pipeline build fault fixtures");
+    if (ok) {
+        BeginQuadMaskPass(cl, rs, failing, failed_target, false);
+        DrawFullScreen(cl);
+        ok &= Check(throws.load() == throws_before + 1u, "AUD-31: an injected pipeline build fault was not caught and counted");
+        diag->InjectPsoBuildFaults(0u);
+        void* good = MakeQuadMaskPso(dev, rs, vs, &red, 1u, 0x7FFFFFFFu, false);
+        ok &= Check(good != nullptr, "AUD-31: a pipeline after a failed build could not be created");
+        if (good) {
+            BeginQuadMaskPass(cl, rs, good, good_target, false);
+            DrawFullScreen(cl);
+        }
+        const bool closed = SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl));
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, &cl);
+        Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(queue, 0x80)(queue, fence, 1);
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const bool finished = done && SUCCEEDED(fence->SetEventOnCompletion(1, done)) && WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
+        if (done) CloseHandle(done);
+        ok &= Check(closed && finished, "AUD-31: the list after a failed pipeline build did not close or complete");
+        ID3D12Device* native = diag->GetNativeDevice();
+        const auto all_of = [&](const QuadMaskTarget& t, std::uint32_t expected) {
+            std::vector<std::uint32_t> px;
+            std::string error;
+            bool match = xsx::test::ReadTextureSamples(native, diag->UnwrapResourceNative(t.texture), px, error) && !px.empty();
+            for (const auto v : px) match &= v == expected;
+            return match;
+        };
+        ok &= Check(all_of(failed_target, kBlue), "AUD-31: the draw of a pipeline whose build failed changed its target");
+        ok &= Check(all_of(good_target, kRed), "AUD-31: a pipeline built after a failed build did not draw");
+        ok &= Check(native->GetDeviceRemovedReason() == S_OK, "AUD-31: a failed pipeline build removed the device");
+        if (good) Slot<ULONG(WINAPI*)(void*)>(good, 0x10)(good);
+    }
+    diag->InjectPsoBuildFaults(0u);
+    for (void* obj : {failing, rs, cl, alloc, queue, failed_target.texture, failed_target.heap, good_target.texture, good_target.heap})
+        if (obj) Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj);
+    if (fence) fence->Release();
+    diag->SetAllowGameRootSignatures(false);
+    if (ok) std::printf("[PASS] AUD-31 a throwing pipeline build fails and is counted; the process and later pipelines go on\n");
+    return ok;
+}
+
 // Runs in a child process: both calls must stop the title with kUnimplementedApiExit.
 void* MakeTitleBuffer(void* dev, UINT64 bytes, D3D12_RESOURCE_FLAGS flags);
 
 int RunAbortScenario(void* dev, const char* scenario) {
+    if (std::strcmp(scenario, "apu4g") == 0) {
+        // AUD-31 (A31-N1): an address above 4 GiB has no 32-bit APU address; the title stops with a report.
+        (void)xsx::audio::ApuHeapMapTo32(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x123456789000ULL)));
+        return 0;
+    }
     void* queue = nullptr;
     void* alloc = nullptr;
     void* cl = nullptr;
@@ -5067,7 +5190,7 @@ int main(int argc, char** argv) {
     if (!TestIndirectSignaturePlan() || !TestGuestAddressTable()) return 1;
     if (!TestGpuVaIndexSpaces()) return 1;
     if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion() ||
-        !TestAsyncPsoBindWaitHold() || !TestAsyncPsoJobException() || !TestBulkGuestSnapshot() || !TestAddressBindings() ||
+        !TestAsyncPsoBindWaitHold() || !TestAsyncPsoJobException() || !TestAsyncPsoPoolLifetime() || !TestBulkGuestSnapshot() || !TestAddressBindings() ||
         !TestNamelessProgramHash()) return 1;
     // 1. VirtualMemoryX & D3D12XboxCreateDevice (IID_ID3D12Device11)
     if (!Check(D3D12ConfigureVirtualMemoryX(nullptr) == E_INVALIDARG,
@@ -5101,6 +5224,17 @@ int main(int argc, char** argv) {
     }
     if (!TestCommandListAbi(dev, diag)) return 1;
     if (!TestQuadSampleMask(dev, diag)) return 1;
+    if (!TestPsoBuildException(dev, diag)) return 1;
+    {
+        // AUD-31 (A31-N1): an APU address is the CPU address; above 4 GiB there is none (before: its low half).
+        std::string report;
+        const auto below = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x7654321ULL));
+        if (!Check(xsx::audio::ApuHeapMapTo32(below) == 0x7654321u, "AUD-31: an APU address below 4 GiB was not kept") ||
+            !Check(RunAbortChild("apu4g", &report) == xsx::kUnimplementedApiExit &&
+                       report.find("ApuHeapMapTo32") != std::string::npos,
+                   "AUD-31: an APU address above 4 GiB did not stop the title with a report")) return 1;
+        std::printf("[PASS] AUD-31 APU addresses: identity below 4 GiB, a controlled stop above\n");
+    }
     if (!TestCreateCommandListX(dev)) return 1;
     if (!TestFoldedSlotCollisions()) return 1;
     if (!TestCommandListVtableContract(dev, diag)) return 1;
