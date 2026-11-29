@@ -22,10 +22,13 @@ namespace xsx::d3d {
 
 void RecordDesktopPresent(std::uint64_t frame) noexcept {
     static const std::unique_ptr<FILE, decltype(&std::fclose)> file([]() -> FILE* {
-        wchar_t path[32768]{};
-        const auto length = GetEnvironmentVariableW(L"XSX_PRESENT_TIMES", path, static_cast<DWORD>(std::size(path)));
+        // PKT-31 (C-08): on the heap; the first present runs on a title thread.
+        const DWORD needed = GetEnvironmentVariableW(L"XSX_PRESENT_TIMES", nullptr, 0u);
+        if (!needed) return nullptr;
+        std::wstring path(needed, L'\0');
+        const auto length = GetEnvironmentVariableW(L"XSX_PRESENT_TIMES", path.data(), needed);
         FILE* out = nullptr;
-        if (!length || length >= std::size(path) || _wfopen_s(&out, path, L"wb")) return nullptr;
+        if (!length || length >= needed || _wfopen_s(&out, path.c_str(), L"wb")) return nullptr;
         LARGE_INTEGER frequency{};
         QueryPerformanceFrequency(&frequency);
         std::fprintf(out, "qpc_frequency,%lld\nframe,qpc,draws,mesh,indirect,dispatch\n", frequency.QuadPart);

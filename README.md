@@ -29,9 +29,11 @@
 
 ---
 
-## Current Status (2026-11-27)
+## Current Status (2026-11-29)
 
 **Not playable yet: a complete, presented 3D world frame has not reached the window backbuffer.**
+
+**World-entry root cause found, fix not yet run:** the GPU page faults of the last world runs (`0xCA2ECF000`, `0xCEC2CF000`) were untranslated title GPU addresses that reached vertex/index and root-view bindings. Packages `PKT-27`–`PKT-31` (2026-11-29) replace every raw-address path by one resolution rule with reported safety nets and harden lifetimes, page mappings, D3D12.X/GDK slots and platform threads. They are built (`/W4`, zero warnings) but their tests and a world run are still pending (joint run after the `PKT-27`–`PKT-34` audit).
 
 Boot, profile selection (`PlayerOne`), settings persistence, local saves, and the full frontend/loading artwork sequence run cleanly through to the fade-to-black transition right before entering the world (`pkt25_m5_world_1795780018105`: `3,038` presented frames over `178.15 s`, avg `45.79 ms` across loading artworks). Isolated offscreen render-target captures during world bring-up have already produced initial terrain/palm pixels (`565,707` non-black pixels) and object meshes (`305,218` pixels) — still exhibiting geometry distortion and occurring before a full world `PresentX`.
 
@@ -45,7 +47,7 @@ Boot, profile selection (`PlayerOne`), settings persistence, local saves, and th
 | **RPF9 / DirectStorage streaming (`XCRDAPI.dll`)** | Loads and decompresses archives (`libdeflate` + `BCPack`) in parallel, including shader, mesh, and texture packs |
 | **RDNA2 decoder & shader coverage** | `0` diffs against `llvm-mc` (`494,291` insts across `952` base shaders); `19,060 / 19,060` static world corpus coverage (`8aef219`); live world run `pkt25_m5_world_1795780018105` still hit `10` dropped instructions across `3` shaders (`--strict` gate active before next run) |
 | **Isolated offscreen world targets (terrain / objects)** | Initial trees, palms, and object geometry verified in offscreen render targets (`565,707` and `305,218` non-black pixels); geometry distortion still open |
-| **Open world (3D frame presented to window)** | **Open (`PKT-25`):** Fails before first world `PresentX` with `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`, e.g., compute `DISPATCH` without bound `_xsx_root_tables` in loose `FSPX` shaders) or a trailing title watchdog abort (`+0x23CF683`); heavy `Address-SRV` copy overhead (~`884–933 MiB/submit`) and peak VRAM pressure (`14.7–15.7 GiB`) remain the primary performance bottlenecks afterward |
+| **Open world (3D frame presented to window)** | **Open:** the last runs failed at the first world frame with a GPU page fault (`DXGI_ERROR_DEVICE_HUNG`, `0x887A0006`) caused by untranslated title addresses in an Octa draw; fixed in `PKT-27` (`ef20433`), not yet verified by a run. Earlier causes: compute `DISPATCH` without bound `_xsx_root_tables` in loose `FSPX` shaders, a trailing title watchdog abort (`+0x23CF683`); heavy `Address-SRV` copy overhead (~`884–933 MiB/submit`) and peak VRAM pressure (`14.7–15.7 GiB`) remain the primary performance bottlenecks afterward |
 
 > [!WARNING]
 > **Hardware, TDR & Memory Warning:** Entering the 3D world on real GPU hardware currently still triggers WDDM TDRs (`DXGI_ERROR_DEVICE_HUNG`), causing Windows to briefly reset the display driver. During world streaming, local WDDM budget usage spikes past `14.7–15.7 GiB` alongside heavy host memory commit.
@@ -57,20 +59,26 @@ Boot, profile selection (`PlayerOne`), settings persistence, local saves, and th
 | Subsystem | Module / DLL | Today (Verified) | Open / Focus (`PKT-25+`) |
 | :--- | :--- | :--- | :--- |
 | **Loader & Sandbox** | `xsx_launcher.exe`, `xsx_core.dll` | `DEBUG_ONLY_THIS_PROCESS \| CREATE_SUSPENDED`, `.rdata` IAT redirection, `LoadLibrary*` hook, read-only VFS sandbox, single-instance guard, DRED preservation under concurrent watchdog aborts, `Module+0xRVA` crash symbolizer | Post-TDR cleanup & remaining title abort paths (`+0x23CF683`) |
-| **Unified Memory & CPU** | `xmem.dll`, `zen_isa_patcher` | `VirtualAlloc2`/`MapViewOfFile3` (`64 KiB` scatter-gather), `16+1` exports, `MEM_WRITE_WATCH`, `1M` PFN alias sharing, in-RAM `CLZERO` patching, `MONITORX`/`MWAITX` VEH, SSE4a (`INSERTQ`/`EXTRQ`) | Persistent GPU-backed heaps (`OpenExistingHeapFromAddress1`) & cutting redundant memory scans |
-| **Runtime Services** | `xgameruntime.dll` | `QueryApiImpl` COM provider + `22` C exports, `XUser` (Series X `PlayerOne`), `XTaskQueue`, `XGameSave` (`2 GB`), offline `XStore` completion | Speech / TTS remains silent |
+| **Unified Memory & CPU** | `xmem.dll`, `zen_isa_patcher` | `VirtualAlloc2`/`MapViewOfFile3` (`64 KiB` scatter-gather), `24` exports, `MEM_WRITE_WATCH`, `1M` PFN alias sharing, all guest memory incl. small `XMemAlloc` blocks below `2^40`, atomic `XMemFreePhysicalPages` with AWE-style unmapping, remap log for the GPU side, VEH retry of accesses that race a remap, in-RAM `CLZERO` patching (10 sites, each verified as a real instruction), guarded `CLZERO`/`MONITORX`/`MWAITX` VEH, SSE4a (`INSERTQ`/`EXTRQ`) | Persistent GPU-backed heaps (`OpenExistingHeapFromAddress1`) & cutting redundant memory scans; CPU writes through a placed buffer's title address without `Map` (M-04, audit) |
+| **Runtime Services** | `xgameruntime.dll` | `QueryApiImpl` COM provider + `22` C exports, `XUser` (Series X `PlayerOne`), `XTaskQueue` on the Windows thread pool (thread-pool ports grow, serialized ports are independent), `XGameSave` (`2 GB`), offline `XStore` completion, XAccessibility incl. SAPI speech synthesis | – |
 | **Network** | `xsx_http.dll`, `xsx_whp.dll`, `xsx_ws.dll` | Strict offline isolation (`libHttpClient.GDK`, `WinHTTP`, `WinSock2`) while preserving local loopback | – |
-| **Streaming & I/O** | `XCRDAPI.dll`, `xsx_decompression` | Xbox DirectStorage nano-COM (`FactoryX1`/`QueueX1`/`FileX`), parallel `OVERLAPPED` `.rpf` I/O, RFC-1950/1951 (`libdeflate`) + `XSXBCPK1`/`BCn` | Streaming residency & memory ceilings for high-resolution world assets |
-| **Audio & Input** | `AcpHal.dll`, `xapu.dll`, `chad.dll`, `GameInput.dll` | `< 4 GiB` `ApuHeap`, SHAPE command ring, `IGameInput`/Device/Reading COM (`@1 GameInputCreate`), `XInput1_4` + Win32 keyboard/mouse mapping | Full XMA2 bitstream decoding (`Xma2Packet` currently outputs `0.0f` silence) |
+| **Streaming & I/O** | `XCRDAPI.dll`, `xsx_decompression` | Xbox DirectStorage nano-COM (`FactoryX1`/`QueueX1`/`FileX`), parallel `OVERLAPPED` `.rpf` I/O, RFC-1950/1951 (`libdeflate`) + `XSXBCPK1`/`BCn`, full manual-submit queues submit instead of blocking, status batches keep failures across fence signals | Streaming residency & memory ceilings for high-resolution world assets |
+| **Audio & Input** | `AcpHal.dll`, `xapu.dll`, `chad.dll`, `GameInput.dll` | `< 4 GiB` `ApuHeap` reserved when `xsx_core.dll` loads (before guest memory fills the low range), SHAPE command ring, `IGameInput`/Device/Reading COM (`@1 GameInputCreate`), `XInput1_4` + Win32 keyboard/mouse mapping | Full XMA2 bitstream decoding (`Xma2Packet` currently outputs `0.0f` silence) |
 | **GPU: D3D12XS Core** | `d3d12_xs.dll`, `xg_xs.dll` | Shifted `Device11`/`CommandList8`/`Queue` vtables, state-tracked barriers, `PresentX` swapchain, `1M` heap split, RTV+UAV format promotion, `gs_6_6` `RECTLIST` (`3→6`), `gfx10` `addrlib` detiler (`GPU_UPLOAD`), `ID3D12PipelineLibrary1`, `MaxTextureDimension` (`xsx.ini`) | Decouple CPU submit pipeline, eliminate broad `Address-SRV` full copies (`broad=1`), `Levels-on-Demand` VRAM relief |
 | **Shader Recompiler** | `xsx_shader` (`gfx10 → DXIL`) | Table-driven `gfx10` decoder (`0` diffs vs. `llvm-mc`), structured SSA/CFG emitter (`0` `switch()`), per-lane `EXEC`, Wave64-on-Wave32 bridge, `--strict` validation, RTX 4080 & WARP GPU diff oracle | Wire `_xsx_root_tables` for loose `FSPX` compute shaders, two-level HLSL→DXIL shader cache, uniform Wave64 barriers; `PKT-26` (wave masks & `> 32 KiB` LDS) |
 | **Middleware** | `XboxBvhBuilder.dll`, `amd_fidelityfx_loader_xbox.dll` | `24 B` pimpl / `80 B` `BATCHED_DESC2` → desktop DXR 1.1 `BuildRaytracingAccelerationStructure` (`xsx_bvh.dll`); FFX upscaler API with Spatial/RCAS compute fallback (`xsx_ffx.dll`) | Real RDNA2-BVH to hardware RT / inline `RayQuery` translation & native PC upscaling (DLSS / FSR) using captured motion vectors |
 
 ---
 
-## Recent Engineering Log (`PKT-25`)
+## Recent Engineering Log (`PKT-25`–`PKT-31`)
 
-* **Current Focus (`PKT-25` · 2026-11-27):**
+* **World-entry packages (`PKT-27`–`PKT-31` · 2026-11-29, built, tests and world run pending):**
+  * `PKT-27` (`ef20433`): one resolution rule for title GPU addresses (native buffer, staged CPU input or a reported null binding, never a raw address); textures registered with their real guest extent; safety-net counters in the end-of-run table (`RUN INVALID` when any fires).
+  * `PKT-28` (`1afb81a`): retirement signals behind work held in user mode, null views for released descriptors, `EnqueueMakeResident`, deferred `Evict`.
+  * `PKT-29` (`fc31e5e`): XMem remap log and re-import of guest-VA buffers after a remap, staging behind queued `CopyPageMappingsBatchX`, atomic physical-page frees, small blocks below `2^40`, guarded `CLZERO`.
+  * `PKT-30` (`30b4632`): remaining D3D12.X/GDK slots with real semantics (GDK fallback `E_NOTIMPL`, XAccessibility with SAPI speech).
+  * `PKT-31`: task queues on the Windows thread pool, DirectStorage manual-submit and batch-error fixes, APU arena reserved below 4 GiB at load, no 64 KiB stack buffers on title threads, throwing pipeline jobs reported instead of `std::terminate`, bounds-checked XG `CopyMapped`, first-bind wait telemetry, device-loss pipeline loads no longer counted as library refusals.
+* **Earlier Focus (`PKT-25` · 2026-11-27):**
   * **Root-cause diagnosis of world TDR (`pkt25_m5_world_1795780018105`):** After running `3,038` frames (`178.15 s`) through all loading artworks, the RTX 4080 hung with `0x887A0006` at DRED Op `#93` (`DISPATCH`). DXIL disassembly confirmed that loose `FSPX` compute shaders (`+0x218`) index descriptors via literal heap handles (`createHandleFromHeap`) without bound `_xsx_root_tables`. Ongoing work targets `_xsx_root_tables` wiring, `dropped_instructions = 0` under live execution, conservative Wave64 barrier safety, and a two-level HLSL→DXIL cache.
 * **Earlier Commits (`0878266`, `581df65`, `91f0821`):**
   * Fixed loose `FSPX` compute scope, `PSV0` descriptor bindings, `ClearUnorderedAccessView` slot sync, and async `ExecuteIndirect` fallback (`0878266`).

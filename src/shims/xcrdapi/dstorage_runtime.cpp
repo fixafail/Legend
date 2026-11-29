@@ -344,6 +344,7 @@ struct DStorageQueueImpl {
     DStorageFactoryImpl* owner_factory = nullptr;
     DSTORAGE_QUEUE_DESC_X desc{};
     bool auto_submit_disabled = false;
+    std::uint64_t forced_submits = 0; // PKT-31 (C-07): full queues submitted without auto-submit (under mutex)
     std::string name_copy;
 
     HANDLE error_event = nullptr;
@@ -635,10 +636,8 @@ struct DStorageQueueImpl {
                     DStorageStatusArrayImpl::Release(op.status_array);
                 }
             } else if (op.kind == QueueOp::Kind::Signal) {
-                {
-                    std::lock_guard lock(mutex);
-                    batch_error = S_OK;
-                }
+                // PKT-31 (C-07): a fence signal does not end a status batch; the next EnqueueStatus still reports the
+                // failures of every request since the previous one (before, a Signal in between cleared them).
                 if (op.fence) {
                     const HRESULT hr = op.fence->Signal(op.fence_value);
                     if (FAILED(hr)) RecordError(hr, op);
@@ -663,6 +662,19 @@ struct DStorageQueueImpl {
 
     void EnqueueOp(QueueOp&& op) {
         std::unique_lock lock(mutex);
+        // PKT-31 (C-07): a full queue with auto-submit disabled submits what it holds instead of waiting: only the
+        // calling thread could submit, so the wait never ended. The requests keep their order; only their submission
+        // comes earlier than the title's own Submit.
+        if (auto_submit_disabled && !closed && staged.size() >= static_cast<std::size_t>(desc.capacity - 1u)) {
+            ++forced_submits;
+            if (forced_submits <= 8u || (forced_submits % 1024u) == 0u) {
+                char line[160]{};
+                std::snprintf(line, sizeof(line), "Queue %p full with auto-submit disabled: %zu staged requests submitted (#%llu)",
+                              static_cast<void*>(this), staged.size(), static_cast<unsigned long long>(forced_submits));
+                XSX_LOG_WARN("DStorage", line);
+            }
+            SubmitLocked();
+        }
         cv.wait(lock, [this] { return closed || staged.size() < static_cast<std::size_t>(desc.capacity - 1u); });
         if (closed) {
             if (op.pinned_file) DStorageFileImpl::Release(op.pinned_file);

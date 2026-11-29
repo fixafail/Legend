@@ -432,6 +432,57 @@ int main() {
     if (!Check(q2_info.desc.capacity == 8192u, "Queue capacity > 8192 was not clamped")) return 1;
     Slot<ULONG(WINAPI*)(void*)>(queue2_obj, 0x10)(queue2_obj); // Release ohne Close()
 
+    // PKT-31 (RA C-07): a queue without auto-submit that the title fills past its capacity before its own Submit.
+    // Before, EnqueueRequest waited for room only a Submit on the same, now blocked, thread could make.
+    {
+        xsx::ds::DSTORAGE_QUEUE_DESC1_X q3_desc{};
+        q3_desc.base.capacity = 8u;
+        q3_desc.base.name = "ManualSubmitQueue";
+        q3_desc.options = 1u; // auto-submit disabled
+        void* queue3_obj = nullptr;
+        if (!Check(SUCCEEDED(fnCreateQ1(factory, &q3_desc, xsx::ds::kIidIDStorageQueueX1, &queue3_obj)) && queue3_obj,
+                   "PKT-31 C-07: CreateQueue1 without auto-submit failed")) return 1;
+        HANDLE done_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        struct Fill {
+            void* queue;
+            HANDLE done;
+        } fill{queue3_obj, done_ev};
+        HANDLE filler = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+            auto* f = static_cast<Fill*>(p);
+            xsx::ds::DSTORAGE_REQUEST_X empty{};
+            for (unsigned i = 0; i < 24; ++i) Slot<void(WINAPI*)(void*, const xsx::ds::DSTORAGE_REQUEST_X*)>(f->queue, 0x18)(f->queue, &empty);
+            Slot<void(WINAPI*)(void*, HANDLE)>(f->queue, 0x60)(f->queue, f->done);
+            Slot<void(WINAPI*)(void*)>(f->queue, 0x30)(f->queue);
+            return 0u;
+        }, &fill, 0, nullptr);
+        const bool filled = filler && WaitForSingleObject(filler, 10000) == WAIT_OBJECT_0 &&
+                            WaitForSingleObject(done_ev, 5000) == WAIT_OBJECT_0;
+        if (filler) CloseHandle(filler);
+        CloseHandle(done_ev);
+        if (!Check(filled, "PKT-31 C-07: a full queue without auto-submit blocked the enqueuing thread")) return 1;
+        Slot<void(WINAPI*)(void*)>(queue3_obj, 0x40)(queue3_obj);
+        Slot<ULONG(WINAPI*)(void*)>(queue3_obj, 0x10)(queue3_obj);
+    }
+    // PKT-31 (RA C-07): a fence signal between a failed request and the status entry keeps the failure in the batch.
+    {
+        fnEnqReq(queue_obj, &r_bad);
+        fnEnqSignal(queue_obj, &fence, 43ULL);
+        fnEnqStat(queue_obj, status_obj, 3);
+        fnSubmit(queue_obj);
+        if (!Check(WaitStatus(status_obj, 3), "PKT-31 C-07: StatusArray(3) timed out")) return 1;
+        const HRESULT hr_after_signal = Slot<HRESULT(WINAPI*)(void*, std::uint32_t)>(status_obj, 0x20)(status_obj, 3);
+        if (!Check(FAILED(hr_after_signal) && fence.signaled_value.load() == 43ULL,
+                   "PKT-31 C-07: a fence signal cleared the failure of the status batch")) return 1;
+        // Negative control: the next batch without failures reports success.
+        fnEnqReq(queue_obj, &r_raw);
+        fnEnqStat(queue_obj, status_obj, 4);
+        fnSubmit(queue_obj);
+        if (!Check(WaitStatus(status_obj, 4) &&
+                       SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, std::uint32_t)>(status_obj, 0x20)(status_obj, 4)),
+                   "PKT-31 C-07: a clean batch after a failed one did not report success")) return 1;
+    }
+    std::printf("[PASS] PKT-31 DirectStorage: full manual-submit queue submits, Signal keeps the batch error\n");
+
     // 8. PKT-12 Lasttest: 4 parallele IDStorageQueueX1-Instanzen lesen gleichzeitig Raw- & Zlib-Chunks
     // aus derselben IDStorageFileX-Instanz (SRWLOCK Shared + FILE_FLAG_OVERLAPPED)
     {

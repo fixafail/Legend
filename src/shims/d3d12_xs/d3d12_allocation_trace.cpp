@@ -11,6 +11,7 @@
 #include <iterator>
 #include <mutex>
 #include <new>
+#include <string>
 
 namespace xsx::d3d {
 namespace {
@@ -41,9 +42,13 @@ struct Sink {
 
 Sink* TraceSink() noexcept {
     static Sink* const sink = []() -> Sink* {
-        wchar_t path[32768];
-        const auto n = GetEnvironmentVariableW(L"XSX_GPU_ALLOCATIONS_FILE", path, static_cast<DWORD>(std::size(path)));
-        if (!n || n >= std::size(path)) return nullptr;
+        // PKT-31 (C-08): on the heap; the first trace can come from a title thread with a small stack.
+        const DWORD needed = GetEnvironmentVariableW(L"XSX_GPU_ALLOCATIONS_FILE", nullptr, 0u);
+        if (!needed) return nullptr;
+        std::wstring path_text(needed, L'\0');
+        const auto n = GetEnvironmentVariableW(L"XSX_GPU_ALLOCATIONS_FILE", path_text.data(), needed);
+        if (!n || n >= needed) return nullptr;
+        const wchar_t* const path = path_text.c_str();
         auto* out = new (std::nothrow) Sink;
         if (!out) return nullptr;
         // Keep previous runs, even when two processes inherit the same path.

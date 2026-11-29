@@ -7341,9 +7341,13 @@ struct XboxCommandList {
             return end != value && !*end && index < UINT_MAX ? static_cast<UINT>(index) : UINT{0};
         }();
         if (ordinal >= 48 && ordinal != gpu_ordinal) return;
-        wchar_t folder[32768]{};
-        const auto len = GetEnvironmentVariableW(L"XSX_DRAW_CAPTURE_DIR", folder, static_cast<DWORD>(std::size(folder)));
-        if (!len || len >= std::size(folder)) return;
+        // PKT-31 (C-08): on the heap; draws are recorded on title threads.
+        const DWORD needed = GetEnvironmentVariableW(L"XSX_DRAW_CAPTURE_DIR", nullptr, 0u);
+        if (!needed) return;
+        std::wstring folder(needed, L'\0');
+        const auto len = GetEnvironmentVariableW(L"XSX_DRAW_CAPTURE_DIR", folder.data(), needed);
+        if (!len || len >= needed) return;
+        folder.resize(len);
         const auto dir = std::filesystem::path(folder) / std::to_string(ordinal);
         std::error_code ec;
         if (!std::filesystem::create_directories(dir, ec)) return;
@@ -19027,6 +19031,20 @@ ID3D12PipelineState* EnsurePsoMaterializedForBind(XboxDevice* d, XboxPipelineSta
         ready = EnsurePsoMaterialized(d, xpso);
     }
     const auto elapsed = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start);
+    // PKT-31 (RA P1-18): the title thread waits here while DXC and the driver build the pipeline. The longest wait
+    // and the waits over a second are counted (watchlist: a wait over 20 s stalls the title's own watchdogs); each
+    // wait of 5 s or more is logged with its program. The remedy is warming before the world run (PKT-33).
+    {
+        auto& tel = xsx::GlobalTelemetry();
+        const std::uint64_t ms = elapsed / 1'000'000;
+        std::uint64_t seen = tel.first_bind_wait_max_ms.load(std::memory_order_relaxed);
+        while (ms > seen && !tel.first_bind_wait_max_ms.compare_exchange_weak(seen, ms, std::memory_order_relaxed)) {}
+        if (ms >= 1000) tel.first_binds_over_1s.fetch_add(1u, std::memory_order_relaxed);
+        if (ms >= 5000) {
+            XSX_LOG_WARN("D3D12", "First bind waited " + std::to_string(ms) + " ms for " + DescribePsoProgram(c) +
+                                      " variant=" + std::to_string(xpso->warm_variant));
+        }
+    }
     if (trace && elapsed >= 100'000'000) {
         XSX_LOG_INFO("D3D12", "First bind completed in " + std::to_string(elapsed / 1'000'000) +
             " ms: " + DescribePsoProgram(c) + " variant=" + std::to_string(xpso->warm_variant));

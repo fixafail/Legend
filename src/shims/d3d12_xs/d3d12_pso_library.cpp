@@ -448,6 +448,19 @@ ID3D12PipelineState* D3D12PsoLibrary::TryLoad(const std::wstring& key, const cha
         std::shared_lock lock(segment->driver_mutex);
         ID3D12PipelineState* result = nullptr;
         const HRESULT hr = load(segment->native.Get(), &result);
+        // PKT-31 (F-05/AUD-008): after a device loss every load fails with the loss code. Those are no refusals of a
+        // stored description; counting them as such made the 926 "rejects" of the last world run (all
+        // DXGI_ERROR_DEVICE_REMOVED after its TDR) look like a key defect. Logged once, not counted as rejects.
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DEVICE_RESET) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                char msg[160]{};
+                std::snprintf(msg, sizeof(msg), "Pipeline library loads fail after the device loss (hr=0x%08lX); not counted as refusals",
+                              static_cast<unsigned long>(hr));
+                XSX_LOG_WARN("D3D12", msg);
+            }
+            return nullptr;
+        }
         if (segment == indexed) {
             // The key is in the index, so a refusal means the stored description differs: count each,
             // log the first eight. Hits are logged only with XSX_TRACE_NATIVE_CACHE.
@@ -770,7 +783,18 @@ void AsyncPsoCompilerPool::WorkerLoop() noexcept {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         }
 
-        job();
+        // PKT-31 (R-06): an exception from a job (out of memory, a compiler error the job did not expect) left this
+        // noexcept loop and ended the process through std::terminate. The pipeline stays unbuilt; its first bind
+        // builds it on the binding thread (EnsurePsoMaterializedForBind), which reports a failure there.
+        try {
+            job();
+        } catch (const std::exception& e) {
+            failed_jobs_.fetch_add(1u, std::memory_order_relaxed);
+            XSX_LOG_ERROR("D3D12", std::string("Async pipeline job threw: ") + e.what() + "; its first bind builds it");
+        } catch (...) {
+            failed_jobs_.fetch_add(1u, std::memory_order_relaxed);
+            XSX_LOG_ERROR("D3D12", "Async pipeline job threw a non-standard exception; its first bind builds it");
+        }
         job = nullptr; // Freigabe etwaiger Pso/Device-Referenzen vor Idle-Signal!
 
         completed_total_.fetch_add(1u, std::memory_order_relaxed);

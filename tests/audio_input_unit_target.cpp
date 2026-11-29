@@ -143,6 +143,13 @@ int main() {
         std::fprintf(stderr, "[FAIL] ApuMapVirtualAddress / ApuMapApuAddress round-trip failed (0x%X)\n", apu32);
         return 1;
     }
+    // PKT-31 (RA C-04): the title zero-extends a 32-bit APU address into a pointer; that holds only for an arena below
+    // 4 GiB, which xsx_core.dll reserves when it loads.
+    if (reinterpret_cast<std::uintptr_t>(apu_pcm) > 0xFFFFFFFFULL ||
+        reinterpret_cast<std::uintptr_t>(apu_pcm) != static_cast<std::uintptr_t>(apu32)) {
+        std::fprintf(stderr, "[FAIL] PKT-31 C-04: the APU arena lies above 4 GiB (%p, APU 0x%X)\n", apu_pcm, apu32);
+        return 1;
+    }
 
     // SHAPE Context Pool (+0x10 count = 0x15E -> +0x38 alloc ptr laut 0x1443AEC68)
     alignas(16) std::uint8_t shape_struct[0x80]{};

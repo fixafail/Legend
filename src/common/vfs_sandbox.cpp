@@ -102,10 +102,14 @@ std::wstring Utf8OrAnsiToWide(const char* s) {
 }
 
 std::wstring GetEnvWide(const wchar_t* name) {
-    wchar_t buf[32768]{};
-    const DWORD n = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
-    if (n == 0u || n >= std::size(buf)) return {};
-    return std::wstring(buf, n);
+    // PKT-31 (C-08): sized on the heap; title threads can run on small stacks.
+    const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0u);
+    if (needed == 0u) return {};
+    std::wstring value(needed, L'\0');
+    const DWORD n = GetEnvironmentVariableW(name, value.data(), needed);
+    if (n == 0u || n >= needed) return {};
+    value.resize(n);
+    return value;
 }
 
 void EnsureParentDirectories(const std::wstring& full_path) noexcept {
@@ -245,9 +249,17 @@ std::wstring ResolveVfsPathWithInfo(std::wstring_view raw_path,
     }
 
     // 4. Vollstaendige Pfad-Normalisierung gegen <protected_dir>
-    wchar_t full_buf[32768]{};
-    const DWORD full_n = GetFullPathNameW(clean.c_str(), static_cast<DWORD>(std::size(full_buf)), full_buf, nullptr);
-    const std::wstring full_path = (full_n > 0u && full_n < std::size(full_buf)) ? std::wstring(full_buf, full_n) : clean;
+    // PKT-31 (C-08): the buffer is sized by a first call and lives on the heap (before: 64 KiB of stack on every
+    // title thread that opens a file).
+    std::wstring full_path = clean;
+    if (const DWORD needed = GetFullPathNameW(clean.c_str(), 0u, nullptr, nullptr); needed > 0u) {
+        std::wstring full(needed, L'\0');
+        const DWORD full_n = GetFullPathNameW(clean.c_str(), needed, full.data(), nullptr);
+        if (full_n > 0u && full_n < needed) {
+            full.resize(full_n);
+            full_path = std::move(full);
+        }
+    }
     const std::wstring full_lower = ToLowerWide(StripTrailingSlash(full_path));
     const std::wstring prot_lower = ToLowerWide(StripTrailingSlash(prot_dir));
 

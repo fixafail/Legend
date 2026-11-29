@@ -454,6 +454,11 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
                       static_cast<unsigned long long>(b.remapped_resource_uses.load(std::memory_order_relaxed)),
                       static_cast<unsigned long long>(b.remapped_backings_retired.load(std::memory_order_relaxed)));
         os << buf;
+        std::snprintf(buf, sizeof(buf), "  %-42s | first_bind_wait_max=%llu ms first_binds_over_1s=%llu\n",
+                      "Pipeline first binds (PKT-31)",
+                      static_cast<unsigned long long>(b.first_bind_wait_max_ms.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.first_binds_over_1s.load(std::memory_order_relaxed)));
+        os << buf;
         const auto trims = b.uma_mip_trims.load(std::memory_order_relaxed);
         std::snprintf(buf, sizeof(buf), "  %-42s | %s mip_trims=%llu (DEC-200 texture budget)\n",
                       "Quality reductions (user decision)", trims ? "REDUCED" : "none",

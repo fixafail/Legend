@@ -223,6 +223,7 @@ struct XGTextureComputerImpl {
     }
 
     HRESULT CopyMapped(bool into, UINT subresource, const void* src, void* dst, UINT pitch, UINT slice_pitch) const noexcept {
+        if (!gfx.total_mips) return E_INVALIDARG;
         const UINT mip_idx = subresource % gfx.total_mips;
         const UINT slice = subresource / gfx.total_mips;
         if (slice >= gfx.array_slices) return E_INVALIDARG;
@@ -236,20 +237,25 @@ struct XGTextureComputerImpl {
         const UINT64 slice_stride = slice_pitch ? slice_pitch : minimum_slice;
         const auto* read = static_cast<const std::uint8_t*>(src);
         auto* write = static_cast<std::uint8_t*>(dst);
+        // PKT-31 (R-07): every tiled offset is checked against the resource layout before it is touched, as the
+        // generic path does (before, an element outside the layout read or wrote past the title's allocation).
+        const UINT64 resource_bytes = layout.size_bytes;
         auto copy = [&](std::uint64_t linear, std::uint64_t tiled, UINT length) {
+            if (tiled == UINT64_MAX || tiled > resource_bytes || length > resource_bytes - tiled) return false;
             if (into) std::memcpy(write + tiled, read + linear, length);
             else std::memcpy(write + linear, read + tiled, length);
+            return true;
         };
         for (UINT z = 0; z < mip.texel_depth; ++z) {
             for (UINT y = 0; y < mip.elem_height; ++y) {
                 const auto row = UINT64(z) * slice_stride + UINT64(y) * pitch;
                 if (gfx.swizzle_mode == d3d::kGfx10SwLinear) {
-                    copy(row, d3d::ComputeGfx10ElementByteOffset(gfx, mip_idx, slice + z, 0, y, 0), row_bytes);
+                    if (!copy(row, d3d::ComputeGfx10ElementByteOffset(gfx, mip_idx, slice + z, 0, y, 0), row_bytes)) return E_BOUNDS;
                     continue;
                 }
                 for (UINT x = 0; x < mip.elem_width; ++x) {
                     const auto tiled = d3d::ComputeGfx10ElementByteOffset(gfx, mip_idx, slice + z, x, y, 0);
-                    copy(row + x * bpe, tiled, bpe);
+                    if (!copy(row + x * bpe, tiled, bpe)) return E_BOUNDS;
                 }
             }
         }

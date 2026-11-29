@@ -58,6 +58,29 @@ int main() {
         return 1;
     }
 
+    // PKT-31 (RA C-08): a path resolution that reaches full-path normalization on a thread with a 32 KiB stack. Before,
+    // ResolveVfsPath put a 64 KiB buffer on the stack and the thread overflowed it.
+    {
+        struct SmallStackCall {
+            std::wstring path;
+            std::wstring result;
+        } call{(prot_dir / L"small_stack.bin").wstring(), {}};
+        HANDLE thread = CreateThread(nullptr, 32u * 1024u, [](void* p) -> DWORD {
+            auto* c = static_cast<SmallStackCall*>(p);
+            c->result = xsx::vfs::ResolveVfsPath(c->path, true);
+            return 0u;
+        }, &call, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        DWORD exit_code = 1u;
+        const bool finished = thread && WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0 &&
+                              GetExitCodeThread(thread, &exit_code) && exit_code == 0u;
+        if (thread) CloseHandle(thread);
+        if (!finished || call.result.find(L"overlay") == std::wstring::npos) {
+            std::fprintf(stderr, "[FAIL] PKT-31 C-08: path resolution on a 32 KiB stack failed or was not redirected\n");
+            return 1;
+        }
+        std::printf("[PASS] PKT-31 VFS path resolution runs on a 32 KiB stack\n");
+    }
+
     // 1. Lesen ueber Konsolenlaufwerk G:\ liest die Originaldatei
     {
         HANDLE h = CreateFileW(L"G:\\mock.rpf", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);

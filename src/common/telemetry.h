@@ -118,6 +118,9 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> pending_mapping_stages{0};   // bindings staged at submission behind a queued page mapping
     std::atomic<std::uint64_t> remapped_resource_uses{0};   // address bindings of placed buffers whose pages were remapped
     std::atomic<std::uint64_t> remapped_backings_retired{0}; // guest-VA buffers re-imported after a remap of their pages
+    // Informational counters of PKT-31 (not faults).
+    std::atomic<std::uint64_t> first_bind_wait_max_ms{0};   // longest wait of a title thread for a pipeline's first bind
+    std::atomic<std::uint64_t> first_binds_over_1s{0};      // first binds that waited a second or longer
     std::atomic<std::uint32_t> summary_logged{0};
     // 0 = idle, 1 = LogDredReportOnce collecting, 2 = DRED flushed to log
     std::atomic<std::uint32_t> dred_collection_state{0};

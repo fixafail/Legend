@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -253,6 +254,87 @@ int main() {
         Slot<void(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, xsx::xgr::XTaskQueueRegistrationToken)>(tq_obj, 0xA8)(
             tq_obj, manual_q, wtok);
         CloseHandle(ev);
+    }
+
+    // PKT-31 (RA C-05): thread-pool ports grow while callbacks block, serialized ports run in parallel with each other
+    // and keep their own order. Before, every thread-pool port shared two workers and every serialized port shared
+    // one: each of the first two scenarios waited out its 10 s timeout instead of completing.
+    {
+        using Mode = xsx::xgr::XTaskQueueDispatchMode;
+        using Create = HRESULT(WINAPI*)(void*, Mode, Mode, xsx::xgr::XTaskQueueHandle*);
+        using Submit = HRESULT(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle, xsx::xgr::XTaskQueuePort, void*, xsx::xgr::XTaskQueueCallback);
+        using Close = void(WINAPI*)(void*, xsx::xgr::XTaskQueueHandle);
+        const auto create = Slot<Create>(tq_obj, 0x60);
+        const auto submit = Slot<Submit>(tq_obj, 0xB0);
+        const auto close = Slot<Close>(tq_obj, 0x88);
+        xsx::xgr::XTaskQueueHandle pool_q = nullptr, serial_a = nullptr, serial_b = nullptr;
+        bool ok = Check(SUCCEEDED(create(tq_obj, Mode::ThreadPool, Mode::ThreadPool, &pool_q)) &&
+                            SUCCEEDED(create(tq_obj, Mode::SerializedThreadPool, Mode::SerializedThreadPool, &serial_a)) &&
+                            SUCCEEDED(create(tq_obj, Mode::SerializedThreadPool, Mode::SerializedThreadPool, &serial_b)),
+                        "PKT-31 C-05: queue creation failed");
+        struct Gate {
+            HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            HANDLE b_ran = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            std::atomic<int> done{0};
+            std::atomic<bool> a_saw_b{false};
+            std::atomic<int> active{0}, max_active{0};
+            std::vector<int> order;
+            std::mutex order_mutex;
+        };
+        static Gate gate;
+        const auto wait_done = [](int target) {
+            for (int waited = 0; gate.done.load() < target && waited < 5000; waited += 5) Sleep(5);
+            return gate.done.load() >= target;
+        };
+        if (ok) {
+            // Two callbacks block until a third releases them: that needs a third thread.
+            const xsx::xgr::XTaskQueueCallback blocker = [](void*, bool) {
+                WaitForSingleObject(gate.release, 10000);
+                gate.done.fetch_add(1);
+            };
+            submit(tq_obj, pool_q, xsx::xgr::XTaskQueuePort::Work, nullptr, blocker);
+            submit(tq_obj, pool_q, xsx::xgr::XTaskQueuePort::Work, nullptr, blocker);
+            submit(tq_obj, pool_q, xsx::xgr::XTaskQueuePort::Work, nullptr, [](void*, bool) {
+                SetEvent(gate.release);
+                gate.done.fetch_add(1);
+            });
+            ok &= Check(wait_done(3), "PKT-31 C-05: blocking thread-pool callbacks starved a third one");
+            // A serialized port waits for another serialized port.
+            gate.done = 0;
+            submit(tq_obj, serial_a, xsx::xgr::XTaskQueuePort::Work, nullptr, [](void*, bool) {
+                gate.a_saw_b = WaitForSingleObject(gate.b_ran, 10000) == WAIT_OBJECT_0;
+                gate.done.fetch_add(1);
+            });
+            submit(tq_obj, serial_b, xsx::xgr::XTaskQueuePort::Work, nullptr, [](void*, bool) {
+                SetEvent(gate.b_ran);
+                gate.done.fetch_add(1);
+            });
+            ok &= Check(wait_done(2) && gate.a_saw_b.load(), "PKT-31 C-05: one serialized port blocked another one");
+            // Negative control: one serialized port still runs its items one at a time, in submission order.
+            gate.done = 0;
+            for (int i = 0; i < 64; ++i) {
+                submit(tq_obj, serial_a, xsx::xgr::XTaskQueuePort::Work, reinterpret_cast<void*>(static_cast<std::intptr_t>(i)),
+                       [](void* c, bool) {
+                           const int now = gate.active.fetch_add(1) + 1;
+                           int seen = gate.max_active.load();
+                           while (now > seen && !gate.max_active.compare_exchange_weak(seen, now)) {}
+                           {
+                               std::lock_guard lock(gate.order_mutex);
+                               gate.order.push_back(static_cast<int>(reinterpret_cast<std::intptr_t>(c)));
+                           }
+                           Sleep(0);
+                           gate.active.fetch_sub(1);
+                           gate.done.fetch_add(1);
+                       });
+            }
+            bool in_order = wait_done(64) && gate.order.size() == 64u;
+            for (std::size_t i = 0; in_order && i < gate.order.size(); ++i) in_order = gate.order[i] == static_cast<int>(i);
+            ok &= Check(in_order && gate.max_active.load() == 1, "PKT-31 C-05: a serialized port ran items in parallel or out of order");
+        }
+        for (auto q : {pool_q, serial_a, serial_b})
+            if (q) close(tq_obj, q);
+        if (!ok) return 1;
+        std::printf("[PASS] PKT-31 task queues: thread-pool ports grow, serialized ports are independent and ordered\n");
     }
 
     if (!Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(tq_obj, 0xE8)(tq_obj)), "XAsyncTaskQueue+0xE8 failed")) return 1;

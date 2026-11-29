@@ -4,19 +4,22 @@
 #include <windows.h>
 #include <cwchar>
 #include <iterator>
+#include <string>
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace xsx::d3d {
 std::uint32_t ReadMaxTextureDimension() noexcept {
-    wchar_t path[32768];
-    const DWORD count = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), path, static_cast<DWORD>(std::size(path)));
-    if (!count || count >= std::size(path)) return 0;
+    // PKT-31 (C-08): on the heap; the first texture upload runs on a title thread.
+    std::wstring path_buffer(32768, L'\0');
+    wchar_t* const path = path_buffer.data();
+    const DWORD count = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), path, static_cast<DWORD>(path_buffer.size()));
+    if (!count || count >= path_buffer.size()) return 0;
     wchar_t* filename = std::wcsrchr(path, L'\\');
     if (!filename) return 0;
     ++filename;
     constexpr wchar_t config[] = L"xsx.ini";
-    if (std::size(config) > std::size(path) - (filename - path)) return 0;
+    if (std::size(config) > path_buffer.size() - static_cast<std::size_t>(filename - path)) return 0;
     std::wmemcpy(filename, config, std::size(config));
 
     wchar_t value[32];

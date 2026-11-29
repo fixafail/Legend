@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -61,6 +62,7 @@ struct AudioState {
 
     std::mutex apu_mutex;
     std::uint8_t* apu_base = nullptr;
+    bool apu_above_4gib = false; // PKT-31 (C-04): no range below 4 GiB was free
     std::vector<ApuBlock> apu_blocks;
     void* shape_alloc_ptr = nullptr;
     std::uint32_t shape_count = 0;
@@ -104,26 +106,46 @@ void EnsureApuArenaLocked(AudioState& s) noexcept {
     if (s.apu_base) return;
     // Auf Xbox Series X liegt der APU-Heap im unteren < 4-GiB-Adressraum, sodass 32-Bit-APU_ADDRESS
     // und 64-Bit-CPU-Zeiger identisch sind (game_scarlett_master.exe zero-extended APU_ADDRESS direkt).
-    for (std::uintptr_t hint = 0x20000000ULL; hint <= 0xB0000000ULL && !s.apu_base; hint += 0x08000000ULL) {
-        void* cand = VirtualAlloc(reinterpret_cast<void*>(hint), kApuArenaSize, MEM_RESERVE, PAGE_READWRITE);
-        if (cand) {
-            const auto caddr = reinterpret_cast<std::uintptr_t>(cand);
-            if (caddr + kApuArenaSize <= 0xFFFFFFFFULL) {
-                s.apu_base = static_cast<std::uint8_t*>(cand);
-                break;
-            }
-            VirtualFree(cand, 0, MEM_RELEASE);
-        }
-    }
+    // PKT-31 (C-04): any free range below 4 GiB, not only a few fixed hints, and reserved when xsx_core.dll loads
+    // (g_apu_arena_at_load), before guest memory fills the low address space.
+    MEM_ADDRESS_REQUIREMENTS req{};
+    req.LowestStartingAddress = reinterpret_cast<PVOID>(static_cast<std::uintptr_t>(0x10000000ULL));
+    req.HighestEndingAddress = reinterpret_cast<PVOID>(static_cast<std::uintptr_t>(0xFFFFFFFFULL));
+    MEM_EXTENDED_PARAMETER ext{};
+    ext.Type = MemExtendedParameterAddressRequirements;
+    ext.Pointer = &req;
+    s.apu_base = static_cast<std::uint8_t*>(
+        VirtualAlloc2(GetCurrentProcess(), nullptr, kApuArenaSize, MEM_RESERVE, PAGE_READWRITE, &ext, 1));
     if (!s.apu_base) {
-        s.apu_base = static_cast<std::uint8_t*>(
-            VirtualAlloc(nullptr, kApuArenaSize, MEM_RESERVE, PAGE_READWRITE));
+        // A 32-bit APU address cannot name an arena above 4 GiB: ApuHeapMapTo32 then hands out offsets, which the
+        // title's direct zero-extension would dereference wrongly. Reported, never silent.
+        s.apu_above_4gib = true;
+        s.apu_base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kApuArenaSize, MEM_RESERVE, PAGE_READWRITE));
     }
     if (s.apu_base) {
         s.apu_blocks.clear();
         s.apu_blocks.push_back(ApuBlock{kApuStartOffset, kApuArenaSize - kApuStartOffset, false});
     }
 }
+
+// Logged once, from the first APU call (not from DllMain): where the arena is.
+void ReportApuArenaOnce(const AudioState& s) noexcept {
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true)) return;
+    char line[200]{};
+    std::snprintf(line, sizeof(line), "APU arena %p +0x%zX%s", static_cast<const void*>(s.apu_base), kApuArenaSize,
+                  s.apu_above_4gib ? " ABOVE 4 GiB: 32-bit APU addresses cannot name it, title pointers from them are wrong"
+                                   : " below 4 GiB");
+    if (s.apu_above_4gib) XSX_LOG_ERROR("Audio", line);
+    else XSX_LOG_INFO("Audio", line);
+}
+
+[[maybe_unused]] const bool g_apu_arena_at_load = [] {
+    auto& s = GetState();
+    std::lock_guard<std::mutex> lock(s.apu_mutex);
+    EnsureApuArenaLocked(s);
+    return s.apu_base != nullptr;
+}();
 
 void EnsureBackendLocked(AudioState& s) noexcept {
     if (s.backend_initialized) return;
@@ -278,6 +300,7 @@ HRESULT ApuHeapCreate(std::uint32_t cached_size, std::uint32_t noncached_size) n
     auto& s = GetState();
     std::lock_guard<std::mutex> lock(s.apu_mutex);
     EnsureApuArenaLocked(s);
+    ReportApuArenaOnce(s);
     return s.apu_base ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -290,6 +313,7 @@ HRESULT ApuHeapAlloc(void** virtual_addr_out,
     auto& s = GetState();
     std::lock_guard<std::mutex> lock(s.apu_mutex);
     EnsureApuArenaLocked(s);
+    ReportApuArenaOnce(s);
     if (!s.apu_base) return E_OUTOFMEMORY;
 
     const std::size_t align = AlignUp((std::max<std::uint32_t>)(64u, alignment), 64u);

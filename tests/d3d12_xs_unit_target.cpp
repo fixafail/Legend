@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -225,6 +226,21 @@ bool TestAsyncPsoBindWaitHold() {
     pool.Shutdown();
     CloseHandle(done);
     return Check(held && resumed && holds == 1u, "BindWait holds queued pipeline jobs until the last bind wait ends");
+}
+
+// PKT-31 (RA R-06): a pipeline job that throws is reported and counted; the worker goes on with the next job
+// (before, the exception left the noexcept worker loop and ended the process through std::terminate).
+bool TestAsyncPsoJobException() {
+    xsx::d3d::AsyncPsoCompilerPool pool;
+    pool.Start(1u);
+    std::atomic<int> ran{0};
+    pool.Enqueue(xsx::d3d::AsyncPsoPriority::Graphics, [] { throw std::runtime_error("PKT-31 test job"); });
+    pool.Enqueue(xsx::d3d::AsyncPsoPriority::Graphics, [] { throw 7; });
+    pool.Enqueue(xsx::d3d::AsyncPsoPriority::Graphics, [&] { ran.fetch_add(1); });
+    pool.WaitForIdle();
+    const bool ok = pool.GetFailedCount() == 2u && ran.load() == 1 && pool.GetCompletedCount() == 3u;
+    pool.Shutdown();
+    return Check(ok, "PKT-31: a throwing pipeline job ended the worker or was not counted");
 }
 
 HWND CreateHiddenTestWindow(UINT w, UINT h) {
@@ -4922,7 +4938,7 @@ int main(int argc, char** argv) {
     if (!TestIndirectSignaturePlan() || !TestGuestAddressTable()) return 1;
     if (!TestGpuVaIndexSpaces()) return 1;
     if (!TestGpuVaIndex() || !TestIndirectBindingInheritance() || !TestReadableInputRegion() ||
-        !TestAsyncPsoBindWaitHold() || !TestBulkGuestSnapshot() || !TestAddressBindings() ||
+        !TestAsyncPsoBindWaitHold() || !TestAsyncPsoJobException() || !TestBulkGuestSnapshot() || !TestAddressBindings() ||
         !TestNamelessProgramHash()) return 1;
     // 1. VirtualMemoryX & D3D12XboxCreateDevice (IID_ID3D12Device11)
     if (!Check(D3D12ConfigureVirtualMemoryX(nullptr) == E_INVALIDARG,

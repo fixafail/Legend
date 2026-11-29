@@ -162,6 +162,7 @@ public:
 
     std::uint64_t GetQueuedCount() const noexcept { return queued_total_.load(std::memory_order_relaxed); }
     std::uint64_t GetCompletedCount() const noexcept { return completed_total_.load(std::memory_order_relaxed); }
+    std::uint64_t GetFailedCount() const noexcept { return failed_jobs_.load(std::memory_order_relaxed); }
 
 private:
     void WorkerLoop() noexcept;
@@ -183,6 +184,7 @@ private:
     ULONGLONG last_warmup_report_ = 0;
     std::atomic<std::uint64_t> queued_total_{0};
     std::atomic<std::uint64_t> completed_total_{0};
+    std::atomic<std::uint64_t> failed_jobs_{0}; // PKT-31 (R-06): jobs that threw
 };
 
 } // namespace xsx::d3d

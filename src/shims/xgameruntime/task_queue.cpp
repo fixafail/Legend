@@ -10,6 +10,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -42,6 +43,10 @@ struct XTaskQueuePortObject {
     bool terminated = false;
     std::size_t in_flight = 0;
     std::condition_variable empty_cv;
+    // PKT-31 (C-05): a SerializedThreadPool port runs its own items one at a time, in order; different ports run in
+    // parallel (before, every serialized port of the process shared one worker thread).
+    std::deque<Item> serial_pending;
+    bool serial_running = false;
 };
 
 struct XTaskQueueObject {
@@ -114,16 +119,11 @@ struct EngineState {
 
     XTaskQueueObject* process_default_queue = nullptr;
 
-    // Shared global worker queues
-    std::mutex worker_mutex;
-    std::condition_variable worker_cv;
-    std::deque<std::pair<XTaskQueuePortObject*, XTaskQueuePortObject::Item>> tp_items;
-    std::vector<std::thread> tp_workers;
-
-    std::mutex serial_mutex;
-    std::condition_variable serial_cv;
-    std::deque<std::pair<XTaskQueuePortObject*, XTaskQueuePortObject::Item>> serial_items;
-    std::thread serial_worker;
+    // PKT-31 (C-05): thread-pool ports run on the Windows thread pool, which grows while callbacks block, like the
+    // console's. Before, all of them shared two fixed workers: two callbacks that waited for a third deadlocked.
+    std::mutex pool_mutex;
+    std::condition_variable pool_idle_cv;
+    std::size_t pool_outstanding = 0;
 
     std::mutex timer_mutex;
     std::condition_variable timer_cv;
@@ -165,69 +165,84 @@ void QueueRelease(XTaskQueueObject* q) {
     }
 }
 
-void ThreadPoolWorkerLoop() {
-    while (true) {
-        std::pair<XTaskQueuePortObject*, XTaskQueuePortObject::Item> job;
-        {
-            std::unique_lock<std::mutex> lock(g_engine.worker_mutex);
-            g_engine.worker_cv.wait(lock, [] {
-                return g_engine.stopping || !g_engine.tp_items.empty();
-            });
-            if (g_engine.stopping && g_engine.tp_items.empty()) {
-                return;
-            }
-            job = std::move(g_engine.tp_items.front());
-            g_engine.tp_items.pop_front();
-        }
-        bool exec_canceled = false;
-        {
-            std::lock_guard<std::mutex> plock(job.first->mutex);
-            exec_canceled = job.second.canceled || job.first->terminating;
-        }
-        if (job.second.fn) {
-            g_executing_port = job.first;
-            job.second.fn(exec_canceled);
-            g_executing_port = nullptr;
-        }
-        {
-            std::lock_guard<std::mutex> plock(job.first->mutex);
-            if (job.first->in_flight > 0) --job.first->in_flight;
-            if (job.first->in_flight == 0) job.first->empty_cv.notify_all();
-        }
-        PortRelease(job.first);
+// Runs one item of a port: canceled when the item was or its port is terminating. Each item holds a port reference
+// and one in_flight count, both released here.
+void RunPortItem(XTaskQueuePortObject* port, XTaskQueuePortObject::Item& item) {
+    bool exec_canceled = false;
+    {
+        std::lock_guard<std::mutex> plock(port->mutex);
+        exec_canceled = item.canceled || port->terminating;
     }
+    if (item.fn) {
+        XTaskQueuePortObject* const outer = g_executing_port;
+        g_executing_port = port;
+        item.fn(exec_canceled);
+        g_executing_port = outer;
+    }
+    {
+        std::lock_guard<std::mutex> plock(port->mutex);
+        if (port->in_flight > 0) --port->in_flight;
+        if (port->in_flight == 0) port->empty_cv.notify_all();
+    }
+    PortRelease(port);
 }
 
-void SerialWorkerLoop() {
-    while (true) {
-        std::pair<XTaskQueuePortObject*, XTaskQueuePortObject::Item> job;
-        {
-            std::unique_lock<std::mutex> lock(g_engine.serial_mutex);
-            g_engine.serial_cv.wait(lock, [] {
-                return g_engine.stopping || !g_engine.serial_items.empty();
-            });
-            if (g_engine.stopping && g_engine.serial_items.empty()) {
-                return;
+// PKT-31 (C-05): one submission to the Windows thread pool: a thread-pool item, or the drain of a serialized port.
+struct PoolJob {
+    XTaskQueuePortObject* port = nullptr;
+    XTaskQueuePortObject::Item item;
+    bool serialized = false; // drains port->serial_pending; holds its own port reference
+};
+
+void FinishPoolJob() {
+    std::lock_guard<std::mutex> lock(g_engine.pool_mutex);
+    if (g_engine.pool_outstanding > 0 && --g_engine.pool_outstanding == 0) g_engine.pool_idle_cv.notify_all();
+}
+
+void RunPoolJob(PoolJob* raw) {
+    std::unique_ptr<PoolJob> job(raw);
+    if (!job->serialized) {
+        RunPortItem(job->port, job->item);
+    } else {
+        XTaskQueuePortObject* const port = job->port;
+        for (;;) {
+            XTaskQueuePortObject::Item item;
+            {
+                std::lock_guard<std::mutex> plock(port->mutex);
+                if (port->serial_pending.empty()) {
+                    port->serial_running = false;
+                    break;
+                }
+                item = std::move(port->serial_pending.front());
+                port->serial_pending.pop_front();
             }
-            job = std::move(g_engine.serial_items.front());
-            g_engine.serial_items.pop_front();
+            RunPortItem(port, item);
         }
-        bool exec_canceled = false;
-        {
-            std::lock_guard<std::mutex> plock(job.first->mutex);
-            exec_canceled = job.second.canceled || job.first->terminating;
-        }
-        if (job.second.fn) {
-            g_executing_port = job.first;
-            job.second.fn(exec_canceled);
-            g_executing_port = nullptr;
-        }
-        {
-            std::lock_guard<std::mutex> plock(job.first->mutex);
-            if (job.first->in_flight > 0) --job.first->in_flight;
-            if (job.first->in_flight == 0) job.first->empty_cv.notify_all();
-        }
-        PortRelease(job.first);
+        PortRelease(port);
+    }
+    FinishPoolJob();
+}
+
+void CALLBACK PoolCallback(PTP_CALLBACK_INSTANCE, void* context) {
+    RunPoolJob(static_cast<PoolJob*>(context));
+}
+
+void SubmitPoolJob(std::unique_ptr<PoolJob> job) {
+    {
+        std::lock_guard<std::mutex> lock(g_engine.pool_mutex);
+        ++g_engine.pool_outstanding;
+    }
+    if (TrySubmitThreadpoolCallback(&PoolCallback, job.get(), nullptr)) {
+        job.release();
+        return;
+    }
+    // The thread pool refused the callback (out of resources): the job still runs, on a thread of its own.
+    XSX_LOG_ERROR("xgameruntime.dll", "TrySubmitThreadpoolCallback failed; a task queue item runs on a dedicated thread");
+    try {
+        std::thread([raw = job.get()] { RunPoolJob(raw); }).detach();
+        job.release();
+    } catch (const std::system_error&) {
+        RunPoolJob(job.release()); // last resort: on the submitting thread
     }
 }
 
@@ -311,10 +326,6 @@ void EnsureWorkersStarted() {
         return;
     }
     g_engine.workers_started = true;
-    for (int i = 0; i < 2; ++i) {
-        g_engine.tp_workers.emplace_back(ThreadPoolWorkerLoop);
-    }
-    g_engine.serial_worker = std::thread(SerialWorkerLoop);
     g_engine.timer_worker = std::thread(TimerWorkerLoop);
 }
 
@@ -389,17 +400,25 @@ void EnqueueToPort(XTaskQueueObject* queue,
         ++port->in_flight;
     }
     if (mode == XTaskQueueDispatchMode::SerializedThreadPool) {
+        bool start_drain = false;
         {
-            std::lock_guard<std::mutex> lock(g_engine.serial_mutex);
-            g_engine.serial_items.emplace_back(port, XTaskQueuePortObject::Item{std::move(fn), false});
+            std::lock_guard<std::mutex> lock(port->mutex);
+            port->serial_pending.push_back(XTaskQueuePortObject::Item{std::move(fn), false});
+            start_drain = !port->serial_running;
+            port->serial_running = true;
         }
-        g_engine.serial_cv.notify_one();
+        if (start_drain) {
+            PortAddRef(port); // the drain's own reference
+            auto job = std::make_unique<PoolJob>();
+            job->port = port;
+            job->serialized = true;
+            SubmitPoolJob(std::move(job));
+        }
     } else {
-        {
-            std::lock_guard<std::mutex> lock(g_engine.worker_mutex);
-            g_engine.tp_items.emplace_back(port, XTaskQueuePortObject::Item{std::move(fn), false});
-        }
-        g_engine.worker_cv.notify_one();
+        auto job = std::make_unique<PoolJob>();
+        job->port = port;
+        job->item = XTaskQueuePortObject::Item{std::move(fn), false};
+        SubmitPoolJob(std::move(job));
     }
 }
 
@@ -529,17 +548,15 @@ void TaskQueueEngine::Shutdown() {
         g_engine.process_default_queue = nullptr;
     }
 
-    g_engine.worker_cv.notify_all();
-    g_engine.serial_cv.notify_all();
     g_engine.timer_cv.notify_all();
 
     if (should_join) {
-        for (auto& t : g_engine.tp_workers) {
-            if (t.joinable()) t.join();
-        }
-        g_engine.tp_workers.clear();
-        if (g_engine.serial_worker.joinable()) g_engine.serial_worker.join();
         if (g_engine.timer_worker.joinable()) g_engine.timer_worker.join();
+    }
+    // Every queued item still runs (with its canceled flag), as the joined workers did before.
+    {
+        std::unique_lock<std::mutex> lock(g_engine.pool_mutex);
+        g_engine.pool_idle_cv.wait(lock, [] { return g_engine.pool_outstanding == 0; });
     }
 
     if (def_q) {

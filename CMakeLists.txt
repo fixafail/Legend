@@ -31,7 +31,7 @@ add_library(xsx_core SHARED
 )
 target_include_directories(xsx_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(xsx_core PRIVATE XSX_CORE_EXPORTS)
-target_link_libraries(xsx_core PRIVATE ole32)
+target_link_libraries(xsx_core PRIVATE ole32 onecore)
 
 set(XSX_WINSDK_INCLUDE_DXC "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/um")
 if(NOT EXISTS "${XSX_WINSDK_INCLUDE_DXC}/dxcapi.h")
