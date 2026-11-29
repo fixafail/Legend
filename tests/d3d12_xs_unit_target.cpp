@@ -49,6 +49,7 @@ BOOL WINAPI XMemFreePhysicalPages(std::uintptr_t, const std::uintptr_t*);
 void* WINAPI XMemVirtualAlloc(void*, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t);
 void* WINAPI XMemMapPhysicalPages(void*, std::uintptr_t, const std::uintptr_t*);
 BOOL WINAPI XMemMapPhysicalPagesScatter(void* const*, std::uintptr_t, const std::uintptr_t*);
+void WINAPI XMemFree(void*, std::uint64_t);
 HRESULT WINAPI D3D12XboxCreateDevice(void* adapter, const void* creation_params, REFIID riid, void** pp_device);
 HRESULT WINAPI D3D12ConfigureVirtualMemoryX(void* config);
 HRESULT WINAPI XGCreateTextureComputer(const void* desc, void** computer_out);
@@ -4601,6 +4602,66 @@ bool TestEnqueueMakeResident(void* dev) {
     return ok;
 }
 
+// AUD-27 (M-04): a placed buffer without UAV access is a native upload copy; the title writes its bytes through the
+// title address. Before every submission the copy takes those bytes. Before, it kept the bytes of its creation.
+bool TestPlacedUploadMirror(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    std::uintptr_t n = 1, pfn[1]{};
+    if (!Check(XMemAllocatePhysicalPages(0, &n, pfn) && n == 1, "AUD-27 M-04: page")) return false;
+    auto* guest = static_cast<std::uint32_t*>(XMemMapPhysicalPages(nullptr, 1, pfn));
+    if (!Check(guest != nullptr, "AUD-27 M-04: map")) return false;
+    guest[0] = 0x11111111u;
+    D3D12_RESOURCE_DESC1 desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = 4096;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* placed = nullptr;
+    void* queue = nullptr;
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, std::uint64_t, const D3D12_RESOURCE_DESC1*, std::uint32_t, const D3D12_CLEAR_VALUE*, REFIID,
+                          void**)>(dev, 0x428)(dev, reinterpret_cast<std::uint64_t>(guest) + 256u, &desc, 0u, nullptr,
+                                               xsx::d3d::kIidID3D12Resource, &placed);
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue);
+    Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+    if (alloc)
+        Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    ID3D12Resource* native = placed ? diag->UnwrapResourceNative(placed) : nullptr;
+    bool ok = Check(placed && queue && cl && native, "AUD-27 M-04: setup");
+    D3D12_HEAP_PROPERTIES heap{};
+    ok &= Check(native && SUCCEEDED(native->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD,
+                "AUD-27 M-04: a placed buffer without UAV access is not an upload copy (test premise)");
+    if (ok) {
+        guest[64] = 0xCAFEF00Du; // title bytes 0..3 of the buffer (256 bytes into the page), written after creation
+        guest[65] = 0x0BADBEEFu;
+        Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, &cl);
+        void* mapped = nullptr;
+        const D3D12_RANGE all{0, 8};
+        ok &= Check(SUCCEEDED(native->Map(0, &all, &mapped)) && mapped, "AUD-27 M-04: map the native copy");
+        if (mapped) {
+            const auto* words = static_cast<const std::uint32_t*>(mapped);
+            ok &= Check(words[0] == 0xCAFEF00Du && words[1] == 0x0BADBEEFu,
+                        "AUD-27 M-04: the native copy of a placed upload buffer did not take the title's bytes");
+            const D3D12_RANGE none{0, 0};
+            native->Unmap(0, &none);
+        }
+    }
+    for (void* obj : {placed, cl, alloc, queue})
+        if (obj) Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj);
+    XMemMapPhysicalPages(guest, 1, nullptr);
+    XMemFree(guest, 0);
+    XMemFreePhysicalPages(1, pfn);
+    if (ok) std::printf("[PASS] AUD-27 M-04 placed upload buffers carry the title's bytes at submission\n");
+    return ok;
+}
+
 // AUD-28 (A28-01): a queue that holds work behind a gate that never opens carries the retirement snapshot's signal
 // behind that work. Releasing the queue drops the held work; the signal still goes, so the release returns and later
 // snapshots complete. Before, the release waited for the dropped signal for ever.
@@ -5331,7 +5392,7 @@ int main(int argc, char** argv) {
     if (!TestTitleAddressResolution(dev, diag)) return 1;
     if (!TestVaDirIntervals(dev, diag)) return 1;
     if (!TestGpuRetirementHeldWork(diag->GetNativeDevice()) || !TestStaleViewNull(diag->GetNativeDevice()) ||
-        !TestEnqueueMakeResident(dev) || !TestQueueReleaseWithHeldRetirement(dev)) return 1;
+        !TestEnqueueMakeResident(dev) || !TestQueueReleaseWithHeldRetirement(dev) || !TestPlacedUploadMirror(dev, diag)) return 1;
     if (!TestTitleRemaps(dev, diag) || !TestPendingPageMapping(dev, diag)) return 1;
     if (!TestPkt30Slots(dev)) return 1;
     // Placed resources the ABI test created; main adds two more below.

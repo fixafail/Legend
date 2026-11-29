@@ -993,6 +993,100 @@ const char* TitleVaReasonName(TitleVa::Reason reason) noexcept {
     }
 }
 
+// AUD-27 (M-04): a placed buffer without UAV access lives in a native upload buffer of its own; the title writes its
+// bytes through the title address, into guest memory, which that copy never saw (run #10e: 3,094 such buffers,
+// 21.6 MiB, read by the GPU as zeros or stale bytes). Before every submission goes to the GPU, each such copy takes the
+// title's current bytes: guest memory is compared with a cached shadow in 4-KiB blocks and changed blocks are written
+// to the mapped upload buffer. A block the GPU may still read from an earlier submission gets the same bytes the
+// console's GPU would read from the title memory at that moment.
+struct UploadMirror {
+    Microsoft::WRL::ComPtr<ID3D12Resource> native;
+    std::uintptr_t guest = 0;
+    std::uint64_t bytes = 0;
+    std::uint8_t* mapped = nullptr;
+    std::vector<std::uint8_t> shadow;
+    std::uint32_t users = 1;
+};
+std::mutex g_upload_mirrors_mutex;
+std::unordered_map<const ID3D12Resource*, UploadMirror> g_upload_mirrors;
+
+// Compares and copies one block; false when the title memory faulted (unmapped for a moment).
+bool SyncMirrorBlock(const std::uint8_t* guest, std::uint8_t* shadow, std::uint8_t* mapped, std::size_t bytes,
+                     bool& changed) noexcept {
+    __try {
+        changed = std::memcmp(guest, shadow, bytes) != 0;
+        if (changed) {
+            std::memcpy(shadow, guest, bytes);
+            std::memcpy(mapped, shadow, bytes);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void AddUploadMirror(ID3D12Resource* native, std::uintptr_t guest, std::uint64_t bytes) noexcept {
+    if (!native || !guest || !bytes) return;
+    std::lock_guard lock(g_upload_mirrors_mutex);
+    if (const auto it = g_upload_mirrors.find(native); it != g_upload_mirrors.end()) {
+        ++it->second.users;
+        return;
+    }
+    void* mapped = nullptr;
+    const D3D12_RANGE none{0, 0};
+    if (FAILED(native->Map(0, &none, &mapped)) || !mapped) {
+        xsx::GlobalTelemetry().net_incoherent_backings.fetch_add(1u, std::memory_order_relaxed);
+        XSX_LOG_ERROR("d3d12_xs.dll", "SAFETY NET: a placed upload buffer could not be mapped for its mirror; the GPU reads "
+                                      "stale bytes, the run is invalid");
+        return;
+    }
+    try {
+        UploadMirror m;
+        m.native = native;
+        m.guest = guest;
+        m.bytes = bytes;
+        m.mapped = static_cast<std::uint8_t*>(mapped);
+        m.shadow.assign(static_cast<std::size_t>(bytes), 0u);
+        bool changed = false;
+        if (!SyncMirrorBlock(reinterpret_cast<const std::uint8_t*>(guest), m.shadow.data(), m.mapped,
+                             static_cast<std::size_t>(bytes), changed))
+            std::memset(m.mapped, 0, static_cast<std::size_t>(bytes));
+        g_upload_mirrors.emplace(native, std::move(m));
+    } catch (...) {
+        native->Unmap(0, nullptr);
+        xsx::GlobalTelemetry().net_incoherent_backings.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+void RemoveUploadMirror(const ID3D12Resource* native) noexcept {
+    std::lock_guard lock(g_upload_mirrors_mutex);
+    const auto it = g_upload_mirrors.find(native);
+    if (it == g_upload_mirrors.end() || --it->second.users) return;
+    it->second.native->Unmap(0, nullptr);
+    g_upload_mirrors.erase(it);
+}
+
+void SyncUploadMirrors() noexcept {
+    std::lock_guard lock(g_upload_mirrors_mutex);
+    if (g_upload_mirrors.empty()) return;
+    const auto start = xsx::QueryQpcNow();
+    std::uint64_t synced = 0, faulted = 0;
+    constexpr std::size_t kBlock = 4096;
+    for (auto& [native, m] : g_upload_mirrors) {
+        const auto* guest = reinterpret_cast<const std::uint8_t*>(m.guest);
+        for (std::uint64_t off = 0; off < m.bytes; off += kBlock) {
+            const auto n = static_cast<std::size_t>((std::min<std::uint64_t>)(kBlock, m.bytes - off));
+            bool changed = false;
+            if (!SyncMirrorBlock(guest + off, m.shadow.data() + off, m.mapped + off, n, changed)) ++faulted;
+            else if (changed) synced += n;
+        }
+    }
+    auto& gt = xsx::GlobalTelemetry();
+    gt.upload_mirror_bytes.fetch_add(synced, std::memory_order_relaxed);
+    gt.upload_mirror_ns.fetch_add(xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start), std::memory_order_relaxed);
+    if (faulted) gt.net_incoherent_backings.fetch_add(faulted, std::memory_order_relaxed);
+}
+
 // AUD-29 (A29-01): a registration whose native memory is the title's guest pages: a guest-VA import or a placed
 // buffer over imported pages or a PFN alias. A queued page mapping over its address changes what those bytes are; the
 // GPU must read them after the mapping, not the native buffer of the previous pages.
@@ -1526,6 +1620,8 @@ struct LazyPlacedTextureState {
 // small committed buffer of the title's device.
 HRESULT SessionlessProtectedSessionAnswer(XboxDevice* device, REFIID riid, void** ppv) noexcept;
 ID3D12Resource* MaterializeLazyPlacedTexture(XboxResource* xr) noexcept;
+void RemoveUploadMirror(const ID3D12Resource* native) noexcept;
+void SyncUploadMirrors() noexcept;
 void InvalidateLazyPlacedTextureSeedState(LazyPlacedTextureState& st) noexcept;
 HRESULT EnqueueLazyPlacedTextureSeed(ID3D12Device* native_dev,
                                      D3D12Gfx10Detiler& detiler,
@@ -1570,7 +1666,9 @@ struct XboxResource {
     std::weak_ptr<GuestViewStore> view_store;
     XboxDevice* owner = nullptr;
 
+    bool upload_mirror = false; // AUD-27 (M-04)
     ~XboxResource() {
+        if (upload_mirror && native) RemoveUploadMirror(native);
         if (lazy_tex) {
             std::lock_guard<std::mutex> llock(lazy_tex->mutex);
             lazy_tex->owner_tag = nullptr;
@@ -2539,8 +2637,20 @@ struct XboxDevice {
             }
             D3D12_RESOURCE_DESC vad_rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0u, kVaDirBufferBytes, 1u, 1u, 1u,
                                        DXGI_FORMAT_UNKNOWN, {1u, 0u}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-            if (SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &vad_rd,
-                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&va_dir_buffer))) && va_dir_buffer) {
+            // AUD-33 (A33H-06): write-back system memory, as the report buffer: an aligned 16-byte store is atomic there
+            // (CPUs with AVX) and stores stay in order, and the GPU reads it coherently. In the upload heap the stores
+            // were write-combined: an entry could be torn into 8-byte halves and become visible before its table.
+            const D3D12_HEAP_PROPERTIES vad_hp{D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0, 1u, 1u};
+            if (FAILED(device->CreateCommittedResource(&vad_hp, D3D12_HEAP_FLAG_NONE, &vad_rd,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&va_dir_buffer)))) {
+                va_dir_buffer.Reset();
+                XSX_LOG_ERROR("d3d12_xs.dll", "SAFETY NET: _xsx_va_dir in cached system memory failed; it uses the upload heap, "
+                                              "where entries can tear");
+                xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(1u, std::memory_order_relaxed);
+                (void)device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &vad_rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                      nullptr, IID_PPV_ARGS(&va_dir_buffer));
+            }
+            if (va_dir_buffer) {
                 void* mp = nullptr;
                 if (SUCCEEDED(va_dir_buffer->Map(0u, nullptr, &mp)) && mp) {
                     va_dir_cpu = static_cast<std::uint32_t*>(mp);
@@ -2761,38 +2871,62 @@ struct XboxDevice {
     // Logs every new record and counts each trip once. Called at each present, when the device is lost and when it
     // is released. The GPU may still be writing: a record whose kind is still 0 (reserved by the counter, not stored
     // yet; every kind is >= 1) is left for the next call.
+    // AUD-33 (A33H-08/09/10/12): each record is counted by its kind (loop and compare-exchange caps as loop trips,
+    // address faults of kinds 8..12 as such) and logged with its own wording; the header count is read as a running
+    // 32-bit value (deltas survive a wrap); a record a wave reserved but never wrote is skipped after three drains;
+    // the log text is built without letting an allocation failure leave this noexcept function.
     void DrainNetReports(const char* when) noexcept {
         namespace sh = xsx::shader;
         if (!net_report_cpu) return;
         std::lock_guard<std::mutex> lock(net_report_mutex);
+        auto& gt = xsx::GlobalTelemetry();
         const std::uint32_t written = net_report_cpu[0];
-        while (net_report_read < written && net_report_read < sh::kNetReportCapacity) {
+        const std::uint32_t fresh = written - net_report_header_seen; // modulo 2^32
+        net_report_header_seen = written;
+        net_report_total += fresh;
+        const std::uint64_t recorded = (std::min<std::uint64_t>)(net_report_total, sh::kNetReportCapacity);
+        while (net_report_read < recorded) {
             const volatile std::uint32_t* rec = net_report_cpu + 4u + static_cast<std::size_t>(net_report_read) * 4u;
             const std::uint32_t id = rec[0], site = rec[1], kind = rec[2], count = rec[3];
-            if (kind == 0u) break; // reserved by the shader, not written yet
-            ++net_report_read;
-            std::string line = "SAFETY NET: shader loop stopped at the TDR cap (" + std::string(when) + "): " +
-                               sh::NetShaderLabel(id);
-            char tail[160]{};
-            std::snprintf(tail, sizeof(tail), " site=0x%X (guest dword %u) kind=%s iterations=%u; the run is not valid",
-                          site * 4u, site, sh::NetSiteKindName(kind), count);
-            line += tail;
-            XSX_LOG_ERROR("d3d12_xs.dll", line);
-        }
-        if (written > net_report_counted) {
-            const std::uint32_t recorded_now = (std::min)(written, sh::kNetReportCapacity);
-            const std::uint32_t recorded_before = (std::min)(net_report_counted, sh::kNetReportCapacity);
-            auto& gt = xsx::GlobalTelemetry();
-            gt.net_shader_loop_trips.fetch_add(recorded_now - recorded_before, std::memory_order_relaxed);
-            if (written > sh::kNetReportCapacity) {
-                const std::uint32_t lost_before = net_report_counted > sh::kNetReportCapacity
-                                                      ? net_report_counted - sh::kNetReportCapacity : 0u;
-                gt.net_shader_reports_lost.fetch_add((written - sh::kNetReportCapacity) - lost_before,
-                                                     std::memory_order_relaxed);
+            if (kind == 0u) {
+                // Reserved by a wave and not written yet; one that died in between (a TDR) would block the rest.
+                if (++net_report_stalled_drains < 3u) break;
+                gt.net_shader_reports_lost.fetch_add(1u, std::memory_order_relaxed);
+                net_report_stalled_drains = 0u;
+                ++net_report_read;
+                continue;
             }
-            net_report_counted = written;
+            net_report_stalled_drains = 0u;
+            ++net_report_read;
+            const bool loop = kind <= static_cast<std::uint32_t>(sh::NetSiteKind::RawUavFloatMinMaxCas);
+            (loop ? gt.net_shader_loop_trips : gt.net_shader_address_faults).fetch_add(1u, std::memory_order_relaxed);
+            try {
+                std::string line = std::string(loop ? "SAFETY NET: shader loop stopped at the TDR cap ("
+                                                    : "SAFETY NET: shader address fault (") +
+                                   when + "): " + sh::NetShaderLabel(id);
+                char tail[176]{};
+                if (loop)
+                    std::snprintf(tail, sizeof(tail), " site=0x%X (guest dword %u) kind=%s iterations=%u; the run is not valid",
+                                  site * 4u, site, sh::NetSiteKindName(kind), count);
+                else
+                    std::snprintf(tail, sizeof(tail), " site=0x%X (guest dword %u) kind=%s value=0x%X; the run is not valid",
+                                  site * 4u, site, sh::NetSiteKindName(kind), count);
+                line += tail;
+                XSX_LOG_ERROR("d3d12_xs.dll", line);
+            } catch (...) {
+            }
         }
+        if (net_report_total > sh::kNetReportCapacity) {
+            const std::uint64_t lost = net_report_total - sh::kNetReportCapacity;
+            gt.net_shader_reports_lost.fetch_add(lost - net_report_lost_counted, std::memory_order_relaxed);
+            net_report_lost_counted = lost;
+        }
+        net_report_counted = static_cast<std::uint32_t>((std::min<std::uint64_t>)(net_report_total, UINT32_MAX));
     }
+    std::uint32_t net_report_header_seen = 0u;  // under net_report_mutex
+    std::uint64_t net_report_total = 0u;        // trips the shaders counted since the buffer was created
+    std::uint64_t net_report_lost_counted = 0u; // trips beyond the records, already counted as lost
+    std::uint32_t net_report_stalled_drains = 0u;
     UINT va_dir_incr = 32u;
     std::mutex va_dir_mutex;
     std::uint32_t va_dir_next_l2_dword = kVaDirL1Dwords;
@@ -2821,8 +2955,15 @@ struct XboxDevice {
         std::uint32_t uav_slot = 0u;
         std::uint32_t buf_off = 0u;  // byte offset in the buffer of the interval's first byte
         std::uint32_t perm = 0u;     // 1 read, 2 write
+        std::uint64_t order = 0u;    // AUD-33 (A33H-01/02): registration order
+        bool fills_gaps = false;     // a guest-VA import window: below every title buffer
     };
     std::unordered_map<std::uint64_t, std::vector<VaDirInterval>> va_dir_pages;
+    // AUD-33 (A33H-01/02): every live registration of a page as registered; the published intervals are painted from
+    // them (import windows first, then title buffers oldest to newest), so a removal brings back what it had covered.
+    std::unordered_map<std::uint64_t, std::vector<VaDirInterval>> va_dir_registered;
+    std::uint64_t va_dir_next_order = 0u;
+    std::unordered_map<std::uint64_t, std::uint32_t> va_dir_shared_cells; // AUD-33 (A33H-07): counted per page
     struct VaDirTable {
         std::uint32_t dword_off = 0u;
         std::uint32_t size_class = 0u; // capacity 256 << size_class dwords
@@ -2966,6 +3107,7 @@ struct XboxDevice {
             va_dir_live_heaps.clear();
             va_dir_tags.clear();
             va_dir_pages.clear();
+            va_dir_registered.clear();
             va_dir_page_tables.clear();
             for (auto& free_list : va_dir_table_free) free_list.clear();
             va_dir_cooling_tables.clear();
@@ -3757,10 +3899,21 @@ bool AllocVaDirTableLocked(XboxDevice* d, std::uint32_t dwords_needed, XboxDevic
         return true;
     }
     const std::uint32_t dwords = 256u << cls;
-    if (d->va_dir_table_top < d->va_dir_next_l2_dword + dwords) return false;
-    d->va_dir_table_top -= dwords;
-    out = {d->va_dir_table_top, cls};
-    return true;
+    if (d->va_dir_table_top >= d->va_dir_next_l2_dword + dwords) {
+        d->va_dir_table_top -= dwords;
+        out = {d->va_dir_table_top, cls};
+        return true;
+    }
+    // AUD-33 (A33H-11): the region is used up; a free table of a larger class serves the request whole (it returns to
+    // its own class), so freed large tables are not lost to smaller pages.
+    for (std::uint32_t larger = cls + 1u; larger < d->va_dir_table_free.size(); ++larger) {
+        auto& list = d->va_dir_table_free[larger];
+        if (list.empty()) continue;
+        out = {list.back(), larger};
+        list.pop_back();
+        return true;
+    }
+    return false;
 }
 
 // Writes the directory entry of one page from its intervals. Shader side: Rdna2_VaDirResolve (hlsl_alu_helpers.h),
@@ -3773,7 +3926,20 @@ bool AllocVaDirTableLocked(XboxDevice* d, std::uint32_t dwords_needed, XboxDevic
 //     then the cell tables.
 //   The shader checks the interval's bounds, so a gap inside a block or cell reads as nothing. Title buffers start at
 //   16-byte boundaries (run #10e); a cell two intervals share keeps the later and is reported.
+void PublishVaDirPageUnguarded(XboxDevice* d, std::uint64_t pg, std::uint64_t report_va, std::uint64_t report_bytes);
+
 void PublishVaDirPageLocked(XboxDevice* d, std::uint64_t pg, std::uint64_t report_va, std::uint64_t report_bytes) noexcept {
+    try {
+        PublishVaDirPageUnguarded(d, pg, report_va, report_bytes);
+    } catch (...) {
+        // AUD-33 (A33H-12): out of memory while building the page's table: the page reads as nothing (reported).
+        ReportVaDirCapacity("host memory for a page table", report_va, report_bytes);
+        const std::uint32_t l2_base = d->va_dir_cpu[(pg >> 14) & 0x3FFFu];
+        if (l2_base) StoreVaDirEntryLocked(d, l2_base + static_cast<std::uint32_t>(pg & 0x3FFFu) * 4u, 0u, 0u, 0u, 0u);
+    }
+}
+
+void PublishVaDirPageUnguarded(XboxDevice* d, std::uint64_t pg, std::uint64_t report_va, std::uint64_t report_bytes) {
     const std::uint32_t l1_idx = static_cast<std::uint32_t>((pg >> 14) & 0x3FFFu);
     std::uint32_t l2_base = d->va_dir_cpu[l1_idx];
     const auto pit = d->va_dir_pages.find(pg);
@@ -3840,9 +4006,13 @@ void PublishVaDirPageLocked(XboxDevice* d, std::uint64_t pg, std::uint64_t repor
         blocks[b] = 0x80000000u | (256u + 4u * n + static_cast<std::uint32_t>(cells.size()) * 16u);
         cells.push_back(cell);
     }
-    if (shared_cells != 0u) {
+    auto& shared_before = d->va_dir_shared_cells[pg];
+    const std::uint32_t new_shared = shared_cells > shared_before ? shared_cells - shared_before : 0u;
+    shared_before = shared_cells;
+    if (new_shared != 0u) {
         // Two buffers in one 16-byte cell: the earlier one's bytes there read as nothing (reported by the shader).
-        xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(shared_cells, std::memory_order_relaxed);
+        // AUD-33 (A33H-07): counted once per cell, not again at every later publish of the page.
+        xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(new_shared, std::memory_order_relaxed);
         static std::atomic<std::uint32_t> logged{0};
         if (logged.fetch_add(1u, std::memory_order_relaxed) < 16u) {
             char line[200]{};
@@ -3857,7 +4027,11 @@ void PublishVaDirPageLocked(XboxDevice* d, std::uint64_t pg, std::uint64_t repor
     XboxDevice::VaDirTable table{};
     if (!AllocVaDirTableLocked(d, total, table)) {
         ReportVaDirCapacity("interval tables", report_va, report_bytes);
-        return; // the page keeps its previous entry; the report marks the run invalid
+        // AUD-33 (A33H-05): the previous entry may name a released buffer or bytes now owned by another; the page reads
+        // as nothing instead (shader reads report a miss), with no allocation.
+        StoreVaDirEntryLocked(d, l2_off, 0u, 0u, 0u, 0u);
+        retire_old_table();
+        return;
     }
     for (std::uint32_t b = 0u; b < 256u; b += 4u)
         StoreVaDirEntryLocked(d, table.dword_off + b, blocks[b], blocks[b + 1u], blocks[b + 2u], blocks[b + 3u]);
@@ -3905,6 +4079,19 @@ void InsertVaDirIntervalLocked(XboxDevice* d, std::uint64_t pg, const XboxDevice
     ivs = std::move(out);
 }
 
+void RebuildVaDirPageLocked(XboxDevice* d, std::uint64_t pg) {
+    auto rit = d->va_dir_registered.find(pg);
+    auto& published = d->va_dir_pages[pg];
+    published.clear();
+    if (rit == d->va_dir_registered.end()) return;
+    auto layers = rit->second;
+    std::sort(layers.begin(), layers.end(), [](const auto& a, const auto& b) {
+        if (a.fills_gaps != b.fills_gaps) return a.fills_gaps; // windows below title buffers
+        return a.order < b.order;
+    });
+    for (const auto& iv : layers) InsertVaDirIntervalLocked(d, pg, iv);
+}
+
 void UnregisterVaDirTagLocked(XboxDevice* d, const void* tag) noexcept {
     if (!d || !tag) return;
     const auto it = d->va_dir_tags.find(tag);
@@ -3913,11 +4100,18 @@ void UnregisterVaDirTagLocked(XboxDevice* d, const void* tag) noexcept {
     if (d->va_dir_cpu) {
         const std::uint64_t end_page = rec.first_page + rec.num_pages;
         for (std::uint64_t pg = rec.first_page; pg < end_page; ++pg) {
-            const auto pit = d->va_dir_pages.find(pg);
-            if (pit == d->va_dir_pages.end()) continue;
-            const auto before = pit->second.size();
-            std::erase_if(pit->second, [tag](const XboxDevice::VaDirInterval& iv) { return iv.tag == tag; });
-            if (pit->second.size() != before) PublishVaDirPageLocked(d, pg, 0ULL, 0ULL);
+            const auto rit = d->va_dir_registered.find(pg);
+            if (rit == d->va_dir_registered.end()) continue;
+            const auto before = rit->second.size();
+            std::erase_if(rit->second, [tag](const XboxDevice::VaDirInterval& iv) { return iv.tag == tag; });
+            if (rit->second.size() == before) continue;
+            if (rit->second.empty()) d->va_dir_registered.erase(rit);
+            try {
+                RebuildVaDirPageLocked(d, pg); // what this buffer covered of older ones comes back (A33H-02)
+            } catch (...) {
+                d->va_dir_pages[pg].clear(); // out of memory: the page reads as nothing (reported by shaders)
+            }
+            PublishVaDirPageLocked(d, pg, 0ULL, 0ULL);
         }
     }
     d->va_dir_cooling_pairs.emplace_back(rec.pair_idx, GlobalGpuRetirement().Now());
@@ -3941,12 +4135,14 @@ void RegisterVaDirBufferForDevice(XboxDevice* d,
                                   const void* tag,
                                   D3D12_GPU_VIRTUAL_ADDRESS xbox_va,
                                   ID3D12Resource* nat_res) noexcept {
-    if (!d || !d->native || !d->va_dir_cpu || !d->va_dir_staging_heap || !tag || !nat_res) return;
-    if (xbox_va < 0x10000ULL) return;
+    if (!d || !d->native || !tag || !nat_res) return;
     const D3D12_RESOURCE_DESC desc = nat_res->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width == 0ULL) return;
-
-    if (xbox_va + desc.Width > (1ULL << 44) || xbox_va + desc.Width < xbox_va) return; // the directory spans 44 bits
+    // AUD-33 (A33H-13): a buffer the directory cannot hold is reported (shaders that reach it see a miss).
+    if (!d->va_dir_cpu || !d->va_dir_staging_heap) return ReportVaDirCapacity("buffer or staging heap", xbox_va, desc.Width);
+    if (xbox_va < 0x10000ULL) return ReportVaDirCapacity("addresses below 64 KiB", xbox_va, desc.Width);
+    if (xbox_va + desc.Width > (1ULL << 44) || xbox_va + desc.Width < xbox_va)
+        return ReportVaDirCapacity("addresses beyond 44 bits", xbox_va, desc.Width); // the directory spans 44 bits
 
     D3D12_HEAP_PROPERTIES hp{};
     const bool allow_uav = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
@@ -4014,7 +4210,10 @@ void RegisterVaDirBufferForDevice(XboxDevice* d,
         for (std::uint64_t pg = first_page; pg <= last_page; ++pg) {
             const std::uint64_t page_va = pg << 16;
             const std::uint64_t lo = (std::max)(page_va, xbox_va);
-            const std::uint64_t hi = (std::min)(page_va + 0x10000ULL, xbox_va + desc.Width);
+            // The raw views cover whole dwords; bytes past the last one are left out of the interval (a shader that
+            // reaches them reports a miss) instead of reading zeros silently (AUD-33, A33H-13).
+            const std::uint64_t hi = (std::min)(page_va + 0x10000ULL, xbox_va + (desc.Width & ~3ULL));
+            if (hi <= lo) continue;
             const std::uint64_t buf_off = lo - xbox_va;
             if (buf_off > 0x7FFFFFFFULL) {
                 ReportVaDirCapacity("31-bit buffer offsets", xbox_va, desc.Width);
@@ -4028,17 +4227,24 @@ void RegisterVaDirBufferForDevice(XboxDevice* d,
             iv.uav_slot = uav_slot;
             iv.buf_off = static_cast<std::uint32_t>(buf_off);
             iv.perm = perm_flags;
-            InsertVaDirIntervalLocked(d, pg, iv);
+            iv.order = ++d->va_dir_next_order;
+            // AUD-33 (A33H-01): a guest-VA import window (up to 64 MiB around an address nothing held) only fills gaps;
+            // before, as the newest registration it covered every older title buffer in its window.
+            iv.fills_gaps = *static_cast<const void* const* const*>(tag) != kResourceVtable;
+            d->va_dir_registered[pg].push_back(iv);
+            RebuildVaDirPageLocked(d, pg);
             mapped_pages = pg - first_page + 1ULL;
             PublishVaDirPageLocked(d, pg, xbox_va, desc.Width);
         }
+        if (mapped_pages > 0ULL) d->va_dir_tags[tag] = {pair_idx, first_page, mapped_pages};
     } catch (...) {
         ReportVaDirCapacity("host memory for intervals", xbox_va, desc.Width);
     }
-    if (mapped_pages > 0ULL) {
-        d->va_dir_tags[tag] = {pair_idx, first_page, mapped_pages};
-    } else {
-        d->va_dir_free_pairs.push_back(pair_idx);
+    if (mapped_pages == 0ULL || !d->va_dir_tags.contains(tag)) {
+        try {
+            d->va_dir_free_pairs.push_back(pair_idx);
+        } catch (...) {
+        }
     }
 }
 
@@ -7137,6 +7343,14 @@ struct XboxCommandList {
             }
         }
 
+        if (need_init_upload && entry_ptr && entry_ptr->resource && s->in_render_pass) {
+            // AUD-33 (A33H-14): a render pass allows no copy or barrier; the private copy starts without the title's
+            // bytes, a safety-net fault.
+            xsx::GlobalTelemetry().net_incoherent_backings.fetch_add(1u, std::memory_order_relaxed);
+            XSX_LOG_ERROR("d3d12_xs.dll", "SAFETY NET: a guest-VA buffer needed its first upload inside a render pass; it "
+                                          "starts without the title's bytes, the run is invalid");
+            need_init_upload = false;
+        }
         if (need_init_upload && entry_ptr && entry_ptr->resource) {
             D3D12_HEAP_PROPERTIES up_hp{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
@@ -13277,6 +13491,7 @@ struct XboxCommandQueue {
     // publication that later work has to follow. True once every list is on the native queue and no gate
     // is left.
     bool RunSubmission(Submission& sub) {
+        SyncUploadMirrors(); // AUD-27 (M-04): placed upload buffers carry the title's current bytes
         struct SubmittingScope {
             std::atomic<DWORD>& owner;
             DWORD outer;
@@ -21629,6 +21844,28 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
                                      imported, guest_extent);
     if (SUCCEEDED(whr) && attached_pfn_alias && ppv && *ppv) {
         static_cast<XboxResource*>(*ppv)->tracks_pfn_alias = true;
+    }
+    // AUD-27 (M-04): a buffer in a native upload buffer of its own follows the title's bytes (UploadMirror).
+    if (SUCCEEDED(whr) && ppv && *ppv && clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !imported &&
+        hp.Type == D3D12_HEAP_TYPE_UPLOAD && gpu_va >= 0x10000ULL) {
+        AddUploadMirror(nat, static_cast<std::uintptr_t>(gpu_va), clean.Width);
+        static_cast<XboxResource*>(*ppv)->upload_mirror = true;
+    }
+    // AUD-27 (M-04): a GPU buffer over title memory in a private DEFAULT copy (no zero-copy import: below the size of
+    // XSX_SHARED_BUFFER_MIN_BYTES or not 64-KiB aligned): the title's CPU writes never reach it and its GPU writes
+    // never reach the title. A safety-net fault, as for guest-VA buffers (PKT-27, P1-05).
+    if (SUCCEEDED(whr) && clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !imported && !attached_pfn_alias &&
+        hp.Type == D3D12_HEAP_TYPE_DEFAULT && gpu_va >= 0x10000ULL && has_pfn_run) {
+        xsx::GlobalTelemetry().net_incoherent_backings.fetch_add(1u, std::memory_order_relaxed);
+        static std::atomic<std::uint32_t> logged{0};
+        if (logged.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+            char line[220]{};
+            std::snprintf(line, sizeof(line),
+                          "SAFETY NET: placed buffer [0x%llX,+0x%llX) over title pages is a private GPU copy; CPU and GPU "
+                          "writes do not meet, the run is invalid",
+                          static_cast<unsigned long long>(gpu_va), static_cast<unsigned long long>(clean.Width));
+            XSX_LOG_ERROR("d3d12_xs.dll", line);
+        }
     }
     return whr;
 }

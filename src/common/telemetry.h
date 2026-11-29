@@ -105,6 +105,7 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> net_incoherent_backings{0};  // guest memory backed by a private copy, not zero-copy
     std::atomic<std::uint64_t> net_shader_loop_trips{0};    // PKT-33: shader loops stopped at the TDR cap (records)
     std::atomic<std::uint64_t> net_shader_reports_lost{0};  // PKT-33: trips beyond the report buffer (no record)
+    std::atomic<std::uint64_t> net_shader_address_faults{0}; // AUD-33: shader records of kinds 8..12 (heap, va_dir)
     std::atomic<std::uint64_t> pso_build_exceptions{0};     // AUD-31: pipeline builds that threw (pipeline fails)
     // Informational counters of PKT-27 (not faults).
     std::atomic<std::uint64_t> root_cbv_aligned_copies{0};  // unaligned root CBVs copied on the GPU before a draw
@@ -113,6 +114,8 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> stale_views_nulled{0};       // native slots of released views written as null views
     std::atomic<std::uint64_t> retirement_signals_held{0};  // snapshot signals placed behind held queue work
     std::atomic<std::uint64_t> retirement_signal_failures{0}; // AUD-28: retirement signals the queue refused
+    std::atomic<std::uint64_t> upload_mirror_bytes{0};      // AUD-27 (M-04): title bytes synced into placed upload buffers
+    std::atomic<std::uint64_t> upload_mirror_ns{0};         // AUD-27 (M-04): time spent comparing and syncing them
     // Informational counters of PKT-29 (not faults).
     std::atomic<std::uint64_t> xmem_live_remaps{0};         // mapped 64-KiB slots that got another page or none
     std::atomic<std::uint64_t> xmem_remap_retries{0};       // CPU accesses retried after racing a remap of their slot

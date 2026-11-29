@@ -429,24 +429,28 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
         const auto loop_trips = b.net_shader_loop_trips.load(std::memory_order_relaxed);
         const auto reports_lost = b.net_shader_reports_lost.load(std::memory_order_relaxed);
         const auto pso_throws = b.pso_build_exceptions.load(std::memory_order_relaxed);
+        const auto address_faults = b.net_shader_address_faults.load(std::memory_order_relaxed);
         std::snprintf(buf, sizeof(buf),
                       "  %-42s | %s unresolved_bindings=%llu dropped_gpu_work=%llu incoherent_backings=%llu "
-                      "shader_loop_trips=%llu shader_reports_lost=%llu pso_build_exceptions=%llu\n",
+                      "shader_loop_trips=%llu shader_reports_lost=%llu pso_build_exceptions=%llu shader_address_faults=%llu\n",
                       "Safety nets (PKT-27+)",
-                      (unresolved || dropped || incoherent || loop_trips || reports_lost || pso_throws) ? "RUN INVALID" : "clean",
+                      (unresolved || dropped || incoherent || loop_trips || reports_lost || pso_throws || address_faults) ? "RUN INVALID" : "clean",
                       static_cast<unsigned long long>(unresolved), static_cast<unsigned long long>(dropped),
                       static_cast<unsigned long long>(incoherent), static_cast<unsigned long long>(loop_trips),
-                      static_cast<unsigned long long>(reports_lost), static_cast<unsigned long long>(pso_throws));
+                      static_cast<unsigned long long>(reports_lost), static_cast<unsigned long long>(pso_throws),
+                      static_cast<unsigned long long>(address_faults));
         os << buf;
         std::snprintf(buf, sizeof(buf),
                       "  %-42s | root_cbv_copies=%llu root_staged_bytes=%llu stale_views_nulled=%llu held_retire_signals=%llu "
-                      "retire_signal_failures=%llu\n",
+                      "retire_signal_failures=%llu upload_mirror_bytes=%llu upload_mirror_ms=%llu\n",
                       "Informational (PKT-27+)",
                       static_cast<unsigned long long>(b.root_cbv_aligned_copies.load(std::memory_order_relaxed)),
                       static_cast<unsigned long long>(b.root_view_staged_bytes.load(std::memory_order_relaxed)),
                       static_cast<unsigned long long>(b.stale_views_nulled.load(std::memory_order_relaxed)),
                       static_cast<unsigned long long>(b.retirement_signals_held.load(std::memory_order_relaxed)),
-                      static_cast<unsigned long long>(b.retirement_signal_failures.load(std::memory_order_relaxed)));
+                      static_cast<unsigned long long>(b.retirement_signal_failures.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.upload_mirror_bytes.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.upload_mirror_ns.load(std::memory_order_relaxed) / 1000000u));
         os << buf;
         std::snprintf(buf, sizeof(buf),
                       "  %-42s | live_remaps=%llu remap_retries=%llu freed_mapped=%llu above_40bit=%llu clzero_faults=%llu "
