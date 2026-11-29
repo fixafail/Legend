@@ -109,6 +109,15 @@ struct alignas(64) TelemetrySharedBlock {
     // Informational counters of PKT-28 (not faults).
     std::atomic<std::uint64_t> stale_views_nulled{0};       // native slots of released views written as null views
     std::atomic<std::uint64_t> retirement_signals_held{0};  // snapshot signals placed behind held queue work
+    // Informational counters of PKT-29 (not faults).
+    std::atomic<std::uint64_t> xmem_live_remaps{0};         // mapped 64-KiB slots that got another page or none
+    std::atomic<std::uint64_t> xmem_remap_retries{0};       // CPU accesses retried after racing a remap of their slot
+    std::atomic<std::uint64_t> xmem_freed_mapped_pages{0};  // slots unmapped because their page was freed (AWE rule)
+    std::atomic<std::uint64_t> xmem_above_gpu_limit{0};     // guest regions the title placed above the 40-bit GPU limit
+    std::atomic<std::uint64_t> veh_clzero_faults{0};        // CLZERO lines that were not writable (raised to the title)
+    std::atomic<std::uint64_t> pending_mapping_stages{0};   // bindings staged at submission behind a queued page mapping
+    std::atomic<std::uint64_t> remapped_resource_uses{0};   // address bindings of placed buffers whose pages were remapped
+    std::atomic<std::uint64_t> remapped_backings_retired{0}; // guest-VA buffers re-imported after a remap of their pages
     std::atomic<std::uint32_t> summary_logged{0};
     // 0 = idle, 1 = LogDredReportOnce collecting, 2 = DRED flushed to log
     std::atomic<std::uint32_t> dred_collection_state{0};

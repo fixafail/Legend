@@ -2,11 +2,29 @@
 
 #include "shims/d3d12_xs/d3d12_pipe_markers.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace xsx::d3d {
+
+// PKT-29 (M-03): guest slots that a queued CopyPageMappingsBatchX remaps once its queue reaches it. Title bytes a
+// recording stages from such a slot are read at submission, after the mapping, instead of at record time.
+class PendingPageDestinations {
+public:
+    void Add(const std::vector<void*>& slots);
+    void Remove(const std::vector<void*>& slots) noexcept;
+    bool Overlaps(std::uint64_t va, std::uint64_t bytes) const noexcept;
+
+private:
+    mutable std::mutex mutex_;
+    std::unordered_map<std::uintptr_t, std::uint32_t> slots_; // slot -> queued mappings that change it
+    std::atomic<std::size_t> active_{0};
+};
+PendingPageDestinations& GlobalPendingPageDestinations() noexcept;
 
 struct PageMappingRange {
     UINT type;
@@ -26,6 +44,8 @@ public:
     struct Remap {
         std::vector<void*> destinations;
         std::vector<std::uintptr_t> pfns; // 0 unmaps
+        // Keeps the destinations pending (PendingPageDestinations) until the mapping ran or was given up.
+        std::shared_ptr<void> pending;
     };
     HRESULT Register(std::uintptr_t base, UINT count, HANDLE* handle);
     void Unregister(HANDLE handle);

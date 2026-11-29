@@ -46,6 +46,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(std::uint32_t, std::uintptr_t*, std::uintp
 BOOL WINAPI XMemFreePhysicalPages(std::uintptr_t, const std::uintptr_t*);
 void* WINAPI XMemVirtualAlloc(void*, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t);
 void* WINAPI XMemMapPhysicalPages(void*, std::uintptr_t, const std::uintptr_t*);
+BOOL WINAPI XMemMapPhysicalPagesScatter(void* const*, std::uintptr_t, const std::uintptr_t*);
 HRESULT WINAPI D3D12XboxCreateDevice(void* adapter, const void* creation_params, REFIID riid, void** pp_device);
 HRESULT WINAPI D3D12ConfigureVirtualMemoryX(void* config);
 HRESULT WINAPI XGCreateTextureComputer(const void* desc, void** computer_out);
@@ -4635,6 +4636,165 @@ bool TestTitleAddressResolution(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag)
     return ok;
 }
 
+// PKT-29 (M-01): a remap under a guest-VA buffer withdraws it, so the next binding imports the current pages; a placed
+// buffer keeps its native storage and its later address bindings are counted. Negative control: a redundant mapping of
+// the same page changes nothing.
+bool TestTitleRemaps(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using Release = ULONG(WINAPI*)(void*);
+    constexpr std::uintptr_t page = 65536;
+    std::uintptr_t n = 4, pfns[4]{};
+    if (!Check(XMemAllocatePhysicalPages(0, &n, pfns) && n == 4, "PKT-29 remaps: physical pages")) return false;
+    void* slot = XMemMapPhysicalPages(nullptr, 1, pfns);
+    void* placed_slot = XMemMapPhysicalPages(nullptr, 1, pfns + 2);
+    if (!Check(slot && placed_slot, "PKT-29 remaps: map one page each")) return false;
+    const auto va = reinterpret_cast<std::uint64_t>(slot);
+    const auto bind_uav = [dev](std::uint64_t address) {
+        void* alloc = nullptr;
+        void* cl = nullptr;
+        Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+        if (alloc)
+            Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+                dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+        // SetComputeRootUnorderedAccessView (+0x168) backs an unregistered guest address with a guest-VA buffer.
+        if (cl) Slot<void(WINAPI*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(cl, 0x168)(cl, 0u, address);
+        if (cl) {
+            Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+            reinterpret_cast<IUnknown*>(cl)->Release();
+        }
+        if (alloc) reinterpret_cast<IUnknown*>(alloc)->Release();
+    };
+    UINT kind = 0, reason = 0;
+    UINT64 first_native = 0, again_native = 0, native = 0;
+    auto& telemetry = xsx::GlobalTelemetry();
+    bind_uav(va + 0x40);
+    bool ok = Check(SUCCEEDED(diag->ResolveTitleAddress(va + 0x40, &kind, &reason, &first_native)) && kind == 1u && first_native,
+                    "PKT-29 remaps: the root UAV did not create a guest-VA buffer");
+    // Negative control: the same page again is no remap.
+    const auto retired_before = telemetry.remapped_backings_retired.load();
+    ok &= Check(XMemMapPhysicalPagesScatter(&slot, 1, pfns) &&
+                    SUCCEEDED(diag->ResolveTitleAddress(va + 0x40, &kind, &reason, &native)) && kind == 1u && native == first_native &&
+                    telemetry.remapped_backings_retired.load() == retired_before,
+                "PKT-29 remaps: a redundant mapping withdrew the guest-VA buffer");
+    // Another page under the guest-VA buffer: it is withdrawn, the address is title memory again.
+    ok &= Check(XMemMapPhysicalPagesScatter(&slot, 1, pfns + 1) &&
+                    SUCCEEDED(diag->ResolveTitleAddress(va + 0x40, &kind, &reason, &native)) && kind == 2u &&
+                    telemetry.remapped_backings_retired.load() == retired_before + 1,
+                "PKT-29 remaps (M-01): the guest-VA buffer of the previous page stayed bound after a remap");
+    bind_uav(va + 0x40);
+    ok &= Check(SUCCEEDED(diag->ResolveTitleAddress(va + 0x40, &kind, &reason, &again_native)) && kind == 1u && again_native &&
+                    again_native != first_native,
+                "PKT-29 remaps (M-01): the next binding did not import the current page");
+    // A placed buffer keeps its storage; its address bindings after the remap are counted.
+    D3D12_RESOURCE_DESC1 buf{};
+    buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buf.Width = page;
+    buf.Height = 1;
+    buf.DepthOrArraySize = 1;
+    buf.MipLevels = 1;
+    buf.SampleDesc.Count = 1;
+    buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    buf.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    void* placed = nullptr;
+    const auto placed_va = reinterpret_cast<std::uint64_t>(placed_slot);
+    ok &= Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, std::uint64_t, const D3D12_RESOURCE_DESC1*, std::uint32_t,
+                                                const D3D12_CLEAR_VALUE*, REFIID, void**)>(dev, 0x428)(
+                    dev, placed_va, &buf, 0u, nullptr, xsx::d3d::kIidID3D12Resource, &placed)) && placed,
+                "PKT-29 remaps: placed buffer");
+    const auto uses_before = telemetry.remapped_resource_uses.load();
+    ok &= Check(SUCCEEDED(diag->ResolveTitleAddress(placed_va + 0x100, &kind, &reason, &native)) && kind == 1u &&
+                    telemetry.remapped_resource_uses.load() == uses_before,
+                "PKT-29 remaps: a placed buffer without a remap was counted");
+    ok &= Check(XMemMapPhysicalPagesScatter(&placed_slot, 1, pfns + 3) &&
+                    SUCCEEDED(diag->ResolveTitleAddress(placed_va + 0x100, &kind, &reason, &native)) && kind == 1u &&
+                    telemetry.remapped_resource_uses.load() == uses_before + 1,
+                "PKT-29 remaps (M-01): an address binding of a placed buffer after a remap of its pages was not counted");
+    if (placed) Slot<Release>(placed, 0x10)(placed);
+    XMemMapPhysicalPages(slot, 1, nullptr);
+    XMemMapPhysicalPages(placed_slot, 1, nullptr);
+    XMemFreePhysicalPages(n, pfns);
+    if (ok) std::printf("[PASS] PKT-29 a remap withdraws guest-VA buffers of the previous pages and counts placed buffer uses\n");
+    return ok;
+}
+
+// PKT-29 (M-03): title memory a queued CopyPageMappingsBatchX maps is CPU input staged after the mapping, not an
+// uncommitted address. A WriteBufferImmediate to it lands in the new page once the queue reached the mapping.
+// Negative control: an uncommitted address no mapping is queued for stays a reported fault.
+bool TestPendingPageMapping(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using CopyPages = HRESULT(WINAPI*)(void*, UINT, const xsx::d3d::PageMappingBatch*, std::uintptr_t, UINT, UINT);
+    using FenceOp = HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64);
+    constexpr std::uintptr_t page = 65536;
+    void* queue = nullptr;
+    ID3D12Fence* gate = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    bool ok = Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(
+                        dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue)) && queue &&
+                        SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+                            dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&gate))) && gate,
+                    "PKT-29 pending mapping: queue and gate");
+    std::uintptr_t n = 2, pfns[2]{};
+    ok &= Check(XMemAllocatePhysicalPages(0, &n, pfns) && n == 2, "PKT-29 pending mapping: pool pages");
+    if (!ok) return false;
+    auto* pool = static_cast<std::uint32_t*>(XMemMapPhysicalPages(nullptr, n, pfns));
+    auto* alias = static_cast<std::uint32_t*>(XMemVirtualAlloc(nullptr, 2 * page, MEM_RESERVE, 0, PAGE_READWRITE));
+    if (!Check(pool && alias, "PKT-29 pending mapping: pool and destination")) return false;
+    const auto pool_base = reinterpret_cast<std::uintptr_t>(pool);
+    const auto dest = reinterpret_cast<std::uint64_t>(alias);
+    HANDLE pool_handle = nullptr;
+    ok &= Check(SUCCEEDED(Slot<HRESULT(WINAPI*)(void*, std::uintptr_t, UINT, HANDLE*)>(dev, 0x250)(dev, pool_base, 2, &pool_handle)) &&
+                    pool_handle, "PKT-29 pending mapping: register the pool");
+    // The queue waits for the gate; the mapping of pool page 1 at the destination is queued behind that wait.
+    Slot<FenceOp>(queue, 0x88)(queue, gate, 1);
+    xsx::d3d::PageMappingRange range{1, 1, 1};
+    xsx::d3d::PageMappingBatch batch{dest, 1, &range};
+    ok &= Check(SUCCEEDED(Slot<CopyPages>(queue, 0xf8)(queue, 1, &batch, pool_base, 2, 0)), "PKT-29 pending mapping: queue the mapping");
+    UINT kind = 0, reason = 0;
+    UINT64 native = 0;
+    ok &= Check(SUCCEEDED(diag->ResolveTitleAddress(dest + 16, &kind, &reason, &native)) && kind == 2u,
+                "PKT-29 pending mapping (M-03): a destination of a queued mapping is not CPU input");
+    ok &= Check(SUCCEEDED(diag->ResolveTitleAddress(dest + page + 16, &kind, &reason, &native)) && kind == 3u && reason == 2u,
+                "PKT-29 pending mapping: negative control, an uncommitted address without a queued mapping");
+    // A list that writes the destination with WriteBufferImmediate (+0x388).
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+    if (alloc)
+        Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    ok &= Check(alloc && cl, "PKT-29 pending mapping: command list");
+    auto& telemetry = xsx::GlobalTelemetry();
+    const auto dropped_before = telemetry.net_dropped_gpu_work.load();
+    if (cl) {
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER write{dest + 16, 0xC0FFEE29u};
+        Slot<void(WINAPI*)(void*, UINT, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER*, const D3D12_WRITEBUFFERIMMEDIATE_MODE*)>(
+            cl, 0x388)(cl, 1u, &write, nullptr);
+        ok &= Check(telemetry.net_dropped_gpu_work.load() == dropped_before,
+                    "PKT-29 pending mapping (M-03): a write to a queued mapping's destination was dropped");
+        Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl);
+        void* lists[] = {cl};
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1, lists);
+    }
+    Slot<FenceOp>(queue, 0x80)(queue, gate, 2);
+    ok &= Check(SUCCEEDED(gate->Signal(1)) && SUCCEEDED(gate->SetEventOnCompletion(2, nullptr)), "PKT-29 pending mapping: run the queue");
+    MEMORY_BASIC_INFORMATION info{};
+    VirtualQuery(alias, &info, sizeof(info));
+    ok &= Check(info.State == MEM_COMMIT && alias[4] == 0xC0FFEE29u && pool[page / sizeof(*pool) + 4] == 0xC0FFEE29u,
+                "PKT-29 pending mapping (M-03): the write did not land in the newly mapped page");
+    ok &= Check(SUCCEEDED(diag->ResolveTitleAddress(dest + page + 16, &kind, &reason, &native)) && kind == 3u,
+                "PKT-29 pending mapping: the unmapped neighbour became pending");
+    if (cl) reinterpret_cast<IUnknown*>(cl)->Release();
+    if (alloc) reinterpret_cast<IUnknown*>(alloc)->Release();
+    Slot<void(WINAPI*)(void*, HANDLE)>(dev, 0x258)(dev, pool_handle);
+    XMemMapPhysicalPages(alias, 1, nullptr);
+    XMemMapPhysicalPages(pool, n, nullptr);
+    XMemFreePhysicalPages(n, pfns);
+    gate->Release();
+    Slot<ULONG(WINAPI*)(void*)>(queue, 0x10)(queue);
+    if (ok) std::printf("[PASS] PKT-29 a queued page mapping's destination is staged and written after the mapping\n");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (!TestIndirectSignaturePlan() || !TestGuestAddressTable()) return 1;
     if (!TestGpuVaIndexSpaces()) return 1;
@@ -4690,6 +4850,7 @@ int main(int argc, char** argv) {
     if (!TestTitleAddressResolution(dev, diag)) return 1;
     if (!TestGpuRetirementHeldWork(diag->GetNativeDevice()) || !TestStaleViewNull(diag->GetNativeDevice()) ||
         !TestEnqueueMakeResident(dev)) return 1;
+    if (!TestTitleRemaps(dev, diag) || !TestPendingPageMapping(dev, diag)) return 1;
     // Placed resources the ABI test created; main adds two more below.
     xsx::d3d::XsxD3D12Telemetry abi_telemetry{};
     diag->GetTelemetry(&abi_telemetry);

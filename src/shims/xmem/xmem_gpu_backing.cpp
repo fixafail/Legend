@@ -10,7 +10,7 @@ bool UnifiedMemoryManager::QueryMappedRun(std::uintptr_t address, XMemMappedRun*
     if (!run) return false;
     *run = {};
     const auto slot = address & ~(kPageSize64K - 1);
-    std::shared_lock lock(mutex_);
+    SharedXMemLock lock(mutex_);
     const auto first = mapped_slots_.find(slot);
     if (first == mapped_slots_.end()) return false;
     const auto aperture = first->second.aperture;
@@ -62,7 +62,7 @@ HRESULT UnifiedMemoryManager::AcquireGpuBacking(std::uintptr_t guest, std::size_
         auto backing = std::make_unique<GpuBacking>();
         backing->guest = guest;
         backing->size = span_bytes;
-        std::unique_lock lock(mutex_);
+        ExclusiveXMemLock lock(mutex_);
         if (count > mapped_slots_.size()) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
         backing->page_ids.reserve(count);
         for (std::size_t i = 0; i < count; ++i) {
@@ -148,7 +148,7 @@ void UnifiedMemoryManager::ReleaseGpuBacking(void* lease) noexcept {
     if (!lease) return;
     std::unique_ptr<GpuBacking> released;
     {
-        std::unique_lock lock(mutex_);
+        ExclusiveXMemLock lock(mutex_);
         const auto it = std::find_if(gpu_backings_.begin(), gpu_backings_.end(),
                                      [lease](const auto& owner) { return owner.get() == lease; });
         if (it == gpu_backings_.end()) return;

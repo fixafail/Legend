@@ -1,7 +1,9 @@
 #include "shims/xmem/xmem_manager.h"
 #include "common/logger.h"
+#include "common/telemetry.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +16,26 @@ namespace {
 
 constexpr std::size_t kSectionPages = 4096; // 4096 * 64 KiB = 256 MiB per backing section
 constexpr std::uint32_t kMax21BitPageId = (1u << 20) - 1u;
+constexpr std::size_t kSmallMinBytes = 16;
+
+// PKT-29 (C-01): the size class of a small block: the power of two that holds the bytes and the alignment.
+// Blocks of class c sit at multiples of c inside a 64-KiB aligned page, so every alignment up to c holds.
+std::size_t SmallClassIndex(std::size_t bytes, std::size_t align) noexcept {
+    const auto need = std::bit_ceil((std::max)({bytes, align, kSmallMinBytes}));
+    return static_cast<std::size_t>(std::countr_zero(need) - std::countr_zero(kSmallMinBytes));
+}
+
+// A guest region at an address the title chose that lies above the 40-bit GPU address limit (C-01): the CPU can use
+// it, a GPU pointer to it cannot be translated (PKT-27 reports such a binding).
+void ReportAboveGpuLimit(const char* call, std::uintptr_t address, std::size_t bytes) noexcept {
+    if (address + bytes <= kGuestGpuVaLimit) return;
+    const auto n = xsx::GlobalTelemetry().xmem_above_gpu_limit.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n > 16u && (n % 1024u) != 0u) return;
+    char msg[200]{};
+    std::snprintf(msg, sizeof(msg), "%s placed guest memory 0x%llX +0x%zX above the 40-bit GPU address limit (#%llu)",
+                  call, static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(n));
+    XSX_LOG_ERROR("xmem.dll", msg);
+}
 
 // Windows allocations are normally disjoint. Foreign reservations committed in
 // overlapping pieces retain their full lookup semantics through the slow path.
@@ -48,7 +70,7 @@ UnifiedMemoryManager& UnifiedMemoryManager::Instance() {
 }
 
 UnifiedMemoryManager::~UnifiedMemoryManager() {
-    std::unique_lock lock(mutex_);
+    ExclusiveXMemLock lock(mutex_);
     for (const auto& [slot_va, slot] : mapped_slots_) {
         (void)slot;
         UnmapViewOfFile2(GetCurrentProcess(), reinterpret_cast<PVOID>(slot_va), MEM_PRESERVE_PLACEHOLDER);
@@ -71,7 +93,8 @@ void* UnifiedMemoryManager::Alloc(std::size_t size, std::uint64_t attributes) {
     void* ptr = nullptr;
     bool used_virtual = false;
 
-    const bool page_granular = align >= kPageSize64K || alloc_size >= kPageSize64K;
+    // Blocks above the largest small class (32 KiB) take whole 64-KiB pages.
+    const bool page_granular = SmallClassIndex(alloc_size, align) >= kSmallClassCount;
     if (page_granular) {
         const std::size_t commit_size = AlignUp(alloc_size, kPageSize64K);
         MEM_ADDRESS_REQUIREMENTS req = GuestAddressRequirements(align);
@@ -94,18 +117,75 @@ void* UnifiedMemoryManager::Alloc(std::size_t size, std::uint64_t attributes) {
         }
         used_virtual = true;
     } else {
-        ptr = _aligned_malloc(alloc_size, align);
-        used_virtual = false;
+        // PKT-29 (C-01): small blocks are guest memory too. The CRT heap has no address limit; these come from
+        // 64-KiB guest pages below kGuestGpuVaLimit.
+        ExclusiveXMemLock lock(mutex_);
+        std::uint8_t small_class = 0;
+        ptr = AllocSmallLocked(alloc_size, align, &small_class);
+        if (!ptr) return nullptr;
+        const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        AllocationRecord record{alloc_size, false, ep};
+        record.small_class = small_class;
+        TrackAllocationLocked(reinterpret_cast<std::uintptr_t>(ptr), std::move(record));
+        total_heap_and_virtual_bytes_ += alloc_size;
+        return ptr;
     }
 
     if (ptr) {
-        std::unique_lock lock(mutex_);
+        ExclusiveXMemLock lock(mutex_);
         const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        const std::size_t tracked = used_virtual ? AlignUp(alloc_size, kPageSize64K) : alloc_size;
+        const std::size_t tracked = AlignUp(alloc_size, kPageSize64K);
         TrackAllocationLocked(reinterpret_cast<std::uintptr_t>(ptr), {tracked, used_virtual, ep});
         total_heap_and_virtual_bytes_ += tracked;
     }
     return ptr;
+}
+
+void* UnifiedMemoryManager::AllocSmallLocked(std::size_t bytes, std::size_t align, std::uint8_t* small_class) {
+    const auto index = SmallClassIndex(bytes, align);
+    if (index >= kSmallClassCount) return nullptr; // callers send 64 KiB and more to the page path
+    auto& free_list = small_free_[index];
+    if (free_list.empty()) {
+        // One fresh 64-KiB guest page carved into blocks of this class.
+        MEM_ADDRESS_REQUIREMENTS req = GuestAddressRequirements(kPageSize64K);
+        MEM_EXTENDED_PARAMETER ext{};
+        ext.Type = MemExtendedParameterAddressRequirements;
+        ext.Pointer = &req;
+        void* page = VirtualAlloc2(GetCurrentProcess(), nullptr, kPageSize64K,
+                                   MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE, &ext, 1);
+        if (!page) page = VirtualAlloc2(GetCurrentProcess(), nullptr, kPageSize64K, MEM_RESERVE | MEM_COMMIT,
+                                        PAGE_READWRITE, &ext, 1);
+        if (!page) {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg), "XMemAlloc small block below the 40-bit limit failed size=0x%zX align=0x%zX err=%lu",
+                          bytes, align, GetLastError());
+            XSX_LOG_ERROR("xmem.dll", msg);
+            return nullptr;
+        }
+        const auto base = reinterpret_cast<std::uintptr_t>(page);
+        const std::size_t block = kSmallMinBytes << index;
+        try {
+            // Room for every block of the class, so a later free never allocates.
+            free_list.reserve(small_blocks_[index] + kPageSize64K / block);
+            small_pages_.insert(base);
+        } catch (const std::bad_alloc&) {
+            VirtualFree(page, 0, MEM_RELEASE);
+            return nullptr;
+        }
+        small_blocks_[index] += kPageSize64K / block;
+        // Lower addresses are handed out first.
+        for (std::size_t offset = kPageSize64K; offset > 0; offset -= block) free_list.push_back(base + offset - block);
+    }
+    const auto block = free_list.back();
+    free_list.pop_back();
+    *small_class = static_cast<std::uint8_t>(index + 1u);
+    return reinterpret_cast<void*>(block);
+}
+
+void UnifiedMemoryManager::FreeSmallLocked(std::uintptr_t block, std::uint8_t small_class) noexcept {
+    const std::size_t index = small_class - 1u;
+    // reserve() at page creation leaves room for every block of the class.
+    small_free_[index].push_back(block);
 }
 
 void UnifiedMemoryManager::Free(void* address, std::uint64_t attributes) {
@@ -118,7 +198,7 @@ void UnifiedMemoryManager::Free(void* address, std::uint64_t attributes) {
     bool found = false;
     bool aperture_found = false;
     {
-        std::unique_lock lock(mutex_);
+        ExclusiveXMemLock lock(mutex_);
         const auto it = live_allocations_.find(va);
         if (it != live_allocations_.end()) {
             rec = std::move(it->second);
@@ -126,6 +206,17 @@ void UnifiedMemoryManager::Free(void* address, std::uint64_t attributes) {
             live_allocations_.erase(it);
             found = true;
             global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed);
+            if (rec.small_class) {
+                FreeSmallLocked(va, rec.small_class);
+                return;
+            }
+        } else if (small_pages_.contains(va & ~(static_cast<std::uintptr_t>(kPageSize64K) - 1u))) {
+            // PKT-29: a block of a small-block page that is not live (a second free). Releasing the address would
+            // release the whole page with the other live blocks in it.
+            char msg[128]{};
+            std::snprintf(msg, sizeof(msg), "XMemFree of a small block that is not allocated: %p (ignored)", address);
+            XSX_LOG_ERROR("xmem.dll", msg);
+            return;
         } else {
             const auto ap_it = std::find_if(apertures_.begin(), apertures_.end(),
                                             [va](const ApertureRecord& ap) noexcept { return ap.base == va; });
@@ -160,15 +251,15 @@ void UnifiedMemoryManager::Free(void* address, std::uint64_t attributes) {
             }
             return;
         }
-        _aligned_free(address);
+        // PKT-29 (C-01): XMem hands out no CRT blocks any more; freeing an address XMem did not allocate on the CRT
+        // heap would corrupt it.
+        char msg[128]{};
+        std::snprintf(msg, sizeof(msg), "XMemFree of an address XMem did not allocate: %p (ignored)", address);
+        XSX_LOG_ERROR("xmem.dll", msg);
         return;
     }
 
-    if (rec.is_virtual_alloc) {
-        VirtualFree(address, 0, MEM_RELEASE);
-    } else {
-        _aligned_free(address);
-    }
+    if (rec.is_virtual_alloc) VirtualFree(address, 0, MEM_RELEASE);
 }
 
 void* UnifiedMemoryManager::ReservePlaceholderApertureLocked(void* desired_addr,
@@ -228,7 +319,7 @@ void* UnifiedMemoryManager::VirtualAllocExXbox(void* address,
     const bool large_pages = (alloc_type & 0x20000000u) != 0 || (mem_attributes & 0x20u) != 0;
     const std::size_t align = large_pages ? kPageSize2M : kPageSize64K;
 
-    std::unique_lock lock(mutex_);
+    ExclusiveXMemLock lock(mutex_);
 
     // Reserve-only aperture or Xbox sub-placeholder re-typing (0x20406000 without MEM_COMMIT)
     if (is_reserve && !is_commit) {
@@ -275,6 +366,8 @@ void* UnifiedMemoryManager::VirtualAllocExXbox(void* address,
                           "ReservePlaceholderAperture failed addr=%p size=0x%zX type=0x%X attr=0x%X prot=0x%X err=%lu",
                           address, aligned_size, alloc_type, mem_attributes, protect, GetLastError());
             XSX_LOG_ERROR("xmem.dll", msg);
+        } else if (address) {
+            ReportAboveGpuLimit("XMemVirtualAlloc", reinterpret_cast<std::uintptr_t>(base), aligned_size);
         }
         return base;
     }
@@ -305,6 +398,7 @@ void* UnifiedMemoryManager::VirtualAllocExXbox(void* address,
     if (ptr) {
         const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
         const auto pva = reinterpret_cast<std::uintptr_t>(ptr);
+        if (address) ReportAboveGpuLimit("XMemVirtualAlloc", pva, aligned_size);
         if (is_reserve) {
             TrackAllocationLocked(pva, {aligned_size, true, ep});
             total_heap_and_virtual_bytes_ += aligned_size;
@@ -387,7 +481,7 @@ bool UnifiedMemoryManager::AllocatePhysicalPages(std::uint32_t flags,
         return false;
     }
 
-    std::unique_lock lock(mutex_);
+    ExclusiveXMemLock lock(mutex_);
     const std::size_t count = static_cast<std::size_t>(*num_pages_inout);
     if (!EnsureSectionCapacityLocked(count)) {
         return false;
@@ -410,17 +504,61 @@ bool UnifiedMemoryManager::FreePhysicalPages(std::uintptr_t num_pages, const std
     if (!page_array && num_pages > 0) {
         return false;
     }
-    std::unique_lock lock(mutex_);
-    global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed);
-    for (std::uintptr_t i = 0; i < num_pages; ++i) {
-        const std::uint64_t pfn = page_array[i];
-        if (pfn == 0) {
-            continue;
+    ExclusiveXMemLock lock(mutex_);
+    // PKT-29 (C-02): the whole list is checked before any page changes. A list that names a page that is not
+    // allocated, or one page twice, frees nothing (before, the pages ahead of the bad entry were already free).
+    std::vector<std::uint64_t> ids;
+    try {
+        ids.reserve(static_cast<std::size_t>(num_pages));
+        for (std::uintptr_t i = 0; i < num_pages; ++i) {
+            const std::uint64_t pfn = page_array[i];
+            if (pfn == 0) continue;
+            const std::uint64_t page_id = pfn >> 4;
+            if (page_id == 0 || page_id >= physical_pages_.size() || !physical_pages_[page_id].allocated) {
+                char msg[160]{};
+                std::snprintf(msg, sizeof(msg), "XMemFreePhysicalPages entry %llu names page 0x%llX that is not allocated; "
+                              "nothing freed", static_cast<unsigned long long>(i), static_cast<unsigned long long>(pfn));
+                XSX_LOG_ERROR("xmem.dll", msg);
+                return false;
+            }
+            ids.push_back(page_id);
         }
-        const std::uint64_t page_id = pfn >> 4;
-        if (page_id == 0 || page_id >= physical_pages_.size() || !physical_pages_[page_id].allocated) {
+        std::vector<std::uint64_t> sorted = ids;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+            XSX_LOG_ERROR("xmem.dll", "XMemFreePhysicalPages names a page twice; nothing freed");
             return false;
         }
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    // A page that a guest slot still maps is unmapped first, as AWE's FreeUserPhysicalPages does. Before, the slot
+    // kept the page's bytes while the page went back to the free list: its next owner and the stale slot aliased.
+    bool any_mapped = false;
+    for (const auto id : ids) any_mapped |= physical_pages_[id].mappings != 0;
+    if (any_mapped) {
+        std::vector<std::uintptr_t> slots;
+        try {
+            const std::unordered_set<std::uint64_t> freed(ids.begin(), ids.end());
+            for (const auto& [slot_va, slot] : mapped_slots_)
+                if (freed.contains(slot.pfn >> 4)) slots.push_back(slot_va);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        for (const auto slot_va : slots) {
+            if (!MapSingle64KSlotLocked(slot_va, 0)) return false; // reported by the unmap; no page freed yet
+        }
+        xsx::GlobalTelemetry().xmem_freed_mapped_pages.fetch_add(slots.size(), std::memory_order_relaxed);
+        static std::atomic<std::uint32_t> logged{0};
+        if (logged.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg), "XMemFreePhysicalPages unmapped %zu guest slots that still mapped freed pages",
+                          slots.size());
+            XSX_LOG_WARN("xmem.dll", msg);
+        }
+    }
+    global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed);
+    for (const auto page_id : ids) {
         auto& page = physical_pages_[page_id];
         page.allocated = false;
         if (page.gpu_pins) InvalidateGpuPageLocked(page);
@@ -603,7 +741,9 @@ bool UnifiedMemoryManager::MapSingle64KSlotLocked(std::uintptr_t slot_va, std::u
         }
         if (!gpu_backings_.empty()) InvalidateGpuMappingLocked(slot_va);
         const auto aperture = mapped_it->second.aperture;
+        ReleaseSlotPageLocked(mapped_it->second.pfn);
         mapped_slots_.erase(mapped_it);
+        NoteLiveRemapLocked(slot_va);
         free_placeholders_[slot_va] = {kPageSize64K, aperture};
         CoalescePlaceholdersLocked(slot_va);
         global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed);
@@ -619,12 +759,20 @@ bool UnifiedMemoryManager::MapSingle64KSlotLocked(std::uintptr_t slot_va, std::u
         if (mapped_it->second.pfn == pfn_entry) {
             return true;
         }
+        // PKT-29 (C-03): from here until MapViewOfFile3 the slot is a placeholder. A concurrent access faults there;
+        // the fault handler waits for this remap and retries it (AccessRacedRemap).
         if (!UnmapViewOfFile2(GetCurrentProcess(), reinterpret_cast<PVOID>(slot_va), MEM_PRESERVE_PLACEHOLDER)) {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg), "UnmapViewOfFile2 for a remap failed at 0x%llX err=%lu",
+                          static_cast<unsigned long long>(slot_va), GetLastError());
+            XSX_LOG_ERROR("xmem.dll", msg);
             return false;
         }
         if (!gpu_backings_.empty()) InvalidateGpuMappingLocked(slot_va);
         const auto aperture = mapped_it->second.aperture;
+        ReleaseSlotPageLocked(mapped_it->second.pfn);
         mapped_slots_.erase(mapped_it);
+        NoteLiveRemapLocked(slot_va);
         free_placeholders_[slot_va] = {kPageSize64K, aperture};
     }
 
@@ -658,7 +806,68 @@ bool UnifiedMemoryManager::MapSingle64KSlotLocked(std::uintptr_t slot_va, std::u
     const auto aperture = slot->second.aperture;
     free_placeholders_.erase(slot);
     mapped_slots_[slot_va] = SlotMapping{pfn_entry, ep, aperture};
+    ++pinfo.mappings;
     return true;
+}
+
+void UnifiedMemoryManager::ReleaseSlotPageLocked(std::uintptr_t pfn_entry) noexcept {
+    const auto id = pfn_entry >> 4;
+    if (id && id < physical_pages_.size() && physical_pages_[id].mappings) --physical_pages_[id].mappings;
+}
+
+void UnifiedMemoryManager::NoteLiveRemapLocked(std::uintptr_t slot_va) noexcept {
+    const auto generation = remap_generation_.load(std::memory_order_relaxed) + 1u;
+    if (remap_log_.capacity() < kRemapLogCapacity) {
+        try {
+            remap_log_.reserve(kRemapLogCapacity);
+        } catch (const std::bad_alloc&) {
+        }
+    }
+    if (remap_log_.capacity() >= kRemapLogCapacity) {
+        if (remap_log_.size() < kRemapLogCapacity) remap_log_.push_back({generation, slot_va});
+        else remap_log_[remap_log_next_] = {generation, slot_va};
+        remap_log_next_ = (remap_log_next_ + 1u) % kRemapLogCapacity;
+    } else {
+        // Without the log the GPU side sees a lost record and treats every slot as changed.
+        remap_log_lost_through_ = generation;
+    }
+    remap_generation_.store(generation, std::memory_order_release);
+    xsx::GlobalTelemetry().xmem_live_remaps.fetch_add(1u, std::memory_order_relaxed);
+}
+
+std::size_t UnifiedMemoryManager::CopyRemaps(std::uint64_t after, std::uintptr_t* slots, std::size_t capacity,
+                                             std::uint64_t* newest, bool* lost) const noexcept {
+    if (newest) *newest = after;
+    if (lost) *lost = false;
+    SharedXMemLock lock(mutex_);
+    const auto current = remap_generation_.load(std::memory_order_acquire);
+    if (current <= after) return 0;
+    // The ring holds the newest kept records; the oldest kept generation is current - kept + 1.
+    const std::size_t kept = remap_log_.size();
+    const std::uint64_t oldest = current - kept + 1u;
+    if (!kept || after + 1u < oldest || after < remap_log_lost_through_) {
+        if (lost) *lost = true;
+        if (newest) *newest = current;
+        return 0;
+    }
+    std::size_t copied = 0;
+    // Records are generation-ordered starting at the ring's oldest entry.
+    const std::size_t start = kept < kRemapLogCapacity ? 0u : remap_log_next_;
+    const std::size_t skip = static_cast<std::size_t>(after + 1u - oldest);
+    for (std::size_t i = skip; i < kept && copied < capacity; ++i) {
+        const auto& record = remap_log_[(start + i) % kept];
+        if (slots) slots[copied] = record.slot;
+        if (newest) *newest = record.generation;
+        ++copied;
+    }
+    return copied;
+}
+
+bool UnifiedMemoryManager::AccessRacedRemap(std::uintptr_t address) const noexcept {
+    // A thread that holds a lock of the manager is never made to wait for it (it faulted for another reason).
+    if (t_xmem_lock_depth != 0 || remap_generation_.load(std::memory_order_acquire) == 0) return false;
+    SharedXMemLock lock(mutex_); // waits for a remap in progress
+    return mapped_slots_.contains(address & ~(static_cast<std::uintptr_t>(kPageSize64K) - 1u));
 }
 
 void* UnifiedMemoryManager::MapPhysicalPages(void* virtual_address,
@@ -668,7 +877,7 @@ void* UnifiedMemoryManager::MapPhysicalPages(void* virtual_address,
         return nullptr;
     }
 
-    std::unique_lock lock(mutex_);
+    ExclusiveXMemLock lock(mutex_);
     void* base = virtual_address;
     if (!base) {
         base = ReservePlaceholderApertureLocked(nullptr, static_cast<std::size_t>(num_pages) * kPageSize64K, kPageSize64K);
@@ -678,10 +887,12 @@ void* UnifiedMemoryManager::MapPhysicalPages(void* virtual_address,
     }
 
     const std::uintptr_t base_va = reinterpret_cast<std::uintptr_t>(base);
+    // PKT-29: a batch with an invalid entry changes no slot (before, the slots ahead of it were already remapped).
+    if (!MappingBatchValidLocked(nullptr, base_va, num_pages, page_array)) return nullptr;
     for (std::uintptr_t i = 0; i < num_pages; ++i) {
         const std::uintptr_t pfn = page_array ? page_array[i] : 0;
         if (!MapSingle64KSlotLocked(base_va + i * kPageSize64K, pfn)) {
-            return nullptr;
+            return nullptr; // a Windows mapping call failed; it was reported
         }
     }
     static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_BUFFER_BACKING", nullptr, 0) != 0;
@@ -719,7 +930,7 @@ void* UnifiedMemoryManager::MapPhysicalPages(void* virtual_address,
 
 bool UnifiedMemoryManager::GetMappedPhysicalPages(std::uintptr_t base, std::size_t count, std::uintptr_t* pfns) const {
     if (!pfns || !count || (base & (kPageSize64K - 1)) || count > (UINTPTR_MAX - base) / kPageSize64K) return false;
-    std::shared_lock lock(mutex_);
+    SharedXMemLock lock(mutex_);
     for (std::size_t i = 0; i < count; ++i) {
         const auto it = mapped_slots_.find(base + i * kPageSize64K);
         if (it == mapped_slots_.end()) return false;
@@ -735,13 +946,53 @@ bool UnifiedMemoryManager::MapPhysicalPagesScatter(void* const* virtual_addresse
         return false;
     }
 
-    std::unique_lock lock(mutex_);
+    ExclusiveXMemLock lock(mutex_);
+    std::vector<std::uintptr_t> slots;
+    try {
+        slots.reserve(static_cast<std::size_t>(num_pages));
+        for (std::uintptr_t i = 0; i < num_pages; ++i) slots.push_back(reinterpret_cast<std::uintptr_t>(virtual_addresses[i]));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    if (!MappingBatchValidLocked(slots.data(), 0, num_pages, page_array)) return false;
     for (std::uintptr_t i = 0; i < num_pages; ++i) {
-        const std::uintptr_t slot_va = reinterpret_cast<std::uintptr_t>(virtual_addresses[i]);
         const std::uintptr_t pfn = page_array ? page_array[i] : 0;
-        if (!MapSingle64KSlotLocked(slot_va, pfn)) {
-            return false;
+        if (!MapSingle64KSlotLocked(slots[i], pfn)) {
+            return false; // a Windows mapping call failed; it was reported
         }
+    }
+    return true;
+}
+
+bool UnifiedMemoryManager::SlotMappableLocked(std::uintptr_t slot_va) const {
+    if (mapped_slots_.contains(slot_va)) return true;
+    auto it = free_placeholders_.upper_bound(slot_va);
+    if (it == free_placeholders_.begin()) return false;
+    --it;
+    return slot_va >= it->first && slot_va + kPageSize64K <= it->first + it->second.bytes;
+}
+
+bool UnifiedMemoryManager::MappingBatchValidLocked(const std::uintptr_t* slots, std::uintptr_t base, std::uintptr_t count,
+                                                   const std::uintptr_t* page_array) const {
+    if (!slots && count > (UINTPTR_MAX - base) / kPageSize64K) return false;
+    for (std::uintptr_t i = 0; i < count; ++i) {
+        const auto slot_va = slots ? slots[i] : base + i * kPageSize64K;
+        const auto pfn = page_array ? page_array[i] : 0;
+        const char* problem = nullptr;
+        if (slot_va & (kPageSize64K - 1u)) {
+            problem = "an unaligned guest address";
+        } else if (pfn) {
+            const auto id = pfn >> 4;
+            if (!id || id >= physical_pages_.size() || !physical_pages_[id].allocated) problem = "a page that is not allocated";
+            else if (!SlotMappableLocked(slot_va)) problem = "a guest address outside every XMem reservation";
+        }
+        if (!problem) continue;
+        char msg[200]{};
+        std::snprintf(msg, sizeof(msg), "XMem mapping entry %llu (guest 0x%llX page 0x%llX) names %s; no slot of the batch changed",
+                      static_cast<unsigned long long>(i), static_cast<unsigned long long>(slot_va),
+                      static_cast<unsigned long long>(pfn), problem);
+        XSX_LOG_ERROR("xmem.dll", msg);
+        return false;
     }
     return true;
 }
@@ -790,7 +1041,7 @@ bool UnifiedMemoryManager::QueryVirtualMemory(HANDLE process,
     }
 
     const std::uintptr_t va = reinterpret_cast<std::uintptr_t>(address);
-    std::shared_lock lock(mutex_);
+    SharedXMemLock lock(mutex_);
     if (info_out->mbi.State != MEM_FREE && IsXMemAddressLocked(va)) {
         info_out->xbox_flags = 0x3u;
         info_out->memory_type = 1u;
@@ -807,7 +1058,7 @@ bool UnifiedMemoryManager::GetWorkingSetStatistics(std::uint32_t pool_flags,
     }
     std::memset(stats_out, 0, sizeof(*stats_out));
 
-    std::shared_lock lock(mutex_);
+    SharedXMemLock lock(mutex_);
     const std::uint64_t used = (std::max<std::uint64_t>)(
         total_heap_and_virtual_bytes_ + total_physical_bytes_, kPageSize64K);
 
@@ -844,7 +1095,7 @@ bool UnifiedMemoryManager::WritePhysicalPages(const std::uintptr_t* page_array,
     std::size_t page_idx = 0;
     std::size_t in_page_off = static_cast<std::size_t>(page_offset) & (kPageSize64K - 1);
 
-    std::unique_lock lock(mutex_);
+    ExclusiveXMemLock lock(mutex_);
     const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
     while (remaining > 0) {
         const std::uintptr_t pfn = page_array[page_idx];
@@ -923,7 +1174,7 @@ void UnifiedMemoryManager::NotifyUmaWrite(const void* va, std::size_t byte_count
         return;
     }
 
-    std::unique_lock lock(mutex_);
+    ExclusiveXMemLock lock(mutex_);
     const std::uint64_t ep = global_uma_epoch_.fetch_add(1u, std::memory_order_relaxed) + 1u;
 
     const std::uintptr_t first_slot = start_va & ~(static_cast<std::uintptr_t>(kPageSize64K) - 1u);
@@ -977,7 +1228,7 @@ bool UnifiedMemoryManager::QueryUmaRangeState(std::uint64_t base_va,
     bool any_resident = false;
     std::uint64_t max_ep = 0ULL;
 
-    std::shared_lock lock(mutex_);
+    SharedXMemLock lock(mutex_);
 
     for (auto it = FirstAllocationInRange(live_allocations_, base_va, overlapping_allocations_);
          it != live_allocations_.end() && it->first < end_va; ++it) {

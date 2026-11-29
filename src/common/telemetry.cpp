@@ -441,6 +441,19 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
                       static_cast<unsigned long long>(b.stale_views_nulled.load(std::memory_order_relaxed)),
                       static_cast<unsigned long long>(b.retirement_signals_held.load(std::memory_order_relaxed)));
         os << buf;
+        std::snprintf(buf, sizeof(buf),
+                      "  %-42s | live_remaps=%llu remap_retries=%llu freed_mapped=%llu above_40bit=%llu clzero_faults=%llu "
+                      "pending_map_stages=%llu remapped_uses=%llu reimported=%llu\n",
+                      "Memory mapping (PKT-29)",
+                      static_cast<unsigned long long>(b.xmem_live_remaps.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.xmem_remap_retries.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.xmem_freed_mapped_pages.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.xmem_above_gpu_limit.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.veh_clzero_faults.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.pending_mapping_stages.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.remapped_resource_uses.load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(b.remapped_backings_retired.load(std::memory_order_relaxed)));
+        os << buf;
         const auto trims = b.uma_mip_trims.load(std::memory_order_relaxed);
         std::snprintf(buf, sizeof(buf), "  %-42s | %s mip_trims=%llu (DEC-200 texture budget)\n",
                       "Quality reductions (user decision)", trims ? "REDUCED" : "none",

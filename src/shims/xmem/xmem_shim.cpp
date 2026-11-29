@@ -99,13 +99,57 @@ std::size_t DecodeClwbLength(const unsigned char* ip) noexcept {
     return len;
 }
 
+// PKT-29 (C-09): CLZERO zeroes its line like the hardware: a fault while writing is the instruction's own fault.
+// Returns false with the faulting address when the line is not writable.
+int CaptureWriteFault(const EXCEPTION_POINTERS* inner, std::uintptr_t* fault) noexcept {
+    if (inner->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION &&
+        inner->ExceptionRecord->ExceptionCode != EXCEPTION_IN_PAGE_ERROR)
+        return EXCEPTION_CONTINUE_SEARCH;
+    *fault = inner->ExceptionRecord->NumberParameters >= 2
+                 ? static_cast<std::uintptr_t>(inner->ExceptionRecord->ExceptionInformation[1])
+                 : 0u;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+bool ZeroCacheLine(void* line, std::uintptr_t* fault) noexcept {
+    __try {
+        std::memset(line, 0, 64u);
+        return true;
+    } __except (CaptureWriteFault(GetExceptionInformation(), fault)) {
+        return false;
+    }
+}
+
 // AMD-Zen-Befehle CLZERO ([67] 0F 01 FC), MONITORX ([67] 0F 01 FA), MWAITX ([67] 0F 01 FB)
 // und CLWB (66 [REX] 0F AE /6) auf Host-CPUs ohne Support (#UD) emulieren.
 LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
-    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord ||
-        ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) {
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    // PKT-29 (C-03): a read or write that hit a slot while a remap replaced its page (the slot was a placeholder for
+    // a moment) is retried once the remap has finished, as the console's atomic page-table update would have served
+    // it. Any other access fault goes on to the title's handlers unchanged.
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 &&
+        ep->ExceptionRecord->ExceptionInformation[0] <= 1u) {
+        const auto address = static_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+        auto& memory = xsx::mem::UnifiedMemoryManager::Instance();
+        // A slot that is mapped and still faults at the same address without another remap in between is not a remap
+        // race (a protection the title set, for example); after a few retries it goes on to the title's handlers.
+        thread_local std::uintptr_t last_address = 0;
+        thread_local std::uint64_t last_generation = 0;
+        thread_local unsigned retries = 0;
+        const auto generation = memory.RemapGeneration();
+        if (address != last_address || generation != last_generation) {
+            last_address = address;
+            last_generation = generation;
+            retries = 0;
+        }
+        if (retries < 4u && memory.AccessRacedRemap(address)) {
+            ++retries;
+            xsx::GlobalTelemetry().xmem_remap_retries.fetch_add(1u, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT* ctx = ep->ContextRecord;
     const auto* ip = reinterpret_cast<const unsigned char*>(ctx->Rip);
     xsx::cpu::Sse4aBitField bitfield{};
@@ -139,7 +183,19 @@ LONG CALLBACK XsxCpuCompatVeh(EXCEPTION_POINTERS* ep) {
             if ((n & 0xFFFu) == 0u) xsx::MaybeTick1Hz();
             const DWORD64 base_addr = p67 ? (ctx->Rax & 0xFFFFFFFFULL) : ctx->Rax;
             void* line = reinterpret_cast<void*>(base_addr & ~static_cast<DWORD64>(63u));
-            std::memset(line, 0, 64u);
+            std::uintptr_t fault = 0;
+            if (!ZeroCacheLine(line, &fault)) {
+                // The title sees what the hardware raises: a write access violation at the CLZERO instruction, with
+                // RIP unchanged (before, the fault came from inside this handler).
+                auto* record = ep->ExceptionRecord;
+                record->ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+                record->ExceptionFlags = 0;
+                record->NumberParameters = 2;
+                record->ExceptionInformation[0] = 1u;
+                record->ExceptionInformation[1] = fault ? fault : reinterpret_cast<ULONG_PTR>(line);
+                xsx::GlobalTelemetry().veh_clzero_faults.fetch_add(1u, std::memory_order_relaxed);
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
             ctx->Rip += static_cast<DWORD64>(p67 + 3u);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -351,6 +407,20 @@ void WINAPI XMemNotifyUmaWrite(const void* va, std::size_t byte_count) {
 std::uint64_t WINAPI XMemGetUmaEpoch() {
     PreloadOnFirstUse();
     return xsx::mem::UnifiedMemoryManager::Instance().UmaEpoch();
+}
+
+// PKT-29 (M-01): the generation of the newest live remap (0 before the first) and the slots of the remaps after a
+// generation, for the GPU side. Not part of the console API.
+std::uint64_t WINAPI XMemGetRemapGeneration() {
+    return xsx::mem::UnifiedMemoryManager::Instance().RemapGeneration();
+}
+
+std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t* slots, std::size_t capacity, std::uint64_t* newest,
+                                  BOOL* lost) {
+    bool missing = false;
+    const auto copied = xsx::mem::UnifiedMemoryManager::Instance().CopyRemaps(after, slots, capacity, newest, &missing);
+    if (lost) *lost = missing ? TRUE : FALSE;
+    return copied;
 }
 
 BOOL WINAPI XMemQueryUmaRangeState(std::uint64_t base_va,

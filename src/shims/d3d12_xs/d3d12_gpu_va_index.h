@@ -22,6 +22,7 @@ struct GpuVaMatch {
     ID3D12Resource* resource = nullptr;
     UINT64 offset = 0;
     D3D12_GPU_VIRTUAL_ADDRESS translated = 0;
+    const void* owner = nullptr; // the registration's owner (PKT-29)
 };
 
 // Which base of a registration an address is compared with (PKT-27). Title and native GPU addresses
@@ -39,8 +40,44 @@ class GpuVaIndex {
 public:
     void Insert(const void* owner, GpuVaMapping mapping) {
         if (!mapping.bytes || (!mapping.guest && !mapping.native)) return;
-        auto& entry = entries_.emplace(owner, Entry{mapping, next_order_++})->second;
+        auto& entry = entries_.emplace(owner, Entry{mapping, next_order_++, owner})->second;
         VisitBuckets(entry, [&](auto& level, UINT64 key) { level[key].push_back(&entry); });
+    }
+
+    // Whether the owner still has the registration at this title base for this resource (PKT-29).
+    bool HasRegistration(const void* owner, D3D12_GPU_VIRTUAL_ADDRESS guest, const ID3D12Resource* resource) const {
+        const auto [first, last] = entries_.equal_range(owner);
+        for (auto it = first; it != last; ++it)
+            if (it->second.mapping.guest == guest && it->second.mapping.resource == resource) return true;
+        return false;
+    }
+
+    // PKT-29 (M-01): every registration whose title range overlaps [begin, end), once each; end - begin is at most
+    // 64 KiB (one slot). An entry sits in the buckets of its first and last byte at the level where it spans at most
+    // two buckets, and a range of at most 64 KiB touches at most two buckets of every level, so an overlapping entry is
+    // in a bucket of the range.
+    template <class F>
+    void ForEachTitleOverlap(UINT64 begin, UINT64 end, F visit) const {
+        if (end <= begin) return;
+        std::vector<const Entry*> seen;
+        for (std::size_t level = 0; level < buckets_.size(); ++level) {
+            if (buckets_[level].empty()) continue;
+            const UINT64 first = begin >> shifts_[level], last = (end - 1) >> shifts_[level];
+            for (UINT64 key = first;; ++key) {
+                const auto bucket = buckets_[level].find(key);
+                if (bucket != buckets_[level].end()) {
+                    for (const Entry* entry : bucket->second) {
+                        const auto& m = entry->mapping;
+                        // Overlap of [guest, guest + bytes) and [begin, end), without forming guest + bytes.
+                        if (!m.guest || m.guest >= end || (m.guest < begin && begin - m.guest >= m.bytes)) continue;
+                        if (std::find(seen.begin(), seen.end(), entry) != seen.end()) continue;
+                        seen.push_back(entry);
+                        visit(entry->owner, m);
+                    }
+                }
+                if (key == last) break;
+            }
+        }
     }
 
     void Remove(const void* owner) {
@@ -112,7 +149,7 @@ public:
                         *ambiguous = true;
                 }
                 if (hit.resource && (prefer_exact != have_exact ? have_exact : entry->order >= best_order)) continue;
-                hit = {m.resource, offset, m.native ? m.native + offset : 0};
+                hit = {m.resource, offset, m.native ? m.native + offset : 0, entry->owner};
                 best_order = entry->order;
                 if (guest_base) *guest_base = m.guest;
             }
@@ -121,7 +158,7 @@ public:
     }
 
 private:
-    struct Entry { GpuVaMapping mapping; UINT64 order; };
+    struct Entry { GpuVaMapping mapping; UINT64 order; const void* owner; };
     using BucketMap = std::unordered_map<UINT64, std::vector<const Entry*>>;
     static constexpr std::array<unsigned, 9> shifts_{16, 20, 24, 28, 32, 40, 48, 56, 63};
 

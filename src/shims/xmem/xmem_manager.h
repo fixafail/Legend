@@ -4,16 +4,37 @@
 
 #include <windows.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace xsx::mem {
+
+// PKT-29 (C-03): how many locks of the memory manager this thread holds. A fault handler never waits for a lock its
+// own thread holds.
+inline thread_local int t_xmem_lock_depth = 0;
+
+template <class Lock>
+class MarkedLock {
+public:
+    explicit MarkedLock(std::shared_mutex& mutex) : lock_(mutex) { ++t_xmem_lock_depth; }
+    ~MarkedLock() { --t_xmem_lock_depth; }
+    MarkedLock(const MarkedLock&) = delete;
+    MarkedLock& operator=(const MarkedLock&) = delete;
+
+private:
+    Lock lock_;
+};
+using ExclusiveXMemLock = MarkedLock<std::unique_lock<std::shared_mutex>>;
+using SharedXMemLock = MarkedLock<std::shared_lock<std::shared_mutex>>;
 
 class UnifiedMemoryManager {
 public:
@@ -61,9 +82,22 @@ public:
 
     void NotifyUmaWrite(const void* va, std::size_t byte_count) noexcept;
     std::uint64_t UmaEpoch() const noexcept {
-        std::shared_lock lock(mutex_);
+        SharedXMemLock lock(mutex_);
         return global_uma_epoch_.load(std::memory_order_relaxed);
     }
+
+    // PKT-29 (M-01): every change of a live mapping (a mapped 64-KiB slot that gets another page or none) has a
+    // generation. Host copies of the old pages (native resources) are stale for the title address from then on; the
+    // GPU side reads the changed slots and handles them.
+    std::uint64_t RemapGeneration() const noexcept { return remap_generation_.load(std::memory_order_acquire); }
+    // The slots of the live remaps after generation `after`, oldest first, at most `capacity`. *newest is the
+    // generation of the last one copied (or `after` when none). *lost is true when remaps after `after` are no longer
+    // kept (the caller then treats every slot as changed).
+    std::size_t CopyRemaps(std::uint64_t after, std::uintptr_t* slots, std::size_t capacity, std::uint64_t* newest,
+                           bool* lost) const noexcept;
+    // PKT-29 (C-03): whether an access fault at `address` raced a remap of its slot, which is mapped again now; the
+    // faulting access is then retried. Waits for a remap in progress.
+    bool AccessRacedRemap(std::uintptr_t address) const noexcept;
     bool QueryUmaRangeState(std::uint64_t base_va,
                             std::uint64_t size_bytes,
                             std::uint64_t* page_resident_bits_out,
@@ -88,12 +122,14 @@ private:
         bool allocated = false;
         bool backing_exposed = false;
         std::uint32_t gpu_pins = 0;
+        std::uint32_t mappings = 0; // PKT-29 (C-02): guest slots that map this page now
     };
 
     struct AllocationRecord {
         std::size_t size = 0;
         bool is_virtual_alloc = false;
         std::uint64_t write_epoch = 1;
+        std::uint8_t small_class = 0; // PKT-29 (C-01): 1 + size class of a small block, 0 otherwise
         // Boundaries of runs of 4-KiB pages with an explicitly notified write.
         std::map<std::size_t, std::uint64_t> page_epochs;
         void MarkWritten(std::size_t offset, std::size_t length, std::uint64_t epoch) noexcept;
@@ -126,6 +162,29 @@ private:
     void CoalescePlaceholdersLocked(std::uintptr_t slot_va);
     bool MapSingle64KSlotLocked(std::uintptr_t slot_va, std::uintptr_t pfn_entry);
     void PreferLinearBackingLocked(std::uintptr_t slot_va, std::size_t page_id);
+    // PKT-29: a mapping batch is checked whole before any slot changes, so a refused batch changes nothing.
+    bool MappingBatchValidLocked(const std::uintptr_t* slots, std::uintptr_t base, std::uintptr_t count,
+                                 const std::uintptr_t* page_array) const;
+    bool SlotMappableLocked(std::uintptr_t slot_va) const;
+    void NoteLiveRemapLocked(std::uintptr_t slot_va) noexcept;
+    void ReleaseSlotPageLocked(std::uintptr_t pfn_entry) noexcept;
+    // PKT-29 (C-01): small XMemAlloc blocks from 64-KiB guest pages below kGuestGpuVaLimit, one size class per page.
+    static constexpr std::size_t kSmallClassCount = 12; // 16 B .. 32 KiB
+    void* AllocSmallLocked(std::size_t bytes, std::size_t align, std::uint8_t* small_class);
+    void FreeSmallLocked(std::uintptr_t block, std::uint8_t small_class) noexcept;
+    std::array<std::vector<std::uintptr_t>, kSmallClassCount> small_free_;
+    std::array<std::size_t, kSmallClassCount> small_blocks_{}; // blocks of each class in all its pages
+    std::unordered_set<std::uintptr_t> small_pages_;            // bases of the pages small blocks come from
+    struct RemapRecord {
+        std::uint64_t generation = 0;
+        std::uintptr_t slot = 0;
+    };
+    // 4 MiB of records: more live remaps than this between two looks of the GPU side are reported as lost.
+    static constexpr std::size_t kRemapLogCapacity = std::size_t{1} << 18;
+    std::vector<RemapRecord> remap_log_;  // ring buffer, written under mutex_
+    std::size_t remap_log_next_ = 0;
+    std::uint64_t remap_log_lost_through_ = 0; // remaps up to this generation have no record
+    std::atomic<std::uint64_t> remap_generation_{0};
     struct GpuBacking {
         ~GpuBacking();
         HANDLE section = nullptr;

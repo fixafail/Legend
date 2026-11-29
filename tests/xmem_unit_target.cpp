@@ -1,8 +1,10 @@
 #include "shims/xmem/xmem_types.h"
 #include "common/sse4a.h"
+#include "common/telemetry.h"
 
 #include <windows.h>
 
+#include <atomic>
 #include <barrier>
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +38,9 @@ BOOL WINAPI XMemTransferMemory(std::uint32_t flags, std::size_t size_bytes);
 void WINAPI XMemNotifyUmaWrite(const void* va, std::size_t byte_count);
 BOOL WINAPI XMemQueryUmaRangeState(std::uint64_t base, std::uint64_t size, std::uint64_t* bits,
                                   std::size_t count, std::uint64_t* latest);
+std::uint64_t WINAPI XMemGetRemapGeneration();
+std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t* slots, std::size_t capacity, std::uint64_t* newest,
+                                  BOOL* lost);
 }
 
 namespace {
@@ -224,12 +229,242 @@ bool TestGuestAddressLimit() {
     return ok;
 }
 
+// PKT-29 (C-01): small XMemAlloc blocks are guest memory below 2^40 with their alignment, distinct and writable; a freed
+// block is reused; a second free of a block is refused without releasing the page of its neighbours.
+bool TestSmallAllocBelowLimit() {
+    const auto attributes = [](unsigned alignment_log2) {
+        xsx::mem::XAllocAttributes attr{};
+        attr.fields.alignment_log2 = alignment_log2;
+        return attr.raw;
+    };
+    struct Case {
+        std::size_t bytes;
+        unsigned alignment_log2; // 0 selects the 64-byte default
+    };
+    const Case cases[] = {{1, 0}, {24, 0}, {100, 8}, {3000, 0}, {3000, 12}, {40000, 0}, {65535, 0}};
+    std::vector<std::pair<void*, std::uint64_t>> blocks;
+    bool ok = true;
+    for (const auto& c : cases) {
+        for (int copy = 0; copy < 3; ++copy) {
+            const auto attr = attributes(c.alignment_log2);
+            void* p = XMemAlloc(c.bytes, attr);
+            const auto va = reinterpret_cast<std::uintptr_t>(p);
+            const std::size_t align = c.alignment_log2 > 6 ? (std::size_t{1} << c.alignment_log2) : 64u;
+            ok &= AssertTrue(p && va + c.bytes <= xsx::mem::kGuestGpuVaLimit && (va & (align - 1u)) == 0,
+                             "PKT-29 C-01: small XMemAlloc below 2^40 with its alignment");
+            if (!p) continue;
+            std::memset(p, 0x40 + copy, c.bytes);
+            blocks.emplace_back(p, attr);
+        }
+    }
+    // Blocks do not overlap: every block still holds its own fill.
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        const auto* bytes = static_cast<const std::uint8_t*>(blocks[i].first);
+        ok &= AssertTrue(bytes[0] == static_cast<std::uint8_t>(0x40 + i % 3), "PKT-29 C-01: small blocks overlap");
+    }
+    // A freed block is handed out again for the same class.
+    void* reuse = XMemAlloc(24, attributes(0));
+    XMemFree(reuse, 0);
+    void* again = XMemAlloc(24, attributes(0));
+    ok &= AssertTrue(reuse && again == reuse, "PKT-29 C-01: a freed small block was not reused");
+    // A second free is refused; the neighbour in the same page stays usable.
+    void* neighbour = XMemAlloc(24, attributes(0));
+    XMemFree(again, 0);
+    XMemFree(again, 0);
+    ok &= AssertTrue(neighbour != nullptr, "PKT-29 C-01: neighbour block");
+    if (neighbour) {
+        static_cast<volatile std::uint8_t*>(neighbour)[0] = 0x77;
+        ok &= AssertTrue(static_cast<volatile std::uint8_t*>(neighbour)[0] == 0x77,
+                         "PKT-29 C-01: a second free released the page of a live block");
+        XMemFree(neighbour, 0);
+    }
+    for (const auto& [p, attr] : blocks) XMemFree(p, attr);
+    return ok;
+}
+
+// PKT-29 (C-02): XMemFreePhysicalPages checks the whole list first and frees nothing for a bad entry or a page named
+// twice; a page that is still mapped is unmapped (AWE rule) instead of leaving a slot that aliases its next owner.
+bool TestFreePhysicalPagesAtomic() {
+    constexpr auto page = xsx::mem::kPageSize64K;
+    std::uintptr_t n = 3, pfns[3]{};
+    if (!AssertTrue(XMemAllocatePhysicalPages(0, &n, pfns) && n == 3, "PKT-29 C-02: pages")) return false;
+    auto* slot = static_cast<std::uint8_t*>(XMemMapPhysicalPages(nullptr, 1, pfns));
+    if (!AssertTrue(slot != nullptr, "PKT-29 C-02: map page 0")) return false;
+    slot[0] = 0x31;
+    const std::uintptr_t bad_list[3] = {pfns[0], pfns[1], 0x7FFFF0u};
+    const std::uintptr_t twice[2] = {pfns[1], pfns[1]};
+    bool ok = AssertTrue(!XMemFreePhysicalPages(3, bad_list) && !XMemFreePhysicalPages(2, twice),
+                         "PKT-29 C-02: a bad entry or a page named twice must fail");
+    // Nothing was freed: page 0 is still mapped with its bytes, page 1 can still be mapped.
+    void* probe = XMemMapPhysicalPages(nullptr, 1, pfns + 1);
+    ok &= AssertTrue(slot[0] == 0x31 && probe != nullptr, "PKT-29 C-02: a refused free changed a page");
+    if (probe) XMemMapPhysicalPages(probe, 1, nullptr);
+    // Freeing the mapped page 0 unmaps its slot.
+    ok &= AssertTrue(XMemFreePhysicalPages(1, pfns) != FALSE, "PKT-29 C-02: free a mapped page");
+    xsx::mem::XMemMappedRun run{};
+    MEMORY_BASIC_INFORMATION info{};
+    ok &= AssertTrue(!XMemQueryMappedRun(reinterpret_cast<std::uintptr_t>(slot), &run) &&
+                         VirtualQuery(slot, &info, sizeof(info)) && info.State != MEM_COMMIT,
+                     "PKT-29 C-02: a freed page stayed mapped at its slot");
+    // Negative control: the remaining pages free normally.
+    ok &= AssertTrue(XMemFreePhysicalPages(2, pfns + 1) != FALSE, "PKT-29 C-02: free the remaining pages");
+    (void)page;
+    return ok;
+}
+
+// PKT-29 (M-01, batch checks): XMem logs live remaps (a mapped slot gets another page or none), not first mappings or
+// redundant ones; a mapping batch with an invalid entry changes no slot.
+bool TestRemapLogAndBatches() {
+    constexpr auto page = xsx::mem::kPageSize64K;
+    std::uintptr_t n = 3, pfns[3]{};
+    if (!AssertTrue(XMemAllocatePhysicalPages(0, &n, pfns) && n == 3, "PKT-29 remap log: pages")) return false;
+    auto* base = static_cast<std::uint8_t*>(XMemVirtualAlloc(nullptr, 2 * page, 0x20402000u, 0x21u, 0x2004u));
+    if (!AssertTrue(base != nullptr, "PKT-29 remap log: aperture")) return false;
+    void* slot0 = base;
+    void* slot1 = base + page;
+    const auto g0 = XMemGetRemapGeneration();
+    bool ok = AssertTrue(XMemMapPhysicalPagesScatter(&slot0, 1, pfns) && XMemGetRemapGeneration() == g0,
+                         "PKT-29 remap log: a first mapping is no remap");
+    ok &= AssertTrue(XMemMapPhysicalPagesScatter(&slot0, 1, pfns) && XMemGetRemapGeneration() == g0,
+                     "PKT-29 remap log: a redundant mapping is no remap");
+    ok &= AssertTrue(XMemMapPhysicalPagesScatter(&slot0, 1, pfns + 1) && XMemGetRemapGeneration() == g0 + 1,
+                     "PKT-29 remap log: another page is a remap");
+    std::uintptr_t slots[4]{};
+    std::uint64_t newest = 0;
+    BOOL lost = TRUE;
+    ok &= AssertTrue(XMemCopyRemaps(g0, slots, 4, &newest, &lost) == 1 && !lost && newest == g0 + 1 &&
+                         slots[0] == reinterpret_cast<std::uintptr_t>(slot0),
+                     "PKT-29 remap log: the remapped slot is reported");
+    ok &= AssertTrue(XMemMapPhysicalPagesScatter(&slot0, 1, nullptr) && XMemGetRemapGeneration() == g0 + 2,
+                     "PKT-29 remap log: an unmap is a remap");
+    ok &= AssertTrue(XMemCopyRemaps(g0 + 2, slots, 4, &newest, &lost) == 0 && !lost, "PKT-29 remap log: nothing after the newest");
+    // A batch whose second entry names a page that is not allocated changes neither slot.
+    void* both[2] = {slot0, slot1};
+    const std::uintptr_t mixed[2] = {pfns[2], 0x7FFFF0u};
+    xsx::mem::XMemMappedRun run{};
+    ok &= AssertTrue(!XMemMapPhysicalPagesScatter(both, 2, mixed) &&
+                         !XMemQueryMappedRun(reinterpret_cast<std::uintptr_t>(slot0), &run),
+                     "PKT-29 batch: a refused batch mapped its first slot");
+    ok &= AssertTrue(XMemMapPhysicalPages(base + 1, 1, pfns) == nullptr, "PKT-29 batch: an unaligned slot must fail");
+    ok &= AssertTrue(XMemMapPhysicalPagesScatter(both, 2, nullptr) && VirtualFree(base, 0, MEM_RELEASE) &&
+                         XMemFreePhysicalPages(n, pfns), "PKT-29 remap log: cleanup");
+    return ok;
+}
+
+// PKT-29 (C-03): a CPU read of a slot while another thread remaps it between two pages faulted in the moment the slot
+// was a placeholder. The fault handler now waits for the remap and retries the read; every read sees one of the pages.
+bool TestRemapRaceRetry() {
+    std::uintptr_t n = 2, pfns[2]{};
+    if (!AssertTrue(XMemAllocatePhysicalPages(0, &n, pfns) && n == 2, "PKT-29 C-03: pages")) return false;
+    const std::uint32_t words[2] = {0xA11CE001u, 0xB0B0B002u};
+    bool ok = AssertTrue(XMemWritePhysicalPages(pfns, 0, words, 4) && XMemWritePhysicalPages(pfns + 1, 0, words + 1, 4),
+                         "PKT-29 C-03: page markers");
+    void* slot = XMemMapPhysicalPages(nullptr, 1, pfns);
+    if (!AssertTrue(slot != nullptr, "PKT-29 C-03: map")) return false;
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> reads{0}, wrong{0};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            const auto value = *static_cast<volatile const std::uint32_t*>(slot);
+            if (value != words[0] && value != words[1]) wrong.fetch_add(1u, std::memory_order_relaxed);
+            reads.fetch_add(1u, std::memory_order_relaxed);
+        }
+    });
+    for (int i = 0; i < 4000 && ok; ++i) ok &= XMemMapPhysicalPagesScatter(&slot, 1, pfns + ((i + 1) & 1)) != FALSE;
+    stop.store(true);
+    reader.join();
+    ok &= AssertTrue(reads.load() > 0 && wrong.load() == 0, "PKT-29 C-03: a read during a remap saw neither page");
+    std::printf("[INFO] PKT-29 C-03: %llu reads, %llu retried after a remap race\n",
+                static_cast<unsigned long long>(reads.load()),
+                static_cast<unsigned long long>(xsx::GlobalTelemetry().xmem_remap_retries.load()));
+    XMemMapPhysicalPages(slot, 1, nullptr);
+    XMemFree(slot, 0);
+    ok &= AssertTrue(XMemFreePhysicalPages(n, pfns) != FALSE, "PKT-29 C-03: cleanup");
+    return ok;
+}
+
+struct CapturedFault {
+    DWORD code = 0;
+    ULONG_PTR kind = 0, address = 0;
+    void* at = nullptr;
+};
+
+int CaptureFault(const EXCEPTION_POINTERS* ep, CapturedFault* out) {
+    out->code = ep->ExceptionRecord->ExceptionCode;
+    out->at = ep->ExceptionRecord->ExceptionAddress;
+    if (ep->ExceptionRecord->NumberParameters >= 2) {
+        out->kind = ep->ExceptionRecord->ExceptionInformation[0];
+        out->address = ep->ExceptionRecord->ExceptionInformation[1];
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+bool CallLineZero(void (*fn)(void*), void* target, CapturedFault* fault) {
+    __try {
+        fn(target);
+        return true;
+    } __except (CaptureFault(GetExceptionInformation(), fault)) {
+        return false;
+    }
+}
+
+// PKT-29 (C-09): CLZERO on a line that is not writable raises a write access violation at the CLZERO instruction, as
+// the hardware does (before, the emulation faulted inside its own handler). The success path is test 11 of main.
+bool TestClzeroFault() {
+    void* code = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    void* guard = VirtualAlloc(nullptr, 65536, MEM_RESERVE, PAGE_NOACCESS);
+    if (!AssertTrue(code && guard, "PKT-29 C-09: code and target pages")) return false;
+    // mov rax, rcx; clzero; ret
+    static constexpr unsigned char kStub[] = {0x48u, 0x89u, 0xC8u, 0x0Fu, 0x01u, 0xFCu, 0xC3u};
+    std::memcpy(code, kStub, sizeof(kStub));
+    FlushInstructionCache(GetCurrentProcess(), code, sizeof(kStub));
+    void (*fn)(void*) = nullptr;
+    std::memcpy(&fn, &code, sizeof(fn));
+    CapturedFault fault{};
+    auto* target = static_cast<std::uint8_t*>(guard) + 0x1234;
+    const bool returned = CallLineZero(fn, target, &fault);
+    const auto line = reinterpret_cast<ULONG_PTR>(target) & ~ULONG_PTR{63};
+    const bool ok = AssertTrue(!returned && fault.code == EXCEPTION_ACCESS_VIOLATION && fault.kind == 1u &&
+                                   fault.address >= line && fault.address < line + 64u &&
+                                   fault.at == static_cast<std::uint8_t*>(code) + 3,
+                               "PKT-29 C-09: CLZERO on a reserved line must raise a write fault at the instruction");
+    VirtualFree(code, 0, MEM_RELEASE);
+    VirtualFree(guard, 0, MEM_RELEASE);
+    return ok;
+}
+
+// PKT-29 (C-01): guest memory the title places at an address above the 40-bit GPU limit is counted and reported.
+// Negative control: an address below the limit is not.
+bool TestAboveGpuLimitReport() {
+    constexpr auto page = xsx::mem::kPageSize64K;
+    auto& counter = xsx::GlobalTelemetry().xmem_above_gpu_limit;
+    const auto before = counter.load();
+    void* low = XMemVirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE);
+    bool ok = AssertTrue(low && counter.load() == before, "PKT-29 C-01: memory below the limit was reported");
+    // A free address above 2^40: probe a few candidates.
+    void* high = nullptr;
+    for (std::uintptr_t at = xsx::mem::kGuestGpuVaLimit + 0x100000000ULL; !high && at < xsx::mem::kGuestGpuVaLimit * 4;
+         at += 0x1000000000ULL) {
+        high = XMemVirtualAlloc(reinterpret_cast<void*>(at), page, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE);
+    }
+    ok &= AssertTrue(high && counter.load() == before + 1, "PKT-29 C-01: memory above the 40-bit limit was not reported");
+    if (low) VirtualFree(low, 0, MEM_RELEASE);
+    if (high) VirtualFree(high, 0, MEM_RELEASE);
+    return ok;
+}
+
 } // namespace
 
 int main() {
     bool ok = TestGpuBackingLeases();
     ok &= TestPlaceholderOwnership();
     ok &= TestGuestAddressLimit();
+    ok &= TestSmallAllocBelowLimit();
+    ok &= TestFreePhysicalPagesAtomic();
+    ok &= TestRemapLogAndBatches();
+    ok &= TestRemapRaceRetry();
+    ok &= TestClzeroFault();
+    ok &= TestAboveGpuLimitReport();
 
     // Independent sources, extended registers, short input and both descriptor encodings.
     M128A xmm[16]{};
