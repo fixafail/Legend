@@ -213,6 +213,11 @@ std::vector<wchar_t> BuildChildEnvironment(const std::filesystem::path& bin_dir,
         UpsertEnvEntry(entries, L"XSX_SHIM_DIR", bin_dir.wstring());
         UpsertEnvEntry(entries, L"XSX_SANDBOX_DIR", sandbox_dir.wstring());
         UpsertEnvEntry(entries, L"XSX_AUTO_BIND_HWND", L"1");
+        // PKT-35 (run #10f): a controlled run ends at a removed device, and only DRED enabled before the device is
+        // created says which GPU work hung. On unless the caller set XSX_D3D12_DRED itself (0 turns it off).
+        if (!GetEnvironmentVariableW(L"XSX_D3D12_DRED", nullptr, 0)) {
+            UpsertEnvEntry(entries, L"XSX_D3D12_DRED", L"1");
+        }
         if (!GetEnvironmentVariableW(L"XSX_PSO_ALLOW_STAGE", nullptr, 0) &&
             !GetEnvironmentVariableW(L"XSX_PSO_ALLOW_HASHES", nullptr, 0)) {
             UpsertEnvEntry(entries, L"XSX_PSO_ALLOW_STAGE", L"3");
@@ -962,7 +967,7 @@ int RunControlled(const std::filesystem::path& exe_path,
             shm_telemetry->device_removed_count.load(std::memory_order_acquire) > 0u &&
             shm_telemetry->dred_collection_state.load(std::memory_order_acquire) == 2u) {
             device_loss_ended = true;
-            XSX_LOG_ERROR("LIVE", "Device removed and its DRED report flushed; ending the run with exit code 0x887A0006");
+            XSX_LOG_ERROR("LIVE", "Device removed and its DRED collection finished (the DRED lines above, or why there are none); ending the run with exit code 0x887A0006");
             SampleTitleThreads(pi.hProcess, live_tids, mods);
             WriteRunDump(pi.hProcess, pi.dwProcessId, log_file, "device_removed");
             TerminateProcess(pi.hProcess, 0x887A0006u);

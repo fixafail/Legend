@@ -702,16 +702,21 @@ void SyncPlacedTableRanges(const void* owner, const TextureDescriptorUses& logic
 namespace {
 // PKT-27: a raw T# or V# the title wrote whose memory nothing can serve gets a null view of its dimension instead of
 // keeping the previous descriptor (RA P1-01 for descriptors). Each is a safety-net fault; the run is invalid.
-void ReportUnresolvedRawView(const char* kind, UINT slot, std::uint64_t va) noexcept {
+// PKT-35 (run #10f): the logged reports also carry the slot's eight words. In #10f most "addresses" looked like
+// other data (0xFF00FF00, 0x43960000 = 300.0f), and a V# passes DecodeGfx10VSharp on three checks only; the words
+// tell a descriptor from data that merely decodes as one (for the binary analysis of what the title keeps there).
+void ReportUnresolvedRawView(const char* kind, UINT slot, std::uint64_t va, const std::uint32_t* words) noexcept {
     xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(1u, std::memory_order_relaxed);
     static std::atomic<std::uint64_t> reports{0};
     const auto n = reports.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (n > 32u && (n % 1024u) != 0u) return;
-    char line[200]{};
+    char line[384]{};
+    const auto w = [words](int i) { return words ? static_cast<unsigned>(words[i]) : 0u; };
     std::snprintf(line, sizeof(line),
                   "SAFETY NET: raw %s in descriptor slot %u names title memory 0x%llX that no resource holds; written as a null "
-                  "view, the run is invalid (#%llu)",
-                  kind, slot, static_cast<unsigned long long>(va), static_cast<unsigned long long>(n));
+                  "view, the run is invalid (#%llu) words=%08X %08X %08X %08X %08X %08X %08X %08X",
+                  kind, slot, static_cast<unsigned long long>(va), static_cast<unsigned long long>(n),
+                  w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7));
     XSX_LOG_ERROR("d3d12_xs.dll", line);
 }
 } // namespace
@@ -737,7 +742,7 @@ void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb,
             ID3D12Resource* nat_res = cb.resolve_texture ? cb.resolve_texture(dimg.gpu_va, nullptr)
                                                          : cb.resolve_resource(dimg.gpu_va, nullptr);
             if (nat_res && nat_res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) nat_res = nullptr;
-            if (!nat_res) ReportUnresolvedRawView("T#", slot, dimg.gpu_va);
+            if (!nat_res) ReportUnresolvedRawView("T#", slot, dimg.gpu_va, words);
             // A null resource with the T#'s view description is a valid null SRV of that dimension.
             cb.create_srv(cb.user_ctx, nat_res, &dimg.srv_desc, dest, 0, nullptr, 0);
         }
@@ -750,11 +755,11 @@ void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb,
     auto* resource = cb.resolve_buffer ? cb.resolve_buffer(dbuf.gpu_va, &byte_off) : cb.resolve_resource(dbuf.gpu_va, &byte_off);
     // A V# names buffer memory: a texture at the same title address cannot back a buffer view (RA: ResolveBufferGlobal).
     if (resource && resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) resource = nullptr;
-    if (!resource && dbuf.gpu_va) ReportUnresolvedRawView("V#", slot, dbuf.gpu_va);
+    if (!resource && dbuf.gpu_va) ReportUnresolvedRawView("V#", slot, dbuf.gpu_va, words);
     const UINT64 width = resource ? resource->GetDesc().Width : 0;
     // AUD-27 (A27-10): a view past the buffer's end is cut to it; on the console it read the title memory after the
     // buffer. Reported as a safety-net fault, as is a view that cannot be made at all below.
-    if (resource && dbuf.byte_size && byte_off + dbuf.byte_size > width) ReportUnresolvedRawView("V# (past its buffer)", slot, dbuf.gpu_va);
+    if (resource && dbuf.byte_size && byte_off + dbuf.byte_size > width) ReportUnresolvedRawView("V# (past its buffer)", slot, dbuf.gpu_va, words);
     ID3D12Resource* const found = resource;
     auto srv = dbuf.srv_desc;
     UINT displacement = 0;
@@ -771,7 +776,7 @@ void MaterializeRawView(const void* owner, const PlacedMaterializeCallbacks& cb,
             resource = nullptr;
     }
     if (!resource) {
-        if (found) ReportUnresolvedRawView("V# (no view of its range)", slot, dbuf.gpu_va);
+        if (found) ReportUnresolvedRawView("V# (no view of its range)", slot, dbuf.gpu_va, words);
         srv.Buffer.FirstElement = 0;
         srv.Buffer.NumElements = 1;
         displacement = 0;

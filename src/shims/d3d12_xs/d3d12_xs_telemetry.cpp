@@ -221,14 +221,26 @@ void LogDredReportOnce(ID3D12Device* dev) noexcept {
     }
     ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
     D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 bc1{};
-    if (SUCCEEDED(dred->QueryInterface(IID_PPV_ARGS(&dred1))) && SUCCEEDED(dred1->GetAutoBreadcrumbsOutput1(&bc1))) {
+    HRESULT bc_hr = E_NOINTERFACE;
+    if (SUCCEEDED(dred->QueryInterface(IID_PPV_ARGS(&dred1))) && SUCCEEDED(bc_hr = dred1->GetAutoBreadcrumbsOutput1(&bc1))) {
         LogBreadcrumbs(bc1.pHeadAutoBreadcrumbNode);
     } else {
         D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
-        if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bc))) LogBreadcrumbs(bc.pHeadAutoBreadcrumbNode);
+        if (SUCCEEDED(bc_hr = dred->GetAutoBreadcrumbsOutput(&bc))) LogBreadcrumbs(bc.pHeadAutoBreadcrumbNode);
+    }
+    // PKT-35 (run #10f): the interface answers even when DRED was never enabled, and its outputs then
+    // fail; that used to end in silence and a log line that called the report "flushed".
+    if (FAILED(bc_hr)) {
+        char line[224]{};
+        std::snprintf(line, sizeof(line),
+                      "DRED auto-breadcrumbs unavailable (hr=0x%08lX), usually because DRED was not enabled before the "
+                      "device was created (XSX_D3D12_DRED=1; the launcher sets it for controlled runs)",
+                      static_cast<unsigned long>(bc_hr));
+        XSX_LOG_WARN("d3d12_xs.dll", line);
     }
     D3D12_DRED_PAGE_FAULT_OUTPUT1 pf1{};
-    if (dred1 && SUCCEEDED(dred1->GetPageFaultAllocationOutput1(&pf1))) {
+    HRESULT pf_hr = E_NOINTERFACE;
+    if (dred1 && SUCCEEDED(pf_hr = dred1->GetPageFaultAllocationOutput1(&pf1))) {
         char line[128]{};
         std::snprintf(line, sizeof(line), "DRED page fault VA=0x%llX existing=%p freed=%p",
                       static_cast<unsigned long long>(pf1.PageFaultVA),
@@ -240,7 +252,7 @@ void LogDredReportOnce(ID3D12Device* dev) noexcept {
         if (pf1.PageFaultVA) XSX_LOG_ERROR("d3d12_xs.dll", "DRED page fault address: " + DescribeFaultAddress(pf1.PageFaultVA));
     } else {
         D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
-        if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf))) {
+        if (SUCCEEDED(pf_hr = dred->GetPageFaultAllocationOutput(&pf))) {
             char line[128]{};
             std::snprintf(line, sizeof(line), "DRED page fault VA=0x%llX existing=%p freed=%p",
                           static_cast<unsigned long long>(pf.PageFaultVA),
@@ -249,6 +261,11 @@ void LogDredReportOnce(ID3D12Device* dev) noexcept {
             XSX_LOG_ERROR("d3d12_xs.dll", line);
             if (pf.PageFaultVA) XSX_LOG_ERROR("d3d12_xs.dll", "DRED page fault address: " + DescribeFaultAddress(pf.PageFaultVA));
         }
+    }
+    if (FAILED(pf_hr)) {
+        char line[128]{};
+        std::snprintf(line, sizeof(line), "DRED page-fault data unavailable (hr=0x%08lX)", static_cast<unsigned long>(pf_hr));
+        XSX_LOG_WARN("d3d12_xs.dll", line);
     }
     if (dred1) dred1->Release();
     dred->Release();
