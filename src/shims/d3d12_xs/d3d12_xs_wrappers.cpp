@@ -44,6 +44,7 @@ extern "C" std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
 #include "shader/shader_corpus.h"
 #include "shader/shader_cache.h"  // PKT-37: ComputeSha256 for guest blob names in draw captures
+#include "shims/d3d12_xs/bink_skip.h"  // PKT-39: XSX_SKIP_INTRO
 #include "shader/dxc_compiler.h"
 #include "shader/shader_recompiler.h"
 #include "shader/net_report.h"
@@ -8073,6 +8074,22 @@ struct XboxCommandList {
         static const auto capture = ReadProgramFilter("XSX_CAPTURE_DRAW_PROGRAM");
         return !capture.empty() && bound_xpso && MatchesProgram(bound_xpso->classification, capture);
     }
+    // PKT-40 (DEC-219), diagnosis only: XSX_SKIP_DRAW_PROGRAM=<program filter> leaves out the mesh dispatches of the
+    // matching programs (the GPU never runs them; what they draw is missing). Unset by default. Every skip is counted
+    // as dropped GPU work, so such a run is marked invalid; the first ones are logged.
+    bool SkipsDrawForDiagnosis() const {
+        static const auto skip = ReadProgramFilter("XSX_SKIP_DRAW_PROGRAM");
+        if (skip.empty() || !bound_xpso || !MatchesProgram(bound_xpso->classification, skip)) return false;
+        static std::atomic<std::uint32_t> skipped{0};
+        const auto n = skipped.fetch_add(1u, std::memory_order_relaxed);
+        xsx::GlobalTelemetry().net_dropped_gpu_work.fetch_add(1u, std::memory_order_relaxed);
+        if (n < 4u || (n & (n - 1u)) == 0u) {
+            const auto& c = bound_xpso->classification;
+            XSX_LOG_WARN("d3d12_xs.dll", "XSX_SKIP_DRAW_PROGRAM: left out " + c.ms_entry + " / " + c.ps_entry + " (#" +
+                                             std::to_string(n + 1u) + ")");
+        }
+        return true;
+    }
 
     void CaptureDraw(bool indexed, UINT indices, UINT instances, UINT first, INT base_vertex, UINT first_instance, UINT guest_first,
                             const BoundIndexSlice& staged_indices) {
@@ -12452,7 +12469,7 @@ struct XboxCommandList {
             // its draw.txt names the three group counts where a draw names vertices, instances and first vertex.
             if (s->WantsDrawCapture()) s->CaptureDraw(false, x, y, z, 0, 0, 0, {});
             ApplyQuadSampleMask(s, _ReturnAddress());
-            cl6->DispatchMesh(x, y, z);
+            if (!s->SkipsDrawForDiagnosis()) cl6->DispatchMesh(x, y, z);
 #ifdef XSX_ENABLE_TRACE_OP
             s->NoteWorldPassDraw(true);
             if (probe) s->EndProbe();
@@ -17597,6 +17614,25 @@ void CreateSrvFromWatchedHeap(void* user_ctx,
     auto* device = static_cast<XboxDevice*>(user_ctx);
     UINT bytes = 0;
     const auto target = device->guest_views->Resolve(native_cpu_handle);
+    // PKT-40 (DEC-219): runs #10h, #10k and #10n ended with DXGI_ERROR_INVALID_CALL inside this
+    // CreateShaderResourceView, with view values that a standalone probe creates without harm on the same card and
+    // runtime. A destination that lies in no live descriptor heap (one the title released while the watcher still
+    // syncs it at submission) is not written: the driver removes the device for it.
+    if (!target.owner) {
+        static std::atomic<std::uint32_t> skipped{0};
+        const auto n = skipped.fetch_add(1u, std::memory_order_relaxed);
+        xsx::GlobalTelemetry().net_unresolved_bindings.fetch_add(1u, std::memory_order_relaxed);
+        if (n < 8u || (n & (n - 1u)) == 0u) {
+            char line[192]{};
+            std::snprintf(line, sizeof(line),
+                          "SAFETY NET: watched-heap SRV for VA 0x%llX not written: destination 0x%llX lies in no live "
+                          "descriptor heap (#%u)",
+                          static_cast<unsigned long long>(guest_va), static_cast<unsigned long long>(native_cpu_handle),
+                          n + 1u);
+            XSX_LOG_ERROR("d3d12_xs.dll", line);
+        }
+        return;
+    }
     auto* slots = target.shader_visible && target.owner ?
         static_cast<const XboxDescriptorHeap*>(target.owner)->raw_offsets.probe_slots.get() : nullptr;
     NativeSrvWrite emitted{};
@@ -17761,6 +17797,28 @@ void UpgradeUnsupportedTextureFormat(ID3D12Device* nat_dev, D3D12_RESOURCE_DESC&
     RecordFormatSanitizeTelemetry(before_fmt, clean.Format);
 }
 
+// PKT-40 (DEC-219): the device-removal check after the resource path below only names that path. A null view written
+// just before (the early returns of CreateNativeSrv) that removed the device was then blamed on the next view with a
+// resource (runs #10h, #10k, #10n, #10p: a valid RAW view on a 174 MiB buffer). Each write is checked and named.
+static void NoteSrvRemoval(XboxDevice* d, const char* path, const D3D12_SHADER_RESOURCE_VIEW_DESC& v,
+                           const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, std::uint64_t dst) noexcept {
+    static std::atomic<bool> logged{false};
+    if (logged.load(std::memory_order_relaxed)) return;
+    const HRESULT rr = d->native->GetDeviceRemovedReason();
+    if (SUCCEEDED(rr) || logged.exchange(true)) return;
+    std::uint32_t u[6]{};
+    std::memcpy(u, &v.Buffer, (std::min)(sizeof(u), sizeof(v.Buffer)));
+    char msg[320]{};
+    std::snprintf(msg, sizeof(msg),
+                  "CreateSRV (%s) -> device removed reason=0x%08lX view dim=%u fmt=%u mapping=0x%X words=[%08X %08X %08X "
+                  "%08X %08X %08X] req_dim=%u req_fmt=%u dst=0x%llX",
+                  path, static_cast<unsigned long>(rr), static_cast<unsigned>(v.ViewDimension),
+                  static_cast<unsigned>(v.Format), v.Shader4ComponentMapping, u[0], u[1], u[2], u[3], u[4], u[5],
+                  desc ? static_cast<unsigned>(desc->ViewDimension) : 0u, desc ? static_cast<unsigned>(desc->Format) : 0u,
+                  static_cast<unsigned long long>(dst));
+    XSX_LOG_ERROR("d3d12_xs.dll", msg);
+}
+
 void CreateNativeSrv(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, std::uint64_t dest,
                      UINT& raw_offset, [[maybe_unused]] UINT64 observed_view, [[maybe_unused]] NativeSrvWrite* emitted) {
     if (!d || !d->native) return;
@@ -17781,6 +17839,7 @@ void CreateNativeSrv(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_
             if (!backing) return;
             clean.RaytracingAccelerationStructure.Location = backing->GetGPUVirtualAddress() + (off & ~0xFFULL);
             d->native->CreateShaderResourceView(nullptr, &clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
+            NoteSrvRemoval(d, "acceleration structure", clean, desc, dst);
             return;
         }
         if (clean.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN ||
@@ -17796,8 +17855,20 @@ void CreateNativeSrv(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_
                 clean.Buffer.NumElements = 1;
                 clean.Buffer.StructureByteStride = 0u;
                 clean.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            } else if (clean.Format == DXGI_FORMAT_UNKNOWN || static_cast<UINT>(clean.Format) > 115u) {
-                clean.Format = DXGI_FORMAT_R32_UINT;
+            } else {
+                if (clean.Format == DXGI_FORMAT_UNKNOWN || static_cast<UINT>(clean.Format) > 115u) {
+                    clean.Format = DXGI_FORMAT_R32_UINT;
+                }
+                // PKT-40 (DEC-219): a null typed buffer view takes the same format checks as one with a resource;
+                // a format no buffer can carry (block-compressed, depth, video) removes the device.
+                D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{clean.Format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+                if (FAILED(d->native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) ||
+                    (fs.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) == 0 || !xsx::LinearFormatElementBytes(clean.Format)) {
+                    clean.Format = DXGI_FORMAT_R32_UINT;
+                }
+                clean.Buffer.FirstElement = 0;
+                clean.Buffer.NumElements = 1;
+                clean.Buffer.StructureByteStride = 0u;
             }
             raw_offset |= xsx::BufferScalarTag(clean.Format);
         } else {
@@ -17807,6 +17878,27 @@ void CreateNativeSrv(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_
             if (fmt == DXGI_FORMAT_UNKNOWN || static_cast<UINT>(fmt) > 115u) fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
             clean.Format = ResolveCompatibleSrvFormat(fmt, fmt, &plane);
             if (clean.Format == DXGI_FORMAT_UNKNOWN) clean.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            // PKT-40 (DEC-219, run #10r): a null TEXTURE1DARRAY view with BC6H_SF16 removed the device
+            // (DXGI_ERROR_INVALID_CALL); block-compressed formats have no 1D form. A null view keeps its dimension
+            // and takes R8G8B8A8_UNORM when the format does not support that dimension.
+            {
+                D3D12_FORMAT_SUPPORT1 need = D3D12_FORMAT_SUPPORT1_TEXTURE2D;
+                switch (clean.ViewDimension) {
+                case D3D12_SRV_DIMENSION_TEXTURE1D:
+                case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: need = D3D12_FORMAT_SUPPORT1_TEXTURE1D; break;
+                case D3D12_SRV_DIMENSION_TEXTURE3D: need = D3D12_FORMAT_SUPPORT1_TEXTURE3D; break;
+                case D3D12_SRV_DIMENSION_TEXTURECUBE:
+                case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: need = D3D12_FORMAT_SUPPORT1_TEXTURECUBE; break;
+                case D3D12_SRV_DIMENSION_TEXTURE2DMS:
+                case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY: need = D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD; break;
+                default: break;
+                }
+                D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{clean.Format, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+                if (FAILED(d->native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs))) ||
+                    (fs.Support1 & need) == 0 || (fs.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) == 0) {
+                    clean.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                }
+            }
             if (req_null_fmt != DXGI_FORMAT_UNKNOWN) {
                 RecordFormatSanitizeTelemetry(req_null_fmt, clean.Format);
             }
@@ -17827,6 +17919,7 @@ void CreateNativeSrv(XboxDevice* d, void* res, const D3D12_SHADER_RESOURCE_VIEW_
             }
         }
         d->native->CreateShaderResourceView(nullptr, &clean, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dst)});
+        NoteSrvRemoval(d, "null view", clean, desc, dst);
         if (emitted) *emitted = {nullptr, clean};
         if (d->producer_uavs) d->producer_uavs->CreatedSrv(observed_view, nullptr, clean, raw_offset);
         return;
@@ -22873,6 +22966,8 @@ HRESULT CreateXboxDeviceObject(void* adapter,
     }
 
     auto* xdev = new XboxDevice(nat_dev);
+    // PKT-39: the executable's imports are bound by now and no movie has played yet.
+    InstallBinkSkipFromEnvironment();
     xdev->dxgi_factory = factory;
     xdev->using_warp = using_warp;
     // PKT-36 (runs #10h, #10i): the texture budget was 6 GiB on every card. On a 16 GB RTX 4080, #10h evicted 7,061

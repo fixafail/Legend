@@ -2056,7 +2056,9 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             } else if (m == "s_bcnt1_i32_b32") {
                 const std::string src_expr = (!ctx.is_class_c &&
                     (ins.src0.kind == OperandKind::SpecialExecLo || ins.src0.kind == OperandKind::SpecialVccLo))
-                    ? ("WaveActiveCountBits((" + s0u + ") != 0u)")
+                    ? (ctx.stage == ShaderStage::Pixel   // PKT-38: helper lanes take their quad's count
+                           ? ("Rdna2_PsQuadScalar(WaveActiveCountBits((" + s0u + ") != 0u))")
+                           : ("WaveActiveCountBits((" + s0u + ") != 0u)"))
                     : ("countbits(" + s0u + ")");
                 os << "{ uint _c = " << src_expr << "; " << EmitScalarAssignU32(ctx, ins, ins.dst, "_c", dt)
                    << " scc = (_c != 0u) ? 1u : 0u; }\n";
@@ -2703,6 +2705,12 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                                                   "W64_ReadLaneUniform(_w64, " + s0u + ", (_fl == 0xFFFFFFFFu) ? 0u : _fl)", dt)
                            << " }\n";
                     }
+                } else if (ctx.stage == ShaderStage::Pixel) {
+                    // PKT-38 (DEC-218): a helper lane gets the result of its quad's covered lanes; the host's
+                    // wave op leaves it undefined there. A loop counter read this way (PS_BakeDecorations,
+                    // s43 = v_readfirstlane v1) otherwise never reached its end in a helper lane: GPU hang.
+                    os << EmitScalarAssignU32(ctx, ins, ins.dst, "Rdna2_PsQuadScalar(WaveReadLaneFirst(" + s0u + "))", dt)
+                       << "\n";
                 } else {
                     os << EmitScalarAssignU32(ctx, ins, ins.dst, "WaveReadLaneFirst(" + s0u + ")", dt) << "\n";
                 }

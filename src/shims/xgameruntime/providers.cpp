@@ -564,8 +564,16 @@ HRESULT WINAPI VtUserAddAsync(void* /*self*/, std::uint32_t options, XAsyncBlock
     constexpr std::uint32_t silent = 1, allow_guests = 2, default_user_with_ui = 4;
     if ((options & ~(silent | allow_guests | default_user_with_ui)) ||
         ((options & silent) && (options & allow_guests))) return E_INVALIDARG;
-    if (!(options & (silent | default_user_with_ui)))
+    // PKT-39: XSX_SKIP_ACCOUNT_PICKER=1 answers the picker as if the local profile was chosen, for
+    // unattended runs; unset or anything else shows the dialog as before (default).
+    static const bool skip_picker = [] {
+        wchar_t v[4]{};
+        return GetEnvironmentVariableW(L"XSX_SKIP_ACCOUNT_PICKER", v, 4) == 1 && v[0] == L'1';
+    }();
+    if (!(options & (silent | default_user_with_ui)) && !skip_picker)
         return TaskQueueEngine::Instance().RunDialog(async, &VtUserAddAsync, "XUserAddAsync", PickLocalProfile);
+    if (!(options & (silent | default_user_with_ui)))
+        XSX_LOG_INFO("XUser", "XUserAddAsync: account picker skipped (XSX_SKIP_ACCOUNT_PICKER=1), local profile chosen");
     return TaskQueueEngine::Instance().CompleteWithPayload(async, &VtUserAddAsync, "XUserAddAsync", S_OK, nullptr, 0);
 }
 HRESULT WINAPI VtUserAddResult(void* /*self*/, XAsyncBlock* async, XUserHandle* new_user) {

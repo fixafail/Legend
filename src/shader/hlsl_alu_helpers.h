@@ -260,7 +260,24 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
            << "float2 Rdna2_QuadDdx2(float2 v) { return QuadReadLaneAt(v, 1u) - QuadReadLaneAt(v, 0u); }\n"
            << "float2 Rdna2_QuadDdy2(float2 v) { return QuadReadLaneAt(v, 2u) - QuadReadLaneAt(v, 0u); }\n"
            << "float3 Rdna2_QuadDdx3(float3 v) { return QuadReadLaneAt(v, 1u) - QuadReadLaneAt(v, 0u); }\n"
-           << "float3 Rdna2_QuadDdy3(float3 v) { return QuadReadLaneAt(v, 2u) - QuadReadLaneAt(v, 0u); }\n";
+           << "float3 Rdna2_QuadDdy3(float3 v) { return QuadReadLaneAt(v, 2u) - QuadReadLaneAt(v, 0u); }\n"
+           // PKT-38 (DEC-218): host wave operations leave helper lanes out, and their result is undefined
+           // there (SM 6.5 spec; SM 6.6 blog: keep helper lanes out of loops whose exit depends on a wave
+           // op). On the console a helper lane is a lane of the wave and reads the same scalar as its
+           // quad. A helper lane therefore takes the value of the first covered lane of its quad; quad
+           // reads include helper lanes. All four reads run before the choice so the quad stays whole.
+           // Below SM 6.6 (no IsHelperLane) the value passes unchanged, as before.
+           << "uint Rdna2_PsQuadScalar(uint r) {\n"
+           << "#if (__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 6)\n"
+           << "    const uint h = IsHelperLane() ? 1u : 0u;\n"
+           << "    const uint h0 = QuadReadLaneAt(h, 0u), h1 = QuadReadLaneAt(h, 1u), h2 = QuadReadLaneAt(h, 2u);\n"
+           << "    const uint r0 = QuadReadLaneAt(r, 0u), r1 = QuadReadLaneAt(r, 1u), r2 = QuadReadLaneAt(r, 2u), r3 = QuadReadLaneAt(r, 3u);\n"
+           << "    if (h == 0u) return r;\n"
+           << "    return h0 == 0u ? r0 : (h1 == 0u ? r1 : (h2 == 0u ? r2 : r3));\n"
+           << "#else\n"
+           << "    return r;\n"
+           << "#endif\n"
+           << "}\n";
     }
 
     if (w64.dep_class != Wave64DependencyClass::WaveSizeIndependent) {
