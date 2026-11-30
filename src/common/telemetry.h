@@ -103,6 +103,7 @@ struct alignas(64) TelemetrySharedBlock {
     std::atomic<std::uint64_t> net_unresolved_bindings{0};  // title GPU addresses nothing could serve, bound as null
     std::atomic<std::uint64_t> net_dropped_gpu_work{0};     // GPU work without any valid target (reported, not run)
     std::atomic<std::uint64_t> net_incoherent_backings{0};  // guest memory backed by a private copy, not zero-copy
+    std::atomic<std::uint64_t> net_incoherent_placed_copies{0}; // AUD-27 (M-04): of these, placed DEFAULT buffers over title pages
     std::atomic<std::uint64_t> net_shader_loop_trips{0};    // PKT-33: shader loops stopped at the TDR cap (records)
     std::atomic<std::uint64_t> net_shader_reports_lost{0};  // PKT-33: trips beyond the report buffer (no record)
     std::atomic<std::uint64_t> net_shader_address_faults{0}; // AUD-33: shader records of kinds 8..12 (heap, va_dir)

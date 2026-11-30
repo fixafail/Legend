@@ -27,6 +27,13 @@ void GuestViewStore::RemoveHeap(const void* owner) {
         std::erase_if(resident_images_, in_heap);
         std::erase_if(address_srvs_, in_heap);
         std::erase_if(slot_bindings_, in_heap);
+        // AUD-28 (A28-07): a null-view writer still waiting in the retirement must not write into the slots of a heap
+        // that is gone (the driver removed the device for that write: INVALID_CALL in the smoke run).
+        for (auto it = shown_.begin(); it != shown_.end();) {
+            const auto next = std::next(it);
+            if (in_heap(*it)) EraseShownLocked(it->first);
+            it = next;
+        }
     }
     has_address_srvs_.store(!address_srvs_.empty(), std::memory_order_relaxed);
     std::erase_if(heaps_, [&](const Heap& h) { return h.owner == owner; });
@@ -35,6 +42,8 @@ void GuestViewStore::RemoveHeap(const void* owner) {
 void GuestViewStore::Shutdown() noexcept {
     std::lock_guard lock(mutex_);
     slot_bindings_.clear();
+    shown_by_view_.clear(); // AUD-28: no null view is written after the store shut down
+    shown_.clear();
     uploads_.Shutdown();
     resident_images_.clear();
     by_resource_.clear();

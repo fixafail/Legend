@@ -92,6 +92,7 @@ struct IndirectAction {
 std::mutex g_vm_cfg_mutex;
 D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION g_vm_cfg{};
 std::atomic<bool> g_force_async_pso{false};
+static void MaybeThrowInjectedPsoBuildFault();
 std::atomic<ULONGLONG> g_queue_trace_until{0};
 bool QueueTraceActive() noexcept {
     const auto until = g_queue_trace_until.load(std::memory_order_relaxed);
@@ -17007,13 +17008,61 @@ void DumpPendingInfoQueueErrors(ID3D12Device* nat_dev, const char* context_tag) 
     iq->Release();
 }
 
+// AUD-31 (A31-01, create path): the pipeline creation entry points translate stages and, for an eager pipeline, build
+// the native pipeline inline. An exception there (DXC or the driver out of memory, a container that cannot grow) left
+// the WINAPI function into the title's frames and ended the process. Each entry point now catches it: the call fails
+// with E_OUTOFMEMORY and no object, the half-built wrapper is released, and the failure counts as a safety-net fault
+// (pso_build_exceptions, the run is invalid).
+template <class Fn>
+HRESULT GuardPipelineCreation(const char* api, void** ppv, Fn&& create) noexcept {
+    char what[160]{};
+    try {
+        return create();
+    } catch (const std::exception& e) {
+        strncpy_s(what, e.what(), _TRUNCATE);
+    } catch (...) {
+    }
+    if (ppv) *ppv = nullptr;
+    xsx::GlobalTelemetry().pso_build_exceptions.fetch_add(1u, std::memory_order_relaxed);
+    try {
+        XSX_LOG_ERROR("d3d12_xs.dll", std::string("SAFETY NET: ") + api + " threw (" + (what[0] ? what : "non-standard exception") +
+                                          "); the call fails with E_OUTOFMEMORY, the run is invalid");
+    } catch (...) {
+    }
+    return E_OUTOFMEMORY;
+}
+
+// Releases a pipeline wrapper whose creation leaves by an exception (its only reference is the creator's).
+class PipelineCreationUnwind {
+public:
+    explicit PipelineCreationUnwind(XboxPipelineState* pso) noexcept : pso_(pso), exceptions_(std::uncaught_exceptions()) {}
+    ~PipelineCreationUnwind() {
+        if (pso_ && std::uncaught_exceptions() > exceptions_) XboxPipelineState::Release(pso_);
+    }
+    PipelineCreationUnwind(const PipelineCreationUnwind&) = delete;
+    PipelineCreationUnwind& operator=(const PipelineCreationUnwind&) = delete;
+
+private:
+    XboxPipelineState* pso_;
+    int exceptions_;
+};
+
+static HRESULT Dev_CreateGraphicsPipelineStateUnguarded(XboxDevice* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid,
+                                                        void** ppv);
 HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
+    return GuardPipelineCreation("CreateGraphicsPipelineState", ppv,
+                                 [&] { return Dev_CreateGraphicsPipelineStateUnguarded(d, desc, riid, ppv); });
+}
+
+static HRESULT Dev_CreateGraphicsPipelineStateUnguarded(XboxDevice* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid,
+                                                        void** ppv) {
     if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
     ScopedPsoTelemetry pso_tel;
     ID3D12PipelineState* nat = nullptr;
     bool pso_failed = false;
     auto* xpso = new XboxPipelineState();
+    PipelineCreationUnwind unwind(xpso);
     XboxDevice::AddRef(d);
     xpso->owner = d;
 
@@ -17118,6 +17167,7 @@ HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHI
         xpso->cached_gfx_desc = translated;
         xpso->has_cached_gfx_desc = all_stages_ok;
         if (eager && all_stages_ok) {
+            MaybeThrowInjectedPsoBuildFault();
             LinkGraphicsStages(d, *xpso);
             xpso->plib_key_name = BuildDeterministicPsoKey(*xpso);
             xpso->native_attempted = true;
@@ -17151,13 +17201,22 @@ HRESULT WINAPI Dev_CreateGraphicsPipelineState(XboxDevice* d, const D3D12_GRAPHI
     return qhr;
 }
 
+static HRESULT Dev_CreateComputePipelineStateUnguarded(XboxDevice* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid,
+                                                       void** ppv);
 HRESULT WINAPI Dev_CreateComputePipelineState(XboxDevice* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
+    return GuardPipelineCreation("CreateComputePipelineState", ppv,
+                                 [&] { return Dev_CreateComputePipelineStateUnguarded(d, desc, riid, ppv); });
+}
+
+static HRESULT Dev_CreateComputePipelineStateUnguarded(XboxDevice* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid,
+                                                       void** ppv) {
     if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
     ScopedPsoTelemetry pso_tel;
     ID3D12PipelineState* nat = nullptr;
     bool pso_failed = false;
     auto* xpso = new XboxPipelineState();
+    PipelineCreationUnwind unwind(xpso);
     XboxDevice::AddRef(d);
     xpso->owner = d;
     xpso->is_compute_pso = true;
@@ -17210,6 +17269,7 @@ HRESULT WINAPI Dev_CreateComputePipelineState(XboxDevice* d, const D3D12_COMPUTE
         xpso->cached_compute_node_mask = translated.NodeMask;
         xpso->cached_owned_rs = owned_rs;
         if (eager && ok_cs) {
+            MaybeThrowInjectedPsoBuildFault();
             nat = PrepareNativeCompute(d, *xpso);
             translated.CS = xpso->cached_compute_dxil;
             xpso->plib_key_name = BuildDeterministicPsoKey(*xpso);
@@ -20956,7 +21016,14 @@ HRESULT WINAPI DevX_QueryFrameStatisticsX(XboxDevice* d, std::uint64_t token, UI
 }
 
 // --- ID3D12Device2..11 & Scarlett Extensions ([83..139] = 0x298..0x458) ---
+static HRESULT Dev2_CreatePipelineStateUnguarded(XboxDevice* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid,
+                                                 void** ppv);
 HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** ppv) {
+    return GuardPipelineCreation("CreatePipelineState", ppv, [&] { return Dev2_CreatePipelineStateUnguarded(d, desc, riid, ppv); });
+}
+
+static HRESULT Dev2_CreatePipelineStateUnguarded(XboxDevice* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid,
+                                                 void** ppv) {
     if (!d || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
     ScopedPsoTelemetry pso_tel;
@@ -21284,6 +21351,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
     }
 
     auto* xpso = new XboxPipelineState();
+    PipelineCreationUnwind unwind(xpso);
     XboxDevice::AddRef(d);
     xpso->owner = d;
     xpso->guest_stages_hash = guest_stages_hash;
@@ -21319,6 +21387,7 @@ HRESULT WINAPI Dev2_CreatePipelineState(XboxDevice* d, const D3D12_PIPELINE_STAT
     const bool use_async_stream = g_force_async_pso.load(std::memory_order_acquire) || (xpso->has_xbox_game_rs && !IsGameRootSigExecutionAllowed());
     if (xpso->shaders_ok && !use_async_stream && (!xpso->has_xbox_game_rs || IsGameRootSigExecutionAllowed()) &&
         xpso->deferred_stages.empty()) {
+        MaybeThrowInjectedPsoBuildFault();
         LinkGraphicsStages(d, *xpso);
         nat = PrepareNativeCompute(d, *xpso);
         xpso->plib_key_name = BuildDeterministicPsoKey(*xpso);
@@ -21857,6 +21926,7 @@ HRESULT WINAPI DevX_CreatePlacedResourceX(XboxDevice* d,
     if (SUCCEEDED(whr) && clean.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && !imported && !attached_pfn_alias &&
         hp.Type == D3D12_HEAP_TYPE_DEFAULT && gpu_va >= 0x10000ULL && has_pfn_run) {
         xsx::GlobalTelemetry().net_incoherent_backings.fetch_add(1u, std::memory_order_relaxed);
+        xsx::GlobalTelemetry().net_incoherent_placed_copies.fetch_add(1u, std::memory_order_relaxed);
         static std::atomic<std::uint32_t> logged{0};
         if (logged.fetch_add(1u, std::memory_order_relaxed) < 32u) {
             char line[220]{};

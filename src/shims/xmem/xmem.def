@@ -24,3 +24,5 @@ EXPORTS
     XMemQueryMappedRun @22
     XMemGetRemapGeneration @23
     XMemCopyRemaps @24
+    XMemReadGuestMemory @25
+    XMemQueryGuestRegion @26

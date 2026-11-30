@@ -32,6 +32,7 @@ HRESULT WINAPI XMemAcquireGpuBacking(std::uintptr_t guest, std::size_t bytes, vo
 void WINAPI XMemReleaseGpuBacking(void* lease);
 BOOL WINAPI XMemGpuBackingsCurrent();
 BOOL WINAPI XMemQueryMappedRun(std::uintptr_t address, xsx::mem::XMemMappedRun* run);
+BOOL WINAPI XMemReadGuestMemory(const void* source, void* destination, SIZE_T bytes, SIZE_T* read);
 BOOL WINAPI XMemVirtualQuery(HANDLE process, const void* address, xsx::mem::XMemMemoryBasicInformation* info_out);
 BOOL WINAPI XMemGetWorkingSetStatistics(std::uint32_t pool_flags, xsx::mem::XMemWorkingSetStatistics* stats_out);
 BOOL WINAPI XMemTransferMemory(std::uint32_t flags, std::size_t size_bytes);
@@ -352,8 +353,8 @@ bool TestRemapLogAndBatches() {
 }
 
 // AUD-29 (A29-07): readers that do not fault but ask the kernel (ReadProcessMemory, as the D3D12 shim reads title
-// bytes) fail in the moment a remap holds the slot as a placeholder. A failed read that asks XMem for the slot waits for
-// the remap and reads one of the two pages; no read fails. Without the wait (negative control) some reads fail.
+// bytes) fail in the moment a remap holds the slot as a placeholder. A failed read is repeated by XMem under its lock
+// and reads one of the two pages; no read fails. Without it (negative control: the unlocked read) some reads fail.
 bool TestRemapRaceKernelReads() {
     std::uintptr_t n = 2, pfns[2]{};
     if (!AssertTrue(XMemAllocatePhysicalPages(0, &n, pfns) && n == 2, "AUD-29 A29-07: pages")) return false;
@@ -371,9 +372,7 @@ bool TestRemapRaceKernelReads() {
             bool done = ReadProcessMemory(GetCurrentProcess(), slot, &value, 4, &got) && got == 4;
             if (!done) {
                 unguarded_failed.fetch_add(1u, std::memory_order_relaxed);
-                xsx::mem::XMemMappedRun run{};
-                done = XMemQueryMappedRun(reinterpret_cast<std::uintptr_t>(slot), &run) &&
-                       ReadProcessMemory(GetCurrentProcess(), slot, &value, 4, &got) && got == 4;
+                done = XMemReadGuestMemory(slot, &value, 4, &got) && got == 4; // the shim's path (d3d12_guest_read.h)
             }
             if (!done) failed.fetch_add(1u, std::memory_order_relaxed);
             else if (value != words[0] && value != words[1]) wrong.fetch_add(1u, std::memory_order_relaxed);

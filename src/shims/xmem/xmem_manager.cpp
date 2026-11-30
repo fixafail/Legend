@@ -892,6 +892,27 @@ bool UnifiedMemoryManager::AccessRacedRemap(std::uintptr_t address) const noexce
     return mapped_slots_.contains(address & ~(static_cast<std::uintptr_t>(kPageSize64K) - 1u));
 }
 
+bool UnifiedMemoryManager::ReadGuestMemory(const void* source, void* destination, std::size_t bytes,
+                                           std::size_t* read) const noexcept {
+    SIZE_T got = 0;
+    BOOL ok = FALSE;
+    if (t_xmem_lock_depth != 0) {
+        ok = ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &got);
+    } else {
+        SharedXMemLock lock(mutex_); // no remap holds a placeholder while this lock is held
+        ok = ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &got);
+    }
+    if (read) *read = got;
+    return ok != FALSE;
+}
+
+bool UnifiedMemoryManager::QueryGuestRegion(const void* address, MEMORY_BASIC_INFORMATION* info) const noexcept {
+    if (!info) return false;
+    if (t_xmem_lock_depth != 0) return VirtualQuery(address, info, sizeof(*info)) == sizeof(*info);
+    SharedXMemLock lock(mutex_);
+    return VirtualQuery(address, info, sizeof(*info)) == sizeof(*info);
+}
+
 void* UnifiedMemoryManager::MapPhysicalPages(void* virtual_address,
                                              std::uintptr_t num_pages,
                                              const std::uintptr_t* page_array) {

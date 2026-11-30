@@ -388,6 +388,20 @@ BOOL WINAPI XMemQueryMappedRun(std::uintptr_t address, xsx::mem::XMemMappedRun* 
     return xsx::mem::UnifiedMemoryManager::Instance().QueryMappedRun(address, run);
 }
 
+// AUD-29 (A29-07): emulator-internal; see UnifiedMemoryManager::ReadGuestMemory / QueryGuestRegion.
+BOOL WINAPI XMemReadGuestMemory(const void* source, void* destination, SIZE_T bytes, SIZE_T* read) {
+    PreloadOnFirstUse();
+    std::size_t got = 0;
+    const bool ok = xsx::mem::UnifiedMemoryManager::Instance().ReadGuestMemory(source, destination, bytes, &got);
+    if (read) *read = got;
+    return ok ? TRUE : FALSE;
+}
+
+BOOL WINAPI XMemQueryGuestRegion(const void* address, MEMORY_BASIC_INFORMATION* info) {
+    PreloadOnFirstUse();
+    return xsx::mem::UnifiedMemoryManager::Instance().QueryGuestRegion(address, info) ? TRUE : FALSE;
+}
+
 BOOL WINAPI XMemWritePhysicalPages(const std::uintptr_t* page_array,
                                    std::uint16_t page_offset,
                                    const void* src_data,

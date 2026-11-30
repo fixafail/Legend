@@ -98,6 +98,11 @@ public:
     // PKT-29 (C-03): whether an access fault at `address` raced a remap of its slot, which is mapped again now; the
     // faulting access is then retried. Waits for a remap in progress.
     bool AccessRacedRemap(std::uintptr_t address) const noexcept;
+    // AUD-29 (A29-07): a kernel read (ReadProcessMemory) or region query (VirtualQuery) of title memory under the shared
+    // lock, which no remap holds while a slot is a placeholder: it sees the slot mapped, to the previous or the new page.
+    // Callers try the unlocked access first and come here when it failed.
+    bool ReadGuestMemory(const void* source, void* destination, std::size_t bytes, std::size_t* read) const noexcept;
+    bool QueryGuestRegion(const void* address, MEMORY_BASIC_INFORMATION* info) const noexcept;
     bool QueryUmaRangeState(std::uint64_t base_va,
                             std::uint64_t size_bytes,
                             std::uint64_t* page_resident_bits_out,

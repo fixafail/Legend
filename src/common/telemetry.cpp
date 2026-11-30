@@ -328,7 +328,7 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
     const std::uint64_t v_clwb = b.veh_clwb.load(std::memory_order_relaxed);
 
     std::ostringstream os;
-    char buf[256]{};
+    char buf[640]{}; // AUD-27: the safety-net rows exceed 256 characters
     os << "=== XSX Runtime Telemetry Summary (" << (reason_tag ? reason_tag : "RUN_END") << ") ===\n";
     std::snprintf(buf, sizeof(buf), "  %-42s | %8.2f s (%llu PresentX frames)\n",
                   "Elapsed / Frames", elapsed_s, static_cast<unsigned long long>(frames));
@@ -430,15 +430,19 @@ XSX_CORE_API std::string FormatTelemetrySummary(const TelemetrySharedBlock& b,
         const auto reports_lost = b.net_shader_reports_lost.load(std::memory_order_relaxed);
         const auto pso_throws = b.pso_build_exceptions.load(std::memory_order_relaxed);
         const auto address_faults = b.net_shader_address_faults.load(std::memory_order_relaxed);
+        const auto placed_copies = b.net_incoherent_placed_copies.load(std::memory_order_relaxed);
         std::snprintf(buf, sizeof(buf),
                       "  %-42s | %s unresolved_bindings=%llu dropped_gpu_work=%llu incoherent_backings=%llu "
-                      "shader_loop_trips=%llu shader_reports_lost=%llu pso_build_exceptions=%llu shader_address_faults=%llu\n",
+                      "shader_loop_trips=%llu shader_reports_lost=%llu pso_build_exceptions=%llu shader_address_faults=%llu\n"
+                      "  %-42s | placed_private_copies=%llu other=%llu (M-04 remainder: no zero-copy for these buffers)\n",
                       "Safety nets (PKT-27+)",
                       (unresolved || dropped || incoherent || loop_trips || reports_lost || pso_throws || address_faults) ? "RUN INVALID" : "clean",
                       static_cast<unsigned long long>(unresolved), static_cast<unsigned long long>(dropped),
                       static_cast<unsigned long long>(incoherent), static_cast<unsigned long long>(loop_trips),
                       static_cast<unsigned long long>(reports_lost), static_cast<unsigned long long>(pso_throws),
-                      static_cast<unsigned long long>(address_faults));
+                      static_cast<unsigned long long>(address_faults), "  of which incoherent_backings",
+                      static_cast<unsigned long long>(placed_copies),
+                      static_cast<unsigned long long>(incoherent > placed_copies ? incoherent - placed_copies : 0u));
         os << buf;
         std::snprintf(buf, sizeof(buf),
                       "  %-42s | root_cbv_copies=%llu root_staged_bytes=%llu stale_views_nulled=%llu held_retire_signals=%llu "

@@ -1756,16 +1756,32 @@ bool TestPsoBuildException(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     const auto red = CompileTestShader(kRedPs, ShaderStage::Pixel);
     void* rs = MakeTitleRootSignature(dev);
     auto& throws = xsx::GlobalTelemetry().pso_build_exceptions;
+    diag->WaitForAsyncPsoIdle(); // no earlier test's background build may take the injected fault
+    // Eager pipeline (built inside CreateGraphicsPipelineState): the creation fails with E_OUTOFMEMORY and no object,
+    // the fault is counted, the process lives. Before, the exception left the WINAPI function into the caller.
+    const auto eager_before = throws.load();
+    diag->InjectPsoBuildFaults(1u);
+    void* eager_failing = rs ? MakeQuadMaskPso(dev, rs, vs, &red, 1u, 0xFFFFFFFFu, false) : nullptr;
+    diag->InjectPsoBuildFaults(0u);
+    bool eager_ok = Check(rs && eager_failing == nullptr && throws.load() == eager_before + 1u,
+                          "AUD-31: a pipeline build fault at creation was not caught, failed and counted");
+    if (eager_failing) Slot<ULONG(WINAPI*)(void*)>(eager_failing, 0x10)(eager_failing);
+    // Deferred pipeline (built at its first bind): the bind's build fails, the draw does not run.
+    diag->SetForceAsyncPsoMode(true);
+    diag->WaitForAsyncPsoIdle();
     const auto throws_before = throws.load();
     diag->InjectPsoBuildFaults(1u);
     void* failing = rs ? MakeQuadMaskPso(dev, rs, vs, &red, 1u, 0xFFFFFFFFu, false) : nullptr;
+    diag->SetForceAsyncPsoMode(false);
     QuadMaskTarget failed_target = MakeQuadMaskTarget(dev, 1u, false);
     QuadMaskTarget good_target = MakeQuadMaskTarget(dev, 1u, false);
-    bool ok = Check(queue && cl && fence && !vs.empty() && !red.empty() && rs && failing && failed_target.texture &&
-                        good_target.texture, "AUD-31 pipeline build fault fixtures");
+    bool ok = eager_ok;
+    ok &= Check(queue && cl && fence && !vs.empty() && !red.empty() && rs && failing && failed_target.texture &&
+                    good_target.texture, "AUD-31 pipeline build fault fixtures");
     if (ok) {
         BeginQuadMaskPass(cl, rs, failing, failed_target, false);
         DrawFullScreen(cl);
+        diag->WaitForAsyncPsoIdle();
         ok &= Check(throws.load() == throws_before + 1u, "AUD-31: an injected pipeline build fault was not caught and counted");
         diag->InjectPsoBuildFaults(0u);
         void* good = MakeQuadMaskPso(dev, rs, vs, &red, 1u, 0x7FFFFFFFu, false);
@@ -4539,6 +4555,33 @@ bool TestStaleViewNull(ID3D12Device* device) {
     ok &= Check(store.Source(token) == 0, "PKT-28 stale views: the released view still has a source");
     ok &= Check(store.WriteNullForStaleView(device, token, dest), "PKT-28 stale views: the stale slot was not written as a null view");
     store.Shutdown();
+    // AUD-28 (A28-07): the null view of a shown slot is written through the retirement, after the work before the
+    // release. A heap destroyed before that write is left alone (the smoke run's driver removed the device for a
+    // write into a released heap). Positive control: with the heap still registered, the write happens.
+    const auto through_retirement = [&](bool remove_heap) {
+        Microsoft::WRL::ComPtr<ID3D12Resource> res;
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                   IID_PPV_ARGS(&res)))) return -1;
+        auto shared = std::make_shared<GuestViewStore>();
+        shared->SetNullViewDevice(device);
+        static const int owner_tag = 0;
+        shared->AddHeap(&owner_tag, dest, 0u, 0u, hd.NumDescriptors,
+                        device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), 32u, false);
+        bool made = false;
+        const GuestView view = shared->Intern(device, res.Get(), nullptr, &srv, sizeof(srv), false, made);
+        if (!view.Valid()) return -1;
+        shared->NoteShown(dest, view);
+        auto& nulled = xsx::GlobalTelemetry().stale_views_nulled;
+        const auto before = nulled.load();
+        shared->Forget(res.Get()); // a null-view writer waits in the retirement
+        if (remove_heap) shared->RemoveHeap(&owner_tag);
+        GlobalGpuRetirement().Drain();
+        const auto written = static_cast<int>(nulled.load() - before);
+        shared->Shutdown();
+        return written;
+    };
+    ok &= Check(through_retirement(false) == 1, "AUD-28 stale views: the retired null-view write did not happen (positive control)");
+    ok &= Check(through_retirement(true) == 0, "AUD-28 stale views: a null view was written into a removed heap");
     if (ok) std::printf("[PASS] PKT-28 slots of released views are written as null views of their description\n");
     return ok;
 }
