@@ -29,6 +29,12 @@ struct PsoClassification {
     std::string ps_hash;
     std::string cs_hash;
     std::string ms_hash;
+    // PKT-37 (DEC-216): SHA-256 of the guest VS/PS/MS blobs, the key of the shader corpus
+    // (`<sha>_<stage>.dxbc`). Filled only while XSX_CAPTURE_DRAW_PROGRAM is set, so a draw
+    // capture names the exact variants bound; not part of any hash or cache key.
+    std::string vs_guest_sha;
+    std::string ps_guest_sha;
+    std::string ms_guest_sha;
 };
 
 // Klassifiziert ein PSO anhand von RootSig-Herkunft, Shader-Stages, FSSM-Entry-Namen und Cache-Hashes.

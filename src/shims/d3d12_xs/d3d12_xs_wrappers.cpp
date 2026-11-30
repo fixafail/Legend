@@ -43,6 +43,7 @@ extern "C" std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t
 #include "shims/d3d12_xs/d3d12_guest_views.h"
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
 #include "shader/shader_corpus.h"
+#include "shader/shader_cache.h"  // PKT-37: ComputeSha256 for guest blob names in draw captures
 #include "shader/dxc_compiler.h"
 #include "shader/shader_recompiler.h"
 #include "shader/net_report.h"
@@ -8106,6 +8107,16 @@ struct XboxCommandList {
                << draw_viewport.MinDepth << ' ' << draw_viewport.MaxDepth << " scissor " << draw_scissor.left << ' '
                << draw_scissor.top << ' ' << draw_scissor.right << ' ' << draw_scissor.bottom << " stencil_ref "
                << draw_stencil_ref << " topology " << current_raw_topology << " variant " << bound_xpso->warm_variant << '\n';
+        // PKT-37 (DEC-216): which guest blobs are bound, as corpus file names `<sha>_<stage>.dxbc`
+        // ("-" = stage absent or the pipeline came from another creation path); the native
+        // cache keys follow so the translated stage can be found in the shader cache.
+        const auto or_dash = [](const std::string& s) -> const std::string& {
+            static const std::string dash = "-";
+            return s.empty() ? dash : s;
+        };
+        report << "guest_sha vs " << or_dash(pso.vs_guest_sha) << " ms " << or_dash(pso.ms_guest_sha) << " ps "
+               << or_dash(pso.ps_guest_sha) << "\nnative_key vs " << or_dash(pso.vs_hash) << " ms " << or_dash(pso.ms_hash)
+               << " ps " << or_dash(pso.ps_hash) << '\n';
         if (native_root_capture) {
             const UINT64 expected = bound_cbv_xh ? bound_cbv_xh->raw_offsets.Address() : 0;
             report << "native_wrapper_expected graphics_root " << (bound_graphics_xrs ? bound_graphics_xrs->native : nullptr)
@@ -21095,6 +21106,9 @@ static HRESULT Dev2_CreatePipelineStateUnguarded(XboxDevice* d, const D3D12_PIPE
         bool has_tess_or_gs = false;
         bool is_compute_stream = false;
         std::string vs_entry, ps_entry, cs_entry, ms_entry, vs_hash, ps_hash, cs_hash, ms_hash, rs_summary;
+        // PKT-37 (DEC-216): guest blob SHA-256 per stage for draw captures (corpus file names).
+        static const bool name_guest_blobs = GetEnvironmentVariableW(L"XSX_CAPTURE_DRAW_PROGRAM", nullptr, 0u) > 0u;
+        std::string vs_guest_sha, ps_guest_sha, ms_guest_sha;
         std::vector<std::uint8_t> stream_rts0;
         std::string stream_trace;
         bool has_any_shader = false;
@@ -21248,6 +21262,16 @@ static HRESULT Dev2_CreatePipelineStateUnguarded(XboxDevice* d, const D3D12_PIPE
                         if (stream_rts0.empty() && !rr.embedded_rts0.empty()) {
                             stream_rts0 = rr.embedded_rts0;
                         }
+                        // PKT-37: hash the guest bytes before *bc is replaced by the native stage.
+                        if (name_guest_blobs) {
+                            auto* target = stage == xsx::shader::ShaderStage::Vertex ? &vs_guest_sha
+                                         : stage == xsx::shader::ShaderStage::Pixel  ? &ps_guest_sha
+                                         : stage == xsx::shader::ShaderStage::Mesh   ? &ms_guest_sha
+                                                                                      : nullptr;
+                            if (target)
+                                *target = xsx::shader::Sha256ToHex(
+                                    xsx::shader::ComputeSha256(bc->pShaderBytecode, bc->BytecodeLength));
+                        }
                         *bc = native_bc;
                     }
                 } else {
@@ -21338,6 +21362,9 @@ static HRESULT Dev2_CreatePipelineStateUnguarded(XboxDevice* d, const D3D12_PIPE
         final_has_extra_stages = has_mesh_stage || has_tess_or_gs;
         final_cls = ClassifyGamePso(has_xbox_game_rs, is_compute_stream, has_mesh_stage,
                                     vs_entry, ps_entry, cs_entry, ms_entry, vs_hash, ps_hash, cs_hash, ms_hash);
+        final_cls.vs_guest_sha = std::move(vs_guest_sha);
+        final_cls.ps_guest_sha = std::move(ps_guest_sha);
+        final_cls.ms_guest_sha = std::move(ms_guest_sha);
         final_rs_summary = std::move(rs_summary);
 
         if (stream_valid) {
