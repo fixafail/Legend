@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <mutex>
 #include <vector>
@@ -40,6 +41,36 @@ std::uint64_t NowMicroseconds() noexcept {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     return static_cast<std::uint64_t>(static_cast<double>(now.QuadPart) * inv_freq);
+}
+
+// PKT-36 (run #10i): the title waits on its start screen ("PLAYERONE (A)") until A is pressed; a run nobody watches
+// stood there for minutes. XSX_AUTO_CONFIRM_START=1 presses A for 200 ms every 3 s from 20 s to 150 s after the
+// title's first input poll; "<from>-<to>" (seconds) chooses the window, 0 or unset turns it off. A on the loading
+// screens that follow does nothing; it is for unattended test runs only.
+std::uint32_t AutoConfirmButtons() noexcept {
+    struct Window { std::uint64_t from_us, to_us; bool on; };
+    static const Window window = []() noexcept {
+        wchar_t value[32]{};
+        const DWORD n = GetEnvironmentVariableW(L"XSX_AUTO_CONFIRM_START", value, 32u);
+        if (n == 0u || n >= 32u || (n == 1u && value[0] == L'0')) return Window{0u, 0u, false};
+        unsigned long from = 20u, to = 150u;
+        if (!(n == 1u && value[0] == L'1')) {
+            wchar_t* end = nullptr;
+            from = std::wcstoul(value, &end, 10);
+            if (!end || *end != L'-') return Window{0u, 0u, false};
+            to = std::wcstoul(end + 1, &end, 10);
+            if (!end || *end != L'\0' || to <= from) return Window{0u, 0u, false};
+        }
+        char msg[96]{};
+        std::snprintf(msg, sizeof(msg), "Auto-confirm: A every 3 s from %lu s to %lu s after the first input poll", from, to);
+        XSX_LOG_INFO("GameInput.dll", msg);
+        return Window{from * 1000000ull, to * 1000000ull, true};
+    }();
+    if (!window.on) return 0u;
+    static const std::uint64_t first_poll = NowMicroseconds();
+    const std::uint64_t since = NowMicroseconds() - first_poll;
+    if (since < window.from_us || since >= window.to_us) return 0u;
+    return ((since - window.from_us) % 3000000ull) < 200000ull ? static_cast<std::uint32_t>(GameInputGamepadA) : 0u;
 }
 
 struct ReadingSnapshot {
@@ -723,7 +754,7 @@ private:
 
         if (!use_syn_gp && (eff & (GameInputKindGamepad | GameInputKindUiNavigation))) {
             snap.gamepad.buttons = static_cast<GameInputGamepadButtons>(
-                snap.gamepad.buttons | g_window_buttons.load(std::memory_order_relaxed));
+                snap.gamepad.buttons | g_window_buttons.load(std::memory_order_relaxed) | AutoConfirmButtons());
         }
 
         if (!use_syn_kb && (eff & GameInputKindKeyboard)) {

@@ -381,6 +381,9 @@ int main() {
     // ------------------------------------------------------------------------
     // 2. GameInput.dll (@1 GameInputCreate COM Vtables, Callbacks, Readings & Rumble)
     // ------------------------------------------------------------------------
+    // PKT-36: the auto-confirm window starts at the first input poll, so a reading taken before any injection
+    // must carry A when the window starts at 0 s.
+    SetEnvironmentVariableW(L"XSX_AUTO_CONFIRM_START", L"0-60");
     HMODULE h_gi = LoadLibraryW(L"GameInput.dll");
     if (!h_gi) {
         std::fprintf(stderr, "[FAIL] Could not load GameInput.dll\n");
@@ -408,6 +411,19 @@ int main() {
     if (!id_nonzero) {
         std::fprintf(stderr, "[FAIL] GameInputDeviceInfo+0x20 APP_LOCAL_DEVICE_ID is all zeros\n");
         return 1;
+    }
+
+    {
+        IGameInputReading* auto_read = nullptr;
+        GameInputGamepadState auto_gp{};
+        if (FAILED(gi->GetCurrentReading(GameInputKindGamepad, cb_cap.last_dev, &auto_read)) || !auto_read ||
+            !auto_read->GetGamepadState(&auto_gp) || (auto_gp.buttons & GameInputGamepadA) == 0) {
+            std::fprintf(stderr, "[FAIL] XSX_AUTO_CONFIRM_START=0-60: the first gamepad reading carries no A\n");
+            if (auto_read) auto_read->Release();
+            return 1;
+        }
+        auto_read->Release();
+        std::printf("[PASS] GameInput auto-confirm: A in the first reading of the window\n");
     }
 
     xsx::input::IXsxGameInputTestControl* ctrl = nullptr;

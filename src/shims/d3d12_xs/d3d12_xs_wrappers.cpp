@@ -12436,6 +12436,10 @@ struct XboxCommandList {
             const bool probe = s->BeginProbe(x);
             if (probe) s->probes.back()->direct_groups = D3D12_DISPATCH_ARGUMENTS{x, y, z};
 #endif
+            // PKT-36 (run #10i): the hang was a mesh dispatch (MSNC_VS_BakeDecorations / PS_BakeDecorations), and the
+            // draw capture (XSX_CAPTURE_DRAW_PROGRAM, XSX_DRAW_CAPTURE_DIR) only covered direct draws. For a mesh dispatch
+            // its draw.txt names the three group counts where a draw names vertices, instances and first vertex.
+            if (s->WantsDrawCapture()) s->CaptureDraw(false, x, y, z, 0, 0, 0, {});
             ApplyQuadSampleMask(s, _ReturnAddress());
             cl6->DispatchMesh(x, y, z);
 #ifdef XSX_ENABLE_TRACE_OP
@@ -22844,6 +22848,27 @@ HRESULT CreateXboxDeviceObject(void* adapter,
     auto* xdev = new XboxDevice(nat_dev);
     xdev->dxgi_factory = factory;
     xdev->using_warp = using_warp;
+    // PKT-36 (runs #10h, #10i): the texture budget was 6 GiB on every card. On a 16 GB RTX 4080, #10h evicted 7,061
+    // textures and ended in DXGI_ERROR_INVALID_CALL 4 s later; #10i with XSX_UMA_TEX_BUDGET_MB=11000 evicted none.
+    // Without that variable the budget follows the local memory budget the OS grants this adapter, less a 5 GiB
+    // reserve for the rest of the layer; cards whose budget is 11 GiB or less keep the previous 6 GiB.
+    if (!using_warp && !GetEnvironmentVariableW(L"XSX_UMA_TEX_BUDGET_MB", nullptr, 0)) {
+        IDXGIAdapter3* a3 = nullptr;
+        if (SUCCEEDED(factory->EnumAdapterByLuid(nat_dev->GetAdapterLuid(), IID_PPV_ARGS(&a3))) && a3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+            if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) && local.Budget) {
+                constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+                const std::uint64_t budget = local.Budget > 11ULL * kGiB ? local.Budget - 5ULL * kGiB : 6ULL * kGiB;
+                xdev->uma_tex_cache->SetBudgetBytes(budget);
+                char line[160]{};
+                std::snprintf(line, sizeof(line), "UMA texture budget %llu MB from the adapter's local budget %llu MB",
+                              static_cast<unsigned long long>(budget >> 20),
+                              static_cast<unsigned long long>(local.Budget >> 20));
+                XSX_LOG_INFO("d3d12_xs.dll", line);
+            }
+            a3->Release();
+        }
+    }
     xdev->diag.dev = xdev;
     {
         XboxDevice* expected = nullptr;
