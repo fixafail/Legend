@@ -1377,6 +1377,7 @@ void MergeRootPointerUses(std::vector<shader::RootPointerUse>& dest, const std::
 // increment. A program whose native build had >= 1 MiB DXIL ("monster") logs its first dispatch and is reported
 // every minute, also with zero; every other program logs its first dispatch only with XSX_TRACE_CS_DISPATCH=1.
 struct CsDispatchCounter {
+    std::atomic<std::uint64_t> binds{0}; // SetPipelineState / initial PSO of a list (ResolveBoundPso)
     std::atomic<std::uint64_t> direct{0};
     std::atomic<std::uint64_t> indirect{0};
     std::atomic<bool> monster{false};
@@ -1557,6 +1558,11 @@ std::vector<std::weak_ptr<CsDispatchCounter>>& Monsters() {
     static std::vector<std::weak_ptr<CsDispatchCounter>> v;
     return v;
 }
+// PKT-44: compute pipelines whose native build was left to their first bind (EnqueueAsyncPsoBuild).
+std::atomic<std::uint64_t>& DeferredBuilds() {
+    static std::atomic<std::uint64_t> n{0};
+    return n;
+}
 CsDispatchCounter& CounterOf(XboxPipelineState* p) {
     std::call_once(p->dispatch_counter_once, [p] {
         auto c = std::make_shared<CsDispatchCounter>();
@@ -1568,9 +1574,10 @@ CsDispatchCounter& CounterOf(XboxPipelineState* p) {
 }
 std::string Describe(const CsDispatchCounter& c) {
     char line[256]{};
-    std::snprintf(line, sizeof(line), " pso=%016llX build=%.1f s DXIL %llu KiB direct=%llu indirect=%llu",
+    std::snprintf(line, sizeof(line), " pso=%016llX build=%.1f s DXIL %llu KiB binds=%llu direct=%llu indirect=%llu",
                   static_cast<unsigned long long>(c.pso_hash), c.build_ms.load(std::memory_order_relaxed) / 1000.0,
                   static_cast<unsigned long long>(c.dxil_bytes.load(std::memory_order_relaxed) / 1024u),
+                  static_cast<unsigned long long>(c.binds.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(c.direct.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(c.indirect.load(std::memory_order_relaxed)));
     return c.program + line;
@@ -1592,6 +1599,8 @@ void ReportLoop() {
                 }
             }
         }
+        XSX_LOG_INFO("D3D12", "CS native builds left to the first bind: " +
+                                  std::to_string(DeferredBuilds().load(std::memory_order_relaxed)));
         for (const auto& c : live) XSX_LOG_INFO("D3D12", "CS dispatch count: " + Describe(*c));
     }
 }
@@ -1608,6 +1617,12 @@ void NoteNativeBuild(XboxPipelineState* p, std::uint64_t build_ns, std::uint64_t
     }
     static std::once_flag reporter;
     std::call_once(reporter, [] { std::thread(ReportLoop).detach(); });
+}
+// At the bind of a compute PSO (before its native object may have to be built). Codex review: a title may bind a
+// pipeline without dispatching it; the dispatch count alone does not show that.
+void CountBind(XboxPipelineState* p) {
+    if (!p || !p->is_compute_pso) return;
+    CounterOf(p).binds.fetch_add(1u, std::memory_order_relaxed);
 }
 // At the native Dispatch / ExecuteIndirect of a bound compute PSO.
 void Count(XboxPipelineState* p, bool indirect) {
@@ -6436,6 +6451,7 @@ struct XboxCommandList {
                 return nullptr;
             }
             RecordUsedPipeline(d ? d : cand->owner, cand);
+            cs_dispatch::CountBind(cand); // PKT-43
             if (ID3D12PipelineState* fast_nat = cand->ready_native.load(std::memory_order_acquire)) {
                 out_allowed = true;
                 return fast_nat;
@@ -20406,17 +20422,39 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
                xpso->classification.category == PsoCategory::ExternalOrNonGame)) {
         prio = AsyncPsoPriority::CriticalProgram;
     }
+    // PKT-44 (DEC-225, Codex B4): a compute pipeline the title declared but has not bound (and that no earlier run
+    // bound: PreviouslyBound) gets its stages translated, not its native build. Runs #10ao-#10ar: up to 17 such
+    // pipelines (1-5 MB DXIL) took 60-114 s each in the NVIDIA compiler, ran as CriticalProgram ahead of the
+    // graphics pipelines the title was waiting for, and were never bound (binds=0) nor dispatched. The first bind
+    // builds the native pipeline or loads it from the pipeline library (EnsurePsoMaterializedForBind). Nothing is
+    // dropped: a bind always gets its pipeline.
+    const bool unbound_compute = xpso->is_compute_pso && warmup != PsoWarmup::PreviouslyBound &&
+                                 !xpso->recorded_use.load(std::memory_order_acquire);
+    if (unbound_compute) prio = AsyncPsoPriority::Prewarm;
 
     XboxPipelineState::AddRef(xpso);
     std::shared_ptr<XboxPipelineState> pso_ref(xpso, [](XboxPipelineState* p) {
         if (p) XboxPipelineState::Release(p);
     });
-    d->async_pso_pool.Enqueue(prio, [pso_ref, speculative]() {
+    d->async_pso_pool.Enqueue(prio, [pso_ref, speculative, unbound_compute]() {
         XboxDevice* owner = pso_ref->owner;
         if (!owner || !owner->native) return;
         if (!IsPsoAllowedForExecution(pso_ref->classification)) {
             std::lock_guard<std::mutex> lock(pso_ref->materialize_mutex);
             (void)MaterializeDeferredStagesLocked(owner, pso_ref.get());
+            return;
+        }
+        // PKT-44: still not bound when the job runs: translate only (a bind in the meantime gets the full build).
+        if (unbound_compute && !pso_ref->recorded_use.load(std::memory_order_acquire)) {
+            std::uint64_t dxil_bytes = 0;
+            {
+                std::lock_guard<std::mutex> lock(pso_ref->materialize_mutex);
+                if (pso_ref->ready_native.load(std::memory_order_acquire)) return;
+                (void)MaterializeDeferredStagesLocked(owner, pso_ref.get());
+                dxil_bytes = pso_ref->cached_compute_dxil.BytecodeLength;
+            }
+            cs_dispatch::DeferredBuilds().fetch_add(1u, std::memory_order_relaxed);
+            cs_dispatch::NoteNativeBuild(pso_ref.get(), 0u, dxil_bytes); // big ones stay in the minute report
             return;
         }
         static const bool trace_jobs = GetEnvironmentVariableW(L"XSX_TRACE_PSO_WORKERS", nullptr, 0) != 0;

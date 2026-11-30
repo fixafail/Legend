@@ -428,7 +428,10 @@ bool TestAsyncPsoPoolAndPipelineLibrary(const std::filesystem::path& cache_dir) 
         uav = uav_title.native;
         nat_dev->CreateCommittedResource(&hp_rb, D3D12_HEAP_FLAG_NONE, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb));
 
-        Vtbl<SetPsoFn>(cl, 0xC8)(cl, psos[15]);
+        // PKT-44 (DEC-225): a compute pipeline the title has not bound is translated in the background but built
+        // natively only at its first bind. Every pipeline is bound once here (the last bind, #15, stays bound), so
+        // all 16 are built and stored and run B can load them from the library.
+        for (int i = 0; i < kNumPsos; ++i) Vtbl<SetPsoFn>(cl, 0xC8)(cl, psos[i]);
         Vtbl<SetCRsFn>(cl, 0x108)(cl, rs);
         Vtbl<SetCUavFn>(cl, 0x168)(cl, 0u, uav_title.va);
         Vtbl<DispatchFn>(cl, 0x70)(cl, 4u, 1u, 1u);
