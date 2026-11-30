@@ -1906,6 +1906,31 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
         }
     }
 
+    // AUD-42 A42-03 (PKT-42 follow-up): cross-lane reads from INACTIVE source lanes between plain VALU instructions.
+    // Only even lanes are active; ds_swizzle_b32 (xor 1), DPP8 (pair swap) and v_permlanex16_b32 read odd lanes. The
+    // guest reads the source VGPR of every lane, so the translated read must run outside the EXEC-predicated write
+    // and outside a grouped `if (exec)` run.
+    {
+        std::uint32_t swap_pairs = 0u;
+        for (std::uint32_t i = 0u; i < 8u; ++i) swap_pairs |= (i ^ 1u) << (i * 3u);
+        const std::vector<std::uint32_t> k_xlane = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),                 // v1 = srv[v0]
+            EncVop2(27u, 3u, 0u, 129u),                                             // v3 = 1 & v0
+            EncVopc(0xD2u, 3u, 128u),                                               // v_cmpx_eq_u32 0, v3 (even lanes)
+            EncVop2(37u, 9u, 1u, 135u),                                             // v9 = 7 + v1
+            EncDs0(53u, 1055u), EncDs1(1u, 0u, 7u),                                 // ds_swizzle_b32 v7, v1 (xor 1)
+            EncVop2(37u, 20u, 7u, 256u + 9u),                                       // v20 = v9 + v7
+            EncVop1(1u, 21u, 0xE9u), EncDpp8W1(1u, swap_pairs),                     // v_mov_b32_dpp8 v21, v1 (pair swap)
+            EncVop3A0(888u, 22u), EncVop3A1(256u + 1u, 128u, 128u),                 // v22 = v_permlanex16_b32(v1, 0, 0)
+            EncVop2(37u, 23u, 22u, 256u + 21u),                                     // v23 = v21 + v22
+            EncSop1(4u, 126u, 193u),                                                // exec = -1
+            EncVop2(26u, 28u, 0u, 132u),                                            // v28 = lane << 4
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 20u, 0u),               // uav[+0..15] = v[20:23]
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_CrossLaneInactiveSource_w32", 32u, true, k_xlane, rand_inputs, 4u, 0.0f);
+        ok &= h.RunBatchAndCompare("AUD42_CrossLaneInactiveSource_w64", 64u, false, k_xlane, rand_inputs, 4u, 0.0f);
+    }
+
     // PKT-33 (RA S-07): binary16 conversion, nearest even (v_cvt_f16_f32) and toward zero (v_cvt_pkrtz_f16_f32), on
     // ties between neighbouring binary16 values and around the overflow threshold.
     {

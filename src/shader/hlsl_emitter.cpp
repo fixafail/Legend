@@ -759,6 +759,23 @@ bool UngatePredicatedVgprLine(const std::string& line, const std::string& cond, 
                                              "}", ";", "m0", "_tgt"};
     for (const char* f : kForbidden)
         if (rhs.find(f) != std::string::npos) return false;
+    // PKT-42 follow-up (AUD-42 A42-03, Hydrogen/Codex review): a helper's name says nothing about its body
+    // (Rdna2_DsSwizzle32 reads other lanes via WaveReadLaneAt). Only helpers checked to be pure and lane-local may
+    // run inside a run; every other Rdna2_ call, including helpers added later, ends the run.
+    static const char* const kLaneLocalHelpers[] = {
+        "Rdna2_BfeI32",      "Rdna2_BfeU32",       "Rdna2_BitReplicate16", "Rdna2_ClampColorExport", "Rdna2_CubeDir",
+        "Rdna2_CubeId",      "Rdna2_CubeMa",       "Rdna2_CubeSc",         "Rdna2_CubeTc",           "Rdna2_Dot4I8",
+        "Rdna2_ExtractSdwa", "Rdna2_F32ToF16",     "Rdna2_F32ToF16Rm",     "Rdna2_FloatClass32",     "Rdna2_LdexpF32",
+        "Rdna2_MergeSdwa",   "Rdna2_OmodClamp",    "Rdna2_PermB32",        "Rdna2_PermOneByte",      "Rdna2_SignExt6"};
+    for (std::size_t p = rhs.find("Rdna2_"); p != std::string::npos; p = rhs.find("Rdna2_", p + 1u)) {
+        std::size_t e = p;
+        while (e < rhs.size() && (std::isalnum(static_cast<unsigned char>(rhs[e])) != 0 || rhs[e] == '_')) ++e;
+        const std::string name = rhs.substr(p, e - p);
+        bool allowed = false;
+        for (const char* h : kLaneLocalHelpers)
+            if (name == h) allowed = true;
+        if (!allowed) return false;
+    }
     out = vname + " = (" + rhs + ");";
     return true;
 }
@@ -1989,7 +2006,11 @@ bool EmitInstructionHlsl(std::ostringstream& os,
         for (int i = 0; i < 8; ++i) sel24 |= (static_cast<std::uint32_t>(ins.dpp8_lanes[i] & 7u) << (i * 3));
         char hex[16]{};
         std::snprintf(hex, sizeof(hex), "0x%06Xu", sel24);
-        s0u = "Rdna2_Dpp8Src(" + raw0 + ", " + hex + ")";
+        // AUD-42 A42-03: read the source lane before the EXEC-predicated write, like DPP16. Inside `cond ? (..) : vD`
+        // (HLSL 2021 evaluates only the chosen operand) WaveReadLaneAt ran in active lanes only, and reading an
+        // inactive lane is undefined; the guest reads the VGPR of every source lane (see rdna2_interpreter).
+        os << "uint _dpp8_s0_" << ins.pc_dword << " = Rdna2_Dpp8Src(" << raw0 << ", " << hex << ");\n";
+        s0u = "_dpp8_s0_" + std::to_string(ins.pc_dword);
     }
 
     const std::string s0f_bits = ApplyFloatBitModsExpr(s0u, ins.src0);
@@ -3133,7 +3154,9 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     const unsigned lmask = ctx.is_class_c ? 63u : 31u;
                     os << "if (" << lane_expr << " == ((" << s1u << ") & " << lmask << "u)) { " << dv << " = (" << s0u << "); }\n";
                 } else if (m == "v_permlanex16_b32") {
-                    os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "Rdna2_PermLaneX16(" + s0f_bits + ", " + s1u + ", " + s2u + ")", dt) << "\n";
+                    // AUD-42 A42-03: cross-lane read outside the EXEC-predicated write (see the DPP8 source above).
+                    os << "{ uint _plx = Rdna2_PermLaneX16(" << s0f_bits << ", " << s1u << ", " << s2u << "); "
+                       << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "_plx", dt) << " }\n";
                 } else if (m == "v_bfe_u32") {
                     os << EmitPredicatedValuAssignU32(ctx, ins, ins.dst, "Rdna2_BfeU32(" + s0u + ", " + s1u + ", (" + s2u + ") & 31u)", dt) << "\n";
                 } else if (m == "v_bfe_i32") {
@@ -3451,9 +3474,12 @@ bool EmitInstructionHlsl(std::ostringstream& os,
         case InstEncoding::Ds: {
             if (m == "ds_swizzle_b32") {
                 const std::string va = VgprName(ins.mem_vaddr, ctx.max_v);
-                os << EmitPredicatedValuAssignU32(ctx, ins,
-                    Rdna2Operand{OperandKind::Vgpr, ins.mem_vdata, 0u, false, false, false, 1u},
-                    "Rdna2_DsSwizzle32(" + va + ", " + std::to_string(ins.mem_offset) + "u)", dt) << "\n";
+                // AUD-42 A42-03: every lane reads its source first (all lanes take part in WaveReadLaneAt, an
+                // inactive source lane delivers its VGPR as on the guest); only the write is EXEC-predicated.
+                os << "{ uint _swz = Rdna2_DsSwizzle32(" << va << ", " << ins.mem_offset << "u); "
+                   << EmitPredicatedValuAssignU32(ctx, ins,
+                          Rdna2Operand{OperandKind::Vgpr, ins.mem_vdata, 0u, false, false, false, 1u}, "_swz", dt)
+                   << " }\n";
                 handled = true;
                 break;
             }
