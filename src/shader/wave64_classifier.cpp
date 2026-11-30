@@ -1,6 +1,7 @@
 #include "shader/wave64_classifier.h"
 
 #include <algorithm>
+#include <array>
 
 namespace xsx::shader {
 
@@ -325,86 +326,105 @@ LaneMaskUseAnalysis AnalyzeLaneMaskUses(const SsaProgram& ssa) noexcept {
 }
 
 std::vector<std::uint8_t> LaneMaskOperandsByPc(const SsaProgram& ssa) {
-    constexpr std::int32_t kSgprs = 106;
-    std::vector<const Rdna2Instruction*> linear;
+    // AUD-42 A42-06/A42-07 (Hydrogen reviews 3 and 4): "may hold a mask" as a forward data flow over the blocks.
+    // A program-order scan (A42-05) lost masks arriving over a back edge or another branch and leaked marks onto
+    // scalars of a sibling path; a flow-independent fixed point (first A42-06) marked 54-80 % of all SGPRs and
+    // multiplied the run-time checks by six. Here a mark flows along the edges (union at joins), a write of a scalar
+    // clears it, and the emitter still decides at run time where paths with and without a mask meet
+    // (Rdna2_MaskOrScalar). EXEC always holds a mask; VCC is tracked like an SGPR, because compilers also use
+    // vcc_lo/vcc_hi as scalar scratch registers (18.7 % of sampled compute shaders).
+    constexpr std::size_t kRegs = 108; // s0..s105, vcc_lo (106), vcc_hi (107)
+    using Set = std::array<bool, kRegs>;
     std::uint32_t max_pc = 0u;
+    bool any = false;
     for (const auto& blk : ssa.blocks) {
         for (const auto& si : blk.insts) {
             if (si.isa) {
-                linear.push_back(si.isa);
                 max_pc = (std::max)(max_pc, si.isa->pc_dword);
+                any = true;
             }
         }
     }
-    std::vector<std::uint8_t> out(linear.empty() ? 0u : max_pc + 1u, 0u);
+    std::vector<std::uint8_t> out(any ? max_pc + 1u : 0u, 0u);
+    if (!any) return out;
 
-    // AUD-42 A42-06 (Hydrogen review 3): "may hold a mask", independent of control flow. The program-order scan of
-    // A42-05 lost masks that arrive over a loop back edge or another branch (45 % of sampled compute shaders) and
-    // leaked a mask mark over a branch onto an SGPR holding a scalar on that path (26 %): Rdna2_GuestMask then turned
-    // a format value 1/2/3 into 0xFFFFFFFF. Now an SGPR that receives a mask anywhere may hold one everywhere, and
-    // the emitter decides at run time (Rdna2_MaskOrScalar: a scalar is the same in every lane, a lane mask is not).
-    // Marks are only added (fixed point), so a later write of a scalar never clears them.
-    bool mask_sgpr[kSgprs]{};
-    const auto is_mask = [&mask_sgpr](const Rdna2Operand& op) noexcept {
-        switch (op.kind) {
-        case OperandKind::SpecialExecLo: case OperandKind::SpecialExecHi:
-        case OperandKind::SpecialVccLo: case OperandKind::SpecialVccHi:
-            return true;
-        case OperandKind::Sgpr: {
-            const std::uint32_t w = (std::max<std::uint32_t>)(1u, op.reg_width);
-            for (std::uint32_t i = 0u; i < w; ++i) {
-                const std::int32_t r = op.reg_index + static_cast<std::int32_t>(i);
-                if (r >= 0 && r < kSgprs && mask_sgpr[r]) return true;
-            }
-            return false;
+    const auto reg_of = [](const Rdna2Operand& op, std::uint32_t i) noexcept -> std::int32_t {
+        if (op.kind == OperandKind::Sgpr) return op.reg_index + static_cast<std::int32_t>(i);
+        if (op.kind == OperandKind::SpecialVccLo) return 106 + static_cast<std::int32_t>(i);
+        if (op.kind == OperandKind::SpecialVccHi && i == 0u) return 107;
+        return -1;
+    };
+    const auto width = [](const Rdna2Operand& op) noexcept { return (std::max<std::uint32_t>)(1u, op.reg_width); };
+    const auto is_mask = [&](const Set& s, const Rdna2Operand& op) noexcept {
+        if (op.kind == OperandKind::SpecialExecLo || op.kind == OperandKind::SpecialExecHi) return true;
+        for (std::uint32_t i = 0u; i < width(op); ++i) {
+            const std::int32_t r = reg_of(op, i);
+            if (r >= 0 && static_cast<std::size_t>(r) < kRegs && s[static_cast<std::size_t>(r)]) return true;
         }
-        default:
-            return false;
+        return false;
+    };
+    const auto set_dst = [&](Set& s, const Rdna2Operand& op, bool holds_mask) noexcept {
+        for (std::uint32_t i = 0u; i < width(op); ++i) {
+            const std::int32_t r = reg_of(op, i);
+            if (r >= 0 && static_cast<std::size_t>(r) < kRegs) s[static_cast<std::size_t>(r)] = holds_mask;
         }
     };
-    bool changed = false;
-    const auto add_mask = [&mask_sgpr, &changed](const Rdna2Operand& op) noexcept {
-        if (op.kind != OperandKind::Sgpr) return;
-        const std::uint32_t w = (std::max<std::uint32_t>)(1u, op.reg_width);
-        for (std::uint32_t i = 0u; i < w; ++i) {
-            const std::int32_t r = op.reg_index + static_cast<std::int32_t>(i);
-            if (r >= 0 && r < kSgprs && !mask_sgpr[r]) {
-                mask_sgpr[r] = true;
+    // One instruction: record which operands may hold a mask, then apply its write.
+    const auto step = [&](Set& s, const Rdna2Instruction& ins, bool record) noexcept {
+        const auto& m = ins.mnemonic;
+        if (IsSaluEncoding(ins.encoding)) {
+            const bool s0 = is_mask(s, ins.src0), s1 = is_mask(s, ins.src1);
+            const bool dr = ins.encoding == InstEncoding::Sopk && is_mask(s, ins.dst);
+            if (record) {
+                out[ins.pc_dword] |= static_cast<std::uint8_t>((s0 ? kMaskSrc0 : 0u) | (s1 ? kMaskSrc1 : 0u) |
+                                                               (dr ? kMaskDstRead : 0u));
+            }
+            if (ins.encoding == InstEncoding::Sopc || m.starts_with("s_cmpk_")) return; // compares only read
+            const bool exec_op = m.find("exec") != std::string::npos;
+            const bool lane_wise = IsLaneWiseMaskOp(m) || m.starts_with("s_wqm_") || exec_op;
+            const bool holds = lane_wise && (s0 || s1 || dr || exec_op);
+            if (m.starts_with("s_cmov")) { // a conditional move keeps the old value when it does not move
+                if (holds) set_dst(s, ins.dst, true);
+                return;
+            }
+            set_dst(s, ins.dst, holds);
+        } else if (IsValuEncoding(ins.encoding)) {
+            const bool compare = ins.encoding == InstEncoding::Vopc || (ins.encoding == InstEncoding::Vop3 && ins.opcode < 256u);
+            set_dst(s, ins.dst, compare); // v_readlane/v_readfirstlane write a scalar
+            set_dst(s, ins.sdst, true);   // carry-out / compare mask
+        } else if (ins.encoding == InstEncoding::Smem) {
+            set_dst(s, ins.dst, false);
+        }
+    };
+
+    const std::size_t nb = ssa.blocks.size();
+    std::vector<Set> in(nb, Set{}), outs(nb, Set{});
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::size_t b = 0u; b < nb; ++b) {
+            Set s{};
+            for (const std::int32_t p : ssa.blocks[b].preds) {
+                if (p < 0 || static_cast<std::size_t>(p) >= nb) continue;
+                for (std::size_t r = 0u; r < kRegs; ++r) s[r] = s[r] || outs[static_cast<std::size_t>(p)][r];
+            }
+            in[b] = s;
+            for (const auto& si : ssa.blocks[b].insts) {
+                if (si.isa) step(s, *si.isa, false);
+            }
+            if (s != outs[b]) {
+                outs[b] = s;
                 changed = true;
             }
         }
-    };
-    do {
-        changed = false;
-        for (const auto* ip : linear) {
-            const auto& ins = *ip;
-            const auto& m = ins.mnemonic;
-            if (IsSaluEncoding(ins.encoding)) {
-                // SOPC and SOPK compares only read their operands.
-                if (ins.encoding == InstEncoding::Sopc || m.starts_with("s_cmpk_")) continue;
-                const bool reads = is_mask(ins.src0) || is_mask(ins.src1) ||
-                                   (ins.encoding == InstEncoding::Sopk && is_mask(ins.dst));
-                const bool exec_op = m.find("exec") != std::string::npos;
-                const bool lane_wise = IsLaneWiseMaskOp(m) || m.starts_with("s_wqm_") || exec_op;
-                if (lane_wise && (reads || exec_op)) add_mask(ins.dst);
-            } else if (IsValuEncoding(ins.encoding)) {
-                const bool compare = ins.encoding == InstEncoding::Vopc || (ins.encoding == InstEncoding::Vop3 && ins.opcode < 256u);
-                if (compare) add_mask(ins.dst);
-                add_mask(ins.sdst);
-            }
+    }
+    for (std::size_t b = 0u; b < nb; ++b) {
+        Set s = in[b];
+        for (const auto& si : ssa.blocks[b].insts) {
+            if (si.isa) step(s, *si.isa, true);
         }
-    } while (changed);
-    for (const auto* ip : linear) {
-        const auto& ins = *ip;
-        if (!IsSaluEncoding(ins.encoding)) continue;
-        const bool s0 = is_mask(ins.src0), s1 = is_mask(ins.src1);
-        const bool dr = ins.encoding == InstEncoding::Sopk && is_mask(ins.dst);
-        out[ins.pc_dword] = static_cast<std::uint8_t>((s0 ? kMaskSrc0 : 0u) | (s1 ? kMaskSrc1 : 0u) |
-                                                      (dr ? kMaskDstRead : 0u));
     }
     return out;
 }
-
 Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& container,
                                               const SsaProgram& ssa) noexcept {
     Wave64AnalysisResult out{};

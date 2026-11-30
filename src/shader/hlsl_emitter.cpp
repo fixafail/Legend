@@ -797,6 +797,10 @@ struct EmitCtx {
     bool wave_uniform_branches = false;
     // AUD-42 A42-05: per SALU pc, which operands hold a wave mask (LaneMaskOperandsByPc).
     const std::vector<std::uint8_t>* lane_mask_ops = nullptr;
+    // AUD-42 A42-07 (Hydrogen review 3, Q4): false while the SCC the current instruction writes is overwritten before
+    // any read; its wave-wide form (a ballot) is then not needed.
+    bool scc_live = true;
+    const std::vector<std::uint8_t>* scc_live_out = nullptr; // per SSA block id: SCC read after the block
     // PKT-33 (RA P1-11): the branches the whole thread group decides in a split wave64 program (see EmitHlslFromSsa).
     std::vector<const StructuredStmt*> group_vote_ifs;
     bool writes_global_memory = false;
@@ -1080,32 +1084,67 @@ bool IsLaneMaskOperand(const Rdna2Operand& o) noexcept {
 }
 // AUD-42 A42-05 (Hydrogen review): masks are also copied into SGPRs (s_mov s4, exec_lo; s_and_b32 s2, s1, exec_lo;
 // v_cmp results) and compared there; the analysis of the program says which operands hold one.
+// AUD-42 A42-07: with the data-flow analysis (wave-uniform programs) its bits decide alone: VCC is a mask only where a
+// compare wrote it (compilers also keep scalars in vcc_lo/vcc_hi). Without it, EXEC and VCC count as masks.
 std::uint8_t LaneMaskBits(const EmitCtx& ctx, const Rdna2Instruction& ins) noexcept {
-    std::uint8_t bits = static_cast<std::uint8_t>((IsLaneMaskOperand(ins.src0) ? kMaskSrc0 : 0u) |
-                                                  (IsLaneMaskOperand(ins.src1) ? kMaskSrc1 : 0u));
-    if (ctx.lane_mask_ops && ins.pc_dword < ctx.lane_mask_ops->size()) bits |= (*ctx.lane_mask_ops)[ins.pc_dword];
-    return bits;
+    if (ctx.lane_mask_ops && !ctx.lane_mask_ops->empty())
+        return ins.pc_dword < ctx.lane_mask_ops->size() ? (*ctx.lane_mask_ops)[ins.pc_dword] : std::uint8_t{0};
+    return static_cast<std::uint8_t>((IsLaneMaskOperand(ins.src0) ? kMaskSrc0 : 0u) |
+                                     (IsLaneMaskOperand(ins.src1) ? kMaskSrc1 : 0u));
 }
+bool IsExecOperand(const Rdna2Operand& o) noexcept {
+    return o.kind == OperandKind::SpecialExecLo || o.kind == OperandKind::SpecialExecHi;
+}
+// For SCC "any lane" (non-destructive for a scalar: the same in every lane) direct VCC operands still count.
 bool TouchesLaneMask(const EmitCtx& ctx, const Rdna2Instruction& ins) noexcept {
-    return LaneMaskBits(ctx, ins) != 0u || IsLaneMaskOperand(ins.dst);
+    return LaneMaskBits(ctx, ins) != 0u || IsLaneMaskOperand(ins.dst) || IsLaneMaskOperand(ins.src0) ||
+           IsLaneMaskOperand(ins.src1);
 }
 // A mask operand as the guest's bit mask where the guest wave decides branches (all lanes reach the instruction).
-// AUD-42 A42-06 (Hydrogen review 3): EXEC/VCC are masks for certain; an SGPR is only "may be a mask" (the analysis
-// does not follow control flow), so Rdna2_MaskOrScalar keeps a scalar (same in every lane) unchanged. hi_half: the
+// AUD-42 A42-06/A42-07 (Hydrogen reviews 3/4): only EXEC is a mask for certain; VCC and SGPRs "may be a mask" where
+// paths with and without one meet, so Rdna2_MaskOrScalar keeps a scalar (same in every lane) unchanged. hi_half: the
 // upper word of a 64-bit operand; in a wave64 program of at most 32 threads guest lanes 32..63 do not exist.
 std::string GuestMaskOperand(const EmitCtx& ctx, const Rdna2Instruction& ins, std::uint8_t bit, const std::string& expr,
                              bool hi_half = false) {
     if (!ctx.wave_uniform_branches || (LaneMaskBits(ctx, ins) & bit) == 0u) return expr;
     const Rdna2Operand& op = bit == kMaskSrc0 ? ins.src0 : (bit == kMaskSrc1 ? ins.src1 : ins.dst);
-    if (IsLaneMaskOperand(op)) {
+    if (IsExecOperand(op)) {
         if (hi_half && !ctx.is_wave32) return "0u";
         return "Rdna2_GuestMask((" + expr + ") != 0u)";
     }
     if (hi_half && !ctx.is_wave32) return expr;
     return "Rdna2_MaskOrScalar(" + expr + ")";
 }
+// AUD-42 A42-07: SCC liveness. Reads: s_cselect, s_cmovk, s_addc/s_subb, an SCC operand, s_cbranch_scc0/1 (and the
+// block's SCC branch condition). Writes: only instructions whose translation assigns scc unconditionally (checked
+// in EmitInstructionHlsl); an instruction missing here keeps SCC live, which is the safe side.
+bool InstReadsScc(const Rdna2Instruction& ins) noexcept {
+    if (ins.src0.kind == OperandKind::SpecialScc || ins.src1.kind == OperandKind::SpecialScc ||
+        ins.src2.kind == OperandKind::SpecialScc)
+        return true;
+    if (ins.encoding == InstEncoding::Sopp) return ins.opcode == 4u || ins.opcode == 5u;
+    const auto& m = ins.mnemonic;
+    return m == "s_cselect_b32" || m == "s_cselect_b64" || m.starts_with("s_cmov") || m == "s_addc_u32" ||
+           m == "s_subb_u32";
+}
+bool InstWritesScc(const Rdna2Instruction& ins) noexcept {
+    const auto& m = ins.mnemonic;
+    if (ins.encoding == InstEncoding::Sopc) return true;
+    if (m.starts_with("s_cmpk_") || m == "s_addk_i32") return true;
+    if (m.find("saveexec") != std::string::npos || m.find("wrexec") != std::string::npos) return true;
+    static const char* const kWrites[] = {
+        "s_not_b32", "s_not_b64", "s_wqm_b32", "s_wqm_b64", "s_bcnt1_i32_b32", "s_bcnt1_i32_b64", "s_abs_i32",
+        "s_add_u32", "s_sub_u32", "s_add_i32", "s_sub_i32", "s_addc_u32", "s_subb_u32", "s_min_i32", "s_min_u32",
+        "s_max_i32", "s_max_u32", "s_absdiff_i32", "s_and_b32", "s_or_b32", "s_xor_b32", "s_andn2_b32", "s_orn2_b32",
+        "s_nand_b32", "s_nor_b32", "s_xnor_b32", "s_lshl_b32", "s_lshr_b32", "s_ashr_i32", "s_and_b64", "s_or_b64",
+        "s_xor_b64", "s_andn2_b64", "s_orn2_b64", "s_nand_b64", "s_nor_b64", "s_xnor_b64", "s_lshl_b64", "s_lshr_b64"};
+    for (const char* w : kWrites)
+        if (m == w) return true;
+    return false;
+}
 // SCC for "the result is not zero": lane_nonzero is the lane's condition.
 std::string MaskAwareSccAny(const EmitCtx& ctx, bool mask_op, const std::string& lane_nonzero) {
+    if (!ctx.scc_live) return "((" + lane_nonzero + ") ? 1u : 0u)"; // A42-07: overwritten before any read
     if (mask_op && ctx.wave_uniform_branches) return "(Rdna2_GuestWaveAny(" + lane_nonzero + ") ? 1u : 0u)";
     return "((" + lane_nonzero + ") ? 1u : 0u)";
 }
@@ -2147,8 +2186,9 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             } else if (m == "s_bcnt1_i32_b32") {
                 // AUD-42 A42-05: a mask (also a copy in an SGPR) counts the guest wave's lanes.
                 const bool guest_mask = ctx.wave_uniform_branches && (LaneMaskBits(ctx, ins) & kMaskSrc0) != 0u;
+                // A42-07: in wave-uniform programs the analysis decides (a scalar in vcc_lo counts its own bits).
                 const std::string src_expr = guest_mask ? ("countbits(" + GuestMaskOperand(ctx, ins, kMaskSrc0, s0u) + ")")
-                    : (!ctx.is_class_c &&
+                    : (!ctx.is_class_c && !ctx.wave_uniform_branches &&
                     (ins.src0.kind == OperandKind::SpecialExecLo || ins.src0.kind == OperandKind::SpecialVccLo))
                     ? (ctx.stage == ShaderStage::Pixel   // PKT-38: helper lanes take their quad's count
                            ? ("Rdna2_PsQuadScalar(WaveActiveCountBits((" + s0u + ") != 0u))")
@@ -2409,7 +2449,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 os << EmitScalarAssignU32(ctx, ins, ins.dst, "asuint(asint(" + cur + ") * " + is_str + ")", dt) << "\n";
                 handled = true;
             } else if (m.rfind("s_cmpk_", 0) == 0) {
-                const std::string kc = GuestMaskOperand(ctx, ins, kMaskDstRead, cur); // AUD-42 A42-05
+                const std::string kc = ctx.scc_live ? GuestMaskOperand(ctx, ins, kMaskDstRead, cur) : cur; // A42-05/07
                 std::string cmp = "false";
                 if (m == "s_cmpk_eq_i32") cmp = "asint(" + kc + ") == " + is_str;
                 else if (m == "s_cmpk_lg_i32") cmp = "asint(" + kc + ") != " + is_str;
@@ -2466,8 +2506,9 @@ bool EmitInstructionHlsl(std::ostringstream& os,
             // AUD-42 A42-04/A42-05: a mask operand (EXEC/VCC or a copy in SGPRs) is compared as the guest's bit
             // mask where the guest wave decides branches: s_cmp_lg s4, 0 holds for the whole wave, and
             // s_cmp_eq exec_lo, -1 in a group of 8 threads is false as on the guest (EXEC = 0xFF).
-            const std::string a = GuestMaskOperand(ctx, ins, kMaskSrc0, s0u);
-            const std::string b = GuestMaskOperand(ctx, ins, kMaskSrc1, s1u);
+            // A42-07: an SCC nobody reads needs no guest mask.
+            const std::string a = ctx.scc_live ? GuestMaskOperand(ctx, ins, kMaskSrc0, s0u) : s0u;
+            const std::string b = ctx.scc_live ? GuestMaskOperand(ctx, ins, kMaskSrc1, s1u) : s1u;
             std::string cmp;
             switch (ins.opcode) {
                 case 0: cmp = "asint(" + a + ") == asint(" + b + ")"; break;
@@ -5544,7 +5585,24 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                 }
                                 run.clear();
                             };
+                            // AUD-42 A42-07: SCC live after each instruction of this block (backward from the block's
+                            // live-out and its own SCC branch).
+                            std::vector<std::uint8_t> scc_after(blk.insts.size(), 1u);
+                            if (ctx.scc_live_out && static_cast<std::size_t>(st.block_id) < ctx.scc_live_out->size()) {
+                                bool live = (*ctx.scc_live_out)[static_cast<std::size_t>(st.block_id)] != 0u ||
+                                            blk.branch_cond == BranchCondKind::SccZero ||
+                                            blk.branch_cond == BranchCondKind::SccNonZero;
+                                for (std::size_t j = blk.insts.size(); j-- > 0u;) {
+                                    scc_after[j] = live ? 1u : 0u;
+                                    const auto* isa = blk.insts[j].isa;
+                                    if (!isa) continue;
+                                    if (InstWritesScc(*isa)) live = false;
+                                    if (InstReadsScc(*isa)) live = true;
+                                }
+                            }
+                            std::size_t inst_idx = 0u;
                             for (const auto& si : blk.insts) {
+                                ctx.scc_live = scc_after[inst_idx++] != 0u;
                                 if (!si.isa) continue;
                                 drop_tracker.BeginInst();
                                 // PKT-33 (RA S-08): a buffer, image or flat access with LDS, TFE or LWE semantics
@@ -5603,6 +5661,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                 }
                             }
                             flush_run();
+                            ctx.scc_live = true; // A42-07: liveness holds only inside this block
                             break;
                         }
                         case StructuredStmtKind::SetTarget: {
@@ -5777,8 +5836,11 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                             const std::string end_tgt =
                                 ssa.uses_target_var ? " _tgt = " + std::to_string(ssa.topo_order.size()) + ";" : "";
                             // Head of the iteration: past the cap the loop writes a record, the lane ends, the loop stops.
+                            // PKT-45: loops that synchronize the group stop (and report) before the driver's TDR.
+                            const std::uint32_t loop_cap =
+                                stmts_have_wg_barrier(st.then_body) ? kNetBarrierLoopCap : kNetLoopCap;
                             const auto net_check = [&](const std::string& counter, bool has_exit, const std::string& end_lane) {
-                                return "if (" + counter + " >= " + std::to_string(kNetLoopCap) + "u) { Rdna2_NetReport(" +
+                                return "if (" + counter + " >= " + std::to_string(loop_cap) + "u) { Rdna2_NetReport(" +
                                        std::to_string(net_site) + "u, " +
                                        std::to_string(static_cast<std::uint32_t>(has_exit ? NetSiteKind::LoopWithExit
                                                                                             : NetSiteKind::LoopWithoutExit)) +
@@ -5900,6 +5962,42 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         const std::vector<std::uint8_t> lane_mask_ops =
             ctx.wave_uniform_branches ? LaneMaskOperandsByPc(ssa) : std::vector<std::uint8_t>{};
         ctx.lane_mask_ops = &lane_mask_ops;
+        // AUD-42 A42-07 (Hydrogen review 3, Q4): backward SCC liveness per block (per block id, so blocks duplicated by
+        // node splitting keep their own successors). Only used where SCC needs a ballot (wave-uniform programs).
+        std::vector<std::uint8_t> scc_live_out;
+        if (ctx.wave_uniform_branches && !ssa.blocks.empty()) {
+            const std::size_t nb = ssa.blocks.size();
+            std::vector<std::uint8_t> use(nb, 0u), kill(nb, 0u), live_in(nb, 0u);
+            scc_live_out.assign(nb, 0u);
+            for (std::size_t b = 0u; b < nb; ++b) {
+                const auto& blk = ssa.blocks[b];
+                bool killed = false;
+                for (const auto& si : blk.insts) {
+                    if (!si.isa) continue;
+                    if (!killed && InstReadsScc(*si.isa)) use[b] = 1u;
+                    if (InstWritesScc(*si.isa)) killed = true;
+                }
+                if (!killed && (blk.branch_cond == BranchCondKind::SccZero || blk.branch_cond == BranchCondKind::SccNonZero))
+                    use[b] = 1u;
+                kill[b] = killed ? 1u : 0u;
+            }
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (std::size_t b = nb; b-- > 0u;) {
+                    std::uint8_t lo = 0u;
+                    for (const std::int32_t s : ssa.blocks[b].succs) {
+                        if (s >= 0 && static_cast<std::size_t>(s) < nb) lo |= live_in[static_cast<std::size_t>(s)];
+                    }
+                    const std::uint8_t li = static_cast<std::uint8_t>(use[b] | (kill[b] ? 0u : lo));
+                    if (lo != scc_live_out[b] || li != live_in[b]) {
+                        scc_live_out[b] = lo;
+                        live_in[b] = li;
+                        changed = true;
+                    }
+                }
+            }
+            ctx.scc_live_out = &scc_live_out;
+        }
         if (!ctx.is_class_c && !ctx.is_wave32 && (res.stage == ShaderStage::Compute || mesh) &&
             group_threads > 32u && barrier_program) {
             // Each wave32 half would evaluate EXEC/VCC branches on its own mask. The group decides every branch that

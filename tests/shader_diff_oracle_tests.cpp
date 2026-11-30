@@ -2110,6 +2110,20 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
             EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
             EncSopp(1u, 0)};
         ok &= h.RunBatchAndCompare("AUD42_CmpkClearsMaskFlag_w32", 32u, true, k_cmpk, rand_inputs, 1u, 0.0f);
+
+        // AUD-42 A42-07 (Hydrogen review 4): compilers keep scalars in vcc_lo/vcc_hi; s_bitcmp1 tests the scalar's bit.
+        const std::vector<std::uint32_t> k_vcc_scalar = {
+            EncSop1(3u, 106u, 129u),                                            // s_mov_b32 vcc_lo, 1
+            EncSopc(13u, 134u, 106u),                                           // s_bitcmp1_b32 vcc_lo, 6
+            EncSop2(10u, 5u, 128u, 129u),                                       // s_cselect_b32 s5, 1, 0
+            EncSop1(15u, 6u, 106u),                                             // s_bcnt1_i32_b32 s6, vcc_lo
+            EncVop1(1u, 20u, 5u),                                               // v20 = s5
+            EncVop1(1u, 21u, 6u),                                               // v21 = s6
+            EncVop1(1u, 22u, 128u), EncVop1(1u, 23u, 128u),                     // v22 = v23 = 0
+            EncVop2(26u, 28u, 0u, 132u),                                        // v28 = lane << 4
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 20u, 0u),           // uav[+0..15] = v[20:23]
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_VccScalarNotMask_w32", 32u, true, k_vcc_scalar, rand_inputs, 4u, 0.0f);
     }
 
     // PKT-33 (RA S-07): binary16 conversion, nearest even (v_cvt_f16_f32) and toward zero (v_cvt_pkrtz_f16_f32), on

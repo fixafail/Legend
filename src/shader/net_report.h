@@ -37,6 +37,11 @@ inline constexpr std::uint32_t kNetReportBytes = 16u * (kNetReportCapacity + 1u)
 // Far above any loop a guest frame can run legitimately: a thread at 2 GHz that spends a whole 33 ms frame in one
 // loop executes about 66 M cycles, so 4 M iterations take every iteration at least 16 cycles.
 inline constexpr std::uint32_t kNetLoopCap = 1u << 22;
+// PKT-45 (DEC-226): a loop whose body synchronizes the thread group. Run #10at: a 1024-thread compute shader with four
+// group synchronizations per iteration hung the GPU (DEVICE_HUNG) long before 4 M iterations, so the net never
+// reported which loop it was. 65,536 iterations of a group-wide rendezvous already take a large part of the 2 s TDR
+// window; a loop that legitimately needs more would be removed by the driver anyway.
+inline constexpr std::uint32_t kNetBarrierLoopCap = 1u << 16;
 
 enum class NetSiteKind : std::uint32_t {
     LoopWithExit = 1u,         // structured loop whose exit was not taken within kNetLoopCap iterations
