@@ -928,6 +928,13 @@ int RunControlled(const std::filesystem::path& exe_path,
     GetEnvironmentVariableA("XSX_SAMPLE_THREADS_MS", sample_at, sizeof(sample_at));
     auto sample_after_ms = std::strtoll(sample_at, nullptr, 10);
     const bool sample_fatal = GetEnvironmentVariableW(L"XSX_SAMPLE_FATAL_THREADS", nullptr, 0) != 0;
+    // PKT-41 (DEC-221): XSX_SAMPLE_STALL_THREADS=1 samples every title thread when no PresentX frame came for 8 s
+    // (and again at 20 s of the same stall). Runs #10u/#10v ended in a title watchdog after ~30 s without a frame;
+    // samples taken only at that crash showed where threads stood at the end, not during the stall.
+    const bool sample_stalls = GetEnvironmentVariableW(L"XSX_SAMPLE_STALL_THREADS", nullptr, 0) != 0;
+    std::uint64_t stall_frames = 0;
+    auto stall_since = std::chrono::steady_clock::now();
+    int stall_samples = 0;
 
     while (running) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -935,6 +942,25 @@ int RunControlled(const std::filesystem::path& exe_path,
         if (sample_after_ms > 0 && elapsed >= sample_after_ms) {
             sample_after_ms = 0;
             SampleTitleThreads(pi.hProcess, live_tids, mods);
+        }
+        if (sample_stalls && shm_telemetry) {
+            const auto frames = shm_telemetry->present_frames.load(std::memory_order_relaxed);
+            const auto now = std::chrono::steady_clock::now();
+            if (frames != stall_frames) {
+                stall_frames = frames;
+                stall_since = now;
+                stall_samples = 0;
+            } else if (frames > 0u && stall_samples < 2) {
+                const auto stalled_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - stall_since).count();
+                if (stalled_ms >= (stall_samples == 0 ? 8000 : 20000)) {
+                    ++stall_samples;
+                    XSX_LOG_WARN("LIVE", "No PresentX frame for " + std::to_string(stalled_ms) + " ms after frame " +
+                                             std::to_string(frames) + "; sampling title threads (" +
+                                             std::to_string(stall_samples) + "/2)");
+                    SampleTitleThreads(pi.hProcess, live_tids, mods);
+                }
+            }
         }
         if (timeout_ms > 0 && elapsed >= static_cast<long long>(timeout_ms)) {
             timed_out = true;

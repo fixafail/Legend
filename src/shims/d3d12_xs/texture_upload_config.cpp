@@ -10,6 +10,27 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace xsx::d3d {
 std::uint32_t ReadMaxTextureDimension() noexcept {
+    // PKT-41 (DEC-221): XSX_MAX_TEXTURE_DIMENSION overrides xsx.ini for a run (0 = original, e.g. 2048 or 1024), so
+    // test runs can choose the texture size without editing the file. Same meaning and limits as the ini value.
+    {
+        wchar_t env[16]{};
+        const DWORD n = GetEnvironmentVariableW(L"XSX_MAX_TEXTURE_DIMENSION", env, static_cast<DWORD>(std::size(env)));
+        if (n && n < std::size(env)) {
+            std::uint32_t dimension = 0;
+            bool ok = true;
+            for (DWORD i = 0; i < n && ok; ++i) {
+                ok = env[i] >= L'0' && env[i] <= L'9';
+                if (ok) dimension = dimension * 10 + static_cast<unsigned>(env[i] - L'0');
+                if (dimension > 16384) ok = false;
+            }
+            if (ok) {
+                XSX_LOG_INFO("d3d12_xs.dll", "MaxTextureDimension " + std::to_string(dimension) +
+                                                 " from XSX_MAX_TEXTURE_DIMENSION (0 = original quality)");
+                return dimension;
+            }
+            XSX_LOG_WARN("d3d12_xs.dll", "Invalid XSX_MAX_TEXTURE_DIMENSION, using xsx.ini");
+        }
+    }
     // PKT-31 (C-08): on the heap; the first texture upload runs on a title thread.
     std::wstring path_buffer(32768, L'\0');
     wchar_t* const path = path_buffer.data();

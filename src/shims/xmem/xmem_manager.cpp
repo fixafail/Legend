@@ -892,15 +892,40 @@ bool UnifiedMemoryManager::AccessRacedRemap(std::uintptr_t address) const noexce
     return mapped_slots_.contains(address & ~(static_cast<std::uintptr_t>(kPageSize64K) - 1u));
 }
 
+namespace {
+// PKT-41 (DEC-221): a direct copy guarded by SEH. ReadProcessMemory on the own process went through the kernel for
+// every read; the per-submit address-view snapshot reads up to ~1 GB (run #10x: 974 MB, 17.9 s for one submit with
+// 81,153 of 81,179 ranges unchanged). The caller holds the manager's lock, so no remap changes the pages meanwhile; a
+// fault (unmapped or protected page) falls back to ReadProcessMemory, which reports the readable prefix as before.
+// No C++ objects here: __try cannot unwind them.
+__declspec(noinline) bool CopyGuestBytesGuarded(void* destination, const void* source, std::size_t bytes) noexcept {
+    __try {
+        std::memcpy(destination, source, bytes);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                  : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+BOOL ReadGuestBytes(const void* source, void* destination, std::size_t bytes, SIZE_T* got) noexcept {
+    if (CopyGuestBytesGuarded(destination, source, bytes)) {
+        *got = bytes;
+        return TRUE;
+    }
+    return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, got);
+}
+} // namespace
+
 bool UnifiedMemoryManager::ReadGuestMemory(const void* source, void* destination, std::size_t bytes,
                                            std::size_t* read) const noexcept {
     SIZE_T got = 0;
     BOOL ok = FALSE;
     if (t_xmem_lock_depth != 0) {
-        ok = ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &got);
+        ok = ReadGuestBytes(source, destination, bytes, &got);
     } else {
         SharedXMemLock lock(mutex_); // no remap holds a placeholder while this lock is held
-        ok = ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &got);
+        ok = ReadGuestBytes(source, destination, bytes, &got);
     }
     if (read) *read = got;
     return ok != FALSE;

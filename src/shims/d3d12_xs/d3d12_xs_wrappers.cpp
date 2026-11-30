@@ -45,6 +45,7 @@ extern "C" std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t
 #include "shader/shader_corpus.h"
 #include "shader/shader_cache.h"  // PKT-37: ComputeSha256 for guest blob names in draw captures
 #include "shims/d3d12_xs/bink_skip.h"  // PKT-39: XSX_SKIP_INTRO
+#include "shims/d3d12_xs/va_trace.h"   // PKT-41: XSX_TRACE_VIRTUAL_ALLOC (diagnosis)
 #include "shader/dxc_compiler.h"
 #include "shader/shader_recompiler.h"
 #include "shader/net_report.h"
@@ -1085,9 +1086,30 @@ void SyncUploadMirrors() noexcept {
         }
     }
     auto& gt = xsx::GlobalTelemetry();
+    const auto elapsed_ns = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start);
     gt.upload_mirror_bytes.fetch_add(synced, std::memory_order_relaxed);
-    gt.upload_mirror_ns.fetch_add(xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start), std::memory_order_relaxed);
+    gt.upload_mirror_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
     if (faulted) gt.net_incoherent_backings.fetch_add(faulted, std::memory_order_relaxed);
+    // PKT-41 (DEC-221): how many mirrors exist and how many bytes each submission compares (each mirror costs its size
+    // three times: title memory, upload buffer, shadow). Logged every 10 s at most, and for a sync of 250 ms or more.
+    static std::atomic<ULONGLONG> last_report{0};
+    const ULONGLONG now = GetTickCount64();
+    if (now - last_report.load(std::memory_order_relaxed) >= 10000u || elapsed_ns >= 250'000'000ull) {
+        last_report.store(now, std::memory_order_relaxed);
+        std::uint64_t total = 0, largest = 0;
+        for (const auto& [native, m] : g_upload_mirrors) {
+            total += m.bytes;
+            largest = (std::max)(largest, m.bytes);
+        }
+        char line[200]{};
+        std::snprintf(line, sizeof(line),
+                      "Upload mirrors: %zu buffers, %.1f MiB compared per submission (largest %.1f MiB), %.1f ms, %.1f "
+                      "MiB changed",
+                      g_upload_mirrors.size(), static_cast<double>(total) / 1048576.0,
+                      static_cast<double>(largest) / 1048576.0, static_cast<double>(elapsed_ns) / 1e6,
+                      static_cast<double>(synced) / 1048576.0);
+        XSX_LOG_INFO("d3d12_xs.dll", line);
+    }
 }
 
 // AUD-29 (A29-01): a registration whose native memory is the title's guest pages: a guest-VA import or a placed
@@ -12455,6 +12477,13 @@ struct XboxCommandList {
         const bool can_exec = open_ok && s->owner && s->owner->mesh_tier >= D3D12_MESH_SHADER_TIER_1 &&
                               s->has_bound_pso && s->bound_pso_allowed &&
                               s->has_graphics_rs && !s->graphics_rs_is_fallback && can_placed;
+        // PKT-41 (DEC-221, run #10x): a dispatch left out for diagnosis must not prepare the resource heap either. Its
+        // unbounded heap access (BakeDecorations) widened the address-view refresh of the whole submission to every
+        // registered view (42,071 views, 363.7 MB read per submit) although the GPU never ran it.
+        if (can_exec && s->SkipsDrawForDiagnosis()) {
+            RecordMeshDispatchTelemetry(false);
+            return;
+        }
         ID3D12GraphicsCommandList6* cl6 = nullptr;
         if (can_exec && SUCCEEDED(s->native->QueryInterface(__uuidof(ID3D12GraphicsCommandList6), reinterpret_cast<void**>(&cl6))) && cl6) {
             PrepareResourceHeap(s, "DispatchMesh");
@@ -12469,7 +12498,7 @@ struct XboxCommandList {
             // its draw.txt names the three group counts where a draw names vertices, instances and first vertex.
             if (s->WantsDrawCapture()) s->CaptureDraw(false, x, y, z, 0, 0, 0, {});
             ApplyQuadSampleMask(s, _ReturnAddress());
-            if (!s->SkipsDrawForDiagnosis()) cl6->DispatchMesh(x, y, z);
+            cl6->DispatchMesh(x, y, z);
 #ifdef XSX_ENABLE_TRACE_OP
             s->NoteWorldPassDraw(true);
             if (probe) s->EndProbe();
@@ -13630,6 +13659,11 @@ struct XboxCommandQueue {
     // False when the submission is dropped (controlled checkpoints, failed uploads).
     bool SubmitSegment(Submission& sub, std::size_t end) {
         XboxCommandQueue* const s = this;
+        // PKT-41 (DEC-221): phase times of one segment; a segment of more than 1 s is logged with them. In run #10u
+        // the submit thread stood in SubmitAddressSrvs while four compute queues waited for this queue's markers.
+        using SegClock = std::chrono::steady_clock;
+        const auto seg_t0 = SegClock::now();
+        auto seg_heaps = seg_t0, seg_textures = seg_t0, seg_addresses = seg_t0;
         const D3D12_COMMAND_LIST_TYPE q_type = s->native->GetDesc().Type;
         const bool trace = QueueTraceActive();
         std::string trace_lists;
@@ -13797,6 +13831,7 @@ struct XboxCommandQueue {
         if (s->owner && s->owner->native &&
             (q_type == D3D12_COMMAND_LIST_TYPE_DIRECT || q_type == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
             placed_heap_uses.Refresh(s->owner);
+            seg_heaps = SegClock::now();
             if (HeapSlotTraceEnabled()) {
                 // Diagnostic only (XSX_TRACE_HEAP_SLOTS): highest guest and native descriptor
                 // slot reached by the tables bound in this submission.
@@ -13873,6 +13908,7 @@ struct XboxCommandQueue {
                 GraphicsCpuTimer refresh(TimedPath::TextureRefresh);
                 s->owner->uma_tex_cache->RefreshDirtyBoundDescriptors(s->owner->native, &s->owner->gfx10_detiler, texture_uses);
             }
+            seg_textures = SegClock::now();
             const UmaTextureCacheStats ust = s->owner->uma_tex_cache->GetStats();
             auto& tel = xsx::GlobalTelemetry();
             tel.uma_textures_cached.store(ust.textures_cached, std::memory_order_relaxed);
@@ -13891,6 +13927,7 @@ struct XboxCommandQueue {
         if (s->owner && s->owner->guest_views->HasAddressSrvs())
             SubmitAddressSrvs(s->owner, placed_heap_uses, in_flight_heaps,
                               {s->submit_fence, s->submit_fence_val + 1}, input_capture_recordings != 0);
+        seg_addresses = SegClock::now();
         const ComputeAliasPlan* failed_submit_plan = nullptr;
 #ifdef XSX_ENABLE_TRACE_OP
         size_t verified_enhanced{}, verified_snapshot{};
@@ -14253,6 +14290,26 @@ struct XboxCommandQueue {
             }
         }
         submit_until(nat.size());
+        {
+            const auto seg_end = SegClock::now();
+            const auto ms = [](SegClock::time_point a, SegClock::time_point b) {
+                return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count());
+            };
+            if (ms(seg_t0, seg_end) > 1000) {
+                // Phases run in this order; a phase that did not run shows 0 and its time falls to the next one.
+                const auto heaps_end = (std::max)(seg_heaps, seg_t0);
+                const auto textures_end = (std::max)(seg_textures, heaps_end);
+                const auto addresses_end = (std::max)(seg_addresses, textures_end);
+                char line[256]{};
+                std::snprintf(line, sizeof(line),
+                              "Slow submission segment on queue %u: %lld ms (before heaps %lld, texture refresh %lld, "
+                              "address views %lld, execute and markers %lld), %zu native lists",
+                              static_cast<unsigned>(s->watch_id), ms(seg_t0, seg_end), ms(seg_t0, heaps_end),
+                              ms(heaps_end, textures_end), ms(textures_end, addresses_end), ms(addresses_end, seg_end),
+                              nat.size());
+                XSX_LOG_WARN("D3D12", line);
+            }
+        }
 #ifdef XSX_ENABLE_TRACE_OP
         const bool sync_gpu_proof = ProveAliasCheckpointOnGpu() && (has_gpu_alias_proof || !checkpoint_program.empty());
 #else
@@ -16301,6 +16358,28 @@ struct XboxCommandAllocator {
             if (SUCCEEDED(hr) && fresh) {
                 s->pool.push_back({fresh, nullptr, 0ULL, 0});
                 s->native = fresh;
+                // PKT-41 (DEC-221): runs #10ab/#10ad/#10ae grew to 32-59 GB private bytes at world load; 13,417 committed
+                // 1 MiB blocks outside the port's own allocators (driver command memory). Every native allocator here
+                // keeps its command memory; the pool only grows. Each doubling past 16 is logged with why the pooled
+                // allocators were not reusable.
+                const auto n = s->pool.size();
+                static std::atomic<std::uint64_t> total_created{0};
+                const auto total = total_created.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (n >= 16u && std::has_single_bit(n)) {
+                    std::size_t open = 0, deferred = 0, gpu_busy = 0;
+                    for (const auto& e : s->pool) {
+                        if (e.open_cl_count > 0) ++open;
+                        else if (e.deferred_submissions > 0) ++deferred;
+                        else if (e.fence && e.fence->GetCompletedValue() < e.fence_val) ++gpu_busy;
+                    }
+                    char line[224]{};
+                    std::snprintf(line, sizeof(line),
+                                  "Command allocator pool %p grew to %zu native allocators (in use: open %zu, held "
+                                  "submissions %zu, GPU not done %zu); %llu created in all pools",
+                                  static_cast<void*>(s), n, open, deferred, gpu_busy,
+                                  static_cast<unsigned long long>(total));
+                    XSX_LOG_WARN("d3d12_xs.dll", line);
+                }
                 return S_OK;
             }
             return hr;
@@ -20417,6 +20496,29 @@ static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPi
         MatchesProgram(xpso->classification, capture_compiling))
         CaptureNativePipeline(*xpso, true);
     auto native_build = d->pso_library.LockNativeBuild(xpso->plib_key_name);
+    // PKT-41 (DEC-221, run #10aj): the NVIDIA shader compiler (nvgpucomp64.dll) held 38.7 GB of heap at world load
+    // and grew by 5 GB in 20 s while no pipeline finished: a few long native builds ran side by side.
+    // XSX_NATIVE_PSO_BUILDS=N admits at most N native pipeline builds at a time (unset: no limit, as before), and a
+    // build of more than 2 s is logged with its program and, under XSX_TRACE_VIRTUAL_ALLOC=1, the compiler's growth.
+    struct NativeBuildGate {
+        std::mutex m;
+        std::condition_variable cv;
+        unsigned active = 0;
+        unsigned limit = 0;
+        NativeBuildGate() {
+            wchar_t v[8]{};
+            if (GetEnvironmentVariableW(L"XSX_NATIVE_PSO_BUILDS", v, 8) > 0) limit = static_cast<unsigned>(_wtoi(v));
+        }
+    };
+    static NativeBuildGate gate;
+    bool gated = false;
+    if (gate.limit) {
+        std::unique_lock lk(gate.m);
+        gate.cv.wait(lk, [] { return gate.active < gate.limit; });
+        ++gate.active;
+        gated = true;
+    }
+    const unsigned long long nv_before = VaTraceModuleLiveBytes(L"nvgpucomp64.dll");
     const std::int64_t t0 = xsx::QueryQpcNow();
     HRESULT hr = E_FAIL;
     ID3D12PipelineState* created = previous_native;
@@ -20461,6 +20563,23 @@ static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPi
     const std::uint64_t dt_ns = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - t0);
     auto& gt = xsx::GlobalTelemetry();
     gt.pso_create_ns_total.fetch_add(dt_ns, std::memory_order_relaxed);
+    if (gated) {
+        {
+            std::lock_guard lk(gate.m);
+            --gate.active;
+        }
+        gate.cv.notify_one();
+    }
+    if (dt_ns >= 2'000'000'000ull) {
+        const unsigned long long nv_after = VaTraceModuleLiveBytes(L"nvgpucomp64.dll");
+        char line[320]{};
+        std::snprintf(line, sizeof(line),
+                      "Slow native pipeline build: %.1f s, %s, prewarm=%d, nvgpucomp64 live %.0f -> %.0f MiB (%+.0f): ",
+                      static_cast<double>(dt_ns) / 1e9, from_plib ? "library load" : "driver compile", prewarm_only ? 1 : 0,
+                      nv_before / 1048576.0, nv_after / 1048576.0,
+                      (static_cast<double>(nv_after) - static_cast<double>(nv_before)) / 1048576.0);
+        XSX_LOG_WARN("D3D12", std::string(line) + DescribePsoProgram(xpso->classification));
+    }
 
     const auto& cls = xpso->classification;
     if (SUCCEEDED(hr) && created) {
@@ -22968,6 +23087,8 @@ HRESULT CreateXboxDeviceObject(void* adapter,
     auto* xdev = new XboxDevice(nat_dev);
     // PKT-39: the executable's imports are bound by now and no movie has played yet.
     InstallBinkSkipFromEnvironment();
+    // PKT-41 (DEC-221), diagnosis: the driver is loaded once the native device exists.
+    InstallVirtualAllocTraceFromEnvironment();
     xdev->dxgi_factory = factory;
     xdev->using_warp = using_warp;
     // PKT-36 (runs #10h, #10i): the texture budget was 6 GiB on every card. On a 16 GB RTX 4080, #10h evicted 7,061
