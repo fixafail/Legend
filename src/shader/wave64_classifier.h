@@ -59,9 +59,10 @@ struct LaneMaskUseAnalysis {
 };
 LaneMaskUseAnalysis AnalyzeLaneMaskUses(const SsaProgram& ssa) noexcept;
 
-// AUD-42 A42-05: for each SALU instruction (index = pc_dword), which operands hold a wave mask, directly
-// (EXEC/VCC) or as a copy in SGPRs (s_mov/s_and/s_cselect/... of a mask, a VALU compare result), tracked in program
-// order like AnalyzeLaneMaskUses. Bits: kMaskSrc0, kMaskSrc1, kMaskDstRead (SOPK reads its destination).
+// AUD-42 A42-05/A42-06: for each SALU instruction (index = pc_dword), which operands MAY hold a wave mask, directly
+// (EXEC/VCC) or as a copy in SGPRs (s_mov/s_and/s_cselect/s_wqm/... of a mask, a VALU compare result). Independent
+// of control flow: an SGPR that receives a mask anywhere in the program may hold one at every read (the emitter
+// tells masks from scalars at run time). Bits: kMaskSrc0, kMaskSrc1, kMaskDstRead (SOPK reads its destination).
 inline constexpr std::uint8_t kMaskSrc0 = 1u, kMaskSrc1 = 2u, kMaskDstRead = 4u;
 std::vector<std::uint8_t> LaneMaskOperandsByPc(const SsaProgram& ssa);
 

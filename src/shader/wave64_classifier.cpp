@@ -336,10 +336,14 @@ std::vector<std::uint8_t> LaneMaskOperandsByPc(const SsaProgram& ssa) {
             }
         }
     }
-    std::sort(linear.begin(), linear.end(),
-              [](const Rdna2Instruction* a, const Rdna2Instruction* b) noexcept { return a->pc_dword < b->pc_dword; });
     std::vector<std::uint8_t> out(linear.empty() ? 0u : max_pc + 1u, 0u);
 
+    // AUD-42 A42-06 (Hydrogen review 3): "may hold a mask", independent of control flow. The program-order scan of
+    // A42-05 lost masks that arrive over a loop back edge or another branch (45 % of sampled compute shaders) and
+    // leaked a mask mark over a branch onto an SGPR holding a scalar on that path (26 %): Rdna2_GuestMask then turned
+    // a format value 1/2/3 into 0xFFFFFFFF. Now an SGPR that receives a mask anywhere may hold one everywhere, and
+    // the emitter decides at run time (Rdna2_MaskOrScalar: a scalar is the same in every lane, a lane mask is not).
+    // Marks are only added (fixed point), so a later write of a scalar never clears them.
     bool mask_sgpr[kSgprs]{};
     const auto is_mask = [&mask_sgpr](const Rdna2Operand& op) noexcept {
         switch (op.kind) {
@@ -358,32 +362,45 @@ std::vector<std::uint8_t> LaneMaskOperandsByPc(const SsaProgram& ssa) {
             return false;
         }
     };
-    const auto set_dst = [&mask_sgpr](const Rdna2Operand& op, bool holds_mask) noexcept {
+    bool changed = false;
+    const auto add_mask = [&mask_sgpr, &changed](const Rdna2Operand& op) noexcept {
         if (op.kind != OperandKind::Sgpr) return;
         const std::uint32_t w = (std::max<std::uint32_t>)(1u, op.reg_width);
         for (std::uint32_t i = 0u; i < w; ++i) {
             const std::int32_t r = op.reg_index + static_cast<std::int32_t>(i);
-            if (r >= 0 && r < kSgprs) mask_sgpr[r] = holds_mask;
+            if (r >= 0 && r < kSgprs && !mask_sgpr[r]) {
+                mask_sgpr[r] = true;
+                changed = true;
+            }
         }
     };
+    do {
+        changed = false;
+        for (const auto* ip : linear) {
+            const auto& ins = *ip;
+            const auto& m = ins.mnemonic;
+            if (IsSaluEncoding(ins.encoding)) {
+                // SOPC and SOPK compares only read their operands.
+                if (ins.encoding == InstEncoding::Sopc || m.starts_with("s_cmpk_")) continue;
+                const bool reads = is_mask(ins.src0) || is_mask(ins.src1) ||
+                                   (ins.encoding == InstEncoding::Sopk && is_mask(ins.dst));
+                const bool exec_op = m.find("exec") != std::string::npos;
+                const bool lane_wise = IsLaneWiseMaskOp(m) || m.starts_with("s_wqm_") || exec_op;
+                if (lane_wise && (reads || exec_op)) add_mask(ins.dst);
+            } else if (IsValuEncoding(ins.encoding)) {
+                const bool compare = ins.encoding == InstEncoding::Vopc || (ins.encoding == InstEncoding::Vop3 && ins.opcode < 256u);
+                if (compare) add_mask(ins.dst);
+                add_mask(ins.sdst);
+            }
+        }
+    } while (changed);
     for (const auto* ip : linear) {
         const auto& ins = *ip;
-        const auto& m = ins.mnemonic;
-        if (IsSaluEncoding(ins.encoding)) {
-            const bool s0 = is_mask(ins.src0), s1 = is_mask(ins.src1);
-            const bool dr = ins.encoding == InstEncoding::Sopk && is_mask(ins.dst);
-            out[ins.pc_dword] = static_cast<std::uint8_t>((s0 ? kMaskSrc0 : 0u) | (s1 ? kMaskSrc1 : 0u) |
-                                                          (dr ? kMaskDstRead : 0u));
-            const bool exec_op = m.find("exec") != std::string::npos;
-            const bool lane_wise = IsLaneWiseMaskOp(m) || exec_op;
-            if (ins.encoding != InstEncoding::Sopc) set_dst(ins.dst, lane_wise && (s0 || s1 || dr || exec_op));
-        } else if (IsValuEncoding(ins.encoding)) {
-            const bool compare = ins.encoding == InstEncoding::Vopc || (ins.encoding == InstEncoding::Vop3 && ins.opcode < 256u);
-            set_dst(ins.dst, compare);
-            set_dst(ins.sdst, true);
-        } else if (ins.encoding == InstEncoding::Smem) {
-            set_dst(ins.dst, false);
-        }
+        if (!IsSaluEncoding(ins.encoding)) continue;
+        const bool s0 = is_mask(ins.src0), s1 = is_mask(ins.src1);
+        const bool dr = ins.encoding == InstEncoding::Sopk && is_mask(ins.dst);
+        out[ins.pc_dword] = static_cast<std::uint8_t>((s0 ? kMaskSrc0 : 0u) | (s1 ? kMaskSrc1 : 0u) |
+                                                      (dr ? kMaskDstRead : 0u));
     }
     return out;
 }

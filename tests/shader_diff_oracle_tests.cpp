@@ -2050,6 +2050,66 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
             EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
             EncSopp(1u, 0)};
         ok &= h.RunBatchAndCompare("AUD42_SmallGroupCmpExecAllOnes_nt8", 8u, true, k_nt8, rand_inputs, 1u, 0.0f);
+
+        // AUD-42 A42-06 (Hydrogen review 3): the mask analysis must not depend on program order, and a scalar in an
+        // SGPR that holds a mask elsewhere must keep its value.
+        // Mask copy that reaches its reader only over the loop back edge: iteration 2 counts 16 lanes.
+        const std::vector<std::uint32_t> k_backedge = {
+            EncSopk(0u, 4u, 0),                                                 // s_movk_i32 s4, 0
+            EncSopk(0u, 6u, 2),                                                 // s_movk_i32 s6, 2
+            EncVop2(27u, 3u, 0u, 129u),                                         // v3 = 1 & v0
+            EncSop1(15u, 5u, 4u),                                               // loop: s_bcnt1_i32_b32 s5, s4
+            EncVopc(0xD2u, 3u, 128u),                                           // v_cmpx_eq_u32 0, v3 (even lanes)
+            EncSop1(3u, 4u, 126u),                                              // s_mov_b32 s4, exec_lo
+            EncSop1(3u, 126u, 193u),                                            // exec_lo = -1
+            EncSopk(15u, 6u, -1),                                               // s_addk_i32 s6, -1
+            EncSopk(5u, 6u, 0),                                                 // s_cmpk_gt_i32 s6, 0
+            EncSopp(5u, -7),                                                    // s_cbranch_scc1 loop
+            EncVop1(1u, 2u, 5u),                                                // v2 = s5
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_MaskCopyLoopBackEdge_w32", 32u, true, k_backedge, rand_inputs, 1u, 0.0f);
+
+        // A branch not taken writes a mask into s4; the other path compares the scalar s4 = 1 with 1 (false).
+        const std::vector<std::uint32_t> k_sibling = {
+            EncSopk(0u, 4u, 1),                                                 // s_movk_i32 s4, 1
+            EncSopc(6u, 128u, 4u),                                              // s_cmp_eq_u32 s4, 0
+            EncSopp(4u, 2),                                                     // s_cbranch_scc0 +2 (else)
+            EncSop1(3u, 4u, 126u),                                              // then: s_mov_b32 s4, exec_lo
+            EncSopp(2u, 2),                                                     // s_branch +2 (merge)
+            EncSopc(8u, 129u, 4u),                                              // else: s_cmp_gt_u32 s4, 1
+            EncSop2(10u, 5u, 128u, 129u),                                       // s_cselect_b32 s5, 1, 0
+            EncVop1(1u, 2u, 5u),                                                // merge: v2 = s5
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_SiblingMaskCorruptsScalar_w32", 32u, true, k_sibling, rand_inputs, 1u, 0.0f);
+
+        // XOR swap of the scalar s4 = 2 with the mask s5 = exec_lo: afterwards s5 == 2.
+        const std::vector<std::uint32_t> k_xorswap = {
+            EncSopk(0u, 4u, 2),                                                 // s_movk_i32 s4, 2
+            EncSop1(3u, 5u, 126u),                                              // s_mov_b32 s5, exec_lo
+            EncSop2(18u, 4u, 5u, 4u),                                           // s_xor_b32 s4, s4, s5
+            EncSop2(18u, 5u, 5u, 4u),                                           // s_xor_b32 s5, s4, s5
+            EncSop2(18u, 4u, 5u, 4u),                                           // s_xor_b32 s4, s4, s5
+            EncSopc(6u, 130u, 5u),                                              // s_cmp_eq_u32 s5, 2
+            EncSop2(10u, 6u, 128u, 129u),                                       // s_cselect_b32 s6, 1, 0
+            EncVop1(1u, 2u, 6u),                                                // v2 = s6
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_XorSwapMaskTaintsScalar_w32", 32u, true, k_xorswap, rand_inputs, 1u, 0.0f);
+
+        // s_cmpk_lg_u32 only reads s4: the mask copy in s4 must still count 16 lanes afterwards.
+        const std::vector<std::uint32_t> k_cmpk = {
+            EncVop2(27u, 3u, 0u, 129u),                                         // v3 = 1 & v0
+            EncVopc(0xD2u, 3u, 128u),                                           // v_cmpx_eq_u32 0, v3 (even lanes)
+            EncSop1(3u, 4u, 126u),                                              // s_mov_b32 s4, exec_lo
+            EncSop1(3u, 126u, 193u),                                            // exec_lo = -1
+            EncSopk(10u, 4u, 0),                                                // s_cmpk_lg_u32 s4, 0
+            EncSop1(15u, 5u, 4u),                                               // s_bcnt1_i32_b32 s5, s4
+            EncVop1(1u, 2u, 5u),                                                // v2 = s5
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_CmpkClearsMaskFlag_w32", 32u, true, k_cmpk, rand_inputs, 1u, 0.0f);
     }
 
     // PKT-33 (RA S-07): binary16 conversion, nearest even (v_cvt_f16_f32) and toward zero (v_cvt_pkrtz_f16_f32), on

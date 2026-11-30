@@ -81,6 +81,14 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
            << "uint Rdna2_GuestMask(bool c) {\n"
            << "    uint4 b = WaveActiveBallot(c);\n"
            << "    return ((WaveGetLaneIndex() & 32u) != 0u) ? b.y : b.x;\n"
+           << "}\n"
+           // AUD-42 A42-06: an SGPR that may hold a mask. A scalar is the same in every lane of the guest wave and
+           // stays as it is; a lane mask (0 or 0xFFFFFFFF per lane, different between lanes) becomes the guest bit
+           // mask. A uniform 0 or 0xFFFFFFFF reads the same either way in a full wave.
+           << "uint Rdna2_MaskOrScalar(uint x) {\n"
+           << "    uint first = WaveReadLaneAt(x, WaveGetLaneIndex() & 32u);\n"
+           << "    if (Rdna2_GuestMask(x != first) == 0u && x != 0xFFFFFFFFu) return x;\n"
+           << "    return Rdna2_GuestMask(x != 0u);\n"
            << "}\n";
         // PKT-33 (RA P1-11): a decision of the whole thread group (any thread holds c) for a wave64 program split into
         // wave32 halves without the bridge. Called where every thread of the group arrives (the branch encloses a
