@@ -77,6 +77,7 @@ extern "C" std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t
 #include <sstream>
 #include <string>
 #include <type_traits>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1370,6 +1371,21 @@ void MergeRootPointerUses(std::vector<shader::RootPointerUse>& dest, const std::
     }
 }
 
+// PKT-43 (STATUS "MERKEN"): whether a compute program reaches the GPU at all. Every compute PSO counts the dispatches
+// recorded into a native command list: direct ones, and ExecuteIndirect calls with a dispatch signature (one call
+// counts once; its GPU-side count may still be zero, and a recorded list may be dropped). Hot path: one relaxed
+// increment. A program whose native build had >= 1 MiB DXIL ("monster") logs its first dispatch and is reported
+// every minute, also with zero; every other program logs its first dispatch only with XSX_TRACE_CS_DISPATCH=1.
+struct CsDispatchCounter {
+    std::atomic<std::uint64_t> direct{0};
+    std::atomic<std::uint64_t> indirect{0};
+    std::atomic<bool> monster{false};
+    std::atomic<std::uint64_t> build_ms{0};
+    std::atomic<std::uint64_t> dxil_bytes{0};
+    std::string program; // set once when the counter is made
+    std::uint64_t pso_hash = 0;
+};
+
 struct XboxPipelineState {
     // Keep the guest COM vtable first.
     const void* const* vtable = kPsoVtable;
@@ -1433,6 +1449,9 @@ struct XboxPipelineState {
     std::string rs_debug_summary;
     std::mutex materialize_mutex;
     XboxStateObjectProperties props_iface{};
+    // PKT-43: made on first use (compute PSOs only).
+    std::once_flag dispatch_counter_once;
+    std::shared_ptr<CsDispatchCounter> dispatch_counter;
 
     XboxPipelineState() {
         props_iface.owner = this;
@@ -1520,6 +1539,85 @@ struct XboxPipelineState {
     }
     static void WINAPI PropsSetPipelineStackSize(XboxStateObjectProperties* /*p*/, UINT64 /*sz*/) {}
 };
+
+// PKT-43: dispatch counters of compute programs (see CsDispatchCounter).
+namespace cs_dispatch {
+bool TraceAll() noexcept {
+    static const bool v = [] {
+        char b[4]{};
+        return GetEnvironmentVariableA("XSX_TRACE_CS_DISPATCH", b, sizeof(b)) == 1u && b[0] == '1';
+    }();
+    return v;
+}
+std::mutex& RegistryMutex() {
+    static std::mutex m;
+    return m;
+}
+std::vector<std::weak_ptr<CsDispatchCounter>>& Monsters() {
+    static std::vector<std::weak_ptr<CsDispatchCounter>> v;
+    return v;
+}
+CsDispatchCounter& CounterOf(XboxPipelineState* p) {
+    std::call_once(p->dispatch_counter_once, [p] {
+        auto c = std::make_shared<CsDispatchCounter>();
+        c->program = DescribePsoProgram(p->classification);
+        c->pso_hash = p->classification.pso_hash;
+        p->dispatch_counter = std::move(c);
+    });
+    return *p->dispatch_counter;
+}
+std::string Describe(const CsDispatchCounter& c) {
+    char line[256]{};
+    std::snprintf(line, sizeof(line), " pso=%016llX build=%.1f s DXIL %llu KiB direct=%llu indirect=%llu",
+                  static_cast<unsigned long long>(c.pso_hash), c.build_ms.load(std::memory_order_relaxed) / 1000.0,
+                  static_cast<unsigned long long>(c.dxil_bytes.load(std::memory_order_relaxed) / 1024u),
+                  static_cast<unsigned long long>(c.direct.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(c.indirect.load(std::memory_order_relaxed)));
+    return c.program + line;
+}
+// Every minute, independent of Present (the world load runs without frames): each monster program, also unused ones.
+void ReportLoop() {
+    for (;;) {
+        Sleep(60'000);
+        std::vector<std::shared_ptr<CsDispatchCounter>> live;
+        {
+            std::lock_guard lk(RegistryMutex());
+            auto& v = Monsters();
+            for (auto it = v.begin(); it != v.end();) {
+                if (auto c = it->lock()) {
+                    live.push_back(std::move(c));
+                    ++it;
+                } else {
+                    it = v.erase(it);
+                }
+            }
+        }
+        for (const auto& c : live) XSX_LOG_INFO("D3D12", "CS dispatch count: " + Describe(*c));
+    }
+}
+// Called after an expensive native build (EnsurePsoMaterializedUnguarded).
+void NoteNativeBuild(XboxPipelineState* p, std::uint64_t build_ns, std::uint64_t dxil_bytes) {
+    if (!p || !p->is_compute_pso || dxil_bytes < 1024u * 1024u) return;
+    auto& c = CounterOf(p);
+    c.build_ms.store(build_ns / 1'000'000ull, std::memory_order_relaxed);
+    c.dxil_bytes.store(dxil_bytes, std::memory_order_relaxed);
+    if (c.monster.exchange(true)) return;
+    {
+        std::lock_guard lk(RegistryMutex());
+        Monsters().push_back(p->dispatch_counter);
+    }
+    static std::once_flag reporter;
+    std::call_once(reporter, [] { std::thread(ReportLoop).detach(); });
+}
+// At the native Dispatch / ExecuteIndirect of a bound compute PSO.
+void Count(XboxPipelineState* p, bool indirect) {
+    if (!p || !p->is_compute_pso) return;
+    auto& c = CounterOf(p);
+    auto& n = indirect ? c.indirect : c.direct;
+    if (n.fetch_add(1u, std::memory_order_relaxed) == 0u && (c.monster.load(std::memory_order_relaxed) || TraceAll()))
+        XSX_LOG_INFO("D3D12", std::string("CS first dispatch (") + (indirect ? "indirect" : "direct") + "): " + Describe(c));
+}
+} // namespace cs_dispatch
 
 const void* const kStateObjPropsVtable[8] = {
     XSX_ABI_SLOT(&XboxPipelineState::PropsQi),                       //   0 +0x000 QueryInterface
@@ -7615,6 +7713,7 @@ struct XboxCommandList {
                     s->EmitDredMarker(disp_ctx);
                 }
                 const UINT timing_idx = BeginComputeOpTiming(s, std::move(disp_ctx));
+                cs_dispatch::Count(s->bound_xpso, false); // PKT-43
                 s->native->Dispatch(native_gx, native_gy, z);
                 EndComputeOpTiming(s, timing_idx);
             }
@@ -11249,8 +11348,10 @@ struct XboxCommandList {
                 }
                 if (!is_comp) ApplyQuadSampleMask(s, _ReturnAddress());
                 if (const UINT fit = IndirectCommandsThatFit(known ? action.probe_layout.stride : 0u, nat_arg, aoff, maxc, nat_count, coff,
-                                                             _ReturnAddress()))
+                                                             _ReturnAddress())) {
+                    if (is_comp) cs_dispatch::Count(s->bound_xpso, true); // PKT-43
                     s->native->ExecuteIndirect(cs, fit, nat_arg, aoff, nat_count, coff);
+                }
                 EndComputeOpTiming(s, ind_timing_idx);
                 if (s->bound_xpso && s->bound_xpso->is_compute_pso) {
                     s->NoteWorldComputeActivity();
@@ -11272,8 +11373,10 @@ struct XboxCommandList {
                 }
                 if (!is_comp) ApplyQuadSampleMask(s, _ReturnAddress());
                 if (const UINT fit = IndirectCommandsThatFit(known ? action.probe_layout.stride : 0u, nat_arg, aoff, maxc, nat_count, coff,
-                                                             _ReturnAddress()))
+                                                             _ReturnAddress())) {
+                    if (is_comp) cs_dispatch::Count(s->bound_xpso, true); // PKT-43
                     s->native->ExecuteIndirect(cs, fit, nat_arg, aoff, nat_count, coff);
+                }
                 EndComputeOpTiming(s, ind_timing_idx);
             }
 #endif
@@ -20595,6 +20698,7 @@ static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPi
                       prewarm_only ? 1 : 0, nv_growth_mib, nv_after / 1048576.0);
         XSX_LOG_WARN("D3D12", std::string(line) + DescribePsoProgram(xpso->classification));
     }
+    if (!from_plib && SUCCEEDED(hr)) cs_dispatch::NoteNativeBuild(xpso, dt_ns, dxil_bytes); // PKT-43
 
     const auto& cls = xpso->classification;
     if (SUCCEEDED(hr) && created) {
