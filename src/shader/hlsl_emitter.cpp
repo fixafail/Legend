@@ -1068,6 +1068,23 @@ std::string EmitPredicatedValuAssignU32(const EmitCtx& ctx,
     return EmitScalarAssignU32(ctx, ins, dst, rhs_u32, dt);
 }
 
+// AUD-42 A42-04 (Hydrogen review): outside the wave64 bridge EXEC and VCC hold one boolean per lane, so a SALU result
+// on them is the lane's own bit. The guest's SCC belongs to the wave ("any lane" for a value, "every lane" for an
+// equality). Where the guest wave decides every EXEC/VCC branch (wave_uniform_branches) all lanes reach the
+// instruction and the wave answers; elsewhere the lane's bit stays (as before).
+bool IsLaneMaskOperand(const Rdna2Operand& o) noexcept {
+    return o.kind == OperandKind::SpecialExecLo || o.kind == OperandKind::SpecialExecHi ||
+           o.kind == OperandKind::SpecialVccLo || o.kind == OperandKind::SpecialVccHi;
+}
+bool TouchesLaneMask(const Rdna2Instruction& ins) noexcept {
+    return IsLaneMaskOperand(ins.src0) || IsLaneMaskOperand(ins.src1) || IsLaneMaskOperand(ins.dst);
+}
+// SCC for "the result is not zero": lane_nonzero is the lane's condition.
+std::string MaskAwareSccAny(const EmitCtx& ctx, bool mask_op, const std::string& lane_nonzero) {
+    if (mask_op && ctx.wave_uniform_branches) return "(Rdna2_GuestWaveAny(" + lane_nonzero + ") ? 1u : 0u)";
+    return "((" + lane_nonzero + ") ? 1u : 0u)";
+}
+
 std::string EmitPredicatedValuAssignF32(const EmitCtx& ctx,
                                         const Rdna2Instruction& ins,
                                         const std::string& rhs_f32,
@@ -2189,7 +2206,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 if (b32) {
                     os << "{ uint _oe = exec_lo; uint _ne = " << combine_op(s0u, "_oe") << "; "
                        << EmitScalarAssignU32(ctx, ins, ins.dst, is_wr ? "_ne" : "_oe", dt)
-                       << " exec_lo = _ne; scc = (_ne != 0u) ? 1u : 0u; }\n";
+                       << " exec_lo = _ne; scc = " << MaskAwareSccAny(ctx, true, "_ne != 0u") << "; }\n";
                 } else {
                     const std::string m_lo = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
                     const std::string m_hi = EmitPairElemU32(ctx, ins, ins.src0, 1, dt);
@@ -2197,7 +2214,8 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                        << "uint _nelo = " << combine_op(m_lo, "_oelo") << "; "
                        << "uint _nehi = " << combine_op(m_hi, "_oehi") << "; "
                        << EmitPairAssignU32(ctx, ins, ins.dst, is_wr ? "_nelo" : "_oelo", is_wr ? "_nehi" : "_oehi", dt)
-                       << " exec_lo = _nelo; exec_hi = _nehi; scc = ((_nelo | _nehi) != 0u) ? 1u : 0u; }\n";
+                       << " exec_lo = _nelo; exec_hi = _nehi; scc = " << MaskAwareSccAny(ctx, true, "(_nelo | _nehi) != 0u")
+                       << "; }\n";
                 }
                 handled = true;
             }
@@ -2235,7 +2253,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     };
                     os << "{ uint _lo = " << op64(a0, b0) << "; uint _hi = " << op64(a1, b1) << "; "
                        << EmitPairAssignU32(ctx, ins, ins.dst, "_lo", "_hi", dt)
-                       << " scc = ((_lo | _hi) != 0u) ? 1u : 0u; }\n";
+                       << " scc = " << MaskAwareSccAny(ctx, TouchesLaneMask(ins), "(_lo | _hi) != 0u") << "; }\n";
                     handled = true;
                 }
                 break;
@@ -2302,8 +2320,9 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 else if (m == "s_lshl_b32") e = "(" + s0u + ") << ((" + s1u + ") & 31u)";
                 else if (m == "s_lshr_b32") e = "(" + s0u + ") >> ((" + s1u + ") & 31u)";
                 else e = "asuint(asint(" + s0u + ") >> ((" + s1u + ") & 31u))";
+                const bool logic_op = m.find("sh") == std::string::npos; // shifts of a lane mask have no lane form
                 os << "{ uint _r = " << e << "; " << EmitScalarAssignU32(ctx, ins, ins.dst, "_r", dt)
-                   << " scc = (_r != 0u) ? 1u : 0u; }\n";
+                   << " scc = " << MaskAwareSccAny(ctx, logic_op && TouchesLaneMask(ins), "_r != 0u") << "; }\n";
                 handled = true;
             } else if (m == "s_bfm_b32") {
                 os << "{ uint _w = (" << s0u << ") & 31u; uint _r = ((_w == 0u) ? 0u : ((1u << _w) - 1u)) << ((" << s1u << ") & 31u); "
@@ -2448,7 +2467,17 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 default: break;
             }
             if (!cmp.empty()) {
-                os << "scc = (" << cmp << ") ? 1u : 0u;\n";
+                // AUD-42 A42-04: s_cmp_eq/lg on EXEC/VCC (e.g. s_cmp_lg_u64 exec, 0) is a wave condition: equality
+                // holds when it holds in every lane, inequality when it holds in any lane.
+                const bool eq = ins.opcode == 0u || ins.opcode == 6u || ins.opcode == 18u;
+                const bool ne = ins.opcode == 1u || ins.opcode == 7u || ins.opcode == 19u;
+                if (ctx.wave_uniform_branches && TouchesLaneMask(ins) && (eq || ne)) {
+                    os << "scc = " << (eq ? "Rdna2_GuestWaveAny(!(" + cmp + ")) ? 0u : 1u"
+                                          : "Rdna2_GuestWaveAny(" + cmp + ") ? 1u : 0u")
+                       << ";\n";
+                } else {
+                    os << "scc = (" << cmp << ") ? 1u : 0u;\n";
+                }
                 handled = true;
             }
             break;
@@ -2754,6 +2783,12 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 }
                 os << " }\n";
             } else if (m == "v_readfirstlane_b32") {
+                // AUD-42 A42-04 (Hydrogen review): the guest reads the lowest lane active in EXEC (lane 0 if none);
+                // WaveReadLaneFirst read the first lane running on the host, also one with EXEC off. The ballot half
+                // of the lane, so a host wave of 64 lanes holding two guest waves answers for each.
+                const std::string first_exec_lane =
+                    "uint4 _rfb = WaveActiveBallot(exec_lo != 0u); uint _rfh = WaveGetLaneIndex() & 32u; "
+                    "uint _rfm = (_rfh != 0u) ? _rfb.y : _rfb.x; uint _rfl = _rfh | ((_rfm != 0u) ? firstbitlow(_rfm) : 0u); ";
                 if (ctx.is_class_c) {
                     if (ctx.is_multi_vw64_sync) {
                         os << "{ uint _fl = W64_Ff1_64(exec_lo, exec_hi); uint _rl = W64_ReadLaneUniform(_w64, _w64_act ? ("
@@ -2769,10 +2804,12 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     // PKT-38 (DEC-218): a helper lane gets the result of its quad's covered lanes; the host's
                     // wave op leaves it undefined there. A loop counter read this way (PS_BakeDecorations,
                     // s43 = v_readfirstlane v1) otherwise never reached its end in a helper lane: GPU hang.
-                    os << EmitScalarAssignU32(ctx, ins, ins.dst, "Rdna2_PsQuadScalar(WaveReadLaneFirst(" + s0u + "))", dt)
-                       << "\n";
+                    os << "{ " << first_exec_lane << EmitScalarAssignU32(ctx, ins, ins.dst,
+                                                                         "Rdna2_PsQuadScalar(WaveReadLaneAt(" + s0u + ", _rfl))", dt)
+                       << " }\n";
                 } else {
-                    os << EmitScalarAssignU32(ctx, ins, ins.dst, "WaveReadLaneFirst(" + s0u + ")", dt) << "\n";
+                    os << "{ " << first_exec_lane << EmitScalarAssignU32(ctx, ins, ins.dst, "WaveReadLaneAt(" + s0u + ", _rfl)", dt)
+                       << " }\n";
                 }
             } else if (m == "v_cvt_f32_i32") {
                 os << EmitPredicatedValuAssignF32(ctx, ins, "float(asint(" + s0u + "))", dt, dpp_extra_cond) << "\n";
@@ -3619,7 +3656,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                        << "if (" << act << ") { " << vd << " = _r; } }\n";
                 } else if (ctx.is_wave32 || ctx.split_wave_single_half) {
                     os << "{ bool _aa = " << act << "; uint _cnt = WaveActiveCountBits(_aa); uint _ai = " << idx
-                       << "; uint _old = 0u; uint4 _ab = WaveActiveBallot(_aa); uint _fl = firstbitlow(_ab.x); "
+                       << "; uint _old = 0u; uint4 _ab = WaveActiveBallot(_aa); uint _fl = (_ab.x != 0u) ? firstbitlow(_ab.x) : 0u; "  // A42-04: no lane index 0xFFFFFFFF
                        << "if (_aa && WaveGetLaneIndex() == _fl && _ai < " << lds_n << ") InterlockedAdd(g_lds[_ai], "
                        << (add ? "_cnt" : "0u - _cnt") << ", _old); uint _r = WaveReadLaneAt(_old, _fl); "
                        << "if (_aa) { " << vd << " = _r; } }\n";
@@ -5833,7 +5870,11 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         // needs the wave64 bridge; compute and, since PKT-33, mesh programs without it are refused below.
         const std::uint32_t group_threads = w64.orig_threads[0] * w64.orig_threads[1] * w64.orig_threads[2];
         const bool barrier_program = stmts_have_wg_barrier(ssa.structured_ast);
-        ctx.wave_uniform_branches = barrier_program && !ctx.is_class_c && (res.stage == ShaderStage::Compute || mesh) &&
+        // AUD-42 A42-04 (Hydrogen review): not only with a barrier. On the guest every branch moves the whole wave;
+        // a lane that left a per-lane branch was missing as the source of cross-lane reads (ds_swizzle, DPP,
+        // v_readlane: 0 on NVIDIA), wave counts (s_bcnt1 exec, ds_append) counted too few lanes and SALU results
+        // (SGPRs, SCC) diverged between lanes. The body runs with the lanes' EXEC as on the hardware.
+        ctx.wave_uniform_branches = !ctx.is_class_c && (res.stage == ShaderStage::Compute || mesh) &&
                                     (ctx.is_wave32 || group_threads <= 32u);
         if (!ctx.is_class_c && !ctx.is_wave32 && (res.stage == ShaderStage::Compute || mesh) &&
             group_threads > 32u && barrier_program) {

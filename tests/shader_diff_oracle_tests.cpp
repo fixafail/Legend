@@ -368,6 +368,14 @@ struct GpuDiffHarness {
                          kernel_name, rr.diagnostic.c_str());
             return false;
         }
+        // Diagnosis: XSX_ORACLE_DUMP_HLSL=<kernel name> writes the translated HLSL to <kernel name>.hlsl (cwd).
+        if (char dump_name[128]{}; GetEnvironmentVariableA("XSX_ORACLE_DUMP_HLSL", dump_name, sizeof(dump_name)) > 0u &&
+                                   std::strcmp(dump_name, kernel_name) == 0) {
+            if (FILE* f = std::fopen((std::string(kernel_name) + ".hlsl").c_str(), "wb")) {
+                std::fwrite(rr.hlsl_source.data(), 1u, rr.hlsl_source.size(), f);
+                std::fclose(f);
+            }
+        }
         if (rr.hlsl_source.find("switch (") != std::string::npos ||
             rr.hlsl_source.find("switch(") != std::string::npos ||
             rr.hlsl_source.find("[WaveSize(64)]") != std::string::npos) {
@@ -1929,6 +1937,72 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
             EncSopp(1u, 0)};
         ok &= h.RunBatchAndCompare("AUD42_CrossLaneInactiveSource_w32", 32u, true, k_xlane, rand_inputs, 4u, 0.0f);
         ok &= h.RunBatchAndCompare("AUD42_CrossLaneInactiveSource_w64", 64u, false, k_xlane, rand_inputs, 4u, 0.0f);
+    }
+
+    // AUD-42 A42-04 (Hydrogen review, 30.11.2026): cross-lane and wave-wide operations inside guest branches. On the
+    // guest a branch (s_cbranch_scc*/vccz/execz) moves the whole wave; inactive lanes stay in the wave as sources.
+    {
+        // Even lanes active via s_and_saveexec_b32 (sets SCC); s_cbranch_scc0 skips only when no lane is active.
+        const std::vector<std::uint32_t> k_scc_xlane = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),             // v1 = srv[v0]
+            EncVop2(27u, 3u, 0u, 129u),                                         // v3 = 1 & v0
+            EncVopc(0xC2u, 3u, 128u),                                           // v_cmp_eq_u32 vcc, 0, v3
+            EncSop1(60u, 4u, 106u),                                             // s_and_saveexec_b32 s4, vcc_lo
+            EncSopp(4u, 2),                                                     // s_cbranch_scc0 +2
+            EncDs0(53u, 1055u), EncDs1(1u, 0u, 2u),                             // ds_swizzle_b32 v2, v1 (xor 1)
+            EncSop1(3u, 126u, 4u),                                              // s_mov_b32 exec_lo, s4
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_SccBranchFromSaveExecCrossLane_w32", 32u, true, k_scc_xlane, rand_inputs, 1u, 0.0f);
+
+        // s_cbranch_vccz keeps EXEC: s_bcnt1 of exec_lo counts all 32 lanes; s_cbranch_execz with even lanes active:
+        // v_readlane from inactive lane 1 and ds_swizzle from odd lanes; the SGPR is visible in every lane.
+        const std::vector<std::uint32_t> k_branch_xlane = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),             // v1 = srv[v0]
+            EncVop2(27u, 3u, 0u, 129u),                                         // v3 = 1 & v0
+            EncVopc(0xC2u, 3u, 128u),                                           // v_cmp_eq_u32 vcc, 0, v3
+            EncSopp(6u, 1),                                                     // s_cbranch_vccz +1
+            EncSop1(15u, 5u, 126u),                                             // s_bcnt1_i32_b32 s5, exec_lo
+            EncVopc(0xD2u, 3u, 128u),                                           // v_cmpx_eq_u32 0, v3 (even lanes)
+            EncSopp(8u, 4),                                                     // s_cbranch_execz +4
+            EncVop3A0(864u, 6u), EncVop3A1(256u + 1u, 128u + 1u, 128u),         // v_readlane_b32 s6, v1, 1
+            EncDs0(53u, 1055u), EncDs1(1u, 0u, 20u),                            // ds_swizzle_b32 v20, v1 (xor 1)
+            EncSop1(3u, 126u, 193u),                                            // exec_lo = -1
+            EncVop1(1u, 21u, 5u),                                               // v21 = s5
+            EncVop1(1u, 22u, 6u),                                               // v22 = s6
+            EncVop1(1u, 23u, 128u),                                             // v23 = 0
+            EncVop2(26u, 28u, 0u, 132u),                                        // v28 = lane << 4
+            EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 20u, 0u),           // uav[+0..15] = v[20:23]
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_ExecBranchCrossLane_w32", 32u, true, k_branch_xlane, rand_inputs, 4u, 0.0f);
+
+        // Lane 0 inactive: v_readfirstlane reads the first EXEC-active lane (lane 1).
+        const std::vector<std::uint32_t> k_rfl = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),             // v1 = srv[v0]
+            EncVopc(0xD5u, 0u, 128u),                                           // v_cmpx_ne_u32 0, v0 (lanes 1..31)
+            EncVop1(2u, 8u, 256u + 1u),                                         // v_readfirstlane_b32 s8, v1
+            EncSop1(3u, 126u, 193u),                                            // exec_lo = -1
+            EncVop1(1u, 2u, 8u),                                                // v2 = s8
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_ReadFirstLaneInactiveLane0_w32", 32u, true, k_rfl, rand_inputs, 1u, 0.0f);
+
+        // Loop whose EXEC-dependent exit (s_cbranch_execz) is not taken by the wave: odd lanes leave EXEC, the wave
+        // keeps looping, ds_swizzle in iteration 2 reads the odd (inactive) lanes.
+        const std::vector<std::uint32_t> k_loop_xlane = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),             // v1 = srv[v0]
+            EncVop2(27u, 3u, 0u, 129u),                                         // v3 = 1 & v0
+            EncSopk(0u, 6u, 2),                                                 // s_movk_i32 s6, 2
+            EncDs0(53u, 1055u), EncDs1(1u, 0u, 2u),                             // loop: ds_swizzle_b32 v2, v1 (xor 1)
+            EncVopc(0xD2u, 3u, 128u),                                           // v_cmpx_eq_u32 0, v3
+            EncSopp(8u, 3),                                                     // s_cbranch_execz +3 (exit)
+            EncSopk(15u, 6u, -1),                                               // s_addk_i32 s6, -1
+            EncSopk(4u, 6u, 0),                                                 // s_cmpk_lg_i32 s6, 0
+            EncSopp(5u, -7),                                                    // s_cbranch_scc1 loop
+            EncSop1(3u, 126u, 193u),                                            // exit: exec_lo = -1
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_LoopDivergentExitCrossLane_w32", 32u, true, k_loop_xlane, rand_inputs, 1u, 0.0f);
     }
 
     // PKT-33 (RA S-07): binary16 conversion, nearest even (v_cvt_f16_f32) and toward zero (v_cvt_pkrtz_f16_f32), on
