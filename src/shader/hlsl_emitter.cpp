@@ -738,6 +738,31 @@ bool HlslTextHasGroupSync(const std::string& text) noexcept {
            text.find("W64_GroupVote(") != std::string::npos || text.find("W64_Bpermute(") != std::string::npos;
 }
 
+// PKT-42 (DEC-222): one emitted line `vX = (COND) ? (RHS) : vX;` (a VALU result written only for active lanes) as
+// `vX = (RHS);` for a run that sits under one `if (COND)`. Lane-crossing, derivative, memory and mask operations stay
+// out: inside a per-lane branch they would see other participants or other masks. Anything else is left unchanged.
+bool UngatePredicatedVgprLine(const std::string& line, const std::string& cond, std::string& out) {
+    const auto eq = line.find(" = (");
+    if (eq == std::string::npos || eq < 2u || line[0] != 'v') return false;
+    for (std::size_t i = 1; i < eq; ++i)
+        if (line[i] < '0' || line[i] > '9') return false;
+    const std::string vname = line.substr(0, eq);
+    const std::string prefix = vname + " = (" + cond + ") ? (";
+    const std::string suffix = ") : " + vname + ";";
+    if (line.size() <= prefix.size() + suffix.size() || line.compare(0, prefix.size(), prefix) != 0 ||
+        line.compare(line.size() - suffix.size(), suffix.size(), suffix) != 0)
+        return false;
+    const std::string rhs = line.substr(prefix.size(), line.size() - prefix.size() - suffix.size());
+    static const char* const kForbidden[] = {"exec_", "vcc", "scc", "Wave", "Quad", "ddx", "ddy", "Sample", "Gather",
+                                             "Interlocked", "W64_", "_w64", "Barrier", "Rdna2_Dpp", "Rdna2_PermLane",
+                                             "Rdna2_NetReport", "ResourceDescriptorHeap", "_lds", ".Load", ".Store", "{",
+                                             "}", ";", "m0", "_tgt"};
+    for (const char* f : kForbidden)
+        if (rhs.find(f) != std::string::npos) return false;
+    out = vname + " = (" + rhs + ");";
+    return true;
+}
+
 struct EmitCtx {
     ShaderStage stage = ShaderStage::Compute;
     std::uint32_t max_s = 16u;
@@ -1295,7 +1320,10 @@ bool EmitVaDirAccess(std::ostringstream& os,
                << "uint" << eff_cnt << " _ldv = _gsrv.Load" << eff_cnt << "(_pbo); ";
             static const char* const kXyzw[4] = {"x", "y", "z", "w"};
             for (std::uint32_t k = 0u; k < eff_cnt; ++k) os << "_ld_v[" << k << "] = _ldv." << kXyzw[k] << "; ";
-            os << "} else { [unroll] for (uint _k = 0u; _k < " << eff_cnt << "u; ++_k) { "
+            // PKT-42 (DEC-222): the per-dword slow path (page boundary, extent entry) runs rarely; as a real loop the
+            // resolver is inlined once instead of eff_cnt times. A 4-dword load had 5 resolver copies (run #10an:
+            // compute shaders of 3.3-3.8 MB DXIL, 1,060 resolver sites in one, 4 min and 8-25 GB in the NVIDIA compiler).
+            os << "} else { [loop] for (uint _k = 0u; _k < " << eff_cnt << "u; ++_k) { "
                << "uint64_t _kva = _gva + uint64_t(_k * 4u); "
                << "uint4 _kpe = Rdna2_VaDirResolve(_kva, " << site << "); "
                << "if ((_kpe.w & 1u) != 0u) { ByteAddressBuffer _ksrv = ResourceDescriptorHeap[NonUniformResourceIndex(_kpe.x)]; "
@@ -1334,7 +1362,7 @@ bool EmitVaDirAccess(std::ostringstream& os,
                 if (k > 0u) os << ", ";
                 os << VgprName(data_reg + k, ctx.max_v);
             }
-            os << " }; [unroll] for (uint _k = 0u; _k < " << eff_cnt << "u; ++_k) { "
+            os << " }; [loop] for (uint _k = 0u; _k < " << eff_cnt << "u; ++_k) { "  // PKT-42: one resolver copy
                << "uint64_t _kva = _gva + uint64_t(_k * 4u); "
                << "uint4 _kpe = Rdna2_VaDirResolve(_kva, " << site << "); "
                << "if ((_kpe.w & 3u) == 1u) Rdna2_NetReport(" << site << ", "
@@ -2566,25 +2594,36 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     os << "uint _snr = " << SgprName(sbase + 2u, ctx.max_s) << "; uint _sst = (_sh >> 16) & 0x3FFFu; "
                        << "uint _slim = (_sst == 0u) ? _snr : _snr * _sst; ";
                 }
-                os << "bool _sidx = _sh == 0u && _sl < 0x200000u && (Rdna2_VaDirResolve(_sva, 0xFFFFFFFFu).w & 1u) == 0u;";
-                for (std::uint32_t k = 0u; k < dwords; ++k) os << " uint _t" << k << " = 0u;";
+                // PKT-42 (DEC-222): the probe's resolution (no report, no side effect) also serves the whole range
+                // when it lies in one page behind a direct entry: one resolver copy instead of dwords + 1 (17 for
+                // s_load_dwordx16). Otherwise a real loop resolves each dword with the same reporting site, limit
+                // check and zero default as before.
+                os << "uint4 _sp = Rdna2_VaDirResolve(_sva, 0xFFFFFFFFu); "
+                   << "bool _sidx = _sh == 0u && _sl < 0x200000u && (_sp.w & 1u) == 0u;";
+                os << " uint _ts[" << dwords << "];";
+                for (std::uint32_t k = 0u; k < dwords; ++k) os << " _ts[" << k << "] = 0u;";
                 os << " if (!_sidx) {";
+                os << " if ((_sp.w & 5u) == 1u && uint(_sva & 0xFFFFULL) <= " << (65536u - dwords * 4u) << "u) {"
+                   << " ByteAddressBuffer _kb = ResourceDescriptorHeap[NonUniformResourceIndex(_sp.x)]; uint _kz = _sp.z & ~3u;";
                 for (std::uint32_t k = 0u; k < dwords; ++k) {
-                    os << " {";
-                    if (smem_buffer) os << " if (_soff + " << (k * 4u) << "u < _slim)";
-                    os << " { uint4 _kp = Rdna2_VaDirResolve(_sva + " << (k * 4u) << "ULL, " << site << "); "
-                       << "if ((_kp.w & 1u) != 0u) { ByteAddressBuffer _kb = ResourceDescriptorHeap[NonUniformResourceIndex(_kp.x)]; "
-                       << "_t" << k << " = _kb.Load(_kp.z & ~3u); } } }";
+                    os << " ";
+                    if (smem_buffer) os << "if (_soff + " << (k * 4u) << "u < _slim) ";
+                    os << "_ts[" << k << "] = _kb.Load(_kz + " << (k * 4u) << "u);";
                 }
+                os << " } else { [loop] for (uint _k = 0u; _k < " << dwords << "u; ++_k) {";
+                if (smem_buffer) os << " if (_soff + _k * 4u < _slim)";
+                os << " { uint4 _kp = Rdna2_VaDirResolve(_sva + uint64_t(_k * 4u), " << site << "); "
+                   << "if ((_kp.w & 1u) != 0u) { ByteAddressBuffer _kb2 = ResourceDescriptorHeap[NonUniformResourceIndex(_kp.x)]; "
+                   << "_ts[_k] = _kb2.Load(_kp.z & ~3u); } } } }";
                 os << " } else {";
                 os << " uint _hs = Rdna2_HeapSlot(_sl, " << site << "); "
                    << (pre_prov.IsRawUav(sbase) ? "RWByteAddressBuffer " : "ByteAddressBuffer ")
                    << "_sbuf = ResourceDescriptorHeap[NonUniformResourceIndex(_hs)]; uint _bbo = _soff";
                 if (ctx.container->root_abi.has_fssm_abi) os << " + _xsx_raw_offsets.Load(_hs * 4u)";
                 os << ";";
-                for (std::uint32_t k = 0u; k < dwords; ++k) os << " _t" << k << " = _sbuf.Load(_bbo + " << (k * 4u) << "u);";
+                for (std::uint32_t k = 0u; k < dwords; ++k) os << " _ts[" << k << "] = _sbuf.Load(_bbo + " << (k * 4u) << "u);";
                 os << " }";
-                for (std::uint32_t k = 0u; k < dwords; ++k) os << " " << SgprName(sdata + k, ctx.max_s) << " = _t" << k << ";";
+                for (std::uint32_t k = 0u; k < dwords; ++k) os << " " << SgprName(sdata + k, ctx.max_s) << " = _ts[" << k << "];";
                 os << " }\n";
                 if (ins.opcode < 8u) dt.untracked_address_load_pcs.push_back(ins.pc_dword);
                 handled = true;
@@ -5405,6 +5444,23 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                         case StructuredStmtKind::ExecBlock: {
                             const auto& blk = ssa.blocks[static_cast<std::size_t>(st.block_id)];
                             SgprProvenance cur_prov = entry_provs[static_cast<std::size_t>(st.block_id)];
+                            // PKT-42 (DEC-222): consecutive instructions that only write VGPRs for active lanes share
+                            // one `if (exec)` instead of one ternary per instruction. The monster compute shader
+                            // d48abe6c..._cs carried 11,857 such ternaries (58 % of its HLSL). Runs of 2 or more only;
+                            // everything that is not a pure predicated VGPR write ends the run unchanged.
+                            const bool may_group = !ctx.exec_is_const_all && !ctx.is_class_c && !ctx.is_multi_vw64_sync;
+                            const std::string group_cond = EmitLaneActiveExpr(ctx);
+                            std::vector<std::pair<std::string, std::string>> run;  // original line, ungated line
+                            const auto flush_run = [&] {
+                                if (run.size() >= 2u) {
+                                    os << pad << "if (" << group_cond << ") {\n";
+                                    for (const auto& r : run) os << pad << "    " << r.second << "\n";
+                                    os << pad << "}\n";
+                                } else {
+                                    for (const auto& r : run) os << pad << r.first << "\n";
+                                }
+                                run.clear();
+                            };
                             for (const auto& si : blk.insts) {
                                 if (!si.isa) continue;
                                 drop_tracker.BeginInst();
@@ -5423,6 +5479,27 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                     // The enclosing branches were laid out without this rendezvous.
                                     drop_tracker.Drop(*si.isa, "workgroup synchronization outside the uniform control-flow analysis");
                                 }
+                                if (may_group && !syncs && !ls.empty()) {
+                                    std::vector<std::pair<std::string, std::string>> lines;
+                                    bool all = true;
+                                    std::size_t start = 0u;
+                                    while (all && start < ls.size()) {
+                                        std::size_t nl = ls.find('\n', start);
+                                        if (nl == std::string::npos) nl = ls.size();
+                                        std::string line = ls.substr(start, nl - start);
+                                        start = nl + 1u;
+                                        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                                        if (line.empty()) continue;
+                                        std::string ungated;
+                                        all = UngatePredicatedVgprLine(line, group_cond, ungated);
+                                        if (all) lines.emplace_back(std::move(line), std::move(ungated));
+                                    }
+                                    if (all && !lines.empty()) {
+                                        for (auto& l : lines) run.push_back(std::move(l));
+                                        continue;
+                                    }
+                                }
+                                flush_run();
                                 if (!ls.empty()) {
                                     if (ctx.is_multi_vw64_sync && !syncs) {
                                         os << pad << "if (_w64_act) {\n";
@@ -5442,6 +5519,7 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
                                     }
                                 }
                             }
+                            flush_run();
                             break;
                         }
                         case StructuredStmtKind::SetTarget: {

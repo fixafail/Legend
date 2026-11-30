@@ -20570,14 +20570,29 @@ static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPi
         }
         gate.cv.notify_one();
     }
-    if (dt_ns >= 2'000'000'000ull) {
-        const unsigned long long nv_after = VaTraceModuleLiveBytes(L"nvgpucomp64.dll");
+    // PKT-42 (DEC-222): which pipelines are expensive for the driver. Each native build in flight held ~2.7 GB in
+    // nvgpucomp64 (DEC-221); the DXIL cache holds translated pipelines of up to 4 MB compressed. A build is logged
+    // when its DXIL is large (>= 512 KiB in all stages), when it took >= 1 s, or when the compiler grew by >= 256 MiB
+    // during it (other builds may overlap; the growth is an upper bound for this one).
+    std::uint64_t dxil_bytes = xpso->cached_compute_dxil.BytecodeLength;
+    std::string stage_sizes;
+    for (std::size_t i = 0; i < xpso->cached_stage_dxil.size(); ++i) {
+        const auto& bc = xpso->cached_stage_dxil[i];
+        if (!bc) continue;
+        dxil_bytes += bc->size();
+        stage_sizes += " s" + std::to_string(i) + "=" + std::to_string(bc->size() / 1024u) + "K";
+    }
+    if (xpso->cached_compute_dxil.BytecodeLength)
+        stage_sizes += " cs=" + std::to_string(xpso->cached_compute_dxil.BytecodeLength / 1024u) + "K";
+    const unsigned long long nv_after = nv_before ? VaTraceModuleLiveBytes(L"nvgpucomp64.dll") : 0ull;
+    const double nv_growth_mib = (static_cast<double>(nv_after) - static_cast<double>(nv_before)) / 1048576.0;
+    if (!from_plib && (dxil_bytes >= 512u * 1024u || dt_ns >= 1'000'000'000ull || nv_growth_mib >= 256.0)) {
         char line[320]{};
         std::snprintf(line, sizeof(line),
-                      "Slow native pipeline build: %.1f s, %s, prewarm=%d, nvgpucomp64 live %.0f -> %.0f MiB (%+.0f): ",
-                      static_cast<double>(dt_ns) / 1e9, from_plib ? "library load" : "driver compile", prewarm_only ? 1 : 0,
-                      nv_before / 1048576.0, nv_after / 1048576.0,
-                      (static_cast<double>(nv_after) - static_cast<double>(nv_before)) / 1048576.0);
+                      "Expensive native pipeline build: %.2f s, DXIL %.0f KiB (%s ), prewarm=%d, nvgpucomp64 %+.0f MiB "
+                      "(live %.0f MiB): ",
+                      static_cast<double>(dt_ns) / 1e9, static_cast<double>(dxil_bytes) / 1024.0, stage_sizes.c_str(),
+                      prewarm_only ? 1 : 0, nv_growth_mib, nv_after / 1048576.0);
         XSX_LOG_WARN("D3D12", std::string(line) + DescribePsoProgram(xpso->classification));
     }
 
