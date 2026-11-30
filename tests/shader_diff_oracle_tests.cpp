@@ -2005,6 +2005,53 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
         ok &= h.RunBatchAndCompare("AUD42_LoopDivergentExitCrossLane_w32", 32u, true, k_loop_xlane, rand_inputs, 1u, 0.0f);
     }
 
+    // AUD-42 A42-05 (Hydrogen review 2): masks copied into SGPRs and compared there, s_not on EXEC, and the guest
+    // EXEC of a group smaller than a wave.
+    {
+        constexpr auto EncSopc = [](std::uint32_t op, std::uint32_t s1, std::uint32_t s0) constexpr {
+            return (0x17Eu << 23) | ((op & 0x7Fu) << 16) | ((s1 & 0xFFu) << 8) | (s0 & 0xFFu);
+        };
+        // Even lanes active, s4 = exec_lo, s_cmp_eq_u32 s4, 0 is false for the wave; the block flips EXEC to the
+        // odd lanes and v_readfirstlane must read lane 1.
+        const std::vector<std::uint32_t> k_mc = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),             // v1 = srv[v0]
+            EncVop2(27u, 3u, 0u, 129u),                                         // v3 = 1 & v0
+            EncVopc(0xD2u, 3u, 128u),                                           // v_cmpx_eq_u32 0, v3 (even lanes)
+            EncSop1(3u, 4u, 126u),                                              // s_mov_b32 s4, exec_lo
+            EncSopc(6u, 128u, 4u),                                              // s_cmp_eq_u32 s4, 0
+            EncSopp(5u, 4),                                                     // s_cbranch_scc1 +4
+            EncSop2(20u, 126u, 126u, 193u),                                     // s_andn2_b32 exec_lo, -1, exec_lo
+            EncSopp(8u, 2),                                                     // s_cbranch_execz +2
+            EncVop1(2u, 8u, 256u + 1u),                                         // v_readfirstlane_b32 s8, v1
+            EncVop1(1u, 2u, 8u),                                                // v2 = s8
+            EncSop1(3u, 126u, 193u),                                            // exec_lo = -1
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_MaskCopySccDivergesBallot_w32", 32u, true, k_mc, rand_inputs, 1u, 0.0f);
+
+        // s_not_b32 exec_lo turns even into odd lanes; SCC = 1 for the wave; ds_swizzle reads the even lanes.
+        const std::vector<std::uint32_t> k_not_exec = {
+            EncMubuf0(12u, false, true, 0u), EncMubuf1(0u, 1u, 0u),             // v1 = srv[v0]
+            EncVop2(27u, 3u, 0u, 129u),                                         // v3 = 1 & v0
+            EncVopc(0xD2u, 3u, 128u),                                           // v_cmpx_eq_u32 0, v3 (even lanes)
+            EncSop1(7u, 126u, 126u),                                            // s_not_b32 exec_lo, exec_lo
+            EncSopp(4u, 2),                                                     // s_cbranch_scc0 +2
+            EncDs0(53u, 1055u), EncDs1(1u, 0u, 2u),                             // ds_swizzle_b32 v2, v1 (xor 1)
+            EncSop1(3u, 126u, 193u),                                            // exec_lo = -1
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_NotExecSccDivergesBallot_w32", 32u, true, k_not_exec, rand_inputs, 1u, 0.0f);
+
+        // 8 threads: the guest EXEC is 0xFF, so s_cmp_eq_u32 exec_lo, -1 is false.
+        const std::vector<std::uint32_t> k_nt8 = {
+            EncSopc(6u, 193u, 126u),                                            // s_cmp_eq_u32 exec_lo, -1
+            EncSop2(10u, 5u, 128u, 129u),                                       // s_cselect_b32 s5, 1, 0
+            EncVop1(1u, 2u, 5u),                                                // v2 = s5
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_SmallGroupCmpExecAllOnes_nt8", 8u, true, k_nt8, rand_inputs, 1u, 0.0f);
+    }
+
     // PKT-33 (RA S-07): binary16 conversion, nearest even (v_cvt_f16_f32) and toward zero (v_cvt_pkrtz_f16_f32), on
     // ties between neighbouring binary16 values and around the overflow threshold.
     {

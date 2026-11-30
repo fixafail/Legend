@@ -75,6 +75,12 @@ inline void EmitRdna2HlslRuntimeHelpers(std::ostringstream& os,
         os << "bool Rdna2_GuestWaveAny(bool c) {\n"
            << "    uint4 b = WaveActiveBallot(c);\n"
            << "    return (((WaveGetLaneIndex() & 32u) != 0u) ? b.y : b.x) != 0u;\n"
+           << "}\n"
+           // AUD-42 A42-05: the guest wave32 mask whose lane bits are c (EXEC/VCC and their SGPR copies hold one
+           // boolean per lane); lanes the host does not run (a group of fewer threads) are 0 as on the guest.
+           << "uint Rdna2_GuestMask(bool c) {\n"
+           << "    uint4 b = WaveActiveBallot(c);\n"
+           << "    return ((WaveGetLaneIndex() & 32u) != 0u) ? b.y : b.x;\n"
            << "}\n";
         // PKT-33 (RA P1-11): a decision of the whole thread group (any thread holds c) for a wave64 program split into
         // wave32 halves without the bridge. Called where every thread of the group arrives (the branch encloses a

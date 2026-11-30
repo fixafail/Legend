@@ -20698,7 +20698,8 @@ static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPi
                       prewarm_only ? 1 : 0, nv_growth_mib, nv_after / 1048576.0);
         XSX_LOG_WARN("D3D12", std::string(line) + DescribePsoProgram(xpso->classification));
     }
-    if (!from_plib && SUCCEEDED(hr)) cs_dispatch::NoteNativeBuild(xpso, dt_ns, dxil_bytes); // PKT-43
+    // PKT-43: the compute DXIL alone (dxil_bytes above holds it twice, as stage 0 and as cs).
+    if (!from_plib && SUCCEEDED(hr)) cs_dispatch::NoteNativeBuild(xpso, dt_ns, xpso->cached_compute_dxil.BytecodeLength);
 
     const auto& cls = xpso->classification;
     if (SUCCEEDED(hr) && created) {

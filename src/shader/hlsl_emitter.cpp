@@ -795,6 +795,8 @@ struct EmitCtx {
     bool has_any_barrier = false;
     // PKT-33 (RA P1-11): EXEC/VCC branches are decided for the whole guest wave (host wave = guest wave).
     bool wave_uniform_branches = false;
+    // AUD-42 A42-05: per SALU pc, which operands hold a wave mask (LaneMaskOperandsByPc).
+    const std::vector<std::uint8_t>* lane_mask_ops = nullptr;
     // PKT-33 (RA P1-11): the branches the whole thread group decides in a split wave64 program (see EmitHlslFromSsa).
     std::vector<const StructuredStmt*> group_vote_ifs;
     bool writes_global_memory = false;
@@ -1076,8 +1078,22 @@ bool IsLaneMaskOperand(const Rdna2Operand& o) noexcept {
     return o.kind == OperandKind::SpecialExecLo || o.kind == OperandKind::SpecialExecHi ||
            o.kind == OperandKind::SpecialVccLo || o.kind == OperandKind::SpecialVccHi;
 }
-bool TouchesLaneMask(const Rdna2Instruction& ins) noexcept {
-    return IsLaneMaskOperand(ins.src0) || IsLaneMaskOperand(ins.src1) || IsLaneMaskOperand(ins.dst);
+// AUD-42 A42-05 (Hydrogen review): masks are also copied into SGPRs (s_mov s4, exec_lo; s_and_b32 s2, s1, exec_lo;
+// v_cmp results) and compared there; the analysis of the program says which operands hold one.
+std::uint8_t LaneMaskBits(const EmitCtx& ctx, const Rdna2Instruction& ins) noexcept {
+    std::uint8_t bits = static_cast<std::uint8_t>((IsLaneMaskOperand(ins.src0) ? kMaskSrc0 : 0u) |
+                                                  (IsLaneMaskOperand(ins.src1) ? kMaskSrc1 : 0u));
+    if (ctx.lane_mask_ops && ins.pc_dword < ctx.lane_mask_ops->size()) bits |= (*ctx.lane_mask_ops)[ins.pc_dword];
+    return bits;
+}
+bool TouchesLaneMask(const EmitCtx& ctx, const Rdna2Instruction& ins) noexcept {
+    return LaneMaskBits(ctx, ins) != 0u || IsLaneMaskOperand(ins.dst);
+}
+// A mask operand as the guest's bit mask where the guest wave decides branches (all lanes reach the instruction).
+std::string GuestMaskOperand(const EmitCtx& ctx, const Rdna2Instruction& ins, std::uint8_t bit, const std::string& expr) {
+    if (ctx.wave_uniform_branches && (LaneMaskBits(ctx, ins) & bit) != 0u)
+        return "Rdna2_GuestMask((" + expr + ") != 0u)";
+    return expr;
 }
 // SCC for "the result is not zero": lane_nonzero is the lane's condition.
 std::string MaskAwareSccAny(const EmitCtx& ctx, bool mask_op, const std::string& lane_nonzero) {
@@ -2073,7 +2089,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                                               ? ("Rdna2_QuadAny((" + s0u + ") != 0u) ? 0xFFFFFFFFu : 0u")
                                               : s0u;
                 os << "{ uint _wq = (" << wexpr << "); " << EmitScalarAssignU32(ctx, ins, ins.dst, "_wq", dt)
-                   << " scc = (_wq != 0u) ? 1u : 0u; }\n";
+                   << " scc = " << MaskAwareSccAny(ctx, TouchesLaneMask(ctx, ins), "_wq != 0u") << "; }\n";
                 handled = true;
             } else if (m == "s_mov_b64") {
                 const std::string lo = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
@@ -2088,20 +2104,20 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                        << EmitPairAssignU32(ctx, ins, ins.dst, "_wm", "_wm", dt)
                        << " scc = (_wm != 0u) ? 1u : 0u; }\n";
                 } else {
-                    os << EmitPairAssignU32(ctx, ins, ins.dst, lo, hi, dt)
-                       << " scc = (((" << lo << ") | (" << hi << ")) != 0u) ? 1u : 0u;\n";
+                    os << EmitPairAssignU32(ctx, ins, ins.dst, lo, hi, dt) << " scc = "
+                       << MaskAwareSccAny(ctx, TouchesLaneMask(ctx, ins), "((" + lo + ") | (" + hi + ")) != 0u") << ";\n";
                 }
                 handled = true;
             } else if (m == "s_not_b32") {
                 os << "{ uint _r = ~(" << s0u << "); " << EmitScalarAssignU32(ctx, ins, ins.dst, "_r", dt)
-                   << " scc = (_r != 0u) ? 1u : 0u; }\n";
+                   << " scc = " << MaskAwareSccAny(ctx, TouchesLaneMask(ctx, ins), "_r != 0u") << "; }\n";
                 handled = true;
             } else if (m == "s_not_b64") {
                 const std::string lo = "~(" + EmitPairElemU32(ctx, ins, ins.src0, 0, dt) + ")";
                 const std::string hi = "~(" + EmitPairElemU32(ctx, ins, ins.src0, 1, dt) + ")";
                 os << "{ uint _nlo = " << lo << "; uint _nhi = " << hi << "; "
                    << EmitPairAssignU32(ctx, ins, ins.dst, "_nlo", "_nhi", dt)
-                   << " scc = ((_nlo | _nhi) != 0u) ? 1u : 0u; }\n";
+                   << " scc = " << MaskAwareSccAny(ctx, TouchesLaneMask(ctx, ins), "(_nlo | _nhi) != 0u") << "; }\n";
                 handled = true;
             } else if (m == "s_brev_b64") {
                 const std::string lo = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
@@ -2120,7 +2136,10 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 os << EmitScalarAssignU32(ctx, ins, ins.dst, "reversebits(" + s0u + ")", dt) << "\n";
                 handled = true;
             } else if (m == "s_bcnt1_i32_b32") {
-                const std::string src_expr = (!ctx.is_class_c &&
+                // AUD-42 A42-05: a mask (also a copy in an SGPR) counts the guest wave's lanes.
+                const bool guest_mask = ctx.wave_uniform_branches && (LaneMaskBits(ctx, ins) & kMaskSrc0) != 0u;
+                const std::string src_expr = guest_mask ? ("countbits(" + GuestMaskOperand(ctx, ins, kMaskSrc0, s0u) + ")")
+                    : (!ctx.is_class_c &&
                     (ins.src0.kind == OperandKind::SpecialExecLo || ins.src0.kind == OperandKind::SpecialVccLo))
                     ? (ctx.stage == ShaderStage::Pixel   // PKT-38: helper lanes take their quad's count
                            ? ("Rdna2_PsQuadScalar(WaveActiveCountBits((" + s0u + ") != 0u))")
@@ -2130,18 +2149,19 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                    << " scc = (_c != 0u) ? 1u : 0u; }\n";
                 handled = true;
             } else if (m == "s_bcnt1_i32_b64") {
-                const std::string lo = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
-                const std::string hi = EmitPairElemU32(ctx, ins, ins.src0, 1, dt);
+                const std::string lo = GuestMaskOperand(ctx, ins, kMaskSrc0, EmitPairElemU32(ctx, ins, ins.src0, 0, dt));
+                const std::string hi = GuestMaskOperand(ctx, ins, kMaskSrc0, EmitPairElemU32(ctx, ins, ins.src0, 1, dt));
                 os << "{ uint _c = countbits(" << lo << ") + countbits(" << hi << "); "
                    << EmitScalarAssignU32(ctx, ins, ins.dst, "_c", dt) << " scc = (_c != 0u) ? 1u : 0u; }\n";
                 handled = true;
             } else if (m == "s_ff1_i32_b32") {
-                os << "{ uint _s = (" << s0u << "); uint _f = (_s != 0u) ? firstbitlow(_s) : 0xFFFFFFFFu; "
+                os << "{ uint _s = (" << GuestMaskOperand(ctx, ins, kMaskSrc0, s0u)
+                   << "); uint _f = (_s != 0u) ? firstbitlow(_s) : 0xFFFFFFFFu; "
                    << EmitScalarAssignU32(ctx, ins, ins.dst, "_f", dt) << " }\n";
                 handled = true;
             } else if (m == "s_ff1_i32_b64") {
-                const std::string lo = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
-                const std::string hi = EmitPairElemU32(ctx, ins, ins.src0, 1, dt);
+                const std::string lo = GuestMaskOperand(ctx, ins, kMaskSrc0, EmitPairElemU32(ctx, ins, ins.src0, 0, dt));
+                const std::string hi = GuestMaskOperand(ctx, ins, kMaskSrc0, EmitPairElemU32(ctx, ins, ins.src0, 1, dt));
                 if (ctx.is_class_c) {
                     os << EmitScalarAssignU32(ctx, ins, ins.dst, "W64_Ff1_64(" + lo + ", " + hi + ")", dt) << "\n";
                 } else {
@@ -2151,12 +2171,13 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 }
                 handled = true;
             } else if (m == "s_flbit_i32_b32") {
-                os << "{ uint _s = (" << s0u << "); uint _f = (_s != 0u) ? (31u - firstbithigh(_s)) : 0xFFFFFFFFu; "
+                os << "{ uint _s = (" << GuestMaskOperand(ctx, ins, kMaskSrc0, s0u)
+                   << "); uint _f = (_s != 0u) ? (31u - firstbithigh(_s)) : 0xFFFFFFFFu; "
                    << EmitScalarAssignU32(ctx, ins, ins.dst, "_f", dt) << " }\n";
                 handled = true;
             } else if (m == "s_flbit_i32_b64") {
-                const std::string lo = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
-                const std::string hi = EmitPairElemU32(ctx, ins, ins.src0, 1, dt);
+                const std::string lo = GuestMaskOperand(ctx, ins, kMaskSrc0, EmitPairElemU32(ctx, ins, ins.src0, 0, dt));
+                const std::string hi = GuestMaskOperand(ctx, ins, kMaskSrc0, EmitPairElemU32(ctx, ins, ins.src0, 1, dt));
                 if (ctx.is_class_c) {
                     os << EmitScalarAssignU32(ctx, ins, ins.dst, "W64_Flbit64(" + lo + ", " + hi + ")", dt) << "\n";
                 } else {
@@ -2253,7 +2274,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                     };
                     os << "{ uint _lo = " << op64(a0, b0) << "; uint _hi = " << op64(a1, b1) << "; "
                        << EmitPairAssignU32(ctx, ins, ins.dst, "_lo", "_hi", dt)
-                       << " scc = " << MaskAwareSccAny(ctx, TouchesLaneMask(ins), "(_lo | _hi) != 0u") << "; }\n";
+                       << " scc = " << MaskAwareSccAny(ctx, TouchesLaneMask(ctx, ins), "(_lo | _hi) != 0u") << "; }\n";
                     handled = true;
                 }
                 break;
@@ -2322,7 +2343,7 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 else e = "asuint(asint(" + s0u + ") >> ((" + s1u + ") & 31u))";
                 const bool logic_op = m.find("sh") == std::string::npos; // shifts of a lane mask have no lane form
                 os << "{ uint _r = " << e << "; " << EmitScalarAssignU32(ctx, ins, ins.dst, "_r", dt)
-                   << " scc = " << MaskAwareSccAny(ctx, logic_op && TouchesLaneMask(ins), "_r != 0u") << "; }\n";
+                   << " scc = " << MaskAwareSccAny(ctx, logic_op && TouchesLaneMask(ctx, ins), "_r != 0u") << "; }\n";
                 handled = true;
             } else if (m == "s_bfm_b32") {
                 os << "{ uint _w = (" << s0u << ") & 31u; uint _r = ((_w == 0u) ? 0u : ((1u << _w) - 1u)) << ((" << s1u << ") & 31u); "
@@ -2379,19 +2400,20 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 os << EmitScalarAssignU32(ctx, ins, ins.dst, "asuint(asint(" + cur + ") * " + is_str + ")", dt) << "\n";
                 handled = true;
             } else if (m.rfind("s_cmpk_", 0) == 0) {
+                const std::string kc = GuestMaskOperand(ctx, ins, kMaskDstRead, cur); // AUD-42 A42-05
                 std::string cmp = "false";
-                if (m == "s_cmpk_eq_i32") cmp = "asint(" + cur + ") == " + is_str;
-                else if (m == "s_cmpk_lg_i32") cmp = "asint(" + cur + ") != " + is_str;
-                else if (m == "s_cmpk_gt_i32") cmp = "asint(" + cur + ") > " + is_str;
-                else if (m == "s_cmpk_ge_i32") cmp = "asint(" + cur + ") >= " + is_str;
-                else if (m == "s_cmpk_lt_i32") cmp = "asint(" + cur + ") < " + is_str;
-                else if (m == "s_cmpk_le_i32") cmp = "asint(" + cur + ") <= " + is_str;
-                else if (m == "s_cmpk_eq_u32") cmp = "(" + cur + ") == " + iu_str;
-                else if (m == "s_cmpk_lg_u32") cmp = "(" + cur + ") != " + iu_str;
-                else if (m == "s_cmpk_gt_u32") cmp = "(" + cur + ") > " + iu_str;
-                else if (m == "s_cmpk_ge_u32") cmp = "(" + cur + ") >= " + iu_str;
-                else if (m == "s_cmpk_lt_u32") cmp = "(" + cur + ") < " + iu_str;
-                else if (m == "s_cmpk_le_u32") cmp = "(" + cur + ") <= " + iu_str;
+                if (m == "s_cmpk_eq_i32") cmp = "asint(" + kc + ") == " + is_str;
+                else if (m == "s_cmpk_lg_i32") cmp = "asint(" + kc + ") != " + is_str;
+                else if (m == "s_cmpk_gt_i32") cmp = "asint(" + kc + ") > " + is_str;
+                else if (m == "s_cmpk_ge_i32") cmp = "asint(" + kc + ") >= " + is_str;
+                else if (m == "s_cmpk_lt_i32") cmp = "asint(" + kc + ") < " + is_str;
+                else if (m == "s_cmpk_le_i32") cmp = "asint(" + kc + ") <= " + is_str;
+                else if (m == "s_cmpk_eq_u32") cmp = "(" + kc + ") == " + iu_str;
+                else if (m == "s_cmpk_lg_u32") cmp = "(" + kc + ") != " + iu_str;
+                else if (m == "s_cmpk_gt_u32") cmp = "(" + kc + ") > " + iu_str;
+                else if (m == "s_cmpk_ge_u32") cmp = "(" + kc + ") >= " + iu_str;
+                else if (m == "s_cmpk_lt_u32") cmp = "(" + kc + ") < " + iu_str;
+                else if (m == "s_cmpk_le_u32") cmp = "(" + kc + ") <= " + iu_str;
                 os << "scc = (" << cmp << ") ? 1u : 0u;\n";
                 handled = true;
             } else if (m == "s_waitcnt_vscnt") {
@@ -2432,52 +2454,41 @@ bool EmitInstructionHlsl(std::ostringstream& os,
         }
 
         case InstEncoding::Sopc: {
+            // AUD-42 A42-04/A42-05: a mask operand (EXEC/VCC or a copy in SGPRs) is compared as the guest's bit
+            // mask where the guest wave decides branches: s_cmp_lg s4, 0 holds for the whole wave, and
+            // s_cmp_eq exec_lo, -1 in a group of 8 threads is false as on the guest (EXEC = 0xFF).
+            const std::string a = GuestMaskOperand(ctx, ins, kMaskSrc0, s0u);
+            const std::string b = GuestMaskOperand(ctx, ins, kMaskSrc1, s1u);
             std::string cmp;
             switch (ins.opcode) {
-                case 0: cmp = "asint(" + s0u + ") == asint(" + s1u + ")"; break;
-                case 1: cmp = "asint(" + s0u + ") != asint(" + s1u + ")"; break;
-                case 2: cmp = "asint(" + s0u + ") > asint(" + s1u + ")"; break;
-                case 3: cmp = "asint(" + s0u + ") >= asint(" + s1u + ")"; break;
-                case 4: cmp = "asint(" + s0u + ") < asint(" + s1u + ")"; break;
-                case 5: cmp = "asint(" + s0u + ") <= asint(" + s1u + ")"; break;
-                case 6: cmp = "(" + s0u + ") == (" + s1u + ")"; break;
-                case 7: cmp = "(" + s0u + ") != (" + s1u + ")"; break;
-                case 8: cmp = "(" + s0u + ") > (" + s1u + ")"; break;
-                case 9: cmp = "(" + s0u + ") >= (" + s1u + ")"; break;
-                case 10: cmp = "(" + s0u + ") < (" + s1u + ")"; break;
-                case 11: cmp = "(" + s0u + ") <= (" + s1u + ")"; break;
-                case 12: cmp = "((" + s0u + ") & (1u << ((" + s1u + ") & 31u))) == 0u"; break;
-                case 13: cmp = "((" + s0u + ") & (1u << ((" + s1u + ") & 31u))) != 0u"; break;
-                case 18: {
-                    const std::string lo0 = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
-                    const std::string hi0 = EmitPairElemU32(ctx, ins, ins.src0, 1, dt);
-                    const std::string lo1 = EmitPairElemU32(ctx, ins, ins.src1, 0, dt);
-                    const std::string hi1 = EmitPairElemU32(ctx, ins, ins.src1, 1, dt);
-                    cmp = "(" + lo0 + " == " + lo1 + " && " + hi0 + " == " + hi1 + ")";
-                    break;
-                }
+                case 0: cmp = "asint(" + a + ") == asint(" + b + ")"; break;
+                case 1: cmp = "asint(" + a + ") != asint(" + b + ")"; break;
+                case 2: cmp = "asint(" + a + ") > asint(" + b + ")"; break;
+                case 3: cmp = "asint(" + a + ") >= asint(" + b + ")"; break;
+                case 4: cmp = "asint(" + a + ") < asint(" + b + ")"; break;
+                case 5: cmp = "asint(" + a + ") <= asint(" + b + ")"; break;
+                case 6: cmp = "(" + a + ") == (" + b + ")"; break;
+                case 7: cmp = "(" + a + ") != (" + b + ")"; break;
+                case 8: cmp = "(" + a + ") > (" + b + ")"; break;
+                case 9: cmp = "(" + a + ") >= (" + b + ")"; break;
+                case 10: cmp = "(" + a + ") < (" + b + ")"; break;
+                case 11: cmp = "(" + a + ") <= (" + b + ")"; break;
+                case 12: cmp = "((" + a + ") & (1u << ((" + b + ") & 31u))) == 0u"; break;
+                case 13: cmp = "((" + a + ") & (1u << ((" + b + ") & 31u))) != 0u"; break;
+                case 18:
                 case 19: {
-                    const std::string lo0 = EmitPairElemU32(ctx, ins, ins.src0, 0, dt);
-                    const std::string hi0 = EmitPairElemU32(ctx, ins, ins.src0, 1, dt);
-                    const std::string lo1 = EmitPairElemU32(ctx, ins, ins.src1, 0, dt);
-                    const std::string hi1 = EmitPairElemU32(ctx, ins, ins.src1, 1, dt);
-                    cmp = "(" + lo0 + " != " + lo1 + " || " + hi0 + " != " + hi1 + ")";
+                    const std::string lo0 = GuestMaskOperand(ctx, ins, kMaskSrc0, EmitPairElemU32(ctx, ins, ins.src0, 0, dt));
+                    const std::string hi0 = GuestMaskOperand(ctx, ins, kMaskSrc0, EmitPairElemU32(ctx, ins, ins.src0, 1, dt));
+                    const std::string lo1 = GuestMaskOperand(ctx, ins, kMaskSrc1, EmitPairElemU32(ctx, ins, ins.src1, 0, dt));
+                    const std::string hi1 = GuestMaskOperand(ctx, ins, kMaskSrc1, EmitPairElemU32(ctx, ins, ins.src1, 1, dt));
+                    cmp = ins.opcode == 18u ? "(" + lo0 + " == " + lo1 + " && " + hi0 + " == " + hi1 + ")"
+                                            : "(" + lo0 + " != " + lo1 + " || " + hi0 + " != " + hi1 + ")";
                     break;
                 }
                 default: break;
             }
             if (!cmp.empty()) {
-                // AUD-42 A42-04: s_cmp_eq/lg on EXEC/VCC (e.g. s_cmp_lg_u64 exec, 0) is a wave condition: equality
-                // holds when it holds in every lane, inequality when it holds in any lane.
-                const bool eq = ins.opcode == 0u || ins.opcode == 6u || ins.opcode == 18u;
-                const bool ne = ins.opcode == 1u || ins.opcode == 7u || ins.opcode == 19u;
-                if (ctx.wave_uniform_branches && TouchesLaneMask(ins) && (eq || ne)) {
-                    os << "scc = " << (eq ? "Rdna2_GuestWaveAny(!(" + cmp + ")) ? 0u : 1u"
-                                          : "Rdna2_GuestWaveAny(" + cmp + ") ? 1u : 0u")
-                       << ";\n";
-                } else {
-                    os << "scc = (" << cmp << ") ? 1u : 0u;\n";
-                }
+                os << "scc = (" << cmp << ") ? 1u : 0u;\n";
                 handled = true;
             }
             break;
@@ -5876,6 +5887,10 @@ EmittedHlsl EmitHlslFromSsa(const ParsedShaderContainer& container,
         // (SGPRs, SCC) diverged between lanes. The body runs with the lanes' EXEC as on the hardware.
         ctx.wave_uniform_branches = !ctx.is_class_c && (res.stage == ShaderStage::Compute || mesh) &&
                                     (ctx.is_wave32 || group_threads <= 32u);
+        // AUD-42 A42-05: masks copied into SGPRs are compared and counted as the guest's bit mask too.
+        const std::vector<std::uint8_t> lane_mask_ops =
+            ctx.wave_uniform_branches ? LaneMaskOperandsByPc(ssa) : std::vector<std::uint8_t>{};
+        ctx.lane_mask_ops = &lane_mask_ops;
         if (!ctx.is_class_c && !ctx.is_wave32 && (res.stage == ShaderStage::Compute || mesh) &&
             group_threads > 32u && barrier_program) {
             // Each wave32 half would evaluate EXEC/VCC branches on its own mask. The group decides every branch that

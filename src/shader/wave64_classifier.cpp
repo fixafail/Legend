@@ -324,6 +324,70 @@ LaneMaskUseAnalysis AnalyzeLaneMaskUses(const SsaProgram& ssa) noexcept {
     return out;
 }
 
+std::vector<std::uint8_t> LaneMaskOperandsByPc(const SsaProgram& ssa) {
+    constexpr std::int32_t kSgprs = 106;
+    std::vector<const Rdna2Instruction*> linear;
+    std::uint32_t max_pc = 0u;
+    for (const auto& blk : ssa.blocks) {
+        for (const auto& si : blk.insts) {
+            if (si.isa) {
+                linear.push_back(si.isa);
+                max_pc = (std::max)(max_pc, si.isa->pc_dword);
+            }
+        }
+    }
+    std::sort(linear.begin(), linear.end(),
+              [](const Rdna2Instruction* a, const Rdna2Instruction* b) noexcept { return a->pc_dword < b->pc_dword; });
+    std::vector<std::uint8_t> out(linear.empty() ? 0u : max_pc + 1u, 0u);
+
+    bool mask_sgpr[kSgprs]{};
+    const auto is_mask = [&mask_sgpr](const Rdna2Operand& op) noexcept {
+        switch (op.kind) {
+        case OperandKind::SpecialExecLo: case OperandKind::SpecialExecHi:
+        case OperandKind::SpecialVccLo: case OperandKind::SpecialVccHi:
+            return true;
+        case OperandKind::Sgpr: {
+            const std::uint32_t w = (std::max<std::uint32_t>)(1u, op.reg_width);
+            for (std::uint32_t i = 0u; i < w; ++i) {
+                const std::int32_t r = op.reg_index + static_cast<std::int32_t>(i);
+                if (r >= 0 && r < kSgprs && mask_sgpr[r]) return true;
+            }
+            return false;
+        }
+        default:
+            return false;
+        }
+    };
+    const auto set_dst = [&mask_sgpr](const Rdna2Operand& op, bool holds_mask) noexcept {
+        if (op.kind != OperandKind::Sgpr) return;
+        const std::uint32_t w = (std::max<std::uint32_t>)(1u, op.reg_width);
+        for (std::uint32_t i = 0u; i < w; ++i) {
+            const std::int32_t r = op.reg_index + static_cast<std::int32_t>(i);
+            if (r >= 0 && r < kSgprs) mask_sgpr[r] = holds_mask;
+        }
+    };
+    for (const auto* ip : linear) {
+        const auto& ins = *ip;
+        const auto& m = ins.mnemonic;
+        if (IsSaluEncoding(ins.encoding)) {
+            const bool s0 = is_mask(ins.src0), s1 = is_mask(ins.src1);
+            const bool dr = ins.encoding == InstEncoding::Sopk && is_mask(ins.dst);
+            out[ins.pc_dword] = static_cast<std::uint8_t>((s0 ? kMaskSrc0 : 0u) | (s1 ? kMaskSrc1 : 0u) |
+                                                          (dr ? kMaskDstRead : 0u));
+            const bool exec_op = m.find("exec") != std::string::npos;
+            const bool lane_wise = IsLaneWiseMaskOp(m) || exec_op;
+            if (ins.encoding != InstEncoding::Sopc) set_dst(ins.dst, lane_wise && (s0 || s1 || dr || exec_op));
+        } else if (IsValuEncoding(ins.encoding)) {
+            const bool compare = ins.encoding == InstEncoding::Vopc || (ins.encoding == InstEncoding::Vop3 && ins.opcode < 256u);
+            set_dst(ins.dst, compare);
+            set_dst(ins.sdst, true);
+        } else if (ins.encoding == InstEncoding::Smem) {
+            set_dst(ins.dst, false);
+        }
+    }
+    return out;
+}
+
 Wave64AnalysisResult ClassifyWave64Dependency(const ParsedShaderContainer& container,
                                               const SsaProgram& ssa) noexcept {
     Wave64AnalysisResult out{};
