@@ -32,7 +32,9 @@ struct D3D12PsoLibraryStats {
     std::uint64_t corrupt_resets = 0;
 };
 
-enum class PsoWarmup { None, Observed, Sibling, CostlyObserved, CostlySibling, PreviouslyBound, Requested };
+// PKT-44 (DEC-225): CostlyPreviouslyBound = the exact variant was bound in an earlier run and its program had a slow
+// first bind (known_programs_ SlowProgramKey).
+enum class PsoWarmup { None, Observed, Sibling, CostlyObserved, CostlySibling, PreviouslyBound, Requested, CostlyPreviouslyBound };
 
 // Persistente ID3D12PipelineLibrary1 mit Adapter-LUID-/Compiler-Hash-Pruefung und atomarem Disk-Flush.
 class D3D12PsoLibrary {
@@ -122,6 +124,10 @@ private:
 };
 
 enum class AsyncPsoPriority : std::uint8_t {
+    // PKT-44 (DEC-225, Codex): an exact graphics variant bound in an earlier run whose program's first bind was slow.
+    // Run #10as: two such binds on one title thread took 8.2 s and 20.8 s while these variants waited in the same
+    // FIFO as 1,207 other previously bound jobs (313 done); the watchdog fired 147 ms after the second.
+    FirstBindGraphics,
     PreviouslyBound, // Exact guest shaders, root layout and render state seen at a draw or dispatch.
     CriticalProgram,
     Graphics,

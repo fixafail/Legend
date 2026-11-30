@@ -401,7 +401,7 @@ PsoWarmup D3D12PsoLibrary::TakeWarmup(const PsoClassification& pipeline, std::ui
         scheduled_shader_sets_.insert(shaders);
         if (family) warmup_programs_.insert(family);
         scheduled_siblings_.insert(program);
-        if (known_variant) return PsoWarmup::PreviouslyBound;
+        if (known_variant) return costly ? PsoWarmup::CostlyPreviouslyBound : PsoWarmup::PreviouslyBound;
         return costly ? PsoWarmup::CostlyObserved : PsoWarmup::Observed;
     }
     // One native state per distinct translated shader set is enough to prepare
@@ -794,7 +794,7 @@ void AsyncPsoCompilerPool::Enqueue(AsyncPsoPriority prio, std::function<void()> 
             task();
             return;
         }
-        if (prio == AsyncPsoPriority::PreviouslyBound) ++previously_bound_queued_;
+        if (prio == AsyncPsoPriority::PreviouslyBound || prio == AsyncPsoPriority::FirstBindGraphics) ++previously_bound_queued_;
         queues_[idx].push_back(std::move(task));
         queued_total_.fetch_add(1u, std::memory_order_relaxed);
         xsx::GlobalTelemetry().async_pso_queued.fetch_add(1u, std::memory_order_relaxed);
@@ -895,12 +895,14 @@ void AsyncPsoCompilerPool::WorkerLoop() noexcept {
         {
             std::lock_guard<std::mutex> lk(mutex_);
             if (active_workers_ > 0u) --active_workers_;
-            if (job_prio == AsyncPsoPriority::PreviouslyBound) ++previously_bound_finished_;
+            const bool history_job = job_prio == AsyncPsoPriority::PreviouslyBound ||
+                                     job_prio == AsyncPsoPriority::FirstBindGraphics;
+            if (history_job) ++previously_bound_finished_;
             static const bool trace = GetEnvironmentVariableW(L"XSX_TRACE_COLD_BINDS", nullptr, 0) != 0;
             if (trace && previously_bound_queued_) {
                 const auto now = GetTickCount64();
                 if (now - last_warmup_report_ >= 5000 ||
-                    (job_prio == AsyncPsoPriority::PreviouslyBound && previously_bound_finished_ == previously_bound_queued_)) {
+                    (history_job && previously_bound_finished_ == previously_bound_queued_)) {
                     last_warmup_report_ = now;
                     XSX_LOG_INFO("D3D12", "Previously bound pipeline jobs " + std::to_string(previously_bound_finished_) +
                         "/" + std::to_string(previously_bound_queued_));

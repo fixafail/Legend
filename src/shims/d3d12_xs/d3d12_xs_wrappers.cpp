@@ -17180,7 +17180,9 @@ void SchedulePipelineWarmup(XboxDevice* device, XboxPipelineState* pso) noexcept
     BuildDeterministicPsoKey(*pso, &pso->warm_variant);
     auto warmup = device->pso_library.TakeWarmup(c, pso->warm_variant);
     static const auto required = ReadProgramFilter("XSX_REQUIRED_PSO_PROGRAM");
-    if (MatchesProgram(c, required) && warmup != PsoWarmup::PreviouslyBound) warmup = PsoWarmup::Requested;
+    if (MatchesProgram(c, required) && warmup != PsoWarmup::PreviouslyBound &&
+        warmup != PsoWarmup::CostlyPreviouslyBound)
+        warmup = PsoWarmup::Requested;
     static const auto prepare_all_variants = ReadProgramFilter("XSX_PREWARM_PSO_PROGRAM");
     if (warmup == PsoWarmup::None && MatchesProgram(c, prepare_all_variants)) warmup = PsoWarmup::Sibling;
     if (TraceProgramSchedule(c)) {
@@ -20413,6 +20415,9 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
     if (warmup == PsoWarmup::Sibling || warmup == PsoWarmup::CostlySibling ||
         !IsPsoAllowedForExecution(xpso->classification)) {
         prio = AsyncPsoPriority::Prewarm;
+    } else if (warmup == PsoWarmup::CostlyPreviouslyBound) {
+        // PKT-44: graphics first; a compute variant of this class is deferred below like any unbound compute.
+        prio = xpso->is_compute_pso ? AsyncPsoPriority::PreviouslyBound : AsyncPsoPriority::FirstBindGraphics;
     } else if (warmup == PsoWarmup::PreviouslyBound) {
         prio = AsyncPsoPriority::PreviouslyBound;
     } else if (warmup == PsoWarmup::Requested) {
@@ -20422,14 +20427,15 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
                xpso->classification.category == PsoCategory::ExternalOrNonGame)) {
         prio = AsyncPsoPriority::CriticalProgram;
     }
-    // PKT-44 (DEC-225, Codex B4): a compute pipeline the title declared but has not bound (and that no earlier run
-    // bound: PreviouslyBound) gets its stages translated, not its native build. Runs #10ao-#10ar: up to 17 such
+    // PKT-44 (DEC-225, Codex B4): a compute pipeline the title declared but has not bound in this run gets its
+    // stages translated, not its native build. Runs #10ao-#10ar: up to 17 such
     // pipelines (1-5 MB DXIL) took 60-114 s each in the NVIDIA compiler, ran as CriticalProgram ahead of the
     // graphics pipelines the title was waiting for, and were never bound (binds=0) nor dispatched. The first bind
     // builds the native pipeline or loads it from the pipeline library (EnsurePsoMaterializedForBind). Nothing is
     // dropped: a bind always gets its pipeline.
-    const bool unbound_compute = xpso->is_compute_pso && warmup != PsoWarmup::PreviouslyBound &&
-                                 !xpso->recorded_use.load(std::memory_order_acquire);
+    // Run #10as (Codex): previously bound compute variants were the remaining 46-153 s builds (bound in an earlier
+    // run, never dispatched; binds=0 in this one), so a binding in an earlier run no longer exempts a pipeline.
+    const bool unbound_compute = xpso->is_compute_pso && !xpso->recorded_use.load(std::memory_order_acquire);
     if (unbound_compute) prio = AsyncPsoPriority::Prewarm;
 
     XboxPipelineState::AddRef(xpso);
