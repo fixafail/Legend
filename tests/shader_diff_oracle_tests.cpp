@@ -2124,6 +2124,19 @@ bool TestPkt17CpuVsGpuDifferentialOracle() {
             EncMubuf0(30u, true, false, 0u), EncMubuf1(28u, 20u, 0u),           // uav[+0..15] = v[20:23]
             EncSopp(1u, 0)};
         ok &= h.RunBatchAndCompare("AUD42_VccScalarNotMask_w32", 32u, true, k_vcc_scalar, rand_inputs, 4u, 0.0f);
+
+        // Hydrogen review 5: s_setreg_imm32_b32 hwreg(MODE, 2, 2) writes the MODE register, not s0.
+        const std::vector<std::uint32_t> k_setreg = {
+            EncVop2(27u, 3u, 0u, 129u),                                         // v3 = 1 & v0
+            EncVopc(0xD2u, 3u, 128u),                                           // v_cmpx_eq_u32 0, v3 (even lanes)
+            EncSop1(3u, 0u, 126u),                                              // s_mov_b32 s0, exec_lo
+            EncSop1(3u, 126u, 193u),                                            // exec_lo = -1
+            EncSopk(21u, 0u, 0x0881), 0u,                                       // s_setreg_imm32_b32 hwreg(MODE, 2, 2), 0
+            EncSop1(15u, 5u, 0u),                                               // s_bcnt1_i32_b32 s5, s0
+            EncVop1(1u, 2u, 5u),                                                // v2 = s5
+            EncMubuf0(28u, false, true, 0u), EncMubuf1(0u, 2u, 0u),             // uav[v0] = v2
+            EncSopp(1u, 0)};
+        ok &= h.RunBatchAndCompare("AUD42_SetregImmKeepsS0Mask_w32", 32u, true, k_setreg, rand_inputs, 1u, 0.0f);
     }
 
     // PKT-33 (RA S-07): binary16 conversion, nearest even (v_cvt_f16_f32) and toward zero (v_cvt_pkrtz_f16_f32), on

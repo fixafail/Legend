@@ -379,7 +379,11 @@ std::vector<std::uint8_t> LaneMaskOperandsByPc(const SsaProgram& ssa) {
                 out[ins.pc_dword] |= static_cast<std::uint8_t>((s0 ? kMaskSrc0 : 0u) | (s1 ? kMaskSrc1 : 0u) |
                                                                (dr ? kMaskDstRead : 0u));
             }
-            if (ins.encoding == InstEncoding::Sopc || m.starts_with("s_cmpk_")) return; // compares only read
+            // Compares only read. s_setreg/s_waitcnt (SOPK) decode their unused or source field as dst but write no
+            // SGPR (Hydrogen review 5: s_setreg_imm32_b32 hwreg(MODE), 0 cleared the mark of s0 in 10 % of sampled CS).
+            if (ins.encoding == InstEncoding::Sopc || m.starts_with("s_cmpk_") || m.starts_with("s_setreg") ||
+                m.starts_with("s_waitcnt"))
+                return;
             const bool exec_op = m.find("exec") != std::string::npos;
             const bool lane_wise = IsLaneWiseMaskOp(m) || m.starts_with("s_wqm_") || exec_op;
             const bool holds = lane_wise && (s0 || s1 || dr || exec_op);

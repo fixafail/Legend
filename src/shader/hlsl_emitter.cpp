@@ -2527,10 +2527,15 @@ bool EmitInstructionHlsl(std::ostringstream& os,
                 case 13: cmp = "((" + a + ") & (1u << ((" + b + ") & 31u))) != 0u"; break;
                 case 18:
                 case 19: {
-                    const std::string lo0 = GuestMaskOperand(ctx, ins, kMaskSrc0, EmitPairElemU32(ctx, ins, ins.src0, 0, dt));
-                    const std::string hi0 = GuestMaskOperand(ctx, ins, kMaskSrc0, EmitPairElemU32(ctx, ins, ins.src0, 1, dt), true);
-                    const std::string lo1 = GuestMaskOperand(ctx, ins, kMaskSrc1, EmitPairElemU32(ctx, ins, ins.src1, 0, dt));
-                    const std::string hi1 = GuestMaskOperand(ctx, ins, kMaskSrc1, EmitPairElemU32(ctx, ins, ins.src1, 1, dt), true);
+                    // A42-07: like the 32-bit forms, a dead SCC needs no mask conversion.
+                    const auto pm = [&](std::uint8_t bit, const Rdna2Operand& op, int half) {
+                        const std::string e = EmitPairElemU32(ctx, ins, op, half, dt);
+                        return ctx.scc_live ? GuestMaskOperand(ctx, ins, bit, e, half == 1) : e;
+                    };
+                    const std::string lo0 = pm(kMaskSrc0, ins.src0, 0);
+                    const std::string hi0 = pm(kMaskSrc0, ins.src0, 1);
+                    const std::string lo1 = pm(kMaskSrc1, ins.src1, 0);
+                    const std::string hi1 = pm(kMaskSrc1, ins.src1, 1);
                     cmp = ins.opcode == 18u ? "(" + lo0 + " == " + lo1 + " && " + hi0 + " == " + hi1 + ")"
                                             : "(" + lo0 + " != " + lo1 + " || " + hi0 + " != " + hi1 + ")";
                     break;
