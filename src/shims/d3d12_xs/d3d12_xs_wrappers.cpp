@@ -20438,12 +20438,16 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
     // threads waited 25 s at the first bind of CS #b98fdf37 and 11.7 s at #fc06375a (both bound in earlier runs).
     // The 46-153 s builds of #10as were previously bound variants too, expensive only because a translator change
     // had made every cache cold; with a stable build they come from the pipeline library.
+    // PKT-48 (DEC-228, statistics of runs #10ax-#10be): the history no longer exempts large compute pipelines. 36
+    // compute pipelines of 2.5-3.4 MiB DXIL (100-335 s each in the NVIDIA compiler) occupied all 8 workers through
+    // the previously-bound warmup; 34 of them were never bound in any run. Every compute pipeline not yet bound in
+    // this run is translated first; the translated size decides (job below): under 1 MiB it is built ahead, larger
+    // ones wait for their first bind. History keeps its queue priority, so small known ones still come early.
     const bool history = warmup == PsoWarmup::PreviouslyBound || warmup == PsoWarmup::CostlyPreviouslyBound;
-    const bool unbound_compute = xpso->is_compute_pso && !history &&
-                                 !xpso->recorded_use.load(std::memory_order_acquire);
+    const bool unbound_compute = xpso->is_compute_pso && !xpso->recorded_use.load(std::memory_order_acquire);
     // PKT-47: below 1 MiB of DXIL such a pipeline is built natively by the job (PKT-46), and a loading phase binds
     // dozens of them soon after declaring them: normal priority, so the job also runs while binds wait.
-    if (unbound_compute) prio = AsyncPsoPriority::Graphics;
+    if (unbound_compute && !history) prio = AsyncPsoPriority::Graphics;
 
     XboxPipelineState::AddRef(xpso);
     std::shared_ptr<XboxPipelineState> pso_ref(xpso, [](XboxPipelineState* p) {
