@@ -7,6 +7,7 @@
 #include "shader/rdna2_decoder.h"
 #include "shader/rdna2_interpreter.h"
 #include "shader/root_pointer_uses.h"
+#include "shader/shader_recompiler.h"
 #include "shader/ssa_ir.h"
 
 #include <windows.h>
@@ -378,6 +379,37 @@ bool TestRootPointerAnalysis() {
     return ok;
 }
 
+// PKT-51 (DEC-229, Hydrogen's review): PreparedGuest::CodeFor hands out the shared decoding only for the wave width it
+// was decoded with. The parser always sets is_wave32 == root_abi.is_wave32, so the corpus never reaches the other case;
+// this builds it by hand. The root pointer analysis must give the same result with the shared code as on its own.
+bool TestPreparedGuestWaveWidth() {
+    bool ok = true;
+    for (const bool parsed_w32 : {false, true}) {
+        auto c = ComputeContainer(true, 32u, true);
+        ScarlettRootConstantRange rc{};
+        rc.root_param_index = 2u;
+        rc.start_sgpr = 4u;
+        rc.num_dwords = 6u;
+        c.root_abi.root_constants.push_back(rc);
+        c.rdna2_words = {EncSmem0(0u, 20u, 4u), EncSmem1(125u, 0u), EncSop2(0u, 12u, 255u, 6u), 64u,
+                         EncSop2(4u, 13u, 128u, 7u), EncGlobal0(28u), EncGlobal1(0u, 1u, 12u, 0u), EncSopp(1u, 0)};
+        c.is_wave32 = parsed_w32;
+        c.root_abi.is_wave32 = true;  // differs from is_wave32 when parsed_w32 is false
+        PreparedGuest guest;
+        guest.parsed_ok = true;
+        guest.parsed = c;
+        guest.code = DecodeRdna2Program(c.rdna2_words, c.is_wave32);
+        const bool rpu_w32 = c.is_wave32 || c.root_abi.is_wave32;
+        const auto* shared = guest.CodeFor(rpu_w32);
+        ok &= Expect(parsed_w32 ? shared == &guest.code : shared == nullptr,
+                     "CodeFor gives the shared decoding only for the width it was decoded with");
+        ok &= Expect(guest.CodeFor(c.is_wave32) == &guest.code, "CodeFor gives the shared decoding for its own width");
+        ok &= Expect(AnalyzeRootPointerUses(c) == AnalyzeRootPointerUses(c, shared),
+                     "root pointer uses agree with and without the shared decoding");
+    }
+    return ok;
+}
+
 // ---------------------------------------------------------------------------------------------- P0-01
 bool TestDispatchMaskLinearized() {
     auto c = ComputeContainer(false, 8u, true);
@@ -404,6 +436,7 @@ bool TestPkt33ShaderBundle(const std::filesystem::path& bin_dir) {
     ok &= TestHalfRounding();
     ok &= TestRootPointerAnalysis();
     ok &= TestDispatchMaskLinearized();
+    ok &= TestPreparedGuestWaveWidth();
     if (ok) std::printf("[PASS] PKT-33 shader bundle (net, heap index, va_dir, pool, barriers, refusals, f16, pointers)\n");
     return ok;
 }

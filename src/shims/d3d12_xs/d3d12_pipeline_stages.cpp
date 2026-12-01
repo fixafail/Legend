@@ -168,9 +168,11 @@ namespace {
 // PKT-51 (DEC-229), diagnosis: run #10bk showed that preparing the stages of the title's pipeline creations takes
 // up to 29 ms per stage in the loading screen phase (four title threads busy all the time). These counters split
 // the time by path; "cpu" is the thread's own CPU cycles, so wall time well above it means waiting (lock, disk,
-// or a CPU taken by other threads).
+// or a CPU taken by other threads). Codex's review of PKT-51: the shared parse and its release must be paths of their
+// own; otherwise the parse counts as warm hit/miss and the release (2.7 ms per new stage in #10bn) falls outside all
+// paths. Now the paths add up to the stage creation's outer "preparation" time.
 struct PrepareTiming {
-    enum Path { kLockWait, kReuse, kWarmHit, kWarmMiss, kQuickMetadata, kCompile, kCount };
+    enum Path { kLockWait, kReuse, kParse, kWarmHit, kWarmMiss, kQuickMetadata, kRelease, kCompile, kCount };
     std::atomic<std::uint64_t> n[kCount]{}, ns[kCount]{}, cycles[kCount]{};
     std::atomic<ULONGLONG> last_log{0};
 };
@@ -201,9 +203,11 @@ struct PrepareStep {
 void LogPrepareTiming() {
     const ULONGLONG now = GetTickCount64();
     ULONGLONG last = g_prepare_timing.last_log.load(std::memory_order_relaxed);
-    if (now - last < 10000ULL || !g_prepare_timing.last_log.compare_exchange_strong(last, now)) return;
-    static const char* const kNames[PrepareTiming::kCount] = {"lock wait", "reuse", "warm hit", "warm miss",
-                                                              "quick metadata", "translation"};
+    // `now < last`: another thread logged after this one read the clock (Hydrogen's review: without it the
+    // unsigned difference wraps and the line is written twice).
+    if (now < last || now - last < 10000ULL || !g_prepare_timing.last_log.compare_exchange_strong(last, now)) return;
+    static const char* const kNames[PrepareTiming::kCount] = {"lock wait", "reuse", "parse", "warm hit", "warm miss",
+                                                              "quick metadata", "release", "translation"};
     std::string line = "Stage preparation paths (count / wall ms / CPU Gcycles):";
     for (int i = 0; i < PrepareTiming::kCount; ++i) {
         char part[96]{};
@@ -235,8 +239,18 @@ PipelineStage::Result PipelineStages::Prepare(shader::ShaderRecompiler& compiler
         if (!stage.metadata) {
             // PKT-51: parse and decode the source once for the warm lookup, the quick metadata, the resource access
             // and the memory write classification (before: four parses, seven decodings per new stage).
-            const auto prepared = shader::PreparedGuest::Parse(stage.source.data(), stage.source.size(), stage.kind);
+            // The holder releases the parse when the block ends (still under the metadata lock) and times the release.
+            struct TimedRelease {
+                PrepareStep& step;
+                std::optional<shader::PreparedGuest> guest;
+                ~TimedRelease() {
+                    guest.reset();
+                    step.End(PrepareTiming::kRelease);
+                }
+            } holder{step, shader::PreparedGuest::Parse(stage.source.data(), stage.source.size(), stage.kind)};
+            const shader::PreparedGuest& prepared = *holder.guest;
             stage.PrimeMemoryWrites(prepared);
+            step.End(PrepareTiming::kParse);
             shader::RecompileResult warm;
             if (compiler.TryLookupWarm(stage.source.data(), stage.source.size(), stage.kind, warm, stage.layout.get(),
                                        &prepared)) {
@@ -249,8 +263,10 @@ PipelineStage::Result PipelineStages::Prepare(shader::ShaderRecompiler& compiler
             if (defer) {
                 shader::QuickShaderMetadata qm;
                 if (!compiler.ExtractQuickMetadata(stage.source.data(), stage.source.size(), stage.kind, qm, stage.layout.get(),
-                                                   &prepared))
+                                                   &prepared)) {
+                    step.End(PrepareTiming::kQuickMetadata);
                     return {};
+                }
                 auto info = std::make_shared<shader::RecompileResult>();
                 info->success = true;
                 info->stage = qm.stage;

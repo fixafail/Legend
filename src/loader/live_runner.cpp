@@ -935,6 +935,7 @@ int RunControlled(const std::filesystem::path& exe_path,
         const long long ms = std::strtoll(p, &end, 10);
         if (end == p) break;
         if (ms > 0) sample_times.push_back(ms);
+        while (*end == ' ' || *end == '\t') ++end;  // "90000 ,95000" (Hydrogen's review)
         p = (*end == ',') ? end + 1 : end;
     }
     std::sort(sample_times.begin(), sample_times.end());

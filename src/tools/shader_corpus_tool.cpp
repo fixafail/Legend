@@ -257,7 +257,8 @@ bool SameWarm(const RecompileResult& a, const RecompileResult& b) {
            a.bounded_resource_tables == b.bounded_resource_tables && a.may_access_textures == b.may_access_textures &&
            a.table_slots == b.table_slots && a.root_pointer_uses == b.root_pointer_uses &&
            a.debug_entry_name == b.debug_entry_name && a.cache_key_hex == b.cache_key_hex &&
-           a.ps_flat_input_reg_mask == b.ps_flat_input_reg_mask && a.diagnostic == b.diagnostic;
+           a.ps_flat_input_reg_mask == b.ps_flat_input_reg_mask && a.diagnostic == b.diagnostic &&
+           a.used_signature_fallback == b.used_signature_fallback && a.dropped_mnemonics == b.dropped_mnemonics;
 }
 
 struct Totals {
@@ -286,16 +287,19 @@ void CheckBlob(const std::filesystem::path& path, const std::filesystem::path& c
         if (!p.rdna2_words.empty()) t.with_code.fetch_add(1u);
         if ((p.is_wave32 || p.root_abi.is_wave32) != p.is_wave32) t.wave_differs.fetch_add(1u);
         // Root pointer uses: own decoding with the root ABI wave width versus the shared one when it matches.
-        if (AnalyzeRootPointerUses(p) != AnalyzeRootPointerUses(p, guest.CodeFor(p.is_wave32 || p.root_abi.is_wave32)))
+        // Old side on the independent parse `own`, new side on the shared parse and decoding (Hydrogen's review).
+        if (AnalyzeRootPointerUses(own) != AnalyzeRootPointerUses(p, guest.CodeFor(p.is_wave32 || p.root_abi.is_wave32)))
             mismatch("root pointer uses");
         t.rpu.fetch_add(1u);
-        if (!SameAccess(AnalyzeStageResourceAccess(p), AnalyzeStageResourceAccess(p, guest.CodeFor(p.is_wave32))))
+        if (!SameAccess(AnalyzeStageResourceAccess(own), AnalyzeStageResourceAccess(p, guest.CodeFor(p.is_wave32))))
             mismatch("resource access");
         t.access.fetch_add(1u);
         if (p.kind == ContainerKind::ScarlettAcccFspx) {
+            auto old_like = own;
+            old_like.kind = ContainerKind::ScarlettXdatFssm;
             auto fssm_like = p;
             fssm_like.kind = ContainerKind::ScarlettXdatFssm;
-            if (!SameAccess(AnalyzeStageResourceAccess(fssm_like),
+            if (!SameAccess(AnalyzeStageResourceAccess(old_like),
                             AnalyzeStageResourceAccess(fssm_like, guest.CodeFor(fssm_like.is_wave32))))
                 mismatch("resource access (FSPX as FSSM)");
             t.fspx_access.fetch_add(1u);

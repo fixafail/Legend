@@ -17091,7 +17091,8 @@ bool PreparePipelineStage(XboxDevice* device, const D3D12_SHADER_BYTECODE& input
         while (total > seen && !timing.max_ns.compare_exchange_weak(seen, total, std::memory_order_relaxed)) {}
         const ULONGLONG now = GetTickCount64();
         ULONGLONG last = timing.last_log.load(std::memory_order_relaxed);
-        if (now - last >= 10000ULL && timing.last_log.compare_exchange_strong(last, now)) {
+        // now >= last: see LogPrepareTiming (another thread may have logged after this one read the clock).
+        if (now >= last && now - last >= 10000ULL && timing.last_log.compare_exchange_strong(last, now)) {
             const std::uint64_t n = (std::max<std::uint64_t>)(1u, timing.stages.load(std::memory_order_relaxed));
             char line[256]{};
             std::snprintf(line, sizeof(line),
