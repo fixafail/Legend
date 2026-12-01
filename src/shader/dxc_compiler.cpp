@@ -291,7 +291,15 @@ private:
 
 const std::string& DxcCompilerIdentity() { return DxcBinaryIdentity(); }
 
-const wchar_t* SelectDxcOptimizationFlag(std::size_t hlsl_bytes) noexcept {
+const wchar_t* SelectDxcOptimizationFlag(std::size_t hlsl_bytes, ShaderStage stage) noexcept {
+    // PKT-50 (DEC-229, Hydrogen's measurement on the shaders that stalled the world load): the NVIDIA compiler's
+    // time grows steeply with DXIL size (359 KiB -> 9.5 s, 886 KiB -> 27.5 s, 1037 KiB -> 49 s at a first bind).
+    // -O1 halves the DXIL of compute shaders with 0.4-1.1 MiB HLSL (-43 % to -52 %) for 1-7 s more DXC, once (the
+    // DXIL is cached). Pixel shaders of that size stay at -O0 for now: their DXC time grew 5.7x (PS_DeferredPed,
+    // 5.2 s -> 29.7 s) until the _tgt structuring is fixed. Above 1.25 MiB DXC -O1 runs for minutes (d06957c6,
+    // 2.5 MB: 320 s), so those stay at -O0.
+    const bool compute = stage == ShaderStage::Compute || stage == ShaderStage::Unknown;
+    if (compute && hlsl_bytes > 256u * 1024u && hlsl_bytes <= 1280u * 1024u) return L"-O1";
     return (hlsl_bytes > 256u * 1024u) ? L"-O0" : ((hlsl_bytes > 96u * 1024u) ? L"-O1" : L"-O2");
 }
 
@@ -307,7 +315,7 @@ std::string DxcTargetProfile(ShaderStage stage, std::uint32_t max_sm_minor) {
 
 std::string DescribeDxcInvocation(std::size_t hlsl_bytes, std::string_view entry_point,
                                   ShaderStage stage, std::uint32_t max_sm_minor) {
-    const wchar_t* opt = SelectDxcOptimizationFlag(hlsl_bytes);
+    const wchar_t* opt = SelectDxcOptimizationFlag(hlsl_bytes, stage);
     std::string opt_narrow;
     for (const wchar_t* c = opt; *c; ++c) opt_narrow.push_back(static_cast<char>(*c));
     return DxcBinaryIdentity() + ";-E " + std::string(entry_point) + " -T " + DxcTargetProfile(stage, max_sm_minor) +
@@ -339,7 +347,7 @@ static DxilCompileResult CompileOnCurrentStack(std::string_view hlsl_source, std
 
     const std::wstring w_entry = ToWide(entry_point);
     const std::wstring w_target = ToWide(res.target_profile);
-    const wchar_t* opt_flag = SelectDxcOptimizationFlag(hlsl_source.size());
+    const wchar_t* opt_flag = SelectDxcOptimizationFlag(hlsl_source.size(), stage);
     const wchar_t* args[] = {
         L"-E", w_entry.c_str(),
         L"-T", w_target.c_str(),

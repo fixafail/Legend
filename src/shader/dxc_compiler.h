@@ -47,8 +47,9 @@ private:
     IDxcValidator* validator_ = nullptr;
 };
 
-// Optimization level passed to DXC for an HLSL text of the given size.
-const wchar_t* SelectDxcOptimizationFlag(std::size_t hlsl_bytes) noexcept;
+// Optimization level passed to DXC for an HLSL text of the given size and stage (PKT-50: compute of 256 KiB to
+// 1.25 MiB gets -O1).
+const wchar_t* SelectDxcOptimizationFlag(std::size_t hlsl_bytes, ShaderStage stage = ShaderStage::Unknown) noexcept;
 // Target profile (for example cs_6_6) for a stage and the highest supported SM 6 minor version.
 std::string DxcTargetProfile(ShaderStage stage, std::uint32_t max_sm_minor);
 // PKT-33 (RA S-09): SHA-256 of the loaded dxcompiler.dll and dxil.dll. Part of the stage-1 cache key, so DXIL
