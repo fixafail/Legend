@@ -51,6 +51,10 @@ public:
     void Shutdown() noexcept;
     PsoWarmup TakeWarmup(const PsoClassification& pipeline, std::uint64_t variant) noexcept;
     bool RecordProgramUse(std::uint64_t program) noexcept;
+    // PKT-53 (DEC-230): whether a pipeline with exactly these shaders (PsoClassification::pso_hash) was bound in this
+    // or an earlier run (pso_first_use.txt records it at every first bind). Run #10bq: of 141 compute pipelines with
+    // at least 1 MiB of DXIL, the 9 with a recorded shader set were the only ones bound in any run.
+    bool WasShaderSetBound(std::uint64_t pso_hash) noexcept;
     bool RecordSlowBind(const PsoClassification& pipeline) noexcept;
 
     static std::wstring BuildPsoKeyName(std::uint64_t hash_lo, std::uint64_t hash_hi) noexcept;

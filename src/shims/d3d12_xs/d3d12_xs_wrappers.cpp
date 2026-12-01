@@ -20520,15 +20520,34 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
     // ones wait for their first bind. History keeps its queue priority, so small known ones still come early.
     const bool history = warmup == PsoWarmup::PreviouslyBound || warmup == PsoWarmup::CostlyPreviouslyBound;
     const bool unbound_compute = xpso->is_compute_pso && !xpso->recorded_use.load(std::memory_order_acquire);
+    // PKT-53 (DEC-230; Haupt-KI, Codex and Hydrogen on runs #10bn-#10bq): after the second Bink movie the world load
+    // waited at the first bind of compute pipelines PKT-48 had left to the bind. CS #fe704aa7 (4,076 KiB DXIL per
+    // stage): 158.9 s in the NVIDIA compiler on two title threads (#10bq), not finished after 285 s (#10bp); then
+    // #72855e14 (2,728 KiB); in #10bo #411fd50d (2,488 KiB). All of them are recorded with their exact shader set
+    // (pso_hash) in pso_first_use.txt; of the 141 compute pipelines >= 1 MiB in #10bq only these 9 were, and no
+    // other was ever bound. PKT-48 had keyed on the looser variant match, which let 34 never-bound monsters in.
+    // Such a pipeline is now built ahead of its bind, first in the queue so the long build starts early in the
+    // loading phase; one already in the pipeline library only loads. Nothing else changes: a large compute pipeline
+    // without a recorded shader set still waits for its first bind.
+    const bool shader_set_bound = xpso->is_compute_pso && d->pso_library.WasShaderSetBound(xpso->classification.pso_hash);
+    if (unbound_compute && shader_set_bound) {
+        prio = AsyncPsoPriority::FirstBindGraphics;
+        static std::atomic<std::uint32_t> ahead{0};
+        const auto n = ahead.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (n <= 4u || std::has_single_bit(n)) {
+            XSX_LOG_INFO("D3D12", "Compute pipelines ahead of their bind (shader set bound in a run before): " +
+                                      std::to_string(n));
+        }
+    }
     // PKT-47: below 1 MiB of DXIL such a pipeline is built natively by the job (PKT-46), and a loading phase binds
     // dozens of them soon after declaring them: normal priority, so the job also runs while binds wait.
-    if (unbound_compute && !history) prio = AsyncPsoPriority::Graphics;
+    else if (unbound_compute && !history) prio = AsyncPsoPriority::Graphics;
 
     XboxPipelineState::AddRef(xpso);
     std::shared_ptr<XboxPipelineState> pso_ref(xpso, [](XboxPipelineState* p) {
         if (p) XboxPipelineState::Release(p);
     });
-    d->async_pso_pool.Enqueue(prio, [pso_ref, speculative, unbound_compute]() {
+    d->async_pso_pool.Enqueue(prio, [pso_ref, speculative, unbound_compute, shader_set_bound]() {
         XboxDevice* owner = pso_ref->owner;
         if (!owner || !owner->native) return;
         if (!IsPsoAllowedForExecution(pso_ref->classification)) {
@@ -20549,10 +20568,17 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
                 (void)MaterializeDeferredStagesLocked(owner, pso_ref.get());
                 dxil_bytes = pso_ref->cached_compute_dxil.BytecodeLength;
             }
-            if (dxil_bytes >= 1024u * 1024u && !pso_ref->recorded_use.load(std::memory_order_acquire)) {
+            if (dxil_bytes >= 1024u * 1024u && !shader_set_bound &&
+                !pso_ref->recorded_use.load(std::memory_order_acquire)) {
                 cs_dispatch::DeferredBuilds().fetch_add(1u, std::memory_order_relaxed);
                 cs_dispatch::NoteNativeBuild(pso_ref.get(), 0u, dxil_bytes); // big ones stay in the minute report
                 return;
+            }
+            if (dxil_bytes >= 1024u * 1024u) {
+                // PKT-53: logged, so a run shows when the long build started relative to the bind.
+                XSX_LOG_INFO("D3D12", "Building large compute pipeline ahead of its bind (shader set bound before): " +
+                                          DescribePsoProgram(pso_ref->classification) + " DXIL " +
+                                          std::to_string(dxil_bytes / 1024u) + " KiB");
             }
         }
         static const bool trace_jobs = GetEnvironmentVariableW(L"XSX_TRACE_PSO_WORKERS", nullptr, 0) != 0;

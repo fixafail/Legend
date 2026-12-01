@@ -445,6 +445,12 @@ bool D3D12PsoLibrary::RecordProgramUse(std::uint64_t program) noexcept {
     return RecordProgramUseLocked(program);
 }
 
+bool D3D12PsoLibrary::WasShaderSetBound(std::uint64_t pso_hash) noexcept {
+    if (!pso_hash) return false;
+    std::lock_guard lock(usage_mutex_);
+    return known_programs_.contains(pso_hash);
+}
+
 bool D3D12PsoLibrary::RecordProgramUseLocked(std::uint64_t program) noexcept {
     if (!program || usage_path_.empty() || !known_programs_.insert(program).second) return false;
     std::ofstream(usage_path_, std::ios::app) << std::hex << program << '\n';

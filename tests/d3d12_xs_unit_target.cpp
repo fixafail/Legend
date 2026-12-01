@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -3128,6 +3129,30 @@ bool TestPipelineLibraryVariantKeys(ID3D12Device* device) {
     return ok;
 }
 
+// PKT-53 (DEC-230): the bind history answers whether an exact shader set (pso_hash) was bound, from the file of earlier
+// runs and from binds of this run; the early build of large compute pipelines depends on it.
+bool TestShaderSetBindHistory(ID3D12Device* device) {
+    using Library = xsx::d3d::D3D12PsoLibrary;
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    const auto dir = std::filesystem::path(temp) / ("xsx_bind_history_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    std::ofstream(dir / "pso_first_use.txt") << "237fc5c42f241531\n";
+    Library library;
+    library.Initialize(device, dir, 0x1234ULL);
+    bool ok = Check(library.WasShaderSetBound(0x237fc5c42f241531ULL), "A shader set from the history file is known");
+    ok &= Check(!library.WasShaderSetBound(0xf10503dc5504f542ULL), "A shader set never bound is not known");
+    ok &= Check(!library.WasShaderSetBound(0), "No shader set (0) is never known");
+    ok &= Check(library.RecordProgramUse(0xf10503dc5504f542ULL) && library.WasShaderSetBound(0xf10503dc5504f542ULL),
+                "A shader set bound in this run is known afterwards");
+    library.Shutdown();
+    std::filesystem::remove_all(dir, ec);
+    if (ok) std::printf("[PASS] PKT-53 bind history knows exact shader sets from earlier runs and this one\n");
+    return ok;
+}
+
 // --- DEC-199c: guest recordings that the desktop runtime refuses at Close ---
 struct TitleList {
     void* alloc = nullptr;
@@ -5435,6 +5460,7 @@ int main(int argc, char** argv) {
     if (!TestGuestBackingConcurrency(dev, diag)) return 1;
     if (!TestAddressUploadCache(diag->GetNativeDevice())) return 1;
     if (!TestPipelineLibraryVariantKeys(diag->GetNativeDevice())) return 1;
+    if (!TestShaderSetBindHistory(diag->GetNativeDevice())) return 1;
     if (!TestCloseValidRecordings(dev, diag)) return 1;
     if (!TestUnifiedUploadOrdering(dev, diag)) return 1;
     if (!TestDeferredValueWait(dev, diag) || !TestGatedFenceWait(dev, diag) || !TestMarkerBeforeSignal(dev) ||
