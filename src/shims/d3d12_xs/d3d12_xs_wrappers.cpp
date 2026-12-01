@@ -45,6 +45,7 @@ extern "C" std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t
 #include "shader/shader_corpus.h"
 #include "shader/shader_cache.h"  // PKT-37: ComputeSha256 for guest blob names in draw captures
 #include "shims/d3d12_xs/bink_skip.h"  // PKT-39: XSX_SKIP_INTRO
+#include "shims/d3d12_xs/title_watchdog.h"  // PKT-46: XSX_DISABLE_TITLE_WATCHDOG
 #include "shims/d3d12_xs/va_trace.h"   // PKT-41: XSX_TRACE_VIRTUAL_ALLOC (diagnosis)
 #include "shader/dxc_compiler.h"
 #include "shader/shader_recompiler.h"
@@ -20454,7 +20455,11 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
             (void)MaterializeDeferredStagesLocked(owner, pso_ref.get());
             return;
         }
-        // PKT-44: still not bound when the job runs: translate only (a bind in the meantime gets the full build).
+        // PKT-44: still not bound when the job runs: translate first. PKT-46 (DEC-228, run #10bb): a loading phase
+        // binds dozens of compute pipelines one after another on one title thread; with every native build left to
+        // the bind they ran serially, 5-8 s each (65 binds >= 5 s, no frame for 7 min). The translated size decides:
+        // a pipeline below 1 MiB of DXIL is built natively here (lowest priority, in parallel); only the large ones
+        // (the 1-5 MB monsters of #10ao-#10as, 60-150 s each, never bound) wait for their first bind.
         if (unbound_compute && !pso_ref->recorded_use.load(std::memory_order_acquire)) {
             std::uint64_t dxil_bytes = 0;
             {
@@ -20463,9 +20468,11 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
                 (void)MaterializeDeferredStagesLocked(owner, pso_ref.get());
                 dxil_bytes = pso_ref->cached_compute_dxil.BytecodeLength;
             }
-            cs_dispatch::DeferredBuilds().fetch_add(1u, std::memory_order_relaxed);
-            cs_dispatch::NoteNativeBuild(pso_ref.get(), 0u, dxil_bytes); // big ones stay in the minute report
-            return;
+            if (dxil_bytes >= 1024u * 1024u && !pso_ref->recorded_use.load(std::memory_order_acquire)) {
+                cs_dispatch::DeferredBuilds().fetch_add(1u, std::memory_order_relaxed);
+                cs_dispatch::NoteNativeBuild(pso_ref.get(), 0u, dxil_bytes); // big ones stay in the minute report
+                return;
+            }
         }
         static const bool trace_jobs = GetEnvironmentVariableW(L"XSX_TRACE_PSO_WORKERS", nullptr, 0) != 0;
         if (trace_jobs) {
@@ -23257,6 +23264,8 @@ HRESULT CreateXboxDeviceObject(void* adapter,
     InstallBinkSkipFromEnvironment();
     // PKT-41 (DEC-221), diagnosis: the driver is loaded once the native device exists.
     InstallVirtualAllocTraceFromEnvironment();
+    // PKT-46 (DEC-228): XSX_DISABLE_TITLE_WATCHDOG; before any pipeline is built.
+    InstallTitleWatchdogOffFromEnvironment();
     xdev->dxgi_factory = factory;
     xdev->using_warp = using_warp;
     // PKT-36 (runs #10h, #10i): the texture budget was 6 GiB on every card. On a 16 GB RTX 4080, #10h evicted 7,061
