@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shader/dxbc_container.h"
+#include "shader/rdna2_decoder.h"
 #include "shader/root_pointer_uses.h"
 #include "shader/shader_cache.h"
 #include "shader/texture_access.h"
@@ -49,6 +50,26 @@ struct RecompileResult {
 };
 
 // Schnelle DXC-freie Container-Metadaten fuer asynchrone PSO-Klassifikation.
+// PKT-51 (DEC-229): a guest stage parsed and decoded once when a pipeline is created. Thread samples of run #10bm
+// showed the title's pipeline-creating threads parsing each new stage four times and decoding it seven times
+// (warm lookup, quick metadata, resource access, memory writes), with most of the wall time spent waiting on the
+// heap for the per-instruction allocations of 5-8 threads at once. The analyses take this instead and give the
+// same results.
+struct PreparedGuest {
+    bool parsed_ok = false;
+    ParsedShaderContainer parsed;
+    // DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32); empty when the stage has no RDNA2 words.
+    std::vector<Rdna2Instruction> code;
+
+    // Parses (and decodes) the stage blob once; parsed_ok is false when ParseShaderContainer fails.
+    static PreparedGuest Parse(const void* bytecode, std::size_t size, ShaderStage expected_stage);
+    // `code` when an analysis needs the program decoded with the wave width `wave32`, otherwise null (the analysis
+    // then decodes it itself).
+    const std::vector<Rdna2Instruction>* CodeFor(bool wave32) const noexcept {
+        return (parsed_ok && !parsed.rdna2_words.empty() && wave32 == parsed.is_wave32) ? &code : nullptr;
+    }
+};
+
 struct QuickShaderMetadata {
     bool valid = false;
     ShaderStage stage = ShaderStage::Unknown;
@@ -94,14 +115,16 @@ public:
                        std::size_t bytecode_size,
                        ShaderStage expected_stage,
                        RecompileResult& out_res,
-                       const PipelineRootLayout* layout = nullptr) noexcept;
+                       const PipelineRootLayout* layout = nullptr,
+                       const PreparedGuest* guest = nullptr) noexcept;
 
     // Parst nur Container-Metadaten (Entry-Name, Signaturen, RTS0, Cache-Key) ohne HLSL/DXC.
     bool ExtractQuickMetadata(const void* bytecode,
                               std::size_t bytecode_size,
                               ShaderStage expected_stage,
                               QuickShaderMetadata& out_meta,
-                              const PipelineRootLayout* layout = nullptr) const noexcept;
+                              const PipelineRootLayout* layout = nullptr,
+                              const PreparedGuest* guest = nullptr) const noexcept;
 
     ShaderDiskCache& Cache() noexcept { return cache_; }
     const ShaderDiskCache& Cache() const noexcept { return cache_; }

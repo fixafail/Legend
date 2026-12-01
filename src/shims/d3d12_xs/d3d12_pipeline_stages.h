@@ -57,6 +57,9 @@ struct PipelineStage {
     std::atomic<bool> keep_all_inputs{false};
     // Guest stores, atomics or GDS operations with effects outside the invocation (decoded once).
     shader::GuestMemoryWrites MemoryWrites();
+    // PKT-51 (DEC-229): sets MemoryWrites() from a parse the caller already holds (same result as parsing the source
+    // again); no effect once the classification exists.
+    void PrimeMemoryWrites(const shader::PreparedGuest& guest);
 private:
     std::once_flag memory_writes_once_;
     shader::GuestMemoryWrites memory_writes_ = shader::GuestMemoryWrites::unknown;

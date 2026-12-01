@@ -664,7 +664,7 @@ void SampleTitleThreads(HANDLE process, const std::vector<DWORD>& tids,
             name = utf8;
             LocalFree(description);
         }
-        DWORD64 frames[16]{};
+        DWORD64 frames[28]{};  // PKT-51: deep enough to reach the shim function below a wait in ntdll
         unsigned count = 0;
         if (SuspendThread(thread) != DWORD(-1)) {
             CONTEXT ctx{};
@@ -924,9 +924,21 @@ int RunControlled(const std::filesystem::path& exe_path,
     bool device_loss_ended = false;
     HANDLE dred_paused_thread = nullptr;
     std::chrono::steady_clock::time_point dred_grace_deadline{};
-    char sample_at[24]{};
+    // XSX_SAMPLE_THREADS_MS samples every title thread at the given run times in ms. PKT-51 (DEC-229): it takes a
+    // comma-separated list ("90000,95000,100000"), so a phase such as the loading screen can be sampled several
+    // times; a single value works as before.
+    char sample_at[256]{};
     GetEnvironmentVariableA("XSX_SAMPLE_THREADS_MS", sample_at, sizeof(sample_at));
-    auto sample_after_ms = std::strtoll(sample_at, nullptr, 10);
+    std::vector<long long> sample_times;
+    for (const char* p = sample_at; *p;) {
+        char* end = nullptr;
+        const long long ms = std::strtoll(p, &end, 10);
+        if (end == p) break;
+        if (ms > 0) sample_times.push_back(ms);
+        p = (*end == ',') ? end + 1 : end;
+    }
+    std::sort(sample_times.begin(), sample_times.end());
+    std::size_t next_sample = 0;
     const bool sample_fatal = GetEnvironmentVariableW(L"XSX_SAMPLE_FATAL_THREADS", nullptr, 0) != 0;
     // PKT-41 (DEC-221): XSX_SAMPLE_STALL_THREADS=1 samples every title thread when no PresentX frame came for 8 s
     // (and again at 20 s of the same stall). Runs #10u/#10v ended in a title watchdog after ~30 s without a frame;
@@ -939,8 +951,8 @@ int RunControlled(const std::filesystem::path& exe_path,
     while (running) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start_time).count();
-        if (sample_after_ms > 0 && elapsed >= sample_after_ms) {
-            sample_after_ms = 0;
+        if (next_sample < sample_times.size() && elapsed >= sample_times[next_sample]) {
+            while (next_sample < sample_times.size() && elapsed >= sample_times[next_sample]) ++next_sample;
             SampleTitleThreads(pi.hProcess, live_tids, mods);
         }
         if (sample_stalls && shm_telemetry) {

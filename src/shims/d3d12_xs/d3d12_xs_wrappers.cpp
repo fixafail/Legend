@@ -17060,14 +17060,50 @@ bool PreparePipelineStage(XboxDevice* device, const D3D12_SHADER_BYTECODE& input
                           std::shared_ptr<PipelineStage>* cs_meta_stage = nullptr) {
     output = {};
     if (!input.pShaderBytecode || !input.BytecodeLength) return true;
+    // PKT-51 (DEC-229), diagnosis: run #10bi showed the loading screen is the title creating ~23,500 pipelines with
+    // 5-8 threads at once, 10-300 ms per create in this layer (about 1,050 s in four minutes). Where the time goes is
+    // logged every 10 s: corpus record, stage interning, stage preparation.
+    struct StageCreateTiming {
+        std::atomic<std::uint64_t> stages{0}, harvest_ns{0}, intern_ns{0}, prepare_ns{0}, max_ns{0};
+        std::atomic<ULONGLONG> last_log{0};
+    };
+    static StageCreateTiming timing;
+    const auto t0 = xsx::QueryQpcNow();
     // The root layout belongs to the corpus record: it selects the translation the runtime requests.
     device->corpus_harvester.RecordBlob(input.pShaderBytecode, input.BytecodeLength, kind, origin,
                                         root ? root->compiler_layout.get() : nullptr);
+    const auto t1 = xsx::QueryQpcNow();
     auto stage = device->pipeline_stages.Intern(device->recompiler, input.pShaderBytecode, input.BytecodeLength,
                                                 kind, root ? root->compiler_layout : nullptr);
     guest_hash = HashMixBytes64(guest_hash, &kind, sizeof(kind));
     guest_hash = HashMixBytes64(guest_hash, &stage->source_id, sizeof(stage->source_id));
+    const auto t2 = xsx::QueryQpcNow();
     result = PipelineStages::Prepare(device->recompiler, *stage, allow_defer);
+    {
+        const auto t3 = xsx::QueryQpcNow();
+        const std::uint64_t h = xsx::QpcDeltaToNs(t1 - t0), in = xsx::QpcDeltaToNs(t2 - t1), pr = xsx::QpcDeltaToNs(t3 - t2);
+        timing.stages.fetch_add(1u, std::memory_order_relaxed);
+        timing.harvest_ns.fetch_add(h, std::memory_order_relaxed);
+        timing.intern_ns.fetch_add(in, std::memory_order_relaxed);
+        timing.prepare_ns.fetch_add(pr, std::memory_order_relaxed);
+        std::uint64_t seen = timing.max_ns.load(std::memory_order_relaxed);
+        const std::uint64_t total = h + in + pr;
+        while (total > seen && !timing.max_ns.compare_exchange_weak(seen, total, std::memory_order_relaxed)) {}
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG last = timing.last_log.load(std::memory_order_relaxed);
+        if (now - last >= 10000ULL && timing.last_log.compare_exchange_strong(last, now)) {
+            const std::uint64_t n = (std::max<std::uint64_t>)(1u, timing.stages.load(std::memory_order_relaxed));
+            char line[256]{};
+            std::snprintf(line, sizeof(line),
+                          "Pipeline stage creation (cumulative): %llu stages; corpus record %.0f ms, interning %.0f ms, "
+                          "preparation %.0f ms; per stage %.2f / %.2f / %.2f ms; slowest %.1f ms",
+                          static_cast<unsigned long long>(n), timing.harvest_ns.load() / 1e6, timing.intern_ns.load() / 1e6,
+                          timing.prepare_ns.load() / 1e6, timing.harvest_ns.load() / 1e6 / static_cast<double>(n),
+                          timing.intern_ns.load() / 1e6 / static_cast<double>(n),
+                          timing.prepare_ns.load() / 1e6 / static_cast<double>(n), timing.max_ns.load() / 1e6);
+            XSX_LOG_INFO("D3D12", line);
+        }
+    }
     if (!result) return false;
     if (pixel_source && kind == xsx::shader::ShaderStage::Pixel) *pixel_source = stage;
     if (mesh_source && kind == xsx::shader::ShaderStage::Mesh) *mesh_source = stage;

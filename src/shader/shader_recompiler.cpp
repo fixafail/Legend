@@ -213,14 +213,28 @@ static std::uint64_t ApplyPipelineBindings(ParsedShaderContainer& parsed, const 
     return key;
 }
 
+PreparedGuest PreparedGuest::Parse(const void* bytecode, std::size_t size, ShaderStage expected_stage) {
+    PreparedGuest guest;
+    if (!bytecode || size == 0u) return guest;
+    guest.parsed_ok = ParseShaderContainer(bytecode, size, expected_stage, guest.parsed);
+    if (guest.parsed_ok && !guest.parsed.rdna2_words.empty())
+        guest.code = DecodeRdna2Program(guest.parsed.rdna2_words, guest.parsed.is_wave32);
+    return guest;
+}
+
 bool ShaderRecompiler::ExtractQuickMetadata(const void* bytecode,
                                             std::size_t bytecode_size,
                                             ShaderStage expected_stage,
-                                            QuickShaderMetadata& out_meta, const PipelineRootLayout* layout) const noexcept {
+                                            QuickShaderMetadata& out_meta, const PipelineRootLayout* layout,
+                                            const PreparedGuest* guest) const noexcept {
     out_meta = {};
     if (!bytecode || bytecode_size == 0u) return false;
     ParsedShaderContainer parsed{};
-    if (!ParseShaderContainer(bytecode, bytecode_size, expected_stage, parsed)) {
+    // PKT-51: a copy of the caller's parse (its fields are moved out and the bindings change the root ABI below)
+    // costs a few block copies; parsing again unpacks and decodes the whole program.
+    if (guest && guest->parsed_ok) {
+        parsed = guest->parsed;
+    } else if (!ParseShaderContainer(bytecode, bytecode_size, expected_stage, parsed)) {
         return false;
     }
     out_meta.valid = true;
@@ -231,7 +245,8 @@ bool ShaderRecompiler::ExtractQuickMetadata(const void* bytecode,
                                       !parsed.root_abi.uses_resource_heap;
     out_meta.may_access_textures = MayAccessTextures(parsed);
     out_meta.table_slots = DescriptorTableSizes(parsed.root_abi);
-    out_meta.root_pointer_uses = AnalyzeRootPointerUses(parsed);
+    out_meta.root_pointer_uses = AnalyzeRootPointerUses(
+        parsed, guest ? guest->CodeFor(parsed.is_wave32 || parsed.root_abi.is_wave32) : nullptr);
     out_meta.debug_entry_name = std::move(parsed.root_abi.debug_entry_name);
     if (out_meta.stage == ShaderStage::Pixel) {
         out_meta.ps_flat_input_reg_mask = ComputePsFlatMaskHelper(parsed, 0u);
@@ -245,7 +260,8 @@ bool ShaderRecompiler::ExtractQuickMetadata(const void* bytecode,
 bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
                                      std::size_t bytecode_size,
                                      ShaderStage expected_stage,
-                                     RecompileResult& out_res, const PipelineRootLayout* layout) noexcept {
+                                     RecompileResult& out_res, const PipelineRootLayout* layout,
+                                     const PreparedGuest* guest) noexcept {
     if (!bytecode || bytecode_size == 0u) return false;
     SyncRamCacheGeneration();
     const bool strict = strict_validation_.load(std::memory_order_relaxed);
@@ -267,7 +283,10 @@ bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
     }
 
     ParsedShaderContainer parsed{};
-    if (!ParseShaderContainer(bytecode, bytecode_size, expected_stage, parsed)) {
+    // PKT-51: copy the caller's parse instead of parsing again (see ExtractQuickMetadata).
+    if (guest && guest->parsed_ok) {
+        parsed = guest->parsed;
+    } else if (!ParseShaderContainer(bytecode, bytecode_size, expected_stage, parsed)) {
         return false;
     }
     const ShaderStage stage = (parsed.stage != ShaderStage::Unknown) ? parsed.stage : expected_stage;
@@ -311,7 +330,8 @@ bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
     built.bounded_resource_tables = parsed.root_abi.has_fssm_abi && DxilLimitsResourcesToRootTables(built.dxil_bytecode);
     built.may_access_textures = MayAccessTextures(parsed);
     built.table_slots = DescriptorTableSizes(parsed.root_abi);
-    built.root_pointer_uses = AnalyzeRootPointerUses(parsed);
+    built.root_pointer_uses = AnalyzeRootPointerUses(
+        parsed, guest ? guest->CodeFor(parsed.is_wave32 || parsed.root_abi.is_wave32) : nullptr);
     built.debug_entry_name = std::move(parsed.root_abi.debug_entry_name);
     built.cache_key_hex = key_hex;
     NoteNetShader(NetShaderId(parsed.rdna2_words), built.debug_entry_name, key_hex);
@@ -321,7 +341,11 @@ bool ShaderRecompiler::TryLookupWarm(const void* bytecode,
         if (built.ps_flat_input_reg_mask == 0u &&
             parsed.kind != ContainerKind::ScarlettXdatFssm &&
             !parsed.rdna2_words.empty() && parsed.rdna2_words.size() <= 512u) {
-            const auto ssa_cached = BuildSsaProgram(stage, DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32));
+            // PKT-51: the caller's decoding is used without copying it; otherwise decode here.
+            const auto* reused = guest ? guest->CodeFor(parsed.is_wave32) : nullptr;
+            std::vector<Rdna2Instruction> own;
+            if (!reused) own = DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32);
+            const auto ssa_cached = BuildSsaProgram(stage, reused ? *reused : own);
             built.ps_flat_input_reg_mask = ComputePsFlatMaskHelper(parsed, ssa_cached.vintrp_flat_attr_mask);
         }
     }

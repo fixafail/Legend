@@ -14,6 +14,7 @@
 // _xsx_va_dir miss in the shader (shader/net_report.h).
 
 #include "shader/dxbc_container.h"
+#include "shader/rdna2_decoder.h"
 
 #include <cstdint>
 #include <vector>
@@ -29,6 +30,10 @@ struct RootPointerUse {
     bool operator==(const RootPointerUse&) const = default;
 };
 
-std::vector<RootPointerUse> AnalyzeRootPointerUses(const ParsedShaderContainer& parsed);
+// PKT-51 (DEC-229): `decoded`, when given, is the program already decoded with
+// DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32 || parsed.root_abi.is_wave32); the analysis then does not
+// decode it again.
+std::vector<RootPointerUse> AnalyzeRootPointerUses(const ParsedShaderContainer& parsed,
+                                                   const std::vector<Rdna2Instruction>* decoded = nullptr);
 
 } // namespace xsx::shader

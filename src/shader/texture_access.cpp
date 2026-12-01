@@ -298,9 +298,13 @@ static FixedTableAccess ClassifyFixedTables(const ParsedShaderContainer& shader,
     return access;
 }
 
-StageResourceAccess AnalyzeStageResourceAccess(const ParsedShaderContainer& shader) {
+StageResourceAccess AnalyzeStageResourceAccess(const ParsedShaderContainer& shader,
+                                               const std::vector<Rdna2Instruction>* decoded) {
     if (shader.kind != ContainerKind::ScarlettXdatFssm || !shader.root_abi.has_fssm_abi || shader.rdna2_words.empty()) return {};
-    const auto code = DecodeRdna2Program(shader.rdna2_words, shader.is_wave32);
+    // PKT-51: reuse the caller's decoding when given, otherwise decode here.
+    std::vector<Rdna2Instruction> own;
+    if (!decoded) own = DecodeRdna2Program(shader.rdna2_words, shader.is_wave32);
+    const auto& code = decoded ? *decoded : own;
     return {ClassifyImages(shader, code), ClassifyFixedTables(shader, code)};
 }
 

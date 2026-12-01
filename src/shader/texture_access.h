@@ -6,6 +6,7 @@
 namespace xsx::shader {
 
 struct ParsedShaderContainer;
+struct Rdna2Instruction;
 
 enum class TextureAccess { None, RootTables, Unknown };
 
@@ -39,6 +40,9 @@ struct StageResourceAccess {
     FixedTableAccess fixed_tables;
 };
 
-StageResourceAccess AnalyzeStageResourceAccess(const ParsedShaderContainer& shader);
+// PKT-51 (DEC-229): `decoded`, when given, is DecodeRdna2Program(shader.rdna2_words, shader.is_wave32); the analysis
+// then does not decode the program again.
+StageResourceAccess AnalyzeStageResourceAccess(const ParsedShaderContainer& shader,
+                                               const std::vector<Rdna2Instruction>* decoded = nullptr);
 
 } // namespace xsx::shader

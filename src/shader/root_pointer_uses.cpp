@@ -184,10 +184,14 @@ void Pass(const std::vector<Rdna2Instruction>& insts, State& st, std::vector<Roo
 
 } // namespace
 
-std::vector<RootPointerUse> AnalyzeRootPointerUses(const ParsedShaderContainer& parsed) {
+std::vector<RootPointerUse> AnalyzeRootPointerUses(const ParsedShaderContainer& parsed,
+                                                   const std::vector<Rdna2Instruction>* decoded) {
     std::vector<RootPointerUse> out;
     if (parsed.rdna2_words.empty() || !parsed.root_abi.has_fssm_abi) return out;
-    const auto insts = DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32 || parsed.root_abi.is_wave32);
+    // PKT-51: reuse the caller's decoding when given (same words, same wave width), otherwise decode here.
+    std::vector<Rdna2Instruction> own;
+    if (!decoded) own = DecodeRdna2Program(parsed.rdna2_words, parsed.is_wave32 || parsed.root_abi.is_wave32);
+    const auto& insts = decoded ? *decoded : own;
     State entry{};
     for (const auto& rc : parsed.root_abi.root_constants) {
         for (std::uint32_t d = 0u; d < rc.num_dwords && rc.start_sgpr + d < kSgprs; ++d) {

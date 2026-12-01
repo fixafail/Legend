@@ -1,4 +1,5 @@
 #include "shader/dxbc_container.h"
+#include "shader/guest_effects.h"
 #include "shader/hlsl_emitter.h"
 #include "shader/llvm_isa_diff.h"
 #include "shader/native_compute_optimizer.h"
@@ -212,6 +213,153 @@ int FindCacheKey(std::string prefix, const std::vector<std::filesystem::path>& c
                 static_cast<unsigned long long>(keys), static_cast<unsigned long long>(matches), prefix.c_str());
     return matches ? 0 : 1;
 }
+
+// PKT-51 (DEC-229): proves on the real shaders of the corpus that the analyses at pipeline creation give the same
+// results with one shared parse and decoding (PreparedGuest) as with their own parse each. For every blob and every
+// root layout recorded beside it, it compares field by field: the quick metadata, the warm lookup (with a cache
+// directory), the root pointer uses (decoded with is_wave32 || root_abi.is_wave32), the resource access (decoded with
+// is_wave32, also for FSPX analysed as FSSM as SetResourceAccess does) and the memory write classification.
+namespace prepared_check {
+using namespace xsx::shader;
+
+bool SameSignature(const std::vector<SignatureElement>& a, const std::vector<SignatureElement>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const SignatureElement& x, const SignatureElement& y) {
+        return x.semantic_name == y.semantic_name && x.semantic_index == y.semantic_index &&
+               x.system_value == y.system_value && x.component_type == y.component_type &&
+               x.register_index == y.register_index && x.mask == y.mask && x.rw_mask == y.rw_mask &&
+               x.interp_mode == y.interp_mode && x.stream == y.stream && x.packed_half_varying == y.packed_half_varying;
+    });
+}
+
+bool SameFixedTables(const FixedTableAccess& a, const FixedTableAccess& b) {
+    return a.proven == b.proven && a.submit_only_proof == b.submit_only_proof &&
+           std::equal(a.tables.begin(), a.tables.end(), b.tables.begin(), b.tables.end(),
+                      [](const auto& x, const auto& y) { return x.low_mask == y.low_mask && x.limit == y.limit; });
+}
+
+bool SameAccess(const StageResourceAccess& a, const StageResourceAccess& b) {
+    return a.images == b.images && SameFixedTables(a.fixed_tables, b.fixed_tables);
+}
+
+bool SameMeta(const QuickShaderMetadata& a, const QuickShaderMetadata& b) {
+    return a.valid == b.valid && a.stage == b.stage && a.embedded_rts0 == b.embedded_rts0 &&
+           SameSignature(a.output_signature, b.output_signature) && a.bounded_resource_tables == b.bounded_resource_tables &&
+           a.may_access_textures == b.may_access_textures && a.table_slots == b.table_slots &&
+           a.root_pointer_uses == b.root_pointer_uses && a.debug_entry_name == b.debug_entry_name &&
+           a.cache_key_hex == b.cache_key_hex && a.ps_flat_input_reg_mask == b.ps_flat_input_reg_mask;
+}
+
+bool SameWarm(const RecompileResult& a, const RecompileResult& b) {
+    return a.success == b.success && a.from_cache == b.from_cache && a.passthrough_native == b.passthrough_native &&
+           a.source_kind == b.source_kind && a.stage == b.stage && a.decoded_inst_count == b.decoded_inst_count &&
+           a.dropped_inst_count == b.dropped_inst_count && a.dxil_bytecode == b.dxil_bytecode &&
+           a.embedded_rts0 == b.embedded_rts0 && SameSignature(a.output_signature, b.output_signature) &&
+           a.bounded_resource_tables == b.bounded_resource_tables && a.may_access_textures == b.may_access_textures &&
+           a.table_slots == b.table_slots && a.root_pointer_uses == b.root_pointer_uses &&
+           a.debug_entry_name == b.debug_entry_name && a.cache_key_hex == b.cache_key_hex &&
+           a.ps_flat_input_reg_mask == b.ps_flat_input_reg_mask && a.diagnostic == b.diagnostic;
+}
+
+struct Totals {
+    std::atomic<std::uint64_t> blobs{0}, parsed{0}, with_code{0}, wave_differs{0}, metas{0}, warm_hits{0},
+        rpu{0}, access{0}, fspx_access{0}, writes{0}, mismatches{0};
+};
+
+void CheckBlob(const std::filesystem::path& path, const std::filesystem::path& cache_dir, Totals& t) {
+    std::ifstream in(path, std::ios::binary);
+    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (bytes.empty()) return;
+    t.blobs.fetch_add(1u);
+    const auto stage = StageFromCorpusName(path);
+    const auto guest = PreparedGuest::Parse(bytes.data(), bytes.size(), stage);
+    auto mismatch = [&](const char* what) {
+        t.mismatches.fetch_add(1u);
+        std::printf("[MISMATCH] %s: %s\n", path.filename().string().c_str(), what);
+    };
+    // The old path parses on its own; the parse itself must agree.
+    ParsedShaderContainer own;
+    const bool own_ok = ParseShaderContainer(bytes.data(), bytes.size(), stage, own);
+    if (own_ok != guest.parsed_ok) mismatch("parse result");
+    if (guest.parsed_ok) {
+        t.parsed.fetch_add(1u);
+        const auto& p = guest.parsed;
+        if (!p.rdna2_words.empty()) t.with_code.fetch_add(1u);
+        if ((p.is_wave32 || p.root_abi.is_wave32) != p.is_wave32) t.wave_differs.fetch_add(1u);
+        // Root pointer uses: own decoding with the root ABI wave width versus the shared one when it matches.
+        if (AnalyzeRootPointerUses(p) != AnalyzeRootPointerUses(p, guest.CodeFor(p.is_wave32 || p.root_abi.is_wave32)))
+            mismatch("root pointer uses");
+        t.rpu.fetch_add(1u);
+        if (!SameAccess(AnalyzeStageResourceAccess(p), AnalyzeStageResourceAccess(p, guest.CodeFor(p.is_wave32))))
+            mismatch("resource access");
+        t.access.fetch_add(1u);
+        if (p.kind == ContainerKind::ScarlettAcccFspx) {
+            auto fssm_like = p;
+            fssm_like.kind = ContainerKind::ScarlettXdatFssm;
+            if (!SameAccess(AnalyzeStageResourceAccess(fssm_like),
+                            AnalyzeStageResourceAccess(fssm_like, guest.CodeFor(fssm_like.is_wave32))))
+                mismatch("resource access (FSPX as FSSM)");
+            t.fspx_access.fetch_add(1u);
+        }
+    }
+    const auto old_writes = ClassifyGuestMemoryWrites(bytes.data(), bytes.size(), stage);
+    const auto new_writes = (!guest.parsed_ok || guest.parsed.rdna2_words.empty()) ? GuestMemoryWrites::unknown
+                                                                                     : ClassifyGuestMemoryWrites(guest.code);
+    if (old_writes != new_writes) mismatch("memory writes");
+    t.writes.fetch_add(1u);
+
+    std::uint32_t rejected = 0;
+    const auto layouts = LoadCorpusLayouts(path, rejected);
+    for (std::size_t i = 0; i <= layouts.size(); ++i) {
+        const PipelineRootLayout* layout = i == 0 ? nullptr : &layouts[i - 1];
+        // Fresh recompilers per lookup: a RAM cache entry from the first call would answer the second.
+        ShaderRecompiler old_rec, new_rec;
+        old_rec.Initialize(cache_dir, 6u);
+        new_rec.Initialize(cache_dir, 6u);
+        old_rec.Cache().SetMemoryLayerEnabled(false);
+        new_rec.Cache().SetMemoryLayerEnabled(false);
+        QuickShaderMetadata a{}, b{};
+        const bool ok_a = old_rec.ExtractQuickMetadata(bytes.data(), bytes.size(), stage, a, layout);
+        const bool ok_b = new_rec.ExtractQuickMetadata(bytes.data(), bytes.size(), stage, b, layout, &guest);
+        if (ok_a != ok_b || (ok_a && !SameMeta(a, b))) mismatch("quick metadata");
+        t.metas.fetch_add(1u);
+        if (cache_dir.empty()) continue;
+        RecompileResult wa{}, wb{};
+        const bool hit_a = old_rec.TryLookupWarm(bytes.data(), bytes.size(), stage, wa, layout);
+        const bool hit_b = new_rec.TryLookupWarm(bytes.data(), bytes.size(), stage, wb, layout, &guest);
+        if (hit_a != hit_b || (hit_a && !SameWarm(wa, wb))) mismatch("warm lookup");
+        if (hit_a) t.warm_hits.fetch_add(1u);
+    }
+}
+
+int Run(const std::vector<std::filesystem::path>& corpus_dirs, const std::filesystem::path& cache_dir) {
+    std::vector<std::filesystem::path> files;
+    for (const auto& dir : corpus_dirs) {
+        std::error_code ec;
+        for (const auto& ent : std::filesystem::directory_iterator(dir, ec))
+            if (ent.is_regular_file(ec) && ent.path().extension() == ".dxbc") files.push_back(ent.path());
+    }
+    Totals t;
+    std::atomic<std::size_t> next{0};
+    std::vector<std::thread> workers;
+    const unsigned n = (std::max)(1u, (std::min)(16u, std::thread::hardware_concurrency()));
+    for (unsigned w = 0; w < n; ++w) {
+        workers.emplace_back([&] {
+            for (std::size_t i; (i = next.fetch_add(1u)) < files.size();) CheckBlob(files[i], cache_dir, t);
+        });
+    }
+    for (auto& w : workers) w.join();
+    std::printf("[INFO] blobs %llu, parsed %llu, with RDNA2 code %llu, root ABI wave width differs %llu\n"
+                "[INFO] compared: quick metadata %llu, warm lookups with hit %llu, root pointer uses %llu, "
+                "resource access %llu (+%llu FSPX as FSSM), memory writes %llu\n[INFO] mismatches: %llu\n",
+                static_cast<unsigned long long>(t.blobs.load()), static_cast<unsigned long long>(t.parsed.load()),
+                static_cast<unsigned long long>(t.with_code.load()), static_cast<unsigned long long>(t.wave_differs.load()),
+                static_cast<unsigned long long>(t.metas.load()), static_cast<unsigned long long>(t.warm_hits.load()),
+                static_cast<unsigned long long>(t.rpu.load()), static_cast<unsigned long long>(t.access.load()),
+                static_cast<unsigned long long>(t.fspx_access.load()), static_cast<unsigned long long>(t.writes.load()),
+                static_cast<unsigned long long>(t.mismatches.load()));
+    return t.mismatches.load() == 0u ? 0 : 1;
+}
+}  // namespace prepared_check
 
 int DumpIsa(const std::string& path) {
     using namespace xsx::shader;
@@ -486,6 +634,7 @@ int main(int argc, char** argv) {
     bool recompile_explicit = false;
     bool strict_mode = false;
     bool abi_audit = false;
+    bool check_prepared = false;  // PKT-51: --check-prepared
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -524,10 +673,12 @@ int main(int argc, char** argv) {
             strict_mode = true;
         } else if (arg == "--abi-audit") {
             abi_audit = true;
+        } else if (arg == "--check-prepared") {
+            check_prepared = true;
         } else if (arg == "--help" || arg == "-h") {
             std::printf("Usage: xsx_shader_corpus_tool [--corpus-dir <dir>] [--scan-pe <pe>] "
                         "[--cache-dir <dir>] [--no-recompile] [--strict] [--llvm-diff <llvm-mc.exe>] "
-                        "[--dump-hlsl <path>] [--dump-isa <path>] [--out <file>] [--abi-audit]\n"
+                        "[--dump-hlsl <path>] [--dump-isa <path>] [--out <file>] [--abi-audit] [--check-prepared]\n"
                         "       xsx_shader_corpus_tool --prepare-native-pixel <signed.dxil> --cache-dir <dir> [--out <export.dxil>]\n");
             return 0;
         }
@@ -607,6 +758,7 @@ int main(int argc, char** argv) {
         corpus_dirs.emplace_back("sandbox/shader_corpus");
     }
     if (abi_audit) return RunAbiAudit(corpus_dirs, pe_files);
+    if (check_prepared) return prepared_check::Run(corpus_dirs, cache_dir);
 
     xsx::shader::ShaderRecompiler recompiler;
     if (enable_recompile) {

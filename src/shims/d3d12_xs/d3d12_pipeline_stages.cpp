@@ -1,9 +1,15 @@
 #include "shims/d3d12_xs/d3d12_pipeline_stages.h"
 #include "common/logger.h"
+#include "common/telemetry.h"
+
+#include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace xsx::d3d {
 
@@ -52,11 +58,16 @@ std::shared_ptr<PipelineStage> PipelineStages::Intern(shader::ShaderRecompiler& 
     return stage;
 }
 
-// Called under the stage metadata lock. Pipelines sharing the source reuse its analysis.
-static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& result) {
+// Called under the stage metadata lock. Pipelines sharing the source reuse its analysis. PKT-51 (DEC-229): `prepared`,
+// when given, is the source already parsed and decoded by Prepare; it is used instead of parsing again.
+static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& result,
+                              const shader::PreparedGuest* prepared = nullptr) {
     if (!stage.resource_access) {
-        shader::ParsedShaderContainer guest;
-        if (shader::ParseShaderContainer(stage.source.data(), stage.source.size(), stage.kind, guest)) {
+        shader::ParsedShaderContainer own;
+        const bool reuse = prepared && prepared->parsed_ok;
+        if (reuse || shader::ParseShaderContainer(stage.source.data(), stage.source.size(), stage.kind, own)) {
+            const shader::ParsedShaderContainer& guest = reuse ? prepared->parsed : own;
+            const auto* decoded = reuse ? prepared->CodeFor(guest.is_wave32) : nullptr;
             stage.has_spilled_user_data = guest.root_abi.has_spilled_user_data;
             stage.guest_no_mimg = !guest.rdna2_words.empty() &&
                 std::none_of(guest.rdna2_words.begin(), guest.rdna2_words.end(),
@@ -80,7 +91,7 @@ static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& res
                 } else {
                     auto fssm_like = guest;
                     fssm_like.kind = shader::ContainerKind::ScarlettXdatFssm;
-                    stage.resource_access = shader::AnalyzeStageResourceAccess(fssm_like);
+                    stage.resource_access = shader::AnalyzeStageResourceAccess(fssm_like, decoded);
                 }
             } else if (guest.kind == shader::ContainerKind::RawRdna2Isa) {
                 shader::StageResourceAccess access;
@@ -88,7 +99,7 @@ static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& res
                 access.images = stage.guest_no_mimg ? shader::TextureAccess::None : shader::TextureAccess::Unknown;
                 stage.resource_access = std::move(access);
             } else {
-                stage.resource_access = shader::AnalyzeStageResourceAccess(guest);
+                stage.resource_access = shader::AnalyzeStageResourceAccess(guest, decoded);
             }
             std::uint32_t tx = guest.num_threads[0];
             std::uint32_t ty = guest.num_threads[1];
@@ -153,24 +164,93 @@ static void SetResourceAccess(PipelineStage& stage, shader::RecompileResult& res
         stage.resource_access->images != shader::TextureAccess::Unknown;
 }
 
+namespace {
+// PKT-51 (DEC-229), diagnosis: run #10bk showed that preparing the stages of the title's pipeline creations takes
+// up to 29 ms per stage in the loading screen phase (four title threads busy all the time). These counters split
+// the time by path; "cpu" is the thread's own CPU cycles, so wall time well above it means waiting (lock, disk,
+// or a CPU taken by other threads).
+struct PrepareTiming {
+    enum Path { kLockWait, kReuse, kWarmHit, kWarmMiss, kQuickMetadata, kCompile, kCount };
+    std::atomic<std::uint64_t> n[kCount]{}, ns[kCount]{}, cycles[kCount]{};
+    std::atomic<ULONGLONG> last_log{0};
+};
+PrepareTiming g_prepare_timing;
+
+std::uint64_t ThreadCycles() noexcept {
+    ULONG64 c = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &c);
+    return c;
+}
+
+// Times one step of Prepare on the calling thread and adds it to its path.
+struct PrepareStep {
+    std::int64_t qpc = QueryQpcNow();
+    std::uint64_t cyc = ThreadCycles();
+    void End(PrepareTiming::Path path) noexcept {
+        const std::int64_t q = QueryQpcNow();
+        const std::uint64_t c = ThreadCycles();
+        g_prepare_timing.n[path].fetch_add(1u, std::memory_order_relaxed);
+        g_prepare_timing.ns[path].fetch_add(QpcDeltaToNs(q - qpc), std::memory_order_relaxed);
+        g_prepare_timing.cycles[path].fetch_add(c - cyc, std::memory_order_relaxed);
+        qpc = q;
+        cyc = c;
+    }
+};
+
+// Logs the paths every 10 seconds: count, wall ms, CPU gigacycles.
+void LogPrepareTiming() {
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG last = g_prepare_timing.last_log.load(std::memory_order_relaxed);
+    if (now - last < 10000ULL || !g_prepare_timing.last_log.compare_exchange_strong(last, now)) return;
+    static const char* const kNames[PrepareTiming::kCount] = {"lock wait", "reuse", "warm hit", "warm miss",
+                                                              "quick metadata", "translation"};
+    std::string line = "Stage preparation paths (count / wall ms / CPU Gcycles):";
+    for (int i = 0; i < PrepareTiming::kCount; ++i) {
+        char part[96]{};
+        std::snprintf(part, sizeof(part), " %s %llu/%.0f/%.2f;", kNames[i],
+                      static_cast<unsigned long long>(g_prepare_timing.n[i].load(std::memory_order_relaxed)),
+                      g_prepare_timing.ns[i].load(std::memory_order_relaxed) / 1e6,
+                      g_prepare_timing.cycles[i].load(std::memory_order_relaxed) / 1e9);
+        line += part;
+    }
+    XSX_LOG_INFO("D3D12", line);
+}
+}  // namespace
+
 PipelineStage::Result PipelineStages::Prepare(shader::ShaderRecompiler& compiler, PipelineStage& stage, bool defer) {
+    PrepareStep step;
+    struct LogOnExit { ~LogOnExit() { LogPrepareTiming(); } } log_on_exit;
     {
         std::lock_guard guard(stage.metadata_mutex);
+        step.End(PrepareTiming::kLockWait);
         if (stage.compiled) {
             compiler.RecordPreparedHit();
+            step.End(PrepareTiming::kReuse);
             return stage.compiled;
         }
-        if (stage.metadata && defer) return stage.metadata;
+        if (stage.metadata && defer) {
+            step.End(PrepareTiming::kReuse);
+            return stage.metadata;
+        }
         if (!stage.metadata) {
+            // PKT-51: parse and decode the source once for the warm lookup, the quick metadata, the resource access
+            // and the memory write classification (before: four parses, seven decodings per new stage).
+            const auto prepared = shader::PreparedGuest::Parse(stage.source.data(), stage.source.size(), stage.kind);
+            stage.PrimeMemoryWrites(prepared);
             shader::RecompileResult warm;
-            if (compiler.TryLookupWarm(stage.source.data(), stage.source.size(), stage.kind, warm, stage.layout.get())) {
-                SetResourceAccess(stage, warm);
+            if (compiler.TryLookupWarm(stage.source.data(), stage.source.size(), stage.kind, warm, stage.layout.get(),
+                                       &prepared)) {
+                SetResourceAccess(stage, warm, &prepared);
                 stage.compiled = std::make_shared<const shader::RecompileResult>(std::move(warm));
+                step.End(PrepareTiming::kWarmHit);
                 return stage.compiled;
             }
+            step.End(PrepareTiming::kWarmMiss);
             if (defer) {
                 shader::QuickShaderMetadata qm;
-                if (!compiler.ExtractQuickMetadata(stage.source.data(), stage.source.size(), stage.kind, qm, stage.layout.get())) return {};
+                if (!compiler.ExtractQuickMetadata(stage.source.data(), stage.source.size(), stage.kind, qm, stage.layout.get(),
+                                                   &prepared))
+                    return {};
                 auto info = std::make_shared<shader::RecompileResult>();
                 info->success = true;
                 info->stage = qm.stage;
@@ -183,13 +263,16 @@ PipelineStage::Result PipelineStages::Prepare(shader::ShaderRecompiler& compiler
                 info->root_pointer_uses = std::move(qm.root_pointer_uses);
                 info->debug_entry_name = std::move(qm.debug_entry_name);
                 info->cache_key_hex = std::move(qm.cache_key_hex);
-                SetResourceAccess(stage, *info);
+                SetResourceAccess(stage, *info, &prepared);
                 stage.metadata = std::move(info);
+                step.End(PrepareTiming::kQuickMetadata);
                 return stage.metadata;
             }
         }
     }
-    return Compile(compiler, stage);
+    auto compiled = Compile(compiler, stage);
+    step.End(PrepareTiming::kCompile);
+    return compiled;
 }
 
 PipelineStage::Result PipelineStages::Compile(shader::ShaderRecompiler& compiler, PipelineStage& stage) {
@@ -424,6 +507,15 @@ PipelineStage::PixelProjection PipelineStage::ProjectionOf(const std::vector<std
     std::lock_guard guard(compile_mutex);
     const auto found = projections.find(dxil);
     return found == projections.end() ? PixelProjection{} : found->second;
+}
+
+void PipelineStage::PrimeMemoryWrites(const shader::PreparedGuest& guest) {
+    // Same rule as ClassifyGuestMemoryWrites(container, size, stage): unknown without a parse or RDNA2 words.
+    std::call_once(memory_writes_once_, [&] {
+        memory_writes_ = (!guest.parsed_ok || guest.parsed.rdna2_words.empty())
+                             ? shader::GuestMemoryWrites::unknown
+                             : shader::ClassifyGuestMemoryWrites(guest.code);
+    });
 }
 
 shader::GuestMemoryWrites PipelineStage::MemoryWrites() {
