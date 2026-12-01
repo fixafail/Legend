@@ -795,7 +795,11 @@ void DumpSymbolizedStackScan(HANDLE proc, DWORD tid, const std::vector<LoadedMod
 
 // PKT-27 (RA P1-09, C-10): a small dump of the title (thread stacks, modules, handles) next to the run's log, written
 // before the launcher ends the run on a device loss or a timeout. A full-memory dump of the title would be tens of GB.
-void WriteRunDump(HANDLE process, DWORD pid, const std::filesystem::path& log_file, const char* reason) {
+// `extra` adds minidump content. PKT-52 (DEC-229): a fatal access violation (run #10bo: the title read a pointer
+// 0xFE6410F8EEAE0000 at +0x33F32) is written with MiniDumpWithIndirectlyReferencedMemory, so the memory around the
+// registers and stack values of every thread is in the dump without writing the whole 30 GB process.
+void WriteRunDump(HANDLE process, DWORD pid, const std::filesystem::path& log_file, const char* reason,
+                  MINIDUMP_TYPE extra = MiniDumpNormal) {
     std::filesystem::path dump = log_file.empty() ? std::filesystem::path("xsx_run") : log_file;
     dump.replace_extension();
     dump += std::string("_") + reason + ".dmp";
@@ -805,7 +809,7 @@ void WriteRunDump(HANDLE process, DWORD pid, const std::filesystem::path& log_fi
         return;
     }
     const auto type = static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
-                                                 MiniDumpWithHandleData | MiniDumpWithProcessThreadData);
+                                                 MiniDumpWithHandleData | MiniDumpWithProcessThreadData | extra);
     const BOOL ok = MiniDumpWriteDump(process, pid, file, type, nullptr, nullptr, nullptr);
     const DWORD err = ok ? 0u : GetLastError();
     CloseHandle(file);
@@ -1356,6 +1360,10 @@ int RunControlled(const std::filesystem::path& exe_path,
 
                 DumpThreadDiagnostics(pi.hProcess, ev.dwThreadId, addr, code, ex.dwFirstChance, mods);
                 if (sample_fatal && ex.dwFirstChance == 0) SampleTitleThreads(pi.hProcess, live_tids, mods);
+                if (sample_fatal && ex.dwFirstChance == 0 && code == EXCEPTION_ACCESS_VIOLATION) {
+                    WriteRunDump(pi.hProcess, pi.dwProcessId, log_file, "fatal_av",
+                                 MiniDumpWithIndirectlyReferencedMemory);
+                }
                 if (code == 0xE06D7363u) {
                     DumpCppExceptionInfo(pi.hProcess, ex.ExceptionRecord);
                     if (fc_cpp_exceptions <= 16u) {
