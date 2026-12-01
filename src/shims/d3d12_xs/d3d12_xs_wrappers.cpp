@@ -20433,9 +20433,13 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
     // graphics pipelines the title was waiting for, and were never bound (binds=0) nor dispatched. The first bind
     // builds the native pipeline or loads it from the pipeline library (EnsurePsoMaterializedForBind). Nothing is
     // dropped: a bind always gets its pipeline.
-    // Run #10as (Codex): previously bound compute variants were the remaining 46-153 s builds (bound in an earlier
-    // run, never dispatched; binds=0 in this one), so a binding in an earlier run no longer exempts a pipeline.
-    const bool unbound_compute = xpso->is_compute_pso && !xpso->recorded_use.load(std::memory_order_acquire);
+    // A variant bound in an earlier run keeps its build ahead of the bind. Run #10av without this exemption: five title
+    // threads waited 25 s at the first bind of CS #b98fdf37 and 11.7 s at #fc06375a (both bound in earlier runs).
+    // The 46-153 s builds of #10as were previously bound variants too, expensive only because a translator change
+    // had made every cache cold; with a stable build they come from the pipeline library.
+    const bool history = warmup == PsoWarmup::PreviouslyBound || warmup == PsoWarmup::CostlyPreviouslyBound;
+    const bool unbound_compute = xpso->is_compute_pso && !history &&
+                                 !xpso->recorded_use.load(std::memory_order_acquire);
     if (unbound_compute) prio = AsyncPsoPriority::Prewarm;
 
     XboxPipelineState::AddRef(xpso);
