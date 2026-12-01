@@ -204,30 +204,39 @@ Fn Slot(void* obj, std::size_t byte_offset) {
     return reinterpret_cast<Fn>(vt[byte_offset / sizeof(void*)]);
 }
 
-// While a bind waits, no queued pipeline job starts; the job runs as soon as the last wait ends.
+// PKT-47 (DEC-228): while a bind waits, a queued speculative prewarm job does not start (it runs as soon as the last
+// wait ends); every other job still runs, so the pool does not idle while title threads bind back to back.
 bool TestAsyncPsoBindWaitHold() {
     xsx::d3d::AsyncPsoCompilerPool pool;
     pool.Start(2u);
     std::atomic<int> ran{0};
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE other_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     const auto still_queued = [&] { return WaitForSingleObject(done, 150u) == WAIT_TIMEOUT && ran.load() == 0; };
     bool held = false;
+    bool other_ran = false;
     {
         xsx::d3d::AsyncPsoCompilerPool::BindWait outer(pool);  // queue empty: not counted
-        pool.Enqueue(xsx::d3d::AsyncPsoPriority::PreviouslyBound, [&] { ran.fetch_add(1); SetEvent(done); });
+        pool.Enqueue(xsx::d3d::AsyncPsoPriority::Prewarm, [&] { ran.fetch_add(1); SetEvent(done); });
         held = still_queued();
         {
             xsx::d3d::AsyncPsoCompilerPool::BindWait inner(pool);  // finds queued work: counted
             held = held && still_queued();
+            // A job of the title's own pipelines runs although a bind waits.
+            pool.Enqueue(xsx::d3d::AsyncPsoPriority::PreviouslyBound, [&] { SetEvent(other_done); });
+            other_ran = WaitForSingleObject(other_done, 5000u) == WAIT_OBJECT_0;
+            held = held && still_queued();
         }
-        held = held && still_queued();  // the outer wait still holds
+        held = held && still_queued();  // the outer wait still holds the prewarm job
     }
     const bool resumed = WaitForSingleObject(done, 5000u) == WAIT_OBJECT_0 && ran.load() == 1;
     pool.WaitForIdle();
     const auto holds = pool.GetHeldBindWaits();
     pool.Shutdown();
     CloseHandle(done);
-    return Check(held && resumed && holds == 1u, "BindWait holds queued pipeline jobs until the last bind wait ends");
+    CloseHandle(other_done);
+    return Check(held && other_ran && resumed && holds == 1u,
+                 "BindWait holds queued prewarm jobs until the last bind wait ends; other jobs run");
 }
 
 // PKT-31 (RA R-06): a pipeline job that throws is reported and counted; the worker goes on with the next job

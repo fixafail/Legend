@@ -837,15 +837,27 @@ void AsyncPsoCompilerPool::WorkerLoop() noexcept {
     for (;;) {
         std::function<void()> job;
         AsyncPsoPriority job_prio = AsyncPsoPriority::Graphics;
+        bool below_normal = false;
         {
             std::unique_lock<std::mutex> lk(mutex_);
-            work_cv_.wait(lk, [this]() {
-                return stop_requested_ || (!QueuesEmpty() && bind_waiters_ == 0u);
-            });
+            // PKT-47 (DEC-228, Codex on run #10bc): while a bind waited, no worker took a job. Two title threads
+            // binding back to back (189.5 of 189.5 s) thus idled the whole pool: its queue grew from 1,480 to 3,595
+            // jobs while none completed, and every pipeline was built serially on a title thread. Now only speculative
+            // prewarm jobs wait for the binds; the others run below normal thread priority while a bind waits, so the
+            // binding thread still gets the CPU first.
+            const std::size_t prewarm = static_cast<std::size_t>(AsyncPsoPriority::Prewarm);
+            const auto takeable = [this, prewarm]() {
+                for (std::size_t p = 0u; p < queues_.size(); ++p) {
+                    if (!queues_[p].empty() && (p != prewarm || bind_waiters_ == 0u)) return true;
+                }
+                return false;
+            };
+            work_cv_.wait(lk, [this, &takeable]() { return stop_requested_ || takeable(); });
             if (stop_requested_ && QueuesEmpty()) {
                 return;
             }
             for (std::size_t p = 0u; p < queues_.size(); ++p) {
+                if (p == prewarm && bind_waiters_ != 0u) continue;
                 if (!queues_[p].empty()) {
                     job = std::move(queues_[p].front());
                     queues_[p].pop_front();
@@ -855,13 +867,10 @@ void AsyncPsoCompilerPool::WorkerLoop() noexcept {
             }
             if (!job) continue;
             ++active_workers_;
+            below_normal = job_prio == AsyncPsoPriority::Prewarm || bind_waiters_ != 0u;
         }
 
-        if (job_prio == AsyncPsoPriority::Prewarm) {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        } else {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-        }
+        SetThreadPriority(GetCurrentThread(), below_normal ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
 
         // PKT-31 (R-06): an exception from a job (out of memory, a compiler error the job did not expect) left this
         // noexcept loop and ended the process through std::terminate. The pipeline stays unbuilt; its first bind

@@ -20441,7 +20441,9 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
     const bool history = warmup == PsoWarmup::PreviouslyBound || warmup == PsoWarmup::CostlyPreviouslyBound;
     const bool unbound_compute = xpso->is_compute_pso && !history &&
                                  !xpso->recorded_use.load(std::memory_order_acquire);
-    if (unbound_compute) prio = AsyncPsoPriority::Prewarm;
+    // PKT-47: below 1 MiB of DXIL such a pipeline is built natively by the job (PKT-46), and a loading phase binds
+    // dozens of them soon after declaring them: normal priority, so the job also runs while binds wait.
+    if (unbound_compute) prio = AsyncPsoPriority::Graphics;
 
     XboxPipelineState::AddRef(xpso);
     std::shared_ptr<XboxPipelineState> pso_ref(xpso, [](XboxPipelineState* p) {
