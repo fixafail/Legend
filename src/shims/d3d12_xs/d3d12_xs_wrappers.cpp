@@ -3168,6 +3168,9 @@ struct XboxDevice {
     std::atomic<std::uint64_t> lazy_seed_snapshot{1ULL};
     std::atomic<ULONGLONG> last_residency_log_ms{0};
     void LogTextureResidency() noexcept;
+    // PKT-49 (DEC-229): the texture budget follows the video memory budget the OS grants this process.
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> vram_adapter;
+    void UpdateTextureBudgetFromOs() noexcept;
 
     D3D12_RAYTRACING_TIER dxr_tier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
     D3D12_VARIABLE_SHADING_RATE_TIER vrs_tier = D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
@@ -16210,7 +16213,42 @@ void XboxDevice::LogTextureResidency() noexcept {
     const ULONGLONG now = GetTickCount64();
     ULONGLONG last = last_residency_log_ms.load(std::memory_order_relaxed);
     if (now - last < 2500ULL || !last_residency_log_ms.compare_exchange_strong(last, now)) return;
+    UpdateTextureBudgetFromOs();
     uma_tex_cache->LogResidency();
+}
+
+// PKT-49 (DEC-229, Hydrogen on run #10bc): the budget was computed once at device creation (local budget - 5 GiB).
+// In #10bc the cache held 9.5 GiB, the title's own resources several more, and the card stood at 16.3 GB of 16 GB,
+// about 1 GiB over the 15.3 GB the OS granted: WDDM pages, the GPU waits. Every 2.5 s the cache budget is now the
+// granted local budget less everything else this process holds in local memory (CurrentUsage - cache) less 768 MiB
+// headroom, at least 2 GiB. It changes only by more than 256 MiB at a time. Over budget the cache gives up unbound
+// textures first (they reload from guest memory when bound again); nothing is left out. XSX_UMA_TEX_BUDGET_MB fixes
+// the budget as before.
+void XboxDevice::UpdateTextureBudgetFromOs() noexcept {
+    if (!vram_adapter || !uma_tex_cache) return;
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{}, non_local{};
+    if (FAILED(vram_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) || !local.Budget) return;
+    (void)vram_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &non_local);
+    constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    constexpr std::uint64_t kHeadroom = 768ULL * kMiB, kMinimum = 2048ULL * kMiB, kStep = 256ULL * kMiB;
+    const auto st = uma_tex_cache->GetStats();
+    const std::uint64_t cache = st.vram_bytes_allocated;
+    const std::uint64_t other = local.CurrentUsage > cache ? local.CurrentUsage - cache : 0ULL;
+    const std::uint64_t ceiling = local.Budget > kHeadroom ? local.Budget - kHeadroom : 0ULL;
+    std::uint64_t budget = ceiling > other ? ceiling - other : 0ULL;
+    if (budget < kMinimum) budget = kMinimum;
+    const std::uint64_t old = st.budget_bytes;
+    const bool change = budget > old + kStep || budget + kStep < old;
+    if (change) uma_tex_cache->SetBudgetBytes(budget);
+    char line[256]{};
+    std::snprintf(line, sizeof(line),
+                  "Video memory: local budget %llu MB, used %llu MB (texture cache %llu MB, other %llu MB), non-local used "
+                  "%llu MB; texture budget %llu MB%s",
+                  static_cast<unsigned long long>(local.Budget / kMiB),
+                  static_cast<unsigned long long>(local.CurrentUsage / kMiB), static_cast<unsigned long long>(cache / kMiB),
+                  static_cast<unsigned long long>(other / kMiB), static_cast<unsigned long long>(non_local.CurrentUsage / kMiB),
+                  static_cast<unsigned long long>((change ? budget : old) / kMiB), change ? " (changed)" : "");
+    XSX_LOG_INFO("d3d12_xs.dll", line);
 }
 
 HRESULT WINAPI XboxResource::GetDevice(XboxResource* s, REFIID riid, void** ppv) {
@@ -23291,6 +23329,7 @@ HRESULT CreateXboxDeviceObject(void* adapter,
                               static_cast<unsigned long long>(budget >> 20),
                               static_cast<unsigned long long>(local.Budget >> 20));
                 XSX_LOG_INFO("d3d12_xs.dll", line);
+                xdev->vram_adapter = a3; // PKT-49: kept for the budget updates (AddRef)
             }
             a3->Release();
         }
