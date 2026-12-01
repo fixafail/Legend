@@ -160,7 +160,9 @@ struct XsxComputePreloadStats {
     std::uint32_t failed = 0;           // root signature or pipeline creation failed
     double build_seconds = 0.0;         // sum of the native build times
     double wall_seconds = 0.0;
-    double min_available_gb = 0.0;      // lowest free physical memory seen while building
+    double min_available_gb = 0.0;      // lowest free physical memory seen before or after a build
+    bool flushed = false;               // the pipeline library reached the disk
+    wchar_t cache_dir[260] = {};        // shader cache directory the catalog and library came from
 };
 
 struct IXsxD3D12Diagnostics : IUnknown {

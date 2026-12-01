@@ -71,10 +71,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[ERR] PreloadComputeCatalog failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
         return 1;
     }
+    std::printf("[INFO] shader cache: %ls\n", st.cache_dir);
     std::printf("[INFO] entries %u (malformed %u, other build %u, DXIL missing %u, DXIL differs %u)\n", st.entries,
                 st.rejected, st.other_build, st.missing_dxil, st.dxil_mismatch);
     std::printf("[INFO] already in library %u, built %u, failed %u; build time %.1f s, wall %.1f s, lowest free %.1f GB\n",
                 st.in_library, st.built, st.failed, st.build_seconds, st.wall_seconds, st.min_available_gb);
+    std::printf("[INFO] pipeline library flushed to disk: %s\n", st.flushed ? "yes" : "NO");
     diag->Release();
+    // Release the device too, so the pipeline library and the worker pool shut down before the process ends.
+    using ReleaseFn = ULONG(WINAPI*)(void*);
+    (*reinterpret_cast<ReleaseFn**>(dev))[2](dev);
+    // PKT-54b (Codex): no entries, a failed build or a library that did not reach the disk is not a success.
+    if (st.entries == 0u) {
+        std::fprintf(stderr, "[ERR] the compute catalog is empty or missing (wrong cache directory?)\n");
+        return 4;
+    }
+    if (!st.flushed) return 5;
     return st.failed ? 3 : 0;
 }

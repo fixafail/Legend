@@ -1348,7 +1348,9 @@ using ShaderStageStorage = std::vector<std::shared_ptr<const std::vector<std::ui
 D3D12_SHADER_BYTECODE KeepStageBytecode(ShaderStageStorage& storage, const PipelineStage::Result& result) {
     if (!result || result->dxil_bytecode.empty()) return {};
     const auto& bytes = result->dxil_bytecode;
-    storage.emplace_back(result, &bytes);
+    // PKT-54b (Hydrogen): a translation retried after an exception keeps one entry per stage result.
+    if (std::none_of(storage.begin(), storage.end(), [&](const auto& kept) { return kept.get() == &bytes; }))
+        storage.emplace_back(result, &bytes);
     return {bytes.data(), bytes.size()};
 }
 
@@ -15441,6 +15443,7 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::PreloadComputeCatalog(UINT parallel
     const auto t_start = xsx::QueryQpcNow();
     const auto cache_dir = dev->recompiler.Cache().GetDirectory();
     if (cache_dir.empty()) return E_FAIL;
+    wcsncpy_s(out->cache_dir, cache_dir.c_str(), _TRUNCATE);
     std::uint32_t rejected = 0;
     auto entries = ReadComputeCatalog(ComputeCatalogDirectory(cache_dir), &rejected);
     out->entries = static_cast<std::uint32_t>(entries.size());
@@ -15451,7 +15454,12 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::PreloadComputeCatalog(UINT parallel
 
     std::mutex stats_mutex;
     std::atomic<std::size_t> next{0};
-    std::atomic<unsigned> active{0};
+    // PKT-54b (Codex, Hydrogen C4): admission under a mutex, and each started build counts as 4.5 GB that the free
+    // memory does not show yet (one 4 MiB DXIL build added 4.3 GB of commit in #10bs). Without it all workers started
+    // together on the largest entries before any had allocated.
+    std::mutex admission;
+    unsigned active = 0;
+    constexpr unsigned long long kReserveMb = 4608;
     double min_avail_gb = 1e9;
     const auto available_mb = [] {
         MEMORYSTATUSEX ms{sizeof(ms)};
@@ -15493,14 +15501,33 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::PreloadComputeCatalog(UINT parallel
                 continue;
             }
             // Start a build only with enough free memory, unless nothing else is building (it would wait forever).
-            while (active.load() > 0u && available_mb() < min_available_mb) Sleep(500);
-            active.fetch_add(1u);
+            for (;;) {
+                {
+                    std::lock_guard lock(admission);
+                    const auto avail = available_mb();
+                    const auto reserved = static_cast<unsigned long long>(active) * kReserveMb;
+                    if (active == 0u || (avail > reserved && avail - reserved >= min_available_mb)) {
+                        ++active;
+                        std::lock_guard stats(stats_mutex);
+                        min_avail_gb = (std::min)(min_avail_gb, avail / 1024.0);
+                        break;
+                    }
+                }
+                Sleep(500);
+            }
             const auto t0 = xsx::QueryQpcNow();
             ID3D12PipelineState* pso = nullptr;
             const HRESULT hr = dev->native->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pso));
             const double seconds = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - t0) / 1e9;
             const double avail_gb = available_mb() / 1024.0;
-            active.fetch_sub(1u);
+            {
+                std::lock_guard lock(admission);
+                --active;
+            }
+            {
+                std::lock_guard stats(stats_mutex);
+                min_avail_gb = (std::min)(min_avail_gb, avail_gb);
+            }
             if (FAILED(hr) || !pso) {
                 count(&XsxComputePreloadStats::failed);
                 char msg[200]{};
@@ -15517,7 +15544,6 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::PreloadComputeCatalog(UINT parallel
                 if (stored) ++out->built;
                 else ++out->failed;
                 out->build_seconds += seconds;
-                min_avail_gb = (std::min)(min_avail_gb, avail_gb);
             }
             char msg[256]{};
             std::snprintf(msg, sizeof(msg), "Compute preload: built %ls (DXIL %llu KiB) in %.1f s, %.1f GB free%s",
@@ -15530,7 +15556,7 @@ HRESULT STDMETHODCALLTYPE DiagnosticsBridge::PreloadComputeCatalog(UINT parallel
     const unsigned n = (std::max)(1u, parallel);
     for (unsigned t = 0; t < n; ++t) threads.emplace_back(work);
     for (auto& t : threads) t.join();
-    (void)dev->pso_library.FlushToDisk(true);
+    out->flushed = dev->pso_library.FlushToDisk(true);
     out->min_available_gb = min_avail_gb > 1e8 ? 0.0 : min_avail_gb;
     out->wall_seconds = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - t_start) / 1e9;
     return S_OK;
@@ -20522,6 +20548,9 @@ static void NotePsoBuildException(const XboxPipelineState* xpso, const char* whe
 // previously bound variant's worker job ran with prewarm_only=false, so its failure made the bind return no pipeline
 // and the title's work with it was lost; PKT-53 sends the largest builds into that path.
 thread_local bool t_building_for_bind = false;
+// PKT-54b (Codex, Hydrogen): set while LinkGraphicsStages runs inside the stage translation. It moves the pixel and
+// mesh sources out of the pipeline before linking, so a retry after an exception there would skip the link.
+thread_local bool t_stage_linking = false;
 
 std::atomic<std::uint32_t> g_pso_build_faults{0}; // AUD-31: test hook (DiagnosticsBridge::InjectPsoBuildFaults)
 
@@ -20534,7 +20563,11 @@ static void MaybeThrowInjectedPsoBuildFault() {
 static bool MaterializeDeferredStagesUnguarded(XboxDevice* d, XboxPipelineState* xpso) {
     MaybeThrowInjectedPsoBuildFault();
     if (xpso->deferred_stages.empty()) {
-        if (xpso->shaders_ok) LinkGraphicsStages(d, *xpso);
+        if (xpso->shaders_ok) {
+            t_stage_linking = true;
+            LinkGraphicsStages(d, *xpso);
+            t_stage_linking = false;
+        }
         return xpso->shaders_ok;
     }
     for (auto& def : xpso->deferred_stages) {
@@ -20575,7 +20608,9 @@ static bool MaterializeDeferredStagesUnguarded(XboxDevice* d, XboxPipelineState*
     }
     xpso->deferred_stages.clear();
     xpso->deferred_stages.shrink_to_fit();
+    t_stage_linking = true;
     LinkGraphicsStages(d, *xpso);
+    t_stage_linking = false;
     return true;
 }
 
@@ -20593,7 +20628,9 @@ bool MaterializeDeferredStagesLocked(XboxDevice* d, XboxPipelineState* xpso) noe
     // thread's bind keeps the stages, so the bind translates them again; only a failure in the bind's own translation is
     // final. A retry is safe: every stage rewrites its outputs, the merges are idempotent. A translation that returns no
     // result (above, in the loop) stays final: it is deterministic.
-    if (t_building_for_bind) {
+    const bool linking = t_stage_linking;
+    t_stage_linking = false;
+    if (t_building_for_bind || linking) {
         xpso->shaders_ok = false;
         xpso->deferred_stages.clear();
     }
@@ -20620,11 +20657,15 @@ void CatalogLargeCompute(XboxDevice* d, XboxPipelineState& pso) noexcept {
             compiled->dxil_bytecode.size() != pso.cached_compute_dxil.BytecodeLength) return;
         ComputeCatalogEntry entry;
         entry.plib_key = pso.plib_key_name.empty() ? BuildDeterministicPsoKey(pso) : pso.plib_key_name;
+        // PKT-54b (Codex, Hydrogen): remembered per cache directory and only once the entry exists, so a transient
+        // failure does not block the key for the rest of the process.
+        const auto catalog_dir = ComputeCatalogDirectory(cache_dir);
+        const auto seen_key = catalog_dir.wstring() + L"|" + entry.plib_key;
         static std::mutex seen_mutex;
         static std::unordered_set<std::wstring> seen;
         {
             std::lock_guard lock(seen_mutex);
-            if (!seen.insert(entry.plib_key).second) return;
+            if (seen.contains(seen_key)) return;
         }
         UINT n = 0;
         if (FAILED(pso.cached_owned_rs->GetPrivateData(kSerializedValidationRoot, &n, nullptr)) || !n) return;
@@ -20636,7 +20677,13 @@ void CatalogLargeCompute(XboxDevice* d, XboxPipelineState& pso) noexcept {
         entry.dxil_size = pso.cached_compute_dxil.BytecodeLength;
         entry.dxil_sha256 = xsx::shader::ComputeSha256(pso.cached_compute_dxil.pShaderBytecode,
                                                        pso.cached_compute_dxil.BytecodeLength);
-        if (WriteComputeCatalogEntry(ComputeCatalogDirectory(cache_dir), entry)) {
+        const bool written_now = WriteComputeCatalogEntry(catalog_dir, entry);
+        std::error_code ec;
+        if (written_now || std::filesystem::exists(catalog_dir / (entry.plib_key + L".cce"), ec)) {
+            std::lock_guard lock(seen_mutex);
+            seen.insert(seen_key);
+        }
+        if (written_now) {
             static std::atomic<std::uint32_t> written{0};
             const auto count = written.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (count <= 4u || std::has_single_bit(count))
@@ -20647,6 +20694,9 @@ void CatalogLargeCompute(XboxDevice* d, XboxPipelineState& pso) noexcept {
     } catch (...) {
     }
 }
+
+void RunPsoBuildJob(const std::shared_ptr<XboxPipelineState>& pso_ref, bool speculative, bool unbound_compute,
+                    bool shader_set_bound);
 
 void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warmup) noexcept {
     if (!d || !xpso) return;
@@ -20722,6 +20772,39 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
         if (p) XboxPipelineState::Release(p);
     });
     d->async_pso_pool.Enqueue(prio, [pso_ref, speculative, unbound_compute, shader_set_bound]() {
+        RunPsoBuildJob(pso_ref, speculative, unbound_compute, shader_set_bound);
+    });
+}
+
+// PKT-54b (DEC-230, run #10bt): with PKT-53b up to eight workers built 2.4-4.1 MiB compute pipelines ahead of their
+// bind at once inside the running title (#3e120c99, #e12b4af3, #71a69bce, #5195aad4, #267a890e, #8fa7ad51, #d5b4713c,
+// #f6753bc6: 196-457 s each), commit rose to 48 GB on 32 GB of RAM, and the pipeline a title thread waited for
+// (#a0a0590e) took 325 s instead of ~60 s. Inside the title one such build ahead of the bind runs at a time; the others
+// wait (briefly, without holding the pipeline's mutex) or queue again at the lowest priority, which pauses while a
+// title thread waits at a bind. A bind always builds its own pipeline at once. Nothing is skipped: every one of them
+// is built, ahead of its bind or at it; xsx_pso_preload builds them in parallel without the title.
+namespace large_ahead {
+std::mutex mutex;
+std::condition_variable freed;
+bool busy = false;
+bool TryAcquire(std::chrono::milliseconds wait) {
+    std::unique_lock lock(mutex);
+    if (!freed.wait_for(lock, wait, [] { return !busy; })) return false;
+    busy = true;
+    return true;
+}
+void Release() {
+    {
+        std::lock_guard lock(mutex);
+        busy = false;
+    }
+    freed.notify_one();
+}
+} // namespace large_ahead
+
+void RunPsoBuildJob(const std::shared_ptr<XboxPipelineState>& pso_ref, bool speculative, bool unbound_compute,
+                    bool shader_set_bound) {
+    {
         XboxDevice* owner = pso_ref->owner;
         if (!owner || !owner->native) return;
         if (!IsPsoAllowedForExecution(pso_ref->classification)) {
@@ -20734,12 +20817,15 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
         // the bind they ran serially, 5-8 s each (65 binds >= 5 s, no frame for 7 min). The translated size decides:
         // a pipeline below 1 MiB of DXIL is built natively here (lowest priority, in parallel); only the large ones
         // (the 1-5 MB monsters of #10ao-#10as, 60-150 s each, never bound) wait for their first bind.
+        bool large_slot = false;
         if (unbound_compute && !pso_ref->recorded_use.load(std::memory_order_acquire)) {
             std::uint64_t dxil_bytes = 0;
             {
                 std::lock_guard<std::mutex> lock(pso_ref->materialize_mutex);
                 if (pso_ref->ready_native.load(std::memory_order_acquire)) return;
-                (void)MaterializeDeferredStagesLocked(owner, pso_ref.get());
+                // PKT-54b (Hydrogen B2): a translation that failed (or threw, then kept for the bind) ends the job; the
+                // size check below would see no DXIL and build a large pipeline in the worker.
+                if (!MaterializeDeferredStagesLocked(owner, pso_ref.get())) return;
                 dxil_bytes = pso_ref->cached_compute_dxil.BytecodeLength;
                 CatalogLargeCompute(owner, *pso_ref);  // PKT-54
             }
@@ -20750,12 +20836,29 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
                 return;
             }
             if (dxil_bytes >= 1024u * 1024u) {
+                if (!large_ahead::TryAcquire(std::chrono::milliseconds(2000))) {
+                    // Another large build runs: queue again behind everything else (see large_ahead).
+                    if (pso_ref->ready_native.load(std::memory_order_acquire) ||
+                        pso_ref->recorded_use.load(std::memory_order_acquire)) return;  // the bind builds it
+                    owner->async_pso_pool.Enqueue(AsyncPsoPriority::Prewarm, [pso_ref, speculative, unbound_compute,
+                                                                             shader_set_bound]() {
+                        RunPsoBuildJob(pso_ref, speculative, unbound_compute, shader_set_bound);
+                    });
+                    return;
+                }
+                large_slot = true;
                 // PKT-53: logged, so a run shows when the long build started relative to the bind.
                 XSX_LOG_INFO("D3D12", "Building large compute pipeline ahead of its bind (variant bound before): " +
                                           DescribePsoProgram(pso_ref->classification) + " DXIL " +
                                           std::to_string(dxil_bytes / 1024u) + " KiB");
             }
         }
+        struct SlotRelease {
+            bool held;
+            ~SlotRelease() {
+                if (held) large_ahead::Release();
+            }
+        } slot_release{large_slot};
         static const bool trace_jobs = GetEnvironmentVariableW(L"XSX_TRACE_PSO_WORKERS", nullptr, 0) != 0;
         if (trace_jobs) {
             const auto& c = pso_ref->classification;
@@ -20764,7 +20867,7 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
         }
         (void)EnsurePsoMaterialized(owner, pso_ref.get(), speculative);
         if (trace_jobs) XSX_LOG_INFO("D3D12", "Worker finished pipeline variant=" + std::to_string(pso_ref->warm_variant));
-    });
+    }
 }
 
 
@@ -20923,14 +21026,18 @@ static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPi
     if (ID3D12PipelineState* r = xpso->ready_native.load(std::memory_order_acquire)) return r;
     if (xpso->native_attempted || !xpso->shaders_ok) return nullptr;
 
-    if (!MaterializeDeferredStagesLocked(d, xpso)) {
+    if (MaterializeDeferredStagesLocked(d, xpso)) {
+        CatalogLargeCompute(d, *xpso);  // PKT-54b: also a pipeline translated at its bind (no warm-up job)
+    } else {
         // PKT-53b: final for a failed translation (shaders_ok false) or one in the bind; not for an exception elsewhere.
         xpso->native_attempted = !xpso->shaders_ok || t_building_for_bind;
         xsx::GlobalTelemetry().psos_failed.fetch_add(1u, std::memory_order_relaxed);
         return nullptr;
     }
     auto* previous_native = PrepareNativeCompute(d, *xpso);
-    xpso->native_attempted = true;
+    // PKT-54b (Codex): only a bind's build marks the attempt. Set to true here, a worker's build that threw left the
+    // flag set until the outer handler took the mutex again; a bind in between returned no pipeline.
+    xpso->native_attempted = t_building_for_bind;
     if (xpso->plib_key_name.empty()) {
         xpso->plib_key_name = BuildDeterministicPsoKey(*xpso);
     }
@@ -23638,8 +23745,10 @@ HRESULT CreateXboxDeviceObject(void* adapter,
             for (auto& ch : host_stem) {
                 if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
             }
+            // PKT-54b (Codex, Hydrogen): xsx_pso_preload builds the title's pipeline library and must use its cache.
             const bool is_test_bin =
-                (host_stem.rfind(L"xsx_", 0u) == 0u) || (host_stem.find(L"test") != std::wstring::npos);
+                (host_stem.rfind(L"xsx_", 0u) == 0u && host_stem != L"xsx_pso_preload") ||
+                (host_stem.find(L"test") != std::wstring::npos);
             if (!is_test_bin) {
                 std::error_code ec;
                 const auto repo_cand = bin_dir.parent_path().parent_path();
