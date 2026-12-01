@@ -445,10 +445,10 @@ bool D3D12PsoLibrary::RecordProgramUse(std::uint64_t program) noexcept {
     return RecordProgramUseLocked(program);
 }
 
-bool D3D12PsoLibrary::WasShaderSetBound(std::uint64_t pso_hash) noexcept {
-    if (!pso_hash) return false;
+bool D3D12PsoLibrary::WasRecordedBound(std::uint64_t key) noexcept {
+    if (!key) return false;
     std::lock_guard lock(usage_mutex_);
-    return known_programs_.contains(pso_hash);
+    return known_programs_.contains(key);
 }
 
 bool D3D12PsoLibrary::RecordProgramUseLocked(std::uint64_t program) noexcept {

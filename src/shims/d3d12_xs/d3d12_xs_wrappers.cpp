@@ -20526,16 +20526,20 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
     // #72855e14 (2,728 KiB); in #10bo #411fd50d (2,488 KiB). All of them are recorded with their exact shader set
     // (pso_hash) in pso_first_use.txt; of the 141 compute pipelines >= 1 MiB in #10bq only these 9 were, and no
     // other was ever bound. PKT-48 had keyed on the looser variant match, which let 34 never-bound monsters in.
-    // Such a pipeline is now built ahead of its bind, first in the queue so the long build starts early in the
-    // loading phase; one already in the pipeline library only loads. Nothing else changes: a large compute pipeline
-    // without a recorded shader set still waits for its first bind.
-    const bool shader_set_bound = xpso->is_compute_pso && d->pso_library.WasShaderSetBound(xpso->classification.pso_hash);
+    // Such a pipeline is now built ahead of its bind; one already in the pipeline library only loads. Nothing else
+    // changes: a large compute pipeline without a recorded bind still waits for its first bind.
+    // PKT-53b (Codex and Hydrogen, review of PKT-53 with run #10bs): the check uses the pipeline variant, not the
+    // translated shader set (see WasRecordedBound), and only a variant whose first bind was slow (CostlyPreviouslyBound)
+    // goes first in the queue. With pso_hash and FirstBindGraphics for all, #10bs moved >= 512 compute jobs to the
+    // front, nearly all of them small, ahead of graphics pipelines waiting there.
+    const bool shader_set_bound = xpso->is_compute_pso && d->pso_library.WasRecordedBound(xpso->warm_variant);
     if (unbound_compute && shader_set_bound) {
-        prio = AsyncPsoPriority::FirstBindGraphics;
+        prio = warmup == PsoWarmup::CostlyPreviouslyBound ? AsyncPsoPriority::FirstBindGraphics
+                                                          : AsyncPsoPriority::PreviouslyBound;
         static std::atomic<std::uint32_t> ahead{0};
         const auto n = ahead.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (n <= 4u || std::has_single_bit(n)) {
-            XSX_LOG_INFO("D3D12", "Compute pipelines ahead of their bind (shader set bound in a run before): " +
+            XSX_LOG_INFO("D3D12", "Compute pipelines ahead of their bind (variant bound in a run before): " +
                                       std::to_string(n));
         }
     }
@@ -20576,7 +20580,7 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
             }
             if (dxil_bytes >= 1024u * 1024u) {
                 // PKT-53: logged, so a run shows when the long build started relative to the bind.
-                XSX_LOG_INFO("D3D12", "Building large compute pipeline ahead of its bind (shader set bound before): " +
+                XSX_LOG_INFO("D3D12", "Building large compute pipeline ahead of its bind (variant bound before): " +
                                           DescribePsoProgram(pso_ref->classification) + " DXIL " +
                                           std::to_string(dxil_bytes / 1024u) + " KiB");
             }
@@ -20591,6 +20595,13 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
         if (trace_jobs) XSX_LOG_INFO("D3D12", "Worker finished pipeline variant=" + std::to_string(pso_ref->warm_variant));
     });
 }
+
+// PKT-53b (Codex, review of PKT-53): set while a title thread builds a pipeline for its bind. Only a failure there is
+// final (native_attempted stays set). A build ahead of the bind, by a worker or at creation, that fails, for example
+// with E_OUTOFMEMORY while several large builds run, leaves the pipeline to the bind, which tries again. Before, a
+// previously bound variant's worker job ran with prewarm_only=false, so its failure made the bind return no pipeline
+// and the title's work with it was lost; PKT-53 sends the largest builds into that path.
+thread_local bool t_building_for_bind = false;
 
 ID3D12PipelineState* EnsurePsoMaterializedForBind(XboxDevice* d, XboxPipelineState* xpso) noexcept {
     if (!xpso) return nullptr;
@@ -20610,7 +20621,9 @@ ID3D12PipelineState* EnsurePsoMaterializedForBind(XboxDevice* d, XboxPipelineSta
     ID3D12PipelineState* ready = nullptr;
     {
         AsyncPsoCompilerPool::BindWait hold(d->async_pso_pool);
+        t_building_for_bind = true;  // PKT-53b: a failure of this build is final
         ready = EnsurePsoMaterialized(d, xpso);
+        t_building_for_bind = false;
     }
     const auto elapsed = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - start);
     // PKT-31 (RA P1-18): the title thread waits here while DXC and the driver build the pipeline. The longest wait
@@ -20727,8 +20740,9 @@ ID3D12PipelineState* EnsurePsoMaterialized(XboxDevice* d, XboxPipelineState* xps
     NotePsoBuildException(xpso, "native pipeline build", what);
     {
         // A speculative build that threw leaves the pipeline to its first bind (AUD-22, A22-03); a bind's build is final.
+        // PKT-53b: so is only a build for a bind; any other leaves the pipeline to the bind.
         std::lock_guard<std::mutex> lock(xpso->materialize_mutex);
-        xpso->native_attempted = !prewarm_only || xpso->recorded_use.load(std::memory_order_acquire);
+        xpso->native_attempted = t_building_for_bind && (!prewarm_only || xpso->recorded_use.load(std::memory_order_acquire));
     }
     xsx::GlobalTelemetry().psos_failed.fetch_add(1u, std::memory_order_relaxed);
     return xpso->ready_native.load(std::memory_order_acquire);
@@ -20991,7 +21005,8 @@ static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPi
     // AUD-22 (A22-03): a speculative build (a sibling or requested warm-up) that failed, out of memory with up to eight
     // driver builds in flight for example, does not decide the pipeline's real use: its first bind builds it again,
     // and only a failure there is final.
-    if (prewarm_only && !xpso->recorded_use.load(std::memory_order_acquire)) xpso->native_attempted = false;
+    if ((prewarm_only && !xpso->recorded_use.load(std::memory_order_acquire)) || !t_building_for_bind)
+        xpso->native_attempted = false;  // PKT-53b: only a build for a bind is final
     return nullptr;
 }
 

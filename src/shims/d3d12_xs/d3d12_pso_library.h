@@ -51,10 +51,11 @@ public:
     void Shutdown() noexcept;
     PsoWarmup TakeWarmup(const PsoClassification& pipeline, std::uint64_t variant) noexcept;
     bool RecordProgramUse(std::uint64_t program) noexcept;
-    // PKT-53 (DEC-230): whether a pipeline with exactly these shaders (PsoClassification::pso_hash) was bound in this
-    // or an earlier run (pso_first_use.txt records it at every first bind). Run #10bq: of 141 compute pipelines with
-    // at least 1 MiB of DXIL, the 9 with a recorded shader set were the only ones bound in any run.
-    bool WasShaderSetBound(std::uint64_t pso_hash) noexcept;
+    // PKT-53 (DEC-230): whether a key recorded at a first bind (pso_first_use.txt) is known, from earlier runs or this
+    // one. PKT-53b asks it with the pipeline variant (warm_variant: guest shaders, root signature, state, node mask),
+    // which, unlike the translated shader set (pso_hash), survives a translator change and tells apart two root
+    // signatures over the same shaders (Codex and Hydrogen, review of PKT-53).
+    bool WasRecordedBound(std::uint64_t key) noexcept;
     bool RecordSlowBind(const PsoClassification& pipeline) noexcept;
 
     static std::wstring BuildPsoKeyName(std::uint64_t hash_lo, std::uint64_t hash_hi) noexcept;

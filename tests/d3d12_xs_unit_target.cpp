@@ -3142,14 +3142,14 @@ bool TestShaderSetBindHistory(ID3D12Device* device) {
     std::ofstream(dir / "pso_first_use.txt") << "237fc5c42f241531\n";
     Library library;
     library.Initialize(device, dir, 0x1234ULL);
-    bool ok = Check(library.WasShaderSetBound(0x237fc5c42f241531ULL), "A shader set from the history file is known");
-    ok &= Check(!library.WasShaderSetBound(0xf10503dc5504f542ULL), "A shader set never bound is not known");
-    ok &= Check(!library.WasShaderSetBound(0), "No shader set (0) is never known");
-    ok &= Check(library.RecordProgramUse(0xf10503dc5504f542ULL) && library.WasShaderSetBound(0xf10503dc5504f542ULL),
-                "A shader set bound in this run is known afterwards");
+    bool ok = Check(library.WasRecordedBound(0x237fc5c42f241531ULL), "A variant from the history file is known");
+    ok &= Check(!library.WasRecordedBound(0xf10503dc5504f542ULL), "A variant never bound is not known");
+    ok &= Check(!library.WasRecordedBound(0), "The empty key (0) is never known");
+    ok &= Check(library.RecordProgramUse(0xf10503dc5504f542ULL) && library.WasRecordedBound(0xf10503dc5504f542ULL),
+                "A variant bound in this run is known afterwards");
     library.Shutdown();
     std::filesystem::remove_all(dir, ec);
-    if (ok) std::printf("[PASS] PKT-53 bind history knows exact shader sets from earlier runs and this one\n");
+    if (ok) std::printf("[PASS] PKT-53 bind history knows exact variants from earlier runs and this one\n");
     return ok;
 }
 
