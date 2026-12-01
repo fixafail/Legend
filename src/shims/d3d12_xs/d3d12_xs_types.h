@@ -148,6 +148,21 @@ struct XsxDetilerScratchTelemetry {
     std::uint64_t created_pages;
 };
 
+// PKT-54 (DEC-230): result of IXsxD3D12Diagnostics::PreloadComputeCatalog.
+struct XsxComputePreloadStats {
+    std::uint32_t entries = 0;          // well-formed catalog entries
+    std::uint32_t rejected = 0;         // malformed catalog files
+    std::uint32_t other_build = 0;      // written by another compiler fingerprint (skipped)
+    std::uint32_t missing_dxil = 0;     // DXIL no longer in the stage-1 shader cache
+    std::uint32_t dxil_mismatch = 0;    // DXIL size or SHA-256 differs from the entry
+    std::uint32_t in_library = 0;       // already in the pipeline library
+    std::uint32_t built = 0;            // built and stored in the pipeline library
+    std::uint32_t failed = 0;           // root signature or pipeline creation failed
+    double build_seconds = 0.0;         // sum of the native build times
+    double wall_seconds = 0.0;
+    double min_available_gb = 0.0;      // lowest free physical memory seen while building
+};
+
 struct IXsxD3D12Diagnostics : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE BindSwapChainWindow(HWND hwnd,
                                                             std::uint32_t width,
@@ -208,6 +223,11 @@ struct IXsxD3D12Diagnostics : IUnknown {
     // AUD-31 (A31-01): the next `count` pipeline builds throw inside the build, as an allocation or compiler failure
     // would; the build must fail and be counted (pso_build_exceptions) instead of ending the process.
     virtual void STDMETHODCALLTYPE InjectPsoBuildFaults(UINT count) = 0;
+    // PKT-54 (DEC-230): builds the compute catalog entries of this compiler build that are missing from the pipeline
+    // library, up to `parallel` at a time, a new one only while at least `min_available_mb` of physical memory is
+    // free; then flushes the library. Meant for a process without the title (xsx_pso_preload).
+    virtual HRESULT STDMETHODCALLTYPE PreloadComputeCatalog(UINT parallel, UINT min_available_mb,
+                                                            XsxComputePreloadStats* out) = 0;
 };
 
 } // namespace xsx::d3d

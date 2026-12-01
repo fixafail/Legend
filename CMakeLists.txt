@@ -159,6 +159,12 @@ add_executable(xsx_shader_corpus_tool
 )
 target_link_libraries(xsx_shader_corpus_tool PRIVATE xsx_shader xsx_core)
 
+# PKT-54 (DEC-230): builds the compute catalog into the native pipeline library without the title running.
+add_executable(xsx_pso_preload
+    src/tools/pso_preload.cpp
+)
+target_link_libraries(xsx_pso_preload PRIVATE xsx_core shim_d3d12_xs shim_xmem)
+
 add_executable(xsx_launcher
     src/loader/main.cpp
     src/loader/live_runner.cpp
@@ -198,6 +204,7 @@ add_xsx_shim(shim_d3d12_xs d3d12_xs src/shims/d3d12_xs/d3d12_xs.def
     src/shims/d3d12_xs/d3d12_pso_allowlist.cpp
     src/shims/d3d12_xs/d3d12_pso_classify.cpp
     src/shims/d3d12_xs/d3d12_pso_library.cpp
+    src/shims/d3d12_xs/d3d12_compute_catalog.cpp
     src/shims/d3d12_xs/d3d12_pipeline_stages.cpp
     src/shims/d3d12_xs/d3d12_page_pool.cpp
     src/shims/d3d12_xs/d3d12_pipe_markers.cpp
@@ -327,6 +334,7 @@ add_test(NAME xsx_xcrdapi_unit_test COMMAND xsx_xcrdapi_test_target)
 add_executable(xsx_d3d12_xs_test_target
     tests/d3d12_xs_unit_target.cpp
     src/shims/d3d12_xs/d3d12_pso_library.cpp
+    src/shims/d3d12_xs/d3d12_compute_catalog.cpp
     src/shims/d3d12_xs/d3d12_pso_classify.cpp
     src/shims/d3d12_xs/d3d12_quad_sample_mask.cpp
     src/shims/d3d12_xs/d3d12_input_upload.cpp

@@ -313,9 +313,10 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
                     __uuidof(ID3D12RootSignature), reinterpret_cast<void**>(&xrs->native));
                 if (SUCCEEDED(crs_hr) && xrs->native) {
                     xrs->has_directly_indexed_heaps = true;
-                    if (GetEnvironmentVariableW(L"XSX_PSO_DIAGNOSTICS_DIR", nullptr, 0))
-                        xrs->native->SetPrivateData(kSerializedValidationRoot,
-                            static_cast<UINT>(aug_blob->GetBufferSize()), aug_blob->GetBufferPointer());
+                    // PKT-54 (DEC-230): always attached (a few hundred bytes), not only for XSX_PSO_DIAGNOSTICS_DIR:
+                    // the compute catalog stores it so xsx_pso_preload can build the pipeline outside the title.
+                    xrs->native->SetPrivateData(kSerializedValidationRoot,
+                        static_cast<UINT>(aug_blob->GetBufferSize()), aug_blob->GetBufferPointer());
                 } else {
                     static std::atomic<int> aug_crs_warn{0};
                     if (aug_crs_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -421,8 +422,8 @@ HRESULT CreateWrappedGameRootSignature(ID3D12Device* native_dev,
         hr = native_dev->CreateRootSignature(node_mask, blob, blob_size,
                                              __uuidof(ID3D12RootSignature),
                                              reinterpret_cast<void**>(&xrs->native));
-        if (SUCCEEDED(hr) && xrs->native && blob_size <= UINT_MAX &&
-            GetEnvironmentVariableW(L"XSX_PSO_DIAGNOSTICS_DIR", nullptr, 0))
+        // PKT-54: always attached, see above.
+        if (SUCCEEDED(hr) && xrs->native && blob_size <= UINT_MAX)
             xrs->native->SetPrivateData(kSerializedValidationRoot, static_cast<UINT>(blob_size), blob);
     }
 

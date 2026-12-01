@@ -18,6 +18,7 @@
 #include "shims/xg_xs/xg_types.h"
 #include "shims/xmem/xmem_types.h"
 #include "shims/d3d12_xs/d3d12_pso_library.h"
+#include "shims/d3d12_xs/d3d12_compute_catalog.h"
 #include "shims/d3d12_xs/d3d12_quad_sample_mask.h"
 #include "shader/dxc_compiler.h"
 #include "quad_mask_test_support.h"
@@ -1777,10 +1778,13 @@ bool TestPsoBuildException(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
                           "AUD-31: a pipeline build fault at creation was not caught, failed and counted");
     if (eager_failing) Slot<ULONG(WINAPI*)(void*)>(eager_failing, 0x10)(eager_failing);
     // Deferred pipeline (built at its first bind): the bind's build fails, the draw does not run.
+    // PKT-53b: only a failure in the bind's own build is final; a worker's build ahead of the bind that fails leaves
+    // the pipeline to the bind. Three faults: a worker job takes at most two (its translation, then its build's), so
+    // whichever of worker and bind builds first, the bind's build fails.
     diag->SetForceAsyncPsoMode(true);
     diag->WaitForAsyncPsoIdle();
     const auto throws_before = throws.load();
-    diag->InjectPsoBuildFaults(1u);
+    diag->InjectPsoBuildFaults(3u);
     void* failing = rs ? MakeQuadMaskPso(dev, rs, vs, &red, 1u, 0xFFFFFFFFu, false) : nullptr;
     diag->SetForceAsyncPsoMode(false);
     QuadMaskTarget failed_target = MakeQuadMaskTarget(dev, 1u, false);
@@ -1792,7 +1796,7 @@ bool TestPsoBuildException(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
         BeginQuadMaskPass(cl, rs, failing, failed_target, false);
         DrawFullScreen(cl);
         diag->WaitForAsyncPsoIdle();
-        ok &= Check(throws.load() == throws_before + 1u, "AUD-31: an injected pipeline build fault was not caught and counted");
+        ok &= Check(throws.load() >= throws_before + 1u, "AUD-31: an injected pipeline build fault was not caught and counted");
         diag->InjectPsoBuildFaults(0u);
         void* good = MakeQuadMaskPso(dev, rs, vs, &red, 1u, 0x7FFFFFFFu, false);
         ok &= Check(good != nullptr, "AUD-31: a pipeline after a failed build could not be created");
@@ -1826,6 +1830,103 @@ bool TestPsoBuildException(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
     if (fence) fence->Release();
     diag->SetAllowGameRootSignatures(false);
     if (ok) std::printf("[PASS] AUD-31 a throwing pipeline build fails and is counted; the process and later pipelines go on\n");
+    return ok;
+}
+
+// PKT-53b (DEC-230, Codex's review of PKT-53): a pipeline whose build ahead of its bind fails (here an injected fault in
+// the worker's build, in a run E_OUTOFMEMORY while several large builds run) is built again by its bind and draws.
+// Before, a previously bound variant's worker build was final: the bind returned no pipeline and the draw was lost.
+bool TestPsoWorkerFaultRetriedAtBind(void* dev, xsx::d3d::IXsxD3D12Diagnostics* diag) {
+    using xsx::shader::ShaderStage;
+    diag->SetAllowGameRootSignatures(true);
+    void* queue = nullptr;
+    void* alloc = nullptr;
+    void* cl = nullptr;
+    ID3D12Fence* fence = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    Slot<HRESULT(WINAPI*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**)>(dev, 0x40)(dev, &qd, xsx::d3d::kIidID3D12CommandQueue, &queue);
+    Slot<HRESULT(WINAPI*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**)>(dev, 0x48)(
+        dev, D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), &alloc);
+    if (alloc)
+        Slot<HRESULT(WINAPI*)(void*, UINT, D3D12_COMMAND_LIST_TYPE, void*, void*, REFIID, void**)>(dev, 0x60)(
+            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, xsx::d3d::kIidID3D12GraphicsCommandList, &cl);
+    Slot<HRESULT(WINAPI*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**)>(dev, 0x120)(
+        dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
+    const auto vs = CompileTestShader(kFullScreenVs, ShaderStage::Vertex);
+    const auto red = CompileTestShader(kRedPs, ShaderStage::Pixel);
+    void* rs = MakeTitleRootSignature(dev);
+    auto& throws = xsx::GlobalTelemetry().pso_build_exceptions;
+    diag->SetForceAsyncPsoMode(true);
+    diag->WaitForAsyncPsoIdle();
+    const auto throws_before = throws.load();
+    diag->InjectPsoBuildFaults(1u);
+    // A sample mask no other test uses: a distinct pipeline, not one already built or in the library.
+    void* pso = rs ? MakeQuadMaskPso(dev, rs, vs, &red, 1u, 0x3FFFFFFFu, false) : nullptr;
+    diag->SetForceAsyncPsoMode(false);
+    diag->WaitForAsyncPsoIdle();  // the worker's build ran first and took the fault
+    const bool worker_failed = throws.load() == throws_before + 1u;
+    diag->InjectPsoBuildFaults(0u);
+    QuadMaskTarget target = MakeQuadMaskTarget(dev, 1u, false);
+    bool ok = Check(queue && cl && fence && !vs.empty() && !red.empty() && rs && pso && target.texture,
+                    "PKT-53b worker fault fixtures");
+    ok &= Check(worker_failed, "PKT-53b: the injected fault did not hit the worker's build ahead of the bind");
+    if (ok) {
+        BeginQuadMaskPass(cl, rs, pso, target, false);
+        DrawFullScreen(cl);
+        const bool closed = SUCCEEDED(Slot<HRESULT(WINAPI*)(void*)>(cl, 0x48)(cl));
+        Slot<void(WINAPI*)(void*, UINT, void* const*)>(queue, 0x50)(queue, 1u, &cl);
+        Slot<HRESULT(WINAPI*)(void*, ID3D12Fence*, UINT64)>(queue, 0x80)(queue, fence, 1);
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const bool finished = done && SUCCEEDED(fence->SetEventOnCompletion(1, done)) && WaitForSingleObject(done, 5000) == WAIT_OBJECT_0;
+        if (done) CloseHandle(done);
+        ok &= Check(closed && finished, "PKT-53b: the list did not close or complete");
+        ID3D12Device* native = diag->GetNativeDevice();
+        std::vector<std::uint32_t> px;
+        std::string error;
+        bool all_red = xsx::test::ReadTextureSamples(native, diag->UnwrapResourceNative(target.texture), px, error) && !px.empty();
+        for (const auto v : px) all_red &= v == kRed;
+        ok &= Check(all_red, "PKT-53b: the bind did not build again after the worker's failed build (draw lost)");
+        ok &= Check(native->GetDeviceRemovedReason() == S_OK, "PKT-53b: the device was removed");
+    }
+    for (void* obj : {pso, rs, cl, alloc, queue, target.texture, target.heap})
+        if (obj) Slot<ULONG(WINAPI*)(void*)>(obj, 0x10)(obj);
+    if (fence) fence->Release();
+    diag->SetAllowGameRootSignatures(false);
+    if (ok) std::printf("[PASS] PKT-53b a pipeline whose build failed in a worker is built by its bind and draws\n");
+    return ok;
+}
+
+// PKT-54 (DEC-230): a compute catalog entry survives writing and reading; a second write of the same key is refused;
+// a damaged file is counted, not read.
+bool TestComputeCatalogRoundTrip() {
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    const auto dir = std::filesystem::path(temp) / ("xsx_compute_catalog_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    xsx::d3d::ComputeCatalogEntry e;
+    e.compiler_fingerprint = 0x8A28D401D73BEE7BULL;
+    e.node_mask = 0;
+    e.plib_key = L"PSO_0ED6F219182D7DF2_73D3BF1731B8E856";
+    e.dxil_cache_key = "599951e0c26115d0e12dad332647c4de1042f18b21b5636ac4b7abd7819edf37";
+    e.dxil_size = 4174000;
+    for (std::size_t i = 0; i < e.dxil_sha256.size(); ++i) e.dxil_sha256[i] = static_cast<std::uint8_t>(i * 7u);
+    e.root_signature = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+    bool ok = Check(xsx::d3d::WriteComputeCatalogEntry(dir, e), "Write a compute catalog entry");
+    ok &= Check(!xsx::d3d::WriteComputeCatalogEntry(dir, e), "A second entry with the same key was written");
+    std::ofstream(dir / "PSO_BROKEN.cce") << "not an entry";
+    std::uint32_t rejected = 0;
+    const auto read = xsx::d3d::ReadComputeCatalog(dir, &rejected);
+    ok &= Check(read.size() == 1u && rejected == 1u, "Read back one entry and reject the damaged file");
+    if (read.size() == 1u) {
+        const auto& r = read[0];
+        ok &= Check(r.compiler_fingerprint == e.compiler_fingerprint && r.node_mask == e.node_mask &&
+                        r.plib_key == e.plib_key && r.dxil_cache_key == e.dxil_cache_key && r.dxil_size == e.dxil_size &&
+                        r.dxil_sha256 == e.dxil_sha256 && r.root_signature == e.root_signature,
+                    "The compute catalog entry read back differs");
+    }
+    std::filesystem::remove_all(dir, ec);
+    if (ok) std::printf("[PASS] PKT-54 compute catalog entries round-trip; duplicates and damaged files are refused\n");
     return ok;
 }
 
@@ -5442,6 +5543,8 @@ int main(int argc, char** argv) {
     if (!TestCommandListAbi(dev, diag)) return 1;
     if (!TestQuadSampleMask(dev, diag)) return 1;
     if (!TestPsoBuildException(dev, diag)) return 1;
+    if (!TestPsoWorkerFaultRetriedAtBind(dev, diag)) return 1;
+    if (!TestComputeCatalogRoundTrip()) return 1;
     {
         // AUD-31 (A31-N1): an APU address is the CPU address; above 4 GiB there is none (before: its low half).
         std::string report;

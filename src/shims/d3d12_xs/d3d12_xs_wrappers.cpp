@@ -44,7 +44,8 @@ extern "C" std::size_t WINAPI XMemCopyRemaps(std::uint64_t after, std::uintptr_t
 #include "shims/d3d12_xs/gfx10_surface_layout.h"
 #include "shader/shader_corpus.h"
 #include "shader/shader_cache.h"  // PKT-37: ComputeSha256 for guest blob names in draw captures
-#include "shims/d3d12_xs/bink_skip.h"  // PKT-39: XSX_SKIP_INTRO
+#include "shims/d3d12_xs/bink_skip.h"
+#include "shims/d3d12_xs/d3d12_compute_catalog.h"  // PKT-54  // PKT-39: XSX_SKIP_INTRO
 #include "shims/d3d12_xs/title_watchdog.h"  // PKT-46: XSX_DISABLE_TITLE_WATCHDOG
 #include "shims/d3d12_xs/va_trace.h"   // PKT-41: XSX_TRACE_VIRTUAL_ALLOC (diagnosis)
 #include "shader/dxc_compiler.h"
@@ -1404,6 +1405,8 @@ struct XboxPipelineState {
     // Whether the guest pixel shader writes memory (decides slot 75 SetPixelShaderDepthForceZOrderX).
     shader::GuestMemoryWrites ps_memory_writes = shader::GuestMemoryWrites::unknown;
     std::shared_ptr<PipelineStage> compute_source;
+    // PKT-54: the translated compute stage, for the compute catalog entry (its stage-1 cache key names the DXIL).
+    std::shared_ptr<PipelineStage> catalog_stage;
     std::shared_ptr<const shader::NativeShaderBinary> optimized_compute, optimized_pixel;
     std::wstring plib_key_name;
     std::atomic<bool> bounded_resource_tables{false};
@@ -2715,6 +2718,8 @@ struct DiagnosticsBridge final : public IXsxD3D12Diagnostics {
                                                   UINT* perm) override;
     UINT STDMETHODCALLTYPE DrainShaderNetReports() override;
     void STDMETHODCALLTYPE InjectPsoBuildFaults(UINT count) override;
+    HRESULT STDMETHODCALLTYPE PreloadComputeCatalog(UINT parallel, UINT min_available_mb,
+                                                    XsxComputePreloadStats* out) override;
 };
 
 void* CreateXboxDxgiDevice(XboxDevice* owner) noexcept;
@@ -15427,6 +15432,109 @@ extern std::atomic<std::uint32_t> g_pso_build_faults;
 void STDMETHODCALLTYPE DiagnosticsBridge::InjectPsoBuildFaults(UINT count) {
     g_pso_build_faults.store(count, std::memory_order_relaxed);
 }
+// PKT-54 (DEC-230): see d3d12_compute_catalog.h. Each entry is built exactly as the title's bind would build it
+// (same root signature bytes, DXIL, node mask and library key), so the bind's TryLoadCompute finds it.
+HRESULT STDMETHODCALLTYPE DiagnosticsBridge::PreloadComputeCatalog(UINT parallel, UINT min_available_mb,
+                                                                   XsxComputePreloadStats* out) {
+    if (!out || !dev || !dev->native) return E_INVALIDARG;
+    *out = {};
+    const auto t_start = xsx::QueryQpcNow();
+    const auto cache_dir = dev->recompiler.Cache().GetDirectory();
+    if (cache_dir.empty()) return E_FAIL;
+    std::uint32_t rejected = 0;
+    auto entries = ReadComputeCatalog(ComputeCatalogDirectory(cache_dir), &rejected);
+    out->entries = static_cast<std::uint32_t>(entries.size());
+    out->rejected = rejected;
+    const auto fingerprint = xsx::shader::GetEffectiveCompilerFingerprint64();
+    // Largest first: the longest builds start while the most memory is free.
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.dxil_size > b.dxil_size; });
+
+    std::mutex stats_mutex;
+    std::atomic<std::size_t> next{0};
+    std::atomic<unsigned> active{0};
+    double min_avail_gb = 1e9;
+    const auto available_mb = [] {
+        MEMORYSTATUSEX ms{sizeof(ms)};
+        return GlobalMemoryStatusEx(&ms) ? ms.ullAvailPhys / (1024ull * 1024ull) : 0ull;
+    };
+    const auto work = [&] {
+        for (std::size_t i; (i = next.fetch_add(1u)) < entries.size();) {
+            const auto& e = entries[i];
+            const auto count = [&](std::uint32_t XsxComputePreloadStats::*field) {
+                std::lock_guard lock(stats_mutex);
+                ++(out->*field);
+            };
+            if (e.compiler_fingerprint != fingerprint) {
+                count(&XsxComputePreloadStats::other_build);
+                continue;
+            }
+            std::vector<std::uint8_t> dxil;
+            if (!dev->recompiler.Cache().Lookup(e.dxil_cache_key, dxil)) {
+                count(&XsxComputePreloadStats::missing_dxil);
+                continue;
+            }
+            if (dxil.size() != e.dxil_size || xsx::shader::ComputeSha256(dxil.data(), dxil.size()) != e.dxil_sha256) {
+                count(&XsxComputePreloadStats::dxil_mismatch);
+                continue;
+            }
+            Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+            if (FAILED(dev->native->CreateRootSignature(e.node_mask, e.root_signature.data(), e.root_signature.size(),
+                                                        IID_PPV_ARGS(&root)))) {
+                count(&XsxComputePreloadStats::failed);
+                continue;
+            }
+            D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+            cd.pRootSignature = root.Get();
+            cd.CS = {dxil.data(), dxil.size()};
+            cd.NodeMask = e.node_mask;
+            if (ID3D12PipelineState* hit = dev->pso_library.TryLoadCompute(e.plib_key, cd)) {
+                hit->Release();
+                count(&XsxComputePreloadStats::in_library);
+                continue;
+            }
+            // Start a build only with enough free memory, unless nothing else is building (it would wait forever).
+            while (active.load() > 0u && available_mb() < min_available_mb) Sleep(500);
+            active.fetch_add(1u);
+            const auto t0 = xsx::QueryQpcNow();
+            ID3D12PipelineState* pso = nullptr;
+            const HRESULT hr = dev->native->CreateComputePipelineState(&cd, IID_PPV_ARGS(&pso));
+            const double seconds = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - t0) / 1e9;
+            const double avail_gb = available_mb() / 1024.0;
+            active.fetch_sub(1u);
+            if (FAILED(hr) || !pso) {
+                count(&XsxComputePreloadStats::failed);
+                char msg[200]{};
+                std::snprintf(msg, sizeof(msg), "Compute preload: build failed hr=0x%08lX after %.1f s, DXIL %llu KiB",
+                              static_cast<unsigned long>(hr), seconds,
+                              static_cast<unsigned long long>(e.dxil_size / 1024u));
+                XSX_LOG_WARN("D3D12", msg);
+                continue;
+            }
+            const bool stored = dev->pso_library.Store(e.plib_key, pso);
+            pso->Release();
+            {
+                std::lock_guard lock(stats_mutex);
+                if (stored) ++out->built;
+                else ++out->failed;
+                out->build_seconds += seconds;
+                min_avail_gb = (std::min)(min_avail_gb, avail_gb);
+            }
+            char msg[256]{};
+            std::snprintf(msg, sizeof(msg), "Compute preload: built %ls (DXIL %llu KiB) in %.1f s, %.1f GB free%s",
+                          e.plib_key.c_str(), static_cast<unsigned long long>(e.dxil_size / 1024u), seconds, avail_gb,
+                          stored ? "" : ", NOT stored");
+            XSX_LOG_INFO("D3D12", msg);
+        }
+    };
+    std::vector<std::thread> threads;
+    const unsigned n = (std::max)(1u, parallel);
+    for (unsigned t = 0; t < n; ++t) threads.emplace_back(work);
+    for (auto& t : threads) t.join();
+    (void)dev->pso_library.FlushToDisk(true);
+    out->min_available_gb = min_avail_gb > 1e8 ? 0.0 : min_avail_gb;
+    out->wall_seconds = xsx::QpcDeltaToNs(xsx::QueryQpcNow() - t_start) / 1e9;
+    return S_OK;
+}
 UINT STDMETHODCALLTYPE DiagnosticsBridge::DrainShaderNetReports() {
     if (!dev) return 0u;
     dev->DrainNetReports("diagnostics");
@@ -17543,6 +17651,7 @@ static HRESULT Dev_CreateComputePipelineStateUnguarded(XboxDevice* d, const D3D1
             xpso->deferred_stages, xpso->cached_stage_dxil, xpso->guest_stages_hash, cs, translated.CS,
             nullptr, &xpso->compute_source, nullptr, &cs_meta_stage);
         if (cs_meta_stage) {
+            xpso->catalog_stage = cs_meta_stage;  // PKT-54
             xpso->has_spilled_user_data = cs_meta_stage->has_spilled_user_data;
             xpso->cs_threads = cs_meta_stage->cs_threads;
         }
@@ -20407,6 +20516,13 @@ static void NotePsoBuildException(const XboxPipelineState* xpso, const char* whe
     }
 }
 
+// PKT-53b (Codex, review of PKT-53): set while a title thread builds a pipeline for its bind. Only a failure there is
+// final (native_attempted stays set). A build ahead of the bind, by a worker or at creation, that fails, for example
+// with E_OUTOFMEMORY while several large builds run, leaves the pipeline to the bind, which tries again. Before, a
+// previously bound variant's worker job ran with prewarm_only=false, so its failure made the bind return no pipeline
+// and the title's work with it was lost; PKT-53 sends the largest builds into that path.
+thread_local bool t_building_for_bind = false;
+
 std::atomic<std::uint32_t> g_pso_build_faults{0}; // AUD-31: test hook (DiagnosticsBridge::InjectPsoBuildFaults)
 
 static void MaybeThrowInjectedPsoBuildFault() {
@@ -20473,9 +20589,63 @@ bool MaterializeDeferredStagesLocked(XboxDevice* d, XboxPipelineState* xpso) noe
     } catch (...) {
     }
     NotePsoBuildException(xpso, "stage translation", what);
-    xpso->shaders_ok = false;
-    xpso->deferred_stages.clear();
+    // PKT-53b: an exception (std::bad_alloc while several large builds hold memory, for example) outside a title
+    // thread's bind keeps the stages, so the bind translates them again; only a failure in the bind's own translation is
+    // final. A retry is safe: every stage rewrites its outputs, the merges are idempotent. A translation that returns no
+    // result (above, in the loop) stays final: it is deterministic.
+    if (t_building_for_bind) {
+        xpso->shaders_ok = false;
+        xpso->deferred_stages.clear();
+    }
     return false;
+}
+
+// PKT-54 (DEC-230): writes the compute catalog entry of a translated large compute pipeline (see
+// d3d12_compute_catalog.h), once per library key and process. Called by the worker job under the pipeline's
+// materialize mutex, after its stages are translated.
+void CatalogLargeCompute(XboxDevice* d, XboxPipelineState& pso) noexcept {
+    try {
+        if (!pso.is_compute_pso || !pso.cached_owned_rs || !pso.catalog_stage ||
+            pso.cached_compute_dxil.BytecodeLength < 1024u * 1024u || pso.optimized_compute) return;
+        const auto cache_dir = d->recompiler.Cache().GetDirectory();
+        if (cache_dir.empty()) return;
+        PipelineStage::Result compiled;
+        {
+            std::lock_guard guard(pso.catalog_stage->metadata_mutex);
+            compiled = pso.catalog_stage->compiled;
+        }
+        // The entry names the DXIL by its stage-1 cache key: only when the pipeline uses exactly that stage's DXIL.
+        if (!compiled || compiled->cache_key_hex.empty() ||
+            compiled->dxil_bytecode.data() != pso.cached_compute_dxil.pShaderBytecode ||
+            compiled->dxil_bytecode.size() != pso.cached_compute_dxil.BytecodeLength) return;
+        ComputeCatalogEntry entry;
+        entry.plib_key = pso.plib_key_name.empty() ? BuildDeterministicPsoKey(pso) : pso.plib_key_name;
+        static std::mutex seen_mutex;
+        static std::unordered_set<std::wstring> seen;
+        {
+            std::lock_guard lock(seen_mutex);
+            if (!seen.insert(entry.plib_key).second) return;
+        }
+        UINT n = 0;
+        if (FAILED(pso.cached_owned_rs->GetPrivateData(kSerializedValidationRoot, &n, nullptr)) || !n) return;
+        entry.root_signature.resize(n);
+        if (FAILED(pso.cached_owned_rs->GetPrivateData(kSerializedValidationRoot, &n, entry.root_signature.data()))) return;
+        entry.compiler_fingerprint = xsx::shader::GetEffectiveCompilerFingerprint64();
+        entry.node_mask = pso.cached_compute_node_mask;
+        entry.dxil_cache_key = compiled->cache_key_hex;
+        entry.dxil_size = pso.cached_compute_dxil.BytecodeLength;
+        entry.dxil_sha256 = xsx::shader::ComputeSha256(pso.cached_compute_dxil.pShaderBytecode,
+                                                       pso.cached_compute_dxil.BytecodeLength);
+        if (WriteComputeCatalogEntry(ComputeCatalogDirectory(cache_dir), entry)) {
+            static std::atomic<std::uint32_t> written{0};
+            const auto count = written.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (count <= 4u || std::has_single_bit(count))
+                XSX_LOG_INFO("D3D12", "Compute catalog entries written: " + std::to_string(count) + " (latest " +
+                                          DescribePsoProgram(pso.classification) + ", DXIL " +
+                                          std::to_string(entry.dxil_size / 1024u) + " KiB)");
+        }
+    } catch (...) {
+    }
 }
 
 void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warmup) noexcept {
@@ -20571,6 +20741,7 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
                 if (pso_ref->ready_native.load(std::memory_order_acquire)) return;
                 (void)MaterializeDeferredStagesLocked(owner, pso_ref.get());
                 dxil_bytes = pso_ref->cached_compute_dxil.BytecodeLength;
+                CatalogLargeCompute(owner, *pso_ref);  // PKT-54
             }
             if (dxil_bytes >= 1024u * 1024u && !shader_set_bound &&
                 !pso_ref->recorded_use.load(std::memory_order_acquire)) {
@@ -20596,12 +20767,6 @@ void EnqueueAsyncPsoBuild(XboxDevice* d, XboxPipelineState* xpso, PsoWarmup warm
     });
 }
 
-// PKT-53b (Codex, review of PKT-53): set while a title thread builds a pipeline for its bind. Only a failure there is
-// final (native_attempted stays set). A build ahead of the bind, by a worker or at creation, that fails, for example
-// with E_OUTOFMEMORY while several large builds run, leaves the pipeline to the bind, which tries again. Before, a
-// previously bound variant's worker job ran with prewarm_only=false, so its failure made the bind return no pipeline
-// and the title's work with it was lost; PKT-53 sends the largest builds into that path.
-thread_local bool t_building_for_bind = false;
 
 ID3D12PipelineState* EnsurePsoMaterializedForBind(XboxDevice* d, XboxPipelineState* xpso) noexcept {
     if (!xpso) return nullptr;
@@ -20759,7 +20924,8 @@ static ID3D12PipelineState* EnsurePsoMaterializedUnguarded(XboxDevice* d, XboxPi
     if (xpso->native_attempted || !xpso->shaders_ok) return nullptr;
 
     if (!MaterializeDeferredStagesLocked(d, xpso)) {
-        xpso->native_attempted = true;
+        // PKT-53b: final for a failed translation (shaders_ok false) or one in the bind; not for an exception elsewhere.
+        xpso->native_attempted = !xpso->shaders_ok || t_building_for_bind;
         xsx::GlobalTelemetry().psos_failed.fetch_add(1u, std::memory_order_relaxed);
         return nullptr;
     }
@@ -21904,6 +22070,7 @@ static HRESULT Dev2_CreatePipelineStateUnguarded(XboxDevice* d, const D3D12_PIPE
     xpso->pixel_source = std::move(final_pixel_source);
     xpso->compute_source = std::move(final_compute_source);
     if (final_cs_meta_stage) {
+        xpso->catalog_stage = final_cs_meta_stage;  // PKT-54
         xpso->has_spilled_user_data = final_cs_meta_stage->has_spilled_user_data;
         xpso->cs_threads = final_cs_meta_stage->cs_threads;
     }
