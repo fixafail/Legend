@@ -98,13 +98,18 @@ struct Store {
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
+    /// Bytes currently held by entries queued for the writer in folder mode
+    /// (`entries.is_some()`), decremented when each job finishes or fails to send.
+    queued_bytes: Arc<AtomicU64>,
     /// What `pending` retains for this process, with no `entries`
     /// ([`retain`]): untouched while there is a writer. Always locked after
     /// `pending`.
     retained: Mutex<Retained>,
-    /// The most bytes `retained` holds ([`retain`]): [`retained_cap_now`]
-    /// for the run's store, given outright by tests so that none of them
-    /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
+    /// The most bytes kept in memory — both `retained` without a folder
+    /// ([`retain`]) and queued writer entries in folder mode ([`keep`]):
+    /// [`retained_cap_now`] for the run's store, given outright by tests so
+    /// that none of them depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the
+    /// environment.
     retained_cap: u64,
 }
 
@@ -174,7 +179,13 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self {
+            entries,
+            pending: Arc::default(),
+            queued_bytes: Arc::new(AtomicU64::new(0)),
+            retained: Mutex::default(),
+            retained_cap,
+        }
     }
 
     fn on_disk(&self, name: &str) -> bool {
@@ -620,9 +631,11 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
-    /// Entries in the writer's queue now, and the most at once.
+    /// Entries in the writer's queue now, the most at once, and entries
+    /// skipped because the writer queue hit `retained_cap`.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    queue_skipped: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -647,6 +660,7 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    queue_skipped: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -812,32 +826,76 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        queued_bytes: Arc<AtomicU64>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
+/// In folder mode, also enforces `store.retained_cap` on queued writer bytes:
+/// if enqueueing `blob` would exceed the cap, the enqueue is skipped cleanly
+/// (the pipeline will simply be compiled again on the next run).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    keep_with(store, name, blob, replace, send);
+}
+
+fn keep_with(
+    store: &Store,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+    enqueue: impl FnOnce(Job) -> bool,
+) -> bool {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
-        return;
+        return true;
     };
-    pending.insert(name.to_owned(), blob.clone());
+    let len = blob.len() as u64;
+    let queued = store.queued_bytes.load(Relaxed);
+    if store.retained_cap == 0 || queued.saturating_add(len) > store.retained_cap {
+        if COUNTS.queue_skipped.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                cap_mb = store.retained_cap >> 20,
+                "pipeline blobs: writer queue reached memory cap, skipping blob enqueue \
+                 (skipped pipelines will compile again on the next run; said once)"
+            );
+        }
+        return false;
+    }
+    let prev = pending.insert(name.to_owned(), blob.clone());
+    store.queued_bytes.fetch_add(len, Relaxed);
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry {
+    if !enqueue(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
+        queued_bytes: store.queued_bytes.clone(),
         name: name.to_owned(),
         blob,
         replace,
     }) {
-        pending.remove(name);
+        match prev {
+            Some(old) => {
+                pending.insert(name.to_owned(), old);
+            }
+            None => {
+                pending.remove(name);
+            }
+        }
+        store.queued_bytes.fetch_sub(len, Relaxed);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        return false;
     }
+    true
 }
 
 /// The entries given to the writer and not written yet.
@@ -852,11 +910,12 @@ pub(crate) fn queue_peak() -> u64 {
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
+fn forget(pending: &Pending, queued_bytes: &AtomicU64, name: &str, blob: &Arc<[u8]>) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
     if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
         pending.remove(name);
     }
+    queued_bytes.fetch_sub(blob.len() as u64, Relaxed);
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
@@ -874,9 +933,9 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
+                    Job::Entry { dir, pending, queued_bytes, name, blob, replace } => {
                         write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
+                        forget(&pending, &queued_bytes, &name, &blob);
                     }
                     Job::Created => {
                         save_created();
@@ -996,6 +1055,7 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_skipped = COUNTS.queue_skipped.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),

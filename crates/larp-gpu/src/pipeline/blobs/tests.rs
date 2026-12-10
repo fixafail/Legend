@@ -533,3 +533,84 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn folder_mode_writer_queue_enforces_retained_cap_and_resumes_after_drain() {
+    let scratch = Scratch::new();
+    let store = Store::new(&scratch.0, Scope::NativeWindows(Some(A)), 10);
+    assert!(store.entries.is_some());
+
+    let mut jobs = Vec::new();
+    // Single oversized blob is skipped without entering pending or queue.
+    assert!(!keep_with(&store, "huge", blob(11), false, |job| {
+        jobs.push(job);
+        true
+    }));
+    assert_eq!(store.queued_bytes.load(Relaxed), 0);
+    assert!(store.pending.lock().unwrap().is_empty());
+    assert!(jobs.is_empty());
+
+    // Enqueue up to exact cap (4 + 6 == 10).
+    assert!(keep_with(&store, "a", blob(4), false, |job| {
+        jobs.push(job);
+        true
+    }));
+    assert!(keep_with(&store, "b", blob(6), false, |job| {
+        jobs.push(job);
+        true
+    }));
+    assert_eq!(store.queued_bytes.load(Relaxed), 10);
+    assert_eq!(jobs.len(), 2);
+
+    // Additional blob past cap is skipped cleanly while queued entries stay intact.
+    assert!(!keep_with(&store, "c", blob(1), false, |job| {
+        jobs.push(job);
+        true
+    }));
+    assert_eq!(store.queued_bytes.load(Relaxed), 10);
+    assert!(!store.pending.lock().unwrap().contains_key("c"));
+    assert_eq!(jobs.len(), 2);
+
+    // Simulate the writer finishing "a": 4 bytes freed, so "c" (4 bytes) now fits.
+    match jobs.remove(0) {
+        Job::Entry { pending, queued_bytes, name, blob, .. } => {
+            assert_eq!(name, "a");
+            forget(&pending, &queued_bytes, &name, &blob);
+        }
+        Job::Created => unreachable!(),
+    }
+    assert_eq!(store.queued_bytes.load(Relaxed), 6);
+    assert!(!store.pending.lock().unwrap().contains_key("a"));
+
+    assert!(keep_with(&store, "c", blob(4), false, |job| {
+        jobs.push(job);
+        true
+    }));
+    assert_eq!(store.queued_bytes.load(Relaxed), 10);
+    assert!(store.pending.lock().unwrap().contains_key("c"));
+
+    // Failed send rolls back pending and queued_bytes cleanly.
+    for job in jobs.drain(..) {
+        match job {
+            Job::Entry { pending, queued_bytes, name, blob, .. } => {
+                forget(&pending, &queued_bytes, &name, &blob);
+            }
+            Job::Created => unreachable!(),
+        }
+    }
+    assert_eq!(store.queued_bytes.load(Relaxed), 0);
+    assert!(store.pending.lock().unwrap().is_empty());
+    assert!(!keep_with(&store, "d", blob(4), false, |_| false));
+    assert_eq!(store.queued_bytes.load(Relaxed), 0);
+    assert!(store.pending.lock().unwrap().is_empty());
+
+    // End-to-end: folder mode with cap 0 compiles cleanly without writing or queueing.
+    let zero_cap = Store::new(&scratch.0, Scope::NativeWindows(Some(A)), 0);
+    let driver = Driver::default();
+    assert!(!driver.request(&zero_cap, BLOB_A, false));
+    assert!(!driver.request(&zero_cap, BLOB_A, false));
+    driver.assert_calls(&[Call::Compiled, Call::Compiled]);
+    assert_eq!(zero_cap.queued_bytes.load(Relaxed), 0);
+    assert!(zero_cap.pending.lock().unwrap().is_empty());
+    assert!(!entry(&zero_cap).exists());
+}
