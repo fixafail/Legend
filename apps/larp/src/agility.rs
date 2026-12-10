@@ -62,16 +62,16 @@ fn agility_version(dll: &[u8]) -> Option<u32> {
 }
 
 /// The version Windows' own runtime exports (System32's `D3D12Core.dll`);
-/// asking for it, or less, keeps that runtime. 4 (the first Agility SDK's)
-/// where the file is missing or unreadable.
+/// asking for it, or less, keeps that runtime. 1 where the file is missing or
+/// unreadable (Windows 10 22H2's inbox runtime exports 2).
 fn os_runtime() -> u32 {
     let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
     std::fs::read(system.join("System32").join("D3D12Core.dll"))
         .ok()
         .and_then(|dll| exported_sdk_version(&dll))
         // Wine's own exports the name as code, not as the version.
-        .filter(|v| (4..10_000).contains(v))
-        .unwrap_or(4)
+        .filter(|v| (1..10_000).contains(v))
+        .unwrap_or(1)
 }
 
 /// The `D3D12SDKVersion` a `D3D12Core.dll` exports (a PE32+ data export).
@@ -425,5 +425,13 @@ mod tests {
         padded[0x260..0x264].copy_from_slice(&620u32.to_le_bytes());
         padded[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x1060u32.to_le_bytes());
         assert_eq!(exported_sdk_version(&padded), None);
+    }
+
+    #[test]
+    fn windows_10_inbox_sdk_version_is_accepted_by_os_runtime_filter() {
+        let mut win10 = synthetic_pe(0x1000, 0x60);
+        win10[0x200 + 0x42..0x200 + 0x46].copy_from_slice(&2u32.to_le_bytes());
+        let v = exported_sdk_version(&win10).filter(|v| (1..10_000).contains(v));
+        assert_eq!(v, Some(2));
     }
 }
