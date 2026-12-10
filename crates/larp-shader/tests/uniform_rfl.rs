@@ -1006,5 +1006,73 @@ fn case9_negative_wave_section_and_waterfall() {
     }
 }
 
+// =========================================================================
+// Test Case 10 — Case 2C Soundness Hardening: reject multi-write VALU
+//                (e.g. `v_div_scale_f32` writing VGPR + VCC) and `v_movrel*`
+// =========================================================================
+
+#[test]
+fn case10_case2c_rejects_multi_write_valu_and_movrel() {
+    // 10a: Guarded `v_readfirstlane_b32 s6, v1` consumed only by guarded
+    //      `v_div_scale_f32 v4, vcc, s6, v2, v3` (writes VGPR + VCC!).
+    //      Even though the VALU is guarded by the same EXEC, its extra VCC write
+    //      is not a single-VGPR write, so Case 2C must reject demotion!
+    let v_div_scale_f32 = |vdst: u8, sdst: u8, src0: u16, src1: u16, src2: u16| -> [u32; 2] {
+        [
+            0xD400_0000 | (0x16D << 16) | ((sdst as u32 & 0x7F) << 8) | vdst as u32,
+            ((src2 as u32 & 0x1FF) << 18) | ((src1 as u32 & 0x1FF) << 9) | (src0 as u32 & 0x1FF),
+        ]
+    };
+    let mut body_div = vec![
+        v_mov_b32(4, inline_u(0) as u16),
+        v_mov_b32(2, 0),
+        v_mov_b32(3, 1),
+        v_mov_b32(1, vgpr(0)),
+        v_cmp_lt_u32(inline_u(32) as u16, 0),
+        s_and_saveexec_b64(12, VCC_LO),
+        v_mov_b32(1, 0),
+        v_readfirstlane_b32(6, 1),
+    ];
+    body_div.extend_from_slice(&v_div_scale_f32(4, VCC_LO, 6, vgpr(2), vgpr(3)));
+    body_div.push(s_or_b64(EXEC_LO, EXEC_LO, 12));
+    body_div.extend_from_slice(&buffer_store_dword(4, 8, 0));
+    let native_div = make_cs_program(&body_div, &[], &[]);
+
+    // 10b: Guarded `v_readfirstlane_b32 s6, v1` routed into `m0` for guarded
+    //      `v_movreld_b32 v4, v2` (M0-relative multi-VGPR write).
+    //      Case 2C must reject M0 / `v_movrel*` consumers!
+    const M0: u8 = 124;
+    let mut body_movrel = vec![
+        v_mov_b32(4, inline_u(0) as u16),
+        v_mov_b32(5, inline_u(0) as u16),
+        v_mov_b32(2, 1),
+        v_mov_b32(1, vgpr(0)),
+        v_cmp_lt_u32(inline_u(32) as u16, 0),
+        s_and_saveexec_b64(12, VCC_LO),
+        v_mov_b32(1, 0),
+        v_readfirstlane_b32(6, 1),
+        s_mov_b32(M0, 6),
+        vop1(0x42, 4, vgpr(2)), // v_movreld_b32 v4, v2
+        s_or_b64(EXEC_LO, EXEC_LO, 12),
+    ];
+    body_movrel.extend_from_slice(&buffer_store_dword(4, 8, 0));
+    let native_movrel = make_cs_program(&body_movrel, &[], &[]);
+
+    for (tag, native) in [("case10a_div_scale", &native_div), ("case10b_movreld", &native_movrel)] {
+        for (wave32, nvidia, label) in [(true, true, "wave32/NVIDIA"), (false, false, "wave64/AMD")] {
+            with_host(wave32, nvidia, || {
+                let shader = emit_cs(native, None);
+                validate_dxil(&shader.dxil, &format!("{tag} {label}"));
+                let stats = dxil_stats(&shader.dxil);
+                assert!(
+                    stats.symbols.contains("dx.op.waveReadLaneFirst.i32"),
+                    "{tag} {label}: Case 2C MUST reject multi-write/movrel consumer, symbols={:?}",
+                    stats.symbols
+                );
+            });
+        }
+    }
+}
+
 // Keep `s_branch` available for future control-flow test variants without unused warning.
 const _: fn(i16) -> u32 = s_branch;

@@ -581,10 +581,12 @@ fn all_readers_guarded(
                         || vf.sdwa.is_some()
                         || uname.starts_with("v_cmp")
                         || uname.starts_with("v_mbcnt")
+                        || uname.starts_with("v_movrel")
                         || uname.contains("lane")
                         || uname.contains("_co_")
                         || uname.contains("_ci_")
                         || !matches!(vf.dst, Some(Operand::Vector { .. }))
+                        || !matches!(inst.writes.as_slice(), &[(Reg::V(_), _)])
                     {
                         return false;
                     }
@@ -883,8 +885,7 @@ pub(super) fn find(
         }
         let is_unif_input = matches!(
             (reg, io_map.get(&v)),
-            (Reg::S(c), None | Some(Input::GroupId(_)))
-                if c != EXEC && c != EXEC + 1 && c != VCC && c != VCC + 1
+            (Reg::S(c), None | Some(Input::GroupId(_))) if c < 106
         );
         if is_unif_input {
             scalars.insert(v);

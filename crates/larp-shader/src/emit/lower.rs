@@ -14316,7 +14316,8 @@ impl<'a> Lower<'a> {
             "v_readfirstlane_b32"
                 if self.uniform_rfl.demoted.contains(&(self.cur_ir, self.cur_inst))
                     && !self.uniform_rfl.free_reads.contains(&(self.cur_ir, self.cur_inst))
-                    && (guard.is_none() || self.scalars.needed.is_empty()) =>
+                    && (guard.is_none()
+                        || (self.scalars.needed.is_empty() && self.made_of.makes.is_empty())) =>
             {
                 // Proven wave64-uniform across all active lanes with no inactive-lane
                 // observation: neither LDS exchange (wave32) nor `waveReadLaneFirst` (wave64).
