@@ -318,6 +318,98 @@ struct FixedFuncs {
     binding: Option<u32>,
 }
 
+/// Per-module function metadata and reusable scratch buffers shared across
+/// rounds of [`Module::merge`] inside [`Module::optimise`], eliminating
+/// repeated `dx.op.` string lookups and per-round heap reallocations.
+struct MergeCache {
+    create_handle_from_heap_fn: Option<u32>,
+    annotate_fn: Option<u32>,
+    raw_buf_load_fn: Vec<bool>,
+    raw_srv_load_fn: Vec<bool>,
+    is_buf_store_fn: Vec<bool>,
+    has_raw_load: bool,
+    has_raw_srv_load: bool,
+    has_buf_store_fn: bool,
+    fixed_funcs: FixedFuncs,
+    index_kinds: Vec<u8>,
+    region_entry: Vec<usize>,
+    region_exit: Vec<usize>,
+    raw_load_unsafe_narrow: Vec<bool>,
+    repl: Vec<Option<V>>,
+    known_dom_loads: FxHashMap<(usize, u32, [V; 5]), V>,
+    dom_loads_undo: Vec<(usize, u32, [V; 5])>,
+    known_raw: FxHashMap<(u32, V, V, V), (u8, u32)>,
+    known_raw_undo: Vec<((u32, V, V, V), Option<(u8, u32)>)>,
+    read_raw: FxHashMap<(u32, V, V, V), (u8, u32)>,
+    joins: FxHashMap<Vec<(usize, V)>, V>,
+}
+
+impl MergeCache {
+    fn new(m: &Module) -> Self {
+        let n = m.funcs.len();
+        let mut create_handle_from_heap_fn = None;
+        let mut annotate_fn = None;
+        let mut binding_fn = None;
+        let mut raw_buf_load_fn = Vec::with_capacity(n);
+        let mut raw_srv_load_fn = Vec::with_capacity(n);
+        let mut buf_load = Vec::with_capacity(n);
+        let mut is_buf_store_fn = Vec::with_capacity(n);
+        let mut has_raw_load = false;
+        let mut has_raw_srv_fn = false;
+        let mut has_buf_store_fn = false;
+        for (idx, f) in m.funcs.iter().enumerate() {
+            let name = f.name.as_str();
+            let short = name.strip_prefix("dx.op.").unwrap_or(name);
+            let is_raw = short.starts_with("rawBufferLoad.");
+            let is_raw_srv = name.starts_with("dx.op.rawBufferLoad.");
+            let is_buf = short.starts_with("rawBufferLoad") || short.starts_with("bufferLoad");
+            let is_store = short.starts_with("bufferStore")
+                || short.starts_with("rawBufferStore")
+                || short.starts_with("atomic");
+            has_raw_load |= is_raw;
+            has_raw_srv_fn |= is_raw_srv;
+            has_buf_store_fn |= is_store;
+            raw_buf_load_fn.push(is_raw);
+            raw_srv_load_fn.push(is_raw_srv);
+            buf_load.push(is_buf);
+            is_buf_store_fn.push(is_store);
+            if name == "dx.op.createHandleFromHeap" {
+                create_handle_from_heap_fn = Some(idx as u32);
+            } else if name == "dx.op.annotateHandle" {
+                annotate_fn = Some(idx as u32);
+            } else if name == "dx.op.createHandleFromBinding" {
+                binding_fn = Some(idx as u32);
+            }
+        }
+        Self {
+            create_handle_from_heap_fn,
+            annotate_fn,
+            raw_buf_load_fn,
+            raw_srv_load_fn,
+            is_buf_store_fn,
+            has_raw_load,
+            has_raw_srv_load: annotate_fn.is_some() && has_raw_srv_fn,
+            has_buf_store_fn,
+            fixed_funcs: FixedFuncs {
+                buf_load,
+                annotate: annotate_fn,
+                binding: binding_fn,
+            },
+            index_kinds: Vec::new(),
+            region_entry: Vec::new(),
+            region_exit: Vec::new(),
+            raw_load_unsafe_narrow: Vec::new(),
+            repl: Vec::new(),
+            known_dom_loads: FxHashMap::default(),
+            dom_loads_undo: Vec::new(),
+            known_raw: FxHashMap::default(),
+            known_raw_undo: Vec::new(),
+            read_raw: FxHashMap::default(),
+            joins: FxHashMap::default(),
+        }
+    }
+}
+
 /// Handle category for guarded same-BB `rawBufferLoad.i32(mask=1)` coalescing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CoalesceHandle {
@@ -477,6 +569,7 @@ impl Module {
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS) != 0 {
             let effects = effects.as_deref().expect("effects computed");
+            let mut merge_cache = MergeCache::new(self);
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -485,7 +578,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.factor_select_i1();
                 }
-                changed |= self.merge(passes, effects);
+                changed |= self.merge(passes, effects, &mut merge_cache);
                 if passes & LOADS != 0 {
                     changed |= self.coalesce_raw_loads(effects);
                 }
@@ -1750,19 +1843,9 @@ impl Module {
     }
 
     /// Whether the program holds a store to a buffer or an atomic (texture
-    /// stores change no buffer).
-    fn stores_to_buffers(&self) -> bool {
-        let is_store: Vec<bool> = self
-            .funcs
-            .iter()
-            .map(|f| {
-                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
-                name.starts_with("bufferStore")
-                    || name.starts_with("rawBufferStore")
-                    || name.starts_with("atomic")
-            })
-            .collect();
-        if !is_store.iter().any(|&s| s) {
+    /// stores change no buffer), using precomputed per-function store flags.
+    fn stores_to_buffers(&self, is_store: &[bool], has_store_fn: bool) -> bool {
+        if !has_store_fn {
             return false;
         }
         self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
@@ -1849,16 +1932,26 @@ impl Module {
         Some(((*f, args[1], args[2], args[3]), m))
     }
 
-    /// Per instruction: how `dx.op.createHandleFromHeap` calls use it as their
-    /// heap index (`1` = uniform, `2` = non-uniform, `0` = not a heap index).
+    /// Populates `kinds` per instruction with how `dx.op.createHandleFromHeap`
+    /// calls use it as their heap index (`1` = uniform, `2` = non-uniform,
+    /// `0` = not a heap index).
+    ///
+    /// Early-outs with `kinds.clear()` when the module has no
+    /// `createHandleFromHeap` or when every heap handle in the module shares a
+    /// single uniformity kind (making `kinds_apart` impossible).
     ///
     /// Keeps a non-uniform handle's index (such as `size_view_handle` for
     /// `getDimensions`) separate from a uniform handle's index in [`Self::merge`]
     /// so AMD's `amdxc64` driver does not crash (`+0x861b9f`, LarpCity `#1723`).
-    fn heap_index_kinds(&self, order: &[usize]) -> Vec<u8> {
+    fn fill_heap_index_kinds(&self, order: &[usize], heap_fn: Option<u32>, kinds: &mut Vec<u8>) {
         const UNIFORM_INDEX: u8 = 1;
         const NON_UNIFORM_INDEX: u8 = 2;
-        let mut kinds = vec![0u8; self.insts.len()];
+        kinds.clear();
+        let Some(heap_fn) = heap_fn else {
+            return;
+        };
+        kinds.resize(self.insts.len(), 0);
+        let mut seen = 0u8;
         for &b in order {
             for &id in &self.blocks[b].body {
                 let Some(inst) = self.insts.get(id as usize) else {
@@ -1867,36 +1960,35 @@ impl Module {
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
-                let Some(func) = self.funcs.get(*f as usize) else {
-                    continue;
-                };
-                if func.name != "dx.op.createHandleFromHeap" {
+                if *f != heap_fn {
                     continue;
                 }
                 let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
                     continue;
                 };
                 if let Some(slot) = kinds.get_mut(index as usize) {
-                    *slot |= match self.int_k(flag) {
+                    let bit = match self.int_k(flag) {
                         Some((_, 0)) => UNIFORM_INDEX,
                         _ => NON_UNIFORM_INDEX,
                     };
+                    *slot |= bit;
+                    seen |= bit;
                 }
             }
         }
-        kinds
+        if seen != (UNIFORM_INDEX | NON_UNIFORM_INDEX) {
+            kinds.clear();
+        }
     }
 
     /// For a `dx.op.rawBufferLoad.*` (opcode 139) whose handle is an
     /// `annotateHandle` with `ResourceProperties` kind `11` (RawBuffer SRV, no
     /// UAV/coherent/ROV flags), returns `(func_id, args)`.
-    fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V])> {
+    fn raw_srv_load(&self, i: u32, raw_srv_load_fn: &[bool], annotate_fn: u32) -> Option<(u32, &[V])> {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
         };
-        if !self.funcs[*f as usize]
-            .name
-            .starts_with("dx.op.rawBufferLoad.")
+        if !raw_srv_load_fn[*f as usize]
             || args.len() != 6
             || self.int_k(args[0]) != Some((32, 139))
         {
@@ -1908,7 +2000,7 @@ impl Module {
         let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
             return None;
         };
-        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+        if *annotate != annotate_fn {
             return None;
         }
         let V::Const(props) = *a.get(2)? else {
@@ -1921,92 +2013,105 @@ impl Module {
         (self.int_k(V::Const(*words.first()?)) == Some((32, 11))).then_some((*f, args.as_slice()))
     }
 
-    /// Conservative write-free memory regions per block entry: a block inherits
-    /// its predecessors' exit region only when every predecessor has already
-    /// been visited in RPO and agrees on the exact same region. Any write,
-    /// atomic, or barrier (`Effect::Writes`) starts a fresh region (`n + inst`),
-    /// and any loop header (unvisited back-edge) or join after a writing branch
-    /// starts a fresh region (`b`).
-    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+    /// Conservative write-free memory regions per block entry into `entry`
+    /// (reusing `exit` with `usize::MAX` as the unvisited sentinel): a block
+    /// inherits its predecessors' exit region only when every predecessor has
+    /// already been visited in RPO and agrees on the exact same region. Any
+    /// write, atomic, or barrier (`Effect::Writes`) starts a fresh region
+    /// (`n + inst`), and any loop header (unvisited back-edge) or join after a
+    /// writing branch starts a fresh region (`b`).
+    fn fill_memory_regions(
+        &self,
+        tree: &Tree,
+        effects: &[Effect],
+        entry: &mut Vec<usize>,
+        exit: &mut Vec<usize>,
+    ) {
         let n = self.blocks.len();
-        let mut entry: Vec<usize> = (0..n).collect();
-        let mut exit: Vec<Option<usize>> = vec![None; n];
+        entry.clear();
+        entry.extend(0..n);
+        exit.clear();
+        exit.resize(n, usize::MAX);
         for &b in &tree.order {
-            if let Some((&first_p, rest)) = tree.preds[b].split_first()
-                && let Some(region) = exit[first_p]
-                && rest.iter().all(|&p| exit[p] == Some(region))
-            {
-                entry[b] = region;
+            if let Some((&first_p, rest)) = tree.preds[b].split_first() {
+                let region = exit[first_p];
+                if region != usize::MAX && rest.iter().all(|&p| exit[p] == region) {
+                    entry[b] = region;
+                }
             }
-            exit[b] = Some(
-                self.blocks[b]
-                    .body
-                    .iter()
-                    .rev()
-                    .find(|&&i| self.class(effects, i) == Effect::Writes)
-                    .map_or(entry[b], |&i| n + i as usize),
-            );
+            exit[b] = self.blocks[b]
+                .body
+                .iter()
+                .rev()
+                .find(|&&i| self.class(effects, i) == Effect::Writes)
+                .map_or(entry[b], |&i| n + i as usize);
         }
-        entry
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and [`DOM_LOADS`]:
     /// one walk over the dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
+    fn merge(&mut self, passes: u32, effects: &[Effect], cache: &mut MergeCache) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let tree = self.dominator_tree();
-        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, effects));
-        let mut index_kinds = self.heap_index_kinds(&tree.order);
+        self.fill_heap_index_kinds(&tree.order, cache.create_handle_from_heap_fn, &mut cache.index_kinds);
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
+            if kinds.is_empty() {
+                return false;
+            }
             let V::Inst(f) = first else {
                 return false;
             };
             let (a, b) = (kinds[i as usize], kinds[f as usize]);
             a != 0 && b != 0 && a != b
         };
-        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
-        let raw_buf_load_fn: Vec<bool> = self
-            .funcs
-            .iter()
-            .map(|f| {
-                let short = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
-                short.starts_with("rawBufferLoad.")
-            })
-            .collect();
-        let has_raw_load = raw_buf_load_fn.iter().any(|&x| x);
+        let fixed_every =
+            passes & FIXED != 0 && !self.stores_to_buffers(&cache.is_buf_store_fn, cache.has_buf_store_fn);
+        let fixed_on = passes & FIXED != 0;
+        // When `FIXED` already covers every buffer load (`fixed_every`), no
+        // `rawBufferLoad` reaches the non-unchanging `DOM_LOADS` branch; and in
+        // a single-block module with `LOADS` enabled, intra-block `read` already
+        // covers every same-region load.
+        let do_dom_loads = passes & DOM_LOADS != 0
+            && cache.has_raw_srv_load
+            && !fixed_every
+            && (tree.order.len() > 1 || passes & LOADS == 0);
+        if do_dom_loads {
+            self.fill_memory_regions(&tree, effects, &mut cache.region_entry, &mut cache.region_exit);
+        }
+        let annotate_fn = cache.annotate_fn.unwrap_or(u32::MAX);
+        let has_raw_load = cache.has_raw_load;
         // A narrower `rawBufferLoad` may reuse an earlier wider-mask load only
         // when it has no `extractvalue(..., 4)` (residency/OOB status) or
         // non-extract use, because OOB status can differ across widths.
-        let raw_load_unsafe_narrow: Vec<bool> = if has_raw_load {
-            let mut flags = vec![false; self.insts.len()];
+        cache.raw_load_unsafe_narrow.clear();
+        if has_raw_load && passes & (FIXED | LOADS) != 0 {
+            cache.raw_load_unsafe_narrow.resize(self.insts.len(), false);
             for blk in &self.blocks {
                 for &u in blk.phis.iter().chain(&blk.body) {
                     match &self.insts[u as usize].op {
                         Op::Extract(V::Inst(src), lane) => {
                             if *lane >= 4 {
-                                flags[*src as usize] = true;
+                                cache.raw_load_unsafe_narrow[*src as usize] = true;
                             }
                         }
                         op => {
                             for_each_operand(op, |v| {
                                 if let V::Inst(src) = v {
-                                    flags[src as usize] = true;
+                                    cache.raw_load_unsafe_narrow[src as usize] = true;
                                 }
                             });
                         }
                     }
                 }
                 if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
-                    flags[src as usize] = true;
+                    cache.raw_load_unsafe_narrow[src as usize] = true;
                 }
             }
-            flags
-        } else {
-            Vec::new()
-        };
-        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        }
+        cache.repl.clear();
+        cache.repl.resize(self.insts.len(), None);
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
@@ -2016,7 +2121,7 @@ impl Module {
                 again = false;
                 for &b in &tree.order {
                     for &p in &self.blocks[b].phis {
-                        if repl[p as usize].is_some() {
+                        if cache.repl[p as usize].is_some() {
                             continue;
                         }
                         let Op::Phi(incoming) = &self.insts[p as usize].op else {
@@ -2025,7 +2130,7 @@ impl Module {
                         let mut one = None;
                         let mut same = true;
                         for &(v, _) in incoming {
-                            let v = resolve(&repl, v);
+                            let v = resolve(&cache.repl, v);
                             if v == V::Inst(p) {
                                 continue;
                             }
@@ -2036,7 +2141,7 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
-                            repl[p as usize] = Some(v);
+                            cache.repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
                         }
@@ -2048,15 +2153,15 @@ impl Module {
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
-        let mut known_dom_loads: FxHashMap<(usize, u32, [V; 5]), V> = FxHashMap::default();
-        let mut dom_loads_undo: Vec<(usize, u32, [V; 5])> = Vec::new();
-        let mut known_raw: FxHashMap<(u32, V, V, V), (u8, u32)> = FxHashMap::default();
-        let mut known_raw_undo: Vec<((u32, V, V, V), Option<(u8, u32)>)> = Vec::new();
+        cache.known_dom_loads.clear();
+        cache.dom_loads_undo.clear();
+        cache.known_raw.clear();
+        cache.known_raw_undo.clear();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
-        let mut read_raw: FxHashMap<(u32, V, V, V), (u8, u32)> = FxHashMap::default();
+        cache.read_raw.clear();
         let mut facts = Facts::new(self.insts.len());
-        let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
+        cache.joins.clear();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
@@ -2070,16 +2175,16 @@ impl Module {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
-                    for key in dom_loads_undo.drain(dom_mark..) {
-                        known_dom_loads.remove(&key);
+                    for key in cache.dom_loads_undo.drain(dom_mark..) {
+                        cache.known_dom_loads.remove(&key);
                     }
-                    for (key, prev) in known_raw_undo.drain(raw_mark..).rev() {
+                    for (key, prev) in cache.known_raw_undo.drain(raw_mark..).rev() {
                         match prev {
                             Some(val) => {
-                                known_raw.insert(key, val);
+                                cache.known_raw.insert(key, val);
                             }
                             None => {
-                                known_raw.remove(&key);
+                                cache.known_raw.remove(&key);
                             }
                         }
                     }
@@ -2093,8 +2198,8 @@ impl Module {
                 }
             };
             let known_mark = known_undo.len();
-            let dom_mark = dom_loads_undo.len();
-            let raw_mark = known_raw_undo.len();
+            let dom_mark = cache.dom_loads_undo.len();
+            let raw_mark = cache.known_raw_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             // Reached from one block alone, by one side of its branch: the
@@ -2104,7 +2209,7 @@ impl Module {
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(resolve(&repl, c), b == t, &mut facts, 32);
+                self.learn(resolve(&cache.repl, c), b == t, &mut facts, 32);
             }
             let has_bits = !facts.bits_undo.is_empty();
             let known_bit = |facts_bits: &[u8], v: V| match v {
@@ -2115,14 +2220,15 @@ impl Module {
                 },
                 _ => v,
             };
-            let mut region = regions.as_ref().map_or(0, |r| r[b]);
+            let mut region = if do_dom_loads { cache.region_entry[b] } else { 0 };
+            let track_dom_here = do_dom_loads && (!tree.children[b].is_empty() || passes & LOADS == 0);
             read.clear();
-            read_raw.clear();
+            cache.read_raw.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                joins.clear();
+                cache.joins.clear();
                 for &p in &self.blocks[b].phis {
-                    if repl[p as usize].is_some() {
+                    if cache.repl[p as usize].is_some() {
                         continue;
                     }
                     let ty = self.insts[p as usize].ty;
@@ -2131,23 +2237,23 @@ impl Module {
                     };
                     let mut key: Vec<(usize, V)> = Vec::with_capacity(incoming.len() + 1);
                     for &(v, from) in incoming {
-                        key.push((from, resolve(&repl, v)));
+                        key.push((from, resolve(&cache.repl, v)));
                     }
                     key.sort_unstable();
                     // The type too: an undefined value of one type is not
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
-                    match joins.get(&key) {
-                        Some(&first) if !kinds_apart(&index_kinds, p, first) => {
-                            if let V::Inst(f) = first {
-                                index_kinds[f as usize] |= index_kinds[p as usize];
+                    match cache.joins.get(&key) {
+                        Some(&first) if !kinds_apart(&cache.index_kinds, p, first) => {
+                            if let V::Inst(f) = first && !cache.index_kinds.is_empty() {
+                                cache.index_kinds[f as usize] |= cache.index_kinds[p as usize];
                             }
-                            repl[p as usize] = Some(first);
+                            cache.repl[p as usize] = Some(first);
                             changed = true;
                         }
                         Some(_) => {}
                         None => {
-                            joins.insert(key, V::Inst(p));
+                            cache.joins.insert(key, V::Inst(p));
                         }
                     }
                 }
@@ -2156,7 +2262,7 @@ impl Module {
             let mut kept = Vec::with_capacity(body.len());
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| {
-                    let v = resolve(&repl, v);
+                    let v = resolve(&cache.repl, v);
                     if !has_bits {
                         return v;
                     }
@@ -2168,46 +2274,44 @@ impl Module {
                     && let Op::Cmp(p, x, y) = self.insts[i as usize].op
                     && let Some(&holds) = facts.compares.get(&(p, x, y))
                 {
-                    repl[i as usize] = Some(if holds { yes } else { no });
+                    cache.repl[i as usize] = Some(if holds { yes } else { no });
                     changed = true;
                     continue;
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
                 {
-                    repl[i as usize] = Some(v);
+                    cache.repl[i as usize] = Some(v);
                     changed = true;
                     continue;
                 }
                 let class = self.class(effects, i);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
-                    Effect::Reads => fixed
-                        .as_ref()
-                        .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
+                    Effect::Reads => fixed_on && self.fixed_read(i, fixed_every, &cache.fixed_funcs),
                     _ => false,
                 };
-                let raw_info = if has_raw_load && class == Effect::Reads {
-                    self.raw_buf_load_info(i, &raw_buf_load_fn)
+                let raw_info = if has_raw_load && passes & (FIXED | LOADS) != 0 && class == Effect::Reads {
+                    self.raw_buf_load_info(i, &cache.raw_buf_load_fn)
                 } else {
                     None
                 };
                 if unchanging {
                     if let Some((rkey, cur_mask)) = raw_info
-                        && let Some(&(prev_mask, prev_id)) = known_raw.get(&rkey)
+                        && let Some(&(prev_mask, prev_id)) = cache.known_raw.get(&rkey)
                         && (prev_mask & cur_mask) == cur_mask
-                        && (prev_mask == cur_mask || !raw_load_unsafe_narrow[i as usize])
+                        && (prev_mask == cur_mask || !cache.raw_load_unsafe_narrow[i as usize])
                     {
-                        repl[i as usize] = Some(V::Inst(prev_id));
+                        cache.repl[i as usize] = Some(V::Inst(prev_id));
                         changed = true;
                         continue;
                     }
                     match known.get_or_insert(&self.insts, &self.types, i) {
-                        Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
-                            if let V::Inst(f) = first {
-                                index_kinds[f as usize] |= index_kinds[i as usize];
+                        Lookup::Hit(first) if !kinds_apart(&cache.index_kinds, i, first) => {
+                            if let V::Inst(f) = first && !cache.index_kinds.is_empty() {
+                                cache.index_kinds[f as usize] |= cache.index_kinds[i as usize];
                             }
-                            repl[i as usize] = Some(first);
+                            cache.repl[i as usize] = Some(first);
                             changed = true;
                             continue;
                         }
@@ -2216,27 +2320,30 @@ impl Module {
                         Lookup::Unkeyable => {}
                     }
                     if let Some((rkey, cur_mask)) = raw_info {
-                        let prev = known_raw.get(&rkey).copied();
+                        let prev = cache.known_raw.get(&rkey).copied();
                         if prev.is_none_or(|(pm, _)| cur_mask.count_ones() > pm.count_ones()) {
-                            known_raw.insert(rkey, (cur_mask, i));
-                            known_raw_undo.push((rkey, prev));
+                            cache.known_raw.insert(rkey, (cur_mask, i));
+                            cache.known_raw_undo.push((rkey, prev));
                         }
                     }
                 } else {
-                    let dom_key = if regions.is_some() && class == Effect::Reads {
-                        self.raw_srv_load(i)
+                    let dom_key = if do_dom_loads
+                        && class == Effect::Reads
+                        && (!cache.known_dom_loads.is_empty() || track_dom_here)
+                    {
+                        self.raw_srv_load(i, &cache.raw_srv_load_fn, annotate_fn)
                             .map(|(f, args)| (region, f, [args[1], args[2], args[3], args[4], args[5]]))
                     } else {
                         None
                     };
                     if let Some(key) = dom_key
-                        && let Some(&first) = known_dom_loads.get(&key)
-                        && !kinds_apart(&index_kinds, i, first)
+                        && let Some(&first) = cache.known_dom_loads.get(&key)
+                        && !kinds_apart(&cache.index_kinds, i, first)
                     {
-                        if let V::Inst(f) = first {
-                            index_kinds[f as usize] |= index_kinds[i as usize];
+                        if let V::Inst(f) = first && !cache.index_kinds.is_empty() {
+                            cache.index_kinds[f as usize] |= cache.index_kinds[i as usize];
                         }
-                        repl[i as usize] = Some(first);
+                        cache.repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
@@ -2244,52 +2351,59 @@ impl Module {
                         // Reads of memory, and wave operations (the same lanes run
                         // the whole block): the block's own earlier one.
                         if let Some((rkey, cur_mask)) = raw_info
-                            && let Some(&(prev_mask, prev_id)) = read_raw.get(&rkey)
+                            && let Some(&(prev_mask, prev_id)) = cache.read_raw.get(&rkey)
                             && (prev_mask & cur_mask) == cur_mask
-                            && (prev_mask == cur_mask || !raw_load_unsafe_narrow[i as usize])
+                            && (prev_mask == cur_mask || !cache.raw_load_unsafe_narrow[i as usize])
                         {
-                            repl[i as usize] = Some(V::Inst(prev_id));
+                            cache.repl[i as usize] = Some(V::Inst(prev_id));
                             changed = true;
                             continue;
                         }
                         if let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
-                            && !kinds_apart(&index_kinds, i, first)
+                            && !kinds_apart(&cache.index_kinds, i, first)
                         {
-                            if let V::Inst(f) = first {
-                                index_kinds[f as usize] |= index_kinds[i as usize];
+                            if let V::Inst(f) = first && !cache.index_kinds.is_empty() {
+                                cache.index_kinds[f as usize] |= cache.index_kinds[i as usize];
                             }
-                            repl[i as usize] = Some(first);
+                            cache.repl[i as usize] = Some(first);
                             changed = true;
                             continue;
                         }
                         if let Some((rkey, cur_mask)) = raw_info {
-                            let prev = read_raw.get(&rkey).copied();
+                            let prev = cache.read_raw.get(&rkey).copied();
                             if prev.is_none_or(|(pm, _)| cur_mask.count_ones() > pm.count_ones()) {
-                                read_raw.insert(rkey, (cur_mask, i));
+                                cache.read_raw.insert(rkey, (cur_mask, i));
                             }
                         }
                     }
-                    if let Some(key) = dom_key {
-                        known_dom_loads.insert(key, V::Inst(i));
-                        dom_loads_undo.push(key);
+                    // Insert only when vacant so a child block kept apart by
+                    // `kinds_apart` never overwrites a dominator's entry (which
+                    // `dom_loads_undo` would then delete on leave for siblings).
+                    if track_dom_here
+                        && let Some(key) = dom_key
+                        && let std::collections::hash_map::Entry::Vacant(slot) =
+                            cache.known_dom_loads.entry(key)
+                    {
+                        slot.insert(V::Inst(i));
+                        cache.dom_loads_undo.push(key);
                     }
                 }
                 if class == Effect::Writes {
                     region = self.blocks.len() + i as usize;
                     read.clear();
-                    read_raw.clear();
+                    cache.read_raw.clear();
                 }
                 kept.push(i);
             }
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, mut t, mut f)) = self.blocks[b].term {
-                let mut c = resolve(&repl, c);
+                let mut c = resolve(&cache.repl, c);
                 if has_bits {
                     c = known_bit(&facts.bits, c);
                 }
                 if passes & FOLD != 0 {
                     while let Some(inner_c) = self.is_i1_not(c) {
-                        let next_c = resolve(&repl, inner_c);
+                        let next_c = resolve(&cache.repl, inner_c);
                         let next_c = if has_bits {
                             known_bit(&facts.bits, next_c)
                         } else {
@@ -2316,15 +2430,15 @@ impl Module {
         // Everything that read a replaced value reads its replacement
         // (joins read values from blocks walked after them).
         for blk in &mut self.blocks {
-            blk.phis.retain(|&p| repl[p as usize].is_none());
+            blk.phis.retain(|&p| cache.repl[p as usize].is_none());
             if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                blk.term = Some(Term::CondBr(resolve(&cache.repl, c), t, f));
             }
         }
         let (blocks, insts) = (&self.blocks, &mut self.insts);
         for blk in blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
-                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                map_operands(&mut insts[i as usize].op, |v| resolve(&cache.repl, v));
             }
         }
         true
@@ -7485,5 +7599,107 @@ mod tests {
             );
             k.m.write();
         }
+    }
+
+    #[test]
+    fn wave1_dom_loads_preserves_dominator_entry_when_child_differs_in_heap_index_kind() {
+        // Dominator D has SRV load L0 (used as uniform heap index); child C1
+        // has identical SRV load L1 (used as non-uniform heap index -> kept
+        // apart by `kinds_apart`) and has its own child C1_sub; sibling C2
+        // (dominated by D) has identical SRV load L2 (uniform heap index).
+        // C1 must NOT overwrite D's `known_dom_loads` entry (which `dom_loads_undo`
+        // would delete on leave, causing sibling C2 to miss CSE with L0).
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let i8t = k.m.int(8);
+        let i1t = k.m.int(1);
+        let i8p = k.m.ptr(i8t);
+        let void = k.m.void();
+        let handle_ty = k.m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_ty = k.m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_ret = k.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let heap_ty = k.m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        let heap_fn = k.m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadOnly), false);
+        let annotate_ty = k.m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        let annotate_fn = k.m.function("dx.op.annotateHandle", annotate_ty, Some(Attr::ReadNone), false);
+        let load_ty = k.m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        let load_fn = k.m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+        let store_ty = k.m.func_ty(
+            void,
+            vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+        );
+        let store_fn = k.m.function("dx.op.rawBufferStore.i32", store_ty, None, false);
+
+        let (op218, op216, op139, op140) = (k.m.i32(218), k.m.i32(216), k.m.i32(139), k.m.i32(140));
+        let (b_false, b_true) = (k.m.bool(false), k.m.bool(true));
+        let (z0, z1, z4, iu, m1) = (k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.undef(i32t), k.m.i8(1));
+        let (k11, k_uav) = (k.m.i32(11), k.m.i32(11 | 0x1000));
+        let srv_props = k.m.aggregate(props_ty, &[k11, z0]);
+        let uav_props = k.m.aggregate(props_ty, &[k_uav, z0]);
+
+        let raw_srv = k.m.call(k.b, heap_fn, vec![op218, z0, b_false, b_false]);
+        let srv_h = k.m.call(k.b, annotate_fn, vec![op216, raw_srv, srv_props]);
+        let raw_uav = k.m.call(k.b, heap_fn, vec![op218, z1, b_false, b_false]);
+        let uav_h = k.m.call(k.b, annotate_fn, vec![op216, raw_uav, uav_props]);
+
+        // Dominator D: L0 (uniform heap index).
+        let l0 = k.m.call(k.b, load_fn, vec![op139, srv_h, z0, iu, m1, z4]);
+        let h0 = k.m.call(k.b, heap_fn, vec![op218, l0, b_false, b_false]);
+        let x0 = k.m.extract(k.b, l0, 0);
+        let cond1 = k.m.cmp(k.b, pred::NE, x0, z0);
+        let cond2 = k.m.cmp(k.b, pred::NE, x0, z1);
+
+        let c1 = k.m.new_block();
+        let c1_sub = k.m.new_block();
+        let c2 = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond1, c1, c2));
+
+        // Child C1: L1 (non-uniform heap index -> kept apart from L0) + child C1_sub.
+        let l1 = k.m.call(c1, load_fn, vec![op139, srv_h, z0, iu, m1, z4]);
+        let h1 = k.m.call(c1, heap_fn, vec![op218, l1, b_false, b_true]);
+        let x1 = k.m.extract(c1, l1, 0);
+        k.m.call(c1, k.writes, vec![x1, z0]);
+        k.m.terminate(c1, Term::CondBr(cond2, c1_sub, exit));
+
+        k.m.call(c1_sub, k.writes, vec![x1, z1]);
+        k.m.terminate(c1_sub, Term::Br(exit));
+
+        // Sibling C2: L2 (uniform heap index -> MUST reuse dominator L0!).
+        let l2 = k.m.call(c2, load_fn, vec![op139, srv_h, z0, iu, m1, z4]);
+        let h2 = k.m.call(c2, heap_fn, vec![op218, l2, b_false, b_false]);
+        let x2 = k.m.extract(c2, l2, 0);
+        k.m.call(c2, k.writes, vec![x2, z0]);
+        k.m.terminate(c2, Term::Br(exit));
+
+        // Keep handles live and include a buffer store in exit so `FIXED` does not preempt `DOM_LOADS`.
+        let phi_h = k.m.phi(exit, handle_ty);
+        k.m.set_phi(phi_h, vec![(h1, c1), (h1, c1_sub), (h2, c2)]);
+        let phi_x = k.m.phi(exit, i32t);
+        k.m.set_phi(phi_x, vec![(x1, c1), (x1, c1_sub), (x2, c2)]);
+        k.m.call(exit, store_fn, vec![op140, uav_h, z0, iu, phi_x, z0, z0, z0, m1, z4]);
+        k.m.call(exit, store_fn, vec![op140, h0, z1, iu, x0, z0, z0, z0, m1, z4]);
+        k.m.call(exit, store_fn, vec![op140, phi_h, z4, iu, phi_x, z0, z0, z0, m1, z4]);
+        k.m.terminate(exit, Term::Ret);
+
+        let block_loads = |m: &Module, b: usize| -> usize {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32")
+                })
+                .count()
+        };
+
+        k.m.optimise(ALL);
+        assert_eq!(block_loads(&k.m, k.b), 1, "dominator D must keep L0");
+        assert_eq!(block_loads(&k.m, c1), 1, "child C1 must keep L1 due to kinds_apart");
+        assert_eq!(
+            block_loads(&k.m, c2),
+            0,
+            "sibling C2 must reuse dominator L0 (C1 must not overwrite/erase D's known_dom_loads entry)"
+        );
+        k.m.write();
     }
 }
