@@ -63,13 +63,16 @@ pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
 pub const FIXED: u32 = 64;
+/// One read for one place of a raw SRV over dominating blocks within the same
+/// write-free memory region.
+pub const DOM_LOADS: u32 = 128;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -469,10 +472,10 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -1884,13 +1887,77 @@ impl Module {
         kinds
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
+    /// For a `dx.op.rawBufferLoad.*` (opcode 139) whose handle is an
+    /// `annotateHandle` with `ResourceProperties` kind `11` (RawBuffer SRV, no
+    /// UAV/coherent/ROV flags), returns `(func_id, args)`.
+    fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V])> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize]
+            .name
+            .starts_with("dx.op.rawBufferLoad.")
+            || args.len() != 6
+            || self.int_k(args[0]) != Some((32, 139))
+        {
+            return None;
+        }
+        let V::Inst(handle) = args[1] else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        // RawBuffer SRV (11), with no UAV (0x1000) / coherent / ROV bits set.
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11))).then_some((*f, args.as_slice()))
+    }
+
+    /// Conservative write-free memory regions per block entry: a block inherits
+    /// its predecessors' exit region only when every predecessor has already
+    /// been visited in RPO and agrees on the exact same region. Any write,
+    /// atomic, or barrier (`Effect::Writes`) starts a fresh region (`n + inst`),
+    /// and any loop header (unvisited back-edge) or join after a writing branch
+    /// starts a fresh region (`b`).
+    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut entry: Vec<usize> = (0..n).collect();
+        let mut exit: Vec<Option<usize>> = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&first_p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[first_p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        entry
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and [`DOM_LOADS`]:
+    /// one walk over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let tree = self.dominator_tree();
+        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, effects));
         let mut index_kinds = self.heap_index_kinds(&tree.order);
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
             let V::Inst(f) = first else {
@@ -1981,6 +2048,8 @@ impl Module {
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
+        let mut known_dom_loads: FxHashMap<(usize, u32, [V; 5]), V> = FxHashMap::default();
+        let mut dom_loads_undo: Vec<(usize, u32, [V; 5])> = Vec::new();
         let mut known_raw: FxHashMap<(u32, V, V, V), (u8, u32)> = FxHashMap::default();
         let mut known_raw_undo: Vec<((u32, V, V, V), Option<(u8, u32)>)> = Vec::new();
         // The reads of the block being walked since its last store.
@@ -1991,15 +2060,18 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize, usize),
+            Leave(usize, usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, raw_mark, bits_mark, cmp_mark) => {
+                Step::Leave(known_mark, dom_mark, raw_mark, bits_mark, cmp_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
+                    }
+                    for key in dom_loads_undo.drain(dom_mark..) {
+                        known_dom_loads.remove(&key);
                     }
                     for (key, prev) in known_raw_undo.drain(raw_mark..).rev() {
                         match prev {
@@ -2021,6 +2093,7 @@ impl Module {
                 }
             };
             let known_mark = known_undo.len();
+            let dom_mark = dom_loads_undo.len();
             let raw_mark = known_raw_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
@@ -2042,6 +2115,7 @@ impl Module {
                 },
                 _ => v,
             };
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
             read_raw.clear();
             // Two joins of the same values from the same blocks are one.
@@ -2148,19 +2222,15 @@ impl Module {
                             known_raw_undo.push((rkey, prev));
                         }
                     }
-                } else if passes & LOADS != 0 && matches!(class, Effect::Reads | Effect::Lanes) {
-                    // Reads of memory, and wave operations (the same lanes run
-                    // the whole block): the block's own earlier one.
-                    if let Some((rkey, cur_mask)) = raw_info
-                        && let Some(&(prev_mask, prev_id)) = read_raw.get(&rkey)
-                        && (prev_mask & cur_mask) == cur_mask
-                        && (prev_mask == cur_mask || !raw_load_unsafe_narrow[i as usize])
-                    {
-                        repl[i as usize] = Some(V::Inst(prev_id));
-                        changed = true;
-                        continue;
-                    }
-                    if let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
+                } else {
+                    let dom_key = if regions.is_some() && class == Effect::Reads {
+                        self.raw_srv_load(i)
+                            .map(|(f, args)| (region, f, [args[1], args[2], args[3], args[4], args[5]]))
+                    } else {
+                        None
+                    };
+                    if let Some(key) = dom_key
+                        && let Some(&first) = known_dom_loads.get(&key)
                         && !kinds_apart(&index_kinds, i, first)
                     {
                         if let V::Inst(f) = first {
@@ -2170,14 +2240,42 @@ impl Module {
                         changed = true;
                         continue;
                     }
-                    if let Some((rkey, cur_mask)) = raw_info {
-                        let prev = read_raw.get(&rkey).copied();
-                        if prev.is_none_or(|(pm, _)| cur_mask.count_ones() > pm.count_ones()) {
-                            read_raw.insert(rkey, (cur_mask, i));
+                    if passes & LOADS != 0 && matches!(class, Effect::Reads | Effect::Lanes) {
+                        // Reads of memory, and wave operations (the same lanes run
+                        // the whole block): the block's own earlier one.
+                        if let Some((rkey, cur_mask)) = raw_info
+                            && let Some(&(prev_mask, prev_id)) = read_raw.get(&rkey)
+                            && (prev_mask & cur_mask) == cur_mask
+                            && (prev_mask == cur_mask || !raw_load_unsafe_narrow[i as usize])
+                        {
+                            repl[i as usize] = Some(V::Inst(prev_id));
+                            changed = true;
+                            continue;
                         }
+                        if let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
+                            && !kinds_apart(&index_kinds, i, first)
+                        {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[i as usize];
+                            }
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        if let Some((rkey, cur_mask)) = raw_info {
+                            let prev = read_raw.get(&rkey).copied();
+                            if prev.is_none_or(|(pm, _)| cur_mask.count_ones() > pm.count_ones()) {
+                                read_raw.insert(rkey, (cur_mask, i));
+                            }
+                        }
+                    }
+                    if let Some(key) = dom_key {
+                        known_dom_loads.insert(key, V::Inst(i));
+                        dom_loads_undo.push(key);
                     }
                 }
                 if class == Effect::Writes {
+                    region = self.blocks.len() + i as usize;
                     read.clear();
                     read_raw.clear();
                 }
@@ -2207,7 +2305,7 @@ impl Module {
                 }
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, raw_mark, bits_mark, cmp_mark));
+            steps.push(Step::Leave(known_mark, dom_mark, raw_mark, bits_mark, cmp_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -7179,6 +7277,211 @@ mod tests {
                 raw_load_mask_and_off(&k.m, right),
                 vec![(15, Some(16))],
                 "aggregate Phi user must prevent narrowing right load"
+            );
+            k.m.write();
+        }
+    }
+
+    #[test]
+    fn wave1_dom_loads_reuses_srv_across_write_free_region_and_blocks_on_writes_atomics_barriers_uav() {
+        let setup_annotated_handle = |k: &mut Kit, kind: u32| -> (V, V) {
+            let i32t = k.m.int(32);
+            let i8t = k.m.int(8);
+            let i8p = k.m.ptr(i8t);
+            let handle_ty = k.m.named_struct("dx.types.Handle", vec![i8p]);
+            let props_ty = k.m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ret_ty = k.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+            let load_ty = k.m.func_ty(ret_ty, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+            k.m.ptr(load_ty);
+            let load_fn = k.m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+            let h_ty = k.m.func_ty(handle_ty, vec![i32t]);
+            k.m.ptr(h_ty);
+            let make_h = k.m.function("dx.op.createHandleFromBinding", h_ty, Some(Attr::ReadNone), false);
+            let ann_ty = k.m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+            k.m.ptr(ann_ty);
+            let ann_fn = k.m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+            let op217 = k.m.i32(217);
+            let op216 = k.m.i32(216);
+            let raw_h = k.m.call(k.b, make_h, vec![op217]);
+            let k_kind = k.m.i32(kind);
+            let k_zero = k.m.i32(0);
+            let props = k.m.aggregate(props_ty, &[k_kind, k_zero]);
+            let ann_h = k.m.call(k.b, ann_fn, vec![op216, raw_h, props]);
+            (load_fn, ann_h)
+        };
+        let count_raw_loads = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|blk| &blk.body)
+                .filter(|&&id| match m.insts[id as usize].op {
+                    Op::Call(f, _) => m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32",
+                    _ => false,
+                })
+                .count()
+        };
+
+        // 1. Positive: dominating SRV (kind=11) load reused inside dominated branch even when
+        //    a UAV store happens AFTER the join (so FIXED cannot treat the buffer as immutable).
+        {
+            let mut k = kit();
+            let (load_fn, srv_h) = setup_annotated_handle(&mut k, 11);
+            let i32t = k.m.int(32);
+            let (op139, off, iu, m1, align, z0, z1) = (
+                k.m.i32(139),
+                k.m.i32(0),
+                k.m.undef(i32t),
+                k.m.i8(1),
+                k.m.i32(4),
+                k.m.i32(0),
+                k.m.i32(1),
+            );
+            let r0 = k.m.call(k.b, load_fn, vec![op139, srv_h, off, iu, m1, align]);
+            let x0 = k.m.extract(k.b, r0, 0);
+            let cond = k.m.cmp(k.b, pred::NE, x0, z0);
+            let then_b = k.m.new_block();
+            let join_b = k.m.new_block();
+            k.m.terminate(k.b, Term::CondBr(cond, then_b, join_b));
+
+            let r1 = k.m.call(then_b, load_fn, vec![op139, srv_h, off, iu, m1, align]);
+            let x1 = k.m.extract(then_b, r1, 0);
+            let sum = k.m.bin(then_b, Bin::Add, x1, z1);
+            k.m.terminate(then_b, Term::Br(join_b));
+
+            let phi = k.m.phi(join_b, i32t);
+            k.m.set_phi(phi, vec![(sum, then_b), (x0, k.b)]);
+            // Store after join makes `stores_to_buffers() == true` (disabling global FIXED).
+            k.m.call(join_b, k.writes, vec![phi, z0]);
+            k.m.terminate(join_b, Term::Ret);
+
+            k.m.optimise(ALL);
+            assert_eq!(count_raw_loads(&k.m), 1, "DOM_LOADS must reuse dominating SRV load across write-free branch");
+            k.m.write();
+        }
+
+        // 2. Negative: intervening store (writable-view alias), atomic, or barrier MUST block reuse
+        //    both in the same block and across a diamond join where one arm writes.
+        for blocker in ["store", "atomic", "barrier", "diamond_store"] {
+            let mut k = kit();
+            let (load_fn, srv_h) = setup_annotated_handle(&mut k, 11);
+            let i32t = k.m.int(32);
+            let void = k.m.void();
+            let bar_ty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bar_ty);
+            let bar_fn = k.m.function("dx.op.barrier", bar_ty, Some(Attr::NoDuplicate), false);
+            let lds = k.m.global("lds", i32t, 3);
+            let (op139, op80, m9, off, iu, m1, align, z0, z1) = (
+                k.m.i32(139),
+                k.m.i32(80),
+                k.m.i32(9),
+                k.m.i32(0),
+                k.m.undef(i32t),
+                k.m.i8(1),
+                k.m.i32(4),
+                k.m.i32(0),
+                k.m.i32(1),
+            );
+            let r0 = k.m.call(k.b, load_fn, vec![op139, srv_h, off, iu, m1, align]);
+            let x0 = k.m.extract(k.b, r0, 0);
+            let cond = k.m.cmp(k.b, pred::NE, x0, z0);
+            let left = k.m.new_block();
+            let right = k.m.new_block();
+            let join = k.m.new_block();
+            match blocker {
+                "store" => {
+                    k.m.call(k.b, k.writes, vec![x0, z0]);
+                    k.m.terminate(k.b, Term::CondBr(cond, left, join));
+                    let r1 = k.m.call(left, load_fn, vec![op139, srv_h, off, iu, m1, align]);
+                    let x1 = k.m.extract(left, r1, 0);
+                    k.m.terminate(left, Term::Br(join));
+                    k.m.terminate(right, Term::Ret);
+                    let phi = k.m.phi(join, i32t);
+                    k.m.set_phi(phi, vec![(x1, left), (x0, k.b)]);
+                    k.m.call(join, k.writes, vec![phi, z1]);
+                    k.m.terminate(join, Term::Ret);
+                }
+                "atomic" => {
+                    let _ = k.m.atomic(k.b, super::super::Rmw::Add, lds, z1);
+                    k.m.terminate(k.b, Term::CondBr(cond, left, join));
+                    let r1 = k.m.call(left, load_fn, vec![op139, srv_h, off, iu, m1, align]);
+                    let x1 = k.m.extract(left, r1, 0);
+                    k.m.terminate(left, Term::Br(join));
+                    k.m.terminate(right, Term::Ret);
+                    let phi = k.m.phi(join, i32t);
+                    k.m.set_phi(phi, vec![(x1, left), (x0, k.b)]);
+                    k.m.call(join, k.writes, vec![phi, z1]);
+                    k.m.terminate(join, Term::Ret);
+                }
+                "barrier" => {
+                    k.m.call(k.b, bar_fn, vec![op80, m9]);
+                    k.m.terminate(k.b, Term::CondBr(cond, left, join));
+                    let r1 = k.m.call(left, load_fn, vec![op139, srv_h, off, iu, m1, align]);
+                    let x1 = k.m.extract(left, r1, 0);
+                    k.m.terminate(left, Term::Br(join));
+                    k.m.terminate(right, Term::Ret);
+                    let phi = k.m.phi(join, i32t);
+                    k.m.set_phi(phi, vec![(x1, left), (x0, k.b)]);
+                    k.m.call(join, k.writes, vec![phi, z1]);
+                    k.m.terminate(join, Term::Ret);
+                }
+                "diamond_store" => {
+                    // Only `left` stores to a writable view; `join` must start a fresh region!
+                    k.m.terminate(k.b, Term::CondBr(cond, left, right));
+                    k.m.call(left, k.writes, vec![x0, z0]);
+                    k.m.terminate(left, Term::Br(join));
+                    k.m.terminate(right, Term::Br(join));
+                    let r1 = k.m.call(join, load_fn, vec![op139, srv_h, off, iu, m1, align]);
+                    let x1 = k.m.extract(join, r1, 0);
+                    k.m.call(join, k.writes, vec![x1, z1]);
+                    k.m.terminate(join, Term::Ret);
+                }
+                _ => unreachable!(),
+            }
+            k.m.optimise(ALL);
+            assert_eq!(
+                count_raw_loads(&k.m),
+                2,
+                "intervening {blocker} must prevent DOM_LOADS reuse"
+            );
+            k.m.write();
+        }
+
+        // 3. Negative: writable RawBuffer UAV (kind = 11 | 0x1000) MUST NOT be CSE'd by DOM_LOADS.
+        {
+            let mut k = kit();
+            let (load_fn, uav_h) = setup_annotated_handle(&mut k, 11 | 0x1000);
+            let i32t = k.m.int(32);
+            let (op139, off, iu, m1, align, z0, z1) = (
+                k.m.i32(139),
+                k.m.i32(0),
+                k.m.undef(i32t),
+                k.m.i8(1),
+                k.m.i32(4),
+                k.m.i32(0),
+                k.m.i32(1),
+            );
+            let r0 = k.m.call(k.b, load_fn, vec![op139, uav_h, off, iu, m1, align]);
+            let x0 = k.m.extract(k.b, r0, 0);
+            let cond = k.m.cmp(k.b, pred::NE, x0, z0);
+            let then_b = k.m.new_block();
+            let join_b = k.m.new_block();
+            k.m.terminate(k.b, Term::CondBr(cond, then_b, join_b));
+
+            let r1 = k.m.call(then_b, load_fn, vec![op139, uav_h, off, iu, m1, align]);
+            let x1 = k.m.extract(then_b, r1, 0);
+            let sum = k.m.bin(then_b, Bin::Add, x1, z1);
+            k.m.terminate(then_b, Term::Br(join_b));
+
+            let phi = k.m.phi(join_b, i32t);
+            k.m.set_phi(phi, vec![(sum, then_b), (x0, k.b)]);
+            k.m.call(join_b, k.writes, vec![phi, z0]);
+            k.m.terminate(join_b, Term::Ret);
+
+            // Disable FIXED so only DOM_LOADS is tested on the writable UAV handle.
+            k.m.optimise(ALL & !FIXED);
+            assert_eq!(
+                count_raw_loads(&k.m),
+                2,
+                "DOM_LOADS must never CSE loads through a writable UAV handle (kind=0x100b)"
             );
             k.m.write();
         }
