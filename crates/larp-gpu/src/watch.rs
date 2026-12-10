@@ -1452,15 +1452,20 @@ fn write_told(at: usize, len: usize) {
 /// the copies that took the block before it keep the old bytes. Either
 /// way for good: the block stays clean.
 pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
+    our_write_with(at, len, write, write_told)
+}
+
+fn our_write_with<R>(
+    at: usize,
+    len: usize,
+    write: impl FnOnce() -> R,
+    notify: impl FnOnce(usize, usize),
+) -> R {
     // What shaders wrote, put back: not final any longer
     // (`crate::finals`; a title copy done here was told so already).
     crate::finals::written(at, len, true);
     // Buffer objects of `crate::bufobj`'s class there leave it.
     crate::bufobj::layer_writes(at, len);
-    // Textures of the title's events (`crate::texevents`) there: what the
-    // card wrote through a view of the memory is in title memory only now,
-    // so they are counted and uploaded again, as for [`writing`].
-    crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
     let mut g = guards();
     open(&mut g, at, end);
@@ -1468,6 +1473,10 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     unobserve(at, end);
     let r = write();
     drop(g);
+    // Textures of the title's events (`crate::texevents`) there: what the
+    // card wrote through a view of the memory is in title memory only now,
+    // so they are counted and uploaded again, as for [`writing`] / [`write_told`].
+    notify(at, len);
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
@@ -2739,6 +2748,36 @@ mod tests {
         assert_eq!(writes_ahead_into(&j, 30, 40, &mut out), Some(42));
         assert_eq!(out, vec![(35, 41)]);
         assert_eq!(out.capacity(), cap_before);
+    }
+
+    #[test]
+    fn our_write_notifies_texevents_only_after_write_and_unlock() {
+        use std::cell::RefCell;
+
+        let events = RefCell::new(Vec::<&'static str>::new());
+        let at = 0x7A00_0000_0000usize;
+        let len = 64usize;
+        let ret = our_write_with(
+            at,
+            len,
+            || {
+                assert!(
+                    matches!(GUARDS.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+                    "guards lock must remain held while write closure runs"
+                );
+                events.borrow_mut().push("write");
+                0xCAFE_u32
+            },
+            |got_at, got_len| {
+                assert_eq!((got_at, got_len), (at, len));
+                // Re-acquiring guards succeeds only because `drop(g)` ran before notify.
+                let _guard = guards();
+                events.borrow_mut().push("notify");
+            },
+        );
+        assert_eq!(ret, 0xCAFE_u32);
+        assert_eq!(*events.borrow(), vec!["write", "notify"]);
+        assert_eq!(our_write(at, 0, || 7u32), 7u32);
     }
 
     #[test]
