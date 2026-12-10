@@ -514,12 +514,93 @@ impl Module {
             }
         }
         if passes & DEAD != 0 {
+            let effects = effects.as_deref().expect("effects computed");
             if !dead_clean {
-                let effects = effects.as_deref().expect("effects computed");
                 self.drop_dead_insts(effects);
             }
+            self.dedup_barriers(effects);
             self.drop_unused_functions();
             self.drop_unused_tables();
+        }
+    }
+
+    /// Returns the constant fence bitmask of a `dx.op.barrier` (opcode 80) call.
+    fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
+        let Op::Call(f, args) = &self.insts[inst_idx as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name == "dx.op.barrier"
+            && args.len() == 2
+            && self.int_k(args[0]) == Some((32, 80))
+            && let Some((_, bits)) = self.int_k(args[1])
+        {
+            return Some(bits as u32);
+        }
+        None
+    }
+
+    /// [`DEAD`]: drops provably redundant back-to-back `dx.op.barrier` calls
+    /// within a block when no memory read, write, atomic, or dynamic barrier
+    /// stands between them and one barrier's fence bitmask completely subsumes
+    /// the other.
+    fn dedup_barriers(&mut self, effects: &[Effect]) {
+        if self.blocks.is_empty()
+            || !self.funcs.iter().any(|f| f.name == "dx.op.barrier")
+        {
+            return;
+        }
+        let reached = self.reached();
+        for b in 0..self.blocks.len() {
+            if !reached[b] || self.blocks[b].body.len() < 2 {
+                continue;
+            }
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut keep = vec![true; body.len()];
+            let mut last: Option<(usize, u32)> = None;
+            let mut changed = false;
+            for (pos, &inst_idx) in body.iter().enumerate() {
+                if let Some(mode) = self.barrier_mode(inst_idx) {
+                    if let Some((prev_pos, prev_mode)) = last {
+                        if (prev_mode & mode) == mode {
+                            keep[pos] = false;
+                            changed = true;
+                        } else if (prev_mode & mode) == prev_mode {
+                            keep[prev_pos] = false;
+                            last = Some((pos, mode));
+                            changed = true;
+                        } else {
+                            // Incomparable fence flags: keep both barriers.
+                            last = Some((pos, mode));
+                        }
+                    } else {
+                        last = Some((pos, mode));
+                    }
+                } else {
+                    let sync_break = match &self.insts[inst_idx as usize].op {
+                        Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                        Op::Call(f, _) => {
+                            self.funcs[*f as usize].name == "dx.op.barrier"
+                                || matches!(
+                                    self.class(effects, inst_idx),
+                                    Effect::Reads | Effect::Writes
+                                )
+                        }
+                        _ => false,
+                    };
+                    if sync_break {
+                        last = None;
+                    }
+                }
+            }
+            if changed {
+                let mut k = 0;
+                body.retain(|_| {
+                    let r = keep[k];
+                    k += 1;
+                    r
+                });
+            }
+            self.blocks[b].body = body;
         }
     }
 
@@ -6693,5 +6774,131 @@ mod tests {
         assert_ne!(heap_indices[0].0, heap_indices[1].0, "uniform and non-uniform phis must stay apart");
         assert_ne!(heap_indices[0].1, heap_indices[1].1);
         k.m.write();
+    }
+
+    #[test]
+    fn wave1_dedup_barriers_merges_subsumed_and_preserves_separated_or_incomparable() {
+        let barrier_modes = |m: &Module, b: usize| -> Vec<u32> {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&id| m.barrier_mode(id))
+                .collect()
+        };
+
+        // 1. Positive: equal masks, stronger-then-weaker, weaker-then-stronger (with pure ALU between).
+        for (m1, m2, want) in [
+            (9u32, 9u32, vec![9u32]),
+            (11u32, 9u32, vec![11u32]),
+            (9u32, 11u32, vec![11u32]),
+        ] {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let void = k.m.void();
+            let bar_ty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bar_ty);
+            let bar = k.m.function("dx.op.barrier", bar_ty, Some(Attr::NoDuplicate), false);
+            let op80 = k.m.i32(80);
+            let a = k.m.i32(m1);
+            let b = k.m.i32(m2);
+            k.m.call(k.b, bar, vec![op80, a]);
+            let _pure = k.m.bin(k.b, Bin::Add, a, b);
+            k.m.call(k.b, bar, vec![op80, b]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(DEAD);
+            assert_eq!(barrier_modes(&k.m, k.b), want, "({m1}, {m2}) -> {want:?}");
+            k.m.write();
+        }
+
+        // 2. Negative: incomparable fence masks (UAV 1|2 vs LDS 1|8) must BOTH survive.
+        {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let void = k.m.void();
+            let bar_ty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bar_ty);
+            let bar = k.m.function("dx.op.barrier", bar_ty, Some(Attr::NoDuplicate), false);
+            let op80 = k.m.i32(80);
+            let uav_fence = k.m.i32(1 | 2);
+            let lds_fence = k.m.i32(1 | 8);
+            k.m.call(k.b, bar, vec![op80, uav_fence]);
+            k.m.call(k.b, bar, vec![op80, lds_fence]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(DEAD);
+            assert_eq!(
+                barrier_modes(&k.m, k.b),
+                vec![1 | 2, 1 | 8],
+                "incomparable fence masks must not deduplicate"
+            );
+            k.m.write();
+        }
+
+        // 3. Negative: intervening LDS Store, Load, AtomicRmw, or Effect::Reads/Writes call
+        //    must break barrier adjacency and keep BOTH barriers.
+        for kind in ["store", "load", "atomic", "buf_read", "buf_write"] {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let void = k.m.void();
+            let bar_ty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bar_ty);
+            let bar = k.m.function("dx.op.barrier", bar_ty, Some(Attr::NoDuplicate), false);
+            let lds = k.m.global("lds", i32t, 3);
+            let op80 = k.m.i32(80);
+            let m9 = k.m.i32(9);
+            let z0 = k.m.i32(0);
+            let z1 = k.m.i32(1);
+
+            k.m.call(k.b, bar, vec![op80, m9]);
+            match kind {
+                "store" => {
+                    k.m.store(k.b, lds, z1);
+                }
+                "load" => {
+                    let v = k.m.load(k.b, lds);
+                    k.m.call(k.b, bar, vec![op80, m9]);
+                    k.m.call(k.b, k.writes, vec![v, z0]);
+                    k.m.terminate(k.b, Term::Ret);
+                    k.m.optimise(DEAD);
+                    assert_eq!(
+                        barrier_modes(&k.m, k.b),
+                        vec![9, 9],
+                        "intervening {kind} must preserve both barriers"
+                    );
+                    k.m.write();
+                    continue;
+                }
+                "atomic" => {
+                    let _ = k.m.atomic(k.b, super::super::Rmw::Add, lds, z1);
+                }
+                "buf_read" => {
+                    let v = k.m.call(k.b, k.reads, vec![z0, z1]);
+                    // Keep the read live after the second barrier so DCE does not drop it.
+                    k.m.call(k.b, bar, vec![op80, m9]);
+                    k.m.call(k.b, k.writes, vec![v, z0]);
+                    k.m.terminate(k.b, Term::Ret);
+                    k.m.optimise(DEAD);
+                    assert_eq!(
+                        barrier_modes(&k.m, k.b),
+                        vec![9, 9],
+                        "intervening {kind} must preserve both barriers"
+                    );
+                    k.m.write();
+                    continue;
+                }
+                "buf_write" => {
+                    k.m.call(k.b, k.writes, vec![z0, z1]);
+                }
+                _ => unreachable!(),
+            }
+            k.m.call(k.b, bar, vec![op80, m9]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(DEAD);
+            assert_eq!(
+                barrier_modes(&k.m, k.b),
+                vec![9, 9],
+                "intervening {kind} must preserve both barriers"
+            );
+            k.m.write();
+        }
     }
 }
