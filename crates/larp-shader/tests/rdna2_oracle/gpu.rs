@@ -1,0 +1,531 @@
+//! SM 6.6 D3D12 compute runner for the Legend RDNA 2 differential oracle.
+//!
+//! Translates a [`NativeProgram`] through `larp-shader`'s public pipeline
+//! (`ir::build` -> `structure` -> `resource` -> `io` -> `emit::emit`), validates
+//! the emitted DXIL when `dxil.dll` is present, dispatches it on the host GPU
+//! (configuring `set_host_max_wave` / `set_host_nvidia` from the live adapter),
+//! and reads back all per-lane output dwords.
+
+#![allow(dead_code)]
+
+use std::sync::Mutex;
+
+use larp_shader::dxbc::Container;
+use larp_shader::emit::{self, HostShader, validator};
+use larp_shader::native::{NativeProgram, RootType};
+use larp_shader::{io, ir, resource, structure};
+
+use super::asm::{OUTPUT_BASE_BYTES, RAW_BUFFER_BYTES};
+
+/// Serializes GPU device/translation runs so global translator wave settings
+/// (`set_host_max_wave`, `set_host_nvidia`) never race across test threads.
+static ORACLE_GPU_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone)]
+pub struct GpuRunOutput {
+    pub adapter_name: String,
+    pub vendor_id: u32,
+    pub wave_lane_count_max: u32,
+    pub dxil_bytes: usize,
+    pub outputs: Vec<[u32; 4]>,
+}
+
+/// Translates `native` for the given host wave configuration and validates DXIL
+/// whenever `dxil.dll` is available (or fails hard if `LARP_DXIL` is broken).
+pub fn translate_and_validate(
+    native: &NativeProgram,
+    host_max_wave: u32,
+    host_nvidia: bool,
+) -> Result<HostShader, String> {
+    emit::set_host_max_wave(host_max_wave);
+    emit::set_host_nvidia(host_nvidia);
+
+    let p = ir::build(&native.code, native.wave64, native.vgprs)
+        .map_err(|e| format!("ir::build: {e}"))?;
+    let st = structure::structure(&p).map_err(|e| format!("structure: {e}"))?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+        .map_err(|e| format!("resource::track: {e}"))?;
+    let io_info = io::raise(&p, native).map_err(|e| format!("io::raise: {e}"))?;
+    let empty = Container {
+        digest: [0; 16],
+        version: (0, 0),
+        size: 0,
+        parts: Vec::new(),
+        raw: &[],
+    };
+    let shader = emit::emit(&empty, native, &p, &st, &io_info, &res)
+        .map_err(|e| format!("emit::emit: {e}"))?;
+
+    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy)
+                .map_err(|e| format!("DXIL validation failed: {e}"))?;
+        }
+        Err(e) => {
+            if std::env::var_os("LARP_DXIL").is_some() {
+                return Err(format!("LARP_DXIL set but validator failed to load: {e}"));
+            }
+        }
+    }
+    Ok(shader)
+}
+
+#[cfg(windows)]
+pub fn run_on_gpu(
+    native: &NativeProgram,
+    lanes: usize,
+    output_dwords: usize,
+    uniforms: [u32; 4],
+    lane_inputs: &[[u32; 4]],
+) -> Result<GpuRunOutput, String> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::core::Interface;
+
+    let _guard = ORACLE_GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let err = |e: windows::core::Error| e.message().to_string();
+
+    // SAFETY: valid D3D12/DXGI API calls; resources outlive command list execution.
+    unsafe {
+        if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
+            let mut debug: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut debug).is_ok()
+                && let Some(debug) = debug
+            {
+                debug.EnableDebugLayer();
+            }
+        }
+
+        let factory: IDXGIFactory4 =
+            CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+        let (device, adapter_name, vendor_id, wave_lane_count_max) = open_sm66_device(&factory)?;
+
+        let shader = translate_and_validate(native, wave_lane_count_max, vendor_id == 0x10DE)?;
+        let (root, pso) = create_compute_pipeline(&device, &shader)?;
+
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .map_err(err)?;
+        let alloc: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .map_err(err)?;
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+            .map_err(err)?;
+
+        let upload = make_buffer(
+            &device,
+            RAW_BUFFER_BYTES as u64,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?;
+        let target = make_buffer(
+            &device,
+            RAW_BUFFER_BYTES as u64,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        let zeros = make_buffer(
+            &device,
+            1 << 16,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COMMON,
+        )?;
+        let readback = make_buffer(
+            &device,
+            RAW_BUFFER_BYTES as u64,
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+
+        // Populate initial input buffer + 0xCDCD_CDCD output sentinels.
+        let mut init_bytes = vec![0u8; RAW_BUFFER_BYTES];
+        for (lane, words) in lane_inputs.iter().enumerate() {
+            let base = lane * 16;
+            for (k, &w) in words.iter().enumerate() {
+                init_bytes[base + 4 * k..base + 4 * (k + 1)].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let out_base = usize::from(OUTPUT_BASE_BYTES);
+        for off in (out_base..out_base + lanes * 16).step_by(4) {
+            init_bytes[off..off + 4].copy_from_slice(&0xCDCD_CDCD_u32.to_le_bytes());
+        }
+        {
+            let mut ptr = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut ptr)).map_err(err)?;
+            std::ptr::copy_nonoverlapping(init_bytes.as_ptr(), ptr.cast::<u8>(), RAW_BUFFER_BYTES);
+            upload.Unmap(0, None);
+        }
+
+        // Shader-visible CBV/SRV/UAV descriptor heap: slot 0..15 hold the raw UAV of `target`.
+        let heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 16,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .map_err(err)?;
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: (RAW_BUFFER_BYTES / 4) as u32,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        };
+        let step =
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        for k in 0..16 {
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
+            device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
+        }
+
+        // Upload initial raw buffer contents -> transition to UAV -> dispatch -> readback.
+        list.CopyBufferRegion(&target, 0, &upload, 0, RAW_BUFFER_BYTES as u64);
+        list.ResourceBarrier(&[transition(
+            &target,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+
+        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.SetComputeRootSignature(&root);
+        list.SetPipelineState(&pso);
+
+        // Bind root descriptors in sorted `(slot, kind)` order matching `create_compute_pipeline`.
+        let mut views: Vec<(u8, u8)> = shader
+            .root_cbvs
+            .iter()
+            .map(|&r| (r, 0))
+            .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+            .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+            .collect();
+        views.sort_unstable();
+        views.dedup();
+        let zero_va = zeros.GetGPUVirtualAddress();
+        let mut scratch = Vec::new();
+        for (k, &(_slot, kind)) in views.iter().enumerate() {
+            let param = 1 + k as u32;
+            match kind {
+                0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                _ => {
+                    let b = make_buffer(
+                        &device,
+                        1 << 16,
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )?;
+                    list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
+                    scratch.push(b);
+                }
+            }
+        }
+
+        let ud_len = shader.user_data_dwords().max(1) as usize;
+        let mut ud = vec![0u32; ud_len];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match (u.root, u.slot) {
+                (RootType::Constants, 0) => uniforms[u.dword as usize],
+                (RootType::Table, 1) => 0,
+                (RootType::Other(emit::USER_ZERO), 0) => 0,
+                other => return Err(format!("unexpected user data entry {other:?}")),
+            };
+        }
+        list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+        list.Dispatch(1, 1, 1);
+
+        list.ResourceBarrier(&[transition(
+            &target,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.CopyBufferRegion(&readback, 0, &target, 0, RAW_BUFFER_BYTES as u64);
+        list.Close().map_err(err)?;
+
+        queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+        queue.Signal(&fence, 1).map_err(err)?;
+        let start = std::time::Instant::now();
+        while fence.GetCompletedValue() < 1 {
+            if let Err(e) = device.GetDeviceRemovedReason() {
+                return Err(format!("D3D12 device removed: {e}"));
+            }
+            if start.elapsed().as_secs() > 30 {
+                return Err("GPU dispatch timed out after 30s".to_owned());
+            }
+            std::thread::yield_now();
+        }
+
+        let mut ptr = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut ptr)).map_err(err)?;
+        let raw = std::slice::from_raw_parts(ptr.cast::<u8>(), RAW_BUFFER_BYTES).to_vec();
+        readback.Unmap(0, None);
+
+        let mut outputs = vec![[0u32; 4]; lanes];
+        for (lane, slot) in outputs.iter_mut().enumerate() {
+            for k in 0..output_dwords {
+                let off = out_base + lane * 16 + 4 * k;
+                slot[k] = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            }
+        }
+
+        Ok(GpuRunOutput {
+            adapter_name,
+            vendor_id,
+            wave_lane_count_max,
+            dxil_bytes: shader.dxil.len(),
+            outputs,
+        })
+    }
+}
+
+#[cfg(windows)]
+unsafe fn open_sm66_device(
+    factory: &windows::Win32::Graphics::Dxgi::IDXGIFactory4,
+) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Device, String, u32, u32), String> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    let err = |e: windows::core::Error| e.message().to_string();
+    let mut reasons = Vec::new();
+
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let mut device: Option<ID3D12Device> = None;
+        let create_res = if warp {
+            match unsafe { factory.EnumWarpAdapter::<IDXGIAdapter>() } {
+                Ok(adapter) => unsafe {
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
+                },
+                Err(e) => {
+                    reasons.push(format!("{label}: {}", err(e)));
+                    continue;
+                }
+            }
+        } else {
+            unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+        };
+        if let Err(e) = create_res {
+            reasons.push(format!("{label}: {}", err(e)));
+            continue;
+        }
+        let Some(device) = device else {
+            reasons.push(format!("{label}: no device"));
+            continue;
+        };
+
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        if let Err(e) = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut sm).cast(),
+                size_of_val(&sm) as u32,
+            )
+        } {
+            reasons.push(format!("{label}: {}", err(e)));
+            continue;
+        }
+        if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+            reasons.push(format!("{label}: SM {:#x} only", sm.HighestShaderModel.0));
+            continue;
+        }
+
+        let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let wave_max = if unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut opts1).cast(),
+                size_of_val(&opts1) as u32,
+            )
+        }
+        .is_ok()
+            && opts1.WaveLaneCountMax >= 32
+        {
+            opts1.WaveLaneCountMax
+        } else {
+            32
+        };
+
+        let (name, vendor_id) = unsafe {
+            factory
+                .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+                .and_then(|a| a.GetDesc1())
+                .map(|d| {
+                    let end = d
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(d.Description.len());
+                    (String::from_utf16_lossy(&d.Description[..end]), d.VendorId)
+                })
+                .unwrap_or_else(|_| (label.to_owned(), 0))
+        };
+
+        return Ok((device, name, vendor_id, wave_max));
+    }
+
+    Err(format!(
+        "no SM 6.6 D3D12 device available ({})",
+        reasons.join("; ")
+    ))
+}
+
+#[cfg(windows)]
+unsafe fn create_compute_pipeline(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    shader: &HostShader,
+) -> Result<
+    (
+        windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+        windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+    ),
+    String,
+> {
+    use windows::Win32::Graphics::Direct3D::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    let err = |e: windows::core::Error| e.message().to_string();
+
+    let mut params = vec![D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: emit::USER_DATA_SPACE,
+                Num32BitValues: shader.user_data_dwords().max(1),
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }];
+
+    let mut views: Vec<(u8, u8)> = shader
+        .root_cbvs
+        .iter()
+        .map(|&r| (r, 0))
+        .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+        .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+        .collect();
+    views.sort_unstable();
+    views.dedup();
+    for (slot, kind) in views {
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: match kind {
+                1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
+                2 => D3D12_ROOT_PARAMETER_TYPE_UAV,
+                _ => D3D12_ROOT_PARAMETER_TYPE_CBV,
+            },
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(slot),
+                    RegisterSpace: emit::ROOT_CBV_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            },
+        },
+    };
+    let mut blob = None;
+    let mut error = None;
+    unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) }
+        .map_err(err)?;
+    let blob: ID3DBlob = blob.ok_or("no serialized root signature blob")?;
+    let bytes = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    };
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes) }.map_err(err)?;
+
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: borrowed pointer not released by descriptor.
+        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: shader.dxil.as_ptr().cast(),
+            BytecodeLength: shader.dxil.len(),
+        },
+        ..Default::default()
+    };
+    let pso = unsafe { device.CreateComputePipelineState(&pso_desc) }.map_err(err)?;
+    Ok((root, pso))
+}
+
+#[cfg(windows)]
+unsafe fn make_buffer(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    bytes: u64,
+    heap: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE,
+    state: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+) -> Result<windows::Win32::Graphics::Direct3D12::ID3D12Resource, String> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        },
+        ..Default::default()
+    };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }
+        .map_err(|e| e.message().to_string())?;
+    r.ok_or_else(|| "CreateCommittedResource returned None".to_owned())
+}
+
+#[cfg(windows)]
+fn transition(
+    r: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    from: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+    to: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed pointer outlived by command list execution.
+                pResource: unsafe { std::mem::transmute_copy(r) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: from,
+                StateAfter: to,
+            }),
+        },
+    }
+}

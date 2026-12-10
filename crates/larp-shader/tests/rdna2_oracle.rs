@@ -1,0 +1,197 @@
+//! Smoke & negative tests for the reusable RDNA 2 CPU-vs-GPU differential oracle
+//! harness (`tests/rdna2_oracle/`).
+//!
+//! Offline-only (`Cache: NONE`, 0% runtime cost). Broad Audit-B2/B3 ISA edge
+//! matrices are intentionally kept separate so parallel work can reuse the
+//! `tests/rdna2_oracle` harness without merge conflicts.
+
+#![cfg(windows)]
+
+#[path = "rdna2_oracle/mod.rs"]
+mod rdna2_oracle;
+
+use rdna2_oracle::asm::{
+    SRC_VCC_HI, SRC_VCC_LO, imm_u, sgpr, v_add_f32, v_add_nc_u32, v_cmp_eq_u32, v_cmp_gt_u32,
+    v_cmp_lt_u32, v_cndmask_b32, v_lshlrev_b32, v_mbcnt_hi_u32_b32, v_mbcnt_lo_u32_b32,
+    v_mov_b32, v_mul_f32, v_readfirstlane_b32, v_xor_b32, vgpr,
+};
+use rdna2_oracle::{OracleCase, OracleError, compare_outputs, diff_programs, run_differential};
+
+/// Smoke test 1 (Wave32): integer ALU, float ALU, uniform root constants,
+/// per-lane inputs, compare, and conditional select match bit-for-bit across
+/// all 32 lanes.
+#[test]
+fn smoke_wave32_alu_select_matches_gpu_bit_exact() {
+    let lanes = 32usize;
+    let lane_inputs: Vec<[u32; 4]> = (0..lanes as u32)
+        .map(|l| {
+            let f_a = (l as f32) * 0.25 - 3.5;
+            let f_b = ((l ^ 0x15) as f32) * 0.5 + 1.0;
+            [
+                l.wrapping_mul(0x0101_0003).wrapping_add(7),
+                0xA5A5_0000 ^ (l << 8) ^ l,
+                f_a.to_bits(),
+                f_b.to_bits(),
+            ]
+        })
+        .collect();
+
+    // Body (v0 = lane, v1..v4 = lane_inputs, s0..s3 = uniforms, outputs = v8..v9):
+    //   v5 = (v1 + s0) ^ (v2 << 1)
+    //   v6 = v1 ^ s1
+    //   vcc = (v0 > 15)  [v_cmp_gt_u32 v0, 15  --> note: vopc checks src0 > vsrc1, so 15 < v0 is v_cmp_lt_u32(15, v0)]
+    //   v8 = vcc ? v5 : v6
+    //   v7 = (v3 * v4) + s2(f32)
+    //   v9 = vcc ? v7 : v3
+    let body = vec![
+        v_add_nc_u32(5, sgpr(0), 1),
+        v_lshlrev_b32(6, imm_u(1), 2),
+        v_xor_b32(5, vgpr(5), 6),
+        v_xor_b32(6, sgpr(1), 1),
+        v_cmp_gt_u32(imm_u(15), 0), // 15 > lane  (true for lanes 0..15)
+        v_cndmask_b32(8, vgpr(6), 5),
+        v_mul_f32(7, vgpr(3), 4),
+        v_add_f32(7, sgpr(2), 7),
+        v_cndmask_b32(9, vgpr(3), 7),
+    ];
+
+    let case = OracleCase {
+        name: "smoke_wave32_alu_select",
+        wave64: false,
+        lanes: lanes as u32,
+        output_dwords: 2,
+        uniforms: [0x1234_5678, 0x00FF_00FF, 2.5f32.to_bits(), 0],
+        lane_inputs,
+        body,
+    };
+
+    let report = run_differential(&case).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!(
+        "[oracle PASS] {} on {} (host max wave {}, {} B DXIL, {} CPU steps)",
+        report.case_name,
+        report.adapter_name,
+        report.wave_lane_count_max,
+        report.dxil_bytes,
+        report.cpu_steps
+    );
+    // Sanity check: outputs vary across lanes (not degenerate zeros).
+    assert_ne!(report.outputs[0][0], report.outputs[31][0]);
+    assert_ne!(report.outputs[0][1], report.outputs[31][1]);
+}
+
+/// Smoke test 2 (Wave64): 64-lane compare (`vcc` 64-bit), conditional select,
+/// `v_mbcnt_lo/hi` prefix count across the 32-lane wave boundary, and
+/// `v_readfirstlane_b32` match bit-for-bit across all 64 lanes (including via
+/// Wave64-on-Wave32 lowering on NVIDIA GPUs).
+#[test]
+fn smoke_wave64_cross_lane_and_select_matches_gpu_bit_exact() {
+    let lanes = 64usize;
+    let lane_inputs: Vec<[u32; 4]> = (0..lanes as u32)
+        .map(|l| [l * 3 + 1, if l % 3 == 0 { 1 } else { 0 }, 100 + l, 0])
+        .collect();
+
+    // Body:
+    //   vcc = (0 < v2) -> active mask of lanes where lane % 3 == 0 (spans 0..63)
+    //   v5  = mbcnt_lo(vcc_lo, 0)
+    //   v8  = mbcnt_hi(vcc_hi, v5)    -> exact 64-lane prefix count of (lane % 3 == 0)
+    //   s12 = readfirstlane(v1)       -> lane 0's v1 (= 1)
+    //   v6  = v3 + s12
+    //   v9  = vcc ? v6 : v1
+    let mut body = vec![v_cmp_lt_u32(imm_u(0), 2)];
+    body.extend_from_slice(&v_mbcnt_lo_u32_b32(5, SRC_VCC_LO, imm_u(0)));
+    body.extend_from_slice(&v_mbcnt_hi_u32_b32(8, SRC_VCC_HI, vgpr(5)));
+    body.push(v_readfirstlane_b32(12, 1));
+    body.push(v_add_nc_u32(6, sgpr(12), 3));
+    body.push(v_cndmask_b32(9, vgpr(1), 6));
+
+    let case = OracleCase {
+        name: "smoke_wave64_cross_lane_select",
+        wave64: true,
+        lanes: lanes as u32,
+        output_dwords: 2,
+        uniforms: [0; 4],
+        lane_inputs,
+        body,
+    };
+
+    let report = run_differential(&case).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!(
+        "[oracle PASS] {} on {} (host max wave {}, {} B DXIL, {} CPU steps)",
+        report.case_name,
+        report.adapter_name,
+        report.wave_lane_count_max,
+        report.dxil_bytes,
+        report.cpu_steps
+    );
+    // Lane 63 sits strictly after 21 multiples of 3 (0, 3, 6, ..., 60).
+    assert_eq!(report.outputs[63][0], 21);
+    assert_eq!(report.outputs[0][0], 0);
+}
+
+/// Smoke test 3 (Negative): proves that both the comparator and the end-to-end
+/// CPU-vs-GPU differential pipeline reliably catch a single-bit divergence on a
+/// single lane and report the exact lane, dword, and XOR diff.
+#[test]
+fn smoke_negative_detects_single_bit_divergence() {
+    let lanes = 32usize;
+    let lane_inputs: Vec<[u32; 4]> = (0..lanes as u32)
+        .map(|l| [0xCAFE_0000 | l, l.wrapping_mul(17), 0, 0])
+        .collect();
+
+    // Baseline program: v8 = v1 ^ v2
+    let base_body = vec![v_xor_b32(8, vgpr(1), 2)];
+
+    // Perturbed GPU program: identical except lane 17 flips bit 0 of v8.
+    let mut perturbed_gpu_body = base_body.clone();
+    perturbed_gpu_body.extend([
+        v_xor_b32(5, imm_u(1), 8),   // v5 = v8 ^ 1
+        v_cmp_eq_u32(imm_u(17), 0),  // vcc = (lane == 17)
+        v_cndmask_b32(8, vgpr(8), 5),
+        v_mov_b32(9, vgpr(0)),
+    ]);
+
+    let case = OracleCase {
+        name: "smoke_negative_single_bit",
+        wave64: false,
+        lanes: lanes as u32,
+        output_dwords: 1,
+        uniforms: [0; 4],
+        lane_inputs,
+        body: base_body,
+    };
+
+    // 1. Control check: identical program passes cleanly.
+    let pass_report = run_differential(&case).unwrap_or_else(|e| panic!("control run failed: {e}"));
+
+    // 2. Unit-level comparator check: flipping bit 0 of lane 13 is caught.
+    let mut corrupted = pass_report.outputs.clone();
+    corrupted[13][0] ^= 1;
+    let cmp_err = compare_outputs(
+        "unit_corrupted",
+        false,
+        lanes,
+        1,
+        &pass_report.outputs,
+        &corrupted,
+    )
+    .expect_err("comparator must reject single-bit corruption");
+    assert_eq!(cmp_err.mismatches.len(), 1);
+    assert_eq!(cmp_err.mismatches[0].lane, 13);
+    assert_eq!(cmp_err.mismatches[0].dword, 0);
+    assert_eq!(cmp_err.mismatches[0].xor_diff(), 1);
+
+    // 3. End-to-end CPU-vs-GPU check: GPU executes `perturbed_gpu_body` (lane 17
+    //    flips bit 0), CPU executes `case.body` -> oracle must pinpoint lane 17.
+    let err = diff_programs(&case, &perturbed_gpu_body)
+        .expect_err("end-to-end oracle must catch GPU single-bit divergence on lane 17");
+    match err {
+        OracleError::Mismatch(report) => {
+            eprintln!("[oracle NEGATIVE PASS] caught expected mismatch:\n{report}");
+            assert_eq!(report.mismatches.len(), 1);
+            assert_eq!(report.mismatches[0].lane, 17);
+            assert_eq!(report.mismatches[0].dword, 0);
+            assert_eq!(report.mismatches[0].xor_diff(), 1);
+        }
+        other => panic!("expected OracleError::Mismatch, got {other}"),
+    }
+}
