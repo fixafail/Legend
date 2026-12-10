@@ -1668,6 +1668,44 @@ impl Module {
         Some(((*f, args[1], args[2], args[3]), m))
     }
 
+    /// Per instruction: how `dx.op.createHandleFromHeap` calls use it as their
+    /// heap index (`1` = uniform, `2` = non-uniform, `0` = not a heap index).
+    ///
+    /// Keeps a non-uniform handle's index (such as `size_view_handle` for
+    /// `getDimensions`) separate from a uniform handle's index in [`Self::merge`]
+    /// so AMD's `amdxc64` driver does not crash (`+0x861b9f`, LarpCity `#1723`).
+    fn heap_index_kinds(&self, order: &[usize]) -> Vec<u8> {
+        const UNIFORM_INDEX: u8 = 1;
+        const NON_UNIFORM_INDEX: u8 = 2;
+        let mut kinds = vec![0u8; self.insts.len()];
+        for &b in order {
+            for &id in &self.blocks[b].body {
+                let Some(inst) = self.insts.get(id as usize) else {
+                    continue;
+                };
+                let Op::Call(f, args) = &inst.op else {
+                    continue;
+                };
+                let Some(func) = self.funcs.get(*f as usize) else {
+                    continue;
+                };
+                if func.name != "dx.op.createHandleFromHeap" {
+                    continue;
+                }
+                let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
+                    continue;
+                };
+                if let Some(slot) = kinds.get_mut(index as usize) {
+                    *slot |= match self.int_k(flag) {
+                        Some((_, 0)) => UNIFORM_INDEX,
+                        _ => NON_UNIFORM_INDEX,
+                    };
+                }
+            }
+        }
+        kinds
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
@@ -1675,6 +1713,14 @@ impl Module {
             return false;
         }
         let tree = self.dominator_tree();
+        let mut index_kinds = self.heap_index_kinds(&tree.order);
+        let kinds_apart = |kinds: &[u8], i: u32, first: V| {
+            let V::Inst(f) = first else {
+                return false;
+            };
+            let (a, b) = (kinds[i as usize], kinds[f as usize]);
+            a != 0 && b != 0 && a != b
+        };
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let raw_buf_load_fn: Vec<bool> = self
             .funcs
@@ -1840,10 +1886,14 @@ impl Module {
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
                     match joins.get(&key) {
-                        Some(&first) => {
+                        Some(&first) if !kinds_apart(&index_kinds, p, first) => {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
+                        Some(_) => {}
                         None => {
                             joins.insert(key, V::Inst(p));
                         }
@@ -1901,11 +1951,15 @@ impl Module {
                         continue;
                     }
                     match known.get_or_insert(&self.insts, &self.types, i) {
-                        Lookup::Hit(first) => {
+                        Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[i as usize];
+                            }
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
                         }
+                        Lookup::Hit(_) => {}
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
@@ -1928,7 +1982,12 @@ impl Module {
                         changed = true;
                         continue;
                     }
-                    if let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i) {
+                    if let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
+                        && !kinds_apart(&index_kinds, i, first)
+                    {
+                        if let V::Inst(f) = first {
+                            index_kinds[f as usize] |= index_kinds[i as usize];
+                        }
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
@@ -6514,5 +6573,125 @@ mod tests {
         assert_eq!(sel2, 1, "at bits=2, finite*finite of unknown sign must stay guarded");
         assert_eq!(cmp2, 2);
         let _ = f_unk2;
+    }
+
+    #[test]
+    fn wave1_heap_index_kinds_keeps_uniform_and_nonuniform_indices_apart() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let i1t = k.m.int(1);
+        let i8t = k.m.int(8);
+        let i8p = k.m.ptr(i8t);
+        let void = k.m.void();
+        let handle_ty = k.m.named_struct("dx.types.Handle", vec![i8p]);
+        let heap_ty = k.m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        k.m.ptr(heap_ty);
+        let heap_fn = k.m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let use_h_ty = k.m.func_ty(void, vec![handle_ty, handle_ty]);
+        k.m.ptr(use_h_ty);
+        let use_h = k.m.function("dx.op.storeOutput.h", use_h_ty, None, false);
+
+        let z0 = k.m.i32(0);
+        let z1 = k.m.i32(1);
+        let op222 = k.m.i32(222);
+        let f_false = k.m.bool(false);
+        let f_true = k.m.bool(true);
+        let base = k.m.call(k.b, k.reads, vec![z0, z1]);
+        let k4 = k.m.i32(4);
+
+        // Two identical pure computations of `base + 4`: one feeds a uniform heap handle,
+        // the other feeds a non-uniform heap handle (e.g. `size_view_handle` / `getDimensions`).
+        let idx_u = k.m.bin(k.b, Bin::Add, base, k4);
+        let idx_nu = k.m.bin(k.b, Bin::Add, base, k4);
+        let h_u = k.m.call(k.b, heap_fn, vec![op222, idx_u, f_false, f_false]);
+        let h_nu = k.m.call(k.b, heap_fn, vec![op222, idx_nu, f_false, f_true]);
+        k.m.call(k.b, use_h, vec![h_u, h_nu]);
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(ALL);
+
+        let heap_indices: Vec<V> = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter_map(|&id| match &k.m.insts[id as usize].op {
+                Op::Call(f, args) if k.m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" => {
+                    Some(args[1])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(heap_indices.len(), 2);
+        assert_ne!(
+            heap_indices[0], heap_indices[1],
+            "uniform and non-uniform createHandleFromHeap indices must not be merged by GVN"
+        );
+        k.m.write();
+    }
+
+    #[test]
+    fn wave1_heap_index_kinds_keeps_uniform_and_nonuniform_phis_apart_but_merges_same_kind() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let i1t = k.m.int(1);
+        let i8t = k.m.int(8);
+        let i8p = k.m.ptr(i8t);
+        let void = k.m.void();
+        let handle_ty = k.m.named_struct("dx.types.Handle", vec![i8p]);
+        let heap_ty = k.m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        k.m.ptr(heap_ty);
+        let heap_fn = k.m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let use_h_ty = k.m.func_ty(void, vec![handle_ty, handle_ty, handle_ty]);
+        k.m.ptr(use_h_ty);
+        let use_h = k.m.function("dx.op.storeOutput.h3", use_h_ty, None, false);
+
+        let z0 = k.m.i32(0);
+        let z1 = k.m.i32(1);
+        let op222 = k.m.i32(222);
+        let f_false = k.m.bool(false);
+        let f_true = k.m.bool(true);
+        let cond_v = k.m.call(k.b, k.reads, vec![z0, z1]);
+        let cond = k.m.cmp(k.b, pred::NE, cond_v, z0);
+
+        let left = k.m.new_block();
+        let right = k.m.new_block();
+        let join = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond, left, right));
+
+        let lv = k.m.call(left, k.reads, vec![z1, z0]);
+        k.m.terminate(left, Term::Br(join));
+        let rv = k.m.call(right, k.reads, vec![z1, z1]);
+        k.m.terminate(right, Term::Br(join));
+
+        let phi_u1 = k.m.phi(join, i32t);
+        let phi_u2 = k.m.phi(join, i32t);
+        let phi_nu = k.m.phi(join, i32t);
+        k.m.set_phi(phi_u1, vec![(lv, left), (rv, right)]);
+        k.m.set_phi(phi_u2, vec![(lv, left), (rv, right)]);
+        k.m.set_phi(phi_nu, vec![(lv, left), (rv, right)]);
+
+        let h_u1 = k.m.call(join, heap_fn, vec![op222, phi_u1, f_false, f_false]);
+        let h_u2 = k.m.call(join, heap_fn, vec![op222, phi_u2, f_false, f_false]);
+        let h_nu = k.m.call(join, heap_fn, vec![op222, phi_nu, f_false, f_true]);
+        k.m.call(join, use_h, vec![h_u1, h_u2, h_nu]);
+        k.m.terminate(join, Term::Ret);
+
+        k.m.optimise(ALL);
+
+        let heap_indices: Vec<(V, bool)> = k.m.blocks[join]
+            .body
+            .iter()
+            .filter_map(|&id| match &k.m.insts[id as usize].op {
+                Op::Call(f, args) if k.m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" => {
+                    Some((args[1], k.m.int_k(args[3]) != Some((1, 0))))
+                }
+                _ => None,
+            })
+            .collect();
+        // Both uniform handles share the merged uniform phi (and get CSE'd into 1 handle),
+        // while the non-uniform handle keeps its own distinct phi!
+        assert_eq!(heap_indices.len(), 2, "two identical uniform handles merge; non-uniform stays separate");
+        assert_ne!(heap_indices[0].0, heap_indices[1].0, "uniform and non-uniform phis must stay apart");
+        assert_ne!(heap_indices[0].1, heap_indices[1].1);
+        k.m.write();
     }
 }
