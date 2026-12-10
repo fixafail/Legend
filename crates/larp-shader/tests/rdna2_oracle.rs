@@ -66,10 +66,16 @@ fn smoke_wave32_alu_select_matches_gpu_bit_exact() {
     };
 
     let report = run_differential(&case).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        report.gpu_executed,
+        "Wave32 non-cross-lane smoke test must always execute on GPU/WARP"
+    );
+    assert_eq!(report.emitted_wave_size, None);
     eprintln!(
-        "[oracle PASS] {} on {} (host max wave {}, {} B DXIL, {} CPU steps)",
+        "[oracle PASS] {} on {} (waves {}..={}, {} B DXIL, {} CPU steps)",
         report.case_name,
         report.adapter_name,
+        report.wave_lane_count_min,
         report.wave_lane_count_max,
         report.dxil_bytes,
         report.cpu_steps
@@ -115,14 +121,45 @@ fn smoke_wave64_cross_lane_and_select_matches_gpu_bit_exact() {
     };
 
     let report = run_differential(&case).unwrap_or_else(|e| panic!("{e}"));
-    eprintln!(
-        "[oracle PASS] {} on {} (host max wave {}, {} B DXIL, {} CPU steps)",
-        report.case_name,
-        report.adapter_name,
-        report.wave_lane_count_max,
-        report.dxil_bytes,
-        report.cpu_steps
+    assert!(
+        report.emitted_wave_size.is_some(),
+        "cross-lane Wave64 test should emit an explicit DXIL WaveSize"
     );
+    if report.gpu_executed {
+        eprintln!(
+            "[oracle PASS] {} on {} (waves {}..={}, emitted WaveSize {:?}, {} B DXIL, {} CPU steps)",
+            report.case_name,
+            report.adapter_name,
+            report.wave_lane_count_min,
+            report.wave_lane_count_max,
+            report.emitted_wave_size,
+            report.dxil_bytes,
+            report.cpu_steps
+        );
+    } else {
+        assert!(
+            report.is_warp,
+            "GPU dispatch skip is only permitted on WARP software adapter, got {}",
+            report.adapter_name
+        );
+        let req = report.emitted_wave_size.expect("emitted_wave_size");
+        assert!(
+            req < report.wave_lane_count_min || req > report.wave_lane_count_max,
+            "WARP skip requires emitted WaveSize({req}) outside {}..={}",
+            report.wave_lane_count_min,
+            report.wave_lane_count_max
+        );
+        eprintln!(
+            "[oracle WARP-SKIP GPU] {} on {} (WARP waves {}..={} cannot run emitted WaveSize({}); CPU oracle + DXIL validated: {} B, {} CPU steps)",
+            report.case_name,
+            report.adapter_name,
+            report.wave_lane_count_min,
+            report.wave_lane_count_max,
+            req,
+            report.dxil_bytes,
+            report.cpu_steps
+        );
+    }
     // Lane 63 sits strictly after 21 multiples of 3 (0, 3, 6, ..., 60).
     assert_eq!(report.outputs[63][0], 21);
     assert_eq!(report.outputs[0][0], 0);
@@ -162,6 +199,10 @@ fn smoke_negative_detects_single_bit_divergence() {
 
     // 1. Control check: identical program passes cleanly.
     let pass_report = run_differential(&case).unwrap_or_else(|e| panic!("control run failed: {e}"));
+    assert!(
+        pass_report.gpu_executed,
+        "control negative test must execute on GPU/WARP"
+    );
 
     // 2. Unit-level comparator check: flipping bit 0 of lane 13 is caught.
     let mut corrupted = pass_report.outputs.clone();

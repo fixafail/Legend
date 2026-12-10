@@ -10,7 +10,7 @@
 
 use std::sync::Mutex;
 
-use larp_shader::dxbc::Container;
+use larp_shader::dxbc::{Container, FourCC};
 use larp_shader::emit::{self, HostShader, validator};
 use larp_shader::native::{NativeProgram, RootType};
 use larp_shader::{io, ir, resource, structure};
@@ -25,9 +25,33 @@ static ORACLE_GPU_LOCK: Mutex<()> = Mutex::new(());
 pub struct GpuRunOutput {
     pub adapter_name: String,
     pub vendor_id: u32,
+    pub is_warp: bool,
+    pub wave_lane_count_min: u32,
     pub wave_lane_count_max: u32,
+    pub emitted_wave_size: Option<u32>,
     pub dxil_bytes: usize,
-    pub outputs: Vec<[u32; 4]>,
+    /// `Some(outputs)` when executed on the GPU; `None` strictly when the open
+    /// adapter is WARP and `emitted_wave_size` lies outside
+    /// `[wave_lane_count_min..=wave_lane_count_max]`.
+    pub outputs: Option<Vec<[u32; 4]>>,
+}
+
+/// Reads the required `[WaveSize(n)]` encoded in the DXIL container's `PSV0`
+/// runtime-info header (`min_wave_lane_count` / `max_wave_lane_count` at bytes
+/// `20..28`), returning `None` if unconstrained.
+pub fn emitted_wave_size(dxil: &[u8]) -> Option<u32> {
+    let container = Container::parse(dxil).ok()?;
+    let psv = container.part(FourCC::PSV0)?;
+    if psv.data.len() < 28 {
+        return None;
+    }
+    let info_size = u32::from_le_bytes(psv.data[0..4].try_into().ok()?);
+    if info_size < 24 {
+        return None;
+    }
+    let min = u32::from_le_bytes(psv.data[20..24].try_into().ok()?);
+    let max = u32::from_le_bytes(psv.data[24..28].try_into().ok()?);
+    (min != 0 && min == max).then_some(min)
 }
 
 /// Translates `native` for the given host wave configuration and validates DXIL
@@ -100,10 +124,33 @@ pub fn run_on_gpu(
 
         let factory: IDXGIFactory4 =
             CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-        let (device, adapter_name, vendor_id, wave_lane_count_max) = open_sm66_device(&factory)?;
+        let dev = open_sm66_device(&factory)?;
+        let device = &dev.device;
 
-        let shader = translate_and_validate(native, wave_lane_count_max, vendor_id == 0x10DE)?;
-        let (root, pso) = create_compute_pipeline(&device, &shader)?;
+        let shader = translate_and_validate(native, dev.wave_lane_count_max, dev.vendor_id == 0x10DE)?;
+        let required_wave = emitted_wave_size(&shader.dxil);
+
+        // Strictly WARP-only guard: WARP supports narrow software waves (e.g.
+        // 4..16) and rejects DXIL `[WaveSize(32/64)]` with E_INVALIDARG. On
+        // any hardware adapter (`!dev.is_warp`), never skip — fail hard if
+        // CreateComputePipelineState rejects the shader.
+        if dev.is_warp
+            && let Some(req) = required_wave
+            && (req < dev.wave_lane_count_min || req > dev.wave_lane_count_max)
+        {
+            return Ok(GpuRunOutput {
+                adapter_name: dev.adapter_name,
+                vendor_id: dev.vendor_id,
+                is_warp: true,
+                wave_lane_count_min: dev.wave_lane_count_min,
+                wave_lane_count_max: dev.wave_lane_count_max,
+                emitted_wave_size: required_wave,
+                dxil_bytes: shader.dxil.len(),
+                outputs: None,
+            });
+        }
+
+        let (root, pso) = create_compute_pipeline(device, &shader)?;
 
         let queue: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -119,25 +166,25 @@ pub fn run_on_gpu(
             .map_err(err)?;
 
         let upload = make_buffer(
-            &device,
+            device,
             RAW_BUFFER_BYTES as u64,
             D3D12_HEAP_TYPE_UPLOAD,
             D3D12_RESOURCE_STATE_GENERIC_READ,
         )?;
         let target = make_buffer(
-            &device,
+            device,
             RAW_BUFFER_BYTES as u64,
             D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_STATE_COPY_DEST,
         )?;
         let zeros = make_buffer(
-            &device,
+            device,
             1 << 16,
             D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_STATE_COMMON,
         )?;
         let readback = make_buffer(
-            &device,
+            device,
             RAW_BUFFER_BYTES as u64,
             D3D12_HEAP_TYPE_READBACK,
             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -222,7 +269,7 @@ pub fn run_on_gpu(
                 1 => list.SetComputeRootShaderResourceView(param, zero_va),
                 _ => {
                     let b = make_buffer(
-                        &device,
+                        device,
                         1 << 16,
                         D3D12_HEAP_TYPE_DEFAULT,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -282,19 +329,32 @@ pub fn run_on_gpu(
         }
 
         Ok(GpuRunOutput {
-            adapter_name,
-            vendor_id,
-            wave_lane_count_max,
+            adapter_name: dev.adapter_name,
+            vendor_id: dev.vendor_id,
+            is_warp: dev.is_warp,
+            wave_lane_count_min: dev.wave_lane_count_min,
+            wave_lane_count_max: dev.wave_lane_count_max,
+            emitted_wave_size: required_wave,
             dxil_bytes: shader.dxil.len(),
-            outputs,
+            outputs: Some(outputs),
         })
     }
 }
 
 #[cfg(windows)]
+struct OpenedDevice {
+    device: windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    adapter_name: String,
+    vendor_id: u32,
+    is_warp: bool,
+    wave_lane_count_min: u32,
+    wave_lane_count_max: u32,
+}
+
+#[cfg(windows)]
 unsafe fn open_sm66_device(
     factory: &windows::Win32::Graphics::Dxgi::IDXGIFactory4,
-) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Device, String, u32, u32), String> {
+) -> Result<OpenedDevice, String> {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::*;
@@ -326,6 +386,21 @@ unsafe fn open_sm66_device(
             continue;
         };
 
+        let desc = unsafe {
+            factory
+                .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+                .and_then(|a| a.GetDesc1())
+                .ok()
+        };
+        let is_software = desc.as_ref().is_some_and(|d| {
+            (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0)
+                || (d.VendorId == 0x1414 && d.DeviceId == 0x8C)
+        });
+        if !warp && is_software {
+            reasons.push("hardware: default adapter is software (WARP)".to_owned());
+            continue;
+        }
+
         let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
             HighestShaderModel: D3D_SHADER_MODEL_6_6,
         };
@@ -344,38 +419,38 @@ unsafe fn open_sm66_device(
             continue;
         }
 
+        // Read WaveLaneCountMin/Max faithfully without clamping `< 32` to 32.
         let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        let wave_max = if unsafe {
+        if let Err(e) = unsafe {
             device.CheckFeatureSupport(
                 D3D12_FEATURE_D3D12_OPTIONS1,
                 (&raw mut opts1).cast(),
                 size_of_val(&opts1) as u32,
             )
+        } {
+            reasons.push(format!("{label}: D3D12_OPTIONS1 failed ({})", err(e)));
+            continue;
         }
-        .is_ok()
-            && opts1.WaveLaneCountMax >= 32
-        {
-            opts1.WaveLaneCountMax
-        } else {
-            32
-        };
 
-        let (name, vendor_id) = unsafe {
-            factory
-                .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
-                .and_then(|a| a.GetDesc1())
-                .map(|d| {
-                    let end = d
-                        .Description
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(d.Description.len());
-                    (String::from_utf16_lossy(&d.Description[..end]), d.VendorId)
-                })
-                .unwrap_or_else(|_| (label.to_owned(), 0))
-        };
+        let (adapter_name, vendor_id) = desc
+            .map(|d| {
+                let end = d
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(d.Description.len());
+                (String::from_utf16_lossy(&d.Description[..end]), d.VendorId)
+            })
+            .unwrap_or_else(|| (label.to_owned(), 0));
 
-        return Ok((device, name, vendor_id, wave_max));
+        return Ok(OpenedDevice {
+            device,
+            adapter_name,
+            vendor_id,
+            is_warp: warp || is_software,
+            wave_lane_count_min: opts1.WaveLaneCountMin,
+            wave_lane_count_max: opts1.WaveLaneCountMax,
+        });
     }
 
     Err(format!(

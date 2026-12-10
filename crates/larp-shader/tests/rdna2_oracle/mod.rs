@@ -96,7 +96,15 @@ impl fmt::Display for MismatchReport {
 pub struct OracleReport {
     pub case_name: String,
     pub adapter_name: String,
+    pub is_warp: bool,
+    pub wave_lane_count_min: u32,
     pub wave_lane_count_max: u32,
+    pub emitted_wave_size: Option<u32>,
+    /// `true` when executed and bit-compared on the GPU; `false` strictly when
+    /// running on WARP with an emitted `WaveSize` outside
+    /// `[wave_lane_count_min..=wave_lane_count_max]` (CPU oracle + translation
+    /// + DXIL validation still ran and succeeded).
+    pub gpu_executed: bool,
     pub dxil_bytes: usize,
     pub cpu_steps: usize,
     pub outputs: Vec<[u32; 4]>,
@@ -209,22 +217,32 @@ pub fn diff_programs(case: &OracleCase, gpu_body: &[u32]) -> Result<OracleReport
     )
     .map_err(OracleError::Gpu)?;
 
-    compare_outputs(
-        case.name,
-        case.wave64,
-        lanes,
-        output_dwords,
-        &cpu_out.outputs,
-        &gpu_out.outputs,
-    )
-    .map_err(OracleError::Mismatch)?;
+    let (gpu_executed, outputs) = match gpu_out.outputs {
+        Some(gpu_outputs) => {
+            compare_outputs(
+                case.name,
+                case.wave64,
+                lanes,
+                output_dwords,
+                &cpu_out.outputs,
+                &gpu_outputs,
+            )
+            .map_err(OracleError::Mismatch)?;
+            (true, gpu_outputs)
+        }
+        None => (false, cpu_out.outputs),
+    };
 
     Ok(OracleReport {
         case_name: case.name.to_owned(),
         adapter_name: gpu_out.adapter_name,
+        is_warp: gpu_out.is_warp,
+        wave_lane_count_min: gpu_out.wave_lane_count_min,
         wave_lane_count_max: gpu_out.wave_lane_count_max,
+        emitted_wave_size: gpu_out.emitted_wave_size,
+        gpu_executed,
         dxil_bytes: gpu_out.dxil_bytes,
         cpu_steps: cpu_out.steps,
-        outputs: gpu_out.outputs,
+        outputs,
     })
 }
