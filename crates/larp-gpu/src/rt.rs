@@ -2077,9 +2077,12 @@ struct Job {
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
     /// (a prebuilt structure, in a [`Slab`]).
     block: Option<ID3D12Resource>,
-    /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
-    /// taken for ([`placed`]).
-    span: Option<(Arc<Span>, u64)>,
+    /// A build's validated byte capacity in [`Self::block`] ([`placed`]), carried for both
+    /// reserved sparse spans and whole-block targets (`span == None`, e.g. Wine/Proton default)
+    /// so an update downgraded to a full build cannot write past a compacted standing range.
+    placed_cap: Option<u64>,
+    /// A build's in a reserved block: the span of its destination's bytes ([`placed`]).
+    span: Option<Arc<Span>>,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2134,7 +2137,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let Some((block, span)) = placed(dest, need, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
             job.block = Some(block);
-            job.span = span.map(|s| (s, need));
+            job.placed_cap = Some(need);
+            job.span = span;
             job.scratch = Some(scratch);
             jobs.push(job);
         }
@@ -2456,6 +2460,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
+        placed_cap: None,
         span: None,
         scratch: None,
         posts: Vec::new(),
@@ -3303,18 +3308,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
-                let full = info.ResultDataMaxSizeInBytes;
-                let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
-                    C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
-                    continue;
-                }
+            // In any placed block (reserved sparse span or whole-block target such as Wine/Proton's
+            // default where `job.span` is `None`), the build writes only bytes its `placed_cap` was
+            // validated for at the call ([`built`]): an update the structure there no longer takes
+            // is downgraded to a full build here, larger than a compacted standing structure, and is
+            // refused with `C_LARGER`.
+            if !placed_writes_fit(
+                job.placed_cap,
+                updating,
+                m.get(&job.dest).map(|s| s.size),
+                info.ResultDataMaxSizeInBytes,
+            ) {
+                C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                gone(m, job.dest);
+                continue;
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
             let scratch_pos = match job.scratch {
@@ -3340,7 +3347,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             };
             scratch_at.push((scratch_pos, need.max(1), size.max(1)));
             l.keep(&resource);
-            let span = job.span.as_ref().map(|s| s.0.clone());
+            let span = job.span.clone();
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
             // should its memory be taken back first)
@@ -3909,6 +3916,17 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 /// (ordering against prior reads/writes to a reused destination buffer on the
 /// same list), and `pool` when the positions copy dispatch runs (RAW/WAR on
 /// `ready.copies._pool`).
+/// Whether a placed RT build (sparse span or whole-block target with `span == None`) fits within
+/// the byte capacity validated at [`built`]. Rehydrates (`placed_cap == None`) allocate from slabs
+/// at full size and always pass.
+fn placed_writes_fit(placed_cap: Option<u64>, updating: bool, standing: Option<u64>, full: u64) -> bool {
+    let Some(cap) = placed_cap else {
+        return true;
+    };
+    let writes = if updating { standing.unwrap_or(full) } else { full };
+    writes <= cap
+}
+
 fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T; 3], usize) {
     let mut out = [from; 3];
     let mut len = 1;
@@ -5534,5 +5552,73 @@ mod live_parts_tests {
         // Same AS buffer and no positions copy: single barrier.
         let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
         assert_eq!(&targets[..len], &[1]);
+    }
+
+    #[test]
+    fn whole_block_downgraded_update_past_compacted_cap_is_refused() {
+        use super::{D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO, Job, placed_writes_fit};
+
+        // Simulate a whole-block target (`span == None`, Wine/Proton default) where `built()`
+        // saw a compacted standing structure of 4 KiB (`placed_cap = Some(4096)`), while a full
+        // rebuild requires 16 KiB (`ResultDataMaxSizeInBytes = 16384`).
+        let compacted = 4096u64;
+        let full = 16384u64;
+        let job = Job {
+            dest: 0x1000_0000,
+            top: false,
+            flags: 0x20,
+            count: 1,
+            geometries: Vec::new(),
+            decodes: Vec::new(),
+            positions: Vec::new(),
+            transforms: Vec::new(),
+            instances: None,
+            array: None,
+            info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+                ResultDataMaxSizeInBytes: full,
+                ScratchDataSizeInBytes: 4096,
+                UpdateScratchDataSizeInBytes: 1024,
+            },
+            block: None,
+            placed_cap: Some(compacted),
+            span: None,
+            scratch: None,
+            posts: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            described: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            sources: Vec::new(),
+        };
+        assert!(job.span.is_none());
+
+        // Downgraded update (`updating == false`): writes `full` > `compacted` -> refused (`C_LARGER`).
+        assert!(!placed_writes_fit(
+            job.placed_cap,
+            false,
+            Some(compacted),
+            job.info.ResultDataMaxSizeInBytes
+        ));
+        // Valid in-place update on the compacted standing structure still fits.
+        assert!(placed_writes_fit(
+            job.placed_cap,
+            true,
+            Some(compacted),
+            job.info.ResultDataMaxSizeInBytes
+        ));
+        // Update whose standing structure grew past `placed_cap` (or vanished) is refused.
+        assert!(!placed_writes_fit(
+            job.placed_cap,
+            true,
+            Some(compacted + 256),
+            job.info.ResultDataMaxSizeInBytes
+        ));
+        assert!(!placed_writes_fit(
+            job.placed_cap,
+            true,
+            None,
+            job.info.ResultDataMaxSizeInBytes
+        ));
+        // Rehydrate (`placed_cap == None`) uses a full-sized slab lease.
+        assert!(placed_writes_fit(None, false, None, full));
     }
 }
