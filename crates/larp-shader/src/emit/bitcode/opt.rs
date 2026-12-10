@@ -519,8 +519,105 @@ impl Module {
                 self.drop_dead_insts(effects);
             }
             self.dedup_barriers(effects);
+        }
+        if passes & LOADS != 0 {
+            self.narrow_raw_loads();
+        }
+        if passes & DEAD != 0 {
             self.drop_unused_functions();
             self.drop_unused_tables();
+        }
+    }
+
+    /// [`LOADS`]: trims unused trailing components from wide
+    /// `dx.op.rawBufferLoad.{i32,f32}` calls (`mask` in `{3, 7, 15}`), reducing
+    /// VGPR return-tuple pressure and memory bandwidth.
+    ///
+    /// Strictly trailing-only: unused leading components stay and the load's
+    /// byte offset is never shifted forward (protecting RTX 50 / 610.x drivers
+    /// where shifting a 3-float load forward broke `LuminanceMinMaxDownsampleInitCS`).
+    /// Never narrows when `extractvalue(..., 4)` (OOB/residency status) or any
+    /// non-extract user observes the aggregate.
+    fn narrow_raw_loads(&mut self) {
+        if self.blocks.is_empty()
+            || !self
+                .funcs
+                .iter()
+                .any(|f| matches!(f.name.as_str(), "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32"))
+        {
+            return;
+        }
+        let reached = self.reached();
+        // Bitmask of extracted lanes 0..=3; `0xFF` locks the load (lane >= 4 or non-extract use).
+        let mut used_lanes = vec![0u8; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        used_lanes[src as usize] = 0xFF;
+                    }
+                });
+            }
+            for &id in &blk.body {
+                if let Op::Extract(V::Inst(src), lane) = self.insts[id as usize].op {
+                    if lane <= 3 {
+                        if used_lanes[src as usize] != 0xFF {
+                            used_lanes[src as usize] |= 1u8 << lane;
+                        }
+                    } else {
+                        used_lanes[src as usize] = 0xFF;
+                    }
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        used_lanes[src as usize] = 0xFF;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(src), _, _)) = blk.term {
+                used_lanes[src as usize] = 0xFF;
+            }
+        }
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            for pos in 0..self.blocks[b].body.len() {
+                let id = self.blocks[b].body[pos];
+                let lanes = used_lanes[id as usize];
+                if lanes == 0 || lanes == 0xFF {
+                    continue;
+                }
+                let orig_mask = {
+                    let Op::Call(f, args) = &self.insts[id as usize].op else {
+                        continue;
+                    };
+                    if !matches!(
+                        self.funcs[*f as usize].name.as_str(),
+                        "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32"
+                    ) || args.len() != 6
+                        || self.int_k(args[0]) != Some((32, 139))
+                    {
+                        continue;
+                    }
+                    match self.int_k(args[4]) {
+                        Some((8, m @ (3 | 7 | 15))) => m as u8,
+                        _ => continue,
+                    }
+                };
+                let max_lane = 31 - u32::from(lanes).leading_zeros();
+                let new_mask = ((1u32 << (max_lane + 1)) - 1) as u8;
+                if new_mask < orig_mask {
+                    let mask_v = self.i8(new_mask);
+                    if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
+                        args[4] = mask_v;
+                    }
+                }
+            }
         }
     }
 
@@ -6897,6 +6994,191 @@ mod tests {
                 barrier_modes(&k.m, k.b),
                 vec![9, 9],
                 "intervening {kind} must preserve both barriers"
+            );
+            k.m.write();
+        }
+    }
+
+    #[test]
+    fn wave1_narrow_raw_loads_trailing_only_and_guards_status_and_non_extract_uses() {
+        let make_raw_load_setup = |k: &mut Kit, float: bool| -> (V, V, Ty) {
+            let i32t = k.m.int(32);
+            let i8t = k.m.int(8);
+            let i8p = k.m.ptr(i8t);
+            let handle_ty = k.m.named_struct("dx.types.Handle", vec![i8p]);
+            let elem_ty = if float { k.m.float() } else { i32t };
+            let ret_name = if float {
+                "dx.types.ResRet.f32"
+            } else {
+                "dx.types.ResRet.i32"
+            };
+            let ret_ty = k.m.named_struct(ret_name, vec![elem_ty, elem_ty, elem_ty, elem_ty, i32t]);
+            let fn_name = if float {
+                "dx.op.rawBufferLoad.f32"
+            } else {
+                "dx.op.rawBufferLoad.i32"
+            };
+            let load_ty = k.m.func_ty(ret_ty, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+            k.m.ptr(load_ty);
+            let load_fn = k.m.function(fn_name, load_ty, Some(Attr::ReadOnly), false);
+            let h_ty = k.m.func_ty(handle_ty, vec![i32t]);
+            k.m.ptr(h_ty);
+            let make_h = k.m.function("dx.op.createHandleFromBinding", h_ty, Some(Attr::ReadNone), false);
+            let op217 = k.m.i32(217);
+            let h = k.m.call(k.b, make_h, vec![op217]);
+            (load_fn, h, ret_ty)
+        };
+        let raw_load_mask_and_off = |m: &Module, b: usize| -> Vec<(u8, Option<u64>)> {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&id| match &m.insts[id as usize].op {
+                    Op::Call(f, args)
+                        if matches!(
+                            m.funcs[*f as usize].name.as_str(),
+                            "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32"
+                        ) =>
+                    {
+                        let mask = m.int_k(args[4])?.1 as u8;
+                        let off = m.int_k(args[2]).map(|(_, v)| v);
+                        Some((mask, off))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Positive: mask=15 with only lane 0 extracted -> mask=1; lanes 0+1 -> mask=3.
+        for (lanes, want_mask) in [(&[0u32][..], 1u8), (&[0u32, 1][..], 3u8)] {
+            let mut k = kit();
+            let (load_fn, h, _) = make_raw_load_setup(&mut k, false);
+            let i32t = k.m.int(32);
+            let (op139, off, iu, m15, align) = (
+                k.m.i32(139),
+                k.m.i32(16),
+                k.m.undef(i32t),
+                k.m.i8(15),
+                k.m.i32(4),
+            );
+            let r = k.m.call(k.b, load_fn, vec![op139, h, off, iu, m15, align]);
+            let mut acc = k.m.i32(0);
+            for &l in lanes {
+                let x = k.m.extract(k.b, r, l);
+                acc = k.m.bin(k.b, Bin::Add, acc, x);
+            }
+            let z0 = k.m.i32(0);
+            k.m.call(k.b, k.writes, vec![acc, z0]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(ALL);
+            assert_eq!(raw_load_mask_and_off(&k.m, k.b), vec![(want_mask, Some(16))]);
+            k.m.write();
+        }
+
+        // 2. Positive (RTX 50 610.x safety): mask=15 at offset +64 with ONLY lane 2 extracted
+        //    must trim ONLY trailing lane 3 (-> mask=7), keeping offset +64 and extract lane 2!
+        {
+            let mut k = kit();
+            let (load_fn, h, _) = make_raw_load_setup(&mut k, true);
+            let i32t = k.m.int(32);
+            let (op139, off, iu, m15, align) = (
+                k.m.i32(139),
+                k.m.i32(64),
+                k.m.undef(i32t),
+                k.m.i8(15),
+                k.m.i32(4),
+            );
+            let r = k.m.call(k.b, load_fn, vec![op139, h, off, iu, m15, align]);
+            let x2 = k.m.extract(k.b, r, 2);
+            let x2i = k.m.cast(k.b, Cast::Bitcast, x2, i32t);
+            let z0 = k.m.i32(0);
+            k.m.call(k.b, k.writes, vec![x2i, z0]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(ALL);
+            assert_eq!(
+                raw_load_mask_and_off(&k.m, k.b),
+                vec![(7, Some(64))],
+                "must trim trailing lane 3 only and never shift offset forward"
+            );
+            let ext_lanes: Vec<u32> = k.m.blocks[k.b]
+                .body
+                .iter()
+                .filter_map(|&id| match k.m.insts[id as usize].op {
+                    Op::Extract(_, lane) => Some(lane),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ext_lanes, vec![2], "extracted lane index must remain 2");
+            k.m.write();
+        }
+
+        // 3. Negative: extractvalue(..., 4) (OOB/residency status) MUST block narrowing.
+        {
+            let mut k = kit();
+            let (load_fn, h, _) = make_raw_load_setup(&mut k, false);
+            let i32t = k.m.int(32);
+            let (op139, off, iu, m15, align) = (
+                k.m.i32(139),
+                k.m.i32(0),
+                k.m.undef(i32t),
+                k.m.i8(15),
+                k.m.i32(4),
+            );
+            let r = k.m.call(k.b, load_fn, vec![op139, h, off, iu, m15, align]);
+            let x0 = k.m.extract(k.b, r, 0);
+            let status = k.m.extract(k.b, r, 4);
+            k.m.call(k.b, k.writes, vec![x0, status]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(ALL);
+            assert_eq!(
+                raw_load_mask_and_off(&k.m, k.b),
+                vec![(15, Some(0))],
+                "residency status extract (lane 4) must prevent narrowing"
+            );
+            k.m.write();
+        }
+
+        // 4. Negative: non-extract use (e.g. aggregate Phi) MUST block narrowing.
+        {
+            let mut k = kit();
+            let (load_fn, h, ret_ty) = make_raw_load_setup(&mut k, false);
+            let i32t = k.m.int(32);
+            let (op139, off, iu, m15, align) = (
+                k.m.i32(139),
+                k.m.i32(0),
+                k.m.undef(i32t),
+                k.m.i8(15),
+                k.m.i32(4),
+            );
+            let z0 = k.m.i32(0);
+            let z1 = k.m.i32(1);
+            let cond_v = k.m.call(k.b, k.reads, vec![z0, z1]);
+            let cond = k.m.cmp(k.b, pred::NE, cond_v, z0);
+            let left = k.m.new_block();
+            let right = k.m.new_block();
+            let join = k.m.new_block();
+            k.m.terminate(k.b, Term::CondBr(cond, left, right));
+
+            let r1 = k.m.call(left, load_fn, vec![op139, h, off, iu, m15, align]);
+            k.m.terminate(left, Term::Br(join));
+            let off2 = k.m.i32(16);
+            let r2 = k.m.call(right, load_fn, vec![op139, h, off2, iu, m15, align]);
+            k.m.terminate(right, Term::Br(join));
+
+            let phi = k.m.phi(join, ret_ty);
+            k.m.set_phi(phi, vec![(r1, left), (r2, right)]);
+            let x0 = k.m.extract(join, phi, 0);
+            k.m.call(join, k.writes, vec![x0, z0]);
+            k.m.terminate(join, Term::Ret);
+            k.m.optimise(ALL);
+            assert_eq!(
+                raw_load_mask_and_off(&k.m, left),
+                vec![(15, Some(0))],
+                "aggregate Phi user must prevent narrowing left load"
+            );
+            assert_eq!(
+                raw_load_mask_and_off(&k.m, right),
+                vec![(15, Some(16))],
+                "aggregate Phi user must prevent narrowing right load"
             );
             k.m.write();
         }
