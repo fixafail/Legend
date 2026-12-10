@@ -1038,6 +1038,33 @@ fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
     job
 }
 
+/// Runs a `wide` worker job under `catch_unwind` so a panic never kills a
+/// pooled worker thread or aborts a caller thread stealing another batch's job.
+fn run_wide_job(job: Job) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        tracing::error!(panic = msg, "shadow wide worker caught panic in refresh job");
+    }
+}
+
+/// Decrements the batch's remaining-job counter and wakes waiters on drop,
+/// even if the job panics.
+struct WideDoneGuard(Arc<(Mutex<usize>, std::sync::Condvar)>);
+
+impl Drop for WideDoneGuard {
+    fn drop(&mut self) {
+        let mut n = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1063,7 +1090,7 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _zone = larp_tracy::zone!("refresh job");
-                    job();
+                    run_wide_job(job);
                 }
             });
         }
@@ -1072,12 +1099,13 @@ fn workers() -> &'static Workers {
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
+/// of them are done. A panicking job is caught and still decrements the batch
+/// counter via [`WideDoneGuard`] so callers never deadlock and workers survive.
 fn wide(jobs: Vec<Job>) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
     if jobs.len() < 2 {
         for job in jobs {
-            job();
+            run_wide_job(job);
         }
         return;
     }
@@ -1094,12 +1122,8 @@ fn wide(jobs: Vec<Job>) {
             .map(|job| {
                 let left = left.clone();
                 Box::new(move || {
+                    let _done = WideDoneGuard(left);
                     job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
                 }) as Job
             })
             .collect();
@@ -1120,7 +1144,7 @@ fn wide(jobs: Vec<Job>) {
         match job {
             Some(job) => {
                 let _zone = larp_tracy::zone!("refresh job");
-                job()
+                run_wide_job(job);
             }
             None => break,
         }
@@ -5997,5 +6021,47 @@ mod carded_tests {
         }
 
         writer.join().expect("writer completed");
+    }
+
+    #[test]
+    fn wide_pool_survives_panicking_job_without_hanging() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use super::{Job, wide};
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let mut jobs: Vec<Job> = Vec::new();
+            for i in 0..4usize {
+                let ran = Arc::clone(&ran);
+                jobs.push(Box::new(move || {
+                    if i == 1 {
+                        panic!("injected shadow::wide job panic");
+                    }
+                    ran.fetch_add(1, Ordering::Relaxed);
+                }));
+            }
+            wide(jobs);
+            assert_eq!(ran.load(Ordering::Relaxed), 3);
+
+            // Follow-up batch confirms pooled workers stayed alive after the panic.
+            let after = Arc::new(AtomicUsize::new(0));
+            let next: Vec<Job> = (0..4)
+                .map(|_| {
+                    let after = Arc::clone(&after);
+                    Box::new(move || {
+                        after.fetch_add(1, Ordering::Relaxed);
+                    }) as Job
+                })
+                .collect();
+            wide(next);
+            assert_eq!(after.load(Ordering::Relaxed), 4);
+            done_tx.send(()).unwrap();
+        });
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("shadow::wide hung after a panicking job");
+        handle.join().expect("runner thread completed cleanly");
     }
 }

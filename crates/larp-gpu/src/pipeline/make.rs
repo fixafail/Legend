@@ -2499,12 +2499,10 @@ fn workers() -> bool {
                         });
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        {
-                            // Cleared however `make` ends: no stale maker
-                            // for a waiter to raise.
-                            let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
-                        }
+                        // Cleared however `make` ends: no stale maker for a waiter
+                        // to raise, and any panic marks `p.made` absent + wakes
+                        // waiters on `DONE` while keeping this worker alive.
+                        run_make_guarded(&p, worker_id(i), || p.make());
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
                         // back, at its next pipeline ([`after_made`]).
@@ -2524,6 +2522,34 @@ fn workers() -> bool {
         }
         running
     })
+}
+
+/// Runs `make_fn` for `p` under [`Making`] and `catch_unwind` so a panic
+/// inside pipeline creation never kills the worker thread or leaves waiters
+/// hung forever waiting for `p.made` / [`DONE`].
+fn run_make_guarded(p: &Pending, id: u32, make_fn: impl FnOnce()) -> bool {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _making = Making::new(&p.maker, id);
+        make_fn();
+    }));
+    if let Err(payload) = outcome {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        tracing::error!(
+            pipeline = %p.key,
+            panic = msg,
+            "host pipeline worker caught panic in make(); marking pipeline absent"
+        );
+        let _ = p.made.set(None);
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+        return false;
+    }
+    true
 }
 
 /// Whether the workers run at normal priority while the title is held at
@@ -4078,6 +4104,35 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_panic_in_make_sets_made_none_wakes_waiters_and_clears_maker() {
+        let p = pending("compute", "panic unwind safety");
+        p.maker.store(worker_id(1), Ordering::Release);
+
+        let waiter_p = Arc::clone(&p);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let (lock, done) = &DONE;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            ready_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while waiter_p.made.get().is_none() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "waiter hung after panic in pipeline make()");
+                let (next_g, _) = done.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner());
+                g = next_g;
+            }
+            waiter_p.made.get().is_some_and(Option::is_none)
+        });
+
+        ready_rx.recv().unwrap();
+        let ok = run_make_guarded(&p, worker_id(1), || panic!("injected make() panic"));
+        assert!(!ok, "panic must be caught and reported as false");
+        assert_eq!(p.maker.load(Ordering::Acquire), 0, "maker cleared on unwind");
+        assert!(p.made.get().is_some_and(Option::is_none), "made marked absent on unwind");
+        assert!(waiter.join().expect("waiter must not hang or panic"));
     }
 }
 
