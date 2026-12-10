@@ -285,6 +285,34 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// The residency priority a member would receive if committed on its own.
+fn member_priority(desc: &D3D12_RESOURCE_DESC) -> Option<crate::residency::Priority> {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        Some(crate::residency::Priority::Elevated)
+    } else {
+        crate::residency::for_texture_flags(desc.Flags.0 as u32)
+    }
+}
+
+/// Strongest residency priority among the resources placed in one alias-pool
+/// heap. D3D12 requires `SetResidencyPriority` on the owning `ID3D12Heap`
+/// (never on placed resources), so a heap holding any render target or
+/// depth-stencil surface gets `Critical`, one holding shader-writable UAV
+/// textures or pass-lifetime buffers gets `Elevated`, and a heap with only
+/// read-only textures (or no members) stays at WDDM's default `NORMAL`.
+fn heap_priority<'a>(members: impl IntoIterator<Item = &'a D3D12_RESOURCE_DESC>) -> Option<crate::residency::Priority> {
+    use crate::residency::Priority;
+    let mut best = None;
+    for desc in members {
+        match member_priority(desc) {
+            Some(Priority::Critical) => return Some(Priority::Critical),
+            Some(Priority::Elevated) => best = Some(Priority::Elevated),
+            Some(Priority::Low) | None => {}
+        }
+    }
+    best
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -405,6 +433,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        if let Some(priority) = heap_priority(there.iter().map(|p| &ones[p.2].desc)) {
+            crate::residency::set_heap(&host.device, &heap, priority);
+        }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
@@ -487,4 +518,52 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_FLAGS,
+    };
+
+    use super::*;
+    use crate::residency::Priority;
+
+    fn tex_desc(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Flags: flags,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn alias_pool_heap_priority_matches_strongest_placed_member() {
+        let ro_tex = tex_desc(D3D12_RESOURCE_FLAG_NONE);
+        let uav_tex = tex_desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let rt_tex = tex_desc(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let ds_tex = tex_desc(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let buf = buffer_desc(64 << 10);
+
+        // Empty or read-only-only heap stays at WDDM default NORMAL.
+        assert_eq!(heap_priority(std::iter::empty()), None);
+        assert_eq!(heap_priority([&ro_tex]), None);
+
+        // Tier-1 non-RT/DS texture heap with UAV, or Tier-1 buffer heap -> Elevated.
+        assert_eq!(heap_priority([&ro_tex, &uav_tex]), Some(Priority::Elevated));
+        assert_eq!(heap_priority([&buf]), Some(Priority::Elevated));
+        assert_eq!(heap_priority([&ro_tex, &buf, &uav_tex]), Some(Priority::Elevated));
+
+        // Any RT or DS member (Tier-1 RT/DS heap or Tier-2 shared single heap) -> Critical.
+        assert_eq!(heap_priority([&rt_tex]), Some(Priority::Critical));
+        assert_eq!(heap_priority([&ds_tex]), Some(Priority::Critical));
+        assert_eq!(heap_priority([&ro_tex, &buf, &uav_tex, &rt_tex]), Some(Priority::Critical));
+        assert_eq!(heap_priority([&buf, &ds_tex, &ro_tex]), Some(Priority::Critical));
+    }
 }
