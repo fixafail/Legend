@@ -51,6 +51,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -164,21 +165,71 @@ impl Free {
     }
 }
 
+/// Back-off after a failed 128 MiB `CreateHeap`, so transient VRAM/RAM
+/// pressure temporarily falls back to committed buffers without permanently
+/// disabling placed-buffer pooling for the rest of the session.
+const REFUSE_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Cooldown state after a `CreateHeap` failure.
+#[derive(Default)]
+struct Refusal {
+    at: Option<Instant>,
+    warned: bool,
+}
+
+impl Refusal {
+    const fn new() -> Self {
+        Self { at: None, warned: false }
+    }
+
+    /// Whether new `CreateHeap` attempts are suppressed at `now`.
+    fn active(&self, now: Instant) -> bool {
+        self.at.is_some_and(|at| now.saturating_duration_since(at) < REFUSE_COOLDOWN)
+    }
+
+    /// Records a `CreateHeap` failure at `now`; returns `true` only on the
+    /// first refusal of this pool (for a one-time warning).
+    fn record(&mut self, now: Instant) -> bool {
+        self.at = Some(now);
+        !std::mem::replace(&mut self.warned, true)
+    }
+
+    /// Clears the cooldown (after a successful `CreateHeap` or immediately
+    /// after releasing a heap back to the host).
+    fn reset(&mut self) {
+        self.at = None;
+    }
+}
+
 #[derive(Default)]
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// Cooldown after a failed `CreateHeap` (transient OOM).
+    refusal: Refusal,
+}
+
+impl Pool {
+    fn refusal_active(&self, now: Instant) -> bool {
+        self.refusal.active(now)
+    }
+
+    fn record_refusal(&mut self, now: Instant) -> bool {
+        self.refusal.record(now)
+    }
+
+    fn clear_refusal(&mut self) {
+        self.refusal.reset();
+    }
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refusal: Refusal::new() },
+    Pool { heaps: Vec::new(), refusal: Refusal::new() },
+    Pool { heaps: Vec::new(), refusal: Refusal::new() },
+    Pool { heaps: Vec::new(), refusal: Refusal::new() },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -223,7 +274,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free.take(at, n, len);
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
+        if pool.refusal_active(Instant::now()) {
             return None;
         }
     }
@@ -249,9 +300,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        if pool.record_refusal(Instant::now()) {
+            tracing::warn!(
+                kind = kind as usize,
+                cooldown_s = REFUSE_COOLDOWN.as_secs(),
+                "no heap for placed buffers: committing buffers temporarily until cooldown expires or a heap is released"
+            );
         }
         return None;
     };
@@ -269,6 +323,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    pool.clear_refusal();
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -310,6 +365,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+        // Memory was just returned to the host: lift any OOM cooldown immediately.
+        pools()[kind].clear_refusal();
     }
 }
 
@@ -561,5 +618,29 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn oom_refusal_cools_down_and_resets_immediately_when_a_heap_is_released() {
+        let mut pool = Pool::default();
+        let t0 = Instant::now();
+        assert!(!pool.refusal_active(t0));
+
+        // First CreateHeap failure triggers the cooldown and warns once.
+        assert!(pool.record_refusal(t0));
+        assert!(pool.refusal_active(t0));
+        assert!(pool.refusal_active(t0 + REFUSE_COOLDOWN - Duration::from_millis(1)));
+
+        // Once the cooldown elapses, CreateHeap may be retried.
+        let t1 = t0 + REFUSE_COOLDOWN;
+        assert!(!pool.refusal_active(t1));
+
+        // A second failure re-arms the cooldown without repeating the one-time warning.
+        assert!(!pool.record_refusal(t1));
+        assert!(pool.refusal_active(t1 + Duration::from_millis(100)));
+
+        // Releasing a heap clears the cooldown immediately without waiting out the window.
+        pool.clear_refusal();
+        assert!(!pool.refusal_active(t1 + Duration::from_millis(100)));
     }
 }
