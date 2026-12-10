@@ -527,6 +527,11 @@ fn scoped_counted_digest() -> &'static [u8; 32] {
     scoped_digest(&DIGEST, crate::SCOPED_COUNTED)
 }
 
+fn scoped_uniform_rfl_digest() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_UNIFORM_RFL)
+}
+
 pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bool) -> bool {
     host_wave32
         && program.wave64
@@ -580,6 +585,7 @@ fn rules_digest(
         scoped_intersect_digest(),
         scoped_perm_digest(),
         scoped_counted_digest(),
+        scoped_uniform_rfl_digest(),
         #[cfg(test)]
         tags,
     )
@@ -599,6 +605,7 @@ fn rules_digest_with_scoped(
     scoped_intersect: &[u8; 32],
     scoped_perm: &[u8; 32],
     scoped_counted: &[u8; 32],
+    scoped_uniform_rfl: &[u8; 32],
     #[cfg(test)] mut tags: Option<&mut Vec<u64>>,
 ) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
@@ -743,6 +750,13 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_counted);
         any = true;
     }
+    if features.readfirstlane
+        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
+    {
+        push_tag!(18);
+        f.bytes(scoped_uniform_rfl);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -853,7 +867,7 @@ mod tests {
         let scoped = crate::scoped_sources();
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
-        assert_eq!(scoped.len(), 8);
+        assert_eq!(scoped.len(), 9);
         assert_eq!(aux.len(), 5);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
@@ -996,10 +1010,22 @@ mod tests {
         let _ = rules_digest(UNLISTED, Some(&p_loop), Rules::default(), false, Some(&mut tags));
         assert!(tags.contains(&17) && !tags.contains(&15) && !tags.contains(&16), "{tags:?}");
 
-        // None program fails closed on code feature tags (15..=17).
+        // Tag 18: v_readfirstlane_b32 only on wave64 CS (both wave32 and wave64 hosts).
+        let mut p_rfl64 = cs_program(true, [64, 1, 1]);
+        p_rfl64.code = to_bytes(&[0x7E00_0000 | (4 << 17) | (0x02 << 9) | 256, 0xBF81_0000]);
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_rfl64), Rules::default(), false, Some(&mut tags));
+        assert!(tags.contains(&18) && !tags.contains(&15) && !tags.contains(&16) && !tags.contains(&17), "{tags:?}");
+        let mut p_rfl32 = cs_program(false, [64, 1, 1]);
+        p_rfl32.code = p_rfl64.code.clone();
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_rfl32), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&18), "wave32 CS must not emit tag 18: {tags:?}");
+
+        // None program fails closed on code feature tags (15..=18).
         tags.clear();
         let _ = rules_digest(UNLISTED, None, Rules::default(), false, Some(&mut tags));
-        assert!(tags.contains(&15) && tags.contains(&16) && tags.contains(&17), "{tags:?}");
+        assert!(tags.contains(&15) && tags.contains(&16) && tags.contains(&17) && tags.contains(&18), "{tags:?}");
     }
 
     #[test]
@@ -1024,26 +1050,30 @@ mod tests {
         p_perm.code = to_bytes(&[0xD400_0000 | (0x344 << 16), 0x0402_0000, 0xBF81_0000]);
         let mut p_loop = cs_program(false, [64, 1, 1]);
         p_loop.code = to_bytes(&[0x0600_0200, 0xBF82_FFFE, 0xBF81_0000]);
+        let mut p_rfl = cs_program(true, [32, 1, 1]);
+        p_rfl.code = to_bytes(&[0x7E00_0000 | (4 << 17) | (0x02 << 9) | 256, 0xBF81_0000]);
 
-        let base: [[u8; 32]; 8] = std::array::from_fn(|i| [0x10 + i as u8; 32]);
-        let eval = |d: &[[u8; 32]; 8]| -> Vec<[u8; 32]> {
+        let base: [[u8; 32]; 9] = std::array::from_fn(|i| [0x10 + i as u8; 32]);
+        let eval = |d: &[[u8; 32]; 9]| -> Vec<[u8; 32]> {
             vec![
-                rules_digest_with_scoped(h_site, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(h_alike, Some(&p_own_off), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(UNLISTED, Some(&p_own_on), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(h_pairs, Some(&p_pairs), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(UNLISTED, Some(&p_bvh), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(UNLISTED, Some(&p_perm), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(UNLISTED, Some(&p_loop), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
-                rules_digest_with_scoped(UNLISTED, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], None),
+                rules_digest_with_scoped(h_site, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(h_alike, Some(&p_own_off), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_own_on), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(h_pairs, Some(&p_pairs), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_bvh), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_perm), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_loop), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_rfl), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
+                rules_digest_with_scoped(UNLISTED, Some(&p_plain), Rules::default(), true, &d[0], &d[1], &d[2], &d[3], &d[4], &d[5], &d[6], &d[7], &d[8], None),
             ]
         };
 
         let ref_out = eval(&base);
         // Expected changed indices when each scoped module digest flips:
         // 0:rayquery -> [0], 1:sites/plan -> [0], 2:alike -> [1], 3:own_bits -> [2],
-        // 4:pairs -> [3], 5:intersect -> [4], 6:perm -> [5], 7:counted -> [0, 6]
-        let expected: [&[usize]; 8] = [&[0], &[0], &[1], &[2], &[3], &[4], &[5], &[0, 6]];
+        // 4:pairs -> [3], 5:intersect -> [4], 6:perm -> [5], 7:counted -> [0, 6],
+        // 8:uniform_rfl -> [7]
+        let expected: [&[usize]; 9] = [&[0], &[0], &[1], &[2], &[3], &[4], &[5], &[0, 6], &[7]];
         for (slot, want_changed) in expected.iter().enumerate() {
             let mut mutated = base;
             mutated[slot][0] ^= 1;
@@ -1078,7 +1108,7 @@ mod tests {
         };
         let compute = |h, p: &crate::native::NativeProgram, hw32, rq: &[u8; 32], al: &[u8; 32], ob: &[u8; 32]| {
             let k = [0x44u8; 32];
-            rules_digest_with_scoped(h, Some(p), Rules::default(), hw32, rq, &k, al, ob, &k, &k, &k, &k, None)
+            rules_digest_with_scoped(h, Some(p), Rules::default(), hw32, rq, &k, al, ob, &k, &k, &k, &k, &k, None)
         };
         let baseline = [
             compute(h_site, &p_w32, true, &d_rq0, &d_al0, &d_ob0),

@@ -56,6 +56,7 @@ const SCOPED: &[&str] = &[
     "emit/own_bits.rs",
     "emit/rayquery.rs",
     "emit/sites/plan.rs",
+    "emit/uniform_rfl.rs",
 ];
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
@@ -175,6 +176,7 @@ fn core_reaches_scoped_only_at_known_sites() {
                 || trimmed.contains("dx_code(")
                 || trimmed.contains("mod plan;")
                 || trimmed.contains("plan::")
+                || trimmed.contains("uniform_rfl::")
             {
                 actual_refs.push((name.clone(), trimmed.to_owned()));
             }
@@ -184,12 +186,14 @@ fn core_reaches_scoped_only_at_known_sites() {
     let expected_refs: Vec<(String, String)> = vec![
         ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
+        ("emit/lower.rs", "uniform_rfl: super::uniform_rfl::UniformRfl,"),
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
         ("emit/lower.rs", "return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);"),
         ("emit/lower.rs", "let mut alike: Option<super::alike::Alike> = None;"),
         ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
         ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),
         ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
+        ("emit/lower.rs", "super::uniform_rfl::find(p, x.st, x.io, x.res, all, &per_lane)"),
         ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
         ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),
         ("emit/lower.rs", "self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;"),
@@ -288,6 +292,10 @@ fn core_reaches_scoped_only_at_known_sites() {
     assert_eq!(
         extract_exports("emit/counted.rs"),
         vec!["struct Counted<'a>", "fn new", "fn passes"]
+    );
+    assert_eq!(
+        extract_exports("emit/uniform_rfl.rs"),
+        vec!["struct UniformRfl", "fn find"]
     );
 }
 

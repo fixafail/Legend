@@ -808,6 +808,8 @@ struct Lower<'a> {
     /// With `exchange` and [`with_made`]: the values made of scalars alone and the first-lane
     /// reads they serve ([`super::made`]).
     scalars: super::made::Made,
+    /// Proof-based wave64-uniform `v_readfirstlane_b32` demotions (wave32 & wave64 hosts).
+    uniform_rfl: super::uniform_rfl::UniformRfl,
     /// For the values of `scalars`: what the scalars make, computed by every thread whether or
     /// not its lane is in EXEC (the instruction's result before its guard picks between it
     /// and the register's old value).
@@ -5297,6 +5299,21 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let uniform_rfl = if x.native.stage == HwStage::Cs
+            && x.native.wave64
+            && !LOCAL_WAVES.get()
+            && insts().any(|i| i.name() == "v_readfirstlane_b32")
+        {
+            let all = match &exchange {
+                Some((_, false, all)) => Some(all.as_slice()),
+                _ => fixed.whole_blocks(x.st),
+            };
+            let mut per_lane = x.res.waterfall.reads.clone();
+            per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
+            super::uniform_rfl::find(p, x.st, x.io, x.res, all, &per_lane)
+        } else {
+            Default::default()
+        };
         Lower {
             s,
             x,
@@ -5392,6 +5409,7 @@ impl<'a> Lower<'a> {
             unguarded: false,
             cur_inst: 0,
             scalars,
+            uniform_rfl,
             free: HashMap::new(),
             free_on: false,
             free_phis: Vec::new(),
@@ -6112,7 +6130,10 @@ impl<'a> Lower<'a> {
                 }
                 self.vals.insert(phi.value, val);
                 // a join of values made of scalars: what the scalars made, joined alike
-                if self.scalars.needed.contains(&phi.value) && !self.bad.contains_key(&phi.value) {
+                if (self.scalars.needed.contains(&phi.value)
+                    || self.uniform_rfl.free_values.contains(&phi.value))
+                    && !self.bad.contains_key(&phi.value)
+                {
                     let v = self.s.m.phi(self.cur, self.s.t.i32);
                     self.free_phis.push((v, b, i));
                     self.free.insert(phi.value, v);
@@ -9692,7 +9713,9 @@ impl<'a> Lower<'a> {
 
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
-        if let Some(&f) = self.floats.get(&v) {
+        if !(self.free_on && self.free.contains_key(&v))
+            && let Some(&f) = self.floats.get(&v)
+        {
             return Ok(f);
         }
         let x = self.i32_of(v)?;
@@ -13220,7 +13243,8 @@ impl<'a> Lower<'a> {
             // A compare a select among values made of scalars reads ([`super::made`]): from
             // what the scalars make of its operands, so that every thread has its answer
             // (the same answer as from the registers in every lane that runs it).
-            let free = self.scalars.compares.contains(&(b, i))
+            let free = (self.scalars.compares.contains(&(b, i))
+                || self.uniform_rfl.free_compares.contains(&(b, i)))
                 && super::made::operands(self.x.p, inst)
                     .into_iter()
                     .filter(|r| matches!(r, Reg::V(_)))
@@ -13258,10 +13282,15 @@ impl<'a> Lower<'a> {
         // A value made of scalars alone ([`super::made`]): computed from what the scalars
         // made of its operands, so that every thread has it, not only the lanes of EXEC.
         self.free_on = match inst.writes.as_slice() {
-            &[(Reg::V(_), w)] if self.scalars.needed.contains(&w) => super::made::operands(self.x.p, inst)
-                .into_iter()
-                .filter(|r| matches!(r, Reg::V(_)))
-                .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
+            &[(Reg::V(_), w)]
+                if self.scalars.needed.contains(&w)
+                    || self.uniform_rfl.free_values.contains(&w) =>
+            {
+                super::made::operands(self.x.p, inst)
+                    .into_iter()
+                    .filter(|r| matches!(r, Reg::V(_)))
+                    .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x)))
+            }
             _ => false,
         };
         let r = self.valu_op(inst, guard);
@@ -14270,6 +14299,29 @@ impl<'a> Lower<'a> {
                 };
                 let made = inst.read(Reg::V(reg)).and_then(|x| self.free.get(&x).copied()).expect("checked");
                 int(self, made)
+            }
+            "v_readfirstlane_b32"
+                if self.uniform_rfl.free_reads.contains(&(self.cur_ir, self.cur_inst))
+                    && matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                        if inst.read(Reg::V(reg)).is_some_and(|x| self.free.contains_key(&x))) =>
+            {
+                // Proven wave64-uniform under a `wave_any` guard: read the unguarded shadow
+                // value (`Lower::free`), so inactive lanes also receive the exact uniform bits.
+                let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
+                    unreachable!()
+                };
+                let made = inst.read(Reg::V(reg)).and_then(|x| self.free.get(&x).copied()).expect("checked");
+                int(self, made)
+            }
+            "v_readfirstlane_b32"
+                if self.uniform_rfl.demoted.contains(&(self.cur_ir, self.cur_inst))
+                    && !self.uniform_rfl.free_reads.contains(&(self.cur_ir, self.cur_inst))
+                    && (guard.is_none() || self.scalars.needed.is_empty()) =>
+            {
+                // Proven wave64-uniform across all active lanes with no inactive-lane
+                // observation: neither LDS exchange (wave32) nor `waveReadLaneFirst` (wave64).
+                let a = s(self, 0)?;
+                int(self, a)
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;

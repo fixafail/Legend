@@ -74,6 +74,7 @@ pub struct CodeFeatures {
     pub bvh: bool,
     pub perm_or_indexed_vgpr: bool,
     pub backward_branch: bool,
+    pub readfirstlane: bool,
 }
 
 impl CodeFeatures {
@@ -81,10 +82,11 @@ impl CodeFeatures {
         bvh: true,
         perm_or_indexed_vgpr: true,
         backward_branch: true,
+        readfirstlane: true,
     };
 
     fn is_all(self) -> bool {
-        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch
+        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch && self.readfirstlane
     }
 }
 
@@ -108,6 +110,9 @@ pub fn scan_features(code: &[u8]) -> CodeFeatures {
             || matches!(flow, Flow::Jump(target) | Flow::Branch(target) if target <= inst.offset)
         {
             features.backward_branch = true;
+        }
+        if name == Some("v_readfirstlane_b32") {
+            features.readfirstlane = true;
         }
         features.is_all()
     });
@@ -579,6 +584,13 @@ mod tests {
         assert_eq!(
             scan_features(&far_jump_back),
             CodeFeatures { backward_branch: true, ..CodeFeatures::default() }
+        );
+
+        // v_readfirstlane_b32 s4, v0 (VOP1 op 0x02) + s_endpgm.
+        let rfl = to_bytes(&[0x7E00_0000 | (4 << 17) | (0x02 << 9) | 256, 0xBF81_0000]);
+        assert_eq!(
+            scan_features(&rfl),
+            CodeFeatures { readfirstlane: true, ..CodeFeatures::default() }
         );
 
         // Fail-closed on empty, unaligned, truncated, or overlapping-instruction code.

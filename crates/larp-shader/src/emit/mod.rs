@@ -115,6 +115,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod uniform_rfl;
 pub mod validator;
 mod wave;
 
