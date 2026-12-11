@@ -15,7 +15,7 @@ use egui::{Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, Stroke, Textur
 use crate::c64_intro::{should_show_cold_intro, spawn_preview_window};
 use crate::config::{
     COMMUNITY_URL, ConsoleProfile, DisplayMode, LEGEND_GIT_SHA, LEGEND_VERSION, LauncherConfig,
-    REPO_URL, decode_png_rgba, version_badge,
+    NVIDIA_DLSS_URL, REPO_URL, decode_png_rgba, version_badge,
 };
 use crate::launcher::{LaunchPlan, validate_game_exe_readonly};
 use crate::settings_ini::{
@@ -1264,6 +1264,40 @@ impl LegendApp {
                             None,
                         );
                     });
+
+                    if self.hw.gpu_vendor == GpuVendor::Nvidia && !self.hw.dlss_present {
+                        let dlss_target = self
+                            .cfg
+                            .resolved_dlss_dir()
+                            .unwrap_or_else(|| self.cfg.resolved_runtime_root().join("dlss"));
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "FSR 3.1 works out of the box. For best NVIDIA DLSS quality, download nvngx_dlss.dll from NVIDIA and copy it into:",
+                            )
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{}   (then click Rescan)", dlss_target.display()))
+                                .size(11.0)
+                                .monospace()
+                                .color(C64_CYAN),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if steel_button(ui, "Get Official NVIDIA DLSS ↗")
+                                .on_hover_text(NVIDIA_DLSS_URL)
+                                .clicked()
+                            {
+                                open_with_shell(NVIDIA_DLSS_URL);
+                            }
+                            if steel_button(ui, "Open dlss\\ Folder").clicked() {
+                                let _ = std::fs::create_dir_all(&dlss_target);
+                                open_with_shell(&dlss_target.to_string_lossy());
+                            }
+                        });
+                    }
                 });
             });
         });

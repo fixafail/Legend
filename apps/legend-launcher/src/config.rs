@@ -12,6 +12,7 @@ pub const LEGEND_GIT_SHA: &str = env!("LEGEND_GIT_SHA");
 pub const DEFAULT_TITLE_ID: &str = "7952987A";
 pub const REPO_URL: &str = "https://github.com/fixafail/Legend";
 pub const COMMUNITY_URL: &str = "https://fluxer.fixafail.dev/";
+pub const NVIDIA_DLSS_URL: &str = "https://github.com/NVIDIA/DLSS/tree/main/lib/Windows_x86_64/rel";
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/fixafail/Legend/releases/latest";
 
 /// Console profile passed via `--console`.
