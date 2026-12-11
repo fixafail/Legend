@@ -8078,21 +8078,42 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    for (buffer, at, shape) in &list.deferred().backs {
+        if shape[0] == 0 || shape[1] == 0 {
+            continue;
+        }
         let mut data = std::ptr::null_mut();
-        // SAFETY: a read-back buffer of ours, written by the list that has
-        // run; the title's destination holds every row (checked when the
-        // copy was recorded).
+        // SAFETY: a read-back buffer of ours, written by the list that has run.
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
-                buffer.Unmap(0, None);
+                copy_read_back_rows(data.cast::<u8>().cast_const(), *at, *shape);
+                // Nothing was written to the read-back buffer by the CPU.
+                buffer.Unmap(0, Some(&D3D12_RANGE::default()));
             }
         }
     }
+}
+
+/// Copies `rows` rows of `row` bytes from a 256-byte-pitched read-back buffer
+/// `src` into title memory at `dst` (row stride `pitch`) through
+/// `crate::watch::our_write` and [`write_mapped`], so guarded or unmapped
+/// title pages never crash the relay thread.
+fn copy_read_back_rows(src: *const u8, dst: usize, [row, rows, pitch]: [usize; 3]) {
+    if row == 0 || rows == 0 {
+        return;
+    }
+    let span = (rows - 1).saturating_mul(pitch).saturating_add(row);
+    let src_pitch = row.next_multiple_of(256);
+    crate::watch::our_write(dst, span, || {
+        for line in 0..rows {
+            let Some(dst_off) = line.checked_mul(pitch) else { break };
+            let Some(dst_at) = dst.checked_add(dst_off) else { break };
+            // SAFETY: `src` is a mapped read-back buffer holding `rows` rows pitched to 256 B;
+            // `write_mapped` safely skips unmapped/unwritable destination pages.
+            let line_src = unsafe { src.add(line * src_pitch) };
+            write_mapped(dst_at as *mut u8, line_src, row);
+        }
+    });
 }
 
 /// After the card ran what declared `back`: what shaders wrote there goes
@@ -20269,7 +20290,7 @@ fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() ->
 
 #[cfg(test)]
 mod graphics_queue_lock_tests {
-    use super::{ClockCore, PlaneSlotRing, card_before_can_skip, with_graphics_lock_for};
+    use super::{ClockCore, PlaneSlotRing, card_before_can_skip, copy_read_back_rows, with_graphics_lock_for};
     use std::sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -20435,5 +20456,28 @@ mod graphics_queue_lock_tests {
         assert_eq!(ring.take(15), Some(2));
         assert_eq!(ring.take(15), Some(3));
         assert_eq!(ring.take(15), None);
+    }
+
+    #[test]
+    fn read_back_rows_copies_pitched_data_and_skips_unmapped_destination_safely() {
+        let mut src = vec![0xEEu8; 3 * 256];
+        for line in 0..3usize {
+            for col in 0..12usize {
+                src[line * 256 + col] = (line as u8) * 16 + col as u8 + 1;
+            }
+        }
+        let mut dst = vec![0xAAu8; 3 * 16];
+        copy_read_back_rows(src.as_ptr(), dst.as_mut_ptr() as usize, [12, 3, 16]);
+        for line in 0..3usize {
+            for col in 0..12usize {
+                assert_eq!(dst[line * 16 + col], (line as u8) * 16 + col as u8 + 1);
+            }
+            for pad in 12..16usize {
+                assert_eq!(dst[line * 16 + pad], 0xAA, "row padding must stay untouched");
+            }
+        }
+
+        // Unmapped destination address must not fault the relay thread.
+        copy_read_back_rows(src.as_ptr(), 0x1000, [12, 3, 16]);
     }
 }
