@@ -100,6 +100,8 @@ struct Layout {
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
 }
+// SAFETY: `ID3D12Heap` is COM free-threaded; all other fields are plain values.
+unsafe impl Send for Layout {}
 
 #[derive(Default)]
 struct State {
@@ -112,6 +114,26 @@ struct State {
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
+
+impl State {
+    /// Prunes stale `refused` entries and extracts layouts from earlier pool
+    /// placements or freed reservations so callers can retire their `ID3D12Heap`
+    /// references after dropping [`STATE`].
+    fn take_stale(&mut self, placement: u64, live: &[(usize, usize)]) -> Vec<Layout> {
+        self.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        let mut keep = Vec::with_capacity(self.layouts.len());
+        let mut stale = Vec::new();
+        for layout in self.layouts.drain(..) {
+            if layout.placement == placement && live.contains(&layout.range) {
+                keep.push(layout);
+            } else {
+                stale.push(layout);
+            }
+        }
+        self.layouts = keep;
+        stale
+    }
+}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -266,6 +288,25 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         return None;
     }
     Some((layout.heaps[place.heap].clone(), place.offset))
+}
+
+/// Retires layouts (and their `ID3D12Heap` references) from earlier pool
+/// placements or freed reservations once in-flight GPU submissions finish,
+/// rather than holding 387–476 MiB heaps until the next `place()`.
+pub(crate) fn reclaim_stale() {
+    let stale = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        if s.layouts.is_empty() && s.refused.is_empty() {
+            return;
+        }
+        let placement = crate::regions::pool_placements();
+        let live = crate::regions::pool_ranges();
+        s.take_stale(placement, &live)
+    };
+    if !stale.is_empty() {
+        crate::host::retire(stale);
+    }
 }
 
 enum Why {
@@ -565,5 +606,43 @@ mod tests {
         assert_eq!(heap_priority([&ds_tex]), Some(Priority::Critical));
         assert_eq!(heap_priority([&ro_tex, &buf, &uav_tex, &rt_tex]), Some(Priority::Critical));
         assert_eq!(heap_priority([&buf, &ds_tex, &ro_tex]), Some(Priority::Critical));
+    }
+
+    #[test]
+    fn reclaim_stale_extracts_old_placements_and_freed_ranges_while_keeping_live_layouts() {
+        fn assert_send<T: Send + 'static>() {}
+        assert_send::<Vec<Layout>>();
+
+        let mk = |range: (usize, usize), placement: u64| Layout {
+            range,
+            placement,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+        };
+        let mut s = State {
+            members: BTreeMap::new(),
+            layouts: vec![
+                mk((0x1000, 0x2000), 1), // stale placement
+                mk((0x2000, 0x3000), 2), // live range + current placement (keep)
+                mk((0x3000, 0x4000), 2), // freed range + current placement (stale)
+                mk((0x4000, 0x5000), 2), // live range + current placement (keep)
+            ],
+            refused: vec![
+                (0x1000, 0x2000, 1), // stale placement
+                (0x2000, 0x3000, 2), // live + current (keep)
+                (0x3000, 0x4000, 2), // freed range
+            ],
+        };
+        let live = [(0x2000, 0x3000), (0x4000, 0x5000)];
+        let stale = s.take_stale(2, &live);
+
+        let kept_keys: Vec<_> = s.layouts.iter().map(|l| (l.range, l.placement)).collect();
+        let stale_keys: Vec<_> = stale.iter().map(|l| (l.range, l.placement)).collect();
+        assert_eq!(kept_keys, [((0x2000, 0x3000), 2), ((0x4000, 0x5000), 2)]);
+        assert_eq!(stale_keys, [((0x1000, 0x2000), 1), ((0x3000, 0x4000), 2)]);
+        assert_eq!(s.refused, [(0x2000, 0x3000, 2)]);
+
+        // A second pass with unchanged placement/ranges extracts nothing.
+        assert!(s.take_stale(2, &live).is_empty());
     }
 }
