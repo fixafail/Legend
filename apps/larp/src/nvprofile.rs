@@ -446,6 +446,19 @@ pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
     }
 }
 
+/// Silent read-only query of the running executable's effective NVIDIA DRS shader heap
+/// (in MiB, `None` = driver's 512 MiB default). Returns `None` when no NVIDIA driver is present.
+pub fn query_own_heap_mb() -> Option<(Option<u32>, bool)> {
+    let key = own_path().ok()?;
+    let drs = Drs::open().ok()?;
+    let (app, same_profile) = effective_application(&key, |k| drs.application(k)).ok()?;
+    let bytes = match app {
+        Some(a) => drs.heap(a.profile).ok()?,
+        None => None,
+    };
+    Some((bytes.map(|b| b >> 20), same_profile))
+}
+
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");

@@ -14,20 +14,20 @@ use egui::{Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, Stroke, Textur
 
 use crate::c64_intro::{should_show_cold_intro, spawn_preview_window};
 use crate::config::{
-    COMMUNITY_URL, CardBudget, ConsoleProfile, DisplayMode, LEGEND_GIT_SHA, LEGEND_VERSION,
-    LauncherConfig, REPO_URL, decode_png_rgba, version_badge,
+    COMMUNITY_URL, ConsoleProfile, DisplayMode, LEGEND_GIT_SHA, LEGEND_VERSION, LauncherConfig,
+    REPO_URL, decode_png_rgba, version_badge,
 };
 use crate::launcher::{LaunchPlan, validate_game_exe_readonly};
 use crate::settings_ini::{
-    EXPOSURE_CHOICES, FRAME_GEN_CHOICES, FRAME_GENERATOR_CHOICES, FRAME_RATE_CHOICES,
-    GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset,
-    KEEP_PIPELINES_CHOICES, LANGUAGE_CHOICES, REFLEX_CHOICES, RESOLUTION_CHOICES,
-    SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniFile, TEXTURE_DETAIL_CHOICES, UPSCALER_CHOICES,
-    UPSCALER_MODE_CHOICES, apply_preset, is_valid_custom_resolution,
+    EXPOSURE_CHOICES, FRAME_GEN_CHOICES, FRAME_RATE_CHOICES, GraphicsSettings,
+    HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES, REFLEX_CHOICES,
+    SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniFile, TEXTURE_DETAIL_CHOICES, apply_preset,
+    safe_frame_generator_choices, safe_resolution_choices, safe_upscaler_choices,
+    safe_upscaler_mode_choices, sanitize_for_stability,
 };
 use crate::system_probe::{
-    HardwareProbe, clear_cache_dir_safely, format_bytes, inspect_system, open_with_shell,
-    run_zip_logs,
+    GpuVendor, HardwareProbe, apply_nvidia_shader_heap_2048_elevated, clear_cache_dir_safely,
+    format_bytes, inspect_system, open_with_shell, run_zip_logs,
 };
 use crate::theme::{
     AMIGA_AMBER, BEVEL_HIGHLIGHT, BEVEL_SHADOW, C64_CYAN, CANVAS_BG, INPUT_BORDER, LED_ERR, LED_OK,
@@ -83,8 +83,9 @@ pub struct LegendApp {
 
     preview_intro_active: Arc<AtomicBool>,
     confirm_clear: Option<ConfirmClearKind>,
+    nv_heap_fix_declined: bool,
 
-    /// Set right before closing the egui window to hand off cleanly to `Legend.exe run ...`.
+    /// Set right before closing the egui window to hand off cleanly to `Legend-FAC.exe run ...`.
     pending_launch: Arc<Mutex<Option<LaunchPlan>>>,
 }
 
@@ -100,11 +101,35 @@ impl LegendApp {
         // inside `update()`, eliminating any frame-lag resize oscillation.
         cc.egui_ctx.set_zoom_factor(initial_zoom);
 
-        let (cfg, cfg_path) = LauncherConfig::load();
+        let (mut cfg, cfg_path, cfg_existed) = LauncherConfig::load_with_status();
         let ini_path = cfg.resolved_settings_ini();
-        let ini = SettingsIniFile::load_or_default(&ini_path).unwrap_or_default();
-        let gfx = GraphicsSettings::from_ini(&ini);
+        let ini_existed = ini_path.is_file();
+        let mut ini = SettingsIniFile::load_or_default(&ini_path).unwrap_or_default();
+        let mut gfx = GraphicsSettings::from_ini(&ini);
         let hw = inspect_system(&cfg, &gfx.pipeline_cache_dir);
+
+        let mut status_line = "Ready — Protected Mode active · game directory is strictly read-only.".to_owned();
+        if !cfg_existed && !ini_existed {
+            // First run: auto-configure every setting cleanly for the detected GPU, VRAM, RAM & monitor.
+            apply_preset(HardwarePreset::AutoRecommended, &hw, &mut cfg, &mut gfx);
+            let _ = cfg.save(&cfg_path);
+            gfx.apply_to_ini(&mut ini);
+            let _ = ini.save(&ini_path);
+            status_line = format!(
+                "Auto-tuned for {} · {} @ {} FPS (Protected Mode).",
+                hw.short_gpu_label(),
+                gfx.effective_resolution(),
+                cfg.frame_rate_cap,
+            );
+        } else {
+            let fixes = sanitize_for_stability(&hw, &mut cfg, &mut gfx);
+            if !fixes.is_empty() {
+                let _ = cfg.save(&cfg_path);
+                gfx.apply_to_ini(&mut ini);
+                let _ = ini.save(&ini_path);
+                status_line = format!("Stability Guard auto-repaired {} setting(s).", fixes.len());
+            }
+        }
 
         let banner_tex = load_texture(&cc.egui_ctx, "legend_banner", BANNER_PNG);
         let icon_tex = load_texture(&cc.egui_ctx, "legend_icon", ICON_PNG);
@@ -119,7 +144,7 @@ impl LegendApp {
             gfx,
             hw,
             dirty_settings: false,
-            status_line: "Ready — game directory is strictly read-only.".to_owned(),
+            status_line,
             status_is_error: false,
             banner_tex,
             icon_tex,
@@ -131,6 +156,7 @@ impl LegendApp {
             zip_logs_result: Arc::new(Mutex::new(None)),
             preview_intro_active: Arc::new(AtomicBool::new(false)),
             confirm_clear: None,
+            nv_heap_fix_declined: false,
             pending_launch,
         };
 
@@ -167,13 +193,7 @@ impl LegendApp {
     }
 
     fn save_all(&mut self) -> bool {
-        if self.gfx.use_custom_resolution && !is_valid_custom_resolution(&self.gfx.custom_resolution) {
-            self.set_status(
-                "Invalid custom resolution — use WxH format (e.g. 2560x1080).",
-                true,
-            );
-            return false;
-        }
+        let _ = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
         if let Err(e) = self.cfg.save(&self.cfg_path) {
             self.set_status(format!("Could not save launcher config: {e}"), true);
             return false;
@@ -188,6 +208,37 @@ impl LegendApp {
         self.refresh_probe();
         self.set_status(format!("Saved {}", self.ini_path.display()), false);
         true
+    }
+
+    fn apply_nv_heap_fix_now(&mut self) -> bool {
+        let Some(exe) = self.cfg.resolved_runtime_exe() else {
+            self.set_status("Could not locate Legend-FAC executable for nv-profile.", true);
+            return false;
+        };
+        match apply_nvidia_shader_heap_2048_elevated(&exe) {
+            Ok(true) => {
+                self.refresh_probe();
+                self.nv_heap_fix_declined = false;
+                self.set_status(
+                    "NVIDIA shader heap raised to 2048 MiB — protected against 0x887A0005 crashes.",
+                    false,
+                );
+                true
+            }
+            Ok(false) => {
+                self.nv_heap_fix_declined = true;
+                self.set_status(
+                    "NVIDIA shader heap UAC cancelled — still at 512 MiB default (may crash after long sessions).",
+                    true,
+                );
+                false
+            }
+            Err(e) => {
+                self.nv_heap_fix_declined = true;
+                self.set_status(format!("NVIDIA shader heap update failed: {e:#}"), true);
+                false
+            }
+        }
     }
 
     fn trigger_update_check(&self, ctx: egui::Context) {
@@ -282,6 +333,11 @@ impl LegendApp {
     fn handle_launch_click(&mut self, ctx: &egui::Context) {
         if !self.save_all() {
             return;
+        }
+        // Automatically raise NVIDIA's 512 MiB default shader heap to 2048 MiB ONCE before spawning
+        // the game child process so the newly spawned process immediately inherits 2048 MiB.
+        if self.hw.needs_nvidia_shader_heap_fix() && !self.nv_heap_fix_declined {
+            let _ = self.apply_nv_heap_fix_now();
         }
         match LaunchPlan::build(&self.cfg, &self.gfx, false) {
             Ok(plan) => {
@@ -616,6 +672,18 @@ impl LegendApp {
                 },
                 Some("Detected nvngx_dlss.dll, nvngx_dlssg.dll, and amd_fidelityfx_loader_dx12.dll"),
             );
+            if let Some(nv_lbl) = self.hw.nvidia_shader_heap_label() {
+                let needs_fix = self.hw.needs_nvidia_shader_heap_fix();
+                led_pill(
+                    ui,
+                    "NV Heap",
+                    &nv_lbl,
+                    if needs_fix { LedStatus::Warn } else { LedStatus::Ok },
+                    Some(
+                        "NVIDIA driver shader heap for Legend-FAC.exe. 2048 MiB prevents 0x887A0005 Device Lost crashes; auto-applied once via UAC on launch.",
+                    ),
+                );
+            }
             let warm = !should_show_cold_intro(&self.hw.cache, false);
             led_pill(
                 ui,
@@ -791,7 +859,15 @@ impl LegendApp {
                                 "Frame Generation",
                                 &format!("{} ({})", self.gfx.frame_generation, self.gfx.frame_generator),
                             );
-                            summary_row(ui, "VRAM Budget", &self.cfg.card_budget.label());
+                            summary_row(
+                                ui,
+                                "Stability Guard",
+                                if self.hw.needs_nvidia_shader_heap_fix() {
+                                    "Protected · NVIDIA 2048 MiB Auto-Fix on Launch"
+                                } else {
+                                    "Protected · Auto VRAM & Safe Commit"
+                                },
+                            );
                             summary_row(
                                 ui,
                                 "Cache Footprint",
@@ -821,29 +897,19 @@ impl LegendApp {
                         );
                     }
 
-                    if self.gfx.has_series_s_native_warning(self.cfg.console) {
+                    if self.hw.needs_nvidia_shader_heap_fix() {
                         ui.add_space(8.0);
-                        callout_banner(
-                            ui,
-                            LedStatus::Warn,
-                            "Upscaler mode 'native' is paired with Series S. Consider 'quality' or 'balanced' to avoid VRAM exhaustion.",
-                        );
-                    }
-                    if self.gfx.has_low_ram_pipeline_warning(self.hw.ram_gib()) {
-                        ui.add_space(8.0);
-                        callout_banner(
-                            ui,
-                            LedStatus::Warn,
-                            "keep_graphics_pipelines is enabled on <= 16 GB RAM. Disable it in System & Cache to prevent commit exhaustion.",
-                        );
-                    }
-                    if self.cfg.card_times_diag {
-                        ui.add_space(8.0);
-                        callout_banner(
-                            ui,
-                            LedStatus::Info,
-                            "Diagnostics (LARP_CARD_TIMES) is enabled — reduces FPS while logging GPU pass timings.",
-                        );
+                        ui.horizontal(|ui| {
+                            callout_banner(
+                                ui,
+                                LedStatus::Warn,
+                                "NVIDIA driver shader heap is still at 512 MiB default — will auto-set to 2048 MiB on Launch (1x UAC) to prevent 0x887A0005 crashes.",
+                            );
+                        });
+                        ui.add_space(4.0);
+                        if steel_button(ui, "Fix NVIDIA Shader Heap Now (2048 MiB)").clicked() {
+                            let _ = self.apply_nv_heap_fix_now();
+                        }
                     }
                 });
             });
@@ -926,21 +992,30 @@ impl LegendApp {
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             )
-                            .on_hover_text("Passed via --console (Series S lowers VRAM targets)");
-                            ui.horizontal(|ui| {
-                                if segment_button(ui, "Series X", self.cfg.console == ConsoleProfile::SeriesX)
-                                    .clicked()
-                                {
-                                    self.cfg.console = ConsoleProfile::SeriesX;
-                                    changed = true;
-                                }
-                                if segment_button(ui, "Series S", self.cfg.console == ConsoleProfile::SeriesS)
-                                    .clicked()
-                                {
-                                    self.cfg.console = ConsoleProfile::SeriesS;
-                                    changed = true;
-                                }
-                            });
+                            .on_hover_text("Passed via --console (locked to Series S on <= 8 GB VRAM GPUs for stability)");
+                            if self.hw.is_low_vram_gpu() {
+                                ui.label(
+                                    egui::RichText::new("Series S (Auto-Protected <= 8 GB VRAM)")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(C64_CYAN),
+                                );
+                            } else {
+                                ui.horizontal(|ui| {
+                                    if segment_button(ui, "Series X", self.cfg.console == ConsoleProfile::SeriesX)
+                                        .clicked()
+                                    {
+                                        self.cfg.console = ConsoleProfile::SeriesX;
+                                        changed = true;
+                                    }
+                                    if segment_button(ui, "Series S", self.cfg.console == ConsoleProfile::SeriesS)
+                                        .clicked()
+                                    {
+                                        self.cfg.console = ConsoleProfile::SeriesS;
+                                        changed = true;
+                                    }
+                                });
+                            }
                             ui.end_row();
 
                             ui.label(
@@ -974,75 +1049,34 @@ impl LegendApp {
                             });
                             ui.end_row();
 
-                            ui.label(
-                                egui::RichText::new("Output Resolution")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .on_hover_text("settings.ini [picture] resolution (takes effect on start)");
-                            ui.horizontal(|ui| {
-                                let current_label = if self.gfx.use_custom_resolution {
-                                    "Custom (WxH)"
-                                } else {
-                                    RESOLUTION_CHOICES
-                                        .iter()
-                                        .find(|(k, _)| k.eq_ignore_ascii_case(&self.gfx.resolution))
-                                        .map_or(self.gfx.resolution.as_str(), |(_, l)| *l)
-                                };
-                                egui::ComboBox::from_id_salt("gfx_resolution")
-                                    .selected_text(egui::RichText::new(current_label).color(TEXT_PRIMARY))
-                                    .width(255.0)
-                                    .show_ui(ui, |ui| {
-                                        for &(val, lbl) in RESOLUTION_CHOICES {
-                                            let sel = !self.gfx.use_custom_resolution
-                                                && self.gfx.resolution.eq_ignore_ascii_case(val);
-                                            if ui.selectable_label(sel, lbl).clicked() {
-                                                self.gfx.use_custom_resolution = false;
-                                                self.gfx.resolution = val.to_owned();
-                                                changed = true;
-                                            }
-                                        }
-                                        if ui
-                                            .selectable_label(self.gfx.use_custom_resolution, "Custom (WxH)...")
-                                            .clicked()
-                                        {
-                                            self.gfx.use_custom_resolution = true;
-                                            if self.gfx.custom_resolution.is_empty() {
-                                                self.gfx.custom_resolution = "2560x1440".to_owned();
-                                            }
-                                            changed = true;
-                                        }
-                                    });
-                                if self.gfx.use_custom_resolution {
-                                    let resp = workbench_text_edit(
-                                        ui,
-                                        &mut self.gfx.custom_resolution,
-                                        "2560x1440",
-                                        96.0,
-                                    );
-                                    if resp.changed() {
-                                        changed = true;
-                                    }
-                                }
-                            });
-                            ui.end_row();
+                            let res_choices = safe_resolution_choices(&self.hw);
+                            changed |= combo_row(
+                                ui,
+                                "gfx_resolution",
+                                "Output Resolution",
+                                "Verified resolutions within your GPU's safe VRAM limit",
+                                &mut self.gfx.resolution,
+                                &res_choices,
+                            );
 
+                            let upscaler_choices = safe_upscaler_choices(&self.hw);
                             changed |= combo_row(
                                 ui,
                                 "gfx_upscaler",
                                 "Upscaler",
-                                "DLSS, AMD FSR (4/3.1), DittoSR, or title built-in",
+                                "Automatically filtered to upscalers supported on your GPU",
                                 &mut self.gfx.upscaler,
-                                UPSCALER_CHOICES,
+                                &upscaler_choices,
                             );
+
+                            let mode_choices = safe_upscaler_mode_choices(&self.hw);
                             changed |= combo_row(
                                 ui,
                                 "gfx_upscaler_mode",
                                 "Upscaler Mode",
                                 "Internal render scale ratio while upscaling",
                                 &mut self.gfx.upscaler_mode,
-                                UPSCALER_MODE_CHOICES,
+                                &mode_choices,
                             );
                             changed |= combo_row(
                                 ui,
@@ -1053,23 +1087,6 @@ impl LegendApp {
                                 SHARPENING_CHOICES,
                             );
                         });
-
-                    if self.gfx.has_series_s_native_warning(self.cfg.console) {
-                        ui.add_space(6.0);
-                        callout_banner(
-                            ui,
-                            LedStatus::Warn,
-                            "Native mode + Series S increases internal targets and may cause VRAM/device-lost errors on 8 GB GPUs. Prefer Quality or Balanced.",
-                        );
-                    }
-                    if self.gfx.has_nonstandard_resolution_note() {
-                        ui.add_space(6.0);
-                        callout_banner(
-                            ui,
-                            LedStatus::Info,
-                            "Custom value outside built-in larp table (720p, 1080p, 1440p, 3440x1440, 4K) may be ignored.",
-                        );
-                    }
                 });
 
                 ui.add_space(10.0);
@@ -1084,33 +1101,36 @@ impl LegendApp {
                                 ui,
                                 "gfx_fps_cap",
                                 "Frame Rate Cap",
-                                "Passed cleanly via LARP_FRAME_RATE (supports up to 1000)",
+                                "Passed cleanly via LARP_FRAME_RATE (auto-matched to monitor Hz)",
                                 &mut self.cfg.frame_rate_cap,
                                 FRAME_RATE_CHOICES,
                             );
-                            changed |= combo_row(
-                                ui,
-                                "gfx_reflex",
-                                "NVIDIA Reflex",
-                                "Reduces render queue latency (NVIDIA GPUs)",
-                                &mut self.gfx.reflex,
-                                REFLEX_CHOICES,
-                            );
+                            if self.hw.gpu_vendor == GpuVendor::Nvidia {
+                                changed |= combo_row(
+                                    ui,
+                                    "gfx_reflex",
+                                    "NVIDIA Reflex",
+                                    "Reduces render queue latency (NVIDIA GPUs)",
+                                    &mut self.gfx.reflex,
+                                    REFLEX_CHOICES,
+                                );
+                            }
                             changed |= combo_row(
                                 ui,
                                 "gfx_fg",
                                 "Frame Generation",
-                                "Generated intermediate frames (requires an active upscaler)",
+                                "Stable 2x frame generation or Off (requires an active upscaler)",
                                 &mut self.gfx.frame_generation,
                                 FRAME_GEN_CHOICES,
                             );
+                            let fg_choices = safe_frame_generator_choices(&self.hw);
                             changed |= combo_row(
                                 ui,
                                 "gfx_fg_gen",
                                 "Frame Generator Backend",
-                                "DLSS FG, FSR FG, MVFG (any GPU), or DittoSR",
+                                "Automatically filtered to backends available on your GPU",
                                 &mut self.gfx.frame_generator,
-                                FRAME_GENERATOR_CHOICES,
+                                &fg_choices,
                             );
                         });
                 });
@@ -1237,16 +1257,11 @@ impl LegendApp {
                     if steel_button(ui, "Reload Disk").clicked() {
                         self.reload_ini_from_disk();
                     }
-                    if steel_button(ui, "Reset Defaults").clicked() {
-                        let pdir = self.gfx.pipeline_cache_dir.clone();
-                        let keep = self.gfx.keep_graphics_pipelines.clone();
-                        self.gfx = GraphicsSettings::default();
-                        self.gfx.pipeline_cache_dir = pdir;
-                        self.gfx.keep_graphics_pipelines = keep;
-                        self.cfg.frame_rate_cap = "default".to_owned();
+                    if steel_button(ui, "Reset to Auto (Safe)").clicked() {
+                        apply_preset(HardwarePreset::AutoRecommended, &self.hw, &mut self.cfg, &mut self.gfx);
                         self.dirty_settings = true;
                         self.save_all();
-                        self.set_status("Graphics reset to defaults and saved.", false);
+                        self.set_status("Graphics reset to hardware-safe Auto settings.", false);
                     }
                 });
             });
@@ -1254,65 +1269,58 @@ impl LegendApp {
 
         if changed {
             self.dirty_settings = true;
-            if !self.gfx.use_custom_resolution || is_valid_custom_resolution(&self.gfx.custom_resolution) {
-                self.save_all();
-            }
+            self.save_all();
         }
     }
 
     fn draw_system_cache_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let mut path_changed = false;
-        let mut option_changed = false;
-
         ui.columns(2, |cols| {
-            // Left column: Runtime & Storage Paths (clean stacked 2-line rows so paths never wrap/squish)
+            // Left column: Auto-managed read-only storage & runtime paths (prevents accidental misconfiguration)
             cols[0].vertical(|ui| {
                 workbench_card(ui, |ui| {
-                    section_heading(ui, "Runtime & Storage Paths");
-                    path_changed |= path_picker_row(
-                        ui,
-                        "LARP_DATA_DIR",
-                        &format!("Resolved: {}", self.cfg.resolved_data_dir().display()),
-                        &mut self.cfg.data_dir,
-                        false,
+                    section_heading(ui, "Managed Storage & Runtime Paths (Auto)");
+                    ui.label(
+                        egui::RichText::new(
+                            "Paths are managed automatically for portable zero-config stability. Your game folder stays strictly read-only.",
+                        )
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
                     );
-                    path_changed |= path_picker_row(
+                    ui.add_space(8.0);
+                    managed_path_row(
                         ui,
-                        "LARP_CACHE_DIR",
-                        &format!("Resolved: {}", self.cfg.resolved_cache_dir().display()),
-                        &mut self.cfg.cache_dir,
-                        false,
+                        "Save & Settings Data",
+                        &self.cfg.resolved_data_dir().display().to_string(),
                     );
-                    path_changed |= path_picker_row(
+                    managed_path_row(
                         ui,
-                        "LARP_DLSS_PATH",
-                        "Folder with nvngx_dlss.dll / nvngx_dlssg.dll",
-                        &mut self.cfg.dlss_path,
-                        false,
+                        "Shader & Pipeline Cache",
+                        &self.cfg.resolved_cache_dir().display().to_string(),
                     );
-                    option_changed |= path_picker_row(
+                    managed_path_row(
                         ui,
-                        "pipeline_cache_dir",
-                        "settings.ini [layer] override ('default' = cache/pipelines)",
-                        &mut self.gfx.pipeline_cache_dir,
-                        false,
+                        "Diagnostic Logs",
+                        &self.cfg.resolved_logs_dir().display().to_string(),
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if steel_button(ui, "Save Paths & Reload").clicked() {
-                            let new_ini = self.cfg.resolved_settings_ini();
-                            let switched_to_existing = new_ini != self.ini_path && new_ini.is_file();
-                            if switched_to_existing {
-                                // Preserve an existing settings.ini in the newly chosen LARP_DATA_DIR
-                                // instead of overwriting it with stale in-memory values.
-                                if let Err(e) = self.cfg.save(&self.cfg_path) {
-                                    self.set_status(format!("Could not save launcher config: {e}"), true);
-                                } else {
-                                    self.reload_ini_from_disk();
-                                }
-                            } else if self.save_all() {
-                                self.reload_ini_from_disk();
-                            }
+                    managed_path_row(
+                        ui,
+                        "DLSS / Upscaler Folder",
+                        &self
+                            .cfg
+                            .resolved_dlss_dir()
+                            .map_or_else(|| "Built-in / Auto".to_owned(), |p| p.display().to_string()),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if steel_button(ui, "Open Data Dir").clicked() {
+                            let data = self.cfg.resolved_data_dir();
+                            let _ = std::fs::create_dir_all(&data);
+                            open_with_shell(&data.to_string_lossy());
+                        }
+                        if steel_button(ui, "Open Cache Dir").clicked() {
+                            let cache = self.cfg.resolved_cache_dir();
+                            let _ = std::fs::create_dir_all(&cache);
+                            open_with_shell(&cache.to_string_lossy());
                         }
                         if steel_button(ui, "Open Logs Dir").clicked() {
                             let logs = self.cfg.resolved_logs_dir();
@@ -1323,81 +1331,63 @@ impl LegendApp {
                 });
             });
 
-            // Right column: Memory Budget & Diagnostics + Cache Inspector
+            // Right column: Automatic Stability Guard + Cache Inspector
             cols[1].vertical(|ui| {
                 workbench_card(ui, |ui| {
-                    section_heading(ui, "Memory Budget, Residency & Diagnostics");
-                    egui::Grid::new("sys_mem_grid")
+                    section_heading(ui, "Automatic Stability Guard");
+                    egui::Grid::new("sys_guard_grid")
                         .num_columns(2)
-                        .spacing(Vec2::new(16.0, 8.0))
+                        .spacing(Vec2::new(16.0, 7.0))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new("VRAM Budget (--card-budget)")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .on_hover_text("Caps GPU memory reported to Legend; Auto follows driver budget");
-                            egui::ComboBox::from_id_salt("sys_vram_budget")
-                                .selected_text(
-                                    egui::RichText::new(self.cfg.card_budget.label()).color(TEXT_PRIMARY),
-                                )
-                                .width(255.0)
-                                .show_ui(ui, |ui| {
-                                    for preset in CardBudget::PRESETS {
-                                        if ui
-                                            .selectable_label(self.cfg.card_budget == preset, preset.label())
-                                            .clicked()
-                                        {
-                                            self.cfg.card_budget = preset;
-                                            option_changed = true;
-                                        }
-                                    }
-                                });
-                            ui.end_row();
-
-                            option_changed |= combo_row(
+                            let nv_status = match self.hw.gpu_vendor {
+                                GpuVendor::Nvidia => self
+                                    .hw
+                                    .nvidia_shader_heap_label()
+                                    .unwrap_or_else(|| "Unknown (NVAPI unavailable)".to_owned()),
+                                _ => "Not required (Non-NVIDIA GPU)".to_owned(),
+                            };
+                            summary_row(ui, "NVIDIA Shader Heap", &nv_status);
+                            summary_row(
                                 ui,
-                                "sys_keep_psos",
-                                "keep_graphics_pipelines",
-                                "Keep warmed PSOs resident in RAM (64 GB+ RAM systems only)",
-                                &mut self.gfx.keep_graphics_pipelines,
-                                KEEP_PIPELINES_CHOICES,
+                                "VRAM Management",
+                                "Auto (Driver Budget · Protected)",
                             );
-
-                            ui.label(
-                                egui::RichText::new("GPU Timing (LARP_CARD_TIMES)")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .on_hover_text("Off by default — enabling GPU timestamp queries reduces FPS");
-                            if ui
-                                .checkbox(
-                                    &mut self.cfg.card_times_diag,
-                                    egui::RichText::new("Enable LARP_CARD_TIMES=1").color(TEXT_PRIMARY),
-                                )
-                                .changed()
-                            {
-                                option_changed = true;
-                            }
-                            ui.end_row();
+                            summary_row(
+                                ui,
+                                "Pipeline Commit Guard",
+                                "Safe (keep_graphics_pipelines = Off)",
+                            );
+                            summary_row(
+                                ui,
+                                "GPU Timing Overhead",
+                                "Disabled (Full Performance)",
+                            );
+                            let agility_txt = self
+                                .hw
+                                .agility_sdk_version
+                                .map_or_else(|| "OS Inbox".to_owned(), |v| format!("Agility SDK 1.{v} (OK)"));
+                            summary_row(ui, "Direct3D 12 Runtime", &agility_txt);
                         });
 
-                    if self.hw.ram_gib() > 0.0 && self.hw.ram_gib() <= 16.5 {
-                        ui.add_space(6.0);
-                        let sev = if self.gfx.has_low_ram_pipeline_warning(self.hw.ram_gib()) {
-                            LedStatus::Error
-                        } else {
-                            LedStatus::Warn
-                        };
+                    if self.hw.needs_nvidia_shader_heap_fix() {
+                        ui.add_space(8.0);
                         callout_banner(
                             ui,
-                            sev,
-                            &format!(
-                                "Detected {:.1} GiB RAM: keep `keep_graphics_pipelines` set to `default`/`off` to avoid commit exhaustion.",
-                                self.hw.ram_gib()
-                            ),
+                            LedStatus::Warn,
+                            "NVIDIA default 512 MiB shader heap can trigger 0x887A0005 crashes after loading many world pipelines. Click below or launch to raise to 2048 MiB once.",
+                        );
+                        ui.add_space(6.0);
+                        if steel_button(ui, "Fix NVIDIA Shader Heap Now (2048 MiB)").clicked() {
+                            let _ = self.apply_nv_heap_fix_now();
+                        }
+                    } else {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Crash-prone memory, commit, and driver knobs are managed automatically to prevent device-lost errors across all GPUs.",
+                            )
+                            .size(11.0)
+                            .color(TEXT_MUTED),
                         );
                     }
                 });
@@ -1482,16 +1472,6 @@ impl LegendApp {
                 });
             });
         });
-
-        if path_changed {
-            self.dirty_settings = true;
-            let _ = self.cfg.save(&self.cfg_path);
-            self.refresh_probe();
-        }
-        if option_changed {
-            self.dirty_settings = true;
-            self.save_all();
-        }
     }
 
     fn draw_updates_credits_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -1877,48 +1857,28 @@ fn summary_row(ui: &mut Ui, label: &str, value: &str) {
     ui.end_row();
 }
 
-fn path_picker_row(
-    ui: &mut Ui,
-    label: &str,
-    hint: &str,
-    value: &mut String,
-    pick_exe: bool,
-) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(12.5).strong().color(TEXT_PRIMARY));
-        ui.add_space(6.0);
-        ui.add(
-            egui::Label::new(egui::RichText::new(hint).size(11.0).color(TEXT_MUTED)).truncate(),
-        )
-        .on_hover_text(hint);
-    });
+fn managed_path_row(ui: &mut Ui, label: &str, resolved: &str) {
+    ui.label(egui::RichText::new(label).size(12.0).strong().color(TEXT_PRIMARY));
     ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        let input_w = (ui.available_width() - 96.0).max(180.0);
-        let edit = workbench_text_edit(ui, value, "(auto)", input_w);
-        if edit.changed() {
-            changed = true;
-        }
-        if steel_button(ui, "Browse...").clicked() {
-            let picked = if pick_exe {
-                rfd::FileDialog::new()
-                    .set_title(format!("Select {label}"))
-                    .add_filter("Executable", &["exe"])
-                    .pick_file()
-            } else {
-                rfd::FileDialog::new()
-                    .set_title(format!("Select {label} Folder"))
-                    .pick_folder()
-            };
-            if let Some(p) = picked {
-                *value = p.to_string_lossy().into_owned();
-                changed = true;
-            }
-        }
-    });
-    ui.add_space(5.0);
-    changed
+    egui::Frame::new()
+        .fill(PANEL_RECESSED)
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(8, 5))
+        .stroke(Stroke::new(1.0_f32, INPUT_BORDER))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(resolved)
+                        .size(11.0)
+                        .monospace()
+                        .color(TEXT_SECONDARY),
+                )
+                .truncate(),
+            )
+            .on_hover_text(resolved);
+        });
+    ui.add_space(6.0);
 }
 
 fn load_texture(ctx: &egui::Context, name: &str, png_bytes: &[u8]) -> Option<TextureHandle> {

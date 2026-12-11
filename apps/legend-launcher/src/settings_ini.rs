@@ -78,20 +78,15 @@ pub const REFLEX_CHOICES: &[(&str, &str)] = &[
 
 pub const FRAME_GEN_CHOICES: &[(&str, &str)] = &[
     ("default", "Default (Off)"),
-    ("off", "Off"),
-    ("2x", "2x (1 generated)"),
-    ("3x", "3x (2 generated)"),
-    ("4x", "4x (3 generated)"),
-    ("5x", "5x (4 generated)"),
-    ("6x", "6x (5 generated)"),
+    ("off", "Off (Most Stable)"),
+    ("2x", "2x (1 generated frame)"),
 ];
 
 pub const FRAME_GENERATOR_CHOICES: &[(&str, &str)] = &[
-    ("default", "Default (DLSS if available, else FSR)"),
+    ("default", "Auto (Best Available)"),
     ("dlss", "NVIDIA DLSS FG"),
     ("fsr", "AMD FSR FG"),
     ("mvfg", "MVFG (Built-in, any GPU)"),
-    ("ditto", "DittoSR FG"),
 ];
 
 /// Exact values accepted by `larp-game::settings` for `texture_detail`.
@@ -534,40 +529,6 @@ impl GraphicsSettings {
             IniSection::Layer,
         );
     }
-
-    /// Returns `true` when `native` upscaler mode is paired with the `series-s` console profile.
-    pub fn has_series_s_native_warning(&self, console: ConsoleProfile) -> bool {
-        console == ConsoleProfile::SeriesS && self.upscaler_mode.eq_ignore_ascii_case("native")
-    }
-
-    /// Returns `true` when `keep_graphics_pipelines = on` on a system with <= 16 GiB RAM (or < 48 GiB).
-    pub fn has_low_ram_pipeline_warning(&self, system_ram_gib: f64) -> bool {
-        self.keep_graphics_pipelines.eq_ignore_ascii_case("on") && system_ram_gib <= 16.5
-    }
-
-    /// Returns `true` if a custom resolution is entered that is not one of the title's known presets.
-    pub fn has_nonstandard_resolution_note(&self) -> bool {
-        self.use_custom_resolution
-            && !self.custom_resolution.trim().is_empty()
-            && !RESOLUTION_CHOICES
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case(self.custom_resolution.trim()))
-    }
-}
-
-/// Validates a custom resolution string (`WxH` with sane bounds).
-pub fn is_valid_custom_resolution(input: &str) -> bool {
-    let trimmed = input.trim();
-    if trimmed.eq_ignore_ascii_case("default") {
-        return true;
-    }
-    let Some((w, h)) = trimmed.split_once(['x', 'X']) else {
-        return false;
-    };
-    let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) else {
-        return false;
-    };
-    (640..=7680).contains(&w) && (480..=4320).contains(&h)
 }
 
 /// One-click hardware-aware launcher presets.
@@ -590,23 +551,248 @@ impl HardwarePreset {
     pub const fn title(self) -> &'static str {
         match self {
             Self::AutoRecommended => "Auto (Recommended)",
-            Self::HighQualitySeriesX1440p => "High Quality (Series X · 1440p)",
-            Self::Vram8GbSafeSeriesS => "8 GB VRAM Safe (Series S)",
-            Self::LowLatency => "Low Latency",
+            Self::HighQualitySeriesX1440p => "Quality (GPU-Safe)",
+            Self::Vram8GbSafeSeriesS => "Maximum Stability",
+            Self::LowLatency => "Smooth / Low Latency",
         }
     }
 
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::AutoRecommended => "Tuned to detected GPU, VRAM, and RAM",
-            Self::HighQualitySeriesX1440p => "Series X · 2560x1440 · Quality Upscaler",
-            Self::Vram8GbSafeSeriesS => "Series S · 1080p · Reduced texture mips",
-            Self::LowLatency => "Reflex Boost · FG Off · Performance scale",
+            Self::AutoRecommended => "Optimal stable balance for your GPU & monitor",
+            Self::HighQualitySeriesX1440p => "Highest safe visual quality within your VRAM",
+            Self::Vram8GbSafeSeriesS => "Extra VRAM headroom · 1080p · 60 FPS cap",
+            Self::LowLatency => "Performance scale · Reflex Boost · FG Off",
         }
     }
 }
 
-/// Applies a hardware-aware preset to both `LauncherConfig` and `GraphicsSettings`.
+/// Maps the primary monitor's refresh rate to the closest safe frame-rate cap choice.
+pub fn recommended_fps_cap_for_monitor(monitor_hz: u32) -> &'static str {
+    if monitor_hz == 0 {
+        return "60";
+    }
+    if monitor_hz <= 65 {
+        "60"
+    } else if monitor_hz <= 95 {
+        "90"
+    } else if monitor_hz <= 125 {
+        "120"
+    } else if monitor_hz <= 150 {
+        "144"
+    } else if monitor_hz <= 175 {
+        "165"
+    } else {
+        "240"
+    }
+}
+
+/// Picks the best verified output resolution that fits both the GPU's safe VRAM envelope
+/// and the user's primary monitor (when known).
+pub fn recommended_resolution_for_hardware(hw: &HardwareProbe) -> &'static str {
+    let vram_gib = hw.vram_gib();
+    let (mon_w, mon_h) = (hw.monitor_width, hw.monitor_height);
+
+    // 1. Strict VRAM safety ceiling.
+    let vram_max = if hw.is_low_vram_gpu() {
+        "1920x1080"
+    } else if hw.is_ultra_vram_gpu() {
+        "3840x2160"
+    } else if vram_gib >= 14.0 && mon_w >= 3440 && mon_h >= 1440 && mon_w < 3840 {
+        "3440x1440"
+    } else {
+        "2560x1440"
+    };
+
+    // 2. Never exceed the user's physical monitor resolution when detected.
+    if mon_w == 0 || mon_h == 0 {
+        return vram_max;
+    }
+    let mon_pixels = u64::from(mon_w) * u64::from(mon_h);
+    let max_pixels = resolution_pixels(vram_max).unwrap_or(2560 * 1440);
+    if mon_pixels >= max_pixels {
+        return vram_max;
+    }
+    if mon_w >= 3440 && mon_h >= 1440 && !hw.is_low_vram_gpu() && vram_gib >= 14.0 {
+        "3440x1440"
+    } else if mon_w >= 2560 && mon_h >= 1440 && !hw.is_low_vram_gpu() {
+        "2560x1440"
+    } else if mon_w >= 1920 && mon_h >= 1080 {
+        "1920x1080"
+    } else if mon_w >= 1664 && mon_h >= 936 {
+        "1664x936"
+    } else {
+        "1280x720"
+    }
+}
+
+fn resolution_pixels(res: &str) -> Option<u64> {
+    let (w, h) = res.trim().split_once(['x', 'X'])?;
+    Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?)
+}
+
+/// Returns only verified output resolutions safe for the detected GPU's VRAM.
+pub fn safe_resolution_choices(hw: &HardwareProbe) -> Vec<(&'static str, &'static str)> {
+    let max_pixels: u64 = if hw.is_low_vram_gpu() {
+        1920 * 1080
+    } else if hw.is_ultra_vram_gpu() || hw.vram_gib() >= 14.0 {
+        3840 * 2160
+    } else {
+        2560 * 1440
+    };
+    RESOLUTION_CHOICES
+        .iter()
+        .copied()
+        .filter(|&(val, _)| {
+            val == "default" || resolution_pixels(val).is_some_and(|px| px <= max_pixels)
+        })
+        .collect()
+}
+
+/// Returns only upscalers supported and present on the detected GPU.
+pub fn safe_upscaler_choices(hw: &HardwareProbe) -> Vec<(&'static str, &'static str)> {
+    let mut out = vec![("default", "Auto (Best for GPU)")];
+    if hw.gpu_vendor == GpuVendor::Nvidia && hw.dlss_present {
+        out.push(("dlss", "NVIDIA DLSS"));
+    }
+    if hw.fsr_present {
+        out.push(("fsr", "AMD FSR (FSR 4 / 3.1)"));
+    }
+    out.push(("off", "Off (Title Built-in)"));
+    out
+}
+
+/// Returns upscaler scale modes safe for the detected GPU (`Native` hidden on <= 8 GB VRAM).
+pub fn safe_upscaler_mode_choices(hw: &HardwareProbe) -> Vec<(&'static str, &'static str)> {
+    UPSCALER_MODE_CHOICES
+        .iter()
+        .copied()
+        .filter(|&(val, _)| !(hw.is_low_vram_gpu() && val.eq_ignore_ascii_case("native")))
+        .collect()
+}
+
+/// Returns only frame-generator backends actually supported and present on this GPU.
+pub fn safe_frame_generator_choices(hw: &HardwareProbe) -> Vec<(&'static str, &'static str)> {
+    let mut out = vec![("default", "Auto (Best Available)")];
+    if hw.gpu_vendor == GpuVendor::Nvidia && hw.dlss_fg_present {
+        out.push(("dlss", "NVIDIA DLSS FG"));
+    }
+    if hw.fsr_present {
+        out.push(("fsr", "AMD FSR FG"));
+    }
+    out.push(("mvfg", "MVFG (Built-in, any GPU)"));
+    out
+}
+
+/// Enforces hard stability guardrails across `LauncherConfig` and `GraphicsSettings` so
+/// legacy configs or unsupported combinations cannot cause VRAM/commit/driver crashes.
+/// Returns human-readable notes for any setting that was auto-repaired.
+pub fn sanitize_for_stability(
+    hw: &HardwareProbe,
+    cfg: &mut LauncherConfig,
+    gfx: &mut GraphicsSettings,
+) -> Vec<String> {
+    let mut fixes = Vec::new();
+
+    // 1. Always keep VRAM budget automatic and FPS-hurting GPU timestamp diagnostics off.
+    if cfg.card_budget != CardBudget::Auto {
+        cfg.card_budget = CardBudget::Auto;
+        fixes.push("VRAM budget reset to Auto".to_owned());
+    }
+    if cfg.card_times_diag {
+        cfg.card_times_diag = false;
+        fixes.push("GPU timing diagnostics disabled".to_owned());
+    }
+
+    // 2. Never keep tens of thousands of graphics PSOs resident in commit memory.
+    if !gfx.keep_graphics_pipelines.eq_ignore_ascii_case("off")
+        && !gfx.keep_graphics_pipelines.eq_ignore_ascii_case("default")
+    {
+        gfx.keep_graphics_pipelines = "off".to_owned();
+        fixes.push("keep_graphics_pipelines locked Off (prevents commit crashes)".to_owned());
+    }
+
+    // 3. Disallow fragile arbitrary custom resolutions.
+    if gfx.use_custom_resolution {
+        gfx.use_custom_resolution = false;
+        gfx.custom_resolution.clear();
+        gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
+        fixes.push(format!("custom resolution replaced with safe {}", gfx.resolution));
+    }
+
+    // 4. Low-VRAM GPUs (<= 8 GB): protect against VRAM exhaustion / device-lost.
+    if hw.is_low_vram_gpu() {
+        if cfg.console != ConsoleProfile::SeriesS {
+            cfg.console = ConsoleProfile::SeriesS;
+            fixes.push("Console profile locked to Series S for <= 8 GB VRAM".to_owned());
+        }
+        if resolution_pixels(&gfx.resolution).is_some_and(|px| px > 1920 * 1080) {
+            gfx.resolution = "1920x1080".to_owned();
+            fixes.push("Resolution clamped to 1920x1080 for <= 8 GB VRAM".to_owned());
+        }
+        if gfx.upscaler_mode.eq_ignore_ascii_case("native") {
+            gfx.upscaler_mode = "balanced".to_owned();
+            fixes.push("Upscaler mode changed from Native to Balanced for <= 8 GB VRAM".to_owned());
+        }
+        if gfx.texture_detail.eq_ignore_ascii_case("full")
+            || gfx.texture_detail.eq_ignore_ascii_case("default")
+        {
+            gfx.texture_detail = "1 level down".to_owned();
+            fixes.push("Texture detail set to High (1 level down) for <= 8 GB VRAM".to_owned());
+        }
+    } else if resolution_pixels(&gfx.resolution).is_some_and(|px| px > 3840 * 2160) {
+        gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
+        fixes.push(format!("Resolution clamped to {}", gfx.resolution));
+    }
+
+    // 5. Upscaler backend sanity (prevent DLSS on AMD/Intel or missing DittoSR).
+    let preferred_upscaler = match hw.gpu_vendor {
+        GpuVendor::Nvidia if hw.dlss_present => "dlss",
+        GpuVendor::Amd | GpuVendor::Intel if hw.fsr_present => "fsr",
+        _ if hw.fsr_present => "fsr",
+        _ => "default",
+    };
+    let upscaler_valid = match gfx.upscaler.to_ascii_lowercase().as_str() {
+        "default" | "off" => true,
+        "dlss" => hw.gpu_vendor == GpuVendor::Nvidia && hw.dlss_present,
+        "fsr" => hw.fsr_present,
+        _ => false,
+    };
+    if !upscaler_valid {
+        gfx.upscaler = preferred_upscaler.to_owned();
+        fixes.push(format!("Upscaler auto-selected: {}", gfx.upscaler));
+    }
+
+    // 6. Frame Generation & backend sanity (clamp experimental 3x..6x; remove missing backends).
+    match gfx.frame_generation.to_ascii_lowercase().as_str() {
+        "default" | "off" | "2x" => {}
+        _ => {
+            gfx.frame_generation = "2x".to_owned();
+            fixes.push("Frame Generation clamped to stable 2x".to_owned());
+        }
+    }
+    let fg_backend_valid = match gfx.frame_generator.to_ascii_lowercase().as_str() {
+        "default" | "mvfg" => true,
+        "dlss" => hw.gpu_vendor == GpuVendor::Nvidia && hw.dlss_fg_present,
+        "fsr" => hw.fsr_present,
+        _ => false,
+    };
+    if !fg_backend_valid {
+        gfx.frame_generator = "default".to_owned();
+        fixes.push("Frame Generator reset to Auto".to_owned());
+    }
+
+    // 7. Reflex is NVIDIA-only.
+    if hw.gpu_vendor != GpuVendor::Nvidia && !gfx.reflex.eq_ignore_ascii_case("default") {
+        gfx.reflex = "default".to_owned();
+        fixes.push("NVIDIA Reflex reset on non-NVIDIA GPU".to_owned());
+    }
+
+    fixes
+}
+
+/// Applies a hardware-aware preset to both `LauncherConfig` and `GraphicsSettings`
+/// and passes the result through [`sanitize_for_stability`].
 pub fn apply_preset(
     preset: HardwarePreset,
     hw: &HardwareProbe,
@@ -615,38 +801,35 @@ pub fn apply_preset(
 ) {
     let preferred_upscaler = match hw.gpu_vendor {
         GpuVendor::Nvidia if hw.dlss_present => "dlss",
-        GpuVendor::Nvidia => "default",
-        GpuVendor::Amd | GpuVendor::Intel => "fsr",
-        GpuVendor::Unknown => "default",
+        GpuVendor::Amd | GpuVendor::Intel if hw.fsr_present => "fsr",
+        _ if hw.fsr_present => "fsr",
+        _ => "default",
     };
 
     gfx.use_custom_resolution = false;
     gfx.custom_resolution.clear();
+    cfg.display_mode = crate::config::DisplayMode::Borderless;
+    cfg.card_budget = CardBudget::Auto;
+    cfg.card_times_diag = false;
+    gfx.keep_graphics_pipelines = "off".to_owned();
 
     match preset {
         HardwarePreset::AutoRecommended => {
             let vram_gib = hw.vram_gib();
-            let ram_gib = hw.ram_gib();
-            cfg.card_budget = CardBudget::Auto;
-            cfg.frame_rate_cap = "default".to_owned();
+            cfg.frame_rate_cap = recommended_fps_cap_for_monitor(hw.monitor_hz).to_owned();
             gfx.upscaler = preferred_upscaler.to_owned();
             gfx.frame_generation = "off".to_owned();
             gfx.frame_generator = "default".to_owned();
-            gfx.motion_blur = "default".to_owned();
+            gfx.motion_blur = "off".to_owned();
             gfx.reflex = if hw.gpu_vendor == GpuVendor::Nvidia {
                 "on".to_owned()
             } else {
                 "default".to_owned()
             };
-            gfx.keep_graphics_pipelines = if ram_gib < 48.0 {
-                "off".to_owned()
-            } else {
-                "default".to_owned()
-            };
 
-            if vram_gib > 0.0 && vram_gib < 10.0 {
+            if hw.is_low_vram_gpu() {
                 cfg.console = ConsoleProfile::SeriesS;
-                gfx.resolution = "1920x1080".to_owned();
+                gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
                 gfx.upscaler_mode = if vram_gib <= 6.5 {
                     "performance".to_owned()
                 } else {
@@ -654,31 +837,39 @@ pub fn apply_preset(
                 };
                 gfx.texture_detail = "1 level down".to_owned();
                 gfx.upscaler_sharpening = "0.2".to_owned();
-            } else if vram_gib >= 20.0 {
-                cfg.console = ConsoleProfile::SeriesX;
-                gfx.resolution = "3840x2160".to_owned();
-                gfx.upscaler_mode = "quality".to_owned();
-                gfx.texture_detail = "full".to_owned();
-                gfx.upscaler_sharpening = "0.2".to_owned();
             } else {
                 cfg.console = ConsoleProfile::SeriesX;
-                gfx.resolution = "2560x1440".to_owned();
+                gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
                 gfx.upscaler_mode = "quality".to_owned();
                 gfx.texture_detail = "full".to_owned();
                 gfx.upscaler_sharpening = "0.2".to_owned();
             }
         }
         HardwarePreset::HighQualitySeriesX1440p => {
-            cfg.console = ConsoleProfile::SeriesX;
-            cfg.card_budget = CardBudget::Auto;
-            cfg.frame_rate_cap = "default".to_owned();
-            gfx.resolution = "2560x1440".to_owned();
+            cfg.console = if hw.is_low_vram_gpu() {
+                ConsoleProfile::SeriesS
+            } else {
+                ConsoleProfile::SeriesX
+            };
+            cfg.frame_rate_cap = recommended_fps_cap_for_monitor(hw.monitor_hz).to_owned();
+            gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
             gfx.upscaler = preferred_upscaler.to_owned();
-            gfx.upscaler_mode = "quality".to_owned();
+            gfx.upscaler_mode = if hw.is_low_vram_gpu() {
+                "quality".to_owned()
+            } else if hw.vram_gib() >= 15.0 {
+                "ultra quality".to_owned()
+            } else {
+                "quality".to_owned()
+            };
             gfx.upscaler_sharpening = "0.2".to_owned();
-            gfx.texture_detail = "full".to_owned();
+            gfx.texture_detail = if hw.is_low_vram_gpu() {
+                "1 level down".to_owned()
+            } else {
+                "full".to_owned()
+            };
             gfx.motion_blur = "off".to_owned();
             gfx.frame_generation = "off".to_owned();
+            gfx.frame_generator = "default".to_owned();
             gfx.reflex = if hw.gpu_vendor == GpuVendor::Nvidia {
                 "on".to_owned()
             } else {
@@ -687,41 +878,52 @@ pub fn apply_preset(
         }
         HardwarePreset::Vram8GbSafeSeriesS => {
             cfg.console = ConsoleProfile::SeriesS;
-            cfg.card_budget = if hw.vram_gib() >= 8.5 {
-                CardBudget::FixedMb(8192)
-            } else {
-                CardBudget::Auto
-            };
             cfg.frame_rate_cap = "60".to_owned();
             gfx.resolution = "1920x1080".to_owned();
             gfx.upscaler = preferred_upscaler.to_owned();
             gfx.upscaler_mode = "balanced".to_owned();
             gfx.upscaler_sharpening = "0.2".to_owned();
             gfx.texture_detail = "1 level down".to_owned();
+            gfx.motion_blur = "off".to_owned();
             gfx.frame_generation = "off".to_owned();
-            gfx.keep_graphics_pipelines = "off".to_owned();
+            gfx.frame_generator = "default".to_owned();
+            gfx.reflex = if hw.gpu_vendor == GpuVendor::Nvidia {
+                "on".to_owned()
+            } else {
+                "default".to_owned()
+            };
         }
         HardwarePreset::LowLatency => {
-            let vram_gib = hw.vram_gib();
-            cfg.console = if vram_gib > 0.0 && vram_gib < 10.0 {
+            cfg.console = if hw.is_low_vram_gpu() {
                 ConsoleProfile::SeriesS
             } else {
                 ConsoleProfile::SeriesX
             };
-            cfg.frame_rate_cap = "144".to_owned();
-            gfx.resolution = if cfg.console == ConsoleProfile::SeriesS {
+            cfg.frame_rate_cap = if hw.monitor_hz >= 120 {
+                recommended_fps_cap_for_monitor(hw.monitor_hz).to_owned()
+            } else {
+                "144".to_owned()
+            };
+            gfx.resolution = if hw.is_low_vram_gpu() {
                 "1920x1080".to_owned()
             } else {
-                "2560x1440".to_owned()
+                recommended_resolution_for_hardware(hw).to_owned()
             };
             gfx.upscaler = preferred_upscaler.to_owned();
             gfx.upscaler_mode = "performance".to_owned();
             gfx.upscaler_sharpening = "0.3".to_owned();
-            gfx.reflex = "boost".to_owned();
+            gfx.reflex = if hw.gpu_vendor == GpuVendor::Nvidia {
+                "boost".to_owned()
+            } else {
+                "default".to_owned()
+            };
             gfx.frame_generation = "off".to_owned();
+            gfx.frame_generator = "default".to_owned();
             gfx.motion_blur = "off".to_owned();
         }
     }
+
+    let _ = sanitize_for_stability(hw, cfg, gfx);
 }
 
 #[cfg(test)]
@@ -793,20 +995,31 @@ mod tests {
     }
 
     #[test]
-    fn series_s_native_and_low_ram_warnings_trigger_accurately() {
-        let mut gfx = GraphicsSettings {
-            upscaler_mode: "native".to_owned(),
-            ..GraphicsSettings::default()
+    fn safe_choice_filters_hide_unsupported_and_unsafe_options() {
+        let hw_8gb_amd = HardwareProbe {
+            gpu_vendor: GpuVendor::Amd,
+            vram_bytes: 8 * 1024 * 1024 * 1024,
+            dlss_present: false,
+            dlss_fg_present: false,
+            fsr_present: true,
+            ..HardwareProbe::default()
         };
-        assert!(gfx.has_series_s_native_warning(ConsoleProfile::SeriesS));
-        assert!(!gfx.has_series_s_native_warning(ConsoleProfile::SeriesX));
+        let res = safe_resolution_choices(&hw_8gb_amd);
+        assert!(res.iter().any(|(v, _)| *v == "1920x1080"));
+        assert!(!res.iter().any(|(v, _)| *v == "3840x2160"));
+        assert!(!res.iter().any(|(v, _)| *v == "2560x1440"));
 
-        gfx.upscaler_mode = "quality".to_owned();
-        assert!(!gfx.has_series_s_native_warning(ConsoleProfile::SeriesS));
+        let ups = safe_upscaler_choices(&hw_8gb_amd);
+        assert!(ups.iter().any(|(v, _)| *v == "fsr"));
+        assert!(!ups.iter().any(|(v, _)| *v == "dlss"));
+        assert!(!ups.iter().any(|(v, _)| *v == "dittosr"));
 
-        gfx.keep_graphics_pipelines = "on".to_owned();
-        assert!(gfx.has_low_ram_pipeline_warning(16.0));
-        assert!(!gfx.has_low_ram_pipeline_warning(64.0));
+        let modes = safe_upscaler_mode_choices(&hw_8gb_amd);
+        assert!(!modes.iter().any(|(v, _)| *v == "native"));
+
+        let fgs = safe_frame_generator_choices(&hw_8gb_amd);
+        assert!(fgs.iter().any(|(v, _)| *v == "fsr"));
+        assert!(!fgs.iter().any(|(v, _)| *v == "dlss"));
     }
 
     #[test]
@@ -816,25 +1029,40 @@ mod tests {
             gpu_vendor: GpuVendor::Amd,
             vram_bytes: 8 * 1024 * 1024 * 1024,
             ram_bytes: 16 * 1024 * 1024 * 1024,
+            monitor_width: 2560,
+            monitor_height: 1440,
+            monitor_hz: 144,
             dlss_present: false,
+            fsr_present: true,
             ..HardwareProbe::default()
         };
         let mut cfg = LauncherConfig::default();
         let mut gfx = GraphicsSettings::default();
         apply_preset(HardwarePreset::AutoRecommended, &hw_8gb_amd, &mut cfg, &mut gfx);
         assert_eq!(cfg.console, ConsoleProfile::SeriesS);
-        assert_eq!(gfx.resolution, "1920x1080");
+        assert_eq!(gfx.resolution, "1920x1080"); // Clamped to safe 1080p even on 1440p monitor!
         assert_eq!(gfx.upscaler, "fsr");
         assert_eq!(gfx.upscaler_mode, "balanced");
         assert_eq!(gfx.texture_detail, "1 level down");
         assert_eq!(gfx.keep_graphics_pipelines, "off");
+        assert_eq!(cfg.frame_rate_cap, "144");
+
+        // Even Quality preset must never push Series X / 1440p on an 8 GB GPU.
+        apply_preset(HardwarePreset::HighQualitySeriesX1440p, &hw_8gb_amd, &mut cfg, &mut gfx);
+        assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+        assert_eq!(gfx.resolution, "1920x1080");
+        assert_eq!(gfx.texture_detail, "1 level down");
 
         let hw_24gb_nv = HardwareProbe {
             gpu_name: "NVIDIA GeForce RTX 4090".to_owned(),
             gpu_vendor: GpuVendor::Nvidia,
             vram_bytes: 24 * 1024 * 1024 * 1024,
             ram_bytes: 64 * 1024 * 1024 * 1024,
+            monitor_width: 3840,
+            monitor_height: 2160,
+            monitor_hz: 144,
             dlss_present: true,
+            fsr_present: true,
             ..HardwareProbe::default()
         };
         apply_preset(HardwarePreset::AutoRecommended, &hw_24gb_nv, &mut cfg, &mut gfx);
@@ -843,7 +1071,8 @@ mod tests {
         assert_eq!(gfx.upscaler, "dlss");
         assert_eq!(gfx.upscaler_mode, "quality");
         assert_eq!(gfx.texture_detail, "full");
-        assert_eq!(gfx.keep_graphics_pipelines, "default");
+        assert_eq!(gfx.keep_graphics_pipelines, "off");
+        assert_eq!(cfg.frame_rate_cap, "144");
 
         apply_preset(HardwarePreset::LowLatency, &hw_24gb_nv, &mut cfg, &mut gfx);
         assert_eq!(gfx.reflex, "boost");
@@ -853,12 +1082,62 @@ mod tests {
     }
 
     #[test]
-    fn validates_custom_resolutions() {
-        assert!(is_valid_custom_resolution("default"));
-        assert!(is_valid_custom_resolution("2560x1080"));
-        assert!(is_valid_custom_resolution("1920X1080"));
-        assert!(!is_valid_custom_resolution("100x100"));
-        assert!(!is_valid_custom_resolution("not-a-res"));
+    fn stability_sanitizer_repairs_dangerous_or_mismatched_settings() {
+        let hw_8gb_amd = HardwareProbe {
+            gpu_name: "AMD Radeon RX 6600".to_owned(),
+            gpu_vendor: GpuVendor::Amd,
+            vram_bytes: 8 * 1024 * 1024 * 1024,
+            ram_bytes: 16 * 1024 * 1024 * 1024,
+            monitor_width: 1920,
+            monitor_height: 1080,
+            monitor_hz: 60,
+            dlss_present: false,
+            dlss_fg_present: false,
+            fsr_present: true,
+            ..HardwareProbe::default()
+        };
+        let mut cfg = LauncherConfig {
+            console: ConsoleProfile::SeriesX,
+            card_budget: CardBudget::FixedMb(16384),
+            card_times_diag: true,
+            ..LauncherConfig::default()
+        };
+        let mut gfx = GraphicsSettings {
+            resolution: "3840x2160".to_owned(),
+            upscaler: "dlss".to_owned(),
+            upscaler_mode: "native".to_owned(),
+            frame_generation: "6x".to_owned(),
+            frame_generator: "ditto".to_owned(),
+            reflex: "boost".to_owned(),
+            texture_detail: "full".to_owned(),
+            keep_graphics_pipelines: "on".to_owned(),
+            ..GraphicsSettings::default()
+        };
+
+        let fixes = sanitize_for_stability(&hw_8gb_amd, &mut cfg, &mut gfx);
+        assert!(!fixes.is_empty());
+        assert_eq!(cfg.console, ConsoleProfile::SeriesS);
+        assert_eq!(cfg.card_budget, CardBudget::Auto);
+        assert!(!cfg.card_times_diag);
+        assert_eq!(gfx.resolution, "1920x1080");
+        assert_eq!(gfx.upscaler, "fsr");
+        assert_eq!(gfx.upscaler_mode, "balanced");
+        assert_eq!(gfx.frame_generation, "2x");
+        assert_eq!(gfx.frame_generator, "default");
+        assert_eq!(gfx.reflex, "default");
+        assert_eq!(gfx.texture_detail, "1 level down");
+        assert_eq!(gfx.keep_graphics_pipelines, "off");
+    }
+
+    #[test]
+    fn recommended_fps_cap_tracks_monitor_refresh_rate() {
+        assert_eq!(recommended_fps_cap_for_monitor(0), "60");
+        assert_eq!(recommended_fps_cap_for_monitor(60), "60");
+        assert_eq!(recommended_fps_cap_for_monitor(75), "90");
+        assert_eq!(recommended_fps_cap_for_monitor(120), "120");
+        assert_eq!(recommended_fps_cap_for_monitor(144), "144");
+        assert_eq!(recommended_fps_cap_for_monitor(165), "165");
+        assert_eq!(recommended_fps_cap_for_monitor(240), "240");
     }
 
     #[test]

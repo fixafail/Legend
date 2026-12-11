@@ -73,21 +73,6 @@ pub enum CardBudget {
 }
 
 impl CardBudget {
-    pub const PRESETS: [Self; 5] = [
-        Self::Auto,
-        Self::FixedMb(8192),
-        Self::FixedMb(10240),
-        Self::FixedMb(12288),
-        Self::FixedMb(16384),
-    ];
-
-    pub fn label(self) -> String {
-        match self {
-            Self::Auto => "Auto (Driver Budget)".to_owned(),
-            Self::FixedMb(mb) => format!("{mb} MiB"),
-        }
-    }
-
     pub const fn megabytes(self) -> Option<u32> {
         match self {
             Self::Auto => None,
@@ -156,13 +141,16 @@ impl LauncherConfig {
         PathBuf::from("legend-launcher.json")
     }
 
-    pub fn load() -> (Self, PathBuf) {
+    /// Loads `legend-launcher.json` and reports whether a saved config file already existed on disk.
+    pub fn load_with_status() -> (Self, PathBuf, bool) {
         let path = Self::config_path();
-        let cfg = fs::read_to_string(&path)
+        match fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
-            .unwrap_or_default();
-        (cfg, path)
+        {
+            Some(cfg) => (cfg, path, true),
+            None => (Self::default(), path, false),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

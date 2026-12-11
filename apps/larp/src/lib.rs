@@ -37,6 +37,19 @@ pub use agility::{D3D12SDKPath, D3D12SDKVersion};
 /// prewarm stamp check so shader pre-warming re-runs automatically after translator updates.
 pub const COMMIT_BUILT: &str = env!("LARP_COMMIT_BUILT");
 
+/// Silent read-only query of the running executable's NVIDIA DRS shader heap (in MiB).
+/// Returns `None` on non-NVIDIA GPUs or when NVAPI is unavailable, `Some((None, _))` when the
+/// driver's 512 MiB default applies, and `Some((Some(mb), same_profile))` when configured.
+#[cfg(windows)]
+pub fn query_nvidia_shader_heap_mb() -> Option<(Option<u32>, bool)> {
+    nvprofile::query_own_heap_mb()
+}
+
+#[cfg(not(windows))]
+pub fn query_nvidia_shader_heap_mb() -> Option<(Option<u32>, bool)> {
+    None
+}
+
 #[derive(Parser)]
 #[command(
     name = "larp",

@@ -69,6 +69,14 @@ pub struct HardwareProbe {
     pub vram_bytes: u64,
     pub ram_bytes: u64,
     pub os_build: u32,
+    pub monitor_width: u32,
+    pub monitor_height: u32,
+    pub monitor_hz: u32,
+    /// `None` = non-NVIDIA or NVAPI unavailable; `Some(None)` = NVIDIA default 512 MiB;
+    /// `Some(Some(mb))` = configured NVIDIA DRS shader heap in MiB.
+    pub nvidia_shader_heap_mb: Option<Option<u32>>,
+    /// True when `nv-profile --mb 2048` targets the running executable's effective DRS profile.
+    pub nvidia_heap_can_install: bool,
     pub agility_sdk_version: Option<u32>,
     pub dlss_present: bool,
     pub dlss_fg_present: bool,
@@ -85,8 +93,44 @@ impl HardwareProbe {
         self.ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     }
 
+    /// True on <= 8 GB VRAM GPUs where Series S + 1080p + 1-level-down textures prevent OOM/device-lost.
+    pub fn is_low_vram_gpu(&self) -> bool {
+        self.vram_bytes > 0 && self.vram_gib() < 10.0
+    }
+
+    /// True on 20+ GB VRAM GPUs (e.g. RTX 4090 / 5090 / RX 7900 XTX) capable of 4K Series X safely.
+    pub fn is_ultra_vram_gpu(&self) -> bool {
+        self.vram_gib() >= 19.5
+    }
+
+    /// True on Windows NVIDIA systems whose effective shader heap is still at the 512 MiB driver
+    /// default (which causes `0x887A0005` Device Removed once ~50,000+ pipelines accumulate).
+    pub fn needs_nvidia_shader_heap_fix(&self) -> bool {
+        if self.gpu_vendor != GpuVendor::Nvidia || !self.nvidia_heap_can_install {
+            return false;
+        }
+        match self.nvidia_shader_heap_mb {
+            Some(None) => true,
+            Some(Some(mb)) => mb < 1024,
+            None => false,
+        }
+    }
+
+    /// Short human-readable label for the NVIDIA shader heap LED pill (only on NVIDIA GPUs).
+    pub fn nvidia_shader_heap_label(&self) -> Option<String> {
+        if self.gpu_vendor != GpuVendor::Nvidia {
+            return None;
+        }
+        match self.nvidia_shader_heap_mb {
+            Some(Some(mb)) if mb >= 1024 => Some(format!("{mb} MiB")),
+            Some(Some(mb)) => Some(format!("{mb} MiB (Auto-Fix)")),
+            Some(None) => Some("512 MiB (Auto-Fix)".to_owned()),
+            None => None,
+        }
+    }
+
     /// Windows 10 (build < 22000) inbox D3D12 lacks Enhanced Barriers (`D3D12_OPTIONS12`),
-    /// so `D3D12\D3D12Core.dll` (Agility SDK 1.620+) is strictly required beside `LegendRun.exe`.
+    /// so `D3D12\D3D12Core.dll` (Agility SDK 1.620+) is strictly required beside `Legend-FAC.exe`.
     pub fn missing_win10_agility_sdk(&self) -> bool {
         self.os_build > 0 && self.os_build < 22_000 && self.agility_sdk_version.is_none()
     }
@@ -105,12 +149,22 @@ impl HardwareProbe {
     }
 }
 
-/// Runs a complete hardware, runtime DLL, and cache inspection.
+/// Runs a complete hardware, runtime DLL, NVIDIA DRS heap, and cache inspection.
 pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> HardwareProbe {
     let (gpu_name, gpu_vendor, vram_bytes) = detect_primary_gpu();
     let ram_bytes = detect_system_ram();
     let os_build = detect_windows_build();
+    let (monitor_width, monitor_height, monitor_hz) = detect_primary_monitor_mode();
     let runtime_root = cfg.resolved_runtime_root();
+
+    let (nvidia_shader_heap_mb, nvidia_heap_can_install) = if gpu_vendor == GpuVendor::Nvidia {
+        match larp::query_nvidia_shader_heap_mb() {
+            Some((mb, can_install)) => (Some(mb), can_install),
+            None => (None, false),
+        }
+    } else {
+        (None, false)
+    };
 
     let agility_sdk_version = {
         let core = runtime_root.join("D3D12").join("D3D12Core.dll");
@@ -138,6 +192,11 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
         vram_bytes,
         ram_bytes,
         os_build,
+        monitor_width,
+        monitor_height,
+        monitor_hz,
+        nvidia_shader_heap_mb,
+        nvidia_heap_can_install,
         agility_sdk_version,
         dlss_present,
         dlss_fg_present,
@@ -255,6 +314,81 @@ pub fn run_zip_logs(cfg: &LauncherConfig) -> Result<String> {
         .find(|l| l.contains("Logs zipped") || l.contains("No log files"))
         .unwrap_or(&stdout);
     Ok(summary.to_owned())
+}
+
+/// Sets the NVIDIA DRS shader heap for the running executable to 2048 MiB (`nv-profile --mb 2048`),
+/// trying directly first (succeeds silently if already elevated) and otherwise triggering a single
+/// clean Windows UAC elevation prompt (`ShellExecuteExW` with `"runas"`).
+///
+/// Returns `Ok(true)` if the 2048 MiB profile was installed, `Ok(false)` if the user cancelled UAC.
+#[cfg(windows)]
+pub fn apply_nvidia_shader_heap_2048_elevated(exe: &Path) -> Result<bool> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // 1. Fast silent attempt (works immediately if already running elevated).
+    if let Ok(status) = Command::new(exe)
+        .args(["nv-profile", "--mb", "2048"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        && status.success()
+    {
+        return Ok(true);
+    }
+
+    // 2. Single clean Windows UAC prompt for `Legend-FAC.exe nv-profile --mb 2048`.
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let verb = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let params = wide("nv-profile --mb 2048");
+
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_HIDE;
+
+    // SAFETY: All UTF-16 buffers live for the duration of `ShellExecuteExW`.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            return Ok(false);
+        }
+        bail!("Windows elevation for NVIDIA shader heap failed (Win32 error {err})");
+    }
+
+    if !info.hProcess.is_null() {
+        // SAFETY: Valid process handle returned by `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`.
+        unsafe {
+            let _ = WaitForSingleObject(info.hProcess, INFINITE);
+            let mut exit_code = 1u32;
+            let got = GetExitCodeProcess(info.hProcess, &mut exit_code);
+            let _ = CloseHandle(info.hProcess);
+            if got != 0 && exit_code == 0 {
+                return Ok(true);
+            }
+            bail!("nv-profile --mb 2048 exited with code {exit_code}");
+        }
+    }
+
+    Ok(true)
+}
+
+#[cfg(not(windows))]
+pub fn apply_nvidia_shader_heap_2048_elevated(_exe: &Path) -> Result<bool> {
+    Ok(false)
 }
 
 /// Opens a folder or URL in Windows Explorer / default browser.
@@ -416,6 +550,35 @@ fn detect_windows_build() -> u32 {
 #[cfg(not(windows))]
 fn detect_windows_build() -> u32 {
     0
+}
+
+#[cfg(windows)]
+fn detect_primary_monitor_mode() -> (u32, u32, u32) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+    };
+    // SAFETY: Standard Win32 display mode query with initialized `dmSize`.
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+            && dm.dmPelsWidth > 0
+            && dm.dmPelsHeight > 0
+        {
+            let hz = if dm.dmDisplayFrequency > 1 {
+                dm.dmDisplayFrequency
+            } else {
+                60
+            };
+            return (dm.dmPelsWidth, dm.dmPelsHeight, hz);
+        }
+    }
+    (1920, 1080, 60)
+}
+
+#[cfg(not(windows))]
+fn detect_primary_monitor_mode() -> (u32, u32, u32) {
+    (1920, 1080, 60)
 }
 
 #[cfg(windows)]
