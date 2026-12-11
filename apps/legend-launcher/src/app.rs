@@ -836,11 +836,33 @@ impl LegendApp {
                 }
                 if !can_launch {
                     let reason = if self.hw.larp_exe.is_none() {
-                        "larp.exe not found (set path in System & Cache)"
+                        "larp.exe not found beside launcher — click 'Locate larp.exe...' to select it"
                     } else {
                         "Select game_scarlett_master.exe above to enable launch"
                     };
                     cta.on_hover_text(reason);
+                }
+
+                if self.hw.larp_exe.is_none() {
+                    ui.add_space(6.0);
+                    if steel_button(ui, "Locate larp.exe...").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("Locate Legend Runtime (larp.exe)")
+                            .add_filter("Legend Runtime", &["exe"])
+                            .pick_file()
+                    {
+                        self.cfg.larp_exe = path.to_string_lossy().into_owned();
+                        let _ = self.cfg.save(&self.cfg_path);
+                        self.refresh_probe();
+                        if self.hw.larp_exe.is_some() {
+                            self.set_status(
+                                format!("Runtime linked: {}", path.display()),
+                                false,
+                            );
+                        } else {
+                            self.set_status("Selected larp.exe path is not accessible.", true);
+                        }
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -1439,6 +1461,7 @@ impl LegendApp {
         if path_changed {
             self.dirty_settings = true;
             let _ = self.cfg.save(&self.cfg_path);
+            self.refresh_probe();
         }
         if option_changed {
             self.dirty_settings = true;

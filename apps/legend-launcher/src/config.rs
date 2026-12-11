@@ -165,20 +165,22 @@ impl LauncherConfig {
                 return Some(p);
             }
         }
-        let base = launcher_base_dir()?;
-        let candidates = [
-            base.join("larp.exe"),
-            base.join("bin").join("larp.exe"),
-            base.parent()
-                .map(|p| p.join("larp.exe"))
-                .unwrap_or_default(),
-            base.parent()
-                .map(|p| p.join("bin").join("larp.exe"))
-                .unwrap_or_default(),
-        ];
-        candidates
-            .into_iter()
-            .find(|c| !c.as_os_str().is_empty() && c.is_file())
+        let mut candidates = Vec::with_capacity(8);
+        if let Some(base) = launcher_base_dir() {
+            candidates.push(base.join("larp.exe"));
+            candidates.push(base.join("bin").join("larp.exe"));
+            candidates.push(base.join("target").join("release").join("larp.exe"));
+            if let Some(parent) = base.parent() {
+                candidates.push(parent.join("larp.exe"));
+                candidates.push(parent.join("bin").join("larp.exe"));
+                candidates.push(parent.join("release").join("larp.exe"));
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("larp.exe"));
+            candidates.push(cwd.join("target").join("release").join("larp.exe"));
+        }
+        candidates.into_iter().find(|c| c.is_file())
     }
 
     /// Resolves the package root folder (either parent of `bin\` or beside `larp.exe`/`legend-launcher.exe`).
