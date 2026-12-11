@@ -360,6 +360,60 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// Stack-allocated key of the render targets and depth target currently bound
+/// on the host command list (`OMSetRenderTargets`), avoiding redundant RTV/DSV
+/// descriptor creation and OM rebinds when consecutive calls resolve identically.
+type TargetKey = (usize, usize, u32, [u32; 6]);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BoundTargets {
+    valid: bool,
+    rtv_len: u8,
+    rtvs: [TargetKey; 8],
+    dsv: Option<TargetKey>,
+}
+
+impl Default for BoundTargets {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            rtv_len: 0,
+            rtvs: [(0, 0, 0, [0; 6]); 8],
+            dsv: None,
+        }
+    }
+}
+
+impl BoundTargets {
+    #[inline]
+    fn clear(&mut self) {
+        self.valid = false;
+        self.rtv_len = 0;
+        self.dsv = None;
+    }
+
+    #[inline]
+    fn push_rtv(&mut self, key: TargetKey) -> bool {
+        let len = usize::from(self.rtv_len);
+        if len >= self.rtvs.len() {
+            self.valid = false;
+            return false;
+        }
+        self.rtvs[len] = key;
+        self.rtv_len += 1;
+        true
+    }
+
+    #[inline]
+    fn matches(&self, other: &Self) -> bool {
+        self.valid
+            && other.valid
+            && self.rtv_len == other.rtv_len
+            && self.dsv == other.dsv
+            && self.rtvs[..usize::from(self.rtv_len)] == other.rtvs[..usize::from(other.rtv_len)]
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -435,6 +489,8 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
+    /// Last resolved RTV/DSV binding sent to `OMSetRenderTargets` on this host list.
+    host_targets: BoundTargets,
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -2614,6 +2670,7 @@ impl State {
             host_roots,
             sent: _,
             host_heaps,
+            host_targets,
             heap_tables,
             dynamic,
             held,
@@ -2676,6 +2733,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
+        host_targets.clear();
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
@@ -3006,9 +3064,15 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
-        let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
-        rtvs.clear();
-        for record in &self.target_views {
+        let mut next_bound = BoundTargets { valid: true, ..BoundTargets::default() };
+        let mut resolved_rtvs: [(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>, usize); 8] =
+            [(None, None, 0); 8];
+        let mut resolved_len = 0usize;
+        let overflow = self.target_views.len() > resolved_rtvs.len();
+        if overflow {
+            next_bound.valid = false;
+        }
+        for (idx, record) in self.target_views.iter().enumerate() {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
@@ -3019,27 +3083,65 @@ impl State {
                 let null = record
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
-                if let Some(desc) = null {
-                    rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
+                if let Some(desc) = null
+                    && !overflow
+                {
+                    next_bound.push_rtv(record.cache_key(0));
+                    resolved_rtvs[resolved_len] = (None, Some(desc), idx);
+                    resolved_len += 1;
                 }
                 continue;
             };
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            if !overflow {
+                next_bound.push_rtv(record.cache_key(texture.as_raw() as usize));
+                resolved_rtvs[resolved_len] = (Some(texture), None, idx);
+                resolved_len += 1;
+            }
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let dsv = self.depth_view.and_then(|record| {
+        let resolved_dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let desc = record.depth_desc();
+            self.depth_state = depth_state(texture, desc.as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            next_bound.dsv = Some(record.cache_key(texture.as_raw() as usize));
+            Some((texture, desc))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        if !overflow && !list.has_pass_state_left() && self.host_targets.matches(&next_bound) {
+            return;
+        }
+        let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
+        rtvs.clear();
+        if !overflow {
+            for (slot, &(texture, null_desc, idx)) in resolved_rtvs[..resolved_len].iter().enumerate() {
+                if let Some(texture) = texture {
+                    rtvs.push(host.rtv(slot as u32, Some(texture), self.target_views[idx].desc().as_ref()));
+                } else {
+                    rtvs.push(host.rtv(slot as u32, None, null_desc.as_ref()));
+                }
+            }
+        } else {
+            for record in &self.target_views {
+                let Some(texture) = crate::resource::host_resource(record.resource) else {
+                    let null = record
+                        .desc()
+                        .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
+                    if let Some(desc) = null {
+                        rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
+                    }
+                    continue;
+                };
+                rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            }
+        }
+        let dsv = resolved_dsv.map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -3048,6 +3150,11 @@ impl State {
                 false,
                 dsv.as_ref().map(std::ptr::from_ref),
             )
+        };
+        self.host_targets = if !overflow && !list.has_pass_state_left() {
+            next_bound
+        } else {
+            BoundTargets::default()
         };
         self.scratch.rtvs = rtvs;
     }
@@ -3186,6 +3293,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.host_targets.clear();
         self.input_vertex = None;
         self.input_index = None;
         if self.targets_set {
@@ -9003,5 +9111,36 @@ mod table_word_tests {
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+    }
+
+    #[test]
+    fn bound_targets_cache_hits_mismatches_and_invalidates_cleanly() {
+        let mut a = super::BoundTargets { valid: true, ..Default::default() };
+        assert!(a.push_rtv((0x1000, 0x2000, 1, [28, 4, 0, 0, 0, 0])));
+        a.dsv = Some((0x3000, 0x4000, 1, [40, 3, 0, 0, 0, 0]));
+
+        let b = a;
+        assert!(a.matches(&b));
+
+        // Different host resource pointer (recreated texture) must miss.
+        let mut c = a;
+        c.rtvs[0].0 = 0x1008;
+        assert!(!a.matches(&c));
+
+        // Different view descriptor word must miss.
+        let mut d = a;
+        d.rtvs[0].3[2] = 1;
+        assert!(!a.matches(&d));
+
+        // Different DSV must miss.
+        let mut e = a;
+        e.dsv = None;
+        assert!(!a.matches(&e));
+
+        // Clear invalidates even against another cleared target.
+        let mut cleared = a;
+        cleared.clear();
+        assert!(!cleared.matches(&a));
+        assert!(!cleared.matches(&super::BoundTargets::default()));
     }
 }

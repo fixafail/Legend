@@ -171,6 +171,7 @@ struct BufferRecord {
 /// `D3D12_TEXTURE_BARRIER`, with its `D3D12_BARRIER_SUBRESOURCE_RANGE`
 /// (first mip, mips, first slice, slices, first plane, planes).
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct TextureRecord {
     sync: [u32; 2],
     access: [u32; 2],
@@ -750,6 +751,20 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Deduplicates identical global barriers within a single `Barrier()` call,
+    /// preserving the first occurrence of each distinct `(sync, access)` pair.
+    fn dedup_kept(&mut self) {
+        let mut write = 0usize;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if !self.kept[..write].contains(&g) {
+                self.kept[write] = g;
+                write += 1;
+            }
+        }
+        self.kept.truncate(write);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1039,6 +1054,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_kept();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1089,8 +1105,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// gives the two states, with every access either holds, recorded as a
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
+#[allow(dead_code)]
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
+    title_transitions(list, &[(resource, subresource, before, after)]);
+}
+
+/// Batched legacy transitions of title textures from one `ResourceBarrier` call,
+/// emitted as a single enhanced `Barrier` call via [`title_groups`].
+pub(crate) fn title_transitions(list: &HostList, entries: &[(usize, u32, u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let make = |&(resource, subresource, before, after): &(usize, u32, u32, u32)| TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],
         access: [ACCESS_COMMON, ACCESS_COMMON],
         layout: [state_layout(before), state_layout(after)],
@@ -1099,8 +1125,35 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
         flags: 0,
         _pad: 0,
     };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    const STACK: usize = 16;
+    if entries.len() <= STACK {
+        let mut records = [TextureRecord {
+            sync: [0; 2],
+            access: [0; 2],
+            layout: [0; 2],
+            resource: 0,
+            sub: [0; 6],
+            flags: 0,
+            _pad: 0,
+        }; STACK];
+        for (dst, entry) in records.iter_mut().zip(entries) {
+            *dst = make(entry);
+        }
+        let group = Group {
+            kind: GROUP_TEXTURE,
+            count: entries.len() as u32,
+            records: records.as_ptr().cast(),
+        };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    } else {
+        let records: Vec<TextureRecord> = entries.iter().map(make).collect();
+        let group = Group {
+            kind: GROUP_TEXTURE,
+            count: records.len() as u32,
+            records: records.as_ptr().cast(),
+        };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    }
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -1694,5 +1747,20 @@ mod tests {
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert_eq!(r.any_access, 1);
+    }
+
+    #[test]
+    fn dedup_kept_collapses_duplicate_globals_preserving_order() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let b = Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let mut r = Read::default();
+        r.take(a);
+        r.take(a);
+        r.take(b);
+        r.take(a);
+        r.take(b);
+        assert_eq!(r.kept.len(), 5);
+        r.dedup_kept();
+        assert_eq!(r.kept, vec![a, b]);
     }
 }

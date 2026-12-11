@@ -3638,15 +3638,16 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
+        // SAFETY: an open list; the buffer was written by this list's builds
+        // and already ordered by the post-build UAV barrier in `record_jobs`.
         unsafe {
             l.list.ResourceBarrier(&[
                 transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
             ]);
         }
         l.keep(&post.resource);
     }
+    let mut copied: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3686,11 +3687,17 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            if !copied.iter().any(|c| c.buffer.as_raw() == copy.buffer.as_raw()) {
+                copied.push(copy);
+            }
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if !copied.is_empty() {
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = copied.iter().map(|c| uav_barrier_for(&c.buffer)).collect();
+        // SAFETY: an open list; all copied shadow buffers are alive in `copied`.
+        unsafe { l.list.ResourceBarrier(&barriers) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads

@@ -363,6 +363,12 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// Cache key uniquely identifying the resolved host resource and view description.
+    #[inline]
+    pub(crate) fn cache_key(&self, host_ptr: usize) -> (usize, usize, u32, [u32; 6]) {
+        (host_ptr, self.resource as usize, self.described, self.desc)
+    }
+
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,
