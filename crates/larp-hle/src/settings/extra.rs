@@ -168,7 +168,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "display_mode",
         store: Store::Menu,
-        values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
+        values: &[("borderless", "look.display.borderless"), ("windowed", "look.display.windowed")],
         first: Some("LARP_DISPLAY_MODE"),
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
@@ -834,7 +834,7 @@ mod tests {
     }
 
     /// Alt+Enter keeps the mode it switched to in the menu's file, the way
-    /// the menu's row does: borderless written, windowed (the default) taken
+    /// the menu's row does: windowed written, borderless (the default) taken
     /// out, and a switch to what is already kept writes nothing.
     #[test]
     fn alt_enter_keeps_the_display_mode_for_the_next_start() {
@@ -853,20 +853,20 @@ mod tests {
             applied: false,
         };
         let kept = |s: &State| menu::value(s, "display_mode");
-        alt_enter_switched(&mut s, true);
-        let after_on = kept(&s);
-        let file_on = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
-        alt_enter_switched(&mut s, true);
-        let after_again = kept(&s);
         alt_enter_switched(&mut s, false);
         let after_off = kept(&s);
         let file_off = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        alt_enter_switched(&mut s, false);
+        let after_again = kept(&s);
+        alt_enter_switched(&mut s, true);
+        let after_on = kept(&s);
+        let file_on = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(after_on.as_deref(), Some("borderless"));
-        assert!(file_on.contains("display_mode = borderless"), "{file_on:?}");
-        assert_eq!(after_again.as_deref(), Some("borderless"));
-        assert_eq!(after_off, None);
-        assert!(!file_off.contains("display_mode"), "{file_off:?}");
+        assert_eq!(after_off.as_deref(), Some("windowed"));
+        assert!(file_off.contains("display_mode = windowed"), "{file_off:?}");
+        assert_eq!(after_again.as_deref(), Some("windowed"));
+        assert_eq!(after_on, None);
+        assert!(!file_on.contains("display_mode"), "{file_on:?}");
     }
 
     #[test]

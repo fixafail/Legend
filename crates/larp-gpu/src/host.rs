@@ -18762,25 +18762,22 @@ impl Host {
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
+            // Default to borderless fullscreen so DXGI Independent Flip / ALLOW_TEARING
+            // bypasses Windows DWM compositing unless windowed mode is explicitly requested.
             let display_mode = std::env::var("LARP_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
-                }
-                _ => {}
+                .ok();
+            if startup_borderless(display_mode.as_deref()) {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd),
+                    WM_APP_BORDERLESS,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+                tracing::info!(
+                    mode = display_mode.as_deref().unwrap_or("borderless (default)"),
+                    "display mode: borderless fullscreen queued on window thread"
+                );
             }
             let copy = self.new_list()?;
             copy.close();
@@ -19970,6 +19967,17 @@ impl Borderless {
     /// fixed in size, which window managers float.
     fn stays_short(self) -> bool {
         !self.exact && !self.wine && self.composed
+    }
+}
+
+/// Whether startup should enter borderless fullscreen given `LARP_DISPLAY_MODE`.
+/// Defaults to borderless fullscreen so Windows 10/11 DXGI Independent Flip and
+/// `ALLOW_TEARING` bypass DWM compositing; only explicit `windowed` opt-outs
+/// stay in a bordered window.
+fn startup_borderless(env_mode: Option<&str>) -> bool {
+    match env_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("windowed" | "window" | "0" | "off" | "false" | "no") => false,
+        _ => true,
     }
 }
 
@@ -21485,5 +21493,21 @@ mod scratch_mirror_tests {
         assert!(!should_mirror_scratch(false, 45 << 20, 4 << 20, cap));
         assert!(!should_mirror_scratch(true, 0, 4 << 20, cap));
         assert!(!should_mirror_scratch(false, 0, 0, cap));
+    }
+
+    #[test]
+    fn startup_borderless_defaults_on_and_honors_windowed_opt_out() {
+        use super::startup_borderless;
+        assert!(startup_borderless(None));
+        assert!(startup_borderless(Some("")));
+        assert!(startup_borderless(Some("borderless")));
+        assert!(startup_borderless(Some("BORDERLESS_FULLSCREEN")));
+        assert!(startup_borderless(Some("fullscreen")));
+        assert!(!startup_borderless(Some("windowed")));
+        assert!(!startup_borderless(Some(" Windowed ")));
+        assert!(!startup_borderless(Some("window")));
+        assert!(!startup_borderless(Some("0")));
+        assert!(!startup_borderless(Some("off")));
+        assert!(!startup_borderless(Some("false")));
     }
 }
