@@ -49,6 +49,12 @@ Measured side-by-side on identical hardware, settings, save state, and a matched
 
 *(Even while 90–93% GPU-bound under `1968×1104` + full DXR 1.2 hardware ray tracing, Legend delivers +13% higher open-world FPS, eliminates 1-second streaming freezes, cuts frame-to-frame micro-stutter by nearly a third, warms up 30% faster, and uses 1.23 GiB less system RAM — with zero visual compromises.)*
 
+### Cleaner Visuals & Shadow Quality — Zero Visual Shortcuts
+Higher FPS in Legend does **not** come from lowering visual fidelity — in side-by-side playtesting, **image and shadow quality are visibly cleaner** (blocky shadow artifacts observed on upstream are gone), backed by concrete shader-correctness and streaming fixes:
+- **Tiled Shadow Bitfield Correctness (`6b22fac`):** Fixed an upstream bug in `bitcode.rs` (`known_u32_max`) where signed DXIL `Ibfe` (opcode `51`) was misclassified as unsigned `Ubfe` (`52`) — directly affecting the title's heavy tiled shadow compute shaders (`CS_ShadowRenderTiledCascadesAlphaPPPC`, `CS_ShadowRenderTiledMiscHairAlphaPPPC`, etc., which also shrank by **−7.7% to −9.1%**).
+- **16-Bit Packed Buffer Load Correctness (`e0d3a88`):** Fixed `tbuffer_load_format_d16_*` 16-bit VGPR packing across all widths (`x`/`xy`/`xyz`/`xyzw`), eliminating silent channel corruption on packed 16-bit surface/lighting data.
+- **Bit-Exact RDNA 2 Oracle + Smoother Mip Streaming:** Every shader pass is verified bit-for-bit against an offline RDNA 2 CPU-vs-GPU differential oracle (Wave32 & Wave64), all **86 hardware DXR RayQuery replacements** remain untouched, zero draws/shaders are ever dropped, and off-thread mip-handle creation + paced streaming keep high-resolution textures and shadow atlases streaming cleanly without frame stalls.
+
 ---
 
 ## What's New in Legend (Beyond Upstream `a273b2b`)
