@@ -114,14 +114,21 @@ impl LaunchPlan {
         })
     }
 
-    /// Spawns `LegendRun.exe prewarm <game_dir>` with piped stdout for live C64 progress.
-    pub fn spawn_prewarm(&self) -> Result<Child> {
+    /// Spawns `Legend-FAC.exe prewarm <game_dir>` with piped stdout for live C64 progress
+    /// and stderr captured to `<logs_dir>/prewarm.log` so startup/GPU errors are never lost.
+    pub fn spawn_prewarm(&self) -> Result<(Child, PathBuf)> {
+        fs::create_dir_all(&self.logs_dir)
+            .with_context(|| format!("creating logs dir {}", self.logs_dir.display()))?;
+        let prewarm_log = self.logs_dir.join("prewarm.log");
+        let err_file = File::create(&prewarm_log)
+            .with_context(|| format!("creating {}", prewarm_log.display()))?;
+
         let mut cmd = Command::new(&self.runtime_exe);
         cmd.arg("prewarm")
             .arg(&self.game_dir)
             .current_dir(&self.working_dir)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::from(err_file));
 
         for (k, v) in &self.envs {
             cmd.env(k, v);
@@ -134,8 +141,10 @@ impl LaunchPlan {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        cmd.spawn()
-            .with_context(|| format!("starting {} prewarm", self.runtime_exe.display()))
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("starting {} prewarm", self.runtime_exe.display()))?;
+        Ok((child, prewarm_log))
     }
 
     /// Spawns a fresh `Legend.exe run ...` child process writing directly to `<logs_dir>/play.log`
@@ -174,16 +183,131 @@ impl LaunchPlan {
     }
 }
 
+/// Exit code used by `larp-gpu::host` when the GPU lacks required D3D12 features
+/// (e.g. `SV_Barycentrics`, SM 6.6 Mesh Shaders, or DXR — such as Intel Arc A-Series,
+/// GTX 10-series, or RX 5000 / RDNA 1).
+const EXIT_UNSUPPORTED_GPU: i32 = 78;
+
+/// Strips ANSI SGR escape sequences (`\x1b[...m`) from log lines for clean native dialogs.
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Extracts the most relevant failure message from `prewarm.log` or `play.log`.
+fn extract_log_error_summary(log_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(log_path).ok()?;
+    let cleaned: Vec<String> = raw
+        .lines()
+        .map(|l| strip_ansi(l).trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let priority = cleaned.iter().rev().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("unsupported gpu")
+            || low.contains("enhanced barriers")
+            || low.contains("error:")
+            || low.contains(" error ")
+            || low.contains("panicked")
+            || low.contains("failed")
+    });
+    if let Some(line) = priority {
+        return Some(line.clone());
+    }
+    let tail_start = cleaned.len().saturating_sub(3);
+    Some(cleaned[tail_start..].join("\n"))
+}
+
+/// Formats a user-facing error dialog body for a failed prewarm or early engine exit.
+fn format_launch_failure(stage: &str, exit_code: Option<i32>, log_path: &Path) -> String {
+    let detail = extract_log_error_summary(log_path)
+        .unwrap_or_else(|| "No diagnostic output was written to the log.".to_owned());
+    let hint = if exit_code == Some(EXIT_UNSUPPORTED_GPU)
+        || detail.to_ascii_lowercase().contains("unsupported gpu")
+    {
+        "\n\nYour GPU or current graphics driver does not support a required D3D12 capability \
+         (SV_Barycentrics, SM 6.6 Mesh Shaders, DXR 1.1, or Enhanced Barriers).\n\
+         Note: Intel Arc A-Series (Alchemist), GTX 10-series, and RX 5000 / RDNA 1 lack \
+         required hardware capabilities and are currently not supported."
+    } else {
+        "\n\nCheck that D3D12\\D3D12Core.dll (Agility SDK 1.620) is present beside Legend-FAC.exe \
+         and your GPU driver is up to date."
+    };
+    let code_str = exit_code.map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+    format!(
+        "Legend failed during {stage} (exit code {code_str}).\n\n\
+         Details:\n{detail}{hint}\n\n\
+         Full log:\n{}",
+        log_path.display()
+    )
+}
+
+/// Displays a native Windows error dialog so GUI launches never fail silently.
+#[cfg(windows)]
+pub fn show_error_dialog(title: &str, message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+    };
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Null-terminated UTF-16 buffers valid for the duration of `MessageBoxW`.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            msg_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_error_dialog(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
+}
+
 /// Runs the post-GUI launch handoff:
-/// - Warm cache: spawns `LegendRun.exe run ...` directly with 0 ms delay (no C64 intro).
+/// - Warm cache: spawns `Legend-FAC.exe run ...` directly with 0 ms delay (no C64 intro),
+///   briefly watches for an immediate crash/unsupported-GPU exit so errors are never silent.
 /// - Cold cache: opens the native Win32-GDI 50-Hz C64 Intro FIRST, pre-translates all
 ///   RDNA 2 shaders into `LARP_CACHE_DIR/shaders` with live progress if needed, then
-///   hands off straight into `LegendRun.exe run ...` and closes the intro the instant
-///   the title window opens.
+///   hands off straight into `Legend-FAC.exe run ...` and closes the intro the instant
+///   the title window opens. Any non-cancelled failure shows a clear native error dialog.
 pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
     if !plan.show_cold_intro {
-        // Warm cache: zero delay, zero intro popup, exit launcher immediately.
-        let _ = plan.spawn()?;
+        // Warm cache: zero delay, zero intro popup; briefly watch for immediate early crash.
+        let (mut child, log_path) = plan.spawn()?;
+        let pid = child.id();
+        for _ in 0..50 {
+            if process_has_visible_window(pid) {
+                return Ok(());
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    let body = format_launch_failure("engine startup", status.code(), &log_path);
+                    show_error_dialog("Legend — Launch Failed", &body);
+                }
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         return Ok(());
     }
 
@@ -194,15 +318,24 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
     };
     let handle = IntroHandle::new(initial_msg);
     let monitor_handle = handle.clone();
+    let failure_msg: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let worker_failure = failure_msg.clone();
 
     let worker = std::thread::spawn(move || {
         // Stage 1: Cold shader cache -> pre-translate all shaders BEFORE launching the game!
         if plan.needs_shader_prewarm {
             monitor_handle.set_sub_hud("SCANNING SHADER ARCHIVE...");
             monitor_handle.set_progress_permille(1);
-            let Ok(mut prewarm) = plan.spawn_prewarm() else {
-                monitor_handle.request_close();
-                return;
+            let (mut prewarm, prewarm_log) = match plan.spawn_prewarm() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if let Ok(mut slot) = worker_failure.lock() {
+                        *slot = Some(format!("Could not start shader prewarm:\n{e:#}"));
+                    }
+                    monitor_handle.request_close();
+                    return;
+                }
             };
             let cancel_handle = monitor_handle.clone();
             let stdout = prewarm.stdout.take();
@@ -233,7 +366,7 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
                 })
             });
 
-            let mut prewarm_ok = false;
+            let mut prewarm_exit: Option<std::process::ExitStatus> = None;
             loop {
                 if cancel_handle.is_closed() {
                     let _ = prewarm.kill();
@@ -245,7 +378,7 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
                 }
                 match prewarm.try_wait() {
                     Ok(Some(status)) => {
-                        prewarm_ok = status.success();
+                        prewarm_exit = Some(status);
                         break;
                     }
                     Ok(None) => std::thread::sleep(Duration::from_millis(40)),
@@ -255,7 +388,15 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
             if let Some(t) = reader_thread {
                 let _ = t.join();
             }
-            if cancel_handle.is_closed() || !prewarm_ok {
+            if cancel_handle.is_closed() {
+                return;
+            }
+            let prewarm_ok = prewarm_exit.is_some_and(|s| s.success());
+            if !prewarm_ok {
+                let code = prewarm_exit.and_then(|s| s.code());
+                if let Ok(mut slot) = worker_failure.lock() {
+                    *slot = Some(format_launch_failure("shader prewarm", code, &prewarm_log));
+                }
                 monitor_handle.request_close();
                 return;
             }
@@ -264,9 +405,15 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
         // Stage 2: Launch the game engine and close the C64 intro the instant the game window opens.
         monitor_handle.set_sub_hud("STARTING GAME ENGINE  5 PCT");
         monitor_handle.set_progress_permille(50);
-        let Ok((mut child, log_path)) = plan.spawn() else {
-            monitor_handle.request_close();
-            return;
+        let (mut child, log_path) = match plan.spawn() {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Ok(mut slot) = worker_failure.lock() {
+                    *slot = Some(format!("Could not start Legend game engine:\n{e:#}"));
+                }
+                monitor_handle.request_close();
+                return;
+            }
         };
         let pid = child.id();
         let mut file_offset = 0u64;
@@ -297,7 +444,13 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
                 break;
             }
 
-            if let Ok(Some(_status)) = child.try_wait() {
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    let body = format_launch_failure("engine startup", status.code(), &log_path);
+                    if let Ok(mut slot) = worker_failure.lock() {
+                        *slot = Some(body);
+                    }
+                }
                 monitor_handle.request_close();
                 break;
             }
@@ -310,6 +463,11 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
     let res = run_native_gdi_window(&handle, &hud, false);
     handle.request_close();
     let _ = worker.join();
+    if let Ok(mut slot) = failure_msg.lock()
+        && let Some(msg) = slot.take()
+    {
+        show_error_dialog("Legend — Launch Failed", &msg);
+    }
     res
 }
 
@@ -396,5 +554,30 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn launch_failure_summary_strips_ansi_and_explains_unsupported_gpu() {
+        let log_path = std::env::temp_dir().join(format!(
+            "legend-prewarm-err-test-{}.log",
+            std::process::id()
+        ));
+        fs::write(
+            &log_path,
+            "\x1b[2m2026-12-11T16:00:00Z\x1b[0m \x1b[32mINFO\x1b[0m host device: selected adapter\n\
+             \x1b[2m2026-12-11T16:00:00Z\x1b[0m \x1b[31mERROR\x1b[0m larp_gpu::host: host device: unsupported GPU: it does not support SV_Barycentrics\n",
+        )
+        .unwrap();
+
+        let summary = extract_log_error_summary(&log_path).expect("summary parsed");
+        assert!(!summary.contains('\x1b'), "ANSI codes stripped: {summary:?}");
+        assert!(summary.contains("SV_Barycentrics"), "{summary}");
+
+        let body = format_launch_failure("shader prewarm", Some(EXIT_UNSUPPORTED_GPU), &log_path);
+        assert!(body.contains("exit code 78"), "{body}");
+        assert!(body.contains("SV_Barycentrics"), "{body}");
+        assert!(body.contains("Intel Arc A-Series"), "{body}");
+
+        let _ = fs::remove_file(&log_path);
     }
 }

@@ -119,8 +119,12 @@ fn main() {
     // Execute warm direct launch (0 ms) or cold Win32-GDI C64 prestart handoff.
     if let Ok(mut guard) = pending_launch.lock()
         && let Some(plan) = guard.take()
+        && let Err(err) = execute_handoff(plan)
     {
-        let _ = execute_handoff(plan);
+        launcher::show_error_dialog(
+            "Legend — Launch Failed",
+            &format!("Legend could not start:\n\n{err:#}"),
+        );
     }
 }
 
