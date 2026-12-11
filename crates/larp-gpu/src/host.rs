@@ -203,9 +203,16 @@ fn retire_gate_depth() -> usize {
 /// until the inline idle `drop(object)` has finished.
 struct IdleRetireGateGuard;
 
+static RETIRE_GATE_WAIT: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+static RETIRE_GATE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for IdleRetireGateGuard {
     fn drop(&mut self) {
-        REGISTERING.fetch_sub(RETIRE_GATE_ONE, Ordering::SeqCst);
+        let prev = REGISTERING.fetch_sub(RETIRE_GATE_ONE, Ordering::SeqCst);
+        if retire_gate_count(prev) == 1 && RETIRE_GATE_WAITERS.load(Ordering::SeqCst) > 0 {
+            let _g = RETIRE_GATE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+            RETIRE_GATE_WAIT.1.notify_all();
+        }
     }
 }
 
@@ -412,6 +419,7 @@ fn run_retire_after_zero_reg_hook() {
 }
 
 fn enter_submit_guard() -> ActiveGuard {
+    let guard_started = std::time::Instant::now();
     let mut spins = 0u32;
     let token = loop {
         let cur = REGISTERING.load(Ordering::SeqCst);
@@ -423,6 +431,14 @@ fn enter_submit_guard() -> ActiveGuard {
             if spins < 64 {
                 spins += 1;
                 std::hint::spin_loop();
+            } else if retire_gate_count(cur) != 0 {
+                RETIRE_GATE_WAITERS.fetch_add(1, Ordering::SeqCst);
+                let mut g = RETIRE_GATE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+                while retire_gate_count(REGISTERING.load(Ordering::SeqCst)) != 0 {
+                    g = RETIRE_GATE_WAIT.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(g);
+                RETIRE_GATE_WAITERS.fetch_sub(1, Ordering::SeqCst);
             } else {
                 std::thread::yield_now();
             }
@@ -447,6 +463,10 @@ fn enter_submit_guard() -> ActiveGuard {
     #[cfg(test)]
     run_enter_submit_guard_hook(GuardHookStage::AfterActivePush);
     drop(win);
+    let guard_us = guard_started.elapsed().as_micros() as u64;
+    if guard_us >= 50 {
+        EXTRA_PEAK_US[0].fetch_max(guard_us, Ordering::Relaxed);
+    }
     guard
 }
 
@@ -1091,6 +1111,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::shadow::memory_line();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1799,6 +1820,39 @@ fn working(on: bool) -> bool {
         WORKING[0].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
     }
     since != 0
+}
+
+/// Panic-safe RAII guard keeping [`WORKING`] balanced strictly inside the
+/// `self.submitted` mutex critical section so concurrent `!late` / `late`
+/// submissions can never permanently latch `WORKING[1] != 0` (F7).
+struct WorkingGuard {
+    was_working: bool,
+    active: bool,
+}
+
+impl WorkingGuard {
+    fn enter() -> Self {
+        Self {
+            was_working: working(true),
+            active: true,
+        }
+    }
+
+    fn finish(mut self) {
+        if self.active {
+            self.active = false;
+            working(self.was_working);
+        }
+    }
+}
+
+impl Drop for WorkingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            working(self.was_working);
+        }
+    }
 }
 
 /// [`WORKING`] as of now: microseconds worked so far.
@@ -11283,7 +11337,7 @@ impl Host {
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let was_working = working(true);
+        let work_guard = WorkingGuard::enter();
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
@@ -11307,7 +11361,7 @@ impl Host {
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
-        working(was_working);
+        work_guard.finish();
         {
             let mut line = line();
             line.lists += 1;
@@ -11412,7 +11466,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
-        let was_working = working(true);
+        let work_guard = WorkingGuard::enter();
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -11512,6 +11566,7 @@ impl Host {
                 self.signal_copies();
             }
         }
+        let t_ask = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -11592,6 +11647,8 @@ impl Host {
                 }
             });
         }
+        let t_steps = std::time::Instant::now();
+        PREP_SUB_PEAK_US[0].fetch_max((t_steps - t_ask).as_micros() as u64, Ordering::Relaxed);
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
@@ -11718,8 +11775,12 @@ impl Host {
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
+        let t_tex = std::time::Instant::now();
+        PREP_SUB_PEAK_US[1].fetch_max((t_tex - t_steps).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, !late || settled > std::time::Duration::ZERO);
+        let t_small = std::time::Instant::now();
+        PREP_SUB_PEAK_US[2].fetch_max((t_small - t_tex).as_micros() as u64, Ordering::Relaxed);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -11777,6 +11838,8 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        let t_pre = std::time::Instant::now();
+        PREP_SUB_PEAK_US[3].fetch_max((t_pre - t_small).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
@@ -11797,6 +11860,7 @@ impl Host {
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
+        PREP_SUB_PEAK_US[4].fetch_max((prepared - t_pre).as_micros() as u64, Ordering::Relaxed);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -11915,7 +11979,7 @@ impl Host {
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
             };
-            working(was_working);
+            work_guard.finish();
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
@@ -12124,9 +12188,11 @@ impl Host {
         // let go (the drops need no lock of ours, and no other submission
         // need wait for them), and still before the caller hears that the
         // submission is done.
+        // Restore WORKING strictly before releasing `submitted` so the next
+        // submitter cannot read `was_working == true` and latch it forever (F7).
+        work_guard.finish();
         drop(submitted);
         bury(this_submission);
-        working(was_working);
         None
     }
 
@@ -15261,6 +15327,11 @@ struct Headline {
     /// Worst single-event durations observed across the seconds in this window,
     /// in microseconds: `[pre_start, prep, send, relay_wait, present]`.
     peaks_us: [u64; WINDOW_PEAKS],
+    /// Worst single-submission `prep` sub-phase durations (us):
+    /// `[ask_once, steps_flush, texture_send, small_heap_send, card_prelude]`.
+    prep_sub_peaks_us: [u64; PREP_SUB_PEAKS],
+    /// Worst cold-path lock/guard durations (us): `[enter_submit_guard, buffers_write]`.
+    extra_peaks_us: [u64; EXTRA_PEAKS],
 }
 
 /// The per-frame figures of the line, in order: ms preparing, ms waiting
@@ -15280,6 +15351,18 @@ const WINDOW_PEAKS: usize = 5;
 /// into [`Headline::peaks_us`] across the 5-second log window.
 static WINDOW_PEAK_US: [std::sync::atomic::AtomicU64; WINDOW_PEAKS] = [const { std::sync::atomic::AtomicU64::new(0) }; WINDOW_PEAKS];
 
+const PREP_SUB_PEAKS: usize = 5;
+static PREP_SUB_PEAK_US: [std::sync::atomic::AtomicU64; PREP_SUB_PEAKS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PREP_SUB_PEAKS];
+
+const EXTRA_PEAKS: usize = 2;
+static EXTRA_PEAK_US: [std::sync::atomic::AtomicU64; EXTRA_PEAKS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; EXTRA_PEAKS];
+
+pub(crate) fn record_buffers_write_peak_us(us: u64) {
+    EXTRA_PEAK_US[1].fetch_max(us, Ordering::Relaxed);
+}
+
 /// Counts adjacent present-interval catch-up pairs where a long frame
 /// (`> 1.5 * median`) is immediately followed by a short catch-up frame
 /// (`< 0.7 * median`).
@@ -15298,13 +15381,18 @@ fn count_catchup_pairs(intervals: &[u32], median: u32) -> u32 {
 /// Emits one info continuation line after the 5-second frame report with
 /// worst-component maxima and hitch-driver deltas so single-frame spikes
 /// cannot hide behind 5-second means.
-fn window_peaks_line(peaks_us: [u64; WINDOW_PEAKS], catchup_pairs: u32) {
+fn window_peaks_line(
+    peaks_us: [u64; WINDOW_PEAKS],
+    prep_sub_peaks_us: [u64; PREP_SUB_PEAKS],
+    extra_peaks_us: [u64; EXTRA_PEAKS],
+    catchup_pairs: u32,
+) {
     let pso = crate::pipeline::take_hitch_window();
     let pieces_large = crate::pieces::take_large_made_window();
     let (mips_all_n, mips_all_bytes) = crate::mips::take_all_window();
     let (tex_drains, tex_deferred, tex_drain_bytes) = crate::texevents::take_drain_window();
     tracing::info!(
-        "  window peaks: pre-start {:.1} ms, prep {:.1} ms, send {:.1} ms, relay-wait {:.1} ms, present {:.1} ms;          pipelines: wait max {:.1} ms ({:.1} ms total, {} blob / {} compiled in play);          pieces: {} large (256 MiB); mips take_all: {} ({:.1} MB);          texevents: {} drains ({} deferred, {:.1} MB); catch-up pairs: {}",
+        "  window peaks: pre-start {:.1} ms, prep {:.1} ms, send {:.1} ms, relay-wait {:.1} ms, present {:.1} ms;          pipelines: wait max {:.1} ms ({:.1} ms total, {} blob / {} compiled in play);          pieces: {} large (256 MiB); mips take_all: {} ({:.1} MB);          texevents: {} drains ({} deferred, {:.1} MB); catch-up pairs: {};          prep-max: ask {:.1}/steps {:.1}/tex {:.1}/small {:.1}/pre {:.1} ms; locks: guard {:.1}/bufw {:.1} ms",
         peaks_us[0] as f64 / 1e3,
         peaks_us[1] as f64 / 1e3,
         peaks_us[2] as f64 / 1e3,
@@ -15321,6 +15409,13 @@ fn window_peaks_line(peaks_us: [u64; WINDOW_PEAKS], catchup_pairs: u32) {
         tex_deferred,
         tex_drain_bytes as f64 / 1e6,
         catchup_pairs,
+        prep_sub_peaks_us[0] as f64 / 1e3,
+        prep_sub_peaks_us[1] as f64 / 1e3,
+        prep_sub_peaks_us[2] as f64 / 1e3,
+        prep_sub_peaks_us[3] as f64 / 1e3,
+        prep_sub_peaks_us[4] as f64 / 1e3,
+        extra_peaks_us[0] as f64 / 1e3,
+        extra_peaks_us[1] as f64 / 1e3,
     );
 }
 
@@ -15346,9 +15441,28 @@ impl Headline {
         }
     }
 
+    /// Merges a 1-second tick's prep sub-phase and lock peaks into this window's maxima.
+    fn record_detail_peaks(
+        &mut self,
+        prep_sub_peaks_us: [u64; PREP_SUB_PEAKS],
+        extra_peaks_us: [u64; EXTRA_PEAKS],
+    ) {
+        for (acc, peak) in self.prep_sub_peaks_us.iter_mut().zip(prep_sub_peaks_us) {
+            *acc = (*acc).max(peak);
+        }
+        for (acc, peak) in self.extra_peaks_us.iter_mut().zip(extra_peaks_us) {
+            *acc = (*acc).max(peak);
+        }
+    }
+
     /// Worst single-event durations across all seconds in this window.
     fn peaks(&self) -> [u64; WINDOW_PEAKS] {
         self.peaks_us
+    }
+
+    /// Worst single-submission prep sub-phase and lock durations across this window.
+    fn detail_peaks(&self) -> ([u64; PREP_SUB_PEAKS], [u64; EXTRA_PEAKS]) {
+        (self.prep_sub_peaks_us, self.extra_peaks_us)
     }
 
     /// Over all its seconds: frames a second, ms a frame, the per-frame
@@ -15569,6 +15683,8 @@ impl Meter {
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
         let second_peaks = WINDOW_PEAK_US.each_ref().map(|p| p.swap(0, Ordering::Relaxed));
+        let second_prep_sub = PREP_SUB_PEAK_US.each_ref().map(|p| p.swap(0, Ordering::Relaxed));
+        let second_extra = EXTRA_PEAK_US.each_ref().map(|p| p.swap(0, Ordering::Relaxed));
         self.headline.add(
             elapsed.as_secs_f64(),
             frames,
@@ -15576,6 +15692,7 @@ impl Meter {
             busy,
         );
         self.headline.record_peaks(second_peaks);
+        self.headline.record_detail_peaks(second_prep_sub, second_extra);
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
@@ -15754,6 +15871,7 @@ impl Meter {
             // Of every second since the last line, not the last one alone.
             let headline = std::mem::take(&mut self.headline);
             let peaks_us = headline.peaks();
+            let (prep_sub_peaks_us, extra_peaks_us) = headline.detail_peaks();
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
                 headline.figures();
             tracing::info!(
@@ -15771,8 +15889,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
-            window_peaks_line(peaks_us, catchup_pairs);
-            crate::shadow::memory_line();
+            window_peaks_line(peaks_us, prep_sub_peaks_us, extra_peaks_us, catchup_pairs);
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -16561,11 +16678,17 @@ mod meter_tests {
             WINDOW_PEAK_US[1].fetch_max(41_000, Ordering::Relaxed);
             WINDOW_PEAK_US[3].fetch_max(9_500, Ordering::Relaxed);
             WINDOW_PEAK_US[4].fetch_max(18_400, Ordering::Relaxed);
+            PREP_SUB_PEAK_US[2].fetch_max(27_500, Ordering::Relaxed);
+            EXTRA_PEAK_US[1].fetch_max(6_200, Ordering::Relaxed);
             second(&mut meter, hwnd, 10, Duration::from_secs(5));
             let first = texts_at(&std::mem::take(&mut *lines.lock().unwrap()), tracing::Level::INFO);
             let peak_line = line(&first, "  window peaks: ");
             assert!(
                 peak_line.contains("pre-start 82.5 ms, prep 41.0 ms, send 0.0 ms, relay-wait 9.5 ms, present 18.4 ms;"),
+                "{peak_line}"
+            );
+            assert!(
+                peak_line.contains("prep-max: ask 0.0/steps 0.0/tex 27.5/small 0.0/pre 0.0 ms; locks: guard 0.0/bufw 6.2 ms"),
                 "{peak_line}"
             );
             // Next window with no new peaks resets cleanly to 0.0 ms.
@@ -16576,7 +16699,36 @@ mod meter_tests {
                 reset_line.contains("pre-start 0.0 ms, prep 0.0 ms, send 0.0 ms, relay-wait 0.0 ms, present 0.0 ms;"),
                 "{reset_line}"
             );
+            assert!(
+                reset_line.contains("prep-max: ask 0.0/steps 0.0/tex 0.0/small 0.0/pre 0.0 ms; locks: guard 0.0/bufw 0.0 ms"),
+                "{reset_line}"
+            );
         });
+    }
+
+    #[test]
+    fn working_guard_never_latches_working_across_sequential_or_unwinding_locks() {
+        static WORKING_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = WORKING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = WORKING[1].swap(0, Ordering::Relaxed);
+        let lock = Mutex::new(());
+        {
+            let _held = lock.lock().unwrap();
+            let wg = WorkingGuard::enter();
+            assert_ne!(WORKING[1].load(Ordering::Relaxed), 0);
+            wg.finish();
+            assert_eq!(WORKING[1].load(Ordering::Relaxed), 0);
+        }
+        // Unwinding inside lock must still clear WORKING[1] before lock drops.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = lock.lock().unwrap();
+            let _wg = WorkingGuard::enter();
+            assert_ne!(WORKING[1].load(Ordering::Relaxed), 0);
+            panic!("simulated submit unwind");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(WORKING[1].load(Ordering::Relaxed), 0);
+        WORKING[1].store(saved, Ordering::Relaxed);
     }
 }
 

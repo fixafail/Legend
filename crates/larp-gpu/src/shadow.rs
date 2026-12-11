@@ -3688,7 +3688,12 @@ fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
 }
 
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
+    let waited = std::time::Instant::now();
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    let us = waited.elapsed().as_micros() as u64;
+    if us >= 50 {
+        crate::host::record_buffers_write_peak_us(us);
+    }
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
