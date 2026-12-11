@@ -2095,20 +2095,22 @@ impl Store {
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
-        self.trim();
+        self.trim(None);
     }
 
     /// Drops kept textures, least recently kept first, until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
-    fn trim(&mut self) {
+    /// is kept. The card is queried once a frame (prefetched outside `with_mips`
+    /// by [`submission`] so DXGI `QueryVideoMemoryInfo` never stalls streaming
+    /// threads). The ceiling is enforced at every keep because a frame can
+    /// release tens of textures.
+    fn trim(&mut self, prefetched: Option<(u64, Option<crate::cardmem::Figures>)>) {
         if self.kept.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
+        let frame = prefetched.map_or_else(crate::frame::current, |(f, _)| f);
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
@@ -2116,7 +2118,11 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let figures = match prefetched {
+            Some((_, f)) => f,
+            None => crate::cardmem::figures(),
+        };
+        let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
@@ -2319,9 +2325,17 @@ pub(crate) fn kept_bytes() -> u64 {
 }
 
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// (`Host::mips_send`), querying DXGI `QueryVideoMemoryInfo` outside the
+/// `with_mips` mutex once per frame so streaming threads never stall on it.
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    let prefetched = if LAST_FRAME.swap(frame, Relaxed) != frame {
+        Some((frame, crate::cardmem::figures()))
+    } else {
+        None
+    };
+    with_mips(|m| m.store.trim(prefetched));
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

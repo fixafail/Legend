@@ -15864,8 +15864,9 @@ fn window_peaks_line(
     let pieces_large = crate::pieces::take_large_made_window();
     let (mips_all_n, mips_all_bytes) = crate::mips::take_all_window();
     let (tex_drains, tex_deferred, tex_drain_bytes) = crate::texevents::take_drain_window();
+    let tex_wait_us = crate::texevents::take_drain_wait_us();
     tracing::info!(
-        "  window peaks: pre-start {:.1} ms, prep {:.1} ms, send {:.1} ms, relay-wait {:.1} ms, present {:.1} ms;          pipelines: wait max {:.1} ms ({:.1} ms total, {} blob / {} compiled in play);          pieces: {} large (256 MiB); mips take_all: {} ({:.1} MB);          texevents: {} drains ({} deferred, {:.1} MB); catch-up pairs: {};          prep-max: ask {:.1}/steps {:.1}/tex {:.1}/small {:.1}/pre {:.1} ms; locks: guard {:.1}/bufw {:.1} ms",
+        "  window peaks: pre-start {:.1} ms, prep {:.1} ms, send {:.1} ms, relay-wait {:.1} ms, present {:.1} ms;          pipelines: wait max {:.1} ms ({:.1} ms total, {} blob / {} compiled in play);          pieces: {} large (256 MiB); mips take_all: {} ({:.1} MB);          texevents: {} drains ({} deferred, {:.1} MB, wait {:.1} ms); catch-up pairs: {};          prep-max: ask {:.1}/steps {:.1}/tex {:.1}/small {:.1}/pre {:.1} ms; locks: guard {:.1}/bufw {:.1} ms",
         peaks_us[0] as f64 / 1e3,
         peaks_us[1] as f64 / 1e3,
         peaks_us[2] as f64 / 1e3,
@@ -15881,6 +15882,7 @@ fn window_peaks_line(
         tex_drains,
         tex_deferred,
         tex_drain_bytes as f64 / 1e6,
+        tex_wait_us as f64 / 1e3,
         catchup_pairs,
         prep_sub_peaks_us[0] as f64 / 1e3,
         prep_sub_peaks_us[1] as f64 / 1e3,

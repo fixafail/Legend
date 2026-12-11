@@ -870,8 +870,13 @@ impl Late {
 fn read_late(late: &Late, by_drain: bool) {
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        if by_drain && matches!(*state, Bytes::Reading) {
+            let waited_start = std::time::Instant::now();
+            while matches!(*state, Bytes::Reading) {
+                state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            let waited_us = waited_start.elapsed().as_micros() as u64;
+            DRAIN_WAIT_US.fetch_add(waited_us, Relaxed);
         }
         if !matches!(*state, Bytes::Waiting) {
             return;
@@ -976,28 +981,94 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Worker count for `larp-textures` detiling/creation pool (`LARP_TEX_WORKERS`),
+/// scaled by logical CPU count so one large texture or D3D12MA heap creation
+/// never head-of-line blocks dozens of small streaming textures.
+fn tex_worker_count_for(logical_cpus: usize, env: Option<&str>) -> usize {
+    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(n) = raw.parse::<usize>()
+    {
+        return n.clamp(1, 8);
+    }
+    if logical_cpus >= 16 {
+        4
+    } else if logical_cpus >= 8 {
+        2
+    } else {
+        1
+    }
+}
+
+fn tex_worker_count() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let env = std::env::var("LARP_TEX_WORKERS").ok();
+    tex_worker_count_for(cpus, env.as_deref())
+}
+
+struct LatePool {
+    queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+    ready: std::sync::Condvar,
+}
+
+/// Hands `late` to the `larp-textures` worker pool, started at the first one.
+/// Without any worker thread the drain reads it synchronously.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    static POOL: OnceLock<Option<Arc<LatePool>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let count = tex_worker_count();
+        let pool = Arc::new(LatePool {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            ready: std::sync::Condvar::new(),
+        });
+        let mut spawned = 0usize;
+        for idx in 0..count {
+            let p = Arc::clone(&pool);
+            let name = if count == 1 {
+                "larp-textures".to_owned()
+            } else {
+                format!("larp-textures-{idx}")
+            };
+            let work = move || {
+                // Keep texture detile workers below title P-core render/game threads.
+                // SAFETY: current thread handle is valid for SetThreadPriority.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                    );
+                }
+                crate::host::frame_thread();
+                loop {
+                    let item = {
+                        let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(late) = q.pop_front() {
+                                break late;
+                            }
+                            q = p.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    read_late(&item, false);
+                }
+            };
+            match std::thread::Builder::new().name(name).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!(worker = idx, "texture events: could not spawn texture worker: {e}");
+                }
             }
         }
+        if spawned > 0 {
+            tracing::info!(workers = spawned, "texture events: detile worker pool active (LARP_TEX_WORKERS)");
+            Some(pool)
+        } else {
+            tracing::warn!("texture events: no texture worker threads, drains read textures synchronously");
+            None
+        }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(pool) = pool {
+        pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        pool.ready.notify_one();
     }
 }
 
@@ -1316,7 +1387,6 @@ pub(crate) fn placed(view: &View) {
     // (Thousands a second while the title streams: the profile's long
     // frames are runs of these.)
     let _zone = larp_tracy::zone!("texture events: a view placed");
-    let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let address = address(desc);
@@ -1341,8 +1411,12 @@ pub(crate) fn placed(view: &View) {
     }
     let key = crate::resource::placed_desc_key(resource);
     let first = crate::resource::first_mip(desc);
+    let shape_opt = shape(&key, first, false);
+    // Acquire `EVENT` only after fast rejections and thread-safe `shape()` work
+    // so address=0, mip handles, and descriptor shape computation never serialize.
+    let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
     let serial = SERIAL.fetch_add(1, Relaxed);
-    let Some(shape) = shape(&key, first, false) else {
+    let Some(shape) = shape_opt else {
         add(NO_LAYOUT, 1);
         with_registry(|r| r.unplace(address));
         told(address);
@@ -1393,7 +1467,7 @@ pub(crate) fn placed(view: &View) {
     let frame = crate::frame::current();
     #[cfg(feature = "diagnostics")]
     let chain = if check_on() { crate::writers::title_chain() } else { Default::default() };
-    with_registry(|r| {
+    let late = with_registry(|r| {
         if !refilled {
             hosted.enter();
             let replaced = r.entries.insert(
@@ -1436,9 +1510,13 @@ pub(crate) fn placed(view: &View) {
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
         with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+        late
+    });
+    drop(_one);
+    {
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
-    });
+    }
     #[cfg(not(feature = "diagnostics"))]
     let _ = others;
     #[cfg(feature = "diagnostics")]
@@ -4161,6 +4239,8 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Per-window inline drain counts (`[drains, deferred_reads, bytes_at_drain]`),
 /// always active in release builds for hitch attribution.
 static DRAIN_WINDOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Microseconds `Host::submit` waited for an in-progress `larp-textures` worker.
+static DRAIN_WAIT_US: AtomicU64 = AtomicU64::new(0);
 
 /// Returns and clears `(drains, deferred_reads, bytes_at_drain)` since the
 /// last 5-second log line.
@@ -4170,6 +4250,12 @@ pub(crate) fn take_drain_window() -> (u64, u64, u64) {
         DRAIN_WINDOW[1].swap(0, Relaxed),
         DRAIN_WINDOW[2].swap(0, Relaxed),
     )
+}
+
+/// Returns and clears microseconds `Host::submit` waited for an in-progress
+/// `larp-textures` worker since the last 5-second log line.
+pub(crate) fn take_drain_wait_us() -> u64 {
+    DRAIN_WAIT_US.swap(0, Relaxed)
 }
 
 #[inline]
@@ -4999,5 +5085,19 @@ mod slots_showing_batch_tests {
 
         assert_eq!(super::MIP_HANDLE_REST.0 & super::SHADER_READ.0, super::SHADER_READ.0);
         assert_ne!(super::MIP_HANDLE_REST.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
+    }
+
+    #[test]
+    fn tex_worker_count_scales_by_cpu_and_honors_env_clamped() {
+        use super::tex_worker_count_for;
+        assert_eq!(tex_worker_count_for(4, None), 1);
+        assert_eq!(tex_worker_count_for(8, None), 2);
+        assert_eq!(tex_worker_count_for(12, None), 2);
+        assert_eq!(tex_worker_count_for(16, None), 4);
+        assert_eq!(tex_worker_count_for(24, None), 4);
+        assert_eq!(tex_worker_count_for(24, Some("1")), 1);
+        assert_eq!(tex_worker_count_for(8, Some("6")), 6);
+        assert_eq!(tex_worker_count_for(8, Some("99")), 8);
+        assert_eq!(tex_worker_count_for(8, Some("0")), 1);
     }
 }

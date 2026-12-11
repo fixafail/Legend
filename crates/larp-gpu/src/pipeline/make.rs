@@ -1710,18 +1710,27 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // are made and let go with nothing asking, and the world's first frames
     // make them again at their draws (139 in the first second of one run, a
     // 1.6 s frame).
-    if keep_world_load()
-        && !p.computes()
-        && in_world_load(
-            PHASES_HOOKED.load(Ordering::Relaxed),
-            HOLD.load(Ordering::Relaxed),
-            PHASES_DONE.load(Ordering::Relaxed),
-            HOLD_ENDED_MS.load(Ordering::Relaxed),
-            crate::host::now_ms(),
-        )
-        && world_load_admits(&p)
-    {
-        p.world.store(true, Ordering::Relaxed);
+    if !p.computes() {
+        let keep_world = keep_world_load()
+            && in_world_load(
+                PHASES_HOOKED.load(Ordering::Relaxed),
+                HOLD.load(Ordering::Relaxed),
+                PHASES_DONE.load(Ordering::Relaxed),
+                HOLD_ENDED_MS.load(Ordering::Relaxed),
+                crate::host::now_ms(),
+            )
+            && world_load_admits(&p);
+        // After the boot hold ends, newly created in-play graphics pipelines
+        // (streamed districts/vehicles) are pre-hydrated from their on-disk
+        // blobs on background workers before their first draw call, bounded
+        // by a VRAM-tiered cap and the 4 GiB Windows commit guard.
+        let keep_in_play = !keep_world
+            && !HOLD.load(Ordering::Relaxed)
+            && keep_drawn_pipelines_enabled()
+            && in_play_prehydrate_admits(&p);
+        if keep_world || keep_in_play {
+            p.world.store(true, Ordering::Relaxed);
+        }
     }
     queue(&p);
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
@@ -1759,6 +1768,45 @@ const WORLD_LOAD_MAX: u64 = 256;
 
 /// Creations the world's load has marked ([`world_load_admits`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
+/// In-play graphics pipeline creations admitted for background blob pre-hydration.
+static IN_PLAY_PREHYDRATE_MARKED: AtomicU64 = AtomicU64::new(0);
+
+/// VRAM-tiered cap on newly created in-play graphics pipelines pre-hydrated
+/// ahead of their first draw (keeps 8/12 GB cards lean while eliminating
+/// 10–66 ms cold-district blob stalls on 16+ GB cards).
+fn in_play_prehydrate_cap(dedicated_vram_bytes: u64) -> u64 {
+    const GIB_8: u64 = 8 << 30;
+    const GIB_12: u64 = 12 << 30;
+    if dedicated_vram_bytes == 0 {
+        256
+    } else if dedicated_vram_bytes <= GIB_8 {
+        128
+    } else if dedicated_vram_bytes <= GIB_12 {
+        256
+    } else {
+        512
+    }
+}
+
+fn in_play_prehydrate_admits(p: &Pending) -> bool {
+    if p.world.load(Ordering::Relaxed) {
+        return true;
+    }
+    let cap = in_play_prehydrate_cap(
+        crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory()),
+    );
+    let marked = IN_PLAY_PREHYDRATE_MARKED.load(Ordering::Relaxed);
+    if marked >= cap {
+        return false;
+    }
+    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+        refresh_drawn_commit_guard();
+    }
+    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        return false;
+    }
+    IN_PLAY_PREHYDRATE_MARKED.fetch_add(1, Ordering::Relaxed) < cap
+}
 
 /// Whether one more creation in the world's load may be marked to keep: not
 /// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
@@ -4315,6 +4363,11 @@ mod leave_out_tests {
         assert_eq!(drawn_resident_cap(8 << 30), 2_500);
         assert_eq!(drawn_resident_cap(12 << 30), 4_500);
         assert_eq!(drawn_resident_cap(16 << 30), 8_000);
+        use super::in_play_prehydrate_cap;
+        assert_eq!(in_play_prehydrate_cap(0), 256);
+        assert_eq!(in_play_prehydrate_cap(8 << 30), 128);
+        assert_eq!(in_play_prehydrate_cap(12 << 30), 256);
+        assert_eq!(in_play_prehydrate_cap(16 << 30), 512);
     }
 
     #[test]
