@@ -240,6 +240,22 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Creates a buffer-only heap with `CREATE_NOT_ZEROED` (safe because every
+/// `heaps.rs` caller writes every byte it reads and reused pieces are already
+/// unzeroed), falling back to plain `ALLOW_ONLY_BUFFERS` if an older driver
+/// or runtime rejects the flag with `E_INVALIDARG`.
+fn create_buffer_heap_with<T>(
+    mut make: impl FnMut(D3D12_HEAP_FLAGS) -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let primary = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+    match make(primary) {
+        Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
+            make(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)
+        }
+        other => other,
+    }
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -278,7 +294,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let desc = D3D12_HEAP_DESC {
+    let base_desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -294,10 +310,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
+    let made = create_buffer_heap_with(|flags| {
+        let desc = D3D12_HEAP_DESC { Flags: flags, ..base_desc };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
+    });
+    let Some(heap) = made.ok().flatten() else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         if pool.record_refusal(Instant::now()) {
@@ -642,5 +661,43 @@ mod tests {
         // Releasing a heap clears the cooldown immediately without waiting out the window.
         pool.clear_refusal();
         assert!(!pool.refusal_active(t1 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn create_buffer_heap_prefers_not_zeroed_and_retries_only_on_invalidarg() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+
+        let expected_primary = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+
+        // Happy path: single call with CREATE_NOT_ZEROED.
+        let mut seen = Vec::new();
+        let ok = create_buffer_heap_with(|flags| {
+            seen.push(flags);
+            Ok(42u32)
+        });
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(seen, vec![expected_primary]);
+
+        // Older driver rejecting CREATE_NOT_ZEROED with E_INVALIDARG falls back cleanly.
+        let mut seen = Vec::new();
+        let fallback = create_buffer_heap_with(|flags| {
+            seen.push(flags);
+            if flags == expected_primary {
+                Err(windows::core::Error::from(E_INVALIDARG))
+            } else {
+                Ok(7u32)
+            }
+        });
+        assert_eq!(fallback.unwrap(), 7);
+        assert_eq!(seen, vec![expected_primary, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]);
+
+        // OOM fails immediately without a redundant second CreateHeap attempt.
+        let mut seen = Vec::new();
+        let oom: windows::core::Result<u32> = create_buffer_heap_with(|flags| {
+            seen.push(flags);
+            Err(windows::core::Error::from(E_OUTOFMEMORY))
+        });
+        assert_eq!(oom.unwrap_err().code(), E_OUTOFMEMORY);
+        assert_eq!(seen, vec![expected_primary]);
     }
 }
