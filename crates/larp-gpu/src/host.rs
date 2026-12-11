@@ -607,6 +607,7 @@ impl CopyRef<'_> {
     }
 }
 
+mod cardwait;
 mod copy_stream;
 
 /// One upload's surviving destination bytes, `[from, to)`.
@@ -11631,35 +11632,46 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
-                        #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                        // A submission the card has not finished in 5 s is
-                        // named with what it holds, then waited for as
-                        // before: a title that waits on it gives up
-                        // (the title's watchdog after about 30 s)
-                        // and nothing said which lists were on the card.
-                        #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
-                            tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
-                            for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
-                                // (all of them: the one the card stopped in may be the
-                                // list's first, as vkd3d-proton's breadcrumbs showed)
-                                for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                        // A submission the card has not finished in 5 s is logged
+                        // once (with full list details in diagnostics builds); a
+                        // removed device is caught on every 1 s slice in all builds.
+                        cardwait::wait(self.event, "a host submission", std::time::Duration::from_secs(5), || {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
+                                tracing::warn!(
+                                    lists = held.len(),
+                                    submission = this_submission,
+                                    "host submission: not finished after 5 s; its lists follow"
+                                );
+                                for (n, run) in held.iter().enumerate() {
+                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
+                                    tracing::warn!(
+                                        "  unfinished list {n}: {} commands, pipelines {pipelines:?}",
+                                        notes.len()
+                                    );
+                                    // (all of them: the one the card stopped in may be the
+                                    // list's first, as vkd3d-proton's breadcrumbs showed)
+                                    for note in notes.iter().take(400) {
+                                        tracing::warn!(
+                                            "  unfinished list {n} command: {}",
+                                            note.0.chars().take(6000).collect::<String>()
+                                        );
+                                    }
                                 }
                             }
-                            wait_long(self.event, "a host submission");
-                            tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
-                        }
-                        #[cfg(not(feature = "diagnostics"))]
-                        {
-                            let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
-                        }
+                            #[cfg(not(feature = "diagnostics"))]
+                            {
+                                let _ = i;
+                                tracing::warn!(
+                                    lists = runs.len(),
+                                    submission = this_submission,
+                                    "host submission: not finished after 5 s"
+                                );
+                            }
+                        });
                         stood(started);
                         working(true);
                     }
@@ -14308,53 +14320,18 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
-    loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        // SAFETY: a plain query.
-        if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
-        }
-    }
-}
-
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+/// Waits for `event`, which the card sets at a fence value, in 1 s slices so a
+/// removed device is detected in both release and diagnostics builds (including
+/// under vkd3d-proton `VKD3D_CONFIG=fault`/`breadcrumbs`, where removed devices
+/// leave fences unsignalled). A live wait past 10 s is logged once per wait
+/// (with unfinished flights in diagnostics builds) and again when it finishes.
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
-    #[cfg(feature = "diagnostics")]
-    {
-        let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
+    cardwait::wait(event, what, std::time::Duration::from_secs(10), || {
         tracing::warn!(what, "card wait: not ended after 10 s");
+        #[cfg(feature = "diagnostics")]
         unfinished_flights();
-        wait_long(event, what);
-        tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
-    }
+    });
 }
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
