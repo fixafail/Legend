@@ -8783,31 +8783,6 @@ impl Host {
         true
     }
 
-    /// Speculative early copy-queue DMA at `Host::submit` entry (before
-    /// `ask_once`, deferred steps, snapshots, and `texture_send`): kicks off
-    /// already-completed non-readback `owned_sends`, non-sparse `pieces`, and
-    /// idle `heapfeed` copies in one batch and signals `copy_fence` immediately
-    /// so PCIe DMA overlaps with CPU submission preparation (F2).
-    fn early_copy_send(&self, number: u64) -> bool {
-        let _zone = larp_tracy::zone!("early_copy_send");
-        let pieces = if !self.tiles_wait_needed() {
-            crate::pieces::take()
-        } else {
-            Vec::new()
-        };
-        let up = if crate::shadow::owned_sends_waiting() {
-            crate::shadow::take_ready_non_readback_owned_sends(number)
-        } else {
-            Vec::new()
-        };
-        let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send_if_idle(number)
-        } else {
-            None
-        };
-        self.dispatch_copy_batch(number, pieces, up, heap)
-    }
-
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
@@ -11662,12 +11637,7 @@ impl Host {
         // the fence has already landed. Any delta writes announced during
         // preparation are drained by the late send below and signalled before
         // `behind_copies()`.
-        if crate::perf_flags::opt_copy_batch() {
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            if self.early_copy_send(this_submission) {
-                self.signal_copies();
-            }
-        } else if crate::heapfeed::queued() {
+        if crate::heapfeed::queued() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             if crate::heapfeed::send_if_idle(self, this_submission) {
                 self.signal_copies();

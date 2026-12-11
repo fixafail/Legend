@@ -3237,17 +3237,6 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     Some((queued, buffer))
 }
 
-/// Non-blocking variant of [`take_for_send`] for early copy-queue DMA at
-/// `Host::submit` entry (F2): drains only when no unlocked shard writer is
-/// currently copying in this generation, preserving strict global `seq` order.
-pub(crate) fn take_for_send_if_idle(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = drain_for_send(number, true)?;
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
-    Some((queued, buffer))
-}
-
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where

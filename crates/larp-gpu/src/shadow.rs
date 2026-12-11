@@ -4330,24 +4330,6 @@ pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
-/// Non-blocking early drain of already-completed non-readback uploads for
-/// early copy-queue DMA at `Host::submit` entry (F2). Leaves readback uploads
-/// and any currently in-flight unlocked `read_title` copies for the late drain.
-pub(crate) fn take_ready_non_readback_owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    if s.sends.is_empty() {
-        return Vec::new();
-    }
-    let (readbacks, ready_up): (Vec<_>, Vec<_>) =
-        std::mem::take(&mut s.sends).into_iter().partition(|send| send.copy.readback().is_some());
-    s.sends = readbacks;
-    for send in &ready_up {
-        s.staging.taken(send.arena, number);
-    }
-    OWNED_WAITING.store(!s.sends.is_empty() || s.in_flight > 0, Ordering::Release);
-    ready_up
-}
-
 /// The uploads waiting, in the order they were made, taken by submission
 /// `number`: waits for any unlocked `read_title` copies already cut before
 /// taking the completed list so every upload started before submit lands ahead

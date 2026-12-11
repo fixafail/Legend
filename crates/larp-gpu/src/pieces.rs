@@ -415,7 +415,7 @@ impl State {
             );
             return Err(made);
         };
-        let MadeBuffer { resource, sparse, slots, size, large } = made;
+        let MadeBuffer { resource, sparse, slots, size, large, from_standby } = made;
         let start = slot_address(slot);
         crate::host::name(&resource, || {
             format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
@@ -436,7 +436,9 @@ impl State {
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
-            WINDOW_LARGE_MADE.fetch_add(1, Relaxed);
+            if !from_standby {
+                WINDOW_LARGE_MADE.fetch_add(1, Relaxed);
+            }
         } else {
             self.own_made += 1;
             add(OWN_MADE, 1);
@@ -760,6 +762,7 @@ struct MadeBuffer {
     slots: u32,
     size: u64,
     large: bool,
+    from_standby: bool,
 }
 
 /// Outcome of the lock-drop-allocate step before optional sparse tile mapping.
@@ -786,22 +789,22 @@ fn should_prewarm_standby_large(
     dedicated_vram_bytes: u64,
     card_used_bytes: u64,
     card_budget_bytes: u64,
-    free_units_total: u32,
+    max_contig_free_units: u32,
 ) -> bool {
     const HEADROOM: u64 = 512 << 20;
     crate::sparse::geometry_whole_fits(dedicated_vram_bytes)
         && card_budget_bytes > 0
         && card_used_bytes.saturating_add(HEADROOM) < card_budget_bytes
-        && free_units_total < UNITS / 4
+        && max_contig_free_units < UNITS / 4
 }
 
-fn maybe_prewarm_standby_large(free_units_total: u32) {
+fn maybe_prewarm_standby_large(max_contig_free_units: u32) {
     if STANDBY_READY.load(Ordering::Acquire) || STANDBY_MAKING.load(Ordering::Relaxed) {
         return;
     }
     let Some(host) = crate::host::host_if_initialized() else { return };
     let Some(fig) = crate::cardmem::figures() else { return };
-    if !should_prewarm_standby_large(host.adapter_memory(), fig.used, fig.budget, free_units_total) {
+    if !should_prewarm_standby_large(host.adapter_memory(), fig.used, fig.budget, max_contig_free_units) {
         return;
     }
     if STANDBY_MAKING
@@ -820,11 +823,13 @@ fn maybe_prewarm_standby_large(free_units_total: u32) {
                 }
             }
             let _clear = ClearMaking;
-            if let Some(buf) = allocate_buffer(BufferNeed::Large) {
+            if let Some(mut buf) = allocate_buffer(BufferNeed::Large) {
+                buf.from_standby = true;
                 let mut slot = STANDBY_LARGE.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.is_none() {
                     *slot = Some(buf);
                     STANDBY_READY.store(true, Ordering::Release);
+                    tracing::debug!("pieces: standby 256 MiB geometry buffer ready");
                 }
             }
         });
@@ -882,7 +887,7 @@ fn allocate_buffer(need: BufferNeed) -> Option<MadeBuffer> {
         );
         return None;
     };
-    Some(MadeBuffer { resource, sparse, slots, size, large })
+    Some(MadeBuffer { resource, sparse, slots, size, large, from_standby: false })
 }
 
 /// Executes a lock-drop-allocate-recheck sequence: `try_take` inspects `lock`
@@ -963,14 +968,15 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 ReserveStep::Done((slot, _first, _n, offset, None)) => {
                     let (address, id) =
                         s.record_piece(slot, offset, plen, None, object, vtable, system, len, bind, kind);
-                    let free_units: u32 = s
+                    let max_contig_units: u32 = s
                         .buffers
                         .values()
                         .filter(|b| b.sparse.is_none())
                         .filter_map(|b| b.free.as_ref())
                         .flat_map(|f| f.values().copied())
-                        .fold(0u32, u32::saturating_add);
-                    ReserveStep::Done((ReservedPiece::Recorded(address, id), Some(free_units)))
+                        .max()
+                        .unwrap_or(0);
+                    ReserveStep::Done((ReservedPiece::Recorded(address, id), Some(max_contig_units)))
                 }
                 ReserveStep::Done((slot, first, n, offset, Some(sparse))) => {
                     ReserveStep::Done((ReservedPiece::NeedsSpan { slot, first, n, offset, sparse }, None))

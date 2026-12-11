@@ -571,11 +571,6 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    // Start async worker materialization on first bind before a draw hits
-    // `wait_for()` synchronously on the recording thread (F1).
-    if !p.builder {
-        make::prewarm_bound(&p.host);
-    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
