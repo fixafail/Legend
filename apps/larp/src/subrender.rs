@@ -774,7 +774,15 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let auto_most = if logical <= 8 {
+            BUILT
+        } else if logical <= 12 {
+            most.min(6)
+        } else {
+            most
+        };
+        return (auto_most > BUILT).then_some(auto_most);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,

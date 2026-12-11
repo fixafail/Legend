@@ -606,7 +606,17 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        let mut default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        let bg_cores = crate::modules::placement::background_core_count();
+        if bg_cores > 0 {
+            // Match E-core count minus one headroom core for `larp-reaper` so
+            // 24 decompression threads do not thrash 8 efficiency cores.
+            default_workers = default_workers.min(bg_cores.saturating_sub(1).max(2));
+        } else if parallelism <= 12 {
+            // Avoid oversubscribing mid-range homogeneous CPUs (e.g. 6C/12T) with
+            // 12 decompression threads competing against 6-8 recording threads.
+            default_workers = default_workers.min((parallelism / 2).max(2));
+        }
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -655,6 +665,7 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    crate::modules::placement::background_thread();
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
     unsafe {

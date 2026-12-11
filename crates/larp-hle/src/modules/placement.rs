@@ -265,9 +265,18 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 pub fn start() {
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
+        if background_bound_to().is_some() {
+            larp_gpu::on_background_thread(background_thread);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+}
+
+/// Affinity masks chosen on a hybrid CPU: `(p_cores, optional_e_cores)`.
+fn masks() -> Option<(usize, Option<usize>)> {
+    static MASKS: OnceLock<Option<(usize, Option<usize>)>> = OnceLock::new();
+    *MASKS.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -275,11 +284,22 @@ pub fn start() {
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    masks().map(|(p, _)| p)
 }
 
-fn chosen() -> Option<usize> {
+/// The efficiency cores (`allowed & !p_cores`) onto which background workers
+/// (`dstorage`, in-play pipeline compiles, COM reaper) are quarantined on
+/// hybrid CPUs so they cannot preempt P-core recording or submit threads.
+fn background_bound_to() -> Option<usize> {
+    masks().and_then(|(_, e)| e)
+}
+
+/// Number of dedicated efficiency cores available for background workers (0 on homogeneous CPUs).
+pub fn background_core_count() -> usize {
+    background_bound_to().map_or(0, |m| m.count_ones() as usize)
+}
+
+fn chosen() -> Option<(usize, Option<usize>)> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -300,14 +320,17 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    let bg_mask = (allowed as u64) & !wanted;
+    let background = (bg_mask.count_ones() >= 2).then_some(bg_mask as usize);
     tracing::info!(
         bound = listed(wanted),
+        background = background.map(|m| listed(m as u64)).unwrap_or_else(|| "none".into()),
         free = listed(allowed as u64),
         "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+         as each starts; background workers (dstorage, in-play pipeline compiles, COM reaper) are quarantined on \
+         efficiency cores when available"
     );
-    Some(wanted as usize)
+    Some((wanted as usize, background))
 }
 
 /// Whose a bound thread is.
@@ -351,6 +374,14 @@ pub fn title_thread() {
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+}
+
+/// Quarantines the calling background worker thread onto efficiency cores on
+/// hybrid CPUs (no-op on homogeneous CPUs or `LARP_CORES!=fast`).
+pub fn background_thread() {
+    let Some(mask) = background_bound_to() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let _ = set(current_thread(), mask);
 }
 
 /// The report's line, when threads were bound since the last one.

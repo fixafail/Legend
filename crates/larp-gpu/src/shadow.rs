@@ -62,7 +62,7 @@ pub(crate) struct Shadow {
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
-    len: u64,
+    pub(crate) len: u64,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
@@ -3930,7 +3930,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         crate::descriptor::stage::changed(start, told);
     }
     for shadow in stale {
-        crate::host::retire(shadow);
+        crate::host::retire_release(shadow.len as usize, shadow);
     }
     if take.is_some() {
         let windows = {
@@ -3965,7 +3965,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .collect()
     };
     for shadow in gone {
-        crate::host::retire(shadow);
+        crate::host::retire_release(shadow.len as usize, shadow);
     }
 }
 
@@ -4062,7 +4062,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
     };
     let any = !gone.is_empty();
     for shadow in gone.into_iter().flatten() {
-        crate::host::retire(shadow);
+        crate::host::retire_release(shadow.len as usize, shadow);
     }
     any
 }
@@ -4389,7 +4389,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         resource,
         start,
         crate::descriptor::stage::changed,
-        crate::host::retire,
+        |shadow: Arc<Shadow>| crate::host::retire_release(shadow.len as usize, shadow),
     );
 }
 
@@ -5003,7 +5003,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             drop(copy_upload_lock);
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_release(old.len as usize, old);
             }
             note_small(&copy);
             return Some(copy);

@@ -1747,6 +1747,19 @@ impl Presenting {
 
     fn present(&self, host: &Host) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        // Drain GPU backpressure BEFORE taking `graphics_queue_lock` inside
+        // `present_swap_chain`: keeping at most 2 in-flight FG presents (matching
+        // the 3-buffer swap chain) ensures DXGI `Present` returns quickly instead
+        // of blocking 20-48 ms while holding `graphics_queue_lock` against the
+        // submit thread's `mips_send` / `texture_drain`.
+        let drain_to = self.sent.saturating_sub(2);
+        if drain_to > 0 {
+            let until = Instant::now() + Duration::from_millis(100);
+            // SAFETY: our fence.
+            while unsafe { self.fence.GetCompletedValue() } < drain_to && Instant::now() < until {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
         // Serialize Present against concurrent GRAPHICS queue submissions
         // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
         // (`nvwgf2umx.dll` crash #4785 / #2568).

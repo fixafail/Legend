@@ -356,7 +356,7 @@ pub(crate) fn let_go_idle() {
         idle.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
     for through in gone {
-        crate::host::retire(through);
+        crate::host::retire_release(0, through);
     }
 }
 

@@ -96,7 +96,16 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    /// When this heap last became completely empty (used for cooldown hysteresis
+    /// so transient buffer turnover does not destroy and recreate 128 MiB heaps
+    /// back-to-back on the frame path).
+    emptied_at: Option<Instant>,
 }
+
+/// Minimum idle duration before a second empty 128 MiB heap is returned to D3D12
+/// (unless 3+ empty heaps accumulate or VRAM/RAM pressure triggered a refusal).
+const EMPTY_HOLD: Duration = Duration::from_secs(15);
+const MAX_EMPTY_SPARES: usize = 2;
 
 impl Heap {
     fn empty(&self) -> bool {
@@ -288,6 +297,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.emptied_at = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refusal_active(Instant::now()) {
@@ -339,6 +349,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
+        emptied_at: None,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -362,29 +373,67 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Picks an empty heap to evict, enforcing [`MAX_EMPTY_SPARES`] and [`EMPTY_HOLD`]
+/// hysteresis so transient 128 MiB working-set oscillation never thrashes
+/// `CreateHeap` / `ID3D12Heap::Release` back-to-back.
+fn choose_empty_eviction(
+    empty_indices: &[(usize, Instant)],
+    now: Instant,
+    under_pressure: bool,
+) -> Option<usize> {
+    if empty_indices.len() > MAX_EMPTY_SPARES
+        || (under_pressure && empty_indices.len() > 1)
+    {
+        // Release the oldest empty heap first.
+        empty_indices.iter().min_by_key(|&&(_, t)| t).map(|&(i, _)| i)
+    } else if empty_indices.len() > 1 {
+        // Only release a spare empty heap once it has sat unused for `EMPTY_HOLD`.
+        empty_indices
+            .iter()
+            .filter(|&&(_, t)| now.saturating_duration_since(t) >= EMPTY_HOLD)
+            .min_by_key(|&&(_, t)| t)
+            .map(|&(i, _)| i)
+    } else {
+        None
+    }
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
+        let now = Instant::now();
         let mut pools = pools();
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
+        if h.empty() {
+            h.emptied_at.get_or_insert(now);
+            let under_pressure = pool.refusal_active(now);
+            let empty_indices: Vec<(usize, Instant)> = pool
+                .heaps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| {
+                    let item = slot.as_ref()?;
+                    item.empty().then_some((i, item.emptied_at.unwrap_or(now)))
+                })
+                .collect();
+            choose_empty_eviction(&empty_indices, now, under_pressure)
+                .and_then(|i| pool.heaps[i].take())
         } else {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    // Dropped outside the lock and offloaded to `larp-reaper` so WDDM 128 MiB
+    // `ID3D12Heap::Release` never stalls `relay_worker` or recording threads.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
-        // Memory was just returned to the host: lift any OOM cooldown immediately.
+        crate::host::reap_now(HEAP as usize, h);
+        // Memory is being returned to the host: lift any OOM cooldown immediately.
         pools()[kind].clear_refusal();
     }
 }
@@ -699,5 +748,28 @@ mod tests {
         });
         assert_eq!(oom.unwrap_err().code(), E_OUTOFMEMORY);
         assert_eq!(seen, vec![expected_primary]);
+    }
+
+    #[test]
+    fn empty_heap_eviction_respects_hold_cap_and_pressure() {
+        let t0 = Instant::now();
+        // Single empty heap is always retained as spare.
+        assert_eq!(choose_empty_eviction(&[(0, t0)], t0 + EMPTY_HOLD + Duration::from_secs(5), false), None);
+        assert_eq!(choose_empty_eviction(&[(0, t0)], t0, true), None);
+
+        // Two empty heaps within EMPTY_HOLD are both kept when not under pressure.
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(choose_empty_eviction(&[(1, t1), (0, t0)], t1, false), None);
+
+        // Under OOM pressure, the oldest of 2 empty heaps is released immediately.
+        assert_eq!(choose_empty_eviction(&[(1, t1), (0, t0)], t1, true), Some(0));
+
+        // Once the oldest spare exceeds EMPTY_HOLD, it is released even without pressure.
+        let t_expired = t0 + EMPTY_HOLD;
+        assert_eq!(choose_empty_eviction(&[(1, t1), (0, t0)], t_expired, false), Some(0));
+
+        // Exceeding MAX_EMPTY_SPARES releases the oldest immediately.
+        let t2 = t0 + Duration::from_secs(6);
+        assert_eq!(choose_empty_eviction(&[(2, t2), (0, t0), (1, t1)], t2, false), Some(0));
     }
 }

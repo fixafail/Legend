@@ -304,8 +304,13 @@ pub(crate) fn reclaim_stale() {
         let live = crate::regions::pool_ranges();
         s.take_stale(placement, &live)
     };
-    if !stale.is_empty() {
-        crate::host::retire(stale);
+    for layout in stale {
+        let total_bytes = layout.range.1.saturating_sub(layout.range.0);
+        let n = layout.heaps.len().max(1);
+        let per_heap = total_bytes / n;
+        for heap in layout.heaps {
+            crate::host::retire_release(per_heap, heap);
+        }
     }
 }
 

@@ -3301,7 +3301,7 @@ fn send_drained(host: &crate::host::Host, number: u64, queued: Vec<Queued>, buff
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
         if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+            crate::host::retire_release(q.len as usize, q.buffer);
         }
     }
 }

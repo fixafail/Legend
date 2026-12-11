@@ -2612,11 +2612,17 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    let mut quarantined_bg = false;
                     loop {
-                        if leaves(i, steady, holding_input()) {
+                        let holding = holding_input();
+                        if leaves(i, steady, holding) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
+                        }
+                        if !holding && !quarantined_bg {
+                            crate::host::background_thread();
+                            quarantined_bg = true;
                         }
                         let asked = Instant::now();
                         let p = next(i);
