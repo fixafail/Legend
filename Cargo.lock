@@ -1223,7 +1223,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "larp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "larp-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "thiserror 2.0.21",
@@ -1256,11 +1256,11 @@ dependencies = [
 
 [[package]]
 name = "larp-formats"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "larp-game"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "larp-core",
  "larp-formats",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "larp-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "larp-hle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "larp-core",
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "larp-loader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1326,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pipeline"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "larp-shader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "larp-tracy",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "larp-tracy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -1372,7 +1372,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "legend-launcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "eframe",
