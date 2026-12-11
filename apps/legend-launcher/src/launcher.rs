@@ -45,7 +45,7 @@ impl LaunchPlan {
     ) -> Result<Self> {
         let runtime_exe = cfg
             .resolved_runtime_exe()
-            .context("could not locate running LegendRun executable")?;
+            .context("could not locate running Legend-FAC executable")?;
         let game_exe = cfg
             .valid_game_exe()
             .context("Title executable not set or missing — choose game_scarlett_master.exe on the PLAY tab")?;

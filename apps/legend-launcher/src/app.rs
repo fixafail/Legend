@@ -579,7 +579,7 @@ impl LegendApp {
                 "Engine",
                 "Built-in",
                 LedStatus::Ok,
-                Some("Unified Legend runtime built directly into LegendRun.exe (zero external larp.exe required)"),
+                Some("Unified Legend runtime built directly into Legend-FAC.exe (zero external larp.exe required)"),
             );
             led_pill(
                 ui,
@@ -595,7 +595,7 @@ impl LegendApp {
                 } else {
                     LedStatus::Warn
                 },
-                Some("D3D12\\D3D12Core.dll beside LegendRun.exe (1.620 required on Windows 10 for Enhanced Barriers)"),
+                Some("D3D12\\D3D12Core.dll beside Legend-FAC.exe (1.620 required on Windows 10 for Enhanced Barriers)"),
             );
             let upscaler_label = match (self.hw.dlss_present, self.hw.dlss_fg_present, self.hw.fsr_present) {
                 (true, true, true) => "DLSS + FG + FSR",
@@ -816,7 +816,7 @@ impl LegendApp {
                         callout_banner(
                             ui,
                             LedStatus::Error,
-                            "Windows 10 requires D3D12\\D3D12Core.dll (Agility SDK 1.620) beside LegendRun.exe for D3D12 Enhanced Barriers.",
+                            "Windows 10 requires D3D12\\D3D12Core.dll (Agility SDK 1.620) beside Legend-FAC.exe for D3D12 Enhanced Barriers.",
                         );
                     }
 
@@ -861,7 +861,7 @@ impl LegendApp {
                 }
                 if !can_launch {
                     let reason = if self.hw.missing_win10_agility_sdk() {
-                        "Place D3D12\\D3D12Core.dll (Agility SDK 1.620) beside LegendRun.exe (required on Windows 10)"
+                        "Place D3D12\\D3D12Core.dll (Agility SDK 1.620) beside Legend-FAC.exe (required on Windows 10)"
                     } else {
                         "Select game_scarlett_master.exe above to enable launch"
                     };

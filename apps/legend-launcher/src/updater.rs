@@ -709,6 +709,7 @@ pub fn copy_staged_tree_safely(staging_dir: &Path, target_dir: &Path) -> Result<
 
 fn find_staged_launcher(staging_dir: &Path) -> Option<PathBuf> {
     for rel in [
+        Path::new("Legend-FAC.exe"),
         Path::new("LegendRun.exe"),
         Path::new("Legend.exe"),
         Path::new("legend-launcher.exe"),

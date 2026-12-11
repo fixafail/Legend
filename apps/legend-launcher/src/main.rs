@@ -88,7 +88,7 @@ fn main() {
 
     let pending_launch: Arc<Mutex<Option<LaunchPlan>>> = Arc::new(Mutex::new(None));
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(format!("Legend · {}", version_badge()))
+        .with_title(format!("Legend-FAC · {}", version_badge()))
         .with_inner_size([init_w, init_h])
         .with_min_inner_size([init_w, init_h])
         .with_resizable(true);
