@@ -1772,6 +1772,50 @@ pub(crate) fn window_use() -> [u64; 7] {
     out
 }
 
+/// Generic check backing [`loose_only`]: returns `true` iff `!owned`, `item`
+/// is the exact `Arc` stored at `key` in `map` (`Arc::ptr_eq`), and
+/// `Arc::strong_count(item) == 2` (meaning only `map` and the caller hold it).
+pub(crate) fn loose_only_in<T>(
+    map: &BTreeMap<(u64, u64), Arc<T>>,
+    key: (u64, u64),
+    owned: bool,
+    item: &Arc<T>,
+) -> bool {
+    if owned || Arc::strong_count(item) != 2 {
+        return false;
+    }
+    map.get(&key)
+        .is_some_and(|entry| Arc::ptr_eq(entry, item) && Arc::strong_count(item) == 2)
+}
+
+/// Whether `shadow` is a non-owned window whose ONLY two `Arc` holders are
+/// [`LOOSE`] and the caller (`crate::memory::Memory::orphans`).
+///
+/// Lock order: `MEMORY -> LOOSE` (already established via `memory.rs` calling
+/// `shadow::find` under `MEMORY`). Re-checks `strong_count == 2` while holding
+/// `LOOSE` so a concurrent `loose()` clone cannot race the check.
+pub(crate) fn loose_only(shadow: &Arc<Shadow>) -> bool {
+    if shadow.owned || Arc::strong_count(shadow) != 2 {
+        return false;
+    }
+    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    loose_only_in(&map, (shadow.start, shadow.len), shadow.owned, shadow)
+}
+
+/// Generic removal helper backing [`let_go_idle`], taking every idle entry
+/// matching `can_evict` out of `map`.
+pub(crate) fn take_idle_loose_in<T>(
+    map: &mut BTreeMap<(u64, u64), Arc<T>>,
+    mut can_evict: impl FnMut(&Arc<T>) -> bool,
+) -> Vec<Arc<T>> {
+    let idle: Vec<(u64, u64)> = map
+        .iter()
+        .filter(|(_, s)| can_evict(s))
+        .map(|(&key, _)| key)
+        .collect();
+    idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -1800,20 +1844,14 @@ pub(crate) fn let_go_idle() {
         // it goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
         let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        take_idle_loose_in(&mut map, |s| {
+            // A window of memory the GPU owns holds its bytes alone: kept.
+            let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+            !s.owned
+                && Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+        })
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());

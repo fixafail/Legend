@@ -140,17 +140,18 @@ static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// ([`Memory::orphans`]), since the start, and their bytes.
 static ORPHANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Whether a numbered copy is let go: only this table holds it (`holders`,
-/// the strong count of its `Arc`, is 1) and nothing named it for
-/// [`IDLE_FRAMES`] frames. Every table that hands a copy out holds it (a
-/// title buffer's entry, the windows', the pieces', the fed heap), and so
-/// does every list that reads or writes it until its reset: held by none,
-/// its title buffer was released or replaced, no ask finds it again and
-/// nothing brings it up to date. Its pages are emptied as for any number
-/// given back, so a shader that still reaches one notes a fault and the
-/// page gets the copy that answers for the memory now.
-fn orphaned(holders: usize, used: u64, now: u64) -> bool {
-    holders == 1 && used + IDLE_FRAMES <= now
+/// Whether a numbered copy is let go: either only this table holds it
+/// (`holders == 1`), or only this table and `shadow::LOOSE` hold a non-owned
+/// window (`holders == 2 && loose_only`, breaking the mutual reference
+/// deadlock so `shadow::let_go_idle` reclaims the window at the next 1 Hz
+/// sweep), and nothing named it for [`IDLE_FRAMES`] frames. Every table that
+/// hands a copy out holds it (a title buffer's entry, the windows', the
+/// pieces', the fed heap), and so does every list that reads or writes it
+/// until its reset. Its pages are emptied as for any number given back, so a
+/// shader that still reaches one notes a fault and the page gets the copy that
+/// answers for the memory now.
+fn orphaned(holders: usize, loose_only: bool, used: u64, now: u64) -> bool {
+    (holders == 1 || (holders == 2 && loose_only)) && used + IDLE_FRAMES <= now
 }
 
 /// Whether [`Memory::orphans`] runs: `LARP_MEMORY_ORPHANS=1`, off unless
@@ -495,7 +496,15 @@ impl Memory {
             .iter()
             .enumerate()
             .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
+            .filter(|(_, c)| {
+                let used = c.used.get();
+                if used + IDLE_FRAMES > now {
+                    return false;
+                }
+                let holders = Arc::strong_count(&c.shadow);
+                let is_loose_only = holders == 2 && crate::shadow::loose_only(&c.shadow);
+                orphaned(holders, is_loose_only, used, now)
+            })
             .map(|(n, _)| n)
             .collect();
         let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
@@ -816,15 +825,18 @@ mod tests {
     use super::*;
 
     /// A numbered copy another holder still has (the table that hands it
-    /// out, a list that reads it) keeps its number however long ago it was
-    /// named: its pages stay as shaders reach them.
+    /// out, a list that reads it — not merely a non-owned `LOOSE` window)
+    /// keeps its number however long ago it was named: its pages stay as
+    /// shaders reach them.
     #[test]
     fn a_numbered_copy_another_holder_has_keeps_its_number() {
         for holders in [2, 3, 64] {
-            assert!(!orphaned(holders, 0, 0), "{holders} holders, named this frame");
-            assert!(!orphaned(holders, 0, IDLE_FRAMES), "{holders} holders, idle");
-            assert!(!orphaned(holders, 0, u64::from(u32::MAX)), "{holders} holders, idle for a run");
+            assert!(!orphaned(holders, false, 0, 0), "{holders} holders, named this frame");
+            assert!(!orphaned(holders, false, 0, IDLE_FRAMES), "{holders} holders, idle");
+            assert!(!orphaned(holders, false, 0, u64::from(u32::MAX)), "{holders} holders, idle for a run");
         }
+        // Even with `loose_only == true`, a 3rd Arc holder blocks orphaning.
+        assert!(!orphaned(3, true, 0, IDLE_FRAMES));
     }
 
     /// One only the table holds goes once nothing named it for
@@ -834,12 +846,91 @@ mod tests {
     fn a_numbered_copy_only_the_table_holds_goes_once_idle() {
         let used = 100;
         for now in used..used + IDLE_FRAMES {
-            assert!(!orphaned(1, used, now), "named in frame {used}, asked in frame {now}");
+            assert!(!orphaned(1, false, used, now), "named in frame {used}, asked in frame {now}");
         }
-        assert!(orphaned(1, used, used + IDLE_FRAMES));
-        assert!(orphaned(1, used, used + 10 * IDLE_FRAMES));
+        assert!(orphaned(1, false, used, used + IDLE_FRAMES));
+        assert!(orphaned(1, false, used, used + 10 * IDLE_FRAMES));
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
-        assert!(!orphaned(1, used, used - 1));
+        assert!(!orphaned(1, false, used, used - 1));
+    }
+
+    /// End-to-end check of the `LOOSE <-> Memory` deadlock break:
+    /// - A non-owned window held solely by `LOOSE` + `Memory` (`strong_count == 2`)
+    ///   is orphaned after `IDLE_FRAMES`; dropping `Memory`'s clone lowers
+    ///   `strong_count` to 1 so `let_go_idle` reclaims it on the next sweep.
+    /// - An `owned` window or a window with a 3rd `Arc` holder stays untouched.
+    #[test]
+    fn loose_only_breaks_memory_deadlock_while_preserving_owned_and_shared_windows() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakeWindow {
+            owned: bool,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for FakeWindow {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let mut loose: BTreeMap<(u64, u64), Arc<FakeWindow>> = BTreeMap::new();
+
+        // 1) Non-owned window held by LOOSE + Memory.
+        let win_dropped = Arc::new(AtomicBool::new(false));
+        let win_key = (0x1000_0000, 4 << 20);
+        let win_loose = Arc::new(FakeWindow { owned: false, dropped: Arc::clone(&win_dropped) });
+        loose.insert(win_key, Arc::clone(&win_loose));
+        let mut win_in_memory = Some(win_loose);
+
+        // 2) Owned window held by LOOSE + Memory (must survive).
+        let owned_dropped = Arc::new(AtomicBool::new(false));
+        let owned_key = (0x2000_0000, 4 << 20);
+        let owned_loose = Arc::new(FakeWindow { owned: true, dropped: Arc::clone(&owned_dropped) });
+        loose.insert(owned_key, Arc::clone(&owned_loose));
+        let owned_in_memory = owned_loose;
+
+        // 3) Non-owned window with a 3rd holder (e.g. in-flight list; must survive).
+        let shared_dropped = Arc::new(AtomicBool::new(false));
+        let shared_key = (0x3000_0000, 4 << 20);
+        let shared_loose = Arc::new(FakeWindow { owned: false, dropped: Arc::clone(&shared_dropped) });
+        loose.insert(shared_key, Arc::clone(&shared_loose));
+        let shared_in_memory = Arc::clone(&shared_loose);
+        let _third_holder = shared_loose;
+
+        let used = 50;
+
+        // Before IDLE_FRAMES: none may be orphaned.
+        let w = win_in_memory.as_ref().unwrap();
+        assert!(crate::shadow::loose_only_in(&loose, win_key, w.owned, w));
+        assert!(!orphaned(Arc::strong_count(w), true, used, used + IDLE_FRAMES - 1));
+
+        // Owned and 3rd-holder windows fail `loose_only_in` and are never orphaned.
+        assert!(!crate::shadow::loose_only_in(&loose, owned_key, owned_in_memory.owned, &owned_in_memory));
+        assert!(!orphaned(Arc::strong_count(&owned_in_memory), false, used, used + IDLE_FRAMES));
+
+        assert!(!crate::shadow::loose_only_in(&loose, shared_key, shared_in_memory.owned, &shared_in_memory));
+        assert!(!orphaned(Arc::strong_count(&shared_in_memory), false, used, used + IDLE_FRAMES));
+
+        // After IDLE_FRAMES: the non-owned LOOSE+Memory window is orphaned.
+        let is_loose_only = crate::shadow::loose_only_in(&loose, win_key, w.owned, w);
+        assert!(orphaned(Arc::strong_count(w), is_loose_only, used, used + IDLE_FRAMES));
+
+        // Memory drops its clone via LetGo -> strong_count drops from 2 to 1.
+        drop(win_in_memory.take());
+        assert!(!win_dropped.load(Ordering::SeqCst), "LOOSE still holds the window until let_go_idle");
+
+        // Next 1 Hz let_go_idle sweep reclaims ONLY the non-owned strong_count == 1 window.
+        let evicted = crate::shadow::take_idle_loose_in(&mut loose, |s| !s.owned && Arc::strong_count(s) == 1);
+        assert_eq!(evicted.len(), 1);
+        drop(evicted);
+
+        assert!(win_dropped.load(Ordering::SeqCst), "orphaned LOOSE window must be freed by let_go_idle");
+        assert!(!owned_dropped.load(Ordering::SeqCst), "owned window must survive");
+        assert!(!shared_dropped.load(Ordering::SeqCst), "window with 3rd Arc holder must survive");
+        assert!(loose.contains_key(&owned_key));
+        assert!(loose.contains_key(&shared_key));
+        assert!(!loose.contains_key(&win_key));
     }
 }
