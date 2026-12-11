@@ -9359,39 +9359,37 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// `x` of lane `src` (in this lane's quad) through quad reads, whose
-    /// lane must be a constant.
-    fn quad_pick(&mut self, x: V, src: V) -> V {
-        self.s.flags |= flags::WAVE_OPS;
-        let c = self.cur;
-        let three = self.s.m.i32(3);
-        let q = self.s.m.bin(c, Bin::And, src, three);
-        let mut r = x;
-        for n in 0..4 {
-            let kn = self.s.m.i32(n);
-            let read = self.s.op(
-                c,
-                "quadReadLaneAt.i32",
-                Attr::NoUnwind,
-                self.s.t.i32,
-                122,
-                &[x, kn],
-            );
-            let is = self.s.m.cmp(c, pred::EQ, q, kn);
-            r = self.s.m.select(c, is, read, r);
-        }
-        r
+    /// Whether this compute program's declared DXIL threadgroup
+    /// (`Shader::host_threads`) uses SM 6.6's 1D quad layout
+    /// (`numthreads(X, 1, 1)` with `X >= 4 && X % 4 == 0`, not `LANE_PAIRS`),
+    /// guaranteeing linear quads (`quadID = WaveGetLaneIndex() / 4`,
+    /// `quadIndex = WaveGetLaneIndex() % 4`).
+    ///
+    /// Strictly returns `false` for 2D/3D DXIL compute groups (e.g. `32x2x1`,
+    /// `64x2x1`, `32x1x2`), where SM 6.6 maps `QuadReadLaneAt` / `QuadOp` onto
+    /// 2x2 spatial tiles rather than linear wave lanes, and for non-multiple-of-4
+    /// 1D groups (where DXIL SM 6.6 validation rejects quad ops).
+    fn linear_1d_quad_compute(&self) -> bool {
+        self.s.mesh.is_none()
+            && !LANE_PAIRS.get()
+            && matches!(self.s.host_threads(), Some([x, 1, 1]) if x >= 4 && x % 4 == 0)
     }
 
-    /// A pixel program's read of `x` across its quad: the lane at quad position `p` takes `x`
-    /// of quad position `pick[p]`, the same pattern in every quad. On the console a cross-lane
-    /// read takes its source lane's value whether or not that lane is a helper lane; the
-    /// host's quad operations read helper lanes as any other, where a wave read of a helper
-    /// lane (`WaveReadLaneAt`) has no defined value. A pattern that is one lane for the
-    /// whole quad is a quad read of that lane; one that is a fixed exchange (across x,
-    /// across y, the diagonal) is that quad operation; any other takes, by this lane's
-    /// position, its own value or that of one such exchange.
-    fn quad_read(&mut self, x: V, pick: [u32; 4]) -> V {
+    /// Reads `x` across each 4-lane quad: quad position `p` takes `x` of quad
+    /// position `pick[p]`, the same pattern in every quad.
+    ///
+    /// - A constant pattern `[k, k, k, k]` lowers to a single `quadReadLaneAt.i32`.
+    /// - An identity pattern `[0, 1, 2, 3]` returns `x` directly.
+    /// - A uniform XOR exchange (across x, across y, diagonal) lowers to a
+    ///   single `quadOp.i32`.
+    /// - Any other pattern combines only the distinct non-zero exchanges needed,
+    ///   using `lane & 3` when `linear_pos` is true (1D compute / 1D mesh) or
+    ///   [`Self::quad_position`] for pixel shaders (where helper/pixel lane
+    ///   order is queried once at entry).
+    fn quad_read_with_pos(&mut self, x: V, pick: [u32; 4], linear_pos: bool) -> V {
+        if pick == [0, 1, 2, 3] {
+            return x;
+        }
         self.s.flags |= flags::WAVE_OPS;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -9414,7 +9412,27 @@ impl<'a> Lower<'a> {
         if by.iter().all(|&d| d == by[0]) {
             return read(by[0]);
         }
-        let pos = self.quad_position();
+        let pos = if linear_pos {
+            let lane = self.lane_index();
+            let three = self.s.m.i32(3);
+            self.s.m.bin(c, Bin::And, lane, three)
+        } else {
+            self.quad_position()
+        };
+        if by[0] == by[2] && by[1] == by[3] {
+            let one = self.s.m.i32(1);
+            let z = self.s.m.i32(0);
+            let odd = self.s.m.bin(c, Bin::And, pos, one);
+            let is = self.s.m.cmp(c, pred::NE, odd, z);
+            return self.s.m.select(c, is, read(by[1]), read(by[0]));
+        }
+        if by[0] == by[1] && by[2] == by[3] {
+            let two = self.s.m.i32(2);
+            let z = self.s.m.i32(0);
+            let hi = self.s.m.bin(c, Bin::And, pos, two);
+            let is = self.s.m.cmp(c, pred::NE, hi, z);
+            return self.s.m.select(c, is, read(by[2]), read(by[0]));
+        }
         let mut r = read(by[0]);
         for p in 1..4u32 {
             if by[p as usize] != by[0] {
@@ -9424,6 +9442,17 @@ impl<'a> Lower<'a> {
             }
         }
         r
+    }
+
+    /// A pixel program's read of `x` across its quad (see [`Self::quad_read_with_pos`]).
+    fn quad_read(&mut self, x: V, pick: [u32; 4]) -> V {
+        self.quad_read_with_pos(x, pick, false)
+    }
+
+    /// A linear 1D compute or mesh program's read of `x` across its 4-lane quad
+    /// (see [`Self::quad_read_with_pos`]).
+    fn quad_read_linear(&mut self, x: V, pick: [u32; 4]) -> V {
+        self.quad_read_with_pos(x, pick, true)
     }
 
     /// `x`, the value of the VGPR value `v`, in lanes 0, 1 and 2 of this lane's quad (lanes
@@ -9466,6 +9495,14 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        if self.linear_1d_quad_compute() {
+            let mut r = [x; 3];
+            for (k, slot) in r.iter_mut().enumerate() {
+                let kk = self.s.m.i32(k as u32);
+                *slot = self.s.op(at, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, kk]);
+            }
+            return r;
+        }
         let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let not3 = self.s.m.i32(!3);
         let first = self.s.m.bin(at, Bin::And, lane, not3);
@@ -9872,7 +9909,8 @@ impl<'a> Lower<'a> {
                 }
                 _ => x,
             };
-            if self.s.pixel && quad {
+            let linear_quad = mesh_quad || (quad && self.linear_1d_quad_compute());
+            if (self.s.pixel && quad) || linear_quad {
                 // the quad position each position reads: the 2-bit selectors, or the
                 // and/or/xor masks on the two low bits (the others keep the quad)
                 let pick: [u32; 4] = std::array::from_fn(|p| {
@@ -9884,7 +9922,11 @@ impl<'a> Lower<'a> {
                         ((p & and) | or) ^ xor
                     }
                 });
-                let r = self.quad_read(x, pick);
+                let r = if linear_quad {
+                    self.quad_read_linear(x, pick)
+                } else {
+                    self.quad_read(x, pick)
+                };
                 let reg = dst_reg.ok_or("a swizzle result")?;
                 self.write(inst, Reg::V(reg), r, guard);
                 return Ok(());
@@ -9909,11 +9951,7 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.bin(c, Bin::Or, t, or);
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
-            let r = if mesh_quad {
-                self.quad_pick(x, src)
-            } else {
-                self.read_lane(x, src)
-            };
+            let r = self.read_lane(x, src);
             let reg = dst_reg.ok_or("a swizzle result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -13315,15 +13353,32 @@ impl<'a> Lower<'a> {
         if !mesh_quad {
             self.cross_lane(quad)?;
         }
+        let linear_quad_compute = self.linear_1d_quad_compute();
         // A pixel program's quad permutation goes through quad operations ([`Self::quad_read`]).
-        let pixel_quad: Option<[u32; 4]> = match dpp {
+        // A 1D compute or mesh program with proven linear 1D quads also lowers quad permutations
+        // (and quad-local `ROW_XMASK` `0x160..=0x163` in 1D compute) through [`Self::quad_read_linear`].
+        let quad_pattern: Option<([u32; 4], bool)> = match dpp {
             Dpp::Row { ctrl: ctrl @ 0..=0xFF, .. } if self.s.pixel => {
-                Some(std::array::from_fn(|p| u32::from(ctrl) >> (2 * p) & 3))
+                Some((std::array::from_fn(|p| u32::from(ctrl) >> (2 * p) & 3), false))
+            }
+            Dpp::Row { ctrl: ctrl @ 0..=0xFF, .. } if mesh_quad || linear_quad_compute => {
+                Some((std::array::from_fn(|p| u32::from(ctrl) >> (2 * p) & 3), true))
+            }
+            Dpp::Row { ctrl: ctrl @ 0x160..=0x163, .. } if linear_quad_compute => {
+                let n = u32::from(ctrl & 3);
+                Some((std::array::from_fn(|p| (p as u32) ^ n), true))
             }
             _ => None,
         };
-        if let (Some(pick), Dpp::Row { row_mask: 0xF, bank_mask: 0xF, .. }) = (pixel_quad, dpp) {
-            return Ok((self.quad_read(x, pick), None));
+        if let (Some((pick, linear)), Dpp::Row { row_mask: 0xF, bank_mask: 0xF, .. }) =
+            (quad_pattern, dpp)
+        {
+            let r = if linear {
+                self.quad_read_linear(x, pick)
+            } else {
+                self.quad_read(x, pick)
+            };
+            return Ok((r, None));
         }
         let c = self.cur;
         let lane = self.lane_index();
@@ -13400,10 +13455,12 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl)
             }
         };
-        let mut r = if let Some(pick) = pixel_quad {
-            self.quad_read(x, pick)
-        } else if mesh_quad {
-            self.quad_pick(x, src)
+        let mut r = if let Some((pick, linear)) = quad_pattern {
+            if linear {
+                self.quad_read_linear(x, pick)
+            } else {
+                self.quad_read(x, pick)
+            }
         } else {
             self.read_lane(x, src)
         };
@@ -20005,5 +20062,497 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod quad_1d_tests {
+    use super::super::shader::recording;
+    use super::super::validator::Validator;
+    use super::{TEST_HOST_WAVE32, with_lane_pairs};
+    use crate::io;
+    use crate::ir;
+    use crate::native::{
+        ComputeIo, HwStage, MeshIo, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use crate::resource;
+    use crate::structure;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (u32::from(sdst) << 16) | (0x03 << 8) | u32::from(src0)
+    }
+
+    fn s_load_dwordx4(sdst: u8, sbase: u8) -> [u32; 2] {
+        [
+            (0x3D << 26) | (0x02 << 18) | (u32::from(sdst) << 6) | u32::from(sbase >> 1),
+            125 << 25,
+        ]
+    }
+
+    fn s_load_dwordx8(sdst: u8, sbase: u8) -> [u32; 2] {
+        [
+            (0x3D << 26) | (0x03 << 18) | (u32::from(sdst) << 6) | u32::from(sbase >> 1),
+            125 << 25,
+        ]
+    }
+
+    fn vop1(op: u32, vdst: u8, src0: u16) -> u32 {
+        (0x3F << 25) | (u32::from(vdst) << 17) | (op << 9) | u32::from(src0)
+    }
+
+    fn v_mov_b32_dpp(vdst: u8, vsrc0: u8, ctrl: u16) -> [u32; 2] {
+        [
+            (0x3F << 25) | (u32::from(vdst) << 17) | (0x01 << 9) | 0xFA,
+            (0xF << 28) | (0xF << 24) | ((u32::from(ctrl) & 0x1FF) << 8) | u32::from(vsrc0),
+        ]
+    }
+
+    fn ds_swizzle_b32(vdst: u8, vaddr: u8, offset: u16) -> [u32; 2] {
+        [
+            (0x36 << 26) | (0x35 << 18) | u32::from(offset),
+            (u32::from(vdst) << 24) | u32::from(vaddr),
+        ]
+    }
+
+    fn buffer_store_dword(vdata: u8, srsrc: u8, offset: u16) -> [u32; 2] {
+        [
+            (0x38 << 26) | (0x1C << 18) | (u32::from(offset) & 0xFFF),
+            (0x80 << 24) | ((u32::from(srsrc >> 2) & 0x1F) << 16) | (u32::from(vdata) << 8),
+        ]
+    }
+
+    fn validate_dxil(dxil: &[u8], label: &str) {
+        #[cfg(windows)]
+        if let Some(path) = Validator::default_path() {
+            let mut v = Validator::load(Some(&path))
+                .expect("Windows SDK dxil.dll validator should load");
+            let mut copy = dxil.to_vec();
+            v.validate(&mut copy)
+                .unwrap_or_else(|e| panic!("{label}: dxil.dll validation failed: {e}"));
+        }
+        #[cfg(not(windows))]
+        let _ = (dxil, label);
+    }
+
+    fn lower_cs(
+        threads: [u32; 3],
+        wave64: bool,
+        host_wave32: bool,
+        body: &[u32],
+    ) -> (super::Lowered, Vec<String>) {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(2, 8, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        TEST_HOST_WAVE32.set(Some(host_wave32));
+        let out = recording(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        });
+        TEST_HOST_WAVE32.set(None);
+        out
+    }
+
+    fn lower_sample_cs(
+        threads: [u32; 3],
+        wave64: bool,
+        host_wave32: bool,
+    ) -> (super::Lowered, Vec<String>) {
+        // Compute shader executing `image_sample` (implicit derivatives -> `Lower::quad_lanes`).
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        for (reg, word) in [(24, 0u32), (25, 0), (26, 0), (27, 0)] {
+            words.extend([s_mov_b32(reg, 0xFF), word]);
+        }
+        // v1 = float(tid_x), v2 = float(tid_x)
+        words.push(vop1(0x006, 1, 256));
+        words.push(vop1(0x006, 2, 256));
+        // image_sample v5, v[1:2], s[16:23], s[24:27] dmask:0x1 (MIMG op 0x20)
+        words.extend_from_slice(&[
+            (0x3C << 26) | (0x20 << 18) | (1 << 8) | (1 << 3),
+            (6 << 21) | (4 << 16) | (5 << 8) | 1,
+        ]);
+        words.extend_from_slice(&buffer_store_dword(5, 8, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        TEST_HOST_WAVE32.set(Some(host_wave32));
+        let out = recording(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        });
+        TEST_HOST_WAVE32.set(None);
+        out
+    }
+
+    #[test]
+    fn compute_1d_optimizes_quad_perm_swizzle_and_quad_lanes_both_waves() {
+        // DPP quad_perm:[1,0,3,2] (0xB1 = AcrossX), quad_perm:[0,0,0,0] (0x00 = Broadcast lane 0),
+        // quad_perm:[0,0,2,2] (0xA0 = HalfQuad), ROW_XMASK 2 (0x162 = AcrossY),
+        // plus `ds_swizzle_b32` QUAD_PERM(1,0,3,2) (`0x80B1`).
+        let mut body = Vec::new();
+        body.extend_from_slice(&v_mov_b32_dpp(1, 0, 0xB1));
+        body.extend_from_slice(&v_mov_b32_dpp(3, 1, 0x00));
+        body.extend_from_slice(&v_mov_b32_dpp(4, 3, 0xA0));
+        body.extend_from_slice(&v_mov_b32_dpp(5, 4, 0x162));
+        body.extend_from_slice(&ds_swizzle_b32(2, 5, 0x80B1));
+
+        for (label, threads, wave64, host_wave32) in [
+            ("1D [64,1,1] W32", [64, 1, 1], false, true),
+            ("1D [32,1,1] W32", [32, 1, 1], false, true),
+            ("1D [64,1,1] W64-native", [64, 1, 1], true, false),
+            ("1D [64,1,1] W64-on-W32", [64, 1, 1], true, true),
+            // Flattened 2D (`flat_group() == true` -> DXIL `host_threads = [64, 1, 1]`):
+            ("Flat2D [8,8,1] W32", [8, 8, 1], false, true),
+            ("Flat2D [8,8,1] W64-native", [8, 8, 1], true, false),
+        ] {
+            let (lowered, ops) = lower_cs(threads, wave64, host_wave32, &body);
+            validate_dxil(&lowered.dxil, label);
+            assert!(
+                !ops.iter().any(|o| o == "waveReadLaneAt.i32"),
+                "{label}: 1D linear quads must not emit waveReadLaneAt.i32: {ops:?}"
+            );
+            let qops = ops.iter().filter(|o| *o == "quadOp.i32").count();
+            let qreads = ops.iter().filter(|o| *o == "quadReadLaneAt.i32").count();
+            assert_eq!(qops, 4, "{label}: expected 4x quadOp.i32 (0xB1, 0xA0, 0x162, 0x80B1), got {qops}: {ops:?}");
+            assert_eq!(qreads, 1, "{label}: expected 1x quadReadLaneAt.i32 (0x00), got {qreads}: {ops:?}");
+        }
+
+        // Compute `image_sample` (`quad_lanes`) on 1D compute (both Wave32 & Wave64):
+        for (label, threads, wave64, host_wave32) in [
+            ("quad_lanes 1D [64,1,1] W32", [64, 1, 1], false, true),
+            ("quad_lanes 1D [64,1,1] W64", [64, 1, 1], true, false),
+            ("quad_lanes Flat2D [8,8,1] W32", [8, 8, 1], false, true),
+        ] {
+            let (lowered, ops) = lower_sample_cs(threads, wave64, host_wave32);
+            validate_dxil(&lowered.dxil, label);
+            assert!(
+                !ops.iter().any(|o| o == "waveReadLaneAt.i32"),
+                "{label}: 1D quad_lanes must use quadReadLaneAt, not waveReadLaneAt: {ops:?}"
+            );
+            // 2 spatial coords (u, v) x 3 quad lanes (0, 1, 2) = 6x quadReadLaneAt.i32.
+            let qreads = ops.iter().filter(|o| *o == "quadReadLaneAt.i32").count();
+            assert_eq!(qreads, 6, "{label}: expected 6x quadReadLaneAt.i32, got {qreads}: {ops:?}");
+        }
+    }
+
+    #[test]
+    fn compute_2d_3d_non_mod4_and_lane_pairs_stay_on_wave_read_lane_at() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&v_mov_b32_dpp(1, 0, 0xB1));
+        body.extend_from_slice(&ds_swizzle_b32(2, 1, 0x8000));
+
+        // Non-flattened 2D / 3D DXIL threadgroups (where SM 6.6 uses 2x2 spatial tiles,
+        // NOT linear wave lanes!) and non-multiple-of-4 1D threadgroups MUST stay on
+        // `waveReadLaneAt.i32` with ZERO `quadOp` / `quadReadLaneAt`.
+        for (label, threads, wave64, host_wave32) in [
+            ("2D [32,2,1] W32", [32, 2, 1], false, true),
+            ("2D [64,2,1] W64", [64, 2, 1], true, false),
+            ("3D [32,1,2] W32", [32, 1, 2], false, true),
+            ("2D [4,4,1] W32", [4, 4, 1], false, true),
+            ("1D non-mod4 [6,1,1] W32", [6, 1, 1], false, true),
+        ] {
+            let (lowered, ops) = lower_cs(threads, wave64, host_wave32, &body);
+            validate_dxil(&lowered.dxil, label);
+            assert!(
+                !ops.iter().any(|o| o == "quadOp.i32" || o == "quadReadLaneAt.i32"),
+                "{label}: non-1D/non-mod4 compute MUST NOT emit quad ops: {ops:?}"
+            );
+            assert_eq!(
+                ops.iter().filter(|o| *o == "waveReadLaneAt.i32").count(),
+                2,
+                "{label}: expected 2x waveReadLaneAt.i32: {ops:?}"
+            );
+        }
+
+        // `quad_lanes` (`image_sample`) on true 2D DXIL compute stays safely on `waveReadLaneAt`:
+        for (label, threads, wave64, host_wave32) in [
+            ("quad_lanes 2D [32,2,1] W32", [32, 2, 1], false, true),
+            ("quad_lanes 2D [64,2,1] W64", [64, 2, 1], true, false),
+        ] {
+            let (lowered, ops) = lower_sample_cs(threads, wave64, host_wave32);
+            validate_dxil(&lowered.dxil, label);
+            assert!(
+                !ops.iter().any(|o| o == "quadOp.i32" || o == "quadReadLaneAt.i32"),
+                "{label}: 2D compute quad_lanes MUST NOT emit quad ops: {ops:?}"
+            );
+            assert_eq!(
+                ops.iter().filter(|o| *o == "waveReadLaneAt.i32").count(),
+                6,
+                "{label}: expected 6x waveReadLaneAt.i32: {ops:?}"
+            );
+        }
+
+        // `LANE_PAIRS` safety: even on 1D `[64, 1, 1]` Wave64 CS, `with_lane_pairs`
+        // must keep `waveReadLaneAt.i32` so `pairs.rs` never sees unsupported quad ops.
+        let (lowered_lp, ops_lp) = with_lane_pairs(|| lower_cs([64, 1, 1], true, false, &body));
+        validate_dxil(&lowered_lp.dxil, "LANE_PAIRS [64,1,1] W64");
+        assert!(
+            !ops_lp.iter().any(|o| o == "quadOp.i32" || o == "quadReadLaneAt.i32"),
+            "LANE_PAIRS must not emit quad ops: {ops_lp:?}"
+        );
+        assert_eq!(
+            ops_lp.iter().filter(|o| *o == "waveReadLaneAt.i32").count(),
+            2,
+            "LANE_PAIRS must keep waveReadLaneAt.i32: {ops_lp:?}"
+        );
+    }
+
+    #[test]
+    fn pixel_and_mesh_quad_perms_use_direct_quad_ops_and_validate() {
+        // 1. Pixel shader with DPP AcrossX (`0xB1`), HalfQuad (`0xA0` = `[0,0,2,2]`),
+        //    and `ds_swizzle_b32` Broadcast (`0x8055` = `[1,1,1,1]`):
+        //    - Uses `quadOp.i32` + `quadReadLaneAt.i32` (including `quad_position()` at entry
+        //      for `0xA0`, NEVER assuming linear `lane & 3` in PS!).
+        {
+            let mut words = Vec::new();
+            words.push(vop1(0x001, 1, 0)); // v1 = s0
+            words.extend_from_slice(&v_mov_b32_dpp(2, 1, 0xB1)); // AcrossX -> 1x quadOp
+            words.extend_from_slice(&v_mov_b32_dpp(3, 2, 0xA0)); // [0,0,2,2] -> 1x quadOp + quad_position
+            words.extend_from_slice(&ds_swizzle_b32(4, 3, 0x8055)); // [1,1,1,1] -> 1x quadReadLaneAt
+            words.extend_from_slice(&[0xF800_180F, 0x0403_0201, S_ENDPGM]);
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: Vec::new(),
+                io: StageIo::Ps {
+                    inputs: Vec::new(),
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    cb_shader_mask: 0xf,
+                    patches: Vec::new(),
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let target = super::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let (lowered, ops) = recording(|| {
+                super::lower(&super::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: vec![target],
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower ps")
+            });
+            validate_dxil(&lowered.dxil, "PS quad_perm + swizzle");
+            assert!(
+                !ops.iter().any(|o| o == "waveReadLaneAt.i32"),
+                "PS quad perms must not emit waveReadLaneAt.i32: {ops:?}"
+            );
+            assert_eq!(ops.iter().filter(|o| *o == "quadOp.i32").count(), 2, "{ops:?}");
+            // 3 from `quad_position()` at entry + 1 from broadcast `0x8055` = 4 total.
+            assert_eq!(ops.iter().filter(|o| *o == "quadReadLaneAt.i32").count(), 4, "{ops:?}");
+        }
+
+        // 2. Mesh shader (`threads = 64`) with `ds_swizzle_b32` AcrossX (`0x80B1`)
+        //    and DPP Broadcast (`0x00`): emits 1x `quadOp.i32` + 1x `quadReadLaneAt.i32`
+        //    instead of 2x4 = 8x `quadReadLaneAt.i32` from the old `quad_pick`.
+        {
+            let mut words = vec![s_mov_b32(9, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(12, 8));
+            words.extend_from_slice(&ds_swizzle_b32(1, 0, 0x80B1));
+            words.extend_from_slice(&v_mov_b32_dpp(2, 1, 0x00));
+            words.extend_from_slice(&buffer_store_dword(2, 12, 0));
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                io: StageIo::Ms(MeshIo {
+                    outputs: Vec::new(),
+                    clip_cntl: 0,
+                    threads: 64,
+                    max_vertices: 64,
+                    max_primitives: 64,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let (lowered, ops) = recording(|| {
+                super::lower(&super::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower ms")
+            });
+            validate_dxil(&lowered.dxil, "MS quad swizzle + dpp");
+            assert_eq!(ops.iter().filter(|o| *o == "quadOp.i32").count(), 1, "{ops:?}");
+            assert_eq!(ops.iter().filter(|o| *o == "quadReadLaneAt.i32").count(), 1, "{ops:?}");
+            assert!(!ops.iter().any(|o| o == "waveReadLaneAt.i32"), "{ops:?}");
+        }
     }
 }
