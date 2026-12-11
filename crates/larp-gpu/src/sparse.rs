@@ -307,6 +307,43 @@ fn geometry_whole_fits(dedicated_vram: u64) -> bool {
     dedicated_vram >= GEOMETRY_WHOLE_VRAM
 }
 
+/// Executes the lock-drop tile acquisition loop for a sparse chunk span:
+/// `probe_or_commit` inspects `lock` with any already-allocated tiles (`ready`).
+/// If `ready` covers all missing chunks, it installs them, increments `users`,
+/// leaves any unused excess in `ready`, and returns `Ok(true)` (or `Ok(false)`
+/// if the buffer vanished). Otherwise it returns `Err(additional_needed)` and
+/// `lock` is released before `alloc_tile` runs. Leftover or aborted tiles are
+/// ALWAYS dropped strictly after `lock` is released.
+fn acquire_tiles_outside_lock<S, T>(
+    lock: &Mutex<S>,
+    mut probe_or_commit: impl FnMut(&mut S, &mut Vec<T>) -> Result<bool, usize>,
+    mut alloc_tile: impl FnMut() -> Option<T>,
+) -> Option<bool> {
+    let mut ready: Vec<T> = Vec::new();
+    loop {
+        let additional = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            match probe_or_commit(&mut guard, &mut ready) {
+                Ok(committed) => {
+                    drop(guard);
+                    drop(ready);
+                    return Some(committed);
+                }
+                Err(needed) => needed,
+            }
+        };
+        for _ in 0..additional {
+            match alloc_tile() {
+                Some(tile) => ready.push(tile),
+                None => {
+                    drop(ready);
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -385,45 +422,58 @@ impl Sparse {
     /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
+    ///
+    /// `SPARSE` protects the chunk table only: tile heap allocations (`heaps::tiles`, which
+    /// may invoke a 128 MiB `CreateHeap`) and drops of unused raced tiles run strictly outside
+    /// `SPARSE` so `sparse::send()` on the submit thread is never blocked by heap creation.
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
-        let mut r = registry();
-        let Registry { buffers, to_map, .. } = &mut *r;
-        let entry = buffers.get_mut(&self.id)?;
-        for c in first..=last {
-            if let Some(k) = entry.chunks.get_mut(&c) {
-                k.users += 1;
-                k.idle_at = None;
-                continue;
-            }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
-                Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
-                    to_map.insert((self.id, c));
-                    HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
+        let committed = acquire_tiles_outside_lock(
+            &SPARSE,
+            |r, ready| {
+                let Registry { buffers, to_map, .. } = r;
+                let Some(entry) = buffers.get_mut(&self.id) else {
+                    return Ok(false);
+                };
+                let missing = (first..=last).filter(|c| !entry.chunks.contains_key(c)).count();
+                if missing > ready.len() {
+                    return Err(missing - ready.len());
                 }
-                None => {
-                    if c > first {
-                        release(&mut r, self.id, first, c - 1);
+                for c in first..=last {
+                    if let Some(k) = entry.chunks.get_mut(&c) {
+                        k.users += 1;
+                        k.idle_at = None;
+                    } else {
+                        let tiles = ready.pop().expect("ready.len() >= missing checked above");
+                        entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                        to_map.insert((self.id, c));
+                        HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                     }
-                    REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            bytes = self.chunk,
-                            "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
-                             counted)"
-                        );
-                    });
-                    return None;
                 }
+                if !r.to_map.is_empty() {
+                    PENDING.store(true, Ordering::Release);
+                }
+                Ok(true)
+            },
+            || crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk),
+        );
+        match committed {
+            Some(true) => Some(Span { sparse: self.clone(), first, last }),
+            Some(false) => None,
+            None => {
+                REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        bytes = self.chunk,
+                        "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
+                         counted)"
+                    );
+                });
+                None
             }
         }
-        if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
-        }
-        Some(Span { sparse: self.clone(), first, last })
     }
 }
 
@@ -700,5 +750,162 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn acquire_tiles_releases_lock_during_allocation_and_drops_raced_spares_unlocked() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        use super::acquire_tiles_outside_lock;
+
+        struct FakeTile {
+            lock: Arc<Mutex<BTreeMap<u32, u32>>>,
+            dropped_unlocked: Arc<AtomicUsize>,
+        }
+        impl Drop for FakeTile {
+            fn drop(&mut self) {
+                if self.lock.try_lock().is_ok() {
+                    self.dropped_unlocked.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let chunks = Arc::new(Mutex::new(BTreeMap::<u32, u32>::new()));
+        let dropped_unlocked = Arc::new(AtomicUsize::new(0));
+        let in_alloc = Arc::new(Barrier::new(2));
+        let first_done = Arc::new(Barrier::new(2));
+
+        // Thread 1 wants chunks 0..=1, blocks inside alloc while thread 2 acquires
+        // the lock and installs chunk 0, proving (a) lock is not held during alloc
+        // and (b) thread 1 drops its 1 leftover raced tile strictly outside lock.
+        let c1 = chunks.clone();
+        let d1 = dropped_unlocked.clone();
+        let ia1 = in_alloc.clone();
+        let fd1 = first_done.clone();
+        let mut alloc_calls = 0usize;
+        let t1 = std::thread::spawn(move || {
+            acquire_tiles_outside_lock(
+                &c1,
+                |map, ready| {
+                    let missing = (0u32..=1).filter(|c| !map.contains_key(c)).count();
+                    if missing > ready.len() {
+                        return Err(missing - ready.len());
+                    }
+                    for c in 0u32..=1 {
+                        if let Some(users) = map.get_mut(&c) {
+                            *users += 1;
+                        } else {
+                            let tile = ready.pop().unwrap();
+                            std::mem::forget(tile);
+                            map.insert(c, 1);
+                        }
+                    }
+                    Ok(true)
+                },
+                || {
+                    alloc_calls += 1;
+                    if alloc_calls == 1 {
+                        ia1.wait();
+                        fd1.wait();
+                    }
+                    Some(FakeTile { lock: c1.clone(), dropped_unlocked: d1.clone() })
+                },
+            )
+        });
+
+        in_alloc.wait();
+        // Acquire the lock while t1 is inside alloc (would deadlock if lock were held)
+        // and pre-populate chunk 0 to force a race with t1's pre-allocated tiles.
+        {
+            let mut map = chunks.lock().unwrap();
+            map.insert(0, 1);
+        }
+        first_done.wait();
+
+        assert_eq!(t1.join().unwrap(), Some(true));
+        let map = chunks.lock().unwrap();
+        assert_eq!(map.get(&0), Some(&2));
+        assert_eq!(map.get(&1), Some(&1));
+        drop(map);
+        assert_eq!(dropped_unlocked.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn acquire_tiles_retries_after_eviction_and_cleans_up_on_oom() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use super::acquire_tiles_outside_lock;
+
+        // Eviction race: chunk 0 exists on first probe, vanishes while unlocked, loop allocates delta.
+        let chunks = Arc::new(Mutex::new(BTreeMap::from([(0u32, 0u32)])));
+        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut made = 0usize;
+        let res = acquire_tiles_outside_lock(
+            &chunks,
+            |map, ready| {
+                let missing = (0u32..=1).filter(|c| !map.contains_key(c)).count();
+                if missing > ready.len() {
+                    return Err(missing - ready.len());
+                }
+                for c in 0u32..=1 {
+                    if let Some(u) = map.get_mut(&c) {
+                        *u += 1;
+                    } else {
+                        ready.pop().unwrap();
+                        map.insert(c, 1);
+                    }
+                }
+                Ok(true)
+            },
+            || {
+                made += 1;
+                if !evicted.swap(true, Ordering::Relaxed) {
+                    // Simulate `sparse::send` evicting idle chunk 0 while unlocked.
+                    chunks.lock().unwrap().remove(&0);
+                }
+                Some(())
+            },
+        );
+        assert_eq!(res, Some(true));
+        assert_eq!(made, 2);
+        assert_eq!(*chunks.lock().unwrap(), BTreeMap::from([(0, 1), (1, 1)]));
+
+        // OOM on second tile: first tile is dropped strictly outside lock and map stays empty.
+        let empty = Arc::new(Mutex::new(BTreeMap::<u32, u32>::new()));
+        let dropped_unlocked = Arc::new(AtomicUsize::new(0));
+        struct OomTile(Arc<Mutex<BTreeMap<u32, u32>>>, Arc<AtomicUsize>);
+        impl Drop for OomTile {
+            fn drop(&mut self) {
+                if self.0.try_lock().is_ok() {
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let mut n = 0usize;
+        let oom = acquire_tiles_outside_lock(
+            &empty,
+            |map, ready| {
+                let missing = (0u32..=1).filter(|c| !map.contains_key(c)).count();
+                if missing > ready.len() {
+                    return Err(missing - ready.len());
+                }
+                Ok(true)
+            },
+            || {
+                n += 1;
+                if n == 1 {
+                    Some(OomTile(empty.clone(), dropped_unlocked.clone()))
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(oom, None);
+        assert!(empty.lock().unwrap().is_empty());
+        assert_eq!(dropped_unlocked.load(Ordering::Relaxed), 1);
     }
 }

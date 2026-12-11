@@ -1357,40 +1357,85 @@ struct Lease {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Lease {}
 
+/// Executes the lock-drop-allocate-recheck protocol for [`Lease::take`]:
+/// when `check_existing` is true, inspects `lock` first without allocating;
+/// otherwise (or if no slab has room) releases `lock` before calling `alloc`,
+/// re-acquires `lock` for `commit`, and drops any unused raced spare strictly
+/// after `lock` is released.
+fn take_slab_outside_lock<S, Out, Made>(
+    lock: &Mutex<S>,
+    check_existing: bool,
+    mut try_take: impl FnMut(&mut S) -> Option<Out>,
+    alloc: impl FnOnce() -> Option<Made>,
+    mut commit: impl FnMut(&mut S, Made) -> (Option<Out>, Option<Made>),
+) -> Option<Out> {
+    if check_existing {
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(out) = try_take(&mut g) {
+            return Some(out);
+        }
+    }
+    let made = alloc()?;
+    let (out, spare) = {
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        commit(&mut g, made)
+    };
+    drop(spare);
+    out
+}
+
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
+    ///
+    /// `SLABS` protects the slab table only: [`structure_buffer`] runs with `SLABS` released so
+    /// heap/committed creation never stalls concurrent `Lease::take`/`Drop` or `rt::released`.
     fn take(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
-        let mut s = slabs();
-        let found = if len > SLAB_OWN {
-            None
-        } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+        let shared = len <= SLAB_OWN;
+        let whole = if shared { SLAB } else { len };
+        let try_existing = |s: &mut Slabs| -> Option<Lease> {
+            if !shared {
+                return None;
+            }
+            let (id, at) = s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))?;
+            let b = s.by_id.get_mut(&id)?;
+            b.used += len;
+            let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+            s.leases += 1;
+            s.leased += len;
+            Some(Lease { slab: id, at, len, resource, gpu })
         };
-        let (id, at) = match found {
-            Some(f) => f,
-            None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
+        take_slab_outside_lock(
+            &SLABS,
+            shared,
+            try_existing,
+            || {
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                Some((resource, gpu))
+            },
+            |s, (resource, gpu)| {
+                if let Some(lease) = try_existing(s) {
+                    return (Some(lease), Some((resource, gpu)));
+                }
                 let mut free = Runs::new(whole);
-                let at = free.take(len)?;
+                let Some(at) = free.take(len) else {
+                    return (None, Some((resource, gpu)));
+                };
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
+                let res = resource.clone();
+                let addr = gpu + at;
+                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: len });
+                s.leases += 1;
+                s.leased += len;
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                (id, at)
-            }
-        };
-        let b = s.by_id.get_mut(&id)?;
-        b.used += len;
-        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
-        s.leases += 1;
-        s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+                (Some(Lease { slab: id, at, len, resource: res, gpu: addr }), None)
+            },
+        )
     }
 }
 
@@ -1429,7 +1474,7 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
 // Lock order: the title's arena lock (taken inside its size and owns entries, `crate::bvh`)
 // is never taken while a lock of this module is held; [`BLOCKS`] is taken alone, or before
 // [`MAP`]'s ([`range_at`] lets it go first; [`freed`] takes them one after the other); the
-// slabs' lock ([`SLABS`]) is held while a structure buffer is made, which takes no other lock
+// slabs' lock ([`SLABS`]) is released while a structure buffer is made, which takes no other lock
 // of this module. A structure dropped under [`MAP`]'s lock gives its range back ([`SLABS`], the
 // positions' pool): those are taken after [`MAP`]'s there and never before it. The reserved
 // buffers' lock (`crate::sparse`) comes after every lock of this module: a span is taken or
@@ -5620,5 +5665,66 @@ mod live_parts_tests {
         ));
         // Rehydrate (`placed_cap == None`) uses a full-sized slab lease.
         assert!(placed_writes_fit(None, false, None, full));
+    }
+
+    #[test]
+    fn slab_allocation_releases_lock_and_drops_raced_spare_outside_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        use super::take_slab_outside_lock;
+
+        struct FakeSlab {
+            id: u32,
+            lock: Arc<Mutex<Vec<u32>>>,
+            dropped_unlocked: Arc<AtomicBool>,
+        }
+        impl Drop for FakeSlab {
+            fn drop(&mut self) {
+                self.dropped_unlocked.store(self.lock.try_lock().is_ok(), Ordering::Relaxed);
+            }
+        }
+
+        let slabs = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let in_alloc = Arc::new(Barrier::new(2));
+        let installed = Arc::new(Barrier::new(2));
+
+        let s1 = slabs.clone();
+        let d1 = dropped_unlocked.clone();
+        let ia1 = in_alloc.clone();
+        let in1 = installed.clone();
+        let t1 = std::thread::spawn(move || {
+            take_slab_outside_lock(
+                &s1,
+                true,
+                |v| v.first().copied(),
+                || {
+                    ia1.wait();
+                    in1.wait();
+                    Some(FakeSlab { id: 99, lock: s1.clone(), dropped_unlocked: d1.clone() })
+                },
+                |v, made| {
+                    if let Some(&existing) = v.first() {
+                        (Some(existing), Some(made))
+                    } else {
+                        let id = made.id;
+                        v.push(id);
+                        std::mem::forget(made);
+                        (Some(id), None)
+                    }
+                },
+            )
+        });
+
+        in_alloc.wait();
+        // Acquire `slabs` while `t1` is inside `alloc` (would deadlock if lock were held)
+        // and install slab 7 so `t1` deduplicates and drops its spare strictly unlocked.
+        slabs.lock().unwrap().push(7);
+        installed.wait();
+
+        assert_eq!(t1.join().unwrap(), Some(7));
+        assert_eq!(*slabs.lock().unwrap(), vec![7]);
+        assert!(dropped_unlocked.load(Ordering::Relaxed));
     }
 }
