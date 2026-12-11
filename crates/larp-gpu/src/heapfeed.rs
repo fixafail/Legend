@@ -225,8 +225,11 @@ struct Heap {
 }
 
 /// Maximum announcement size buffered into cached RAM for coalescing before
-/// upload staging (`heapfeed` small-write coalescer).
-const SMALL_MAX: usize = 4096;
+/// upload staging (`heapfeed` small-write coalescer). Raised from 4 KiB to
+/// 16 KiB (F4) so 4–16 KiB dynamic uploads stay off write-combined staging,
+/// avoid `SHARD_WRITING` stalls, and coalesce across shards.
+const SMALL_MAX: usize = 16 * 1024;
+const _: () = assert!(SMALL_MAX <= u16::MAX as usize);
 /// Default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
@@ -235,10 +238,10 @@ const SMALL_MAX: usize = 4096;
 /// without crossing `cards_own`.
 const COALESCE_GAP: u64 = 2048;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
-const SCRATCH_CAP: usize = 4 << 20;
+const SCRATCH_CAP: usize = 8 << 20;
 /// Maximum cached-RAM scratch buffered per shard between submissions before
 /// falling back to the unlocked direct staging path for that piece.
-const SHARD_SCRATCH_CAP: usize = 1 << 20;
+const SHARD_SCRATCH_CAP: usize = 2 << 20;
 /// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
 /// bytes, but each announcement also keeps a `SmallWrite` and each flush plan a
 /// `CoalescedBlock` per sparse write, so the count is capped separately: the
@@ -3228,6 +3231,17 @@ fn drain_for_send(number: u64, only_if_idle: bool) -> Option<(Vec<Queued>, ID3D1
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = drain_for_send(number, false)?;
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
+    Some((queued, buffer))
+}
+
+/// Non-blocking variant of [`take_for_send`] for early copy-queue DMA at
+/// `Host::submit` entry (F2): drains only when no unlocked shard writer is
+/// currently copying in this generation, preserving strict global `seq` order.
+pub(crate) fn take_for_send_if_idle(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (queued, buffer) = drain_for_send(number, true)?;
     if crate::cardzones::times() {
         lie(&queued);
     }

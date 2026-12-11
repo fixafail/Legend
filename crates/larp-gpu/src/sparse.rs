@@ -182,6 +182,11 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
+/// Lock-free check for pending sparse tile mappings or unmappings.
+pub(crate) fn has_pending() -> bool {
+    PENDING.load(Ordering::Acquire)
+}
+
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
 

@@ -71,6 +71,10 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Pending>,
+    /// Serializes `owned_upload` / `first_sends` snapshots of this single
+    /// `Shadow` so `read_title` can run completely outside global `OWNED_SENDS`
+    /// while preserving strict same-buffer monotonicity (F3).
+    upload_lock: Mutex<()>,
     /// How many submissions not yet copied back declared each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
     flights: Mutex<Flights>,
@@ -2211,6 +2215,7 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            upload_lock: Mutex::new(()),
             flights: Mutex::default(),
             before: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
@@ -4101,12 +4106,51 @@ impl OwnedSend {
 struct Sends {
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
+    /// Number of unlocked `read_title` staging copies currently in flight
+    /// outside [`OWNED_SENDS`] (F3).
+    in_flight: usize,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
+    in_flight: 0,
 });
+
+/// Notified whenever `Sends::in_flight` drops to 0.
+static OWNED_IN_FLIGHT_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Panic-safe RAII ticket representing one in-flight unlocked `read_title`
+/// staging copy cut from [`OWNED_SENDS`].
+struct InFlightUploadGuard {
+    armed: bool,
+}
+
+impl InFlightUploadGuard {
+    fn finish(mut self, send: OwnedSend) {
+        self.armed = false;
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        sends.sends.push(send);
+        sends.in_flight = sends.in_flight.saturating_sub(1);
+        OWNED_WAITING.store(true, Ordering::Release);
+        if sends.in_flight == 0 {
+            OWNED_IN_FLIGHT_DONE.notify_all();
+        }
+    }
+}
+
+impl Drop for InFlightUploadGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            sends.in_flight = sends.in_flight.saturating_sub(1);
+            if sends.in_flight == 0 {
+                OWNED_IN_FLIGHT_DONE.notify_all();
+            }
+        }
+    }
+}
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
@@ -4159,30 +4203,31 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
-) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
+) -> Result<(crate::staging::Piece, InFlightUploadGuard), crate::staging::Want> {
     let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     let piece = sends.staging.cut_from(len, made)?;
+    sends.in_flight += 1;
     OWNED_WAITING.store(true, Ordering::Release);
-    Ok((sends, piece))
+    Ok((piece, InFlightUploadGuard { armed: true }))
 }
 
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
-/// `Host::small_send`). The piece is cut, the bytes read and the upload
-/// queued in one section of [`OWNED_SENDS`]: a later upload holds later
-/// bytes, whichever threads make them. Upload memory is made with the lock
-/// let go (`crate::staging`): the submitting thread waits for this lock.
+/// `Host::small_send`). Per-`Shadow` `upload_lock` preserves strict same-buffer
+/// monotonicity while `read_title` runs completely outside global [`OWNED_SENDS`]
+/// so recording threads and `BUFFERS.write()` never convoy on multi-MB copies (F3).
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    let _per_shadow = shadow.upload_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut made: Option<crate::staging::Made> = None;
-    loop {
+    let (piece, ticket) = loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
-                // (Made for another length: dropped unlocked.)
-                drop(made);
-                return;
+                sends.in_flight += 1;
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                break (piece, InFlightUploadGuard { armed: true });
             }
             Err(want) => {
                 drop(sends);
@@ -4196,7 +4241,11 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 }
             }
         }
-    }
+    };
+    owned_upload_unlocked(piece, ticket, shadow, why);
+    drop(_per_shadow);
+    // (Made for another length: dropped unlocked.)
+    drop(made);
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
@@ -4213,12 +4262,12 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
-/// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
-/// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
-fn owned_upload_held(
-    mut sends: std::sync::MutexGuard<'static, Sends>,
+/// Runs `read_title` completely outside global [`OWNED_SENDS`] (under the
+/// caller's per-`Shadow` `upload_lock`), then publishes the completed
+/// [`OwnedSend`] and releases its [`InFlightUploadGuard`].
+fn owned_upload_unlocked(
     piece: crate::staging::Piece,
+    ticket: InFlightUploadGuard,
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
@@ -4272,8 +4321,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    OWNED_WAITING.store(true, Ordering::Release);
+    ticket.finish(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4282,13 +4330,33 @@ pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
+/// Non-blocking early drain of already-completed non-readback uploads for
+/// early copy-queue DMA at `Host::submit` entry (F2). Leaves readback uploads
+/// and any currently in-flight unlocked `read_title` copies for the late drain.
+pub(crate) fn take_ready_non_readback_owned_sends(number: u64) -> Vec<OwnedSend> {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if s.sends.is_empty() {
+        return Vec::new();
+    }
+    let (readbacks, ready_up): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut s.sends).into_iter().partition(|send| send.copy.readback().is_some());
+    s.sends = readbacks;
+    for send in &ready_up {
+        s.staging.taken(send.arena, number);
+    }
+    OWNED_WAITING.store(!s.sends.is_empty() || s.in_flight > 0, Ordering::Release);
+    ready_up
+}
+
 /// The uploads waiting, in the order they were made, taken by submission
-/// `number`: the caller copies each ahead of the submission's lists and
-/// retires the upload buffers of their own once they are on the queue. The
-/// arenas they were cut from are used again once that submission has
-/// finished.
+/// `number`: waits for any unlocked `read_title` copies already cut before
+/// taking the completed list so every upload started before submit lands ahead
+/// of this submission's GPU lists.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    s = OWNED_IN_FLIGHT_DONE
+        .wait_while(s, |s| s.in_flight > 0)
+        .unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
@@ -4908,11 +4976,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            let copy_upload_lock = if first && !no_memory {
+                Some(copy.upload_lock.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
             let sends = if first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
-                        // Nothing stored: both locks let go while it is made.
+                        // Nothing stored: release locks while upload memory is made.
+                        drop(copy_upload_lock);
                         drop(map);
                         drop(upload.take());
                         match want.make() {
@@ -4941,10 +5015,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((piece, ticket)) => owned_upload_unlocked(piece, ticket, &copy, Upload::First),
                 None if first => no_upload(&copy),
                 None => {}
             }
+            drop(copy_upload_lock);
             if let Some(old) = old {
                 crate::host::retire(old);
             }

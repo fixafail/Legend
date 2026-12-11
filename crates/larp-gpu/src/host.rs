@@ -8648,24 +8648,72 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64) {
-        let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
-        let owned_all = if crate::shadow::owned_sends_waiting() {
-            crate::shadow::owned_sends(number)
+    /// True when sending `pieces` would require a graphics-queue sparse tile
+    /// update or a `copy_queue.Wait(&tiles_fence)` barrier (8–12 GB sparse GPUs).
+    fn tiles_wait_needed(&self) -> bool {
+        crate::sparse::has_pending()
+            || self.tiles_sent.load(Ordering::Acquire) > self.tiles_waited.load(Ordering::Acquire)
+    }
+
+    /// Dispatches `pieces`, non-readback `owned_sends` (`up`), and `heapfeed`
+    /// copies onto the copy queue with zero per-copy COM clones and batched
+    /// retirement. On 8–12 GB sparse GPUs where `tiles_fence` is pending,
+    /// independent `up` + `heap` DMA runs *before* `copies_behind_tiles()` so
+    /// unrelated uploads never stall behind sparse geometry tile mappings (F2).
+    fn dispatch_copy_batch(
+        &self,
+        number: u64,
+        pieces: Vec<CopyUp>,
+        up: Vec<crate::shadow::OwnedSend>,
+        heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+    ) -> bool {
+        let independent_n = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + independent_n;
+        if total == 0 {
+            return false;
+        }
+        let split_for_tiles = !pieces.is_empty() && independent_n > 0 && self.tiles_wait_needed();
+        if split_for_tiles {
+            let mut independent: Vec<CopyRef<'_>> = Vec::with_capacity(independent_n);
+            for send in &up {
+                independent.push(CopyRef {
+                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    to: &send.copy.buffer,
+                    from: &send.upload,
+                    offset: send.offset,
+                    at: 0,
+                    len: send.len,
+                });
+            }
+            if let Some((ref queued, ref buffer)) = heap {
+                for q in queued {
+                    independent.push(CopyRef {
+                        class: CopyClass::Heap,
+                        to: buffer,
+                        from: &q.buffer,
+                        offset: q.offset,
+                        at: q.at,
+                        len: q.len,
+                    });
+                }
+            }
+            self.copy_send_refs(number, &independent);
+            drop(independent);
+            crate::sparse::send(self);
+            self.copies_behind_tiles();
+            let piece_refs: Vec<CopyRef<'_>> = pieces
+                .iter()
+                .map(|c| CopyRef {
+                    class: c.class,
+                    to: &c.to,
+                    from: &c.from,
+                    offset: c.offset,
+                    at: c.at,
+                    len: c.len,
+                })
+                .collect();
+            self.copy_send_refs(number, &piece_refs);
         } else {
-            Vec::new()
-        };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
-        let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
-        } else {
-            None
-        };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
-        if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
@@ -8704,35 +8752,79 @@ impl Host {
                 }
             }
             self.copy_send_refs(number, &copies);
-            drop(copies);
-            if !pieces.is_empty() {
-                crate::pieces::sent(&pieces);
+        }
+        if !pieces.is_empty() {
+            crate::pieces::sent(&pieces);
+        }
+        let mut retired_bytes: usize = pieces
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
+            Vec::with_capacity(up.len());
+        for send in up {
+            if send.own_buffer() {
+                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_up.push(send.upload);
             }
-            let mut retired_bytes: usize = pieces
-                .iter()
-                .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
-            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-            let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
-                Vec::with_capacity(up.len());
-            for send in up {
-                if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                    retired_up.push(send.upload);
+            retired_shadows.push(send.copy);
+        }
+        if let Some((queued, _buffer)) = heap {
+            for q in queued {
+                if q.arena.is_none() {
+                    retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                    retired_up.push(q.buffer);
                 }
-                retired_shadows.push(send.copy);
-            }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
-                    if q.arena.is_none() {
-                        retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
-                    }
-                }
-            }
-            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
+        if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+            retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+        }
+        true
+    }
+
+    /// Speculative early copy-queue DMA at `Host::submit` entry (before
+    /// `ask_once`, deferred steps, snapshots, and `texture_send`): kicks off
+    /// already-completed non-readback `owned_sends`, non-sparse `pieces`, and
+    /// idle `heapfeed` copies in one batch and signals `copy_fence` immediately
+    /// so PCIe DMA overlaps with CPU submission preparation (F2).
+    fn early_copy_send(&self, number: u64) -> bool {
+        let _zone = larp_tracy::zone!("early_copy_send");
+        let pieces = if !self.tiles_wait_needed() {
+            crate::pieces::take()
+        } else {
+            Vec::new()
+        };
+        let up = if crate::shadow::owned_sends_waiting() {
+            crate::shadow::take_ready_non_readback_owned_sends(number)
+        } else {
+            Vec::new()
+        };
+        let heap = if crate::heapfeed::queued() {
+            crate::heapfeed::take_for_send_if_idle(number)
+        } else {
+            None
+        };
+        self.dispatch_copy_batch(number, pieces, up, heap)
+    }
+
+    fn small_and_heap_send(&self, number: u64) {
+        let _zone = larp_tracy::zone!("small_and_heap_send");
+        let pieces = crate::pieces::take();
+        let owned_all = if crate::shadow::owned_sends_waiting() {
+            crate::shadow::owned_sends(number)
+        } else {
+            Vec::new()
+        };
+        let (owned, up): (Vec<_>, Vec<_>) = owned_all
+            .into_iter()
+            .partition(|send| send.copy.readback().is_some());
+        let heap = if crate::heapfeed::queued() {
+            crate::heapfeed::take_for_send(number)
+        } else {
+            None
+        };
+        self.dispatch_copy_batch(number, pieces, up, heap);
         if owned.is_empty() {
             return;
         }
@@ -11560,7 +11652,12 @@ impl Host {
         // the fence has already landed. Any delta writes announced during
         // preparation are drained by the late send below and signalled before
         // `behind_copies()`.
-        if crate::heapfeed::queued() {
+        if crate::perf_flags::opt_copy_batch() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            if self.early_copy_send(this_submission) {
+                self.signal_copies();
+            }
+        } else if crate::heapfeed::queued() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             if crate::heapfeed::send_if_idle(self, this_submission) {
                 self.signal_copies();
