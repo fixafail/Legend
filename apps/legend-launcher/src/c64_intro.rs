@@ -1,0 +1,691 @@
+//! Authentic 50-Hz C64 prestart renderer and lightweight native Win32 GDI
+//! window (zero OpenGL / D3D12 context, zero artificial wait).
+//!
+//! Clean-room Rust port of `c64_prestart_renderer.cpp` using embedded
+//! `assets/intro/image.png` (768x544) and `assets/intro/font.prg` (2050 bytes).
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, ensure};
+
+use crate::config::{c64_hud_title, decode_png_rgba};
+use crate::system_probe::CacheStats;
+
+pub const WIDTH: usize = 768;
+pub const HEIGHT: usize = 544;
+
+const INTRO_IMAGE_PNG: &[u8] = include_bytes!("../assets/intro/image.png");
+const INTRO_FONT_PRG: &[u8] = include_bytes!("../assets/intro/font.prg");
+const _: () = assert!(INTRO_FONT_PRG.len() == 2050);
+
+/// Six metallic shades cycling across the 50-Hz scroller (grayscale: BGRA == RGBA).
+const METALLIC_COLORS: [u32; 6] = [
+    0xFF4A_4A4A,
+    0xFF7B_7B7B,
+    0xFFB2_B2B2,
+    0xFFFF_FFFF,
+    0xFFB2_B2B2,
+    0xFF7B_7B7B,
+];
+
+/// Maps ASCII characters to the C64 charset screencode in `assets/intro/font.prg`.
+///
+/// `font.prg` stores a circled group emblem at screencode 48 (`'0'`), so `'O'` (15)
+/// is used for digit zero — matching the reference renderer.
+pub fn screen_code(c: char) -> usize {
+    if c == '0' {
+        return 15;
+    }
+    let up = c.to_ascii_uppercase();
+    if (' '..='_').contains(&up) {
+        (up as usize) & 63
+    } else {
+        32
+    }
+}
+
+/// Decides whether the lightweight C64 prestart window should be displayed
+/// during launch.
+///
+/// Strict zero-artificial-wait rule:
+/// - Warm cache (`shaders/` populated AND `created-pipelines.bin` present) with no
+///   prewarm request returns `false` -> direct launch with 0 ms overhead.
+/// - Cold cache OR explicit prewarm returns `true` -> shown ONLY while boot/compile
+///   work is active and closed immediately when the game window opens.
+pub fn should_show_cold_intro(cache: &CacheStats, prewarm_requested: bool) -> bool {
+    prewarm_requested || !cache.is_warm()
+}
+
+/// Parses a single `larp.exe` log line into an uppercase C64 scroller status
+/// message when a meaningful startup or compile milestone occurs.
+pub fn status_from_log_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("D3D12 device made") {
+        return Some("D3D12 DEVICE READY  INITIALIZING SHADER PIPELINE".to_owned());
+    }
+    if trimmed.contains("creations in earlier runs are queued") {
+        return Some("WARMING PIPELINE CACHE  COMPILING SAVED PSOS".to_owned());
+    }
+    if trimmed.contains("every queued one is made") {
+        return Some("PIPELINES READY  HANDING OFF TO TITLE".to_owned());
+    }
+    if trimmed.contains("render phases are built") {
+        return Some("RENDER PHASES BUILT  OPENING GAME WINDOW".to_owned());
+    }
+    if trimmed.starts_with("build ") || trimmed.starts_with("build\t") {
+        return Some("LOADING TITLE BINARY  VERIFYING BUILD".to_owned());
+    }
+    if trimmed.starts_with("bound ") || trimmed.starts_with("bound\t") {
+        return Some("BINDING XBOX SERIES HLE IMPORTS  PREPARING RUNTIME".to_owned());
+    }
+    if trimmed.contains("shader") && (trimmed.contains("translating") || trimmed.contains("compiled") || trimmed.contains("misses")) {
+        return Some("COMPILING RDNA 2 SHADERS TO SM 6.6 DXIL  PLEASE WAIT".to_owned());
+    }
+    if trimmed.contains("pipeline") && (trimmed.contains("queued") || trimmed.contains("compiling") || trimmed.contains("warming")) {
+        return Some("BUILDING DIRECT3D 12 PIPELINE STATE OBJECTS".to_owned());
+    }
+    None
+}
+
+/// CPU software renderer for the 768x544 50-Hz C64 prestart screen.
+///
+/// Pixels are stored as `0xAARRGGBB` (`[B, G, R, A]` in little-endian memory)
+/// for direct zero-copy blitting with Win32 `StretchDIBits`.
+pub struct C64Renderer {
+    background: Vec<u32>,
+    frame: Vec<u32>,
+    font: [[u16; 8]; 64],
+    visible: [char; 21],
+    fields: Vec<String>,
+    current: Vec<char>,
+    latest: String,
+    next_field: usize,
+    cursor: usize,
+    emitted: u64,
+}
+
+impl C64Renderer {
+    pub fn new() -> Result<Self> {
+        let (w, h, rgba) = decode_png_rgba(INTRO_IMAGE_PNG)?;
+        ensure!(
+            w as usize == WIDTH && h as usize == HEIGHT,
+            "unexpected intro PNG dimensions {w}x{h}, expected {WIDTH}x{HEIGHT}"
+        );
+
+        let mut background = Vec::with_capacity(WIDTH * HEIGHT);
+        for px in rgba.chunks_exact(4) {
+            // Convert RGBA8 -> Win32 BI_RGB BGRA (`0xAARRGGBB` in LE memory).
+            background.push(u32::from_le_bytes([px[2], px[1], px[0], px[3]]));
+        }
+
+        let mut font = [[0u16; 8]; 64];
+        for g in 0..64 {
+            for y in 0..8 {
+                let offset = 2 + g * 8 + y;
+                font[g][y] = (u16::from(INTRO_FONT_PRG[offset]) << 8)
+                    | u16::from(INTRO_FONT_PRG[offset + 1024]);
+            }
+        }
+
+        let frame = background.clone();
+        Ok(Self {
+            background,
+            frame,
+            font,
+            visible: [' '; 21],
+            fields: Vec::new(),
+            current: Vec::new(),
+            latest: String::new(),
+            next_field: 0,
+            cursor: 0,
+            emitted: 0,
+        })
+    }
+
+    /// Updates the scroller status text (fields separated by double spaces `"  "`).
+    /// Changing the leading phase resets `next_field` after the field currently in flight.
+    pub fn message(&mut self, status: &str) {
+        if status == self.latest {
+            return;
+        }
+        self.latest.clear();
+        self.latest.push_str(status);
+
+        let mut updated = Vec::new();
+        let mut rest = status;
+        while !rest.is_empty() {
+            match rest.find("  ") {
+                Some(end) => {
+                    if end > 0 {
+                        updated.push(rest[..end].to_owned());
+                    }
+                    rest = &rest[end + 2..];
+                }
+                None => {
+                    updated.push(rest.to_owned());
+                    break;
+                }
+            }
+        }
+
+        if !updated.is_empty()
+            && (self.fields.is_empty() || self.fields.first() != updated.first())
+        {
+            self.next_field = 0;
+        }
+        self.fields = updated;
+    }
+
+    /// Renders tick `tick50` (50 Hz PAL) with the centered top HUD line.
+    pub fn draw(&mut self, tick50: u64, hud: &str) {
+        // At 200 pixels/s each 32px-wide character crosses the right edge in 8 PAL ticks.
+        let chars = tick50.div_ceil(8);
+        while self.emitted < chars {
+            if self.cursor >= self.current.len() {
+                if self.fields.is_empty() {
+                    self.current = vec![' '];
+                } else {
+                    let idx = self.next_field % self.fields.len();
+                    self.next_field += 1;
+                    let mut next = self.fields[idx].clone();
+                    next.push_str("  ");
+                    self.current = next.chars().collect();
+                }
+                self.cursor = 0;
+            }
+            let slot = (self.emitted as usize) % self.visible.len();
+            self.visible[slot] = self.current[self.cursor];
+            self.cursor += 1;
+            self.emitted += 1;
+        }
+
+        const LEFT: usize = (WIDTH - 640) / 2;
+        const TOP: usize = 489;
+        let distance = tick50 * 4;
+
+        for y in 0..32 {
+            let start = (TOP + y) * WIDTH + LEFT;
+            self.frame[start..start + 640]
+                .copy_from_slice(&self.background[start..start + 640]);
+            for x in 0..640usize {
+                let dx = distance + x as u64;
+                if dx < 640 {
+                    continue;
+                }
+                let pos = dx - 640;
+                let glyph = screen_code(self.visible[((pos / 32) as usize) % self.visible.len()]);
+                if (self.font[glyph][y / 4] & (0x8000u16 >> ((pos % 32) / 2))) != 0 {
+                    let shade = (((x as u64 / 16 + tick50) % 30) / 5) as usize;
+                    self.frame[start + x] = METALLIC_COLORS[shade];
+                }
+            }
+        }
+
+        // Top HUD line at y = 12..20.
+        self.frame[12 * WIDTH..20 * WIDTH]
+            .copy_from_slice(&self.background[12 * WIDTH..20 * WIDTH]);
+        let hud_chars: Vec<char> = hud.chars().take(WIDTH / 9).collect();
+        let count = hud_chars.len();
+        let x_origin = (WIDTH - count * 9) / 2;
+        for (i, &ch) in hud_chars.iter().enumerate() {
+            let glyph = screen_code(ch);
+            for y in 0..8 {
+                for x in 0..8 {
+                    if (self.font[glyph][y] & (0xC000u16 >> (2 * x))) != 0 {
+                        self.frame[(12 + y) * WIDTH + x_origin + 9 * i + x] = METALLIC_COLORS[1];
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn pixels(&self) -> &[u32] {
+        &self.frame
+    }
+}
+
+/// Shared handle for driving an open Win32 GDI C64 Intro window from another thread.
+#[derive(Clone)]
+pub struct IntroHandle {
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
+}
+
+impl IntroHandle {
+    pub fn new(initial_status: impl Into<String>) -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(Mutex::new(initial_status.into())),
+        }
+    }
+
+    pub fn set_status(&self, msg: impl Into<String>) {
+        if let Ok(mut guard) = self.status.lock() {
+            *guard = msg.into();
+        }
+    }
+
+    pub fn request_close(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn current_status(&self) -> String {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Launches the preview C64 Intro window on its own lightweight thread.
+/// Clicking anywhere, pressing Esc/Space/Enter, or closing the window exits immediately.
+pub fn spawn_preview_window(active_flag: Arc<AtomicBool>) {
+    if active_flag.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let handle = IntroHandle::new(
+            "LEGEND COMPATIBILITY LAYER  RDNA 2 TO SM 6.6 DXIL  COLD CACHE PRESTART PREVIEW  PRESS ESC OR CLICK TO CLOSE",
+        );
+        let hud = c64_hud_title();
+        let _ = run_native_gdi_window(&handle, &hud, true);
+        active_flag.store(false, Ordering::Release);
+    });
+}
+
+/// Runs the native Win32 GDI 50-Hz C64 Intro window on the current thread until
+/// `handle.request_close()` is called or the user closes it.
+#[cfg(windows)]
+pub fn run_native_gdi_window(
+    handle: &IntroHandle,
+    hud_title: &str,
+    close_on_click: bool,
+) -> Result<()> {
+    use std::ffi::c_void;
+    use std::sync::Once;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, GetDC,
+        PAINTSTRUCT, ReleaseDC, SRCCOPY, StretchDIBits,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AdjustWindowRectEx, CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
+        DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetSystemMetrics,
+        GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+        RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetForegroundWindow,
+        SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+        WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCCREATE, WM_PAINT, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW,
+        WS_OVERLAPPED, WS_SYSMENU,
+    };
+
+    struct WindowState {
+        renderer: C64Renderer,
+        stop: Arc<AtomicBool>,
+        close_on_click: bool,
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_NCCREATE => {
+                    let cs = lparam
+                        as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+                    if !cs.is_null() {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_ERASEBKGND => 1,
+                WM_PAINT => {
+                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
+                    if !ptr.is_null() && !hdc.is_null() {
+                        let st = &*ptr;
+                        blit_frame(hwnd, hdc, st.renderer.pixels());
+                    }
+                    EndPaint(hwnd, &ps);
+                    0
+                }
+                WM_KEYDOWN => {
+                    let key = wparam as u16;
+                    if key == VK_ESCAPE || key == VK_RETURN || key == VK_SPACE {
+                        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
+                        if !ptr.is_null() {
+                            (*ptr).stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    0
+                }
+                WM_LBUTTONDOWN => {
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
+                    if !ptr.is_null() && (*ptr).close_on_click {
+                        (*ptr).stop.store(true, Ordering::Relaxed);
+                    }
+                    0
+                }
+                WM_CLOSE | WM_DESTROY => {
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
+                    if !ptr.is_null() {
+                        (*ptr).stop.store(true, Ordering::Relaxed);
+                    }
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    unsafe fn blit_frame(
+        hwnd: HWND,
+        hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+        pixels: &[u32],
+    ) {
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(hwnd, &mut rect) };
+        let dst_w = (rect.right - rect.left).max(1);
+        let dst_h = (rect.bottom - rect.top).max(1);
+        let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: WIDTH as i32,
+            biHeight: -(HEIGHT as i32), // Top-down DIB.
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        unsafe {
+            StretchDIBits(
+                hdc,
+                0,
+                0,
+                dst_w,
+                dst_h,
+                0,
+                0,
+                WIDTH as i32,
+                HEIGHT as i32,
+                pixels.as_ptr().cast::<c_void>(),
+                &bmi,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+
+    let mut renderer = C64Renderer::new()?;
+    renderer.message(&handle.current_status());
+    renderer.draw(0, hud_title);
+
+    let mut state = Box::new(WindowState {
+        renderer,
+        stop: handle.stop.clone(),
+        close_on_click,
+    });
+
+    let class_name: Vec<u16> = "LegendC64PrestartClass\0".encode_utf16().collect();
+    let title: Vec<u16> = format!("Legend · {hud_title}\0").encode_utf16().collect();
+
+    // SAFETY: Standard Win32 module handle, class registration, and window creation.
+    let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    static REGISTER_ONCE: Once = Once::new();
+    REGISTER_ONCE.call_once(|| unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+    });
+
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    let ex_style = WS_EX_APPWINDOW;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: WIDTH as i32,
+        bottom: HEIGHT as i32,
+    };
+    unsafe { AdjustWindowRectEx(&mut rect, style, 0, ex_style) };
+    let win_w = rect.right - rect.left;
+    let win_h = rect.bottom - rect.top;
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let pos_x = ((screen_w - win_w) / 2).max(0);
+    let pos_y = ((screen_h - win_h) / 2).max(0);
+
+    let state_ptr: *mut WindowState = &mut *state;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            style,
+            pos_x,
+            pos_y,
+            win_w,
+            win_h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance,
+            state_ptr.cast::<c_void>(),
+        )
+    };
+    ensure!(!hwnd.is_null(), "failed to create Win32 C64 intro window");
+
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+
+    let start = Instant::now();
+    let mut last_tick = u64::MAX;
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+
+    while !handle.is_closed() {
+        while unsafe { PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) } != 0 {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if handle.is_closed() {
+            break;
+        }
+
+        let tick50 = (start.elapsed().as_millis() / 20) as u64;
+        if tick50 != last_tick {
+            last_tick = tick50;
+            let status = handle.current_status();
+            state.renderer.message(&status);
+            state.renderer.draw(tick50, hud_title);
+            let hdc = unsafe { GetDC(hwnd) };
+            if !hdc.is_null() {
+                unsafe {
+                    blit_frame(hwnd, hdc, state.renderer.pixels());
+                    ReleaseDC(hwnd, hdc);
+                }
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn run_native_gdi_window(
+    _handle: &IntroHandle,
+    _hud_title: &str,
+    _close_on_click: bool,
+) -> Result<()> {
+    Ok(())
+}
+
+/// Checks whether a given PID owns any visible top-level non-zero-sized window.
+#[cfg(windows)]
+pub fn process_has_visible_window(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClientRect, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    struct Probe {
+        pid: u32,
+        found: bool,
+    }
+
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> i32 {
+        unsafe {
+            let probe = &mut *(lparam as *mut Probe);
+            let mut win_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == probe.pid && IsWindowVisible(hwnd) != 0 {
+                let mut rc: RECT = std::mem::zeroed();
+                if GetClientRect(hwnd, &mut rc) != 0
+                    && (rc.right - rc.left) >= 320
+                    && (rc.bottom - rc.top) >= 200
+                {
+                    probe.found = true;
+                    return 0; // Stop enumerating.
+                }
+            }
+            1
+        }
+    }
+
+    let mut probe = Probe { pid, found: false };
+    // SAFETY: `probe` lives on stack for the synchronous duration of `EnumWindows`.
+    unsafe {
+        EnumWindows(Some(callback), (&mut probe as *mut Probe) as LPARAM);
+    }
+    probe.found
+}
+
+#[cfg(not(windows))]
+pub fn process_has_visible_window(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_code_maps_zero_to_o_and_folds_lowercase() {
+        assert_eq!(screen_code('0'), 15);
+        assert_eq!(screen_code('O'), 15);
+        assert_eq!(screen_code('a'), 1);
+        assert_eq!(screen_code('A'), 1);
+        assert_eq!(screen_code(' '), 32);
+        assert_eq!(screen_code('~'), 32);
+    }
+
+    #[test]
+    fn renderer_decodes_assets_and_draws_hud_and_scroller() {
+        let mut r = C64Renderer::new().expect("embedded C64 assets decode cleanly");
+        assert_eq!(r.pixels().len(), WIDTH * HEIGHT);
+        let initial = r.pixels().to_vec();
+
+        r.message("WARMING PIPELINE CACHE  COMPILING SHADERS");
+        r.draw(0, "LEGEND V0.1.0 (TESTSHA)");
+        // HUD at rows 12..20 must differ from blank background.
+        let hud_changed = (12 * WIDTH..20 * WIDTH).any(|i| r.pixels()[i] != initial[i]);
+        assert!(hud_changed, "HUD text must render onto top rows");
+
+        // Advance past right edge so scroller glyphs visibly enter rows 489..521.
+        for tick in 1..=200 {
+            r.draw(tick, "LEGEND V0.1.0 (TESTSHA)");
+        }
+        let scroller_changed = (489 * WIDTH..521 * WIDTH).any(|i| r.pixels()[i] != initial[i]);
+        assert!(scroller_changed, "50-Hz metallic scroller must draw into rows 489..521");
+    }
+
+    #[test]
+    fn warm_vs_cold_intro_policy_enforces_zero_artificial_wait() {
+        let cold_empty = CacheStats::default();
+        assert!(should_show_cold_intro(&cold_empty, false));
+
+        let cold_no_pipelines = CacheStats {
+            shaders_files: 1200,
+            has_created_pipelines_bin: false,
+            ..CacheStats::default()
+        };
+        assert!(should_show_cold_intro(&cold_no_pipelines, false));
+
+        let cold_no_shaders = CacheStats {
+            shaders_files: 0,
+            has_created_pipelines_bin: true,
+            ..CacheStats::default()
+        };
+        assert!(should_show_cold_intro(&cold_no_shaders, false));
+
+        let warm = CacheStats {
+            shaders_files: 25_000,
+            has_created_pipelines_bin: true,
+            ..CacheStats::default()
+        };
+        // Warm cache launches directly with 0 ms delay (no intro!).
+        assert!(!should_show_cold_intro(&warm, false));
+        // Explicit prewarm still shows the intro while prewarm runs.
+        assert!(should_show_cold_intro(&warm, true));
+    }
+
+    #[test]
+    fn parses_real_larp_startup_milestones_into_c64_status() {
+        assert!(status_from_log_line("INFO larp_gpu::host: host device: D3D12 device made").is_some());
+        assert!(status_from_log_line("INFO larp_gpu::pipeline::make: pipelines: those of the title's creations in earlier runs are queued").is_some());
+        assert!(status_from_log_line("INFO larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input").is_some());
+        assert!(status_from_log_line("   ").is_none());
+    }
+
+    #[test]
+    fn renderer_phase_update_does_not_rewind_visible_scroller() {
+        let mut r = C64Renderer::new().unwrap();
+        r.message("PHASE ONE  DETAIL A");
+        for tick in 0..80 {
+            r.draw(tick, "LEGEND");
+        }
+        let emitted_before = r.emitted;
+        r.message("PHASE TWO  DETAIL B");
+        r.draw(81, "LEGEND");
+        assert!(r.emitted >= emitted_before);
+        assert_eq!(r.fields[0], "PHASE TWO");
+    }
+}
