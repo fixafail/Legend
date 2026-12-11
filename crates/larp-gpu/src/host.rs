@@ -9404,6 +9404,16 @@ impl Host {
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: Vec<Declared> = back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        // Fast path: skip `flights()` and `QUEUE_ORDER` when no carded copy has
+        // declared writes, pending dirty/sent ranges (read-only hint, Audit X7),
+        // or queued host-to-host copies.
+        if card_before_can_skip(
+            declared.is_empty(),
+            crate::shadow::card_dirty_hint(),
+            CARD_COPIES.with(|c| c.borrow().is_empty()),
+        ) {
+            return None;
+        }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
@@ -10188,6 +10198,11 @@ impl Host {
         }
         // Outside the lock: no slot of these plans is written over before
         // their tickets are landed (`inflight_tickets_landed`, after this).
+        // The pieces' guards opened together, copy by copy, before any is
+        // put back.
+        for chunk in pieces.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
+            chunk[0].0.opening(chunk.iter().map(|(_, lo, hi, _, _)| (*lo, *hi - *lo)));
+        }
         let mut title = Vec::new();
         let (mut written, mut bytes) = (0, 0u64);
         for (shadow, lo, hi, at, after) in &pieces {
@@ -20162,6 +20177,11 @@ mod mips_retire_batch_tests {
 }
 
 #[inline]
+fn card_before_can_skip(declared_empty: bool, dirty_hint: bool, copies_empty: bool) -> bool {
+    declared_empty && !dirty_hint && copies_empty
+}
+
+#[inline]
 fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() -> R) -> R {
     if queue == crate::queues::GRAPHICS {
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -20173,7 +20193,7 @@ fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() ->
 
 #[cfg(test)]
 mod graphics_queue_lock_tests {
-    use super::{ClockCore, with_graphics_lock_for};
+    use super::{ClockCore, card_before_can_skip, with_graphics_lock_for};
     use std::sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -20295,5 +20315,21 @@ mod graphics_queue_lock_tests {
         assert_eq!(gfx_handle.join().unwrap(), 1);
         assert!(!core.queues[crate::queues::GRAPHICS].lock().unwrap().idle);
         assert!(!core.queues[crate::queues::COMPUTE].lock().unwrap().idle);
+    }
+
+    #[test]
+    fn card_before_early_return_skips_only_when_all_three_inputs_are_clean() {
+        for declared_empty in [false, true] {
+            for dirty_hint in [false, true] {
+                for copies_empty in [false, true] {
+                    let expected = declared_empty && !dirty_hint && copies_empty;
+                    assert_eq!(
+                        card_before_can_skip(declared_empty, dirty_hint, copies_empty),
+                        expected,
+                        "mismatch for declared_empty={declared_empty}, dirty_hint={dirty_hint}, copies_empty={copies_empty}"
+                    );
+                }
+            }
+        }
     }
 }

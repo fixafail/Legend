@@ -540,6 +540,20 @@ fn mark_card_dirty(
     any_dirty.store(true, Ordering::Release);
 }
 
+/// Read-only peek of whether [`card_dirty`] may have work (a range marked
+/// dirty or unmerged sent ranges still active). Unlike [`card_sweep_due`],
+/// this never clears `any_dirty` (Audit X7).
+fn card_dirty_hint_from(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
+    any_dirty.load(Ordering::Acquire) || active_sent.load(Ordering::Acquire) != 0
+}
+
+/// Read-only fast-path hint for `Host::card_before`: `false` only when no
+/// carded copy is marked dirty and none holds unmerged sent ranges. Never
+/// clears `CARD_ANY_DIRTY` (Audit X7).
+pub(crate) fn card_dirty_hint() -> bool {
+    card_dirty_hint_from(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT)
+}
+
 /// Whether a [`card_dirty`] sweep may find anything: a range marked, or
 /// sent ranges not yet merged. `any_dirty` is cleared before the sweep: a
 /// range marked after this is either taken by the sweep or sets the hint
@@ -6063,5 +6077,31 @@ mod carded_tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("shadow::wide hung after a panicking job");
         handle.join().expect("runner thread completed cleanly");
+    }
+
+    #[test]
+    fn card_dirty_hint_is_read_only_and_preserves_dirty_flag_for_sweep() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use super::{card_dirty_hint_from, card_sweep_due};
+
+        let any_dirty = AtomicBool::new(false);
+        let active_sent = AtomicUsize::new(0);
+        assert!(!card_dirty_hint_from(&any_dirty, &active_sent));
+
+        // Marking dirty makes the read-only hint return true repeatedly without clearing it.
+        any_dirty.store(true, Ordering::Release);
+        assert!(card_dirty_hint_from(&any_dirty, &active_sent));
+        assert!(card_dirty_hint_from(&any_dirty, &active_sent));
+        assert!(any_dirty.load(Ordering::Acquire), "read-only hint must not clear any_dirty");
+
+        // The real sweep still observes and consumes any_dirty afterwards.
+        assert!(card_sweep_due(&any_dirty, &active_sent));
+        assert!(!any_dirty.load(Ordering::Acquire));
+        assert!(!card_dirty_hint_from(&any_dirty, &active_sent));
+
+        // Unmerged active_sent ranges also keep the read-only hint true without modifying it.
+        active_sent.store(2, Ordering::Release);
+        assert!(card_dirty_hint_from(&any_dirty, &active_sent));
+        assert_eq!(active_sent.load(Ordering::Acquire), 2);
     }
 }
