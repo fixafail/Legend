@@ -11,8 +11,11 @@
 //! title lists keep their single submission so they share their detached
 //! recording.
 //!
-//! `LARP_SEND_AS_PREPARED` defaults to live. Set it to `0` or `off` to disable
-//! splitting, or `report` to time proposed cuts in a single submission.
+//! `LARP_SEND_AS_PREPARED` defaults to off on Legend[FAC] because our batched
+//! submission prelude and early copy-queue kick keep CPU prep fast (~4.8 ms),
+//! where splitting into 3 smaller submissions added WDDM overhead in daylight
+//! A/B testing (-0.88 FPS, +3.7 ms delta-P95). Set it to `1` / `on` / `live`
+//! to opt in, or `report` to time proposed cuts in a single submission.
 //! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
 //! target a quarter, a quarter and a half of the batch's preparation weight.
 
@@ -29,9 +32,9 @@ const LIVE: u8 = 2;
 
 fn parse_mode(value: Option<&str>) -> u8 {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => OFF,
+        Some("1" | "on" | "true" | "yes" | "live") => LIVE,
         Some("report") => REPORT,
-        _ => LIVE,
+        _ => OFF,
     }
 }
 
@@ -721,16 +724,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mode_parser_defaults_live_and_honors_off_and_report() {
-        assert_eq!(parse_mode(None), LIVE);
-        assert_eq!(parse_mode(Some("")), LIVE);
-        assert_eq!(parse_mode(Some("1")), LIVE);
-        assert_eq!(parse_mode(Some("report")), REPORT);
-        assert_eq!(parse_mode(Some(" REPORT ")), REPORT);
+    fn mode_parser_defaults_off_and_honors_live_and_report() {
+        assert_eq!(parse_mode(None), OFF);
+        assert_eq!(parse_mode(Some("")), OFF);
         assert_eq!(parse_mode(Some("0")), OFF);
         assert_eq!(parse_mode(Some("off")), OFF);
         assert_eq!(parse_mode(Some("FALSE")), OFF);
         assert_eq!(parse_mode(Some("no")), OFF);
+        assert_eq!(parse_mode(Some("1")), LIVE);
+        assert_eq!(parse_mode(Some("on")), LIVE);
+        assert_eq!(parse_mode(Some(" LIVE ")), LIVE);
+        assert_eq!(parse_mode(Some("report")), REPORT);
+        assert_eq!(parse_mode(Some(" REPORT ")), REPORT);
     }
 
     #[test]
