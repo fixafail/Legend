@@ -36,6 +36,9 @@ struct Through {
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+    /// Last [`crate::host::moment`] this alias copy buffer was used, for idle
+    /// eviction ([`let_go_idle`]).
+    used: std::sync::atomic::AtomicU64,
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -73,7 +76,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
+            Some(through) => {
+                crate::host::note_used(&through.used);
+                through.clone()
+            }
             None => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
@@ -149,6 +155,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let through = Arc::new(Through {
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
+                    used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
                 });
                 map.insert(placed as usize, through.clone());
                 through
@@ -314,12 +321,55 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
     crate::resource::host_wrote(resource as This)
 }
 
-/// The title released a resource.
+/// Whether an alias-copy [`Through`] buffer can be evicted: idle, held solely
+/// by [`THROUGH`], and with no external COM reference on its D3D12 buffer.
+#[inline]
+fn can_evict_through(idle: bool, arc_refs: usize, com_refs: u32) -> bool {
+    idle && arc_refs == 1 && com_refs == 1
+}
+
+/// Evicts idle alias-copy [`Through`] buffers that no command list holds.
+/// [`alias`] recreates them on demand and always copies fresh bytes from the
+/// source texture.
+pub(crate) fn let_go_idle() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let limit_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    let gone: Vec<Arc<Through>> = {
+        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_mut() else {
+            return;
+        };
+        let idle: Vec<usize> = map
+            .iter()
+            .filter(|(_, t)| {
+                can_evict_through(
+                    crate::host::long_ago(t.used.load(Relaxed), limit_ms, IDLE_FRAMES),
+                    Arc::strong_count(t),
+                    crate::host::references(&t.buffer),
+                )
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        idle.into_iter().filter_map(|k| map.remove(&k)).collect()
+    };
+    for through in gone {
+        crate::host::retire(through);
+    }
+}
+
+/// The title released a texture resource.
 pub(crate) fn forget(resource: usize) {
     // Its memory may be given to other textures now (one run: most of the
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    let mut written = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if !written.is_empty() {
+        written.retain(|_, d| d.5 != resource);
+    }
+    drop(written);
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -546,4 +596,17 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod through_eviction_tests {
+    use super::can_evict_through;
+
+    #[test]
+    fn through_buffer_evicts_only_when_idle_and_solely_referenced() {
+        assert!(can_evict_through(true, 1, 1));
+        assert!(!can_evict_through(false, 1, 1));
+        assert!(!can_evict_through(true, 2, 1));
+        assert!(!can_evict_through(true, 1, 2));
+    }
 }

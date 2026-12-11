@@ -1277,8 +1277,7 @@ pub(crate) struct HostTexture {
     /// read in place of asking the texture (`GetDesc`) at every use.
     flags: u32,
     /// Whether its contents come from title memory ([`fills`]), for the
-    /// memory line ([`census`]).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    /// memory line ([`census`]) and safe idle eviction ([`let_go_idle_placed`]).
     filled: bool,
     /// Its contents went up at one of the title's events (`crate::texevents`,
     /// the video write-back) since it was made.
@@ -1443,6 +1442,10 @@ struct Hosted {
     /// [`create_committed3`]): its host copy is made castable to them too
     /// (`crate::formatviews`).
     casts: Box<[u32]>,
+    /// Last [`crate::host::moment`] this texture's host copy was requested via
+    /// [`hosted`] (`make == true`), used for safe idle eviction of
+    /// [`PLACED_TEXTURES`] host copies.
+    used: std::sync::atomic::AtomicU64,
 }
 
 /// How a title texture came to be, for the texture events' counts.
@@ -1831,6 +1834,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
+    }
+    if make && made.is_some() {
+        crate::host::note_used(&r.host.used);
     }
     made.clone()
 }
@@ -2662,6 +2668,7 @@ fn new_resource(
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
             casts: casts.into(),
+            used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         },
     })
 }
@@ -2735,7 +2742,9 @@ impl Drop for Resource {
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        if self.desc.dimension != BUFFER {
+            crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        }
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
@@ -4398,6 +4407,155 @@ mod resource_desc1_tests {
     }
 }
 
+/// Eligibility predicate for idle eviction of a [`PLACED_TEXTURES`] host copy.
+///
+/// Safety invariants:
+/// - Must be idle (`idle`) and held solely by `Hosted::made` with no live
+///   command list, staged view, descriptor slot, or twin reference
+///   (`unreferenced`).
+/// - Never discards GPU-owned placed UAV/RT/depth/host-written contents while
+///   title memory is mapped: only evicts when either losslessly refillable
+///   from title memory (`!host_written && (evented || filled)`) or the title
+///   memory backing the placed view is provably unmapped (`title_unmapped()`).
+fn can_evict_placed(
+    idle: bool,
+    unreferenced: bool,
+    evented: bool,
+    filled: bool,
+    host_written: bool,
+    title_unmapped: impl FnOnce() -> bool,
+) -> bool {
+    if !idle || !unreferenced {
+        return false;
+    }
+    (!host_written && (evented || filled)) || title_unmapped()
+}
+
+/// Checks that neither a [`Twin`] nor any of its D3D12 sub-resources has an
+/// external `Arc` or COM reference (descriptor slot / in-flight list).
+fn twin_unreferenced(twin: &std::sync::Arc<Twin>) -> bool {
+    std::sync::Arc::strong_count(twin) == 1
+        && std::sync::Arc::strong_count(&twin.colour) == 1
+        && crate::host::references(&twin.colour.texture) == 1
+        && twin
+            .through
+            .as_ref()
+            .is_none_or(|b| crate::host::references(b) == 1)
+        && twin.plane.as_ref().is_none_or(|p| {
+            std::sync::Arc::strong_count(p) == 1 && crate::host::references(&p.texture) == 1
+        })
+}
+
+/// Snapshot of per-resource state evaluated by [`try_evict_made`].
+#[derive(Clone, Copy)]
+struct PlacedEvictState {
+    idle: bool,
+    evented: bool,
+    host_written: bool,
+}
+
+/// Generic single-entry eviction helper used by both [`let_go_idle_placed`]
+/// and unit tests, enforcing `Arc::strong_count == 1` and external refchecks
+/// on both host copy and optional twin before taking `made`.
+fn try_evict_made<H, T>(
+    made: &mut Option<(std::sync::Arc<H>, Option<std::sync::Arc<T>>)>,
+    state: PlacedEvictState,
+    filled: impl FnOnce(&H) -> bool,
+    host_com_unreferenced: impl FnOnce(&H) -> bool,
+    twin_unreferenced_fn: impl FnOnce(&std::sync::Arc<T>) -> bool,
+    title_unmapped: impl FnOnce() -> bool,
+) -> Option<(std::sync::Arc<H>, Option<std::sync::Arc<T>>)> {
+    let evict = match made.as_ref() {
+        Some((host, twin)) => {
+            let unreferenced = std::sync::Arc::strong_count(host) == 1
+                && host_com_unreferenced(host)
+                && twin.as_ref().is_none_or(twin_unreferenced_fn);
+            can_evict_placed(
+                state.idle,
+                unreferenced,
+                state.evented,
+                filled(host),
+                state.host_written,
+                title_unmapped,
+            )
+        }
+        None => false,
+    };
+    if evict { made.take() } else { None }
+}
+
+/// Evicts idle host copies (`Hosted::made`) of [`PLACED_TEXTURES`] entries
+/// that no list, staged view, or descriptor slot still holds.
+///
+/// The `Resource` object and [`PLACED_TEXTURES`] table entry stay intact (so
+/// `TextureAtCache` raw pointers never dangle), and evicted host copies/twins
+/// are always retired via [`crate::host::retire`]. If the title draws the
+/// placed view again later, [`hosted`] recreates and refills it on demand.
+pub(crate) fn let_go_idle_placed() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let placed: Vec<usize> = {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        map.values().copied().collect()
+    };
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let limit_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    let mut retired: Vec<Made> = Vec::new();
+    for ptr in placed {
+        let r = resource(ptr as This);
+        if !crate::host::long_ago(r.host.used.load(Relaxed), limit_ms, IDLE_FRAMES) {
+            continue;
+        }
+        let Ok(mut made) = r.host.made.try_lock() else {
+            continue;
+        };
+        if let Some(pair) = try_evict_made(
+            &mut made,
+            PlacedEvictState {
+                idle: true,
+                evented: r.host.evented.load(Relaxed),
+                host_written: r.host.host_written.load(Relaxed),
+            },
+            |h| h.filled,
+            |h| crate::host::references(&h.texture) == 1,
+            twin_unreferenced,
+            || !crate::texture::committed(r.data().cast_const(), 1),
+        ) {
+            retired.push(pair);
+        }
+    }
+    if !retired.is_empty() {
+        let (went, bytes) = (
+            retired.len(),
+            retired
+                .iter()
+                .map(|(h, t)| {
+                    h.bytes
+                        + t.as_ref().map_or(0, |tw| {
+                            tw.colour.bytes + tw.plane.as_ref().map_or(0, |p| p.bytes)
+                        })
+                })
+                .sum::<u64>(),
+        );
+        crate::host::trail(|| {
+            format!(
+                "sweep: {went} idle placed-texture host copies evicted ({} KiB), held by no list and no slot",
+                bytes >> 10
+            )
+        });
+        for (host, twin) in retired {
+            crate::host::retire(host);
+            if let Some(twin) = twin {
+                crate::host::retire(twin);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::Layouts;
@@ -4468,5 +4626,143 @@ mod layout_tests {
 
         degenerate.stated([u32::MAX, u32::MAX, u32::MAX], [0, 1, 0, 1, 0, 1], 4);
         assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
+    }
+}
+
+#[cfg(test)]
+mod placed_eviction_tests {
+    use std::sync::Arc;
+
+    use super::{PlacedEvictState, can_evict_placed, try_evict_made};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FakeHost {
+        id: u32,
+        filled: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FakeTwin {
+        com_refs: u32,
+    }
+
+    #[test]
+    fn evented_or_filled_placed_texture_evicts_when_idle_unreferenced_and_recreates_on_reuse() {
+        // 1) Evented placed texture: idle + no slot/list refs -> evicted (`made == None`) and recreated on reuse.
+        let mut made: Option<(Arc<FakeHost>, Option<Arc<FakeTwin>>)> =
+            Some((Arc::new(FakeHost { id: 1, filled: false }), None));
+        let evicted = try_evict_made(
+            &mut made,
+            PlacedEvictState { idle: true, evented: true, host_written: false },
+            |h| h.filled,
+            |_| true,
+            |_| true,
+            || false,
+        );
+        assert_eq!(evicted.as_ref().map(|(h, _)| h.id), Some(1));
+        assert!(made.is_none());
+
+        // Subsequent use recreates the host copy cleanly.
+        let recreated = made.get_or_insert_with(|| (Arc::new(FakeHost { id: 2, filled: false }), None));
+        assert_eq!(recreated.0.id, 2);
+
+        // 2) Filled (non-evented, non-host-written) placed texture: also evicted cleanly when idle.
+        let mut filled_made: Option<(Arc<FakeHost>, Option<Arc<FakeTwin>>)> =
+            Some((Arc::new(FakeHost { id: 3, filled: true }), None));
+        let evicted_filled = try_evict_made(
+            &mut filled_made,
+            PlacedEvictState { idle: true, evented: false, host_written: false },
+            |h| h.filled,
+            |_| true,
+            |_| true,
+            || false,
+        );
+        assert_eq!(evicted_filled.as_ref().map(|(h, _)| h.id), Some(3));
+        assert!(filled_made.is_none());
+    }
+
+    #[test]
+    fn slot_referenced_twin_referenced_and_gpu_owned_placed_uav_survive_sweep() {
+        // Slot-referenced texture (`host_com_unreferenced == false`) survives.
+        let mut slot_ref: Option<(Arc<FakeHost>, Option<Arc<FakeTwin>>)> =
+            Some((Arc::new(FakeHost { id: 10, filled: true }), None));
+        assert!(
+            try_evict_made(
+                &mut slot_ref,
+                PlacedEvictState { idle: true, evented: true, host_written: false },
+                |h| h.filled,
+                |_| false,
+                |_| true,
+                || false,
+            )
+            .is_none()
+        );
+        assert!(slot_ref.is_some());
+
+        // List-referenced texture (`Arc::strong_count > 1`) survives.
+        let mut list_ref: Option<(Arc<FakeHost>, Option<Arc<FakeTwin>>)> =
+            Some((Arc::new(FakeHost { id: 11, filled: true }), None));
+        let _held_by_list = list_ref.as_ref().unwrap().0.clone();
+        assert!(
+            try_evict_made(
+                &mut list_ref,
+                PlacedEvictState { idle: true, evented: true, host_written: false },
+                |h| h.filled,
+                |_| true,
+                |_| true,
+                || false,
+            )
+            .is_none()
+        );
+        assert!(list_ref.is_some());
+
+        // Twin still referenced (either Arc clone or COM ref) survives.
+        let mut twin_ref: Option<(Arc<FakeHost>, Option<Arc<FakeTwin>>)> = Some((
+            Arc::new(FakeHost { id: 12, filled: true }),
+            Some(Arc::new(FakeTwin { com_refs: 2 })),
+        ));
+        assert!(
+            try_evict_made(
+                &mut twin_ref,
+                PlacedEvictState { idle: true, evented: true, host_written: false },
+                |h| h.filled,
+                |_| true,
+                |t| Arc::strong_count(t) == 1 && t.com_refs == 1,
+                || false,
+            )
+            .is_none()
+        );
+        assert!(twin_ref.is_some());
+
+        // GPU-owned placed UAV/RT (`!evented && !filled`) survives while title memory is mapped!
+        let mut gpu_uav: Option<(Arc<FakeHost>, Option<Arc<FakeTwin>>)> =
+            Some((Arc::new(FakeHost { id: 13, filled: false }), None));
+        assert!(
+            try_evict_made(
+                &mut gpu_uav,
+                PlacedEvictState { idle: true, evented: false, host_written: false },
+                |h| h.filled,
+                |_| true,
+                |_| true,
+                || false,
+            )
+            .is_none()
+        );
+        assert!(gpu_uav.is_some());
+
+        // Host-written texture (`host_written == true`) also survives while title memory is mapped.
+        assert!(!can_evict_placed(true, true, true, true, true, || false));
+
+        // Once title memory is provably unmapped, even `!evented && !filled` may be evicted.
+        let evicted_unmapped = try_evict_made(
+            &mut gpu_uav,
+            PlacedEvictState { idle: true, evented: false, host_written: false },
+            |h| h.filled,
+            |_| true,
+            |_| true,
+            || true,
+        );
+        assert_eq!(evicted_unmapped.as_ref().map(|(h, _)| h.id), Some(13));
+        assert!(gpu_uav.is_none());
     }
 }
