@@ -4330,6 +4330,31 @@ pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
+/// Non-blocking early drain of queued **non-readback** uploads (`bufobj` and
+/// `taken` buffers) at `Host::submit` entry so ~25–30 MB/frame of PCIe DMA
+/// overlaps CPU submission preparation (`ask_once`, `run_deferred`, `mips_send`).
+///
+/// Returns immediately with an empty `Vec` if any unlocked `read_title` copy is
+/// currently in flight (`in_flight > 0`). Readback objects (`readback().is_some()`)
+/// remain queued for the late graphics-queue pass in `small_and_heap_send`.
+pub(crate) fn owned_sends_if_idle(number: u64) -> Vec<OwnedSend> {
+    if !owned_sends_waiting() {
+        return Vec::new();
+    }
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if s.in_flight > 0 || s.sends.is_empty() {
+        return Vec::new();
+    }
+    let (readbacks, up): (Vec<OwnedSend>, Vec<OwnedSend>) =
+        std::mem::take(&mut s.sends).into_iter().partition(|send| send.copy.readback().is_some());
+    s.sends = readbacks;
+    OWNED_WAITING.store(!s.sends.is_empty(), Ordering::Release);
+    for send in &up {
+        s.staging.taken(send.arena, number);
+    }
+    up
+}
+
 /// The uploads waiting, in the order they were made, taken by submission
 /// `number`: waits for any unlocked `read_title` copies already cut before
 /// taking the completed list so every upload started before submit lands ahead

@@ -3284,6 +3284,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    // Distinct destination AS buffers written by `descs` for scoped post-build UAV barriers.
+    let mut dest_resources: Vec<ID3D12Resource> = Vec::new();
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
@@ -3392,6 +3394,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             };
             scratch_at.push((scratch_pos, need.max(1), size.max(1)));
             l.keep(&resource);
+            if !dest_resources.iter().any(|r| r.as_raw() == resource.as_raw()) {
+                dest_resources.push(resource.clone());
+            }
             let span = job.span.clone();
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
@@ -3594,7 +3599,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // Scope the post-build UAV barrier to written AS destination buffers +
+        // post-build info buffer + layer scratch whenever no opaque title scratch
+        // VA was used; otherwise keep a global UAV barrier to protect title scratch.
+        let uses_title_scratch = scratch_at.iter().any(|(at, ..)| at.is_ok());
+        if uses_title_scratch || dest_resources.is_empty() {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        } else {
+            let mut post_barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                Vec::with_capacity(dest_resources.len() + 2);
+            for r in &dest_resources {
+                post_barriers.push(uav_barrier_for(r));
+            }
+            if let Some(p) = &post {
+                post_barriers.push(uav_barrier_for(&p.resource));
+            }
+            if let Some(s) = &scratch {
+                post_barriers.push(uav_barrier_for(s));
+            }
+            l4.ResourceBarrier(&post_barriers);
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);

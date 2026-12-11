@@ -233,10 +233,9 @@ const _: () = assert!(SMALL_MAX <= u16::MAX as usize);
 /// Default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
-/// City-spin `LARP_CARD_TIMES` showed ~900–3,100 fed-heap copies/frame with
-/// ~593 B average gap (`> 512 B`); 2048 B + 1 MiB budget folds that cluster
-/// without crossing `cards_own`.
-const COALESCE_GAP: u64 = 2048;
+/// 4096 B + 1 MiB budget folds clustered dynamic constant/instance writes into
+/// fewer copy-queue commands without ever crossing `cards_own`.
+const COALESCE_GAP: u64 = 4096;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 8 << 20;
 /// Maximum cached-RAM scratch buffered per shard between submissions before
@@ -3237,6 +3236,18 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     Some((queued, buffer))
 }
 
+/// Non-blocking early counterpart to [`take_for_send`]: returns queued fed-heap
+/// copies only when no unlocked shard writer of the current generation is
+/// mid-copy, allowing `Host::submit` to batch them with early `owned_sends`
+/// before `ask_once`.
+pub(crate) fn take_for_send_if_idle(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (queued, buffer) = drain_for_send(number, true)?;
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
+    Some((queued, buffer))
+}
+
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
@@ -3730,28 +3741,28 @@ mod coalesce_tests {
     }
 
     #[test]
-    fn coalesce_gap_2048_bridges_medium_gaps_within_1mib_budget_and_respects_cards_own() {
-        assert_eq!(COALESCE_GAP, 2048);
+    fn coalesce_gap_4096_bridges_medium_gaps_within_1mib_budget_and_respects_cards_own() {
+        assert_eq!(COALESCE_GAP, 4096);
         assert_eq!(MAX_BRIDGED_GAP_BYTES, 1024 << 10);
         let heap_start = 0x9000_0000usize;
-        let cards_own = vec![(heap_start + 5000, heap_start + 5200)];
+        let cards_own = vec![(heap_start + 10_000, heap_start + 10_200)];
         let mut writes = vec![
             SmallWrite { at: 0, scratch_off: 0, len: 64 },
-            // 593 B gap (dominant city-spin gap > old 512 B) -> merges!
+            // 593 B gap -> merges!
             SmallWrite { at: 64 + 593, scratch_off: 64, len: 64 },
-            // Exact 2048 B gap -> merges!
-            SmallWrite { at: 64 + 593 + 64 + 2048, scratch_off: 128, len: 64 },
-            // 2049 B gap -> splits!
-            SmallWrite { at: 64 + 593 + 64 + 2048 + 64 + 2049, scratch_off: 192, len: 32 },
-            // Gap of 100 B crossing cards_own [5000, 5200) -> MUST NOT merge!
-            SmallWrite { at: 5250, scratch_off: 224, len: 32 },
+            // Exact 4096 B gap -> merges!
+            SmallWrite { at: 64 + 593 + 64 + 4096, scratch_off: 128, len: 64 },
+            // 4097 B gap -> splits!
+            SmallWrite { at: 64 + 593 + 64 + 4096 + 64 + 4097, scratch_off: 192, len: 32 },
+            // Gap crossing cards_own [10_000, 10_200) -> MUST NOT merge!
+            SmallWrite { at: 10_250, scratch_off: 224, len: 32 },
         ];
         let mut blocks = Vec::new();
         coalesce_spans_into(&mut writes, heap_start, &cards_own, COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
         assert_eq!(blocks.len(), 3);
-        assert_eq!((blocks[0].start, blocks[0].end), (0, 64 + 593 + 64 + 2048 + 64));
-        assert_eq!(blocks[1].start, 64 + 593 + 64 + 2048 + 64 + 2049);
-        assert_eq!((blocks[2].start, blocks[2].end), (5250, 5282));
+        assert_eq!((blocks[0].start, blocks[0].end), (0, 64 + 593 + 64 + 4096 + 64));
+        assert_eq!(blocks[1].start, 64 + 593 + 64 + 4096 + 64 + 4097);
+        assert_eq!((blocks[2].start, blocks[2].end), (10_250, 10_282));
     }
 
     #[test]
