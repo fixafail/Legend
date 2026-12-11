@@ -102,6 +102,32 @@ const MENU_PAUSE: usize = 0x0ABB_E2E1;
 const SYS_PAUSE: usize = 0x0744_6278;
 const LOCAL_PLAYER: usize = 0x0AB5_6E38;
 const CLOCK_HMSMS: usize = 0x0AB5_CDD0;
+// Binary-verified build 1.0.2.1 `CClock` & `CWeather` RVAs (ImageBase = 0x140000000).
+// Note: never invoke `CLOCK::PAUSE_CLOCK` (`0x03CE_0480`) outside a `GtaThread` (NULL+0x123 deref);
+// writing `CClock::ms_bScriptPaused` (`0x092E_0031 = 1`) directly matches the cutscene controller.
+const CLOCK_SET_TIME_IMPL: usize = 0x01AB_9B20;
+const CLOCK_SET_TIME_PROLOGUE: [u8; 15] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0xC5, 0xFC, 0x10, 0x05, 0x91, 0x32, 0x0A, 0x09,
+];
+const CLOCK_TIME_CHANGED_THIS_FRAME: usize = 0x092E_0030;
+const CLOCK_SCRIPT_PAUSED: usize = 0x092E_0031;
+
+const WEATHER_NUM_TYPES: usize = 0x0AB4_5E80;
+const WEATHER_PREV_TYPE_IDX: usize = 0x0AB4_6190;
+const WEATHER_NEXT_TYPE_IDX: usize = 0x0AB4_6194;
+const WEATHER_FORCED_TYPE_IDX: usize = 0x0AB4_61CC;
+const WEATHER_FROZEN: usize = 0x0AB4_61D0;
+const WEATHER_PUDDLE_CLAMPED: usize = 0x0AB4_6230;
+const WEATHER_WETNESS_OVERRIDE: usize = 0x0AB4_6410;
+const WEATHER_PUDDLE_OVERRIDE: usize = 0x0AB4_6414;
+const WEATHER_FIND_TYPE_INDEX_IMPL: usize = 0x01CD_5210;
+const WEATHER_FIND_TYPE_INDEX_PROLOGUE: [u8; 11] = [
+    0x8B, 0x05, 0xBE, 0x0C, 0xE7, 0x08, 0x48, 0x85, 0xC0, 0x74, 0x1D,
+];
+const SET_WEATHER_TYPE_IMPL: usize = 0x03E9_50F0;
+const SET_WEATHER_TYPE_PROLOGUE: [u8; 15] = [
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x89, 0xCD, 0xB1, 0x01, 0x44, 0x89, 0xCF,
+];
 // Binary-verified build 1.0.2.1 `CDepthOfField` manager global pointer (`DAT_149e24e70`)
 // and its runtime mode enum (`+0x1B8`, 0 = Off; checked in `FUN_140983660`,
 // `FUN_141fb3c60`, `FUN_1428fe780`, `FUN_1432a2cd0`, `FUN_1445129c0`).
@@ -136,6 +162,15 @@ static IIS_COOLDOWN: AtomicU32 = AtomicU32::new(0);
 static CLEAN_TICKS: AtomicU32 = AtomicU32::new(0);
 static POST_KILL_CLEANUP_TICKS: AtomicU32 = AtomicU32::new(0);
 static DOF_DISABLED_LOGGED: AtomicBool = AtomicBool::new(false);
+static HAS_CLOCK_SET_TIME: AtomicBool = AtomicBool::new(false);
+static HAS_WEATHER_NATIVES: AtomicBool = AtomicBool::new(false);
+static CLOCK_LOCK_HM: AtomicU32 = AtomicU32::new(u32::MAX);
+static WEATHER_LOCK_HASH: AtomicU32 = AtomicU32::new(0);
+static WEATHER_LOCK_DRY: AtomicBool = AtomicBool::new(false);
+static WEATHER_LOCK_NAME: OnceLock<String> = OnceLock::new();
+static CLOCK_LOCK_LOGGED: AtomicBool = AtomicBool::new(false);
+static WEATHER_LOCK_LOGGED: AtomicBool = AtomicBool::new(false);
+static WEATHER_INVALID_LOGGED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static SCR_THREAD_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
@@ -288,6 +323,7 @@ pub struct FlightRoute {
     pub pitch_deg: f32,
     pub look_ahead_m: f32,
     pub time_of_day: Option<(i32, i32)>,
+    pub weather: Option<String>,
     pub auto_exit: bool,
     pub menu_auto_continue: bool,
     pub skip_cutscenes: bool,
@@ -308,6 +344,7 @@ impl FlightRoute {
             pitch_deg: -7.0,
             look_ahead_m: 20.0,
             time_of_day: None,
+            weather: None,
             auto_exit: true,
             menu_auto_continue: true,
             skip_cutscenes: true,
@@ -400,6 +437,8 @@ impl FlightRoute {
                     }
                     route.time_of_day = Some((h, m));
                 }
+                ["weather", "keep" | "default" | "none"] => route.weather = None,
+                ["weather", v] => route.weather = Some((*v).to_ascii_lowercase()),
                 ["auto_exit", v] => route.auto_exit = parse_bool(v)?,
                 ["menu_auto_continue", v] => route.menu_auto_continue = parse_bool(v)?,
                 ["skip_cutscenes", v] => route.skip_cutscenes = parse_bool(v)?,
@@ -659,6 +698,102 @@ unsafe fn pin_clock(base: usize, hour: i32, minute: i32) {
         ptr.add(1).write_unaligned(minute);
         ptr.add(2).write_unaligned(0);
         ptr.add(3).write_unaligned(0);
+    }
+}
+
+/// RAGE lowercase Jenkins one-at-a-time (`Joaat32`) hash used by `CWeather`.
+pub fn joaat32_lower(s: &str) -> u32 {
+    let mut hash: u32 = 0;
+    for b in s.bytes() {
+        hash = hash.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        hash = hash.wrapping_add(hash.wrapping_shl(10));
+        hash ^= hash.wrapping_shr(6);
+    }
+    hash = hash.wrapping_add(hash.wrapping_shl(3));
+    hash ^= hash.wrapping_shr(11);
+    hash = hash.wrapping_add(hash.wrapping_shl(15));
+    hash
+}
+
+fn is_dry_weather_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !lower.contains("rain") && !lower.contains("thunder") && !lower.contains("storm") && !lower.contains("wet")
+}
+
+/// Applies deterministic clock and weather locks on the Main/Update thread
+/// inside `on_scr_thread_update_all_after`, strictly serialized with
+/// `CClock::Update` and `CWeather::Update`.
+unsafe fn apply_clock_and_weather_locks(base: usize) {
+    let hm = CLOCK_LOCK_HM.load(Ordering::Acquire);
+    if hm != u32::MAX && HAS_CLOCK_SET_TIME.load(Ordering::Acquire) {
+        let h = ((hm >> 8) & 0xFF) as i32;
+        let m = (hm & 0xFF) as i32;
+        // SAFETY: Main/Update thread; prologue verified at install.
+        unsafe {
+            if read_clock(base) != (h, m, 0) {
+                type SetTimeFn = unsafe extern "C" fn(i32, i32, i32);
+                let set_time: SetTimeFn = std::mem::transmute(base + CLOCK_SET_TIME_IMPL);
+                set_time(h, m, 0);
+                *((base + CLOCK_TIME_CHANGED_THIS_FRAME) as *mut u8) = 1;
+            }
+            *((base + CLOCK_SCRIPT_PAUSED) as *mut u8) = 1;
+        }
+        if !CLOCK_LOCK_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "[bench-flight] locked clock via CClock::SetTime ({:02}:{:02}:00, ms_bScriptPaused=1)",
+                h,
+                m
+            );
+        }
+    }
+
+    let hash = WEATHER_LOCK_HASH.load(Ordering::Acquire);
+    if hash != 0 && HAS_WEATHER_NATIVES.load(Ordering::Acquire) {
+        // SAFETY: Main/Update thread; prologues verified at install.
+        unsafe {
+            let num_types = ((base + WEATHER_NUM_TYPES) as *const u32).read_unaligned();
+            if num_types == 0 {
+                return;
+            }
+            type FindTypeIndexFn = unsafe extern "C" fn(u32) -> u32;
+            let find_idx: FindTypeIndexFn = std::mem::transmute(base + WEATHER_FIND_TYPE_INDEX_IMPL);
+            let idx = find_idx(hash);
+            if idx >= num_types {
+                if !WEATHER_INVALID_LOGGED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        weather = WEATHER_LOCK_NAME.get().map_or("", String::as_str),
+                        hash = format_args!("{hash:#010x}"),
+                        num_types,
+                        "[bench-flight] requested weather hash not found in CWeather::m_types"
+                    );
+                }
+                return;
+            }
+            let dry = WEATHER_LOCK_DRY.load(Ordering::Relaxed);
+            let prev = ((base + WEATHER_PREV_TYPE_IDX) as *const u32).read_unaligned();
+            let next = ((base + WEATHER_NEXT_TYPE_IDX) as *const u32).read_unaligned();
+            let forced = ((base + WEATHER_FORCED_TYPE_IDX) as *const i32).read_unaligned();
+            if prev != idx || next != idx || forced != idx as i32 {
+                type SetWeatherTypeFn = unsafe extern "C" fn(u32, u8, u8, u8, f32, u8, u8);
+                let set_weather: SetWeatherTypeFn = std::mem::transmute(base + SET_WEATHER_TYPE_IMPL);
+                set_weather(hash, 1, 1, 0, 0.0, 0, u8::from(dry));
+            }
+            *((base + WEATHER_FROZEN) as *mut u8) = 1;
+            if dry {
+                ((base + WEATHER_WETNESS_OVERRIDE) as *mut f32).write_unaligned(0.0);
+                ((base + WEATHER_PUDDLE_OVERRIDE) as *mut f32).write_unaligned(0.0);
+                ((base + WEATHER_PUDDLE_CLAMPED) as *mut f32).write_unaligned(0.0);
+            }
+            if !WEATHER_LOCK_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "[bench-flight] locked weather via MISC::SET_WEATHER_TYPE (weather={} hash={:#010x} idx={} frozen=true dry={})",
+                    WEATHER_LOCK_NAME.get().map_or("", String::as_str),
+                    hash,
+                    idx,
+                    dry
+                );
+            }
+        }
     }
 }
 
@@ -1043,7 +1178,10 @@ unsafe extern "C" fn on_scr_thread_update_all_after(_rax: u64, ret_slot: *mut u6
         let _reset = Reset;
 
         let base = BASE.load(Ordering::Acquire);
-        if base == 0 || !SKIP_CUTSCENES.load(Ordering::Acquire) {
+        let skip_cutscenes = SKIP_CUTSCENES.load(Ordering::Acquire);
+        let env_lock_wanted = CLOCK_LOCK_HM.load(Ordering::Acquire) != u32::MAX
+            || WEATHER_LOCK_HASH.load(Ordering::Acquire) != 0;
+        if base == 0 || (!skip_cutscenes && !env_lock_wanted) {
             return;
         }
         // Wait until local player exists AND the boot loading screen has faded in!
@@ -1072,31 +1210,37 @@ unsafe extern "C" fn on_scr_thread_update_all_after(_rax: u64, ret_slot: *mut u6
             );
         }
 
-        let killed = unsafe { terminate_singleplayer_threads(base) };
-        if killed > 0 {
-            unsafe { disable_script_cams(base) };
-            POST_KILL_CLEANUP_TICKS.store(4, Ordering::Relaxed);
-            CLEAN_TICKS.store(0, Ordering::Relaxed);
-        } else {
-            let rem = POST_KILL_CLEANUP_TICKS.load(Ordering::Relaxed);
-            if rem > 0 {
-                let next = rem - 1;
-                POST_KILL_CLEANUP_TICKS.store(next, Ordering::Relaxed);
-                if next == 0 {
-                    unsafe { disable_script_cams(base) };
-                }
-            } else if !WORLD_CLEAN.load(Ordering::Acquire) {
-                let ticks = CLEAN_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-                if ticks >= 25 {
-                    unsafe { disable_script_cams(base) };
-                    WORLD_CLEAN.store(true, Ordering::Release);
-                    tracing::info!(
-                        "[bench-flight] WORLD_CLEAN (cutscene teardown complete: killed_threads={}, finished_animscenes={})",
-                        STORY_THREADS_KILLED.load(Ordering::Relaxed),
-                        ANIMSCENES_FINISHED.load(Ordering::Relaxed)
-                    );
+        if skip_cutscenes {
+            let killed = unsafe { terminate_singleplayer_threads(base) };
+            if killed > 0 {
+                unsafe { disable_script_cams(base) };
+                POST_KILL_CLEANUP_TICKS.store(4, Ordering::Relaxed);
+                CLEAN_TICKS.store(0, Ordering::Relaxed);
+            } else {
+                let rem = POST_KILL_CLEANUP_TICKS.load(Ordering::Relaxed);
+                if rem > 0 {
+                    let next = rem - 1;
+                    POST_KILL_CLEANUP_TICKS.store(next, Ordering::Relaxed);
+                    if next == 0 {
+                        unsafe { disable_script_cams(base) };
+                    }
+                } else if !WORLD_CLEAN.load(Ordering::Acquire) {
+                    let ticks = CLEAN_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if ticks >= 25 {
+                        unsafe { disable_script_cams(base) };
+                        WORLD_CLEAN.store(true, Ordering::Release);
+                        tracing::info!(
+                            "[bench-flight] WORLD_CLEAN (cutscene teardown complete: killed_threads={}, finished_animscenes={})",
+                            STORY_THREADS_KILLED.load(Ordering::Relaxed),
+                            ANIMSCENES_FINISHED.load(Ordering::Relaxed)
+                        );
+                    }
                 }
             }
+        }
+
+        if env_lock_wanted && (!skip_cutscenes || WORLD_CLEAN.load(Ordering::Acquire)) {
+            unsafe { apply_clock_and_weather_locks(base) };
         }
     });
 }
@@ -1148,8 +1292,11 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                 }
             }
             Mode::Flight { route, spline, phase } => {
+                // Fallback direct memory pin only if `CClock::SetTime` native hook is unavailable.
                 if let Some((h, m)) = route.time_of_day {
-                    if !matches!(phase, FlightPhase::WaitingForWorld { .. }) {
+                    if !matches!(phase, FlightPhase::WaitingForWorld { .. })
+                        && (!HAS_CLOCK_SET_TIME.load(Ordering::Relaxed) || !SCR_HOOK_ACTIVE.load(Ordering::Relaxed))
+                    {
                         unsafe { pin_clock(base, h, m) };
                     }
                 }
@@ -1454,6 +1601,29 @@ pub unsafe fn install(base: usize) {
         MENU_AUTO_CONTINUE.store(route.menu_auto_continue, Ordering::Release);
         SKIP_CUTSCENES.store(route.skip_cutscenes, Ordering::Release);
         WAITING_FOR_WORLD.store(true, Ordering::Release);
+        let eff_time = std::env::var("LARP_BENCH_TIME")
+            .ok()
+            .and_then(|v| {
+                let (hh, mm) = v.trim().split_once(':')?;
+                let h: i32 = hh.parse().ok()?;
+                let m: i32 = mm.parse().ok()?;
+                ((0..=23).contains(&h) && (0..=59).contains(&m)).then_some((h, m))
+            })
+            .or(route.time_of_day);
+        if let Some((h, m)) = eff_time {
+            CLOCK_LOCK_HM.store(((h as u32) << 8) | (m as u32), Ordering::Release);
+        }
+        let eff_weather = std::env::var("LARP_BENCH_WEATHER")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && !matches!(s.as_str(), "keep" | "default" | "none"))
+            .or_else(|| route.weather.clone());
+        if let Some(w) = eff_weather {
+            let hash = joaat32_lower(&w);
+            WEATHER_LOCK_DRY.store(is_dry_weather_name(&w), Ordering::Release);
+            let _ = WEATHER_LOCK_NAME.set(w);
+            WEATHER_LOCK_HASH.store(hash, Ordering::Release);
+        }
         tracing::info!(
             path = %path.display(),
             route = %route.name,
@@ -1463,6 +1633,7 @@ pub unsafe fn install(base: usize) {
             duration_s = route.duration_s,
             speed_kmh = route.speed_kmh,
             skip_cutscenes = route.skip_cutscenes,
+            weather = WEATHER_LOCK_NAME.get().map_or("keep", String::as_str),
             "bench-flight: route loaded"
         );
         Mode::Flight {
@@ -1516,13 +1687,27 @@ pub unsafe fn install(base: usize) {
             }
         }
     }
-    if SKIP_CUTSCENES.load(Ordering::Acquire) {
+    let need_scr_hook = SKIP_CUTSCENES.load(Ordering::Acquire)
+        || CLOCK_LOCK_HM.load(Ordering::Acquire) != u32::MAX
+        || WEATHER_LOCK_HASH.load(Ordering::Acquire) != 0;
+    if need_scr_hook {
         HAS_FADE_CHECK.store(
             read_bytes(base, IS_SCREEN_FADED_OUT_IMPL, IS_SCREEN_FADED_OUT_BYTES.len()) == IS_SCREEN_FADED_OUT_BYTES,
             Ordering::Release,
         );
         HAS_RENDER_SCRIPT_CAMS.store(
             read_bytes(base, RENDER_SCRIPT_CAMS_IMPL, RENDER_SCRIPT_CAMS_BYTES.len()) == RENDER_SCRIPT_CAMS_BYTES,
+            Ordering::Release,
+        );
+        HAS_CLOCK_SET_TIME.store(
+            read_bytes(base, CLOCK_SET_TIME_IMPL, CLOCK_SET_TIME_PROLOGUE.len()) == CLOCK_SET_TIME_PROLOGUE,
+            Ordering::Release,
+        );
+        HAS_WEATHER_NATIVES.store(
+            read_bytes(base, WEATHER_FIND_TYPE_INDEX_IMPL, WEATHER_FIND_TYPE_INDEX_PROLOGUE.len())
+                == WEATHER_FIND_TYPE_INDEX_PROLOGUE
+                && read_bytes(base, SET_WEATHER_TYPE_IMPL, SET_WEATHER_TYPE_PROLOGUE.len())
+                    == SET_WEATHER_TYPE_PROLOGUE,
             Ordering::Release,
         );
         if read_bytes(base, SCR_THREAD_UPDATE_ALL, SCR_THREAD_UPDATE_ALL_PROLOGUE.len()) == SCR_THREAD_UPDATE_ALL_PROLOGUE {
@@ -1542,31 +1727,35 @@ pub unsafe fn install(base: usize) {
                         at = format_args!("{:#x}", PREFERRED + SCR_THREAD_UPDATE_ALL),
                         fade_check = HAS_FADE_CHECK.load(Ordering::Relaxed),
                         render_script_cams = HAS_RENDER_SCRIPT_CAMS.load(Ordering::Relaxed),
-                        "bench-flight: scrThread_UpdateAll cutscene-teardown hook installed"
+                        clock_native = HAS_CLOCK_SET_TIME.load(Ordering::Relaxed),
+                        weather_native = HAS_WEATHER_NATIVES.load(Ordering::Relaxed),
+                        "bench-flight: scrThread_UpdateAll cutscene & environment lock hook installed"
                     );
                 }
             }
         }
-        if read_bytes(base, STORY000_START_CONTENT_MODE, STORY000_PROLOGUE.len()) == STORY000_PROLOGUE {
-            if let Err(e) = unsafe {
-                callhook::hook_entry(
-                    base + STORY000_START_CONTENT_MODE,
-                    &STORY000_PROLOGUE,
-                    on_story000_start_content_mode,
-                )
-            } {
-                tracing::warn!(error = %e, "bench-flight: Story000_StartContentMode hook failed");
+        if SKIP_CUTSCENES.load(Ordering::Acquire) {
+            if read_bytes(base, STORY000_START_CONTENT_MODE, STORY000_PROLOGUE.len()) == STORY000_PROLOGUE {
+                if let Err(e) = unsafe {
+                    callhook::hook_entry(
+                        base + STORY000_START_CONTENT_MODE,
+                        &STORY000_PROLOGUE,
+                        on_story000_start_content_mode,
+                    )
+                } {
+                    tracing::warn!(error = %e, "bench-flight: Story000_StartContentMode hook failed");
+                }
             }
-        }
-        if read_bytes(base, ANIM_SCENE_UPDATE_INNER, ANIM_SCENE_INNER_PROLOGUE.len()) == ANIM_SCENE_INNER_PROLOGUE {
-            if let Err(e) = unsafe {
-                callhook::hook_entry(
-                    base + ANIM_SCENE_UPDATE_INNER,
-                    &ANIM_SCENE_INNER_PROLOGUE,
-                    on_anim_scene_update,
-                )
-            } {
-                tracing::warn!(error = %e, "bench-flight: CAnimScene_Update hook failed");
+            if read_bytes(base, ANIM_SCENE_UPDATE_INNER, ANIM_SCENE_INNER_PROLOGUE.len()) == ANIM_SCENE_INNER_PROLOGUE {
+                if let Err(e) = unsafe {
+                    callhook::hook_entry(
+                        base + ANIM_SCENE_UPDATE_INNER,
+                        &ANIM_SCENE_INNER_PROLOGUE,
+                        on_anim_scene_update,
+                    )
+                } {
+                    tracing::warn!(error = %e, "bench-flight: CAnimScene_Update hook failed");
+                }
             }
         }
     }
@@ -1664,6 +1853,7 @@ mod tests {
             fov 60.0
             pitch_deg -8.0
             time_of_day 14:30
+            weather am_clear
             auto_exit true
             wp 100.0 200.0 25.0
             wp 500.0 600.0 25.0
@@ -1672,7 +1862,15 @@ mod tests {
         let r = FlightRoute::parse(flight).unwrap();
         assert_eq!(r.name, "vice_city_test");
         assert_eq!(r.time_of_day, Some((14, 30)));
+        assert_eq!(r.weather.as_deref(), Some("am_clear"));
         assert_eq!(r.waypoints.len(), 3);
+        assert_eq!(joaat32_lower("am_clear"), 0xCF3A_0F21);
+        assert_eq!(joaat32_lower("AM_CLEAR"), 0xCF3A_0F21);
+        assert_eq!(joaat32_lower("sunny"), 0x614A_1F91);
+        assert_eq!(joaat32_lower("am_sunny"), 0x57F5_3C65);
+        assert!(is_dry_weather_name("am_clear"));
+        assert!(!is_dry_weather_name("am_heavyrain"));
+        assert!(!is_dry_weather_name("thunderstorm"));
         assert!(ArcSpline::build(&r.waypoints).is_ok());
 
         let hover = "name scout\nhover downtown 10.0 20.0 30.0 45.0 -10.0 4.0\n";
