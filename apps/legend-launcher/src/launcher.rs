@@ -77,6 +77,7 @@ impl LaunchPlan {
         let mut envs = vec![
             ("LARP_DATA_DIR".to_owned(), data_dir.to_string_lossy().into_owned()),
             ("LARP_CACHE_DIR".to_owned(), cache_dir.to_string_lossy().into_owned()),
+            ("LARP_DISPLAY_MODE".to_owned(), cfg.display_mode.cli_arg().to_owned()),
         ];
 
         if let Some(dlss_dir) = cfg.resolved_dlss_dir() {
@@ -359,6 +360,7 @@ mod tests {
         assert!(plan_cold.args.contains(&"8192".to_owned()));
         assert!(plan_cold.envs.iter().any(|(k, v)| k == "LARP_FRAME_RATE" && v == "120"));
         assert!(plan_cold.envs.iter().any(|(k, v)| k == "LARP_CARD_TIMES" && v == "1"));
+        assert!(plan_cold.envs.iter().any(|(k, v)| k == "LARP_DISPLAY_MODE" && v == "borderless"));
 
         // Populate warm cache => show_cold_intro == false & needs_shader_prewarm == false!
         fs::write(cache_dir.join("shaders").join("s1.dxil"), b"dxil").unwrap();

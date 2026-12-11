@@ -39,6 +39,31 @@ impl ConsoleProfile {
     }
 }
 
+/// Startup display mode passed via `LARP_DISPLAY_MODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisplayMode {
+    #[default]
+    Borderless,
+    Windowed,
+}
+
+impl DisplayMode {
+    pub const fn cli_arg(self) -> &'static str {
+        match self {
+            Self::Borderless => "borderless",
+            Self::Windowed => "windowed",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Borderless => "Borderless Fullscreen",
+            Self::Windowed => "Windowed",
+        }
+    }
+}
+
 /// Optional VRAM budget cap passed via `--card-budget <MB>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CardBudget {
@@ -85,6 +110,8 @@ pub struct LauncherConfig {
     pub dlss_path: String,
     /// Console profile (`series-x` / `series-s`).
     pub console: ConsoleProfile,
+    /// Startup display mode (`borderless` default for zero pillarbox bars, or `windowed`).
+    pub display_mode: DisplayMode,
     /// Frame rate cap passed via `LARP_FRAME_RATE` (`"default"`, `"60"`, `"90"`, `"120"`, `"144"`, `"165"`, `"240"`, `"1000"`).
     pub frame_rate_cap: String,
     /// Optional `--card-budget <MB>` override.
@@ -103,6 +130,7 @@ impl Default for LauncherConfig {
             cache_dir: String::new(),
             dlss_path: String::new(),
             console: ConsoleProfile::SeriesX,
+            display_mode: DisplayMode::Borderless,
             frame_rate_cap: "default".to_owned(),
             card_budget: CardBudget::Auto,
             card_times_diag: false,

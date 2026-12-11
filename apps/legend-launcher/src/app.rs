@@ -14,8 +14,8 @@ use egui::{Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, Stroke, Textur
 
 use crate::c64_intro::{should_show_cold_intro, spawn_preview_window};
 use crate::config::{
-    COMMUNITY_URL, CardBudget, ConsoleProfile, LEGEND_GIT_SHA, LEGEND_VERSION, LauncherConfig,
-    REPO_URL, decode_png_rgba, version_badge,
+    COMMUNITY_URL, CardBudget, ConsoleProfile, DisplayMode, LEGEND_GIT_SHA, LEGEND_VERSION,
+    LauncherConfig, REPO_URL, decode_png_rgba, version_badge,
 };
 use crate::launcher::{LaunchPlan, validate_game_exe_readonly};
 use crate::settings_ini::{
@@ -770,6 +770,7 @@ impl LegendApp {
                         .spacing(Vec2::new(16.0, 7.0))
                         .show(ui, |ui| {
                             summary_row(ui, "Console Profile", self.cfg.console.label());
+                            summary_row(ui, "Display Mode", self.cfg.display_mode.label());
                             summary_row(ui, "Output Resolution", self.gfx.effective_resolution());
                             summary_row(
                                 ui,
@@ -937,6 +938,37 @@ impl LegendApp {
                                     .clicked()
                                 {
                                     self.cfg.console = ConsoleProfile::SeriesS;
+                                    changed = true;
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(
+                                egui::RichText::new("Display Mode")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .on_hover_text("Borderless Fullscreen fills the monitor cleanly with zero black pillarbox bars (Alt+Enter toggles live)");
+                            ui.horizontal(|ui| {
+                                if segment_button(
+                                    ui,
+                                    "Borderless",
+                                    self.cfg.display_mode == DisplayMode::Borderless,
+                                )
+                                .clicked()
+                                {
+                                    self.cfg.display_mode = DisplayMode::Borderless;
+                                    changed = true;
+                                }
+                                if segment_button(
+                                    ui,
+                                    "Windowed",
+                                    self.cfg.display_mode == DisplayMode::Windowed,
+                                )
+                                .clicked()
+                                {
+                                    self.cfg.display_mode = DisplayMode::Windowed;
                                     changed = true;
                                 }
                             });
