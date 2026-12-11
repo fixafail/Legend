@@ -1118,7 +1118,8 @@ impl LegendApp {
                         self.gfx.keep_graphics_pipelines = keep;
                         self.cfg.frame_rate_cap = "default".to_owned();
                         self.dirty_settings = true;
-                        self.set_status("Graphics reset to defaults (click Save to write).", false);
+                        self.save_all();
+                        self.set_status("Graphics reset to defaults and saved.", false);
                     }
                 });
             });
@@ -1126,11 +1127,15 @@ impl LegendApp {
 
         if changed {
             self.dirty_settings = true;
+            if !self.gfx.use_custom_resolution || is_valid_custom_resolution(&self.gfx.custom_resolution) {
+                self.save_all();
+            }
         }
     }
 
     fn draw_system_cache_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let mut changed = false;
+        let mut path_changed = false;
+        let mut option_changed = false;
 
         ui.columns(2, |cols| {
             // Left column: Runtime & Storage Paths
@@ -1141,35 +1146,35 @@ impl LegendApp {
                         .num_columns(3)
                         .spacing(Vec2::new(8.0, 9.0))
                         .show(ui, |ui| {
-                            changed |= path_picker_row(
+                            path_changed |= path_picker_row(
                                 ui,
                                 "larp.exe",
                                 "Auto-detected beside launcher if blank",
                                 &mut self.cfg.larp_exe,
                                 true,
                             );
-                            changed |= path_picker_row(
+                            path_changed |= path_picker_row(
                                 ui,
                                 "LARP_DATA_DIR",
                                 &format!("Resolved: {}", self.cfg.resolved_data_dir().display()),
                                 &mut self.cfg.data_dir,
                                 false,
                             );
-                            changed |= path_picker_row(
+                            path_changed |= path_picker_row(
                                 ui,
                                 "LARP_CACHE_DIR",
                                 &format!("Resolved: {}", self.cfg.resolved_cache_dir().display()),
                                 &mut self.cfg.cache_dir,
                                 false,
                             );
-                            changed |= path_picker_row(
+                            path_changed |= path_picker_row(
                                 ui,
                                 "LARP_DLSS_PATH",
                                 "Folder with nvngx_dlss.dll / nvngx_dlssg.dll",
                                 &mut self.cfg.dlss_path,
                                 false,
                             );
-                            changed |= path_picker_row(
+                            option_changed |= path_picker_row(
                                 ui,
                                 "pipeline_cache_dir",
                                 "settings.ini [layer] override ('default' = cache/pipelines)",
@@ -1179,8 +1184,20 @@ impl LegendApp {
                         });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if steel_button(ui, "Save Paths & Reload").clicked() && self.save_all() {
-                            self.reload_ini_from_disk();
+                        if steel_button(ui, "Save Paths & Reload").clicked() {
+                            let new_ini = self.cfg.resolved_settings_ini();
+                            let switched_to_existing = new_ini != self.ini_path && new_ini.is_file();
+                            if switched_to_existing {
+                                // Preserve an existing settings.ini in the newly chosen LARP_DATA_DIR
+                                // instead of overwriting it with stale in-memory values.
+                                if let Err(e) = self.cfg.save(&self.cfg_path) {
+                                    self.set_status(format!("Could not save launcher config: {e}"), true);
+                                } else {
+                                    self.reload_ini_from_disk();
+                                }
+                            } else if self.save_all() {
+                                self.reload_ini_from_disk();
+                            }
                         }
                         if steel_button(ui, "Open Logs Dir").clicked() {
                             let logs = self.cfg.resolved_logs_dir();
@@ -1211,13 +1228,13 @@ impl LegendApp {
                                             .clicked()
                                         {
                                             self.cfg.card_budget = preset;
-                                            changed = true;
+                                            option_changed = true;
                                         }
                                     }
                                 });
                             ui.end_row();
 
-                            changed |= combo_row(
+                            option_changed |= combo_row(
                                 ui,
                                 "sys_keep_psos",
                                 "keep_graphics_pipelines",
@@ -1232,7 +1249,7 @@ impl LegendApp {
                                 .checkbox(&mut self.cfg.card_times_diag, "Enable LARP_CARD_TIMES=1")
                                 .changed()
                             {
-                                changed = true;
+                                option_changed = true;
                             }
                             ui.end_row();
                         });
@@ -1332,8 +1349,13 @@ impl LegendApp {
             });
         });
 
-        if changed {
+        if path_changed {
             self.dirty_settings = true;
+            let _ = self.cfg.save(&self.cfg_path);
+        }
+        if option_changed {
+            self.dirty_settings = true;
+            self.save_all();
         }
     }
 
@@ -1694,6 +1716,17 @@ impl eframe::App for LegendApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
         let _ = (AMIGA_AMBER, BEVEL_SHADOW, LED_OK, LED_WARN);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.dirty_settings {
+            let new_ini = self.cfg.resolved_settings_ini();
+            if new_ini != self.ini_path && new_ini.is_file() {
+                let _ = self.cfg.save(&self.cfg_path);
+            } else {
+                let _ = self.save_all();
+            }
+        }
     }
 }
 
