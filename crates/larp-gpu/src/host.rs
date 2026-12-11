@@ -17728,6 +17728,12 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            // Keep presented and overlay textures alive until this copy list's
+            // submission finishes (guards against concurrent release under `late()`).
+            copy.keep(&shown.texture);
+            for plane in &over {
+                copy.keep(&plane.0.texture);
+            }
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
