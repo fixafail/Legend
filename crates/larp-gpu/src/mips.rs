@@ -533,15 +533,121 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+/// Per-submission GPU copy byte budget for normal paced mip-handle drains
+/// (`Host::mips_send`). Keeps large streaming bursts from stalling `GRAPHICS`
+/// for 10+ ms in a single list while letting loaded/urgent handles pass at once.
+const DRAIN_BUDGET_BYTES: u64 = 12 << 20;
 
-fn queue(ops: impl IntoIterator<Item = Op>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpKind {
+    Upload,
+    Copy,
+    Shows,
+}
+
+struct QueuedOp {
+    op: Op,
+    /// Estimated GPU transfer bytes (`0` for `Op::Shows`).
+    bytes: u64,
+    /// Must drain on the next submission without deferral (loaded handles and a
+    /// handle's very first texture before it has an already-shown fallback).
+    urgent: bool,
+}
+
+impl QueuedOp {
+    fn new(op: Op, bytes: u64, urgent: bool) -> Self {
+        Self { op, bytes, urgent }
+    }
+
+    fn kind(&self) -> OpKind {
+        match self.op {
+            Op::Upload { .. } => OpKind::Upload,
+            Op::Copy { .. } => OpKind::Copy,
+            Op::Shows { .. } => OpKind::Shows,
+        }
+    }
+}
+
+/// Chooses how many leading entries of `ops` to drain in one submission,
+/// preserving strict FIFO order (and thus per-handle ordering).
+///
+/// Rules:
+/// - Returns `0` only for an empty queue (guarantees forward progress even when
+///   a single texture exceeds `budget`).
+/// - Always includes every `urgent` entry (`cut >= last_urgent + 1`).
+/// - Cuts on an `OpKind::Shows` boundary whenever any `Shows` exists at/after
+///   the urgent prefix; falls back to pacing standalone partial `Op::Upload`s
+///   only when no `Shows` is queued yet.
+fn plan_drain_count(ops: &[(OpKind, u64, bool)], budget: u64) -> usize {
+    let n = ops.len();
+    if n == 0 {
+        return 0;
+    }
+    let min_cut = ops.iter().rposition(|&(_, _, urgent)| urgent).map_or(0, |i| i + 1);
+    let total: u64 = ops.iter().map(|&(_, bytes, _)| bytes).fold(0u64, u64::saturating_add);
+    if total <= budget {
+        return n;
+    }
+    let mut acc = 0u64;
+    let mut best_shows_within: Option<usize> = None;
+    let mut first_shows_after_min: Option<usize> = None;
+    let mut best_upload_within: Option<usize> = None;
+    for (i, &(kind, bytes, _)) in ops.iter().enumerate() {
+        acc = acc.saturating_add(bytes);
+        let end = i + 1;
+        if end < min_cut {
+            continue;
+        }
+        if kind == OpKind::Shows {
+            if first_shows_after_min.is_none() {
+                first_shows_after_min = Some(end);
+            }
+            if acc <= budget {
+                best_shows_within = Some(end);
+            }
+        } else if kind == OpKind::Upload && acc <= budget {
+            best_upload_within = Some(end);
+        }
+        if acc > budget {
+            if let Some(cut) = best_shows_within {
+                return cut;
+            }
+            if let Some(cut) = first_shows_after_min {
+                return cut;
+            }
+            if let Some(rel) = ops[i..].iter().position(|&(k, _, _)| k == OpKind::Shows) {
+                return i + rel + 1;
+            }
+            return best_upload_within.unwrap_or(end.max(min_cut).max(1));
+        }
+    }
+    n
+}
+
+static OPS: Mutex<VecDeque<QueuedOp>> = Mutex::new(VecDeque::new());
+
+fn queue(ops: impl IntoIterator<Item = QueuedOp>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
+/// What waits for the submission about to start, in strict FIFO order, paced
+/// to [`DRAIN_BUDGET_BYTES`] on clean `Op::Shows` boundaries while letting all
+/// loaded/urgent handles through immediately.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    let meta: Vec<(OpKind, u64, bool)> = queued.iter().map(|q| (q.kind(), q.bytes, q.urgent)).collect();
+    let cut = plan_drain_count(&meta, DRAIN_BUDGET_BYTES);
+    queued.drain(..cut).map(|q| q.op).collect()
+}
+
+/// Drains every queued op unconditionally (used on synchronous/settled
+/// submissions so nothing remains deferred across a settle).
+pub(crate) fn take_all() -> Vec<Op> {
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    queued.drain(..).map(|q| q.op).collect()
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1117,7 +1223,7 @@ pub fn landed(into: Destination, ok: bool) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
         if let Some(upload) = d.upload {
-            queue([upload]);
+            queue([QueuedOp::new(upload, d.upload_bytes, false)]);
         }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
@@ -1139,6 +1245,8 @@ const PLACEMENT: u64 = 512;
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
+    /// Total detiled footprint bytes covered by `upload`.
+    upload_bytes: u64,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1281,6 +1389,7 @@ fn detile(
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
+        upload_bytes: 0,
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
@@ -1374,7 +1483,9 @@ fn detile(
                 // the detiling just now.
                 d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
             }
-            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            let piece_bytes = u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
+            d.upload_bytes = d.upload_bytes.saturating_add(piece_bytes);
+            add(count, piece_bytes);
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
@@ -1442,7 +1553,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(name, &hosted);
             return;
         }
-        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new(), r.shown.is_none());
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -1472,6 +1583,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     // Whether it will hold every piece of its levels, and their hashes.
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
+    let urgent = r.shown.is_none();
     let mut ops = Vec::new();
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
@@ -1502,7 +1614,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 add(CARD_COPIES, subresources.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
-                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
+                    ops.push(QueuedOp::new(
+                        Op::Copy { from: old.clone(), into: hosted.clone(), subresources },
+                        bytes,
+                        urgent,
+                    ));
                 }
             }
             None => {
@@ -1513,7 +1629,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
-    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, urgent);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -1533,8 +1649,16 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// behind the handle's entry until the drain that takes these ops has
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
-fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone() });
+fn exchange(
+    handle: u64,
+    r: &Record,
+    first: u32,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    mut ops: Vec<QueuedOp>,
+    urgent: bool,
+) {
+    ops.push(QueuedOp::new(Op::Shows { handle, hosted: hosted.clone() }, 0, urgent));
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
@@ -1808,6 +1932,94 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+
+#[cfg(test)]
+mod drain_pacing_tests {
+    use super::{DRAIN_BUDGET_BYTES, OpKind, plan_drain_count};
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn cuts_on_shows_boundary_within_budget_and_preserves_fifo_order() {
+        // Three streaming textures (6 MiB, 4 MiB, 5 MiB) against a 12 MiB budget:
+        // first two complete (10 MiB) drain in batch 1 at tex 2's Shows boundary;
+        // third (5 MiB) drains in batch 2.
+        let mut queue = vec![
+            (OpKind::Upload, 5 * MIB, false),
+            (OpKind::Copy, MIB, false),
+            (OpKind::Shows, 0, false),
+            (OpKind::Upload, 4 * MIB, false),
+            (OpKind::Shows, 0, false),
+            (OpKind::Upload, 4 * MIB, false),
+            (OpKind::Copy, MIB, false),
+            (OpKind::Shows, 0, false),
+        ];
+        assert_eq!(DRAIN_BUDGET_BYTES, 12 * MIB);
+
+        let cut1 = plan_drain_count(&queue, DRAIN_BUDGET_BYTES);
+        assert_eq!(cut1, 5);
+        assert_eq!(queue[cut1 - 1].0, OpKind::Shows);
+        queue.drain(..cut1);
+
+        let cut2 = plan_drain_count(&queue, DRAIN_BUDGET_BYTES);
+        assert_eq!(cut2, 3);
+        assert_eq!(queue[cut2 - 1].0, OpKind::Shows);
+        queue.drain(..cut2);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn urgent_loaded_handles_pass_immediately_without_reordering_earlier_ops() {
+        // Streaming tex 1 (14 MiB, exceeds budget) followed by urgent Loaded handle (3 MiB),
+        // followed by streaming tex 2 (6 MiB).
+        // Batch 1 must drain through the Loaded handle's Shows (strict FIFO, urgent passes
+        // immediately) and defer streaming tex 2 to batch 2.
+        let mut queue = vec![
+            (OpKind::Upload, 14 * MIB, false),
+            (OpKind::Shows, 0, false),
+            (OpKind::Upload, 3 * MIB, true),
+            (OpKind::Shows, 0, true),
+            (OpKind::Upload, 6 * MIB, false),
+            (OpKind::Shows, 0, false),
+        ];
+
+        let cut1 = plan_drain_count(&queue, DRAIN_BUDGET_BYTES);
+        assert_eq!(cut1, 4);
+        assert_eq!(queue[cut1 - 1].0, OpKind::Shows);
+        queue.drain(..cut1);
+
+        let cut2 = plan_drain_count(&queue, DRAIN_BUDGET_BYTES);
+        assert_eq!(cut2, 2);
+        assert_eq!(queue[cut2 - 1].0, OpKind::Shows);
+    }
+
+    #[test]
+    fn single_oversized_texture_finishes_through_its_shows_and_defers_rest() {
+        let queue = vec![
+            (OpKind::Upload, 16 * MIB, false),
+            (OpKind::Copy, 2 * MIB, false),
+            (OpKind::Shows, 0, false),
+            (OpKind::Upload, 4 * MIB, false),
+            (OpKind::Shows, 0, false),
+        ];
+
+        let cut = plan_drain_count(&queue, DRAIN_BUDGET_BYTES);
+        assert_eq!(cut, 3);
+        assert_eq!(queue[cut - 1].0, OpKind::Shows);
+    }
+
+    #[test]
+    fn standalone_partial_uploads_without_shows_still_pace_at_budget() {
+        let queue = vec![
+            (OpKind::Upload, 5 * MIB, false),
+            (OpKind::Upload, 5 * MIB, false),
+            (OpKind::Upload, 5 * MIB, false),
+        ];
+
+        assert_eq!(plan_drain_count(&queue, DRAIN_BUDGET_BYTES), 2);
+        assert_eq!(plan_drain_count(&[], DRAIN_BUDGET_BYTES), 0);
+    }
+}
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
@@ -2003,8 +2215,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             {
                 loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
-            ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+            if let Some(upload) = d.upload {
+                ops.push(QueuedOp::new(upload, d.upload_bytes, true));
+            }
+            ops.push(QueuedOp::new(Op::Shows { handle: 0, hosted: hosted.clone() }, 0, true));
             record.shown = Some((0, shape.clone(), hosted.clone()));
         }
         _ => premise(PLACE, || {
@@ -2022,7 +2236,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         // The entry and the ops under the queue's lock, as at a change's
         // completion: a drain takes both or neither.
         if let (Some(shape), Some(hosted)) = (&shape, &hosted)
-            && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
+            && let Some(QueuedOp { op: Op::Shows { handle: h, .. }, .. }) = ops.last_mut()
         {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
