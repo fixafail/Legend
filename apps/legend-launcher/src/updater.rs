@@ -381,7 +381,16 @@ pub fn is_protected_user_path(rel_path: &Path) -> bool {
 }
 
 /// Known runtime subdirectories that must NOT be stripped as a release wrapper folder.
-const RUNTIME_SUBDIRS: &[&str] = &["bin", "d3d12", "dlss", "fsr", "docs", "assets"];
+const RUNTIME_SUBDIRS: &[&str] = &[
+    "bin",
+    "d3d12",
+    "dlss",
+    "fsr",
+    "streamline",
+    "shader-replace",
+    "docs",
+    "assets",
+];
 
 /// Detects a single top-level wrapper folder (e.g. `Legend-v0.2.0-win64/...`) shared by
 /// every non-directory member in a release ZIP so updates apply in-place cleanly.
@@ -700,6 +709,7 @@ pub fn copy_staged_tree_safely(staging_dir: &Path, target_dir: &Path) -> Result<
 
 fn find_staged_launcher(staging_dir: &Path) -> Option<PathBuf> {
     for rel in [
+        Path::new("LegendRun.exe"),
         Path::new("Legend.exe"),
         Path::new("legend-launcher.exe"),
         Path::new("bin").join("legend-launcher.exe").as_path(),

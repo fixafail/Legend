@@ -16,21 +16,23 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::c64_intro::{
-    IntroHandle, process_has_visible_window, run_native_gdi_window, should_show_cold_intro,
-    status_from_log_line,
+    IntroHandle, parse_prewarm_line, process_has_visible_window, run_native_gdi_window,
+    should_show_cold_intro, status_from_log_line,
 };
 use crate::config::{LauncherConfig, c64_hud_title};
 use crate::settings_ini::GraphicsSettings;
 use crate::system_probe::inspect_cache;
 
-/// Everything needed to self-exec `Legend.exe run ...` cleanly.
+/// Everything needed to self-exec `LegendRun.exe prewarm` / `LegendRun.exe run` cleanly.
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {
     pub runtime_exe: PathBuf,
+    pub game_dir: PathBuf,
     pub working_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub args: Vec<String>,
     pub envs: Vec<(String, String)>,
+    pub needs_shader_prewarm: bool,
     pub show_cold_intro: bool,
 }
 
@@ -43,10 +45,14 @@ impl LaunchPlan {
     ) -> Result<Self> {
         let runtime_exe = cfg
             .resolved_runtime_exe()
-            .context("could not locate running Legend executable")?;
+            .context("could not locate running LegendRun executable")?;
         let game_exe = cfg
             .valid_game_exe()
             .context("Title executable not set or missing — choose game_scarlett_master.exe on the PLAY tab")?;
+        let game_dir = game_exe
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
 
         let working_dir = cfg.resolved_runtime_root();
         let data_dir = cfg.resolved_data_dir();
@@ -87,15 +93,43 @@ impl LaunchPlan {
         }
 
         let show_cold_intro = should_show_cold_intro(&cache_stats, prewarm_requested);
+        let needs_shader_prewarm =
+            prewarm_requested || (show_cold_intro && cache_stats.shaders_files < 100);
 
         Ok(Self {
             runtime_exe,
+            game_dir,
             working_dir,
             logs_dir,
             args,
             envs,
+            needs_shader_prewarm,
             show_cold_intro,
         })
+    }
+
+    /// Spawns `LegendRun.exe prewarm <game_dir>` with piped stdout for live C64 progress.
+    pub fn spawn_prewarm(&self) -> Result<Child> {
+        let mut cmd = Command::new(&self.runtime_exe);
+        cmd.arg("prewarm")
+            .arg(&self.game_dir)
+            .current_dir(&self.working_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        for (k, v) in &self.envs {
+            cmd.env(k, v);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        cmd.spawn()
+            .with_context(|| format!("starting {} prewarm", self.runtime_exe.display()))
     }
 
     /// Spawns a fresh `Legend.exe run ...` child process writing directly to `<logs_dir>/play.log`
@@ -134,28 +168,103 @@ impl LaunchPlan {
     }
 }
 
-/// Runs the post-GUI cold-cache handoff: spawns `larp.exe`, shows the native
-/// Win32 GDI C64 Intro ONLY while `larp.exe` initializes / compiles pipelines,
-/// and closes the intro the instant the title window opens or `larp.exe` exits.
+/// Runs the post-GUI launch handoff:
+/// - Warm cache: spawns `LegendRun.exe run ...` directly with 0 ms delay (no C64 intro).
+/// - Cold cache: opens the native Win32-GDI 50-Hz C64 Intro FIRST, pre-translates all
+///   RDNA 2 shaders into `LARP_CACHE_DIR/shaders` with live progress if needed, then
+///   hands off straight into `LegendRun.exe run ...` and closes the intro the instant
+///   the title window opens.
 pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
-    let (mut child, log_path) = plan.spawn()?;
     if !plan.show_cold_intro {
         // Warm cache: zero delay, zero intro popup, exit launcher immediately.
+        let _ = plan.spawn()?;
         return Ok(());
     }
 
-    let pid = child.id();
-    let handle = IntroHandle::new(
-        "COLD CACHE DETECTED  TRANSLATING RDNA 2 SHADERS AND BUILDING D3D12 PIPELINES  ZERO WAIT HANDOFF",
-    );
-
+    let initial_msg = if plan.needs_shader_prewarm {
+        "COLD CACHE DETECTED  PRE-COMPILING RDNA 2 SHADERS TO DXIL  ESC TO CANCEL"
+    } else {
+        "WARMING DIRECT3D 12 PIPELINES  LAUNCHING TITLE ENGINE"
+    };
+    let handle = IntroHandle::new(initial_msg);
     let monitor_handle = handle.clone();
-    let monitor_log = log_path.clone();
-    let monitor = std::thread::spawn(move || {
+
+    let worker = std::thread::spawn(move || {
+        // Stage 1: Cold shader cache -> pre-translate all shaders BEFORE launching the game!
+        if plan.needs_shader_prewarm {
+            monitor_handle.set_sub_hud("SCANNING SHADER ARCHIVE...");
+            monitor_handle.set_progress_permille(1);
+            let Ok(mut prewarm) = plan.spawn_prewarm() else {
+                monitor_handle.request_close();
+                return;
+            };
+            let cancel_handle = monitor_handle.clone();
+            let stdout = prewarm.stdout.take();
+
+            // Read live PREWARM progress lines on a reader thread while polling cancel/exit.
+            let reader_handle = monitor_handle.clone();
+            let reader_thread = stdout.map(|out| {
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(out);
+                    let mut line = String::new();
+                    while let Ok(n) = reader.read_line(&mut line) {
+                        if n == 0 || reader_handle.is_closed() {
+                            break;
+                        }
+                        if let Some(upd) = parse_prewarm_line(&line) {
+                            if let Some(s) = upd.scroller {
+                                reader_handle.set_status(s);
+                            }
+                            if let Some(sub) = upd.sub_hud {
+                                reader_handle.set_sub_hud(sub);
+                            }
+                            if let Some(p) = upd.progress_permille {
+                                reader_handle.set_progress_permille(p);
+                            }
+                        }
+                        line.clear();
+                    }
+                })
+            });
+
+            let mut prewarm_ok = false;
+            loop {
+                if cancel_handle.is_closed() {
+                    let _ = prewarm.kill();
+                    let _ = prewarm.wait();
+                    if let Some(t) = reader_thread {
+                        let _ = t.join();
+                    }
+                    return;
+                }
+                match prewarm.try_wait() {
+                    Ok(Some(status)) => {
+                        prewarm_ok = status.success();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+                    Err(_) => break,
+                }
+            }
+            if let Some(t) = reader_thread {
+                let _ = t.join();
+            }
+            if cancel_handle.is_closed() || !prewarm_ok {
+                monitor_handle.request_close();
+                return;
+            }
+        }
+
+        // Stage 2: Launch the game engine and close the C64 intro the instant the game window opens.
+        monitor_handle.set_sub_hud("STARTING GAME ENGINE...");
+        let Ok((mut child, log_path)) = plan.spawn() else {
+            monitor_handle.request_close();
+            return;
+        };
+        let pid = child.id();
         let mut file_offset = 0u64;
         while !monitor_handle.is_closed() {
-            // Tail play.log read-only for real startup milestones.
-            if let Ok(mut f) = File::open(&monitor_log)
+            if let Ok(mut f) = File::open(&log_path)
                 && f.seek(SeekFrom::Start(file_offset)).is_ok()
             {
                 let mut reader = BufReader::new(f);
@@ -172,13 +281,11 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
                 }
             }
 
-            // Close immediately the instant the game window is visible.
             if process_has_visible_window(pid) {
                 monitor_handle.request_close();
                 break;
             }
 
-            // Close immediately if larp.exe exited early.
             if let Ok(Some(_status)) = child.try_wait() {
                 monitor_handle.request_close();
                 break;
@@ -191,7 +298,7 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
     let hud = c64_hud_title();
     let res = run_native_gdi_window(&handle, &hud, false);
     handle.request_close();
-    let _ = monitor.join();
+    let _ = worker.join();
     res
 }
 
@@ -243,9 +350,10 @@ mod tests {
         };
         let gfx = GraphicsSettings::default();
 
-        // Empty cache => cold => show_cold_intro == true.
+        // Empty cache => cold => show_cold_intro == true & needs_shader_prewarm == true.
         let plan_cold = LaunchPlan::build(&cfg, &gfx, false).unwrap();
         assert!(plan_cold.show_cold_intro);
+        assert!(plan_cold.needs_shader_prewarm);
         assert!(plan_cold.args.contains(&"--execute".to_owned()));
         assert!(plan_cold.args.contains(&"series-s".to_owned()));
         assert!(plan_cold.args.contains(&"--card-budget".to_owned()));
@@ -253,11 +361,12 @@ mod tests {
         assert!(plan_cold.envs.iter().any(|(k, v)| k == "LARP_FRAME_RATE" && v == "120"));
         assert!(plan_cold.envs.iter().any(|(k, v)| k == "LARP_CARD_TIMES" && v == "1"));
 
-        // Populate warm cache => show_cold_intro == false!
+        // Populate warm cache => show_cold_intro == false & needs_shader_prewarm == false!
         fs::write(cache_dir.join("shaders").join("s1.dxil"), b"dxil").unwrap();
         fs::write(cache_dir.join("pipelines").join("created-pipelines.bin"), b"VICPSOS1").unwrap();
         let plan_warm = LaunchPlan::build(&cfg, &gfx, false).unwrap();
         assert!(!plan_warm.show_cold_intro);
+        assert!(!plan_warm.needs_shader_prewarm);
 
         let _ = fs::remove_dir_all(&base);
     }

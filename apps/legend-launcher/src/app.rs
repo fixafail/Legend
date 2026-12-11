@@ -579,7 +579,7 @@ impl LegendApp {
                 "Engine",
                 "Built-in",
                 LedStatus::Ok,
-                Some("Unified Legend runtime built directly into Legend.exe (zero external larp.exe required)"),
+                Some("Unified Legend runtime built directly into LegendRun.exe (zero external larp.exe required)"),
             );
             led_pill(
                 ui,
@@ -590,10 +590,12 @@ impl LegendApp {
                     .map_or_else(|| "OS Inbox".to_owned(), |v| format!("1.{v}")),
                 if self.hw.agility_sdk_version.is_some() {
                     LedStatus::Ok
+                } else if self.hw.missing_win10_agility_sdk() {
+                    LedStatus::Error
                 } else {
                     LedStatus::Warn
                 },
-                Some("D3D12\\D3D12Core.dll beside Legend.exe (1.620 recommended)"),
+                Some("D3D12\\D3D12Core.dll beside LegendRun.exe (1.620 required on Windows 10 for Enhanced Barriers)"),
             );
             let upscaler_label = match (self.hw.dlss_present, self.hw.dlss_fg_present, self.hw.fsr_present) {
                 (true, true, true) => "DLSS + FG + FSR",
@@ -799,13 +801,24 @@ impl LegendApp {
                                     format_bytes(self.hw.cache.pipelines_bytes),
                                 ),
                             );
-                            let launch_mode = if should_show_cold_intro(&self.hw.cache, false) {
-                                "Cold Start -> 50-Hz C64 Intro (auto-closes)"
+                            let launch_mode = if self.hw.cache.shaders_files < 100 {
+                                "Cold Cache -> C64 Shader Prewarm -> Auto-Launch"
+                            } else if should_show_cold_intro(&self.hw.cache, false) {
+                                "Pipeline Warm -> 50-Hz C64 Intro -> Auto-Launch"
                             } else {
                                 "Warm Cache -> Direct Launch (0 ms delay)"
                             };
                             summary_row(ui, "Startup Mode", launch_mode);
                         });
+
+                    if self.hw.missing_win10_agility_sdk() {
+                        ui.add_space(8.0);
+                        callout_banner(
+                            ui,
+                            LedStatus::Error,
+                            "Windows 10 requires D3D12\\D3D12Core.dll (Agility SDK 1.620) beside LegendRun.exe for D3D12 Enhanced Barriers.",
+                        );
+                    }
 
                     if self.gfx.has_series_s_native_warning(self.cfg.console) {
                         ui.add_space(8.0);
@@ -839,14 +852,20 @@ impl LegendApp {
 
         // 4. Primary Action Bar.
         workbench_card(ui, |ui| {
-            let can_launch = self.cfg.valid_game_exe().is_some();
+            let can_launch =
+                self.cfg.valid_game_exe().is_some() && !self.hw.missing_win10_agility_sdk();
             ui.horizontal(|ui| {
                 let cta = amber_cta_button(ui, "LAUNCH LEGEND", can_launch);
                 if cta.clicked() && can_launch {
                     self.handle_launch_click(ctx);
                 }
                 if !can_launch {
-                    cta.on_hover_text("Select game_scarlett_master.exe above to enable launch");
+                    let reason = if self.hw.missing_win10_agility_sdk() {
+                        "Place D3D12\\D3D12Core.dll (Agility SDK 1.620) beside LegendRun.exe (required on Windows 10)"
+                    } else {
+                        "Select game_scarlett_master.exe above to enable launch"
+                    };
+                    cta.on_hover_text(reason);
                 }
 
                 ui.add_space(6.0);

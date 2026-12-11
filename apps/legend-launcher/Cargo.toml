@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "Legend"
+name = "LegendRun"
 path = "src/main.rs"
 
 [dependencies]

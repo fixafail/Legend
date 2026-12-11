@@ -59,6 +59,7 @@ pub struct HardwareProbe {
     pub gpu_vendor: GpuVendor,
     pub vram_bytes: u64,
     pub ram_bytes: u64,
+    pub os_build: u32,
     pub agility_sdk_version: Option<u32>,
     pub dlss_present: bool,
     pub dlss_fg_present: bool,
@@ -73,6 +74,12 @@ impl HardwareProbe {
 
     pub fn ram_gib(&self) -> f64 {
         self.ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    }
+
+    /// Windows 10 (build < 22000) inbox D3D12 lacks Enhanced Barriers (`D3D12_OPTIONS12`),
+    /// so `D3D12\D3D12Core.dll` (Agility SDK 1.620+) is strictly required beside `LegendRun.exe`.
+    pub fn missing_win10_agility_sdk(&self) -> bool {
+        self.os_build > 0 && self.os_build < 22_000 && self.agility_sdk_version.is_none()
     }
 
     pub fn short_gpu_label(&self) -> String {
@@ -93,6 +100,7 @@ impl HardwareProbe {
 pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> HardwareProbe {
     let (gpu_name, gpu_vendor, vram_bytes) = detect_primary_gpu();
     let ram_bytes = detect_system_ram();
+    let os_build = detect_windows_build();
     let runtime_root = cfg.resolved_runtime_root();
 
     let agility_sdk_version = {
@@ -120,6 +128,7 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
         gpu_vendor,
         vram_bytes,
         ram_bytes,
+        os_build,
         agility_sdk_version,
         dlss_present,
         dlss_fg_present,
@@ -349,6 +358,48 @@ fn detect_system_ram() -> u64 {
 
 #[cfg(not(windows))]
 fn detect_system_ram() -> u64 {
+    0
+}
+
+#[cfg(windows)]
+fn detect_windows_build() -> u32 {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        csd: [u16; 128],
+    }
+
+    type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+
+    let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: Standard ntdll lookup and RtlGetVersion call with initialized struct size.
+    unsafe {
+        let hmod = GetModuleHandleW(ntdll.as_ptr());
+        if hmod.is_null() {
+            return 0;
+        }
+        let Some(proc) = GetProcAddress(hmod, c"RtlGetVersion".as_ptr().cast()) else {
+            return 0;
+        };
+        let func: RtlGetVersionFn = std::mem::transmute(proc);
+        let mut info: RtlOsVersionInfoW = std::mem::zeroed();
+        info.size = std::mem::size_of::<RtlOsVersionInfoW>() as u32;
+        if func(&mut info) == 0 {
+            info.build
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_windows_build() -> u32 {
     0
 }
 

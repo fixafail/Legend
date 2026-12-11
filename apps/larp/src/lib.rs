@@ -18,6 +18,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod prewarm;
 mod run;
 mod shader;
 mod startup_report;
@@ -103,6 +104,15 @@ enum Command {
         #[arg(long)]
         list: bool,
         /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+    },
+    /// Pre-translate console shaders from the game directory into the host disk
+    /// shader cache (`LARP_CACHE_DIR/shaders`) before launching the title.
+    Prewarm {
+        /// Read-only game directory or shader archive (`shaders.rpf`).
+        path: PathBuf,
+        /// Worker threads (default: logical cores minus 2).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
@@ -229,6 +239,9 @@ pub fn run_cli() -> Result<()> {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+        }
+        Command::Prewarm { path, jobs } => {
+            prewarm::run(path, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::Run {
             exe,

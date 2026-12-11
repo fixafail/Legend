@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -59,7 +59,64 @@ pub fn should_show_cold_intro(cache: &CacheStats, prewarm_requested: bool) -> bo
     prewarm_requested || !cache.is_warm()
 }
 
-/// Parses a single `larp.exe` log line into an uppercase C64 scroller status
+/// Parsed live progress update from `LegendRun.exe prewarm` stdout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrewarmUpdate {
+    pub scroller: Option<String>,
+    pub sub_hud: Option<String>,
+    pub progress_permille: Option<u32>,
+}
+
+/// Parses `PREWARM_INIT` / `PREWARM_SCAN` / `PREWARM` / `PREWARM_DONE` stdout lines
+/// emitted by `LegendRun.exe prewarm` into live C64 HUD + progress bar updates.
+pub fn parse_prewarm_line(line: &str) -> Option<PrewarmUpdate> {
+    let trimmed = line.trim();
+    if trimmed == "PREWARM_INIT" {
+        return Some(PrewarmUpdate {
+            scroller: Some("INITIALIZING HOST D3D12 DEVICE  CHECKING SHADER CACHE  ESC TO CANCEL".to_owned()),
+            sub_hud: Some("INITIALIZING D3D12 HOST...".to_owned()),
+            progress_permille: Some(1),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("PREWARM_SCAN ") {
+        let total = rest.trim().parse::<u64>().ok()?;
+        return Some(PrewarmUpdate {
+            scroller: Some(format!(
+                "COMPILING {total} RDNA 2 SHADERS TO SM 6.6 DXIL  ONE TIME COLD START  ESC TO CANCEL"
+            )),
+            sub_hud: Some(format!("SHADERS  0 / {total}  0 PCT")),
+            progress_permille: Some(1),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("PREWARM ") {
+        let mut parts = rest.split_whitespace();
+        let done = parts.next()?.parse::<u64>().ok()?;
+        let total = parts.next()?.parse::<u64>().ok()?;
+        if total == 0 {
+            return None;
+        }
+        let permille = ((done.saturating_mul(1000)) / total).clamp(1, 1000) as u32;
+        let pct = (permille / 10).min(100);
+        return Some(PrewarmUpdate {
+            scroller: None,
+            sub_hud: Some(format!("SHADERS  {done} / {total}  {pct} PCT")),
+            progress_permille: Some(permille),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("PREWARM_DONE ") {
+        let mut parts = rest.split_whitespace();
+        let done = parts.next()?.parse::<u64>().ok()?;
+        let total = parts.next()?.parse::<u64>().ok()?;
+        return Some(PrewarmUpdate {
+            scroller: Some("SHADER CACHE READY  LAUNCHING TITLE ENGINE  ZERO WAIT HANDOFF".to_owned()),
+            sub_hud: Some(format!("SHADERS READY  {done} / {total}  100 PCT")),
+            progress_permille: Some(1000),
+        });
+    }
+    None
+}
+
+/// Parses a single `LegendRun.exe` log line into an uppercase C64 scroller status
 /// message when a meaningful startup or compile milestone occurs.
 pub fn status_from_log_line(line: &str) -> Option<String> {
     let trimmed = line.trim();
@@ -184,6 +241,18 @@ impl C64Renderer {
 
     /// Renders tick `tick50` (50 Hz PAL) with the centered top HUD line.
     pub fn draw(&mut self, tick50: u64, hud: &str) {
+        self.draw_with_progress(tick50, hud, "", 0);
+    }
+
+    /// Renders tick `tick50` (50 Hz PAL) with top HUD, optional prewarm status text,
+    /// and a crisp retro C64/Amiga copperbar progress bar (`progress_permille` in `1..=1000`).
+    pub fn draw_with_progress(
+        &mut self,
+        tick50: u64,
+        hud: &str,
+        sub_hud: &str,
+        progress_permille: u32,
+    ) {
         // At 200 pixels/s each 32px-wide character crosses the right edge in 8 PAL ticks.
         let chars = tick50.div_ceil(8);
         while self.emitted < chars {
@@ -227,6 +296,51 @@ impl C64Renderer {
             }
         }
 
+        // Optional prewarm status line (y = 452..460) and retro copperbar progress bar (y = 466..478).
+        self.frame[450 * WIDTH..480 * WIDTH]
+            .copy_from_slice(&self.background[450 * WIDTH..480 * WIDTH]);
+        if !sub_hud.is_empty() {
+            let chars: Vec<char> = sub_hud.chars().take(WIDTH / 9).collect();
+            let x_origin = (WIDTH - chars.len() * 9) / 2;
+            for (i, &ch) in chars.iter().enumerate() {
+                let glyph = screen_code(ch);
+                for y in 0..8 {
+                    for x in 0..8 {
+                        if (self.font[glyph][y] & (0xC000u16 >> (2 * x))) != 0 {
+                            self.frame[(452 + y) * WIDTH + x_origin + 9 * i + x] = 0xFF6F_D3FF;
+                        }
+                    }
+                }
+            }
+        }
+        if progress_permille > 0 {
+            let bar_w = 640usize;
+            let bar_x = LEFT;
+            let bar_y = 466usize;
+            let bar_h = 12usize;
+            let inner_w = bar_w - 4;
+            let fill_w = ((inner_w as u64 * u64::from(progress_permille.min(1000))) / 1000) as usize;
+            for dy in 0..bar_h {
+                let row = (bar_y + dy) * WIDTH + bar_x;
+                for dx in 0..bar_w {
+                    let is_border = dy == 0 || dy == bar_h - 1 || dx == 0 || dx == bar_w - 1;
+                    let px = if is_border {
+                        0xFF46_568E
+                    } else if dx >= 2 && (dx - 2) < fill_w && dy >= 2 && dy < bar_h - 2 {
+                        // Retro Amiga cyan -> amber horizontal gradient.
+                        let t = (dx - 2) as f32 / inner_w.max(1) as f32;
+                        let r = (0x6F as f32 + (0xF2 - 0x6F) as f32 * t) as u32;
+                        let g = (0xD3 as f32 + (0x9F - 0xD3) as f32 * t) as u32;
+                        let b = (0xFF as f32 + (0x3D - 0xFF) as f32 * t) as u32;
+                        0xFF00_0000 | (r << 16) | (g << 8) | b
+                    } else {
+                        0xFF0D_1124
+                    };
+                    self.frame[row + dx] = px;
+                }
+            }
+        }
+
         // Top HUD line at y = 12..20.
         self.frame[12 * WIDTH..20 * WIDTH]
             .copy_from_slice(&self.background[12 * WIDTH..20 * WIDTH]);
@@ -255,6 +369,8 @@ impl C64Renderer {
 pub struct IntroHandle {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<String>>,
+    sub_hud: Arc<Mutex<String>>,
+    progress_permille: Arc<AtomicU32>,
 }
 
 impl IntroHandle {
@@ -262,6 +378,8 @@ impl IntroHandle {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
             status: Arc::new(Mutex::new(initial_status.into())),
+            sub_hud: Arc::new(Mutex::new(String::new())),
+            progress_permille: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -269,6 +387,17 @@ impl IntroHandle {
         if let Ok(mut guard) = self.status.lock() {
             *guard = msg.into();
         }
+    }
+
+    pub fn set_sub_hud(&self, msg: impl Into<String>) {
+        if let Ok(mut guard) = self.sub_hud.lock() {
+            *guard = msg.into();
+        }
+    }
+
+    pub fn set_progress_permille(&self, permille: u32) {
+        self.progress_permille
+            .store(permille.min(1000), Ordering::Relaxed);
     }
 
     pub fn request_close(&self) {
@@ -284,6 +413,17 @@ impl IntroHandle {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    fn current_sub_hud(&self) -> String {
+        self.sub_hud
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn current_progress_permille(&self) -> u32 {
+        self.progress_permille.load(Ordering::Relaxed)
     }
 }
 
@@ -530,8 +670,12 @@ pub fn run_native_gdi_window(
         if tick50 != last_tick {
             last_tick = tick50;
             let status = handle.current_status();
+            let sub_hud = handle.current_sub_hud();
+            let progress = handle.current_progress_permille();
             state.renderer.message(&status);
-            state.renderer.draw(tick50, hud_title);
+            state
+                .renderer
+                .draw_with_progress(tick50, hud_title, &sub_hud, progress);
             let hdc = unsafe { GetDC(hwnd) };
             if !hdc.is_null() {
                 unsafe {
@@ -689,5 +833,27 @@ mod tests {
         r.draw(81, "LEGEND");
         assert!(r.emitted >= emitted_before);
         assert_eq!(r.fields[0], "PHASE TWO");
+    }
+
+    #[test]
+    fn parses_live_prewarm_progress_and_draws_progress_bar() {
+        let init = parse_prewarm_line("PREWARM_INIT").unwrap();
+        assert_eq!(init.progress_permille, Some(1));
+
+        let scan = parse_prewarm_line("PREWARM_SCAN 26084").unwrap();
+        assert!(scan.scroller.unwrap().contains("26084"));
+
+        let mid = parse_prewarm_line("PREWARM 13042 26084 100 12942").unwrap();
+        assert_eq!(mid.progress_permille, Some(500));
+        assert!(mid.sub_hud.unwrap().contains("50 PCT"));
+
+        let done = parse_prewarm_line("PREWARM_DONE 26084 26084 100 25984 42000").unwrap();
+        assert_eq!(done.progress_permille, Some(1000));
+
+        let mut r = C64Renderer::new().unwrap();
+        let before = r.pixels().to_vec();
+        r.draw_with_progress(10, "LEGEND", "SHADERS 13042 / 26084  50 PCT", 500);
+        let bar_changed = (466 * WIDTH..478 * WIDTH).any(|i| r.pixels()[i] != before[i]);
+        assert!(bar_changed, "prewarm progress bar must draw into rows 466..478");
     }
 }
