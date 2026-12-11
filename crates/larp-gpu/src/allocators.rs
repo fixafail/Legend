@@ -30,20 +30,24 @@ use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: direct lists, copy queue lists, and compute queue lists.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE,
+];
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    by_kind: Mutex<[Vec<T>; 3]>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new(), Vec::new()]) }
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
@@ -61,7 +65,7 @@ impl<T> Home<T> {
 
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
+        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len() + by_kind[COMPUTE].len());
         for q in &mut *by_kind {
             free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);
@@ -163,7 +167,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind, and its affine free pool.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
     home: Option<Arc<Home<Arc<Pooled>>>>,
 }
 
@@ -178,7 +182,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use super::{COPY, DIRECT, Home, drain_preserving_capacity};
+    use super::{COMPUTE, COPY, DIRECT, Home, drain_preserving_capacity};
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -204,12 +208,15 @@ mod tests {
 
         heavy.push(DIRECT, "heavy-1", &free_count);
         heavy.push(DIRECT, "heavy-2", &free_count);
+        heavy.push(COMPUTE, "heavy-compute", &free_count);
         light.push(DIRECT, "light-1", &free_count);
         light.push(COPY, "light-copy", &free_count);
-        assert_eq!(free_count.load(Relaxed), 4);
+        assert_eq!(free_count.load(Relaxed), 5);
 
         assert_eq!(light.pop(DIRECT, &free_count), Some("light-1"));
         assert_eq!(light.pop(DIRECT, &free_count), None);
+        assert_eq!(light.pop(COMPUTE, &free_count), None);
+        assert_eq!(heavy.pop(COMPUTE, &free_count), Some("heavy-compute"));
         assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-2"));
         assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-1"));
         assert_eq!(light.pop(COPY, &free_count), Some("light-copy"));
@@ -263,7 +270,7 @@ impl Drop for Taken {
 
 thread_local! {
     static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None })
+        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None })
     };
 }
 
@@ -331,7 +338,14 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            crate::made::at(
+                match kind {
+                    COPY => "copy command allocator",
+                    COMPUTE => "compute command allocator",
+                    _ => "command allocator",
+                },
+                0,
+            );
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
