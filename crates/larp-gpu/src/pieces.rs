@@ -877,7 +877,7 @@ fn allocate_buffer(need: BufferNeed) -> Option<MadeBuffer> {
             crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
             Some(s.resource().clone())
         }
-        None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+        None => host.uav_buffer_unzeroed(crate::hostmem::Pool::Geometry, size),
     };
     let Some(resource) = resource else {
         add(NO_BUFFER, 1);

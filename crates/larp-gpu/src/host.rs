@@ -19103,6 +19103,20 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_with_flags(pool, size, false)
+    }
+
+    /// Like [`Host::uav_buffer`], passing `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`
+    /// (with `E_INVALIDARG` fallback) for buffers whose sub-ranges are always
+    /// uploaded before first read (`crate::pieces` 256 MiB geometry slabs), so
+    /// WDDM does not stall the GPU paging engine zero-filling 256 MiB of VRAM.
+    #[track_caller]
+    pub(crate) fn uav_buffer_unzeroed(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_with_flags(pool, size, true)
+    }
+
+    #[track_caller]
+    fn uav_buffer_with_flags(&self, pool: Pool, size: u64, not_zeroed: bool) -> Option<ID3D12Resource> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -19125,16 +19139,32 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
+        let flags = if not_zeroed { D3D12_HEAP_FLAG_CREATE_NOT_ZEROED } else { D3D12_HEAP_FLAG_NONE };
+        // SAFETY: plain creation of a device-local buffer; when `not_zeroed` is
+        // requested, callers overwrite every exposed byte before GPU read and
+        // `E_INVALIDARG` falls back cleanly to `D3D12_HEAP_FLAG_NONE`.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            match self.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                flags,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
                 &mut buffer,
-            )
+            ) {
+                Err(e) if not_zeroed && e.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                    buffer = None;
+                    self.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                }
+                other => other,
+            }
         };
         match made {
             Ok(()) => buffer.inspect(|b| {
