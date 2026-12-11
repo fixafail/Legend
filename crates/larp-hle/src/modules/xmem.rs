@@ -909,11 +909,13 @@ struct Slice {
     index: usize,
 }
 
-/// A page the title holds: its section, and its place in it once it has
-/// one ([`Physical::slice`]).
+/// A page the title holds: its section, its place in it once it has one
+/// ([`Physical::slice`]), and whether a recycled already-committed backing
+/// slice must be zeroed on its first successful mapping.
 struct Page {
     section: Arc<Section>,
     place: Option<usize>,
+    needs_zero: bool,
 }
 
 #[derive(Default)]
@@ -1015,7 +1017,10 @@ impl Physical {
             Some(index) => index,
             None => {
                 let index = p.section.take(wanted);
+                let already_committed = !p.section.4
+                    && (p.section.1[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 != 0);
                 p.place = Some(index);
+                p.needs_zero = already_committed;
                 index
             }
         };
@@ -1098,7 +1103,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     physical.next_page += n * FRAMES;
     for index in 0..n {
         let number = first + index * FRAMES;
-        physical.pages.insert(number, Page { section: section.clone(), place: None });
+        physical.pages.insert(
+            number,
+            Page { section: section.clone(), place: None, needs_zero: false },
+        );
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
@@ -1212,6 +1220,18 @@ pub extern "system" fn XMemMapPhysicalPages(
         }
         if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
+        }
+        // Zero any fresh page that recycled an already-committed backing slice
+        // while we still hold the physical lock and `_changing` guard, before
+        // the title or GPU guards can observe stale bytes from a freed page.
+        for k in 0..run {
+            if let Some(page) = physical.pages.get_mut(&pages[i + k])
+                && page.needs_zero
+            {
+                // SAFETY: `[base + (i + k) * PAGE, +PAGE)` was just mapped read-write and committed.
+                unsafe { std::ptr::write_bytes((base + (i + k) * PAGE) as *mut u8, 0, PAGE) };
+                page.needs_zero = false;
+            }
         }
         i += run;
     }
@@ -2382,6 +2402,7 @@ mod tests {
         // SAFETY: `base` is mapped read-write for `PAGE` bytes.
         unsafe {
             (base as *mut u32).write(0xCAFE_BABE);
+            ((base + PAGE - 4) as *mut u32).write(0xDEAD_BEEF);
             assert_eq!((base as *const u32).read(), 0xCAFE_BABE);
         }
 
@@ -2419,6 +2440,34 @@ mod tests {
             section.1[0].load(std::sync::atomic::Ordering::Acquire),
             0b0011,
             "recycling already-committed slice 0 must not commit a new page"
+        );
+        // Fresh page 2 recycled an already-committed slice: stale bytes from freed
+        // page 0 must be zeroed across the entire 64 KiB page.
+        // SAFETY: `base` is mapped read-write for `PAGE` bytes.
+        unsafe {
+            assert_eq!(
+                (base as *const u32).read(),
+                0,
+                "recycled slice must be zeroed for a fresh page"
+            );
+            assert_eq!(
+                ((base + PAGE - 4) as *const u32).read(),
+                0,
+                "recycled slice tail must also be zeroed for a fresh page"
+            );
+            (base as *mut u32).write(0x1234_5678);
+        }
+        // Remapping already-placed page 2 at a second address must preserve its data
+        // and must NOT zero it again.
+        assert_eq!(
+            XMemMapPhysicalPages((base + 2 * PAGE) as *mut c_void, 1, &page_nums[2]) as usize,
+            base + 2 * PAGE
+        );
+        // SAFETY: `base + 2 * PAGE` is mapped read-write to page 2.
+        assert_eq!(
+            unsafe { ((base + 2 * PAGE) as *const u32).read() },
+            0x1234_5678,
+            "remapping an already-placed page must preserve its written data"
         );
 
         // Clean up views, pages, reservation entry, and OS placeholders.
