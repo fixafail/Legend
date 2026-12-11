@@ -2015,6 +2015,15 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    /// Byte offset of `address` from the start of `self.buffer` (equal to
+    /// `self.gpu(address) - self.buffer.GetGPUVirtualAddress()` because every
+    /// `Shadow` initializes `self.gpu` from `buffer.GetGPUVirtualAddress()`),
+    /// avoiding a COM virtual call on every root SRV/UAV/view-bias bind.
+    #[inline]
+    pub(crate) fn buffer_offset(&self, address: u64) -> u64 {
+        address - self.start
+    }
+
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)

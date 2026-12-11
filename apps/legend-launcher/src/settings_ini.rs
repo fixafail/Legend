@@ -836,14 +836,22 @@ pub fn apply_preset(
                     "balanced".to_owned()
                 };
                 gfx.texture_detail = "1 level down".to_owned();
-                gfx.upscaler_sharpening = "0.2".to_owned();
+                gfx.upscaler_sharpening = if preferred_upscaler == "dlss" {
+                    "off".to_owned()
+                } else {
+                    "0.2".to_owned()
+                };
                 cfg.max_texture_dim = MaxTextureDim::Auto;
             } else {
                 cfg.console = ConsoleProfile::SeriesX;
                 gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
                 gfx.upscaler_mode = "quality".to_owned();
                 gfx.texture_detail = "full".to_owned();
-                gfx.upscaler_sharpening = "0.2".to_owned();
+                gfx.upscaler_sharpening = if preferred_upscaler == "dlss" {
+                    "off".to_owned()
+                } else {
+                    "0.2".to_owned()
+                };
                 cfg.max_texture_dim = MaxTextureDim::Auto;
             }
         }
@@ -863,7 +871,11 @@ pub fn apply_preset(
             } else {
                 "quality".to_owned()
             };
-            gfx.upscaler_sharpening = "0.2".to_owned();
+            gfx.upscaler_sharpening = if preferred_upscaler == "dlss" {
+                "off".to_owned()
+            } else {
+                "0.2".to_owned()
+            };
             gfx.texture_detail = if hw.is_low_vram_gpu() {
                 "1 level down".to_owned()
             } else {
@@ -885,7 +897,11 @@ pub fn apply_preset(
             gfx.resolution = "1920x1080".to_owned();
             gfx.upscaler = preferred_upscaler.to_owned();
             gfx.upscaler_mode = "balanced".to_owned();
-            gfx.upscaler_sharpening = "0.2".to_owned();
+            gfx.upscaler_sharpening = if preferred_upscaler == "dlss" {
+                "off".to_owned()
+            } else {
+                "0.2".to_owned()
+            };
             gfx.texture_detail = "1 level down".to_owned();
             cfg.max_texture_dim = MaxTextureDim::Px1024;
             gfx.motion_blur = "off".to_owned();
@@ -916,7 +932,11 @@ pub fn apply_preset(
             };
             gfx.upscaler = preferred_upscaler.to_owned();
             gfx.upscaler_mode = "performance".to_owned();
-            gfx.upscaler_sharpening = "0.3".to_owned();
+            gfx.upscaler_sharpening = if preferred_upscaler == "dlss" {
+                "off".to_owned()
+            } else {
+                "0.3".to_owned()
+            };
             gfx.reflex = if hw.gpu_vendor == GpuVendor::Nvidia {
                 "boost".to_owned()
             } else {

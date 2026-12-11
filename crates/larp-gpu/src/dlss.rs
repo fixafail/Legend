@@ -1846,8 +1846,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut made_here = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            // With no exposure texture the feature finds the exposure; optional
+            // `LARP_DLSS_AUTO_EXPOSURE=0|1` overrides auto-exposure cleanly for A/B checks.
+            let default_auto = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            let auto_exposure = match auto_exposure_override() {
+                Some(forced) if exposure.is_some() => forced,
+                _ => default_auto,
+            };
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && render[0] <= f.render[0]
@@ -1926,7 +1931,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", sanitize_pre_exposure(pre_exposure));
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             let eval_guard = EvalGuard::new();
@@ -2079,6 +2084,55 @@ mod tests {
         assert_eq!(jitter_phase_count(1280, 2560), 32);
         assert_eq!(jitter_phase_count(848, 2560), 73);
     }
+
+    #[test]
+    fn dlss_pre_exposure_sanitizer_and_auto_exposure_override_are_safe() {
+        use super::{parse_auto_exposure_override, sanitize_pre_exposure};
+        assert_eq!(sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-0.5), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_pre_exposure(0.25), 0.25);
+        assert_eq!(sanitize_pre_exposure(2.5), 2.5);
+
+        assert_eq!(parse_auto_exposure_override(None), None);
+        assert_eq!(parse_auto_exposure_override(Some("auto")), None);
+        assert_eq!(parse_auto_exposure_override(Some("1")), Some(true));
+        assert_eq!(parse_auto_exposure_override(Some("on")), Some(true));
+        assert_eq!(parse_auto_exposure_override(Some("true")), Some(true));
+        assert_eq!(parse_auto_exposure_override(Some("0")), Some(false));
+        assert_eq!(parse_auto_exposure_override(Some("off")), Some(false));
+        assert_eq!(parse_auto_exposure_override(Some("false")), Some(false));
+    }
+}
+
+/// Sanitizes title-provided pre-exposure before handing it to DLSS NGX:
+/// zero, negative, NaN, and Inf values fall back cleanly to `1.0`.
+#[inline]
+fn sanitize_pre_exposure(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 { value } else { 1.0 }
+}
+
+fn parse_auto_exposure_override(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Optional `LARP_DLSS_AUTO_EXPOSURE=0|1` override for DLSS auto-exposure when an
+/// exposure texture is supplied by the title.
+fn auto_exposure_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let parsed = parse_auto_exposure_override(std::env::var("LARP_DLSS_AUTO_EXPOSURE").ok().as_deref());
+        if let Some(enabled) = parsed {
+            tracing::info!(enabled, "DLSS: auto-exposure override active (LARP_DLSS_AUTO_EXPOSURE)");
+        }
+        parsed
+    })
 }
 
 /// The report's line (diagnostics builds): what was counted since the last.
