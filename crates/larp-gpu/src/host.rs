@@ -11205,11 +11205,16 @@ impl Host {
         // Drain queued fed-heap copies early (before `ask_once`) so the copy
         // queue runs bulk DMA concurrently with CPU submission preparation
         // (write-watch queries, deferred steps, snapshots, texture uploads).
-        // Any fed-heap writes announced during preparation are drained by the
-        // late send below before `signal_copies()`, sharing one fence signal.
+        // Signal `copy_fence` immediately so the copy queue advances and
+        // completes while CPU preparation runs; if no delta writes arrive
+        // before `behind_copies()`, the graphics queue skips `q.Wait` once
+        // the fence has already landed. Any delta writes announced during
+        // preparation are drained by the late send below and signalled before
+        // `behind_copies()`.
         if crate::heapfeed::queued() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             crate::heapfeed::send(self, this_submission);
+            self.signal_copies();
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
