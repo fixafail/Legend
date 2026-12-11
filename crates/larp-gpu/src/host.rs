@@ -4338,26 +4338,120 @@ impl Drop for Counted {
     }
 }
 
-/// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping and its host GPU address.
+/// Bytes of `DEFAULT` VRAM currently backing mirrored scratch chunks (`Chunk::default_buf`).
+static MIRROR_ALIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pure gate deciding whether a newly allocated scratch chunk should pair with a
+/// `D3D12_HEAP_TYPE_DEFAULT` VRAM mirror when `GPU_UPLOAD` is unavailable.
+#[inline]
+fn should_mirror_scratch(wine: bool, alive: u64, size: u64, cap: u64) -> bool {
+    !wine && size > 0 && alive.saturating_add(size) <= cap
+}
+
+/// Cap on total `DEFAULT` VRAM bytes held by mirrored scratch chunks, scaled to
+/// the adapter's memory budget so 8-10 GiB GPUs retain generous headroom.
+fn scratch_mirror_cap(host: &Host) -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let budget_mb = host.video_memory().map_or(8_192, |v| v[0] >> 20);
+        if budget_mb < 11_000 { 48 << 20 } else { 96 << 20 }
+    })
+}
+
+/// Atomically reserves `size` bytes under `cap` in `MIRROR_ALIVE_BYTES`.
+fn try_reserve_mirror_bytes(size: u64, cap: u64) -> bool {
+    let mut cur = MIRROR_ALIVE_BYTES.load(Ordering::Relaxed);
+    loop {
+        if !should_mirror_scratch(false, cur, size, cap) {
+            return false;
+        }
+        match MIRROR_ALIVE_BYTES.compare_exchange_weak(
+            cur,
+            cur + size,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Returns sorted disjoint half-open sub-intervals of `[0, total)` not covered
+/// by any interval in `exclude`.
+fn subtract_intervals(total: u64, exclude: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    if exclude.is_empty() {
+        return vec![(0, total)];
+    }
+    let mut holes: Vec<(u64, u64)> = exclude
+        .iter()
+        .filter_map(|&(a, b)| {
+            let s = a.min(total);
+            let e = b.min(total);
+            (s < e).then_some((s, e))
+        })
+        .collect();
+    if holes.is_empty() {
+        return vec![(0, total)];
+    }
+    holes.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut out = Vec::with_capacity(holes.len() + 1);
+    let mut cursor = 0u64;
+    for (s, e) in holes {
+        if s > cursor {
+            out.push((cursor, s));
+        }
+        if e > cursor {
+            cursor = e;
+        }
+    }
+    if cursor < total {
+        out.push((cursor, total));
+    }
+    out
+}
+
+/// A chunk of scratch memory for lists: its CPU-mapped upload/GPU-upload
+/// buffer, an optional `DEFAULT` VRAM mirror (when `GPU_UPLOAD` is unavailable),
+/// its mapping pointer, and its GPU-visible virtual address.
 struct Chunk {
     buffer: ID3D12Resource,
+    default_buf: Option<ID3D12Resource>,
+    default_bytes: u64,
     data: usize,
     gpu: u64,
-    /// In a GPU upload heap ([`SCRATCH_ON_CARD`]): the card may copy into it
-    /// ([`fill_late`]); an upload heap's buffer may only be read.
+    /// True when the GPU-visible buffer lives in card memory (directly via
+    /// `GPU_UPLOAD` / CVV or mirrored via `default_buf`), enabling [`fill_late`].
     card: bool,
 }
 
-// SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
+impl Chunk {
+    #[inline]
+    fn gpu_buffer(&self) -> &ID3D12Resource {
+        self.default_buf.as_ref().unwrap_or(&self.buffer)
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if self.default_buf.is_some() {
+            MIRROR_ALIVE_BYTES.fetch_sub(self.default_bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+// SAFETY: D3D12 resources (free-threaded) and their persistent mapping,
 // written only by the list that holds the chunk.
 unsafe impl Send for Chunk {}
 
-/// Upload chunks handed out front to back: the chunks (each with its
-/// bytes), the one in use and the bytes used in it.
+/// Upload chunks handed out front to back: `(chunk, capacity, used_bytes)`,
+/// the chunk index currently in use, and the bytes used in it.
 #[derive(Default)]
 struct Scratch {
-    chunks: Vec<(Chunk, u64)>,
+    chunks: Vec<(Chunk, u64, u64)>,
     current: usize,
     used: u64,
 }
@@ -4463,14 +4557,38 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data, card) = scratch_buffer(host, size)?;
+    let (buffer, data, mut card) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut default_buf = None;
+    let mut default_bytes = 0u64;
+    if !card && !on_wine() {
+        let cap = scratch_mirror_cap(host);
+        if try_reserve_mirror_bytes(size, cap) {
+            if let Some(def) = host.default_read_buffer(Pool::Bind, size) {
+                name(&def, || "list scratch (VRAM mirror)".into());
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    tracing::info!(
+                        cap_mb = cap >> 20,
+                        "scratch memory: mirroring UPLOAD chunks into DEFAULT VRAM (GPU_UPLOAD unavailable; fill_late active)"
+                    );
+                });
+                default_buf = Some(def);
+                default_bytes = size;
+                card = true;
+            } else {
+                MIRROR_ALIVE_BYTES.fetch_sub(size, Ordering::Relaxed);
+            }
+        }
+    }
+    // SAFETY: a live buffer (the VRAM mirror when paired, otherwise the upload/GPU-upload buffer).
+    let gpu = unsafe { default_buf.as_ref().unwrap_or(&buffer).GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
         buffer,
+        default_buf,
+        default_bytes,
         data: data as usize,
         gpu,
         card,
@@ -4480,14 +4598,14 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
-fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+fn give_chunks(chunks: Vec<(Chunk, u64, u64)>) {
     if chunks.is_empty() {
         return;
     }
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks {
+        for (chunk, size, _) in chunks {
             match spare.give(chunk, size, SPARE_MOST) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
@@ -8270,6 +8388,183 @@ impl Host {
         out
     }
 
+    /// Flushes dirty 4-KiB pages of VRAM-mirrored descriptor tables (`SLOT_STRIDES` /
+    /// `SLOT_SHIFTS`) onto the graphics queue ahead of a compute-queue submission so
+    /// [`Host::sends_signal`] orders compute lists behind the copy.
+    fn flush_table_mirrors_on_graphics(
+        &self,
+        number: u64,
+        tables: &[(ID3D12Resource, ID3D12Resource, Vec<(u64, u64)>)],
+    ) {
+        if tables.is_empty() {
+            return;
+        }
+        let Some((lease, list)) = self.small_list() else {
+            return;
+        };
+        crate::cardzones::layer(&list, true, "layer: descriptor table mirrors");
+        // SAFETY: an open direct list and live upload/default table buffers.
+        let recorded = unsafe {
+            let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(tables.len());
+            for (upload, default, spans) in tables {
+                for &(offset, len) in spans {
+                    list.CopyBufferRegion(default, offset, upload, offset, len);
+                }
+                barriers.push(transition(
+                    default,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                ));
+            }
+            if !barriers.is_empty() {
+                list.ResourceBarrier(&barriers);
+            }
+            crate::cardzones::layer_close(&list);
+            list.Close()
+        };
+        if recorded.is_ok()
+            && let Ok(cl) = list.cast::<ID3D12CommandList>()
+        {
+            self.graphics_send(crate::queues::SEND_COPIES, |_| true);
+            // SAFETY: a closed direct command list on our graphics queue.
+            self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&[Some(cl)]) });
+            self.card_sent(crate::queues::GRAPHICS);
+            for (upload, default, _) in tables {
+                retire((upload.clone(), default.clone()));
+            }
+        }
+        keep_small(number, (lease, list), Vec::new());
+    }
+
+    /// Records a single submission-wide prelude list before `runs[0]` that:
+    /// 1. Mirrors disjoint non-`card_fills` spans `[0..used) \ card_fills` of
+    ///    VRAM-mirrored scratch chunks (`UPLOAD -> DEFAULT`),
+    /// 2. Executes all GPU-order `card_fills` across `runs` behind resource-scoped
+    ///    UAV barriers on their distinct source shadow buffers,
+    /// 3. Mirrors dirty 4-KiB pages of VRAM-mirrored `SLOT_STRIDES` / `SLOT_SHIFTS`
+    ///    tables (inline on `GRAPHICS`, or ordered via `graphics_send` on `COMPUTE`),
+    /// 4. Transitions every touched `DEFAULT` / `GPU_UPLOAD` destination buffer from
+    ///    `COPY_DEST -> GENERIC_READ` in one batched `ResourceBarrier`.
+    fn submission_prelude(
+        &self,
+        number: u64,
+        runs: &[&HostList],
+        queue: usize,
+        floor: u64,
+        noted: &mut PreludeNotes,
+        will_run: bool,
+    ) -> Option<ID3D12CommandList> {
+        let mut fills = Vec::new();
+        for list in runs {
+            list.take_card_fills(&mut fills);
+        }
+        if !will_run {
+            return None;
+        }
+        noted
+            .read
+            .extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
+        let mut mirrored_chunks = Vec::new();
+        for list in runs {
+            if !list.released() {
+                list.mirrored_chunks(&mut mirrored_chunks);
+            }
+        }
+        let dirty_tables = crate::descriptor::host::take_dirty_mirrors();
+        let inline_tables = if dirty_tables.is_empty() {
+            Vec::new()
+        } else if queue == crate::queues::COMPUTE {
+            self.flush_table_mirrors_on_graphics(number, &dirty_tables);
+            Vec::new()
+        } else {
+            if self.has_flights(crate::queues::COMPUTE, floor) {
+                self.graphics_send(crate::queues::SEND_COPIES, |_| true);
+            }
+            dirty_tables
+        };
+        if mirrored_chunks.is_empty() && fills.is_empty() && inline_tables.is_empty() {
+            return None;
+        }
+        let _zone = larp_tracy::zone!("submission prelude");
+        let (lease, list) = self.small_list()?;
+        let mut held_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(fills.len());
+        // SAFETY: an open direct command list and live upload/default/shadow buffers.
+        let recorded = unsafe {
+            crate::cardzones::layer(&list, false, "layer: preludes");
+            let mut touched: Vec<ID3D12Resource> = Vec::with_capacity(
+                mirrored_chunks.len() + fills.len() + inline_tables.len(),
+            );
+            let mut touch_dst = |res: &ID3D12Resource| {
+                if !touched.iter().any(|r| r.as_raw() == res.as_raw()) {
+                    touched.push(res.clone());
+                }
+            };
+            // 1. Mirror CPU-written scratch bytes outside any `card_fills` holes so
+            //    every destination byte range is written at most once (zero WAW hazard).
+            let mut exclude: Vec<(u64, u64)> = Vec::new();
+            for (upload, default, used) in &mirrored_chunks {
+                exclude.clear();
+                let def_raw = default.as_raw();
+                for (dst, at, _, _, len) in &fills {
+                    if dst.as_raw() == def_raw {
+                        exclude.push((*at, at.saturating_add(*len)));
+                    }
+                }
+                for (a, b) in subtract_intervals(*used, &exclude) {
+                    list.CopyBufferRegion(default, a, upload, a, b - a);
+                }
+                touch_dst(default);
+            }
+            // 2. GPU-order `card_fills` (`shadow.buffer -> chunk`) behind resource-scoped
+            //    UAV barriers on their distinct source shadow buffers.
+            if !fills.is_empty() {
+                FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
+                let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                let mut uav_ptrs: Vec<*mut std::ffi::c_void> = Vec::new();
+                for (_, _, shadow, _, _) in &fills {
+                    let raw = shadow.buffer.as_raw();
+                    if !uav_ptrs.contains(&raw) {
+                        uav_ptrs.push(raw);
+                        uavs.push(uav_barrier_for(&shadow.buffer));
+                    }
+                }
+                if !uavs.is_empty() {
+                    list.ResourceBarrier(&uavs);
+                }
+                for (chunk, at, shadow, from, len) in &fills {
+                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                    touch_dst(chunk);
+                    held_shadows.push(shadow.clone());
+                }
+            }
+            // 3. Mirror dirty 4-KiB pages of `SLOT_STRIDES` / `SLOT_SHIFTS` tables.
+            for (upload, default, spans) in &inline_tables {
+                for &(offset, len) in spans {
+                    list.CopyBufferRegion(default, offset, upload, offset, len);
+                }
+                touch_dst(default);
+                retire((upload.clone(), default.clone()));
+            }
+            // 4. Single batched transition into read state for all touched buffers.
+            if !touched.is_empty() {
+                let read: Vec<D3D12_RESOURCE_BARRIER> = touched
+                    .iter()
+                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
+                    .collect();
+                list.ResourceBarrier(&read);
+            }
+            crate::cardzones::layer_close(&list);
+            crate::cardzones::layers_before(0, queue);
+            list.Close()
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a submission prelude did not record ({e})"));
+        }
+        let out = list.cast().ok();
+        keep_small(number, (lease, list), held_shadows);
+        out
+    }
+
     /// Ahead of submission `number`'s lists, and of the card's other copies
     /// ([`Host::card_before`]): the bytes of taken buffers of the
     /// write-combined heap and of buffer objects waiting to go up to their
@@ -11341,9 +11636,6 @@ impl Host {
             {
                 lists.push(Some(sync));
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
-                lists.push(Some(prelude));
-            }
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
@@ -11490,6 +11782,18 @@ impl Host {
         let card = self.card_before(runs, &back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+        }
+        // Any behind-the-lists layer work (`copyback::behind`, `card.check`) runs
+        // after `runs`; stamp it before recording the submission-wide prelude at `at = 0`.
+        crate::cardzones::layers_before(runs.len(), queue);
+        if let Some(sub_prelude) = self.submission_prelude(this_submission, runs, queue, floor, &mut noted, !lists.is_empty()) {
+            lists.insert(0, Some(sub_prelude));
+            for f in firsts.iter_mut().skip(1) {
+                *f += 1;
+            }
+            for e in ends.iter_mut() {
+                *e += 1;
+            }
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
@@ -12601,9 +12905,8 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed)
     }
 
-    /// At submission: the list that runs just before this one with the
-    /// fills done on the card ([`fill_late`]), if it has any. What it
-    /// reads goes into `noted`.
+    /// Superseded by [`Host::submission_prelude`]; kept only if per-list replay is ever needed.
+    #[allow(dead_code)]
     fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
         let _zone = larp_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
@@ -13016,14 +13319,38 @@ impl HostList {
         });
     }
 
-    /// The scratch chunk of this list in a GPU upload heap that holds
-    /// `[dst, dst + len)`, and the offset there ([`fill_late`]).
+    /// The card-backed scratch chunk of this list (`GPU_UPLOAD` or `DEFAULT`
+    /// VRAM mirror) that holds `[dst, dst + len)`, and the offset there ([`fill_late`]).
     fn fill_chunk(&self, dst: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
         let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         s.chunks
             .iter()
-            .find(|(c, size)| c.card && c.data <= dst && dst + len <= c.data + *size as usize)
-            .map(|(c, _)| (c.buffer.clone(), (dst - c.data) as u64))
+            .find(|(c, size, _)| c.card && c.data <= dst && dst + len <= c.data + *size as usize)
+            .map(|(c, _, _)| (c.gpu_buffer().clone(), (dst - c.data) as u64))
+    }
+
+    /// Collects `(upload_buf, default_buf, used_bytes)` for every VRAM-mirrored
+    /// scratch chunk touched since this list's last reset.
+    fn mirrored_chunks(&self, out: &mut Vec<(ID3D12Resource, ID3D12Resource, u64)>) {
+        let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, _, used) in &s.chunks {
+            if *used > 0
+                && let Some(def) = &chunk.default_buf
+            {
+                out.push((chunk.buffer.clone(), def.clone(), *used));
+            }
+        }
+    }
+
+    /// Drains any GPU-order `card_fills` queued for this list into `out`.
+    fn take_card_fills(
+        &self,
+        out: &mut Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    ) {
+        let mut fills = self.card_fills.lock().unwrap_or_else(|e| e.into_inner());
+        if !fills.is_empty() {
+            out.append(&mut *fills);
+        }
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -13274,13 +13601,16 @@ impl HostList {
                 SCRATCH_CHUNK
             };
             let chunk = take_chunk(host, size)?;
-            s.chunks.push((chunk, size));
+            s.chunks.push((chunk, size, 0));
             s.used = 0;
         }
-        let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
+        let cur = s.current;
+        let (data, gpu) = (s.chunks[cur].0.data, s.chunks[cur].0.gpu);
         let at = s.used;
-        s.used += len;
-        let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
+        let next_used = at + len;
+        s.used = next_used;
+        s.chunks[cur].2 = next_used;
+        let place = place.then(|| (lent(s.chunks[cur].0.gpu_buffer()), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
 
@@ -18557,6 +18887,55 @@ impl Host {
         }
     }
 
+    /// A zero-initialized `D3D12_HEAP_TYPE_DEFAULT` read-only buffer of `size`
+    /// bytes in local VRAM, starting in `COMMON` state, used as the GPU-side
+    /// mirror for scratch chunks and descriptor tables when `GPU_UPLOAD` is
+    /// unavailable.
+    #[track_caller]
+    pub(crate) fn default_read_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        crate::made::at("card read mirror buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a zero-initialized device-local read buffer.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer.inspect(|b| {
+                crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                note_buffer("read mirror", b, size);
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, size, "host buffers: no read-mirror buffer");
+                None
+            }
+        }
+    }
+
     /// Title memory synchronized with enhanced barriers. Creating the buffer
     /// with an initial layout keeps copies and shader accesses in the same
     /// barrier model, including when a copy destination becomes a source in
@@ -20566,5 +20945,32 @@ mod graphics_queue_lock_tests {
         dispatch_sweep_request(false, &requested, || async_enqueues += 1, || sync_runs += 1);
         assert_eq!((async_enqueues, sync_runs), (2, 1));
         assert!(!requested.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod scratch_mirror_tests {
+    use super::{should_mirror_scratch, subtract_intervals};
+
+    #[test]
+    fn subtract_intervals_handles_empty_adjacent_overlapping_and_clamped_holes() {
+        assert_eq!(subtract_intervals(0, &[]), Vec::<(u64, u64)>::new());
+        assert_eq!(subtract_intervals(1024, &[]), vec![(0, 1024)]);
+        assert_eq!(subtract_intervals(1024, &[(256, 512), (512, 768)]), vec![(0, 256), (768, 1024)]);
+        assert_eq!(subtract_intervals(1024, &[(400, 600), (100, 450)]), vec![(0, 100), (600, 1024)]);
+        assert_eq!(subtract_intervals(1024, &[(0, 1024)]), Vec::<(u64, u64)>::new());
+        assert_eq!(subtract_intervals(1024, &[(0, 2048)]), Vec::<(u64, u64)>::new());
+        assert_eq!(subtract_intervals(1024, &[(1024, 2048), (512, 512)]), vec![(0, 1024)]);
+        assert_eq!(subtract_intervals(1024, &[(0, 256), (768, 1024)]), vec![(256, 768)]);
+    }
+
+    #[test]
+    fn should_mirror_scratch_respects_wine_and_vram_cap() {
+        let cap = 48 << 20;
+        assert!(should_mirror_scratch(false, 0, 4 << 20, cap));
+        assert!(should_mirror_scratch(false, 44 << 20, 4 << 20, cap));
+        assert!(!should_mirror_scratch(false, 45 << 20, 4 << 20, cap));
+        assert!(!should_mirror_scratch(true, 0, 4 << 20, cap));
+        assert!(!should_mirror_scratch(false, 0, 0, cap));
     }
 }
