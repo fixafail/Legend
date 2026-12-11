@@ -3915,12 +3915,11 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = self.single(key.0, host) else {
                     return false;
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -6620,15 +6619,20 @@ impl State {
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        self.single_with(heap_key, |n| host.dynamic(n))
+    }
+
+    fn single_with(&mut self, heap_key: usize, mut alloc: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
         if self.singles.0 != heap_key {
-            self.singles = (heap_key, Vec::new());
+            self.singles.0 = heap_key;
+            self.singles.1.clear();
         }
         if let Some(index) = self.singles.1.pop() {
             return Some(index);
         }
-        let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
+        let (first, n) = match alloc(SINGLES_AT_ONCE) {
             Some(first) => (first, SINGLES_AT_ONCE),
-            None => (host.dynamic(1)?, 1),
+            None => (alloc(1)?, 1),
         };
         self.dynamic.push((heap_key, first, n));
         #[cfg(feature = "diagnostics")]
@@ -8218,6 +8222,66 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_batches_16_slots_falls_back_to_1_and_recycles_capacity_across_heap_switch_and_clear() {
+        struct MockAlloc {
+            next: u32,
+            calls: Vec<u32>,
+        }
+        impl MockAlloc {
+            fn take(&mut self, n: u32) -> Option<u32> {
+                self.calls.push(n);
+                let base = self.next;
+                self.next += n;
+                Some(base)
+            }
+        }
+
+        let mut state = State::default();
+        let mut alloc = MockAlloc { next: 100, calls: Vec::new() };
+
+        // First 16 slots on heap A take a single 16-slot batch from the host heap.
+        let got: Vec<u32> = (0..SINGLES_AT_ONCE)
+            .map(|_| state.single_with(0xA, |n| alloc.take(n)).unwrap())
+            .collect();
+        assert_eq!(got, (100..100 + SINGLES_AT_ONCE).collect::<Vec<_>>());
+        assert_eq!(alloc.calls, vec![SINGLES_AT_ONCE]);
+        assert_eq!(state.dynamic, vec![(0xA, 100, SINGLES_AT_ONCE)]);
+
+        // Capture the recycled buffer pointer/capacity of `singles.1`.
+        let cap = state.singles.1.capacity();
+        let ptr = state.singles.1.as_ptr();
+        assert!(cap >= (SINGLES_AT_ONCE - 1) as usize);
+
+        // Switching to heap B clears `singles.1` in place without dropping its buffer.
+        assert_eq!(state.single_with(0xB, |n| alloc.take(n)), Some(116));
+        assert_eq!(alloc.calls, vec![SINGLES_AT_ONCE, SINGLES_AT_ONCE]);
+        assert_eq!(state.singles.0, 0xB);
+        assert_eq!(state.singles.1.capacity(), cap);
+        assert_eq!(state.singles.1.as_ptr(), ptr);
+
+        // `clear()` resets `singles.0 = 0` and calls `reuse()`; the next heap-A take must keep
+        // the exact same allocation instead of replacing `singles.1` with `Vec::new()`.
+        state.clear();
+        assert_eq!(state.singles.0, 0);
+        assert_eq!(state.singles.1.as_ptr(), ptr);
+        assert_eq!(state.single_with(0xA, |n| alloc.take(n)), Some(132));
+        assert_eq!(state.singles.0, 0xA);
+        assert_eq!(state.singles.1.capacity(), cap);
+        assert_eq!(state.singles.1.as_ptr(), ptr);
+
+        // When a 16-slot batch is refused, `single_with` falls back cleanly to a 1-slot take.
+        state.clear();
+        let mut fallback_calls = Vec::new();
+        let slot = state.single_with(0xC, |n| {
+            fallback_calls.push(n);
+            (n == 1).then_some(777)
+        });
+        assert_eq!(slot, Some(777));
+        assert_eq!(fallback_calls, vec![SINGLES_AT_ONCE, 1]);
+        assert_eq!(state.dynamic, vec![(0xC, 777, 1)]);
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
