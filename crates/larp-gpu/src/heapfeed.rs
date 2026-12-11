@@ -1526,25 +1526,41 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
     true
 }
 
+/// Returns `true` if any shard has an unlocked copier still writing bytes for `generation`.
+fn any_writer_busy(generation: usize) -> bool {
+    SHARD_WRITING.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
+}
+
 /// Drains every shard's large-write queue and small-write scratch while holding
 /// all 8 shard locks briefly, updates `QUEUED` under those locks so no producer
 /// can hide a newly queued entry behind `QUEUED == false`, advances `GENERATION`,
 /// and merges large writes into `feed_queued` in [`SEQ`] order outside the locks.
-fn take_all(
+///
+/// When `only_if_idle` is `true` and any unlocked shard writer of the current
+/// generation is still copying, returns `None` without mutating `QUEUED`,
+/// `GENERATION`, or any shard/feed queues so a later blocking send drains them.
+fn try_take_all(
     number: u64,
     feed_has_pending: bool,
-    feed_queued: &mut Vec<Queued>,
+    take_feed: impl FnOnce() -> Vec<Queued>,
     sc: &mut SubmitCoalescer,
-) -> (usize, u64, u64) {
+    only_if_idle: bool,
+) -> Option<(Vec<Queued>, usize, u64, u64)> {
     let shards = shards();
     if sc.scratch_pool.len() < shards.len() {
         sc.scratch_pool.resize_with(shards.len(), Vec::new);
     }
+    let mut held: Vec<std::sync::MutexGuard<'static, Shard>> =
+        shards.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).collect();
+    // Under `SUBMIT_COALESCE` + all 8 shard locks, neither `GENERATION` nor
+    // `SHARD_WRITING[cur]` can be incremented by a new writer.
+    if only_if_idle && any_writer_busy(GENERATION.load(Ordering::Relaxed) & 1) {
+        return None;
+    }
     sc.writes.clear();
     let mut small_min = u64::MAX;
     let mut small_max = 0u64;
-    let mut held: Vec<std::sync::MutexGuard<'static, Shard>> =
-        shards.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).collect();
+    let mut feed_queued = take_feed();
     // Updating `QUEUED` while holding both `FEED` and all 8 shard locks ensures
     // strict happens-before ordering with any subsequent producer locking a shard.
     QUEUED.store(feed_has_pending, Ordering::Release);
@@ -1567,8 +1583,8 @@ fn take_all(
         }
     }
     drop(held);
-    merge_in_seq(feed_queued, queues, |q| q.seq);
-    (generation, small_min, small_max)
+    merge_in_seq(&mut feed_queued, queues, |q| q.seq);
+    Some((feed_queued, generation, small_min, small_max))
 }
 
 /// The feed's queue (`into`) with the shards' queues merged in, in [`SEQ`] order.
@@ -3031,7 +3047,13 @@ fn take_queued_pieces<T>(
 /// Drains `FEED` and all 8 shards into one globally ordered `Vec<Queued>`,
 /// coalescing cross-shard small writes completely outside `FEED` and shard locks
 /// while waiting for unlocked large-write copiers of this generation to finish.
-fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+///
+/// When `only_if_idle` is `true`, returns `None` immediately without spinning if
+/// any unlocked shard writer of the current generation is still copying.
+fn drain_for_send(number: u64, only_if_idle: bool) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    if only_if_idle && any_writer_busy(GENERATION.load(Ordering::Acquire) & 1) {
+        return None;
+    }
     let mut made: Option<Made> = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
@@ -3056,10 +3078,24 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         break (guard, held);
     };
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut queued = std::mem::take(&mut guard.queued);
-    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-    let (generation, small_min, small_max) =
-        take_all(number, !guard.pending_small.is_empty(), &mut queued, &mut sc);
+    let feed_has_pending = !guard.pending_small.is_empty();
+    let Some((mut queued, generation, small_min, small_max)) = try_take_all(
+        number,
+        feed_has_pending,
+        || {
+            let queued = std::mem::take(&mut guard.queued);
+            take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+            queued
+        },
+        &mut sc,
+        only_if_idle,
+    ) else {
+        drop(guard);
+        count(HELD_US, held.elapsed().as_micros() as u64);
+        drop(sc);
+        drop(made);
+        return None;
+    };
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
         (heap.start, heap.shadow.buffer.clone())
@@ -3191,7 +3227,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = drain_for_send(number)?;
+    let (queued, buffer) = drain_for_send(number, false)?;
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -3203,7 +3239,21 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = drain_for_send(number) else { return };
+    let Some((queued, buffer)) = drain_for_send(number, false) else { return };
+    send_drained(host, number, queued, buffer);
+}
+
+/// Speculative early drain before `ask_once`: submits queued fed-heap copies
+/// only when no unlocked title thread is mid-copy in the current generation,
+/// avoiding blocking spins in `writers_done` before submission preparation.
+/// Returns `true` if any copies were submitted to the copy queue.
+pub(crate) fn send_if_idle(host: &crate::host::Host, number: u64) -> bool {
+    let Some((queued, buffer)) = drain_for_send(number, true) else { return false };
+    send_drained(host, number, queued, buffer);
+    true
+}
+
+fn send_drained(host: &crate::host::Host, number: u64, queued: Vec<Queued>, buffer: ID3D12Resource) {
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -4215,8 +4265,55 @@ mod tests {
         }
     }
 
+    static WRITER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn try_take_all_only_if_idle_skips_when_writer_busy_without_advancing_generation() {
+        let _guard = WRITER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
+        let gen_before = GENERATION.load(Ordering::Relaxed);
+        let gen_idx = gen_before & 1;
+        let was_queued = QUEUED.swap(true, Ordering::AcqRel);
+        let mut take_feed_called = false;
+
+        // Simulate an in-flight unlocked shard writer holding a generation ticket.
+        SHARD_WRITING[0].0[gen_idx].fetch_add(1, Ordering::AcqRel);
+        let skipped = try_take_all(
+            1,
+            false,
+            || {
+                take_feed_called = true;
+                Vec::new()
+            },
+            &mut sc,
+            true,
+        );
+        assert!(skipped.is_none(), "must skip drain while a writer of the current generation is active");
+        assert!(!take_feed_called, "must not drain feed queue when skipping");
+        assert_eq!(GENERATION.load(Ordering::Relaxed), gen_before, "GENERATION must not advance on skip");
+        assert!(QUEUED.load(Ordering::Acquire), "QUEUED must remain true on skip");
+
+        // Release the writer and confirm idle drain now succeeds and advances GENERATION.
+        SHARD_WRITING[0].0[gen_idx].fetch_sub(1, Ordering::AcqRel);
+        let taken = try_take_all(
+            1,
+            false,
+            || {
+                take_feed_called = true;
+                Vec::new()
+            },
+            &mut sc,
+            true,
+        );
+        assert!(taken.is_some(), "must drain once all writers of the current generation finish");
+        assert!(take_feed_called);
+        assert_eq!(GENERATION.load(Ordering::Relaxed), gen_before + 1);
+        QUEUED.store(was_queued, Ordering::Release);
+    }
+
     #[test]
     fn every_copy_taken_has_its_bytes_once_writers_done_returns() {
+        let _guard = WRITER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const WRITERS: usize = 6;
         const EACH: usize = 400;
         const LEN: usize = 16 * 1024;

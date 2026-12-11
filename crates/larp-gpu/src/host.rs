@@ -11213,8 +11213,9 @@ impl Host {
         // `behind_copies()`.
         if crate::heapfeed::queued() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            crate::heapfeed::send(self, this_submission);
-            self.signal_copies();
+            if crate::heapfeed::send_if_idle(self, this_submission) {
+                self.signal_copies();
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
