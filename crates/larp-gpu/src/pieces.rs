@@ -774,10 +774,80 @@ enum ReservedPiece {
     },
 }
 
+/// Single standby 256 MiB committed geometry buffer pre-allocated asynchronously
+/// on `>= 14 GiB` GPUs once live non-sparse geometry buffers pass 75% fill and
+/// DXGI reports `>= 512 MiB` budget headroom (F6). Never triggers on 8–12 GB
+/// sparse GPUs.
+static STANDBY_LARGE: Mutex<Option<MadeBuffer>> = Mutex::new(None);
+static STANDBY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STANDBY_MAKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn should_prewarm_standby_large(
+    dedicated_vram_bytes: u64,
+    card_used_bytes: u64,
+    card_budget_bytes: u64,
+    free_units_total: u32,
+) -> bool {
+    const HEADROOM: u64 = 512 << 20;
+    crate::sparse::geometry_whole_fits(dedicated_vram_bytes)
+        && card_budget_bytes > 0
+        && card_used_bytes.saturating_add(HEADROOM) < card_budget_bytes
+        && free_units_total < UNITS / 4
+}
+
+fn maybe_prewarm_standby_large(free_units_total: u32) {
+    if STANDBY_READY.load(Ordering::Acquire) || STANDBY_MAKING.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    let Some(fig) = crate::cardmem::figures() else { return };
+    if !should_prewarm_standby_large(host.adapter_memory(), fig.used, fig.budget, free_units_total) {
+        return;
+    }
+    if STANDBY_MAKING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("larp-pieces-prewarm".into())
+        .spawn(|| {
+            struct ClearMaking;
+            impl Drop for ClearMaking {
+                fn drop(&mut self) {
+                    STANDBY_MAKING.store(false, Ordering::Release);
+                }
+            }
+            let _clear = ClearMaking;
+            if let Some(buf) = allocate_buffer(BufferNeed::Large) {
+                let mut slot = STANDBY_LARGE.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(buf);
+                    STANDBY_READY.store(true, Ordering::Release);
+                }
+            }
+        });
+    if spawned.is_err() {
+        STANDBY_MAKING.store(false, Ordering::Release);
+    }
+}
+
 /// Allocates a geometry buffer on the D3D12 device with `STATE` released so
 /// 256 MiB committed creations and sparse buffer setups never block `take()`
 /// on the submit thread or concurrent title threads.
 fn make_buffer(need: BufferNeed) -> Option<MadeBuffer> {
+    if matches!(need, BufferNeed::Large)
+        && STANDBY_READY.load(Ordering::Acquire)
+        && let Some(buf) = STANDBY_LARGE.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        STANDBY_READY.store(false, Ordering::Release);
+        return Some(buf);
+    }
+    allocate_buffer(need)
+}
+
+fn allocate_buffer(need: BufferNeed) -> Option<MadeBuffer> {
     let host = crate::host::host()?;
     let (slots, size, large) = match need {
         BufferNeed::Large => (1, LARGE, true),
@@ -893,10 +963,17 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 ReserveStep::Done((slot, _first, _n, offset, None)) => {
                     let (address, id) =
                         s.record_piece(slot, offset, plen, None, object, vtable, system, len, bind, kind);
-                    ReserveStep::Done(ReservedPiece::Recorded(address, id))
+                    let free_units: u32 = s
+                        .buffers
+                        .values()
+                        .filter(|b| b.sparse.is_none())
+                        .filter_map(|b| b.free.as_ref())
+                        .flat_map(|f| f.values().copied())
+                        .fold(0u32, u32::saturating_add);
+                    ReserveStep::Done((ReservedPiece::Recorded(address, id), Some(free_units)))
                 }
                 ReserveStep::Done((slot, first, n, offset, Some(sparse))) => {
-                    ReserveStep::Done(ReservedPiece::NeedsSpan { slot, first, n, offset, sparse })
+                    ReserveStep::Done((ReservedPiece::NeedsSpan { slot, first, n, offset, sparse }, None))
                 }
                 ReserveStep::Need(need) => ReserveStep::Need(need),
                 ReserveStep::Refused => ReserveStep::Refused,
@@ -913,9 +990,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 None => {
                     let (address, id) =
                         s.record_piece(slot, offset, plen, None, object, vtable, system, len, bind, kind);
-                    ReservedPiece::Recorded(address, id)
+                    (ReservedPiece::Recorded(address, id), None)
                 }
-                Some(sparse) => ReservedPiece::NeedsSpan { slot, first, n, offset, sparse },
+                Some(sparse) => (ReservedPiece::NeedsSpan { slot, first, n, offset, sparse }, None),
             });
             (out, spare, settled_drop)
         },
@@ -923,6 +1000,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         add(REFUSED, 1);
         return None;
     };
+    let (reserved, free_units_hint) = reserved;
+    if let Some(free_units) = free_units_hint {
+        maybe_prewarm_standby_large(free_units);
+    }
     let (address, id) = match reserved {
         ReservedPiece::Recorded(address, id) => (address, id),
         ReservedPiece::NeedsSpan { slot, first, n, offset, sparse } => {
@@ -1899,5 +1980,20 @@ mod lock_free_alloc_tests {
         assert_eq!(t2.join().unwrap(), Some(1));
         assert_eq!(*state.lock().unwrap(), vec![1]);
         assert!(dropped_unlocked.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn standby_large_prewarm_requires_14gb_vram_512mb_headroom_and_75pct_fill() {
+        use super::{UNITS, should_prewarm_standby_large};
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // 8/12 GB sparse cards never prewarm a 256 MiB committed standby buffer.
+        assert!(!should_prewarm_standby_large(8 * GIB, 4 * GIB, 7 * GIB, 0));
+        assert!(!should_prewarm_standby_large(12 * GIB, 6 * GIB, 11 * GIB, 0));
+        // 16 GB card with ample headroom prewarms only once free space drops below 25%.
+        assert!(!should_prewarm_standby_large(16 * GIB, 9 * GIB, 15 * GIB, UNITS / 4));
+        assert!(should_prewarm_standby_large(16 * GIB, 9 * GIB, 15 * GIB, UNITS / 4 - 1));
+        // Insufficient budget headroom (< 512 MiB) suppresses prewarm even on 16 GB cards.
+        assert!(!should_prewarm_standby_large(16 * GIB, 15 * GIB - 400 * MIB, 15 * GIB, 0));
     }
 }

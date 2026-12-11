@@ -11401,10 +11401,20 @@ impl Host {
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
-        with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+        // Only serialize Present against `graphics_queue_lock` when an active
+        // frame-generation pacer thread (`slfg` / `dlssfg`) can concurrently
+        // submit on `queues[GRAPHICS]`; with FG off, the presenting thread is
+        // already the sole graphics-queue caller (F6).
+        let fg_active = crate::slfg::ready() || crate::dlssfg::asked_count() > 0;
+        if fg_active {
+            with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+                // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
+                unsafe { swap_chain.Present(0, present_flags()) }
+            })
+        } else {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(0, present_flags()) }
-        })
+        }
     }
 
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
@@ -15056,16 +15066,31 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
+        // SAFETY: plain creation of a read-back buffer; every read byte is
+        // copied from the GPU first, so `CREATE_NOT_ZEROED` avoids redundant OS
+        // page zeroing while falling back cleanly on `E_INVALIDARG` (F6).
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            match self.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
                 &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
                 &mut buffer,
-            )
+            ) {
+                Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                    buffer = None;
+                    self.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut buffer,
+                    )
+                }
+                other => other,
+            }
         };
         match made {
             Ok(()) => buffer.inspect(|b| {
@@ -15123,21 +15148,34 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
+        // SAFETY: plain creation and mapping of an upload buffer; callers write
+        // every uploaded byte before GPU read, with `E_INVALIDARG` fallback (F6).
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+            let created = match self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            ) {
+                Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                    buffer = None;
+                    self.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut buffer,
+                    )
+                }
+                other => other,
+            };
+            created.and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))
+            })
         };
         match made {
             Ok(()) => Some((

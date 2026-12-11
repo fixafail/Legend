@@ -308,7 +308,7 @@ const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
 /// Whether an adapter with `dedicated_vram` bytes has enough dedicated VRAM to
 /// commit streamed geometry buffers whole instead of tile-mapping them.
 #[inline]
-fn geometry_whole_fits(dedicated_vram: u64) -> bool {
+pub(crate) fn geometry_whole_fits(dedicated_vram: u64) -> bool {
     dedicated_vram >= GEOMETRY_WHOLE_VRAM
 }
 

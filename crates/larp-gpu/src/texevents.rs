@@ -976,28 +976,59 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the bounded `larp-textures-*` worker pool (2–4 threads),
+/// started on first use so texture detiling and host texture creation run in
+/// parallel off the submit thread instead of falling back to `Maker::Drain` (F6).
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    struct Pool {
+        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+        wake: std::sync::Condvar,
+    }
+    static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let workers = (logical / 6).clamp(2, 4);
+        let shared = Arc::new(Pool {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            wake: std::sync::Condvar::new(),
+        });
+        let mut spawned = 0usize;
+        for id in 0..workers {
+            let p = shared.clone();
+            let res = std::thread::Builder::new()
+                .name(format!("larp-textures-{id}"))
+                .spawn(move || {
+                    crate::host::frame_thread();
+                    loop {
+                        let next = {
+                            let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.is_empty() {
+                                q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            q.pop_front()
+                        };
+                        if let Some(item) = next {
+                            read_late(&item, false);
+                        }
+                    }
+                });
+            if res.is_ok() {
+                spawned += 1;
             }
         }
+        if spawned == 0 {
+            tracing::warn!("texture events: no texture worker threads started, drains will read textures inline");
+            None
+        } else {
+            tracing::info!(workers = spawned, "texture events: background detile worker pool started");
+            Some(shared)
+        }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(p) = pool {
+        let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(late.clone());
+        drop(q);
+        p.wake.notify_one();
     }
 }
 

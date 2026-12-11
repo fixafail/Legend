@@ -566,6 +566,95 @@ impl QueuedOp {
             Op::Shows { .. } => OpKind::Shows,
         }
     }
+
+    /// Resource pointers and optional handle touched by this op for dependency-
+    /// closed urgent extraction (F5).
+    fn deps(&self) -> (u64, [usize; 2]) {
+        match &self.op {
+            Op::Upload { into, .. } => (0, [Arc::as_ptr(into) as usize, 0]),
+            Op::Copy { from, into, .. } => (0, [Arc::as_ptr(from) as usize, Arc::as_ptr(into) as usize]),
+            Op::Shows { handle, hosted } => (*handle, [Arc::as_ptr(hosted) as usize, 0]),
+        }
+    }
+}
+
+/// Computes the exact indices of `ops` to drain in one submission (F5).
+///
+/// When total bytes exceed `budget` and an `urgent` op sits behind unrelated
+/// non-urgent mip upgrades, extracts the transitive dependency closure of all
+/// urgent ops (any earlier op sharing a `Hosted` resource pointer or `handle`)
+/// in exact FIFO order without pulling unrelated non-urgent upgrades past
+/// `budget`. Remaining budget then paces the non-urgent prefix cleanly via
+/// [`plan_drain_count`].
+fn select_drain_indices(
+    ops: &[(OpKind, u64, bool, u64, [usize; 2])],
+    budget: u64,
+) -> Vec<usize> {
+    let n = ops.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let total: u64 = ops.iter().map(|x| x.1).fold(0u64, u64::saturating_add);
+    if total <= budget {
+        return (0..n).collect();
+    }
+    let any_urgent = ops.iter().any(|x| x.2);
+    if !any_urgent {
+        let meta: Vec<(OpKind, u64, bool)> = ops.iter().map(|&(k, b, u, _, _)| (k, b, u)).collect();
+        return (0..plan_drain_count(&meta, budget)).collect();
+    }
+
+    // Build transitive dependency closure of urgent entries walking backward so
+    // every earlier Upload/Copy/Shows touching the same Hosted resource or handle
+    // precedes the urgent op in exact relative FIFO order.
+    let mut urgent_mask = vec![false; n];
+    let mut handles: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut resources: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (i, &(_, _, urgent, handle, res)) in ops.iter().enumerate().rev() {
+        let touches_dep = (handle != 0 && handles.contains(&handle))
+            || res.iter().any(|&r| r != 0 && resources.contains(&r));
+        if urgent || touches_dep {
+            urgent_mask[i] = true;
+            if handle != 0 {
+                handles.insert(handle);
+            }
+            for r in res {
+                if r != 0 {
+                    resources.insert(r);
+                }
+            }
+        }
+    }
+
+    let mut selected = Vec::new();
+    let mut urgent_bytes = 0u64;
+    let mut non_urgent_idx = Vec::new();
+    let mut non_urgent_meta = Vec::new();
+    for (i, &(k, b, _, _, _)) in ops.iter().enumerate() {
+        if urgent_mask[i] {
+            selected.push(i);
+            urgent_bytes = urgent_bytes.saturating_add(b);
+        } else {
+            non_urgent_idx.push(i);
+            non_urgent_meta.push((k, b, false));
+        }
+    }
+    if !non_urgent_meta.is_empty() && urgent_bytes < budget {
+        let rem = budget.saturating_sub(urgent_bytes);
+        let non_urgent_total: u64 = non_urgent_meta.iter().map(|x| x.1).fold(0u64, u64::saturating_add);
+        if non_urgent_total <= rem {
+            selected.extend(non_urgent_idx);
+        } else {
+            let cut = plan_drain_count(&non_urgent_meta, rem);
+            // Only append non-urgent ops that fit inside `rem` (don't exceed budget
+            // when urgent ops already made forward progress this submission).
+            let cut_bytes: u64 = non_urgent_meta[..cut].iter().map(|x| x.1).fold(0u64, u64::saturating_add);
+            if cut_bytes <= rem {
+                selected.extend(&non_urgent_idx[..cut]);
+            }
+        }
+    }
+    selected
 }
 
 /// Chooses how many leading entries of `ops` to drain in one submission,
@@ -630,17 +719,84 @@ fn queue(ops: impl IntoIterator<Item = QueuedOp>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in strict FIFO order, paced
-/// to [`DRAIN_BUDGET_BYTES`] on clean `Op::Shows` boundaries while letting all
-/// loaded/urgent handles through immediately.
+/// What waits for the submission about to start, paced to [`DRAIN_BUDGET_BYTES`]
+/// on clean `Op::Shows` boundaries while letting urgent handles (plus their
+/// per-resource/per-handle dependencies) through immediately without dragging
+/// unrelated non-urgent mip upgrades past the budget (F5).
 pub(crate) fn take() -> Vec<Op> {
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
         return Vec::new();
     }
-    let meta: Vec<(OpKind, u64, bool)> = queued.iter().map(|q| (q.kind(), q.bytes, q.urgent)).collect();
-    let cut = plan_drain_count(&meta, DRAIN_BUDGET_BYTES);
-    queued.drain(..cut).map(|q| q.op).collect()
+    let meta: Vec<(OpKind, u64, bool, u64, [usize; 2])> = queued
+        .iter()
+        .map(|q| {
+            let (handle, res) = q.deps();
+            (q.kind(), q.bytes, q.urgent, handle, res)
+        })
+        .collect();
+    let indices = select_drain_indices(&meta, DRAIN_BUDGET_BYTES);
+    if indices.len() == queued.len() && indices.iter().enumerate().all(|(a, &b)| a == b) {
+        return queued.drain(..).map(|q| q.op).collect();
+    }
+    let mut take_mask = vec![false; queued.len()];
+    for &idx in &indices {
+        take_mask[idx] = true;
+    }
+    let mut slots: Vec<Option<Op>> = Vec::with_capacity(queued.len());
+    let mut remaining = VecDeque::with_capacity(queued.len().saturating_sub(indices.len()));
+    for (idx, q) in queued.drain(..).enumerate() {
+        if take_mask[idx] {
+            slots.push(Some(q.op));
+        } else {
+            slots.push(None);
+            remaining.push_back(q);
+        }
+    }
+    *queued = remaining;
+    indices.into_iter().filter_map(|idx| slots[idx].take()).collect()
+}
+
+#[cfg(test)]
+mod urgent_extract_tests {
+    use super::{OpKind, select_drain_indices};
+
+    #[test]
+    fn tail_urgent_extracts_its_own_dependency_chain_without_draining_unrelated_non_urgent() {
+        const MB: u64 = 1 << 20;
+        // 30 MiB of unrelated non-urgent mip upgrades on handles 1 & 2 (resources 100, 200),
+        // followed by an urgent chain on handle 3 (resources 300 -> 301).
+        let ops = [
+            (OpKind::Upload, 15 * MB, false, 0, [100, 0]),
+            (OpKind::Shows, 0, false, 1, [100, 0]),
+            (OpKind::Upload, 15 * MB, false, 0, [200, 0]),
+            (OpKind::Shows, 0, false, 2, [200, 0]),
+            // Earlier non-urgent upload/copy feeding the urgent tail handle 3:
+            (OpKind::Upload, 1 * MB, false, 0, [300, 0]),
+            (OpKind::Copy, 1 * MB, false, 0, [300, 301]),
+            (OpKind::Shows, 0, true, 3, [301, 0]),
+        ];
+        let picked = select_drain_indices(&ops, 12 * MB);
+        // Must take ONLY the urgent chain [4, 5, 6] in strict FIFO order, leaving
+        // the 30 MiB unrelated upgrades [0..4] paced for later submissions!
+        assert_eq!(picked, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn small_non_urgent_still_co_drains_inside_remaining_budget() {
+        const MB: u64 = 1 << 20;
+        let ops = [
+            (OpKind::Upload, 4 * MB, false, 0, [100, 0]),
+            (OpKind::Shows, 0, false, 1, [100, 0]),
+            (OpKind::Upload, 10 * MB, false, 0, [200, 0]),
+            (OpKind::Shows, 0, false, 2, [200, 0]),
+            (OpKind::Upload, 2 * MB, true, 0, [300, 0]),
+            (OpKind::Shows, 0, true, 3, [300, 0]),
+        ];
+        let picked = select_drain_indices(&ops, 12 * MB);
+        // Urgent [4, 5] uses 2 MiB; remaining 10 MiB admits [0, 1] (4 MiB) but stops before [2, 3] (10 MiB).
+        assert_eq!(picked, vec![4, 5, 0, 1]);
+    }
 }
 
 /// Non-empty `take_all()` drains and total bytes drained since the last
