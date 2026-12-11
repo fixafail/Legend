@@ -4449,6 +4449,26 @@ impl Drop for Counted {
 /// Bytes of `DEFAULT` VRAM currently backing mirrored scratch chunks (`Chunk::default_buf`).
 static MIRROR_ALIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Parses `LARP_SCRATCH_MIRROR`: defaults ON so `fill_late` stays GPU-resident
+/// when `GPU_UPLOAD` is unavailable; set `0`/`off`/`false` to A/B direct UPLOAD.
+fn parse_scratch_mirror(value: Option<&str>) -> bool {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+fn scratch_mirror_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_scratch_mirror(std::env::var("LARP_SCRATCH_MIRROR").ok().as_deref());
+        if !on {
+            tracing::info!("scratch memory: DEFAULT VRAM mirroring disabled (LARP_SCRATCH_MIRROR=0)");
+        }
+        on
+    })
+}
+
 /// Pure gate deciding whether a newly allocated scratch chunk should pair with a
 /// `D3D12_HEAP_TYPE_DEFAULT` VRAM mirror when `GPU_UPLOAD` is unavailable.
 #[inline]
@@ -4669,7 +4689,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     name(&buffer, || "list scratch".into());
     let mut default_buf = None;
     let mut default_bytes = 0u64;
-    if !card && !on_wine() {
+    if !card && !on_wine() && scratch_mirror_enabled() {
         let cap = scratch_mirror_cap(host);
         if try_reserve_mirror_bytes(size, cap) {
             if let Some(def) = host.default_read_buffer(Pool::Bind, size) {
@@ -7553,7 +7573,20 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// back twice. No one waits for the list to drain: the count of lists in
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
+fn boost_late_worker_priority() {
+    // Keep flight-landing/recycling threads ahead of normal background workers
+    // to prevent 3–4 ms `relay-wait` OS preemption spikes on the render thread.
+    // SAFETY: current thread handle is valid for SetThreadPriority.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+        );
+    }
+}
+
 fn lander() {
+    boost_late_worker_priority();
     frame_thread();
     loop {
         let (landed, run_sweep) = {
@@ -7672,6 +7705,7 @@ struct RelayFetch {
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
 fn relay_worker() {
+    boost_late_worker_priority();
     frame_thread();
     let Some(host) = host() else {
         return;
@@ -8606,13 +8640,13 @@ impl Host {
         floor: u64,
         noted: &mut PreludeNotes,
         will_run: bool,
-    ) -> Option<ID3D12CommandList> {
+    ) -> (Option<ID3D12CommandList>, bool) {
         let mut fills = Vec::new();
         for list in runs {
             list.take_card_fills(&mut fills);
         }
         if !will_run {
-            return None;
+            return (None, false);
         }
         noted
             .read
@@ -8624,23 +8658,29 @@ impl Host {
             }
         }
         let dirty_tables = crate::descriptor::host::take_dirty_mirrors();
+        let mut inline_table_needs_sends_at = false;
         let inline_tables = if dirty_tables.is_empty() {
             Vec::new()
         } else if queue == crate::queues::COMPUTE {
             self.flush_table_mirrors_on_graphics(number, &dirty_tables);
             Vec::new()
         } else {
+            // Order inline table mirrors behind in-flight COMPUTE without setting
+            // `sends_made` prematurely before `sub_prelude` is actually executed.
             if self.has_flights(crate::queues::COMPUTE, floor) {
-                self.graphics_send(crate::queues::SEND_COPIES, |_| true);
+                self.graphics_wait_compute(crate::queues::SEND_COPIES, |_| true);
             }
+            inline_table_needs_sends_at = true;
             dirty_tables
         };
         if mirrored_chunks.is_empty() && fills.is_empty() && inline_tables.is_empty() {
-            return None;
+            return (None, false);
         }
         let _zone = larp_tracy::zone!("submission prelude");
         let is_compute = queue == crate::queues::COMPUTE && crate::queues::async_compute();
-        let (lease, list) = self.small_list_for(is_compute)?;
+        let Some((lease, list)) = self.small_list_for(is_compute) else {
+            return (None, false);
+        };
         let mut held_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(fills.len());
         // SAFETY: an open direct command list and live upload/default/shadow buffers.
         let recorded = unsafe {
@@ -8716,8 +8756,9 @@ impl Host {
             fail(format_args!("a submission prelude did not record ({e})"));
         }
         let out = list.cast().ok();
+        let needs_sends = inline_table_needs_sends_at && out.is_some();
         keep_small_for(is_compute, number, (lease, list), held_shadows);
-        out
+        (out, needs_sends)
     }
 
     /// Ahead of submission `number`'s lists, and of the card's other copies
@@ -9995,7 +10036,20 @@ impl Host {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         let mut used: Vec<(CardListKind, Prelude)> = Vec::new();
+        // When `dirty` and `copies` touch strictly disjoint shadow buffers, record
+        // `copies` at the tail of the `dirty` command list to eliminate a second
+        // command list and `ExecuteCommandLists` WDDM kick.
+        let mut copies_merged = false;
         if !dirty.is_empty() {
+            let merge_copies = !copies.is_empty()
+                && copies.iter().all(|c| {
+                    let src_raw = c.src.buffer.as_raw();
+                    let dst_raw = c.dst.buffer.as_raw();
+                    !dirty.iter().any(|(s, _)| {
+                        let raw = s.buffer.as_raw();
+                        raw == src_raw || raw == dst_raw
+                    })
+                });
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -10010,7 +10064,7 @@ impl Host {
                         list.Reset(allocator, None)
                     })?;
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
-                    let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
+                    let copy_dirty = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
@@ -10023,7 +10077,7 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        copies(shadow, staging, ranges);
+                        copy_dirty(shadow, staging, ranges);
                         if before.is_some() && !ranges.is_empty() {
                             barriers.push(transition(
                                 &shadow.buffer,
@@ -10066,6 +10120,11 @@ impl Host {
                             list.Dispatch(run.pieces, 1, 1);
                         }
                     }
+                    if merge_copies {
+                        for c in &copies {
+                            list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
+                        }
+                    }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
@@ -10080,14 +10139,15 @@ impl Host {
             }
             self.card_sent(crate::queues::GRAPHICS);
             used.push((CardListKind::Sync, sync));
+            copies_merged = merge_copies;
         }
-        // Behind the send-up, in a list of their own (every buffer starts
-        // it in the common state and is in one state there: a copy's
-        // source, or its destination): the copies between host copies,
+        // Behind the send-up, in a list of their own when they overlap `dirty`
+        // (every buffer starts it in the common state and is in one state there:
+        // a copy's source, or its destination): the copies between host copies,
         // behind the flights' shader writes (the graphics queue's by its
         // order, the compute queue's by the wait above), ahead of the
         // submission's lists.
-        if !copies.is_empty() {
+        if !copies.is_empty() && !copies_merged {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
@@ -12226,7 +12286,9 @@ impl Host {
         // Any behind-the-lists layer work (`copyback::behind`, `card.check`) runs
         // after `runs`; stamp it before recording the submission-wide prelude at `at = 0`.
         crate::cardzones::layers_before(runs.len(), queue);
-        let sub_prelude = self.submission_prelude(this_submission, runs, queue, floor, &mut noted, !lists.is_empty());
+        let (sub_prelude, sub_prelude_needs_sends_at) =
+            self.submission_prelude(this_submission, runs, queue, floor, &mut noted, !lists.is_empty());
+        deferred_needs_sends_at |= sub_prelude_needs_sends_at;
         let pre_count = deferred_tex_cmds.len() + usize::from(sub_prelude.is_some());
         if pre_count > 0 {
             let mut pre: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(pre_count);
@@ -12301,20 +12363,39 @@ impl Host {
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
+                // When async compute is active and deferred uploads/table mirrors
+                // sit in `lists[0..pre_count]`, signal right after `pre_count` so
+                // `self.sends_at` unblocks subsequent COMPUTE work without waiting
+                // for all GRAPHICS draws in this submission to complete.
+                let pre_mark_idx = if deferred_needs_sends_at
+                    && queue == crate::queues::GRAPHICS
+                    && pre_count > 0
+                    && pre_count < lists.len()
+                    && crate::queues::async_compute()
+                    && self.signalled[crate::queues::COMPUTE].load(Ordering::Relaxed) > 0
+                {
+                    Some(insert_pre_sends_mark(&mut ends, &mut groups_of, pre_count))
+                } else {
+                    None
+                };
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
+                    .map(|sent| (sent, pre_mark_idx))
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
-            let (marks, fence) = match signalled {
+            let ((marks, fence), pre_mark_idx) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             if deferred_needs_sends_at {
-                self.sends_at.store(fence, Ordering::Release);
+                let sends_mark = pre_mark_idx
+                    .and_then(|idx| marks.get(idx).copied())
+                    .unwrap_or(fence);
+                self.sends_at.store(sends_mark, Ordering::Release);
             }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
@@ -21327,6 +21408,21 @@ fn mip_sync_plan(
 }
 
 #[inline]
+/// Inserts a fence mark boundary at `pre_count` (index 0 of `ends`) so
+/// `self.sends_at` can publish `marks[0]` right after deferred upload/table
+/// prelude lists without stalling async compute behind GRAPHICS draws.
+/// Shifts every run's group index in `groups_of` when a new entry is inserted.
+fn insert_pre_sends_mark(ends: &mut Vec<usize>, groups_of: &mut [usize], pre_count: usize) -> usize {
+    if ends.first().copied() == Some(pre_count) {
+        return 0;
+    }
+    ends.insert(0, pre_count);
+    for g in groups_of.iter_mut() {
+        *g += 1;
+    }
+    0
+}
+
 fn card_before_can_skip(declared_empty: bool, dirty_hint: bool, copies_empty: bool) -> bool {
     declared_empty && !dirty_hint && copies_empty
 }
@@ -21672,5 +21768,36 @@ mod scratch_mirror_tests {
         assert_ne!(compute.0 & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0, 0);
         assert_ne!(compute.0 & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, 0);
         assert_ne!(compute.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
+    }
+
+    #[test]
+    fn scratch_mirror_defaults_on_and_honors_opt_out() {
+        use super::parse_scratch_mirror;
+        assert!(parse_scratch_mirror(None));
+        assert!(parse_scratch_mirror(Some("")));
+        assert!(parse_scratch_mirror(Some("1")));
+        assert!(parse_scratch_mirror(Some("on")));
+        assert!(!parse_scratch_mirror(Some("0")));
+        assert!(!parse_scratch_mirror(Some("off")));
+        assert!(!parse_scratch_mirror(Some("FALSE")));
+        assert!(!parse_scratch_mirror(Some(" no ")));
+    }
+
+    #[test]
+    fn insert_pre_sends_mark_preserves_write_group_mapping() {
+        use super::insert_pre_sends_mark;
+        // Normal case: `ends` has a title write boundary past `pre_count`.
+        let mut ends = vec![5usize];
+        let mut groups_of = vec![0usize, 0, 1];
+        assert_eq!(insert_pre_sends_mark(&mut ends, &mut groups_of, 2), 0);
+        assert_eq!(ends, vec![2, 5]);
+        assert_eq!(groups_of, vec![1, 1, 2]);
+
+        // Edge case: `ends[0]` already equals `pre_count` (do not duplicate or shift).
+        let mut ends2 = vec![2usize, 6];
+        let mut groups2 = vec![0usize, 1, 2];
+        assert_eq!(insert_pre_sends_mark(&mut ends2, &mut groups2, 2), 0);
+        assert_eq!(ends2, vec![2, 6]);
+        assert_eq!(groups2, vec![0, 1, 2]);
     }
 }
