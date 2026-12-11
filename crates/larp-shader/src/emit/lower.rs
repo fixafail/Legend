@@ -7659,39 +7659,71 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
-    /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
-    /// top bit when `signed`; widths from 32 on take every bit. A signed
-    /// field that runs past bit 31 extends from bit 31, as the hardware
-    /// does: the shift is arithmetic then.
-    fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+    /// DXIL `dx.op.binary.i32` (`IMax=37`, `IMin=38`, `UMax=39`, `UMin=40`).
+    fn int_binary(&mut self, op: u32, a: V, b: V) -> V {
         let c = self.cur;
-        let (k31, k32, zero, one, ones) = (
+        self.s
+            .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, op, &[a, b])
+    }
+
+    /// DXIL `dx.op.tertiary.i32` (`Ibfe=51`, `Ubfe=52`).
+    fn int_tertiary(&mut self, op: u32, a: V, b: V, d: V) -> V {
+        let c = self.cur;
+        self.s
+            .op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[a, b, d])
+    }
+
+    /// Vector bitfield extract (`v_bfe_u32` / `v_bfe_i32`): both `off` and
+    /// `width` are masked to 5 bits (`0..=31`), which matches DXIL `Ubfe` (52)
+    /// and `Ibfe` (51) bit-for-bit across all inputs (including `width == 0`
+    /// -> 0 and `off + width >= 32` -> `a >>[u/s] off`).
+    fn v_bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+        let op = if signed { 51 } else { 52 };
+        self.int_tertiary(op, width, off, a)
+    }
+
+    /// Scalar bitfield extract (`s_bfe_u32` / `s_bfe_i32`): `b[4:0]` is the
+    /// 5-bit offset and `b[22:16]` is a **7-bit** width (`0..=127`). Widths
+    /// `>= 32` take every bit from `off` to bit 31 (`a >>[u/s] off`), whereas
+    /// DXIL `Ubfe`/`Ibfe` mask `width` to 5 bits — so widths `>= 32` must be
+    /// handled explicitly rather than passed straight to `Ubfe`/`Ibfe`.
+    fn s_bfe(&mut self, a: V, b: V, signed: bool) -> V {
+        let c = self.cur;
+        let shift = if signed { Bin::AShr } else { Bin::LShr };
+        if let Some(kb) = self.s.m.int_value(b) {
+            let kb = kb as u32;
+            let off_u = kb & 31;
+            let wid_u = (kb >> 16) & 0x7F;
+            if wid_u == 0 {
+                return self.s.m.i32(0);
+            }
+            if wid_u >= 32 || off_u + wid_u >= 32 {
+                if off_u == 0 {
+                    return a;
+                }
+                let off = self.s.m.i32(off_u);
+                return self.s.m.bin(c, shift, a, off);
+            }
+            if !signed && off_u == 0 {
+                let mask = self.s.m.i32((1u32 << wid_u) - 1);
+                return self.s.m.bin(c, Bin::And, a, mask);
+            }
+            let (wid, off) = (self.s.m.i32(wid_u), self.s.m.i32(off_u));
+            return self.int_tertiary(if signed { 51 } else { 52 }, wid, off, a);
+        }
+        let (k16, k31, k32, k127) = (
+            self.s.m.i32(16),
             self.s.m.i32(31),
             self.s.m.i32(32),
-            self.s.m.i32(0),
-            self.s.m.i32(1),
-            self.s.m.i32(u32::MAX),
+            self.s.m.i32(0x7F),
         );
-        let off = self.s.m.bin(c, Bin::And, off, k31);
-        let shift = if signed { Bin::AShr } else { Bin::LShr };
+        let off = self.s.m.bin(c, Bin::And, b, k31);
+        let w = self.s.m.bin(c, Bin::LShr, b, k16);
+        let w = self.s.m.bin(c, Bin::And, w, k127);
+        let full = self.s.m.cmp(c, pred::IUGE, w, k32);
         let shifted = self.s.m.bin(c, shift, a, off);
-        let full = self.s.m.cmp(c, pred::IUGE, width, k32);
-        let w = self.s.m.bin(c, Bin::And, width, k31);
-        let mask = self.s.m.bin(c, Bin::Shl, one, w);
-        let mask = self.s.m.bin(c, Bin::Sub, mask, one);
-        let mask = self.s.m.select(c, full, ones, mask);
-        let r = self.s.m.bin(c, Bin::And, shifted, mask);
-        if !signed {
-            return r;
-        }
-        // Sign-extend a field narrower than 32 bits (none for width 0).
-        let left = self.s.m.bin(c, Bin::Sub, k32, w);
-        let left = self.s.m.bin(c, Bin::And, left, k31);
-        let t = self.s.m.bin(c, Bin::Shl, r, left);
-        let t = self.s.m.bin(c, Bin::AShr, t, left);
-        let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
-        let keep = self.s.m.bin(c, Bin::Or, full, is0);
-        self.s.m.select(c, keep, r, t)
+        let extracted = self.int_tertiary(if signed { 51 } else { 52 }, w, off, a);
+        self.s.m.select(c, full, shifted, extracted)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
@@ -9124,22 +9156,17 @@ impl<'a> Lower<'a> {
             MeshExprNode::MinU32(a, b) => {
                 let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
                 let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
-                let lt = self.s.m.cmp(c, pred::IULT, va, vb);
-                self.s.m.select(c, lt, va, vb)
+                self.int_binary(40, va, vb)
             }
             MeshExprNode::MaxU32(a, b) => {
                 let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
                 let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
-                let gt = self.s.m.cmp(c, pred::IUGT, va, vb);
-                self.s.m.select(c, gt, va, vb)
+                self.int_binary(39, va, vb)
             }
             MeshExprNode::SBfeU32(a, b) => {
                 let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
                 let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
-                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                let w = self.s.m.bin(c, Bin::LShr, vb, k16);
-                let w = self.s.m.bin(c, Bin::And, w, k127);
-                self.bfe(va, vb, w, false)
+                self.s_bfe(va, vb, false)
             }
             MeshExprNode::Select(cond, a, b) => {
                 let vc = self.eval_mesh_bool(cone, cond, e_vals, b_vals)?;
@@ -11034,10 +11061,7 @@ impl<'a> Lower<'a> {
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                let w = self.s.m.bin(c, Bin::And, w, k127);
-                (self.bfe(a, b, w, name == "s_bfe_i32"), None)
+                (self.s_bfe(a, b, name == "s_bfe_i32"), None)
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
@@ -11086,15 +11110,16 @@ impl<'a> Lower<'a> {
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let p = match name {
-                    "s_min_u32" => pred::IULT,
-                    "s_max_u32" => pred::IUGT,
-                    "s_min_i32" => pred::SLT,
-                    _ => pred::SGT,
+                let (op, p) = match name {
+                    "s_min_u32" => (40, pred::IULT),
+                    "s_max_u32" => (39, pred::IUGT),
+                    "s_min_i32" => (38, pred::SLT),
+                    _ => (37, pred::SGT),
                 };
-                let t = self.s.m.cmp(c, p, a, b);
                 // SCC is 1 iff src0 won the comparison (`src0 < src1` or `src0 > src1`).
-                (self.s.m.select(c, t, a, b), Some(t))
+                // When SCC is unused, `DEAD` removes `t`, leaving only 1 native min/max op.
+                let t = self.s.m.cmp(c, p, a, b);
+                (self.int_binary(op, a, b), Some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -15366,8 +15391,7 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                self.v_bfe(a, off, w, name == "v_bfe_i32")
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -15379,14 +15403,13 @@ impl<'a> Lower<'a> {
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
+                let op = match name {
+                    "v_max_i32" => 37,
+                    "v_min_i32" => 38,
+                    "v_max_u32" => 39,
+                    _ => 40,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
+                self.int_binary(op, a, b)
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -15445,30 +15468,38 @@ impl<'a> Lower<'a> {
             "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
+                // Integer min3/max3/med3 are totally ordered and symmetric in
+                // all three operands; placing any two constants in `(a, b)`
+                // lets `FOLD` collapse them to 1 op (`min3`/`max3`) or 1-2 ops
+                // (`med3` clamp `[lo, hi]`) instead of 4-8 instructions.
+                let (a, b, d) = match (
+                    self.s.m.int_value(a).is_some(),
+                    self.s.m.int_value(b).is_some(),
+                    self.s.m.int_value(d).is_some(),
+                ) {
+                    (false, true, true) => (b, d, a),
+                    (true, false, true) => (a, d, b),
+                    _ => (a, b, d),
                 };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                let (min_op, max_op) = if name.ends_with("i32") {
+                    (38, 37)
+                } else {
+                    (40, 39)
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = self.int_binary(min_op, a, b);
+                        self.int_binary(min_op, d, t)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = self.int_binary(max_op, a, b);
+                        self.int_binary(max_op, d, t)
                     }
                     _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let lo = self.int_binary(min_op, a, b);
+                        let hi = self.int_binary(max_op, a, b);
+                        let t = self.int_binary(min_op, d, hi);
+                        self.int_binary(max_op, t, lo)
                     }
                 }
             }
@@ -20553,6 +20584,258 @@ mod quad_1d_tests {
             assert_eq!(ops.iter().filter(|o| *o == "quadOp.i32").count(), 1, "{ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == "quadReadLaneAt.i32").count(), 1, "{ops:?}");
             assert!(!ops.iter().any(|o| o == "waveReadLaneAt.i32"), "{ops:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod int_intrinsic_tests {
+    use super::super::shader::recording;
+    use super::super::validator::Validator;
+    use super::TEST_HOST_WAVE32;
+    use crate::io;
+    use crate::ir;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::resource;
+    use crate::structure;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn sop1(op: u32, sdst: u8, ssrc0: u8) -> u32 {
+        0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(ssrc0)
+    }
+
+    fn sop2(op: u32, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0x8000_0000 | (op << 23) | (u32::from(sdst) << 16) | (u32::from(ssrc1) << 8) | u32::from(ssrc0)
+    }
+
+    fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | u32::from(src0)
+    }
+
+    fn vop3(op: u32, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0xD400_0000 | (op << 16) | u32::from(vdst),
+            (u32::from(src2) << 18) | (u32::from(src1) << 9) | u32::from(src0),
+        ]
+    }
+
+    fn s_load_dwordx4(sdst: u8, sbase: u8) -> [u32; 2] {
+        [
+            (0x3D << 26) | (0x02 << 18) | (u32::from(sdst) << 6) | u32::from(sbase >> 1),
+            125 << 25,
+        ]
+    }
+
+    fn buffer_load_dword(vdata: u8, srsrc: u8, offset: u16) -> [u32; 2] {
+        [
+            (0x38 << 26) | (0x0C << 18) | (u32::from(offset) & 0xFFF),
+            (0x80 << 24) | ((u32::from(srsrc >> 2) & 0x1F) << 16) | (u32::from(vdata) << 8),
+        ]
+    }
+
+    fn buffer_store_dword(vdata: u8, srsrc: u8, offset: u16) -> [u32; 2] {
+        [
+            (0x38 << 26) | (0x1C << 18) | (u32::from(offset) & 0xFFF),
+            (0x80 << 24) | ((u32::from(srsrc >> 2) & 0x1F) << 16) | (u32::from(vdata) << 8),
+        ]
+    }
+
+    fn validate_dxil(dxil: &[u8], label: &str) {
+        #[cfg(windows)]
+        if let Some(path) = Validator::default_path() {
+            let mut v = Validator::load(Some(&path))
+                .expect("Windows SDK dxil.dll validator should load");
+            let mut copy = dxil.to_vec();
+            v.validate(&mut copy)
+                .unwrap_or_else(|e| panic!("{label}: dxil.dll validation failed: {e}"));
+        }
+        #[cfg(not(windows))]
+        let _ = (dxil, label);
+    }
+
+    fn lower_cs(wave64: bool, host_wave32: bool, body: &[u32]) -> (super::Lowered, Vec<String>) {
+        // s4 = table ptr (UAV at slot 0); s5 = 0; load V# into s[8:11], read
+        // 3 dynamic inputs from UAV into v1, v2, v3 (so optimizer cannot fold
+        // them away) plus two dynamic scalars into s12, s13 (via root constants
+        // in s0, s1). Store v4 at offset 0.
+        let mut words = vec![sop1(0x03, 5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&buffer_load_dword(1, 8, 0));
+        words.extend_from_slice(&buffer_load_dword(2, 8, 4));
+        words.extend_from_slice(&buffer_load_dword(3, 8, 8));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(4, 8, 16));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        TEST_HOST_WAVE32.set(Some(host_wave32));
+        let out = recording(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower cs")
+        });
+        TEST_HOST_WAVE32.set(None);
+        out
+    }
+
+    #[test]
+    fn track_b_native_int_minmax_and_med3_lower_to_binary_i32_and_validate() {
+        // Test v_min/max_{i32,u32}, v_min3/max3/med3_{i32,u32} (both 3-var and
+        // constant-clamp forms), and s_min/max_{i32,u32} (dead SCC & live SCC).
+        let mut body = Vec::new();
+        // v4 = v_min_i32(v1, v2)
+        body.push(vop2(0x11, 4, 256 + 1, 2));
+        // v4 = v_max_i32(v4, v3)
+        body.push(vop2(0x12, 4, 256 + 4, 3));
+        // v4 = v_min_u32(v4, v1)
+        body.push(vop2(0x13, 4, 256 + 4, 1));
+        // v4 = v_max_u32(v4, v2)
+        body.push(vop2(0x14, 4, 256 + 4, 2));
+        // v4 = v_min3_u32(v4, v1, v2)
+        body.extend_from_slice(&vop3(0x153, 4, 256 + 4, 256 + 1, 256 + 2));
+        // v4 = v_max3_i32(v4, v2, v3)
+        body.extend_from_slice(&vop3(0x155, 4, 256 + 4, 256 + 2, 256 + 3));
+        // v4 = v_med3_u32(v4, 5, 60): inline consts 5 (0x85) and 60 (0xBC) ->
+        // reordered constants fold to 2 ops (UMin(v4, 60) + UMax(..., 5)).
+        body.extend_from_slice(&vop3(0x159, 4, 256 + 4, 0x80 + 5, 0x80 + 60));
+        // v4 = v_med3_i32(v4, v1, v2): 3 dynamic args -> 4 binary.i32 ops.
+        body.extend_from_slice(&vop3(0x158, 4, 256 + 4, 256 + 1, 256 + 2));
+        // s_min_u32 s12, s0, s1 (dead SCC)
+        body.push(sop2(0x07, 12, 0, 1));
+        // s_max_i32 s13, s12, s2 (live SCC consumed by s_cselect_b32)
+        body.push(sop2(0x08, 13, 12, 2));
+        // s_cselect_b32 s14, s13, s3
+        body.push(sop2(0x0A, 14, 13, 3));
+        // Combine s14 into v4: v_min_u32 v4, s14, v4
+        body.push(vop2(0x13, 4, 14, 4));
+
+        for (wave64, host_w32, label) in [
+            (false, true, "w32/w32 int minmax+med3"),
+            (true, false, "w64/w64 int minmax+med3"),
+            (true, true, "w64/w32 int minmax+med3"),
+        ] {
+            let (lowered, ops) = lower_cs(wave64, host_w32, &body);
+            validate_dxil(&lowered.dxil, label);
+            let bin_i32 = ops.iter().filter(|o| *o == "binary.i32").count();
+            // Lowering emits binary.i32 for every scalar & vector integer min/max/med3
+            // (1 + 1 + 1 + 1 + 2 + 2 + 4 + 4 + 1 + 1 + 1 = 19 calls before opt folds
+            // the constant med3 pair; plus buffer-clamp UMin calls).
+            assert!(
+                bin_i32 >= 19,
+                "{label}: expected >= 19 binary.i32 calls, got {bin_i32} in {ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn track_b_native_v_bfe_and_s_bfe_lower_to_tertiary_i32_and_validate() {
+        // Exercises:
+        // - v_bfe_u32 / v_bfe_i32 (dynamic & constant off/width)
+        // - s_bfe_u32 / s_bfe_i32 with constant src1:
+        //   * w=6, off=4 (emits Ubfe / Ibfe)
+        //   * w=8, off=0 unsigned (emits And mask) vs signed (emits Ibfe)
+        //   * w=8, off=28 (off+w >= 32 -> emits LShr / AShr)
+        //   * w=32, off=4 (7-bit width >= 32 -> emits LShr / AShr, NOT Ubfe/Ibfe 0!)
+        //   * w=0, off=4 (emits 0)
+        // - s_bfe_u32 / s_bfe_i32 with dynamic src1 (emits w>=32 guard + Ubfe/Ibfe)
+        let mut body = Vec::new();
+        // v_bfe_u32 v4, v1, v2, v3 (all dynamic -> 1x Ubfe)
+        body.extend_from_slice(&vop3(0x148, 4, 256 + 1, 256 + 2, 256 + 3));
+        // v_bfe_i32 v5, v4, 4 (0x84), 8 (0x88) -> 1x Ibfe
+        body.extend_from_slice(&vop3(0x149, 5, 256 + 4, 0x80 + 4, 0x80 + 8));
+        // s_bfe_u32 s12, s0, literal (w=6, off=4) -> 1x Ubfe
+        body.push(sop2(0x27, 12, 0, 0xFF));
+        body.push((6 << 16) | 4);
+        // s_bfe_i32 s13, s1, literal (w=8, off=0) -> 1x Ibfe
+        body.push(sop2(0x28, 13, 1, 0xFF));
+        body.push(8 << 16);
+        // s_bfe_u32 s14, s2, literal (w=8, off=0) -> plain And (no tertiary)
+        body.push(sop2(0x27, 14, 2, 0xFF));
+        body.push(8 << 16);
+        // s_bfe_i32 s15, s3, literal (w=32, off=4) -> AShr (width >= 32 guard!)
+        body.push(sop2(0x28, 15, 3, 0xFF));
+        body.push((32 << 16) | 4);
+        // s_bfe_u32 s16, s0, literal (w=0, off=4) -> constant 0
+        body.push(sop2(0x27, 16, 0, 0xFF));
+        body.push(4);
+        // s_bfe_u32 s17, s0, s1 (dynamic src1 -> w>=32 select + Ubfe)
+        body.push(sop2(0x27, 17, 0, 1));
+        // s_bfe_i32 s18, s2, s3 (dynamic src1 -> w>=32 select + Ibfe)
+        body.push(sop2(0x28, 18, 2, 3));
+        // Combine all results into v4 via v_xor_b32 (VOP2 op 0x1D) so nothing is dead.
+        body.push(vop2(0x1D, 4, 256 + 5, 4));
+        for sreg in 12u16..=18u16 {
+            body.push(vop2(0x1D, 4, sreg, 4));
+        }
+
+        for (wave64, host_w32, label) in [
+            (false, true, "w32/w32 bfe"),
+            (true, false, "w64/w64 bfe"),
+            (true, true, "w64/w32 bfe"),
+        ] {
+            let (lowered, ops) = lower_cs(wave64, host_w32, &body);
+            validate_dxil(&lowered.dxil, label);
+            // Expect exactly 6 `tertiary.i32` calls emitted at lowering:
+            // v_bfe_u32, v_bfe_i32, s_bfe_u32(6,4), s_bfe_i32(8,0),
+            // dynamic s_bfe_u32, dynamic s_bfe_i32.
+            // (The w=8/off=0 unsigned, w=32/off=4 signed, and w=0/off=4 cases
+            // lower directly to And / AShr / 0 without emitting tertiary.i32.)
+            let tert = ops.iter().filter(|o| *o == "tertiary.i32").count();
+            assert_eq!(tert, 6, "{label}: expected 6 tertiary.i32 calls, got {tert} in {ops:?}");
         }
     }
 }

@@ -2085,6 +2085,19 @@ impl Module {
         }
     }
 
+    /// Whether `f` with `args` is `dx.op.binary.i32` integer min/max
+    /// (`IMax=37`, `IMin=38`, `UMax=39`, `UMin=40`), returning `(op, a, b)`.
+    fn int_minmax_args(&self, f: u32, args: &[V]) -> Option<(u32, V, V)> {
+        if args.len() != 3 || self.funcs[f as usize].name != "dx.op.binary.i32" {
+            return None;
+        }
+        let (32, op) = self.int_k(args[0])? else {
+            return None;
+        };
+        let op = op as u32;
+        matches!(op, 37..=40).then_some((op, args[1], args[2]))
+    }
+
     /// Whether `v` is a `Const::Undef`.
     fn is_undef(&self, v: V) -> bool {
         matches!(v, V::Const(i) if self.consts[i as usize].1 == Const::Undef)
@@ -3407,68 +3420,170 @@ impl Module {
                 }
             }
             Op::Call(f, ref args) => {
-                let (a, b) = self.umin_args(f, args)?;
                 if self.int_bits(ty) != Some(32) {
                     return None;
                 }
-                if a == b {
-                    return Some(a);
-                }
-                let ka = self.int_k(a).map(|k| k.1 as u32);
-                let kb = self.int_k(b).map(|k| k.1 as u32);
-                if let (Some(x), Some(y)) = (ka, kb) {
-                    return Some(self.k(ty, 32, u64::from(x.min(y))));
-                }
-                if kb == Some(0) {
-                    return Some(b);
-                }
-                if ka == Some(0) {
-                    return Some(a);
-                }
-                if let Some(k) = kb
-                    && self.known_u32_max(a, 12) <= k
-                {
-                    return Some(a);
-                }
-                if let Some(k) = ka
-                    && self.known_u32_max(b, 12) <= k
-                {
-                    return Some(b);
-                }
-                // UMin(UMin(x, const_a), const_b) -> UMin(x, min(const_a, const_b)).
-                let inner_const = |m: &Self, v: V| -> Option<(V, u32)> {
-                    let V::Inst(j) = v else { return None };
-                    let Op::Call(jf, jargs) = &m.insts[j as usize].op else {
-                        return None;
+                if let Some((op, a, b)) = self.int_minmax_args(f, args) {
+                    if a == b {
+                        return Some(a);
+                    }
+                    let ka = self.int_k(a).map(|k| k.1 as u32);
+                    let kb = self.int_k(b).map(|k| k.1 as u32);
+                    if let (Some(x), Some(y)) = (ka, kb) {
+                        let r = match op {
+                            37 => (x as i32).max(y as i32) as u32,
+                            38 => (x as i32).min(y as i32) as u32,
+                            39 => x.max(y),
+                            _ => x.min(y),
+                        };
+                        return Some(self.k(ty, 32, u64::from(r)));
+                    }
+                    let (identity, absorbing) = match op {
+                        37 => (i32::MIN as u32, i32::MAX as u32), // IMax
+                        38 => (i32::MAX as u32, i32::MIN as u32), // IMin
+                        39 => (0u32, u32::MAX),                   // UMax
+                        _ => (u32::MAX, 0u32),                    // UMin
                     };
-                    let (x, y) = m.umin_args(*jf, jargs)?;
-                    if let Some((_, c)) = m.int_k(y) {
-                        Some((x, c as u32))
-                    } else if let Some((_, c)) = m.int_k(x) {
-                        Some((y, c as u32))
-                    } else {
-                        None
+                    if kb == Some(identity) {
+                        return Some(a);
                     }
-                };
-                if let Some(k) = kb
-                    && let Some((x, kc)) = inner_const(self, a)
-                    && k < kc
-                {
-                    if let Op::Call(_, args) = &mut self.insts[i as usize].op {
-                        args[1] = x;
+                    if ka == Some(identity) {
+                        return Some(b);
                     }
-                    *changed = true;
+                    if kb == Some(absorbing) {
+                        return Some(b);
+                    }
+                    if ka == Some(absorbing) {
+                        return Some(a);
+                    }
+                    if op == 40 {
+                        if let Some(k) = kb
+                            && self.known_u32_max(a, 12) <= k
+                        {
+                            return Some(a);
+                        }
+                        if let Some(k) = ka
+                            && self.known_u32_max(b, 12) <= k
+                        {
+                            return Some(b);
+                        }
+                    } else if op == 39 {
+                        if let Some(k) = kb
+                            && self.known_u32_max(a, 12) <= k
+                        {
+                            return Some(b);
+                        }
+                        if let Some(k) = ka
+                            && self.known_u32_max(b, 12) <= k
+                        {
+                            return Some(a);
+                        }
+                    }
+                    // Collapse nested same-op min/max with constants:
+                    // `op(op(x, c1), c2)` -> `op(x, c2)` if `c2` is tighter, else `op(x, c1)`.
+                    let inner_const = |m: &Self, v: V| -> Option<(V, u32)> {
+                        let V::Inst(j) = v else { return None };
+                        let Op::Call(jf, jargs) = &m.insts[j as usize].op else {
+                            return None;
+                        };
+                        let (jop, x, y) = m.int_minmax_args(*jf, jargs)?;
+                        if jop != op {
+                            return None;
+                        }
+                        if let Some((_, c)) = m.int_k(y) {
+                            Some((x, c as u32))
+                        } else if let Some((_, c)) = m.int_k(x) {
+                            Some((y, c as u32))
+                        } else {
+                            None
+                        }
+                    };
+                    let outer_tighter = |k_out: u32, k_in: u32| -> bool {
+                        match op {
+                            37 => (k_out as i32) > (k_in as i32),
+                            38 => (k_out as i32) < (k_in as i32),
+                            39 => k_out > k_in,
+                            _ => k_out < k_in,
+                        }
+                    };
+                    if let Some(k) = kb
+                        && let Some((x, kc)) = inner_const(self, a)
+                    {
+                        if outer_tighter(k, kc) {
+                            if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                                args[1] = x;
+                            }
+                            *changed = true;
+                            return None;
+                        }
+                        return Some(a);
+                    }
+                    if let Some(k) = ka
+                        && let Some((x, kc)) = inner_const(self, b)
+                    {
+                        if outer_tighter(k, kc) {
+                            if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                                args[2] = x;
+                            }
+                            *changed = true;
+                            return None;
+                        }
+                        return Some(b);
+                    }
                     return None;
                 }
-                if let Some(k) = ka
-                    && let Some((x, kc)) = inner_const(self, b)
-                    && k < kc
+                // DXIL `Ibfe` (51) / `Ubfe` (52): `dx.op.tertiary.i32(op, width, offset, value)`.
+                if args.len() == 4
+                    && self.funcs[f as usize].name == "dx.op.tertiary.i32"
+                    && let Some((32, op @ (51 | 52))) = self.int_k(args[0])
                 {
-                    if let Op::Call(_, args) = &mut self.insts[i as usize].op {
-                        args[2] = x;
+                    let (w, off, val) = (args[1], args[2], args[3]);
+                    if let Some((_, wv)) = self.int_k(w) {
+                        let w5 = (wv as u32) & 31;
+                        if w5 == 0 {
+                            return Some(self.k(ty, 32, 0));
+                        }
+                        if let Some((_, ov)) = self.int_k(off) {
+                            let off5 = (ov as u32) & 31;
+                            if let Some((_, vv)) = self.int_k(val) {
+                                let v32 = vv as u32;
+                                let res = if w5 + off5 < 32 {
+                                    let shl = v32 << (32 - w5 - off5);
+                                    if op == 51 {
+                                        ((shl as i32) >> (32 - w5)) as u32
+                                    } else {
+                                        shl >> (32 - w5)
+                                    }
+                                } else if op == 51 {
+                                    ((v32 as i32) >> off5) as u32
+                                } else {
+                                    v32 >> off5
+                                };
+                                return Some(self.k(ty, 32, u64::from(res)));
+                            }
+                            if off5 + w5 >= 32 {
+                                // Since `w5 <= 31`, `off5 >= 1`, so a single shift is bit-exact.
+                                let shift_op = if op == 51 { Bin::AShr } else { Bin::LShr };
+                                let off_k = self.k(ty, 32, u64::from(off5));
+                                self.insts[i as usize].op = Op::Bin(shift_op, val, off_k);
+                                *changed = true;
+                                return self.simplify(i, changed);
+                            }
+                            if op == 52 && off5 == 0 {
+                                // `Ubfe(w5, 0, val)` (`1 <= w5 <= 31`) is a single bitmask.
+                                let mask_k = self.k(ty, 32, u64::from((1u32 << w5) - 1));
+                                self.insts[i as usize].op = Op::Bin(Bin::And, val, mask_k);
+                                *changed = true;
+                                return self.simplify(i, changed);
+                            }
+                        }
                     }
-                    *changed = true;
-                    return None;
+                    if self.int_k(val) == Some((32, 0))
+                        && !self.is_undef(w)
+                        && !self.is_undef(off)
+                    {
+                        return Some(val);
+                    }
                 }
                 None
             }
@@ -11067,5 +11182,240 @@ mod tests {
             let bc2 = k.m.write();
             assert_eq!(bc1, bc2);
         }
+    }
+
+    #[test]
+    fn track_b_int_minmax_and_bfe_folding_and_edge_cases() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let bin_ty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        k.m.ptr(bin_ty);
+        let bin_fn = k.m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let ter_ty = k.m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
+        k.m.ptr(ter_ty);
+        let ter_fn = k.m.function("dx.op.tertiary.i32", ter_ty, Some(Attr::ReadNone), false);
+        let (op37, op38, op39, op40) = (k.m.i32(37), k.m.i32(38), k.m.i32(39), k.m.i32(40));
+        let (op51, op52) = (k.m.i32(51), k.m.i32(52));
+        let (z0, z1, z5, z6, z8, z10) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(5),
+            k.m.i32(6),
+            k.m.i32(8),
+            k.m.i32(10),
+        );
+        let (z28, z32, z100) = (k.m.i32(28), k.m.i32(32), k.m.i32(100));
+        let (k_imin, k_imax, k_umax, k_neg5, k_guard) = (
+            k.m.i32(i32::MIN as u32),
+            k.m.i32(i32::MAX as u32),
+            k.m.i32(u32::MAX),
+            k.m.i32((-5i32) as u32),
+            k.m.i32(0x7FFF_FFC0),
+        );
+        let x = k.m.call(k.b, k.reads, vec![z0, z0]);
+        let y = k.m.call(k.b, k.reads, vec![z0, z1]);
+        let undef_i32 = k.m.undef(i32t);
+
+        // 1. Constant folding of IMax/IMin/UMax/UMin across signed/unsigned boundaries.
+        let imax_c = k.m.call(k.b, bin_fn, vec![op37, k_neg5, z5]);
+        let imin_c = k.m.call(k.b, bin_fn, vec![op38, k_neg5, z5]);
+        let umax_c = k.m.call(k.b, bin_fn, vec![op39, k_neg5, z5]);
+        let umin_c = k.m.call(k.b, bin_fn, vec![op40, k_neg5, z5]);
+
+        // 2. Identity & absorbing bounds for all four ops.
+        let imax_id = k.m.call(k.b, bin_fn, vec![op37, x, k_imin]);
+        let imax_abs = k.m.call(k.b, bin_fn, vec![op37, x, k_imax]);
+        let imin_id = k.m.call(k.b, bin_fn, vec![op38, x, k_imax]);
+        let imin_abs = k.m.call(k.b, bin_fn, vec![op38, x, k_imin]);
+        let umax_id = k.m.call(k.b, bin_fn, vec![op39, x, z0]);
+        let umax_abs = k.m.call(k.b, bin_fn, vec![op39, x, k_umax]);
+        let umin_id = k.m.call(k.b, bin_fn, vec![op40, x, k_umax]);
+        let same_im = k.m.call(k.b, bin_fn, vec![op38, x, x]);
+
+        // 3. Nested same-op collapse (both tighter-outer and tighter-inner).
+        let imin_10 = k.m.call(k.b, bin_fn, vec![op38, x, z10]);
+        let imin_tight_out = k.m.call(k.b, bin_fn, vec![op38, imin_10, k_neg5]); // -> IMin(x, -5)
+        let imin_neg5 = k.m.call(k.b, bin_fn, vec![op38, y, k_neg5]);
+        let imin_tight_in = k.m.call(k.b, bin_fn, vec![op38, imin_neg5, z10]); // -> imin_neg5
+        let imax_neg5 = k.m.call(k.b, bin_fn, vec![op37, x, k_neg5]);
+        let imax_tight_out = k.m.call(k.b, bin_fn, vec![op37, imax_neg5, z10]); // -> IMax(x, 10)
+        let umax_10 = k.m.call(k.b, bin_fn, vec![op39, y, z10]);
+        let umax_tight_in = k.m.call(k.b, bin_fn, vec![op39, umax_10, z5]); // -> umax_10
+
+        // 4. `v_med3_u32(x, 0, 100)` pattern + downstream Blackwell UMin clamp elimination.
+        let med_lo = k.m.call(k.b, bin_fn, vec![op40, z0, z100]);
+        let med_hi = k.m.call(k.b, bin_fn, vec![op39, z0, z100]);
+        let med_t = k.m.call(k.b, bin_fn, vec![op40, x, med_hi]);
+        let med_r = k.m.call(k.b, bin_fn, vec![op39, med_t, med_lo]);
+        let med_clamped = k.m.call(k.b, bin_fn, vec![op40, med_r, k_guard]);
+
+        // 5. Ubfe / Ibfe folding: width=0, width=32 (32&31==0), off+w>=32 -> shift,
+        //    Ubfe(w, 0, x) -> And, Ibfe(w, 0, x) -> kept as Ibfe, val==0 -> 0 (not with undef).
+        let ubfe_w0 = k.m.call(k.b, ter_fn, vec![op52, z0, y, x]);
+        let ibfe_w32 = k.m.call(k.b, ter_fn, vec![op51, z32, y, x]);
+        let ubfe_hi = k.m.call(k.b, ter_fn, vec![op52, z8, z28, x]); // -> LShr(x, 28)
+        let ibfe_hi = k.m.call(k.b, ter_fn, vec![op51, z8, z28, x]); // -> AShr(x, 28)
+        let ubfe_zoff = k.m.call(k.b, ter_fn, vec![op52, z6, z0, x]); // -> And(x, 63)
+        let ibfe_zoff = k.m.call(k.b, ter_fn, vec![op51, z6, z0, x]); // stays Ibfe!
+        let ubfe_v0 = k.m.call(k.b, ter_fn, vec![op52, x, y, z0]); // -> 0
+        let ubfe_v0_undef = k.m.call(k.b, ter_fn, vec![op52, undef_i32, y, z0]); // stays Call
+
+        // 6. Exhaustive constant Ubfe / Ibfe evaluation against independent reference model.
+        let ref_bfe = |signed: bool, w: u32, off: u32, val: u32| -> u32 {
+            let w5 = w & 31;
+            let off5 = off & 31;
+            if w5 == 0 {
+                0
+            } else if w5 + off5 < 32 {
+                let shl = val << (32 - w5 - off5);
+                if signed {
+                    ((shl as i32) >> (32 - w5)) as u32
+                } else {
+                    shl >> (32 - w5)
+                }
+            } else if signed {
+                ((val as i32) >> off5) as u32
+            } else {
+                val >> off5
+            }
+        };
+        let mut const_bfe_checks = Vec::new();
+        let mut slot = 100u32;
+        for &signed in &[false, true] {
+            for &w in &[0u32, 1, 4, 8, 16, 31, 32, 37] {
+                for &off in &[0u32, 4, 24, 28, 31, 35] {
+                    for &val in &[0u32, 1, 0x8000_0000, 0xDEAD_BEEF, 0xFFFF_FFFF] {
+                        let (opv, wv, ov, vv) = (
+                            if signed { op51 } else { op52 },
+                            k.m.i32(w),
+                            k.m.i32(off),
+                            k.m.i32(val),
+                        );
+                        let res = k.m.call(k.b, ter_fn, vec![opv, wv, ov, vv]);
+                        let sl = k.m.i32(slot);
+                        slot += 1;
+                        k.m.call(k.b, k.writes, vec![res, sl]);
+                        const_bfe_checks.push((sl, ref_bfe(signed, w, off, val), signed, w, off, val));
+                    }
+                }
+            }
+        }
+
+        let probes = [
+            (0u32, imax_c),
+            (1, imin_c),
+            (2, umax_c),
+            (3, umin_c),
+            (4, imax_id),
+            (5, imax_abs),
+            (6, imin_id),
+            (7, imin_abs),
+            (8, umax_id),
+            (9, umax_abs),
+            (10, umin_id),
+            (11, same_im),
+            (12, imin_tight_out),
+            (13, imin_tight_in),
+            (14, imax_tight_out),
+            (15, umax_tight_in),
+            (16, med_clamped),
+            (17, ubfe_w0),
+            (18, ibfe_w32),
+            (19, ubfe_hi),
+            (20, ibfe_hi),
+            (21, ubfe_zoff),
+            (22, ibfe_zoff),
+            (23, ubfe_v0),
+            (24, ubfe_v0_undef),
+        ];
+        let mut slot_vs = Vec::new();
+        for (idx, v) in probes {
+            let sl = k.m.i32(idx);
+            k.m.call(k.b, k.writes, vec![v, sl]);
+            slot_vs.push(sl);
+        }
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(ALL);
+
+        let V::Func(writes_fn) = k.writes else { unreachable!() };
+        let val_at = |m: &Module, sl: V| -> V {
+            m.blocks[0]
+                .body
+                .iter()
+                .find_map(|&id| match &m.insts[id as usize].op {
+                    Op::Call(f, args) if *f == writes_fn && args.len() == 2 && args[1] == sl => {
+                        Some(args[0])
+                    }
+                    _ => None,
+                })
+                .expect("write for slot")
+        };
+
+        assert_eq!(k.m.int_k(val_at(&k.m, slot_vs[0])), Some((32, 5)));
+        assert_eq!(k.m.int_k(val_at(&k.m, slot_vs[1])), Some((32, u64::from((-5i32) as u32))));
+        assert_eq!(k.m.int_k(val_at(&k.m, slot_vs[2])), Some((32, u64::from((-5i32) as u32))));
+        assert_eq!(k.m.int_k(val_at(&k.m, slot_vs[3])), Some((32, 5)));
+        assert_eq!(val_at(&k.m, slot_vs[4]), x);
+        assert_eq!(k.m.int_k(val_at(&k.m, slot_vs[5])), Some((32, u64::from(i32::MAX as u32))));
+        assert_eq!(val_at(&k.m, slot_vs[6]), x);
+        assert_eq!(k.m.int_k(val_at(&k.m, slot_vs[7])), Some((32, u64::from(i32::MIN as u32))));
+        assert_eq!(val_at(&k.m, slot_vs[8]), x);
+        assert_eq!(k.m.int_k(val_at(&k.m, slot_vs[9])), Some((32, u64::from(u32::MAX))));
+        assert_eq!(val_at(&k.m, slot_vs[10]), x);
+        assert_eq!(val_at(&k.m, slot_vs[11]), x);
+
+        // Nested min/max collapses:
+        assert!(matches!(
+            val_at(&k.m, slot_vs[12]),
+            V::Inst(id) if matches!(&k.m.insts[id as usize].op, Op::Call(_, args) if args[1] == x && k.m.int_k(args[2]) == Some((32, u64::from((-5i32) as u32))))
+        ));
+        assert_eq!(val_at(&k.m, slot_vs[13]), imin_neg5);
+        assert!(matches!(
+            val_at(&k.m, slot_vs[14]),
+            V::Inst(id) if matches!(&k.m.insts[id as usize].op, Op::Call(_, args) if args[1] == x && k.m.int_k(args[2]) == Some((32, 10)))
+        ));
+        assert_eq!(val_at(&k.m, slot_vs[15]), umax_10);
+
+        // med3_u32(x, 0, 100) + Blackwell UMin clamp collapses to single `UMin(x, 100)` (`med_t`)!
+        assert_eq!(val_at(&k.m, slot_vs[16]), med_t);
+
+        // BFE folds & negative guards:
+        assert_eq!(k.m.int_k(val_at(&k.m, slot_vs[17])), Some((32, 0)));
+        assert_eq!(k.m.int_k(val_at(&k.m, slot_vs[18])), Some((32, 0)));
+        assert!(matches!(
+            val_at(&k.m, slot_vs[19]),
+            V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Bin(Bin::LShr, a, b) if a == x && k.m.int_k(b) == Some((32, 28)))
+        ));
+        assert!(matches!(
+            val_at(&k.m, slot_vs[20]),
+            V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Bin(Bin::AShr, a, b) if a == x && k.m.int_k(b) == Some((32, 28)))
+        ));
+        assert!(matches!(
+            val_at(&k.m, slot_vs[21]),
+            V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Bin(Bin::And, a, b) if a == x && k.m.int_k(b) == Some((32, 63)))
+        ));
+        assert!(matches!(
+            val_at(&k.m, slot_vs[22]),
+            V::Inst(id) if matches!(&k.m.insts[id as usize].op, Op::Call(_, args) if k.m.int_k(args[0]) == Some((32, 51)))
+        ));
+        assert_eq!(k.m.int_k(val_at(&k.m, slot_vs[23])), Some((32, 0)));
+        assert!(matches!(
+            val_at(&k.m, slot_vs[24]),
+            V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Call(..))
+        ));
+
+        for (sl, expected, signed, w, off, val) in const_bfe_checks {
+            assert_eq!(
+                k.m.int_k(val_at(&k.m, sl)),
+                Some((32, u64::from(expected))),
+                "bfe mismatch: signed={signed} w={w} off={off} val={val:#x}"
+            );
+        }
+
+        let bc1 = k.m.write();
+        k.m.optimise(ALL);
+        let bc2 = k.m.write();
+        assert_eq!(bc1, bc2, "int minmax + bfe folding must be idempotent");
     }
 }
