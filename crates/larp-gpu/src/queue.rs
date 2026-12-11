@@ -382,6 +382,17 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
+/// Records the last run index (`prev_len - 1`) before appending `next_len` runs
+/// from a coalesced `Held::Run` batch, keeping `split_after` strictly ascending.
+fn record_coalesced_split(split_after: &mut Vec<usize>, prev_len: usize, next_len: usize) {
+    if prev_len > 0 && next_len > 0 {
+        let boundary = prev_len - 1;
+        if split_after.last() != Some(&boundary) {
+            split_after.push(boundary);
+        }
+    }
+}
+
 fn drain_held(all: bool) {
     drain_held_with(all, emit_pix_op);
 }
@@ -448,7 +459,13 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         // separated solely by already-met `Held::Value` / `Held::Wait`
                         // barriers (F5). Never crosses unmet waits, `Held::Signal`, or
                         // `Held::Pix`, preserving exact list order and fence boundaries.
+                        //
+                        // Record each merged batch's last run index in `split_after` so
+                        // `Host::submit_with_lock` still ends an `ExecuteCommandLists`
+                        // group between separate title submissions (preserving dropped
+                        // `SYNC_NONE` half-barriers and implicit `COMMON` buffer decay).
                         const MAX_COALESCED_LISTS: usize = 32;
+                        let mut split_after: Vec<usize> = Vec::new();
                         if crate::host::late() {
                             loop {
                                 let mut peek = 0usize;
@@ -486,6 +503,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                     let _ = held.remove(0);
                                 }
                                 if let Held::Run(next_lists, next_order, next_after) = held.remove(0) {
+                                    record_coalesced_split(&mut split_after, order.len(), next_order.len());
                                     let base = lists.len();
                                     lists.extend(next_lists);
                                     order.extend(next_order.into_iter().map(|idx| base + idx));
@@ -516,7 +534,13 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            host.execute_late_split(
+                                lists,
+                                order,
+                                crate::queues::for_kind(kind),
+                                after,
+                                &split_after,
+                            );
                         } else {
                             let _ = after;
                             let ran = {
@@ -1987,5 +2011,23 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn coalesced_run_split_indices_preserve_each_batch_boundary() {
+        let mut splits = Vec::new();
+        let mut len = 3usize; // batch 0: runs [0, 1, 2]
+        // Merging an empty batch does not create a spurious boundary.
+        record_coalesced_split(&mut splits, len, 0);
+        assert!(splits.is_empty());
+
+        // Merging batch 1 (2 runs -> [3, 4]) marks boundary after run 2.
+        record_coalesced_split(&mut splits, len, 2);
+        len += 2;
+        assert_eq!(splits, vec![2]);
+
+        // Merging batch 2 (1 run -> [5]) marks boundary after run 4.
+        record_coalesced_split(&mut splits, len, 1);
+        assert_eq!(splits, vec![2, 4]);
     }
 }

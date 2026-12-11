@@ -192,7 +192,7 @@ impl Drop for Runtime {
         let Some(api) = ffx::api(self.library) else { return };
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
-        let result = unsafe { (api.destroy)(context, std::ptr::null()) };
+        let result = unsafe { api.call_destroy(context, std::ptr::null()) };
         if result != ffx::OK {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
@@ -273,6 +273,9 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
+    if let Some(reason) = ffx::device_removed_reason() {
+        return refused(&format!("host GPU device already removed ({reason})"), ffx::ERROR);
+    }
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
@@ -301,9 +304,12 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     memory("right before the upscaler's FidelityFX context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let result = unsafe { api.call_create(&mut context, &mut create.header, std::ptr::null()) };
     memory("right after the upscaler's FidelityFX context is made");
     if result != ffx::OK || context.is_null() {
+        if let Some(reason) = ffx::device_removed_reason() {
+            return refused(&format!("the runtime refused it (device removed: {reason})"), result);
+        }
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
@@ -349,7 +355,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     copy[1] = 0;
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
-    Some(unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) })
+    Some(unsafe { api.call_query(&mut *context, copy.as_mut_ptr().cast()) })
 }
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
@@ -390,6 +396,40 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
     }
 }
 
+/// Picks the exact enhanced texture layout to bridge through `LAYOUT_COMMON`
+/// before handing a title texture to AMD's legacy-`ResourceBarrier` FidelityFX
+/// upscaler (`amd_fidelityfx_upscaler_dx12.dll`).
+///
+/// Per Microsoft `D3D12EnhancedBarriers.md` ("Interop with legacy
+/// ResourceBarrier"), enhanced-barrier textures (`CreateCommittedResource3`)
+/// must enter `D3D12_BARRIER_LAYOUT_COMMON` with preceding accesses flushed
+/// before a legacy `ResourceBarrier` touches them, and return in `COMMON`
+/// before enhanced barriers resume.
+///
+/// Returns `Some(orig_layout)` when the texture's current enhanced layout is
+/// known without ambiguity:
+/// 1. `stated_in_list`: recorded by an earlier barrier in THIS command list
+///    (100% exact even under parallel recording and for depth textures).
+/// 2. Non-depth slots (`index != 1`) or slots needing a transition (`needs_move`):
+///    derived from the title's declared `FfxApiResourceState`.
+fn amd_common_bridge_layout(
+    index: usize,
+    stated_in_list: Option<u32>,
+    title_state: u32,
+    needs_move: bool,
+) -> Option<u32> {
+    if let Some(layout) = stated_in_list
+        && layout != crate::barriers::LAYOUT_UNDEFINED
+    {
+        return Some(layout);
+    }
+    if index != 1 || needs_move {
+        let layout = crate::barriers::made_in(crate::barriers::state_layout(legacy_state(title_state)), false);
+        return Some(layout);
+    }
+    None
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -414,11 +454,45 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
+        let use_common_bridge = runtime.library == ffx::Library::Amd;
+        let mut bridged: [bool; 7] = [false; 7];
+        let mut pre_common: Vec<crate::barriers::Texture> = Vec::new();
+        let mut post_common: Vec<crate::barriers::Texture> = Vec::new();
+        let mut moved: Vec<(usize, u32, u32)> = Vec::new();
+        if use_common_bridge {
+            for i in 0..7 {
+                if named[i].is_null() {
+                    continue;
+                }
+                let Some((copy, _)) = crate::resource::host_side(named[i]) else { continue };
+                if copy.rest().is_some() {
+                    continue;
+                }
+                let needs_move = title.resources[i].state & needs(i) == 0;
+                if let Some(orig_layout) = amd_common_bridge_layout(
+                    i,
+                    list.last_stated_layout(&copy),
+                    title.resources[i].state,
+                    needs_move,
+                ) {
+                    let [to_common, from_common] = crate::barriers::common_bridge(&copy.texture, orig_layout);
+                    pre_common.push(to_common);
+                    post_common.push(from_common);
+                    bridged[i] = true;
+                } else if needs_move {
+                    moved.push((i, legacy_state(title.resources[i].state), legacy_state(needs(i))));
+                }
+            }
+        } else {
+            moved = (0..7)
+                .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
+                .filter(|&i| title.resources[i].state & needs(i) == 0)
+                .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+                .collect();
+        }
+        if !pre_common.is_empty() {
+            crate::barriers::record_raw(list.cmd7(), &[], &pre_common);
+        }
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
@@ -435,7 +509,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.header.next = std::ptr::null_mut();
             d.command_list = list.cmd().as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                let stated = if bridged[i] {
+                    ffx::STATE_COMMON
+                } else if moved.iter().any(|m| m.0 == i) {
+                    needs(i)
+                } else {
+                    title.resources[i].state
+                };
                 *resource = match host[i] {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
@@ -453,7 +533,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            result = Some(unsafe { api.call_dispatch(&mut *context, &d.header) });
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -467,6 +547,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        }
+        if !post_common.is_empty() {
+            crate::barriers::record_raw(list.cmd7(), &[], &post_common);
         }
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
@@ -551,5 +634,24 @@ mod tests {
         assert_eq!(parse_pre_exposure(Some("NaN")), None);
         assert_eq!(parse_pre_exposure(Some("inf")), None);
         assert_eq!(parse_pre_exposure(Some("invalid")), None);
+    }
+
+    #[test]
+    fn amd_common_bridge_prefers_exact_list_layout_and_skips_ambiguous_depth() {
+        use super::{amd_common_bridge_layout, ffx};
+        // Explicit barrier recorded in this command list wins (including depth!).
+        assert_eq!(amd_common_bridge_layout(1, Some(19), ffx::STATE_COMPUTE_READ, false), Some(19));
+        // UNDEFINED stated layout falls back to non-depth state or skips depth.
+        assert_eq!(
+            amd_common_bridge_layout(1, Some(crate::barriers::LAYOUT_UNDEFINED), ffx::STATE_COMPUTE_READ, false),
+            None
+        );
+        // Unstated depth already in COMPUTE_READ is not guessed (avoids GENERIC_READ vs DIRECT_GENERIC_READ mismatch).
+        assert_eq!(amd_common_bridge_layout(1, None, ffx::STATE_COMPUTE_READ, false), None);
+        // Non-depth output (slot 6) in UNORDERED_ACCESS maps cleanly to LAYOUT_UNORDERED_ACCESS (3).
+        assert_eq!(
+            amd_common_bridge_layout(6, None, ffx::STATE_UNORDERED_ACCESS, false),
+            Some(crate::barriers::LAYOUT_UNORDERED_ACCESS)
+        );
     }
 }

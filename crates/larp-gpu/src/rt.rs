@@ -3671,7 +3671,7 @@ fn give_sizes(
         }
         l.keep(&post.resource);
     }
-    let mut copied: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+    let mut copied_any = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3706,21 +3706,22 @@ fn give_sizes(
                 C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
+            if !copied_any {
+                crate::barriers::wait(l, crate::barriers::Wait::CopyBefore);
+                copied_any = true;
+            }
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.cmd().CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
-            if !copied.iter().any(|c| c.buffer.as_raw() == copy.buffer.as_raw()) {
-                copied.push(copy);
-            }
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    if !copied.is_empty() {
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = copied.iter().map(|c| uav_barrier_for(&c.buffer)).collect();
-        // SAFETY: an open list; all copied shadow buffers are alive in `copied`.
-        unsafe { l.cmd().ResourceBarrier(&barriers) };
+    if copied_any {
+        // Order `CopyBufferRegion` (`COPY_DEST`) writes before any subsequent shader,
+        // UAV, or copy read on the destination shadow buffer (matches `list.rs::copy_owned`).
+        crate::barriers::wait(l, crate::barriers::Wait::CopyAfter);
     }
 }
 

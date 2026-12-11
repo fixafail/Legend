@@ -207,7 +207,7 @@ impl Drop for Context {
         // context off first to flush its replacement swap chain's work,
         // which there is none of here.
         // SAFETY: a context the runtime made.
-        let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
+        let result = unsafe { api.call_destroy(&mut self.handle, std::ptr::null()) };
         if result != OK {
             tracing::warn!(result, generator = self.library.name(), "frame generation: the context could not be destroyed");
         }
@@ -264,6 +264,9 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
+        if let Some(reason) = ffx::device_removed_reason() {
+            return Err(format!("host GPU device already removed ({reason})"));
+        }
         let mut backend = ffx::backend().ok_or("no host device")?;
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
@@ -290,10 +293,14 @@ impl Context {
             let mut h: ffx::Context = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut h, &mut desc.header, std::ptr::null()) };
+            let result = unsafe { api.call_create(&mut h, &mut desc.header, std::ptr::null()) };
             backend.header.next = std::ptr::null_mut();
             if result != OK || h.is_null() {
-                Err(format!("the context could not be made (FidelityFX {result})"))
+                if let Some(reason) = ffx::device_removed_reason() {
+                    Err(format!("the context could not be made (FidelityFX {result}; device removed: {reason})"))
+                } else {
+                    Err(format!("the context could not be made (FidelityFX {result})"))
+                }
             } else {
                 Ok(h)
             }
@@ -306,7 +313,7 @@ impl Context {
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
-        let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+        let memory = if unsafe { api.call_query(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
         Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
     }
 
@@ -334,7 +341,7 @@ impl Context {
         };
         // SAFETY: a context the runtime made and a description that lives
         // until the call returns.
-        let result = unsafe { (api.configure)(&mut handle, &configure.header) };
+        let result = unsafe { api.call_configure(&mut handle, &configure.header) };
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
@@ -366,7 +373,7 @@ impl Context {
             forward: f.forward,
         };
         // SAFETY: as above; an open list of ours and live textures.
-        let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
+        let result = unsafe { api.call_dispatch(&mut handle, &prepare.header) };
         if result != OK {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
@@ -388,7 +395,7 @@ impl Context {
             frame,
         };
         // SAFETY: as above.
-        let result = unsafe { (api.dispatch)(&mut handle, &generate.header) };
+        let result = unsafe { api.call_dispatch(&mut handle, &generate.header) };
         if result != OK {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
@@ -498,6 +505,9 @@ where
             );
             let mut last_err = first_err;
             for (id, name) in fallbacks {
+                if let Some(reason) = ffx::device_removed_reason() {
+                    return Err(format!("host GPU device removed ({reason})"));
+                }
                 match try_create(Some(id)) {
                     Ok(ctx) => {
                         tracing::info!(

@@ -2484,6 +2484,41 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
 }
 
+/// Logs `ID3D12Device::GetDeviceRemovedReason()` (and DRED if enabled) once
+/// at the first site that observes a removed GPU device (e.g. a buffer
+/// allocation returning `DXGI_ERROR_DEVICE_REMOVED` or a caught FidelityFX
+/// C++ exception), so the true hardware removal reason is recorded even if
+/// another thread aborts or fails milliseconds later.
+pub(crate) fn log_device_removed_once(site: &str) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(host) = host() else { return };
+    // SAFETY: a plain query on the live host device.
+    let Err(reason) = (unsafe { host.device.GetDeviceRemovedReason() }) else {
+        return;
+    };
+    if LOGGED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let dred = if dred_on() { host.removal_data(&[]) } else { String::new() };
+    tracing::error!(
+        site,
+        reason = %reason,
+        "host GPU device removed (first detected at {site}): {reason}{dred}"
+    );
+    log_removal_context();
+}
+
+/// Calls [`log_device_removed_once`] if `err` reports a removed/hung/reset GPU device.
+pub(crate) fn note_device_removed_err(site: &str, err: &windows::core::Error) {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    };
+    let code = err.code();
+    if code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_HUNG || code == DXGI_ERROR_DEVICE_RESET {
+        log_device_removed_once(site);
+    }
+}
+
 /// Whether the failure text already includes a DRED report from a submission path.
 fn has_dred_report(text: &str) -> bool {
     [
@@ -11742,8 +11777,22 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        self.execute_late_split(lists, order, queue, after, &[]);
+    }
+
+    /// As [`Host::execute_late`], preserving `ExecuteCommandLists` group
+    /// boundaries after each run index in `split_after` (sorted ascending) when
+    /// multiple held title submissions were coalesced for CPU preparation.
+    pub(crate) fn execute_late_split(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        split_after: &[usize],
+    ) {
         let n_lists = order.len();
-        drop(self.execute_late_group(lists, order, queue, after, None));
+        drop(self.execute_late_group_split(lists, order, queue, after, split_after, None));
         if queue == crate::queues::GRAPHICS && n_lists > 0 {
             crate::dlssfg::graphics_submitted(self, n_lists);
         }
@@ -11757,6 +11806,18 @@ impl Host {
         after: [u64; 2],
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
+        self.execute_late_group_split(lists, order, queue, after, &[], submitted)
+    }
+
+    fn execute_late_group_split<'a>(
+        &'a self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        split_after: &[usize],
+        submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+    ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return submitted;
@@ -11766,7 +11827,7 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit_with_lock(&runs, true, false, queue, after, submitted)
+            self.submit_with_lock(&runs, true, false, queue, after, split_after, submitted)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -11993,9 +12054,10 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        self.submit_with_lock(runs, late, own, queue, after, None)
+        self.submit_with_lock(runs, late, own, queue, after, &[], None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_with_lock<'a>(
         &'a self,
         runs: &[&HostList],
@@ -12003,6 +12065,7 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        split_after: &[usize],
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
@@ -12344,7 +12407,8 @@ impl Host {
                 crate::cardzones::discard(list);
                 crate::hudless::submitted(list.take_hudless());
                 list.copy_pending_barriers(&mut coalesced_globals, &mut coalesced_textures);
-                if late && list.ends_at_write() {
+                let ends_batch = split_after.binary_search(&i).is_ok();
+                if late && (list.ends_at_write() || ends_batch) {
                     if let Some(tail) = open_tail.take() {
                         crate::barriers::record_raw(&tail.list7, &coalesced_globals, &coalesced_textures);
                         tail.finish_close();
@@ -12401,11 +12465,13 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                let ends_batch = split_after.binary_search(&i).is_ok();
                 let can_be_tail = late
                     && !own
                     && !has_dups
                     && !repeat.again
                     && !list.ends_at_write()
+                    && !ends_batch
                     && queue == crate::queues::GRAPHICS
                     && list.is_pending_close();
                 if can_be_tail {
@@ -12422,11 +12488,14 @@ impl Host {
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
-            if late && list.ends_at_write() {
+            let ends_batch = split_after.binary_search(&i).is_ok();
+            if late && (list.ends_at_write() || ends_batch) {
                 if let Some(tail) = open_tail.take() {
                     tail.finish_close();
                 }
-                ends.push(lists.len());
+                if ends.last().copied().unwrap_or(0) < lists.len() {
+                    ends.push(lists.len());
+                }
             }
         }
         // Flush any trailing coalesced barriers (into `open_tail` while keeping it open
@@ -13733,6 +13802,20 @@ impl HostList {
             }
         }
         Some(layout)
+    }
+
+    /// The last enhanced layout recorded for whole-texture `copy` within THIS
+    /// command list alone (`self.entries`), safe during parallel recording.
+    pub(crate) fn last_stated_layout(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (held, sub, stated) in entries.iter().rev() {
+            if std::sync::Arc::ptr_eq(held, copy)
+                && (*sub == crate::barriers::WHOLE || copy.shape() == [1, 1, 1])
+            {
+                return Some(*stated);
+            }
+        }
+        None
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -15968,6 +16051,7 @@ impl Host {
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
+                note_device_removed_err("host::read_back_buffer", &e);
                 tracing::warn!(error = %e, size, "host buffers: no read-back buffer");
                 None
             }
@@ -16056,6 +16140,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                note_device_removed_err("host::upload_buffer", &e);
                 tracing::warn!(error = %e, size, "host buffers: no upload buffer");
                 None
             }
@@ -19894,6 +19979,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                note_device_removed_err("host::shared_buffer", &e);
                 tracing::warn!(error = %e, size, "host buffers: no shared buffer");
                 None
             }
@@ -20039,6 +20125,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                note_device_removed_err("host::card_mapped_buffer_as", &e);
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
                 None
             }
@@ -20090,6 +20177,7 @@ impl Host {
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
+                note_device_removed_err("host::uav_buffer", &e);
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
                 None
             }
@@ -20139,6 +20227,7 @@ impl Host {
                 note_buffer("read mirror", b, size);
             }),
             Err(e) => {
+                note_device_removed_err("host::default_read_buffer", &e);
                 tracing::warn!(error = %e, size, "host buffers: no read-mirror buffer");
                 None
             }

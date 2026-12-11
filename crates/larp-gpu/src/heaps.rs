@@ -249,20 +249,16 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Creates a buffer-only heap with `CREATE_NOT_ZEROED` (safe because every
-/// `heaps.rs` caller writes every byte it reads and reused pieces are already
-/// unzeroed), falling back to plain `ALLOW_ONLY_BUFFERS` if an older driver
-/// or runtime rejects the flag with `E_INVALIDARG`.
+/// Creates a zero-initialized buffer-only heap (`D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS`).
+///
+/// Must NOT use `CREATE_NOT_ZEROED`: on `< 14 GiB` GPUs (e.g. 8–12 GB cards),
+/// `heaps::tiles` backs reserved sparse geometry buffers (`crate::sparse` /
+/// `crate::pieces`), which read up to 256-byte / 1-MiB tail padding past
+/// uploaded pieces and rely on zeroed initial pages for 100% bit-exact output.
 fn create_buffer_heap_with<T>(
     mut make: impl FnMut(D3D12_HEAP_FLAGS) -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
-    let primary = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
-    match make(primary) {
-        Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
-            make(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)
-        }
-        other => other,
-    }
+    make(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -326,6 +322,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         // SAFETY: plain creation.
         unsafe { device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
     });
+    if let Err(ref e) = made {
+        crate::host::note_device_removed_err("heaps::take(CreateHeap)", e);
+    }
     let Some(heap) = made.ok().flatten() else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -530,6 +529,9 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
+        if let Err(ref e) = placed {
+            crate::host::note_device_removed_err("heaps::buffer(CreatePlacedResource)", e);
+        }
         give(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -713,41 +715,25 @@ mod tests {
     }
 
     #[test]
-    fn create_buffer_heap_prefers_not_zeroed_and_retries_only_on_invalidarg() {
-        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+    fn create_buffer_heap_always_requests_zeroed_buffer_only_heap() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
 
-        let expected_primary = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
-
-        // Happy path: single call with CREATE_NOT_ZEROED.
         let mut seen = Vec::new();
         let ok = create_buffer_heap_with(|flags| {
             seen.push(flags);
             Ok(42u32)
         });
         assert_eq!(ok.unwrap(), 42);
-        assert_eq!(seen, vec![expected_primary]);
+        assert_eq!(seen, vec![D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]);
+        assert!(!seen[0].contains(D3D12_HEAP_FLAG_CREATE_NOT_ZEROED));
 
-        // Older driver rejecting CREATE_NOT_ZEROED with E_INVALIDARG falls back cleanly.
-        let mut seen = Vec::new();
-        let fallback = create_buffer_heap_with(|flags| {
-            seen.push(flags);
-            if flags == expected_primary {
-                Err(windows::core::Error::from(E_INVALIDARG))
-            } else {
-                Ok(7u32)
-            }
-        });
-        assert_eq!(fallback.unwrap(), 7);
-        assert_eq!(seen, vec![expected_primary, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]);
-
-        // OOM fails immediately without a redundant second CreateHeap attempt.
         let mut seen = Vec::new();
         let oom: windows::core::Result<u32> = create_buffer_heap_with(|flags| {
             seen.push(flags);
             Err(windows::core::Error::from(E_OUTOFMEMORY))
         });
         assert_eq!(oom.unwrap_err().code(), E_OUTOFMEMORY);
-        assert_eq!(seen, vec![expected_primary]);
+        assert_eq!(seen, vec![D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]);
     }
 
     #[test]

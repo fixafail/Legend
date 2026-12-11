@@ -70,6 +70,7 @@ const _: () = {
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
+pub const STATE_COMMON: u32 = 1 << 0;
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
@@ -251,15 +252,156 @@ type Configure = unsafe extern "C" fn(*mut Context, *const Header) -> u32;
 type Query = unsafe extern "C" fn(*mut Context, *mut Header) -> u32;
 type Dispatch = unsafe extern "C" fn(*mut Context, *const Header) -> u32;
 
-/// The runtime's five calls. A context is not thread-safe
-/// (`frame-interpolation-api.md`, "Thread safety"): each is used under a
-/// lock of its own.
+const CAUGHT_NONE: u32 = 0;
+const CAUGHT_INT: u32 = 1;
+const CAUGHT_STD_EXCEPTION: u32 = 2;
+
+unsafe extern "C" {
+    fn larp_ffx_create(
+        f: Create,
+        context: *mut Context,
+        desc: *mut Header,
+        alloc: *const c_void,
+        out_caught_kind: *mut u32,
+        out_caught_code: *mut i32,
+    ) -> u32;
+    fn larp_ffx_destroy(
+        f: Destroy,
+        context: *mut Context,
+        alloc: *const c_void,
+        out_caught_kind: *mut u32,
+        out_caught_code: *mut i32,
+    ) -> u32;
+    fn larp_ffx_configure(
+        f: Configure,
+        context: *mut Context,
+        desc: *const Header,
+        out_caught_kind: *mut u32,
+        out_caught_code: *mut i32,
+    ) -> u32;
+    fn larp_ffx_query(
+        f: Query,
+        context: *mut Context,
+        desc: *mut Header,
+        out_caught_kind: *mut u32,
+        out_caught_code: *mut i32,
+    ) -> u32;
+    fn larp_ffx_dispatch(
+        f: Dispatch,
+        context: *mut Context,
+        desc: *const Header,
+        out_caught_kind: *mut u32,
+        out_caught_code: *mut i32,
+    ) -> u32;
+}
+
+fn note_caught(op: &'static str, kind: u32, code: i32) {
+    if kind == CAUGHT_NONE {
+        return;
+    }
+    let detail = match kind {
+        CAUGHT_INT => format!("C++ int({code})"),
+        CAUGHT_STD_EXCEPTION => "C++ std::exception".to_owned(),
+        _ => "unknown C++ exception".to_owned(),
+    };
+    tracing::error!(
+        op,
+        exception = %detail,
+        "FidelityFX: caught uncaught C++ exception from runtime DLL instead of aborting"
+    );
+    crate::host::log_device_removed_once("FidelityFX runtime C++ exception");
+}
+
+/// Returns `Some(reason)` if the host D3D12 device has already been removed,
+/// logging the removal reason (and DRED if enabled) once.
+pub fn device_removed_reason() -> Option<String> {
+    let host = crate::host::host()?;
+    // SAFETY: a plain query on the live host device.
+    let Err(reason) = (unsafe { host.device.GetDeviceRemovedReason() }) else {
+        return None;
+    };
+    crate::host::log_device_removed_once("FidelityFX pre-flight check");
+    Some(reason.to_string())
+}
+
+/// The runtime's five calls, routed through our C++ exception-guard trampolines
+/// (`d3d12ma/ffx_guard.cpp`) so an uncaught `throw` inside AMD's DLL never
+/// unwinds across Rust's `extern "C"` boundary and aborts the process. A
+/// context is not thread-safe (`frame-interpolation-api.md`, "Thread safety"):
+/// each is used under a lock of its own.
 pub struct Api {
-    pub create: Create,
-    pub destroy: Destroy,
-    pub configure: Configure,
-    pub query: Query,
-    pub dispatch: Dispatch,
+    create: Create,
+    destroy: Destroy,
+    configure: Configure,
+    query: Query,
+    dispatch: Dispatch,
+}
+
+impl Api {
+    /// Guarded `ffxCreateContext`.
+    ///
+    /// # Safety
+    /// `context`, `desc`, and `alloc` must satisfy the FidelityFX `ffxCreateContext` ABI contract.
+    pub unsafe fn call_create(&self, context: *mut Context, desc: *mut Header, alloc: *const c_void) -> u32 {
+        let mut caught_kind = CAUGHT_NONE;
+        let mut caught_code = 0i32;
+        // SAFETY: forwarded through `d3d12ma/ffx_guard.cpp` which catches any C++ exception.
+        let r = unsafe { larp_ffx_create(self.create, context, desc, alloc, &mut caught_kind, &mut caught_code) };
+        note_caught("ffxCreateContext", caught_kind, caught_code);
+        r
+    }
+
+    /// Guarded `ffxDestroyContext`.
+    ///
+    /// # Safety
+    /// `context` and `alloc` must satisfy the FidelityFX `ffxDestroyContext` ABI contract.
+    pub unsafe fn call_destroy(&self, context: *mut Context, alloc: *const c_void) -> u32 {
+        let mut caught_kind = CAUGHT_NONE;
+        let mut caught_code = 0i32;
+        // SAFETY: forwarded through `d3d12ma/ffx_guard.cpp` which catches any C++ exception.
+        let r = unsafe { larp_ffx_destroy(self.destroy, context, alloc, &mut caught_kind, &mut caught_code) };
+        note_caught("ffxDestroyContext", caught_kind, caught_code);
+        r
+    }
+
+    /// Guarded `ffxConfigure`.
+    ///
+    /// # Safety
+    /// `context` and `desc` must satisfy the FidelityFX `ffxConfigure` ABI contract.
+    pub unsafe fn call_configure(&self, context: *mut Context, desc: *const Header) -> u32 {
+        let mut caught_kind = CAUGHT_NONE;
+        let mut caught_code = 0i32;
+        // SAFETY: forwarded through `d3d12ma/ffx_guard.cpp` which catches any C++ exception.
+        let r = unsafe { larp_ffx_configure(self.configure, context, desc, &mut caught_kind, &mut caught_code) };
+        note_caught("ffxConfigure", caught_kind, caught_code);
+        r
+    }
+
+    /// Guarded `ffxQuery`.
+    ///
+    /// # Safety
+    /// `context` and `desc` must satisfy the FidelityFX `ffxQuery` ABI contract.
+    pub unsafe fn call_query(&self, context: *mut Context, desc: *mut Header) -> u32 {
+        let mut caught_kind = CAUGHT_NONE;
+        let mut caught_code = 0i32;
+        // SAFETY: forwarded through `d3d12ma/ffx_guard.cpp` which catches any C++ exception.
+        let r = unsafe { larp_ffx_query(self.query, context, desc, &mut caught_kind, &mut caught_code) };
+        note_caught("ffxQuery", caught_kind, caught_code);
+        r
+    }
+
+    /// Guarded `ffxDispatch`.
+    ///
+    /// # Safety
+    /// `context` and `desc` must satisfy the FidelityFX `ffxDispatch` ABI contract.
+    pub unsafe fn call_dispatch(&self, context: *mut Context, desc: *const Header) -> u32 {
+        let mut caught_kind = CAUGHT_NONE;
+        let mut caught_code = 0i32;
+        // SAFETY: forwarded through `d3d12ma/ffx_guard.cpp` which catches any C++ exception.
+        let r = unsafe { larp_ffx_dispatch(self.dispatch, context, desc, &mut caught_kind, &mut caught_code) };
+        note_caught("ffxDispatch", caught_kind, caught_code);
+        r
+    }
 }
 
 /// The FidelityFX runtimes the layer can load: AMD's, and DittoSR's.
@@ -323,7 +465,7 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
         names: std::ptr::null_mut(),
     };
     // SAFETY: the runtime's query with no context; it writes the count.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 {
+    if unsafe { api.call_query(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 {
         return Vec::new();
     }
     let mut ids = vec![0u64; count as usize];
@@ -331,7 +473,7 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
     q.ids = ids.as_mut_ptr();
     q.names = names.as_mut_ptr();
     // SAFETY: arrays of `count` entries, as the first call said.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK {
+    if unsafe { api.call_query(std::ptr::null_mut(), &mut q.header) } != OK {
         return Vec::new();
     }
     ids.iter()
@@ -354,7 +496,7 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
     let api = api(library)?;
     let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
     // SAFETY: a context the runtime made; it writes the name's pointer.
-    if unsafe { (api.query)(context, &mut q.header) } != OK || q.name.is_null() {
+    if unsafe { api.call_query(context, &mut q.header) } != OK || q.name.is_null() {
         return None;
     }
     // SAFETY: a terminated string the runtime keeps.
@@ -539,5 +681,57 @@ mod path_tests {
             library_path_in(Library::Ditto, quoted).as_deref(),
             Ok(r"D:\My Games\dittosr\amd_fidelityfx_dx12.dll")
         );
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn larp_ffx_test_throw_int(context: *mut Context, desc: *mut Header, alloc: *const c_void) -> u32;
+        fn larp_ffx_test_throw_std(context: *mut Context, desc: *mut Header, alloc: *const c_void) -> u32;
+    }
+
+    unsafe extern "C" fn ok_create(_: *mut Context, _: *mut Header, _: *const c_void) -> u32 {
+        OK
+    }
+
+    #[test]
+    fn guard_catches_cpp_int_throw_like_amd_throw_if_failed() {
+        let mut ctx: Context = std::ptr::null_mut();
+        let mut header = Header::new(CREATE_FRAMEGENERATION);
+        let mut kind = 0u32;
+        let mut code = 0i32;
+        // SAFETY: calls our C++ test helper that executes `throw 1;` inside the trampoline.
+        let ret = unsafe {
+            larp_ffx_create(larp_ffx_test_throw_int, &mut ctx, &mut header, std::ptr::null(), &mut kind, &mut code)
+        };
+        assert_eq!(ret, ERROR);
+        assert_eq!(kind, CAUGHT_INT);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn guard_catches_cpp_std_exception_and_passes_through_ok() {
+        let mut ctx: Context = std::ptr::null_mut();
+        let mut header = Header::new(CREATE_UPSCALE);
+        let mut kind = 0u32;
+        let mut code = 0i32;
+        // SAFETY: calls our C++ test helper that throws `std::exception`.
+        let ret = unsafe {
+            larp_ffx_create(larp_ffx_test_throw_std, &mut ctx, &mut header, std::ptr::null(), &mut kind, &mut code)
+        };
+        assert_eq!(ret, ERROR);
+        assert_eq!(kind, CAUGHT_STD_EXCEPTION);
+        assert_eq!(code, 0);
+
+        // SAFETY: calls a non-throwing `extern "C"` function.
+        let ok = unsafe {
+            larp_ffx_create(ok_create, &mut ctx, &mut header, std::ptr::null(), &mut kind, &mut code)
+        };
+        assert_eq!(ok, OK);
+        assert_eq!(kind, CAUGHT_NONE);
+        assert_eq!(code, 0);
     }
 }

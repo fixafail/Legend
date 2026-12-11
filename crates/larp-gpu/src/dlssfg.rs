@@ -1598,6 +1598,9 @@ impl Presenting {
         }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if finished == u64::MAX {
+            return;
+        }
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -1616,6 +1619,15 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        // Per D3D12 spec, `GetCompletedValue()` returns `u64::MAX` once the
+        // device is removed. Fail cleanly here so `GetDeviceRemovedReason()`
+        // and DRED are logged instead of recycling `lists[0]` into `make_feature`
+        // / `ffxCreateContext` on a dead device.
+        if finished == u64::MAX {
+            crate::host::fail(format_args!(
+                "host GPU device removed before frame generation ({name})"
+            ));
+        }
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();

@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.cpp");
     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.h");
     println!("cargo:rerun-if-changed=d3d12ma/shim.cpp");
+    println!("cargo:rerun-if-changed=d3d12ma/ffx_guard.cpp");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -20,4 +21,11 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("larp_d3d12ma");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .file("d3d12ma/ffx_guard.cpp")
+        .flag_if_supported("/EHsc")
+        .flag_if_supported("-fexceptions")
+        .compile("larp_ffx_guard");
 }

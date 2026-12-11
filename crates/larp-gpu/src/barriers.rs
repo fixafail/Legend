@@ -91,19 +91,27 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
+const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+const ACCESS_SHADING_RATE_SOURCE: u32 = 0x10000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -120,7 +128,18 @@ pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
+const LAYOUT_DIRECT_COMMON: u32 = 18;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
+const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
+const LAYOUT_COMPUTE_COMMON: u32 = 24;
+const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
+const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
+const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
+const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
+const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
@@ -218,23 +237,54 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// Exact narrow `(access, sync)` compatible with a concrete non-`UNDEFINED`
+/// texture layout per Microsoft's `D3D12EnhancedBarriers.md` ("Layout Access
+/// Compatibility"). Never sets `ACCESS_DEPTH_STENCIL_READ` on color-capable
+/// generic layouts (which would fail on non-depth textures).
+pub(crate) fn layout_default_access_sync(layout: u32) -> (u32, u32) {
+    match layout {
+        LAYOUT_COMMON | LAYOUT_DIRECT_COMMON | LAYOUT_COMPUTE_COMMON => (ACCESS_COMMON, SYNC_ALL),
+        LAYOUT_GENERIC_READ | LAYOUT_COMPUTE_GENERIC_READ => {
+            (ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL_SHADING | SYNC_COPY)
+        }
+        // `DIRECT_QUEUE_GENERIC_READ` may hold either a color or a depth texture;
+        // `ACCESS_COMMON` covers every layout-compatible access without invalid
+        // `DEPTH_STENCIL_READ` on color textures.
+        LAYOUT_DIRECT_GENERIC_READ => (ACCESS_COMMON, SYNC_ALL),
+        LAYOUT_RENDER_TARGET => (ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET),
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS => {
+            (ACCESS_UNORDERED_ACCESS, SYNC_ALL)
+        }
+        LAYOUT_DEPTH_STENCIL_WRITE => (ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL),
+        LAYOUT_DEPTH_STENCIL_READ => (ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL),
+        LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE | LAYOUT_COMPUTE_SHADER_RESOURCE => {
+            (ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING)
+        }
+        LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_COPY_SOURCE | LAYOUT_COMPUTE_COPY_SOURCE => (ACCESS_COPY_SOURCE, SYNC_COPY),
+        LAYOUT_COPY_DEST | LAYOUT_DIRECT_COPY_DEST | LAYOUT_COMPUTE_COPY_DEST => (ACCESS_COPY_DEST, SYNC_COPY),
+        LAYOUT_RESOLVE_SOURCE => (ACCESS_RESOLVE_SOURCE, SYNC_RESOLVE),
+        LAYOUT_RESOLVE_DEST => (ACCESS_RESOLVE_DEST, SYNC_RESOLVE),
+        LAYOUT_SHADING_RATE_SOURCE => (ACCESS_SHADING_RATE_SOURCE, SYNC_PIXEL_SHADING),
+        _ => (ACCESS_COMMON, SYNC_ALL),
+    }
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    // `LAYOUT_UNDEFINED` holds no access and must always pair with `SYNC_NONE`
+    // and `ACCESS_NO_ACCESS`.
+    if layout == LAYOUT_UNDEFINED {
+        return (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE);
+    }
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
-            if access == ACCESS_NO_ACCESS {
-                (LAYOUT_COMMON, access, sync)
-            } else {
-                (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
-            }
-        }
+        LAYOUT_UNORDERED_ACCESS if depth_unordered => (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync)),
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
@@ -245,14 +295,20 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         }
         _ => (layout, access, sync),
     };
-    // The enhanced-barrier spec requires NONE to pair with NO_ACCESS and
-    // ALL to stand alone. Widen malformed title scopes conservatively.
-    let sync = if sync & SYNC_ALL != 0 {
-        SYNC_ALL
-    } else if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
-        SYNC_ALL
+    // Per Microsoft `D3D12EnhancedBarriers.md`, `SyncBefore = NONE` promises no
+    // preceding access/barrier and `SyncAfter = NONE` promises no subsequent
+    // access/barrier in the SAME `ExecuteCommandLists` scope. Violating this
+    // triggers `D3D12_MESSAGE_ID_INVALID_BARRIER_ACCESS (1417)` (e.g. on depth
+    // `twin_in` copies immediately following a title barrier, or across batched
+    // title command lists / `copyback::behind` in one `ExecuteCommandLists` —
+    // fatal on strict drivers like Intel Arc Battlemage). Never emit
+    // `SYNC_NONE` / `ACCESS_NO_ACCESS` on concrete non-`UNDEFINED` layouts.
+    let (access, sync) = if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
+        layout_default_access_sync(layout)
+    } else if sync & SYNC_ALL != 0 {
+        (access, SYNC_ALL)
     } else {
-        sync
+        (access, sync)
     };
     (layout, access, sync)
 }
@@ -369,6 +425,36 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+}
+
+/// The pair of enhanced texture barriers that bridge a whole title texture from
+/// its concrete enhanced `layout` into `LAYOUT_COMMON` (flushing all preceding
+/// accesses so a legacy `ID3D12GraphicsCommandList::ResourceBarrier` runtime
+/// such as AMD FidelityFX may transition it cleanly per Microsoft's
+/// `D3D12EnhancedBarriers.md`, "Interop with legacy ResourceBarrier") and back
+/// to `layout` afterward.
+pub(crate) fn common_bridge(texture: &ID3D12Resource, layout: u32) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.as_raw();
+    let (access, sync) = layout_default_access_sync(layout);
+    [
+        Texture {
+            sync: [sync, SYNC_ALL],
+            access: [access, ACCESS_COMMON],
+            layout: [layout, LAYOUT_COMMON],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_ALL, sync],
+            access: [ACCESS_COMMON, access],
+            layout: [LAYOUT_COMMON, layout],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        },
+    ]
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
@@ -1128,10 +1214,6 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) 
     if layout == LAYOUT_UNDEFINED {
         return (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
     }
-    let sync = compute_sync(sync);
-    if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
-        return (sync, ACCESS_NO_ACCESS, layout);
-    }
     let layout_mask = match layout {
         LAYOUT_COMMON | CQ_COMMON => {
             ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE
@@ -1144,6 +1226,11 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) 
         _ => 0,
     };
     let is_common_layout = matches!(layout, LAYOUT_COMMON | CQ_COMMON);
+    let sync = compute_sync(sync);
+    if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
+        let fallback_access = if is_common_layout || layout_mask == 0 { ACCESS_COMMON } else { layout_mask };
+        return (SYNC_ALL, fallback_access, layout);
+    }
     if access == ACCESS_COMMON {
         return if is_common_layout {
             (sync, ACCESS_COMMON, layout)
@@ -1157,7 +1244,7 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) 
     } else if is_common_layout {
         (sync, ACCESS_COMMON, layout)
     } else {
-        (SYNC_NONE, ACCESS_NO_ACCESS, layout)
+        (SYNC_ALL, if layout_mask == 0 { ACCESS_COMMON } else { layout_mask }, layout)
     }
 }
 
@@ -1894,25 +1981,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sync_none_is_kept_only_with_no_access() {
-        let cases = [
-            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
-            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
-            (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, false),
-            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, false),
+    fn sync_none_is_kept_only_for_undefined_layout() {
+        let concrete_cases = [
+            (LAYOUT_COMMON, ACCESS_NO_ACCESS, false, LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
+            (
+                LAYOUT_SHADER_RESOURCE,
+                ACCESS_NO_ACCESS,
+                false,
+                LAYOUT_GENERIC_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_ALL_SHADING | SYNC_COPY,
+            ),
+            (
+                LAYOUT_GENERIC_READ,
+                ACCESS_NO_ACCESS,
+                false,
+                LAYOUT_GENERIC_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_ALL_SHADING | SYNC_COPY,
+            ),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_NO_ACCESS, false, LAYOUT_DIRECT_GENERIC_READ, ACCESS_COMMON, SYNC_ALL),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, true, LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
+            (
+                LAYOUT_UNORDERED_ACCESS,
+                ACCESS_NO_ACCESS,
+                false,
+                LAYOUT_UNORDERED_ACCESS,
+                ACCESS_UNORDERED_ACCESS,
+                SYNC_ALL,
+            ),
+            (
+                LAYOUT_DEPTH_STENCIL_WRITE,
+                ACCESS_NO_ACCESS,
+                false,
+                LAYOUT_DEPTH_STENCIL_WRITE,
+                ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ,
+                SYNC_DEPTH_STENCIL,
+            ),
+            (
+                LAYOUT_DEPTH_STENCIL_READ,
+                ACCESS_NO_ACCESS,
+                false,
+                LAYOUT_DEPTH_STENCIL_READ,
+                ACCESS_DEPTH_STENCIL_READ,
+                SYNC_DEPTH_STENCIL,
+            ),
+            (LAYOUT_RENDER_TARGET, ACCESS_NO_ACCESS, false, LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET),
+            (LAYOUT_COPY_SOURCE, ACCESS_NO_ACCESS, false, LAYOUT_COPY_SOURCE, ACCESS_COPY_SOURCE, SYNC_COPY),
+            (LAYOUT_COPY_DEST, ACCESS_NO_ACCESS, false, LAYOUT_COPY_DEST, ACCESS_COPY_DEST, SYNC_COPY),
+            (LAYOUT_RESOLVE_SOURCE, ACCESS_NO_ACCESS, false, LAYOUT_RESOLVE_SOURCE, ACCESS_RESOLVE_SOURCE, SYNC_RESOLVE),
+            (LAYOUT_RESOLVE_DEST, ACCESS_NO_ACCESS, false, LAYOUT_RESOLVE_DEST, ACCESS_RESOLVE_DEST, SYNC_RESOLVE),
+            (
+                LAYOUT_SHADING_RATE_SOURCE,
+                ACCESS_NO_ACCESS,
+                false,
+                LAYOUT_SHADING_RATE_SOURCE,
+                ACCESS_SHADING_RATE_SOURCE,
+                SYNC_PIXEL_SHADING,
+            ),
+            (LAYOUT_DISPLAYED, ACCESS_NO_ACCESS, false, LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         ];
-        for (layout, access, depth_unordered) in cases {
-            let (_, actual_access, sync) = side(layout, access, SYNC_NONE, depth_unordered);
-            assert_ne!(actual_access, ACCESS_NO_ACCESS);
-            assert_eq!(sync, SYNC_ALL);
+        for (layout, access, depth_unordered, want_layout, want_access, want_sync) in concrete_cases {
+            let (actual_layout, actual_access, actual_sync) = side(layout, access, SYNC_NONE, depth_unordered);
+            assert_eq!(actual_layout, want_layout, "layout={layout}");
+            assert_eq!(actual_access, want_access, "layout={layout}");
+            assert_eq!(actual_sync, want_sync, "layout={layout}");
+            assert_ne!(actual_access, ACCESS_NO_ACCESS, "concrete layout must never emit NO_ACCESS");
+            assert_ne!(actual_sync, SYNC_NONE, "concrete layout must never emit SYNC_NONE");
         }
 
-        assert_eq!(
-            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
-        );
+        // Only LAYOUT_UNDEFINED keeps (NO_ACCESS, SYNC_NONE), even if title gave other bits.
         assert_eq!(
             side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+        assert_eq!(
+            side(LAYOUT_UNDEFINED, ACCESS_COMMON, SYNC_ALL, false),
             (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
         );
     }
