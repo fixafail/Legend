@@ -470,7 +470,7 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| shares_under(f.budget))),
     })
 }
 
@@ -500,17 +500,21 @@ pub(crate) fn pack_copies() -> bool {
     })
 }
 
+fn shares_under(budget: u64) -> bool {
+    budget < SHARE_UNDER
+}
+
 /// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
 /// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
 /// vkd3d-proton, whose small committed buffers were not measured, so there
 /// each copy stays committed (`LARP_PACK_COPIES=1` still packs them).
 fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
-    amd && !wine && budget < SHARE_UNDER
+    amd && !wine && shares_under(budget)
 }
 
 /// Parses `LARP_ALIAS_SHARE` using the shared switch words (case-insensitive,
 /// surrounding whitespace ignored). Blank or unrecognised values return `None`
-/// so the automatic `< 10 GiB` budget rule applies.
+/// so the automatic `< 12 GiB` budget rule applies.
 fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     match larp_core::switch::word_in("LARP_ALIAS_SHARE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
         Some("1" | "true" | "on" | "yes") => Some(true),
@@ -520,10 +524,12 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]) and AMD Windows small copies pack ([`packs_on`]): as a
+/// Series S, with a host copy each, the layer held 9.4 to 9.7 GB on the card.
+/// A 12 GB card's DXGI process budget is typically 10.5 to 11.2 GiB, while a
+/// 16 GB card reports ~14.5 to 15.2 GiB, so 12 GiB covers 8–12 GB cards
+/// without affecting 16+ GB cards.
+const SHARE_UNDER: u64 = 12 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -610,25 +616,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn alias_pool_shares_on_8_to_12_gb_budgets_only() {
+        let gb = |n: u64| n << 30;
+        // 8 GB card (~6.5–7.4 GiB budget) and 12 GB card (~10.5–11.2 GiB budget): shared.
+        assert!(shares_under(gb(6) + (512 << 20)));
+        assert!(shares_under(gb(11)));
+        assert!(shares_under(gb(12) - 1));
+        // 12 GiB budget and 16+ GB cards (~14.5+ GiB budget): unshared.
+        assert!(!shares_under(gb(12)));
+        assert!(!shares_under(gb(14) + (512 << 20)));
+        assert!(!shares_under(gb(23)));
+    }
+
+    #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
         let gb = |n: u64| n << 30;
-        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
+        // 8 GB (~6.5–7.4 GiB) and 12 GB (~10.5–11.2 GiB) AMD cards: packed.
         assert!(packs_on(true, false, gb(6) + (512 << 20)));
-        assert!(packs_on(true, false, gb(10) - 1));
-        // A larger AMD card, and any other vendor's: as before.
-        assert!(!packs_on(true, false, gb(10)));
+        assert!(packs_on(true, false, gb(11)));
+        assert!(packs_on(true, false, gb(12) - 1));
+        // A 16+ GB AMD card, and any other vendor's: as before.
+        assert!(!packs_on(true, false, gb(12)));
         assert!(!packs_on(true, false, gb(15)));
         assert!(!packs_on(false, false, gb(6)));
+        assert!(!packs_on(false, false, gb(11)));
         assert!(!packs_on(false, false, gb(23)));
     }
 
     #[test]
     fn copies_are_not_packed_by_default_under_wine() {
         let gb = |n: u64| n << 30;
-        // The same 8 GB AMD card under vkd3d-proton: not measured there, so
-        // as before.
+        // The same 8–12 GB AMD cards under vkd3d-proton: not measured there,
+        // so as before.
         assert!(!packs_on(true, true, gb(6) + (512 << 20)));
-        assert!(!packs_on(true, true, gb(10) - 1));
+        assert!(!packs_on(true, true, gb(12) - 1));
         assert!(!packs_on(false, true, gb(6)));
     }
 
