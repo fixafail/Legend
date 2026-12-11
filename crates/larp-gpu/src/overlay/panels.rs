@@ -28,7 +28,7 @@ static COLOUR: AtomicU8 = AtomicU8::new(u8::MAX);
 /// The background's colours by their keys in the menu's file, black first (the default); each at
 /// its corners (top left, top right, bottom left, bottom right): a little lighter at the top right.
 pub const COLOURS: [(&str, [[f32; 3]; 4]); 10] = [
-    ("black", [[0.0, 0.0, 0.0], [22.0, 22.0, 26.0], [0.0, 0.0, 0.0], [8.0, 8.0, 10.0]]),
+    ("black", [[12.0, 16.0, 34.0], [24.0, 31.0, 62.0], [8.0, 11.0, 24.0], [15.0, 20.0, 42.0]]),
     ("plum", [[90.0, 46.0, 99.0], [146.0, 77.0, 138.0], [69.0, 36.0, 86.0], [91.0, 37.0, 101.0]]),
     ("graphite", [[38.0, 40.0, 44.0], [62.0, 65.0, 70.0], [30.0, 32.0, 35.0], [44.0, 46.0, 50.0]]),
     ("navy", [[14.0, 24.0, 58.0], [32.0, 52.0, 104.0], [10.0, 18.0, 44.0], [18.0, 30.0, 70.0]]),

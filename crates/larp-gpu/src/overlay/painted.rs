@@ -155,7 +155,8 @@ fn paint_loop(from: Receiver<Snapshot>) {
             continue;
         }
         let mut canvas = small::paint(&s, s.height);
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+        shade(&mut canvas.px, canvas.w, |_| 0.92 * super::panels::opacity().max(0.72));
+        small::decorate_frame(&mut canvas.px, canvas.w, canvas.h, canvas.k);
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
@@ -274,8 +275,9 @@ mod tests {
             };
             let mut canvas = small::paint(&s, h);
             shade(&mut canvas.px, canvas.w, |_| {
-                0.9 * super::super::panels::opacity()
+                0.92 * super::super::panels::opacity().max(0.72)
             });
+            small::decorate_frame(&mut canvas.px, canvas.w, canvas.h, canvas.k);
             let shown = straight(&canvas.px);
             let mut px = vec![[70u8, 80, 90]; (w * h) as usize];
             let (x0, y0) =

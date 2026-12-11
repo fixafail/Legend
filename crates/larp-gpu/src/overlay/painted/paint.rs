@@ -17,7 +17,12 @@ pub(super) struct Snapshot {
     pub(super) height: u32,
 }
 
-// Palette (sRGB 0..255), the settings menu's.
-pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
-pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
-pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
+// Legend Workbench palette (sRGB 0..255), harmonized with the Launcher & C64/Amiga theme.
+pub(super) const O_WHITE: [u8; 3] = [235, 241, 255];
+pub(super) const O_LABEL: [u8; 3] = [150, 165, 203];
+pub(super) const O_CYAN: [u8; 3] = [111, 211, 255];
+pub(super) const O_AMBER: [u8; 3] = [242, 159, 61];
+pub(super) const O_GREEN: [u8; 3] = [61, 214, 140];
+pub(super) const O_RED: [u8; 3] = [242, 95, 92];
+pub(super) const O_DIVIDER: [u8; 3] = [70, 86, 142];
+pub(super) const O_BORDER: [u8; 3] = [53, 66, 117];

@@ -57,7 +57,7 @@ impl Canvas {
     }
 
     /// `color` at `alpha` over what is there, at one pixel.
-    fn put(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], alpha: f32) {
+    pub(super) fn put(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], alpha: f32) {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || alpha <= 0.0 {
             return;
         }
@@ -69,6 +69,37 @@ impl Canvas {
         p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
         p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
         p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
+    }
+
+    /// Anti-aliased filled circle with soft glow halo (for the live status LED).
+    pub(super) fn dot(&mut self, cx: f32, cy: f32, radius: f32, color: [u8; 3]) {
+        let glow_r = radius * 1.9;
+        let x0 = (cx - glow_r - 1.0).floor() as i32;
+        let x1 = (cx + glow_r + 1.0).ceil() as i32;
+        let y0 = (cy - glow_r - 1.0).floor() as i32;
+        let y1 = (cy + glow_r + 1.0).ceil() as i32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = ((x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy)).max(0.0);
+                if d <= radius + 0.7 {
+                    let core_a = (radius + 0.7 - d).clamp(0.0, 1.0);
+                    self.put(x, y, color, core_a);
+                } else if d < glow_r {
+                    let t = 1.0 - (d - radius) / (glow_r - radius);
+                    self.put(x, y, color, t * t * 0.32);
+                }
+            }
+        }
+    }
+
+    /// Subtle vertical 1px separator line between metric groups.
+    pub(super) fn vline(&mut self, x: f32, y0: f32, y1: f32, color: [u8; 3], alpha: f32) {
+        let xi = x.round() as i32;
+        let top = y0.round() as i32;
+        let bot = y1.round() as i32;
+        for y in top..=bot {
+            self.put(xi, y, color, alpha);
+        }
     }
 
     /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
