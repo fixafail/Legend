@@ -5,6 +5,66 @@
 use egui::epaint::{Mesh, Shape, Vertex};
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, Visuals};
 
+/// Logical design canvas dimensions (in egui points) where all 4 tabs fit
+/// completely with zero vertical or horizontal scrollbars.
+pub const DESIGN_WIDTH: f32 = 1280.0;
+pub const DESIGN_HEIGHT: f32 = 820.0;
+
+/// Computes the responsive `(egui_zoom_factor, [logical_w, logical_h])` for a
+/// monitor's physical resolution `(phys_w, phys_h)` and OS DPI scale `os_scale`.
+///
+/// Guarantees:
+/// - All 4 Workbench tabs always receive the exact `DESIGN_WIDTH x DESIGN_HEIGHT`
+///   logical layout canvas (zero scrollbars).
+/// - On 1440p and 4K displays (even at 100% Windows scaling), the window, fonts,
+///   and controls scale up proportionally so the launcher is never a postage stamp.
+/// - On smaller laptop displays (e.g. 1366x768) or high OS scaling on 1080p, the
+///   window scales down gracefully so it never clips behind the taskbar.
+pub fn compute_responsive_scale(
+    monitor_phys_w: f32,
+    monitor_phys_h: f32,
+    os_scale: f32,
+) -> (f32, [f32; 2]) {
+    let os = os_scale.clamp(0.5, 4.0);
+    let phys_w = monitor_phys_w.max(800.0);
+    let phys_h = monitor_phys_h.max(600.0);
+
+    // Reserve room for Windows taskbar and title bar chrome.
+    let usable_w = (phys_w * 0.94).max(640.0);
+    let usable_h = ((phys_h - 60.0) * 0.92).max(480.0);
+
+    // Desired physical footprint (~68% width, ~77% height of usable screen).
+    let desired_phys_scale =
+        ((phys_w * 0.68) / DESIGN_WIDTH).min((usable_h * 0.84) / DESIGN_HEIGHT);
+    let max_fit_scale = (usable_w / DESIGN_WIDTH).min(usable_h / DESIGN_HEIGHT);
+
+    let effective_scale = desired_phys_scale
+        .max(os)
+        .clamp(0.75, 2.50)
+        .min(max_fit_scale.max(0.65));
+
+    let zoom = (effective_scale / os).clamp(0.60, 2.50);
+    let logical_w = (DESIGN_WIDTH * zoom).round();
+    let logical_h = (DESIGN_HEIGHT * zoom).round();
+    (zoom, [logical_w, logical_h])
+}
+
+/// Computes a crisp, aspect-preserving display size for the native 768x544 C64
+/// intro window so it scales up cleanly on 1440p (1.5x) and 4K (2x) displays.
+pub fn compute_c64_intro_size(screen_w: i32, screen_h: i32) -> (i32, i32) {
+    let sw = screen_w.max(800) as f32;
+    let sh = screen_h.max(600) as f32;
+    let max_fit = ((sw * 0.80) / 768.0).min((sh * 0.80) / 544.0);
+    let scale = if max_fit >= 2.0 && sh >= 1900.0 {
+        2.0
+    } else if max_fit >= 1.5 && sh >= 1300.0 {
+        1.5
+    } else {
+        max_fit.min(1.0).max(0.75)
+    };
+    ((768.0 * scale).round() as i32, (544.0 * scale).round() as i32)
+}
+
 /// Deep C64 night indigo canvas (`#111428`).
 pub const CANVAS_BG: Color32 = Color32::from_rgb(0x11, 0x14, 0x28);
 /// Amiga Workbench recessed panel (`#181D38`).
@@ -462,5 +522,38 @@ mod tests {
             assert_eq!(style.visuals.override_text_color, Some(TEXT_PRIMARY));
             assert_eq!(style.visuals.widgets.open.bg_fill, PANEL_HOVER);
         }
+    }
+
+    #[test]
+    fn responsive_scale_adapts_from_768p_through_4k_without_clipping() {
+        // 1080p @ 100%: 1:1 crisp logical layout.
+        let (z1080, [w1080, h1080]) = compute_responsive_scale(1920.0, 1080.0, 1.0);
+        assert!((z1080 - 1.0).abs() < 0.05);
+        assert!(w1080 <= 1805.0 && h1080 <= 940.0);
+
+        // 1440p @ 100%: scales up cleanly (~1.3x) so text isn't tiny.
+        let (z1440, [w1440, h1440]) = compute_responsive_scale(2560.0, 1440.0, 1.0);
+        assert!((1.25..=1.40).contains(&z1440), "z1440={z1440}");
+        assert!(w1440 >= 1580.0 && h1440 >= 1000.0);
+
+        // 4K @ 100% (no Windows DPI scaling): scales up ~2x, never a postage stamp!
+        let (z4k_100, [w4k, h4k]) = compute_responsive_scale(3840.0, 2160.0, 1.0);
+        assert!((1.85..=2.10).contains(&z4k_100), "z4k_100={z4k_100}");
+        assert!(w4k >= 2350.0 && h4k >= 1500.0);
+
+        // 4K @ 200%: physical size stays generous (~2560x1640) at zoom ~1.0.
+        let (z4k_200, [w4k2, h4k2]) = compute_responsive_scale(3840.0, 2160.0, 2.0);
+        assert!((z4k_200 - 1.0).abs() < 0.05, "z4k_200={z4k_200}");
+        assert!((w4k2 * 2.0) >= 2400.0 && (h4k2 * 2.0) <= 2000.0);
+
+        // 1366x768 laptop @ 100%: scales down cleanly to fit above taskbar.
+        let (z768, [w768, h768]) = compute_responsive_scale(1366.0, 768.0, 1.0);
+        assert!(z768 < 0.85, "z768={z768}");
+        assert!(w768 <= 1285.0 && h768 <= 660.0);
+
+        // C64 intro scales to 2x on 4K and 1.5x on 1440p.
+        assert_eq!(compute_c64_intro_size(1920, 1080), (768, 544));
+        assert_eq!(compute_c64_intro_size(2560, 1440), (1152, 816));
+        assert_eq!(compute_c64_intro_size(3840, 2160), (1536, 1088));
     }
 }

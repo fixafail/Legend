@@ -469,19 +469,21 @@ pub fn run_native_gdi_window(
         RegisterClassExW(&wc);
     });
 
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let (client_w, client_h) = crate::theme::compute_c64_intro_size(screen_w, screen_h);
+
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     let ex_style = WS_EX_APPWINDOW;
     let mut rect = RECT {
         left: 0,
         top: 0,
-        right: WIDTH as i32,
-        bottom: HEIGHT as i32,
+        right: client_w,
+        bottom: client_h,
     };
     unsafe { AdjustWindowRectEx(&mut rect, style, 0, ex_style) };
     let win_w = rect.right - rect.left;
     let win_h = rect.bottom - rect.top;
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let pos_x = ((screen_w - win_w) / 2).max(0);
     let pos_y = ((screen_h - win_h) / 2).max(0);
 

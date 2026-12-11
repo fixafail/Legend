@@ -30,11 +30,11 @@ use crate::system_probe::{
     run_zip_logs,
 };
 use crate::theme::{
-    AMIGA_AMBER, BEVEL_HIGHLIGHT, BEVEL_SHADOW, C64_CYAN, CANVAS_BG, INPUT_BORDER, LED_ERR, LED_OK,
-    LED_WARN, LedStatus, PANEL_RAISED, PANEL_RECESSED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    amber_cta_button, apply_workbench_style, callout_banner, combo_row, danger_button, led_pill,
-    paint_copperbar, section_heading, segment_button, steel_button, tab_button, workbench_card,
-    workbench_text_edit,
+    AMIGA_AMBER, BEVEL_HIGHLIGHT, BEVEL_SHADOW, C64_CYAN, CANVAS_BG, DESIGN_HEIGHT, DESIGN_WIDTH,
+    INPUT_BORDER, LED_ERR, LED_OK, LED_WARN, LedStatus, PANEL_RAISED, PANEL_RECESSED, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, amber_cta_button, apply_workbench_style, callout_banner,
+    combo_row, compute_responsive_scale, danger_button, led_pill, paint_copperbar, section_heading,
+    segment_button, steel_button, tab_button, workbench_card, workbench_text_edit,
 };
 use crate::updater::{
     InstallState, ReleaseInfo, UpdateCheckState, check_latest_release, download_and_stage_release,
@@ -83,6 +83,7 @@ pub struct LegendApp {
 
     preview_intro_active: Arc<AtomicBool>,
     confirm_clear: Option<ConfirmClearKind>,
+    last_monitor_key: Option<(i32, i32, i32)>,
 
     /// Set right before closing the egui window to hand off cleanly to `larp.exe`.
     pending_launch: Arc<Mutex<Option<LaunchPlan>>>,
@@ -92,8 +93,10 @@ impl LegendApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         pending_launch: Arc<Mutex<Option<LaunchPlan>>>,
+        initial_zoom: f32,
     ) -> Self {
         apply_workbench_style(&cc.egui_ctx);
+        cc.egui_ctx.set_zoom_factor(initial_zoom);
 
         let (cfg, cfg_path) = LauncherConfig::load();
         let ini_path = cfg.resolved_settings_ini();
@@ -126,6 +129,7 @@ impl LegendApp {
             zip_logs_result: Arc::new(Mutex::new(None)),
             preview_intro_active: Arc::new(AtomicBool::new(false)),
             confirm_clear: None,
+            last_monitor_key: None,
             pending_launch,
         };
 
@@ -204,7 +208,10 @@ impl LegendApp {
 
     fn trigger_verified_install(&self, release: ReleaseInfo, ctx: egui::Context) {
         let total = release.zip_asset.as_ref().map_or(0, |z| z.size);
-        let install_dir = self.cfg.resolved_runtime_root();
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| self.cfg.resolved_runtime_root());
         self.install_progress_bytes.store(0, Ordering::Relaxed);
         if let Ok(mut guard) = self.install_state.lock() {
             *guard = InstallState::Working {
@@ -288,8 +295,35 @@ impl LegendApp {
         }
     }
 
+    /// Keeps zoom factor and minimum window size synchronized with the active monitor's
+    /// native resolution and DPI (including live drag across 1080p/1440p/4K monitors).
+    fn sync_monitor_scale(&mut self, ctx: &egui::Context) {
+        let Some(mon_pts) = ctx.input(|i| i.viewport().monitor_size) else {
+            return;
+        };
+        let os_scale = ctx.native_pixels_per_point().unwrap_or(1.0).clamp(0.5, 4.0);
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let phys_w = (mon_pts.x * ppp).round();
+        let phys_h = (mon_pts.y * ppp).round();
+        let key = (
+            (phys_w / 16.0).round() as i32,
+            (phys_h / 16.0).round() as i32,
+            (os_scale * 100.0).round() as i32,
+        );
+        if self.last_monitor_key == Some(key) {
+            return;
+        }
+        self.last_monitor_key = Some(key);
+
+        let (zoom, _) = compute_responsive_scale(phys_w, phys_h, os_scale);
+        ctx.set_zoom_factor(zoom);
+        let target = Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(target));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+    }
+
     fn draw_header(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let banner_h = 152.0;
+        let banner_h = 134.0;
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, banner_h), egui::Sense::empty());
 
@@ -336,7 +370,7 @@ impl LegendApp {
 
         let p = ui.painter();
         p.text(
-            Pos2::new(rect.left() + 26.0, rect.top() + 38.0),
+            Pos2::new(rect.left() + 26.0, rect.top() + 30.0),
             egui::Align2::LEFT_TOP,
             "LEGEND",
             egui::FontId::proportional(32.0),
@@ -345,7 +379,7 @@ impl LegendApp {
 
         // Automatic version badge pill beside title.
         let badge = version_badge();
-        let badge_pos = Pos2::new(rect.left() + 168.0, rect.top() + 45.0);
+        let badge_pos = Pos2::new(rect.left() + 168.0, rect.top() + 37.0);
         let badge_galley = p.layout_no_wrap(badge, egui::FontId::monospace(11.5), C64_CYAN);
         let badge_rect = Rect::from_min_size(
             badge_pos,
@@ -369,7 +403,7 @@ impl LegendApp {
         );
 
         p.text(
-            Pos2::new(rect.left() + 27.0, rect.top() + 82.0),
+            Pos2::new(rect.left() + 27.0, rect.top() + 74.0),
             egui::Align2::LEFT_TOP,
             "XBOX SERIES COMPATIBILITY LAYER  ·  NATIVE WORKBENCH LAUNCHER",
             egui::FontId::proportional(11.5),
@@ -384,7 +418,7 @@ impl LegendApp {
         let pill_h = 30.0;
         let pill_center_x = rect.center().x;
         let pill_rect = Rect::from_center_size(
-            Pos2::new(pill_center_x, rect.top() + 56.0),
+            Pos2::new(pill_center_x, rect.top() + 48.0),
             Vec2::new(pill_w, pill_h),
         );
         let link_resp = ui
@@ -687,7 +721,7 @@ impl LegendApp {
 
         ui.add_space(10.0);
 
-        // 3. Two-column body: Hardware-Aware Presets (left) + Active Launch Summary (right).
+        // 3. Two-column body: Hardware-Aware Presets (2x2 grid, left) + Active Summary (right).
         ui.columns(2, |cols| {
             cols[0].vertical(|ui| {
                 workbench_card(ui, |ui| {
@@ -700,51 +734,66 @@ impl LegendApp {
                         .color(TEXT_SECONDARY),
                     );
                     ui.add_space(8.0);
-                    for preset in HardwarePreset::ALL {
-                        let btn_resp = egui::Frame::new()
-                            .fill(PANEL_RAISED)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(preset.title())
-                                                .size(13.0)
-                                                .strong()
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(preset.subtitle())
-                                                .size(11.0)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                    });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if steel_button(ui, "Apply").clicked() {
-                                                apply_preset(
-                                                    preset,
-                                                    &self.hw,
-                                                    &mut self.cfg,
-                                                    &mut self.gfx,
+                    let mut chosen: Option<HardwarePreset> = None;
+                    for pair in HardwarePreset::ALL.chunks(2) {
+                        ui.columns(2, |tile_cols| {
+                            for (idx, &preset) in pair.iter().enumerate() {
+                                tile_cols[idx].vertical(|ui| {
+                                    egui::Frame::new()
+                                        .fill(PANEL_RAISED)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(preset.title())
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
                                                 );
-                                                if self.save_all() {
-                                                    self.set_status(
-                                                        format!("Preset applied: {}", preset.title()),
-                                                        false,
-                                                    );
-                                                }
-                                            }
-                                        },
-                                    );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("Apply")
+                                                                        .size(11.5)
+                                                                        .color(TEXT_PRIMARY),
+                                                                )
+                                                                .fill(PANEL_RECESSED)
+                                                                .stroke(Stroke::new(1.0_f32, C64_CYAN))
+                                                                .min_size(Vec2::new(54.0, 24.0)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            chosen = Some(preset);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(3.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(preset.subtitle())
+                                                        .size(11.0)
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
                                 });
-                            });
-                        let _ = btn_resp;
+                            }
+                        });
                         ui.add_space(6.0);
+                    }
+                    if let Some(preset) = chosen {
+                        apply_preset(preset, &self.hw, &mut self.cfg, &mut self.gfx);
+                        if self.save_all() {
+                            self.set_status(format!("Preset applied: {}", preset.title()), false);
+                        }
                     }
                 });
             });
@@ -1774,6 +1823,7 @@ impl LegendApp {
 
 impl eframe::App for LegendApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_monitor_scale(ctx);
         self.poll_background_results();
 
         egui::TopBottomPanel::top("legend_top_header")
@@ -1814,17 +1864,13 @@ impl eframe::App for LegendApp {
             .frame(
                 egui::Frame::new()
                     .fill(CANVAS_BG)
-                    .inner_margin(Margin::symmetric(18, 14)),
+                    .inner_margin(Margin::symmetric(18, 12)),
             )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.tab {
-                        Tab::Play => self.draw_play_tab(ui, ctx),
-                        Tab::Graphics => self.draw_graphics_tab(ui),
-                        Tab::SystemCache => self.draw_system_cache_tab(ui, ctx),
-                        Tab::UpdatesCredits => self.draw_updates_credits_tab(ui, ctx),
-                    });
+            .show(ctx, |ui| match self.tab {
+                Tab::Play => self.draw_play_tab(ui, ctx),
+                Tab::Graphics => self.draw_graphics_tab(ui),
+                Tab::SystemCache => self.draw_system_cache_tab(ui, ctx),
+                Tab::UpdatesCredits => self.draw_updates_credits_tab(ui, ctx),
             });
 
         self.draw_confirm_clear_modal(ctx);
@@ -1896,7 +1942,7 @@ fn path_picker_row(
             }
         }
     });
-    ui.add_space(8.0);
+    ui.add_space(5.0);
     changed
 }
 

@@ -172,7 +172,7 @@ pub fn check_latest_release() -> UpdateCheckState {
         pre: None,
     });
 
-    let resp = match winhttp_get_bytes(RELEASES_API_URL, 3_000, 4_000, None) {
+    let resp = match winhttp_get_bytes(RELEASES_API_URL, 3_000, 4_000, true, None) {
         Ok(r) => r,
         Err(e) => {
             return UpdateCheckState::OfflineOrError(format!(
@@ -263,8 +263,8 @@ pub fn parse_sha256_for_asset(checksum_text: &str, target_filename: &str) -> Opt
     let mut single_bare_hash: Option<String> = None;
     let mut valid_lines = 0usize;
 
-    for raw_line in checksum_text.lines() {
-        let line = raw_line.trim();
+    for raw_line in checksum_text.trim_start_matches('\u{FEFF}').lines() {
+        let line = raw_line.trim().trim_start_matches('\u{FEFF}');
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -380,8 +380,31 @@ pub fn is_protected_user_path(rel_path: &Path) -> bool {
     false
 }
 
+/// Known runtime subdirectories that must NOT be stripped as a release wrapper folder.
+const RUNTIME_SUBDIRS: &[&str] = &["bin", "d3d12", "dlss", "fsr", "docs", "assets"];
+
+/// Detects a single top-level wrapper folder (e.g. `Legend-v0.2.0-win64/...`) shared by
+/// every non-directory member in a release ZIP so updates apply in-place cleanly.
+fn detect_common_root_prefix(paths: &[PathBuf]) -> Option<std::ffi::OsString> {
+    let first_root = paths.first()?.components().next()?;
+    let Component::Normal(root_name) = first_root else {
+        return None;
+    };
+    let root_low = root_name.to_string_lossy().to_ascii_lowercase();
+    if RUNTIME_SUBDIRS.iter().any(|&d| d == root_low) {
+        return None;
+    }
+    let all_under_root = paths.iter().all(|p| {
+        let mut comps = p.components();
+        matches!(comps.next(), Some(Component::Normal(c)) if c == root_name)
+            && comps.next().is_some()
+    });
+    all_under_root.then(|| root_name.to_os_string())
+}
+
 /// Extracts a verified ZIP archive into `staging_dir` while enforcing strict
-/// Zip-Slip rejection and skipping protected user-data paths.
+/// Zip-Slip rejection, stripping any single release wrapper directory, and
+/// skipping protected user-data paths.
 pub fn extract_verified_zip(archive_bytes: &[u8], staging_dir: &Path) -> Result<usize> {
     if staging_dir.exists() {
         fs::remove_dir_all(staging_dir)
@@ -392,11 +415,11 @@ pub fn extract_verified_zip(archive_bytes: &[u8], staging_dir: &Path) -> Result<
 
     let cursor = std::io::Cursor::new(archive_bytes);
     let mut archive = zip::ZipArchive::new(cursor).context("opening release ZIP archive")?;
-    let mut extracted_files = 0usize;
 
+    // Pass 1: validate every entry path & reject symlinks before writing a single byte.
+    let mut file_entries: Vec<(usize, PathBuf)> = Vec::new();
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).context("reading ZIP entry")?;
-        // Reject symlinks inside release archives.
+        let entry = archive.by_index(i).context("reading ZIP entry")?;
         if let Some(mode) = entry.unix_mode()
             && (mode & 0o170000) == 0o120000
         {
@@ -404,19 +427,35 @@ pub fn extract_verified_zip(archive_bytes: &[u8], staging_dir: &Path) -> Result<
         }
         let raw_name = entry.name().to_owned();
         if raw_name.ends_with('/') || raw_name.ends_with('\\') {
-            // Directory entry — still validate against traversal.
             let trimmed = raw_name.trim_end_matches(['/', '\\']);
             if !trimmed.is_empty() {
                 let _ = validate_archive_member_path(trimmed)?;
             }
             continue;
         }
-
         let rel = validate_archive_member_path(&raw_name)?;
-        if is_protected_user_path(&rel) {
+        file_entries.push((i, rel));
+    }
+
+    let only_paths: Vec<PathBuf> = file_entries.iter().map(|(_, p)| p.clone()).collect();
+    let strip_root = detect_common_root_prefix(&only_paths);
+
+    // Pass 2: extract validated non-protected entries into `staging_dir`.
+    let mut extracted_files = 0usize;
+    for (idx, raw_rel) in file_entries {
+        let rel = if let Some(ref root) = strip_root {
+            raw_rel
+                .strip_prefix(root)
+                .map(Path::to_path_buf)
+                .unwrap_or(raw_rel)
+        } else {
+            raw_rel
+        };
+        if rel.as_os_str().is_empty() || is_protected_user_path(&rel) {
             continue;
         }
 
+        let mut entry = archive.by_index(idx).context("re-opening ZIP entry")?;
         let dest = staging_dir.join(&rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
@@ -436,8 +475,38 @@ pub fn extract_verified_zip(archive_bytes: &[u8], staging_dir: &Path) -> Result<
     Ok(extracted_files)
 }
 
+/// Verifies that an install directory is writable before downloading an update.
+fn probe_dir_writable(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("install directory is not accessible: {}", dir.display()))?;
+    let probe = dir.join(format!(".legend-write-probe-{}.tmp", std::process::id()));
+    File::create(&probe).with_context(|| {
+        format!(
+            "install directory {} is not writable (move Legend out of Program Files or run as Administrator)",
+            dir.display()
+        )
+    })?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Validates that an asset URL uses HTTPS on an official GitHub / GitHub CDN host.
+pub fn validate_github_https_url(url: &str) -> Result<()> {
+    let (host, _, _) = parse_https_url(url)?;
+    let low = host.to_ascii_lowercase();
+    let allowed = low == "github.com"
+        || low == "api.github.com"
+        || low.ends_with(".github.com")
+        || low.ends_with(".githubusercontent.com");
+    ensure!(
+        allowed,
+        "refusing download from non-GitHub host {host:?}"
+    );
+    Ok(())
+}
+
 /// Downloads, SHA-256 verifies, and stages a release into `<install_dir>/.legend-update-staging`.
-/// Fails closed if checksum asset is missing or mismatched.
+/// Fails closed if install dir is not writable, URL host is untrusted, or checksum is missing/mismatched.
 pub fn download_and_stage_release(
     release: &ReleaseInfo,
     install_dir: &Path,
@@ -451,7 +520,11 @@ pub fn download_and_stage_release(
         "release has no SHA256SUMS.txt or .sha256 asset — refusing unverified update",
     )?;
 
-    let csum_resp = winhttp_get_bytes(&checksum_asset.download_url, 5_000, 15_000, None)
+    probe_dir_writable(install_dir)?;
+    validate_github_https_url(&checksum_asset.download_url)?;
+    validate_github_https_url(&zip_asset.download_url)?;
+
+    let csum_resp = winhttp_get_bytes(&checksum_asset.download_url, 5_000, 15_000, false, None)
         .context("fetching release SHA-256 checksums")?;
     ensure!(
         csum_resp.status == 200,
@@ -470,6 +543,7 @@ pub fn download_and_stage_release(
         &zip_asset.download_url,
         5_000,
         120_000,
+        false,
         Some(progress_bytes),
     )
     .context("fetching release archive")?;
@@ -486,36 +560,89 @@ pub fn download_and_stage_release(
     Ok((staging_dir, count))
 }
 
-/// Spawns a pure-Rust handoff using the staged (or current) launcher executable to apply
-/// `staging_dir` into `install_dir` once `parent_pid` exits. Never touches user data or saves.
+/// Internal applier copy filename skipped during tree copy.
+const APPLIER_HELPER_NAME: &str = ".legend-applier.exe";
+
+/// Spawns a pure-Rust handoff from inside `staging_dir` so `target_dir`'s launcher binary
+/// is never locked by the applier itself. Never touches user data or saves.
 pub fn spawn_apply_staged_update(staging_dir: &Path, install_dir: &Path) -> Result<()> {
-    let current_exe = std::env::current_exe().context("locating running launcher executable")?;
-    let staged_exe = find_staged_launcher(staging_dir).unwrap_or(current_exe);
+    let applier_exe = if let Some(staged) = find_staged_launcher(staging_dir) {
+        staged
+    } else {
+        // Copy current_exe into staging_dir so it never locks its own destination in install_dir.
+        let current_exe = std::env::current_exe().context("locating running launcher executable")?;
+        let helper = staging_dir.join(APPLIER_HELPER_NAME);
+        fs::copy(&current_exe, &helper)
+            .with_context(|| format!("preparing update applier {}", helper.display()))?;
+        helper
+    };
     let pid = std::process::id();
 
-    let mut cmd = std::process::Command::new(&staged_exe);
+    let mut cmd = std::process::Command::new(&applier_exe);
     cmd.arg("--apply-update")
         .arg(staging_dir)
         .arg(install_dir)
         .arg(pid.to_string());
     cmd.spawn()
-        .with_context(|| format!("launching update applier {}", staged_exe.display()))?;
+        .with_context(|| format!("launching update applier {}", applier_exe.display()))?;
     Ok(())
 }
 
 /// Executed when `legend-launcher.exe --apply-update <staging> <target> <parent_pid>` runs.
 pub fn apply_staged_update_cli(staging_dir: &Path, target_dir: &Path, parent_pid: u32) -> Result<()> {
     wait_for_pid_exit(parent_pid, Duration::from_secs(15));
-    copy_staged_tree_safely(staging_dir, target_dir)?;
+    let copy_res = copy_staged_tree_safely(staging_dir, target_dir);
+    let my_pid = std::process::id();
 
-    let relaunch = target_dir.join("legend-launcher.exe");
-    if relaunch.is_file() {
-        let _ = std::process::Command::new(&relaunch).spawn();
+    // Always relaunch the target launcher (passing --cleanup-staging so the temporary
+    // staging folder is deleted cleanly once this applier process exits).
+    if let Some(relaunch) = find_installed_launcher(target_dir) {
+        let mut cmd = std::process::Command::new(&relaunch);
+        if copy_res.is_ok() {
+            cmd.arg("--cleanup-staging")
+                .arg(staging_dir)
+                .arg(my_pid.to_string());
+        }
+        let _ = cmd.spawn();
+    }
+
+    if let Err(err) = copy_res {
+        show_update_error_dialog(&format!(
+            "Legend update could not finish replacing files in:\n{}\n\nReason:\n{err:#}\n\nYour saves and settings were not modified. Close any running larp.exe / Legend instance and retry.",
+            target_dir.display()
+        ));
+        return Err(err);
     }
     Ok(())
 }
 
-/// Copies files from `staging_dir` into `target_dir`, strictly refusing protected user paths.
+/// Cleans up a `.legend-update-staging` directory after the update applier exits.
+pub fn cleanup_staging_dir_safely(staging_dir: &Path, applier_pid: u32) {
+    let is_expected_leaf = staging_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".legend-update-staging"));
+    if !is_expected_leaf || !staging_dir.is_dir() {
+        return;
+    }
+    wait_for_pid_exit(applier_pid, Duration::from_secs(10));
+    for _ in 0..10 {
+        if fs::remove_dir_all(staging_dir).is_ok() || !staging_dir.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Appends `.legend-update.tmp` to the full filename (never clobbering sibling extensions).
+fn temp_update_path(dst: &Path) -> PathBuf {
+    let mut os = dst.as_os_str().to_os_string();
+    os.push(".legend-update.tmp");
+    PathBuf::from(os)
+}
+
+/// Copies files from `staging_dir` into `target_dir`, retrying briefly on transient Windows
+/// file locks (AV / image teardown) and strictly refusing protected user paths.
 pub fn copy_staged_tree_safely(staging_dir: &Path, target_dir: &Path) -> Result<usize> {
     let mut copied = 0usize;
     let mut stack = vec![PathBuf::new()];
@@ -523,7 +650,11 @@ pub fn copy_staged_tree_safely(staging_dir: &Path, target_dir: &Path) -> Result<
         let src_dir = staging_dir.join(&rel_dir);
         for entry in fs::read_dir(&src_dir).with_context(|| format!("reading {}", src_dir.display()))? {
             let entry = entry?;
-            let rel = rel_dir.join(entry.file_name());
+            let fname = entry.file_name();
+            if fname.to_string_lossy().eq_ignore_ascii_case(APPLIER_HELPER_NAME) {
+                continue;
+            }
+            let rel = rel_dir.join(fname);
             if is_protected_user_path(&rel) {
                 continue;
             }
@@ -535,11 +666,31 @@ pub fn copy_staged_tree_safely(staging_dir: &Path, target_dir: &Path) -> Result<
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let tmp = dst.with_extension("update.tmp");
+                let tmp = temp_update_path(&dst);
                 fs::copy(&src, &tmp)
                     .with_context(|| format!("staging {}", dst.display()))?;
-                fs::rename(&tmp, &dst)
-                    .with_context(|| format!("replacing {}", dst.display()))?;
+
+                let mut replaced = false;
+                let mut last_err = None;
+                for attempt in 0..30 {
+                    match fs::rename(&tmp, &dst) {
+                        Ok(()) => {
+                            replaced = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            if attempt < 29 {
+                                std::thread::sleep(Duration::from_millis(150));
+                            }
+                        }
+                    }
+                }
+                if !replaced {
+                    let _ = fs::remove_file(&tmp);
+                    let err = last_err.unwrap_or_else(|| std::io::Error::other("rename failed"));
+                    return Err(err).with_context(|| format!("replacing {}", dst.display()));
+                }
                 copied += 1;
             }
         }
@@ -548,13 +699,36 @@ pub fn copy_staged_tree_safely(staging_dir: &Path, target_dir: &Path) -> Result<
 }
 
 fn find_staged_launcher(staging_dir: &Path) -> Option<PathBuf> {
-    let direct = staging_dir.join("legend-launcher.exe");
-    if direct.is_file() {
-        return Some(direct);
+    for rel in [
+        Path::new("Legend.exe"),
+        Path::new("legend-launcher.exe"),
+        Path::new("bin").join("legend-launcher.exe").as_path(),
+    ] {
+        let p = staging_dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
     }
-    let bin = staging_dir.join("bin").join("legend-launcher.exe");
-    bin.is_file().then_some(bin)
+    None
 }
+
+fn find_installed_launcher(target_dir: &Path) -> Option<PathBuf> {
+    find_staged_launcher(target_dir)
+}
+
+#[cfg(windows)]
+fn show_update_error_dialog(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "Legend Updater Error\0".encode_utf16().collect();
+    // SAFETY: Valid null-terminated UTF-16 strings passed to Win32 MessageBoxW.
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_update_error_dialog(_message: &str) {}
 
 #[cfg(windows)]
 fn wait_for_pid_exit(pid: u32, timeout: Duration) {
@@ -614,9 +788,11 @@ fn winhttp_get_bytes(
     url: &str,
     connect_timeout_ms: i32,
     receive_timeout_ms: i32,
+    is_github_api: bool,
     progress_bytes: Option<Arc<AtomicU64>>,
 ) -> Result<HttpResponse> {
     use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
         WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
@@ -651,7 +827,7 @@ fn winhttp_get_bytes(
             0,
         )
     });
-    ensure!(!session.0.is_null(), "WinHttpOpen failed");
+    ensure!(!session.0.is_null(), "WinHttpOpen failed (err {})", unsafe { GetLastError() });
 
     unsafe {
         WinHttpSetTimeouts(
@@ -665,7 +841,7 @@ fn winhttp_get_bytes(
 
     let host_w = wide(&host);
     let conn = HandleGuard(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) });
-    ensure!(!conn.0.is_null(), "WinHttpConnect failed");
+    ensure!(!conn.0.is_null(), "WinHttpConnect failed (err {})", unsafe { GetLastError() });
 
     let verb_w = wide("GET");
     let path_w = wide(&path);
@@ -680,7 +856,7 @@ fn winhttp_get_bytes(
             WINHTTP_FLAG_SECURE,
         )
     });
-    ensure!(!req.0.is_null(), "WinHttpOpenRequest failed");
+    ensure!(!req.0.is_null(), "WinHttpOpenRequest failed (err {})", unsafe { GetLastError() });
 
     // Never downgrade HTTPS redirects to plain HTTP.
     let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
@@ -693,7 +869,12 @@ fn winhttp_get_bytes(
         );
     }
 
-    let headers = wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+    let raw_headers = if is_github_api {
+        "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
+    } else {
+        "Accept: application/octet-stream, */*\r\n"
+    };
+    let headers = wide(raw_headers);
     unsafe {
         WinHttpAddRequestHeaders(
             req.0,
@@ -714,10 +895,10 @@ fn winhttp_get_bytes(
             0,
         )
     };
-    ensure!(sent != 0, "WinHttpSendRequest failed");
+    ensure!(sent != 0, "WinHttpSendRequest failed (err {})", unsafe { GetLastError() });
 
     let recv = unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) };
-    ensure!(recv != 0, "WinHttpReceiveResponse failed");
+    ensure!(recv != 0, "WinHttpReceiveResponse failed (err {})", unsafe { GetLastError() });
 
     let mut status_code = 0u32;
     let mut status_len = std::mem::size_of::<u32>() as u32;
@@ -731,7 +912,7 @@ fn winhttp_get_bytes(
             std::ptr::null_mut(),
         )
     };
-    ensure!(ok_status != 0, "WinHttpQueryHeaders(status) failed");
+    ensure!(ok_status != 0, "WinHttpQueryHeaders(status) failed (err {})", unsafe { GetLastError() });
 
     let mut body = Vec::new();
     // Cap downloaded response at 256 MiB for safety.
@@ -739,7 +920,7 @@ fn winhttp_get_bytes(
     loop {
         let mut avail = 0u32;
         if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
-            bail!("WinHttpQueryDataAvailable failed");
+            bail!("WinHttpQueryDataAvailable failed (err {})", unsafe { GetLastError() });
         }
         if avail == 0 {
             break;
@@ -760,7 +941,7 @@ fn winhttp_get_bytes(
             )
         } == 0
         {
-            bail!("WinHttpReadData failed");
+            bail!("WinHttpReadData failed (err {})", unsafe { GetLastError() });
         }
         if read == 0 {
             break;
@@ -782,6 +963,7 @@ fn winhttp_get_bytes(
     _url: &str,
     _connect_timeout_ms: i32,
     _receive_timeout_ms: i32,
+    _is_github_api: bool,
     _progress_bytes: Option<Arc<AtomicU64>>,
 ) -> Result<HttpResponse> {
     bail!("WinHTTP updater is only available on Windows")
@@ -944,5 +1126,77 @@ mod tests {
             b"user-ini"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handles_utf8_bom_checksums_nested_zip_root_and_github_host_allowlist() {
+        // UTF-8 BOM on line 1 (PowerShell default on Windows) must still parse cleanly.
+        let payload = b"legend-v020";
+        let good = sha256_hex(payload);
+        let bom_sums = format!("\u{FEFF}{good}  Legend-v0.2.0-win64.zip\r\n");
+        assert_eq!(
+            parse_sha256_for_asset(&bom_sums, "Legend-v0.2.0-win64.zip").as_deref(),
+            Some(good.as_str())
+        );
+
+        // GitHub host allowlist accepts GitHub & CDN hosts, rejects arbitrary third-party URLs.
+        assert!(validate_github_https_url("https://github.com/fixafail/Legend/releases/download/v0.2.0/a.zip").is_ok());
+        assert!(validate_github_https_url("https://objects.githubusercontent.com/github-production-release-asset/a.zip").is_ok());
+        assert!(validate_github_https_url("https://evil.example.com/a.zip").is_err());
+
+        // Single top-level wrapper folder inside release ZIP is stripped automatically,
+        // while protected user paths inside it remain blocked.
+        let wrapped_zip = make_test_zip(&[
+            ("Legend-v0.2.0-win64/legend-launcher.exe", b"new-launcher"),
+            ("Legend-v0.2.0-win64/D3D12/D3D12Core.dll", b"agility"),
+            ("Legend-v0.2.0-win64/data/7952987A/settings.ini", b"must-not-extract"),
+            ("Legend-v0.2.0-win64/legend-launcher.json", b"must-not-extract"),
+        ]);
+        let stage = std::env::temp_dir().join(format!("legend-wrapped-zip-{}", std::process::id()));
+        let extracted = extract_verified_zip(&wrapped_zip, &stage).unwrap();
+        assert_eq!(extracted, 2);
+        assert!(stage.join("legend-launcher.exe").is_file());
+        assert!(stage.join("D3D12").join("D3D12Core.dll").is_file());
+        assert!(!stage.join("Legend-v0.2.0-win64").exists());
+        assert!(!stage.join("data").exists());
+        assert!(!stage.join("legend-launcher.json").exists());
+        assert!(find_staged_launcher(&stage).is_some());
+
+        // Temp path preserves full extension so sibling files (README.md / README.txt) never collide.
+        let p1 = temp_update_path(Path::new("README.md"));
+        let p2 = temp_update_path(Path::new("README.txt"));
+        assert_ne!(p1, p2);
+
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    #[ignore = "requires live HTTPS internet access to GitHub"]
+    fn live_winhttp_checks_github_releases_and_cdn_redirect() {
+        // 1. Live GitHub API check against fixafail/Legend (currently 404 NoReleasePublished
+        //    or 200 UpToDate/UpdateAvailable — proves TLS + WinHTTP + API headers work).
+        let state = check_latest_release();
+        assert!(
+            matches!(
+                state,
+                UpdateCheckState::NoReleasePublished
+                    | UpdateCheckState::UpToDate { .. }
+                    | UpdateCheckState::UpdateAvailable(_)
+            ),
+            "unexpected WinHTTP GitHub check state: {state:?}"
+        );
+
+        // 2. Live HTTPS download of a small binary/raw asset via non-API headers (proves
+        //    redirect & raw content download path without GitHub JSON Accept header).
+        let resp = winhttp_get_bytes(
+            "https://raw.githubusercontent.com/fixafail/Legend/main/LICENSE",
+            5_000,
+            10_000,
+            false,
+            None,
+        )
+        .expect("WinHTTP raw download failed");
+        assert_eq!(resp.status, 200);
+        assert!(resp.body.len() > 10_000, "LICENSE unexpectedly short: {}", resp.body.len());
     }
 }
