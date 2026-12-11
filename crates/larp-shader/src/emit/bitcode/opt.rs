@@ -68,13 +68,15 @@ pub const FIXED: u32 = 64;
 pub const DOM_LOADS: u32 = 128;
 /// Exact integer range analysis and non-wrapping address/mask/cast simplifications.
 pub const INT_RANGE: u32 = 256;
+/// Backward demand and dominating-branch guard elimination for redundant selects.
+pub const GUARDS: u32 = 512;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE | GUARDS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -444,6 +446,10 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Per block: immediate dominator (`usize::MAX` for unreachable blocks, `0` for entry).
+    idom: Vec<usize>,
+    /// Per block: depth in the dominator tree (`0` for entry).
+    depth: Vec<u32>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -483,6 +489,68 @@ impl Facts {
             compares: FxHashMap::default(),
             compares_undo: Vec::new(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Demand {
+    #[default]
+    Unused,
+    When(V, bool),
+    Always,
+}
+
+impl Demand {
+    #[inline]
+    fn record(self, demands: &mut [Self], operand: V) {
+        if let V::Inst(i) = operand {
+            let prev = &mut demands[i as usize];
+            if *prev == Self::Unused {
+                *prev = self;
+            } else if *prev != self && self != Self::Unused {
+                *prev = Self::Always;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallDemandKind {
+    Propagates,
+    UnaryCheck,
+    LaneLocal,
+    CrossLane,
+}
+
+#[inline]
+fn dom_lca(idom: &[usize], depth: &[u32], mut a: usize, mut b: usize) -> usize {
+    if a == usize::MAX {
+        return b;
+    }
+    if b == usize::MAX || a == b {
+        return a;
+    }
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    while depth[a] > depth[b] {
+        a = idom[a];
+    }
+    while depth[b] > depth[a] {
+        b = idom[b];
+    }
+    while a != b {
+        a = idom[a];
+        b = idom[b];
+    }
+    a
+}
+
+#[inline]
+fn record_dom(use_dom: &mut [usize], idom: &[usize], depth: &[u32], operand: V, blk: usize) {
+    if let V::Inst(i) = operand {
+        let cur = use_dom[i as usize];
+        use_dom[i as usize] = dom_lca(idom, depth, cur, blk);
     }
 }
 
@@ -571,12 +639,10 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes
-            & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE | DEAD)
-            != 0)
-            .then(|| self.effects());
+        let merge_passes = FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE;
+        let effects = (passes & (merge_passes | GUARDS | DEAD) != 0).then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE) != 0 {
+        if passes & (merge_passes | GUARDS) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             let mut merge_cache = MergeCache::new(self);
             // Values merged in one round can make two joins the same in
@@ -587,7 +653,9 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.factor_select_i1();
                 }
-                changed |= self.merge(passes, effects, &mut merge_cache);
+                if passes & merge_passes != 0 {
+                    changed |= self.merge(passes, effects, &mut merge_cache);
+                }
                 if passes & LOADS != 0 {
                     changed |= self.coalesce_raw_loads(effects);
                 }
@@ -613,6 +681,16 @@ impl Module {
                 } else if changed {
                     dead_clean = false;
                 }
+                if !changed && passes & GUARDS != 0 && !self.blocks.is_empty() {
+                    if passes & DEAD != 0 && !dead_clean {
+                        self.drop_dead_insts(effects);
+                        dead_clean = true;
+                    }
+                    if self.remove_guarded_selects(effects) {
+                        dead_clean = false;
+                        changed = true;
+                    }
+                }
                 if !changed {
                     break;
                 }
@@ -631,7 +709,7 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_unused_functions();
             self.drop_unused_tables();
-        } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | DOM_LOADS) != 0 {
+        } else if passes & (FOLD | INT_RANGE | GUARDS | FIXED | LOADS | DOM_LOADS) != 0 {
             // Folding or range simplification can remove the last call to an
             // intrinsic; leaving an unused declaration fails DXIL validation.
             self.drop_unused_functions();
@@ -903,14 +981,300 @@ impl Module {
             }
         }
         let mut children = vec![Vec::new(); n];
+        let mut depth = vec![0u32; n];
         for &b in &order[1..] {
             children[idom[b]].push(b);
+            depth[b] = depth[idom[b]] + 1;
         }
         Tree {
             order,
             children,
             preds,
+            idom,
+            depth,
         }
+    }
+
+    /// Rewrites every instruction operand, branch condition, and value metadata
+    /// node through `repl`.
+    fn rewrite_values(&mut self, repl: &[Option<V>]) {
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
+            }
+        }
+        for md in &mut self.mds {
+            if let MdDef::Value(_, v) = md {
+                *v = resolve(repl, *v);
+            }
+        }
+    }
+
+    /// Checks whether a dominating branch fact (`bc == side`) implies `cond == holds`.
+    fn branch_fact_implies(&self, bc: V, side: bool, cond: V) -> Option<bool> {
+        if bc == cond {
+            return Some(side);
+        }
+        if self.is_i1_not(bc) == Some(cond) || self.is_i1_not(cond) == Some(bc) {
+            return Some(!side);
+        }
+        let V::Inst(bi) = bc else { return None };
+        match self.insts[bi as usize].op {
+            Op::Bin(Bin::And, a, b) if side => {
+                if a == cond || b == cond {
+                    Some(true)
+                } else if self.is_i1_not(a) == Some(cond) || self.is_i1_not(b) == Some(cond) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Or, a, b) if !side => {
+                if a == cond || b == cond {
+                    Some(false)
+                } else if self.is_i1_not(a) == Some(cond) || self.is_i1_not(b) == Some(cond) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// [`GUARDS`]: eliminates redundant `select(c, t, f)` instructions whose
+    /// live consumers only observe the result in lanes where `c` is already
+    /// known — either via an enclosing `select(c, ...)` (propagated through
+    /// pure, non-trapping, lane-local ALU chains) or because every live
+    /// consumer lies inside a dominator subtree guarded by a dominating
+    /// single-predecessor `CondBr` implying `c`.
+    ///
+    /// Strictly conservative:
+    /// - Never propagates guard demand through integer `UDiv`/`SDiv`/`URem`
+    ///   (protects div-by-zero guards like `select(c, d, 1)`).
+    /// - Never narrows dominating-branch visibility through cross-lane ops
+    ///   (`Effect::Lanes`, derivatives `dx.op.unary` 83..=86, or implicit-LOD
+    ///   texture sampling) so wave/quad helper lanes remain untouched.
+    /// - Multi-predecessor joins and non-dominating/divergent branches yield an
+    ///   LCA above the guard branch and keep the `select` intact.
+    fn remove_guarded_selects(&mut self, effects: &[Effect]) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        // Fast early-out: skip allocations when no reachable `Select` exists.
+        let has_select = tree.order.iter().any(|&b| {
+            self.blocks[b]
+                .body
+                .iter()
+                .any(|&i| matches!(self.insts[i as usize].op, Op::Select(..)))
+        });
+        if !has_select {
+            return false;
+        }
+        let call_kinds: Vec<CallDemandKind> = self
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| {
+                if effects[fi] == Effect::Lanes {
+                    return CallDemandKind::CrossLane;
+                }
+                let Some(name) = f.name.strip_prefix("dx.op.") else {
+                    return CallDemandKind::CrossLane;
+                };
+                let family = name.split('.').next().unwrap_or("");
+                match family {
+                    "unary" => CallDemandKind::UnaryCheck,
+                    "binary"
+                    | "tertiary"
+                    | "unaryBits"
+                    | "isSpecialFloat"
+                    | "legacyF16ToF32"
+                    | "legacyF32ToF16"
+                    | "dot2"
+                    | "dot3"
+                    | "dot4" => CallDemandKind::Propagates,
+                    "cbufferLoadLegacy"
+                    | "getDimensions"
+                    | "createHandleFromHeap"
+                    | "createHandleFromBinding"
+                    | "createHandle"
+                    | "annotateHandle"
+                    | "rawBufferLoad"
+                    | "rawBufferStore"
+                    | "bufferLoad"
+                    | "bufferStore"
+                    | "textureLoad"
+                    | "textureStore"
+                    | "sampleLevel"
+                    | "sampleGrad"
+                    | "sampleCmpLevelZero"
+                    | "atomicBinOp"
+                    | "atomicCompareExchange"
+                    | "storeOutput"
+                    | "discard"
+                    | "checkAccessFullyMapped"
+                    | "threadId"
+                    | "groupId"
+                    | "threadIdInGroup"
+                    | "flattenedThreadIdInGroup"
+                    | "loadInput"
+                    | "emitIndices"
+                    | "storeVertexOutput"
+                    | "storePrimitiveOutput"
+                    | "setMeshOutputCounts"
+                    | "tempRegLoad"
+                    | "tempRegStore" => CallDemandKind::LaneLocal,
+                    _ => CallDemandKind::CrossLane,
+                }
+            })
+            .collect();
+
+        let n_blocks = self.blocks.len();
+        let n_insts = self.insts.len();
+        let mut demands = vec![Demand::Unused; n_insts];
+        let mut use_dom = vec![usize::MAX; n_insts];
+        let mut repl = vec![None; n_insts];
+
+        // Seed terminators, phis (which can reference back-edge values), and metadata.
+        for &b in &tree.order {
+            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
+                Demand::Always.record(&mut demands, c);
+                record_dom(&mut use_dom, &tree.idom, &tree.depth, c, b);
+            }
+            for &p in &self.blocks[b].phis {
+                if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                    for &(v, pred_b) in incoming {
+                        Demand::Always.record(&mut demands, v);
+                        let dom_b = if pred_b < n_blocks && tree.idom[pred_b] != usize::MAX {
+                            pred_b
+                        } else {
+                            0
+                        };
+                        record_dom(&mut use_dom, &tree.idom, &tree.depth, v, dom_b);
+                    }
+                }
+            }
+        }
+        for md in &self.mds {
+            if let MdDef::Value(_, v) = *md {
+                Demand::Always.record(&mut demands, v);
+                record_dom(&mut use_dom, &tree.idom, &tree.depth, v, 0);
+            }
+        }
+
+        let mut changed = false;
+        for &b in tree.order.iter().rev() {
+            for &i in self.blocks[b].body.iter().rev() {
+                let demand = demands[i as usize];
+                let u_dom = use_dom[i as usize];
+                if demand == Demand::Unused && !self.has_effect(effects, i) {
+                    continue;
+                }
+                let inst = &self.insts[i as usize];
+                if let Op::Select(c, t, f) = inst.op {
+                    let eff_dom = if u_dom != usize::MAX { u_dom } else { b };
+                    // 1. Check select-guard demand (same or negated guard).
+                    let mut known = match demand {
+                        Demand::When(guard, holds) if guard == c => Some(holds),
+                        Demand::When(guard, holds)
+                            if self.is_i1_not(guard) == Some(c)
+                                || self.is_i1_not(c) == Some(guard) =>
+                        {
+                            Some(!holds)
+                        }
+                        _ => None,
+                    };
+                    // 2. Check dominating single-predecessor CondBr facts at `eff_dom`.
+                    if known.is_none() && eff_dom != 0 {
+                        let mut cur = eff_dom;
+                        while cur != 0 {
+                            if let [p] = tree.preds[cur][..]
+                                && let Some(Term::CondBr(bc, bt, bf)) = self.blocks[p].term
+                                && bt != bf
+                                && let Some(holds) = self.branch_fact_implies(bc, cur == bt, c)
+                            {
+                                known = Some(holds);
+                                break;
+                            }
+                            let parent = tree.idom[cur];
+                            if parent == cur || parent >= n_blocks {
+                                break;
+                            }
+                            cur = parent;
+                        }
+                    }
+                    if let Some(holds) = known {
+                        let chosen = if holds { t } else { f };
+                        demand.record(&mut demands, chosen);
+                        record_dom(&mut use_dom, &tree.idom, &tree.depth, chosen, eff_dom);
+                        repl[i as usize] = Some(chosen);
+                        changed = true;
+                    } else {
+                        demand.record(&mut demands, c);
+                        record_dom(&mut use_dom, &tree.idom, &tree.depth, c, eff_dom);
+                        Demand::When(c, true).record(&mut demands, t);
+                        record_dom(&mut use_dom, &tree.idom, &tree.depth, t, eff_dom);
+                        Demand::When(c, false).record(&mut demands, f);
+                        record_dom(&mut use_dom, &tree.idom, &tree.depth, f, eff_dom);
+                    }
+                } else {
+                    let eff_dom = if u_dom != usize::MAX { u_dom } else { b };
+                    let (op_demand, op_dom) = match &inst.op {
+                        Op::Bin(bop, ..)
+                            if matches!(bop, Bin::UDiv | Bin::SDiv | Bin::URem)
+                                && self.int_bits(inst.ty).is_some() =>
+                        {
+                            (Demand::Always, b)
+                        }
+                        Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) => {
+                            (demand, eff_dom)
+                        }
+                        Op::Call(f, args) => match call_kinds[*f as usize] {
+                            CallDemandKind::Propagates => (demand, eff_dom),
+                            CallDemandKind::UnaryCheck => {
+                                let ok = args
+                                    .first()
+                                    .and_then(|&v| self.int_k(v))
+                                    .is_some_and(|(_, code)| matches!(code, 6..=29));
+                                if ok {
+                                    (demand, eff_dom)
+                                } else {
+                                    (Demand::Always, 0)
+                                }
+                            }
+                            CallDemandKind::LaneLocal => (Demand::Always, b),
+                            CallDemandKind::CrossLane => (Demand::Always, 0),
+                        },
+                        Op::Load(..)
+                        | Op::Store(..)
+                        | Op::AtomicRmw(..)
+                        | Op::CmpXchg(..)
+                        | Op::Gep(..) => (Demand::Always, b),
+                        Op::Select(..) | Op::Phi(_) => unreachable!(),
+                    };
+                    for_each_operand(&inst.op, |v| {
+                        op_demand.record(&mut demands, v);
+                        record_dom(&mut use_dom, &tree.idom, &tree.depth, v, op_dom);
+                    });
+                }
+            }
+        }
+
+        if changed {
+            for blk in &mut self.blocks {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+        }
+        changed
     }
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
@@ -5366,7 +5730,7 @@ mod tests {
 
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
-        for flag in [DEAD, FOLD, INT_RANGE, FIRST, 0] {
+        for flag in [DEAD, FOLD, INT_RANGE, GUARDS, FIRST, 0] {
             let mut m = build_random_module(7);
             m.optimise(flag);
             m.write();
@@ -8211,5 +8575,154 @@ mod tests {
         let V::Inst(zs_id) = write_val_for(&k.m, s101) else { unreachable!() };
         assert!(matches!(k.m.insts[zs_id as usize].op, Op::Cast(Cast::ZExt, v) if v == s16_v));
         k.m.write();
+    }
+
+    #[test]
+    fn wave2_guards_removes_redundant_selects_and_guards_divergent_or_unsafe_uses() {
+        // 1. Positive (select-guard through pure ALU) + Negative (integer UDiv guard).
+        {
+            let mut k = kit();
+            let (z0, z1, z2, z3, z4) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(2),
+                k.m.i32(3),
+                k.m.i32(4),
+            );
+            let x = k.m.call(k.b, k.reads, vec![z0, z0]);
+            let t = k.m.call(k.b, k.reads, vec![z0, z1]);
+            let f = k.m.call(k.b, k.reads, vec![z0, z2]);
+            let g = k.m.call(k.b, k.reads, vec![z0, z3]);
+            let c = k.m.cmp(k.b, pred::NE, x, z0);
+
+            // Positive: `inner` only observed when `c == true` via pure `add`.
+            let inner = k.m.select(k.b, c, t, f);
+            let alu = k.m.bin(k.b, Bin::Add, inner, z1);
+            let outer = k.m.select(k.b, c, alu, g);
+
+            // Negative: integer `UDiv` guard (`select(c, x, 1)`) must NOT be stripped!
+            let div_guard = k.m.select(k.b, c, x, z1);
+            let quot = k.m.bin(k.b, Bin::UDiv, t, div_guard);
+            let outer_div = k.m.select(k.b, c, quot, z0);
+
+            k.m.call(k.b, k.writes, vec![outer, z0]);
+            k.m.call(k.b, k.writes, vec![outer_div, z4]);
+            k.m.terminate(k.b, Term::Ret);
+
+            k.m.optimise(GUARDS | DEAD);
+
+            // `inner` was removed; `alu` now reads `t` directly!
+            let V::Inst(alu_id) = alu else { unreachable!() };
+            assert!(
+                matches!(k.m.insts[alu_id as usize].op, Op::Bin(Bin::Add, a, b) if a == t && b == z1),
+                "guarded inner select through pure add must collapse to `t`"
+            );
+            // `div_guard` MUST remain intact as the divisor of `quot`!
+            let V::Inst(q_id) = quot else { unreachable!() };
+            assert!(
+                matches!(k.m.insts[q_id as usize].op, Op::Bin(Bin::UDiv, a, b) if a == t && b == div_guard),
+                "integer UDiv guard select must NOT be removed"
+            );
+            k.m.write();
+        }
+
+        // 2. Positive (dominating CondBr guard for earlier select) + Negatives
+        //    (used on both sides, cross-lane wave op in guarded block).
+        {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let wave_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+            k.m.ptr(wave_ty);
+            let wave_fn = k.m.function("dx.op.waveActiveOp.i32", wave_ty, Some(Attr::ReadOnly), false);
+            let (z0, z1, z2, z3, z4) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(2),
+                k.m.i32(3),
+                k.m.i32(4),
+            );
+            let x = k.m.call(k.b, k.reads, vec![z0, z0]);
+            let t = k.m.call(k.b, k.reads, vec![z0, z1]);
+            let f = k.m.call(k.b, k.reads, vec![z0, z2]);
+            let c = k.m.cmp(k.b, pred::NE, x, z0);
+
+            // Positive: only observed via lane-local store inside `then_b` (dominated by c == true).
+            let dom_sel = k.m.select(k.b, c, t, f);
+            let dom_alu = k.m.bin(k.b, Bin::Add, dom_sel, z2);
+            // Negative A: observed in BOTH `then_b` and `else_b`.
+            let both_sel = k.m.select(k.b, c, t, f);
+            let both_alu = k.m.bin(k.b, Bin::Add, both_sel, z3);
+            // Negative B: observed by cross-lane `waveActiveOp` in `then_b`.
+            let wave_sel = k.m.select(k.b, c, t, f);
+
+            let then_b = k.m.new_block();
+            let else_b = k.m.new_block();
+            k.m.terminate(k.b, Term::CondBr(c, then_b, else_b));
+
+            k.m.call(then_b, k.writes, vec![dom_alu, z0]);
+            k.m.call(then_b, k.writes, vec![both_alu, z1]);
+            let wv = k.m.call(then_b, wave_fn, vec![z4, wave_sel]);
+            k.m.call(then_b, k.writes, vec![wv, z2]);
+            k.m.terminate(then_b, Term::Ret);
+
+            k.m.call(else_b, k.writes, vec![both_alu, z3]);
+            k.m.terminate(else_b, Term::Ret);
+
+            k.m.optimise(GUARDS | DEAD);
+
+            let V::Inst(dom_alu_id) = dom_alu else { unreachable!() };
+            assert!(
+                matches!(k.m.insts[dom_alu_id as usize].op, Op::Bin(Bin::Add, a, b) if a == t && b == z2),
+                "select only observed under dominating true branch must collapse to `t`"
+            );
+            let V::Inst(both_alu_id) = both_alu else { unreachable!() };
+            assert!(
+                matches!(k.m.insts[both_alu_id as usize].op, Op::Bin(Bin::Add, a, _) if a == both_sel),
+                "select observed on both sides of branch must NOT collapse"
+            );
+            let V::Inst(wv_id) = wv else { unreachable!() };
+            assert!(
+                matches!(&k.m.insts[wv_id as usize].op, Op::Call(_, args) if args[1] == wave_sel),
+                "select consumed by cross-lane wave op must NOT collapse"
+            );
+            k.m.write();
+        }
+
+        // 3. Negative (non-dominating / divergent join block):
+        //    `entry -> CondBr(c2, b1, b2)`; `b1 -> CondBr(c, join_t, other)`; `b2 -> Br(join_t)`.
+        //    `join_t` is reached both when `c == true` (from b1) and regardless of `c` (from b2),
+        //    so `c` does NOT dominate `join_t` and `div_sel` MUST stay!
+        {
+            let mut k = kit();
+            let (z0, z1, z2, z3) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(3));
+            let x = k.m.call(k.b, k.reads, vec![z0, z0]);
+            let y = k.m.call(k.b, k.reads, vec![z0, z1]);
+            let t = k.m.call(k.b, k.reads, vec![z0, z2]);
+            let f = k.m.call(k.b, k.reads, vec![z0, z3]);
+            let c = k.m.cmp(k.b, pred::NE, x, z0);
+            let c2 = k.m.cmp(k.b, pred::NE, y, z0);
+            let div_sel = k.m.select(k.b, c, t, f);
+
+            let b1 = k.m.new_block();
+            let b2 = k.m.new_block();
+            let join_t = k.m.new_block();
+            let other = k.m.new_block();
+            k.m.terminate(k.b, Term::CondBr(c2, b1, b2));
+            k.m.terminate(b1, Term::CondBr(c, join_t, other));
+            k.m.terminate(b2, Term::Br(join_t));
+            k.m.call(join_t, k.writes, vec![div_sel, z0]);
+            k.m.terminate(join_t, Term::Ret);
+            k.m.call(other, k.writes, vec![z1, z1]);
+            k.m.terminate(other, Term::Ret);
+
+            k.m.optimise(ALL);
+
+            assert_eq!(
+                stores(&k.m, join_t),
+                vec![vec![div_sel, z0]],
+                "select used in non-dominating join block must NOT be folded"
+            );
+            k.m.write();
+        }
     }
 }
