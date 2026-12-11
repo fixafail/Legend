@@ -1,13 +1,20 @@
 [package]
 name = "legend-launcher"
-description = "Native Legend launcher, settings manager, C64 prestart intro, and verified updater."
+description = "Unified Legend binary: native Workbench launcher, C64 prestart intro, verified updater, and compatibility layer runtime."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "Legend"
+path = "src/main.rs"
+
 [dependencies]
+larp = { path = "../larp" }
+larp-gpu.workspace = true
+mimalloc.workspace = true
 anyhow.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.31"
@@ -27,6 +34,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
+    "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -36,7 +44,9 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [features]
-diagnostics = []
+diagnostics = ["larp/diagnostics", "larp-gpu/diagnostics"]
+tracy = ["larp/tracy"]
+aftermath = ["larp/aftermath"]
 
 [lints]
 workspace = true

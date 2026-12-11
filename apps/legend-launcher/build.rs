@@ -38,4 +38,15 @@ fn main() {
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_owned());
     println!("cargo:rustc-env=LEGEND_GIT_SHA={clean_sha}");
     println!("cargo:rustc-env=LEGEND_VERSION={version}");
+
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Same Agility SDK data exports and delay-loads as `apps/larp/build.rs`.
+        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+        // Guarantee `opengl32.dll` is NEVER loaded when `Legend.exe` runs in engine mode (`run`).
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:opengl32.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
 }

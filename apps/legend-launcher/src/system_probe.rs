@@ -59,7 +59,6 @@ pub struct HardwareProbe {
     pub gpu_vendor: GpuVendor,
     pub vram_bytes: u64,
     pub ram_bytes: u64,
-    pub larp_exe: Option<PathBuf>,
     pub agility_sdk_version: Option<u32>,
     pub dlss_present: bool,
     pub dlss_fg_present: bool,
@@ -94,21 +93,20 @@ impl HardwareProbe {
 pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> HardwareProbe {
     let (gpu_name, gpu_vendor, vram_bytes) = detect_primary_gpu();
     let ram_bytes = detect_system_ram();
-    let larp_exe = cfg.resolved_larp_exe();
-    let larp_dir = larp_exe.as_deref().and_then(Path::parent);
+    let runtime_root = cfg.resolved_runtime_root();
 
-    let agility_sdk_version = larp_dir.and_then(|d| {
-        let core = d.join("D3D12").join("D3D12Core.dll");
+    let agility_sdk_version = {
+        let core = runtime_root.join("D3D12").join("D3D12Core.dll");
         fs::read(core).ok().and_then(|b| parse_agility_version(&b))
-    });
+    };
 
     let dlss_dir = cfg.resolved_dlss_dir();
-    let dlss_present = dll_present(dlss_dir.as_deref(), larp_dir, "nvngx_dlss.dll");
-    let dlss_fg_present = dll_present(dlss_dir.as_deref(), larp_dir, "nvngx_dlssg.dll");
-    let fsr_dir = larp_dir.map(|d| d.join("fsr"));
+    let dlss_present = dll_present(dlss_dir.as_deref(), Some(&runtime_root), "nvngx_dlss.dll");
+    let dlss_fg_present = dll_present(dlss_dir.as_deref(), Some(&runtime_root), "nvngx_dlssg.dll");
+    let fsr_dir = runtime_root.join("fsr");
     let fsr_present = dll_present(
-        fsr_dir.as_deref(),
-        larp_dir,
+        Some(&fsr_dir),
+        Some(&runtime_root),
         "amd_fidelityfx_loader_dx12.dll",
     );
 
@@ -122,7 +120,6 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
         gpu_vendor,
         vram_bytes,
         ram_bytes,
-        larp_exe,
         agility_sdk_version,
         dlss_present,
         dlss_fg_present,
@@ -197,12 +194,12 @@ pub fn clear_cache_dir_safely(dir: &Path, expected_leaf: &str, game_exe: Option<
     Ok(removed_files)
 }
 
-/// Invokes `larp.exe zip-logs` to package redacted diagnostic logs.
+/// Invokes `Legend.exe zip-logs` to package redacted diagnostic logs.
 pub fn run_zip_logs(cfg: &LauncherConfig) -> Result<String> {
-    let larp = cfg
-        .resolved_larp_exe()
-        .context("larp.exe not found — configure its path in System & Cache")?;
-    let mut cmd = Command::new(&larp);
+    let runtime_exe = cfg
+        .resolved_runtime_exe()
+        .context("could not locate running Legend executable")?;
+    let mut cmd = Command::new(&runtime_exe);
     cmd.arg("zip-logs");
     if !cfg.data_dir.trim().is_empty() {
         cmd.env("LARP_DATA_DIR", cfg.data_dir.trim());
@@ -218,12 +215,12 @@ pub fn run_zip_logs(cfg: &LauncherConfig) -> Result<String> {
     }
     let out = cmd
         .output()
-        .with_context(|| format!("running {} zip-logs", larp.display()))?;
+        .with_context(|| format!("running {} zip-logs", runtime_exe.display()))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
     if !out.status.success() {
         bail!(
-            "larp zip-logs failed (exit {:?}): {}",
+            "Legend zip-logs failed (exit {:?}): {}",
             out.status.code(),
             if stderr.is_empty() { stdout } else { stderr }
         );

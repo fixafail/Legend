@@ -77,13 +77,11 @@ impl CardBudget {
 pub struct LauncherConfig {
     /// Path to `game_scarlett_master.exe` (strictly read-only!).
     pub game_exe: String,
-    /// Optional explicit path to `larp.exe`. Empty means auto-detect.
-    pub larp_exe: String,
     /// Optional explicit `LARP_DATA_DIR`. Empty means auto-resolve.
     pub data_dir: String,
     /// Optional explicit `LARP_CACHE_DIR`. Empty means auto-resolve.
     pub cache_dir: String,
-    /// Optional explicit `LARP_DLSS_PATH`. Empty means `<larp_dir>/dlss`.
+    /// Optional explicit `LARP_DLSS_PATH`. Empty means `<exe_dir>/dlss`.
     pub dlss_path: String,
     /// Console profile (`series-x` / `series-s`).
     pub console: ConsoleProfile,
@@ -101,7 +99,6 @@ impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             game_exe: String::new(),
-            larp_exe: String::new(),
             data_dir: String::new(),
             cache_dir: String::new(),
             dlss_path: String::new(),
@@ -155,48 +152,13 @@ impl LauncherConfig {
         Ok(())
     }
 
-    /// Resolves `larp.exe`, checking the configured path first, then standard
-    /// locations beside `legend-launcher.exe`.
-    pub fn resolved_larp_exe(&self) -> Option<PathBuf> {
-        let trimmed = self.larp_exe.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        let mut candidates = Vec::with_capacity(8);
-        if let Some(base) = launcher_base_dir() {
-            candidates.push(base.join("larp.exe"));
-            candidates.push(base.join("bin").join("larp.exe"));
-            candidates.push(base.join("target").join("release").join("larp.exe"));
-            if let Some(parent) = base.parent() {
-                candidates.push(parent.join("larp.exe"));
-                candidates.push(parent.join("bin").join("larp.exe"));
-                candidates.push(parent.join("release").join("larp.exe"));
-            }
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("larp.exe"));
-            candidates.push(cwd.join("target").join("release").join("larp.exe"));
-        }
-        candidates.into_iter().find(|c| c.is_file())
+    /// Returns the unified `Legend.exe` executable path (the running binary itself).
+    pub fn resolved_runtime_exe(&self) -> Option<PathBuf> {
+        std::env::current_exe().ok().filter(|p| p.is_file())
     }
 
-    /// Resolves the package root folder (either parent of `bin\` or beside `larp.exe`/`legend-launcher.exe`).
+    /// Resolves the package root folder (beside `Legend.exe`).
     pub fn resolved_runtime_root(&self) -> PathBuf {
-        if let Some(larp) = self.resolved_larp_exe()
-            && let Some(dir) = larp.parent()
-        {
-            if dir
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
-                && let Some(root) = dir.parent()
-            {
-                return root.to_path_buf();
-            }
-            return dir.to_path_buf();
-        }
         launcher_base_dir().unwrap_or_else(|| PathBuf::from("."))
     }
 
@@ -241,15 +203,12 @@ impl LauncherConfig {
         if let Some(env) = env_path("LARP_DLSS_PATH") {
             return Some(env);
         }
-        if let Some(larp) = self.resolved_larp_exe()
-            && let Some(dir) = larp.parent()
-        {
-            let beside = dir.join("dlss");
-            if beside.is_dir() {
-                return Some(beside);
-            }
+        let root = self.resolved_runtime_root();
+        let beside = root.join("dlss");
+        if beside.is_dir() {
+            return Some(beside);
         }
-        let root_bin = self.resolved_runtime_root().join("bin").join("dlss");
+        let root_bin = root.join("bin").join("dlss");
         if root_bin.is_dir() {
             return Some(root_bin);
         }

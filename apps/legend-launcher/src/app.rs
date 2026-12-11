@@ -30,11 +30,11 @@ use crate::system_probe::{
     run_zip_logs,
 };
 use crate::theme::{
-    AMIGA_AMBER, BEVEL_HIGHLIGHT, BEVEL_SHADOW, C64_CYAN, CANVAS_BG, DESIGN_HEIGHT, DESIGN_WIDTH,
-    INPUT_BORDER, LED_ERR, LED_OK, LED_WARN, LedStatus, PANEL_RAISED, PANEL_RECESSED, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, amber_cta_button, apply_workbench_style, callout_banner,
-    combo_row, compute_responsive_scale, danger_button, led_pill, paint_copperbar, section_heading,
-    segment_button, steel_button, tab_button, workbench_card, workbench_text_edit,
+    AMIGA_AMBER, BEVEL_HIGHLIGHT, BEVEL_SHADOW, C64_CYAN, CANVAS_BG, INPUT_BORDER, LED_ERR, LED_OK,
+    LED_WARN, LedStatus, PANEL_RAISED, PANEL_RECESSED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    amber_cta_button, apply_workbench_style, callout_banner, combo_row, danger_button, led_pill,
+    paint_copperbar, section_heading, segment_button, steel_button, tab_button, workbench_card,
+    workbench_text_edit,
 };
 use crate::updater::{
     InstallState, ReleaseInfo, UpdateCheckState, check_latest_release, download_and_stage_release,
@@ -83,9 +83,8 @@ pub struct LegendApp {
 
     preview_intro_active: Arc<AtomicBool>,
     confirm_clear: Option<ConfirmClearKind>,
-    last_monitor_key: Option<(i32, i32, i32)>,
 
-    /// Set right before closing the egui window to hand off cleanly to `larp.exe`.
+    /// Set right before closing the egui window to hand off cleanly to `Legend.exe run ...`.
     pending_launch: Arc<Mutex<Option<LaunchPlan>>>,
 }
 
@@ -96,6 +95,9 @@ impl LegendApp {
         initial_zoom: f32,
     ) -> Self {
         apply_workbench_style(&cc.egui_ctx);
+        // Set responsive zoom ONCE at startup (computed from true Win32 physical
+        // monitor metrics in `main.rs`) — never re-mutated from zoomed `monitor_size`
+        // inside `update()`, eliminating any frame-lag resize oscillation.
         cc.egui_ctx.set_zoom_factor(initial_zoom);
 
         let (cfg, cfg_path) = LauncherConfig::load();
@@ -129,7 +131,6 @@ impl LegendApp {
             zip_logs_result: Arc::new(Mutex::new(None)),
             preview_intro_active: Arc::new(AtomicBool::new(false)),
             confirm_clear: None,
-            last_monitor_key: None,
             pending_launch,
         };
 
@@ -253,7 +254,7 @@ impl LegendApp {
         let cfg = self.cfg.clone();
         let running = self.zip_logs_running.clone();
         let slot = self.zip_logs_result.clone();
-        self.set_status("Packaging diagnostic logs via larp zip-logs...", false);
+        self.set_status("Packaging diagnostic logs via Legend zip-logs...", false);
         std::thread::spawn(move || {
             let res = run_zip_logs(&cfg).map_err(|e| format!("{e:#}"));
             if let Ok(mut guard) = slot.lock() {
@@ -293,33 +294,6 @@ impl LegendApp {
                 self.set_status(format!("Cannot launch: {e:#}"), true);
             }
         }
-    }
-
-    /// Keeps zoom factor and minimum window size synchronized with the active monitor's
-    /// native resolution and DPI (including live drag across 1080p/1440p/4K monitors).
-    fn sync_monitor_scale(&mut self, ctx: &egui::Context) {
-        let Some(mon_pts) = ctx.input(|i| i.viewport().monitor_size) else {
-            return;
-        };
-        let os_scale = ctx.native_pixels_per_point().unwrap_or(1.0).clamp(0.5, 4.0);
-        let ppp = ctx.pixels_per_point().max(0.5);
-        let phys_w = (mon_pts.x * ppp).round();
-        let phys_h = (mon_pts.y * ppp).round();
-        let key = (
-            (phys_w / 16.0).round() as i32,
-            (phys_h / 16.0).round() as i32,
-            (os_scale * 100.0).round() as i32,
-        );
-        if self.last_monitor_key == Some(key) {
-            return;
-        }
-        self.last_monitor_key = Some(key);
-
-        let (zoom, _) = compute_responsive_scale(phys_w, phys_h, os_scale);
-        ctx.set_zoom_factor(zoom);
-        let target = Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT);
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(target));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
     }
 
     fn draw_header(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -602,22 +576,10 @@ impl LegendApp {
             );
             led_pill(
                 ui,
-                "larp.exe",
-                if self.hw.larp_exe.is_some() {
-                    "Ready"
-                } else {
-                    "Missing"
-                },
-                if self.hw.larp_exe.is_some() {
-                    LedStatus::Ok
-                } else {
-                    LedStatus::Error
-                },
-                self.hw
-                    .larp_exe
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .as_deref(),
+                "Engine",
+                "Built-in",
+                LedStatus::Ok,
+                Some("Unified Legend runtime built directly into Legend.exe (zero external larp.exe required)"),
             );
             led_pill(
                 ui,
@@ -631,7 +593,7 @@ impl LegendApp {
                 } else {
                     LedStatus::Warn
                 },
-                Some("D3D12\\D3D12Core.dll beside larp.exe (1.620 recommended)"),
+                Some("D3D12\\D3D12Core.dll beside Legend.exe (1.620 recommended)"),
             );
             let upscaler_label = match (self.hw.dlss_present, self.hw.dlss_fg_present, self.hw.fsr_present) {
                 (true, true, true) => "DLSS + FG + FSR",
@@ -877,41 +839,14 @@ impl LegendApp {
 
         // 4. Primary Action Bar.
         workbench_card(ui, |ui| {
-            let can_launch = self.hw.larp_exe.is_some() && self.cfg.valid_game_exe().is_some();
+            let can_launch = self.cfg.valid_game_exe().is_some();
             ui.horizontal(|ui| {
                 let cta = amber_cta_button(ui, "LAUNCH LEGEND", can_launch);
                 if cta.clicked() && can_launch {
                     self.handle_launch_click(ctx);
                 }
                 if !can_launch {
-                    let reason = if self.hw.larp_exe.is_none() {
-                        "larp.exe not found beside launcher — click 'Locate larp.exe...' to select it"
-                    } else {
-                        "Select game_scarlett_master.exe above to enable launch"
-                    };
-                    cta.on_hover_text(reason);
-                }
-
-                if self.hw.larp_exe.is_none() {
-                    ui.add_space(6.0);
-                    if steel_button(ui, "Locate larp.exe...").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title("Locate Legend Runtime (larp.exe)")
-                            .add_filter("Legend Runtime", &["exe"])
-                            .pick_file()
-                    {
-                        self.cfg.larp_exe = path.to_string_lossy().into_owned();
-                        let _ = self.cfg.save(&self.cfg_path);
-                        self.refresh_probe();
-                        if self.hw.larp_exe.is_some() {
-                            self.set_status(
-                                format!("Runtime linked: {}", path.display()),
-                                false,
-                            );
-                        } else {
-                            self.set_status("Selected larp.exe path is not accessible.", true);
-                        }
-                    }
+                    cta.on_hover_text("Select game_scarlett_master.exe above to enable launch");
                 }
 
                 ui.add_space(6.0);
@@ -1285,13 +1220,6 @@ impl LegendApp {
                     section_heading(ui, "Runtime & Storage Paths");
                     path_changed |= path_picker_row(
                         ui,
-                        "larp.exe",
-                        "Auto-detected beside launcher if blank",
-                        &mut self.cfg.larp_exe,
-                        true,
-                    );
-                    path_changed |= path_picker_row(
-                        ui,
                         "LARP_DATA_DIR",
                         &format!("Resolved: {}", self.cfg.resolved_data_dir().display()),
                         &mut self.cfg.data_dir,
@@ -1469,7 +1397,7 @@ impl LegendApp {
                             self.confirm_clear = Some(ConfirmClearKind::Pipelines);
                         }
                         let zip_busy = self.zip_logs_running.load(Ordering::Relaxed);
-                        let zip_enabled = !zip_busy && self.hw.larp_exe.is_some();
+                        let zip_enabled = !zip_busy;
                         let zip_btn = ui.add_enabled(
                             zip_enabled,
                             egui::Button::new(
@@ -1488,9 +1416,6 @@ impl LegendApp {
                             ))
                             .min_size(Vec2::new(0.0, 32.0)),
                         );
-                        if !zip_enabled && !zip_busy {
-                            zip_btn.clone().on_disabled_hover_text("Set larp.exe path to enable log packaging");
-                        }
                         if zip_btn.clicked() {
                             self.trigger_zip_logs(ctx.clone());
                         }
@@ -1823,7 +1748,6 @@ impl LegendApp {
 
 impl eframe::App for LegendApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.sync_monitor_scale(ctx);
         self.poll_background_results();
 
         egui::TopBottomPanel::top("legend_top_header")

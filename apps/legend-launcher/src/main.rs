@@ -1,11 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Legend Launcher — Native modernized C64 / Amiga Workbench launcher for Legend.
+//! Legend — Unified single-binary Xbox Series compatibility layer and
+//! native modernized C64 / Amiga Workbench launcher (`Legend.exe`).
 //!
-//! - Uses `eframe` with `glow` renderer (zero D3D12 device created by the launcher).
-//! - Warm cache launches `larp.exe` directly with 0 ms delay and exits cleanly.
-//! - Cold cache closes the GUI first and opens the ultra-lightweight native Win32
-//!   GDI 50-Hz C64 prestart intro ONLY until the title window appears.
+//! - CLI / Engine mode (`Legend.exe run ...`, `translate`, `zip-logs`, `nv-profile`, ...):
+//!   dispatches immediately to `larp::run_cli()` without ever initializing `egui` or
+//!   loading `opengl32.dll` (delay-loaded) — 0 bytes GUI overhead in-game.
+//! - Double-click / GUI mode (no arguments): opens the Workbench launcher, closes the
+//!   GUI and OpenGL context completely on Launch, then spawns a fresh `Legend.exe run ...`
+//!   process (warm cache = 0 ms direct launch; cold cache = native Win32-GDI 50-Hz C64 intro).
+
+/// Same mimalloc v3 global allocator as `apps/larp` so engine mode has identical
+/// per-thread heap behavior and performance.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
 mod app;
 mod c64_intro;
@@ -27,8 +40,11 @@ use crate::theme::compute_responsive_scale;
 const ICON_PNG: &[u8] = include_bytes!("../assets/ui/icon.png");
 
 fn main() {
+    // Ensure MSVC keeps both Agility SDK data symbols exported in `Legend.exe`.
+    std::hint::black_box((&larp::D3D12SDKVersion, &larp::D3D12SDKPath));
+
     // Pure-Rust self-update applier sub-mode:
-    // `legend-launcher.exe --apply-update <staging_dir> <target_dir> <parent_pid>`
+    // `Legend.exe --apply-update <staging_dir> <target_dir> <parent_pid>`
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--apply-update")
         && let (Some(staging), Some(target), Some(pid_str)) =
@@ -44,8 +60,9 @@ fn main() {
     }
 
     // Cleanup handoff after self-update:
-    // `legend-launcher.exe --cleanup-staging <staging_dir> <applier_pid>`
-    if args.get(1).is_some_and(|a| a == "--cleanup-staging")
+    // `Legend.exe --cleanup-staging <staging_dir> <applier_pid>`
+    let is_cleanup_only = args.get(1).is_some_and(|a| a == "--cleanup-staging");
+    if is_cleanup_only
         && let (Some(staging), Some(pid_str)) = (args.get(2), args.get(3))
     {
         let staging_path = PathBuf::from(staging);
@@ -55,12 +72,23 @@ fn main() {
         });
     }
 
+    // Any other CLI argument (run, translate, zip-logs, config, nv-profile, --help, ...)
+    // runs the compatibility layer engine directly — zero egui / zero opengl32.dll loaded!
+    if args.len() > 1 && !is_cleanup_only {
+        attach_parent_console_if_present();
+        if let Err(err) = larp::run_cli() {
+            eprintln!("Error: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let (phys_w, phys_h, os_scale) = detect_primary_monitor_metrics();
     let (initial_zoom, [init_w, init_h]) = compute_responsive_scale(phys_w, phys_h, os_scale);
 
     let pending_launch: Arc<Mutex<Option<LaunchPlan>>> = Arc::new(Mutex::new(None));
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(format!("Legend Launcher · {}", version_badge()))
+        .with_title(format!("Legend · {}", version_badge()))
         .with_inner_size([init_w, init_h])
         .with_min_inner_size([init_w, init_h])
         .with_resizable(true);
@@ -129,3 +157,18 @@ fn detect_primary_monitor_metrics() -> (f32, f32, f32) {
 fn detect_primary_monitor_metrics() -> (f32, f32, f32) {
     (1920.0, 1080.0, 1.0)
 }
+
+/// Attaches to an interactive parent console (PowerShell / CMD) when `Legend.exe`
+/// is invoked with CLI arguments, without opening a console window on double-click
+/// and without disturbing redirected stdout/stderr files like `play.log`.
+#[cfg(windows)]
+fn attach_parent_console_if_present() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: Standard Win32 call; fails harmlessly if there is no parent console.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_present() {}

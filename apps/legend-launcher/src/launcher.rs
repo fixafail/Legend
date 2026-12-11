@@ -23,10 +23,10 @@ use crate::config::{LauncherConfig, c64_hud_title};
 use crate::settings_ini::GraphicsSettings;
 use crate::system_probe::inspect_cache;
 
-/// Everything needed to execute `larp.exe` cleanly.
+/// Everything needed to self-exec `Legend.exe run ...` cleanly.
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {
-    pub larp_exe: PathBuf,
+    pub runtime_exe: PathBuf,
     pub working_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub args: Vec<String>,
@@ -41,9 +41,9 @@ impl LaunchPlan {
         gfx: &GraphicsSettings,
         prewarm_requested: bool,
     ) -> Result<Self> {
-        let larp_exe = cfg
-            .resolved_larp_exe()
-            .context("larp.exe not found — place legend-launcher.exe beside larp.exe or set its path in System & Cache")?;
+        let runtime_exe = cfg
+            .resolved_runtime_exe()
+            .context("could not locate running Legend executable")?;
         let game_exe = cfg
             .valid_game_exe()
             .context("Title executable not set or missing — choose game_scarlett_master.exe on the PLAY tab")?;
@@ -89,7 +89,7 @@ impl LaunchPlan {
         let show_cold_intro = should_show_cold_intro(&cache_stats, prewarm_requested);
 
         Ok(Self {
-            larp_exe,
+            runtime_exe,
             working_dir,
             logs_dir,
             args,
@@ -98,8 +98,8 @@ impl LaunchPlan {
         })
     }
 
-    /// Spawns `larp.exe`, writing stdout and stderr directly to `<logs_dir>/play.log`
-    /// so `larp.exe` never hits broken pipes after the launcher exits.
+    /// Spawns a fresh `Legend.exe run ...` child process writing directly to `<logs_dir>/play.log`
+    /// so engine execution has zero GUI/OpenGL state and never hits broken pipes on launcher exit.
     pub fn spawn(&self) -> Result<(Child, PathBuf)> {
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("creating logs dir {}", self.logs_dir.display()))?;
@@ -110,7 +110,7 @@ impl LaunchPlan {
             .try_clone()
             .context("cloning play.log handle for stderr")?;
 
-        let mut cmd = Command::new(&self.larp_exe);
+        let mut cmd = Command::new(&self.runtime_exe);
         cmd.args(&self.args)
             .current_dir(&self.working_dir)
             .stdout(Stdio::from(log_stdout))
@@ -129,7 +129,7 @@ impl LaunchPlan {
 
         let child = cmd
             .spawn()
-            .with_context(|| format!("starting {}", self.larp_exe.display()))?;
+            .with_context(|| format!("starting {}", self.runtime_exe.display()))?;
         Ok((child, log_path))
     }
 }
@@ -228,14 +228,11 @@ mod tests {
         fs::create_dir_all(cache_dir.join("pipelines")).unwrap();
         fs::create_dir_all(&data_dir).unwrap();
 
-        let fake_larp = larp_dir.join("larp.exe");
         let fake_game = game_dir.join("game_scarlett_master.exe");
-        fs::write(&fake_larp, b"MZ").unwrap();
         fs::write(&fake_game, b"MZ").unwrap();
 
         let cfg = LauncherConfig {
             game_exe: fake_game.to_string_lossy().into_owned(),
-            larp_exe: fake_larp.to_string_lossy().into_owned(),
             data_dir: data_dir.to_string_lossy().into_owned(),
             cache_dir: cache_dir.to_string_lossy().into_owned(),
             console: ConsoleProfile::SeriesS,
