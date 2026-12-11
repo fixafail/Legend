@@ -19,7 +19,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -60,9 +60,20 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// Mouse counts not yet given to the camera, packed atomically as `(dx: i32, dy: i32)`
+/// in one `AtomicU64` so concurrent high-rate `add_motion` calls and `take_motion`
+/// drains never split an X/Y diagonal sample across two frames.
+static CAM_DELTA: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn pack_delta(dx: i32, dy: i32) -> u64 {
+    ((dx as u32 as u64) << 32) | (dy as u32 as u64)
+}
+
+#[inline]
+fn unpack_delta(packed: u64) -> (i32, i32) {
+    ((packed >> 32) as u32 as i32, packed as u32 as i32)
+}
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
@@ -146,16 +157,23 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+    if (dx == 0 && dy == 0) || BASE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut cur = CAM_DELTA.load(Ordering::Relaxed);
+    loop {
+        let (cx, cy) = unpack_delta(cur);
+        let next = pack_delta(cx.saturating_add(dx), cy.saturating_add(dy));
+        match CAM_DELTA.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
     }
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    CAM_DELTA.store(0, Ordering::Release);
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -180,8 +198,7 @@ fn take_motion(block: usize) -> (i32, i32) {
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
+    let (dx, dy) = unpack_delta(CAM_DELTA.swap(0, Ordering::AcqRel));
     let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
     *latch = (block, now, dx, dy);
     (dx, dy)
@@ -407,5 +424,42 @@ mod tests {
         super::RADIAL_WHEEL_CACHED.store(prev_wheel, std::sync::atomic::Ordering::SeqCst);
         super::RADIAL_WHEEL_CACHED_US.store(prev_wheel_us, std::sync::atomic::Ordering::SeqCst);
         assert!(live);
+    }
+
+    #[test]
+    fn packed_cam_delta_accumulates_and_drains_atomically_without_xy_tearing() {
+        let prev_base = super::BASE.swap(0x1000, std::sync::atomic::Ordering::SeqCst);
+        super::clear_motion();
+
+        // Multi-threaded producer + consumer stress: every added (1, -1) pair
+        // must drain with `dx == -dy` and exact totals, proving no diagonal
+        // packet is ever torn or lost between threads.
+        let producer = std::thread::spawn(|| {
+            for _ in 0..20_000 {
+                super::add_motion(1, -1);
+            }
+        });
+        let mut total_x: i64 = 0;
+        let mut total_y: i64 = 0;
+        while !producer.is_finished() {
+            let (dx, dy) = super::unpack_delta(
+                super::CAM_DELTA.swap(0, std::sync::atomic::Ordering::AcqRel),
+            );
+            assert_eq!(dx, -dy, "X/Y pair must never tear across drains");
+            total_x += i64::from(dx);
+            total_y += i64::from(dy);
+            std::thread::yield_now();
+        }
+        producer.join().unwrap();
+        let (dx, dy) = super::unpack_delta(
+            super::CAM_DELTA.swap(0, std::sync::atomic::Ordering::AcqRel),
+        );
+        assert_eq!(dx, -dy);
+        total_x += i64::from(dx);
+        total_y += i64::from(dy);
+
+        super::BASE.store(prev_base, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(total_x, 20_000);
+        assert_eq!(total_y, -20_000);
     }
 }

@@ -2297,6 +2297,14 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     }) {
         return hook.map_or(default_ok, |f| f(hwnd as usize));
     }
+    // Prefer the dedicated real-time HWND_MESSAGE + RIDEV_INPUTSINK thread so
+    // high-rate USB mouse packets accumulate lock-free independently of the
+    // title's once-per-frame PeekMessage pump. Keeping `true` here preserves
+    // `RAW_INPUT_HWND == game_hwnd` for focus/map/F10 lifecycle ownership.
+    #[cfg(not(test))]
+    if super::raw_mouse::ensure_started() {
+        return true;
+    }
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
@@ -2386,11 +2394,7 @@ fn os_post_cursor_sync(hwnd: usize) {
 }
 
 #[cfg(windows)]
-fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
-    #[cfg(test)]
-    if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
-        return delta;
-    }
+pub(super) fn read_raw_mouse_delta_live(lparam: isize) -> Option<(i32, i32)> {
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };
@@ -2416,7 +2420,54 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     if (m.usFlags & 1) != 0 {
         return None;
     }
+    if m.lLastX == 0 && m.lLastY == 0 {
+        return None;
+    }
     Some((m.lLastX, m.lLastY))
+}
+
+#[cfg(windows)]
+fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
+    #[cfg(test)]
+    if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
+        return delta;
+    }
+    read_raw_mouse_delta_live(lparam)
+}
+
+/// Lock-free capture/menu/map snapshot polled by the dedicated Raw Input thread.
+#[cfg(all(windows, not(test)))]
+pub(super) fn raw_sink_state() -> Option<(bool, usize, bool, bool)> {
+    let captured = CAPTURED.load(Ordering::Acquire);
+    let cap_hwnd = CAPTURE_HWND.load(Ordering::Acquire);
+    if !captured || cap_hwnd == 0 {
+        return None;
+    }
+    let menu_open = crate::settings::is_open();
+    let last_poll = LAST_MAP_POLL_US.load(Ordering::Acquire);
+    let hint_fresh = last_poll != 0 && super::now().saturating_sub(last_poll) <= MAP_HINT_MAX_AGE_US;
+    let map_open = MAP_RELEASED.load(Ordering::Relaxed)
+        || (hint_fresh && MAP_OPEN_HINT.load(Ordering::Relaxed));
+    Some((captured, cap_hwnd, menu_open, map_open))
+}
+
+/// Shared ingestion path for relative Raw Input mouse deltas from either the
+/// dedicated `HWND_MESSAGE` thread or the fallback game-window `WM_INPUT` path.
+#[cfg(windows)]
+pub(super) fn ingest_raw_mouse_delta(dx: i32, dy: i32) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    crate::vehicle::note_mouse_motion();
+    if deliberate_motion(dx, dy) {
+        super::note_input(super::LastInput::KeyboardMouse);
+    }
+    // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
+    }
 }
 
 #[cfg(windows)]
@@ -2955,23 +3006,11 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !owns_capture(target) {
+            if super::raw_mouse::is_active() || !owns_capture(target) {
                 return false;
             }
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
-                // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    crate::vehicle::note_mouse_motion();
-                }
-                if deliberate_motion(dx, dy) {
-                    super::note_input(super::LastInput::KeyboardMouse);
-                }
-                // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
-                }
+                ingest_raw_mouse_delta(dx, dy);
             }
             false
         }

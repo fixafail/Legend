@@ -25,6 +25,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod raw_mouse;
 mod haptics;
 mod taps;
 mod playstation;
