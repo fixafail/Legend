@@ -220,6 +220,53 @@ fn budget_from(from: u8) -> &'static str {
     }
 }
 
+/// Scales the title's `CATEGORIES` budgets when lowering the pool from `own_pool`
+/// to `new_pool`, protecting non-texture categories (`1..CATEGORIES`: geometry,
+/// vehicles, buildings, animations, map) at `>= 85%` of their title budgets
+/// while capping non-texture categories at `<= 55%` of `total_target` so
+/// Category `0` (textures) keeps at least `45%` of `total_target` and the sum
+/// stays within the uniform `total_target` envelope, 64 KiB aligned.
+pub(crate) fn scale_category_budgets(
+    own_pool: u64,
+    new_pool: u64,
+    own_cats: [u64; CATEGORIES],
+) -> [u64; CATEGORIES] {
+    if new_pool >= own_pool || own_pool == 0 {
+        return own_cats;
+    }
+    let mut uniform = [0u64; CATEGORIES];
+    for (dst, &src) in uniform.iter_mut().zip(&own_cats) {
+        *dst = ((u128::from(src) * u128::from(new_pool) / u128::from(own_pool)) as u64) & !0xFFFF;
+    }
+    let total_target: u64 = uniform.iter().copied().fold(0u64, u64::saturating_add);
+
+    let mut desired = [0u64; CATEGORIES];
+    for i in 1..CATEGORIES {
+        let floor = ((u128::from(own_cats[i]) * 85 / 100) as u64) & !0xFFFF;
+        desired[i] = uniform[i].max(floor).min(own_cats[i] & !0xFFFF);
+    }
+    let non_tex_sum: u64 = desired[1..].iter().copied().fold(0u64, u64::saturating_add);
+    let non_tex_cap = ((u128::from(total_target) * 55 / 100) as u64) & !0xFFFF;
+
+    let mut out = [0u64; CATEGORIES];
+    if non_tex_sum > non_tex_cap && non_tex_sum > 0 {
+        for i in 1..CATEGORIES {
+            out[i] = (((u128::from(desired[i]) * u128::from(non_tex_cap)) / u128::from(non_tex_sum))
+                as u64)
+                & !0xFFFF;
+        }
+    } else {
+        out[1..].copy_from_slice(&desired[1..]);
+    }
+
+    let final_non_tex_sum: u64 = out[1..].iter().copied().fold(0u64, u64::saturating_add);
+    out[0] = total_target
+        .saturating_sub(final_non_tex_sum)
+        .min(own_cats[0])
+        & !0xFFFF;
+    out
+}
+
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
@@ -265,29 +312,33 @@ fn lower_budget() {
         );
         return;
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
+    let mut own_cats = [0u64; CATEGORIES];
+    for (i, slot) in own_cats.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *const u64;
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        *slot = unsafe { at.read_volatile() };
+    }
+    let scaled_cats = scale_category_budgets(own, asked, own_cats);
+    for (i, &budget) in scaled_cats.iter().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: as above.
+        unsafe { at.write_volatile(budget) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(from, Relaxed);
-    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    let mb = |cats: &[u64; CATEGORIES]| {
+        cats.iter().map(|&c| format!("{:.1}", c as f64 / 1048576.0)).collect::<Vec<_>>().join(", ")
+    };
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         source,
-        mb(0),
-        mb(1)
+        mb(&own_cats),
+        mb(&scaled_cats)
     );
 }
 
@@ -1510,6 +1561,90 @@ mod tests {
         assert!(r.held());
         assert!(r.note(t0 + REFUSALS_EVERY, Refused::default()).is_some());
         assert!(!r.held());
+    }
+
+    #[test]
+    fn scale_category_budgets_protects_non_texture_categories_under_tight_vram() {
+        const MIB: u64 = 1 << 20;
+        let own_pool = 6236 * MIB;
+        // Representative console category split: Category 0 dominates (textures),
+        // Categories 1..9 hold geometry, vehicles, buildings, animations, and map.
+        let own_cats: [u64; CATEGORIES] = [
+            4600 * MIB,
+            400 * MIB,
+            300 * MIB,
+            250 * MIB,
+            200 * MIB,
+            150 * MIB,
+            120 * MIB,
+            100 * MIB,
+            66 * MIB,
+            50 * MIB,
+        ];
+        assert_eq!(own_cats.iter().sum::<u64>(), own_pool);
+
+        // Full, larger, or zero pool budgets leave the title's budgets untouched.
+        assert_eq!(scale_category_budgets(own_pool, own_pool, own_cats), own_cats);
+        assert_eq!(scale_category_budgets(own_pool, own_pool + 512 * MIB, own_cats), own_cats);
+        assert_eq!(scale_category_budgets(0, 2000 * MIB, own_cats), own_cats);
+
+        // Mild reduction (90% > 85% floor): scales proportionally without distorting ratios.
+        let mild_pool = 5612 * MIB;
+        let mild = scale_category_budgets(own_pool, mild_pool, own_cats);
+        for i in 1..CATEGORIES {
+            let uniform = ((u128::from(own_cats[i]) * u128::from(mild_pool) / u128::from(own_pool)) as u64) & !0xFFFF;
+            assert_eq!(mild[i], uniform, "mild reduction should match uniform for cat {i}");
+        }
+        assert!(mild.iter().all(|&b| b & 0xFFFF == 0));
+
+        // Tight 8 GB card budget (~2730 MiB): every non-texture category keeps >= 85%
+        // of its console budget while textures absorb the remaining reduction cleanly.
+        let tight_8gb = ((8u64 << 30) / 3) & !0xFFFF;
+        let scaled_8gb = scale_category_budgets(own_pool, tight_8gb, own_cats);
+        let uniform_sum_8gb: u64 = own_cats
+            .iter()
+            .map(|&c| ((u128::from(c) * u128::from(tight_8gb) / u128::from(own_pool)) as u64) & !0xFFFF)
+            .sum();
+        assert!(scaled_8gb.iter().all(|&b| b & 0xFFFF == 0), "all budgets must be 64 KiB aligned");
+        assert!(scaled_8gb.iter().sum::<u64>() <= uniform_sum_8gb);
+        for i in 1..CATEGORIES {
+            let floor = ((u128::from(own_cats[i]) * 85 / 100) as u64) & !0xFFFF;
+            assert_eq!(scaled_8gb[i], floor, "cat {i} should be protected at 85% floor under 8 GB budget");
+        }
+        assert!(
+            scaled_8gb[0] >= ((u128::from(uniform_sum_8gb) * 45 / 100) as u64) & !0xFFFF,
+            "textures (cat 0) must keep at least 45% of total_target"
+        );
+
+        // Extreme budget cap (1600 MiB): desired 85% non-texture floor (~1390 MiB) exceeds
+        // the 55% ceiling (~880 MiB), so non-textures rescale proportionally to <= 55%
+        // while Cat 0 still keeps >= 45% and non-textures still beat uniform scaling.
+        let extreme_pool = 1600 * MIB;
+        let scaled_ext = scale_category_budgets(own_pool, extreme_pool, own_cats);
+        let uniform_sum_ext: u64 = own_cats
+            .iter()
+            .map(|&c| ((u128::from(c) * u128::from(extreme_pool) / u128::from(own_pool)) as u64) & !0xFFFF)
+            .sum();
+        let non_tex_ext: u64 = scaled_ext[1..].iter().sum();
+        let cap_55 = ((u128::from(uniform_sum_ext) * 55 / 100) as u64) & !0xFFFF;
+        assert!(scaled_ext.iter().all(|&b| b & 0xFFFF == 0));
+        assert!(scaled_ext.iter().sum::<u64>() <= uniform_sum_ext);
+        assert!(non_tex_ext <= cap_55, "non-texture categories must not exceed 55% cap");
+        assert!(
+            scaled_ext[0] >= ((u128::from(uniform_sum_ext) * 45 / 100) as u64) & !0xFFFF,
+            "textures must retain at least 45% under extreme cap"
+        );
+        for i in 1..CATEGORIES {
+            let uniform = ((u128::from(own_cats[i]) * u128::from(extreme_pool) / u128::from(own_pool)) as u64) & !0xFFFF;
+            assert!(scaled_ext[i] > uniform, "cat {i} should still exceed naive uniform scaling");
+        }
+
+        // Edge case: zero non-texture categories stay zero and textures take the scaled budget.
+        let mut tex_only = [0u64; CATEGORIES];
+        tex_only[0] = 4096 * MIB;
+        let scaled_tex = scale_category_budgets(4096 * MIB, 2048 * MIB, tex_only);
+        assert_eq!(scaled_tex[0], 2048 * MIB);
+        assert!(scaled_tex[1..].iter().all(|&b| b == 0));
     }
 
     #[test]
