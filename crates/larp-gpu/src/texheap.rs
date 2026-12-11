@@ -119,8 +119,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             match made {
                 Ok(allocator) => {
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
+                        "placed textures: host textures cut from 5 size-segregated D3D12MA pools (8/16/32/{} MB heaps), \
+                         a heap made while the card's budget allows",
                         block() >> 20
                     );
                     Some(allocator)

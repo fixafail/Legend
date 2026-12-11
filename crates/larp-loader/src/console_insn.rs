@@ -803,11 +803,19 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
         }
         Op::ZeroLoop { limit } => {
-            let Some(limit) = gpr(ctx, limit).map(|r| *r) else {
+            let Some(limit_val) = gpr(ctx, limit).map(|r| *r) else {
                 return false;
             };
+            let site = ctx.Rip;
             // SAFETY: forwarded from the caller.
-            return unsafe { zero(ctx, limit, next) };
+            if !unsafe { zero(ctx, limit_val, next) } {
+                return false;
+            }
+            // Patch the verified loop site so subsequent iterations run natively
+            // without kernel VEH exceptions or `VirtualQuery` heap walks.
+            // SAFETY: `site..next` is the live `ZeroLoop` decoded from this thread.
+            unsafe { insertq_thunk::patch_zero_loop(site, next, limit) };
+            return true;
         }
         Op::Rdpru => {
             // MPERF and APERF; any other register reads as zero.

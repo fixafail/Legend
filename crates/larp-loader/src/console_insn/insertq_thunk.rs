@@ -23,8 +23,10 @@
 //! (an exception, a profiler, a crash report) inside one finds the title's
 //! frame. `LARP_PATCH_INSERTQ=0` emulates every execution instead.
 
-/// The switch that turns the patch off.
+/// The switch that turns the `insertq`/`extrq` patch off.
 const SWITCH: &str = "LARP_PATCH_INSERTQ";
+/// The switch that turns the `clzero` zeroing-loop thunk patch off.
+const CLZERO_SWITCH: &str = "LARP_PATCH_CLZERO";
 
 /// Bytes of a thunk page one thunk, its constant and its unwind data take.
 const SLOT: usize = 128;
@@ -37,6 +39,9 @@ const SITES: usize = 512;
 const PROLOG: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0xF0];
 /// `lea rsp, [rsp + 16]`.
 const EPILOG: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0x10];
+/// The 32-byte prolog/epilog used by `clzero` loop thunks (`lea rsp, [rsp -/+ 32]`).
+const PROLOG32: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0xE0];
+const EPILOG32: [u8; 5] = [0x48, 0x8D, 0x64, 0x24, 0x20];
 
 /// Where a thunk's parts sit in its slot, from the slot's start (aligned to
 /// 16, as the constant must be for `pand`). The slot ends with room for its
@@ -207,6 +212,90 @@ fn extrq_layout(dst: usize, len: u8, index: u8) -> Option<Layout> {
     })
 }
 
+/// The slot of the thunk for the title's `clzero` zeroing loop
+/// (`clzero; add rax, 64; cmp rax, <limit>; jb -`): called via a 5-byte
+/// `call rel32` placed at the `clzero` address `at`, it advances the return
+/// address on the stack by `delta = end - (at + 5)` (so `ret` lands directly at
+/// `end` after the original `jb` without overwriting `[at + 5 .. end]`), zeroes
+/// each 64-byte aligned cache line via 4×16B `movdqa`, executes the exact
+/// `add rax, 64; cmp rax, <limit>; jb` loop, and restores `xmm0`, the scratch
+/// GPR, and `rsp` without altering `RFLAGS`.
+fn zero_loop_layout(limit: usize, delta: i8) -> Option<Layout> {
+    // Reject RAX (never a loop limit), RSP (shifted by call + prolog), invalid regs,
+    // or non-positive loop return deltas.
+    if limit == 0 || limit == 4 || limit > 15 || delta <= 0 {
+        return None;
+    }
+    let tmp: u8 = if limit == 1 { 2 } else { 1 }; // RCX (1), or RDX (2) when limit == RCX
+    let lim = limit as u8;
+    let mut code = Vec::with_capacity(SLOT);
+    // Prolog: lea rsp, [rsp - 32]
+    code.extend_from_slice(&PROLOG32);
+    // movdqu [rsp], xmm0
+    code.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x04, 0x24]);
+    // mov [rsp + 0x10], tmp
+    code.extend_from_slice(&[0x48, 0x89, 0x44 | (tmp << 3), 0x24, 0x10]);
+    // add qword ptr [rsp + 0x20], delta  (updates return address from `at + 5` to `end` BEFORE loop flags)
+    code.extend_from_slice(&[0x48, 0x83, 0x44, 0x24, 0x20, delta as u8]);
+    // pxor xmm0, xmm0
+    code.extend_from_slice(&[0x66, 0x0F, 0xEF, 0xC0]);
+
+    let loop_start = code.len();
+    // mov tmp, rax
+    code.extend_from_slice(&[0x48, 0x89, 0xC0 | tmp]);
+    // and tmp, -64  (exact AMD CLZERO 64-byte cache-line alignment; leaves RAX untouched)
+    code.extend_from_slice(&[0x48, 0x83, 0xE0 | tmp, 0xC0]);
+    // movdqa [tmp + 0x00/0x10/0x20/0x30], xmm0
+    code.extend_from_slice(&[0x66, 0x0F, 0x7F, tmp]);
+    code.extend_from_slice(&[0x66, 0x0F, 0x7F, 0x40 | tmp, 0x10]);
+    code.extend_from_slice(&[0x66, 0x0F, 0x7F, 0x40 | tmp, 0x20]);
+    code.extend_from_slice(&[0x66, 0x0F, 0x7F, 0x40 | tmp, 0x30]);
+    // add rax, 0x40
+    code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x40]);
+    // cmp rax, <limit>  (REX.W | REX.R for R8..R15, opcode 0x39 CMP r/m64, r64)
+    let cmp_rex = 0x48 | ((lim >> 3) << 2);
+    let cmp_modrm = 0xC0 | ((lim & 7) << 3);
+    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]);
+    // jb .loop
+    let rel = isize::try_from(loop_start).ok()? - isize::try_from(code.len() + 2).ok()?;
+    let rel8 = i8::try_from(rel).ok()?;
+    code.extend_from_slice(&[0x72, rel8 as u8]);
+
+    // Epilog sequence: EVERY instruction below preserves RFLAGS from the final `cmp rax, <limit>`.
+    // mov tmp, [rsp + 0x10]
+    code.extend_from_slice(&[0x48, 0x8B, 0x44 | (tmp << 3), 0x24, 0x10]);
+    // movdqu xmm0, [rsp]
+    code.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x04, 0x24]);
+    // lea rsp, [rsp + 32]
+    code.extend_from_slice(&EPILOG32);
+    let ret = code.len();
+    code.push(0xC3);
+
+    // UNWIND_INFO, version 1: 5-byte prolog allocates 32 bytes -> UWOP_ALLOC_SMALL (2), OpInfo=(32-8)/8=3 -> 0x32.
+    code.resize(code.len().next_multiple_of(4), 0xCC);
+    let unwind = code.len();
+    code.extend_from_slice(&[
+        0x01,
+        PROLOG32.len() as u8,
+        1,
+        0,
+        PROLOG32.len() as u8,
+        0x32,
+        0,
+        0,
+    ]);
+    let unwind_ret = code.len();
+    code.extend_from_slice(&[0x01, 0, 0, 0]);
+    let functions = code.len();
+    (functions + 2 * 12 <= SLOT).then_some(Layout {
+        bytes: code,
+        ret,
+        unwind,
+        unwind_ret,
+        functions,
+    })
+}
+
 /// The bytes a site of `n` bytes becomes: `call rel32` to the thunk, then a
 /// NOP over the rest, where the thunk returns.
 fn site_bytes(rel: i32, n: usize) -> Option<[u8; 8]> {
@@ -231,11 +320,14 @@ fn span(at: u64, n: usize) -> Option<(u64, usize)> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch, patch_extrq, resumes};
+pub(super) use host::{configure, patch, patch_extrq, patch_zero_loop, resumes};
 
 #[cfg(windows)]
 mod host {
-    use super::{Layout, SITES, SLOT, SWITCH, extrq_layout, layout, site_bytes, span};
+    use super::{
+        CLZERO_SWITCH, Layout, SITES, SLOT, SWITCH, extrq_layout, layout, site_bytes, span,
+        zero_loop_layout,
+    };
     use std::sync::atomic::{
         AtomicBool, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
@@ -338,8 +430,13 @@ mod host {
         pub(super) tried: &'a [AtomicU64],
     }
 
-    /// Whether sites are patched (read once, before the title runs).
+    /// Whether `insertq`/`extrq` sites are patched (read once, before the title runs).
     static ON: AtomicBool = AtomicBool::new(false);
+    /// Whether `clzero` zeroing-loop sites are patched (read once, before the title runs).
+    static CLZERO_ON: AtomicBool = AtomicBool::new(false);
+    /// Diagnostics counters for `clzero` loop sites patched / refused.
+    static CLZERO_PATCHED: AtomicU64 = AtomicU64::new(0);
+    static CLZERO_REFUSED: AtomicU64 = AtomicU64::new(0);
     /// Sites tried: the address shifted left by one, the low bit set when
     /// its bytes are (being) replaced by the call; 0 when free.
     static TRIED: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
@@ -347,10 +444,29 @@ mod host {
     /// holding `REPLACING` touches them).
     static POOL: Pool = Pool::new();
 
-    /// Reads [`SWITCH`] once: on unless it says off.
+    /// Reads [`SWITCH`] and [`CLZERO_SWITCH`] once: on unless turned off (and
+    /// for `clzero`, only when the host CPU lacks hardware `CLZERO`).
     pub(in super::super) fn configure() {
         let on = std::env::var_os(SWITCH).is_none() || larp_core::switch::on(SWITCH);
         ON.store(on, Relaxed);
+        use std::arch::x86_64::__cpuid;
+        // CPUID 8000_0008h EBX bit 0: CLZERO.
+        let has_clzero =
+            __cpuid(0x8000_0000).eax >= 0x8000_0008 && (__cpuid(0x8000_0008).ebx & 1) != 0;
+        if !has_clzero {
+            let clz = std::env::var_os(CLZERO_SWITCH).is_none()
+                || larp_core::switch::on(CLZERO_SWITCH);
+            CLZERO_ON.store(clz, Relaxed);
+            if clz {
+                tracing::info!(
+                    "console instructions: clzero zeroing loops patched to native thunks where they fault ({CLZERO_SWITCH}=0 emulates them)"
+                );
+            } else {
+                tracing::info!(
+                    "console instructions: clzero zeroing loops emulated each time ({CLZERO_SWITCH}=0)"
+                );
+            }
+        }
     }
 
     pub(super) fn tried_in(table: &[AtomicU64], at: u64) -> Option<bool> {
@@ -404,10 +520,10 @@ mod host {
     }
 
     /// Whether the undecodable instruction at `at` is a site this module
-    /// patched: a thread that faulted on its `insertq` and read the bytes
-    /// after they changed runs the call by resuming there.
+    /// patched: a thread that faulted on its `insertq`/`extrq`/`clzero` and read
+    /// the bytes after they changed runs the call by resuming there.
     pub(in super::super) fn resumes(at: u64) -> bool {
-        ON.load(Relaxed) && tried_in(&TRIED, at) == Some(true)
+        (ON.load(Relaxed) || CLZERO_ON.load(Relaxed)) && tried_in(&TRIED, at) == Some(true)
     }
 
     /// Replaces the `insertq xmm<dst>, xmm<src>, len, index` at `at`, ending
@@ -495,6 +611,113 @@ mod host {
             }
         }
         super::super::REPLACING.store(false, Release);
+    }
+
+    /// Replaces the first 5 bytes of the `clzero` zeroing loop `[at .. end)` with
+    /// a `call rel32` to a native SSE2 zeroing thunk ([`zero_loop_layout`]) that
+    /// executes the full loop and returns directly to `end`. Tried once per site.
+    ///
+    /// # Safety
+    /// `at..end` is a live decoded `ZeroLoop` in the process's code.
+    pub(in super::super) unsafe fn patch_zero_loop(at: u64, end: u64, limit: usize) {
+        if !CLZERO_ON.load(Relaxed) || tried_in(&TRIED, at).is_some() || !has_free_slot_in(&TRIED) {
+            return;
+        }
+        if super::super::REPLACING.swap(true, Acquire) {
+            return;
+        }
+        if tried_in(&TRIED, at).is_none() && has_free_slot_in(&TRIED) {
+            let state = State {
+                pool: &POOL,
+                tried: &TRIED,
+            };
+            // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
+            match unsafe { replace_zero_loop_with(&state, at, end, limit) } {
+                Ok(()) => {
+                    let count = CLZERO_PATCHED.fetch_add(1, Relaxed) + 1;
+                    if count == 1 || count.is_power_of_two() {
+                        tracing::info!(
+                            at = format_args!("{at:#x}"),
+                            len = end.wrapping_sub(at),
+                            limit,
+                            patched = count,
+                            refused = CLZERO_REFUSED.load(Relaxed),
+                            "console instruction: clzero zeroing loop calls a native thunk"
+                        );
+                    } else {
+                        tracing::debug!(
+                            at = format_args!("{at:#x}"),
+                            len = end.wrapping_sub(at),
+                            limit,
+                            "console instruction: clzero zeroing loop calls a native thunk"
+                        );
+                    }
+                }
+                Err(why) => {
+                    remember_in(&TRIED, at, false);
+                    let refused = CLZERO_REFUSED.fetch_add(1, Relaxed) + 1;
+                    if refused == 1 {
+                        tracing::info!(
+                            at = format_args!("{at:#x}"),
+                            len = end.wrapping_sub(at),
+                            limit,
+                            "console instruction: clzero zeroing loop left to emulation: {why}"
+                        );
+                    } else {
+                        tracing::debug!(
+                            at = format_args!("{at:#x}"),
+                            len = end.wrapping_sub(at),
+                            limit,
+                            "console instruction: clzero zeroing loop left to emulation: {why}"
+                        );
+                    }
+                }
+            }
+        }
+        super::super::REPLACING.store(false, Release);
+    }
+
+    pub(super) unsafe fn replace_zero_loop_with(
+        state: &State<'_>,
+        at: u64,
+        end: u64,
+        limit: usize,
+    ) -> Result<(), &'static str> {
+        let loop_len = end.wrapping_sub(at);
+        if !(6..=64).contains(&loop_len) {
+            return Err("loop length out of range");
+        }
+        let delta = i8::try_from(loop_len as i64 - 5).map_err(|_| "loop return delta out of i8")?;
+        let slot = zero_loop_layout(limit, delta).ok_or("unsupported limit register")?;
+        let (start, width) = span(at, 5).ok_or("call site crosses a 16-byte boundary")?;
+        if width == 16 && !std::arch::is_x86_feature_detected!("cmpxchg16b") {
+            return Err("no 16-byte compare-exchange");
+        }
+        if !in_image_code(at) {
+            return Err("not code of a mapped image");
+        }
+        if !has_free_slot_in(state.tried) {
+            return Err("no slot left to remember it");
+        }
+        // SAFETY: this thread holds `REPLACING`.
+        let thunk = unsafe { state.pool.place(at, &slot) }?;
+        let rel =
+            i32::try_from(thunk as i64 - (at as i64 + 5)).map_err(|_| "its thunk out of reach")?;
+        let mut new = [0u8; 5];
+        new[0] = 0xE8;
+        new[1..5].copy_from_slice(&rel.to_le_bytes());
+        let mut old = [0u8; 5];
+        // SAFETY: the loop's first 5 bytes, which the processor fetched.
+        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, old.as_mut_ptr(), 5) };
+        if !remember_in(state.tried, at, true) {
+            return Err("no slot left to remember it");
+        }
+        // SAFETY: `start..start + width` holds the 5-byte call site, in an image's code.
+        let written = unsafe { exchange(start, width, (at - start) as usize, &old, &new) };
+        if written.is_err() {
+            forget_patch_in(state.tried, at);
+        }
+        written
     }
 
     /// [`patch`]'s work against explicit pool/table state, `REPLACING` held.
@@ -1121,6 +1344,144 @@ mod tests {
             }
         }
         // SAFETY: freeing the test page allocated above.
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn zero_loop_thunk_matches_emulator_on_memory_rax_flags_and_preserves_state() {
+        use super::{EPILOG32, PROLOG32, SLOT, zero_loop_layout};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        // Invalid registers (RAX=0, RSP=4, >=16) and non-positive deltas must be rejected.
+        assert!(zero_loop_layout(0, 7).is_none());
+        assert!(zero_loop_layout(4, 7).is_none());
+        assert!(zero_loop_layout(16, 7).is_none());
+        assert!(zero_loop_layout(1, 0).is_none());
+        assert!(zero_loop_layout(1, -1).is_none());
+
+        // Verify unwind metadata and slot budget for every valid limit register (1..=3, 5..=15).
+        for limit in (1usize..=15).filter(|&r| r != 4) {
+            let slot = zero_loop_layout(limit, 7).expect("valid zero_loop thunk");
+            assert_eq!(slot.bytes[..5], PROLOG32);
+            assert_eq!(slot.bytes[slot.ret], 0xC3);
+            assert_eq!(slot.bytes[slot.ret - 5..slot.ret], EPILOG32);
+            assert_eq!(
+                slot.bytes[slot.unwind..slot.unwind + 8],
+                [0x01, 5, 1, 0, 5, 0x32, 0, 0]
+            );
+            assert!(slot.functions + 24 <= SLOT);
+        }
+
+        // Execute live thunks on a real RWX test page: build a tiny harness function
+        // `call <thunk>; ud2 (7 bytes skipped by delta=7); ret` so the thunk must
+        // advance the return address past the 7 trap bytes and land on `ret`!
+        // SAFETY: one RWX page for test harness + thunk, freed below.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!page.is_null());
+
+        #[repr(align(64))]
+        struct AlignedBuf([u8; 512]);
+
+        // Test both RCX (limit=1 -> tmp=RDX) and RDX (limit=2 -> tmp=RCX) and high reg R8 (limit=8 -> tmp=RCX).
+        for (limit_reg, unaligned_offset, lines) in [
+            (1usize, 0usize, 4usize),
+            (1, 17, 3),
+            (2, 0, 5),
+            (2, 63, 2),
+            (8, 0, 1),
+            (8, 31, 4),
+            (1, 0, 0), // 0-line limit (rax >= limit on entry): do-while executes exactly 1 line
+        ] {
+            let delta: i8 = 7;
+            let slot = zero_loop_layout(limit_reg, delta).expect("thunk");
+            let thunk_off = 0x100usize;
+            let call_site = page as usize;
+            let thunk_addr = call_site + thunk_off;
+            let rel = (thunk_addr as i64 - (call_site as i64 + 5)) as i32;
+            let mut harness = [0x0Fu8; 13];
+            harness[0] = 0xE8;
+            harness[1..5].copy_from_slice(&rel.to_le_bytes());
+            // 7 trap bytes (0xCC int3) that MUST be skipped by `delta = 7`!
+            harness[5..12].fill(0xCC);
+            harness[12] = 0xC3; // `ret` at `call_site + 12 == call_site + 5 + 7`
+
+            // SAFETY: both harness and thunk fit inside the 4096-byte RWX page.
+            unsafe {
+                std::ptr::copy_nonoverlapping(harness.as_ptr(), page, harness.len());
+                std::ptr::copy_nonoverlapping(
+                    slot.bytes.as_ptr(),
+                    page.add(thunk_off),
+                    slot.bytes.len(),
+                );
+            }
+
+            let mut buf = AlignedBuf([0xA5u8; 512]);
+            let base = buf.0.as_mut_ptr() as u64;
+            // Guard line at [0..64) and trailing line stay untouched; zero starts at +64.
+            let rax_in = base + 64 + unaligned_offset as u64;
+            let limit_val = base + 64 + (lines as u64) * 64;
+            let expected = super::super::zero_loop_run(rax_in, limit_val, 1024);
+
+            let sentinel_xmm0: [u64; 2] = [0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00];
+            let mut xmm0_out = [0u64; 2];
+            let (rax_out, flags_out, rsp_in, rsp_out): (u64, u64, u64, u64);
+            let mut rcx_v = if limit_reg == 1 { limit_val } else { 0xCAFE_0001u64 };
+            let mut rdx_v = if limit_reg == 2 { limit_val } else { 0xCAFE_0002u64 };
+            let mut r8_v = if limit_reg == 8 { limit_val } else { 0xCAFE_0008u64 };
+
+            // SAFETY: calls harness on RWX page with live aligned buffer; restores all scratch regs.
+            unsafe {
+                std::arch::asm!(
+                    "movdqu xmm0, [{xin}]",
+                    "mov {ri}, rsp",
+                    "call {entry}",
+                    "mov {ro}, rsp",
+                    "pushfq",
+                    "pop {fo}",
+                    "movdqu [{xout}], xmm0",
+                    entry = in(reg) call_site,
+                    xin = in(reg) sentinel_xmm0.as_ptr(),
+                    xout = in(reg) xmm0_out.as_mut_ptr(),
+                    ri = out(reg) rsp_in,
+                    ro = out(reg) rsp_out,
+                    fo = out(reg) flags_out,
+                    inout("rax") rax_in => rax_out,
+                    inout("rcx") rcx_v,
+                    inout("rdx") rdx_v,
+                    inout("r8") r8_v,
+                    out("xmm0") _,
+                );
+            }
+
+            assert_eq!(rax_out, expected.rax, "rax mismatch (limit_reg={limit_reg}, off={unaligned_offset}, lines={lines})");
+            assert_eq!(
+                (flags_out as u32) & super::super::ARITHMETIC,
+                expected.flags,
+                "arithmetic flags mismatch (limit_reg={limit_reg}, off={unaligned_offset}, lines={lines})"
+            );
+            assert_eq!(rsp_out, rsp_in, "stack pointer mismatch");
+            assert_eq!(xmm0_out, sentinel_xmm0, "xmm0 must be preserved");
+            assert_eq!(rcx_v, if limit_reg == 1 { limit_val } else { 0xCAFE_0001 });
+            assert_eq!(rdx_v, if limit_reg == 2 { limit_val } else { 0xCAFE_0002 });
+            assert_eq!(r8_v, if limit_reg == 8 { limit_val } else { 0xCAFE_0008 });
+
+            let zero_end = 64 + (expected.iterations as usize) * 64;
+            assert!(buf.0[..64].iter().all(|&b| b == 0xA5), "leading guard corrupted");
+            assert!(buf.0[64..zero_end].iter().all(|&b| b == 0), "zeroed region incomplete");
+            assert!(buf.0[zero_end..].iter().all(|&b| b == 0xA5), "trailing guard corrupted");
+        }
+
+        // SAFETY: freeing test page.
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
     }
 }

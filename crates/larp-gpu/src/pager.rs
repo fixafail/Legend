@@ -87,7 +87,7 @@
 //! slots all handed out), and one that does not match is refused and said
 //! loudly ([`breach`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -346,11 +346,16 @@ fn lower_budget() {
 /// `xmem_pager_init`): hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
     let pages = (len / PAGE) as u32;
+    let keep = arena_keep_pages();
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
-    *state() = Some(State::new(base, pages));
+    *state() = Some(State::new(base, pages, keep));
     lower_budget();
+    tracing::info!(
+        keep_mib = (u64::from(keep) * PAGE as u64) >> 20,
+        "streamed memory: arena committed-page cache active (LARP_ARENA_KEEP=0 disables)"
+    );
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", pages as usize * PAGE),
@@ -533,10 +538,261 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
+/// Default committed-page cache budget (in 64 KiB arena pages) scaled by host
+/// physical RAM: keeps freed arena pages committed up to this limit so hot
+/// streaming churn reuses pages without `VirtualFree(MEM_DECOMMIT)` TLB
+/// shootdowns or `VirtualAlloc(MEM_COMMIT)` kernel faults.
+fn default_arena_keep_pages(total_ram_bytes: u64) -> u32 {
+    let mib: u64 = if total_ram_bytes >= 24 << 30 {
+        256
+    } else if total_ram_bytes >= 14 << 30 {
+        128
+    } else {
+        64
+    };
+    ((mib << 20) / PAGE as u64) as u32
+}
+
+/// Parses `LARP_ARENA_KEEP` (MiB, or `0`/`off`/`false` to disable) with a
+/// RAM-tiered default.
+fn parse_arena_keep_pages(env: Option<&str>, total_ram_bytes: u64) -> u32 {
+    let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_arena_keep_pages(total_ram_bytes);
+    };
+    if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return 0;
+    }
+    if let Ok(mib) = raw.parse::<u64>() {
+        return ((mib.min(2048) << 20) / PAGE as u64) as u32;
+    }
+    default_arena_keep_pages(total_ram_bytes)
+}
+
+pub(crate) fn host_total_ram_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: zeroed `MEMORYSTATUSEX` with `dwLength` set as required by Win32.
+    let mut st: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
+        st.ullTotalPhys
+    } else {
+        16 << 30
+    }
+}
+
+pub(crate) fn arena_keep_pages() -> u32 {
+    static KEEP: OnceLock<u32> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let env = std::env::var("LARP_ARENA_KEEP").ok();
+        parse_arena_keep_pages(env.as_deref(), host_total_ram_bytes())
+    })
+}
+
+/// Tracks which 64 KiB arena pages are currently `MEM_COMMIT` in the OS and
+/// retains up to `keep_limit` freed committed pages in a FIFO pool, evicting in
+/// sorted contiguous batches to minimize `VirtualFree` TLB shootdown IPIs.
+struct CommittedCache {
+    os_committed: Vec<u64>,
+    free_committed: Vec<u64>,
+    free_count: u32,
+    evict_fifo: VecDeque<u32>,
+    keep_limit: u32,
+}
+
+impl CommittedCache {
+    fn new(pages: u32, keep_limit: u32) -> Self {
+        let words = (pages as usize).div_ceil(64);
+        Self {
+            os_committed: vec![0u64; words],
+            free_committed: vec![0u64; words],
+            free_count: 0,
+            evict_fifo: VecDeque::new(),
+            keep_limit,
+        }
+    }
+
+    #[inline]
+    fn bit(map: &[u64], page: u32) -> bool {
+        let idx = (page as usize) >> 6;
+        let mask = 1u64 << (page & 63);
+        map.get(idx).is_some_and(|&w| w & mask != 0)
+    }
+
+    #[inline]
+    fn set_bit(map: &mut [u64], page: u32) {
+        let idx = (page as usize) >> 6;
+        if let Some(w) = map.get_mut(idx) {
+            *w |= 1u64 << (page & 63);
+        }
+    }
+
+    #[inline]
+    fn clear_bit(map: &mut [u64], page: u32) {
+        let idx = (page as usize) >> 6;
+        if let Some(w) = map.get_mut(idx) {
+            *w &= !(1u64 << (page & 63));
+        }
+    }
+
+    /// Ensures `[start, start + count)` are `MEM_COMMIT`, issuing OS commits
+    /// only for contiguous sub-runs not already committed. Rolls back any newly
+    /// committed sub-runs if an OS commit fails.
+    fn acquire(
+        &mut self,
+        start: u32,
+        count: u32,
+        mut commit_run: impl FnMut(u32, u32) -> bool,
+        mut decommit_run: impl FnMut(u32, u32) -> bool,
+    ) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let end = start.saturating_add(count);
+        let mut newly_committed: Vec<(u32, u32)> = Vec::new();
+        let mut p = start;
+        while p < end {
+            if Self::bit(&self.os_committed, p) {
+                p += 1;
+                continue;
+            }
+            let run_start = p;
+            while p < end && !Self::bit(&self.os_committed, p) {
+                p += 1;
+            }
+            let run_len = p - run_start;
+            if !commit_run(run_start, run_len) {
+                for (rs, rl) in newly_committed {
+                    if decommit_run(rs, rl) {
+                        for q in rs..rs + rl {
+                            Self::clear_bit(&mut self.os_committed, q);
+                        }
+                    }
+                }
+                return false;
+            }
+            for q in run_start..run_start + run_len {
+                Self::set_bit(&mut self.os_committed, q);
+            }
+            newly_committed.push((run_start, run_len));
+        }
+        // Mark any previously cached free-committed pages in this range as live.
+        for q in start..end {
+            if Self::bit(&self.free_committed, q) {
+                Self::clear_bit(&mut self.free_committed, q);
+                self.free_count = self.free_count.saturating_sub(1);
+            }
+        }
+        true
+    }
+
+    /// Releases `[start, start + count)` from live use: retains committed pages
+    /// up to `keep_limit` (or immediately decommits when `keep_limit == 0`),
+    /// coalescing evicted runs into sorted contiguous OS decommits.
+    fn release(&mut self, start: u32, count: u32, mut decommit_run: impl FnMut(u32, u32) -> bool) {
+        if count == 0 {
+            return;
+        }
+        let end = start.saturating_add(count);
+        if self.keep_limit == 0 {
+            let mut p = start;
+            while p < end {
+                if !Self::bit(&self.os_committed, p) {
+                    p += 1;
+                    continue;
+                }
+                let run_start = p;
+                while p < end && Self::bit(&self.os_committed, p) {
+                    p += 1;
+                }
+                let run_len = p - run_start;
+                if decommit_run(run_start, run_len) {
+                    for q in run_start..run_start + run_len {
+                        Self::clear_bit(&mut self.os_committed, q);
+                    }
+                }
+            }
+            return;
+        }
+
+        for q in start..end {
+            if Self::bit(&self.os_committed, q) && !Self::bit(&self.free_committed, q) {
+                Self::set_bit(&mut self.free_committed, q);
+                self.free_count += 1;
+                self.evict_fifo.push_back(q);
+            }
+        }
+
+        // Prevent unbounded FIFO growth under heavy page reuse without eviction.
+        let fifo_cap = (self.keep_limit as usize).saturating_mul(4).max(256);
+        if self.evict_fifo.len() > fifo_cap {
+            let free_bits = &self.free_committed;
+            self.evict_fifo.retain(|&p| Self::bit(free_bits, p));
+        }
+
+        if self.free_count <= self.keep_limit {
+            return;
+        }
+        let target = (self.keep_limit * 3) / 4;
+        let to_evict = (self.free_count - target) as usize;
+        let mut evicted = Vec::with_capacity(to_evict);
+        while evicted.len() < to_evict {
+            let Some(p) = self.evict_fifo.pop_front() else {
+                break;
+            };
+            if Self::bit(&self.free_committed, p) {
+                Self::clear_bit(&mut self.free_committed, p);
+                self.free_count = self.free_count.saturating_sub(1);
+                evicted.push(p);
+            }
+        }
+        if evicted.is_empty() {
+            return;
+        }
+        evicted.sort_unstable();
+        let mut i = 0;
+        while i < evicted.len() {
+            let run_start = evicted[i];
+            let mut run_end = run_start + 1;
+            i += 1;
+            while i < evicted.len() && evicted[i] == run_end {
+                run_end += 1;
+                i += 1;
+            }
+            let run_len = run_end - run_start;
+            if decommit_run(run_start, run_len) {
+                for q in run_start..run_end {
+                    Self::clear_bit(&mut self.os_committed, q);
+                }
+            }
+        }
+    }
+}
+
+/// GPU/texture release notifications collected under `STATE` and dispatched
+/// immediately after dropping `STATE` (while `Locked` still prevents address reuse).
+#[derive(Default)]
+struct DeferredNotify {
+    released: Vec<(usize, usize)>,
+    unmapped: Vec<(usize, usize)>,
+}
+
+impl DeferredNotify {
+    fn flush(self) {
+        for (addr, len) in self.released {
+            crate::pieces::released(addr, len);
+            crate::rt::released(addr, len);
+        }
+        for (addr, len) in self.unmapped {
+            crate::texevents::unmapped(addr, len);
+        }
+    }
+}
+
 struct State {
     base: usize,
     pages: u32,
     buddy: Buddy,
+    cache: CommittedCache,
     /// Live blocks by first page.
     blocks: BTreeMap<u32, Block>,
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
@@ -578,11 +834,12 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 }
 
 impl State {
-    fn new(base: usize, pages: u32) -> State {
+    fn new(base: usize, pages: u32, keep_limit: u32) -> State {
         State {
             base,
             pages,
             buddy: Buddy::new(pages),
+            cache: CommittedCache::new(pages, keep_limit),
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
@@ -619,39 +876,51 @@ impl State {
     }
 
     /// A block nothing holds any more, its first `committed` pages
-    /// committed, goes back to the free ones and its pages to the system,
-    /// unless a storage read still writes it: then it rests as it is.
+    /// committed, goes back to the free ones and its pages to the committed
+    /// cache (or the system), unless a storage read still writes it: then it
+    /// rests as it is.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            let base = self.base;
+            self.cache.release(page, committed, |p, n| Self::decommit_at(base, p, n));
             self.buddy.give(page, order);
         }
     }
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
-        let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let State { base, resting, buddy, cache, .. } = self;
+        let base = *base;
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                cache.release(page, committed, |p, n| Self::decommit_at(base, p, n));
                 buddy.give(page, order);
             },
         );
     }
 
-    /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// Commits `pages` pages from `page`, reusing any pages already committed
+    /// in the arena cache; false if the host refused.
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
+        let base = self.base;
+        self.cache.acquire(
+            page,
+            pages,
+            |p, n| Self::commit_at(base, p, n),
+            |p, n| Self::decommit_at(base, p, n),
+        )
+    }
+
+    fn commit_at(base: usize, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
-        let (at, len) = (self.address(page), pages as usize * PAGE);
+        let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
@@ -669,15 +938,7 @@ impl State {
         true
     }
 
-    /// The `pages` committed pages from `page`, of a block that goes back
-    /// to the free ones, go back to the system. Refused (said): they stay
-    /// committed and counted, a later hand-out's commit finds them so, and
-    /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
-    }
-
-    fn decommit_at(base: usize, page: u32, pages: u32) {
+    fn decommit_at(base: usize, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
@@ -693,10 +954,11 @@ impl State {
                 error = std::io::Error::last_os_error().to_string(),
                 "streamed memory: the host refused to decommit pages of the arena; they stay committed"
             );
-            return;
+            return false;
         }
         add(DECOMMITS, 1);
         COMMITTED.fetch_sub(len as u64, Relaxed);
+        true
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -721,7 +983,14 @@ impl State {
 
     /// Gives back the block at `address` that was handed out as `kind` for
     /// `bytes`: its bytes counted, or None (said) if no such block is live.
-    fn unblock(&mut self, address: usize, bytes: u64, kind: Kind, what: &str) -> Option<Block> {
+    fn unblock(
+        &mut self,
+        address: usize,
+        bytes: u64,
+        kind: Kind,
+        what: &str,
+        notify: &mut DeferredNotify,
+    ) -> Option<Block> {
         let page = self.page_of(address).filter(|&p| self.address(p) == address);
         let Some((page, b)) = page.and_then(|p| Some((p, *self.blocks.get(&p)?))) else {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
@@ -739,10 +1008,8 @@ impl State {
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
-        crate::rt::released(address, PAGE << b.order);
+        // Dispatched after `STATE` drops (while `Locked` still protects address reuse).
+        notify.released.push((address, PAGE << b.order));
         Some(b)
     }
 
@@ -808,7 +1075,7 @@ impl State {
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
     /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) {
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str, notify: &mut DeferredNotify) {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
             return;
@@ -848,10 +1115,8 @@ impl State {
             return;
         }
         s.used &= !mask;
-        // The buffers whose memory lies in the slots have their pieces
-        // released, and the ray-tracing structures named in them end.
-        crate::pieces::released(address, (n as usize) << 12);
-        crate::rt::released(address, (n as usize) << 12);
+        // Dispatched after `STATE` drops (while `Locked` still protects address reuse).
+        notify.released.push((address, (n as usize) << 12));
         if s.used != 0 {
             self.set_small(page, s);
             return;
@@ -864,7 +1129,7 @@ impl State {
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
-        crate::texevents::unmapped(at, PAGE);
+        notify.unmapped.push((at, PAGE));
     }
 }
 
@@ -931,6 +1196,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         done += 1;
     }
     if done < count {
+        let mut notify = DeferredNotify::default();
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
         for i in (0..done).rev() {
@@ -938,13 +1204,15 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back", &mut notify);
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
+                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back", &mut notify);
             }
         }
         add(REFUSED_MAPS, 1);
+        drop(g);
+        notify.flush();
         return false;
     }
     for i in 0..count {
@@ -989,12 +1257,13 @@ pub unsafe fn free_map(map: *mut u8) {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
         return;
     };
+    let mut notify = DeferredNotify::default();
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        trim(st, &t, at, size, kept);
+        trim(st, &t, at, size, kept, &mut notify);
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -1009,27 +1278,31 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            st.unslot(&t, at, slots_for(size), "a map's small chunk", &mut notify);
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
         let bytes = round64k(size);
-        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
+        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk", &mut notify).is_none() {
             continue;
         }
         t.set_used(t.used().wrapping_sub(bytes));
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
-            crate::texevents::unmapped(at, bytes as usize);
+            notify.unmapped.push((at, bytes as usize));
         }
     }
+    // Drop `STATE` before running GPU/texture release callbacks (while `t` still
+    // holds `g_xmem_pager_lock`, preventing arena address reuse).
+    drop(g);
+    notify.flush();
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
 /// (the title's release of a map with a page count): the 64 KiB pages past
 /// the kept slots' go back (and leave the title's count), and the kept
 /// slots' last page becomes a small page whose slots past them go back.
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
+fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16, notify: &mut DeferredNotify) {
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
@@ -1053,7 +1326,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
             return;
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", notify);
         }
         return;
     }
@@ -1069,7 +1342,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", notify);
     }
 }
 
@@ -1657,5 +1930,81 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn arena_keep_pages_scales_with_ram_and_honors_env_override() {
+        assert_eq!(parse_arena_keep_pages(None, 32 << 30), 256 * 16);
+        assert_eq!(parse_arena_keep_pages(None, 16 << 30), 128 * 16);
+        assert_eq!(parse_arena_keep_pages(None, 8 << 30), 64 * 16);
+        assert_eq!(parse_arena_keep_pages(Some("0"), 32 << 30), 0);
+        assert_eq!(parse_arena_keep_pages(Some("off"), 32 << 30), 0);
+        assert_eq!(parse_arena_keep_pages(Some("512"), 16 << 30), 512 * 16);
+        assert_eq!(parse_arena_keep_pages(Some("99999"), 32 << 30), 2048 * 16);
+    }
+
+    #[test]
+    fn committed_cache_reuses_hot_pages_coalesces_evictions_and_rolls_back_on_failure() {
+        let mut cache = CommittedCache::new(64, 8);
+        let mut commits = Vec::new();
+        let mut decommits = Vec::new();
+
+        // First acquire of [0..6) commits all 6 pages in one contiguous call.
+        assert!(cache.acquire(0, 6, |p, n| { commits.push((p, n)); true }, |p, n| { decommits.push((p, n)); true }));
+        assert_eq!(commits, vec![(0, 6)]);
+        assert!(decommits.is_empty());
+
+        // Release [0..6): fits under keep_limit=8, so zero decommits.
+        cache.release(0, 6, |p, n| { decommits.push((p, n)); true });
+        assert!(decommits.is_empty());
+        assert_eq!(cache.free_count, 6);
+
+        // Re-acquire [2..8): [2..6) hits cache, only [6..8) calls OS commit!
+        commits.clear();
+        assert!(cache.acquire(2, 6, |p, n| { commits.push((p, n)); true }, |p, n| { decommits.push((p, n)); true }));
+        assert_eq!(commits, vec![(6, 2)]);
+        assert_eq!(cache.free_count, 2); // pages 0, 1 still free-committed
+
+        // Acquire [10..18) and release both [2..8) and [10..18) -> 16 free > 8 -> trims to 6 (10 evicted, coalesced!).
+        assert!(cache.acquire(10, 8, |p, n| { commits.push((p, n)); true }, |p, n| { decommits.push((p, n)); true }));
+        cache.release(2, 6, |p, n| { decommits.push((p, n)); true });
+        assert!(decommits.is_empty()); // 8 <= 8
+        cache.release(10, 8, |p, n| { decommits.push((p, n)); true });
+        assert_eq!(cache.free_count, 6);
+        let evicted_pages: u32 = decommits.iter().map(|&(_, n)| n).sum();
+        assert_eq!(evicted_pages, 10);
+        // Contiguous evicted runs were coalesced (<= 3 runs for 10 pages).
+        assert!(decommits.len() <= 3, "expected coalesced decommits, got {decommits:?}");
+
+        // Simulated OS commit failure on second sub-run rolls back ONLY the newly committed first sub-run.
+        let mut cache2 = CommittedCache::new(32, 8);
+        assert!(cache2.acquire(4, 2, |_, _| true, |_, _| true));
+        cache2.release(4, 2, |_, _| true); // [4..6) already committed
+        let mut rolled_back = Vec::new();
+        let mut calls = 0;
+        let ok = cache2.acquire(
+            2,
+            8,
+            |_, _| {
+                calls += 1;
+                calls == 1 // [2..4) succeeds, [6..10) fails
+            },
+            |p, n| {
+                rolled_back.push((p, n));
+                true
+            },
+        );
+        assert!(!ok);
+        assert_eq!(rolled_back, vec![(2, 2)]);
+        assert!(!CommittedCache::bit(&cache2.os_committed, 2));
+        assert!(CommittedCache::bit(&cache2.os_committed, 4));
+        assert_eq!(cache2.free_count, 2);
+
+        // Zero keep_limit immediately decommits every released page.
+        let mut immediate = CommittedCache::new(32, 0);
+        let mut imm_decommits = Vec::new();
+        assert!(immediate.acquire(0, 4, |_, _| true, |_, _| true));
+        immediate.release(0, 4, |p, n| { imm_decommits.push((p, n)); true });
+        assert_eq!(imm_decommits, vec![(0, 4)]);
     }
 }

@@ -28,8 +28,14 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
-    // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
-    D3D12MA::Pool* pools[3];
+    // Five size-segregated pools so small/medium streaming churn never fragments
+    // or contends with multi-megabyte textures or RT/DS targets:
+    // [0] 4 KiB-aligned tiny non-RT textures (<= 128 KiB, 8 MiB blocks)
+    // [1] RT/DS targets (`block` = 32/64 MiB)
+    // [2] Medium non-RT textures (<= 1 MiB, 16 MiB blocks)
+    // [3] Large non-RT textures (1 MiB < size <= 4 MiB, 32 MiB blocks)
+    // [4] XLarge non-RT textures (> 4 MiB, `block` = 32/64 MiB)
+    D3D12MA::Pool* pools[5];
     UINT64 block;
 };
 
@@ -37,7 +43,11 @@ static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
-// The allocator and its pools of heaps of `block` bytes.
+static UINT64 min_u64(UINT64 a, UINT64 b) {
+    return a < b ? a : b;
+}
+
+// The allocator and its five size-segregated pools (`block` is 32 MiB on <10 GiB GPUs, 64 MiB otherwise).
 extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
@@ -48,16 +58,19 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     Heaps made = {};
     made.block = block;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
-    // Pool 2 only holds 4 KiB-aligned small textures (<= SMALL_MOST = 128 KiB),
-    // so capping its heap blocks at 8 MiB reduces stranded fragmentation 4x-8x
-    // and lets blocks empty sooner on 8-12 GB cards without touching larger pools.
-    static const UINT64 SMALL_POOL_BLOCK = 8ULL << 20;
-    const UINT64 small_block = (block < SMALL_POOL_BLOCK) ? block : SMALL_POOL_BLOCK;
-    for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
+    const UINT64 pool_blocks[5] = {
+        min_u64(block, 8ULL << 20),   // [0] 4K-aligned tiny (<= 128 KiB)
+        block,                         // [1] RT/DS targets
+        min_u64(block, 16ULL << 20),  // [2] Medium non-RT (<= 1 MiB)
+        min_u64(block, 32ULL << 20),  // [3] Large non-RT (1..4 MiB)
+        block,                         // [4] XLarge non-RT (> 4 MiB)
+    };
+    for (int i = 0; SUCCEEDED(hr) && i < 5; ++i) {
         D3D12MA::POOL_DESC pool = {};
+        pool.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
-        pool.BlockSize = (i == 2) ? small_block : block;
+        pool.BlockSize = pool_blocks[i];
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -126,12 +139,26 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         hr = heaps->allocator->AllocateMemory(&own, info, &piece);
         *how = 2;
     } else {
+        int pool_idx;
+        if (target) {
+            pool_idx = 1;
+        } else if (on_small) {
+            pool_idx = 0;
+        } else if (info->SizeInBytes <= (1ULL << 20)) {
+            pool_idx = 2;
+        } else if (info->SizeInBytes <= (4ULL << 20)) {
+            pool_idx = 3;
+        } else {
+            pool_idx = 4;
+        }
+        const D3D12MA::ALLOCATION_FLAGS strat =
+            target ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
         D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.CustomPool = heaps->pools[pool_idx];
+        in.Flags = strat | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = strat;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }
