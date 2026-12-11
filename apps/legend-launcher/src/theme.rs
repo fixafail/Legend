@@ -310,7 +310,8 @@ pub fn danger_button(ui: &mut Ui, label: &str) -> egui::Response {
     )
 }
 
-/// Renders a single labeled ComboBox row aligned in a two-column form grid.
+/// Renders a compact single-line labeled ComboBox row aligned in a two-column form grid.
+/// The explanatory `hint` appears cleanly as a hover tooltip so all tabs fit without scrollbars.
 pub fn combo_row(
     ui: &mut Ui,
     id_salt: &str,
@@ -320,19 +321,17 @@ pub fn combo_row(
     choices: &[(&str, &str)],
 ) -> bool {
     let mut changed = false;
-    ui.vertical(|ui| {
-        ui.label(egui::RichText::new(label).size(13.0).strong().color(TEXT_PRIMARY));
-        if !hint.is_empty() {
-            ui.label(egui::RichText::new(hint).size(11.0).color(TEXT_MUTED));
-        }
-    });
+    let lbl = ui.label(egui::RichText::new(label).size(12.5).strong().color(TEXT_PRIMARY));
+    if !hint.is_empty() {
+        lbl.on_hover_text(hint);
+    }
     let selected_text = choices
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(current))
         .map_or(current.as_str(), |(_, l)| *l);
-    egui::ComboBox::from_id_salt(id_salt)
+    let combo = egui::ComboBox::from_id_salt(id_salt)
         .selected_text(selected_text)
-        .width(240.0)
+        .width(210.0)
         .show_ui(ui, |ui| {
             for &(value, display) in choices {
                 let is_sel = current.eq_ignore_ascii_case(value);
@@ -342,6 +341,9 @@ pub fn combo_row(
                 }
             }
         });
+    if !hint.is_empty() {
+        combo.response.on_hover_text(hint);
+    }
     ui.end_row();
     changed
 }

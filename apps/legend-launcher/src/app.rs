@@ -288,47 +288,63 @@ impl LegendApp {
     }
 
     fn draw_header(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let banner_h = 114.0;
+        let banner_h = 152.0;
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, banner_h), egui::Sense::hover());
 
         if let Some(tex) = &self.banner_tex {
-            // Preserve banner aspect ratio cleanly without squashing the right-hand eagle.
+            // Draw the right-side pixel-art hero composition at full uncropped height
+            // (native aspect ratio) and seamlessly extend the left-edge indigo/copperbar
+            // band across the remaining left header width so characters are never cropped.
             let tex_size = tex.size_vec2();
-            let target_aspect = rect.width() / rect.height().max(1.0);
             let src_aspect = tex_size.x / tex_size.y.max(1.0);
-            let uv = if target_aspect > src_aspect {
-                let frac = src_aspect / target_aspect;
-                let v0 = ((1.0 - frac) * 0.42).clamp(0.0, 0.5);
-                Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(1.0, (v0 + frac).min(1.0)))
-            } else {
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
-            };
-            ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+            let art_w = (rect.height() * src_aspect).min(rect.width());
+            let art_left = rect.right() - art_w;
+            if art_left > rect.left() {
+                let left_rect = Rect::from_min_max(rect.min, Pos2::new(art_left + 1.0, rect.bottom()));
+                let left_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(0.06, 1.0));
+                ui.painter().image(tex.id(), left_rect, left_uv, Color32::WHITE);
+            }
+            let art_rect = Rect::from_min_max(Pos2::new(art_left, rect.top()), rect.max);
+            ui.painter().image(
+                tex.id(),
+                art_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
         } else {
             ui.painter().rect_filled(rect, CornerRadius::ZERO, PANEL_RECESSED);
         }
 
-        // Subtle left-side scrim for sharp typography contrast over the grid.
-        let scrim = Rect::from_min_max(rect.min, Pos2::new(rect.left() + 460.0, rect.bottom()));
-        ui.painter().rect_filled(
-            scrim,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(0x0B, 0x0E, 0x1E, 145),
-        );
+        // Smooth graduated left-side scrim so title text pops over the copperbar & grid
+        // with zero hard vertical edge against the right-side pixel-art heroes.
+        let scrim_w = 540.0_f32.min(rect.width() * 0.52);
+        let steps = 12usize;
+        let step_w = scrim_w / steps as f32;
+        for i in 0..steps {
+            let t = i as f32 / steps as f32;
+            let alpha = ((1.0 - t * t) * 165.0) as u8;
+            let x0 = rect.left() + i as f32 * step_w;
+            let x1 = x0 + step_w + 0.5;
+            ui.painter().rect_filled(
+                Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom())),
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0x0B, 0x0E, 0x1E, alpha),
+            );
+        }
 
         let p = ui.painter();
         p.text(
-            Pos2::new(rect.left() + 24.0, rect.top() + 22.0),
+            Pos2::new(rect.left() + 26.0, rect.top() + 38.0),
             egui::Align2::LEFT_TOP,
             "LEGEND",
-            egui::FontId::proportional(30.0),
+            egui::FontId::proportional(32.0),
             TEXT_PRIMARY,
         );
 
         // Automatic version badge pill beside title.
         let badge = version_badge();
-        let badge_pos = Pos2::new(rect.left() + 158.0, rect.top() + 28.0);
+        let badge_pos = Pos2::new(rect.left() + 168.0, rect.top() + 45.0);
         let badge_galley = p.layout_no_wrap(badge, egui::FontId::monospace(11.5), C64_CYAN);
         let badge_rect = Rect::from_min_size(
             badge_pos,
@@ -337,7 +353,7 @@ impl LegendApp {
         p.rect_filled(
             badge_rect,
             CornerRadius::same(11),
-            Color32::from_rgba_unmultiplied(0x11, 0x18, 0x33, 225),
+            Color32::from_rgba_unmultiplied(0x11, 0x18, 0x33, 230),
         );
         p.rect_stroke(
             badge_rect,
@@ -352,10 +368,10 @@ impl LegendApp {
         );
 
         p.text(
-            Pos2::new(rect.left() + 25.0, rect.top() + 62.0),
+            Pos2::new(rect.left() + 27.0, rect.top() + 82.0),
             egui::Align2::LEFT_TOP,
             "XBOX SERIES COMPATIBILITY LAYER  ·  NATIVE WORKBENCH LAUNCHER",
-            egui::FontId::proportional(11.0),
+            egui::FontId::proportional(11.5),
             TEXT_SECONDARY,
         );
 
@@ -808,284 +824,273 @@ impl LegendApp {
     fn draw_graphics_tab(&mut self, ui: &mut Ui) {
         let mut changed = false;
 
-        // Card 1: Console, Display & Upscaling
-        workbench_card(ui, |ui| {
-            section_heading(ui, "Display & Upscaling");
-            egui::Grid::new("gfx_display_grid")
-                .num_columns(2)
-                .spacing(Vec2::new(24.0, 10.0))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Console Profile").size(13.0).strong());
-                        ui.label(
-                            egui::RichText::new("Passed via --console (Series S lowers VRAM targets)")
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.cfg.console == ConsoleProfile::SeriesX, "Series X")
-                            .clicked()
-                        {
-                            self.cfg.console = ConsoleProfile::SeriesX;
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_label(self.cfg.console == ConsoleProfile::SeriesS, "Series S")
-                            .clicked()
-                        {
-                            self.cfg.console = ConsoleProfile::SeriesS;
-                            changed = true;
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Output Resolution").size(13.0).strong());
-                        ui.label(
-                            egui::RichText::new("settings.ini [picture] resolution (takes effect on start)")
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        let current_label = if self.gfx.use_custom_resolution {
-                            "Custom (WxH)"
-                        } else {
-                            RESOLUTION_CHOICES
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(&self.gfx.resolution))
-                                .map_or(self.gfx.resolution.as_str(), |(_, l)| *l)
-                        };
-                        egui::ComboBox::from_id_salt("gfx_resolution")
-                            .selected_text(current_label)
-                            .width(240.0)
-                            .show_ui(ui, |ui| {
-                                for &(val, lbl) in RESOLUTION_CHOICES {
-                                    let sel = !self.gfx.use_custom_resolution
-                                        && self.gfx.resolution.eq_ignore_ascii_case(val);
-                                    if ui.selectable_label(sel, lbl).clicked() {
-                                        self.gfx.use_custom_resolution = false;
-                                        self.gfx.resolution = val.to_owned();
-                                        changed = true;
-                                    }
-                                }
+        ui.columns(2, |cols| {
+            // Left column: Display & Upscaling + Frame Pacing / Reflex / FG
+            cols[0].vertical(|ui| {
+                workbench_card(ui, |ui| {
+                    section_heading(ui, "Display & Upscaling");
+                    egui::Grid::new("gfx_display_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(16.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("Console Profile").size(12.5).strong())
+                                .on_hover_text("Passed via --console (Series S lowers VRAM targets)");
+                            ui.horizontal(|ui| {
                                 if ui
-                                    .selectable_label(self.gfx.use_custom_resolution, "Custom (WxH)...")
+                                    .selectable_label(self.cfg.console == ConsoleProfile::SeriesX, "Series X")
                                     .clicked()
                                 {
-                                    self.gfx.use_custom_resolution = true;
-                                    if self.gfx.custom_resolution.is_empty() {
-                                        self.gfx.custom_resolution = "2560x1440".to_owned();
-                                    }
+                                    self.cfg.console = ConsoleProfile::SeriesX;
+                                    changed = true;
+                                }
+                                if ui
+                                    .selectable_label(self.cfg.console == ConsoleProfile::SeriesS, "Series S")
+                                    .clicked()
+                                {
+                                    self.cfg.console = ConsoleProfile::SeriesS;
                                     changed = true;
                                 }
                             });
-                        if self.gfx.use_custom_resolution {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.gfx.custom_resolution)
-                                    .desired_width(110.0)
-                                    .hint_text("2560x1440"),
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Output Resolution").size(12.5).strong())
+                                .on_hover_text("settings.ini [picture] resolution (takes effect on start)");
+                            ui.horizontal(|ui| {
+                                let current_label = if self.gfx.use_custom_resolution {
+                                    "Custom (WxH)"
+                                } else {
+                                    RESOLUTION_CHOICES
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(&self.gfx.resolution))
+                                        .map_or(self.gfx.resolution.as_str(), |(_, l)| *l)
+                                };
+                                egui::ComboBox::from_id_salt("gfx_resolution")
+                                    .selected_text(current_label)
+                                    .width(210.0)
+                                    .show_ui(ui, |ui| {
+                                        for &(val, lbl) in RESOLUTION_CHOICES {
+                                            let sel = !self.gfx.use_custom_resolution
+                                                && self.gfx.resolution.eq_ignore_ascii_case(val);
+                                            if ui.selectable_label(sel, lbl).clicked() {
+                                                self.gfx.use_custom_resolution = false;
+                                                self.gfx.resolution = val.to_owned();
+                                                changed = true;
+                                            }
+                                        }
+                                        if ui
+                                            .selectable_label(self.gfx.use_custom_resolution, "Custom (WxH)...")
+                                            .clicked()
+                                        {
+                                            self.gfx.use_custom_resolution = true;
+                                            if self.gfx.custom_resolution.is_empty() {
+                                                self.gfx.custom_resolution = "2560x1440".to_owned();
+                                            }
+                                            changed = true;
+                                        }
+                                    });
+                                if self.gfx.use_custom_resolution {
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.gfx.custom_resolution)
+                                            .desired_width(92.0)
+                                            .hint_text("2560x1440"),
+                                    );
+                                    if resp.changed() {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            changed |= combo_row(
+                                ui,
+                                "gfx_upscaler",
+                                "Upscaler",
+                                "DLSS, AMD FSR (4/3.1), DittoSR, or title built-in",
+                                &mut self.gfx.upscaler,
+                                UPSCALER_CHOICES,
                             );
-                            if resp.changed() {
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.end_row();
+                            changed |= combo_row(
+                                ui,
+                                "gfx_upscaler_mode",
+                                "Upscaler Mode",
+                                "Internal render scale ratio while upscaling",
+                                &mut self.gfx.upscaler_mode,
+                                UPSCALER_MODE_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_sharpening",
+                                "Upscaler Sharpening",
+                                "FSR RCAS / NVIDIA Image Scaling sharpness",
+                                &mut self.gfx.upscaler_sharpening,
+                                SHARPENING_CHOICES,
+                            );
+                        });
 
-                    changed |= combo_row(
-                        ui,
-                        "gfx_upscaler",
-                        "Upscaler",
-                        "DLSS, AMD FSR (4/3.1), DittoSR, or title built-in",
-                        &mut self.gfx.upscaler,
-                        UPSCALER_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_upscaler_mode",
-                        "Upscaler Mode",
-                        "Internal render scale ratio while upscaling",
-                        &mut self.gfx.upscaler_mode,
-                        UPSCALER_MODE_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_sharpening",
-                        "Upscaler Sharpening",
-                        "FSR RCAS / NVIDIA Image Scaling sharpness",
-                        &mut self.gfx.upscaler_sharpening,
-                        SHARPENING_CHOICES,
-                    );
+                    if self.gfx.has_series_s_native_warning(self.cfg.console) {
+                        ui.add_space(6.0);
+                        callout_banner(
+                            ui,
+                            LedStatus::Warn,
+                            "Native mode + Series S increases internal targets and may cause VRAM/device-lost errors on 8 GB GPUs. Prefer Quality or Balanced.",
+                        );
+                    }
+                    if self.gfx.has_nonstandard_resolution_note() {
+                        ui.add_space(6.0);
+                        callout_banner(
+                            ui,
+                            LedStatus::Info,
+                            "Custom value outside built-in larp table (720p, 1080p, 1440p, 3440x1440, 4K) may be ignored.",
+                        );
+                    }
                 });
 
-            if self.gfx.has_series_s_native_warning(self.cfg.console) {
-                ui.add_space(8.0);
-                callout_banner(
-                    ui,
-                    LedStatus::Warn,
-                    "Native upscaler mode paired with Series S increases internal render targets significantly and may trigger VRAM pressure or device-lost errors on 8 GB GPUs. Prefer Quality, Balanced, or Performance.",
-                );
-            }
-            if self.gfx.has_nonstandard_resolution_note() {
-                ui.add_space(8.0);
-                callout_banner(
-                    ui,
-                    LedStatus::Info,
-                    "Note: larp validates resolutions against its built-in table (720p, 936p, 1080p, 1440p, 3440x1440, 3840x1200, 4K, 5120x1440). Non-standard custom values may be ignored by larp.",
-                );
-            }
-        });
+                ui.add_space(10.0);
 
-        ui.add_space(10.0);
-
-        // Card 2: Frame Pacing, Reflex & Frame Generation
-        workbench_card(ui, |ui| {
-            section_heading(ui, "Frame Pacing, Reflex & Frame Generation");
-            egui::Grid::new("gfx_pacing_grid")
-                .num_columns(2)
-                .spacing(Vec2::new(24.0, 10.0))
-                .show(ui, |ui| {
-                    changed |= combo_row(
-                        ui,
-                        "gfx_fps_cap",
-                        "Frame Rate Cap",
-                        "Passed cleanly via LARP_FRAME_RATE (supports up to 1000)",
-                        &mut self.cfg.frame_rate_cap,
-                        FRAME_RATE_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_reflex",
-                        "NVIDIA Reflex",
-                        "Reduces render queue latency (NVIDIA GPUs)",
-                        &mut self.gfx.reflex,
-                        REFLEX_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_fg",
-                        "Frame Generation",
-                        "Generated intermediate frames (requires an active upscaler)",
-                        &mut self.gfx.frame_generation,
-                        FRAME_GEN_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_fg_gen",
-                        "Frame Generator Backend",
-                        "DLSS FG, FSR FG, MVFG (any GPU), or DittoSR",
-                        &mut self.gfx.frame_generator,
-                        FRAME_GENERATOR_CHOICES,
-                    );
+                workbench_card(ui, |ui| {
+                    section_heading(ui, "Frame Pacing, Reflex & Frame Generation");
+                    egui::Grid::new("gfx_pacing_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(16.0, 8.0))
+                        .show(ui, |ui| {
+                            changed |= combo_row(
+                                ui,
+                                "gfx_fps_cap",
+                                "Frame Rate Cap",
+                                "Passed cleanly via LARP_FRAME_RATE (supports up to 1000)",
+                                &mut self.cfg.frame_rate_cap,
+                                FRAME_RATE_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_reflex",
+                                "NVIDIA Reflex",
+                                "Reduces render queue latency (NVIDIA GPUs)",
+                                &mut self.gfx.reflex,
+                                REFLEX_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_fg",
+                                "Frame Generation",
+                                "Generated intermediate frames (requires an active upscaler)",
+                                &mut self.gfx.frame_generation,
+                                FRAME_GEN_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_fg_gen",
+                                "Frame Generator Backend",
+                                "DLSS FG, FSR FG, MVFG (any GPU), or DittoSR",
+                                &mut self.gfx.frame_generator,
+                                FRAME_GENERATOR_CHOICES,
+                            );
+                        });
                 });
-
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                led_pill(
-                    ui,
-                    "nvngx_dlss.dll",
-                    if self.hw.dlss_present { "Found" } else { "Not Found" },
-                    if self.hw.dlss_present {
-                        LedStatus::Ok
-                    } else {
-                        LedStatus::Warn
-                    },
-                    None,
-                );
-                led_pill(
-                    ui,
-                    "nvngx_dlssg.dll",
-                    if self.hw.dlss_fg_present { "Found" } else { "Not Found" },
-                    if self.hw.dlss_fg_present {
-                        LedStatus::Ok
-                    } else {
-                        LedStatus::Warn
-                    },
-                    None,
-                );
-                led_pill(
-                    ui,
-                    "FSR Loader DLL",
-                    if self.hw.fsr_present { "Found" } else { "Not Found" },
-                    if self.hw.fsr_present {
-                        LedStatus::Ok
-                    } else {
-                        LedStatus::Warn
-                    },
-                    None,
-                );
             });
-        });
 
-        ui.add_space(10.0);
-
-        // Card 3: Visuals, HUD & Language
-        workbench_card(ui, |ui| {
-            section_heading(ui, "Quality, Camera, HUD & Language");
-            egui::Grid::new("gfx_visuals_grid")
-                .num_columns(2)
-                .spacing(Vec2::new(24.0, 10.0))
-                .show(ui, |ui| {
-                    changed |= combo_row(
-                        ui,
-                        "gfx_tex_detail",
-                        "Texture Detail",
-                        "Mip drop level for streamed textures (saves VRAM)",
-                        &mut self.gfx.texture_detail,
-                        TEXTURE_DETAIL_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_motion_blur",
-                        "Motion Blur",
-                        "Title camera & object motion blur",
-                        &mut self.gfx.motion_blur,
-                        SWITCH_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_language",
-                        "Overlay & Menu Language",
-                        "Language for Legend/larp F10 menu and advisor",
-                        &mut self.gfx.language,
-                        LANGUAGE_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_first_person",
-                        "First-Person View",
-                        "Enables first-person camera mode (also F7 in-game)",
-                        &mut self.gfx.first_person,
-                        SWITCH_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_exposure",
-                        "Exposure (EV)",
-                        "Live brightness offset (-2.0 to +2.0 EV)",
-                        &mut self.gfx.exposure,
-                        EXPOSURE_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_hud_scale",
-                        "HUD Scale",
-                        "Radar/HUD scale anchored bottom-left",
-                        &mut self.gfx.hud_scale,
-                        HUD_SCALE_CHOICES,
-                    );
-                    changed |= combo_row(
-                        ui,
-                        "gfx_hud_placement",
-                        "HUD Placement",
-                        "Ultrawide radar alignment",
-                        &mut self.gfx.hud_placement,
-                        HUD_PLACEMENT_CHOICES,
+            // Right column: Quality, Camera, HUD & Language + Detected Upscaler DLLs
+            cols[1].vertical(|ui| {
+                workbench_card(ui, |ui| {
+                    section_heading(ui, "Quality, Camera, HUD & Language");
+                    egui::Grid::new("gfx_visuals_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(16.0, 8.0))
+                        .show(ui, |ui| {
+                            changed |= combo_row(
+                                ui,
+                                "gfx_tex_detail",
+                                "Texture Detail",
+                                "Mip drop level for streamed textures (saves VRAM)",
+                                &mut self.gfx.texture_detail,
+                                TEXTURE_DETAIL_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_motion_blur",
+                                "Motion Blur",
+                                "Title camera & object motion blur",
+                                &mut self.gfx.motion_blur,
+                                SWITCH_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_language",
+                                "Overlay & Menu Language",
+                                "Language for Legend/larp F10 menu and advisor",
+                                &mut self.gfx.language,
+                                LANGUAGE_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_first_person",
+                                "First-Person View",
+                                "Enables first-person camera mode (also F7 in-game)",
+                                &mut self.gfx.first_person,
+                                SWITCH_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_exposure",
+                                "Exposure (EV)",
+                                "Live brightness offset (-2.0 to +2.0 EV)",
+                                &mut self.gfx.exposure,
+                                EXPOSURE_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_hud_scale",
+                                "HUD Scale",
+                                "Radar/HUD scale anchored bottom-left",
+                                &mut self.gfx.hud_scale,
+                                HUD_SCALE_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_hud_placement",
+                                "HUD Placement",
+                                "Ultrawide radar alignment",
+                                &mut self.gfx.hud_placement,
+                                HUD_PLACEMENT_CHOICES,
+                            );
+                        });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Tip: Hover any label or dropdown for technical details.")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
                     );
                 });
+
+                ui.add_space(10.0);
+
+                workbench_card(ui, |ui| {
+                    section_heading(ui, "Detected Upscaler & Frame-Gen Libraries");
+                    ui.horizontal_wrapped(|ui| {
+                        led_pill(
+                            ui,
+                            "nvngx_dlss.dll",
+                            if self.hw.dlss_present { "Found" } else { "Not Found" },
+                            if self.hw.dlss_present { LedStatus::Ok } else { LedStatus::Warn },
+                            None,
+                        );
+                        led_pill(
+                            ui,
+                            "nvngx_dlssg.dll",
+                            if self.hw.dlss_fg_present { "Found" } else { "Not Found" },
+                            if self.hw.dlss_fg_present { LedStatus::Ok } else { LedStatus::Warn },
+                            None,
+                        );
+                        led_pill(
+                            ui,
+                            "FSR Loader",
+                            if self.hw.fsr_present { "Found" } else { "Not Found" },
+                            if self.hw.fsr_present { LedStatus::Ok } else { LedStatus::Warn },
+                            None,
+                        );
+                    });
+                });
+            });
         });
 
         ui.add_space(10.0);
@@ -1127,220 +1132,204 @@ impl LegendApp {
     fn draw_system_cache_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut changed = false;
 
-        // Card 1: Paths
-        workbench_card(ui, |ui| {
-            section_heading(ui, "Runtime & Storage Paths");
-            egui::Grid::new("sys_paths_grid")
-                .num_columns(3)
-                .spacing(Vec2::new(10.0, 8.0))
-                .show(ui, |ui| {
-                    changed |= path_picker_row(
-                        ui,
-                        "larp.exe",
-                        "Auto-detected beside launcher if left blank",
-                        &mut self.cfg.larp_exe,
-                        true,
-                    );
-                    changed |= path_picker_row(
-                        ui,
-                        "LARP_DATA_DIR",
-                        &format!("Resolved: {}", self.cfg.resolved_data_dir().display()),
-                        &mut self.cfg.data_dir,
-                        false,
-                    );
-                    changed |= path_picker_row(
-                        ui,
-                        "LARP_CACHE_DIR",
-                        &format!("Resolved: {}", self.cfg.resolved_cache_dir().display()),
-                        &mut self.cfg.cache_dir,
-                        false,
-                    );
-                    changed |= path_picker_row(
-                        ui,
-                        "LARP_DLSS_PATH",
-                        "Folder containing nvngx_dlss.dll / nvngx_dlssg.dll",
-                        &mut self.cfg.dlss_path,
-                        false,
-                    );
-                    changed |= path_picker_row(
-                        ui,
-                        "pipeline_cache_dir",
-                        "settings.ini [layer] override ('default' uses cache/pipelines)",
-                        &mut self.gfx.pipeline_cache_dir,
-                        false,
-                    );
-                });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if steel_button(ui, "Save Paths & Reload").clicked() && self.save_all() {
-                    self.reload_ini_from_disk();
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-
-        // Card 2: Memory, Pipeline Residency & Diagnostics
-        workbench_card(ui, |ui| {
-            section_heading(ui, "Memory Budget, Pipeline Residency & Diagnostics");
-            egui::Grid::new("sys_mem_grid")
-                .num_columns(2)
-                .spacing(Vec2::new(24.0, 10.0))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("VRAM Budget (--card-budget)").size(13.0).strong());
-                        ui.label(
-                            egui::RichText::new("Caps GPU memory reported to Legend; Auto follows driver budget")
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                    egui::ComboBox::from_id_salt("sys_vram_budget")
-                        .selected_text(self.cfg.card_budget.label())
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            for preset in CardBudget::PRESETS {
-                                if ui
-                                    .selectable_label(self.cfg.card_budget == preset, preset.label())
-                                    .clicked()
-                                {
-                                    self.cfg.card_budget = preset;
-                                    changed = true;
-                                }
-                            }
+        ui.columns(2, |cols| {
+            // Left column: Runtime & Storage Paths
+            cols[0].vertical(|ui| {
+                workbench_card(ui, |ui| {
+                    section_heading(ui, "Runtime & Storage Paths");
+                    egui::Grid::new("sys_paths_grid")
+                        .num_columns(3)
+                        .spacing(Vec2::new(8.0, 9.0))
+                        .show(ui, |ui| {
+                            changed |= path_picker_row(
+                                ui,
+                                "larp.exe",
+                                "Auto-detected beside launcher if blank",
+                                &mut self.cfg.larp_exe,
+                                true,
+                            );
+                            changed |= path_picker_row(
+                                ui,
+                                "LARP_DATA_DIR",
+                                &format!("Resolved: {}", self.cfg.resolved_data_dir().display()),
+                                &mut self.cfg.data_dir,
+                                false,
+                            );
+                            changed |= path_picker_row(
+                                ui,
+                                "LARP_CACHE_DIR",
+                                &format!("Resolved: {}", self.cfg.resolved_cache_dir().display()),
+                                &mut self.cfg.cache_dir,
+                                false,
+                            );
+                            changed |= path_picker_row(
+                                ui,
+                                "LARP_DLSS_PATH",
+                                "Folder with nvngx_dlss.dll / nvngx_dlssg.dll",
+                                &mut self.cfg.dlss_path,
+                                false,
+                            );
+                            changed |= path_picker_row(
+                                ui,
+                                "pipeline_cache_dir",
+                                "settings.ini [layer] override ('default' = cache/pipelines)",
+                                &mut self.gfx.pipeline_cache_dir,
+                                false,
+                            );
                         });
-                    ui.end_row();
-
-                    changed |= combo_row(
-                        ui,
-                        "sys_keep_psos",
-                        "keep_graphics_pipelines",
-                        "Keep warmed PSOs resident in RAM (64 GB+ RAM systems only)",
-                        &mut self.gfx.keep_graphics_pipelines,
-                        KEEP_PIPELINES_CHOICES,
-                    );
-
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("GPU Timing Diagnostics (LARP_CARD_TIMES)")
-                                .size(13.0)
-                                .strong(),
-                        );
-                        ui.label(
-                            egui::RichText::new("Off by default — enabling GPU timestamp queries reduces FPS")
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                        );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if steel_button(ui, "Save Paths & Reload").clicked() && self.save_all() {
+                            self.reload_ini_from_disk();
+                        }
+                        if steel_button(ui, "Open Logs Dir").clicked() {
+                            let logs = self.cfg.resolved_logs_dir();
+                            let _ = std::fs::create_dir_all(&logs);
+                            open_with_shell(&logs.to_string_lossy());
+                        }
                     });
-                    if ui
-                        .checkbox(&mut self.cfg.card_times_diag, "Enable LARP_CARD_TIMES=1")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
                 });
-
-            if self.hw.ram_gib() > 0.0 && self.hw.ram_gib() <= 16.5 {
-                ui.add_space(8.0);
-                let sev = if self.gfx.has_low_ram_pipeline_warning(self.hw.ram_gib()) {
-                    LedStatus::Error
-                } else {
-                    LedStatus::Warn
-                };
-                callout_banner(
-                    ui,
-                    sev,
-                    &format!(
-                        "Detected {:.1} GiB system RAM: keep `keep_graphics_pipelines` set to `default` or `off` to avoid commit-limit crashes during PSO compilation.",
-                        self.hw.ram_gib()
-                    ),
-                );
-            }
-        });
-
-        ui.add_space(10.0);
-
-        // Card 3: Cache Inspector & Diagnostic Logs
-        workbench_card(ui, |ui| {
-            section_heading(ui, "Cache Inspector & Diagnostic Logs");
-            egui::Grid::new("sys_cache_grid")
-                .num_columns(2)
-                .spacing(Vec2::new(20.0, 7.0))
-                .show(ui, |ui| {
-                    summary_row(
-                        ui,
-                        "Shader Cache (shaders/)",
-                        &format!(
-                            "{}  ({} files)  ·  {}",
-                            format_bytes(self.hw.cache.shaders_bytes),
-                            self.hw.cache.shaders_files,
-                            self.hw.cache.shaders_dir.display()
-                        ),
-                    );
-                    summary_row(
-                        ui,
-                        "Pipeline Cache (pipelines/)",
-                        &format!(
-                            "{}  ({} files)  ·  {}",
-                            format_bytes(self.hw.cache.pipelines_bytes),
-                            self.hw.cache.pipelines_files,
-                            self.hw.cache.pipelines_dir.display()
-                        ),
-                    );
-                    summary_row(
-                        ui,
-                        "created-pipelines.bin",
-                        if self.hw.cache.has_created_pipelines_bin {
-                            "Present (warm PSO catalog ready)"
-                        } else {
-                            "Not present (cold start will generate)"
-                        },
-                    );
-                });
-
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                if danger_button(ui, "Clear Shader Cache").clicked() {
-                    self.confirm_clear = Some(ConfirmClearKind::Shaders);
-                }
-                if danger_button(ui, "Clear Pipeline Cache").clicked() {
-                    self.confirm_clear = Some(ConfirmClearKind::Pipelines);
-                }
-                ui.add_space(10.0);
-                let zip_busy = self.zip_logs_running.load(Ordering::Relaxed);
-                let zip_btn = ui.add_enabled(
-                    !zip_busy && self.hw.larp_exe.is_some(),
-                    egui::Button::new(
-                        egui::RichText::new(if zip_busy {
-                            "Packaging Logs..."
-                        } else {
-                            "Package Diagnostic Logs"
-                        })
-                        .size(12.5)
-                        .color(TEXT_PRIMARY),
-                    )
-                    .fill(PANEL_RAISED)
-                    .stroke(Stroke::new(1.0_f32, C64_CYAN))
-                    .min_size(Vec2::new(0.0, 32.0)),
-                );
-                if zip_btn.clicked() {
-                    self.trigger_zip_logs(ctx.clone());
-                }
-                if steel_button(ui, "Open Logs Dir").clicked() {
-                    let logs = self.cfg.resolved_logs_dir();
-                    let _ = std::fs::create_dir_all(&logs);
-                    open_with_shell(&logs.to_string_lossy());
-                }
             });
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(
-                    "Clearing caches only deletes derived shader/pipeline files — your saves, settings.ini, and game folder are never touched.",
-                )
-                .size(11.0)
-                .color(TEXT_MUTED),
-            );
+
+            // Right column: Memory Budget & Diagnostics + Cache Inspector
+            cols[1].vertical(|ui| {
+                workbench_card(ui, |ui| {
+                    section_heading(ui, "Memory Budget, Residency & Diagnostics");
+                    egui::Grid::new("sys_mem_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(16.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("VRAM Budget (--card-budget)").size(12.5).strong())
+                                .on_hover_text("Caps GPU memory reported to Legend; Auto follows driver budget");
+                            egui::ComboBox::from_id_salt("sys_vram_budget")
+                                .selected_text(self.cfg.card_budget.label())
+                                .width(210.0)
+                                .show_ui(ui, |ui| {
+                                    for preset in CardBudget::PRESETS {
+                                        if ui
+                                            .selectable_label(self.cfg.card_budget == preset, preset.label())
+                                            .clicked()
+                                        {
+                                            self.cfg.card_budget = preset;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            changed |= combo_row(
+                                ui,
+                                "sys_keep_psos",
+                                "keep_graphics_pipelines",
+                                "Keep warmed PSOs resident in RAM (64 GB+ RAM systems only)",
+                                &mut self.gfx.keep_graphics_pipelines,
+                                KEEP_PIPELINES_CHOICES,
+                            );
+
+                            ui.label(egui::RichText::new("GPU Timing (LARP_CARD_TIMES)").size(12.5).strong())
+                                .on_hover_text("Off by default — enabling GPU timestamp queries reduces FPS");
+                            if ui
+                                .checkbox(&mut self.cfg.card_times_diag, "Enable LARP_CARD_TIMES=1")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.end_row();
+                        });
+
+                    if self.hw.ram_gib() > 0.0 && self.hw.ram_gib() <= 16.5 {
+                        ui.add_space(6.0);
+                        let sev = if self.gfx.has_low_ram_pipeline_warning(self.hw.ram_gib()) {
+                            LedStatus::Error
+                        } else {
+                            LedStatus::Warn
+                        };
+                        callout_banner(
+                            ui,
+                            sev,
+                            &format!(
+                                "Detected {:.1} GiB RAM: keep `keep_graphics_pipelines` set to `default`/`off` to avoid commit exhaustion.",
+                                self.hw.ram_gib()
+                            ),
+                        );
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                workbench_card(ui, |ui| {
+                    section_heading(ui, "Cache Inspector & Diagnostic Logs");
+                    egui::Grid::new("sys_cache_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(14.0, 6.0))
+                        .show(ui, |ui| {
+                            summary_row(
+                                ui,
+                                "Shader Cache",
+                                &format!(
+                                    "{} ({} files)",
+                                    format_bytes(self.hw.cache.shaders_bytes),
+                                    self.hw.cache.shaders_files
+                                ),
+                            );
+                            summary_row(
+                                ui,
+                                "Pipeline Cache",
+                                &format!(
+                                    "{} ({} files)",
+                                    format_bytes(self.hw.cache.pipelines_bytes),
+                                    self.hw.cache.pipelines_files
+                                ),
+                            );
+                            summary_row(
+                                ui,
+                                "created-pipelines.bin",
+                                if self.hw.cache.has_created_pipelines_bin {
+                                    "Present (warm PSO catalog ready)"
+                                } else {
+                                    "Not present (cold start will generate)"
+                                },
+                            );
+                        });
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if danger_button(ui, "Clear Shader Cache").clicked() {
+                            self.confirm_clear = Some(ConfirmClearKind::Shaders);
+                        }
+                        if danger_button(ui, "Clear Pipeline Cache").clicked() {
+                            self.confirm_clear = Some(ConfirmClearKind::Pipelines);
+                        }
+                        let zip_busy = self.zip_logs_running.load(Ordering::Relaxed);
+                        let zip_btn = ui.add_enabled(
+                            !zip_busy && self.hw.larp_exe.is_some(),
+                            egui::Button::new(
+                                egui::RichText::new(if zip_busy {
+                                    "Packaging Logs..."
+                                } else {
+                                    "Package Logs"
+                                })
+                                .size(12.5)
+                                .color(TEXT_PRIMARY),
+                            )
+                            .fill(PANEL_RAISED)
+                            .stroke(Stroke::new(1.0_f32, C64_CYAN))
+                            .min_size(Vec2::new(0.0, 32.0)),
+                        );
+                        if zip_btn.clicked() {
+                            self.trigger_zip_logs(ctx.clone());
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Cache clearing deletes only derived shader/pipeline files — saves, settings.ini, and game folder stay untouched.",
+                        )
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
+            });
         });
 
         if changed {
@@ -1349,240 +1338,224 @@ impl LegendApp {
     }
 
     fn draw_updates_credits_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        // Card 1: Updates
-        workbench_card(ui, |ui| {
-            section_heading(ui, "Version & Verified GitHub Updates");
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("Installed Build:  v{LEGEND_VERSION} · {LEGEND_GIT_SHA}"))
-                        .size(13.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if steel_button(ui, "Check for Updates").clicked() {
-                        self.trigger_update_check(ctx.clone());
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            if ui
-                .checkbox(
-                    &mut self.cfg.check_updates_on_startup,
-                    "Check for GitHub releases automatically on launcher startup (non-blocking, HTTPS WinHTTP)",
-                )
-                .changed()
-            {
-                let _ = self.cfg.save(&self.cfg_path);
-            }
-
-            ui.add_space(8.0);
-            let snapshot = self
-                .update_state
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or(UpdateCheckState::Idle);
-            match snapshot {
-                UpdateCheckState::Idle => {
-                    callout_banner(ui, LedStatus::Info, "Click 'Check for Updates' to query GitHub releases.");
-                }
-                UpdateCheckState::Checking => {
-                    callout_banner(ui, LedStatus::Info, "Checking GitHub releases via native WinHTTP...");
-                }
-                UpdateCheckState::NoReleasePublished => {
-                    callout_banner(
-                        ui,
-                        LedStatus::Info,
-                        "No public release published yet on fixafail/Legend.",
-                    );
-                }
-                UpdateCheckState::UpToDate { latest_tag, notes } => {
-                    callout_banner(
-                        ui,
-                        LedStatus::Ok,
-                        &format!("Legend is up to date (latest release: {latest_tag})."),
-                    );
-                    if !notes.trim().is_empty() {
-                        ui.add_space(6.0);
-                        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                            ui.label(egui::RichText::new(notes.trim()).size(11.5).color(TEXT_SECONDARY));
+        ui.columns(2, |cols| {
+            // Left column: Updates
+            cols[0].vertical(|ui| {
+                workbench_card(ui, |ui| {
+                    section_heading(ui, "Version & Verified GitHub Updates");
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Installed:  v{LEGEND_VERSION} · {LEGEND_GIT_SHA}"))
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if steel_button(ui, "Check Now").clicked() {
+                                self.trigger_update_check(ctx.clone());
+                            }
                         });
-                    }
-                }
-                UpdateCheckState::OfflineOrError(msg) => {
-                    callout_banner(ui, LedStatus::Warn, &msg);
-                }
-                UpdateCheckState::UpdateAvailable(release) => {
-                    callout_banner(
-                        ui,
-                        LedStatus::Ok,
-                        &format!(
-                            "New verified release available: {} (SHA-256 checksum asset: {})",
-                            release.tag,
-                            if release.checksum_asset.is_some() {
-                                "Present"
-                            } else {
-                                "Missing — automated install disabled"
-                            }
-                        ),
-                    );
-                    ui.add_space(8.0);
-                    if !release.notes.trim().is_empty() {
-                        ui.label(egui::RichText::new("Release Notes").size(12.0).strong().color(C64_CYAN));
-                        egui::Frame::new()
-                            .fill(CANVAS_BG)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::same(10))
-                            .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT))
-                            .show(ui, |ui| {
-                                egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(release.notes.trim())
-                                            .size(11.5)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                });
-                            });
-                        ui.add_space(8.0);
-                    }
-                    ui.horizontal(|ui| {
-                        let can_install =
-                            release.zip_asset.is_some() && release.checksum_asset.is_some();
-                        if amber_cta_button(ui, "Download & Install Verified Update", can_install)
-                            .clicked()
-                            && can_install
-                        {
-                            self.trigger_verified_install(release.clone(), ctx.clone());
-                        }
-                        if steel_button(ui, "Open on GitHub").clicked() {
-                            open_with_shell(&release.html_url);
-                        }
                     });
-                }
-            }
-
-            // Show live install/verify state if active.
-            let inst = self
-                .install_state
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or(InstallState::Idle);
-            match inst {
-                InstallState::Idle => {}
-                InstallState::Working {
-                    stage,
-                    bytes_total,
-                    ..
-                } => {
-                    let done = self.install_progress_bytes.load(Ordering::Relaxed);
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(stage).size(12.0).color(C64_CYAN));
-                    let frac = if bytes_total > 0 {
-                        (done as f32 / bytes_total as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .text(format!("{} / {}", format_bytes(done), format_bytes(bytes_total))),
-                    );
-                }
-                InstallState::StagedReady {
-                    staging_dir,
-                    files_count,
-                    relaunching,
-                } => {
-                    ui.add_space(8.0);
-                    callout_banner(
-                        ui,
-                        LedStatus::Ok,
-                        &format!(
-                            "Verified {files_count} files in {} ({}). Your settings.ini, launcher config, saves, and game folder remain untouched.",
-                            staging_dir.display(),
-                            if relaunching {
-                                "applying and relaunching..."
-                            } else {
-                                "staged and ready"
-                            }
-                        ),
-                    );
-                }
-                InstallState::Failed(err) => {
-                    ui.add_space(8.0);
-                    callout_banner(ui, LedStatus::Error, &format!("Update aborted: {err}"));
-                }
-            }
-        });
-
-        ui.add_space(10.0);
-
-        // Card 2: Credits & GPL-3.0-or-later License
-        workbench_card(ui, |ui| {
-            section_heading(ui, "Credits, Upstream Foundations & License");
-            ui.horizontal(|ui| {
-                if let Some(icon) = &self.icon_tex {
-                    ui.image((icon.id(), Vec2::splat(68.0)));
-                    ui.add_space(10.0);
-                }
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new("Legend — Independent Xbox Series Compatibility Layer")
-                            .size(14.5)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        egui::RichText::new(
-                            "Licensed under GNU General Public License v3.0 or later (GPL-3.0-or-later). Contains no game files, game assets, or proprietary SDK binaries.",
-                        )
-                        .size(11.5)
-                        .color(TEXT_SECONDARY),
-                    );
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if steel_button(ui, "GitHub: fixafail/Legend").clicked() {
-                            open_with_shell(REPO_URL);
+                    if ui
+                        .checkbox(
+                            &mut self.cfg.check_updates_on_startup,
+                            "Check GitHub releases on startup (non-blocking HTTPS)",
+                        )
+                        .changed()
+                    {
+                        let _ = self.cfg.save(&self.cfg_path);
+                    }
+
+                    ui.add_space(8.0);
+                    let snapshot = self
+                        .update_state
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or(UpdateCheckState::Idle);
+                    match snapshot {
+                        UpdateCheckState::Idle => {
+                            callout_banner(ui, LedStatus::Info, "Click 'Check Now' to query GitHub releases.");
                         }
-                    });
+                        UpdateCheckState::Checking => {
+                            callout_banner(ui, LedStatus::Info, "Checking GitHub releases via native WinHTTP...");
+                        }
+                        UpdateCheckState::NoReleasePublished => {
+                            callout_banner(
+                                ui,
+                                LedStatus::Info,
+                                "No public release published yet on fixafail/Legend.",
+                            );
+                        }
+                        UpdateCheckState::UpToDate { latest_tag, notes } => {
+                            callout_banner(
+                                ui,
+                                LedStatus::Ok,
+                                &format!("Legend is up to date (latest release: {latest_tag})."),
+                            );
+                            if !notes.trim().is_empty() {
+                                ui.add_space(6.0);
+                                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                                    ui.label(egui::RichText::new(notes.trim()).size(11.5).color(TEXT_SECONDARY));
+                                });
+                            }
+                        }
+                        UpdateCheckState::OfflineOrError(msg) => {
+                            callout_banner(ui, LedStatus::Warn, &msg);
+                        }
+                        UpdateCheckState::UpdateAvailable(release) => {
+                            callout_banner(
+                                ui,
+                                LedStatus::Ok,
+                                &format!(
+                                    "New verified release available: {} (SHA-256 checksum: {})",
+                                    release.tag,
+                                    if release.checksum_asset.is_some() {
+                                        "Present"
+                                    } else {
+                                        "Missing — auto-install disabled"
+                                    }
+                                ),
+                            );
+                            ui.add_space(8.0);
+                            if !release.notes.trim().is_empty() {
+                                ui.label(egui::RichText::new("Release Notes").size(12.0).strong().color(C64_CYAN));
+                                egui::Frame::new()
+                                    .fill(CANVAS_BG)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::same(10))
+                                    .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(release.notes.trim())
+                                                    .size(11.5)
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                        });
+                                    });
+                                ui.add_space(8.0);
+                            }
+                            ui.horizontal(|ui| {
+                                let can_install =
+                                    release.zip_asset.is_some() && release.checksum_asset.is_some();
+                                if amber_cta_button(ui, "Download & Install Update", can_install).clicked()
+                                    && can_install
+                                {
+                                    self.trigger_verified_install(release.clone(), ctx.clone());
+                                }
+                                if steel_button(ui, "Open on GitHub").clicked() {
+                                    open_with_shell(&release.html_url);
+                                }
+                            });
+                        }
+                    }
+
+                    let inst = self
+                        .install_state
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or(InstallState::Idle);
+                    match inst {
+                        InstallState::Idle => {}
+                        InstallState::Working { stage, bytes_total, .. } => {
+                            let done = self.install_progress_bytes.load(Ordering::Relaxed);
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new(stage).size(12.0).color(C64_CYAN));
+                            let frac = if bytes_total > 0 {
+                                (done as f32 / bytes_total as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(format!("{} / {}", format_bytes(done), format_bytes(bytes_total))),
+                            );
+                        }
+                        InstallState::StagedReady {
+                            staging_dir,
+                            files_count,
+                            relaunching,
+                        } => {
+                            ui.add_space(8.0);
+                            callout_banner(
+                                ui,
+                                LedStatus::Ok,
+                                &format!(
+                                    "Verified {files_count} files in {} ({}). User settings, saves, and game folder remain untouched.",
+                                    staging_dir.display(),
+                                    if relaunching { "applying & relaunching..." } else { "ready" }
+                                ),
+                            );
+                        }
+                        InstallState::Failed(err) => {
+                            ui.add_space(8.0);
+                            callout_banner(ui, LedStatus::Error, &format!("Update aborted: {err}"));
+                        }
+                    }
                 });
             });
 
-            ui.add_space(10.0);
-            egui::Grid::new("credits_grid")
-                .num_columns(2)
-                .spacing(Vec2::new(18.0, 6.0))
-                .show(ui, |ui| {
-                    summary_row(
-                        ui,
-                        "larpcity/larp",
-                        "Direct upstream base (GPL-3.0-or-later): scoped shader cache keys, multi-vendor NVIDIA/AMD/Arc/Linux work, hot pipeline residency.",
-                    );
-                    summary_row(
-                        ui,
-                        "CNF",
-                        "Original larp foundation (commit 1c2a608, GPL-3.0-or-later).",
-                    );
-                    summary_row(
-                        ui,
-                        "VIctory (Marvisak)",
-                        "Original Xbox Series compatibility layer foundation (GPL-3.0-or-later).",
-                    );
-                    summary_row(
-                        ui,
-                        "Darner (TrustNo1)",
-                        "DualSense HID, button prompts, nv-profile, HDR10, exposure, AMD amdxc64 & direct mouse camera contributions.",
-                    );
-                    summary_row(
-                        ui,
-                        "XCL (ivall)",
-                        "Behavioral reference (GPL-2.0-only).",
-                    );
-                    summary_row(
-                        ui,
-                        "Legend Contributors",
-                        "Offline RDNA 2 CPU-vs-GPU differential oracle, DXIL optimizer passes, VRAM/RAM resilience & native Workbench launcher.",
-                    );
+            // Right column: Credits & GPL-3.0-or-later License
+            cols[1].vertical(|ui| {
+                workbench_card(ui, |ui| {
+                    section_heading(ui, "Credits, Upstream Foundations & License");
+                    ui.horizontal(|ui| {
+                        if let Some(icon) = &self.icon_tex {
+                            ui.image((icon.id(), Vec2::splat(58.0)));
+                            ui.add_space(8.0);
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Legend — Independent Compatibility Layer")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "GNU GPL-3.0-or-later. Contains no game files, game assets, or proprietary SDK binaries.",
+                                )
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(4.0);
+                            if steel_button(ui, "GitHub: fixafail/Legend").clicked() {
+                                open_with_shell(REPO_URL);
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    egui::Grid::new("credits_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(14.0, 6.0))
+                        .show(ui, |ui| {
+                            summary_row(
+                                ui,
+                                "larpcity/larp",
+                                "Direct upstream base (GPL-3.0-or-later): scoped shader cache keys, multi-vendor GPU/Linux work.",
+                            );
+                            summary_row(ui, "CNF", "Original larp foundation (commit 1c2a608, GPL-3.0-or-later).");
+                            summary_row(
+                                ui,
+                                "VIctory (Marvisak)",
+                                "Original Xbox Series compatibility layer foundation (GPL-3.0-or-later).",
+                            );
+                            summary_row(
+                                ui,
+                                "Darner (TrustNo1)",
+                                "DualSense HID, button prompts, nv-profile, HDR10, exposure, AMD & mouse camera work.",
+                            );
+                            summary_row(ui, "XCL (ivall)", "Behavioral reference (GPL-2.0-only).");
+                            summary_row(
+                                ui,
+                                "Legend Contributors",
+                                "Offline RDNA 2 differential oracle, DXIL optimizer, VRAM/RAM resilience & Workbench launcher.",
+                            );
+                        });
                 });
+            });
         });
     }
 
@@ -1744,7 +1717,7 @@ fn path_picker_row(
     });
     let edit = ui.add(
         egui::TextEdit::singleline(value)
-            .desired_width(410.0)
+            .desired_width(250.0)
             .hint_text("(auto)"),
     );
     if edit.changed() {

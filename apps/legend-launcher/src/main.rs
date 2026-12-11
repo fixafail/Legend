@@ -45,8 +45,8 @@ fn main() {
     let pending_launch: Arc<Mutex<Option<LaunchPlan>>> = Arc::new(Mutex::new(None));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("Legend Launcher · {}", version_badge()))
-        .with_inner_size([1060.0, 720.0])
-        .with_min_inner_size([920.0, 620.0])
+        .with_inner_size([1260.0, 840.0])
+        .with_min_inner_size([1140.0, 760.0])
         .with_resizable(true);
 
     if let Ok((w, h, rgba)) = decode_png_rgba(ICON_PNG) {

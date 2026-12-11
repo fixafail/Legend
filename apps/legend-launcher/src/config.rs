@@ -419,7 +419,7 @@ mod tests {
     #[test]
     fn embeds_valid_banner_and_icon_pngs() {
         let (bw, bh, brgba) = decode_png_rgba(include_bytes!("../assets/ui/banner.png")).unwrap();
-        assert_eq!((bw, bh), (1024, 340));
+        assert_eq!((bw, bh), (1024, 368));
         assert_eq!(brgba.len(), (bw * bh * 4) as usize);
 
         let (iw, ih, irgba) = decode_png_rgba(include_bytes!("../assets/ui/icon.png")).unwrap();
