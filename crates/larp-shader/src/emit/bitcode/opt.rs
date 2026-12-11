@@ -66,13 +66,15 @@ pub const FIXED: u32 = 64;
 /// One read for one place of a raw SRV over dominating blocks within the same
 /// write-free memory region.
 pub const DOM_LOADS: u32 = 128;
+/// Exact integer range analysis and non-wrapping address/mask/cast simplifications.
+pub const INT_RANGE: u32 = 256;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -324,6 +326,7 @@ struct FixedFuncs {
 struct MergeCache {
     create_handle_from_heap_fn: Option<u32>,
     annotate_fn: Option<u32>,
+    binary_i32_fn: Option<u32>,
     raw_buf_load_fn: Vec<bool>,
     raw_srv_load_fn: Vec<bool>,
     is_buf_store_fn: Vec<bool>,
@@ -350,6 +353,7 @@ impl MergeCache {
         let mut create_handle_from_heap_fn = None;
         let mut annotate_fn = None;
         let mut binding_fn = None;
+        let mut binary_i32_fn = None;
         let mut raw_buf_load_fn = Vec::with_capacity(n);
         let mut raw_srv_load_fn = Vec::with_capacity(n);
         let mut buf_load = Vec::with_capacity(n);
@@ -379,11 +383,14 @@ impl MergeCache {
                 annotate_fn = Some(idx as u32);
             } else if name == "dx.op.createHandleFromBinding" {
                 binding_fn = Some(idx as u32);
+            } else if name == "dx.op.binary.i32" {
+                binary_i32_fn = Some(idx as u32);
             }
         }
         Self {
             create_handle_from_heap_fn,
             annotate_fn,
+            binary_i32_fn,
             raw_buf_load_fn,
             raw_srv_load_fn,
             is_buf_store_fn,
@@ -564,10 +571,12 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | DEAD) != 0)
+        let effects = (passes
+            & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE | DEAD)
+            != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             let mut merge_cache = MergeCache::new(self);
             // Values merged in one round can make two joins the same in
@@ -622,6 +631,10 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_unused_functions();
             self.drop_unused_tables();
+        } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | DOM_LOADS) != 0 {
+            // Folding or range simplification can remove the last call to an
+            // intrinsic; leaving an unused declaration fails DXIL validation.
+            self.drop_unused_functions();
         }
     }
 
@@ -1114,6 +1127,337 @@ impl Module {
             Some(b)
         } else {
             None
+        }
+    }
+
+    /// Sound unsigned upper bound on integer value `v` at bit-width `bits`.
+    /// Stops conservatively at unknown producers and arithmetic that can wrap.
+    fn unsigned_max(&self, v: V, bits: u32, depth: u32) -> u64 {
+        let mut visiting = Vec::new();
+        self.unsigned_max_inner(v, bits, depth, &mut visiting)
+    }
+
+    fn unsigned_max_inner(&self, v: V, bits: u32, depth: u32, visiting: &mut Vec<u32>) -> u64 {
+        if let Some((_, k)) = self.int_k(v) {
+            return k & mask(bits);
+        }
+        let full = mask(bits);
+        let V::Inst(i) = v else { return full };
+        if depth == 0 {
+            return full;
+        }
+        let next = depth - 1;
+        let op = &self.insts[i as usize].op;
+        match *op {
+            Op::Bin(Bin::And, a, b) => {
+                let am = self.unsigned_max_inner(a, bits, next, visiting);
+                if am == 0 {
+                    0
+                } else {
+                    am.min(self.unsigned_max_inner(b, bits, next, visiting))
+                }
+            }
+            Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                let possible = |x: V, visiting: &mut Vec<u32>| {
+                    self.int_k(x).map(|(_, k)| k & full).unwrap_or_else(|| {
+                        let m = self.unsigned_max_inner(x, bits, next, visiting);
+                        u64::MAX.checked_shr(m.leading_zeros()).unwrap_or(0) & full
+                    })
+                };
+                let am = possible(a, visiting);
+                if am == full {
+                    full
+                } else {
+                    (am | possible(b, visiting)).min(full)
+                }
+            }
+            Op::Bin(Bin::Add, a, b) => self
+                .unsigned_max_inner(a, bits, next, visiting)
+                .saturating_add(self.unsigned_max_inner(b, bits, next, visiting))
+                .min(full),
+            Op::Bin(Bin::Mul, a, b) => self
+                .unsigned_max_inner(a, bits, next, visiting)
+                .saturating_mul(self.unsigned_max_inner(b, bits, next, visiting))
+                .min(full),
+            Op::Bin(Bin::LShr | Bin::Shl, a, b) => {
+                let Some((_, n)) = self.int_k(b).filter(|&(_, n)| n < u64::from(bits)) else {
+                    return full;
+                };
+                let max = self.unsigned_max_inner(a, bits, next, visiting);
+                if matches!(op, Op::Bin(Bin::LShr, ..)) {
+                    max >> n
+                } else if max <= full >> n {
+                    max << n
+                } else {
+                    full & (full << n)
+                }
+            }
+            Op::Bin(Bin::UDiv, a, b) => match self.int_k(b) {
+                Some((_, d)) if d > 0 => self.unsigned_max_inner(a, bits, next, visiting) / d,
+                _ => full,
+            },
+            Op::Bin(Bin::URem, _, b) => match self.int_k(b) {
+                Some((_, d)) if d > 0 => (d - 1).min(full),
+                _ => full,
+            },
+            Op::Cast(Cast::ZExt, x) => {
+                let Some(from) = self.int_bits(self.type_of(x)) else {
+                    return full;
+                };
+                self.unsigned_max_inner(x, from, next, visiting).min(full)
+            }
+            Op::Select(_, a, b) => {
+                let am = self.unsigned_max_inner(a, bits, next, visiting);
+                if am == full {
+                    full
+                } else {
+                    am.max(self.unsigned_max_inner(b, bits, next, visiting))
+                }
+            }
+            Op::Phi(ref incoming) if !incoming.is_empty() => {
+                if visiting.contains(&i) {
+                    return full;
+                }
+                visiting.push(i);
+                let mut max = 0u64;
+                for &(x, _) in incoming {
+                    max = max.max(self.unsigned_max_inner(x, bits, next, visiting));
+                    if max == full {
+                        break;
+                    }
+                }
+                visiting.pop();
+                max
+            }
+            Op::Call(f, ref args) => {
+                let name = self.funcs[f as usize].name.as_str();
+                if name == "dx.op.legacyF32ToF16"
+                    && args.first().and_then(|&o| self.int_value(o)) == Some(130)
+                {
+                    0xFFFFu64.min(full)
+                } else if name == "dx.op.tertiary.i32"
+                    && args.len() == 4
+                    && self.int_value(args[0]) == Some(52)
+                    && let Some((_, w)) = self.int_k(args[1])
+                {
+                    // DXIL Ubfe (opcode 52): extracts `width = w & 31` unsigned bits.
+                    let w = (w as u32) & 31;
+                    ((1u64 << w) - 1).min(full)
+                } else if name == "dx.op.tertiary.i32"
+                    && let &[opcode, a, b, c] = args.as_slice()
+                    && self.int_value(opcode) == Some(49)
+                {
+                    // DXIL UMad (opcode 49): `a * b + c`.
+                    self.unsigned_max_inner(a, bits, next, visiting)
+                        .saturating_mul(self.unsigned_max_inner(b, bits, next, visiting))
+                        .saturating_add(self.unsigned_max_inner(c, bits, next, visiting))
+                        .min(full)
+                } else if name == "dx.op.binary.i32" && args.len() == 3 {
+                    match self.int_value(args[0]) {
+                        Some(40) => self
+                            .unsigned_max_inner(args[1], bits, next, visiting)
+                            .min(self.unsigned_max_inner(args[2], bits, next, visiting)),
+                        Some(39) => self
+                            .unsigned_max_inner(args[1], bits, next, visiting)
+                            .max(self.unsigned_max_inner(args[2], bits, next, visiting)),
+                        _ => full,
+                    }
+                } else if name == "dx.op.unaryBits.i32"
+                    && args.len() == 2
+                    && self.int_value(args[0]) == Some(31)
+                {
+                    32u64.min(full)
+                } else if (name == "dx.op.flattenedThreadIdInGroup.i32"
+                    || name == "dx.op.flattenedThreadIdInGroup")
+                    && args.first().and_then(|&o| self.int_value(o)) == Some(96)
+                {
+                    1023u64.min(full)
+                } else if (name == "dx.op.threadIdInGroup.i32" || name == "dx.op.threadIdInGroup")
+                    && args.first().and_then(|&o| self.int_value(o)) == Some(95)
+                {
+                    1023u64.min(full)
+                } else if name == "dx.op.waveGetLaneIndex"
+                    && args.first().and_then(|&o| self.int_value(o)) == Some(111)
+                {
+                    127u64.min(full)
+                } else {
+                    full
+                }
+            }
+            _ => full,
+        }
+    }
+
+    fn add_cannot_wrap(&self, a: V, b: V, bits: u32, depth: u32) -> bool {
+        self.unsigned_max(a, bits, depth)
+            .checked_add(self.unsigned_max(b, bits, depth))
+            .is_some_and(|max| max <= mask(bits))
+    }
+
+    fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if let Some((_, k)) = self.int_k(v) {
+            return k.trailing_zeros() >= count;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else { return false };
+        let next = depth - 1;
+        match self.insts[idx as usize].op {
+            Op::Bin(Bin::Shl, x, s) => self.int_k(s).is_some_and(|(bits, s)| {
+                s < u64::from(bits) && self.low_bits_zero(x, count.saturating_sub(s as u32), next)
+            }),
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b) | Op::Select(_, a, b) => {
+                self.low_bits_zero(a, count, next) && self.low_bits_zero(b, count, next)
+            }
+            Op::Bin(Bin::And | Bin::Mul, a, b) => {
+                self.low_bits_zero(a, count, next) || self.low_bits_zero(b, count, next)
+            }
+            _ => false,
+        }
+    }
+
+    /// [`INT_RANGE`]: exact unsigned-range, non-wrapping carry/bound, redundant
+    /// bitmask, and integer cast-composition simplifications.
+    fn simplify_integer(
+        &mut self,
+        i: u32,
+        binary_i32_fn: Option<u32>,
+        changed: &mut bool,
+    ) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        match self.insts[i as usize].op {
+            Op::Cmp(p, lhs, rhs) if (pred::EQ..=pred::IULE).contains(&p) => {
+                // Non-wrapping addition carry checks: `a + b < a` is false and
+                // `a + b >= a` is true whenever `max(a) + max(b) <= mask(bits)`.
+                let nonwrapping_add_cmp = |sum: V, base: V| -> bool {
+                    let V::Inst(s_idx) = sum else { return false };
+                    let Op::Bin(Bin::Add, a, b) = self.insts[s_idx as usize].op else {
+                        return false;
+                    };
+                    let Some(bits) = self.int_bits(self.insts[s_idx as usize].ty) else {
+                        return false;
+                    };
+                    (base == a || base == b) && self.add_cannot_wrap(a, b, bits, 8)
+                };
+                match p {
+                    pred::IULT if nonwrapping_add_cmp(lhs, rhs) => return Some(self.bool(false)),
+                    pred::IUGT if nonwrapping_add_cmp(rhs, lhs) => return Some(self.bool(false)),
+                    pred::IUGE if nonwrapping_add_cmp(lhs, rhs) => return Some(self.bool(true)),
+                    pred::IULE if nonwrapping_add_cmp(rhs, lhs) => return Some(self.bool(true)),
+                    _ => {}
+                }
+                // Constant upper-bound comparisons (`x` vs constant `c`).
+                if let Some((bits, c)) = self.int_k(rhs) {
+                    let max = self.unsigned_max(lhs, bits, 6);
+                    match p {
+                        pred::IULT | pred::NE if max < c => return Some(self.bool(true)),
+                        pred::IUGE | pred::EQ if max < c => return Some(self.bool(false)),
+                        pred::IULE if max <= c => return Some(self.bool(true)),
+                        pred::IUGT if max <= c => return Some(self.bool(false)),
+                        _ => {}
+                    }
+                } else if let Some((bits, c)) = self.int_k(lhs) {
+                    let max = self.unsigned_max(rhs, bits, 6);
+                    match p {
+                        pred::IUGT | pred::NE if max < c => return Some(self.bool(true)),
+                        pred::IULE | pred::EQ if max < c => return Some(self.bool(false)),
+                        pred::IUGE if max <= c => return Some(self.bool(true)),
+                        pred::IULT if max <= c => return Some(self.bool(false)),
+                        _ => {}
+                    }
+                }
+                None
+            }
+            Op::Call(f, ref args) if Some(f) == binary_i32_fn && args.len() == 3 => {
+                if self.int_bits(ty) != Some(32) {
+                    return None;
+                }
+                let (op_code, a, b) = (self.int_value(args[0])?, args[1], args[2]);
+                match op_code {
+                    // UMax (39)
+                    39 => {
+                        for (sum, term) in [(a, b), (b, a)] {
+                            if let V::Inst(s_idx) = sum
+                                && let Op::Bin(Bin::Add, x, y) = self.insts[s_idx as usize].op
+                                && (term == x || term == y)
+                                && self.add_cannot_wrap(x, y, 32, 8)
+                            {
+                                return Some(sum);
+                            }
+                        }
+                        if let Some((_, k)) = self.int_k(b)
+                            && self.unsigned_max(a, 32, 6) <= k
+                        {
+                            return Some(b);
+                        }
+                        if let Some((_, k)) = self.int_k(a)
+                            && self.unsigned_max(b, 32, 6) <= k
+                        {
+                            return Some(a);
+                        }
+                        None
+                    }
+                    // UMin (40): tighter bounds from `unsigned_max` (UMad/Ubfe52/legacyF32ToF16).
+                    40 => {
+                        if let Some((_, k)) = self.int_k(b)
+                            && self.unsigned_max(a, 32, 6) <= k
+                        {
+                            return Some(a);
+                        }
+                        if let Some((_, k)) = self.int_k(a)
+                            && self.unsigned_max(b, 32, 6) <= k
+                        {
+                            return Some(b);
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            Op::Bin(Bin::And, a, b) => {
+                let (x, bits, k) = self
+                    .int_k(b)
+                    .map(|(w, k)| (a, w, k))
+                    .or_else(|| self.int_k(a).map(|(w, k)| (b, w, k)))?;
+                let max = self.unsigned_max(x, bits, 6);
+                let possible = u64::MAX.checked_shr(max.leading_zeros()).unwrap_or(0);
+                let cleared = possible & !k;
+                let count = u64::BITS - cleared.leading_zeros();
+                self.low_bits_zero(x, count, 4).then_some(x)
+            }
+            Op::Cast(outer @ (Cast::Trunc | Cast::ZExt | Cast::SExt), V::Inst(inner)) => {
+                let Op::Cast(extension @ (Cast::ZExt | Cast::SExt), x) =
+                    self.insts[inner as usize].op
+                else {
+                    return None;
+                };
+                let mid = self.int_bits(self.insts[inner as usize].ty)?;
+                let from = self.int_bits(self.type_of(x))?;
+                if from >= mid {
+                    return None;
+                }
+                let cast = match outer {
+                    Cast::Trunc => {
+                        let to = self.int_bits(ty)?;
+                        match to.cmp(&from) {
+                            std::cmp::Ordering::Less => Cast::Trunc,
+                            std::cmp::Ordering::Equal => return Some(x),
+                            std::cmp::Ordering::Greater => extension,
+                        }
+                    }
+                    Cast::SExt => extension,
+                    Cast::ZExt if extension == Cast::ZExt => Cast::ZExt,
+                    _ => return None,
+                };
+                self.insts[i as usize].op = Op::Cast(cast, x);
+                *changed = true;
+                None
+            }
+            _ => None,
         }
     }
 
@@ -2280,6 +2624,13 @@ impl Module {
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
+                {
+                    cache.repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                if passes & INT_RANGE != 0
+                    && let Some(v) = self.simplify_integer(i, cache.binary_i32_fn, &mut changed)
                 {
                     cache.repl[i as usize] = Some(v);
                     changed = true;
@@ -5015,7 +5366,7 @@ mod tests {
 
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
-        for flag in [DEAD, FOLD, FIRST, 0] {
+        for flag in [DEAD, FOLD, INT_RANGE, FIRST, 0] {
             let mut m = build_random_module(7);
             m.optimise(flag);
             m.write();
@@ -7700,6 +8051,165 @@ mod tests {
             0,
             "sibling C2 must reuse dominator L0 (C1 must not overwrite/erase D's known_dom_loads entry)"
         );
+        k.m.write();
+    }
+
+    #[test]
+    fn wave2_int_range_wrap_boundaries_and_simplifications() {
+        let mut k = kit();
+        let (i8t, i16t, i32t, i64t) = (k.m.int(8), k.m.int(16), k.m.int(32), k.m.int(64));
+        let bin_ty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        k.m.ptr(bin_ty);
+        let bin_fn = k.m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let tert_ty = k.m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
+        k.m.ptr(tert_ty);
+        let tert_fn = k.m.function("dx.op.tertiary.i32", tert_ty, Some(Attr::ReadNone), false);
+        let (op39, op40, op49, op51, op52) = (
+            k.m.i32(39),
+            k.m.i32(40),
+            k.m.i32(49),
+            k.m.i32(51),
+            k.m.i32(52),
+        );
+        let (z0, z1, z4, z5, z8, z15, z16, zff, zfff0) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(4),
+            k.m.i32(5),
+            k.m.i32(8),
+            k.m.i32(15),
+            k.m.i32(16),
+            k.m.i32(0xFF),
+            k.m.i32(0xFFF0),
+        );
+        let k_max_m1 = k.m.i32(0xFFFF_FFFE);
+        let k_max = k.m.i32(0xFFFF_FFFF);
+
+        let unk = k.m.call(k.b, k.reads, vec![z0, z0]);
+        // Exact 32-bit wrap boundary: max(a) = 0xFFFF_FFFE, b = 1 -> cannot wrap;
+        // max(a) = 0xFFFF_FFFF, b = 1 -> CAN wrap!
+        let bounded_no_wrap = k.m.call(k.b, bin_fn, vec![op40, unk, k_max_m1]);
+        let sum_no_wrap = k.m.bin(k.b, Bin::Add, bounded_no_wrap, z1);
+        let carry_no_wrap = k.m.cmp(k.b, pred::IULT, sum_no_wrap, bounded_no_wrap);
+        let umax_no_wrap = k.m.call(k.b, bin_fn, vec![op39, sum_no_wrap, bounded_no_wrap]);
+
+        let sum_can_wrap = k.m.bin(k.b, Bin::Add, unk, z1);
+        let carry_can_wrap = k.m.cmp(k.b, pred::IULT, sum_can_wrap, unk);
+        let umax_can_wrap = k.m.call(k.b, bin_fn, vec![op39, sum_can_wrap, unk]);
+
+        // Exact 64-bit wrap boundary: zext(i32) + 1 cannot wrap in i64,
+        // whereas unk64 + 1 CAN wrap in i64.
+        let unk64_zext = k.m.cast(k.b, Cast::ZExt, unk, i64t);
+        let one64 = k.m.int_const(i64t, 1);
+        let sum64_ok = k.m.bin(k.b, Bin::Add, unk64_zext, one64);
+        let carry64_ok = k.m.cmp(k.b, pred::IULT, sum64_ok, unk64_zext);
+        let unk64_sext = k.m.cast(k.b, Cast::SExt, unk, i64t);
+        let sum64_wrap = k.m.bin(k.b, Bin::Add, unk64_sext, one64);
+        let carry64_wrap = k.m.cmp(k.b, pred::IULT, sum64_wrap, unk64_sext);
+
+        // DXIL Ubfe (52, width=4 -> max 15) vs Ibfe (51, width=4 -> signed, max u32::MAX!).
+        let ubfe4 = k.m.call(k.b, tert_fn, vec![op52, z4, z0, unk]);
+        let ibfe4 = k.m.call(k.b, tert_fn, vec![op51, z4, z0, unk]);
+        let cmp_ubfe_lt16 = k.m.cmp(k.b, pred::IULT, ubfe4, z16); // provably true!
+        let cmp_ubfe_lt15 = k.m.cmp(k.b, pred::IULT, ubfe4, z15); // NOT provably true (can be 15)!
+        let cmp_ibfe_lt16 = k.m.cmp(k.b, pred::IULT, ibfe4, z16); // NOT provably true (signed -1 = 0xFFFF_FFFF)!
+
+        // UMad (49) bounded: (unk & 0xFF) * 4 + 5 <= 1025 -> UMin(..., 2000) simplifies to umad.
+        let byte_v = k.m.bin(k.b, Bin::And, unk, zff);
+        let umad_v = k.m.call(k.b, tert_fn, vec![op49, byte_v, z4, z5]);
+        let k2000 = k.m.i32(2000);
+        let umin_umad = k.m.call(k.b, bin_fn, vec![op40, umad_v, k2000]);
+
+        // Redundant mask with low_bits_zero: ((unk & 0xFF) << 4) & 0xFFF0 == (unk & 0xFF) << 4,
+        // while (unk << 4) & 0xFFF0 MUST stay (high bits can be set!).
+        let shl_bounded = k.m.bin(k.b, Bin::Shl, byte_v, z4);
+        let mask_redundant = k.m.bin(k.b, Bin::And, shl_bounded, zfff0);
+        let shl_unbounded = k.m.bin(k.b, Bin::Shl, unk, z4);
+        let mask_needed = k.m.bin(k.b, Bin::And, shl_unbounded, zfff0);
+
+        // Cast composition: SExt(ZExt(i8 -> i16) -> i32) -> ZExt(i8 -> i32),
+        // while ZExt(SExt(i8 -> i16) -> i32) MUST stay two casts!
+        let x8 = k.m.cast(k.b, Cast::Trunc, unk, i8t);
+        let z16_v = k.m.cast(k.b, Cast::ZExt, x8, i16t);
+        let sext_zext = k.m.cast(k.b, Cast::SExt, z16_v, i32t);
+        let s16_v = k.m.cast(k.b, Cast::SExt, x8, i16t);
+        let zext_sext = k.m.cast(k.b, Cast::ZExt, s16_v, i32t);
+
+        // Sink every result so DEAD keeps them observable.
+        let sink_b = |k: &mut Kit, b_v: V, slot: V| {
+            let z = k.m.cast(k.b, Cast::ZExt, b_v, i32t);
+            k.m.call(k.b, k.writes, vec![z, slot]);
+        };
+        sink_b(&mut k, carry_no_wrap, z0);
+        sink_b(&mut k, carry_can_wrap, z1);
+        sink_b(&mut k, carry64_ok, z4);
+        sink_b(&mut k, carry64_wrap, z5);
+        sink_b(&mut k, cmp_ubfe_lt16, z8);
+        sink_b(&mut k, cmp_ubfe_lt15, z15);
+        sink_b(&mut k, cmp_ibfe_lt16, z16);
+        k.m.call(k.b, k.writes, vec![umax_no_wrap, zff]);
+        k.m.call(k.b, k.writes, vec![umax_can_wrap, zfff0]);
+        k.m.call(k.b, k.writes, vec![umin_umad, k2000]);
+        k.m.call(k.b, k.writes, vec![mask_redundant, k_max_m1]);
+        k.m.call(k.b, k.writes, vec![mask_needed, k_max]);
+        let (s100, s101) = (k.m.i32(100), k.m.i32(101));
+        k.m.call(k.b, k.writes, vec![sext_zext, s100]);
+        k.m.call(k.b, k.writes, vec![zext_sext, s101]);
+        k.m.terminate(k.b, Term::Ret);
+
+        // Check exact bounds directly before running optimise.
+        assert_eq!(k.m.unsigned_max(ubfe4, 32, 6), 15);
+        assert_eq!(k.m.unsigned_max(ibfe4, 32, 6), u32::MAX as u64);
+        assert_eq!(k.m.unsigned_max(umad_v, 32, 6), 255 * 4 + 5);
+        assert!(k.m.add_cannot_wrap(bounded_no_wrap, z1, 32, 8));
+        assert!(!k.m.add_cannot_wrap(unk, z1, 32, 8));
+        assert!(k.m.add_cannot_wrap(unk64_zext, one64, 64, 8));
+        assert!(!k.m.add_cannot_wrap(unk64_sext, one64, 64, 8));
+
+        k.m.optimise(ALL);
+
+        let V::Func(writes_fn) = k.writes else { unreachable!() };
+        let write_val_for = |m: &Module, slot: V| -> V {
+            m.blocks[0]
+                .body
+                .iter()
+                .find_map(|&id| match &m.insts[id as usize].op {
+                    Op::Call(f, args) if *f == writes_fn && args.len() == 2 && args[1] == slot => {
+                        Some(args[0])
+                    }
+                    _ => None,
+                })
+                .expect("write for slot")
+        };
+        // Non-wrapping 32-bit and 64-bit carry checks folded to 0 (false).
+        assert_eq!(k.m.int_k(write_val_for(&k.m, z0)), Some((32, 0)));
+        assert_eq!(k.m.int_k(write_val_for(&k.m, z4)), Some((32, 0)));
+        // Potentially wrapping carry checks remain non-constant.
+        assert!(k.m.int_k(write_val_for(&k.m, z1)).is_none());
+        assert!(k.m.int_k(write_val_for(&k.m, z5)).is_none());
+        // Ubfe(4) < 16 folded to 1; Ubfe(4) < 15 and Ibfe(4) < 16 remain non-constant.
+        assert_eq!(k.m.int_k(write_val_for(&k.m, z8)), Some((32, 1)));
+        assert!(k.m.int_k(write_val_for(&k.m, z15)).is_none());
+        assert!(k.m.int_k(write_val_for(&k.m, z16)).is_none());
+        // UMax(sum_no_wrap, base) folded to sum_no_wrap; UMax(sum_can_wrap, unk) kept as Call.
+        assert_eq!(write_val_for(&k.m, zff), sum_no_wrap);
+        assert!(matches!(
+            write_val_for(&k.m, zfff0),
+            V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Call(..))
+        ));
+        // UMin(umad, 2000) folded to umad_v.
+        assert_eq!(write_val_for(&k.m, k2000), umad_v);
+        // Redundant mask folded to shl_bounded; needed mask kept as Bin::And.
+        assert_eq!(write_val_for(&k.m, k_max_m1), shl_bounded);
+        assert!(matches!(
+            write_val_for(&k.m, k_max),
+            V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Bin(Bin::And, ..))
+        ));
+        // SExt(ZExt(x8 -> i16) -> i32) composed into ZExt(x8 -> i32); ZExt(SExt) kept two-step.
+        let V::Inst(sz_id) = write_val_for(&k.m, s100) else { unreachable!() };
+        assert!(matches!(k.m.insts[sz_id as usize].op, Op::Cast(Cast::ZExt, v) if v == x8));
+        let V::Inst(zs_id) = write_val_for(&k.m, s101) else { unreachable!() };
+        assert!(matches!(k.m.insts[zs_id as usize].op, Op::Cast(Cast::ZExt, v) if v == s16_v));
         k.m.write();
     }
 }

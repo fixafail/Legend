@@ -19621,11 +19621,30 @@ mod int_image_load_tests {
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
         assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
-        // It takes the same lane, so in a wave32 program it is masked too (one
-        // `and` more): no lane of the console's wave is past 31, and it adds
-        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // It takes the same lane, so in a wave32 program it is masked too: no
+        // lane of the console's wave is past 31, and it adds nothing, where the
+        // host's lanes 32 to 63 would have added 0 to 31. With `INT_RANGE`,
+        // `(lane & 31) < 32` proves true so the entire wave32 high half folds
+        // away to constant 0 (no `waveGetLaneIndex` at all); without it, the
+        // masking `and` stays (`wave32 == wave64 + 1`).
+        let (hi_w32, hi_w64) = (
+            emit_lane_number_ps(false, false, true),
+            emit_lane_number_ps(true, false, true),
+        );
+        let has_lane_idx =
+            |dxil: &[u8]| dxil_names(dxil).iter().any(|n| n == "dx.op.waveGetLaneIndex");
+        assert!(has_lane_idx(&hi_w64), "wave64 high half must read the host lane index");
+        let int_range_on =
+            crate::emit::shader_opt() & crate::emit::bitcode::opt::INT_RANGE != 0;
+        if int_range_on {
+            assert!(
+                !has_lane_idx(&hi_w32),
+                "wave32 high half with INT_RANGE must fold away to 0 without reading waveGetLaneIndex"
+            );
+        } else {
+            let (wave32, wave64) = (dxil_ands(&hi_w32), dxil_ands(&hi_w64));
+            assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        }
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.
