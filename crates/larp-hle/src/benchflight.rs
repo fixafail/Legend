@@ -102,10 +102,16 @@ const MENU_PAUSE: usize = 0x0ABB_E2E1;
 const SYS_PAUSE: usize = 0x0744_6278;
 const LOCAL_PLAYER: usize = 0x0AB5_6E38;
 const CLOCK_HMSMS: usize = 0x0AB5_CDD0;
+// Binary-verified build 1.0.2.1 `CDepthOfField` manager global pointer (`DAT_149e24e70`)
+// and its runtime mode enum (`+0x1B8`, 0 = Off; checked in `FUN_140983660`,
+// `FUN_141fb3c60`, `FUN_1428fe780`, `FUN_1432a2cd0`, `FUN_1445129c0`).
+const DOF_MGR_PTR: usize = 0x09E2_4E70;
+const DOF_MGR_MODE_OFF: usize = 0x1B8;
 
 const SECTOR_SIZE: f32 = 32.0;
 const FLAG_USE_CAMERA_AS_FOCUS: u16 = 0x0001;
 const FLAG_CUT_MASK: u16 = 0x000C;
+const FLAG_SHALLOW_DOF: u16 = 0x0020;
 
 const WORLD_SETTLE_SECS: f64 = 1.5;
 const FINISH_FLUSH_SECS: f64 = 2.0;
@@ -129,6 +135,7 @@ static GI_DEVICES_ASSIGNED: AtomicU64 = AtomicU64::new(0);
 static IIS_COOLDOWN: AtomicU32 = AtomicU32::new(0);
 static CLEAN_TICKS: AtomicU32 = AtomicU32::new(0);
 static POST_KILL_CLEANUP_TICKS: AtomicU32 = AtomicU32::new(0);
+static DOF_DISABLED_LOGGED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static SCR_THREAD_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
@@ -284,6 +291,7 @@ pub struct FlightRoute {
     pub auto_exit: bool,
     pub menu_auto_continue: bool,
     pub skip_cutscenes: bool,
+    pub disable_dof: bool,
     pub capture_interval_s: f64,
     pub waypoints: Vec<Waypoint>,
     pub hovers: Vec<HoverSpot>,
@@ -303,6 +311,7 @@ impl FlightRoute {
             auto_exit: true,
             menu_auto_continue: true,
             skip_cutscenes: true,
+            disable_dof: false,
             capture_interval_s: 5.0,
             waypoints: Vec::new(),
             hovers: Vec::new(),
@@ -394,6 +403,7 @@ impl FlightRoute {
                 ["auto_exit", v] => route.auto_exit = parse_bool(v)?,
                 ["menu_auto_continue", v] => route.menu_auto_continue = parse_bool(v)?,
                 ["skip_cutscenes", v] => route.skip_cutscenes = parse_bool(v)?,
+                ["disable_dof", v] => route.disable_dof = parse_bool(v)?,
                 ["capture_interval_s", v] => {
                     let iv = parse_f64(v)?;
                     if iv < 0.0 {
@@ -649,6 +659,42 @@ unsafe fn pin_clock(base: usize, hour: i32, minute: i32) {
         ptr.add(1).write_unaligned(minute);
         ptr.add(2).write_unaligned(0);
         ptr.add(3).write_unaligned(0);
+    }
+}
+
+unsafe fn disable_depth_of_field(base: usize, frame: *mut u8) {
+    // 1. Neutralize `camFrame` DoF fields to `camFrame::camFrame()` defaults (`FUN_140809010`).
+    //    Clearing `+0x78` (`0.0`) also turns off `FUN_141fb3ee0`'s secondary DoF flag (`DAT_1491890c0`).
+    unsafe {
+        frame.add(0x60).cast::<f32>().write_unaligned(1.5);
+        frame.add(0x64).cast::<f32>().write_unaligned(0.0);
+        frame.add(0x68).cast::<f32>().write_unaligned(100_000_000.0);
+        frame.add(0x6C).cast::<f32>().write_unaligned(0.0);
+        frame.add(0x70).cast::<f32>().write_unaligned(1.0);
+        frame.add(0x74).cast::<f32>().write_unaligned(0.0);
+        frame.add(0x78).cast::<f32>().write_unaligned(0.0);
+        frame.add(0x7C).cast::<[f32; 9]>().write_unaligned([0.0; 9]);
+        let flags_ptr = frame.add(0xA4).cast::<u16>();
+        let flags = flags_ptr.read_unaligned() & !FLAG_SHALLOW_DOF;
+        flags_ptr.write_unaligned(flags);
+
+        // 2. Disable `CDepthOfField` runtime mode (`*(i32*)(DAT_149e24e70 + 0x1B8) = 0`) so
+        //    GPU depth-buffer autofocus (`FUN_140983960` / `FUN_1428eaea0` / `FUN_1445129c0`)
+        //    stays off and `FUN_141fb3c60` binds the clean unblurred scene texture.
+        let mgr = ((base + DOF_MGR_PTR) as *const usize).read_unaligned();
+        if ptr_ok(mgr) {
+            let mode_ptr = (mgr + DOF_MGR_MODE_OFF) as *mut i32;
+            let prev = mode_ptr.read_unaligned();
+            if prev != 0 {
+                mode_ptr.write_unaligned(0);
+                if !DOF_DISABLED_LOGGED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        "[bench-flight] disabled Depth-of-Field / Autofocus (mode {}->0)",
+                        prev
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1105,6 +1151,9 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                     if !matches!(phase, FlightPhase::WaitingForWorld { .. }) {
                         unsafe { pin_clock(base, h, m) };
                     }
+                }
+                if route.disable_dof && !matches!(phase, FlightPhase::WaitingForWorld { .. }) {
+                    unsafe { disable_depth_of_field(base, frame_ptr) };
                 }
 
                 match phase {
