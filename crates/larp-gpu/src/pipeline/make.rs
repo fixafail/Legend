@@ -60,6 +60,10 @@ pub(crate) struct Pending {
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
+    /// Kicked asynchronously on `SetPipelineState` (`pipeline::bound`) or
+    /// post-startup gameplay creation so an idle `larp-pipelines-*` worker
+    /// materializes the cached blob before the first draw reaches `wait_for`.
+    prewarm: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -102,6 +106,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            prewarm: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -123,6 +128,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            prewarm: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -192,8 +198,9 @@ impl Pending {
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        let prewarm = !compute && kept_under_commit_guard(self.prewarm.load(Ordering::Relaxed), commit_low);
         let always_keep = compute || keep_graphics_pipelines();
-        let guarded = keep_drawn || keep_quad || world;
+        let guarded = keep_drawn || keep_quad || world || prewarm;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -552,14 +559,36 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
     }
 }
 
+/// VRAM-tiered startup pre-retention cap for `drawn-pipelines.txt`.
+/// Keeps 8/12 GB cards safely inside shader-heap and commit limits while
+/// letting 16+ GB cards keep a full open-world route resident without waits.
+fn drawn_resident_cap(dedicated_vram_bytes: u64) -> usize {
+    const GIB_8: u64 = 8 << 30;
+    const GIB_12: u64 = 12 << 30;
+    if dedicated_vram_bytes == 0 {
+        4_500
+    } else if dedicated_vram_bytes <= GIB_8 {
+        2_500
+    } else if dedicated_vram_bytes <= GIB_12 {
+        4_500
+    } else {
+        8_000
+    }
+}
+
 fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
+            let vram = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+            let cap = drawn_resident_cap(vram);
+            let (drawn, total) = super::created::drawn_bounded(cap);
             tracing::info!(
                 count = drawn.len(),
+                total,
+                cap,
+                vram_mb = vram >> 20,
                 "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
             );
             drawn
@@ -958,6 +987,24 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// Kicks an unmaterialized pipeline asynchronously onto the idle
+/// `larp-pipelines-*` worker pool as soon as a command list binds it
+/// (`SetPipelineState`), giving workers a head start before the first draw
+/// reaches `ready()` / `wait_for()`.
+pub(crate) fn prewarm_bound(p: &Arc<Pending>) {
+    if p.made.get().is_some()
+        || HOLD.load(Ordering::Relaxed)
+        || super::skipped_shader(&p.shaders).is_some()
+        || p.shaders.is_empty()
+    {
+        return;
+    }
+    if !p.computes() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        p.prewarm.store(true, Ordering::Relaxed);
+    }
+    start(p, REQUESTED);
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -1658,9 +1705,13 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
-    // unless the title created it during its world's load: a blob on disk
-    // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    // unless the title created it during its world's load or post-startup
+    // gameplay prewarm marked it: a blob on disk is not a live pipeline, so
+    // that one is made and kept asynchronously now.
+    if queue_skips_warmed(
+        p.warmed.load(Ordering::Relaxed),
+        p.world.load(Ordering::Relaxed) || p.prewarm.load(Ordering::Relaxed),
+    ) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -1698,6 +1749,16 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && world_load_admits(&p)
     {
         p.world.store(true, Ordering::Relaxed);
+    } else if !p.computes()
+        && !HOLD.load(Ordering::Relaxed)
+        && PHASES_DONE.load(Ordering::Relaxed)
+        && p.made.get().is_none()
+        && play_prewarm_admits(&p)
+    {
+        // Post-startup district graphics PSOs: materialize asynchronously on
+        // idle workers instead of hitting Warm::Skip and stalling a recording
+        // thread on first draw (F1).
+        p.prewarm.store(true, Ordering::Relaxed);
     }
     queue(&p);
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
@@ -1722,6 +1783,33 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     }
     p
+}
+
+/// Bounded cap on post-startup district graphics PSOs prewarmed asynchronously
+/// on idle `larp-pipelines-*` workers during live gameplay (`!HOLD && PHASES_DONE`).
+const PLAY_PREWARM_MAX: u64 = 512;
+static PLAY_PREWARM_MARKED: AtomicU64 = AtomicU64::new(0);
+
+fn play_prewarm_admits(p: &Pending) -> bool {
+    if p.prewarm.load(Ordering::Relaxed) {
+        return true;
+    }
+    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut cur = PLAY_PREWARM_MARKED.load(Ordering::Relaxed);
+    while cur < PLAY_PREWARM_MAX {
+        match PLAY_PREWARM_MARKED.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
 }
 
 /// Pipelines made and kept because the title created them during its
@@ -4193,5 +4281,15 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn drawn_resident_cap_scales_by_dedicated_vram_tier() {
+        use super::drawn_resident_cap;
+        assert_eq!(drawn_resident_cap(0), 4_500);
+        assert_eq!(drawn_resident_cap(6 << 30), 2_500);
+        assert_eq!(drawn_resident_cap(8 << 30), 2_500);
+        assert_eq!(drawn_resident_cap(12 << 30), 4_500);
+        assert_eq!(drawn_resident_cap(16 << 30), 8_000);
     }
 }

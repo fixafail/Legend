@@ -1273,19 +1273,31 @@ fn write_indexed(
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+const SAVE_DEBOUNCE_MS: u64 = 20_000;
+const LIGHTWEIGHT_SAVE_DEBOUNCE_MS: u64 = 2_000;
+
+fn save_debounce_ms(lightweight_pending: bool) -> u64 {
+    if lightweight_pending {
+        LIGHTWEIGHT_SAVE_DEBOUNCE_MS
+    } else {
+        SAVE_DEBOUNCE_MS
+    }
+}
+
+/// Called once a second by the host's sweep: at most every 20 s for heavy
+/// creations/blobs, or every 2 s when lightweight `drawn-pipelines.txt` /
+/// `quad-pipelines.txt` entries are pending so normal exits don't lose recent
+/// drawn-pipeline history.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    let lightweight = super::created::waiting_lightweight();
+    if now < LAST.load(Relaxed) + save_debounce_ms(lightweight) {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !lightweight && !super::created::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);
