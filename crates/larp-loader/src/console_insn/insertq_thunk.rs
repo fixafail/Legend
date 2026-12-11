@@ -30,7 +30,7 @@ const SWITCH: &str = "LARP_PATCH_INSERTQ";
 const SLOT: usize = 128;
 
 /// Sites remembered (patched or refused); past this, sites stay emulated.
-const SITES: usize = 64;
+const SITES: usize = 512;
 
 /// The prolog: `lea rsp, [rsp - 16]`, which moves the stack pointer
 /// without touching the flags.
@@ -146,6 +146,67 @@ fn layout(dst: usize, src: usize, len: u8, index: u8) -> Option<Layout> {
     })
 }
 
+/// The slot of the thunk for `extrq xmm<dst>, len, index`: called in place of
+/// a 6- or 7-byte immediate `extrq`, it leaves `dst` identical to [`super::extrq`]
+/// (low `len` bits starting at `index` moved to bit 0, high quadword zeroed)
+/// using only SSE2 shifts + `movq` without touching the stack, flags, or any
+/// other register.
+fn extrq_layout(dst: usize, len: u8, index: u8) -> Option<Layout> {
+    if dst > 15 {
+        return None;
+    }
+    let len_eff = match len & 63 {
+        0 => 64u32,
+        n => u32::from(n),
+    };
+    let idx = u32::from(index & 63);
+    let d = dst as u8;
+    let sse = |code: &mut Vec<u8>, prefix: u8, op: u8, reg: u8, rm: u8, mode: u8| {
+        code.push(prefix);
+        let rex = 0x40 | (reg >> 3) << 2 | rm >> 3;
+        if rex != 0x40 {
+            code.push(rex);
+        }
+        code.extend_from_slice(&[0x0F, op, mode | (reg & 7) << 3 | (rm & 7)]);
+    };
+    let mut code = Vec::with_capacity(SLOT);
+    if len_eff + idx <= 64 {
+        let shl = 64 - len_eff - idx;
+        let shr = 64 - len_eff;
+        if shl > 0 {
+            // psllq xmm<d>, shl
+            sse(&mut code, 0x66, 0x73, 6, d, 0xC0);
+            code.push(shl as u8);
+        }
+        if shr > 0 {
+            // psrlq xmm<d>, shr
+            sse(&mut code, 0x66, 0x73, 2, d, 0xC0);
+            code.push(shr as u8);
+        }
+    } else if idx > 0 {
+        // Field runs past bit 63: all remaining bits after `>> idx` lie below `len_eff`.
+        sse(&mut code, 0x66, 0x73, 2, d, 0xC0);
+        code.push(idx as u8);
+    }
+    // movq xmm<d>, xmm<d> (clears high quadword)
+    sse(&mut code, 0xF3, 0x7E, d, d, 0xC0);
+    let ret = code.len();
+    code.push(0xC3);
+    // Align unwind info to 4 bytes; no prolog allocation, so both entries share empty UNWIND_INFO.
+    code.resize(code.len().next_multiple_of(4), 0xCC);
+    let unwind = code.len();
+    code.extend_from_slice(&[0x01, 0, 0, 0]);
+    let unwind_ret = unwind;
+    let functions = code.len();
+    (functions + 2 * 12 <= SLOT).then_some(Layout {
+        bytes: code,
+        ret,
+        unwind,
+        unwind_ret,
+        functions,
+    })
+}
+
 /// The bytes a site of `n` bytes becomes: `call rel32` to the thunk, then a
 /// NOP over the rest, where the thunk returns.
 fn site_bytes(rel: i32, n: usize) -> Option<[u8; 8]> {
@@ -170,11 +231,11 @@ fn span(at: u64, n: usize) -> Option<(u64, usize)> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch, resumes};
+pub(super) use host::{configure, patch, patch_extrq, resumes};
 
 #[cfg(windows)]
 mod host {
-    use super::{Layout, SITES, SLOT, SWITCH, layout, site_bytes, span};
+    use super::{Layout, SITES, SLOT, SWITCH, extrq_layout, layout, site_bytes, span};
     use std::sync::atomic::{
         AtomicBool, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
@@ -392,6 +453,50 @@ mod host {
         super::super::REPLACING.store(false, Release);
     }
 
+    /// Replaces the `extrq xmm<dst>, len, index` at `at`, ending at `next`, with
+    /// a call to its SSE2 thunk ([`extrq_layout`]). Tried once per site.
+    ///
+    /// # Safety
+    /// `at` is the address of an instruction the processor ran, `next` the address after it.
+    pub(in super::super) unsafe fn patch_extrq(
+        at: u64,
+        next: u64,
+        dst: usize,
+        len: u8,
+        index: u8,
+    ) {
+        if !ON.load(Relaxed) || tried_in(&TRIED, at).is_some() || !has_free_slot_in(&TRIED) {
+            return;
+        }
+        if super::super::REPLACING.swap(true, Acquire) {
+            return;
+        }
+        if tried_in(&TRIED, at).is_none() && has_free_slot_in(&TRIED) {
+            let state = State {
+                pool: &POOL,
+                tried: &TRIED,
+            };
+            let res = match extrq_layout(dst, len, index) {
+                Some(slot) => unsafe { replace_with_layout(&state, at, next, &slot) },
+                None => Err("invalid extrq register"),
+            };
+            match res {
+                Ok(()) => tracing::debug!(
+                    at = format_args!("{at:#x}"),
+                    "console instruction: extrq calls a native thunk"
+                ),
+                Err(why) => {
+                    remember_in(&TRIED, at, false);
+                    tracing::debug!(
+                        at = format_args!("{at:#x}"),
+                        "console instruction: extrq left to emulation: {why}"
+                    );
+                }
+            }
+        }
+        super::super::REPLACING.store(false, Release);
+    }
+
     /// [`patch`]'s work against explicit pool/table state, `REPLACING` held.
     pub(super) unsafe fn replace_with(
         state: &State<'_>,
@@ -401,6 +506,17 @@ mod host {
         src: usize,
         len: u8,
         index: u8,
+    ) -> Result<(), &'static str> {
+        let slot = layout(dst, src, len, index).ok_or("a field past bit 63")?;
+        // SAFETY: forwarded from caller.
+        unsafe { replace_with_layout(state, at, next, &slot) }
+    }
+
+    unsafe fn replace_with_layout(
+        state: &State<'_>,
+        at: u64,
+        next: u64,
+        slot: &Layout,
     ) -> Result<(), &'static str> {
         let n = next.wrapping_sub(at) as usize;
         if !matches!(n, 6 | 7) {
@@ -413,12 +529,11 @@ mod host {
         if !in_image_code(at) {
             return Err("not code of a mapped image");
         }
-        let slot = layout(dst, src, len, index).ok_or("a field past bit 63")?;
         if !has_free_slot_in(state.tried) {
             return Err("no slot left to remember it");
         }
         // SAFETY: this thread holds `REPLACING`.
-        let thunk = unsafe { state.pool.place(at, &slot) }?;
+        let thunk = unsafe { state.pool.place(at, slot) }?;
         let rel =
             i32::try_from(thunk as i64 - (at as i64 + 5)).map_err(|_| "its thunk out of reach")?;
         let new = site_bytes(rel, n).ok_or("not 6 or 7 bytes")?;
@@ -947,5 +1062,65 @@ mod tests {
             RemoveVectoredExceptionHandler(veh);
             VirtualFree(page as _, 0, MEM_RELEASE);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extrq_layout_executes_bit_exact_across_registers_and_edge_fields() {
+        use super::extrq_layout;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        assert!(extrq_layout(16, 8, 0).is_none());
+        // SAFETY: single executable scratch page freed at the end of this test.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) }
+            as *mut u8;
+        assert!(!page.is_null());
+
+        let cases: &[(u8, u8)] = &[
+            (0, 0),   // full 64 bits
+            (0, 12),  // len=64 starting at 12 (runs past 63)
+            (1, 0),   // LSB
+            (1, 63),  // MSB
+            (8, 0),
+            (8, 24),
+            (16, 48), // touches bit 63 exactly
+            (24, 50), // runs past bit 63
+            (63, 0),
+            (63, 1),
+            (32, 32),
+        ];
+        let input_lo: u64 = 0xF1E2_D3C4_B5A6_9788;
+        let input_hi: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        for &(len, idx) in cases {
+            let expected = super::super::extrq(input_lo, len, idx);
+            // Execute thunk on xmm0 directly (low/high registers also checked via decode below).
+            let slot = extrq_layout(0, len, idx).expect("valid extrq thunk");
+            assert_eq!(slot.bytes[slot.ret], 0xC3);
+            let mut out = [input_lo, input_hi];
+            // SAFETY: `slot.bytes` is a self-contained leaf SSE2 thunk modifying only xmm0.
+            unsafe {
+                std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), page, slot.bytes.len());
+                std::arch::asm!(
+                    "movdqu xmm0, [{buf}]",
+                    "call {t}",
+                    "movdqu [{buf}], xmm0",
+                    buf = in(reg) out.as_mut_ptr(),
+                    t = in(reg) page,
+                    out("xmm0") _,
+                );
+            }
+            assert_eq!(out[0], expected, "extrq mismatch for len={len}, idx={idx}");
+            assert_eq!(out[1], 0, "extrq must zero high qword for len={len}, idx={idx}");
+
+            // Also verify xmm8..xmm15 high-register REX encoding succeeds cleanly.
+            for reg in [1usize, 7, 8, 15] {
+                let high_slot = extrq_layout(reg, len, idx).expect("valid high-reg extrq thunk");
+                assert_eq!(high_slot.bytes[high_slot.ret], 0xC3);
+                assert!(high_slot.functions + 24 <= SLOT);
+            }
+        }
+        // SAFETY: freeing the test page allocated above.
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
     }
 }

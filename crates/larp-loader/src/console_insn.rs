@@ -87,7 +87,7 @@ const MONITORX_PATCHED: [u8; 3] = [0x0f, 0x1f, 0x00];
 /// What a patched `mwaitx` becomes: `pause`, `nop`.
 const MWAITX_PATCHED: [u8; 3] = [0xf3, 0x90, 0x90];
 /// The wait sites remembered; once they are all taken, no more are patched.
-const SITES: usize = 64;
+const SITES: usize = 512;
 
 /// The arithmetic flags in RFLAGS.
 const CF: u32 = 1 << 0;
@@ -850,6 +850,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             }
         }
         Op::Extrq { dst, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: the instruction the processor ran, ending at `next`.
+                unsafe { insertq_thunk::patch_extrq(ctx.Rip, next, dst, len, index) };
+            }
             // SAFETY: an exception's context carries the XMM registers.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let (len, index) = match field {

@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1243,6 +1242,76 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+/// Maximum capacity retained by each DirectStorage worker thread's reusable
+/// scratch buffer between requests, preventing repeated multi-MiB heap/VAD
+/// allocations from contending with `GetWriteWatch` on the GPU submit thread.
+const TLS_SCRATCH_CAP: usize = 2 << 20;
+
+thread_local! {
+    static SRC_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MID_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Checked-out thread-local scratch buffer that returns to its TLS cell on drop
+/// (shrinking back to [`TLS_SCRATCH_CAP`] if a single large request overshot).
+struct TlsScratch {
+    cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    buf: Vec<u8>,
+}
+
+impl TlsScratch {
+    fn take(cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>, len: usize) -> Self {
+        let mut buf = cell.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        buf.clear();
+        buf.resize(len, 0);
+        Self { cell, buf }
+    }
+}
+
+impl std::ops::Deref for TlsScratch {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for TlsScratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for TlsScratch {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        if buf.capacity() > TLS_SCRATCH_CAP {
+            buf.shrink_to(TLS_SCRATCH_CAP);
+        }
+        let _ = self.cell.try_with(|c| {
+            let mut slot = c.borrow_mut();
+            if buf.capacity() > slot.capacity() {
+                *slot = buf;
+            }
+        });
+    }
+}
+
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(TlsScratch),
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            SourceBytes::Borrowed(s) => s,
+            SourceBytes::Scratch(b) => b,
+        }
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -1289,7 +1358,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
+            let mut data = TlsScratch::take(&SRC_SCRATCH, size);
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
@@ -1364,13 +1433,13 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = TlsScratch::take(&MID_SCRATCH, request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        packed.buf.truncate(n);
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1462,18 +1531,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into the worker's reusable thread-local scratch buffer.
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = TlsScratch::take(&SRC_SCRATCH, size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(SourceBytes::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -2413,5 +2482,32 @@ mod queue_tests {
 
         assert_eq!(release::<File>(file), 0);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn tls_scratch_reuses_allocation_and_shrinks_above_cap() {
+        let ptr1 = {
+            let mut s = TlsScratch::take(&SRC_SCRATCH, 64 * 1024);
+            assert_eq!(s.len(), 64 * 1024);
+            s[0] = 0xAA;
+            s.as_ptr() as usize
+        };
+        let ptr2 = {
+            let s = TlsScratch::take(&SRC_SCRATCH, 32 * 1024);
+            assert_eq!(s.len(), 32 * 1024);
+            assert_eq!(s[0], 0, "reused scratch must be zeroed");
+            s.as_ptr() as usize
+        };
+        assert_eq!(ptr1, ptr2, "sub-cap scratch should reuse the same backing allocation");
+
+        // Oversized request shrinks back to TLS_SCRATCH_CAP on drop.
+        {
+            let s = TlsScratch::take(&SRC_SCRATCH, TLS_SCRATCH_CAP + 1024 * 1024);
+            assert!(s.buf.capacity() > TLS_SCRATCH_CAP);
+        }
+        SRC_SCRATCH.with(|c| {
+            let cap = c.borrow().capacity();
+            assert!(cap <= TLS_SCRATCH_CAP, "scratch capacity {cap} exceeded cap {TLS_SCRATCH_CAP}");
+        });
     }
 }

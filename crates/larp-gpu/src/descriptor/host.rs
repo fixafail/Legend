@@ -60,6 +60,139 @@ fn null_kind_buf_uav(view: &View) -> u8 {
     }
 }
 
+/// Compact bitset (`1 = taken`, `0 = free`) for dynamic descriptor slot
+/// allocation, replacing byte-by-byte `Vec<bool>` scans with 64-bit word scans.
+struct SlotBitset {
+    len: usize,
+    words: Vec<u64>,
+}
+
+impl SlotBitset {
+    fn new(len: usize, fixed: usize) -> Self {
+        let word_count = len.div_ceil(64);
+        let mut words = vec![0u64; word_count];
+        // Mark trailing padding bits above `len` as taken so word scans never cross `len`.
+        let rem = len & 63;
+        if rem != 0 {
+            words[word_count - 1] = !0u64 << rem;
+        }
+        let mut bs = Self { len, words };
+        bs.set_range(0, fixed.min(len));
+        bs
+    }
+
+    #[cfg(test)]
+    fn from_bools(bits: &[bool]) -> Self {
+        let mut bs = Self::new(bits.len(), 0);
+        for (i, &b) in bits.iter().enumerate() {
+            if b {
+                bs.words[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        bs
+    }
+
+    #[inline]
+    fn is_taken(&self, idx: usize) -> bool {
+        (self.words[idx >> 6] >> (idx & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn clear_bit(&mut self, idx: usize) {
+        self.words[idx >> 6] &= !(1u64 << (idx & 63));
+    }
+
+    fn set_range(&mut self, start: usize, len: usize) {
+        let end = start + len;
+        let mut i = start;
+        while i < end {
+            let word = i >> 6;
+            let bit = i & 63;
+            let take = (64 - bit).min(end - i);
+            let mask = if take == 64 { !0u64 } else { ((1u64 << take) - 1) << bit };
+            self.words[word] |= mask;
+            i += take;
+        }
+    }
+
+    /// Finds the first non-wrapping run of `n` consecutive free slots in `[start, end)`.
+    fn find_run_in(&self, start: usize, end: usize, n: usize) -> Option<usize> {
+        if n == 0 || start + n > end {
+            return None;
+        }
+        if n == 1 {
+            let mut idx = start;
+            while idx < end {
+                let word_idx = idx >> 6;
+                let bit = idx & 63;
+                let mut free = !self.words[word_idx] & (!0u64 << bit);
+                let word_end = ((word_idx + 1) << 6).min(end);
+                let valid = word_end - (word_idx << 6);
+                if valid < 64 {
+                    free &= (1u64 << valid) - 1;
+                }
+                if free != 0 {
+                    return Some((word_idx << 6) + free.trailing_zeros() as usize);
+                }
+                idx = word_end;
+            }
+            return None;
+        }
+        let mut run = 0usize;
+        let mut idx = start;
+        while idx < end {
+            let word_idx = idx >> 6;
+            let bit = idx & 63;
+            let word_end = ((word_idx + 1) << 6).min(end);
+            let w = self.words[word_idx];
+            if bit == 0 && word_end - idx == 64 {
+                if w == !0u64 {
+                    run = 0;
+                    idx = word_end;
+                    continue;
+                }
+                if w == 0 {
+                    run += 64;
+                    if run >= n {
+                        return Some(word_end - run);
+                    }
+                    idx = word_end;
+                    continue;
+                }
+            }
+            let mut pos = bit;
+            let limit = word_end - (word_idx << 6);
+            while pos < limit {
+                if (w >> pos) & 1 != 0 {
+                    run = 0;
+                    let rem_free = (!w) >> pos;
+                    if rem_free == 0 {
+                        break;
+                    }
+                    pos += rem_free.trailing_zeros() as usize;
+                } else {
+                    let rem_taken = w >> pos;
+                    let zeros = if rem_taken == 0 { limit - pos } else { (rem_taken.trailing_zeros() as usize).min(limit - pos) };
+                    run += zeros;
+                    pos += zeros;
+                    if run >= n {
+                        return Some((word_idx << 6) + pos - run);
+                    }
+                }
+            }
+            idx = word_end;
+        }
+        None
+    }
+
+    /// Searches `[next, len)` then `[0, next)` without wrapping a run across `len`.
+    fn find_free_run(&self, next: usize, n: usize) -> Option<usize> {
+        let next = next.min(self.len);
+        self.find_run_in(next, self.len, n)
+            .or_else(|| self.find_run_in(0, next, n))
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -95,7 +228,7 @@ pub(crate) struct HostHeap {
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<(u32, SlotBitset)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -578,7 +711,7 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new((0, SlotBitset::new(dynamic as usize, fixed as usize))),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
@@ -1063,23 +1196,12 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // Search from `next` on, then from the start, using 64-bit word scans.
+        let found = if enough {
+            taken.find_free_run(*next as usize, n)
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1099,7 +1221,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        taken.set_range(first, n);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
@@ -4522,7 +4644,7 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
 fn give_back<T>(
-    next: &Mutex<(u32, Vec<bool>)>,
+    next: &Mutex<(u32, SlotBitset)>,
     kept: &[Mutex<Option<T>>],
     base: u32,
     dynamic: u32,
@@ -4532,21 +4654,22 @@ fn give_back<T>(
 ) -> Vec<T> {
     let mut old = Vec::new();
     let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
-    let end = at.saturating_add(n).min(dynamic) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
+    let start = at as usize;
+    let end = at.saturating_add(n).min(dynamic).min(guard.1.len as u32) as usize;
+    if start < end {
         let mut count = 0;
-        for (i, taken) in slots.iter_mut().enumerate() {
-            if !*taken {
+        for slot_idx in start..end {
+            if !guard.1.is_taken(slot_idx) {
                 continue;
             }
             count += 1;
-            let index = (base as usize).saturating_add(at as usize + i);
+            let index = (base as usize).saturating_add(slot_idx);
             if let Some(slot) = kept.get(index)
                 && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
                 old.push(resource);
             }
-            *taken = false;
+            guard.1.clear_bit(slot_idx);
         }
         given(count);
     }
@@ -5470,7 +5593,7 @@ mod tests {
     fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
         use std::sync::{Arc, Barrier};
         const ROUNDS: usize = 20_000;
-        let next = Arc::new(Mutex::new((0u32, vec![true])));
+        let next = Arc::new(Mutex::new((0u32, SlotBitset::from_bools(&[true]))));
         let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
         let barrier = Arc::new(Barrier::new(2));
         let releaser = {
@@ -5480,7 +5603,7 @@ mod tests {
                 for round in 0..ROUNDS {
                     // The slot is taken and keeps this round's old resource.
                     *kept[0].lock().unwrap() = Some(2 * round);
-                    next.lock().unwrap().1[0] = true;
+                    next.lock().unwrap().1.set_range(0, 1);
                     barrier.wait();
                     let mut count = 0;
                     retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
@@ -5498,8 +5621,8 @@ mod tests {
             // Take the slot as soon as it reads free, and keep a new resource.
             loop {
                 let mut guard = next.lock().unwrap();
-                if !guard.1[0] {
-                    guard.1[0] = true;
+                if !guard.1.is_taken(0) {
+                    guard.1.set_range(0, 1);
                     break;
                 }
                 drop(guard);
@@ -5525,17 +5648,39 @@ mod tests {
     /// the dynamic slots or one that overflows is cut where they end.
     #[test]
     fn give_back_counts_and_empties_only_taken_slots() {
-        let next = Mutex::new((0u32, vec![true, false, true, true]));
+        let next = Mutex::new((0u32, SlotBitset::from_bools(&[true, false, true, true])));
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
         let mut count = 0;
         let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
         assert_eq!((count, old), (2, vec![2, 4]));
         assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
-        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
+        {
+            let guard = next.lock().unwrap();
+            assert_eq!((0..4).map(|i| guard.1.is_taken(i)).collect::<Vec<_>>(), vec![false, false, false, true]);
+        }
         let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    #[test]
+    fn slot_bitset_finds_runs_across_word_boundaries_and_wraps() {
+        let mut bs = SlotBitset::new(150, 2);
+        // Reserve [2..62) so only [62..67) (5 slots crossing word 0 -> word 1) is free before 67.
+        bs.set_range(2, 60);
+        bs.set_range(67, 80); // leaves [147..150) (3 slots at tail)
+        // Cross-word 5-slot run found starting from 0.
+        assert_eq!(bs.find_free_run(0, 5), Some(62));
+        // Tail 3-slot run found starting from 70; 4-slot run must NOT wrap past 150 into 0..2.
+        assert_eq!(bs.find_free_run(70, 3), Some(147));
+        assert_eq!(bs.find_free_run(70, 4), Some(62));
+        // Single-slot scan skips full words cleanly.
+        assert_eq!(bs.find_free_run(10, 1), Some(62));
+        assert_eq!(bs.find_free_run(67, 1), Some(147));
+        bs.set_range(62, 5);
+        bs.set_range(147, 3);
+        assert_eq!(bs.find_free_run(0, 1), None);
     }
 
     /// Only a sampler's records are taken for one in a heap of views.

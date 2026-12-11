@@ -103,27 +103,171 @@ impl Live {
     }
 }
 
+/// Direct-mapped lock-free fast cache for immortal `usize -> usize` mappings
+/// (such as [`TRACK`]). Readers perform one `Acquire` load with zero locks and
+/// zero atomic RMW traffic; collisions safely fall back to the backing `RwLock`.
+const FAST_CACHE_LEN: usize = 4096;
+const FAST_CACHE_MASK: usize = FAST_CACHE_LEN - 1;
+
+struct FastPtrSlot {
+    key: std::sync::atomic::AtomicUsize,
+    val: std::sync::atomic::AtomicUsize,
+}
+
+impl FastPtrSlot {
+    const fn new() -> Self {
+        Self {
+            key: std::sync::atomic::AtomicUsize::new(0),
+            val: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+struct FastPtrCache([FastPtrSlot; FAST_CACHE_LEN]);
+
+impl FastPtrCache {
+    const fn new() -> Self {
+        Self([const { FastPtrSlot::new() }; FAST_CACHE_LEN])
+    }
+
+    #[inline]
+    fn slot_index(key: usize) -> usize {
+        ((key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize) >> 52) & FAST_CACHE_MASK
+    }
+
+    #[inline]
+    fn get(&self, key: usize) -> Option<usize> {
+        if key <= 1 {
+            return None;
+        }
+        let slot = &self.0[Self::slot_index(key)];
+        if slot.key.load(Ordering::Acquire) == key {
+            Some(slot.val.load(Ordering::Relaxed))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(&self, key: usize, val: usize) {
+        if key <= 1 {
+            return;
+        }
+        let slot = &self.0[Self::slot_index(key)];
+        // Claim an empty slot with sentinel `1` (never a valid aligned pointer),
+        // publish `val`, then release `key` so readers synchronize-with `val`.
+        if slot.key.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            slot.val.store(val, Ordering::Relaxed);
+            slot.key.store(key, Ordering::Release);
+        }
+    }
+}
+
+/// Direct-mapped lock-free fast cache for immortal `(usize, usize, usize) -> usize`
+/// mappings (such as [`SHADOW_VIEWS`]).
+struct FastTripleSlot {
+    state: std::sync::atomic::AtomicU8,
+    k0: std::sync::atomic::AtomicUsize,
+    k1: std::sync::atomic::AtomicUsize,
+    k2: std::sync::atomic::AtomicUsize,
+    val: std::sync::atomic::AtomicUsize,
+}
+
+impl FastTripleSlot {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(0),
+            k0: std::sync::atomic::AtomicUsize::new(0),
+            k1: std::sync::atomic::AtomicUsize::new(0),
+            k2: std::sync::atomic::AtomicUsize::new(0),
+            val: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+struct FastTripleCache([FastTripleSlot; FAST_CACHE_LEN]);
+
+impl FastTripleCache {
+    const fn new() -> Self {
+        Self([const { FastTripleSlot::new() }; FAST_CACHE_LEN])
+    }
+
+    #[inline]
+    fn slot_index(k0: usize, k1: usize, k2: usize) -> usize {
+        let h = k0
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15usize)
+            ^ k1.wrapping_mul(0xBF58_476D_1CE4_E5B9usize)
+            ^ k2.wrapping_mul(0x94D0_49BB_1331_11EBusize);
+        ((h ^ (h >> 32)) >> 12) & FAST_CACHE_MASK
+    }
+
+    #[inline]
+    fn get(&self, k0: usize, k1: usize, k2: usize) -> Option<usize> {
+        let slot = &self.0[Self::slot_index(k0, k1, k2)];
+        if slot.state.load(Ordering::Acquire) == 2
+            && slot.k0.load(Ordering::Relaxed) == k0
+            && slot.k1.load(Ordering::Relaxed) == k1
+            && slot.k2.load(Ordering::Relaxed) == k2
+        {
+            Some(slot.val.load(Ordering::Relaxed))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(&self, k0: usize, k1: usize, k2: usize, val: usize) {
+        let slot = &self.0[Self::slot_index(k0, k1, k2)];
+        if slot.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            slot.k0.store(k0, Ordering::Relaxed);
+            slot.k1.store(k1, Ordering::Relaxed);
+            slot.k2.store(k2, Ordering::Relaxed);
+            slot.val.store(val, Ordering::Relaxed);
+            slot.state.store(2, Ordering::Release);
+        }
+    }
+}
+
+static TRACK_FAST: FastPtrCache = FastPtrCache::new();
+static SHADOW_VIEWS_FAST: FastTripleCache = FastTripleCache::new();
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
 static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
 
+#[inline]
+fn lookup_track_cells(entry: usize) -> Option<&'static [std::sync::atomic::AtomicU64; 6]> {
+    if let Some(ptr) = TRACK_FAST.get(entry) {
+        // SAFETY: `TRACK_FAST` only stores leaked `&'static [AtomicU64; 6]` pointers.
+        return Some(unsafe { &*(ptr as *const [std::sync::atomic::AtomicU64; 6]) });
+    }
+    let cells = TRACK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&entry).copied())?;
+    TRACK_FAST.insert(entry, std::ptr::from_ref(cells) as usize);
+    Some(cells)
+}
+
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    if let Some(cells) = lookup_track_cells(entry) {
         return &cells[at];
     }
     let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
     let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    TRACK_FAST.insert(entry, std::ptr::from_ref(cells) as usize);
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    if let Some(cells) = lookup_track_cells(entry) {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -146,12 +290,19 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
-    let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let thread = scaled >> 4;
+    let view = if let Some(v) = SHADOW_VIEWS_FAST.get(row, thread, index) {
+        v
+    } else {
+        let key = (row, thread, index);
+        let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+        let v = known.unwrap_or_else(|| {
+            let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+            *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+        });
+        SHADOW_VIEWS_FAST.insert(row, thread, index, v);
+        v
+    };
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
@@ -794,4 +945,40 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod fast_cache_tests {
+    use super::{FastPtrCache, FastTripleCache};
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn fast_ptr_and_triple_caches_stay_consistent_under_eight_threads() {
+        let ptr_cache = Arc::new(FastPtrCache::new());
+        let triple_cache = Arc::new(FastTripleCache::new());
+        let barrier = Arc::new(Barrier::new(8));
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let (pc, tc, b) = (Arc::clone(&ptr_cache), Arc::clone(&triple_cache), Arc::clone(&barrier));
+                s.spawn(move || {
+                    b.wait();
+                    for i in 1..=256usize {
+                        let key = 0x1000_0000 + i * 64;
+                        let val = 0x2000_0000 + i * 64;
+                        pc.insert(key, val);
+                        if let Some(got) = pc.get(key) {
+                            assert_eq!(got, val);
+                        }
+                        let tval = 0x3000_0000 + i * 32 + t * 0;
+                        tc.insert(key, i & 7, i & 3, tval);
+                        if let Some(got) = tc.get(key, i & 7, i & 3) {
+                            assert_eq!(got, tval);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(ptr_cache.get(0), None);
+        assert_eq!(ptr_cache.get(1), None);
+    }
 }

@@ -94,6 +94,99 @@ struct Allocator {
 }
 
 /// The layout the title's inlined code reads.
+/// Reusable bump-allocated arena for [`allocate_upload`], eliminating per-call
+/// heap allocations and recycling 256 KiB slabs via a bounded process-wide pool
+/// when detached lists finish on the GPU.
+const UPLOAD_SLAB_BYTES: usize = 256 << 10;
+const UPLOAD_POOL_MAX_SLABS: usize = 64; // 16 MiB process-wide cap
+const UPLOAD_LIST_RETAIN_SLABS: usize = 8; // 2 MiB per-list reset cap
+
+static SPARE_UPLOAD_SLABS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+fn take_upload_slab() -> Vec<u8> {
+    if let Some(mut slab) = SPARE_UPLOAD_SLABS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+    {
+        slab.resize(UPLOAD_SLAB_BYTES, 0);
+        return slab;
+    }
+    vec![0u8; UPLOAD_SLAB_BYTES]
+}
+
+fn return_upload_slabs(slabs: Vec<Vec<u8>>) {
+    if slabs.is_empty() {
+        return;
+    }
+    let mut pool = SPARE_UPLOAD_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    for slab in slabs {
+        if slab.capacity() == UPLOAD_SLAB_BYTES && pool.len() < UPLOAD_POOL_MAX_SLABS {
+            pool.push(slab);
+        }
+    }
+}
+
+#[derive(Default)]
+struct UploadArena {
+    slabs: Vec<Vec<u8>>,
+    active: usize,
+    cursor: usize,
+    oversize: Vec<Vec<u8>>,
+}
+
+impl UploadArena {
+    fn alloc(&mut self, size: usize, align: usize) -> Option<*mut u8> {
+        let needed = size.checked_add(align)?;
+        if needed <= UPLOAD_SLAB_BYTES {
+            loop {
+                if self.active < self.slabs.len() {
+                    let slab = &mut self.slabs[self.active];
+                    let base = slab.as_mut_ptr();
+                    // SAFETY: `self.cursor <= slab.len()`.
+                    let cur = unsafe { base.add(self.cursor) };
+                    let pad = cur.align_offset(align);
+                    if let Some(start_off) = self.cursor.checked_add(pad)
+                        && let Some(end_off) = start_off.checked_add(size)
+                        && end_off <= slab.len()
+                    {
+                        slab[start_off..end_off].fill(0);
+                        self.cursor = end_off;
+                        // SAFETY: `start_off + size <= slab.len()`.
+                        return Some(unsafe { base.add(start_off) });
+                    }
+                    self.active += 1;
+                    self.cursor = 0;
+                } else {
+                    self.slabs.push(take_upload_slab());
+                }
+            }
+        }
+        let mut block = vec![0u8; needed];
+        let start = block.as_mut_ptr();
+        // SAFETY: `align_offset(align) < align`, so `size` bytes fit inside `needed`.
+        let at = unsafe { start.add(start.align_offset(align)) };
+        self.oversize.push(block);
+        Some(at)
+    }
+
+    fn clear(&mut self) {
+        self.oversize.clear();
+        self.active = 0;
+        self.cursor = 0;
+        if self.slabs.len() > UPLOAD_LIST_RETAIN_SLABS {
+            let extra = self.slabs.split_off(UPLOAD_LIST_RETAIN_SLABS);
+            return_upload_slabs(extra);
+        }
+    }
+}
+
+impl Drop for UploadArena {
+    fn drop(&mut self) {
+        return_upload_slabs(std::mem::take(&mut self.slabs));
+    }
+}
+
 #[repr(C)]
 struct List {
     object: Object,
@@ -114,7 +207,7 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    uploads: std::sync::Mutex<UploadArena>,
     host: Option<crate::host::HostList>,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -280,7 +373,7 @@ pub(crate) fn with_recording<R>(
 /// commands name, kept until it has run.
 pub(crate) struct Detached {
     host: crate::host::HostList,
-    _uploads: Vec<Vec<u8>>,
+    _uploads: UploadArena,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
     _state: Option<crate::draw::State>,
@@ -741,7 +834,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     part.waits,
                     Detached {
                         host: part.host,
-                        _uploads: Vec::new(),
+                        _uploads: UploadArena::default(),
                         _state: None,
                     },
                 )
@@ -832,7 +925,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
-                _uploads: Vec::new(),
+                _uploads: UploadArena::default(),
                 _state: None,
             });
         }
@@ -2095,20 +2188,17 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let _zone = larp_tracy::zone_fine!("list: allocate upload");
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
-    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+    let Ok(size_usize) = usize::try_from(size) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut block = vec![0u8; len];
-    let start = block.as_mut_ptr();
-    // SAFETY: the offset is below `align`, so `size` bytes fit after it.
-    let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    // Moving the vector keeps its heap block where it is.
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    let Some(at) = uploads.lock().unwrap_or_else(|e| e.into_inner()).alloc(size_usize, align) else {
+        return std::ptr::null_mut();
+    };
     with_state(this, |_, s| s.upload_block(at as u64, size));
     at
 }
@@ -3043,6 +3133,35 @@ mod pix_table_tests {
         assert_eq!(newer[142], state::quad_mask as *const ());
         assert_eq!(newer[146], barrier_groups as *const ());
         assert_eq!(newer[148], allocate_upload as *const ());
+    }
+
+    #[test]
+    fn upload_arena_reuses_slabs_respects_alignment_and_drops_oversize() {
+        let mut arena = UploadArena::default();
+        let p1 = arena.alloc(128, 256).unwrap();
+        assert_eq!((p1 as usize) & 255, 0);
+        // SAFETY: `p1` points to 128 valid bytes inside the arena's first slab.
+        unsafe { std::ptr::write_bytes(p1, 0x5A, 128) };
+
+        let p2 = arena.alloc(64, 4096).unwrap();
+        assert_eq!((p2 as usize) & 4095, 0);
+        assert_ne!(p1, p2);
+
+        // Oversize allocation (> 256 KiB) uses `oversize` and keeps proper alignment.
+        let big = arena.alloc(UPLOAD_SLAB_BYTES + 1024, 512).unwrap();
+        assert_eq!((big as usize) & 511, 0);
+        assert_eq!(arena.oversize.len(), 1);
+
+        // Reset keeps the slab, drops oversize, and re-zeroes on reuse at the same address.
+        let slab_base = arena.slabs[0].as_ptr() as usize;
+        arena.clear();
+        assert!(arena.oversize.is_empty());
+        assert_eq!(arena.slabs.len(), 1);
+        let p1_again = arena.alloc(128, 256).unwrap();
+        assert_eq!(p1_again, p1);
+        assert_eq!(arena.slabs[0].as_ptr() as usize, slab_base);
+        // SAFETY: `p1_again` points to 128 valid zeroed bytes.
+        assert!(unsafe { std::slice::from_raw_parts(p1_again, 128) }.iter().all(|&b| b == 0));
     }
 
     #[test]
