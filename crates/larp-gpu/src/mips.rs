@@ -797,6 +797,48 @@ mod urgent_extract_tests {
         // Urgent [4, 5] uses 2 MiB; remaining 10 MiB admits [0, 1] (4 MiB) but stops before [2, 3] (10 MiB).
         assert_eq!(picked, vec![4, 5, 0, 1]);
     }
+
+    #[test]
+    fn clamp_first_for_max_dim_skips_only_oversized_bcn_2d_world_mips() {
+        use larp_formats::texture::{Desc, Dimension, Swizzle};
+        use super::clamp_first_for_max_dim;
+
+        let bc2d = |w, h, mips| Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: h,
+            depth: 1,
+            mips,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle(0),
+        };
+        // Default OFF (0) never changes anything.
+        assert_eq!(clamp_first_for_max_dim(&bc2d(4096, 4096, 13), 0, false, false, 0), 0);
+        // 512 and 1024 textures stay 100% crisp under a 1024 cap.
+        assert_eq!(clamp_first_for_max_dim(&bc2d(512, 512, 10), 0, false, false, 1024), 0);
+        assert_eq!(clamp_first_for_max_dim(&bc2d(1024, 1024, 11), 0, false, false, 1024), 0);
+        // 2048 -> mip 1 (1024), 4096 -> mip 2 (1024), 4096x2048 -> mip 2 (1024x512).
+        assert_eq!(clamp_first_for_max_dim(&bc2d(2048, 2048, 12), 0, false, false, 1024), 1);
+        assert_eq!(clamp_first_for_max_dim(&bc2d(4096, 4096, 13), 0, false, false, 1024), 2);
+        assert_eq!(clamp_first_for_max_dim(&bc2d(4096, 2048, 13), 1, false, false, 1024), 2);
+        // Already coarser than cap stays coarser.
+        assert_eq!(clamp_first_for_max_dim(&bc2d(4096, 4096, 13), 4, false, false, 1024), 4);
+        // 512 cap on 4096 -> mip 3 (512).
+        assert_eq!(clamp_first_for_max_dim(&bc2d(4096, 4096, 13), 0, false, false, 512), 3);
+
+        // Safety exclusions: uncompressed UI/RT/Depth (block == 1), 3D, MSAA, cpu_read, shifted, 1-mip.
+        let mut rgba = bc2d(4096, 4096, 13);
+        rgba.block = 1;
+        assert_eq!(clamp_first_for_max_dim(&rgba, 0, false, false, 1024), 0);
+        let mut vol = bc2d(2048, 2048, 12);
+        vol.dimension = Dimension::Tex3d;
+        assert_eq!(clamp_first_for_max_dim(&vol, 0, false, false, 1024), 0);
+        assert_eq!(clamp_first_for_max_dim(&bc2d(4096, 4096, 13), 0, true, false, 1024), 0);
+        assert_eq!(clamp_first_for_max_dim(&bc2d(4096, 4096, 13), 0, false, true, 1024), 0);
+        assert_eq!(clamp_first_for_max_dim(&bc2d(4096, 4096, 1), 0, false, false, 1024), 0);
+    }
 }
 
 /// Non-empty `take_all()` drains and total bytes drained since the last
@@ -885,9 +927,56 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     });
 }
 
-/// The levels of `r`'s description.
-fn levels_of(r: &Record) -> u32 {
-    crate::texevents::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
+/// Computes the effective starting mip level when an optional Low-VRAM texture
+/// dimension cap (`LARP_MAX_TEXTURE_DIM`, e.g. `1024` or `512`) is enabled.
+///
+/// Strictly restricts mip-skipping to mipmapped, single-sample, block-compressed
+/// (`block == 4`, BC1–BC7) 2D world textures that are neither CPU-read nor
+/// shifted whole cubes — leaving UI atlases, LUTs, heightmaps, 3D volumes,
+/// render targets, and default (`max_dim == 0`) runs 100% untouched.
+fn clamp_first_for_max_dim(
+    d: &larp_formats::texture::Desc,
+    requested_first: u32,
+    cpu_read: bool,
+    shifted: bool,
+    max_dim: u32,
+) -> u32 {
+    if max_dim == 0
+        || cpu_read
+        || shifted
+        || d.dimension != larp_formats::texture::Dimension::Tex2d
+        || d.samples != 1
+        || d.block != 4
+        || d.mips <= 1
+    {
+        return requested_first;
+    }
+    let mut first = requested_first.min(d.mips - 1);
+    while first + 1 < d.mips {
+        let w = (d.width >> first).max(1);
+        let h = (d.height >> first).max(1);
+        if w <= max_dim && h <= max_dim {
+            break;
+        }
+        first += 1;
+    }
+    first
+}
+
+/// Returns the clamped starting level and full mip count for `r` at `requested`.
+fn effective_first_and_mips(r: &Record, requested: u32) -> (u32, u32) {
+    let Some(base_shape) = crate::texevents::handle_shape(&r.key, 0) else {
+        return (requested, 0);
+    };
+    let d = &base_shape.layout().desc;
+    let clamped = clamp_first_for_max_dim(
+        d,
+        requested,
+        r.range.cpu_read,
+        r.range.shifted,
+        crate::cardmem::max_texture_dim(),
+    );
+    (clamped, d.mips)
 }
 
 /// A handle for `range`, with a host texture of its levels being filled: the
@@ -913,9 +1002,10 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
+    let (first, mips) = effective_first_and_mips(&record, range.first);
+    record.target = first;
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(&mut m.store, &mut record, first, (first, mips.max(first)));
         insert(m, record)
     })
 }
@@ -972,6 +1062,7 @@ pub fn set_levels(handle: u64, first: u32) {
             return premise(kind, || format!("set_levels({handle:#x}, {first})"));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let (first, _) = effective_first_and_mips(r, first);
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
         open_change(&mut m.store, r, first, (first, before.max(first)));
@@ -980,11 +1071,23 @@ pub fn set_levels(handle: u64, first: u32) {
 
 /// Whether the front end makes the storage reads of the handle's open
 /// change: not for one whose texture was found in the store (but with
-/// [`kept_check`], which reads it to compare). A handle not known reads, as
+/// [`kept_check`], which reads it to compare), nor for a no-op upgrade
+/// already clamped by `LARP_MAX_TEXTURE_DIM`. A handle not known reads, as
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Ok(r) => {
+            if kept_check() {
+                return true;
+            }
+            let skip = r.changes.back().is_some_and(|c| {
+                !c.issued
+                    && (c.found
+                        || (c.new.0 == c.new.1
+                            && r.shown.as_ref().is_some_and(|(shown, ..)| *shown == c.first)))
+            });
+            !skip
+        }
         Err(_) => true,
     })
 }
@@ -1599,7 +1702,19 @@ fn detile(
         }
     }
     if pieces.is_empty() {
-        d.misplaced = true;
+        // When `LARP_MAX_TEXTURE_DIM` intentionally skips fine levels `< new.0`,
+        // a storage read covering only skipped fine mips is expected — skip
+        // detiling cleanly without raising a misplaced-read warning.
+        let skipped_fine_mip = crate::cardmem::max_texture_dim() != 0
+            && (shift..new.0.min(layout.desc.mips + shift)).any(|level| {
+                (0..slices).any(|slice| {
+                    let (a, b) = place(layout, level - shift, slice);
+                    a < end && b > offset
+                })
+            });
+        if !skipped_fine_mip {
+            d.misplaced = true;
+        }
         return d;
     }
     // Each piece's footprint in the upload memory, from its start.

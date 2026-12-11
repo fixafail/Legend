@@ -82,6 +82,71 @@ impl CardBudget {
     }
 }
 
+/// Low-VRAM streamed texture dimension cap (`LARP_MAX_TEXTURE_DIM`).
+/// `Auto` uses the launcher's hardware probe automatically:
+/// - `<= 6.5 GiB` VRAM (e.g. GTX 1660 / RTX 2060 6 GB / 3050 Laptop) -> `512 px`
+/// - `<= 10.0 GiB` VRAM (e.g. RTX 3060 8 GB / 3060 Ti / 3070 / 4060) -> `1024 px`
+/// - `> 10.0 GiB` VRAM (12 GB / 16+ GB) -> `Off` (100% full bit-exact quality)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MaxTextureDim {
+    #[default]
+    Auto,
+    Off,
+    Px1024,
+    Px512,
+}
+
+impl MaxTextureDim {
+    pub const fn as_choice(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Px1024 => "1024",
+            Self::Px512 => "512",
+        }
+    }
+
+    pub fn from_choice(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "full" => Self::Off,
+            "1024" => Self::Px1024,
+            "512" => Self::Px512,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Resolves the concrete `LARP_MAX_TEXTURE_DIM` value (`0` = off) for the
+    /// detected GPU VRAM in GiB.
+    pub fn effective_dim(self, vram_gib: f64) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Px1024 => 1024,
+            Self::Px512 => 512,
+            Self::Auto => {
+                if vram_gib > 0.0 && vram_gib <= 6.5 {
+                    512
+                } else if vram_gib > 0.0 && vram_gib <= 10.0 {
+                    1024
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// Human-readable status shown in the launcher's Active Configuration Summary.
+    pub fn summary_label(self, vram_gib: f64) -> String {
+        let eff = self.effective_dim(vram_gib);
+        match (self, eff) {
+            (Self::Auto, 0) => "Auto -> Off (Full Quality)".to_owned(),
+            (Self::Auto, d) => format!("Auto -> {d} px (Low-VRAM Mip-Skip Guard)"),
+            (Self::Off, _) => "Off (Full Quality)".to_owned(),
+            (_, d) => format!("{d} px (Manual Mip-Skip)"),
+        }
+    }
+}
+
 /// Launcher-side configuration saved in `legend-launcher.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -102,6 +167,10 @@ pub struct LauncherConfig {
     pub frame_rate_cap: String,
     /// Optional `--card-budget <MB>` override.
     pub card_budget: CardBudget,
+    /// Optional Low-VRAM max texture dimension passed via `LARP_MAX_TEXTURE_DIM`.
+    /// Defaults to `Auto` so 4–8 GB GPUs receive zero-cost BCn mip-skip
+    /// protection automatically while 12/16+ GB cards stay at full quality.
+    pub max_texture_dim: MaxTextureDim,
     /// Enable `LARP_CARD_TIMES=1` GPU zone timing diagnostics (reduces FPS).
     pub card_times_diag: bool,
     /// Check GitHub releases on launcher startup (non-blocking background thread).
@@ -119,6 +188,7 @@ impl Default for LauncherConfig {
             display_mode: DisplayMode::Borderless,
             frame_rate_cap: "default".to_owned(),
             card_budget: CardBudget::Auto,
+            max_texture_dim: MaxTextureDim::Auto,
             card_times_diag: false,
             check_updates_on_startup: true,
         }

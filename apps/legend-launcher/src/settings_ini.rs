@@ -8,7 +8,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::config::{CardBudget, ConsoleProfile, LauncherConfig};
+use crate::config::{CardBudget, ConsoleProfile, LauncherConfig, MaxTextureDim};
 use crate::system_probe::{GpuVendor, HardwareProbe};
 
 /// Valid resolution presets accepted directly by `larp-game::settings`.
@@ -837,12 +837,14 @@ pub fn apply_preset(
                 };
                 gfx.texture_detail = "1 level down".to_owned();
                 gfx.upscaler_sharpening = "0.2".to_owned();
+                cfg.max_texture_dim = MaxTextureDim::Auto;
             } else {
                 cfg.console = ConsoleProfile::SeriesX;
                 gfx.resolution = recommended_resolution_for_hardware(hw).to_owned();
                 gfx.upscaler_mode = "quality".to_owned();
                 gfx.texture_detail = "full".to_owned();
                 gfx.upscaler_sharpening = "0.2".to_owned();
+                cfg.max_texture_dim = MaxTextureDim::Auto;
             }
         }
         HardwarePreset::HighQualitySeriesX1440p => {
@@ -867,6 +869,7 @@ pub fn apply_preset(
             } else {
                 "full".to_owned()
             };
+            cfg.max_texture_dim = MaxTextureDim::Auto;
             gfx.motion_blur = "off".to_owned();
             gfx.frame_generation = "off".to_owned();
             gfx.frame_generator = "default".to_owned();
@@ -884,6 +887,7 @@ pub fn apply_preset(
             gfx.upscaler_mode = "balanced".to_owned();
             gfx.upscaler_sharpening = "0.2".to_owned();
             gfx.texture_detail = "1 level down".to_owned();
+            cfg.max_texture_dim = MaxTextureDim::Px1024;
             gfx.motion_blur = "off".to_owned();
             gfx.frame_generation = "off".to_owned();
             gfx.frame_generator = "default".to_owned();
@@ -899,6 +903,7 @@ pub fn apply_preset(
             } else {
                 ConsoleProfile::SeriesX
             };
+            cfg.max_texture_dim = MaxTextureDim::Auto;
             cfg.frame_rate_cap = if hw.monitor_hz >= 120 {
                 recommended_fps_cap_for_monitor(hw.monitor_hz).to_owned()
             } else {

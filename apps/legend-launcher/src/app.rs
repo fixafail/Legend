@@ -339,7 +339,7 @@ impl LegendApp {
         if self.hw.needs_nvidia_shader_heap_fix() && !self.nv_heap_fix_declined {
             let _ = self.apply_nv_heap_fix_now();
         }
-        match LaunchPlan::build(&self.cfg, &self.gfx, false) {
+        match LaunchPlan::build(&self.cfg, &self.gfx, self.hw.vram_gib(), false) {
             Ok(plan) => {
                 if let Ok(mut guard) = self.pending_launch.lock() {
                     *guard = Some(plan);
@@ -971,6 +971,11 @@ impl LegendApp {
                             );
                             summary_row(
                                 ui,
+                                "Texture VRAM Cap",
+                                &self.cfg.max_texture_dim.summary_label(self.hw.vram_gib()),
+                            );
+                            summary_row(
+                                ui,
                                 "Stability Guard",
                                 if self.hw.needs_nvidia_shader_heap_fix() {
                                     "Protected · NVIDIA 2048 MiB Auto-Fix on Launch"
@@ -1180,6 +1185,27 @@ impl LegendApp {
                                 &mut self.gfx.texture_detail,
                                 TEXTURE_DETAIL_CHOICES,
                             );
+                            {
+                                let mut max_dim_str = self.cfg.max_texture_dim.as_choice().to_owned();
+                                const MAX_DIM_CHOICES: &[(&str, &str)] = &[
+                                    ("auto", "Auto (Hardware-Check: <=6GB:512 / <=10GB:1024 / >10GB:Off)"),
+                                    ("off", "Off (Full Quality)"),
+                                    ("1024", "1024 px (6–8 GB VRAM — Mip-Skip)"),
+                                    ("512", "512 px (4–6 GB VRAM — Ultra-Low)"),
+                                ];
+                                if combo_row(
+                                    ui,
+                                    "gfx_max_tex_dim",
+                                    "Max Texture Size (VRAM Guard)",
+                                    "Zero-cost mip-skip cap for BCn 2D world textures (auto-enabled on <=10 GB VRAM; leaves UI & RT untouched)",
+                                    &mut max_dim_str,
+                                    MAX_DIM_CHOICES,
+                                ) {
+                                    self.cfg.max_texture_dim =
+                                        crate::config::MaxTextureDim::from_choice(&max_dim_str);
+                                    changed = true;
+                                }
+                            }
                             changed |= combo_row(
                                 ui,
                                 "gfx_motion_blur",

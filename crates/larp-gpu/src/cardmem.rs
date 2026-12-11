@@ -217,6 +217,61 @@ pub fn ask_texture_drop(levels: u32) {
     }
 }
 
+/// Optional Low-VRAM maximum dimension cap for streamed BCn 2D textures
+/// (`LARP_MAX_TEXTURE_DIM=1024|512`, `0` = off / 100% bit-exact default).
+/// Implemented as zero-cost mip-skip in `crate::mips` (never CPU/GPU downscaling)
+/// and strictly restricted to mipmapped block-compressed 2D world textures so
+/// UI, render targets, depth/shadow maps, LUTs, and CPU-read textures are never
+/// altered.
+static MAX_TEXTURE_DIM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+fn parse_max_texture_dim(value: Option<&str>) -> u32 {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "off" | "none" | "false" | "full" | "unlimited") {
+        return 0;
+    }
+    match lower.parse::<u32>() {
+        Ok(v) if v >= 256 => v.min(4096),
+        _ => 0,
+    }
+}
+
+/// Sets the Low-VRAM maximum streamed texture dimension (`0` disables).
+pub fn ask_max_texture_dim(dim: u32) {
+    let clamped = if dim == 0 { 0 } else { dim.clamp(256, 4096) };
+    let prev = MAX_TEXTURE_DIM.swap(clamped, Relaxed);
+    if clamped != 0 && prev != clamped {
+        tracing::info!(
+            max_dim = clamped,
+            "card memory: Low-VRAM mip-skip active — BCn 2D streamed textures capped to <= {clamped} px (LARP_MAX_TEXTURE_DIM)"
+        );
+    }
+}
+
+/// Returns the active Low-VRAM maximum streamed texture dimension (`0` = off).
+pub fn max_texture_dim() -> u32 {
+    let cur = MAX_TEXTURE_DIM.load(Relaxed);
+    if cur != u32::MAX {
+        return cur;
+    }
+    let parsed = parse_max_texture_dim(std::env::var("LARP_MAX_TEXTURE_DIM").ok().as_deref());
+    let _ = MAX_TEXTURE_DIM.compare_exchange(u32::MAX, parsed, Relaxed, Relaxed);
+    let active = MAX_TEXTURE_DIM.load(Relaxed);
+    if active != 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                max_dim = active,
+                "card memory: Low-VRAM mip-skip active — BCn 2D streamed textures capped to <= {active} px (LARP_MAX_TEXTURE_DIM)"
+            );
+        });
+    }
+    active
+}
+
 /// The most levels [`ask_texture_drop`] takes: the bands are four, and the
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
@@ -756,5 +811,18 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn parse_max_texture_dim_handles_off_defaults_and_bounds() {
+        assert_eq!(parse_max_texture_dim(None), 0);
+        assert_eq!(parse_max_texture_dim(Some("")), 0);
+        assert_eq!(parse_max_texture_dim(Some("0")), 0);
+        assert_eq!(parse_max_texture_dim(Some("off")), 0);
+        assert_eq!(parse_max_texture_dim(Some("full")), 0);
+        assert_eq!(parse_max_texture_dim(Some("128")), 0);
+        assert_eq!(parse_max_texture_dim(Some("512")), 512);
+        assert_eq!(parse_max_texture_dim(Some("1024")), 1024);
+        assert_eq!(parse_max_texture_dim(Some("8192")), 4096);
     }
 }

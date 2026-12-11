@@ -41,6 +41,7 @@ impl LaunchPlan {
     pub fn build(
         cfg: &LauncherConfig,
         gfx: &GraphicsSettings,
+        vram_gib: f64,
         prewarm_requested: bool,
     ) -> Result<Self> {
         let runtime_exe = cfg
@@ -87,6 +88,11 @@ impl LaunchPlan {
         let fps_cap = cfg.frame_rate_cap.trim();
         if !fps_cap.is_empty() && !fps_cap.eq_ignore_ascii_case("default") {
             envs.push(("LARP_FRAME_RATE".to_owned(), fps_cap.to_owned()));
+        }
+
+        let eff_max_dim = cfg.max_texture_dim.effective_dim(vram_gib);
+        if eff_max_dim != 0 {
+            envs.push(("LARP_MAX_TEXTURE_DIM".to_owned(), eff_max_dim.to_string()));
         }
 
         if cfg.card_times_diag {
@@ -351,12 +357,21 @@ mod tests {
         let gfx = GraphicsSettings::default();
 
         // Empty cache => cold => show_cold_intro == true & needs_shader_prewarm == true.
-        let plan_cold = LaunchPlan::build(&cfg, &gfx, false).unwrap();
+        // Simulated 8 GB GPU (e.g. RTX 3060 8 GB) with default Auto -> LARP_MAX_TEXTURE_DIM=1024.
+        let plan_cold = LaunchPlan::build(&cfg, &gfx, 8.0, false).unwrap();
         assert!(plan_cold.show_cold_intro);
         assert!(plan_cold.needs_shader_prewarm);
         assert!(plan_cold.args.contains(&"--execute".to_owned()));
         assert!(plan_cold.args.contains(&"series-s".to_owned()));
         assert!(plan_cold.args.contains(&"--card-budget".to_owned()));
+        assert!(
+            plan_cold
+                .envs
+                .iter()
+                .any(|(k, v)| k == "LARP_MAX_TEXTURE_DIM" && v == "1024"),
+            "8 GB GPU must auto-enable 1024 px Low-VRAM mip cap: {:?}",
+            plan_cold.envs
+        );
         assert!(plan_cold.args.contains(&"8192".to_owned()));
         assert!(plan_cold.envs.iter().any(|(k, v)| k == "LARP_FRAME_RATE" && v == "120"));
         assert!(plan_cold.envs.iter().any(|(k, v)| k == "LARP_CARD_TIMES" && v == "1"));
@@ -365,9 +380,15 @@ mod tests {
         // Populate warm cache => show_cold_intro == false & needs_shader_prewarm == false!
         fs::write(cache_dir.join("shaders").join("s1.dxil"), b"dxil").unwrap();
         fs::write(cache_dir.join("pipelines").join("created-pipelines.bin"), b"VICPSOS1").unwrap();
-        let plan_warm = LaunchPlan::build(&cfg, &gfx, false).unwrap();
+        // Simulated 16 GB GPU (e.g. RTX 4080) with default Auto -> no cap (full quality).
+        let plan_warm = LaunchPlan::build(&cfg, &gfx, 16.0, false).unwrap();
         assert!(!plan_warm.show_cold_intro);
         assert!(!plan_warm.needs_shader_prewarm);
+        assert!(
+            !plan_warm.envs.iter().any(|(k, _)| k == "LARP_MAX_TEXTURE_DIM"),
+            "16 GB GPU must stay full quality (no cap): {:?}",
+            plan_warm.envs
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
