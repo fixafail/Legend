@@ -614,3 +614,131 @@ fn folder_mode_writer_queue_enforces_retained_cap_and_resumes_after_drain() {
     assert!(zero_cap.pending.lock().unwrap().is_empty());
     assert!(!entry(&zero_cap).exists());
 }
+
+#[test]
+fn disk_index_parallel_scan_indexes_buckets_ignores_short_files_and_supports_invalidation() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.as_deref().unwrap();
+
+    // Populate 24 valid 32-hex entries across 12 distinct buckets (exercises the 8-thread scan).
+    let keys: Vec<String> = (0u8..24)
+        .map(|i| format!("{:02x}{:030x}", (i % 12) * 17, u128::from(i) + 0x100))
+        .collect();
+    for (i, key) in keys.iter().enumerate() {
+        let payload = format!("blob-payload-{i}");
+        write(dir, key, payload.as_bytes(), false);
+    }
+
+    // Truncated file (<= HEADER), temp file in a valid bucket, and non-hex directory must be ignored.
+    let truncated_key = "fe000000000000000000000000000001";
+    let truncated_path = path_of(dir, truncated_key);
+    fs::create_dir_all(truncated_path.parent().unwrap()).unwrap();
+    fs::write(&truncated_path, [0u8; HEADER]).unwrap();
+    fs::write(dir.join("00").join("stray.123.tmp"), vec![0u8; HEADER + 32]).unwrap();
+    fs::create_dir_all(dir.join("nothex")).unwrap();
+    fs::write(dir.join("nothex").join("ignored"), vec![0u8; HEADER + 32]).unwrap();
+
+    // Lazy init: not scanned before the first `on_disk` lookup.
+    assert!(store.disk_index.get().is_none());
+    for key in &keys {
+        assert!(store.on_disk(key), "indexed key {key} must report on_disk");
+    }
+    assert!(store.disk_index.get().is_some());
+    assert!(!store.on_disk(truncated_key), "header-only file must not be indexed");
+    assert!(!store.on_disk("ff000000000000000000000000000099"));
+
+    // Per-store isolation: a different Windows identity does not see store A's DiskIndex.
+    let other = disk(&scratch.0, WindowsIdentity { driver: 99, ..A });
+    assert!(!other.on_disk(&keys[0]));
+
+    // If a file vanishes or becomes corrupt after scanning, `invalidate_indexed` evicts it.
+    fs::remove_file(path_of(dir, &keys[0])).unwrap();
+    assert!(store.on_disk(&keys[0]), "cached DiskIndex serves lookup without re-stat");
+    store.invalidate_indexed(&keys[0]);
+    assert!(!store.on_disk(&keys[0]), "invalidation must clear stale key from DiskIndex");
+}
+
+#[test]
+fn sharded_writers_persist_concurrent_keys_and_created_flag_preempts_backlog() {
+    assert_eq!(writer_count(1), 2);
+    assert_eq!(writer_count(4), 2);
+    assert_eq!(writer_count(8), 2);
+    assert_eq!(writer_count(12), 3);
+    assert_eq!(writer_count(16), 4);
+    assert_eq!(writer_count(64), 4);
+
+    // Sharding is deterministic per key and spreads across all shards.
+    let mut seen_shards = HashSet::new();
+    for i in 0u32..64 {
+        let key = format!("{i:032x}");
+        let s = shard(&key, 4);
+        assert_eq!(s, shard(&key, 4));
+        assert!(s < 4);
+        seen_shards.insert(s);
+    }
+    assert_eq!(seen_shards.len(), 4);
+
+    // `run_writer` executes `save` ahead of queued entries once when `created` is set.
+    let (tx, rx) = channel();
+    let created = AtomicBool::new(true);
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.as_deref().unwrap().to_path_buf();
+    for name in ["first", "second"] {
+        tx.send(Job::Entry {
+            dir: dir.clone(),
+            pending: store.pending.clone(),
+            queued_bytes: store.queued_bytes.clone(),
+            disk_index: store.disk_index.clone(),
+            name: name.to_owned(),
+            blob: blob(8),
+            replace: false,
+        })
+        .unwrap();
+    }
+    tx.send(Job::Created).unwrap();
+    drop(tx);
+    let events = RefCell::new(Vec::new());
+    run_writer(
+        rx,
+        &created,
+        |_, _, _, _, name, _, _| events.borrow_mut().push(format!("entry:{name}")),
+        || events.borrow_mut().push("save".to_owned()),
+    );
+    assert_eq!(events.into_inner(), ["save", "entry:first", "entry:second"]);
+    assert!(!created.load(Relaxed));
+
+    // Real sharded writer pool: initialize an empty DiskIndex first, enqueue 32 keys,
+    // wait for drain, and verify both disk persistence and live DiskIndex updates.
+    let keys: Vec<String> = (0u8..32)
+        .map(|i| format!("{:02x}{:030x}", i.wrapping_mul(7), u128::from(i) + 1))
+        .collect();
+    assert!(!store.on_disk(&keys[0]));
+    assert!(store.disk_index.get().is_some());
+    for (i, key) in keys.iter().enumerate() {
+        let payload: Arc<[u8]> = format!("sharded-blob-{i}").into_bytes().into();
+        keep(&store, key, payload, false);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !store.pending.lock().unwrap().is_empty() || store.queued_bytes.load(Relaxed) > 0 {
+        assert!(Instant::now() < deadline, "sharded writers did not drain in time");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for (i, key) in keys.iter().enumerate() {
+        let expected = format!("sharded-blob-{i}");
+        assert!(store.on_disk(key), "DiskIndex must include newly written key {key}");
+        let on_disk = fs::read(path_of(&dir, key)).unwrap();
+        assert_eq!(on_disk, [header(expected.as_bytes()).as_slice(), expected.as_bytes()].concat());
+    }
+
+    // `CREATED_DIRS` NotFound recovery: deleting a cached bucket directory still writes cleanly.
+    let bucket_dir = dir.join(&keys[0][..2]);
+    fs::remove_dir_all(&bucket_dir).unwrap();
+    let replacement = b"recovered-after-bucket-removal";
+    write_indexed(&dir, Some(&store.disk_index), &keys[0], replacement, true);
+    assert_eq!(
+        fs::read(path_of(&dir, &keys[0])).unwrap(),
+        [header(replacement).as_slice(), replacement].concat()
+    );
+}
