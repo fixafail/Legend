@@ -224,10 +224,20 @@ fn give(wanted: u8) {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
             } else if on {
-                tracing::info!(
-                    boost,
-                    "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
-                );
+                let sleep = sleep_enabled_for(wanted, sleep_override());
+                if sleep {
+                    tracing::info!(
+                        boost,
+                        pre_tick_sleep = true,
+                        "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
+                    );
+                } else {
+                    tracing::info!(
+                        boost,
+                        pre_tick_sleep = false,
+                        "Reflex: low latency mode on (PCL markers active; pre-tick CPU sleep off by default in Mode::On — use Mode::Boost or LARP_REFLEX_SLEEP=1 to enable)"
+                    );
+                }
                 true
             } else {
                 tracing::info!("Reflex: low latency mode off");
@@ -360,26 +370,42 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     }
 }
 
-fn parse_sleep_enabled(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+fn parse_sleep_override(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
 }
 
-/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
-/// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
-/// Streamline PCL frame markers active (required by DLSS Frame Generation) while
-/// allowing one queued frame ahead so copy-queue work can overlap with graphics
-/// work instead of waiting behind the pre-tick sleep.
-fn sleep_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
-        if !on {
+fn sleep_enabled_for(wanted: u8, env_override: Option<bool>) -> bool {
+    env_override.unwrap_or(wanted == Mode::Boost as u8)
+}
+
+fn sleep_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let parsed = parse_sleep_override(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
+        if parsed == Some(false) {
             tracing::info!(
                 "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
             );
+        } else if parsed == Some(true) {
+            tracing::info!(
+                "Reflex: pre-tick CPU sleep forced on (LARP_REFLEX_SLEEP=1)"
+            );
         }
-        on
+        parsed
     })
+}
+
+/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`).
+/// By default (`LARP_REFLEX_SLEEP` unset), pre-tick sleep is enabled only in
+/// [`Mode::Boost`] and disabled in [`Mode::On`], keeping Reflex initialized and
+/// all PCL/Streamline markers active while allowing the multi-stage console
+/// pipeline (Update -> Render/Subrender -> Submit/Copy) to keep the GPU fed.
+fn sleep_enabled() -> bool {
+    sleep_enabled_for(wanted_now(), sleep_override())
 }
 
 /// The title's update thread is about to run a game tick: the driver's
@@ -566,17 +592,27 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{Mode, parse_sleep_override, sleep_enabled_for};
 
     #[test]
-    fn reflex_sleep_defaults_on_and_honors_disable_values() {
-        assert!(parse_sleep_enabled(None));
-        assert!(parse_sleep_enabled(Some("")));
-        assert!(parse_sleep_enabled(Some("1")));
-        assert!(parse_sleep_enabled(Some("true")));
-        assert!(!parse_sleep_enabled(Some("0")));
-        assert!(!parse_sleep_enabled(Some("off")));
-        assert!(!parse_sleep_enabled(Some("FALSE")));
-        assert!(!parse_sleep_enabled(Some(" no ")));
+    fn reflex_sleep_defaults_off_in_on_mode_on_in_boost_and_honors_override() {
+        assert_eq!(parse_sleep_override(None), None);
+        assert_eq!(parse_sleep_override(Some("")), None);
+        assert_eq!(parse_sleep_override(Some("1")), Some(true));
+        assert_eq!(parse_sleep_override(Some("true")), Some(true));
+        assert_eq!(parse_sleep_override(Some("ON")), Some(true));
+        assert_eq!(parse_sleep_override(Some("0")), Some(false));
+        assert_eq!(parse_sleep_override(Some("off")), Some(false));
+        assert_eq!(parse_sleep_override(Some("FALSE")), Some(false));
+        assert_eq!(parse_sleep_override(Some(" no ")), Some(false));
+
+        // Default (unset): sleep off in Mode::On, sleep on in Mode::Boost.
+        assert!(!sleep_enabled_for(Mode::On as u8, None));
+        assert!(sleep_enabled_for(Mode::Boost as u8, None));
+        assert!(!sleep_enabled_for(Mode::Off as u8, None));
+
+        // Explicit env overrides take precedence over mode.
+        assert!(sleep_enabled_for(Mode::On as u8, Some(true)));
+        assert!(!sleep_enabled_for(Mode::Boost as u8, Some(false)));
     }
 }

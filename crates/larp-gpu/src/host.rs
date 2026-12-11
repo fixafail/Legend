@@ -14658,7 +14658,7 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
 /// frame generation owns it (`crate::slfg::buffers`).
