@@ -242,8 +242,20 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// Whether `LARP_BENCH_FLIGHT` is active (named keyframes only unless `LARP_CAPTURE_WORLD` is set).
+fn bench_flight_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_BENCH_FLIGHT").is_some_and(|v| !v.is_empty()))
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    // When running a scripted benchmark with `--capture-keyframes`, save only the
+    // exact requested named keyframes (`bench-tXXs.png`, `scout-*.png`) unless
+    // `LARP_CAPTURE_WORLD` was explicitly enabled.
+    if bench_flight_on() && !world_on() {
+        return false;
+    }
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -262,9 +274,147 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
-pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+/// One-shot named frame capture requested by runtime tooling (e.g. scripted
+/// benchmark keyframes). Zero cost when `LARP_CAPTURE` is unset or idle.
+static PENDING_NAMED_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PENDING_NAMED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Requests the next presented frame to be saved as `<name>.png` inside
+/// `LARP_CAPTURE`. Does nothing when `LARP_CAPTURE` is unset.
+pub fn request_named(name: impl Into<String>) {
+    if folder().is_none() {
+        return;
+    }
+    let mut slot = PENDING_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(name.into());
+    PENDING_NAMED_READY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Fast lock-free check whether a one-shot named capture is pending.
+pub(crate) fn has_named() -> bool {
+    PENDING_NAMED_READY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Consumes any pending one-shot named capture request.
+pub(crate) fn take_named() -> Option<String> {
+    if !PENDING_NAMED_READY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
+    PENDING_NAMED.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Exact per-frame present-interval recorder for scripted benchmark windows.
+/// Zero cost when inactive (`BENCH_ACTIVE` relaxed load).
+static BENCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BENCH_DT_US: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Exact single-frame statistics across an entire scripted benchmark window.
+#[derive(Clone, Copy, Debug)]
+pub struct BenchFrameStats {
+    pub frames: usize,
+    pub total_s: f64,
+    pub avg_fps: f64,
+    pub avg_ms: f64,
+    pub best_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub p999_ms: f64,
+    pub worst_ms: f64,
+    pub low1_fps: f64,
+    pub low01_fps: f64,
+    pub delta_p95_ms: f64,
+}
+
+/// Begins recording exact present-to-present frame intervals (`dt_us`).
+pub fn bench_start() {
+    let mut v = BENCH_DT_US.lock().unwrap_or_else(|e| e.into_inner());
+    v.clear();
+    v.reserve(8192);
+    BENCH_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Records one present interval when a benchmark flight window is active.
+#[inline]
+pub(crate) fn bench_sample(dt_us: u32) {
+    if !BENCH_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut v) = BENCH_DT_US.lock() {
+        v.push(dt_us);
+    }
+}
+
+/// Stops recording and computes exact global percentiles across all captured frames.
+pub fn bench_finish() -> Option<BenchFrameStats> {
+    BENCH_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    let raw = {
+        let mut v = BENCH_DT_US.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *v)
+    };
+    compute_bench_stats(&raw)
+}
+
+pub fn compute_bench_stats(raw: &[u32]) -> Option<BenchFrameStats> {
+    if raw.is_empty() {
+        return None;
+    }
+    let frames = raw.len();
+    let total_us: u64 = raw.iter().map(|&x| u64::from(x)).sum();
+    if total_us == 0 {
+        return None;
+    }
+    let total_s = total_us as f64 / 1_000_000.0;
+    let avg_ms = (total_us as f64 / 1000.0) / frames as f64;
+    let avg_fps = frames as f64 / total_s;
+
+    let mut sorted = raw.to_vec();
+    sorted.sort_unstable();
+    let pct = |xs: &[u32], p: f64| -> f64 {
+        let i = (((xs.len() - 1) as f64) * p).round() as usize;
+        f64::from(xs[i.min(xs.len() - 1)]) / 1000.0
+    };
+
+    let best_ms = f64::from(sorted[0]) / 1000.0;
+    let p50_ms = pct(&sorted, 0.50);
+    let p95_ms = pct(&sorted, 0.95);
+    let p99_ms = pct(&sorted, 0.99);
+    let p999_ms = pct(&sorted, 0.999);
+    let worst_ms = f64::from(*sorted.last().unwrap()) / 1000.0;
+
+    // 1% low = average of the slowest 1% of frames (at least 1 frame).
+    let low_avg_fps = |frac: f64| -> f64 {
+        let k = ((frames as f64) * frac).ceil().max(1.0) as usize;
+        let tail = &sorted[frames.saturating_sub(k)..];
+        let sum_us: u64 = tail.iter().map(|&x| u64::from(x)).sum();
+        if sum_us == 0 { 0.0 } else { (tail.len() as f64 * 1_000_000.0) / sum_us as f64 }
+    };
+    let low1_fps = low_avg_fps(0.01);
+    let low01_fps = low_avg_fps(0.001);
+
+    let delta_p95_ms = if raw.len() >= 2 {
+        let mut steps: Vec<u32> = raw.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+        steps.sort_unstable();
+        pct(&steps, 0.95)
+    } else {
+        0.0
+    };
+
+    Some(BenchFrameStats {
+        frames,
+        total_s,
+        avg_fps,
+        avg_ms,
+        best_ms,
+        p50_ms,
+        p95_ms,
+        p99_ms,
+        p999_ms,
+        worst_ms,
+        low1_fps,
+        low01_fps,
+        delta_p95_ms,
+    })
 }
 
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
@@ -422,6 +572,15 @@ pub(crate) fn save_read_back(
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    save_read_back_as(&format!("frame-{frame}"), buffer, footprint);
+}
+
+/// Saves a frame read back by [`read_back`] as `<name>.png` (8-bit color only).
+pub(crate) fn save_read_back_as(
+    name: &str,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
     let f = footprint.Footprint;
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
@@ -440,7 +599,7 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        save_as(name, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
     }
 }
@@ -1709,5 +1868,35 @@ mod probe_shape_tests {
             assert!(probeable(format, 1, TEXTURE2D, 1920, 1080), "format {format}");
             assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format} at 64x64");
         }
+    }
+}
+
+#[cfg(test)]
+mod bench_stats_tests {
+    use super::compute_bench_stats;
+
+    #[test]
+    fn bench_stats_computes_exact_percentiles_lows_and_delta_p95() {
+        // 100 frames: 95 steady 20.0 ms frames + 5 slow 40.0 ms spikes spaced out.
+        let mut samples = vec![20_000u32; 100];
+        for idx in [10, 30, 50, 70, 90] {
+            samples[idx] = 40_000;
+        }
+        let m = compute_bench_stats(&samples).expect("non-empty stats");
+        assert_eq!(m.frames, 100);
+        // Total time: 95 * 20ms + 5 * 40ms = 2100ms = 2.1s -> avg_ms = 21.0, avg_fps = 47.619
+        assert!((m.total_s - 2.1).abs() < 1e-6);
+        assert!((m.avg_ms - 21.0).abs() < 1e-4);
+        assert!((m.avg_fps - (100.0 / 2.1)).abs() < 1e-3);
+        assert!((m.best_ms - 20.0).abs() < 1e-4);
+        assert!((m.p50_ms - 20.0).abs() < 1e-4);
+        assert!((m.p99_ms - 40.0).abs() < 1e-4);
+        assert!((m.worst_ms - 40.0).abs() < 1e-4);
+        // 1% Low = slowest 1 frame = 40.0 ms -> 25.0 FPS.
+        assert!((m.low1_fps - 25.0).abs() < 1e-3);
+        assert!((m.low01_fps - 25.0).abs() < 1e-3);
+        // 10 transitions of |40 - 20| = 20ms out of 99 consecutive deltas -> delta-P95 = 20.0 ms.
+        assert!((m.delta_p95_ms - 20.0).abs() < 1e-4);
+        assert!(compute_bench_stats(&[]).is_none());
     }
 }

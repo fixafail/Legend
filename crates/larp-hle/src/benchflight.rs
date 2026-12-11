@@ -1,0 +1,1632 @@
+//! Deterministic script-driven flythrough & scouting benchmark hook
+//! (`LARP_BENCH_FLIGHT=<route-file>` / `LARP_BENCH_SCOUT=1`) for build 1.0.2.1
+//! (RVAs from preferred base `0x140000000`).
+//!
+//! Strictly opt-in: when neither `LARP_BENCH_FLIGHT` nor `LARP_BENCH_SCOUT` is
+//! set, no detour is installed and zero runtime overhead is added.
+//!
+//! ## Binary-verified hook mechanism (Ghidra `game_scarlett_master.exe`)
+//! Hooks `camManager::CommitRenderedFrame(camFrame *rcx)` at `title + 0x00F5_1CB0`
+//! (`FUN_140f51cb0`, single caller `FUN_140c6c630`), called once per game tick on
+//! the camera update thread:
+//! - `+0x00..+0x2F`: orthonormal right-handed Z-up basis (`Right`, `Forward`, `Up`, 16 B each)
+//! - `+0x30..+0x3F`: 32 m sector-packed world position `[lx, ly, lz, (sy<<16)|(sx&0xffff)]`
+//! - `+0x50`: vertical FOV in degrees (clamped `[1.0, 130.0]`)
+//! - `+0xA4`: `u16` frame flags (`0x0001` = native `CFocusEntityMgr::SetPosAndVel` via
+//!   `FUN_140f52230` -> `FUN_14275ff60`; `0x000C` = position/orientation cut reset)
+//!
+//! Because this hook drives the title's own rendered `camFrame` *and* native
+//! `CFocusEntityMgr` streaming focus before viewport generation (`FUN_140a81940`),
+//! motion vectors, TAA/DLSS/FSR/FG, RT BVH, shadows, LODs, traffic, and
+//! high-detail city streaming all follow the exact scripted flight path.
+
+use std::cell::RefCell;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use larp_loader::callhook::{self, Regs};
+
+const PREFERRED: usize = 0x1_4000_0000;
+const COMMIT_RENDERED_FRAME: usize = 0x00F5_1CB0;
+const COMMIT_PROLOGUE: [u8; 9] = [0x56, 0x57, 0x48, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00];
+
+// Binary-verified build 1.0.2.1 clean free-roam / cutscene-teardown hooks
+// (verified in Ghidra on `game_scarlett_master.exe` — zero ambient ped/vehicle suppression).
+const IIS_PAGE_UPDATE: usize = 0x027E_D280;
+const IIS_PAGE_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28];
+const IIS_FLOW_EVENT_OFF: usize = 0x18;
+const IIS_CAN_CONTINUE_OFF: usize = 0x60;
+const IIS_PROMPT_VISIBLE_OFF: usize = 0x63;
+const IIS_USER_XUID_OFF: usize = 0x78;
+const IIS_PICKER_OPEN_OFF: usize = 0x80;
+const IIS_INIT_PENDING_OFF: usize = 0x81;
+const IIS_INIT_READY_OFF: usize = 0x82;
+const IIS_FLOW_EVENT_CONFIRM_ACCOUNT: u32 = 0x3CCA_F19B;
+
+// Binary-verified build 1.0.2.1 `ioGameInputDeviceManager` auto-assign hook:
+// binds unassigned virtual KB+M & physical pads to local Slot 0 immediately so
+// hands-off IIS confirm never triggers the console "Controller disconnected" screen.
+const GI_ASSIGN_UNASSIGNED: usize = 0x006A_EB00;
+const GI_ASSIGN_PROLOGUE: [u8; 10] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x89, 0xCE];
+const GI_ENTRY_IS_VALID: usize = 0x006A_EC10;
+const GI_ENTRY_IS_VALID_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+const GI_ENTRY_COPY: usize = 0x0221_1310;
+const GI_ENTRY_COPY_PROLOGUE: [u8; 9] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0xC5, 0xFC, 0x10, 0x02];
+const GI_REMOVE_DEVICE: usize = 0x0221_1520;
+const GI_REMOVE_PROLOGUE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
+const GI_SLOT_ADD_DEVICE: usize = 0x0221_15F0;
+const GI_SLOT_ADD_PROLOGUE: [u8; 9] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xD7];
+const GI_MGR_SLOT0_OFF: usize = 0x028;
+const GI_MGR_SLOT0_COUNT_OFF: usize = 0x04C;
+const GI_MGR_UNASSIGNED_COUNT_OFF: usize = 0x564;
+const GI_MGR_UNASSIGNED_DATA_OFF: usize = 0x568;
+const GI_ENTRY_SIZE: usize = 0x48;
+const GI_ENTRY_COM_PTR_OFF: usize = 0x20;
+const GI_MAX_UNASSIGNED_SCAN: u32 = 32;
+const COM_RELEASE_VTABLE_SLOT: usize = 0x10 / 8;
+
+const SCR_THREAD_UPDATE_ALL: usize = 0x03DE_C110;
+const SCR_THREAD_UPDATE_ALL_PROLOGUE: [u8; 14] = [
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00,
+];
+const ACTIVE_SCR_THREADS_ARRAY: usize = 0x09DF_7858;
+const ACTIVE_SCR_THREADS_COUNT: usize = 0x09DF_7860;
+const SCR_THREAD_NAME_HASH_OFF: usize = 0x2B8;
+const SCR_THREAD_STATE_OFF: usize = 0x344;
+const SCR_THREAD_ID_OFF: usize = 0x348;
+const SCR_THREAD_VTABLE_KILL_SLOT: usize = 0x50 / 8;
+const SCR_THREAD_MAX_COUNT: u16 = 1024;
+
+const STORY000_START_CONTENT_MODE: usize = 0x02AF_E990;
+const STORY000_PROLOGUE: [u8; 8] = [0x56, 0x53, 0x48, 0x83, 0xEC, 0x38, 0xB0, 0x08];
+const STORY000_MODE_HASH: u32 = 0x1DE0_5EB0;
+
+const ANIM_SCENE_UPDATE_INNER: usize = 0x050F_89C0;
+const ANIM_SCENE_INNER_PROLOGUE: [u8; 7] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53];
+const ANIM_SCENE_STATE_OFF: usize = 0x43C;
+const ANIM_SCENE_FLAGS_OFF: usize = 0x495;
+const ANIM_SCENE_FLAG_FINISH: u8 = 0x01;
+const ANIM_SCENE_CLEAR_REDIRECT_MASK: u8 = 0x04 | 0x08 | 0x10;
+
+const IS_SCREEN_FADED_OUT_IMPL: usize = 0x0208_DB70;
+const IS_SCREEN_FADED_OUT_BYTES: [u8; 5] = [0xE9, 0x7B, 0x87, 0xEF, 0x02];
+const RENDER_SCRIPT_CAMS_IMPL: usize = 0x05B7_EB50;
+const RENDER_SCRIPT_CAMS_BYTES: [u8; 10] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40];
+
+const UI_FRONTEND_ACTIVE: usize = 0x0984_8C01;
+const USER_PAUSE: usize = 0x0ABB_E2E0;
+const MENU_PAUSE: usize = 0x0ABB_E2E1;
+const SYS_PAUSE: usize = 0x0744_6278;
+const LOCAL_PLAYER: usize = 0x0AB5_6E38;
+const CLOCK_HMSMS: usize = 0x0AB5_CDD0;
+
+const SECTOR_SIZE: f32 = 32.0;
+const FLAG_USE_CAMERA_AS_FOCUS: u16 = 0x0001;
+const FLAG_CUT_MASK: u16 = 0x000C;
+
+const WORLD_SETTLE_SECS: f64 = 1.5;
+const FINISH_FLUSH_SECS: f64 = 2.0;
+const CUT_TICKS: u32 = 3;
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static WAITING_FOR_WORLD: AtomicBool = AtomicBool::new(false);
+static MENU_AUTO_CONTINUE: AtomicBool = AtomicBool::new(false);
+static SKIP_CUTSCENES: AtomicBool = AtomicBool::new(false);
+static WORLD_VISIBLE: AtomicBool = AtomicBool::new(false);
+static WORLD_CLEAN: AtomicBool = AtomicBool::new(false);
+static SCR_THREAD_AFTER: AtomicUsize = AtomicUsize::new(0);
+static HAS_FADE_CHECK: AtomicBool = AtomicBool::new(false);
+static HAS_RENDER_SCRIPT_CAMS: AtomicBool = AtomicBool::new(false);
+static SCR_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STORY_THREADS_KILLED: AtomicU64 = AtomicU64::new(0);
+static ANIMSCENES_FINISHED: AtomicU64 = AtomicU64::new(0);
+static STORY_MODES_BLOCKED: AtomicU64 = AtomicU64::new(0);
+static IIS_CONFIRMS: AtomicU64 = AtomicU64::new(0);
+static GI_DEVICES_ASSIGNED: AtomicU64 = AtomicU64::new(0);
+static IIS_COOLDOWN: AtomicU32 = AtomicU32::new(0);
+static CLEAN_TICKS: AtomicU32 = AtomicU32::new(0);
+static POST_KILL_CLEANUP_TICKS: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    static SCR_THREAD_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static IN_SCR_AFTER: RefCell<bool> = const { RefCell::new(false) };
+}
+
+static ENGINE: OnceLock<Mutex<BenchEngine>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+
+    pub fn add(self, o: Self) -> Self {
+        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+
+    pub fn sub(self, o: Self) -> Self {
+        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+
+    pub fn scale(self, s: f32) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
+    }
+
+    pub fn dot(self, o: Self) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    pub fn cross(self, o: Self) -> Self {
+        Self::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+
+    pub fn len(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+
+    pub fn dist(self, o: Self) -> f32 {
+        self.sub(o).len()
+    }
+
+    pub fn normalize(self) -> Option<Self> {
+        let l = self.len();
+        if l > 1e-6 && l.is_finite() {
+            Some(self.scale(1.0 / l))
+        } else {
+            None
+        }
+    }
+}
+
+/// Packs absolute world coordinates into RAGE 9's 32 m sector-relative `Vec3V`.
+/// Exact inverse of `FUN_144fa32f0` / `FUN_140a81940` (`vroundps(..., 3)` trunc).
+pub fn pack_world_pos(p: Vec3) -> [f32; 4] {
+    let sx = (p.x / SECTOR_SIZE).trunc().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let sy = (p.y / SECTOR_SIZE).trunc().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let lx = p.x - f32::from(sx) * SECTOR_SIZE;
+    let ly = p.y - f32::from(sy) * SECTOR_SIZE;
+    let w_bits = u32::from(sx as u16) | (u32::from(sy as u16) << 16);
+    [lx, ly, p.z, f32::from_bits(w_bits)]
+}
+
+/// Unpacks RAGE 9's 32 m sector-relative `Vec3V` into absolute world meters.
+pub fn unpack_world_pos(raw: [f32; 4]) -> Vec3 {
+    let w_bits = raw[3].to_bits();
+    let sx = (w_bits & 0xFFFF) as u16 as i16;
+    let sy = (w_bits >> 16) as u16 as i16;
+    Vec3::new(
+        f32::from(sx) * SECTOR_SIZE + raw[0],
+        f32::from(sy) * SECTOR_SIZE + raw[1],
+        raw[2],
+    )
+}
+
+/// Builds an orthonormal right-handed Z-up camera basis `(Right, Forward, Up)`
+/// from a target forward direction, keeping horizon level (`roll = 0`).
+/// Satisfies `Right x Forward = Up` and `Forward x Up = Right` as validated by
+/// `camFrame::CloneFrom` (`FUN_1453af8b0`).
+pub fn build_basis(forward_hint: Vec3) -> (Vec3, Vec3, Vec3) {
+    let fwd = forward_hint.normalize().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+    let world_up = Vec3::new(0.0, 0.0, 1.0);
+    let right = fwd
+        .cross(world_up)
+        .normalize()
+        .unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    let up = right
+        .cross(fwd)
+        .normalize()
+        .unwrap_or(world_up);
+    (right, fwd, up)
+}
+
+/// Direction unit vector from RAGE heading (`0 = +Y North`, `+90° = -X West`,
+/// `-90° = +X East`) and pitch (`+` up, `-` down) in degrees.
+pub fn dir_from_yaw_pitch_deg(yaw_deg: f32, pitch_deg: f32) -> Vec3 {
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.clamp(-85.0, 85.0).to_radians();
+    let cp = pitch.cos();
+    Vec3::new(-yaw.sin() * cp, yaw.cos() * cp, pitch.sin())
+}
+
+/// Applies pitch tilt (degrees) to a horizontal forward direction while
+/// keeping azimuth identical.
+pub fn apply_pitch_deg(dir: Vec3, pitch_deg: f32) -> Vec3 {
+    let horiz = Vec3::new(dir.x, dir.y, 0.0)
+        .normalize()
+        .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+    let pitch = pitch_deg.clamp(-85.0, 85.0).to_radians();
+    let cp = pitch.cos();
+    Vec3::new(horiz.x * cp, horiz.y * cp, pitch.sin())
+}
+
+#[derive(Clone, Debug)]
+pub struct Waypoint {
+    pub pos: Vec3,
+    pub look_at: Option<Vec3>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HoverSpot {
+    pub label: String,
+    pub pos: Vec3,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub dwell_s: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlightRoute {
+    pub name: String,
+    pub warmup_s: f64,
+    pub duration_s: f64,
+    pub speed_kmh: f64,
+    pub fov_deg: Option<f32>,
+    pub pitch_deg: f32,
+    pub look_ahead_m: f32,
+    pub time_of_day: Option<(i32, i32)>,
+    pub auto_exit: bool,
+    pub menu_auto_continue: bool,
+    pub skip_cutscenes: bool,
+    pub capture_interval_s: f64,
+    pub waypoints: Vec<Waypoint>,
+    pub hovers: Vec<HoverSpot>,
+}
+
+impl FlightRoute {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut route = Self {
+            name: "unnamed".to_string(),
+            warmup_s: 8.0,
+            duration_s: 30.0,
+            speed_kmh: 100.0,
+            fov_deg: Some(58.0),
+            pitch_deg: -7.0,
+            look_ahead_m: 20.0,
+            time_of_day: None,
+            auto_exit: true,
+            menu_auto_continue: true,
+            skip_cutscenes: true,
+            capture_interval_s: 5.0,
+            waypoints: Vec::new(),
+            hovers: Vec::new(),
+        };
+
+        for (idx, raw) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw.split('#').next().unwrap_or_default().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let parse_f32 = |s: &str| -> Result<f32, String> {
+                s.parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("line {line_no}: invalid float `{s}`"))
+            };
+            let parse_f64 = |s: &str| -> Result<f64, String> {
+                s.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("line {line_no}: invalid number `{s}`"))
+            };
+            let parse_bool = |s: &str| -> Result<bool, String> {
+                match s.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Ok(true),
+                    "0" | "false" | "no" | "off" => Ok(false),
+                    _ => Err(format!("line {line_no}: invalid bool `{s}`")),
+                }
+            };
+
+            match parts.as_slice() {
+                ["name", v] => route.name = (*v).to_string(),
+                ["warmup_s", v] => {
+                    let secs = parse_f64(v)?;
+                    if secs < 0.0 {
+                        return Err(format!("line {line_no}: warmup_s must be >= 0"));
+                    }
+                    route.warmup_s = secs;
+                }
+                ["duration_s", v] => {
+                    let secs = parse_f64(v)?;
+                    if secs <= 0.0 {
+                        return Err(format!("line {line_no}: duration_s must be > 0"));
+                    }
+                    route.duration_s = secs;
+                }
+                ["speed_kmh", "auto"] => route.speed_kmh = 0.0,
+                ["speed_kmh", v] => {
+                    let kmh = parse_f64(v)?;
+                    if kmh < 0.0 {
+                        return Err(format!("line {line_no}: speed_kmh must be >= 0"));
+                    }
+                    route.speed_kmh = kmh;
+                }
+                ["fov", "keep" | "title" | "default"] => route.fov_deg = None,
+                ["fov", v] => {
+                    let fov = parse_f32(v)?;
+                    if !(10.0..=125.0).contains(&fov) {
+                        return Err(format!("line {line_no}: fov must be in 10..=125"));
+                    }
+                    route.fov_deg = Some(fov);
+                }
+                ["pitch_deg", v] => route.pitch_deg = parse_f32(v)?.clamp(-85.0, 85.0),
+                ["look_ahead_m", v] => {
+                    let la = parse_f32(v)?;
+                    if la < 0.5 {
+                        return Err(format!("line {line_no}: look_ahead_m must be >= 0.5"));
+                    }
+                    route.look_ahead_m = la;
+                }
+                ["time_of_day", "keep" | "default"] => route.time_of_day = None,
+                ["time_of_day", v] => {
+                    let (hh, mm) = v
+                        .split_once(':')
+                        .ok_or_else(|| format!("line {line_no}: time_of_day must be HH:MM"))?;
+                    let h: i32 = hh
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: invalid hour `{hh}`"))?;
+                    let m: i32 = mm
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: invalid minute `{mm}`"))?;
+                    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+                        return Err(format!("line {line_no}: time_of_day out of range `{v}`"));
+                    }
+                    route.time_of_day = Some((h, m));
+                }
+                ["auto_exit", v] => route.auto_exit = parse_bool(v)?,
+                ["menu_auto_continue", v] => route.menu_auto_continue = parse_bool(v)?,
+                ["skip_cutscenes", v] => route.skip_cutscenes = parse_bool(v)?,
+                ["capture_interval_s", v] => {
+                    let iv = parse_f64(v)?;
+                    if iv < 0.0 {
+                        return Err(format!("line {line_no}: capture_interval_s must be >= 0"));
+                    }
+                    route.capture_interval_s = iv;
+                }
+                ["wp", x, y, z] => route.waypoints.push(Waypoint {
+                    pos: Vec3::new(parse_f32(x)?, parse_f32(y)?, parse_f32(z)?),
+                    look_at: None,
+                }),
+                ["wp", x, y, z, lx, ly, lz] => route.waypoints.push(Waypoint {
+                    pos: Vec3::new(parse_f32(x)?, parse_f32(y)?, parse_f32(z)?),
+                    look_at: Some(Vec3::new(parse_f32(lx)?, parse_f32(ly)?, parse_f32(lz)?)),
+                }),
+                ["hover", label, x, y, z, yaw, pitch, dwell] => {
+                    let dwell_s = parse_f64(dwell)?;
+                    if dwell_s <= 0.0 {
+                        return Err(format!("line {line_no}: hover dwell must be > 0"));
+                    }
+                    route.hovers.push(HoverSpot {
+                        label: (*label).to_string(),
+                        pos: Vec3::new(parse_f32(x)?, parse_f32(y)?, parse_f32(z)?),
+                        yaw_deg: parse_f32(yaw)?,
+                        pitch_deg: parse_f32(pitch)?.clamp(-85.0, 85.0),
+                        dwell_s,
+                    });
+                }
+                _ => return Err(format!("line {line_no}: unrecognized directive `{line}`")),
+            }
+        }
+
+        if route.hovers.is_empty() && route.waypoints.len() < 2 {
+            return Err("route must contain either at least 2 `wp` entries or at least 1 `hover` entry".to_string());
+        }
+        Ok(route)
+    }
+}
+
+/// Centripetal Catmull-Rom spline (`alpha = 0.5`) with arc-length lookup table
+/// so speed along any 3D curved path is strictly constant in meters/second.
+#[derive(Clone, Debug)]
+pub struct ArcSpline {
+    points: Vec<Vec3>,
+    cum_dist: Vec<f64>,
+    total_len: f64,
+}
+
+impl ArcSpline {
+    pub fn build(waypoints: &[Waypoint]) -> Result<Self, String> {
+        if waypoints.len() < 2 {
+            return Err("spline needs at least 2 waypoints".to_string());
+        }
+        let n = waypoints.len();
+        let mut pts = Vec::with_capacity(n + 2);
+        // Reflect start and end points to create smooth natural endpoint tangents.
+        let p_first = waypoints[0].pos.scale(2.0).sub(waypoints[1].pos);
+        let p_last = waypoints[n - 1].pos.scale(2.0).sub(waypoints[n - 2].pos);
+        pts.push(p_first);
+        for wp in waypoints {
+            pts.push(wp.pos);
+        }
+        pts.push(p_last);
+
+        const SUBDIVS: usize = 128;
+        let segs = n - 1;
+        let mut samples = Vec::with_capacity(segs * SUBDIVS + 1);
+        let mut cum = Vec::with_capacity(segs * SUBDIVS + 1);
+        let mut total = 0.0f64;
+
+        for seg in 0..segs {
+            let p0 = pts[seg];
+            let p1 = pts[seg + 1];
+            let p2 = pts[seg + 2];
+            let p3 = pts[seg + 3];
+            let start_i = if seg == 0 { 0 } else { 1 };
+            for i in start_i..=SUBDIVS {
+                let u = i as f32 / SUBDIVS as f32;
+                let p = catmull_rom_centripetal(p0, p1, p2, p3, u);
+                if let Some(&prev) = samples.last() {
+                    total += f64::from(p.dist(prev));
+                }
+                samples.push(p);
+                cum.push(total);
+            }
+        }
+
+        if total < 0.01 {
+            return Err("spline total arc length must be > 0.01 m".to_string());
+        }
+        Ok(Self {
+            points: samples,
+            cum_dist: cum,
+            total_len: total,
+        })
+    }
+
+    pub fn total_len(&self) -> f64 {
+        self.total_len
+    }
+
+    /// Samples exact position at arc-length distance `s` (meters from start).
+    pub fn sample_pos(&self, s: f64) -> Vec3 {
+        if s <= 0.0 {
+            return self.points[0];
+        }
+        if s >= self.total_len {
+            return *self.points.last().unwrap();
+        }
+        let idx = self.cum_dist.partition_point(|&d| d < s);
+        if idx == 0 {
+            return self.points[0];
+        }
+        let d0 = self.cum_dist[idx - 1];
+        let d1 = self.cum_dist[idx];
+        let span = (d1 - d0).max(1e-9);
+        let t = ((s - d0) / span).clamp(0.0, 1.0) as f32;
+        let a = self.points[idx - 1];
+        let b = self.points[idx];
+        a.add(b.sub(a).scale(t))
+    }
+
+    /// Computes smooth forward direction at distance `s` using `look_ahead_m`
+    /// and tilts by `pitch_deg`. Near the route end, smoothly blends toward the
+    /// final tangent so the camera never snaps.
+    pub fn sample_forward(&self, s: f64, look_ahead_m: f32, pitch_deg: f32) -> Vec3 {
+        let la = f64::from(look_ahead_m.max(1.0));
+        let p_now = self.sample_pos(s);
+        let dir = if s + la <= self.total_len {
+            self.sample_pos(s + la).sub(p_now)
+        } else {
+            // Extrapolate smoothly using the final tangent over the remaining tail.
+            let tail_start = (self.total_len - la).max(0.0);
+            self.sample_pos(self.total_len).sub(self.sample_pos(tail_start))
+        };
+        apply_pitch_deg(dir, pitch_deg)
+    }
+}
+
+fn catmull_rom_centripetal(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f32) -> Vec3 {
+    let dt = |a: Vec3, b: Vec3| -> f32 { a.dist(b).sqrt().max(1e-4) };
+    let t0 = 0.0f32;
+    let t1 = t0 + dt(p0, p1);
+    let t2 = t1 + dt(p1, p2);
+    let t3 = t2 + dt(p2, p3);
+    let t = t1 + u * (t2 - t1);
+
+    let lerp_t = |a: Vec3, b: Vec3, ta: f32, tb: f32| -> Vec3 {
+        let denom = (tb - ta).max(1e-5);
+        let w = (t - ta) / denom;
+        a.scale(1.0 - w).add(b.scale(w))
+    };
+
+    let a1 = lerp_t(p0, p1, t0, t1);
+    let a2 = lerp_t(p1, p2, t1, t2);
+    let a3 = lerp_t(p2, p3, t2, t3);
+    let b1 = lerp_t(a1, a2, t0, t2);
+    let b2 = lerp_t(a2, a3, t1, t3);
+    lerp_t(b1, b2, t1, t2)
+}
+
+enum Mode {
+    ScoutOnly {
+        last_log: Option<Instant>,
+    },
+    Flight {
+        route: FlightRoute,
+        spline: Option<ArcSpline>,
+        phase: FlightPhase,
+    },
+}
+
+enum FlightPhase {
+    WaitingForWorld {
+        stable_since: Option<Instant>,
+    },
+    Warmup {
+        started: Instant,
+        ticks: u32,
+        last_log_s: u32,
+    },
+    Flying {
+        started: Instant,
+        ticks: u64,
+        next_progress_s: f64,
+        next_capture_s: f64,
+    },
+    Hovering {
+        spot_idx: usize,
+        spot_started: Instant,
+        spot_ticks: u32,
+        captured: bool,
+    },
+    Finishing {
+        started: Instant,
+        final_pos: Vec3,
+        final_fwd: Vec3,
+        closed: bool,
+    },
+}
+
+struct BenchEngine {
+    mode: Mode,
+}
+
+fn image_size(base: usize) -> usize {
+    // SAFETY: mapped PE headers contain `e_lfanew` at +0x3c and `SizeOfImage` at NT+0x50.
+    unsafe {
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        ((nt + 0x50) as *const u32).read_unaligned() as usize
+    }
+}
+
+fn read_bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
+    if rva.saturating_add(n) > image_size(base) {
+        return Vec::new();
+    }
+    // SAFETY: checked inside mapped image.
+    unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }.to_vec()
+}
+
+unsafe fn world_is_live(base: usize, live_pos: Vec3) -> bool {
+    // SAFETY: verified build 1.0.2.1 RVAs inside mapped `.data`.
+    unsafe {
+        let ui_frontend = *((base + UI_FRONTEND_ACTIVE) as *const u8);
+        let user_pause = *((base + USER_PAUSE) as *const u8);
+        let menu_pause = *((base + MENU_PAUSE) as *const u8);
+        let sys_pause = *((base + SYS_PAUSE) as *const u8);
+        let local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        ui_frontend == 0
+            && user_pause == 0
+            && menu_pause == 0
+            && sys_pause == 0
+            && local_player != 0
+            && live_pos.is_finite()
+            && (live_pos.x.abs() > 1.0 || live_pos.y.abs() > 1.0)
+    }
+}
+
+unsafe fn read_clock(base: usize) -> (i32, i32, i32) {
+    // SAFETY: verified `CClock` (`0x0AB5_CDD0..DC`) inside mapped `.data`.
+    unsafe {
+        let ptr = (base + CLOCK_HMSMS) as *const i32;
+        (ptr.read_unaligned(), ptr.add(1).read_unaligned(), ptr.add(2).read_unaligned())
+    }
+}
+
+unsafe fn pin_clock(base: usize, hour: i32, minute: i32) {
+    // SAFETY: verified `CClock` (`0x0AB5_CDD0..DC`) inside mapped `.data`.
+    unsafe {
+        let ptr = (base + CLOCK_HMSMS) as *mut i32;
+        ptr.write_unaligned(hour);
+        ptr.add(1).write_unaligned(minute);
+        ptr.add(2).write_unaligned(0);
+        ptr.add(3).write_unaligned(0);
+    }
+}
+
+unsafe fn write_cam_frame(
+    frame: *mut u8,
+    pos: Vec3,
+    forward_hint: Vec3,
+    fov_deg: Option<f32>,
+    cut: bool,
+) {
+    let (r, f, u) = build_basis(forward_hint);
+    let packed = pack_world_pos(pos);
+    // SAFETY: `frame` is the live 176-byte `camFrame` passed in `rcx` to `FUN_140f51cb0`.
+    unsafe {
+        frame.cast::<[f32; 4]>().write_unaligned([r.x, r.y, r.z, 0.0]);
+        frame.add(0x10).cast::<[f32; 4]>().write_unaligned([f.x, f.y, f.z, 0.0]);
+        frame.add(0x20).cast::<[f32; 4]>().write_unaligned([u.x, u.y, u.z, 0.0]);
+        frame.add(0x30).cast::<[f32; 4]>().write_unaligned(packed);
+        if let Some(fov) = fov_deg {
+            frame.add(0x50).cast::<f32>().write_unaligned(fov.clamp(1.0, 130.0));
+        }
+        let flags_ptr = frame.add(0xA4).cast::<u16>();
+        let mut flags = flags_ptr.read_unaligned();
+        flags |= FLAG_USE_CAMERA_AS_FOCUS;
+        if cut {
+            flags |= FLAG_CUT_MASK;
+        } else {
+            flags &= !FLAG_CUT_MASK;
+        }
+        flags_ptr.write_unaligned(flags);
+    }
+}
+
+fn ptr_ok(at: usize) -> bool {
+    at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
+}
+
+fn clean_process_exit() -> ! {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::thread::sleep(Duration::from_millis(120));
+    std::process::exit(0);
+}
+
+/// Pre-entry hook on `CIISPage_Update` (`0x1427ED280`): auto-confirms the
+/// "Select Account" IIS page immediately once ready, without needing input pulses.
+unsafe extern "C" fn on_iis_page_update(regs: *mut Regs) {
+    let _ = std::panic::catch_unwind(|| {
+        if !MENU_AUTO_CONTINUE.load(Ordering::Acquire) || WORLD_VISIBLE.load(Ordering::Acquire) {
+            return;
+        }
+        let cd = IIS_COOLDOWN.load(Ordering::Relaxed);
+        if cd > 0 {
+            IIS_COOLDOWN.store(cd - 1, Ordering::Relaxed);
+            return;
+        }
+        let page = unsafe { (*regs).rcx as usize };
+        if !ptr_ok(page) {
+            return;
+        }
+        let base = page as *mut u8;
+        // SAFETY: `CIISPage` fields verified via Ghidra (`CIISPage_Update` `0x1427ED280`).
+        unsafe {
+            let flow_event = base.add(IIS_FLOW_EVENT_OFF).cast::<u32>().read_unaligned();
+            let can_continue = *base.add(IIS_CAN_CONTINUE_OFF);
+            let prompt_visible = *base.add(IIS_PROMPT_VISIBLE_OFF);
+            let user_xuid = base.add(IIS_USER_XUID_OFF).cast::<u64>().read_unaligned();
+            let picker_open = *base.add(IIS_PICKER_OPEN_OFF);
+            let init_pending = *base.add(IIS_INIT_PENDING_OFF);
+            let init_ready = *base.add(IIS_INIT_READY_OFF);
+            if can_continue == 1
+                && prompt_visible == 1
+                && user_xuid != 0
+                && picker_open == 0
+                && init_pending == 0
+                && init_ready == 0
+                && flow_event == 0
+            {
+                base.add(IIS_FLOW_EVENT_OFF)
+                    .cast::<u32>()
+                    .write_unaligned(IIS_FLOW_EVENT_CONFIRM_ACCOUNT);
+                IIS_COOLDOWN.store(120, Ordering::Relaxed);
+                let n = IIS_CONFIRMS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 4 {
+                    tracing::info!(
+                        "[bench-flight] IIS auto-confirmed (xuid={:#018x}, count={})",
+                        user_xuid, n
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Pre-entry hook on `ioGameInputDeviceManager_AssignUnassignedDevice`
+/// (`0x1406AEB00`), where `ioGameInputDeviceManager_Update` already holds the
+/// manager's critical section. Moves every valid device in the unassigned pool
+/// (`mgr + 0x560`) into local staging Slot 0 (`mgr + 0x28`) so hands-off IIS
+/// confirmation never triggers the console "Controller disconnected" modal.
+unsafe extern "C" fn on_assign_unassigned_device(regs: *mut Regs) {
+    #[repr(C, align(32))]
+    struct AlignedEntry([u8; GI_ENTRY_SIZE]);
+
+    let _ = std::panic::catch_unwind(|| {
+        if !MENU_AUTO_CONTINUE.load(Ordering::Acquire) {
+            return;
+        }
+        let base = BASE.load(Ordering::Acquire);
+        let mgr_addr = unsafe { (*regs).rcx as usize };
+        if base == 0 || !ptr_ok(mgr_addr) {
+            return;
+        }
+        let mgr = mgr_addr as *mut u8;
+        // SAFETY: all 5 GameInput helpers verified by prologue in `install()`,
+        // and caller holds the GameInput device manager critical section.
+        unsafe {
+            type IsValidFn = unsafe extern "C" fn(*const u8) -> u8;
+            type CopyFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
+            type RemoveFn = unsafe extern "C" fn(*mut u8, *const u8);
+            type AddDeviceFn = unsafe extern "C" fn(*mut u8, *const u8);
+            type ComReleaseFn = unsafe extern "C" fn(*mut u8) -> u32;
+
+            let is_valid: IsValidFn = std::mem::transmute(base + GI_ENTRY_IS_VALID);
+            let copy_entry: CopyFn = std::mem::transmute(base + GI_ENTRY_COPY);
+            let remove_dev: RemoveFn = std::mem::transmute(base + GI_REMOVE_DEVICE);
+            let add_dev: AddDeviceFn = std::mem::transmute(base + GI_SLOT_ADD_DEVICE);
+
+            let slot0 = mgr.add(GI_MGR_SLOT0_OFF);
+            let mut idx = 0u32;
+            for _ in 0..GI_MAX_UNASSIGNED_SCAN {
+                let count = mgr.add(GI_MGR_UNASSIGNED_COUNT_OFF).cast::<u32>().read_unaligned();
+                if count == 0 || count > GI_MAX_UNASSIGNED_SCAN || idx >= count {
+                    break;
+                }
+                let data_ptr = mgr.add(GI_MGR_UNASSIGNED_DATA_OFF).cast::<usize>().read_unaligned();
+                if !ptr_ok(data_ptr) {
+                    break;
+                }
+                let src = (data_ptr as *const u8).add((idx as usize) * GI_ENTRY_SIZE);
+                if is_valid(src) == 0 {
+                    idx += 1;
+                    continue;
+                }
+                let mut local = AlignedEntry([0u8; GI_ENTRY_SIZE]);
+                copy_entry(local.0.as_mut_ptr(), src);
+                remove_dev(mgr, local.0.as_ptr());
+                add_dev(slot0, local.0.as_ptr());
+                let com_addr = local
+                    .0
+                    .as_ptr()
+                    .add(GI_ENTRY_COM_PTR_OFF)
+                    .cast::<usize>()
+                    .read_unaligned();
+                if ptr_ok(com_addr) {
+                    let vtable = (com_addr as *const usize).read_unaligned();
+                    if ptr_ok(vtable) {
+                        let rel_addr = (vtable as *const usize).add(COM_RELEASE_VTABLE_SLOT).read_unaligned();
+                        if ptr_ok(rel_addr) {
+                            let release: ComReleaseFn = std::mem::transmute(rel_addr);
+                            release(com_addr as *mut u8);
+                        }
+                    }
+                }
+                let total = GI_DEVICES_ASSIGNED.fetch_add(1, Ordering::Relaxed) + 1;
+                let slot0_count = mgr.add(GI_MGR_SLOT0_COUNT_OFF).cast::<u32>().read_unaligned();
+                let remaining = mgr.add(GI_MGR_UNASSIGNED_COUNT_OFF).cast::<u32>().read_unaligned();
+                if total <= 8 {
+                    tracing::info!(
+                        "[bench-flight] bound unassigned GameInput device to slot 0 (slot0={}, remaining={}, #{})",
+                        slot0_count, remaining, total
+                    );
+                }
+                if remaining >= count {
+                    idx += 1;
+                }
+            }
+        }
+    });
+}
+
+/// Pre-entry hook on `Story000_StartContentMode` (`0x142AFE990`): once the world
+/// is live, masks `modeHash == 0x1DE05EB0` so Story000 never restarts.
+unsafe extern "C" fn on_story000_start_content_mode(regs: *mut Regs) {
+    let _ = std::panic::catch_unwind(|| {
+        if !SKIP_CUTSCENES.load(Ordering::Acquire) || !WORLD_VISIBLE.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: saved volatile registers from callhook thunk.
+        let r = unsafe { &mut *regs };
+        if (r.rcx as u32) == STORY000_MODE_HASH {
+            r.rcx = 0;
+            let n = STORY_MODES_BLOCKED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 {
+                tracing::info!("[bench-flight] blocked Story000_StartContentMode (#{})", n);
+            }
+        }
+    });
+}
+
+/// Pre-entry hook on `CAnimScene_Update` inner (`0x1450F89C0`): once the boot
+/// loading screen has cleared, finishes any active playing/holding cutscene
+/// `CAnimScene` (state 6/7 -> state 10) cleanly.
+unsafe extern "C" fn on_anim_scene_update(regs: *mut Regs) {
+    let _ = std::panic::catch_unwind(|| {
+        if !SKIP_CUTSCENES.load(Ordering::Acquire) || !WORLD_VISIBLE.load(Ordering::Acquire) {
+            return;
+        }
+        let scene = unsafe { (*regs).rcx as usize };
+        if !ptr_ok(scene) {
+            return;
+        }
+        let p = scene as *mut u8;
+        // SAFETY: `CAnimScene` offsets +0x43C (state) & +0x495 (flags) verified in Ghidra.
+        unsafe {
+            let state = p.add(ANIM_SCENE_STATE_OFF).cast::<i32>().read_unaligned();
+            if state == 6 || state == 7 {
+                let flags_ptr = p.add(ANIM_SCENE_FLAGS_OFF);
+                let prev = flags_ptr.read_unaligned();
+                let next = (prev & !ANIM_SCENE_CLEAR_REDIRECT_MASK) | ANIM_SCENE_FLAG_FINISH;
+                if next != prev {
+                    flags_ptr.write_unaligned(next);
+                    let n = ANIMSCENES_FINISHED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 8 {
+                        tracing::info!(
+                            "[bench-flight] finished CAnimScene state={} flags={:#04x}->{:#04x} (#{})",
+                            state, prev, next, n
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Pre-entry hook on `scrThread_UpdateAll` (`0x143DEC110`): redirects return to
+/// `on_scr_thread_update_all_after` so script teardown executes on the game
+/// thread with exact script TLS context right after the native scheduler tick.
+unsafe extern "C" fn on_scr_thread_update_all_before(regs: *mut Regs) {
+    let after = SCR_THREAD_AFTER.load(Ordering::Relaxed);
+    if after == 0 {
+        return;
+    }
+    // SAFETY: saved register block from callhook thunk.
+    let r = unsafe { &mut *regs };
+    SCR_THREAD_CALLS.with(|stack| stack.borrow_mut().push(r.ret));
+    r.ret = after as u64;
+}
+
+/// Terminates active singleplayer `GtaThread`s via `vtable[10]` (`GtaThread_Kill`)
+/// without suppressing ambient pedestrians or traffic, tearing down Story000
+/// cutscene scripts, letterbox bars, scripted DoF, and control locks cleanly.
+unsafe fn terminate_singleplayer_threads(base: usize) -> u32 {
+    let mut killed = 0u32;
+    // SAFETY: verified build 1.0.2.1 globals `g_ActiveScrThreadsArray` / `g_ActiveScrThreadsCount`.
+    unsafe {
+        let initial_count = ((base + ACTIVE_SCR_THREADS_COUNT) as *const u16).read_unaligned();
+        if initial_count == 0 || initial_count > SCR_THREAD_MAX_COUNT {
+            return 0;
+        }
+        type GtaThreadKillFn = unsafe extern "C" fn(*mut u8);
+        for i in 0..initial_count {
+            let cur_count = ((base + ACTIVE_SCR_THREADS_COUNT) as *const u16).read_unaligned();
+            if i >= cur_count || cur_count > SCR_THREAD_MAX_COUNT {
+                break;
+            }
+            let elements = ((base + ACTIVE_SCR_THREADS_ARRAY) as *const usize).read_unaligned();
+            if !ptr_ok(elements) {
+                break;
+            }
+            let thread_addr = (elements as *const usize).add(usize::from(i)).read_unaligned();
+            if !ptr_ok(thread_addr) {
+                continue;
+            }
+            let thread = thread_addr as *mut u8;
+            let tid = thread.add(SCR_THREAD_ID_OFF).cast::<u32>().read_unaligned();
+            let state = *thread.add(SCR_THREAD_STATE_OFF);
+            if tid == 0 || state >= 5 {
+                continue;
+            }
+            let name_hash = thread.add(SCR_THREAD_NAME_HASH_OFF).cast::<u32>().read_unaligned();
+            let vtable = (thread as *const usize).read_unaligned();
+            if !ptr_ok(vtable) {
+                continue;
+            }
+            let kill_addr = (vtable as *const usize).add(SCR_THREAD_VTABLE_KILL_SLOT).read_unaligned();
+            if !ptr_ok(kill_addr) {
+                continue;
+            }
+            let kill_fn: GtaThreadKillFn = std::mem::transmute(kill_addr);
+            kill_fn(thread);
+            killed += 1;
+            let total = STORY_THREADS_KILLED.fetch_add(1, Ordering::Relaxed) + 1;
+            if total <= 12 {
+                tracing::info!(
+                    "[bench-flight] killed Story/SP GtaThread tid={} hash={:#010x} state={}->5 (total={})",
+                    tid, name_hash, state, total
+                );
+            }
+        }
+    }
+    killed
+}
+
+unsafe fn disable_script_cams(base: usize) {
+    if !HAS_RENDER_SCRIPT_CAMS.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: prologue-verified `CAM::RENDER_SCRIPT_CAMS` impl `0x145B7EB50`.
+    unsafe {
+        type RenderScriptCamsFn = unsafe extern "C" fn(u8, u8, u32, u32, u8, u32);
+        let f: RenderScriptCamsFn = std::mem::transmute(base + RENDER_SCRIPT_CAMS_IMPL);
+        f(0, 0, 0, 1, 0, 0);
+    }
+}
+
+unsafe extern "C" fn on_scr_thread_update_all_after(_rax: u64, ret_slot: *mut u64) {
+    let real_ret = SCR_THREAD_CALLS.with(|stack| stack.borrow_mut().pop().unwrap_or(0));
+    // SAFETY: `ret_slot` is the stack slot prepared by `callhook::after_stub`.
+    unsafe {
+        *ret_slot = real_ret;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        let already_in = IN_SCR_AFTER.with(|f| {
+            let mut b = f.borrow_mut();
+            if *b {
+                true
+            } else {
+                *b = true;
+                false
+            }
+        });
+        if already_in {
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                IN_SCR_AFTER.with(|f| *f.borrow_mut() = false);
+            }
+        }
+        let _reset = Reset;
+
+        let base = BASE.load(Ordering::Acquire);
+        if base == 0 || !SKIP_CUTSCENES.load(Ordering::Acquire) {
+            return;
+        }
+        // Wait until local player exists AND the boot loading screen has faded in!
+        // Never kill Story000 threads while faded out, or the loading screen stalls.
+        let local_player = unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() };
+        if local_player == 0 {
+            return;
+        }
+        if !WORLD_VISIBLE.load(Ordering::Acquire) {
+            let faded_out = if HAS_FADE_CHECK.load(Ordering::Relaxed) {
+                // SAFETY: prologue-verified `CAM::IS_SCREEN_FADED_OUT` impl `0x14208DB70`.
+                unsafe {
+                    type IsFadedOutFn = unsafe extern "C" fn() -> u8;
+                    let f: IsFadedOutFn = std::mem::transmute(base + IS_SCREEN_FADED_OUT_IMPL);
+                    f() != 0
+                }
+            } else {
+                false
+            };
+            if faded_out {
+                return;
+            }
+            WORLD_VISIBLE.store(true, Ordering::Release);
+            tracing::info!(
+                "[bench-flight] WORLD_VISIBLE (loading screen cleared; tearing down singleplayer cutscene scripts)"
+            );
+        }
+
+        let killed = unsafe { terminate_singleplayer_threads(base) };
+        if killed > 0 {
+            unsafe { disable_script_cams(base) };
+            POST_KILL_CLEANUP_TICKS.store(4, Ordering::Relaxed);
+            CLEAN_TICKS.store(0, Ordering::Relaxed);
+        } else {
+            let rem = POST_KILL_CLEANUP_TICKS.load(Ordering::Relaxed);
+            if rem > 0 {
+                let next = rem - 1;
+                POST_KILL_CLEANUP_TICKS.store(next, Ordering::Relaxed);
+                if next == 0 {
+                    unsafe { disable_script_cams(base) };
+                }
+            } else if !WORLD_CLEAN.load(Ordering::Acquire) {
+                let ticks = CLEAN_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+                if ticks >= 25 {
+                    unsafe { disable_script_cams(base) };
+                    WORLD_CLEAN.store(true, Ordering::Release);
+                    tracing::info!(
+                        "[bench-flight] WORLD_CLEAN (cutscene teardown complete: killed_threads={}, finished_animscenes={})",
+                        STORY_THREADS_KILLED.load(Ordering::Relaxed),
+                        ANIMSCENES_FINISHED.load(Ordering::Relaxed)
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Entry callback on `FUN_140f51cb0(camFrame *rcx)` (`camManager::CommitRenderedFrame`).
+unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
+    let _ = std::panic::catch_unwind(|| {
+        let base = BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return;
+        }
+        let Some(engine_lock) = ENGINE.get() else {
+            return;
+        };
+        // SAFETY: `regs` is the hook thunk's saved register block; `rcx` is `camFrame*`.
+        let frame_ptr = unsafe { (*regs).rcx as *mut u8 };
+        if frame_ptr.is_null() || (frame_ptr as usize) < 0x1_0000 {
+            return;
+        }
+        let (live_pos, live_fwd, live_fov) = unsafe {
+            let fwd_raw = frame_ptr.add(0x10).cast::<[f32; 4]>().read_unaligned();
+            let pos_raw = frame_ptr.add(0x30).cast::<[f32; 4]>().read_unaligned();
+            let fov = frame_ptr.add(0x50).cast::<f32>().read_unaligned();
+            (
+                unpack_world_pos(pos_raw),
+                Vec3::new(fwd_raw[0], fwd_raw[1], fwd_raw[2]),
+                fov,
+            )
+        };
+        let is_live = unsafe { world_is_live(base, live_pos) };
+        let now = Instant::now();
+
+        let mut engine = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut engine.mode {
+            Mode::ScoutOnly { last_log } => {
+                WAITING_FOR_WORLD.store(!is_live, Ordering::Relaxed);
+                let should_log = last_log.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
+                if is_live && should_log {
+                    *last_log = Some(now);
+                    let (h, m, s) = unsafe { read_clock(base) };
+                    let yaw_deg = (-live_fwd.x).atan2(live_fwd.y).to_degrees();
+                    let pitch_deg = live_fwd.z.clamp(-1.0, 1.0).asin().to_degrees();
+                    tracing::info!(
+                        "[bench-scout] pos=({:.2}, {:.2}, {:.2}) fwd=({:.3}, {:.3}, {:.3}) yaw={:.1} pitch={:.1} fov={:.1} clock={:02}:{:02}:{:02}",
+                        live_pos.x, live_pos.y, live_pos.z,
+                        live_fwd.x, live_fwd.y, live_fwd.z,
+                        yaw_deg, pitch_deg, live_fov, h, m, s
+                    );
+                }
+            }
+            Mode::Flight { route, spline, phase } => {
+                if let Some((h, m)) = route.time_of_day {
+                    if !matches!(phase, FlightPhase::WaitingForWorld { .. }) {
+                        unsafe { pin_clock(base, h, m) };
+                    }
+                }
+
+                match phase {
+                    FlightPhase::WaitingForWorld { stable_since } => {
+                        WAITING_FOR_WORLD.store(true, Ordering::Relaxed);
+                        let cutscene_ready = !route.skip_cutscenes
+                            || !SCR_HOOK_ACTIVE.load(Ordering::Acquire)
+                            || WORLD_CLEAN.load(Ordering::Acquire);
+                        if is_live && cutscene_ready {
+                            let since = *stable_since.get_or_insert(now);
+                            if now.duration_since(since).as_secs_f64() >= WORLD_SETTLE_SECS {
+                                WAITING_FOR_WORLD.store(false, Ordering::Relaxed);
+                                let (h, m, s) = unsafe { read_clock(base) };
+                                tracing::info!(
+                                    "[bench-flight] READY route={} live_cam=({:.2}, {:.2}, {:.2}) clock={:02}:{:02}:{:02}",
+                                    route.name, live_pos.x, live_pos.y, live_pos.z, h, m, s
+                                );
+                                if !route.hovers.is_empty() {
+                                    let first = &route.hovers[0];
+                                    tracing::info!(
+                                        "[bench-flight] HOVER_START spot={} pos=({:.2}, {:.2}, {:.2}) yaw={:.1} pitch={:.1} dwell_s={:.1}",
+                                        first.label, first.pos.x, first.pos.y, first.pos.z,
+                                        first.yaw_deg, first.pitch_deg, first.dwell_s
+                                    );
+                                    let fwd = dir_from_yaw_pitch_deg(first.yaw_deg, first.pitch_deg);
+                                    unsafe { write_cam_frame(frame_ptr, first.pos, fwd, route.fov_deg, true) };
+                                    *phase = FlightPhase::Hovering {
+                                        spot_idx: 0,
+                                        spot_started: now,
+                                        spot_ticks: 1,
+                                        captured: false,
+                                    };
+                                } else if let Some(sp) = spline.as_ref() {
+                                    let p0 = sp.sample_pos(0.0);
+                                    let f0 = sp.sample_forward(0.0, route.look_ahead_m, route.pitch_deg);
+                                    tracing::info!(
+                                        "[bench-flight] WARMUP_START route={} warmup_s={:.1} pos=({:.2}, {:.2}, {:.2}) spline_len_m={:.1}",
+                                        route.name, route.warmup_s, p0.x, p0.y, p0.z, sp.total_len()
+                                    );
+                                    unsafe { write_cam_frame(frame_ptr, p0, f0, route.fov_deg, true) };
+                                    *phase = FlightPhase::Warmup {
+                                        started: now,
+                                        ticks: 1,
+                                        last_log_s: 0,
+                                    };
+                                }
+                            }
+                        } else {
+                            *stable_since = None;
+                        }
+                    }
+
+                    FlightPhase::Warmup { started, ticks, last_log_s } => {
+                        let Some(sp) = spline.as_ref() else { return };
+                        let p0 = sp.sample_pos(0.0);
+                        let f0 = sp.sample_forward(0.0, route.look_ahead_m, route.pitch_deg);
+                        let cut = *ticks < CUT_TICKS;
+                        *ticks = ticks.saturating_add(1);
+                        unsafe { write_cam_frame(frame_ptr, p0, f0, route.fov_deg, cut) };
+
+                        let elapsed = now.duration_since(*started).as_secs_f64();
+                        let sec = elapsed as u32;
+                        if sec > *last_log_s && sec % 2 == 0 {
+                            *last_log_s = sec;
+                            tracing::debug!(
+                                "[bench-flight] WARMUP t={:.1}/{:.1}s",
+                                elapsed, route.warmup_s
+                            );
+                        }
+                        if elapsed >= route.warmup_s {
+                            let speed_kmh = if route.speed_kmh > 0.0 {
+                                route.speed_kmh
+                            } else {
+                                (sp.total_len() / route.duration_s) * 3.6
+                            };
+                            let (h, m, s) = unsafe { read_clock(base) };
+                            tracing::info!(
+                                "[bench-flight] BENCHMARK_START route={} duration_s={:.2} speed_kmh={:.2} spline_len_m={:.2} pos=({:.2}, {:.2}, {:.2}) clock={:02}:{:02}:{:02}",
+                                route.name, route.duration_s, speed_kmh, sp.total_len(),
+                                p0.x, p0.y, p0.z, h, m, s
+                            );
+                            larp_gpu::capture::bench_start();
+                            if route.capture_interval_s > 0.0 {
+                                larp_gpu::capture::request_named("bench-t00s");
+                            }
+                            *phase = FlightPhase::Flying {
+                                started: now,
+                                ticks: 0,
+                                next_progress_s: 5.0,
+                                next_capture_s: if route.capture_interval_s > 0.0 {
+                                    route.capture_interval_s
+                                } else {
+                                    f64::INFINITY
+                                },
+                            };
+                        }
+                    }
+
+                    FlightPhase::Flying {
+                        started,
+                        ticks,
+                        next_progress_s,
+                        next_capture_s,
+                    } => {
+                        let Some(sp) = spline.as_ref() else { return };
+                        let elapsed = now.duration_since(*started).as_secs_f64();
+                        let t = elapsed.min(route.duration_s);
+                        let speed_mps = if route.speed_kmh > 0.0 {
+                            route.speed_kmh / 3.6
+                        } else {
+                            sp.total_len() / route.duration_s
+                        };
+                        let dist_m = (speed_mps * t).min(sp.total_len());
+                        let pos = sp.sample_pos(dist_m);
+                        let fwd = sp.sample_forward(dist_m, route.look_ahead_m, route.pitch_deg);
+                        *ticks = ticks.saturating_add(1);
+                        unsafe { write_cam_frame(frame_ptr, pos, fwd, route.fov_deg, false) };
+
+                        if elapsed >= *next_capture_s && elapsed < route.duration_s {
+                            let tag = format!("bench-t{:02}s", (*next_capture_s).round() as u32);
+                            larp_gpu::capture::request_named(tag);
+                            *next_capture_s += route.capture_interval_s;
+                        }
+
+                        if elapsed >= *next_progress_s && elapsed < route.duration_s {
+                            tracing::info!(
+                                "[bench-flight] PROGRESS t={:.2}s dist_m={:.1} speed_kmh={:.1} ticks={} pos=({:.2}, {:.2}, {:.2})",
+                                elapsed, dist_m, speed_mps * 3.6, *ticks, pos.x, pos.y, pos.z
+                            );
+                            *next_progress_s += 5.0;
+                        }
+
+                        if elapsed >= route.duration_s {
+                            if let Some(m) = larp_gpu::capture::bench_finish() {
+                                tracing::info!(
+                                    "[bench-flight] BENCHMARK_METRICS route={} frames={} total_s={:.3} avg_fps={:.2} avg_ms={:.3} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} p999_ms={:.2} worst_ms={:.2} best_ms={:.2} low1_fps={:.2} low01_fps={:.2} delta_p95_ms={:.2}",
+                                    route.name, m.frames, m.total_s, m.avg_fps, m.avg_ms,
+                                    m.p50_ms, m.p95_ms, m.p99_ms, m.p999_ms, m.worst_ms,
+                                    m.best_ms, m.low1_fps, m.low01_fps, m.delta_p95_ms
+                                );
+                            }
+                            if route.capture_interval_s > 0.0 {
+                                larp_gpu::capture::request_named("bench-end");
+                            }
+                            tracing::info!(
+                                "[bench-flight] BENCHMARK_END route={} elapsed_s={:.3} dist_m={:.2} speed_kmh={:.2} ticks={} pos=({:.2}, {:.2}, {:.2})",
+                                route.name, elapsed, dist_m, speed_mps * 3.6, *ticks, pos.x, pos.y, pos.z
+                            );
+                            *phase = FlightPhase::Finishing {
+                                started: now,
+                                final_pos: pos,
+                                final_fwd: fwd,
+                                closed: false,
+                            };
+                        }
+                    }
+
+                    FlightPhase::Hovering {
+                        spot_idx,
+                        spot_started,
+                        spot_ticks,
+                        captured,
+                    } => {
+                        let spot = &route.hovers[*spot_idx];
+                        let fwd = dir_from_yaw_pitch_deg(spot.yaw_deg, spot.pitch_deg);
+                        let cut = *spot_ticks < CUT_TICKS;
+                        *spot_ticks = spot_ticks.saturating_add(1);
+                        unsafe { write_cam_frame(frame_ptr, spot.pos, fwd, route.fov_deg, cut) };
+
+                        let elapsed = now.duration_since(*spot_started).as_secs_f64();
+                        if !*captured && elapsed >= (spot.dwell_s - 0.6).max(0.5) {
+                            *captured = true;
+                            larp_gpu::capture::request_named(format!("scout-{}", spot.label));
+                            tracing::info!(
+                                "[bench-flight] HOVER_CAPTURE spot={} pos=({:.2}, {:.2}, {:.2})",
+                                spot.label, spot.pos.x, spot.pos.y, spot.pos.z
+                            );
+                        }
+                        if elapsed >= spot.dwell_s {
+                            let next = *spot_idx + 1;
+                            if next < route.hovers.len() {
+                                let ns = &route.hovers[next];
+                                tracing::info!(
+                                    "[bench-flight] HOVER_START spot={} pos=({:.2}, {:.2}, {:.2}) yaw={:.1} pitch={:.1} dwell_s={:.1}",
+                                    ns.label, ns.pos.x, ns.pos.y, ns.pos.z,
+                                    ns.yaw_deg, ns.pitch_deg, ns.dwell_s
+                                );
+                                *spot_idx = next;
+                                *spot_started = now;
+                                *spot_ticks = 0;
+                                *captured = false;
+                            } else {
+                                tracing::info!(
+                                    "[bench-flight] BENCHMARK_END route={} hovers={}",
+                                    route.name, route.hovers.len()
+                                );
+                                *phase = FlightPhase::Finishing {
+                                    started: now,
+                                    final_pos: spot.pos,
+                                    final_fwd: fwd,
+                                    closed: false,
+                                };
+                            }
+                        }
+                    }
+
+                    FlightPhase::Finishing {
+                        started,
+                        final_pos,
+                        final_fwd,
+                        closed,
+                    } => {
+                        unsafe { write_cam_frame(frame_ptr, *final_pos, *final_fwd, route.fov_deg, false) };
+                        if route.auto_exit && !*closed && now.duration_since(*started).as_secs_f64() >= FINISH_FLUSH_SECS {
+                            *closed = true;
+                            tracing::info!("[bench-flight] AUTO_EXIT flushing logs and exiting cleanly (code 0)");
+                            clean_process_exit();
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Whether scripted menu auto-continue is enabled for this run.
+pub(crate) fn menu_auto_continue() -> bool {
+    MENU_AUTO_CONTINUE.load(Ordering::Acquire)
+}
+
+/// Whether the benchmark is still waiting for the live 3D world to load.
+pub(crate) fn waiting_for_world() -> bool {
+    WAITING_FOR_WORLD.load(Ordering::Relaxed)
+}
+
+/// Installs the scripted benchmark camera/streaming hook if `LARP_BENCH_FLIGHT`
+/// or `LARP_BENCH_SCOUT=1` is set and the image matches build 1.0.2.1.
+///
+/// # Safety
+/// `base` is the mapped title image and no title thread runs yet.
+pub unsafe fn install(base: usize) {
+    let flight_path = std::env::var_os("LARP_BENCH_FLIGHT").filter(|v| !v.is_empty());
+    let scout_on = larp_core::switch::on("LARP_BENCH_SCOUT");
+    if flight_path.is_none() && !scout_on {
+        return;
+    }
+
+    let found = read_bytes(base, COMMIT_RENDERED_FRAME, COMMIT_PROLOGUE.len());
+    if found != COMMIT_PROLOGUE {
+        tracing::warn!(
+            ?found,
+            "bench-flight: CommitRenderedFrame prologue mismatch at title+{:#x} — hook skipped",
+            COMMIT_RENDERED_FRAME
+        );
+        return;
+    }
+
+    let mode = if let Some(path_os) = flight_path {
+        let path = PathBuf::from(&path_os);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!(path = %path.display(), error = %e, "bench-flight: cannot read route file");
+                return;
+            }
+        };
+        let route = match FlightRoute::parse(&text) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(path = %path.display(), error = %e, "bench-flight: invalid route file");
+                return;
+            }
+        };
+        let spline = if route.hovers.is_empty() {
+            match ArcSpline::build(&route.waypoints) {
+                Ok(sp) => {
+                    if route.speed_kmh > 0.0 {
+                        let needed = (route.speed_kmh / 3.6) * route.duration_s;
+                        if sp.total_len() + 1.0 < needed {
+                            tracing::warn!(
+                                spline_len_m = sp.total_len(),
+                                needed_m = needed,
+                                "bench-flight: route shorter than speed*duration; camera will hold at endpoint"
+                            );
+                        }
+                    }
+                    Some(sp)
+                }
+                Err(e) => {
+                    tracing::error!(path = %path.display(), error = %e, "bench-flight: invalid spline");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        MENU_AUTO_CONTINUE.store(route.menu_auto_continue, Ordering::Release);
+        SKIP_CUTSCENES.store(route.skip_cutscenes, Ordering::Release);
+        WAITING_FOR_WORLD.store(true, Ordering::Release);
+        tracing::info!(
+            path = %path.display(),
+            route = %route.name,
+            waypoints = route.waypoints.len(),
+            hovers = route.hovers.len(),
+            warmup_s = route.warmup_s,
+            duration_s = route.duration_s,
+            speed_kmh = route.speed_kmh,
+            skip_cutscenes = route.skip_cutscenes,
+            "bench-flight: route loaded"
+        );
+        Mode::Flight {
+            route,
+            spline,
+            phase: FlightPhase::WaitingForWorld { stable_since: None },
+        }
+    } else {
+        MENU_AUTO_CONTINUE.store(true, Ordering::Release);
+        SKIP_CUTSCENES.store(false, Ordering::Release);
+        WAITING_FOR_WORLD.store(true, Ordering::Release);
+        tracing::info!("bench-scout: passive coordinate logger enabled (LARP_BENCH_SCOUT=1)");
+        Mode::ScoutOnly { last_log: None }
+    };
+
+    let _ = ENGINE.set(Mutex::new(BenchEngine { mode }));
+    BASE.store(base, Ordering::Release);
+
+    // Install optional build-1.0.2.1 IIS auto-confirm & cutscene-teardown hooks
+    // (each prologue-checked; leaves ambient pedestrians & traffic untouched).
+    if MENU_AUTO_CONTINUE.load(Ordering::Acquire) {
+        let gi_helpers_ok = read_bytes(base, GI_ASSIGN_UNASSIGNED, GI_ASSIGN_PROLOGUE.len()) == GI_ASSIGN_PROLOGUE
+            && read_bytes(base, GI_ENTRY_IS_VALID, GI_ENTRY_IS_VALID_PROLOGUE.len()) == GI_ENTRY_IS_VALID_PROLOGUE
+            && read_bytes(base, GI_ENTRY_COPY, GI_ENTRY_COPY_PROLOGUE.len()) == GI_ENTRY_COPY_PROLOGUE
+            && read_bytes(base, GI_REMOVE_DEVICE, GI_REMOVE_PROLOGUE.len()) == GI_REMOVE_PROLOGUE
+            && read_bytes(base, GI_SLOT_ADD_DEVICE, GI_SLOT_ADD_PROLOGUE.len()) == GI_SLOT_ADD_PROLOGUE;
+        if gi_helpers_ok {
+            if let Err(e) = unsafe {
+                callhook::hook_entry(
+                    base + GI_ASSIGN_UNASSIGNED,
+                    &GI_ASSIGN_PROLOGUE,
+                    on_assign_unassigned_device,
+                )
+            } {
+                tracing::warn!(error = %e, "bench-flight: GameInput auto-assign hook failed");
+            } else {
+                tracing::info!(
+                    at = format_args!("{:#x}", PREFERRED + GI_ASSIGN_UNASSIGNED),
+                    "bench-flight: GameInput Slot-0 auto-assign hook installed"
+                );
+            }
+        }
+        if read_bytes(base, IIS_PAGE_UPDATE, IIS_PAGE_PROLOGUE.len()) == IIS_PAGE_PROLOGUE {
+            if let Err(e) = unsafe { callhook::hook_entry(base + IIS_PAGE_UPDATE, &IIS_PAGE_PROLOGUE, on_iis_page_update) } {
+                tracing::warn!(error = %e, "bench-flight: CIISPage_Update hook failed");
+            } else {
+                tracing::info!(
+                    at = format_args!("{:#x}", PREFERRED + IIS_PAGE_UPDATE),
+                    "bench-flight: CIISPage_Update auto-confirm hook installed"
+                );
+            }
+        }
+    }
+    if SKIP_CUTSCENES.load(Ordering::Acquire) {
+        HAS_FADE_CHECK.store(
+            read_bytes(base, IS_SCREEN_FADED_OUT_IMPL, IS_SCREEN_FADED_OUT_BYTES.len()) == IS_SCREEN_FADED_OUT_BYTES,
+            Ordering::Release,
+        );
+        HAS_RENDER_SCRIPT_CAMS.store(
+            read_bytes(base, RENDER_SCRIPT_CAMS_IMPL, RENDER_SCRIPT_CAMS_BYTES.len()) == RENDER_SCRIPT_CAMS_BYTES,
+            Ordering::Release,
+        );
+        if read_bytes(base, SCR_THREAD_UPDATE_ALL, SCR_THREAD_UPDATE_ALL_PROLOGUE.len()) == SCR_THREAD_UPDATE_ALL_PROLOGUE {
+            if let Ok(stub) = callhook::after_stub(on_scr_thread_update_all_after) {
+                SCR_THREAD_AFTER.store(stub, Ordering::Release);
+                if let Err(e) = unsafe {
+                    callhook::hook_entry(
+                        base + SCR_THREAD_UPDATE_ALL,
+                        &SCR_THREAD_UPDATE_ALL_PROLOGUE,
+                        on_scr_thread_update_all_before,
+                    )
+                } {
+                    tracing::warn!(error = %e, "bench-flight: scrThread_UpdateAll hook failed");
+                } else {
+                    SCR_HOOK_ACTIVE.store(true, Ordering::Release);
+                    tracing::info!(
+                        at = format_args!("{:#x}", PREFERRED + SCR_THREAD_UPDATE_ALL),
+                        fade_check = HAS_FADE_CHECK.load(Ordering::Relaxed),
+                        render_script_cams = HAS_RENDER_SCRIPT_CAMS.load(Ordering::Relaxed),
+                        "bench-flight: scrThread_UpdateAll cutscene-teardown hook installed"
+                    );
+                }
+            }
+        }
+        if read_bytes(base, STORY000_START_CONTENT_MODE, STORY000_PROLOGUE.len()) == STORY000_PROLOGUE {
+            if let Err(e) = unsafe {
+                callhook::hook_entry(
+                    base + STORY000_START_CONTENT_MODE,
+                    &STORY000_PROLOGUE,
+                    on_story000_start_content_mode,
+                )
+            } {
+                tracing::warn!(error = %e, "bench-flight: Story000_StartContentMode hook failed");
+            }
+        }
+        if read_bytes(base, ANIM_SCENE_UPDATE_INNER, ANIM_SCENE_INNER_PROLOGUE.len()) == ANIM_SCENE_INNER_PROLOGUE {
+            if let Err(e) = unsafe {
+                callhook::hook_entry(
+                    base + ANIM_SCENE_UPDATE_INNER,
+                    &ANIM_SCENE_INNER_PROLOGUE,
+                    on_anim_scene_update,
+                )
+            } {
+                tracing::warn!(error = %e, "bench-flight: CAnimScene_Update hook failed");
+            }
+        }
+    }
+
+    // SAFETY: prologue verified above and no title threads run yet.
+    match unsafe { callhook::hook_entry(base + COMMIT_RENDERED_FRAME, &COMMIT_PROLOGUE, on_commit_frame) } {
+        Ok(()) => tracing::info!(
+            at = format_args!("{:#x}", PREFERRED + COMMIT_RENDERED_FRAME),
+            "bench-flight: CommitRenderedFrame hook installed"
+        ),
+        Err(e) => {
+            BASE.store(0, Ordering::Release);
+            WAITING_FOR_WORLD.store(false, Ordering::Release);
+            tracing::error!(error = %e, "bench-flight: failed to install CommitRenderedFrame hook");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sector_world_pos_round_trips_across_quadrants() {
+        let cases = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(31.99, -31.99, 20.5),
+            Vec3::new(32.0, -32.0, 0.0),
+            Vec3::new(1248.75, -2499.125, 42.3),
+            Vec3::new(-5123.5, 4096.25, 19.8),
+        ];
+        for p in cases {
+            let packed = pack_world_pos(p);
+            assert!(packed[0].abs() < SECTOR_SIZE, "lx out of sector bounds: {}", packed[0]);
+            assert!(packed[1].abs() < SECTOR_SIZE, "ly out of sector bounds: {}", packed[1]);
+            let back = unpack_world_pos(packed);
+            assert!((back.x - p.x).abs() < 1e-4, "x mismatch: {back:?} vs {p:?}");
+            assert!((back.y - p.y).abs() < 1e-4, "y mismatch: {back:?} vs {p:?}");
+            assert!((back.z - p.z).abs() < 1e-5, "z mismatch: {back:?} vs {p:?}");
+        }
+    }
+
+    #[test]
+    fn basis_is_orthonormal_and_right_handed() {
+        for yaw in [-180.0f32, -90.0, -35.0, 0.0, 45.0, 120.0] {
+            for pitch in [-30.0f32, -7.0, 0.0, 15.0] {
+                let dir = dir_from_yaw_pitch_deg(yaw, pitch);
+                let (r, f, u) = build_basis(dir);
+                assert!((r.len() - 1.0).abs() < 1e-5);
+                assert!((f.len() - 1.0).abs() < 1e-5);
+                assert!((u.len() - 1.0).abs() < 1e-5);
+                assert!(r.dot(f).abs() < 1e-5);
+                assert!(r.dot(u).abs() < 1e-5);
+                assert!(f.dot(u).abs() < 1e-5);
+                let rx_f = r.cross(f);
+                assert!(rx_f.dist(u) < 1e-5, "must be right-handed R x F = U");
+                assert!(r.z.abs() < 1e-5, "horizon must stay level (roll = 0)");
+            }
+        }
+    }
+
+    #[test]
+    fn arc_spline_maintains_constant_100_kmh_speed() {
+        let wps = vec![
+            Waypoint { pos: Vec3::new(0.0, 0.0, 20.0), look_at: None },
+            Waypoint { pos: Vec3::new(250.0, 120.0, 22.0), look_at: None },
+            Waypoint { pos: Vec3::new(500.0, 350.0, 21.0), look_at: None },
+            Waypoint { pos: Vec3::new(820.0, 520.0, 20.0), look_at: None },
+        ];
+        let sp = ArcSpline::build(&wps).unwrap();
+        let speed_mps = 100.0 / 3.6; // 27.777778 m/s
+        assert!(sp.total_len() > speed_mps * 30.0);
+        let dt = 0.5;
+        let mut prev = sp.sample_pos(0.0);
+        for step in 1..=60 {
+            let s = speed_mps * (step as f64 * dt);
+            let cur = sp.sample_pos(s);
+            let measured_speed = f64::from(cur.dist(prev)) / dt;
+            assert!(
+                (measured_speed - speed_mps).abs() < 0.25,
+                "step {step}: speed {measured_speed:.3} m/s diverged from {speed_mps:.3} m/s"
+            );
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn route_parser_handles_flight_and_hover_scripts() {
+        let flight = r#"
+            # Test 30s route
+            name vice_city_test
+            warmup_s 6.0
+            duration_s 30.0
+            speed_kmh 100.0
+            fov 60.0
+            pitch_deg -8.0
+            time_of_day 14:30
+            auto_exit true
+            wp 100.0 200.0 25.0
+            wp 500.0 600.0 25.0
+            wp 900.0 1000.0 25.0
+        "#;
+        let r = FlightRoute::parse(flight).unwrap();
+        assert_eq!(r.name, "vice_city_test");
+        assert_eq!(r.time_of_day, Some((14, 30)));
+        assert_eq!(r.waypoints.len(), 3);
+        assert!(ArcSpline::build(&r.waypoints).is_ok());
+
+        let hover = "name scout\nhover downtown 10.0 20.0 30.0 45.0 -10.0 4.0\n";
+        let h = FlightRoute::parse(hover).unwrap();
+        assert_eq!(h.hovers.len(), 1);
+        assert_eq!(h.hovers[0].label, "downtown");
+
+        assert!(FlightRoute::parse("name empty\n").is_err());
+        assert!(FlightRoute::parse("time_of_day 25:00\nwp 0 0 0\nwp 1 1 1\n").is_err());
+    }
+}

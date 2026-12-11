@@ -1211,7 +1211,74 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+/// Wraps the pad source to auto-press `A` while a scripted benchmark is still
+/// sitting on the IIS / title menu; zero-cost pass-through when inactive.
+fn wrap_bench_menu_advance(host: Box<dyn Source>) -> Box<dyn Source> {
+    if !crate::benchflight::menu_auto_continue() {
+        return host;
+    }
+    Box::new(BenchMenuAdvance {
+        host,
+        started: Instant::now(),
+        last_pulse: None,
+        release_at: None,
+    })
+}
+
+struct BenchMenuAdvance {
+    host: Box<dyn Source>,
+    started: Instant,
+    last_pulse: Option<Instant>,
+    release_at: Option<Instant>,
+}
+
+impl Source for BenchMenuAdvance {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        let host_pad = self.host.pad(slot);
+        if slot != 0 || !crate::benchflight::waiting_for_world() {
+            self.release_at = None;
+            return host_pad;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.started) < Duration::from_secs(4) {
+            return host_pad;
+        }
+        let mut pressed = false;
+        if let Some(until) = self.release_at {
+            if now < until {
+                pressed = true;
+            } else {
+                self.release_at = None;
+            }
+        } else if self
+            .last_pulse
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(2500))
+        {
+            self.last_pulse = Some(now);
+            self.release_at = Some(now + Duration::from_millis(180));
+            pressed = true;
+            tracing::debug!("[bench-flight] menu auto-continue: pulsing A");
+        }
+        if pressed {
+            let mut st = host_pad.unwrap_or_default();
+            st.buttons |= A;
+            Some(st)
+        } else {
+            host_pad.or_else(|| Some(PadState::default()))
+        }
+    }
+
+    fn keys(&mut self) -> Vec<KeyState> {
+        self.host.keys()
+    }
+
+    fn rumbler(&self) -> Rumbler {
+        self.host.rumbler()
+    }
+}
+
+static HUB: LazyLock<&'static Hub> =
+    LazyLock::new(|| Hub::start(wrap_bench_menu_advance(script::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;

@@ -297,6 +297,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Scripted flythrough benchmark / scout camera hook (opt-in via LARP_BENCH_FLIGHT / LARP_BENCH_SCOUT).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::benchflight::install(image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
