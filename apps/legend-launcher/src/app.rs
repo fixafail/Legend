@@ -14,8 +14,8 @@ use egui::{Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, Stroke, Textur
 
 use crate::c64_intro::{should_show_cold_intro, spawn_preview_window};
 use crate::config::{
-    CardBudget, ConsoleProfile, LEGEND_GIT_SHA, LEGEND_VERSION, LauncherConfig, REPO_URL,
-    decode_png_rgba, version_badge,
+    COMMUNITY_URL, CardBudget, ConsoleProfile, LEGEND_GIT_SHA, LEGEND_VERSION, LauncherConfig,
+    REPO_URL, decode_png_rgba, version_badge,
 };
 use crate::launcher::{LaunchPlan, validate_game_exe_readonly};
 use crate::settings_ini::{
@@ -30,10 +30,11 @@ use crate::system_probe::{
     run_zip_logs,
 };
 use crate::theme::{
-    AMIGA_AMBER, BEVEL_HIGHLIGHT, BEVEL_SHADOW, C64_CYAN, CANVAS_BG, LED_ERR, LED_OK, LED_WARN,
-    LedStatus, PANEL_RAISED, PANEL_RECESSED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    AMIGA_AMBER, BEVEL_HIGHLIGHT, BEVEL_SHADOW, C64_CYAN, CANVAS_BG, INPUT_BORDER, LED_ERR, LED_OK,
+    LED_WARN, LedStatus, PANEL_RAISED, PANEL_RECESSED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
     amber_cta_button, apply_workbench_style, callout_banner, combo_row, danger_button, led_pill,
-    paint_copperbar, section_heading, steel_button, tab_button, workbench_card,
+    paint_copperbar, section_heading, segment_button, steel_button, tab_button, workbench_card,
+    workbench_text_edit,
 };
 use crate::updater::{
     InstallState, ReleaseInfo, UpdateCheckState, check_latest_release, download_and_stage_release,
@@ -290,7 +291,7 @@ impl LegendApp {
     fn draw_header(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let banner_h = 152.0;
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, banner_h), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, banner_h), egui::Sense::empty());
 
         if let Some(tex) = &self.banner_tex {
             // Draw the right-side pixel-art hero composition at full uncropped height
@@ -374,6 +375,65 @@ impl LegendApp {
             egui::FontId::proportional(11.5),
             TEXT_SECONDARY,
         );
+
+        // Centered clickable Fluxer Community pill in the open top-center header space.
+        let link_text = "COMMUNITY · FLUXER  ↗";
+        let link_font = egui::FontId::proportional(12.0);
+        let link_galley = p.layout_no_wrap(link_text.to_owned(), link_font, TEXT_PRIMARY);
+        let pill_w = link_galley.size().x + 36.0;
+        let pill_h = 30.0;
+        let pill_center_x = rect.center().x;
+        let pill_rect = Rect::from_center_size(
+            Pos2::new(pill_center_x, rect.top() + 56.0),
+            Vec2::new(pill_w, pill_h),
+        );
+        let link_resp = ui
+            .interact(
+                pill_rect,
+                ui.id().with("header_fluxer_community_link"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Join Legend Community ({COMMUNITY_URL})"));
+        let hovered = link_resp.hovered();
+        let p = ui.painter();
+        let pill_bg = if hovered {
+            Color32::from_rgba_unmultiplied(0x1D, 0x2B, 0x52, 242)
+        } else {
+            Color32::from_rgba_unmultiplied(0x11, 0x18, 0x34, 224)
+        };
+        let pill_border = if hovered { AMIGA_AMBER } else { C64_CYAN };
+        p.rect_filled(pill_rect, CornerRadius::same(15), pill_bg);
+        p.rect_stroke(
+            pill_rect,
+            CornerRadius::same(15),
+            Stroke::new(if hovered { 1.4_f32 } else { 1.0_f32 }, pill_border),
+            egui::StrokeKind::Inside,
+        );
+        let dot_pos = Pos2::new(pill_rect.left() + 14.0, pill_rect.center().y);
+        p.circle_filled(
+            dot_pos,
+            4.5,
+            Color32::from_rgba_unmultiplied(pill_border.r(), pill_border.g(), pill_border.b(), 70),
+        );
+        p.circle_filled(dot_pos, 3.0, pill_border);
+        let text_color = if hovered { AMIGA_AMBER } else { TEXT_PRIMARY };
+        let link_galley = p.layout_no_wrap(
+            link_text.to_owned(),
+            egui::FontId::proportional(12.0),
+            text_color,
+        );
+        p.galley(
+            Pos2::new(
+                pill_rect.left() + 24.0,
+                pill_rect.center().y - link_galley.size().y * 0.5,
+            ),
+            link_galley,
+            text_color,
+        );
+        if link_resp.clicked() {
+            open_with_shell(COMMUNITY_URL);
+        }
 
         // Clean 2px Amiga Copperbar directly under the header banner.
         paint_copperbar(ui, 2.5);
@@ -580,10 +640,11 @@ impl LegendApp {
         workbench_card(ui, |ui| {
             section_heading(ui, "Title Executable (Read-Only)");
             ui.horizontal(|ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg.game_exe)
-                        .hint_text(r"Select game_scarlett_master.exe...")
-                        .desired_width((ui.available_width() - 120.0).max(200.0)),
+                let edit = workbench_text_edit(
+                    ui,
+                    &mut self.cfg.game_exe,
+                    r"Select game_scarlett_master.exe...",
+                    (ui.available_width() - 120.0).max(200.0),
                 );
                 if edit.changed() {
                     self.dirty_settings = true;
@@ -833,18 +894,21 @@ impl LegendApp {
                         .num_columns(2)
                         .spacing(Vec2::new(16.0, 8.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("Console Profile").size(12.5).strong())
-                                .on_hover_text("Passed via --console (Series S lowers VRAM targets)");
+                            ui.label(
+                                egui::RichText::new("Console Profile")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .on_hover_text("Passed via --console (Series S lowers VRAM targets)");
                             ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(self.cfg.console == ConsoleProfile::SeriesX, "Series X")
+                                if segment_button(ui, "Series X", self.cfg.console == ConsoleProfile::SeriesX)
                                     .clicked()
                                 {
                                     self.cfg.console = ConsoleProfile::SeriesX;
                                     changed = true;
                                 }
-                                if ui
-                                    .selectable_label(self.cfg.console == ConsoleProfile::SeriesS, "Series S")
+                                if segment_button(ui, "Series S", self.cfg.console == ConsoleProfile::SeriesS)
                                     .clicked()
                                 {
                                     self.cfg.console = ConsoleProfile::SeriesS;
@@ -853,8 +917,13 @@ impl LegendApp {
                             });
                             ui.end_row();
 
-                            ui.label(egui::RichText::new("Output Resolution").size(12.5).strong())
-                                .on_hover_text("settings.ini [picture] resolution (takes effect on start)");
+                            ui.label(
+                                egui::RichText::new("Output Resolution")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .on_hover_text("settings.ini [picture] resolution (takes effect on start)");
                             ui.horizontal(|ui| {
                                 let current_label = if self.gfx.use_custom_resolution {
                                     "Custom (WxH)"
@@ -865,8 +934,8 @@ impl LegendApp {
                                         .map_or(self.gfx.resolution.as_str(), |(_, l)| *l)
                                 };
                                 egui::ComboBox::from_id_salt("gfx_resolution")
-                                    .selected_text(current_label)
-                                    .width(210.0)
+                                    .selected_text(egui::RichText::new(current_label).color(TEXT_PRIMARY))
+                                    .width(255.0)
                                     .show_ui(ui, |ui| {
                                         for &(val, lbl) in RESOLUTION_CHOICES {
                                             let sel = !self.gfx.use_custom_resolution
@@ -889,10 +958,11 @@ impl LegendApp {
                                         }
                                     });
                                 if self.gfx.use_custom_resolution {
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.gfx.custom_resolution)
-                                            .desired_width(92.0)
-                                            .hint_text("2560x1440"),
+                                    let resp = workbench_text_edit(
+                                        ui,
+                                        &mut self.gfx.custom_resolution,
+                                        "2560x1440",
+                                        96.0,
                                     );
                                     if resp.changed() {
                                         changed = true;
@@ -1138,51 +1208,46 @@ impl LegendApp {
         let mut option_changed = false;
 
         ui.columns(2, |cols| {
-            // Left column: Runtime & Storage Paths
+            // Left column: Runtime & Storage Paths (clean stacked 2-line rows so paths never wrap/squish)
             cols[0].vertical(|ui| {
                 workbench_card(ui, |ui| {
                     section_heading(ui, "Runtime & Storage Paths");
-                    egui::Grid::new("sys_paths_grid")
-                        .num_columns(3)
-                        .spacing(Vec2::new(8.0, 9.0))
-                        .show(ui, |ui| {
-                            path_changed |= path_picker_row(
-                                ui,
-                                "larp.exe",
-                                "Auto-detected beside launcher if blank",
-                                &mut self.cfg.larp_exe,
-                                true,
-                            );
-                            path_changed |= path_picker_row(
-                                ui,
-                                "LARP_DATA_DIR",
-                                &format!("Resolved: {}", self.cfg.resolved_data_dir().display()),
-                                &mut self.cfg.data_dir,
-                                false,
-                            );
-                            path_changed |= path_picker_row(
-                                ui,
-                                "LARP_CACHE_DIR",
-                                &format!("Resolved: {}", self.cfg.resolved_cache_dir().display()),
-                                &mut self.cfg.cache_dir,
-                                false,
-                            );
-                            path_changed |= path_picker_row(
-                                ui,
-                                "LARP_DLSS_PATH",
-                                "Folder with nvngx_dlss.dll / nvngx_dlssg.dll",
-                                &mut self.cfg.dlss_path,
-                                false,
-                            );
-                            option_changed |= path_picker_row(
-                                ui,
-                                "pipeline_cache_dir",
-                                "settings.ini [layer] override ('default' = cache/pipelines)",
-                                &mut self.gfx.pipeline_cache_dir,
-                                false,
-                            );
-                        });
-                    ui.add_space(10.0);
+                    path_changed |= path_picker_row(
+                        ui,
+                        "larp.exe",
+                        "Auto-detected beside launcher if blank",
+                        &mut self.cfg.larp_exe,
+                        true,
+                    );
+                    path_changed |= path_picker_row(
+                        ui,
+                        "LARP_DATA_DIR",
+                        &format!("Resolved: {}", self.cfg.resolved_data_dir().display()),
+                        &mut self.cfg.data_dir,
+                        false,
+                    );
+                    path_changed |= path_picker_row(
+                        ui,
+                        "LARP_CACHE_DIR",
+                        &format!("Resolved: {}", self.cfg.resolved_cache_dir().display()),
+                        &mut self.cfg.cache_dir,
+                        false,
+                    );
+                    path_changed |= path_picker_row(
+                        ui,
+                        "LARP_DLSS_PATH",
+                        "Folder with nvngx_dlss.dll / nvngx_dlssg.dll",
+                        &mut self.cfg.dlss_path,
+                        false,
+                    );
+                    option_changed |= path_picker_row(
+                        ui,
+                        "pipeline_cache_dir",
+                        "settings.ini [layer] override ('default' = cache/pipelines)",
+                        &mut self.gfx.pipeline_cache_dir,
+                        false,
+                    );
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if steel_button(ui, "Save Paths & Reload").clicked() {
                             let new_ini = self.cfg.resolved_settings_ini();
@@ -1216,11 +1281,18 @@ impl LegendApp {
                         .num_columns(2)
                         .spacing(Vec2::new(16.0, 8.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("VRAM Budget (--card-budget)").size(12.5).strong())
-                                .on_hover_text("Caps GPU memory reported to Legend; Auto follows driver budget");
+                            ui.label(
+                                egui::RichText::new("VRAM Budget (--card-budget)")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .on_hover_text("Caps GPU memory reported to Legend; Auto follows driver budget");
                             egui::ComboBox::from_id_salt("sys_vram_budget")
-                                .selected_text(self.cfg.card_budget.label())
-                                .width(210.0)
+                                .selected_text(
+                                    egui::RichText::new(self.cfg.card_budget.label()).color(TEXT_PRIMARY),
+                                )
+                                .width(255.0)
                                 .show_ui(ui, |ui| {
                                     for preset in CardBudget::PRESETS {
                                         if ui
@@ -1243,10 +1315,18 @@ impl LegendApp {
                                 KEEP_PIPELINES_CHOICES,
                             );
 
-                            ui.label(egui::RichText::new("GPU Timing (LARP_CARD_TIMES)").size(12.5).strong())
-                                .on_hover_text("Off by default — enabling GPU timestamp queries reduces FPS");
+                            ui.label(
+                                egui::RichText::new("GPU Timing (LARP_CARD_TIMES)")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .on_hover_text("Off by default — enabling GPU timestamp queries reduces FPS");
                             if ui
-                                .checkbox(&mut self.cfg.card_times_diag, "Enable LARP_CARD_TIMES=1")
+                                .checkbox(
+                                    &mut self.cfg.card_times_diag,
+                                    egui::RichText::new("Enable LARP_CARD_TIMES=1").color(TEXT_PRIMARY),
+                                )
                                 .changed()
                             {
                                 option_changed = true;
@@ -1318,8 +1398,9 @@ impl LegendApp {
                             self.confirm_clear = Some(ConfirmClearKind::Pipelines);
                         }
                         let zip_busy = self.zip_logs_running.load(Ordering::Relaxed);
+                        let zip_enabled = !zip_busy && self.hw.larp_exe.is_some();
                         let zip_btn = ui.add_enabled(
-                            !zip_busy && self.hw.larp_exe.is_some(),
+                            zip_enabled,
                             egui::Button::new(
                                 egui::RichText::new(if zip_busy {
                                     "Packaging Logs..."
@@ -1327,12 +1408,18 @@ impl LegendApp {
                                     "Package Logs"
                                 })
                                 .size(12.5)
-                                .color(TEXT_PRIMARY),
+                                .color(if zip_enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
                             )
-                            .fill(PANEL_RAISED)
-                            .stroke(Stroke::new(1.0_f32, C64_CYAN))
+                            .fill(if zip_enabled { PANEL_RAISED } else { PANEL_RECESSED })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if zip_enabled { C64_CYAN } else { INPUT_BORDER },
+                            ))
                             .min_size(Vec2::new(0.0, 32.0)),
                         );
+                        if !zip_enabled && !zip_busy {
+                            zip_btn.clone().on_disabled_hover_text("Set larp.exe path to enable log packaging");
+                        }
                         if zip_btn.clicked() {
                             self.trigger_zip_logs(ctx.clone());
                         }
@@ -1382,7 +1469,10 @@ impl LegendApp {
                     if ui
                         .checkbox(
                             &mut self.cfg.check_updates_on_startup,
-                            "Check GitHub releases on startup (non-blocking HTTPS)",
+                            egui::RichText::new(
+                                "Check GitHub releases on startup (non-blocking HTTPS)",
+                            )
+                            .color(TEXT_PRIMARY),
                         )
                         .changed()
                     {
@@ -1542,16 +1632,23 @@ impl LegendApp {
                                 .color(TEXT_SECONDARY),
                             );
                             ui.add_space(4.0);
-                            if steel_button(ui, "GitHub: fixafail/Legend").clicked() {
-                                open_with_shell(REPO_URL);
-                            }
+                            ui.horizontal(|ui| {
+                                if steel_button(ui, "GitHub: fixafail/Legend").clicked() {
+                                    open_with_shell(REPO_URL);
+                                }
+                                if steel_button(ui, "Community: Fluxer").clicked() {
+                                    open_with_shell(COMMUNITY_URL);
+                                }
+                            });
                         });
                     });
 
                     ui.add_space(10.0);
                     egui::Grid::new("credits_grid")
                         .num_columns(2)
-                        .spacing(Vec2::new(14.0, 6.0))
+                        .min_col_width(135.0)
+                        .max_col_width(420.0)
+                        .spacing(Vec2::new(14.0, 7.0))
                         .show(ui, |ui| {
                             summary_row(
                                 ui,
@@ -1732,7 +1829,7 @@ impl eframe::App for LegendApp {
 
 fn summary_row(ui: &mut Ui, label: &str, value: &str) {
     ui.label(egui::RichText::new(label).size(12.0).color(TEXT_SECONDARY));
-    ui.label(egui::RichText::new(value).size(12.0).strong().color(TEXT_PRIMARY));
+    ui.add(egui::Label::new(egui::RichText::new(value).size(12.0).strong().color(TEXT_PRIMARY)).wrap());
     ui.end_row();
 }
 
@@ -1744,35 +1841,39 @@ fn path_picker_row(
     pick_exe: bool,
 ) -> bool {
     let mut changed = false;
-    ui.vertical(|ui| {
+    ui.horizontal(|ui| {
         ui.label(egui::RichText::new(label).size(12.5).strong().color(TEXT_PRIMARY));
-        ui.label(egui::RichText::new(hint).size(10.5).color(TEXT_MUTED));
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(egui::RichText::new(hint).size(11.0).color(TEXT_MUTED)).truncate(),
+        )
+        .on_hover_text(hint);
     });
-    let edit = ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(250.0)
-            .hint_text("(auto)"),
-    );
-    if edit.changed() {
-        changed = true;
-    }
-    if steel_button(ui, "Browse...").clicked() {
-        let picked = if pick_exe {
-            rfd::FileDialog::new()
-                .set_title(format!("Select {label}"))
-                .add_filter("Executable", &["exe"])
-                .pick_file()
-        } else {
-            rfd::FileDialog::new()
-                .set_title(format!("Select {label} Folder"))
-                .pick_folder()
-        };
-        if let Some(p) = picked {
-            *value = p.to_string_lossy().into_owned();
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        let input_w = (ui.available_width() - 96.0).max(180.0);
+        let edit = workbench_text_edit(ui, value, "(auto)", input_w);
+        if edit.changed() {
             changed = true;
         }
-    }
-    ui.end_row();
+        if steel_button(ui, "Browse...").clicked() {
+            let picked = if pick_exe {
+                rfd::FileDialog::new()
+                    .set_title(format!("Select {label}"))
+                    .add_filter("Executable", &["exe"])
+                    .pick_file()
+            } else {
+                rfd::FileDialog::new()
+                    .set_title(format!("Select {label} Folder"))
+                    .pick_folder()
+            };
+            if let Some(p) = picked {
+                *value = p.to_string_lossy().into_owned();
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(8.0);
     changed
 }
 

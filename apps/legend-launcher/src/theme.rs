@@ -32,9 +32,14 @@ pub const LED_WARN: Color32 = Color32::from_rgb(0xF2, 0xB8, 0x4B);
 /// Error LED (`#F25F5C`).
 pub const LED_ERR: Color32 = Color32::from_rgb(0xF2, 0x5F, 0x5C);
 
+/// Deep recessed input well (`#0D1124`) for TextEdit fields.
+pub const INPUT_BG: Color32 = Color32::from_rgb(0x0D, 0x11, 0x24);
+/// Crisp border for inactive inputs and dropdowns (`#46568E`).
+pub const INPUT_BORDER: Color32 = Color32::from_rgb(0x46, 0x56, 0x8E);
+
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEB, 0xF1, 0xFF);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9A, 0xA7, 0xC7);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x6F, 0x7E, 0xA6);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xBC, 0xC7, 0xE4);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x96, 0xA5, 0xCB);
 pub const TEXT_DARK: Color32 = Color32::from_rgb(0x0E, 0x11, 0x22);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +62,14 @@ impl LedStatus {
 }
 
 /// Applies the Legend C64/Amiga Workbench theme to the egui context.
+///
+/// Forces Dark theme preference AND installs identical Workbench visuals for
+/// both `Theme::Dark` and `Theme::Light` so Windows Light Mode or live OS
+/// theme changes can never revert inputs/popups to white `Visuals::light()`.
 pub fn apply_workbench_style(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
+    ctx.set_theme(egui::ThemePreference::Dark);
+
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.combo_width = 230.0;
@@ -68,12 +79,13 @@ pub fn apply_workbench_style(ctx: &egui::Context) {
     visuals.dark_mode = true;
     visuals.panel_fill = CANVAS_BG;
     visuals.window_fill = PANEL_RECESSED;
-    visuals.extreme_bg_color = Color32::from_rgb(0x0E, 0x11, 0x22);
+    visuals.extreme_bg_color = INPUT_BG;
     visuals.faint_bg_color = PANEL_RECESSED;
     visuals.code_bg_color = Color32::from_rgb(0x0F, 0x13, 0x26);
     visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x6F, 0xD3, 0xFF, 0x3A);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x6F, 0xD3, 0xFF, 0x4C);
     visuals.selection.stroke = Stroke::new(1.0_f32, C64_CYAN);
+    visuals.text_cursor.stroke = Stroke::new(2.0_f32, C64_CYAN);
 
     visuals.widgets.noninteractive.bg_fill = PANEL_RECESSED;
     visuals.widgets.noninteractive.weak_bg_fill = PANEL_RECESSED;
@@ -83,27 +95,51 @@ pub fn apply_workbench_style(ctx: &egui::Context) {
 
     visuals.widgets.inactive.bg_fill = PANEL_RAISED;
     visuals.widgets.inactive.weak_bg_fill = PANEL_RAISED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BEVEL_HIGHLIGHT);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, INPUT_BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.hovered.bg_fill = PANEL_HOVER;
     visuals.widgets.hovered.weak_bg_fill = PANEL_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, C64_CYAN);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, C64_CYAN);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.active.bg_fill = Color32::from_rgb(0x2E, 0x3A, 0x6E);
     visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x2E, 0x3A, 0x6E);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, C64_CYAN);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, C64_CYAN);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.active.corner_radius = CornerRadius::same(4);
+
+    visuals.widgets.open.bg_fill = PANEL_HOVER;
+    visuals.widgets.open.weak_bg_fill = PANEL_HOVER;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.2_f32, C64_CYAN);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.open.corner_radius = CornerRadius::same(4);
 
     visuals.window_stroke = Stroke::new(1.0_f32, BEVEL_HIGHLIGHT);
     visuals.window_corner_radius = CornerRadius::same(5);
 
     style.visuals = visuals;
-    ctx.set_style(style);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
+}
+
+/// Renders a high-contrast recessed single-line input field in Workbench style.
+pub fn workbench_text_edit(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    desired_width: f32,
+) -> egui::Response {
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .background_color(INPUT_BG)
+            .text_color(TEXT_PRIMARY)
+            .hint_text(egui::RichText::new(hint).color(TEXT_MUTED))
+            .margin(Margin::symmetric(8, 6))
+            .desired_width(desired_width),
+    )
 }
 
 /// Paints a crisp 2px horizontal Amiga Copperbar gradient (C64 Cyan -> Amiga Amber).
@@ -330,8 +366,8 @@ pub fn combo_row(
         .find(|(k, _)| k.eq_ignore_ascii_case(current))
         .map_or(current.as_str(), |(_, l)| *l);
     let combo = egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(selected_text)
-        .width(210.0)
+        .selected_text(egui::RichText::new(selected_text).color(TEXT_PRIMARY))
+        .width(255.0)
         .show_ui(ui, |ui| {
             for &(value, display) in choices {
                 let is_sel = current.eq_ignore_ascii_case(value);
@@ -346,6 +382,26 @@ pub fn combo_row(
     }
     ui.end_row();
     changed
+}
+
+/// Draws a crisp Workbench segmented toggle button (e.g. Series X / Series S).
+pub fn segment_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    let (fill, stroke_color, text_color) = if selected {
+        (Color32::from_rgb(0x1C, 0x35, 0x5C), C64_CYAN, TEXT_PRIMARY)
+    } else {
+        (PANEL_RAISED, INPUT_BORDER, TEXT_SECONDARY)
+    };
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(12.0)
+                .strong()
+                .color(text_color),
+        )
+        .fill(fill)
+        .stroke(Stroke::new(if selected { 1.3_f32 } else { 1.0_f32 }, stroke_color))
+        .min_size(Vec2::new(92.0, 26.0)),
+    )
 }
 
 /// Draws a clean Workbench tab button with an active cyan bottom indicator bar.
@@ -389,4 +445,22 @@ pub fn tab_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
         );
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workbench_style_locks_dark_inputs_under_both_os_themes() {
+        let ctx = egui::Context::default();
+        apply_workbench_style(&ctx);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let style = ctx.style_of(theme);
+            assert!(style.visuals.dark_mode);
+            assert_eq!(style.visuals.extreme_bg_color, INPUT_BG);
+            assert_eq!(style.visuals.override_text_color, Some(TEXT_PRIMARY));
+            assert_eq!(style.visuals.widgets.open.bg_fill, PANEL_HOVER);
+        }
+    }
 }
