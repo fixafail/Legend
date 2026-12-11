@@ -184,16 +184,16 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // To a layout that holds the copy's read, transition our copy from its
     // shader-resource rest state to COPY_DEST, copy, then restore both.
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-    crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+    crate::barriers::record_textures(list.cmd(), std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours rests in `REST_STATE` and transitions cleanly around the copy;
     // same size, one level, formats of one family.
     unsafe {
-        list.list.ResourceBarrier(&[transition(&copy, REST_STATE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        list.list.CopyResource(&*copy, texture);
-        list.list.ResourceBarrier(&[transition(&copy, D3D12_RESOURCE_STATE_COPY_DEST, REST_STATE)]);
+        list.cmd().ResourceBarrier(&[transition(&copy, REST_STATE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.cmd().CopyResource(&*copy, texture);
+        list.cmd().ResourceBarrier(&[transition(&copy, D3D12_RESOURCE_STATE_COPY_DEST, REST_STATE)]);
     }
-    crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+    crate::barriers::record_textures(list.cmd(), std::slice::from_ref(&back));
     list.keep(&*copy);
     // Keep the `Arc` reference until the recording list has finished on the GPU
     // so `hudless_texture`'s `Arc::strong_count` check never recycles this slot early.

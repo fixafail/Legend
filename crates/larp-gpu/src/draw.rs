@@ -2332,7 +2332,7 @@ impl Sent {
         }
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
-        let l = &list.list;
+        let l = list.cmd();
         // SAFETY: the caller's.
         unsafe {
             match (kind, compute) {
@@ -2384,7 +2384,7 @@ impl Sent {
         }
         let changed = &values[range.clone()];
         add(N::RootConstants, 1);
-        let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
+        let (l, count, offset) = (list.cmd(), changed.len() as u32, range.start as u32);
         // SAFETY: the caller covers the parameter. Words outside the span are
         // already set on this list for this signature and bind point.
         unsafe {
@@ -3145,7 +3145,7 @@ impl State {
         let dsv = resolved_dsv.map(|(texture, desc)| host.dsv(texture, desc.as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
-            list.list.OMSetRenderTargets(
+            list.cmd().OMSetRenderTargets(
                 rtvs.len() as u32,
                 (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
                 false,
@@ -3303,7 +3303,7 @@ impl State {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
-            unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            unsafe { list.cmd().OMSetRenderTargets(0, None, false, None) };
         }
         if self.topology_set {
             emit_topology(list, self.topology);
@@ -3521,7 +3521,7 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
-        let l = &list.list;
+        let l = list.cmd();
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
@@ -3685,7 +3685,7 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
-        let l = &list.list;
+        let l = list.cmd();
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
@@ -4652,16 +4652,16 @@ impl State {
                 unsafe {
                     let mut base = 0;
                     while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
+                        list.cmd().SetComputeRoot32BitConstant(param, base, dword);
+                        list.cmd().Dispatch((x - base).min(crate::indirect::PART), y, z);
                         base += crate::indirect::PART;
                     }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    list.cmd().SetComputeRoot32BitConstant(param, 0, dword);
                 }
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => unsafe { list.cmd().Dispatch(x, y, z) },
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -4734,7 +4734,7 @@ impl State {
         let before = if on == std::ptr::from_ref(list) as usize && of == target {
             slot
         } else {
-            crate::capture::probe_cells(&list.list, texture)?
+            crate::capture::probe_cells(list.cmd(), texture)?
         };
         Some((crate::capture::last_op(), target, before))
     }
@@ -4746,7 +4746,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         let Some((op, target, before)) = before else { return };
         let Some(texture) = crate::resource::host_made(target as This) else { return };
-        let Some(after) = crate::capture::probe_cells(&list.list, texture) else { return };
+        let Some(after) = crate::capture::probe_cells(list.cmd(), texture) else { return };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
     }
@@ -5466,7 +5466,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
+            && match list.cmd().cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -6914,7 +6914,7 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             unsafe {
-                list.list
+                list.cmd()
                     .DrawInstanced(count, instances, from, first_instance)
             };
             if hud.is_some() { scissors(list, &self.scissors); }
@@ -7165,7 +7165,7 @@ impl State {
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            unsafe { list.cmd().IASetVertexBuffers(slot, Some(&[view])) };
         }
         true
     }
@@ -7214,7 +7214,7 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             unsafe {
-                list.list
+                list.cmd()
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             if hud.is_some() {
@@ -7435,14 +7435,14 @@ impl State {
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                    list.cmd().SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.cmd().ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
+                list.cmd().SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
-                list.list.ExecuteIndirect(
+                list.cmd().ExecuteIndirect(
                     &signature,
                     max,
                     &bounded,
@@ -8127,24 +8127,24 @@ impl CastUse {
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    unsafe { list.cmd().RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    unsafe { list.cmd().RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
     // SAFETY: an open list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
+    unsafe { list.cmd().OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
-    unsafe { list.list.OMSetStencilRef(reference) };
+    unsafe { list.cmd().OMSetStencilRef(reference) };
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
@@ -8154,7 +8154,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds()) {
         // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
-        unsafe { list.list7.OMSetDepthBounds(min, max) };
+        unsafe { list.cmd7().OMSetDepthBounds(min, max) };
     }
 }
 
@@ -8169,7 +8169,7 @@ fn emit_topology(list: &HostList, topology: u32) {
     };
     // SAFETY: an open list.
     unsafe {
-        list.list
+        list.cmd()
             .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
     };
 }

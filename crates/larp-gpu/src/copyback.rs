@@ -229,6 +229,7 @@ pub(crate) fn behind(
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
+    into_open: Option<&HostList>,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
@@ -255,6 +256,22 @@ pub(crate) fn behind(
         }
         to.extend(there);
         from.extend(back);
+    }
+    if let Some(tail) = into_open {
+        // Record readbacks directly onto the still-open last title command list
+        // to avoid an extra command list boundary (`after layer: copies back`).
+        crate::cardzones::own(tail, "layer: copies back behind the lists");
+        let list = tail.raw_list();
+        crate::barriers::record_textures(list, &to);
+        buffers::record(list, &kept);
+        crate::barriers::record_textures(list, &from);
+        readbacks::record(list, &buffer_copies);
+        readbacks::recorded(last, buffer_copies, frame);
+        buffers::sent(&kept, frame);
+        if !kept.is_empty() {
+            last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        }
+        return None;
     }
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).

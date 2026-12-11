@@ -967,7 +967,7 @@ pub(crate) fn draw_bytes(
             }
             // SAFETY: an open list; both buffers live, the ranges inside
             // them (cut above).
-            unsafe { list.list.CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
+            unsafe { list.cmd().CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
             Ok((slot, n, format!("{what}+{offset:#x}")))
         });
         reads.push(ByteRead { label: v.label, address: v.address, len, note: v.note, title, host });
@@ -1311,8 +1311,8 @@ fn dump_one(
     // and the dump's list takes it to where a copy reads it and back.
     let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
     let read = {
-        crate::barriers::record_textures(&list.list, &there);
-        let read = read_back(&host.device, &list.list, texture);
+        crate::barriers::record_textures(list.cmd(), &there);
+        let read = read_back(&host.device, list.cmd(), texture);
         // The stencil plane of a depth-stencil target, which the title's
         // lighting reads (material class in the low bits; 0x08 "inside a
         // room", which the lamps of a room are multiplied by): the plane
@@ -1320,9 +1320,9 @@ fn dump_one(
         let stencil = (matches!(d.Format.0, 19..=22 | 44..=47)
             && d.MipLevels == 1
             && d.DepthOrArraySize == 1)
-            .then(|| read_back_of(&host.device, &list.list, texture, 1))
+            .then(|| read_back_of(&host.device, list.cmd(), texture, 1))
             .flatten();
-        crate::barriers::record_textures(&list.list, &back);
+        crate::barriers::record_textures(list.cmd(), &back);
         (read, stencil)
     };
     let (read, stencil) = read;

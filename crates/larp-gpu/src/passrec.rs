@@ -937,7 +937,7 @@ fn texture(
         bottom: copy.boxed[1] + copy.boxed[3],
         back: depth,
     };
-    let l = &list.list;
+    let l = list.cmd();
     // Where the title's use that is recorded has it in a layout a copy
     // does not read, there and back around the copy.
     let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);
@@ -1019,7 +1019,7 @@ fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32
     }
     // SAFETY: an open list; both buffers are live and the ranges inside
     // them (checked above; the destination is the copy's own).
-    unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len)) };
+    unsafe { list.cmd().CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len)) };
     Ok(dest)
 }
 
@@ -1484,7 +1484,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
     let Some(host) = crate::host::host() else { return 0 };
     let mut saver = lock(&SAVER);
     if saver.is_none() {
-        let list = host.new_closed_list().ok();
+        let list = host.new_closed_list_for(false).ok();
         let staging = buffer(D3D12_HEAP_TYPE_READBACK, STAGING, D3D12_RESOURCE_STATE_COPY_DEST);
         if let (Some(list), Some(staging)) = (list, staging) {
             *saver = Some(Saver { list, staging });
@@ -1520,7 +1520,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
         for r in &reads[i..end] {
             offset = offset.next_multiple_of(ALIGN);
             // SAFETY: an open list; live buffers; ranges inside both.
-            unsafe { s.list.list.CopyBufferRegion(into, offset, ring, r.0, r.1) };
+            unsafe { s.list.cmd().CopyBufferRegion(into, offset, ring, r.0, r.1) };
             at.push(offset);
             offset += r.1;
         }

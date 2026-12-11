@@ -3519,16 +3519,63 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Parses `LARP_F5_COALESCE` (Orchi Audit F5: coalesces drawless barrier-only
+/// title lists, keeps eligible draw lists lazily open for inline barrier /
+/// copyback / card-check appending). Defaults ON; set `0`/`off`/`false` to A/B.
+fn parse_f5_coalesce(value: Option<&str>) -> bool {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+fn f5_coalesce_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_f5_coalesce(std::env::var("LARP_F5_COALESCE").ok().as_deref());
+        if !on {
+            tracing::info!("command-list coalescing disabled (LARP_F5_COALESCE=0)");
+        }
+        on
+    })
+}
+
+/// Process-wide bound on concurrently open `pending_close` draw lists so
+/// deferred closes cannot inflate per-thread command allocator counts.
+const MAX_PENDING_CLOSE: u32 = 64;
+static PENDING_CLOSE_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Pure enhanced barriers recorded on a title list before any GPU command
+/// (`has_gpu_work == false`). Every `Texture::resource` pointer inside is kept
+/// alive by `HostList::entries` for the full flight duration.
+#[derive(Default)]
+struct PendingBarriers {
+    globals: Vec<crate::barriers::Global>,
+    textures: Vec<crate::barriers::Texture>,
+}
+
+// SAFETY: `Texture::resource` raw pointers refer to live `Arc<HostTexture>`
+// objects held in the owning `HostList::entries` until `HostList::clear()`.
+unsafe impl Send for PendingBarriers {}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
-    pub(crate) list: ID3D12GraphicsCommandList,
+    list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
+    list7: ID3D12GraphicsCommandList7,
     /// True when this list and its prelude/behind lists were created as
     /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` (`LARP_ASYNC_COMPUTE=1`).
     compute: bool,
+    /// True once any non-buffered GPU command has been recorded onto `list`.
+    has_gpu_work: std::sync::atomic::AtomicBool,
+    /// True when `close()` deferred `ID3D12GraphicsCommandList::Close()` so
+    /// `Host::submit` can append coalesced barriers / `copyback::behind` / `card.check`.
+    pending_close: std::sync::atomic::AtomicBool,
+    /// True while `pending_barriers` holds buffered barriers not yet emitted onto `list7`.
+    has_pending_barriers: std::sync::atomic::AtomicBool,
+    pending_barriers: Mutex<PendingBarriers>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -8442,6 +8489,10 @@ impl Host {
                 list,
                 list7,
                 compute: is_compute,
+                has_gpu_work: std::sync::atomic::AtomicBool::new(false),
+                pending_close: std::sync::atomic::AtomicBool::new(false),
+                has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
+                pending_barriers: Mutex::default(),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -8632,6 +8683,33 @@ impl Host {
     ///    tables (inline on `GRAPHICS`, or ordered via `graphics_send` on `COMPUTE`),
     /// 4. Transitions every touched `DEFAULT` / `GPU_UPLOAD` destination buffer from
     ///    `COPY_DEST -> GENERIC_READ` in one batched `ResourceBarrier`.
+    /// Records coalesced enhanced barriers onto one pooled small command list.
+    fn small_barrier_list(
+        &self,
+        number: u64,
+        queue: usize,
+        globals: &[crate::barriers::Global],
+        textures: &[crate::barriers::Texture],
+    ) -> Option<ID3D12CommandList> {
+        if globals.is_empty() && textures.is_empty() {
+            return None;
+        }
+        let is_compute = queue == crate::queues::COMPUTE && crate::queues::async_compute();
+        let (lease, list) = self.small_list_for(is_compute)?;
+        let recorded = (|| -> windows::core::Result<()> {
+            let list7: ID3D12GraphicsCommandList7 = list.cast()?;
+            crate::barriers::record_raw(&list7, globals, textures);
+            // SAFETY: open pooled command list.
+            unsafe { list.Close() }
+        })();
+        if let Err(e) = recorded {
+            fail(format_args!("a coalesced barrier list did not record ({e})"));
+        }
+        let out = list.cast().ok();
+        keep_small_for(is_compute, number, (lease, list), Vec::new());
+        out
+    }
+
     fn submission_prelude(
         &self,
         number: u64,
@@ -8640,6 +8718,7 @@ impl Host {
         floor: u64,
         noted: &mut PreludeNotes,
         will_run: bool,
+        leading_barriers: (&[crate::barriers::Global], &[crate::barriers::Texture]),
     ) -> (Option<ID3D12CommandList>, bool) {
         let mut fills = Vec::new();
         for list in runs {
@@ -8673,7 +8752,12 @@ impl Host {
             inline_table_needs_sends_at = true;
             dirty_tables
         };
-        if mirrored_chunks.is_empty() && fills.is_empty() && inline_tables.is_empty() {
+        if mirrored_chunks.is_empty()
+            && fills.is_empty()
+            && inline_tables.is_empty()
+            && leading_barriers.0.is_empty()
+            && leading_barriers.1.is_empty()
+        {
             return (None, false);
         }
         let _zone = larp_tracy::zone!("submission prelude");
@@ -8747,6 +8831,12 @@ impl Host {
                     .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
                     .collect();
                 list.ResourceBarrier(&read);
+            }
+            // 5. Coalesced leading barriers from barrier-only title lists before `runs[0]`.
+            if !leading_barriers.0.is_empty() || !leading_barriers.1.is_empty() {
+                if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+                    crate::barriers::record_raw(&list7, leading_barriers.0, leading_barriers.1);
+                }
             }
             crate::cardzones::layer_close(&list);
             crate::cardzones::layers_before(0, queue);
@@ -9941,7 +10031,14 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool, queue: usize) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        _runs: &[&HostList],
+        back: &[Declared],
+        flown: bool,
+        queue: usize,
+        into_open: Option<&HostList>,
+    ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
@@ -10224,21 +10321,36 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let check_compute = queue == crate::queues::COMPUTE && crate::queues::async_compute();
-            let check_pool = if check_compute { &mut work.check_compute } else { &mut work.check };
-            let Some(check) = check_pool.pop().or_else(|| self.own_pair_for(check_compute)) else {
-                fail(format_args!("no host list for the compare of host copies in the card's memory"));
-            };
-            let (allocator, list) = &check;
-            // SAFETY: the list's last run finished (its submission was
-            // waited for, and it came back after that); live buffers; the
-            // compare's own root signature.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
-                    crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote, first.
+            let record_compare = |list: &ID3D12GraphicsCommandList, plan: &mut CardPlan| unsafe {
+                // What the submission's shaders wrote, first.
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                }]);
+                list.SetComputeRootSignature(&work.root);
+                list.SetPipelineState(&work.pso);
+                list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                for r in plan.ranges.iter().filter(|r| r.compared) {
+                    let Some((_, Some(before), size)) = r.shadow.card_sides() else {
+                        continue;
+                    };
+                    let store = flown;
+                    let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
+                    list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                    list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                    list.Dispatch(r.span.pieces, 1, 1);
+                    CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                }
+                // The fetch inside the flight (`inflight_fetch`): behind
+                // every compare of the list, the pieces they flagged go
+                // to slots in the PC's memory.
+                if flown && let Some(inflight) = &work.inflight {
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -10248,68 +10360,63 @@ impl Host {
                             }),
                         },
                     }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootSignature(&inflight.root);
+                    list.SetPipelineState(&inflight.pso);
+                    list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                    let mut every = true;
                     for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let Some((_, Some(before), size)) = r.shadow.card_sides() else {
+                        let Some((_, Some(_), size)) = r.shadow.card_sides() else {
+                            every = false;
                             continue;
                         };
-                        let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                        let groups = r.span.pieces.clamp(1, 65535);
+                        let constants =
+                            [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                        list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        list.Dispatch(groups, 1, 1);
                     }
-                    // The fetch inside the flight (`inflight_fetch`): behind
-                    // every compare of the list, the pieces they flagged go
-                    // to slots in the PC's memory.
-                    if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
-                        list.SetComputeRootSignature(&inflight.root);
-                        list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
-                        let mut every = true;
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
-                            let Some((_, Some(_), size)) = r.shadow.card_sides() else {
-                                every = false;
-                                continue;
-                            };
-                            let groups = r.span.pieces.clamp(1, 65535);
-                            let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
-                            list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                            list.Dispatch(groups, 1, 1);
-                        }
-                        plan.inflight = every;
-                        plan.inflight_landed = inflight.landed;
-                    }
-                    crate::cardzones::layer_close(list);
-                    list.Close()?;
-                    list.cast()
-                })()
+                    plan.inflight = every;
+                    plan.inflight_landed = inflight.landed;
+                }
             };
-            match recorded {
-                Ok(list) => plan.check = Some(list),
-                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+            if let Some(tail) = into_open {
+                // Record hash compare + inflight fetch directly onto the still-open
+                // tail title list (eliminates a separate command list + allocator reset).
+                crate::cardzones::own(tail, "layer: compare of card copies");
+                record_compare(&tail.list, &mut plan);
+            } else {
+                let check_compute = queue == crate::queues::COMPUTE && crate::queues::async_compute();
+                let check_pool = if check_compute { &mut work.check_compute } else { &mut work.check };
+                let Some(check) = check_pool.pop().or_else(|| self.own_pair_for(check_compute)) else {
+                    fail(format_args!("no host list for the compare of host copies in the card's memory"));
+                };
+                let (allocator, list) = &check;
+                // SAFETY: the list's last run finished (its submission was
+                // waited for, and it came back after that); live buffers; the
+                // compare's own root signature.
+                let recorded = unsafe {
+                    (|| -> windows::core::Result<ID3D12CommandList> {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                        crate::cardzones::layer(list, false, "layer: compare of card copies");
+                        record_compare(list, &mut plan);
+                        crate::cardzones::layer_close(list);
+                        list.Close()?;
+                        list.cast()
+                    })()
+                };
+                match recorded {
+                    Ok(list) => plan.check = Some(list),
+                    Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+                }
+                plan.lists.push((
+                    if check_compute { CardListKind::CheckCompute } else { CardListKind::CheckDirect },
+                    check,
+                ));
             }
-            plan.lists.push((
-                if check_compute { CardListKind::CheckCompute } else { CardListKind::CheckDirect },
-                check,
-            ));
         }
         work.out += 1;
         Some(plan)
@@ -12067,6 +12174,22 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let has_dups = runs.len() > 1 && {
+            let mut dup = false;
+            for idx in 1..runs.len() {
+                let p = std::ptr::from_ref(runs[idx]);
+                if runs[..idx].iter().any(|&r| std::ptr::from_ref(r) == p) {
+                    dup = true;
+                    break;
+                }
+            }
+            dup
+        };
+        let mut open_tail: Option<&HostList> = None;
+        let mut coalesced_globals: Vec<crate::barriers::Global> = Vec::new();
+        let mut coalesced_textures: Vec<crate::barriers::Texture> = Vec::new();
+        let mut leading_globals: Vec<crate::barriers::Global> = Vec::new();
+        let mut leading_textures: Vec<crate::barriers::Texture> = Vec::new();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -12103,12 +12226,35 @@ impl Host {
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
-                && let Some(sync) = self.sync_list(
+            {
+                // Flush any coalesced barriers before inserting a repeat sync list.
+                if !coalesced_globals.is_empty() || !coalesced_textures.is_empty() {
+                    if let Some(tail) = open_tail.take() {
+                        crate::barriers::record_raw(&tail.list7, &coalesced_globals, &coalesced_textures);
+                        tail.finish_close();
+                    } else if lists.is_empty() {
+                        leading_globals.append(&mut coalesced_globals);
+                        leading_textures.append(&mut coalesced_textures);
+                    } else if let Some(b) = self.small_barrier_list(
+                        this_submission,
+                        queue,
+                        &coalesced_globals,
+                        &coalesced_textures,
+                    ) {
+                        lists.push(Some(b));
+                    }
+                    coalesced_globals.clear();
+                    coalesced_textures.clear();
+                }
+                if let Some(tail) = open_tail.take() {
+                    tail.finish_close();
+                }
+                if let Some(sync) = self.sync_list(
                     this_submission,
                     queue == crate::queues::COMPUTE && crate::queues::async_compute(),
-                )
-            {
-                lists.push(Some(sync));
+                ) {
+                    lists.push(Some(sync));
+                }
             }
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
@@ -12116,6 +12262,30 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
+            } else if list.has_pending_barriers.load(Ordering::Acquire) {
+                // Drawless barrier-only title list: apply layout state transitions
+                // in exact order and coalesce its barriers into `open_tail` or
+                // `submission_prelude`, avoiding an extra ID3D12CommandList boundary.
+                list.finish_close();
+                list.layouts_submitted();
+                crate::cardzones::discard(list);
+                crate::hudless::submitted(list.take_hudless());
+                list.copy_pending_barriers(&mut coalesced_globals, &mut coalesced_textures);
+                if late && list.ends_at_write() {
+                    if let Some(tail) = open_tail.take() {
+                        crate::barriers::record_raw(&tail.list7, &coalesced_globals, &coalesced_textures);
+                        tail.finish_close();
+                    } else if let Some(b) = self.small_barrier_list(
+                        this_submission,
+                        queue,
+                        &coalesced_globals,
+                        &coalesced_textures,
+                    ) {
+                        lists.push(Some(b));
+                    }
+                    coalesced_globals.clear();
+                    coalesced_textures.clear();
+                }
             } else if crate::perf_flags::opt_skip_untouched_lists()
                 && !crate::pix::capturing()
                 && !own
@@ -12127,14 +12297,49 @@ impl Host {
                 // lists such as present(), rt, capture, or passrec, which record
                 // directly onto the host list without touching `deferred`). Kept
                 // in `runs` for normal allocator reset.
+                list.finish_close();
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
                 crate::hudless::submitted(list.take_hudless());
             } else {
+                // Emit any pending coalesced barriers immediately ahead of this list.
+                if !coalesced_globals.is_empty() || !coalesced_textures.is_empty() {
+                    if let Some(tail) = open_tail.take() {
+                        crate::barriers::record_raw(&tail.list7, &coalesced_globals, &coalesced_textures);
+                        tail.finish_close();
+                    } else if lists.is_empty() {
+                        leading_globals.append(&mut coalesced_globals);
+                        leading_textures.append(&mut coalesced_textures);
+                    } else if let Some(b) = self.small_barrier_list(
+                        this_submission,
+                        queue,
+                        &coalesced_globals,
+                        &coalesced_textures,
+                    ) {
+                        lists.push(Some(b));
+                    }
+                    coalesced_globals.clear();
+                    coalesced_textures.clear();
+                }
+                if let Some(tail) = open_tail.take() {
+                    tail.finish_close();
+                }
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                let can_be_tail = late
+                    && !own
+                    && !has_dups
+                    && !repeat.again
+                    && !list.ends_at_write()
+                    && queue == crate::queues::GRAPHICS
+                    && list.is_pending_close();
+                if can_be_tail {
+                    open_tail = Some(list);
+                } else {
+                    list.finish_close();
+                }
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -12145,14 +12350,36 @@ impl Host {
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
             if late && list.ends_at_write() {
+                if let Some(tail) = open_tail.take() {
+                    tail.finish_close();
+                }
                 ends.push(lists.len());
             }
+        }
+        // Flush any trailing coalesced barriers (into `open_tail` while keeping it open
+        // for `copyback::behind` + `card.check`, or into `leading` if no list ran yet).
+        if !coalesced_globals.is_empty() || !coalesced_textures.is_empty() {
+            if let Some(tail) = open_tail {
+                crate::barriers::record_raw(&tail.list7, &coalesced_globals, &coalesced_textures);
+            } else if lists.is_empty() {
+                leading_globals.append(&mut coalesced_globals);
+                leading_textures.append(&mut coalesced_textures);
+            } else if let Some(b) = self.small_barrier_list(
+                this_submission,
+                queue,
+                &coalesced_globals,
+                &coalesced_textures,
+            ) {
+                lists.push(Some(b));
+            }
+            coalesced_globals.clear();
+            coalesced_textures.clear();
         }
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves, open_tail) {
                 lists.push(Some(behind));
             }
         }
@@ -12196,7 +12423,9 @@ impl Host {
         let t_tex = std::time::Instant::now();
         PREP_SUB_PEAK_US[1].fetch_max((t_tex - t_steps).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        let can_defer_tex = queue == crate::queues::GRAPHICS && late && !lists.is_empty();
+        let has_leading_barriers = !leading_globals.is_empty() || !leading_textures.is_empty();
+        let will_run_any = !lists.is_empty() || has_leading_barriers;
+        let can_defer_tex = queue == crate::queues::GRAPHICS && late && will_run_any;
         if !can_defer_tex && !deferred_tex_cmds.is_empty() {
             // Rare empty-list submission: flush any deferred object upload immediately.
             let flush: Vec<Option<ID3D12CommandList>> =
@@ -12279,15 +12508,25 @@ impl Host {
         PREP_SUB_PEAK_US[3].fetch_max((t_pre - t_small).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
-        let card = self.card_before(runs, &back, flown, queue);
+        let card = self.card_before(runs, &back, flown, queue, open_tail);
+        if let Some(tail) = open_tail.take() {
+            tail.finish_close();
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
         // Any behind-the-lists layer work (`copyback::behind`, `card.check`) runs
         // after `runs`; stamp it before recording the submission-wide prelude at `at = 0`.
         crate::cardzones::layers_before(runs.len(), queue);
-        let (sub_prelude, sub_prelude_needs_sends_at) =
-            self.submission_prelude(this_submission, runs, queue, floor, &mut noted, !lists.is_empty());
+        let (sub_prelude, sub_prelude_needs_sends_at) = self.submission_prelude(
+            this_submission,
+            runs,
+            queue,
+            floor,
+            &mut noted,
+            will_run_any || !lists.is_empty(),
+            (&leading_globals, &leading_textures),
+        );
         deferred_needs_sends_at |= sub_prelude_needs_sends_at;
         let pre_count = deferred_tex_cmds.len() + usize::from(sub_prelude.is_some());
         if pre_count > 0 {
@@ -12908,6 +13147,12 @@ impl Host {
     }
 }
 
+impl Drop for HostList {
+    fn drop(&mut self) {
+        self.finish_close();
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -12997,14 +13242,97 @@ impl HostList {
         times
     }
 
-    pub(crate) fn close(&self) {
-        crate::query::close(self);
-        self.card_budget_out();
-        // The fills held for the close (`crate::fillclose`), on the thread
-        // that closes the list.
-        self.deferred().at_close.run(true);
-        // After everything else the list records.
-        self.own_back();
+    /// Marks that a non-buffered GPU command is about to record onto `self.list`,
+    /// flushing any buffered `pending_barriers` onto `self.list7` first.
+    #[inline]
+    pub(crate) fn note_gpu_work(&self) {
+        if !self.has_gpu_work.load(Ordering::Relaxed) {
+            self.note_gpu_work_slow();
+        }
+    }
+
+    #[cold]
+    fn note_gpu_work_slow(&self) {
+        self.has_gpu_work.store(true, Ordering::Relaxed);
+        self.flush_pending_barriers();
+    }
+
+    /// Flushes buffered barriers onto `self.list7` in exact recorded order.
+    fn flush_pending_barriers(&self) {
+        if !self.has_pending_barriers.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let (globals, textures) = {
+            let mut pb = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut pb.globals), std::mem::take(&mut pb.textures))
+        };
+        crate::barriers::record_raw(&self.list7, &globals, &textures);
+    }
+
+    /// Buffers pure enhanced barriers while the title list has recorded no GPU
+    /// work yet so drawless barrier-only lists coalesce cleanly at submission.
+    pub(crate) fn try_buffer_barriers(
+        &self,
+        globals: &[crate::barriers::Global],
+        textures: &[crate::barriers::Texture],
+    ) -> bool {
+        if !self.title
+            || self.compute
+            || self.has_gpu_work.load(Ordering::Relaxed)
+            || !f5_coalesce_enabled()
+            || cfg!(feature = "diagnostics")
+            || crate::pix::capturing()
+            || dred_on()
+            || self.pix_depth.load(Ordering::Relaxed) != 0
+        {
+            return false;
+        }
+        let mut pb = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        pb.globals.extend_from_slice(globals);
+        pb.textures.extend_from_slice(textures);
+        self.has_pending_barriers.store(true, Ordering::Release);
+        true
+    }
+
+    fn copy_pending_barriers(
+        &self,
+        globals: &mut Vec<crate::barriers::Global>,
+        textures: &mut Vec<crate::barriers::Texture>,
+    ) {
+        let pb = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        globals.extend_from_slice(&pb.globals);
+        textures.extend_from_slice(&pb.textures);
+    }
+
+    /// Returns `&ID3D12GraphicsCommandList`, flushing any buffered barriers and
+    /// marking GPU work first (compile-time guarantee that no caller forgets).
+    #[inline]
+    pub(crate) fn cmd(&self) -> &ID3D12GraphicsCommandList {
+        self.note_gpu_work();
+        &self.list
+    }
+
+    /// Returns `&ID3D12GraphicsCommandList7`, flushing any buffered barriers and
+    /// marking GPU work first.
+    #[inline]
+    pub(crate) fn cmd7(&self) -> &ID3D12GraphicsCommandList7 {
+        self.note_gpu_work();
+        &self.list7
+    }
+
+    /// Raw list handle for read-only inspection (`as_raw`) or internal layer
+    /// helpers (`cardzones`, inline `copyback::behind`) that manage barriers explicitly.
+    #[inline]
+    pub(crate) fn raw_list(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
+    #[inline]
+    fn is_pending_close(&self) -> bool {
+        self.pending_close.load(Ordering::Acquire)
+    }
+
+    fn close_now(&self) {
         crate::cardzones::close(self);
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
@@ -13029,6 +13357,42 @@ impl HostList {
         self.closed_side(LEASE_LIST);
     }
 
+    /// Completes a deferred `close()` if `pending_close` is set (idempotent).
+    pub(crate) fn finish_close(&self) {
+        if self.pending_close.swap(false, Ordering::AcqRel) {
+            PENDING_CLOSE_COUNT.fetch_sub(1, Ordering::Relaxed);
+            self.close_now();
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        crate::query::close(self);
+        self.card_budget_out();
+        // The fills held for the close (`crate::fillclose`), on the thread
+        // that closes the list.
+        self.deferred().at_close.run(true);
+        // After everything else the list records.
+        self.own_back();
+        // Keep eligible title graphics lists with real GPU work lazily open until
+        // `Host::submit` so trailing barrier-only lists, `copyback::behind`, and
+        // `card.check` append inline without extra ID3D12CommandList boundaries.
+        // Barrier-only and empty lists close immediately so allocators are never held.
+        let can_defer_close = self.title
+            && !self.compute
+            && f5_coalesce_enabled()
+            && !cfg!(feature = "diagnostics")
+            && !crate::pix::capturing()
+            && !dred_on()
+            && self.has_gpu_work.load(Ordering::Relaxed)
+            && !self.ends_at_write();
+        if can_defer_close && PENDING_CLOSE_COUNT.load(Ordering::Relaxed) < MAX_PENDING_CLOSE {
+            PENDING_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
+            self.pending_close.store(true, Ordering::Release);
+            return;
+        }
+        self.close_now();
+    }
+
     /// Opens the list for recording on one of this thread's allocators,
     /// with nothing of its last recording kept. Only after the list's last
     /// submission finished (a host list is submitted again only after
@@ -13037,6 +13401,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        self.finish_close();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
@@ -13049,6 +13414,7 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        self.finish_close();
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -13060,6 +13426,7 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        self.finish_close();
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
@@ -13114,6 +13481,12 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.has_gpu_work.store(false, Ordering::Relaxed);
+        if self.has_pending_barriers.swap(false, Ordering::AcqRel) {
+            let mut pb = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+            pb.globals.clear();
+            pb.textures.clear();
+        }
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -13310,6 +13683,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        self.note_gpu_work();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -13374,6 +13748,7 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
+        self.note_gpu_work();
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
@@ -13819,6 +14194,7 @@ impl HostList {
             }
             before[count] = uav_barrier_for(&shadow.buffer);
             count += 1;
+            self.note_gpu_work();
             self.list.ResourceBarrier(&before[..count]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
@@ -14256,6 +14632,7 @@ impl HostList {
         });
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
+        self.note_gpu_work();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -14285,6 +14662,7 @@ impl HostList {
         };
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
+        self.note_gpu_work();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -21081,6 +21459,10 @@ pub(crate) mod pix_test_support {
             list,
             list7,
             compute: false,
+            has_gpu_work: std::sync::atomic::AtomicBool::new(false),
+            pending_close: std::sync::atomic::AtomicBool::new(false),
+            has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
+            pending_barriers: Mutex::default(),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
@@ -21799,5 +22181,17 @@ mod scratch_mirror_tests {
         assert_eq!(insert_pre_sends_mark(&mut ends2, &mut groups2, 2), 0);
         assert_eq!(ends2, vec![2, 6]);
         assert_eq!(groups2, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn f5_coalesce_defaults_on_and_honors_opt_out() {
+        use super::parse_f5_coalesce;
+        assert!(parse_f5_coalesce(None));
+        assert!(parse_f5_coalesce(Some("")));
+        assert!(parse_f5_coalesce(Some("1")));
+        assert!(parse_f5_coalesce(Some("on")));
+        assert!(!parse_f5_coalesce(Some("0")));
+        assert!(!parse_f5_coalesce(Some("off")));
+        assert!(!parse_f5_coalesce(Some("false")));
     }
 }

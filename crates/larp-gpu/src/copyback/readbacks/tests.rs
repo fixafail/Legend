@@ -137,11 +137,11 @@ fn run_writes(
     let init = host.new_list().unwrap();
     // SAFETY: the open list and both buffers are live and hold SIZE bytes.
     unsafe {
-        init.list
+        init.cmd()
             .CopyBufferRegion(&shadow.buffer, 0, &seed, 0, SIZE as u64)
     };
     init.close();
-    gpu_finished(host, queue, &[Some(init.list.cast().unwrap())]);
+    gpu_finished(host, queue, &[Some(init.raw_list().cast().unwrap())]);
 
     let mut payload = [0x42; SIZE];
     payload[..4].copy_from_slice(&HEADWORD);
@@ -156,7 +156,7 @@ fn run_writes(
                 // SAFETY: the list is open, both buffers live through the
                 // submission, and the ranges lie inside the buffers.
                 unsafe {
-                    list.list.CopyBufferRegion(
+                    list.cmd().CopyBufferRegion(
                         &shadow.buffer,
                         offset as u64,
                         &source,
@@ -172,8 +172,8 @@ fn run_writes(
         })
         .collect();
     let runs: Vec<_> = lists.iter().collect();
-    let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
-    let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
+    let behind = copyback::behind(host, &runs, number, &mut Vec::new(), None).expect("readback commands");
+    let mut commands: Vec<_> = lists.iter().map(|l| Some(l.raw_list().cast().unwrap())).collect();
     commands.push(Some(behind));
     gpu_finished(host, queue, &commands);
     after_gpu();
