@@ -2020,26 +2020,43 @@ struct CardClock {
     /// The host's own fence per host queue ([`Host::fences`]), which a
     /// queue's wait for the other names.
     host: [ID3D12Fence; 2],
-    state: Mutex<ClockState>,
+    core: ClockCore,
+}
+
+/// Lock-separated state of [`CardClock`]: one mutex per host queue so a
+/// blocking `Present()` / `graphics_queue_lock` on `GRAPHICS` never blocks
+/// `COMPUTE` sends or [`Host::order`], plus a leaf mutex for cross-queue
+/// intervals (`none`, `both`, `held`).
+struct ClockCore {
+    queues: [Mutex<QueueClockState>; 2],
+    shared: Mutex<ClockShared>,
     /// Per queue: a signal was sent.
     sent: [std::sync::Condvar; 2],
     /// Per queue: a wait for the other queue was put on it.
     waits: [std::sync::Condvar; 2],
 }
 
-/// [`CardClock`]'s state.
-struct ClockState {
-    /// Signals sent so far on each queue's fence.
-    sent: [u64; 2],
+/// Per-queue state of [`CardClock`].
+struct QueueClockState {
+    /// Signals sent so far on this queue's fence.
+    sent: u64,
+    /// Whether this queue is currently marked idle (synchronized with
+    /// `ClockShared::idle[queue]`).
+    idle: bool,
+    /// Waits for the other queue put on this queue and not yet watched,
+    /// oldest first: the signals sent on its fence before the wait, and the
+    /// value of the other queue's host fence it waits for.
+    waits: std::collections::VecDeque<(u64, u64)>,
+}
+
+/// Cross-queue timing intervals of [`CardClock`]; always locked as a leaf
+/// lock (never held across any D3D12 queue call).
+struct ClockShared {
     /// Per queue, since when the card has reached its last signal (`None`
     /// while something sent to it is not run).
     idle: [Option<std::time::Instant>; 2],
     /// While both are idle: since when, and what [`worked`] said then.
     none: Option<(std::time::Instant, u64)>,
-    /// Per queue, the waits for the other queue put on it and not yet
-    /// watched, oldest first: the signals sent on its fence before the
-    /// wait, and the value of the other queue's host fence it waits for.
-    waits: [std::collections::VecDeque<(u64, u64)>; 2],
     /// Per queue, while it stands at a wait for the other queue (what was
     /// sent to it before the wait has run, the other has not reached the
     /// wait's value): since when.
@@ -2049,9 +2066,83 @@ struct ClockState {
     both: Option<std::time::Instant>,
 }
 
+impl ClockCore {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            queues: std::array::from_fn(|_| {
+                Mutex::new(QueueClockState {
+                    sent: 0,
+                    idle: true,
+                    waits: std::collections::VecDeque::new(),
+                })
+            }),
+            shared: Mutex::new(ClockShared {
+                idle: [Some(now); 2],
+                none: None,
+                held: [None; 2],
+                both: None,
+            }),
+            sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
+            waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
+        }
+    }
+
+    /// Advances `queue`'s clock fence value and invokes `signal(sent)` while
+    /// holding `queue`'s per-queue mutex so fence signal values remain
+    /// strictly monotonic on `queue` (Audit X8) without blocking the other
+    /// queue.
+    fn record_send(&self, queue: usize, signal: impl FnOnce(u64)) -> u64 {
+        let mut qstate = self.queues[queue].lock().unwrap_or_else(|e| e.into_inner());
+        qstate.sent += 1;
+        let sent = qstate.sent;
+        signal(sent);
+        if qstate.idle {
+            qstate.idle = false;
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.idle[queue].take().is_some() {
+                if let Some((since, worked_then)) = shared.none.take() {
+                    CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+                }
+                clock_both(&mut shared);
+            }
+        }
+        drop(qstate);
+        self.sent[queue].notify_one();
+        sent
+    }
+
+    /// Enqueues a cross-queue wait on `queue` for `value` of the other
+    /// queue's host fence; returns the signal count sent on `queue` before
+    /// the wait.
+    fn record_wait(&self, queue: usize, value: u64) -> u64 {
+        let mut qstate = self.queues[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let before = qstate.sent;
+        qstate.waits.push_back((before, value));
+        drop(qstate);
+        self.waits[queue].notify_one();
+        before
+    }
+
+    /// Marks `queue` idle at `now` if nothing newer than `target` was sent.
+    fn mark_idle_if_unchanged(&self, queue: usize, target: u64, now: std::time::Instant) {
+        let other = crate::queues::other(queue);
+        let mut qstate = self.queues[queue].lock().unwrap_or_else(|e| e.into_inner());
+        if qstate.sent == target && !qstate.idle {
+            qstate.idle = true;
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            shared.idle[queue] = Some(now);
+            clock_both(&mut shared);
+            if shared.idle[other].is_some() {
+                shared.none = Some((now, worked()));
+            }
+        }
+    }
+}
+
 /// After a change of a queue's idle or held time: starts or ends the
-/// stretch in which both queues run something ([`ClockState::both`]).
-fn clock_both(state: &mut ClockState) {
+/// stretch in which both queues run something ([`ClockShared::both`]).
+fn clock_both(state: &mut ClockShared) {
     let on = (0..2).all(|q| state.idle[q].is_none() && state.held[q].is_none());
     if on {
         state.both.get_or_insert_with(std::time::Instant::now);
@@ -2080,13 +2171,13 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
     let other = crate::queues::other(queue);
     loop {
         let (before, value) = {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut qstate = clock.core.queues[queue].lock().unwrap_or_else(|e| e.into_inner());
             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
             loop {
-                if let Some(wait) = state.waits[queue].pop_front() {
+                if let Some(wait) = qstate.waits.pop_front() {
                     break wait;
                 }
-                state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
+                qstate = clock.core.waits[queue].wait(qstate).unwrap_or_else(|e| e.into_inner());
             }
         };
         reached(&clock.fences[queue], before);
@@ -2095,16 +2186,16 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
             continue;
         }
         {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.held[queue] = Some(std::time::Instant::now());
-            clock_both(&mut state);
+            let mut shared = clock.core.shared.lock().unwrap_or_else(|e| e.into_inner());
+            shared.held[queue] = Some(std::time::Instant::now());
+            clock_both(&mut shared);
         }
         reached(&clock.host[other], value);
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(since) = state.held[queue].take() {
+        let mut shared = clock.core.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(since) = shared.held[queue].take() {
             CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        clock_both(&mut state);
+        clock_both(&mut shared);
     }
 }
 
@@ -2123,16 +2214,15 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
         return;
     };
     CARD_CLOCK_WATCHED[queue].store(true, Ordering::Relaxed);
-    let other = crate::queues::other(queue);
     let mut seen = 0;
     loop {
         let target = {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut qstate = clock.core.queues[queue].lock().unwrap_or_else(|e| e.into_inner());
             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-            while state.sent[queue] == seen {
-                state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
+            while qstate.sent == seen {
+                qstate = clock.core.sent[queue].wait(qstate).unwrap_or_else(|e| e.into_inner());
             }
-            state.sent[queue]
+            qstate.sent
         };
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
@@ -2141,15 +2231,7 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
             }
         }
         seen = target;
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sent[queue] == target && state.idle[queue].is_none() {
-            let now = std::time::Instant::now();
-            state.idle[queue] = Some(now);
-            clock_both(&mut state);
-            if state.idle[other].is_some() {
-                state.none = Some((now, worked()));
-            }
-        }
+        clock.core.mark_idle_if_unchanged(queue, target, std::time::Instant::now());
     }
 }
 
@@ -8208,16 +8290,7 @@ impl Host {
                 Some(CardClock {
                     fences: [fence()?, fence()?],
                     host: self.fences.clone(),
-                    state: Mutex::new(ClockState {
-                        sent: [0; 2],
-                        idle: [Some(now); 2],
-                        none: None,
-                        waits: Default::default(),
-                        held: [None; 2],
-                        both: None,
-                    }),
-                    sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
-                    waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
+                    core: ClockCore::new(now),
                 })
             })
             .as_ref()?;
@@ -9151,19 +9224,10 @@ impl Host {
             return;
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.sent[queue] += 1;
-        // SAFETY: our queue and the clock's fence.
-        let _ = self.with_queue(queue, |q| unsafe { q.Signal(&clock.fences[queue], state.sent[queue]) });
-        if state.idle[queue].take().is_some() {
-            if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
-            }
-            clock_both(&mut state);
-        }
-        drop(state);
-        clock.sent[queue].notify_one();
+        clock.core.record_send(queue, |sent| {
+            // SAFETY: our queue and the clock's fence.
+            let _ = self.with_queue(queue, |q| unsafe { q.Signal(&clock.fences[queue], sent) });
+        });
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -10446,11 +10510,7 @@ impl Host {
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
         if let Some(clock) = self.card_clock() {
-            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            let before = state.sent[queue];
-            state.waits[queue].push_back((before, value));
-            drop(state);
-            clock.waits[queue].notify_one();
+            clock.core.record_wait(queue, value);
         }
         true
     }
@@ -20113,11 +20173,12 @@ fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() ->
 
 #[cfg(test)]
 mod graphics_queue_lock_tests {
-    use super::with_graphics_lock_for;
+    use super::{ClockCore, with_graphics_lock_for};
     use std::sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+    use std::time::Instant;
 
     #[test]
     fn graphics_queue_lock_serializes_graphics_and_present_without_blocking_compute() {
@@ -20168,5 +20229,71 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+
+    #[test]
+    fn per_queue_clock_state_decouples_compute_from_blocked_graphics_and_keeps_signals_monotonic() {
+        let core = Arc::new(ClockCore::new(Instant::now()));
+        let graphics_lock = Arc::new(Mutex::new(()));
+        let gfx_entered_clock = Arc::new(Barrier::new(2));
+
+        // Hold `graphics_lock` as if `Present()` is blocking inside the display driver.
+        let present_guard = graphics_lock.lock().unwrap();
+
+        let core_gfx = Arc::clone(&core);
+        let lock_gfx = Arc::clone(&graphics_lock);
+        let entered = Arc::clone(&gfx_entered_clock);
+        let gfx_handle = std::thread::spawn(move || {
+            core_gfx.record_send(crate::queues::GRAPHICS, |sent| {
+                // Signal main thread while we hold `core.queues[GRAPHICS]` and are about to
+                // block on `graphics_lock`.
+                entered.wait();
+                with_graphics_lock_for(&lock_gfx, crate::queues::GRAPHICS, || {
+                    assert_eq!(sent, 1);
+                });
+            })
+        });
+
+        // Wait until the GRAPHICS sender holds its per-queue clock lock and is blocked on Present.
+        gfx_entered_clock.wait();
+
+        // While GRAPHICS is blocked, COMPUTE sends (including concurrent senders) and waits must
+        // complete without blocking, and COMPUTE fence signal values must stay strictly monotonic.
+        let observed_signals = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let start = Arc::new(Barrier::new(2));
+        let mut compute_handles = Vec::new();
+        for _ in 0..2 {
+            let core_c = Arc::clone(&core);
+            let observed = Arc::clone(&observed_signals);
+            let start = Arc::clone(&start);
+            compute_handles.push(std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..200 {
+                    core_c.record_send(crate::queues::COMPUTE, |sent| {
+                        observed.lock().unwrap().push(sent);
+                    });
+                }
+            }));
+        }
+        for h in compute_handles {
+            h.join().unwrap();
+        }
+        let signals = observed_signals.lock().unwrap();
+        assert_eq!(signals.len(), 400);
+        for (idx, &v) in signals.iter().enumerate() {
+            assert_eq!(v, (idx as u64) + 1, "COMPUTE clock fence signals must be strictly monotonic");
+        }
+        let before = core.record_wait(crate::queues::COMPUTE, 99);
+        assert_eq!(before, 400);
+        assert_eq!(
+            core.queues[crate::queues::COMPUTE].lock().unwrap().waits.pop_front(),
+            Some((400, 99))
+        );
+
+        // Unblock Present and confirm the GRAPHICS send completes cleanly.
+        drop(present_guard);
+        assert_eq!(gfx_handle.join().unwrap(), 1);
+        assert!(!core.queues[crate::queues::GRAPHICS].lock().unwrap().idle);
+        assert!(!core.queues[crate::queues::COMPUTE].lock().unwrap().idle);
     }
 }
