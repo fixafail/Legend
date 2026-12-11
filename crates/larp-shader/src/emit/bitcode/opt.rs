@@ -72,6 +72,8 @@ pub const INT_RANGE: u32 = 256;
 pub const GUARDS: u32 = 512;
 /// Bit-exact integer idioms (`Ubfe`/`Ibfe`, `countbits`/`mbcnt`) and select-tree simplification.
 pub const IDIOMS: u32 = 1024;
+/// Conservative loop-invariant code motion for pure, non-trapping ops with a live-in VGPR budget.
+pub const LICM: u32 = 2048;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
@@ -79,7 +81,7 @@ pub const IDIOMS: u32 = 1024;
 pub const FIRST: u32 = 32;
 /// The passes over the module.
 pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE | GUARDS | IDIOMS;
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE | GUARDS | IDIOMS | LICM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -544,6 +546,23 @@ enum CallDemandKind {
     CrossLane,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoistCallKind {
+    Never,
+    UnaryCheck,
+    HeapHandle,
+    HeaderOnlyFree,
+    HeaderOnly,
+    PureAlu,
+}
+
+/// Conservative cap on distinct non-free live-in SSA values crossing into a
+/// natural loop after LICM. Hoisting instructions whose net live-in delta is
+/// `<= 0` (or zero-VGPR metadata like bitcasts/handles) is always permitted;
+/// instructions that would push a loop above this live-in threshold stay inside
+/// the loop to protect wave occupancy and avoid VGPR spills on AMD & NVIDIA.
+const MAX_LOOP_LIVE_INS: usize = 24;
+
 #[inline]
 fn dom_lca(idom: &[usize], depth: &[u32], mut a: usize, mut b: usize) -> usize {
     if a == usize::MAX {
@@ -662,9 +681,10 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         let merge_passes = FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | INT_RANGE | IDIOMS;
-        let mut effects = (passes & (merge_passes | GUARDS | DEAD) != 0).then(|| self.effects());
+        let mut effects =
+            (passes & (merge_passes | GUARDS | LICM | DEAD) != 0).then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (merge_passes | GUARDS) != 0 {
+        if passes & (merge_passes | GUARDS | LICM) != 0 {
             let effects = effects.as_mut().expect("effects computed");
             let mut merge_cache = MergeCache::new(self);
             // Values merged in one round can make two joins the same in
@@ -683,6 +703,9 @@ impl Module {
                 }
                 if passes & LOADS != 0 {
                     changed |= self.coalesce_raw_loads(effects);
+                }
+                if passes & LICM != 0 {
+                    changed |= self.hoist_loop_invariant(effects);
                 }
                 let mut reached = None;
                 if passes & FOLD != 0 {
@@ -1300,6 +1323,356 @@ impl Module {
             self.rewrite_values(&repl);
         }
         changed
+    }
+
+    #[inline]
+    fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+        loop {
+            if b == a {
+                return true;
+            }
+            let p = idom[b];
+            if p == b || p == usize::MAX {
+                return false;
+            }
+            b = p;
+        }
+    }
+
+    fn is_hoistable_pure(
+        &self,
+        effects: &[Effect],
+        call_kinds: &[HoistCallKind],
+        idx: u32,
+        in_header: bool,
+    ) -> bool {
+        if self.class(effects, idx) != Effect::Pure {
+            return false;
+        }
+        let inst = &self.insts[idx as usize];
+        match &inst.op {
+            // Never hoist memory loads, stores, atomics, or phis.
+            Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) => {
+                false
+            }
+            // Integer division/remainder can trap on zero divisor (or INT_MIN / -1);
+            // hoist only when the divisor is a provably safe constant.
+            Op::Bin(op, _, rhs)
+                if matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem)
+                    && self.int_bits(inst.ty).is_some() =>
+            {
+                self.int_k(*rhs)
+                    .is_some_and(|(bits, k)| k != 0 && (*op != Bin::SDiv || k != mask(bits)))
+            }
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => {
+                true
+            }
+            Op::Call(f, args) => match call_kinds[*f as usize] {
+                HoistCallKind::Never => false,
+                HoistCallKind::PureAlu => true,
+                // Explicitly exclude `dx.op.unary.f32` quad derivatives (opcodes 83..=86).
+                HoistCallKind::UnaryCheck => args
+                    .first()
+                    .and_then(|&v| self.int_k(v))
+                    .is_some_and(|(_, code)| matches!(code, 6..=29)),
+                HoistCallKind::HeapHandle => {
+                    // Never hoist non-uniform or dynamically-flagged heap handles.
+                    let provably_uniform = args
+                        .get(3)
+                        .and_then(|&v| self.int_k(v))
+                        == Some((1, 0));
+                    provably_uniform
+                        && (in_header || args.get(1).is_some_and(|&v| self.int_k(v).is_some()))
+                }
+                HoistCallKind::HeaderOnlyFree | HoistCallKind::HeaderOnly => in_header,
+            },
+        }
+    }
+
+    fn is_free_for_vgpr_budget(&self, call_kinds: &[HoistCallKind], idx: u32) -> bool {
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::Bitcast, _) => true,
+            Op::Call(f, _) => matches!(
+                call_kinds[*f as usize],
+                HoistCallKind::HeapHandle | HoistCallKind::HeaderOnlyFree
+            ),
+            _ => false,
+        }
+    }
+
+    /// [`LICM`]: conservatively hoists pure, non-trapping, loop-invariant
+    /// instructions out of reducible natural loops into their single
+    /// unconditional preheader, with a live-in VGPR-pressure cap.
+    ///
+    /// Safety guarantees:
+    /// - Only `Effect::Pure`, non-trapping ops (never memory loads/stores,
+    ///   `Effect::Lanes` wave/quad ops, quad derivatives 83..=86, barriers,
+    ///   unknown-divisor integer divisions, or non-uniform heap handles).
+    /// - Only blocks dominating every back-edge latch of the loop (never
+    ///   hoists speculatively out of divergent branches inside the loop body).
+    /// - Requires a reducible natural loop with a single dedicated `Term::Br`
+    ///   preheader dominating the header.
+    /// - Enforces [`MAX_LOOP_LIVE_INS`] on distinct non-free SSA values live-in
+    ///   to the loop (while always permitting net-delta `<= 0` chains and
+    ///   zero-VGPR bitcasts/uniform handles), keeping the pass 100% idempotent.
+    fn hoist_loop_invariant(&mut self, effects: &[Effect]) -> bool {
+        let n = self.blocks.len();
+        if n < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let mut rpo_num = vec![usize::MAX; n];
+        for (pos, &b) in tree.order.iter().enumerate() {
+            rpo_num[b] = pos;
+        }
+        let mut headers: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for &h in &tree.order {
+            let h_pos = rpo_num[h];
+            for &p in &tree.preds[h] {
+                if rpo_num[p] >= h_pos && Self::dominates(&tree.idom, h, p) {
+                    headers.entry(h).or_default().push(p);
+                }
+            }
+        }
+        if headers.is_empty() {
+            return false;
+        }
+
+        let call_kinds: Vec<HoistCallKind> = self
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| {
+                if effects[fi] != Effect::Pure {
+                    return HoistCallKind::Never;
+                }
+                let Some(name) = f.name.strip_prefix("dx.op.") else {
+                    return HoistCallKind::Never;
+                };
+                let family = name.split('.').next().unwrap_or("");
+                match family {
+                    "unary" => HoistCallKind::UnaryCheck,
+                    "createHandleFromHeap" => HoistCallKind::HeapHandle,
+                    "createHandleFromBinding" | "createHandle" | "annotateHandle" => {
+                        HoistCallKind::HeaderOnlyFree
+                    }
+                    "cbufferLoadLegacy" | "getDimensions" => HoistCallKind::HeaderOnly,
+                    "binary"
+                    | "tertiary"
+                    | "unaryBits"
+                    | "isSpecialFloat"
+                    | "legacyF16ToF32"
+                    | "legacyF32ToF16"
+                    | "dot2"
+                    | "dot3"
+                    | "dot4"
+                    | "threadId"
+                    | "groupId"
+                    | "threadIdInGroup"
+                    | "flattenedThreadIdInGroup"
+                    | "loadInput" => HoistCallKind::PureAlu,
+                    _ => HoistCallKind::Never,
+                }
+            })
+            .collect();
+
+        let n_insts = self.insts.len();
+        let mut def_block = vec![usize::MAX; n_insts];
+        let mut total_uses = vec![0u32; n_insts];
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+            for &id in &blk.body {
+                def_block[id as usize] = b;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(d) = v {
+                        total_uses[d as usize] = total_uses[d as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                total_uses[c as usize] = total_uses[c as usize].saturating_add(1);
+            }
+        }
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Inst(d)) = *md {
+                total_uses[d as usize] = total_uses[d as usize].saturating_add(1);
+            }
+        }
+
+        let mut any_changed = false;
+        let mut op_counts: Vec<(u32, u32)> = Vec::new();
+        for _ in 0..8 {
+            let mut round_changed = false;
+            // Innermost headers come latest in reverse postorder so outer loops
+            // inherit invariants hoisted out of inner loops.
+            for &h in tree.order.iter().rev() {
+                let Some(tails) = headers.get(&h) else {
+                    continue;
+                };
+                let preheader = tree.idom[h];
+                if preheader == h
+                    || preheader >= n
+                    || !matches!(self.blocks[preheader].term, Some(Term::Br(t)) if t == h)
+                {
+                    continue;
+                }
+                let mut in_loop = vec![false; n];
+                in_loop[h] = true;
+                let mut work = Vec::new();
+                for &t in tails {
+                    if !in_loop[t] {
+                        in_loop[t] = true;
+                        work.push(t);
+                    }
+                }
+                let mut reducible = true;
+                while let Some(b) = work.pop() {
+                    for &p in &tree.preds[b] {
+                        if p >= n || !Self::dominates(&tree.idom, h, p) {
+                            reducible = false;
+                            break;
+                        }
+                        if !in_loop[p] {
+                            in_loop[p] = true;
+                            work.push(p);
+                        }
+                    }
+                    if !reducible {
+                        break;
+                    }
+                }
+                if !reducible || !tree.preds[h].iter().all(|&p| in_loop[p] || p == preheader) {
+                    continue;
+                }
+                let loop_blocks: Vec<usize> = tree
+                    .order
+                    .iter()
+                    .copied()
+                    .filter(|&b| in_loop[b])
+                    .collect();
+
+                // Measure live-in SSA values crossing from outside the loop into
+                // `in_loop` and internal use counts so the hoist budget tracks
+                // real register pressure across the loop.
+                let mut ext_use_count: FxHashMap<u32, u32> = FxHashMap::default();
+                let mut in_loop_uses: FxHashMap<u32, u32> = FxHashMap::default();
+                for &b in &loop_blocks {
+                    let blk = &self.blocks[b];
+                    let mut count_v = |v: V| {
+                        if let V::Inst(d) = v {
+                            let db = def_block[d as usize];
+                            if db < n {
+                                if in_loop[db] {
+                                    *in_loop_uses.entry(d).or_default() += 1;
+                                } else {
+                                    *ext_use_count.entry(d).or_default() += 1;
+                                }
+                            }
+                        }
+                    };
+                    for &id in blk.phis.iter().chain(&blk.body) {
+                        for_each_operand(&self.insts[id as usize].op, &mut count_v);
+                    }
+                    if let Some(Term::CondBr(c, ..)) = blk.term {
+                        count_v(c);
+                    }
+                }
+                let mut live_ins_count = ext_use_count
+                    .keys()
+                    .filter(|&&d| !self.is_free_for_vgpr_budget(&call_kinds, d))
+                    .count();
+
+                let mut hoisted = Vec::new();
+                for &b in &loop_blocks {
+                    let in_header = b == h;
+                    // Never speculatively hoist out of divergent branches inside the loop.
+                    let always_in_iter = in_header
+                        || tails.iter().all(|&t| Self::dominates(&tree.idom, b, t));
+                    if !always_in_iter || self.blocks[b].body.is_empty() {
+                        continue;
+                    }
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    let mut keep = Vec::with_capacity(body.len());
+                    for id in body {
+                        if total_uses[id as usize] == 0
+                            || !self.is_hoistable_pure(effects, &call_kinds, id, in_header)
+                        {
+                            keep.push(id);
+                            continue;
+                        }
+                        let mut outside = true;
+                        op_counts.clear();
+                        for_each_operand(&self.insts[id as usize].op, |v| {
+                            if let V::Inst(d) = v {
+                                let db = def_block[d as usize];
+                                if db >= n || in_loop[db] {
+                                    outside = false;
+                                } else if let Some(entry) =
+                                    op_counts.iter_mut().find(|(k, _)| *k == d)
+                                {
+                                    entry.1 += 1;
+                                } else {
+                                    op_counts.push((d, 1));
+                                }
+                            }
+                        });
+                        if !outside {
+                            keep.push(id);
+                            continue;
+                        }
+                        let free_id = self.is_free_for_vgpr_budget(&call_kinds, id);
+                        let rem_in_loop = in_loop_uses.get(&id).copied().unwrap_or(0);
+                        let added = usize::from(!free_id && rem_in_loop > 0);
+                        let freed = op_counts
+                            .iter()
+                            .filter(|&&(d, occ)| {
+                                !self.is_free_for_vgpr_budget(&call_kinds, d)
+                                    && ext_use_count.get(&d).copied().unwrap_or(0) == occ
+                            })
+                            .count();
+                        if added > freed && live_ins_count + added - freed > MAX_LOOP_LIVE_INS {
+                            keep.push(id);
+                            continue;
+                        }
+                        for &(d, occ) in &op_counts {
+                            if let Some(cnt) = ext_use_count.get_mut(&d) {
+                                *cnt = cnt.saturating_sub(occ);
+                                if *cnt == 0 {
+                                    ext_use_count.remove(&d);
+                                    if !self.is_free_for_vgpr_budget(&call_kinds, d) {
+                                        live_ins_count = live_ins_count.saturating_sub(1);
+                                    }
+                                }
+                            }
+                        }
+                        in_loop_uses.remove(&id);
+                        if rem_in_loop > 0 {
+                            ext_use_count.insert(id, rem_in_loop);
+                            if !free_id {
+                                live_ins_count += 1;
+                            }
+                        }
+                        def_block[id as usize] = preheader;
+                        hoisted.push(id);
+                        round_changed = true;
+                        any_changed = true;
+                    }
+                    self.blocks[b].body = keep;
+                }
+                if !hoisted.is_empty() {
+                    self.blocks[preheader].body.extend(hoisted);
+                }
+            }
+            if !round_changed {
+                break;
+            }
+        }
+        any_changed
     }
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
@@ -6357,7 +6730,7 @@ mod tests {
 
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
-        for flag in [DEAD, FOLD, INT_RANGE, GUARDS, IDIOMS, FIRST, 0] {
+        for flag in [DEAD, FOLD, INT_RANGE, GUARDS, IDIOMS, LICM, FIRST, 0] {
             let mut m = build_random_module(7);
             m.optimise(flag);
             m.write();
@@ -9669,6 +10042,181 @@ mod tests {
                 "select with undef arm must NOT be rewritten"
             );
             k.m.write();
+        }
+    }
+
+    #[test]
+    fn wave2_licm_hoists_pure_invariants_and_blocks_unsafe_divergent_or_overbudget() {
+        // 1. Positive (pure invariant chain in while-loop body + uniform heap handle in header)
+        //    + Negatives (memory read, wave op, quad derivative 83, non-uniform heap handle,
+        //      unknown-divisor UDiv, divergent loop-body branch).
+        {
+            let mut k = kit();
+            let (i1t, i8t, i32t, f32t) = (k.m.int(1), k.m.int(8), k.m.int(32), k.m.float());
+            let i8p = k.m.ptr(i8t);
+            let void = k.m.void();
+            let handle_ty = k.m.named_struct("dx.types.Handle", vec![i8p]);
+            let heap_ty = k.m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+            k.m.ptr(heap_ty);
+            let heap_fn =
+                k.m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+            let use_h_ty = k.m.func_ty(void, vec![handle_ty, handle_ty]);
+            k.m.ptr(use_h_ty);
+            let use_h = k.m.function("dx.op.storeOutput.h", use_h_ty, None, false);
+            let wave_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+            k.m.ptr(wave_ty);
+            let wave_fn =
+                k.m.function("dx.op.waveActiveOp.i32", wave_ty, Some(Attr::ReadOnly), false);
+            let unary_f_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+            k.m.ptr(unary_f_ty);
+            let unary_f = k.m.function("dx.op.unary.f32", unary_f_ty, Some(Attr::ReadNone), false);
+
+            let (z0, z1, z2, z3, z16, z77, op83, op222) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(2),
+                k.m.i32(3),
+                k.m.i32(16),
+                k.m.i32(77),
+                k.m.i32(83),
+                k.m.i32(222),
+            );
+            let f_false = k.m.bool(false);
+            let f_true = k.m.bool(true);
+
+            // Entry = preheader (unconditional Br to header).
+            let base = k.m.call(k.b, k.reads, vec![z0, z0]);
+            let n_lim = k.m.call(k.b, k.reads, vec![z0, z1]);
+            let unk_div = k.m.call(k.b, k.reads, vec![z0, z2]);
+            let base_f = k.m.cast(k.b, Cast::Bitcast, base, f32t);
+
+            let header = k.m.new_block();
+            let body = k.m.new_block();
+            let div_then = k.m.new_block();
+            let div_else = k.m.new_block();
+            let latch = k.m.new_block();
+            let exit = k.m.new_block();
+            k.m.terminate(k.b, Term::Br(header));
+
+            let phi_i = k.m.phi(header, i32t);
+            let phi_acc = k.m.phi(header, i32t);
+            // Positive in header: uniform heap handle.
+            let h_uniform = k.m.call(header, heap_fn, vec![op222, base, f_false, f_false]);
+            // Negative in header: non-uniform heap handle.
+            let h_nonuniform = k.m.call(header, heap_fn, vec![op222, base, f_false, f_true]);
+            k.m.call(header, use_h, vec![h_uniform, h_nonuniform]);
+            let keep_going = k.m.cmp(header, pred::IULT, phi_i, n_lim);
+            k.m.terminate(header, Term::CondBr(keep_going, body, exit));
+
+            // Inside `body` (dominates `latch`):
+            // Positive: pure invariant chain `inv1 -> inv2`.
+            let inv1 = k.m.bin(body, Bin::Add, base, z16);
+            let inv2 = k.m.bin(body, Bin::Mul, inv1, z3);
+            // Negative: memory read (`Effect::Reads`).
+            let mem_read = k.m.call(body, k.reads, vec![z1, base]);
+            // Negative: wave op (`Effect::Lanes`).
+            let wave_op = k.m.call(body, wave_fn, vec![z3, base]);
+            // Negative: quad derivative `dx.op.unary.f32(83)` (`Effect::Pure` Attr::ReadNone!).
+            let deriv_f = k.m.call(body, unary_f, vec![op83, base_f]);
+            let deriv_i = k.m.cast(body, Cast::Bitcast, deriv_f, i32t);
+            // Negative: integer UDiv with unknown divisor.
+            let bad_div = k.m.bin(body, Bin::UDiv, base, unk_div);
+            let sum_b0 = k.m.bin(body, Bin::Add, inv2, mem_read);
+            let sum_b1 = k.m.bin(body, Bin::Add, sum_b0, wave_op);
+            let sum_b2 = k.m.bin(body, Bin::Add, sum_b1, deriv_i);
+            let sum_b3 = k.m.bin(body, Bin::Add, sum_b2, bad_div);
+            let lane_cond = k.m.cmp(body, pred::NE, phi_i, z0);
+            k.m.terminate(body, Term::CondBr(lane_cond, div_then, div_else));
+
+            // Divergent branch inside the loop body: `div_inv` is pure & invariant,
+            // but `div_then` does NOT dominate `latch` -> MUST STAY inside `div_then`!
+            let div_inv = k.m.bin(div_then, Bin::Add, base, z77);
+            let then_acc = k.m.bin(div_then, Bin::Add, sum_b3, div_inv);
+            k.m.terminate(div_then, Term::Br(latch));
+            k.m.terminate(div_else, Term::Br(latch));
+
+            let phi_step = k.m.phi(latch, i32t);
+            k.m.set_phi(phi_step, vec![(then_acc, div_then), (sum_b3, div_else)]);
+            let next_i = k.m.bin(latch, Bin::Add, phi_i, z1);
+            let next_acc = k.m.bin(latch, Bin::Add, phi_acc, phi_step);
+            k.m.terminate(latch, Term::Br(header));
+            k.m.set_phi(phi_i, vec![(z0, k.b), (next_i, latch)]);
+            k.m.set_phi(phi_acc, vec![(z0, k.b), (next_acc, latch)]);
+
+            k.m.call(exit, k.writes, vec![phi_acc, z0]);
+            k.m.terminate(exit, Term::Ret);
+
+            k.m.optimise(LICM);
+
+            let in_block = |m: &Module, b: usize, v: V| -> bool {
+                let V::Inst(id) = v else { return false };
+                m.blocks[b].body.contains(&id)
+            };
+            // Positives hoisted to preheader (`k.b`):
+            assert!(in_block(&k.m, k.b, inv1), "pure loop-body invariant inv1 must hoist to preheader");
+            assert!(in_block(&k.m, k.b, inv2), "pure invariant chain inv2 must hoist to preheader");
+            assert!(in_block(&k.m, k.b, h_uniform), "uniform heap handle in header must hoist to preheader");
+            // Negatives kept inside loop:
+            assert!(in_block(&k.m, header, h_nonuniform), "non-uniform heap handle must stay in loop");
+            assert!(in_block(&k.m, body, mem_read), "memory read must stay in loop");
+            assert!(in_block(&k.m, body, wave_op), "wave op must stay in loop");
+            assert!(in_block(&k.m, body, deriv_f), "quad derivative (unary 83) must stay in loop");
+            assert!(in_block(&k.m, body, bad_div), "unknown-divisor UDiv must stay in loop");
+            assert!(in_block(&k.m, div_then, div_inv), "divergent loop-body invariant must stay in div_then");
+            k.m.write();
+        }
+
+        // 2. Conservative VGPR live-in budget cap + idempotence across repeated optimise(ALL).
+        {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let z0 = k.m.i32(0);
+            let z1 = k.m.i32(1);
+            let base = k.m.call(k.b, k.reads, vec![z0, z0]);
+            let n_lim = k.m.call(k.b, k.reads, vec![z0, z1]);
+            let header = k.m.new_block();
+            let exit = k.m.new_block();
+            k.m.terminate(k.b, Term::Br(header));
+
+            let phi_i = k.m.phi(header, i32t);
+            let phi_acc = k.m.phi(header, i32t);
+            let mut acc = phi_acc;
+            let mut invs = Vec::new();
+            // 32 independent loop-invariant values all consumed inside the loop:
+            // budget (`MAX_LOOP_LIVE_INS = 24`) must cap how many hoist!
+            for c in 1..=32u32 {
+                let kc = k.m.i32(c * 7 + 3);
+                let inv = k.m.bin(header, Bin::Xor, base, kc);
+                invs.push(inv);
+                acc = k.m.bin(header, Bin::Add, acc, inv);
+            }
+            let next_i = k.m.bin(header, Bin::Add, phi_i, z1);
+            let cond = k.m.cmp(header, pred::IULT, next_i, n_lim);
+            k.m.terminate(header, Term::CondBr(cond, header, exit));
+            k.m.set_phi(phi_i, vec![(z0, k.b), (next_i, header)]);
+            k.m.set_phi(phi_acc, vec![(z0, k.b), (acc, header)]);
+            k.m.call(exit, k.writes, vec![acc, z0]);
+            k.m.terminate(exit, Term::Ret);
+
+            k.m.optimise(ALL);
+            let hoisted_count = invs
+                .iter()
+                .filter(|&&v| matches!(v, V::Inst(id) if k.m.blocks[k.b].body.contains(&id)))
+                .count();
+            assert!(
+                hoisted_count > 0 && hoisted_count <= MAX_LOOP_LIVE_INS,
+                "LICM live-in budget must hoist some invariants while capping at <= {MAX_LOOP_LIVE_INS} (got {hoisted_count})"
+            );
+            assert!(
+                hoisted_count < invs.len(),
+                "32 independent invariants must hit the VGPR live-in budget cap"
+            );
+
+            // Must be strictly idempotent on a second optimise(ALL) call!
+            let bc1 = k.m.write();
+            k.m.optimise(ALL);
+            let bc2 = k.m.write();
+            assert_eq!(bc1, bc2, "LICM with live-in budget must be idempotent");
         }
     }
 }
