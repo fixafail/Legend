@@ -1177,7 +1177,6 @@ impl Module {
                     | "emitIndices"
                     | "storeVertexOutput"
                     | "storePrimitiveOutput"
-                    | "setMeshOutputCounts"
                     | "tempRegLoad"
                     | "tempRegStore" => CallDemandKind::LaneLocal,
                     _ => CallDemandKind::CrossLane,
@@ -8496,12 +8495,21 @@ mod tests {
         k.m.ptr(ter_i32_ty);
         let ter_i32 = k.m.function("dx.op.tertiary.i32", ter_i32_ty, Some(Attr::ReadNone), false);
         let op51 = k.m.i32(51);
-        let ubfe6 = k.m.call(k.b, ter_i32, vec![op51, k6, k4, x]);
-        let ubfe0 = k.m.call(k.b, ter_i32, vec![op51, k0, k4, x]);
+        let op52 = k.m.i32(52);
+        let k32 = k.m.i32(32);
+        let k38 = k.m.i32(38);
+        let ubfe6 = k.m.call(k.b, ter_i32, vec![op52, k6, k4, x]);
+        let ubfe0 = k.m.call(k.b, ter_i32, vec![op52, k0, k4, x]);
+        let ubfe32 = k.m.call(k.b, ter_i32, vec![op52, k32, k4, x]);
+        let ubfe38 = k.m.call(k.b, ter_i32, vec![op52, k38, k4, x]);
+        let ibfe6 = k.m.call(k.b, ter_i32, vec![op51, k6, k4, x]);
         let shl24 = k.m.bin(k.b, Bin::Shl, x, k24);
         let shl_lshr = k.m.bin(k.b, Bin::LShr, shl24, k24);
         assert_eq!(k.m.known_u32_max(ubfe6, 12), 63);
         assert_eq!(k.m.known_u32_max(ubfe0, 12), 0);
+        assert_eq!(k.m.known_u32_max(ubfe32, 12), 0);
+        assert_eq!(k.m.known_u32_max(ubfe38, 12), 63);
+        assert_eq!(k.m.known_u32_max(ibfe6, 12), u32::MAX);
         assert_eq!(k.m.known_u32_max(shl_lshr, 12), 255);
 
         // Acyclic vs cyclic integer PHI in known_u32_max.
