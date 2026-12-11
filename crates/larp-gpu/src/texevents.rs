@@ -453,8 +453,9 @@ pub(crate) struct Hosted {
     /// The registry's entries that hold it.
     entries: std::sync::atomic::AtomicU32,
     /// The state each drain leaves it in, where every slot showing it reads
-    /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
-    /// for a loaded handle's texture ([`Hosted::for_loaded`]).
+    /// it: the shader-read state ([`SHADER_READ`]); with copy-source too for
+    /// mip-handle and loaded-handle textures ([`Hosted::for_handle`],
+    /// [`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
@@ -503,6 +504,13 @@ pub(crate) enum Maker {
     Slot = 2,
 }
 
+/// Resting state for mip-handle and loaded-handle textures (`crate::mips`):
+/// shader-read plus copy-source so `Op::Copy` and `level_image` can read out
+/// of them without transitioning away from shader-read (preventing hazards
+/// with concurrent in-flight compute reads).
+pub(crate) const MIP_HANDLE_REST: D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
@@ -526,9 +534,13 @@ impl Hosted {
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
-    /// not made yet. `None`: the description is no texture's.
+    /// not made yet, resting in the shader-read and copy-source states
+    /// together so `Op::Copy` reads out of it with no transition out of
+    /// shader-read. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        hosted.rest = MIP_HANDLE_REST;
+        Some(Arc::new(hosted))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -537,7 +549,7 @@ impl Hosted {
     /// no move (`crate::mips::level_image`).
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
-        hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        hosted.rest = MIP_HANDLE_REST;
         Some(Arc::new(hosted))
     }
 
@@ -643,6 +655,12 @@ impl Hosted {
     /// Whether it has had a drain (it is in the shader-read state).
     pub(crate) fn ready(&self) -> bool {
         self.ready.load(Relaxed)
+    }
+
+    /// Whether a drain has already exposed this texture via [`Hosted::set_sent`]
+    /// (so an in-flight shader on another queue may already be reading it).
+    pub(crate) fn was_sent(&self) -> bool {
+        self.sent.load(Relaxed) != 0
     }
 
     /// Its drain is recorded: its copy went ahead of submission `number`'s
@@ -4954,5 +4972,13 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+
+    #[test]
+    fn mip_handle_rest_includes_shader_read_and_copy_source() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+        assert_eq!(super::MIP_HANDLE_REST.0 & super::SHADER_READ.0, super::SHADER_READ.0);
+        assert_ne!(super::MIP_HANDLE_REST.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
     }
 }

@@ -9125,7 +9125,30 @@ impl Host {
                 seen[i].state = state;
             }
         }
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        let mut writes_exposed_dest = false;
+        let mut copy_source_needs_transition = false;
+        let mut has_shows = false;
+        for op in &ops {
+            match op {
+                Op::Upload { into, .. } => {
+                    writes_exposed_dest |= into.was_sent();
+                }
+                Op::Copy { from, into, .. } => {
+                    writes_exposed_dest |= into.was_sent();
+                    copy_source_needs_transition |=
+                        (from.rest().0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0;
+                }
+                Op::Shows { .. } => {
+                    has_shows = true;
+                }
+            }
+        }
+        let sync_plan = mip_sync_plan(writes_exposed_dest, copy_source_needs_transition, has_shows);
+        if sync_plan.wait_compute {
+            self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        } else if sync_plan.signal_for_compute {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -9166,7 +9189,9 @@ impl Host {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
                                 continue;
                             };
-                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                            if let Some(target) = mip_copy_source_target(seen[f].state, seen[f].hosted.rest()) {
+                                move_to(&mut seen, f, target, &mut barriers);
+                            }
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -20276,6 +20301,44 @@ mod mips_retire_batch_tests {
     }
 }
 
+/// Target state for an `Op::Copy` source currently in `current` whose
+/// resting state is `rest`. Returns `None` when `current` already includes
+/// `COPY_SOURCE` (zero barriers), otherwise prefers `rest` when `rest`
+/// includes `COPY_SOURCE` so the end-of-list pass emits no second barrier.
+#[inline]
+fn mip_copy_source_target(
+    current: D3D12_RESOURCE_STATES,
+    rest: D3D12_RESOURCE_STATES,
+) -> Option<D3D12_RESOURCE_STATES> {
+    if (current.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) != 0 {
+        None
+    } else if (rest.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) != 0 {
+        Some(rest)
+    } else {
+        Some(D3D12_RESOURCE_STATE_COPY_SOURCE)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MipSyncPlan {
+    wait_compute: bool,
+    signal_for_compute: bool,
+}
+
+/// Computes cross-queue sync needs for a `Host::mips_send` batch.
+#[inline]
+fn mip_sync_plan(
+    writes_exposed_dest: bool,
+    copy_source_needs_transition: bool,
+    has_shows: bool,
+) -> MipSyncPlan {
+    let wait_compute = writes_exposed_dest || copy_source_needs_transition;
+    MipSyncPlan {
+        wait_compute,
+        signal_for_compute: wait_compute || has_shows,
+    }
+}
+
 #[inline]
 fn card_before_can_skip(declared_empty: bool, dirty_hint: bool, copies_empty: bool) -> bool {
     declared_empty && !dirty_hint && copies_empty
@@ -20293,7 +20356,7 @@ fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() ->
 
 #[cfg(test)]
 mod graphics_queue_lock_tests {
-    use super::{ClockCore, PlaneSlotRing, card_before_can_skip, copy_read_back_rows, with_graphics_lock_for};
+    use super::{ClockCore, MipSyncPlan, PlaneSlotRing, card_before_can_skip, copy_read_back_rows, mip_copy_source_target, mip_sync_plan, with_graphics_lock_for};
     use std::sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -20482,5 +20545,56 @@ mod graphics_queue_lock_tests {
 
         // Unmapped destination address must not fault the relay thread.
         copy_read_back_rows(src.as_ptr(), 0x1000, [12, 3, 16]);
+    }
+
+    #[test]
+    fn mip_copy_source_skips_barrier_when_resting_in_shader_read_and_copy_source() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES,
+        };
+        let shader_read = D3D12_RESOURCE_STATES(
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+        );
+        let rest = crate::texevents::MIP_HANDLE_REST;
+
+        // Already resting in SHADER_READ | COPY_SOURCE: zero barriers needed.
+        assert_eq!(mip_copy_source_target(rest, rest), None);
+        // Written earlier in the same batch (COPY_DEST): move directly to rest.
+        assert_eq!(mip_copy_source_target(D3D12_RESOURCE_STATE_COPY_DEST, rest), Some(rest));
+        // Fallback when a texture rests only in SHADER_READ: transition to COPY_SOURCE.
+        assert_eq!(
+            mip_copy_source_target(shader_read, shader_read),
+            Some(D3D12_RESOURCE_STATE_COPY_SOURCE)
+        );
+    }
+
+    #[test]
+    fn mip_sync_plan_gates_compute_wait_and_sends_made_correctly() {
+        // Partial unshown upload: neither GRAPHICS wait on COMPUTE nor sends_made.
+        assert_eq!(
+            mip_sync_plan(false, false, false),
+            MipSyncPlan { wait_compute: false, signal_for_compute: false }
+        );
+        // Normal streaming upload/copy + Op::Shows: no forward COMPUTE wait, but signal for future COMPUTE.
+        assert_eq!(
+            mip_sync_plan(false, false, true),
+            MipSyncPlan { wait_compute: false, signal_for_compute: true }
+        );
+        // Writing an already-exposed texture or transitioning a source out of SHADER_READ requires both.
+        assert_eq!(
+            mip_sync_plan(true, false, false),
+            MipSyncPlan { wait_compute: true, signal_for_compute: true }
+        );
+        assert_eq!(
+            mip_sync_plan(false, true, false),
+            MipSyncPlan { wait_compute: true, signal_for_compute: true }
+        );
+        assert_eq!(
+            mip_sync_plan(true, true, true),
+            MipSyncPlan { wait_compute: true, signal_for_compute: true }
+        );
     }
 }
