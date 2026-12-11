@@ -952,6 +952,8 @@ fn read_late(late: &Late, by_drain: bool) {
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
     if by_drain {
         add(DEFERRED, 1);
+        DRAIN_WINDOW[1].fetch_add(1, Relaxed);
+        DRAIN_WINDOW[2].fetch_add(f.total, Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     late.hosted.read_for_copy(late.address, &late.shape, _missing);
@@ -3702,6 +3704,7 @@ pub(crate) fn take() -> Option<Drained> {
         }
     };
     add(DRAINS, 1);
+    DRAIN_WINDOW[0].fetch_add(1, Relaxed);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
@@ -4152,6 +4155,20 @@ mod at {
 use at::*;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// Per-window inline drain counts (`[drains, deferred_reads, bytes_at_drain]`),
+/// always active in release builds for hitch attribution.
+static DRAIN_WINDOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Returns and clears `(drains, deferred_reads, bytes_at_drain)` since the
+/// last 5-second log line.
+pub(crate) fn take_drain_window() -> (u64, u64, u64) {
+    (
+        DRAIN_WINDOW[0].swap(0, Relaxed),
+        DRAIN_WINDOW[1].swap(0, Relaxed),
+        DRAIN_WINDOW[2].swap(0, Relaxed),
+    )
+}
 
 #[inline]
 fn add(i: usize, n: u64) {

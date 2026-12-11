@@ -608,6 +608,11 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Per-window pipeline wait and in-play creation deltas for the 5-second log.
+pub(crate) fn take_hitch_window() -> make::HitchWindow {
+    make::take_hitch_window()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

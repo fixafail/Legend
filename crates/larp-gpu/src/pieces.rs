@@ -460,6 +460,7 @@ impl State {
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
+            WINDOW_LARGE_MADE.fetch_add(1, Relaxed);
         } else {
             self.own_made += 1;
             add(OWN_MADE, 1);
@@ -1205,6 +1206,16 @@ mod at {
 use at::*;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// Large (256 MiB) geometry buffers created since the last 5-second log line,
+/// always active in release builds for hitch attribution.
+static WINDOW_LARGE_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Returns and clears the count of 256 MiB geometry buffers created in the
+/// current 5-second log window.
+pub(crate) fn take_large_made_window() -> u64 {
+    WINDOW_LARGE_MADE.swap(0, Relaxed)
+}
 
 #[inline]
 fn add(i: usize, n: u64) {

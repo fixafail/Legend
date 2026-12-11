@@ -2071,6 +2071,7 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
+    WINDOW_PEAK_US[4].fetch_max(us, Ordering::Relaxed);
     p.flying.push_back((flown, std::time::Instant::now()));
 }
 
@@ -7411,6 +7412,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    WINDOW_PEAK_US[3].fetch_max(us, Ordering::Relaxed);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -11104,7 +11106,6 @@ impl Host {
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
         let active = enter_submit_guard();
-        #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -11184,6 +11185,7 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        WINDOW_PEAK_US[0].fetch_max((started - called).as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -11582,7 +11584,11 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            let send_us = prepared.elapsed().as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            WINDOW_PEAK_US[1].fetch_max(prep_us, Ordering::Relaxed);
+            WINDOW_PEAK_US[2].fetch_max(send_us, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -11720,7 +11726,9 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+        let prep_us = (prepared - started).as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+        WINDOW_PEAK_US[1].fetch_max(prep_us, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -14893,12 +14901,71 @@ struct Headline {
     /// those seconds.
     busy: f64,
     busy_secs: f64,
+    /// Worst single-event durations observed across the seconds in this window,
+    /// in microseconds: `[pre_start, prep, send, relay_wait, present]`.
+    peaks_us: [u64; WINDOW_PEAKS],
 }
 
 /// The per-frame figures of the line, in order: ms preparing, ms waiting
 /// for the GPU, ms of copies and their MB, ms copying back and its MB,
 /// draws, draws dropped, indirect executions.
 const HEADLINE_FIGURES: usize = 9;
+
+/// Per-window worst single-event durations (microseconds), in order:
+/// 0: submit entry (`called`) to `started` (lock wait, blocked settles, `object_send`)
+/// 1: `prepared - started` minus settles (single-submission CPU preparation)
+/// 2: `prepared` to end of late send (`Touch::of`, `graphics_lists`, `behind_copies`, `ExecuteCommandLists`)
+/// 3: single `relay_wait` call
+/// 4: single swap-chain `Present()` call
+const WINDOW_PEAKS: usize = 5;
+
+/// Worst single-event durations since the last 1-second meter tick, rolled up
+/// into [`Headline::peaks_us`] across the 5-second log window.
+static WINDOW_PEAK_US: [std::sync::atomic::AtomicU64; WINDOW_PEAKS] = [const { std::sync::atomic::AtomicU64::new(0) }; WINDOW_PEAKS];
+
+/// Counts adjacent present-interval catch-up pairs where a long frame
+/// (`> 1.5 * median`) is immediately followed by a short catch-up frame
+/// (`< 0.7 * median`).
+fn count_catchup_pairs(intervals: &[u32], median: u32) -> u32 {
+    if median == 0 || intervals.len() < 2 {
+        return 0;
+    }
+    let hi = u64::from(median) * 15;
+    let lo = u64::from(median) * 7;
+    intervals
+        .windows(2)
+        .filter(|w| u64::from(w[0]) * 10 > hi && u64::from(w[1]) * 10 < lo)
+        .count() as u32
+}
+
+/// Emits one info continuation line after the 5-second frame report with
+/// worst-component maxima and hitch-driver deltas so single-frame spikes
+/// cannot hide behind 5-second means.
+fn window_peaks_line(peaks_us: [u64; WINDOW_PEAKS], catchup_pairs: u32) {
+    let pso = crate::pipeline::take_hitch_window();
+    let pieces_large = crate::pieces::take_large_made_window();
+    let (mips_all_n, mips_all_bytes) = crate::mips::take_all_window();
+    let (tex_drains, tex_deferred, tex_drain_bytes) = crate::texevents::take_drain_window();
+    tracing::info!(
+        "  window peaks: pre-start {:.1} ms, prep {:.1} ms, send {:.1} ms, relay-wait {:.1} ms, present {:.1} ms;          pipelines: wait max {:.1} ms ({:.1} ms total, {} blob / {} compiled in play);          pieces: {} large (256 MiB); mips take_all: {} ({:.1} MB);          texevents: {} drains ({} deferred, {:.1} MB); catch-up pairs: {}",
+        peaks_us[0] as f64 / 1e3,
+        peaks_us[1] as f64 / 1e3,
+        peaks_us[2] as f64 / 1e3,
+        peaks_us[3] as f64 / 1e3,
+        peaks_us[4] as f64 / 1e3,
+        pso.max_wait_us as f64 / 1e3,
+        pso.blocked_us as f64 / 1e3,
+        pso.from_blob,
+        pso.compiled,
+        pieces_large,
+        mips_all_n,
+        mips_all_bytes as f64 / 1e6,
+        tex_drains,
+        tex_deferred,
+        tex_drain_bytes as f64 / 1e6,
+        catchup_pairs,
+    );
+}
 
 impl Headline {
     /// A second `secs` long of `frames` frames, with these per-frame
@@ -14913,6 +14980,18 @@ impl Headline {
             self.busy += busy * secs;
             self.busy_secs += secs;
         }
+    }
+
+    /// Merges a 1-second tick's component peaks into this window's maxima.
+    fn record_peaks(&mut self, peaks_us: [u64; WINDOW_PEAKS]) {
+        for (acc, peak) in self.peaks_us.iter_mut().zip(peaks_us) {
+            *acc = (*acc).max(peak);
+        }
+    }
+
+    /// Worst single-event durations across all seconds in this window.
+    fn peaks(&self) -> [u64; WINDOW_PEAKS] {
+        self.peaks_us
     }
 
     /// Over all its seconds: frames a second, ms a frame, the per-frame
@@ -14972,24 +15051,28 @@ impl Meter {
     /// not say. The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
-    fn intervals_line(&mut self) {
+    fn intervals_line(&mut self) -> u32 {
         let mut times = std::mem::take(&mut self.intervals);
+        let mut catchup_pairs = 0;
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
-            times.sort_unstable();
+            let mut sorted = times.clone();
+            sorted.sort_unstable();
             steps.sort_unstable();
+            let median = sorted[((sorted.len() - 1) as f64 * 0.5).round() as usize];
+            catchup_pairs = count_catchup_pairs(&times, median);
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
                  {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
-                times.len(),
-                at(&times, 0.0),
-                at(&times, 0.5),
-                at(&times, 0.95),
-                at(&times, 0.99),
-                at(&times, 1.0),
+                sorted.len(),
+                at(&sorted, 0.0),
+                at(&sorted, 0.5),
+                at(&sorted, 0.95),
+                at(&sorted, 0.99),
+                at(&sorted, 1.0),
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
@@ -14997,6 +15080,7 @@ impl Meter {
         }
         times.clear();
         self.intervals = times;
+        catchup_pairs
     }
 
     /// Counts a presented frame.
@@ -15125,12 +15209,14 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
+        let second_peaks = WINDOW_PEAK_US.each_ref().map(|p| p.swap(0, Ordering::Relaxed));
         self.headline.add(
             elapsed.as_secs_f64(),
             frames,
             [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect],
             busy,
         );
+        self.headline.record_peaks(second_peaks);
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
@@ -15198,7 +15284,7 @@ impl Meter {
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
-            self.intervals_line();
+            let catchup_pairs = self.intervals_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -15307,8 +15393,10 @@ impl Meter {
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
             // Of every second since the last line, not the last one alone.
+            let headline = std::mem::take(&mut self.headline);
+            let peaks_us = headline.peaks();
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
-                std::mem::take(&mut self.headline).figures();
+                headline.figures();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
@@ -15324,6 +15412,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            window_peaks_line(peaks_us, catchup_pairs);
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -15430,6 +15519,29 @@ mod headline_tests {
         h.add(1.0, 60.0, [0.0; HEADLINE_FIGURES], None);
         assert_eq!(h.figures().3, None);
         assert!((h.figures().0 - 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn window_peaks_survive_second_rollups_and_reset_on_take() {
+        let mut h = Headline::default();
+        h.record_peaks([1_200, 45_000, 900, 3_500, 800]);
+        h.record_peaks([80_000, 12_000, 4_100, 500, 14_500]);
+        h.record_peaks([300, 2_000, 100, 1_100, 200]);
+        let taken = std::mem::take(&mut h);
+        assert_eq!(taken.peaks(), [80_000, 45_000, 4_100, 3_500, 14_500]);
+        assert_eq!(h.peaks(), [0; WINDOW_PEAKS]);
+    }
+
+    #[test]
+    fn catchup_pairs_counts_long_followed_by_short_and_ignores_steady_frames() {
+        let alternating = [28_000, 45_000, 15_000, 28_000, 48_000, 16_000, 28_000];
+        assert_eq!(count_catchup_pairs(&alternating, 28_000), 2);
+        let steady = [28_000; 10];
+        assert_eq!(count_catchup_pairs(&steady, 28_000), 0);
+        let lone_spike = [28_000, 90_000, 28_000, 28_000];
+        assert_eq!(count_catchup_pairs(&lone_spike, 28_000), 0);
+        assert_eq!(count_catchup_pairs(&[], 28_000), 0);
+        assert_eq!(count_catchup_pairs(&[50_000, 10_000], 0), 0);
     }
 }
 
@@ -16062,6 +16174,45 @@ mod meter_tests {
         let lines = texts(&lines.lock().unwrap());
         let allocators = line(&lines, "command allocators a frame:");
         assert!(allocators.contains("held nothing 10.0"), "{allocators}");
+    }
+
+    #[test]
+    fn window_peaks_line_reports_and_resets_across_windows() {
+        alone(
+            "window_peaks_line_reports_and_resets_across_windows",
+            window_peaks_line_body,
+        );
+    }
+
+    fn window_peaks_line_body() {
+        let _serial = serial();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
+            let hwnd = window();
+            let mut meter = Meter::new();
+            // Inject peaks across two separate 1-second ticks before the 5-second log.
+            WINDOW_PEAK_US[0].fetch_max(82_500, Ordering::Relaxed);
+            WINDOW_PEAK_US[1].fetch_max(14_200, Ordering::Relaxed);
+            second(&mut meter, hwnd, 10, Duration::ZERO);
+            WINDOW_PEAK_US[1].fetch_max(41_000, Ordering::Relaxed);
+            WINDOW_PEAK_US[3].fetch_max(9_500, Ordering::Relaxed);
+            WINDOW_PEAK_US[4].fetch_max(18_400, Ordering::Relaxed);
+            second(&mut meter, hwnd, 10, Duration::from_secs(5));
+            let first = texts_at(&std::mem::take(&mut *lines.lock().unwrap()), tracing::Level::INFO);
+            let peak_line = line(&first, "  window peaks: ");
+            assert!(
+                peak_line.contains("pre-start 82.5 ms, prep 41.0 ms, send 0.0 ms, relay-wait 9.5 ms, present 18.4 ms;"),
+                "{peak_line}"
+            );
+            // Next window with no new peaks resets cleanly to 0.0 ms.
+            second(&mut meter, hwnd, 10, Duration::from_secs(5));
+            let second_report = texts_at(&std::mem::take(&mut *lines.lock().unwrap()), tracing::Level::INFO);
+            let reset_line = line(&second_report, "  window peaks: ");
+            assert!(
+                reset_line.contains("pre-start 0.0 ms, prep 0.0 ms, send 0.0 ms, relay-wait 0.0 ms, present 0.0 ms;"),
+                "{reset_line}"
+            );
+        });
     }
 }
 

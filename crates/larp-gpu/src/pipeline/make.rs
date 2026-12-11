@@ -1172,6 +1172,34 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// waits for one draw add up; the scopes do not nest.
 static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 
+/// Longest single pipeline wait in the current 5-second log window, and
+/// monotonic baselines for computing per-window deltas.
+static WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+static LAST_WINDOW_BLOCKED_US: AtomicU64 = AtomicU64::new(0);
+static LAST_WINDOW_BLOB: AtomicU64 = AtomicU64::new(0);
+static LAST_WINDOW_COMPILED: AtomicU64 = AtomicU64::new(0);
+
+/// Per-window pipeline wait and in-play creation deltas for the 5-second
+/// hitch attribution line (`host::window_peaks_line`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HitchWindow {
+    pub(crate) max_wait_us: u64,
+    pub(crate) blocked_us: u64,
+    pub(crate) from_blob: u64,
+    pub(crate) compiled: u64,
+}
+
+/// Takes and resets the per-window pipeline hitch telemetry.
+pub(crate) fn take_hitch_window() -> HitchWindow {
+    let max_wait_us = WAIT_MAX_US.swap(0, Ordering::Relaxed);
+    let blocked_now = BLOCKED_US.load(Ordering::Relaxed);
+    let blocked_us = blocked_now.saturating_sub(LAST_WINDOW_BLOCKED_US.swap(blocked_now, Ordering::Relaxed));
+    let (from_blob, compiled) = super::blobs::in_play_counts();
+    let blob_delta = from_blob.n.saturating_sub(LAST_WINDOW_BLOB.swap(from_blob.n, Ordering::Relaxed));
+    let compiled_delta = compiled.n.saturating_sub(LAST_WINDOW_COMPILED.swap(compiled.n, Ordering::Relaxed));
+    HitchWindow { max_wait_us, blocked_us, from_blob: blob_delta, compiled: compiled_delta }
+}
+
 /// [`BLOCKED_US`] in ms, for the log.
 fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
@@ -1239,7 +1267,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
-    BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    let waited_us = waited.as_micros() as u64;
+    BLOCKED_US.fetch_add(waited_us, Ordering::Relaxed);
+    WAIT_MAX_US.fetch_max(waited_us, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1551,7 +1581,9 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         until_made(p, left);
     }
     let whole = started.elapsed();
-    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    let whole_us = whole.as_micros() as u64;
+    BLOCKED_US.fetch_add(whole_us, Ordering::Relaxed);
+    WAIT_MAX_US.fetch_max(whole_us, Ordering::Relaxed);
     let waited = whole.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2140,7 +2172,9 @@ fn run_with_frame_budget(
     let started = Instant::now();
     f(left);
     let whole = started.elapsed();
-    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    let whole_us = whole.as_micros() as u64;
+    BLOCKED_US.fetch_add(whole_us, Ordering::Relaxed);
+    WAIT_MAX_US.fetch_max(whole_us, Ordering::Relaxed);
     let waited = whole.min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());

@@ -643,10 +643,28 @@ pub(crate) fn take() -> Vec<Op> {
     queued.drain(..cut).map(|q| q.op).collect()
 }
 
+/// Non-empty `take_all()` drains and total bytes drained since the last
+/// 5-second log line, always active in release builds for hitch attribution.
+static TAKE_ALL_WINDOW: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Returns and clears `(drains, bytes)` performed by [`take_all`] in the
+/// current 5-second log window.
+pub(crate) fn take_all_window() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (TAKE_ALL_WINDOW[0].swap(0, Relaxed), TAKE_ALL_WINDOW[1].swap(0, Relaxed))
+}
+
 /// Drains every queued op unconditionally (used on synchronous/settled
 /// submissions so nothing remains deferred across a settle).
 pub(crate) fn take_all() -> Vec<Op> {
+    use std::sync::atomic::Ordering::Relaxed;
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    let bytes: u64 = queued.iter().map(|q| q.bytes).sum();
+    TAKE_ALL_WINDOW[0].fetch_add(1, Relaxed);
+    TAKE_ALL_WINDOW[1].fetch_add(bytes, Relaxed);
     queued.drain(..).map(|q| q.op).collect()
 }
 
