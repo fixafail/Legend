@@ -156,6 +156,20 @@ pub const KEEP_PIPELINES_CHOICES: &[(&str, &str)] = &[
     ("on", "On (64 GB+ RAM only)"),
 ];
 
+pub const AUDIO_BUFFER_CHOICES: &[(&str, &str)] = &[
+    ("default", "Auto (43 ms High-Spec / 85 ms <=16 GB or <=6P)"),
+    ("low", "Low (21 ms — Stock Console)"),
+    ("normal", "Normal (43 ms — Balanced)"),
+    ("high", "High (85 ms — Anti-Crackle / Bluetooth)"),
+    ("safe", "Safe (128 ms — Low-Spec / Heavy CPU)"),
+];
+
+pub const AUDIO_REVERB_CHOICES: &[(&str, &str)] = &[
+    ("default", "Default (On)"),
+    ("on", "On (Full Convolution Reverb)"),
+    ("off", "Off (Dry Bypass — Saves Audio CPU)"),
+];
+
 /// Section target inside `settings.ini`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IniSection {
@@ -207,6 +221,8 @@ motion_blur = default
 [layer]
 pipeline_cache_dir = default
 keep_graphics_pipelines = default
+audio_buffer = default
+audio_reverb = default
 ";
 
 impl SettingsIniFile {
@@ -401,6 +417,8 @@ pub struct GraphicsSettings {
     pub hud_placement: String,
     pub pipeline_cache_dir: String,
     pub keep_graphics_pipelines: String,
+    pub audio_buffer: String,
+    pub audio_reverb: String,
 }
 
 impl Default for GraphicsSettings {
@@ -424,6 +442,8 @@ impl Default for GraphicsSettings {
             hud_placement: "default".to_owned(),
             pipeline_cache_dir: "default".to_owned(),
             keep_graphics_pipelines: "default".to_owned(),
+            audio_buffer: "default".to_owned(),
+            audio_reverb: "default".to_owned(),
         }
     }
 }
@@ -471,6 +491,8 @@ impl GraphicsSettings {
         s.hud_scale = read_choice("hud_scale", HUD_SCALE_CHOICES);
         s.hud_placement = read_choice("hud_placement", HUD_PLACEMENT_CHOICES);
         s.keep_graphics_pipelines = read_choice("keep_graphics_pipelines", KEEP_PIPELINES_CHOICES);
+        s.audio_buffer = read_choice("audio_buffer", AUDIO_BUFFER_CHOICES);
+        s.audio_reverb = read_choice("audio_reverb", AUDIO_REVERB_CHOICES);
 
         if let Some(pdir) = ini.get("pipeline_cache_dir") {
             let t = pdir.trim();
@@ -528,6 +550,8 @@ impl GraphicsSettings {
             &self.keep_graphics_pipelines,
             IniSection::Layer,
         );
+        ini.set("audio_buffer", &self.audio_buffer, IniSection::Layer);
+        ini.set("audio_reverb", &self.audio_reverb, IniSection::Layer);
     }
 }
 
@@ -904,6 +928,7 @@ pub fn apply_preset(
             };
             gfx.texture_detail = "1 level down".to_owned();
             cfg.max_texture_dim = MaxTextureDim::Px1024;
+            gfx.audio_buffer = "safe".to_owned();
             gfx.motion_blur = "off".to_owned();
             gfx.frame_generation = "off".to_owned();
             gfx.frame_generator = "default".to_owned();
@@ -1181,12 +1206,16 @@ mod tests {
         gfx.exposure = "+0.25".to_owned();
         gfx.hud_scale = "75%".to_owned();
         gfx.hud_placement = "screen edges".to_owned();
+        gfx.audio_buffer = "high".to_owned();
+        gfx.audio_reverb = "off".to_owned();
         gfx.apply_to_ini(&mut ini);
         ini.save(&path).unwrap();
 
         let reloaded = SettingsIniFile::load_or_default(&path).unwrap();
         let gfx2 = GraphicsSettings::from_ini(&reloaded);
         assert_eq!(gfx2, gfx);
+        assert_eq!(reloaded.get("audio_buffer").as_deref(), Some("high"));
+        assert_eq!(reloaded.get("audio_reverb").as_deref(), Some("off"));
 
         let _ = fs::remove_dir_all(&dir);
     }

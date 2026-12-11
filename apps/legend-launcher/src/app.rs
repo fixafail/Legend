@@ -20,11 +20,12 @@ use crate::config::{
 };
 use crate::launcher::{LaunchPlan, validate_game_exe_readonly};
 use crate::settings_ini::{
-    EXPOSURE_CHOICES, FRAME_GEN_CHOICES, FRAME_RATE_CHOICES, GraphicsSettings,
-    HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES, REFLEX_CHOICES,
-    SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniFile, TEXTURE_DETAIL_CHOICES, apply_preset,
-    safe_frame_generator_choices, safe_resolution_choices, safe_upscaler_choices,
-    safe_upscaler_mode_choices, sanitize_for_stability,
+    AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_GEN_CHOICES,
+    FRAME_RATE_CHOICES, GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES,
+    HardwarePreset, LANGUAGE_CHOICES, REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES,
+    SettingsIniFile, TEXTURE_DETAIL_CHOICES, apply_preset, safe_frame_generator_choices,
+    safe_resolution_choices, safe_upscaler_choices, safe_upscaler_mode_choices,
+    sanitize_for_stability,
 };
 use crate::system_probe::{
     GpuVendor, HardwareProbe, apply_nvidia_shader_heap_2048_elevated, clear_cache_dir_safely,
@@ -975,6 +976,23 @@ impl LegendApp {
                                 "Texture VRAM Cap",
                                 &self.cfg.max_texture_dim.summary_label(self.hw.vram_gib()),
                             );
+                            let audio_summary = match self.gfx.audio_buffer.as_str() {
+                                "low" => "Low (21 ms · Stock)".to_owned(),
+                                "normal" => "Normal (43 ms)".to_owned(),
+                                "high" => "High (85 ms · Anti-Crackle)".to_owned(),
+                                "safe" => "Safe (128 ms · Low-Spec)".to_owned(),
+                                _ => {
+                                    let auto_ms = if self.hw.ram_bytes > 0
+                                        && self.hw.ram_bytes <= 18 * 1024 * 1024 * 1024
+                                    {
+                                        "85 ms"
+                                    } else {
+                                        "43 ms"
+                                    };
+                                    format!("Auto ({auto_ms} · Pro Audio)")
+                                }
+                            };
+                            summary_row(ui, "Audio Buffer", &audio_summary);
                             summary_row(
                                 ui,
                                 "Stability Guard",
@@ -1295,6 +1313,22 @@ impl LegendApp {
                                 "Ultrawide radar alignment",
                                 &mut self.gfx.hud_placement,
                                 HUD_PLACEMENT_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_audio_buffer",
+                                "Audio Buffer (Anti-Crackle)",
+                                "Spatial audio ring depth. Increase to High (85 ms) or Safe (128 ms) if you hear audio crackle on CPU-limited laptops or Bluetooth/USB DACs",
+                                &mut self.gfx.audio_buffer,
+                                AUDIO_BUFFER_CHOICES,
+                            );
+                            changed |= combo_row(
+                                ui,
+                                "gfx_audio_reverb",
+                                "Audio Convolution Reverb",
+                                "Optional CPU reverb bypass (Off saves audio-thread CPU on heavily bottlenecked rigs)",
+                                &mut self.gfx.audio_reverb,
+                                AUDIO_REVERB_CHOICES,
                             );
                         });
                     ui.add_space(6.0);

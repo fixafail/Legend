@@ -273,7 +273,17 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Spatial audio output ring buffer size (prevents audio crackle on CPU-limited rigs or Bluetooth/USB DACs).\n\
+         ; Values: default (auto: 43 ms high-spec, 85 ms <=16 GB RAM or <=6 P-cores), low (21 ms), normal (43 ms),\n\
+         ; high (85 ms), safe (128 ms), or a custom millisecond target (e.g. 64ms). Takes effect at the next start.\n\
+         ; LARP_AUDIO_BUFFER wins over it.\n\
+         audio_buffer = default\n\
+         \n\
+         ; Audio DSP CPU convolution reverb. Disable to save audio-thread CPU on heavily bottlenecked rigs.\n\
+         ; Values: default (on), on, off. Takes effect at the next start. LARP_DSP_REVERB wins over it.\n\
+         audio_reverb = default\n",
     );
     out
 }

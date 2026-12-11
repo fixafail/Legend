@@ -774,7 +774,10 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        // Use the title's own core pool (P-cores on hybrid CPUs) so 6P+8E
+        // laptops size recording threads to 6 instead of oversubscribing 8
+        // onto 12 P-threads alongside the render, update, and audio threads.
+        let logical = larp_hle::modules::placement::title_core_count();
         let auto_most = if logical <= 8 {
             BUILT
         } else if logical <= 12 {

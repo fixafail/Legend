@@ -288,7 +288,12 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
+        // Never block the real-time audio mixer thread on the WASAPI haptics
+        // thread; skipping one 5.33 ms haptic frame is inaudible whereas
+        // stalling the mixer causes audible main-output crackle.
+        if let Ok(mut guard) = RING_STATE.try_lock()
+            && let Some(ring) = guard.as_mut()
+        {
             ring.push(left, right);
         }
     }

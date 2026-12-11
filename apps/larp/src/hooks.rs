@@ -260,6 +260,201 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Displaced prologue trampoline for the title's real-time audio thread (`FUN_141e95040`).
+static AUDIO_THREAD_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn audio_thread_entry(engine: usize) {
+    // Enter Windows MMCSS "Pro Audio" (AVRT_PRIORITY_CRITICAL) and opt out of
+    // EcoQoS throttling for the lifetime of the title's real-time audio thread.
+    let _pro_audio = larp_hle::modules::audio::enter_pro_audio_thread(true);
+    // SAFETY: trampoline runs the displaced non-RIP-relative prologue of `FUN_141e95040`.
+    let original: extern "system" fn(usize) =
+        unsafe { std::mem::transmute(AUDIO_THREAD_ORIG.load(Ordering::Acquire)) };
+    original(engine);
+}
+
+/// Parses an explicit audio buffer token (`low`/`normal`/`high`/`safe`, `XXms`,
+/// or a numeric block/ms value) into a clamped 256-sample block count (`4..=36`,
+/// i.e. `21.3 ms .. 192.0 ms` at 48 kHz). Returns `None` for `default`/`auto`/invalid.
+fn parse_audio_buffer_blocks(raw: &str) -> Option<u32> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("default")
+        || t.eq_ignore_ascii_case("auto")
+    {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("low") || t.eq_ignore_ascii_case("stock") {
+        return Some(4);
+    }
+    if t.eq_ignore_ascii_case("normal") || t.eq_ignore_ascii_case("medium") {
+        return Some(8);
+    }
+    if t.eq_ignore_ascii_case("high") {
+        return Some(16);
+    }
+    if t.eq_ignore_ascii_case("safe") || t.eq_ignore_ascii_case("max") {
+        return Some(24);
+    }
+    let lower = t.to_ascii_lowercase();
+    if let Some(ms_str) = lower.strip_suffix("ms") {
+        let ms: f64 = ms_str.trim().parse().ok()?;
+        if !ms.is_finite() || ms <= 0.0 {
+            return None;
+        }
+        let blocks = (ms * 48.0 / 256.0).round() as u32;
+        return Some(blocks.clamp(4, 36));
+    }
+    let n: u32 = lower.parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    // Bare numbers >= 20 are treated as milliseconds (e.g. "64" -> 64 ms -> 12 blocks);
+    // smaller integers (4..=19) are treated as direct 256-sample block counts.
+    let blocks = if n >= 20 {
+        (f64::from(n) * 48.0 / 256.0).round() as u32
+    } else {
+        n
+    };
+    Some(blocks.clamp(4, 36))
+}
+
+/// Resolves the spatial output ring buffer count (`256` samples = `5.33 ms` per block)
+/// and its provenance label.
+fn resolve_audio_buffer_blocks(
+    env: Option<&str>,
+    ini: Option<&str>,
+    ram_bytes: u64,
+    title_cores: usize,
+) -> (u32, &'static str) {
+    if let Some(raw) = env
+        && let Some(blocks) = parse_audio_buffer_blocks(raw)
+    {
+        return (blocks, "LARP_AUDIO_BUFFER");
+    }
+    if let Some(raw) = ini
+        && let Some(blocks) = parse_audio_buffer_blocks(raw)
+    {
+        return (blocks, "settings.ini");
+    }
+    // Auto-size: 16 blocks (85.3 ms) on <= 16 GiB RAM or <= 6 P-cores (<= 12 title
+    // threads, e.g. i7-13650HX 6P+8E / 6C12T CPUs) where frame spikes and Bluetooth/USB
+    // jitter easily drain a 4-block (21.3 ms) ring; 8 blocks (42.7 ms) on high-spec rigs.
+    if (ram_bytes > 0 && ram_bytes <= 18 * 1024 * 1024 * 1024) || title_cores <= 12 {
+        (16, "auto-lowspec")
+    } else {
+        (8, "auto")
+    }
+}
+
+/// Applies binary-verified audio anti-crackle patches (`larp_game::hooks::AudioAntiCrackle`):
+/// 1. Resizes the spatial audio ring buffer from hardcoded 4 blocks (21.3 ms) to the
+///    configured/auto-sized depth (`LARP_AUDIO_BUFFER` / `[layer] audio_buffer`).
+/// 2. Switches async audio job offload (`Sleep(2)` + normal-priority RAGE worker
+///    priority inversion) to the title's built-in inline mix path on the RT audio thread
+///    (unless `LARP_AUDIO_INLINE=0`).
+/// 3. Fixes the off-by-one `>=` underrun comparison (`jnc` -> `ja`) in `FUN_1443ae310`.
+/// 4. Detours the title's audio thread entry (`FUN_141e95040`) to register MMCSS
+///    `"Pro Audio"` (`AVRT_PRIORITY_CRITICAL`) and disable EcoQoS throttling.
+pub fn audio_anti_crackle(blake3_hex: &str, base: usize, settings: &std::path::Path) {
+    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_anti_crackle) else {
+        tracing::debug!("hook: none for this build (audio anti-crackle)");
+        return;
+    };
+
+    let env_buf = std::env::var("LARP_AUDIO_BUFFER").ok();
+    let ini_buf = larp_hle::settings::layer_value(settings, "audio_buffer");
+    let ram_bytes = larp_hle::modules::audio::total_system_ram_bytes();
+    let title_cores = larp_hle::modules::placement::title_core_count();
+    let (blocks, source) = resolve_audio_buffer_blocks(
+        env_buf.as_deref(),
+        ini_buf.as_deref(),
+        ram_bytes,
+        title_cores,
+    );
+
+    let mut buffer_patched = false;
+    if blocks != 4 {
+        let mut new_bytes = spec.buffer_count_bytes;
+        new_bytes[6..10].copy_from_slice(&blocks.to_le_bytes());
+        // SAFETY: exact 10-byte `mov dword ptr [rcx + 0xE10], imm32` verified by BLAKE3 hash
+        // and byte comparison inside `larp_loader::patch` before any title thread starts.
+        match unsafe { larp_loader::patch(base + spec.buffer_count_rva, &spec.buffer_count_bytes, &new_bytes) } {
+            Ok(()) => buffer_patched = true,
+            Err(e) => tracing::warn!(
+                "hook: audio buffer count at title+{:#x} not patched: {e}",
+                spec.buffer_count_rva
+            ),
+        }
+    }
+
+    let inline_wanted = !std::env::var("LARP_AUDIO_INLINE").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    });
+    let mut inline_patched = false;
+    if inline_wanted {
+        let mut new_bytes = spec.inline_mix_bytes;
+        new_bytes[6..10].copy_from_slice(&0u32.to_le_bytes());
+        // SAFETY: exact 10-byte `mov dword ptr [rip + ...], 2` -> `0`, checked before write.
+        match unsafe { larp_loader::patch(base + spec.inline_mix_rva, &spec.inline_mix_bytes, &new_bytes) } {
+            Ok(()) => inline_patched = true,
+            Err(e) => tracing::warn!(
+                "hook: audio inline mix at title+{:#x} not patched: {e}",
+                spec.inline_mix_rva
+            ),
+        }
+    }
+
+    let mut underrun_patched = false;
+    let mut new_cmp = spec.underrun_cmp_bytes;
+    new_cmp[3] = 0x77; // jnc (0x73) -> ja (0x77)
+    // SAFETY: exact 5-byte `cmp rcx, rax; jnc +0x14` -> `ja +0x14`, checked before write.
+    match unsafe { larp_loader::patch(base + spec.underrun_cmp_rva, &spec.underrun_cmp_bytes, &new_cmp) } {
+        Ok(()) => underrun_patched = true,
+        Err(e) => tracing::warn!(
+            "hook: audio underrun compare at title+{:#x} not patched: {e}",
+            spec.underrun_cmp_rva
+        ),
+    }
+
+    let f = &spec.audio_thread;
+    let pro_audio_hooked = match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            audio_thread_entry as *const () as usize,
+            &AUDIO_THREAD_ORIG,
+        )
+    } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                "hook: audio thread Pro Audio MMCSS detour at title+{:#x} not placed: {e}",
+                f.rva
+            );
+            false
+        }
+    };
+
+    let applied_blocks = if buffer_patched { blocks } else { 4 };
+    let buffer_ms = f64::from(applied_blocks) * 256.0 / 48.0;
+    tracing::info!(
+        blocks = applied_blocks,
+        ms = format_args!("{buffer_ms:.1}"),
+        source,
+        inline_mix = inline_patched,
+        underrun_fix = underrun_patched,
+        pro_audio_mmcss = pro_audio_hooked,
+        title_cores,
+        ram_gib = ram_bytes >> 30,
+        "audio anti-crackle active (LARP_AUDIO_BUFFER, LARP_AUDIO_INLINE)"
+    );
+}
+
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
@@ -3063,8 +3258,50 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, should_report_audio_change};
+    use super::{
+        FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, parse_audio_buffer_blocks,
+        resolve_audio_buffer_blocks, should_report_audio_change,
+    };
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn audio_buffer_resolution_handles_presets_ms_and_hardware_auto_sizing() {
+        assert_eq!(parse_audio_buffer_blocks("default"), None);
+        assert_eq!(parse_audio_buffer_blocks("auto"), None);
+        assert_eq!(parse_audio_buffer_blocks("low"), Some(4));
+        assert_eq!(parse_audio_buffer_blocks("normal"), Some(8));
+        assert_eq!(parse_audio_buffer_blocks("high"), Some(16));
+        assert_eq!(parse_audio_buffer_blocks("safe"), Some(24));
+        assert_eq!(parse_audio_buffer_blocks("85ms"), Some(16));
+        assert_eq!(parse_audio_buffer_blocks("128"), Some(24));
+        assert_eq!(parse_audio_buffer_blocks("12"), Some(12));
+        assert_eq!(parse_audio_buffer_blocks("500ms"), Some(36));
+        assert_eq!(parse_audio_buffer_blocks("1"), Some(4));
+
+        // High-spec (32 GiB RAM, 16 P-threads) -> auto 8 blocks (42.7 ms).
+        assert_eq!(
+            resolve_audio_buffer_blocks(None, None, 32 * 1024 * 1024 * 1024, 16),
+            (8, "auto")
+        );
+        // Low-spec / laptop (16 GiB RAM or <= 12 title threads like i7-13650HX 6P+8E) -> 16 blocks (85.3 ms).
+        assert_eq!(
+            resolve_audio_buffer_blocks(None, None, 16 * 1024 * 1024 * 1024, 16),
+            (16, "auto-lowspec")
+        );
+        assert_eq!(
+            resolve_audio_buffer_blocks(None, None, 32 * 1024 * 1024 * 1024, 12),
+            (16, "auto-lowspec")
+        );
+        // settings.ini overrides auto; LARP_AUDIO_BUFFER overrides settings.ini.
+        assert_eq!(
+            resolve_audio_buffer_blocks(None, Some("safe"), 32 * 1024 * 1024 * 1024, 16),
+            (24, "settings.ini")
+        );
+        assert_eq!(
+            resolve_audio_buffer_blocks(Some("low"), Some("safe"), 16 * 1024 * 1024 * 1024, 12),
+            (4, "LARP_AUDIO_BUFFER")
+        );
+    }
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {

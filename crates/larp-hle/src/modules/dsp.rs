@@ -17,7 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU8, Ordering, fence};
 use std::sync::{Mutex, OnceLock};
 
 mod convolution;
@@ -39,6 +39,16 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_SIZE: usize = 1024;
 
+/// `[layer] audio_reverb` setting from `settings.ini`: 0 = unset/default (on),
+/// 1 = off, 2 = on. Overridden by `LARP_DSP_REVERB`.
+static REVERB_SETTING: AtomicU8 = AtomicU8::new(0);
+
+/// Sets the CPU convolution reverb default from `settings.ini` (`[layer] audio_reverb`).
+/// Must be called before the title submits DSP work; `LARP_DSP_REVERB` wins over it.
+pub fn set_reverb_setting(enabled: bool) {
+    REVERB_SETTING.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+}
+
 /// Whether the CPU convolution reverb is enabled. Read once so the audio
 /// command path does not query the process environment for every block.
 fn reverb_enabled_value(value: Option<&str>) -> bool {
@@ -53,7 +63,10 @@ fn reverb_enabled_value(value: Option<&str>) -> bool {
 fn reverb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = reverb_enabled_value(std::env::var("LARP_DSP_REVERB").ok().as_deref());
+        let enabled = match std::env::var("LARP_DSP_REVERB").ok() {
+            Some(v) => reverb_enabled_value(Some(v.as_str())),
+            None => REVERB_SETTING.load(Ordering::Relaxed) != 1,
+        };
         if !enabled {
             tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
         }

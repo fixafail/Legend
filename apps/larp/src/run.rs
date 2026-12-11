@@ -43,6 +43,14 @@ pub fn run(
         keep_env.as_deref(),
         keep.as_deref(),
     ));
+    if let Some(reverb) = larp_hle::settings::layer_value(&settings, "audio_reverb") {
+        let t = reverb.trim();
+        if t.eq_ignore_ascii_case("off") || t == "0" || t.eq_ignore_ascii_case("false") {
+            larp_hle::modules::dsp::set_reverb_setting(false);
+        } else if t.eq_ignore_ascii_case("on") || t == "1" || t.eq_ignore_ascii_case("true") {
+            larp_hle::modules::dsp::set_reverb_setting(true);
+        }
+    }
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
@@ -255,6 +263,7 @@ pub fn run(
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
+    crate::hooks::audio_anti_crackle(&hash, image.base(), &settings);
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

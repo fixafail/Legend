@@ -299,6 +299,15 @@ pub fn background_core_count() -> usize {
     background_bound_to().map_or(0, |m| m.count_ones() as usize)
 }
 
+/// Number of logical processors available to the title's own threads (P-cores on
+/// hybrid CPUs under `LARP_CORES=fast`, or total logical threads otherwise).
+pub fn title_core_count() -> usize {
+    bound_to().map_or_else(
+        || std::thread::available_parallelism().map_or(8, |n| n.get()),
+        |m| m.count_ones() as usize,
+    )
+}
+
 fn chosen() -> Option<(usize, Option<usize>)> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);

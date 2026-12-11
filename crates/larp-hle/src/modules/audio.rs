@@ -20,7 +20,7 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -50,6 +50,176 @@ const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn heap_read() -> RwLockReadGuard<'static, Heap> {
+    HEAP.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn heap_write() -> RwLockWriteGuard<'static, Heap> {
+    HEAP.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Total installed physical RAM in bytes (0 if the OS query fails).
+pub fn total_system_ram_bytes() -> u64 {
+    static RAM_BYTES: OnceLock<u64> = OnceLock::new();
+    *RAM_BYTES.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::SystemInformation::{
+                GlobalMemoryStatusEx, MEMORYSTATUSEX,
+            };
+            let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            // SAFETY: valid initialized MEMORYSTATUSEX with dwLength set.
+            if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+                return status.ullTotalPhys;
+            }
+        }
+        0
+    })
+}
+
+/// Keeps a real-time audio thread registered with Windows MMCSS (`"Pro Audio"`)
+/// until the thread exits.
+pub struct ProAudioGuard {
+    #[cfg(windows)]
+    handle: isize,
+}
+
+#[cfg(windows)]
+impl Drop for ProAudioGuard {
+    fn drop(&mut self) {
+        if self.handle != 0
+            && let Some(api) = avrt_api()
+        {
+            // SAFETY: handle was returned by `AvSetMmThreadCharacteristicsW` on this thread.
+            unsafe { (api.revert)(self.handle) };
+        }
+    }
+}
+
+#[cfg(windows)]
+struct AvrtApi {
+    set_characteristics: unsafe extern "system" fn(*const u16, *mut u32) -> isize,
+    set_priority: Option<unsafe extern "system" fn(isize, i32) -> i32>,
+    revert: unsafe extern "system" fn(isize) -> i32,
+}
+
+#[cfg(windows)]
+fn avrt_api() -> Option<&'static AvrtApi> {
+    static API: OnceLock<Option<AvrtApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        const AVRT_DLL: &[u16] = &[
+            b'a' as u16, b'v' as u16, b'r' as u16, b't' as u16, b'.' as u16, b'd' as u16,
+            b'l' as u16, b'l' as u16, 0,
+        ];
+        // SAFETY: NUL-terminated UTF-16 library name; module stays loaded for process lifetime.
+        let module = unsafe { LoadLibraryW(AVRT_DLL.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: module is a live HMODULE and symbol names are NUL-terminated ASCII.
+        unsafe {
+            let set_c = GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast())?;
+            let revert = GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr().cast())?;
+            let set_p = GetProcAddress(module, c"AvSetMmThreadPriority".as_ptr().cast());
+            Some(AvrtApi {
+                set_characteristics: std::mem::transmute(set_c),
+                set_priority: set_p.map(|p| std::mem::transmute(p)),
+                revert: std::mem::transmute(revert),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// Disables Windows EcoQoS (`ThreadPowerThrottling`) on the calling thread so
+/// Intel Thread Director / Windows 11 scheduler does not demote audio threads
+/// to efficiency cores or throttle them under CPU load.
+#[cfg(windows)]
+fn disable_thread_ecoqos() {
+    type SetThreadInfoFn =
+        unsafe extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32;
+    static SET_INFO: OnceLock<Option<SetThreadInfoFn>> = OnceLock::new();
+    let Some(set_info) = *SET_INFO.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        const KERNEL32: &[u16] = &[
+            b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
+            b'3' as u16, b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        // SAFETY: kernel32.dll is always loaded in Win32 processes.
+        unsafe {
+            let h = GetModuleHandleW(KERNEL32.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            let p = GetProcAddress(h, c"SetThreadInformation".as_ptr().cast())?;
+            Some(std::mem::transmute(p))
+        }
+    }) else {
+        return;
+    };
+
+    #[repr(C)]
+    struct ThreadPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    const THREAD_POWER_THROTTLING: i32 = 3;
+    const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    let state = ThreadPowerThrottlingState {
+        version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: 0,
+    };
+    // SAFETY: valid current thread pseudo-handle and properly sized struct.
+    unsafe {
+        let thread = windows_sys::Win32::System::Threading::GetCurrentThread();
+        let _ = set_info(
+            thread.cast(),
+            THREAD_POWER_THROTTLING,
+            (&state as *const ThreadPowerThrottlingState).cast(),
+            std::mem::size_of::<ThreadPowerThrottlingState>() as u32,
+        );
+    }
+}
+
+/// Registers the calling thread with Windows MMCSS `"Pro Audio"` (`AVRT_PRIORITY_CRITICAL`
+/// when `critical` is true, `AVRT_PRIORITY_HIGH` otherwise) and disables EcoQoS power
+/// throttling for the lifetime of the returned guard.
+pub fn enter_pro_audio_thread(critical: bool) -> ProAudioGuard {
+    #[cfg(windows)]
+    {
+        disable_thread_ecoqos();
+        let mut handle = 0isize;
+        if let Some(api) = avrt_api() {
+            const PRO_AUDIO: &[u16] = &[
+                b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16, b'u' as u16,
+                b'd' as u16, b'i' as u16, b'o' as u16, 0,
+            ];
+            let mut task_index = 0u32;
+            // SAFETY: NUL-terminated UTF-16 task name and valid out pointer.
+            handle = unsafe { (api.set_characteristics)(PRO_AUDIO.as_ptr(), &mut task_index) };
+            if handle != 0
+                && let Some(set_priority) = api.set_priority
+            {
+                // AVRT_PRIORITY_CRITICAL = 2, AVRT_PRIORITY_HIGH = 1.
+                let prio = if critical { 2 } else { 1 };
+                // SAFETY: valid MMCSS handle returned above.
+                unsafe { set_priority(handle, prio) };
+            }
+        }
+        ProAudioGuard { handle }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = critical;
+        ProAudioGuard {}
+    }
 }
 
 // The APU heap.
@@ -102,7 +272,7 @@ struct Heap {
     sizes: [u32; 2],
 }
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
+static HEAP: RwLock<Heap> = RwLock::new(Heap {
     blocks: BTreeMap::new(),
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
@@ -177,36 +347,46 @@ impl HeapRefusal {
 }
 
 /// Zeroed host memory and its device address.
+///
+/// Allocates and optionally `VirtualLock`s host pages *outside* `HEAP`'s write
+/// lock so concurrent `heap_slice` readers on the XMA decoder thread are never
+/// stalled behind OS page zeroing or working-set lock syscalls.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = lock(&HEAP);
-    let fit = Layout::from_size_align(size.max(1), align.max(16))
-        .ok()
-        .and_then(|layout| {
-            let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-            Some((layout, apu))
-        });
-    let Some((layout, apu)) = fit else {
+    let Ok(layout) = Layout::from_size_align(size.max(1), align.max(16)) else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
+    };
+    let Ok(apu_len) = u32::try_from(layout.size()) else {
+        return Err(HeapRefusal::NoDeviceRange { size, align });
+    };
+    let apu = {
+        let mut heap = heap_write();
+        let Some(apu) = heap.take(apu_len, align as u32) else {
+            return Err(HeapRefusal::NoDeviceRange { size, align });
+        };
+        apu
     };
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
+        heap_write().give_back(apu, apu + apu_len);
         return Err(HeapRefusal::HostAllocator {
             len_bytes: layout.size(),
         });
     }
-    let locked = lock_audio_pages(ptr, layout.size());
-    heap.blocks.insert(
-        ptr as usize,
-        Block {
-            size,
-            apu,
-            backing: Arc::new(Backing { ptr, layout, locked }),
-            non_cached,
-        },
-    );
-    heap.by_apu.insert(apu, ptr as usize);
+    let locked = lock_audio_pages(ptr, layout.size(), non_cached);
+    {
+        let mut heap = heap_write();
+        heap.blocks.insert(
+            ptr as usize,
+            Block {
+                size,
+                apu,
+                backing: Arc::new(Backing { ptr, layout, locked }),
+                non_cached,
+            },
+        );
+        heap.by_apu.insert(apu, ptr as usize);
+    }
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -217,7 +397,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
 
 fn heap_free(ptr: *mut u8) {
     let block = {
-        let mut heap = lock(&HEAP);
+        let mut heap = heap_write();
         let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
             return;
         };
@@ -230,21 +410,6 @@ fn heap_free(ptr: *mut u8) {
     drop(block);
 }
 
-
-/// An opt-in `LARP_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
-/// `off` or `false` means off.
-fn env_switch_on(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        Err(_) => false,
-    }
-}
 
 /// Whether a `LARP_*` switch, given as the environment would return it, is on.
 #[cfg(test)]
@@ -261,30 +426,75 @@ fn env_switch_on_value(var: Option<&str>) -> bool {
     }
 }
 
-/// Whether APU heap blocks stay in the process's working set
-/// (`LARP_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
-/// heap; when a long session has paged most of larp's committed memory out,
-/// a burst of new voices (a camera move) waits on those pages and the mixer
-/// misses its deadline, which is heard as crackle. Locking the heap keeps
-/// those pages resident. Off until asked; at most 1 GiB is locked.
-fn audio_lock() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_AUDIO_LOCK"))
+/// Working-set locking policy for APU heap allocations (`LARP_AUDIO_LOCK`).
+///
+/// * Default (unset): auto-locks only small non-cached XMA ring buffers
+///   (`<= 4 MiB`, up to 64 MiB on `<= 16 GiB` RAM / 128 MiB on `> 16 GiB` RAM)
+///   so hot XMA rings never page-fault on 16 GB rigs under commit pressure.
+/// * `LARP_AUDIO_LOCK=1` (`on`/`true`): locks all APU heap allocations up to 1 GiB.
+/// * `LARP_AUDIO_LOCK=0` (`off`/`false`): disables all `VirtualLock` calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioLockMode {
+    Off,
+    AutoSmallRings,
+    All,
+}
+
+fn parse_audio_lock_mode(var: Option<&str>) -> AudioLockMode {
+    match var.map(str::trim) {
+        None | Some("") => AudioLockMode::AutoSmallRings,
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false") =>
+        {
+            AudioLockMode::Off
+        }
+        Some(v) if v.eq_ignore_ascii_case("auto") => AudioLockMode::AutoSmallRings,
+        Some(_) => AudioLockMode::All,
+    }
+}
+
+fn audio_lock_mode() -> AudioLockMode {
+    static MODE: OnceLock<AudioLockMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_audio_lock_mode(std::env::var("LARP_AUDIO_LOCK").ok().as_deref()))
+}
+
+fn audio_lock_cap_bytes(mode: AudioLockMode, ram_bytes: u64) -> usize {
+    match mode {
+        AudioLockMode::Off => 0,
+        AudioLockMode::All => AUDIO_LOCK_CAP,
+        AudioLockMode::AutoSmallRings => {
+            if ram_bytes > 0 && ram_bytes <= 18 * 1024 * 1024 * 1024 {
+                64 << 20
+            } else {
+                128 << 20
+            }
+        }
+    }
 }
 
 /// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
 static AUDIO_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const AUDIO_LOCK_CAP: usize = 1 << 30;
+const AUTO_RING_LOCK_MAX_BLOCK: usize = 4 << 20;
 
 /// Holds a newly allocated APU heap block in the working set; false if the
-/// switch is off, the cap is full, or Windows refused.
-fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
-    if !audio_lock() || size == 0 {
+/// policy skips it, the cap is full, or Windows refused.
+fn lock_audio_pages(ptr: *mut u8, size: usize, non_cached: bool) -> bool {
+    let mode = audio_lock_mode();
+    if size == 0 || mode == AudioLockMode::Off {
         return false;
     }
+    if mode == AudioLockMode::AutoSmallRings && (!non_cached || size > AUTO_RING_LOCK_MAX_BLOCK) {
+        return false;
+    }
+    let cap = audio_lock_cap_bytes(mode, total_system_ram_bytes());
     let held = AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
-    if held.saturating_add(size) > AUDIO_LOCK_CAP {
-        tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap");
+    if held.saturating_add(size) > cap {
+        if mode == AudioLockMode::All {
+            tracing::warn!(size, held, cap, "audio heap block not locked: cap reached");
+        }
         return false;
     }
     #[cfg(windows)]
@@ -293,20 +503,23 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
         };
-        // Grow the working-set quota so VirtualLock can keep these pages.
-        let process = unsafe { GetCurrentProcess() };
-        let (mut min, mut max) = (0usize, 0usize);
-        // SAFETY: this process, and two outputs for its working-set quota.
-        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
-        if got {
-            let need = size.saturating_mul(2).max(64 << 20);
-            let min = min.saturating_add(need);
-            let max = max.max(min).saturating_add(need);
-            // SAFETY: this process; the sizes are the current quota plus the block.
-            unsafe { SetProcessWorkingSetSize(process, min, max) };
-        }
+        // Fast path: try VirtualLock directly first without inflating the
+        // process's minimum working set on every small ring allocation.
         // SAFETY: a heap block we just allocated, of `size` bytes.
-        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        let mut ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        if !ok {
+            let process = unsafe { GetCurrentProcess() };
+            let (mut min, mut max) = (0usize, 0usize);
+            // SAFETY: this process, and two outputs for its working-set quota.
+            if unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0 {
+                let need = size.saturating_mul(2).max(4 << 20);
+                let min = min.saturating_add(need);
+                let max = max.max(min).saturating_add(need);
+                // SAFETY: this process; grow quota just enough for the retry.
+                unsafe { SetProcessWorkingSetSize(process, min, max) };
+                ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+            }
+        }
         if ok {
             AUDIO_LOCKED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
             if size >= 1 << 20 {
@@ -315,7 +528,7 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
                     "audio heap kept in the working set (LARP_AUDIO_LOCK)"
                 );
             }
-        } else {
+        } else if mode == AudioLockMode::All {
             tracing::warn!(size, "VirtualLock of an audio heap block was refused");
         }
         ok
@@ -351,7 +564,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     if cached == 0 {
         return E_INVALIDARG;
     }
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     if heap.created {
         return ALREADY_ALLOCATED;
     }
@@ -368,7 +581,7 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     match heap.blocks.range(..=ptr).next_back() {
         Some((&start, block)) if ptr < start + block.size.max(1) => {
             block.apu + (ptr - start) as u32
@@ -379,7 +592,7 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     (apu < start.saturating_add(block.size.max(1) as u32))
@@ -424,7 +637,7 @@ impl HeapSlice {
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all, keeping the backing allocation alive until the returned handle drops.
 fn heap_slice(apu: u32, len: usize) -> Option<HeapSlice> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     let offset = (apu - start) as usize;
@@ -491,7 +704,7 @@ pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> 
     if state.is_null() {
         return E_INVALIDARG;
     }
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     if !heap.created {
         return NOT_ALLOCATED;
     }
@@ -1330,11 +1543,12 @@ fn wake_decoder() {
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+            .map_or(2, |p| p.clamp(-2, 2));
+        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY, MMCSS Pro Audio)");
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
+                let _pro_audio = enter_pro_audio_thread(false);
                 #[cfg(windows)]
                 if priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1707,6 +1921,23 @@ mod tests {
     }
 
     #[test]
+    fn audio_lock_mode_auto_locks_small_non_cached_rings_and_respects_overrides() {
+        assert_eq!(parse_audio_lock_mode(None), AudioLockMode::AutoSmallRings);
+        assert_eq!(parse_audio_lock_mode(Some("")), AudioLockMode::AutoSmallRings);
+        assert_eq!(parse_audio_lock_mode(Some("auto")), AudioLockMode::AutoSmallRings);
+        assert_eq!(parse_audio_lock_mode(Some("0")), AudioLockMode::Off);
+        assert_eq!(parse_audio_lock_mode(Some("off")), AudioLockMode::Off);
+        assert_eq!(parse_audio_lock_mode(Some("FALSE")), AudioLockMode::Off);
+        assert_eq!(parse_audio_lock_mode(Some("1")), AudioLockMode::All);
+        assert_eq!(parse_audio_lock_mode(Some("on")), AudioLockMode::All);
+
+        assert_eq!(audio_lock_cap_bytes(AudioLockMode::Off, 32 << 30), 0);
+        assert_eq!(audio_lock_cap_bytes(AudioLockMode::AutoSmallRings, 16 << 30), 64 << 20);
+        assert_eq!(audio_lock_cap_bytes(AudioLockMode::AutoSmallRings, 32 << 30), 128 << 20);
+        assert_eq!(audio_lock_cap_bytes(AudioLockMode::All, 16 << 30), AUDIO_LOCK_CAP);
+    }
+
+    #[test]
     fn the_coprocessor_table_has_room_after_its_last_method() {
         let bytes = size_of::<AcpMethods>();
         assert!(bytes >= (6 + 8) * 8, "{bytes} bytes of table");
@@ -1763,7 +1994,7 @@ mod tests {
         assert_eq!(ApuAlloc(&mut c, &mut apu_c, 0x800, 0x800, 1), S_OK);
         // The freed range is free again, whichever part `c` took.
         assert!(
-            lock(&HEAP)
+            heap_read()
                 .free
                 .iter()
                 .any(|(&s, &e)| s <= apu_a + 0x800 && apu_a + 0x1000 <= e)
