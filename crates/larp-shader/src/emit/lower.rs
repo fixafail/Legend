@@ -19507,14 +19507,20 @@ mod int_image_load_tests {
         let sel = vop2(0x01, 6, 7, V + 6);
         let selected = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, ceil]));
         let sel_plain = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
-        // The correction's own binary operations: the estimate and the check.
-        const CORRECTION: usize = 21;
-        assert_eq!(ceiled - plain, CORRECTION, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
-        assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
+        // The correction's own binary operations: 21 raw binops, or 19 once IDIOMS
+        // fuses `(ab >> 23) & 0xFF` into `dx.op.tertiary.i32(Ubfe, 8, 23, ab)`.
+        let correction =
+            if crate::emit::shader_opt() & crate::emit::bitcode::opt::IDIOMS != 0 {
+                19
+            } else {
+                21
+            };
+        assert_eq!(ceiled - plain, correction, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
+        assert_eq!(selected - sel_plain, correction, "rcp, select, mul, select, ceil");
         assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
         assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
         let k = madak - madak_plain;
-        assert_eq!(k, CORRECTION, "ceil(x * rcp(y) + k): {madak} vs {madak_plain}");
+        assert_eq!(k, correction, "ceil(x * rcp(y) + k): {madak} vs {madak_plain}");
     }
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
