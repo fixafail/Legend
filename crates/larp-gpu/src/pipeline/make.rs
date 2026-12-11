@@ -976,6 +976,8 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+/// Compute pipelines queued and not made yet (subset of [`WAITING`]).
+static WAITING_COMPUTE: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
@@ -1536,7 +1538,7 @@ fn make_here(p: &Pending) {
     super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p.computes());
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -1998,13 +2000,66 @@ pub fn wait_until_all_made() {
 
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
+/// Compute pipelines made of those ever queued (subset of [`FINISHED`]).
+static FINISHED_COMPUTE: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
-fn finished() {
+fn finished(computes: bool) {
+    if computes {
+        FINISHED_COMPUTE.fetch_add(1, Ordering::Relaxed);
+        WAITING_COMPUTE.fetch_sub(1, Ordering::Relaxed);
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
     }
+}
+
+/// Relative compile-time weight of a compute pipeline vs. a graphics pipeline
+/// when compiling without cached driver blobs. Compute pipelines drain ahead of
+/// graphics (`Queue::compute_queued`) and take roughly 15-25x longer each in
+/// the host driver; weighting them keeps the progress bar moving smoothly
+/// during the compute phase instead of stalling at 1-2% for minutes.
+const COMPUTE_COMPILE_WEIGHT: u64 = 20;
+
+/// Weighted progress for the top pipeline banner (monotonic within a batch,
+/// no ETA). Returns `(meter_filled, display_pct, optional_phase_tag)`.
+fn weighted_progress(
+    made: u64,
+    of: u64,
+    compute_made: u64,
+    compute_waiting: u64,
+    loading_cache: bool,
+    floor_filled: u16,
+) -> (u16, u8, Option<&'static str>) {
+    if of == 0 {
+        return (u16::MAX, 100, None);
+    }
+    let waiting = of.saturating_sub(made);
+    let c_made = compute_made.min(made);
+    let c_wait = compute_waiting.min(waiting);
+    let g_made = made.saturating_sub(c_made);
+    let g_wait = waiting.saturating_sub(c_wait);
+    let c_weight = if loading_cache { 1 } else { COMPUTE_COMPILE_WEIGHT };
+    let done_w = u128::from(c_made) * u128::from(c_weight) + u128::from(g_made);
+    let total_w = u128::from(c_made + c_wait) * u128::from(c_weight) + u128::from(g_made + g_wait);
+    let raw_filled = if total_w == 0 {
+        u16::MAX
+    } else {
+        ((done_w * u128::from(u16::MAX)) / total_w).min(u128::from(u16::MAX)) as u16
+    };
+    let filled = if made >= of { u16::MAX } else { raw_filled.max(floor_filled).min(u16::MAX - 1) };
+    let mut pct = ((u32::from(filled) * 100 + u32::from(u16::MAX) / 2) / u32::from(u16::MAX)).min(100) as u8;
+    if made < of && pct == 100 {
+        pct = 99;
+    }
+    let has_both = (c_made + c_wait) > 0 && (g_made + g_wait) > 0;
+    let phase = if !loading_cache && has_both {
+        if c_wait > 0 { Some("Compute") } else { Some("Graphics") }
+    } else {
+        None
+    };
+    (filled, pct, phase)
 }
 
 /// Starts the thread that shows the queue's progress across the top of
@@ -2018,10 +2073,12 @@ fn progress() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
+        let mut batch_compute_from = FINISHED_COMPUTE.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut max_filled: u16 = 0;
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, u16, Option<&'static str>, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         loop {
@@ -2050,7 +2107,9 @@ fn progress() {
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
+            let compute_waiting = WAITING_COMPUTE.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            let compute_made = FINISHED_COMPUTE.load(Ordering::Relaxed).saturating_sub(batch_compute_from);
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
@@ -2096,8 +2155,10 @@ fn progress() {
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
+                    batch_compute_from = FINISHED_COMPUTE.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    max_filled = 0;
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -2106,9 +2167,19 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            let (filled, pct, phase) = weighted_progress(
+                made,
+                of,
+                compute_made,
+                compute_waiting,
+                loading_cache,
+                max_filled,
+            );
+            max_filled = filled;
+            let key = (made, of, filled, phase, loading_cache);
+            if (hold || of >= SHOWN_FROM) && shown != Some(key) {
+                shown = Some(key);
+                crate::overlay::show_at_top(progress_panel(made, of, filled, pct, phase, loading_cache));
             }
         }
     });
@@ -2119,23 +2190,33 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it, the panel widened
-/// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+/// The progress panel: phase-weighted percent + count (no ETA) and a bar under
+/// it, the panel widened for longer translated titles ([`crate::overlay::Panel::fit`]).
+fn progress_panel(
+    made: u64,
+    of: u64,
+    filled: u16,
+    pct: u8,
+    phase: Option<&str>,
+    loading_cache: bool,
+) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
+    const COLUMNS: u16 = 44;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
-    let title = larp_core::i18n::text(key);
-    let count = format!("{made} / {of}");
+    let base_title = larp_core::i18n::text(key);
+    let title = match phase {
+        Some(tag) => format!("{base_title} [{tag}]"),
+        None => base_title.into(),
+    };
+    let count = format!("{pct}%  {made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
     Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
                 band: Band::Plain,
                 spans: vec![
-                    Span { column: 0, text: title.into(), tone: Tone::Text },
+                    Span { column: 0, text: title, tone: Tone::Text },
                     Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
@@ -2376,6 +2457,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
+            if p.computes() {
+                WAITING_COMPUTE.fetch_add(1, Ordering::Relaxed);
+            }
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
@@ -2566,7 +2650,7 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        finished(p.computes());
                     }
                 });
             if let Err(e) = spawned {
@@ -4225,5 +4309,44 @@ mod leave_out_tests {
         assert_eq!(drawn_resident_cap(8 << 30), 2_500);
         assert_eq!(drawn_resident_cap(12 << 30), 4_500);
         assert_eq!(drawn_resident_cap(16 << 30), 8_000);
+    }
+
+    #[test]
+    fn weighted_progress_advances_smoothly_through_compute_and_graphics_without_eta() {
+        use super::{progress_panel, weighted_progress};
+
+        // Typical cold GTA 6 batch: 2,200 compute + 81,589 graphics = 83,789 total.
+        // At 1,322 compute done (previously stuck at 1.5%), weighted progress is ~21%.
+        let (f_mid_c, pct_mid_c, phase_mid_c) = weighted_progress(1_322, 83_789, 1_322, 878, false, 0);
+        assert_eq!(phase_mid_c, Some("Compute"));
+        assert!((18..=24).contains(&pct_mid_c), "expected ~21%, got {pct_mid_c}%");
+
+        // All 2,200 compute done -> Graphics phase begins around ~35% and stays monotonic.
+        let (f_end_c, pct_end_c, phase_end_c) = weighted_progress(2_200, 83_789, 2_200, 0, false, f_mid_c);
+        assert_eq!(phase_end_c, Some("Graphics"));
+        assert!(f_end_c > f_mid_c && (32..=38).contains(&pct_end_c), "got {pct_end_c}%");
+
+        // Growing `of` while listed() is still queueing never moves the bar backward.
+        let (f_floor, _, _) = weighted_progress(100, 83_789, 100, 2_100, false, f_mid_c);
+        assert_eq!(f_floor, f_mid_c);
+
+        // One item remaining never displays 100%; completion displays 100%.
+        let (_, pct_almost, _) = weighted_progress(83_788, 83_789, 2_200, 0, false, f_end_c);
+        assert_eq!(pct_almost, 99);
+        let (f_done, pct_done, _) = weighted_progress(83_789, 83_789, 2_200, 0, false, f_end_c);
+        assert_eq!((f_done, pct_done), (u16::MAX, 100));
+
+        // Warm cache load uses linear 1:1 weighting and omits phase tags.
+        let (_, pct_warm, phase_warm) = weighted_progress(41_895, 83_789, 2_200, 0, true, 0);
+        assert_eq!(phase_warm, None);
+        assert_eq!(pct_warm, 50);
+
+        // Banner text includes percent, phase tag, and counts, and never mentions ETA.
+        let panel = progress_panel(1_322, 83_789, f_mid_c, pct_mid_c, phase_mid_c, false);
+        let text: String = panel.rows[0].spans.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("[Compute]"), "banner missing phase tag: {text}");
+        assert!(text.contains(&format!("{pct_mid_c}%")), "banner missing percent: {text}");
+        assert!(text.contains("1322 / 83789"), "banner missing count: {text}");
+        assert!(!text.to_ascii_lowercase().contains("eta"), "banner must not show ETA: {text}");
     }
 }

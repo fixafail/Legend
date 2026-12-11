@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use larp_shader::{Container, FourCC, native_programs};
@@ -108,23 +108,43 @@ pub fn run(path: PathBuf, jobs: Option<usize>) -> Result<()> {
         return Ok(());
     }
 
+    // Schedule largest shader containers first (LPT) to avoid long single-thread
+    // tail stragglers and pair with byte-weighted progress so the C64 copperbar
+    // advances smoothly from second 1 (zero ETA).
+    unique_containers.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+    let total_weight: u64 = unique_containers
+        .iter()
+        .map(|b| (b.len() as u64).max(1))
+        .sum::<u64>()
+        .max(1);
+
     let next = AtomicUsize::new(0);
     let completed = AtomicUsize::new(0);
-    let report_lock = Mutex::new(0usize);
+    let done_weight = AtomicU64::new(0);
+    let report_lock = Mutex::new((0usize, Instant::now()));
 
     std::thread::scope(|s| {
         for _ in 0..threads.min(total) {
             s.spawn(|| {
                 while let Some(bytes) = unique_containers.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let _ = larp_gpu::prewarm::translate_to_cache(bytes);
+                    let w = (bytes.len() as u64).max(1);
+                    let cur_w = done_weight.fetch_add(w, Ordering::Relaxed) + w;
                     let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    if ((done & 63) == 0 || done == total)
-                        && let Ok(mut last) = report_lock.try_lock()
-                        && done > *last
+                    let periodic = (done & 15) == 0 || done == total;
+                    if let Ok(mut state) = report_lock.try_lock()
+                        && done > state.0
+                        && (periodic || state.1.elapsed() >= Duration::from_millis(200))
                     {
-                        *last = done;
+                        state.0 = done;
+                        state.1 = Instant::now();
                         let (hits, misses) = larp_gpu::prewarm::counts();
-                        flush_line(&format!("PREWARM {done} {total} {hits} {misses}"));
+                        let permille = if done >= total {
+                            1000
+                        } else {
+                            ((cur_w.saturating_mul(1000)) / total_weight).clamp(1, 999)
+                        };
+                        flush_line(&format!("PREWARM {done} {total} {hits} {misses} {permille}"));
                     }
                 }
             });

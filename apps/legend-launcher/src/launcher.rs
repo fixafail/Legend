@@ -16,8 +16,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::c64_intro::{
-    IntroHandle, parse_prewarm_line, process_has_visible_window, run_native_gdi_window,
-    should_show_cold_intro, status_from_log_line,
+    IntroHandle, boot_progress_from_log_line, parse_prewarm_line, process_has_visible_window,
+    run_native_gdi_window, should_show_cold_intro, status_from_log_line,
 };
 use crate::config::{LauncherConfig, c64_hud_title};
 use crate::settings_ini::GraphicsSettings;
@@ -225,7 +225,7 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
                                 reader_handle.set_sub_hud(sub);
                             }
                             if let Some(p) = upd.progress_permille {
-                                reader_handle.set_progress_permille(p);
+                                reader_handle.advance_progress_permille(p);
                             }
                         }
                         line.clear();
@@ -262,7 +262,8 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
         }
 
         // Stage 2: Launch the game engine and close the C64 intro the instant the game window opens.
-        monitor_handle.set_sub_hud("STARTING GAME ENGINE...");
+        monitor_handle.set_sub_hud("STARTING GAME ENGINE  5 PCT");
+        monitor_handle.set_progress_permille(50);
         let Ok((mut child, log_path)) = plan.spawn() else {
             monitor_handle.request_close();
             return;
@@ -282,6 +283,10 @@ pub fn execute_handoff(plan: LaunchPlan) -> Result<()> {
                     file_offset = file_offset.saturating_add(n as u64);
                     if let Some(status) = status_from_log_line(&line) {
                         monitor_handle.set_status(status);
+                    }
+                    if let Some((sub_hud, permille)) = boot_progress_from_log_line(&line) {
+                        monitor_handle.set_sub_hud(sub_hud);
+                        monitor_handle.advance_progress_permille(permille);
                     }
                     line.clear();
                 }

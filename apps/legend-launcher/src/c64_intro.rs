@@ -95,8 +95,18 @@ pub fn parse_prewarm_line(line: &str) -> Option<PrewarmUpdate> {
         if total == 0 {
             return None;
         }
-        let permille = ((done.saturating_mul(1000)) / total).clamp(1, 1000) as u32;
-        let pct = (permille / 10).min(100);
+        // Optional 3rd/4th = hits/misses, optional 5th = byte-weighted permille (1..=1000).
+        let _hits = parts.next();
+        let _misses = parts.next();
+        let permille = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|p| p.clamp(1, 1000))
+            .unwrap_or_else(|| ((done.saturating_mul(1000)) / total).clamp(1, 1000) as u32);
+        let mut pct = (permille / 10).min(100);
+        if done < total && pct == 100 {
+            pct = 99;
+        }
         return Some(PrewarmUpdate {
             scroller: None,
             sub_hud: Some(format!("SHADERS  {done} / {total}  {pct} PCT")),
@@ -146,6 +156,34 @@ pub fn status_from_log_line(line: &str) -> Option<String> {
     }
     if trimmed.contains("pipeline") && (trimmed.contains("queued") || trimmed.contains("compiling") || trimmed.contains("warming")) {
         return Some("BUILDING DIRECT3D 12 PIPELINE STATE OBJECTS".to_owned());
+    }
+    None
+}
+
+/// Maps `LegendRun.exe run` boot milestones to smooth Stage-2 C64 copperbar
+/// progress (`sub_hud`, `permille` in `1..=1000`, strictly zero ETA).
+pub fn boot_progress_from_log_line(line: &str) -> Option<(&'static str, u32)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("build ") || trimmed.starts_with("build\t") {
+        return Some(("LOADING TITLE BINARY  15 PCT", 150));
+    }
+    if trimmed.starts_with("bound ") || trimmed.starts_with("bound\t") {
+        return Some(("BINDING XBOX SERIES HLE  35 PCT", 350));
+    }
+    if trimmed.contains("D3D12 device made") {
+        return Some(("D3D12 DEVICE READY  55 PCT", 550));
+    }
+    if trimmed.contains("creations in earlier runs are queued") {
+        return Some(("QUEUING PIPELINES  75 PCT", 750));
+    }
+    if trimmed.contains("every queued one is made") {
+        return Some(("PIPELINES READY  95 PCT", 950));
+    }
+    if trimmed.contains("render phases are built") {
+        return Some(("OPENING GAME WINDOW  99 PCT", 990));
     }
     None
 }
@@ -400,6 +438,13 @@ impl IntroHandle {
     pub fn set_progress_permille(&self, permille: u32) {
         self.progress_permille
             .store(permille.min(1000), Ordering::Relaxed);
+    }
+
+    /// Monotonically advances the copperbar within the active stage so
+    /// concurrent updates never slide backward.
+    pub fn advance_progress_permille(&self, permille: u32) {
+        self.progress_permille
+            .fetch_max(permille.min(1000), Ordering::Relaxed);
     }
 
     pub fn request_close(&self) {
@@ -847,7 +892,21 @@ mod tests {
 
         let mid = parse_prewarm_line("PREWARM 13042 26084 100 12942").unwrap();
         assert_eq!(mid.progress_permille, Some(500));
-        assert!(mid.sub_hud.unwrap().contains("50 PCT"));
+        assert!(mid.sub_hud.as_deref().unwrap().contains("50 PCT"));
+
+        // Optional 5th weighted permille overrides linear ratio cleanly (e.g., heavy early shaders) with no ETA.
+        let weighted = parse_prewarm_line("PREWARM 1322 26084 0 1322 240").unwrap();
+        assert_eq!(weighted.progress_permille, Some(240));
+        let weighted_hud = weighted.sub_hud.unwrap();
+        assert!(weighted_hud.contains("24 PCT"), "got {weighted_hud}");
+        assert!(!weighted_hud.contains("ETA"));
+
+        // Stage-2 boot milestones climb monotonically with no ETA.
+        let b1 = boot_progress_from_log_line("build  Xbox Series master").unwrap();
+        let b2 = boot_progress_from_log_line("INFO larp_gpu::host: host device: D3D12 device made").unwrap();
+        let b3 = boot_progress_from_log_line("INFO larp_gpu::pipeline::make: pipelines: every queued one is made").unwrap();
+        assert!(b1.1 < b2.1 && b2.1 < b3.1);
+        assert!(!b1.0.contains("ETA") && !b2.0.contains("ETA") && !b3.0.contains("ETA"));
 
         let done = parse_prewarm_line("PREWARM_DONE 26084 26084 100 25984 42000").unwrap();
         assert_eq!(done.progress_permille, Some(1000));
