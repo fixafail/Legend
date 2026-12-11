@@ -801,7 +801,7 @@ impl LegendApp {
                                     format_bytes(self.hw.cache.pipelines_bytes),
                                 ),
                             );
-                            let launch_mode = if self.hw.cache.shaders_files < 100 {
+                            let launch_mode = if self.hw.cache.needs_shader_prewarm() {
                                 "Cold Cache -> C64 Shader Prewarm -> Auto-Launch"
                             } else if should_show_cold_intro(&self.hw.cache, false) {
                                 "Pipeline Warm -> 50-Hz C64 Intro -> Auto-Launch"

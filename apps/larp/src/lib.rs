@@ -33,6 +33,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 pub use agility::{D3D12SDKPath, D3D12SDKVersion};
 
+/// Build commit identifier baked by `apps/larp/build.rs`, shared with the launcher's
+/// prewarm stamp check so shader pre-warming re-runs automatically after translator updates.
+pub const COMMIT_BUILT: &str = env!("LARP_COMMIT_BUILT");
+
 #[derive(Parser)]
 #[command(
     name = "larp",

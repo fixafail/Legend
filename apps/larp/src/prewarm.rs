@@ -133,6 +133,15 @@ pub fn run(path: PathBuf, jobs: Option<usize>) -> Result<()> {
 
     let (hits, misses) = larp_gpu::prewarm::counts();
     let elapsed_ms = started.elapsed().as_millis();
+    // Write build-scoped completion stamp so the launcher knows this exact build's
+    // shader prewarm finished and subsequent launches skip straight into the game (0 ms).
+    if let Ok(shaders_dir) = cfg.cache_subdir("shaders") {
+        let stamp_path = shaders_dir.join(".legend-prewarm.stamp");
+        let _ = std::fs::write(
+            &stamp_path,
+            format!("commit={}\ntotal={total}\n", crate::COMMIT_BUILT),
+        );
+    }
     flush_line(&format!("PREWARM_DONE {total} {total} {hits} {misses} {elapsed_ms}"));
     Ok(())
 }

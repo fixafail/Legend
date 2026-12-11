@@ -93,8 +93,7 @@ impl LaunchPlan {
         }
 
         let show_cold_intro = should_show_cold_intro(&cache_stats, prewarm_requested);
-        let needs_shader_prewarm =
-            prewarm_requested || (show_cold_intro && cache_stats.shaders_files < 100);
+        let needs_shader_prewarm = prewarm_requested || cache_stats.needs_shader_prewarm();
 
         Ok(Self {
             runtime_exe,

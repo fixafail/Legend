@@ -162,7 +162,8 @@ impl LauncherConfig {
         launcher_base_dir().unwrap_or_else(|| PathBuf::from("."))
     }
 
-    /// Resolves effective `LARP_DATA_DIR` (explicit config > env var > `<root>/data` if present > `%LOCALAPPDATA%\larp\data`).
+    /// Resolves effective `LARP_DATA_DIR` (explicit config > env var > portable `<exe_dir>/data`
+    /// when install folder is writable > `%LOCALAPPDATA%\Legend\data`).
     pub fn resolved_data_dir(&self) -> PathBuf {
         let trimmed = self.data_dir.trim();
         if !trimmed.is_empty() {
@@ -171,14 +172,16 @@ impl LauncherConfig {
         if let Some(env) = env_path("LARP_DATA_DIR") {
             return env;
         }
-        let root_data = self.resolved_runtime_root().join("data");
-        if root_data.is_dir() {
+        let root = self.resolved_runtime_root();
+        let root_data = root.join("data");
+        if root_data.is_dir() || is_dir_writable(&root) {
             return root_data;
         }
-        default_larp_dir("data").unwrap_or(root_data)
+        default_legend_dir("data").unwrap_or(root_data)
     }
 
-    /// Resolves effective `LARP_CACHE_DIR` (explicit config > env var > `<root>/cache` if present > `%LOCALAPPDATA%\larp\cache`).
+    /// Resolves effective `LARP_CACHE_DIR` (explicit config > env var > portable `<exe_dir>/cache`
+    /// when install folder is writable > `%LOCALAPPDATA%\Legend\cache`).
     pub fn resolved_cache_dir(&self) -> PathBuf {
         let trimmed = self.cache_dir.trim();
         if !trimmed.is_empty() {
@@ -187,11 +190,12 @@ impl LauncherConfig {
         if let Some(env) = env_path("LARP_CACHE_DIR") {
             return env;
         }
-        let root_cache = self.resolved_runtime_root().join("cache");
-        if root_cache.is_dir() {
+        let root = self.resolved_runtime_root();
+        let root_cache = root.join("cache");
+        if root_cache.is_dir() || is_dir_writable(&root) {
             return root_cache;
         }
-        default_larp_dir("cache").unwrap_or(root_cache)
+        default_legend_dir("cache").unwrap_or(root_cache)
     }
 
     /// Resolves effective DLSS model directory.
@@ -338,12 +342,12 @@ fn launcher_base_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-fn default_larp_dir(name: &str) -> Option<PathBuf> {
+fn default_legend_dir(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())?;
-    Some(base.join("larp").join(name))
+    Some(base.join("Legend").join(name))
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {

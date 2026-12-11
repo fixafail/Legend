@@ -36,6 +36,7 @@ pub struct CacheStats {
     pub shaders_dir: PathBuf,
     pub shaders_bytes: u64,
     pub shaders_files: u64,
+    pub has_prewarm_stamp: bool,
     pub pipelines_dir: PathBuf,
     pub pipelines_bytes: u64,
     pub pipelines_files: u64,
@@ -47,9 +48,17 @@ impl CacheStats {
         self.shaders_bytes.saturating_add(self.pipelines_bytes)
     }
 
-    /// Cache is warm when both translated shaders exist and `created-pipelines.bin` is present.
+    /// Cache is warm when shaders have been prewarmed for this exact build (or
+    /// both shaders and `created-pipelines.bin` are already present).
     pub fn is_warm(&self) -> bool {
-        self.shaders_files > 0 && self.has_created_pipelines_bin
+        (self.has_prewarm_stamp && self.shaders_files > 0)
+            || (self.shaders_files > 0 && self.has_created_pipelines_bin)
+    }
+
+    /// True when the full offline shader prewarm should run inside the C64 intro
+    /// before starting the game engine.
+    pub fn needs_shader_prewarm(&self) -> bool {
+        !self.has_prewarm_stamp && !self.is_warm()
     }
 }
 
@@ -140,6 +149,11 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
 /// Inspects shader and pipeline cache folders cleanly without modifying them.
 pub fn inspect_cache(shaders_dir: &Path, pipelines_dir: &Path) -> CacheStats {
     let (shaders_bytes, shaders_files) = dir_usage(shaders_dir);
+    let stamp_path = shaders_dir.join(".legend-prewarm.stamp");
+    let expected_line = format!("commit={}", larp::COMMIT_BUILT);
+    let has_prewarm_stamp = fs::read_to_string(&stamp_path)
+        .ok()
+        .is_some_and(|text| text.lines().any(|l| l.trim() == expected_line));
     let (pipelines_bytes, pipelines_files) = dir_usage(pipelines_dir);
     let created_bin = pipelines_dir.join("created-pipelines.bin");
     let has_created_pipelines_bin = fs::metadata(&created_bin)
@@ -150,6 +164,7 @@ pub fn inspect_cache(shaders_dir: &Path, pipelines_dir: &Path) -> CacheStats {
         shaders_dir: shaders_dir.to_path_buf(),
         shaders_bytes,
         shaders_files,
+        has_prewarm_stamp,
         pipelines_dir: pipelines_dir.to_path_buf(),
         pipelines_bytes,
         pipelines_files,

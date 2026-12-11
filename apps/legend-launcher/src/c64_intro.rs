@@ -296,9 +296,11 @@ impl C64Renderer {
             }
         }
 
-        // Optional prewarm status line (y = 452..460) and retro copperbar progress bar (y = 466..478).
-        self.frame[450 * WIDTH..480 * WIDTH]
-            .copy_from_slice(&self.background[450 * WIDTH..480 * WIDTH]);
+        // Optional prewarm status line (y = 32..40) and retro copperbar progress bar (y = 48..60),
+        // placed strictly inside the pure-black top C64 border (y = 0..79) so the artwork (y = 80..469)
+        // and the "Federation Against Commercialization" bar are NEVER overlapped.
+        self.frame[30 * WIDTH..64 * WIDTH]
+            .copy_from_slice(&self.background[30 * WIDTH..64 * WIDTH]);
         if !sub_hud.is_empty() {
             let chars: Vec<char> = sub_hud.chars().take(WIDTH / 9).collect();
             let x_origin = (WIDTH - chars.len() * 9) / 2;
@@ -307,7 +309,7 @@ impl C64Renderer {
                 for y in 0..8 {
                     for x in 0..8 {
                         if (self.font[glyph][y] & (0xC000u16 >> (2 * x))) != 0 {
-                            self.frame[(452 + y) * WIDTH + x_origin + 9 * i + x] = 0xFF6F_D3FF;
+                            self.frame[(32 + y) * WIDTH + x_origin + 9 * i + x] = 0xFF6F_D3FF;
                         }
                     }
                 }
@@ -316,7 +318,7 @@ impl C64Renderer {
         if progress_permille > 0 {
             let bar_w = 640usize;
             let bar_x = LEFT;
-            let bar_y = 466usize;
+            let bar_y = 48usize;
             let bar_h = 12usize;
             let inner_w = bar_w - 4;
             let fill_w = ((inner_w as u64 * u64::from(progress_permille.min(1000))) / 1000) as usize;
@@ -853,7 +855,11 @@ mod tests {
         let mut r = C64Renderer::new().unwrap();
         let before = r.pixels().to_vec();
         r.draw_with_progress(10, "LEGEND", "SHADERS 13042 / 26084  50 PCT", 500);
-        let bar_changed = (466 * WIDTH..478 * WIDTH).any(|i| r.pixels()[i] != before[i]);
-        assert!(bar_changed, "prewarm progress bar must draw into rows 466..478");
+        let sub_changed = (32 * WIDTH..40 * WIDTH).any(|i| r.pixels()[i] != before[i]);
+        let bar_changed = (48 * WIDTH..60 * WIDTH).any(|i| r.pixels()[i] != before[i]);
+        let art_untouched = (80 * WIDTH..470 * WIDTH).all(|i| r.pixels()[i] == before[i]);
+        assert!(sub_changed, "status text must draw into pure-black top border rows 32..40");
+        assert!(bar_changed, "prewarm progress bar must draw into pure-black top border rows 48..60");
+        assert!(art_untouched, "artwork and text bar (rows 80..469) must remain 100% untouched");
     }
 }
