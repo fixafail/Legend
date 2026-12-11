@@ -1,198 +1,246 @@
-//! Stream a single run directly when the input already proves its order and disjointness.
+//! Bypass the copy-span planner when uploads are already disjoint.
 
-/// Destination and source identity, byte offsets, length and accounting class.
-pub(super) type Info = (usize, usize, u64, u64, u64, usize);
+use super::{CopySpan, copy_spans};
 
-pub(super) enum Runs {
+pub(super) struct Upload {
+    pub(super) to: usize,
+    pub(super) from: usize,
+    pub(super) at: u64,
+    pub(super) offset: u64,
+    pub(super) len: u64,
+    pub(super) class: usize,
+}
+
+pub(super) enum Plan {
     Direct(usize),
-    Indexed(Vec<Vec<usize>>),
+    Spans(Vec<CopySpan>),
 }
 
-// If already in emission order and disjoint, the input itself is the sole run.
-// The destination offset must still increase across source changes.
-fn linear(n: usize, info: &impl Fn(usize) -> Info) -> bool {
-    let mut prev = None;
-    for i in 0..n {
-        let (dst, src, at, _, len, _) = info(i);
-        let Some(end) = at.checked_add(len) else {
-            return false;
-        };
-        if len == 0 || prev.is_some_and(|(d, s, e)| dst < d || (dst == d && (src < s || at < e))) {
+/// The common case is grouped by destination, with strictly disjoint ascending
+/// destination offsets (source buffers may change freely).
+fn linear(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
+    let mut previous = None;
+    for index in 0..n {
+        let c = upload(index);
+        let Some(end) = c.at.checked_add(c.len) else { return false };
+        if c.len == 0 || previous.is_some_and(|(to, end)| c.to < to || (c.to == to && c.at < end)) {
             return false;
         }
-        prev = Some((dst, src, end));
+        previous = Some((c.to, end));
     }
-    n != 0
+    true
 }
 
-pub(super) fn prepare(
-    n: usize,
-    info: impl Fn(usize) -> Info,
-    fallback: impl FnOnce() -> Vec<Vec<usize>>,
-) -> Runs {
-    if linear(n, &info) {
-        Runs::Direct(n)
+/// Also accept interleaved uploads across up to 8 destinations when each
+/// destination is strictly ordered and disjoint on its own.
+fn interleaved(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
+    let mut ends = [(0usize, 0u64); 8];
+    let mut used = 0;
+    for index in 0..n {
+        let c = upload(index);
+        let Some(end) = c.at.checked_add(c.len) else { return false };
+        if c.len == 0 {
+            return false;
+        }
+        if let Some((_, last)) = ends[..used].iter_mut().find(|(to, _)| *to == c.to) {
+            if c.at < *last {
+                return false;
+            }
+            *last = end;
+        } else {
+            if used == ends.len() {
+                return false;
+            }
+            ends[used] = (c.to, end);
+            used += 1;
+        }
+    }
+    true
+}
+
+pub(super) fn prepare(n: usize, upload: impl Fn(usize) -> Upload) -> Plan {
+    if linear(n, &upload) || (n >= 16 && interleaved(n, &upload)) {
+        Plan::Direct(n)
     } else {
-        Runs::Indexed(fallback())
+        Plan::Spans(copy_spans((0..n).map(|i| {
+            let c = upload(i);
+            (c.to, c.at, c.len)
+        })))
     }
 }
 
-impl Runs {
-    pub(super) fn len(&self) -> usize {
+impl Plan {
+    pub(super) fn is_empty(&self) -> bool {
         match self {
-            Self::Direct(_) => 1,
-            Self::Indexed(r) => r.len(),
+            Self::Direct(n) => *n == 0,
+            Self::Spans(spans) => spans.is_empty(),
         }
     }
+
+    /// Emit `(upload index, destination offset, source offset, length)`.
     pub(super) fn emit(
-        &mut self,
-        k: usize,
-        info: impl Fn(usize) -> Info,
+        &self,
+        upload: impl Fn(usize) -> Upload,
         batch: bool,
-        copy: impl FnMut(usize, u64),
+        copy: impl FnMut(usize, u64, u64, u64),
     ) {
         match self {
-            Self::Direct(n) => send(0..*n, info, batch, copy),
-            Self::Indexed(r) => emit(&mut r[k], info, batch, copy),
+            Self::Direct(n) => emit((0..*n).map(|i| (i, upload(i))), batch, copy),
+            Self::Spans(spans) => emit(
+                spans.iter().map(|span| {
+                    let mut c = upload(span.copy);
+                    c.offset += span.from - c.at;
+                    c.at = span.from;
+                    c.len = span.to - span.from;
+                    (span.copy, c)
+                }),
+                batch,
+                copy,
+            ),
         }
     }
 }
 
 fn emit(
-    run: &mut [usize],
-    info: impl Fn(usize) -> Info,
+    mut uploads: impl Iterator<Item = (usize, Upload)>,
     batch: bool,
-    copy: impl FnMut(usize, u64),
-) {
-    if batch && run.len() > 2 {
-        run.sort_unstable_by_key(|&i| {
-            let c = info(i);
-            (c.0, c.1, c.2)
-        });
-    }
-    send(run.iter().copied(), info, batch, copy);
-}
-
-// Fold adjacent source and destination spans only within the same barrier
-// interval and accounting class. Never read the next descriptor twice.
-fn send(
-    indices: impl Iterator<Item = usize>,
-    info: impl Fn(usize) -> Info,
-    batch: bool,
-    mut copy: impl FnMut(usize, u64),
+    mut copy: impl FnMut(usize, u64, u64, u64),
 ) {
     if !batch {
-        for i in indices {
-            copy(i, info(i).4)
+        for (index, c) in uploads {
+            copy(index, c.at, c.offset, c.len);
         }
         return;
     }
-    let mut it = indices;
-    let Some(mut first) = it.next() else { return };
-    let mut current = info(first);
-    for i in it {
-        let next = info(i);
-        let (dst, src, at, off, len, class) = current;
-        if (dst, src, class) == (next.0, next.1, next.5)
-            && at.checked_add(len) == Some(next.2)
-            && off.checked_add(len) == Some(next.3)
-            && let Some(total) = len.checked_add(next.4)
+    let Some((mut first, mut current)) = uploads.next() else { return };
+    for (index, next) in uploads {
+        if (current.to, current.from, current.class) == (next.to, next.from, next.class)
+            && current.at.checked_add(current.len) == Some(next.at)
+            && current.offset.checked_add(current.len) == Some(next.offset)
+            && let Some(length) = current.len.checked_add(next.len)
         {
-            current.4 = total;
+            current.len = length;
         } else {
-            copy(first, len);
-            first = i;
+            copy(first, current.at, current.offset, current.len);
+            first = index;
             current = next;
         }
     }
-    copy(first, current.4);
+    copy(first, current.at, current.offset, current.len);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64)>> {
-        let fallback = || super::super::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
-        let mut p = if fast {
-            prepare(v.len(), |i| v[i], fallback)
-        } else {
-            Runs::Indexed(fallback())
+
+    #[test]
+    fn direct_uploads_fold_only_matching_adjacent_ranges() {
+        let info = |index| Upload {
+            to: 0,
+            from: 1,
+            at: (index * 4) as u64,
+            offset: (index * 4) as u64,
+            len: 4,
+            class: usize::from(index == 2),
         };
-        (0..p.len())
-            .map(|k| {
-                let mut ops = vec![];
-                p.emit(k, |i| v[i], batch, |i, n| ops.push((i, n)));
-                ops
-            })
-            .collect()
+        let plan = prepare(3, info);
+        assert!(matches!(plan, Plan::Direct(3)));
+        let mut batched = Vec::new();
+        plan.emit(info, true, |index, at, offset, len| batched.push((index, at, offset, len)));
+        assert_eq!(batched, [(0, 0, 0, 8), (2, 8, 8, 4)]);
+
+        let mut unbatched = Vec::new();
+        plan.emit(info, false, |index, at, offset, len| unbatched.push((index, at, offset, len)));
+        assert_eq!(unbatched, [(0, 0, 0, 4), (1, 4, 4, 4), (2, 8, 8, 4)]);
     }
 
     #[test]
-    fn direct_only_for_disjoint_writes_in_emission_order() {
-        let mut v = vec![
-            (1, 1, 0, 0, 4, 0),
-            (1, 1, 4, 4, 4, 0),
-            (1, 1, 8, 8, 4, 1),
-            (2, 1, 0, 0, 4, 0),
+    fn direct_accepts_source_buffer_changes_without_falling_back() {
+        // Descending source buffer IDs on ascending disjoint destination offsets stay on the Direct fast path.
+        let v = [
+            Upload { to: 1, from: 9, at: 0, offset: 0, len: 4, class: 0 },
+            Upload { to: 1, from: 2, at: 4, offset: 4, len: 4, class: 0 },
+            Upload { to: 1, from: 2, at: 8, offset: 8, len: 4, class: 0 },
         ];
-        assert!(linear(v.len(), &|i| v[i]));
-        assert_eq!(sequence(&v, true, true), [vec![(0, 8), (2, 4), (3, 4)]]);
-        assert_eq!(sequence(&v, true, false), sequence(&v, false, false));
-        for bad in [
-            (1, 1, 3, 4, 4, 0),
-            (1, 0, 4, 4, 4, 0),
-            (0, 1, 4, 4, 4, 0),
-            (1, 1, 4, 4, 0, 0),
-            (1, 1, u64::MAX, 4, 4, 0),
-        ] {
-            v[1] = bad;
-            assert!(!linear(v.len(), &|i| v[i]));
-        }
-        assert_eq!(prepare(0, |_| unreachable!(), Vec::new).len(), 0);
+        let info = |i: usize| Upload { ..v[i] };
+        let plan = prepare(v.len(), info);
+        assert!(matches!(plan, Plan::Direct(3)));
+        let mut sent = Vec::new();
+        plan.emit(info, true, |index, at, offset, len| sent.push((index, at, offset, len)));
+        assert_eq!(sent, [(0, 0, 0, 4), (1, 4, 4, 8)]);
     }
 
     #[test]
-    fn direct_and_indexed_emission_agree() {
-        let mut seed = 391u64;
-        for trial in 0..1200 {
-            let mut v = vec![];
-            for i in 0..trial % 97 {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let d = (seed >> 60) as usize % 3;
-                let pos = match trial % 4 {
-                    0 => i * 8,
-                    1 => ((seed >> 30) % 4) * 7,
-                    2 => 0,
-                    _ => (seed >> 31) % 48,
-                };
-                let len = if trial % 4 == 3 { 1 + seed % 20 } else { 7 };
-                v.push((d, 2, pos, i * 32, len, i as usize % 2));
+    fn interleaved_uploads_need_disjoint_preordered_destinations() {
+        let info = |index: usize| Upload {
+            to: index % 2,
+            from: 2,
+            at: (index / 2 * 4) as u64,
+            offset: (index * 4) as u64,
+            len: 4,
+            class: 0,
+        };
+        assert!(matches!(prepare(16, info), Plan::Direct(16)));
+        let overlapping = |index| {
+            let mut c = info(index);
+            if index == 14 {
+                c.at -= 2;
+            }
+            c
+        };
+        let plan = prepare(16, overlapping);
+        assert!(matches!(plan, Plan::Spans(_)));
+        let mut sent = Vec::new();
+        plan.emit(overlapping, true, |index, at, offset, len| {
+            if index == 12 || index == 14 {
+                sent.push((index, at, offset, len));
+            }
+        });
+        assert_eq!(sent, [(12, 24, 48, 2), (14, 26, 56, 4)]);
+    }
+
+    #[test]
+    fn direct_and_spans_emission_agree_on_random_workloads() {
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..400 {
+            let n = (next() % 48) as usize;
+            let mut uploads = Vec::with_capacity(n);
+            for i in 0..n {
+                uploads.push(Upload {
+                    to: (next() % 4) as usize,
+                    from: (next() % 3) as usize,
+                    at: next() % 40,
+                    offset: (i as u64) * 64,
+                    len: if next() % 16 == 0 { 0 } else { 1 + (next() % 12) },
+                    class: (next() % 2) as usize,
+                });
+            }
+            let info = |i: usize| Upload { ..uploads[i] };
+            let mut expected = [[None; 64]; 4];
+            for u in &uploads {
+                for off in 0..u.len {
+                    expected[u.to][(u.at + off) as usize] = Some((u.from, u.offset + off, u.class));
+                }
             }
             for batch in [false, true] {
-                assert_eq!(sequence(&v, true, batch), sequence(&v, false, batch));
+                let plan = prepare(uploads.len(), info);
+                let mut actual = [[None; 64]; 4];
+                plan.emit(info, batch, |index, at, offset, len| {
+                    let u = &uploads[index];
+                    for k in 0..len {
+                        let prev = actual[u.to][(at + k) as usize]
+                            .replace((u.from, offset + k, u.class));
+                        assert!(prev.is_none(), "emitted spans must be strictly disjoint");
+                    }
+                });
+                assert_eq!(actual, expected);
             }
         }
-    }
-
-    #[test]
-    fn direct_emission_preserves_order_and_source_gaps() {
-        let mut v = Vec::new();
-        for i in 0..512u64 {
-            v.push((
-                (i / 128) as usize,
-                (i / 32) as usize,
-                i * 4,
-                i * 4 + i / 7,
-                4,
-                (i / 9) as usize % 2,
-            ));
-        }
-        assert!(linear(v.len(), &|i| v[i]));
-        for batch in [false, true] {
-            assert_eq!(sequence(&v, true, batch), sequence(&v, false, batch));
-        }
-        // A source change does not allow overlap in the same destination.
-        v[32].2 = v[31].2;
-        assert!(!linear(v.len(), &|i| v[i]));
     }
 }
