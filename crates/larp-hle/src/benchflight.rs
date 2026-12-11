@@ -737,6 +737,7 @@ fn clean_process_exit() -> ! {
     // shader/blob records before exiting so repeat runs don't re-hit warm-blob
     // stalls from the final 20 s of the flight (F1).
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_gpu::shutdown_nvidia();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::thread::sleep(Duration::from_millis(120));

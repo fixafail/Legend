@@ -19,7 +19,7 @@ use crate::c64_intro::{
     IntroHandle, boot_progress_from_log_line, parse_prewarm_line, process_has_visible_window,
     run_native_gdi_window, should_show_cold_intro, status_from_log_line,
 };
-use crate::config::{LauncherConfig, c64_hud_title};
+use crate::config::{DlssFgBackend, LauncherConfig, c64_hud_title};
 use crate::settings_ini::GraphicsSettings;
 use crate::system_probe::inspect_cache;
 
@@ -42,6 +42,7 @@ impl LaunchPlan {
         cfg: &LauncherConfig,
         gfx: &GraphicsSettings,
         vram_gib: f64,
+        hags_enabled: bool,
         prewarm_requested: bool,
     ) -> Result<Self> {
         let runtime_exe = cfg
@@ -84,6 +85,20 @@ impl LaunchPlan {
         if let Some(dlss_dir) = cfg.resolved_dlss_dir() {
             envs.push(("LARP_DLSS_PATH".to_owned(), dlss_dir.to_string_lossy().into_owned()));
         }
+
+        if let Some(preset) = cfg.dlss_preset.env_value() {
+            envs.push(("LARP_DLSS_PRESET".to_owned(), preset.to_owned()));
+        }
+
+        let streamline_dir = cfg.resolved_streamline_dir();
+        append_fg_backend_envs(
+            &mut envs,
+            cfg.dlss_fg_backend,
+            &gfx.frame_generation,
+            &gfx.frame_generator,
+            streamline_dir.as_deref(),
+            hags_enabled,
+        );
 
         let fps_cap = cfg.frame_rate_cap.trim();
         if !fps_cap.is_empty() && !fps_cap.eq_ignore_ascii_case("default") {
@@ -180,6 +195,49 @@ impl LaunchPlan {
             .spawn()
             .with_context(|| format!("starting {}", self.runtime_exe.display()))?;
         Ok((child, log_path))
+    }
+}
+
+/// Appends `LARP_FG_BACKEND` (and `LARP_STREAMLINE_DIR` when available) only
+/// when DLSS Frame Generation is active, so non-FG runs retain the faster
+/// 3-buffer non-proxied swapchain while DLSS-G runs automatically use NVIDIA's
+/// official Streamline SDK when both Streamline DLLs and Windows HAGS are enabled.
+fn append_fg_backend_envs(
+    envs: &mut Vec<(String, String)>,
+    backend: DlssFgBackend,
+    frame_generation: &str,
+    frame_generator: &str,
+    streamline_dir: Option<&Path>,
+    hags_enabled: bool,
+) {
+    let fg = frame_generation.trim().to_ascii_lowercase();
+    let fg_active = !matches!(fg.as_str(), "" | "off" | "0" | "default");
+    if !fg_active {
+        return;
+    }
+    let generator = frame_generator.trim().to_ascii_lowercase();
+    let dlss_fg_selected = matches!(generator.as_str(), "" | "default" | "dlss");
+    if !dlss_fg_selected {
+        return;
+    }
+    match backend {
+        DlssFgBackend::Auto => {
+            if hags_enabled
+                && let Some(dir) = streamline_dir
+            {
+                envs.push(("LARP_FG_BACKEND".to_owned(), "streamline".to_owned()));
+                envs.push(("LARP_STREAMLINE_DIR".to_owned(), dir.to_string_lossy().into_owned()));
+            }
+        }
+        DlssFgBackend::Streamline => {
+            envs.push(("LARP_FG_BACKEND".to_owned(), "streamline".to_owned()));
+            if let Some(dir) = streamline_dir {
+                envs.push(("LARP_STREAMLINE_DIR".to_owned(), dir.to_string_lossy().into_owned()));
+            }
+        }
+        DlssFgBackend::Ngx => {
+            envs.push(("LARP_FG_BACKEND".to_owned(), "ngx".to_owned()));
+        }
     }
 }
 
@@ -521,7 +579,7 @@ mod tests {
 
         // Empty cache => cold => show_cold_intro == true & needs_shader_prewarm == true.
         // Simulated 8 GB GPU (e.g. RTX 3060 8 GB) with default Auto -> LARP_MAX_TEXTURE_DIM=1024.
-        let plan_cold = LaunchPlan::build(&cfg, &gfx, 8.0, false).unwrap();
+        let plan_cold = LaunchPlan::build(&cfg, &gfx, 8.0, false, false).unwrap();
         assert!(plan_cold.show_cold_intro);
         assert!(plan_cold.needs_shader_prewarm);
         assert!(plan_cold.args.contains(&"--execute".to_owned()));
@@ -544,7 +602,7 @@ mod tests {
         fs::write(cache_dir.join("shaders").join("s1.dxil"), b"dxil").unwrap();
         fs::write(cache_dir.join("pipelines").join("created-pipelines.bin"), b"VICPSOS1").unwrap();
         // Simulated 16 GB GPU (e.g. RTX 4080) with default Auto -> no cap (full quality).
-        let plan_warm = LaunchPlan::build(&cfg, &gfx, 16.0, false).unwrap();
+        let plan_warm = LaunchPlan::build(&cfg, &gfx, 16.0, true, false).unwrap();
         assert!(!plan_warm.show_cold_intro);
         assert!(!plan_warm.needs_shader_prewarm);
         assert!(
@@ -579,5 +637,41 @@ mod tests {
         assert!(body.contains("Intel Arc A-Series"), "{body}");
 
         let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn fg_backend_env_uses_streamline_only_when_dlss_fg_is_active_and_present() {
+        let sl = Path::new(r"C:\Legend\streamline");
+
+        // FG off -> never wrap swapchain in Streamline proxy (keeps 3-buffer non-FG).
+        let mut envs = Vec::new();
+        append_fg_backend_envs(&mut envs, DlssFgBackend::Auto, "off", "default", Some(sl), true);
+        assert!(envs.is_empty(), "FG off must not inject Streamline: {envs:?}");
+
+        // FG 2x + Auto + Streamline present + HAGS ON -> official Streamline backend.
+        let mut envs = Vec::new();
+        append_fg_backend_envs(&mut envs, DlssFgBackend::Auto, "2x", "default", Some(sl), true);
+        assert!(envs.iter().any(|(k, v)| k == "LARP_FG_BACKEND" && v == "streamline"));
+        assert!(envs.iter().any(|(k, v)| k == "LARP_STREAMLINE_DIR" && v == r"C:\Legend\streamline"));
+
+        // FG 2x + Auto + Streamline present + HAGS OFF -> clean Direct NGX fallback (no HAGS error spam).
+        let mut envs = Vec::new();
+        append_fg_backend_envs(&mut envs, DlssFgBackend::Auto, "2x", "default", Some(sl), false);
+        assert!(envs.is_empty(), "HAGS off in Auto must fall back to ngx: {envs:?}");
+
+        // FG 2x + FSR selected -> do not activate Streamline.
+        let mut envs = Vec::new();
+        append_fg_backend_envs(&mut envs, DlssFgBackend::Auto, "2x", "fsr", Some(sl), true);
+        assert!(envs.is_empty(), "FSR FG must not activate Streamline: {envs:?}");
+
+        // FG 2x + Auto + no Streamline -> fall back cleanly to built-in direct NGX.
+        let mut envs = Vec::new();
+        append_fg_backend_envs(&mut envs, DlssFgBackend::Auto, "2x", "dlss", None, true);
+        assert!(envs.is_empty(), "missing Streamline should leave default ngx: {envs:?}");
+
+        // Explicit Ngx override forces ngx even when Streamline + HAGS are ready.
+        let mut envs = Vec::new();
+        append_fg_backend_envs(&mut envs, DlssFgBackend::Ngx, "2x", "dlss", Some(sl), true);
+        assert_eq!(envs, vec![("LARP_FG_BACKEND".to_owned(), "ngx".to_owned())]);
     }
 }

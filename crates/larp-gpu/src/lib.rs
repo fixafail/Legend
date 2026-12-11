@@ -218,3 +218,38 @@ pub use watch::{
 
 pub mod hud_layout;
 pub use host::present_window;
+
+/// Cleanly shuts down NVIDIA NGX (`NVSDK_NGX_D3D12_Shutdown1`) and Streamline
+/// (`slShutdown`) in NVIDIA's required lifecycle order before process exit:
+/// 1. Block new NGX/Streamline recordings (`begin_shutdown`).
+/// 2. Drain `dlssfg` in-flight command lists and wait until both `dlss::in_flight_evals()`
+///    reaches 0 and the host D3D12 graphics queue finishes all submitted work.
+/// 3. Only after GPU idle is confirmed, invoke `Shutdown1` and `slShutdown` so NGX
+///    internal GPU heaps are never freed underneath active command lists.
+pub fn shutdown_nvidia() {
+    let ngx_was_on = dlss::begin_shutdown();
+    let sl_was_on = slfg::begin_shutdown();
+    if !ngx_was_on && !sl_was_on {
+        return;
+    }
+    let fg_drained = dlssfg::shutdown_drain();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+    while dlss::in_flight_evals() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let evals_clear = dlss::in_flight_evals() == 0;
+    let gpu_idle = fg_drained
+        && evals_clear
+        && host::wait_graphics_idle_for_shutdown(remaining.max(std::time::Duration::from_millis(250)));
+    if gpu_idle {
+        dlss::finish_shutdown();
+        slfg::finish_shutdown();
+    } else {
+        tracing::warn!(
+            fg_drained,
+            in_flight_evals = dlss::in_flight_evals(),
+            "shutdown_nvidia: GPU work still active at exit; skipping NGX/Streamline teardown to avoid device removal"
+        );
+    }
+}

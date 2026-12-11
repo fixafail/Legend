@@ -13,6 +13,7 @@ pub const DEFAULT_TITLE_ID: &str = "7952987A";
 pub const REPO_URL: &str = "https://github.com/fixafail/Legend";
 pub const COMMUNITY_URL: &str = "https://fluxer.fixafail.dev/";
 pub const NVIDIA_DLSS_URL: &str = "https://github.com/NVIDIA/DLSS/tree/main/lib/Windows_x86_64/rel";
+pub const NVIDIA_STREAMLINE_URL: &str = "https://github.com/NVIDIA-RTX/Streamline/releases";
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/fixafail/Legend/releases/latest";
 
 /// Console profile passed via `--console`.
@@ -147,6 +148,82 @@ impl MaxTextureDim {
     }
 }
 
+/// DLSS Super Resolution render preset passed via `LARP_DLSS_PRESET`.
+/// `Auto` leaves the preset at NVIDIA's official `Default` (0), which in
+/// DLSS 310.5+ selects Preset K for DLAA/Quality/Balanced, Preset M for
+/// Performance, and Preset L for Ultra Performance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DlssPreset {
+    #[default]
+    Auto,
+    K,
+    M,
+    L,
+}
+
+impl DlssPreset {
+    pub const fn as_choice(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::K => "k",
+            Self::M => "m",
+            Self::L => "l",
+        }
+    }
+
+    pub fn from_choice(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "k" | "11" => Self::K,
+            "m" | "13" => Self::M,
+            "l" | "12" => Self::L,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Returns `Some("K"|"M"|"L")` when manually overridden, or `None` for
+    /// NVIDIA's per-mode official default (`0`).
+    pub const fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::K => Some("K"),
+            Self::M => Some("M"),
+            Self::L => Some("L"),
+        }
+    }
+}
+
+/// Transport backend used when NVIDIA DLSS Frame Generation is active
+/// (`LARP_FG_BACKEND`). `Auto` selects NVIDIA's official Streamline SDK
+/// whenever `streamline\` (interposer + plugins) is present, falling back
+/// to direct NGX otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DlssFgBackend {
+    #[default]
+    Auto,
+    Streamline,
+    Ngx,
+}
+
+impl DlssFgBackend {
+    pub const fn as_choice(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Streamline => "streamline",
+            Self::Ngx => "ngx",
+        }
+    }
+
+    pub fn from_choice(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "streamline" | "sl" => Self::Streamline,
+            "ngx" => Self::Ngx,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Launcher-side configuration saved in `legend-launcher.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -171,6 +248,10 @@ pub struct LauncherConfig {
     /// Defaults to `Auto` so 4–8 GB GPUs receive zero-cost BCn mip-skip
     /// protection automatically while 12/16+ GB cards stay at full quality.
     pub max_texture_dim: MaxTextureDim,
+    /// DLSS Super Resolution render preset (`Auto` = NVIDIA per-mode official default).
+    pub dlss_preset: DlssPreset,
+    /// DLSS Frame Generation transport (`Auto` = official Streamline SDK when installed).
+    pub dlss_fg_backend: DlssFgBackend,
     /// Enable `LARP_CARD_TIMES=1` GPU zone timing diagnostics (reduces FPS).
     pub card_times_diag: bool,
     /// Check GitHub releases on launcher startup (non-blocking background thread).
@@ -189,6 +270,8 @@ impl Default for LauncherConfig {
             frame_rate_cap: "default".to_owned(),
             card_budget: CardBudget::Auto,
             max_texture_dim: MaxTextureDim::Auto,
+            dlss_preset: DlssPreset::Auto,
+            dlss_fg_backend: DlssFgBackend::Auto,
             card_times_diag: false,
             check_updates_on_startup: true,
         }
@@ -304,6 +387,32 @@ impl LauncherConfig {
             return Some(root_bin);
         }
         None
+    }
+
+    /// Resolves a complete NVIDIA Streamline SDK directory containing
+    /// `sl.interposer.dll` and all required DLSS-G/Reflex/PCL plugins.
+    pub fn resolved_streamline_dir(&self) -> Option<PathBuf> {
+        const REQUIRED: [&str; 5] = [
+            "sl.interposer.dll",
+            "sl.common.dll",
+            "sl.dlss_g.dll",
+            "sl.reflex.dll",
+            "sl.pcl.dll",
+        ];
+        let has_all = |dir: &Path| REQUIRED.iter().all(|f| dir.join(f).is_file());
+        if let Some(env) = env_path("LARP_STREAMLINE_DIR") {
+            return has_all(&env).then_some(env);
+        }
+        let root = self.resolved_runtime_root();
+        let mut candidates = vec![
+            root.join("streamline"),
+            root.join("bin").join("streamline"),
+            root.join("dlss"),
+        ];
+        if let Some(dlss) = self.resolved_dlss_dir() {
+            candidates.push(dlss);
+        }
+        candidates.into_iter().find(|d| has_all(d))
     }
 
     /// Resolves effective logs directory (`<root>/logs` or `<data_dir>/logs`).

@@ -23,7 +23,7 @@
 //! `<exe>\streamline` and `<exe>\dlss` that
 //! holds `sl.interposer.dll`. `LARP_STREAMLINE_VERIFY=0` skips the
 //! signature check of the interposer. `LARP_STREAMLINE_LOG=<folder>`:
-//! Streamline's own verbose log there. `LARP_SL_BUFFERS` (2..8, default 4):
+//! Streamline's own verbose log there. `LARP_SL_BUFFERS` (2..8, default 2):
 //! back buffers of the swap chain while Streamline owns it.
 //!
 //! How many frames are generated follows the layer's frame generation
@@ -47,16 +47,14 @@ pub(crate) mod abi;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
 const INTERPOSER: &str = "sl.interposer.dll";
-/// The project id NGX is given (engine "custom", no NVIDIA application id).
-const PROJECT_ID: &CStr = c"4e1b7a3c-52d9-4f60-8c2e-91a7d3b5f04c";
-const ENGINE_VERSION: &CStr = c"larp 0.1";
+const ENGINE_VERSION: &CStr = c"Legend 0.2";
 /// Frame generation wants viewport 0.
 const VIEWPORT_FG: u32 = 0;
 /// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`: the state of rest of
@@ -122,6 +120,7 @@ unsafe impl Sync for Library {}
 struct Sl {
     _library: Library,
     init: abi::SlInit,
+    shutdown: Option<abi::SlShutdown>,
     is_feature_supported: abi::SlIsFeatureSupported,
     set_tag_for_frame: abi::SlSetTagForFrame,
     get_feature_requirements: abi::SlGetFeatureRequirements,
@@ -135,6 +134,10 @@ struct Sl {
 }
 
 static SL: OnceLock<Sl> = OnceLock::new();
+/// Set once [`begin_shutdown`] starts tearing down Streamline.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+/// Set once `slShutdown()` has been invoked.
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct Functions {
@@ -173,26 +176,33 @@ static PROXIES: OnceLock<Proxies> = OnceLock::new();
 /// Frame generation through Streamline can run: device and swap chain are
 /// its proxies.
 pub(crate) fn live() -> bool {
-    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
+    !SHUTDOWN.load(Acquire) && FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
 }
 
 /// The device was handed to Streamline for frame generation (its swap chain
 /// is made through it when the presenter is made).
 pub(crate) fn ready() -> bool {
-    FG_READY.load(Acquire)
+    !SHUTDOWN.load(Acquire) && FG_READY.load(Acquire)
 }
 
 /// Reflex goes through Streamline ([`crate::reflex`]).
 pub(crate) fn reflex_ready() -> bool {
-    REFLEX_READY.load(Acquire)
+    !SHUTDOWN.load(Acquire) && REFLEX_READY.load(Acquire)
+}
+
+/// Parses `LARP_SL_BUFFERS`: valid range `2..=8`, default `2` per NVIDIA
+/// Streamline DLSS-G & RTX 40/50 Flip-Metering guidance.
+fn parse_buffers(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| (2..=8).contains(n))
+        .unwrap_or(2)
 }
 
 /// The back buffers of a swap chain Streamline owns.
 pub(crate) fn buffers() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("LARP_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(4)
-    })
+    *N.get_or_init(|| parse_buffers(std::env::var("LARP_SL_BUFFERS").ok().as_deref()))
 }
 
 /// The folder Streamline is loaded from: `LARP_STREAMLINE_DIR`, else the
@@ -310,7 +320,7 @@ fn load_and_init() -> Result<(), String> {
         application_id: 0,
         engine: abi::ENGINE_CUSTOM,
         engine_version: ENGINE_VERSION.as_ptr(),
-        project_id: PROJECT_ID.as_ptr(),
+        project_id: crate::dlss::PROJECT_ID.as_ptr(),
         render_api: abi::RENDER_API_D3D12,
     };
     // SAFETY: a filled preferences structure; the library copies what it keeps.
@@ -546,8 +556,13 @@ fn load(path: &Path) -> Result<Sl, String> {
             unsafe { std::mem::transmute::<*const c_void, $t>(find($name)?) }
         };
     }
+    let shutdown = find(c"slShutdown")
+        .ok()
+        // SAFETY: `slShutdown` export matches `abi::SlShutdown`.
+        .map(|f| unsafe { std::mem::transmute::<*const c_void, abi::SlShutdown>(f) });
     Ok(Sl {
         init: get!(c"slInit", abi::SlInit),
+        shutdown,
         is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
         set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
         get_feature_requirements: get!(c"slGetFeatureRequirements", abi::SlGetFeatureRequirements),
@@ -782,6 +797,9 @@ fn index(frame: u64) -> u32 {
 
 /// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
 pub(crate) fn reflex_set(mode: u32) -> i32 {
+    if SHUTDOWN.load(Acquire) {
+        return -1;
+    }
     let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
@@ -797,6 +815,9 @@ pub(crate) fn reflex_set(mode: u32) -> i32 {
 
 /// `slReflexSleep` for frame `frame`.
 pub(crate) fn reflex_sleep(frame: u64) -> i32 {
+    if SHUTDOWN.load(Acquire) {
+        return -1;
+    }
     let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
     // SAFETY: a live frame token.
@@ -805,6 +826,9 @@ pub(crate) fn reflex_sleep(frame: u64) -> i32 {
 
 /// `slPCLSetMarker` of `kind` (NVAPI's numbering) for frame `frame`.
 pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
+    if SHUTDOWN.load(Acquire) {
+        return -1;
+    }
     let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
     // SAFETY: a live frame token.
@@ -839,10 +863,11 @@ static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags, and frame
+/// `size` (the back buffer's): the frame's constants and tags (depth, motion
+/// vectors, and optional HUD-less color from `crate::hudless`), and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<Arc<ID3D12Resource>>) {
     if !live() {
         return;
     }
@@ -850,6 +875,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if SHUTDOWN.load(Acquire) {
+        return;
+    }
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
@@ -868,6 +896,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let hudless_info = hudless.as_ref().map(|h| {
+        // SAFETY: a live 2D HUD-less texture from `crate::hudless`.
+        let desc = unsafe { h.GetDesc() };
+        (h.as_raw(), [desc.Width as u32, desc.Height])
+    });
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -878,11 +911,22 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        let mut hudless_res = hudless_info.map(|(raw, _)| abi::Resource::texture(raw, INPUT_STATE));
+        let hudless_tag = match (&mut hudless_res, hudless_info) {
+            (Some(res), Some((_, h_size))) => {
+                abi::ResourceTag::new(res, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(h_size))
+            }
+            _ => {
+                // Explicitly clear any previous frame's HUD-less tag when unavailable.
+                abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
+            }
+        };
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            hudless_tag,
         ];
-        // SAFETY: tags of live textures of ours in their state of rest;
+        // SAFETY: tags of live textures of ours in their state of rest (`INPUT_STATE`);
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         if code != 0 {
@@ -894,6 +938,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
+            hudless = hudless_info.is_some(),
             camera = f.has_camera(),
             near = constants.camera_near,
             far = constants.camera_far,
@@ -901,20 +946,21 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             depth_inverted = constants.depth_inverted,
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
-            "Streamline: the first frame with depth and motion vectors tagged"
+            "Streamline: the first frame with depth, motion vectors, and HUD-less tagged"
         );
         true
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        let keep: Box<dyn std::any::Any + Send> = Box::new((f.keep, hudless));
+        state.kept.push(keep);
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }
@@ -1073,6 +1119,57 @@ pub(crate) fn resizing() {
     }
 }
 
+/// Phase 1 of Streamline shutdown: stops new Streamline tags/presents and
+/// turns DLSS-G off while the GPU drains in-flight work. Returns `true` when
+/// Streamline was loaded.
+pub(crate) fn begin_shutdown() -> bool {
+    if SL.get().is_none() {
+        return false;
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    SHUTDOWN.store(true, Release);
+    FG_READY.store(false, Release);
+    SWAP_CHAIN_PROXIED.store(false, Release);
+    REFLEX_READY.store(false, Release);
+    FG_PER.store(1, Relaxed);
+    if let Some(s) = state.as_mut() {
+        if s.on
+            && let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options)
+        {
+            let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+            let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+            // SAFETY: valid viewport handle and options while Streamline is still initialized.
+            unsafe { set_options(&viewport, &options) };
+            s.on = false;
+            s.generated = 0;
+        }
+    }
+    true
+}
+
+/// Phase 2 of Streamline shutdown: releases retained tagged resources and
+/// invokes `slShutdown()` after all in-flight GPU work has drained.
+pub(crate) fn finish_shutdown() {
+    let Some(sl) = SL.get() else { return };
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if SHUTDOWN_DONE.swap(true, AcqRel) {
+        return;
+    }
+    if let Some(s) = state.as_mut() {
+        s.kept.clear();
+    }
+    if let Some(sl_shutdown) = sl.shutdown {
+        // SAFETY: `slInit` succeeded, GPU work has drained, and all further Streamline
+        // calls are gated by `SHUTDOWN`.
+        let code = unsafe { sl_shutdown() };
+        if code == abi::RESULT_OK {
+            tracing::info!("Streamline: shut down cleanly (slShutdown)");
+        } else {
+            tracing::warn!(code, result = abi::result_name(code), "Streamline: slShutdown returned an error");
+        }
+    }
+}
+
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
 /// generated).
 pub fn shown_per_frame() -> u32 {
@@ -1156,5 +1253,18 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn streamline_buffers_defaults_to_2_and_honors_valid_overrides() {
+        assert_eq!(parse_buffers(None), 2);
+        assert_eq!(parse_buffers(Some("")), 2);
+        assert_eq!(parse_buffers(Some("1")), 2);
+        assert_eq!(parse_buffers(Some("9")), 2);
+        assert_eq!(parse_buffers(Some("abc")), 2);
+        assert_eq!(parse_buffers(Some("2")), 2);
+        assert_eq!(parse_buffers(Some(" 3 ")), 3);
+        assert_eq!(parse_buffers(Some("4")), 4);
+        assert_eq!(parse_buffers(Some("8")), 8);
     }
 }

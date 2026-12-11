@@ -80,6 +80,11 @@ pub struct HardwareProbe {
     pub agility_sdk_version: Option<u32>,
     pub dlss_present: bool,
     pub dlss_fg_present: bool,
+    pub streamline_present: bool,
+    /// True when Windows Hardware-Accelerated GPU Scheduling (HAGS) is enabled
+    /// (`HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode == 2`),
+    /// which NVIDIA Streamline DLSS-G strictly requires on Windows 10/11.
+    pub hags_enabled: bool,
     pub fsr_present: bool,
     pub cache: CacheStats,
 }
@@ -172,8 +177,12 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
     };
 
     let dlss_dir = cfg.resolved_dlss_dir();
+    let streamline_dir = cfg.resolved_streamline_dir();
     let dlss_present = dll_present(dlss_dir.as_deref(), Some(&runtime_root), "nvngx_dlss.dll");
-    let dlss_fg_present = dll_present(dlss_dir.as_deref(), Some(&runtime_root), "nvngx_dlssg.dll");
+    let dlss_fg_present = dll_present(dlss_dir.as_deref(), Some(&runtime_root), "nvngx_dlssg.dll")
+        || dll_present(streamline_dir.as_deref(), None, "nvngx_dlssg.dll");
+    let streamline_present = streamline_dir.is_some();
+    let hags_enabled = detect_hags_enabled();
     let fsr_dir = runtime_root.join("fsr");
     let fsr_present = dll_present(
         Some(&fsr_dir),
@@ -200,6 +209,8 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
         agility_sdk_version,
         dlss_present,
         dlss_fg_present,
+        streamline_present,
+        hags_enabled,
         fsr_present,
         cache,
     }
@@ -550,6 +561,35 @@ fn detect_windows_build() -> u32 {
 #[cfg(not(windows))]
 fn detect_windows_build() -> u32 {
     0
+}
+
+#[cfg(windows)]
+fn detect_hags_enabled() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
+    let value = wide("HwSchMode");
+    let mut mode: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: NUL-terminated UTF-16 key/value names and a 4-byte DWORD output buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut mode).cast(),
+            &mut size,
+        )
+    };
+    status == 0 && mode == 2
+}
+
+#[cfg(not(windows))]
+fn detect_hags_enabled() -> bool {
+    false
 }
 
 #[cfg(windows)]

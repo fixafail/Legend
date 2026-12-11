@@ -1204,14 +1204,16 @@ struct NgxFeature {
 
 impl Drop for NgxFeature {
     fn drop(&mut self) {
-        let Some(ngx) = crate::dlss::ngx() else { return };
         let _held = crate::dlss::lock();
+        let Some(ngx) = crate::dlss::ngx_for_release() else { return };
         // SAFETY: a handle and a map from the core; every list of ours that
         // evaluated the feature has run ([`Presenting::retire`], or waited
-        // for when frame generation goes off: [`switch`]).
+        // for when frame generation goes off: [`switch`] / [`shutdown_drain`]).
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
-            if !succeeded(result) {
+            if succeeded(result) {
+                tracing::info!("DLSS frame generation: feature released");
+            } else {
                 tracing::warn!(result = %result_text(result), "DLSS frame generation: the feature could not be released");
             }
             (ngx.destroy)(self.params as *mut Params);
@@ -1772,13 +1774,15 @@ impl Presenting {
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
+    /// never signals). Returns `true` if all lists completed on the GPU.
+    fn wait(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
+        // SAFETY: our fence.
+        unsafe { self.fence.GetCompletedValue() >= self.sent }
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -1906,8 +1910,8 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
 /// Makes NGX's feature on `list` for pictures of `picture` and inputs of
 /// `render`.
 fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: [u32; 2]) -> Option<NgxFeature> {
-    let ngx = crate::dlss::ngx()?;
     let _held = crate::dlss::lock();
+    let ngx = crate::dlss::ngx()?;
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
@@ -1979,11 +1983,9 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
-/// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
-/// code.
-fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
-    let Some(ngx) = crate::dlss::ngx() else { return 0xBAD0_0000 };
-    let map = Map { params: e.feature.params as *mut Params, layout: ngx.layout };
+/// Evaluates NGX's generated frame `index` (from 1) on `list`; returns `None`
+/// when NGX is shutting down, otherwise NGX's result code.
+fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> Option<u32> {
     let (inputs, view) = (e.inputs, e.view);
     let to_clip = single(&view.to_clip);
     let from_clip = single(&view.from_clip);
@@ -1992,6 +1994,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
+    let ngx = crate::dlss::ngx()?;
+    let map = Map { params: e.feature.params as *mut Params, layout: ngx.layout };
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
     map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
@@ -2055,7 +2059,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     }
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
-    unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+    Some(unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) })
 }
 
 /// Why a generation failed where NGX's evaluation returned the failure
@@ -2360,11 +2364,14 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
-    if target.1 == 0 && generated_each() == 0 {
-        // Off, and nothing of ours is left.
+    if crate::dlss::is_shutting_down() || (target.1 == 0 && generated_each() == 0) {
+        // Off (or shutting down), and nothing of ours is left.
         return false;
     }
     let mut presenting = held(&PRESENTING);
+    if crate::dlss::is_shutting_down() {
+        return false;
+    }
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -2461,6 +2468,7 @@ pub(crate) fn present(
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let mut shutting_down = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -2503,15 +2511,7 @@ pub(crate) fn present(
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
-                // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
-                }
+                // `hudless` already rests in `NON_PIXEL_SHADER_RESOURCE` (`hudless::REST_STATE`).
                 zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
@@ -2524,13 +2524,19 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_deref(),
                         };
                         for index in 1..=each {
-                            let result = evaluate(list, &evaluation, index);
-                            if !succeeded(result) {
-                                failure = Some(evaluation_failure(result));
-                                break;
+                            match evaluate(list, &evaluation, index) {
+                                Some(result) if succeeded(result) => {}
+                                Some(result) => {
+                                    failure = Some(evaluation_failure(result));
+                                    break;
+                                }
+                                None => {
+                                    shutting_down = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2539,7 +2545,7 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
+                        let bare = hudless.as_deref().filter(|h| {
                             context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
@@ -2565,7 +2571,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_deref(),
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -2601,13 +2607,6 @@ pub(crate) fn present(
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
                 list.ResourceBarrier(&to_show);
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
@@ -2631,6 +2630,14 @@ pub(crate) fn present(
             || None,
         );
         return aside(p, failed);
+    }
+    if shutting_down || crate::dlss::is_shutting_down() {
+        // NGX began shutting down mid-present; show the title's picture without
+        // recording a spurious error or scheduling more generated frames.
+        p.anew = true;
+        p.earlier = None;
+        p.show(host, Shown::Kept);
+        return true;
     }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
@@ -2708,6 +2715,36 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+/// Stops frame generation cleanly, drains every in-flight `dlssfg` GPU
+/// command list, and releases the active `NgxFeature` before NGX / Streamline
+/// shutdown so no GPU work or unreleased feature remains when `Shutdown1` runs.
+/// Returns `true` if all in-flight GPU work drained cleanly.
+pub(crate) fn shutdown_drain() -> bool {
+    ASKED.store(0, Release);
+    MIDFRAME_TARGET.store(0, Release);
+    let mut presenting = held(&PRESENTING);
+    let drained = if let Some(mut p) = presenting.take() {
+        p.waiting.clear();
+        p.anchor = None;
+        let fence_idle = p.wait();
+        let host_idle = fence_idle && crate::host::wait_graphics_idle_for_shutdown(Duration::from_millis(500));
+        if host_idle {
+            p.retiring.clear();
+            drop(p);
+        } else {
+            // Do not release `NgxFeature` or GPU buffers while commands may still be in flight.
+            std::mem::forget(p);
+        }
+        host_idle
+    } else {
+        true
+    };
+    forget_inputs();
+    GENERATED_EACH.store(0, Release);
+    RUNNING.store(0, Release);
+    drained
 }
 
 /// Whether the steps between shown pictures start when the card has made

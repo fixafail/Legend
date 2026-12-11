@@ -15201,6 +15201,46 @@ pub fn present_window() -> isize {
     PRESENT_WINDOW.load(Ordering::Relaxed)
 }
 
+/// Signals a fresh fence behind all previously submitted `GRAPHICS` work and
+/// waits up to `timeout` for the GPU to finish executing it. Used before
+/// `NVSDK_NGX_D3D12_Shutdown1` / `slShutdown` so NGX/Streamline internal GPU
+/// memory is never torn down underneath an in-flight command list.
+pub(crate) fn wait_graphics_idle_for_shutdown(timeout: std::time::Duration) -> bool {
+    let Some(host) = HOST.get().and_then(Option::as_ref) else {
+        return true;
+    };
+    // SAFETY: valid live D3D12 device.
+    if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+        return false;
+    }
+    // SAFETY: plain fence creation on the live host device.
+    let Ok(fence) = (unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else {
+        return false;
+    };
+    let signalled = host.with_queue(crate::queues::GRAPHICS, |q| {
+        // SAFETY: `fence` is alive until after completion or timeout.
+        unsafe { q.Signal(&fence, 1) }.is_ok()
+    });
+    if !signalled {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        // SAFETY: `fence` is valid.
+        if unsafe { fence.GetCompletedValue() } >= 1 {
+            return true;
+        }
+        // SAFETY: valid live D3D12 device.
+        if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+            return false;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// The swap chain's size now, `w << 32 | h`: set where it is made and at
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -18243,6 +18283,15 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // When Streamline owns the swap chain, register shown.texture with
+        // crate::hudless and take any HUD-less scene copy captured ahead of
+        // the title's interface composite (omitted when separate overlay planes
+        // are already laid over the frame).
+        let sl_hudless = if streamline {
+            crate::hudless::presented(&shown.texture).filter(|_| laid.is_empty())
+        } else {
+            None
+        };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -18370,7 +18419,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless);
                 }
                 presented(self.present_swap_chain(&p.swap_chain));
                 if streamline {

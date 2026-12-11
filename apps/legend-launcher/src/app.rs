@@ -14,8 +14,9 @@ use egui::{Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, Stroke, Textur
 
 use crate::c64_intro::{should_show_cold_intro, spawn_preview_window};
 use crate::config::{
-    COMMUNITY_URL, ConsoleProfile, DisplayMode, LEGEND_GIT_SHA, LEGEND_VERSION, LauncherConfig,
-    NVIDIA_DLSS_URL, REPO_URL, decode_png_rgba, version_badge,
+    COMMUNITY_URL, ConsoleProfile, DisplayMode, DlssFgBackend, DlssPreset, LEGEND_GIT_SHA,
+    LEGEND_VERSION, LauncherConfig, NVIDIA_DLSS_URL, NVIDIA_STREAMLINE_URL, REPO_URL,
+    decode_png_rgba, version_badge,
 };
 use crate::launcher::{LaunchPlan, validate_game_exe_readonly};
 use crate::settings_ini::{
@@ -339,7 +340,7 @@ impl LegendApp {
         if self.hw.needs_nvidia_shader_heap_fix() && !self.nv_heap_fix_declined {
             let _ = self.apply_nv_heap_fix_now();
         }
-        match LaunchPlan::build(&self.cfg, &self.gfx, self.hw.vram_gib(), false) {
+        match LaunchPlan::build(&self.cfg, &self.gfx, self.hw.vram_gib(), self.hw.hags_enabled, false) {
             Ok(plan) => {
                 if let Ok(mut guard) = self.pending_launch.lock() {
                     *guard = Some(plan);
@@ -1119,6 +1120,26 @@ impl LegendApp {
                                 &mut self.gfx.upscaler_sharpening,
                                 SHARPENING_CHOICES,
                             );
+                            if self.hw.gpu_vendor == GpuVendor::Nvidia && self.hw.dlss_present {
+                                let mut preset_str = self.cfg.dlss_preset.as_choice().to_owned();
+                                const DLSS_PRESET_CHOICES: &[(&str, &str)] = &[
+                                    ("auto", "Auto (NVIDIA Default: K Quality/DLAA, M Perf, L Ultra Perf)"),
+                                    ("k", "Preset K (Transformer Gen 1 — Fastest Quality/DLAA)"),
+                                    ("m", "Preset M (Transformer Gen 2 — Heavier)"),
+                                    ("l", "Preset L (Ultra Performance)"),
+                                ];
+                                if combo_row(
+                                    ui,
+                                    "gfx_dlss_preset",
+                                    "DLSS Render Preset",
+                                    "Auto uses NVIDIA's per-mode official default (avoids forcing heavy Preset M onto Quality/DLAA)",
+                                    &mut preset_str,
+                                    DLSS_PRESET_CHOICES,
+                                ) {
+                                    self.cfg.dlss_preset = DlssPreset::from_choice(&preset_str);
+                                    changed = true;
+                                }
+                            }
                         });
                 });
 
@@ -1165,6 +1186,27 @@ impl LegendApp {
                                 &mut self.gfx.frame_generator,
                                 &fg_choices,
                             );
+                            if self.hw.gpu_vendor == GpuVendor::Nvidia
+                                && (self.hw.dlss_fg_present || self.hw.streamline_present)
+                            {
+                                let mut sl_str = self.cfg.dlss_fg_backend.as_choice().to_owned();
+                                const DLSS_FG_BACKEND_CHOICES: &[(&str, &str)] = &[
+                                    ("auto", "Auto (Official Streamline SDK when present)"),
+                                    ("streamline", "NVIDIA Streamline SDK (Official, 2-Buf + HUDLess)"),
+                                    ("ngx", "Direct NGX (Fallback CPU Pacer)"),
+                                ];
+                                if combo_row(
+                                    ui,
+                                    "gfx_dlss_fg_backend",
+                                    "DLSS-G Transport",
+                                    "Uses NVIDIA's official Streamline proxy swapchain + Reflex/PCL when streamline\\ DLLs are installed",
+                                    &mut sl_str,
+                                    DLSS_FG_BACKEND_CHOICES,
+                                ) {
+                                    self.cfg.dlss_fg_backend = DlssFgBackend::from_choice(&sl_str);
+                                    changed = true;
+                                }
+                            }
                         });
                 });
             });
@@ -1282,6 +1324,24 @@ impl LegendApp {
                             if self.hw.dlss_fg_present { LedStatus::Ok } else { LedStatus::Warn },
                             None,
                         );
+                        let (sl_label, sl_status, sl_tip) = match (self.hw.streamline_present, self.hw.hags_enabled) {
+                            (true, true) => (
+                                "Found (Official FG)",
+                                LedStatus::Ok,
+                                "Streamline SDK + Windows HAGS active — official NVIDIA DLSS-G pipeline ready",
+                            ),
+                            (true, false) => (
+                                "Needs HAGS (Win Settings)",
+                                LedStatus::Warn,
+                                "Streamline DLLs found, but Windows Hardware-Accelerated GPU Scheduling (HAGS) is Off — enable HAGS in Windows Graphics Settings + reboot for official Streamline DLSS-G; Direct NGX fallback is used meanwhile",
+                            ),
+                            (false, _) => (
+                                "Optional",
+                                LedStatus::Info,
+                                "sl.interposer.dll + sl.common/dlss_g/reflex/pcl in streamline\\ enables NVIDIA's official DLSS-G pipeline (requires Windows HAGS)",
+                            ),
+                        };
+                        led_pill(ui, "Streamline SDK", sl_label, sl_status, Some(sl_tip));
                         led_pill(
                             ui,
                             "FSR Loader",
@@ -1291,36 +1351,60 @@ impl LegendApp {
                         );
                     });
 
-                    if self.hw.gpu_vendor == GpuVendor::Nvidia && !self.hw.dlss_present {
+                    if self.hw.gpu_vendor == GpuVendor::Nvidia
+                        && (!self.hw.dlss_present || !self.hw.dlss_fg_present || !self.hw.streamline_present)
+                    {
                         let dlss_target = self
                             .cfg
                             .resolved_dlss_dir()
                             .unwrap_or_else(|| self.cfg.resolved_runtime_root().join("dlss"));
+                        let sl_target = self.cfg.resolved_runtime_root().join("streamline");
                         ui.add_space(6.0);
+                        let msg = if !self.hw.dlss_present {
+                            "FSR 3.1 works out of the box. For best NVIDIA DLSS quality, download nvngx_dlss.dll (and optional nvngx_dlssg.dll + Streamline SDK for official DLSS-G) into:"
+                        } else {
+                            "For NVIDIA's official DLSS Frame Generation pipeline, copy nvngx_dlssg.dll into dlss\\ and Streamline SDK DLLs (sl.interposer/common/dlss_g/reflex/pcl) into streamline\\:"
+                        };
                         ui.label(
-                            egui::RichText::new(
-                                "FSR 3.1 works out of the box. For best NVIDIA DLSS quality, download nvngx_dlss.dll from NVIDIA and copy it into:",
-                            )
-                            .size(11.0)
-                            .color(TEXT_SECONDARY),
+                            egui::RichText::new(msg)
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
                         );
                         ui.label(
-                            egui::RichText::new(format!("{}   (then click Rescan)", dlss_target.display()))
-                                .size(11.0)
-                                .monospace()
-                                .color(C64_CYAN),
+                            egui::RichText::new(format!(
+                                "DLSS: {}   |   Streamline: {}   (then click Rescan)",
+                                dlss_target.display(),
+                                sl_target.display()
+                            ))
+                            .size(10.5)
+                            .monospace()
+                            .color(C64_CYAN),
                         );
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if steel_button(ui, "Get Official NVIDIA DLSS ↗")
-                                .on_hover_text(NVIDIA_DLSS_URL)
-                                .clicked()
+                            if !self.hw.dlss_present
+                                && steel_button(ui, "Get Official NVIDIA DLSS ↗")
+                                    .on_hover_text(NVIDIA_DLSS_URL)
+                                    .clicked()
                             {
                                 open_with_shell(NVIDIA_DLSS_URL);
+                            }
+                            if (!self.hw.dlss_fg_present || !self.hw.streamline_present)
+                                && steel_button(ui, "Get NVIDIA Streamline SDK ↗")
+                                    .on_hover_text(NVIDIA_STREAMLINE_URL)
+                                    .clicked()
+                            {
+                                open_with_shell(NVIDIA_STREAMLINE_URL);
                             }
                             if steel_button(ui, "Open dlss\\ Folder").clicked() {
                                 let _ = std::fs::create_dir_all(&dlss_target);
                                 open_with_shell(&dlss_target.to_string_lossy());
+                            }
+                            if (!self.hw.streamline_present)
+                                && steel_button(ui, "Open streamline\\ Folder").clicked()
+                            {
+                                let _ = std::fs::create_dir_all(&sl_target);
+                                open_with_shell(&sl_target.to_string_lossy());
                             }
                         });
                     }

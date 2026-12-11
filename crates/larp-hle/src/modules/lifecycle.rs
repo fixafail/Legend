@@ -468,6 +468,8 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // Cleanly shut down NVIDIA NGX and Streamline before terminating the process.
+    larp_gpu::shutdown_nvidia();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

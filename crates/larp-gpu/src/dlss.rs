@@ -46,8 +46,8 @@
 //! virtual functions, whose layout is checked at start ([`Layout`]).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -353,8 +353,16 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
-const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_Default` (0): lets `nvngx_dlss.dll` pick
+/// NVIDIA's per-mode official default (DLSS 310.5+: Preset K for DLAA/Quality/
+/// Balanced, Preset M for Performance, Preset L for Ultra Performance) without
+/// forcing the heavier 2nd-gen Transformer model onto DLAA/Quality or older DLLs.
+const PRESET_DEFAULT: u32 = 0;
+
+/// Unified NGX / Streamline project identifier (GUID form, engine "custom")
+/// shared between `crate::dlss` and `crate::slfg` so both initialize NGX with
+/// the same project identity.
+pub(crate) const PROJECT_ID: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -584,6 +592,11 @@ pub(crate) type CreateFeature =
 pub(crate) type EvaluateFeature =
     unsafe extern "C" fn(list: *mut c_void, handle: *const c_void, params: *const Params, progress: *const c_void) -> u32;
 pub(crate) type ReleaseFeature = unsafe extern "C" fn(handle: *mut c_void) -> u32;
+// Note: `_nvngx.dll`'s direct `NVSDK_NGX_D3D12_Shutdown1` export takes a second
+// out-parameter (`remaining: *mut u32`, written unconditionally to report how
+// many initialized devices remain — NVIDIA's static `nvsdk_ngx_d.lib` wrapper
+// supplies this local pointer so it knows when to unload `_nvngx.dll`).
+type Shutdown1 = unsafe extern "C" fn(device: *mut c_void, remaining: *mut u32) -> u32;
 type LogCallback = unsafe extern "C" fn(message: *const u8, level: u32, feature: i32);
 
 /// `NVSDK_NGX_FeatureCommonInfo`.
@@ -723,6 +736,13 @@ impl Map {
     }
 }
 
+/// Backing storage kept alive for `NVSDK_NGX_FeatureCommonInfo` without leaking.
+struct OwnedCommonInfo {
+    _wide_paths: Vec<Box<[u16]>>,
+    _path_ptrs: Box<[*const u16]>,
+    _info: Box<CommonInfo>,
+}
+
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
     pub(crate) capability: GetParams,
@@ -731,21 +751,126 @@ pub(crate) struct Ngx {
     pub(crate) create: CreateFeature,
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
+    shutdown1: Option<Shutdown1>,
+    device: usize,
+    _common_info: OwnedCommonInfo,
     pub(crate) layout: Layout,
     preset: u32,
     negate_jitter: bool,
 }
 
-// SAFETY: function pointers into the core, and plain values.
+// SAFETY: function pointers into the core, owned immutable init buffers, and plain values.
 unsafe impl Send for Ngx {}
 // SAFETY: as above; calls into NGX go under [`LOCK`].
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
+/// Set once [`begin_shutdown`] starts tearing down NGX for the host device.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+/// Set once `NVSDK_NGX_D3D12_Shutdown1` has been invoked.
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+/// Count of NGX evaluations recorded into command lists that have not yet
+/// retired from the GPU (or been discarded).
+static IN_FLIGHT_EVALS: AtomicUsize = AtomicUsize::new(0);
 
-/// NGX, once [`prepare`] made it ready.
+struct EvalGuard;
+
+impl EvalGuard {
+    fn new() -> Self {
+        IN_FLIGHT_EVALS.fetch_add(1, Release);
+        Self
+    }
+}
+
+impl Drop for EvalGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_EVALS.fetch_sub(1, Release);
+    }
+}
+
+/// Number of NGX evaluations currently recorded in unretired command lists.
+pub(crate) fn in_flight_evals() -> usize {
+    IN_FLIGHT_EVALS.load(Acquire)
+}
+
+/// True once NGX shutdown has begun.
+pub(crate) fn is_shutting_down() -> bool {
+    SHUTDOWN.load(Acquire)
+}
+
+/// Live DLSS Super Resolution features tracked weakly so [`finish_shutdown`]
+/// releases every feature via `NVSDK_NGX_D3D12_ReleaseFeature` before invoking
+/// `NVSDK_NGX_D3D12_Shutdown1` (even when the title exits without calling
+/// `ffxDestroyContext`).
+static LIVE_FEATURES: Mutex<Vec<Weak<Feature>>> = Mutex::new(Vec::new());
+
+/// NGX, once [`prepare`] made it ready (and before [`begin_shutdown`]).
+/// Used for creating or evaluating features; returns `None` once shutdown starts.
 pub(crate) fn ngx() -> Option<&'static Ngx> {
+    if SHUTDOWN.load(Acquire) {
+        return None;
+    }
     NGX.get()
+}
+
+/// NGX for releasing an existing feature handle before `NVSDK_NGX_D3D12_Shutdown1`
+/// has run. Must be called under [`lock`]; returns `None` once `Shutdown1` has begun.
+pub(crate) fn ngx_for_release() -> Option<&'static Ngx> {
+    if SHUTDOWN_DONE.load(Acquire) {
+        return None;
+    }
+    NGX.get()
+}
+
+/// Phase 1 of NGX shutdown: prevents any new NGX feature creations or
+/// evaluations from being recorded into command lists. Returns `true` when
+/// NGX was initialized on this device.
+pub(crate) fn begin_shutdown() -> bool {
+    if NGX.get().is_none() {
+        return false;
+    }
+    let _held = lock();
+    SHUTDOWN.store(true, Release);
+    true
+}
+
+/// Phase 2 of NGX shutdown: releases all remaining live DLSS SR features and
+/// then invokes `NVSDK_NGX_D3D12_Shutdown1` after the caller has drained all
+/// in-flight NGX command lists from the GPU.
+pub(crate) fn finish_shutdown() {
+    let Some(ngx) = NGX.get() else { return };
+    // Collect live features before taking `LOCK` so lock ordering stays acyclic.
+    let live: Vec<Arc<Feature>> = {
+        let mut tracked = LIVE_FEATURES.lock().unwrap_or_else(|e| e.into_inner());
+        tracked.drain(..).filter_map(|w| w.upgrade()).collect()
+    };
+    let _held = lock();
+    if SHUTDOWN_DONE.swap(true, AcqRel) {
+        return;
+    }
+    let mut released_count = 0usize;
+    for feature in &live {
+        if feature.release_locked(ngx) {
+            released_count += 1;
+        }
+    }
+    if released_count != 0 {
+        tracing::info!(features = released_count, "DLSS: released live SR features before NGX shutdown");
+    }
+    if let Some(shutdown1) = ngx.shutdown1 {
+        let mut remaining: u32 = 0;
+        // SAFETY: `device` is the live host D3D12 device passed to `Init_ProjectID`,
+        // `remaining` is a valid writable `u32` required by `_nvngx.dll`'s internal
+        // `Shutdown1(ID3D12Device*, uint32_t*)` ABI, all in-flight NGX command lists
+        // have completed on the GPU, all live features have been released, and `LOCK`
+        // prevents concurrent NGX calls.
+        let result = unsafe { shutdown1(ngx.device as *mut c_void, &mut remaining) };
+        if succeeded(result) {
+            tracing::info!(remaining, "DLSS: NGX shut down cleanly (NVSDK_NGX_D3D12_Shutdown1)");
+        } else {
+            tracing::warn!(result = %result_text(result), remaining, "DLSS: NVSDK_NGX_D3D12_Shutdown1 returned an error");
+        }
+    }
 }
 
 /// NGX's calls are not thread-safe: every one goes under this.
@@ -902,25 +1027,27 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// The preset asked (`LARP_DLSS_PRESET`: `auto`/`default`, a letter `A`..`O`,
+/// or a number `0`..`15`), else NVIDIA's per-mode `Default` (`0`).
 /// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
     let value = std::env::var("LARP_DLSS_PRESET").ok();
     parse_preset(value.as_deref()).unwrap_or_else(|v| {
         tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (auto/default, A to O, or 0 to 15): NVIDIA default (0) is asked"
         );
-        PRESET_M
+        PRESET_DEFAULT
     })
 }
 
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
-/// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
+/// and a number is taken as it is if NGX has it (0, its per-mode default, to 15).
+/// Unset, blank, `auto`, or `default` maps to `0` (`NVSDK_NGX_DLSS_Hint_Render_Preset_Default`);
+/// anything else is the trimmed value, refused.
 fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
-    if v.is_empty() {
-        return Ok(PRESET_M);
+    if v.is_empty() || v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("default") {
+        return Ok(PRESET_DEFAULT);
     }
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(n),
@@ -934,6 +1061,7 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
 
 fn preset_name(preset: u32) -> String {
     match preset {
+        0 => "Auto (NVIDIA default)".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
     }
@@ -954,8 +1082,9 @@ pub fn prepare() -> Result<String, String> {
     let create = export(module, c"NVSDK_NGX_D3D12_CreateFeature")?;
     let evaluate = export(module, c"NVSDK_NGX_D3D12_EvaluateFeature")?;
     let release = export(module, c"NVSDK_NGX_D3D12_ReleaseFeature")?;
+    let shutdown1 = export(module, c"NVSDK_NGX_D3D12_Shutdown1").ok();
     // SAFETY: the core's exports, of these signatures (`nvsdk_ngx.h`).
-    let (init, get_capability, allocate, destroy, create, evaluate, release): (
+    let (init, get_capability, allocate, destroy, create, evaluate, release, shutdown1): (
         InitProjectId,
         GetParams,
         GetParams,
@@ -963,6 +1092,7 @@ pub fn prepare() -> Result<String, String> {
         CreateFeature,
         EvaluateFeature,
         ReleaseFeature,
+        Option<Shutdown1>,
     ) = unsafe {
         (
             std::mem::transmute::<usize, InitProjectId>(init),
@@ -972,38 +1102,37 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, CreateFeature>(create),
             std::mem::transmute::<usize, EvaluateFeature>(evaluate),
             std::mem::transmute::<usize, ReleaseFeature>(release),
+            shutdown1.map(|f| std::mem::transmute::<usize, Shutdown1>(f)),
         )
     };
     // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`).
     let model = model_folder();
-    // Kept for the run: NGX may look in the folder after init returns.
-    let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
-    );
+    // Owned inside `Ngx` for the full lifetime of NGX (NGX may search paths after init).
+    let wide_paths: Vec<Box<[u16]>> = model.as_deref().map(|p| wide(p).into_boxed_slice()).into_iter().collect();
+    let path_ptrs: Box<[*const u16]> = wide_paths.iter().map(|w| w.as_ptr()).collect();
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
-    let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
-        paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
-        path_count: paths.len() as u32,
+    let info = Box::new(CommonInfo {
+        paths: if path_ptrs.is_empty() { std::ptr::null() } else { path_ptrs.as_ptr() },
+        path_count: path_ptrs.len() as u32,
         internal: std::ptr::null_mut(),
         log: log.then_some(ngx_log as LogCallback),
         log_level: u32::from(log),
         other_sinks_off: false,
-    }));
+    });
+    let info_ptr: *const CommonInfo = &*info;
     // NGX writes its own files (logs) under this folder.
     let data = wide(&std::env::temp_dir().to_string_lossy());
-    // A project identifier of ours (GUID form), engine "custom".
-    const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
     // SAFETY: the export, with terminated strings, the live host device and
-    // an information block that outlives the call.
+    // an information block stored inside `Ngx` for the run.
     let result = unsafe {
         init(
-            PROJECT.as_ptr().cast(),
+            PROJECT_ID.as_ptr().cast(),
             NGX_ENGINE_CUSTOM,
             c"1.0".as_ptr().cast(),
             data.as_ptr(),
             host.device.as_raw(),
             NGX_VERSION_API,
-            info,
+            info_ptr,
         )
     };
     if !succeeded(result) {
@@ -1048,6 +1177,13 @@ pub fn prepare() -> Result<String, String> {
         create,
         evaluate,
         release,
+        shutdown1,
+        device: host.device.as_raw() as usize,
+        _common_info: OwnedCommonInfo {
+            _wide_paths: wide_paths,
+            _path_ptrs: path_ptrs,
+            _info: info,
+        },
         layout,
         preset,
         negate_jitter,
@@ -1083,6 +1219,7 @@ pub fn mode_picked(picked: u32, answered: u32) {
 struct Feature {
     handle: usize,
     params: usize,
+    released: AtomicBool,
     history: History,
     /// Render and output size it was made for.
     render: [u32; 2],
@@ -1090,6 +1227,27 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+}
+
+impl Feature {
+    /// Releases the NGX handle and parameter map once. Caller must hold [`lock`]
+    /// and guarantee no GPU command list still references this feature.
+    fn release_locked(&self, ngx: &Ngx) -> bool {
+        if self.released.swap(true, AcqRel) {
+            return false;
+        }
+        // SAFETY: a handle and a map from the core, used by nothing that is
+        // still to run (every list that evaluated it held a share or GPU was drained).
+        unsafe {
+            let result = (ngx.release)(self.handle as *mut c_void);
+            if !succeeded(result) {
+                tracing::warn!(result = %result_text(result), "DLSS: a feature could not be released");
+            }
+            (ngx.destroy)(self.params as *mut Params);
+        }
+        RELEASED.fetch_add(1, Relaxed);
+        true
+    }
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1120,18 +1278,10 @@ impl History {
 
 impl Drop for Feature {
     fn drop(&mut self) {
-        let Some(ngx) = NGX.get() else { return };
         let _held = lock();
-        // SAFETY: a handle and a map from the core, used by nothing that is
-        // still to run (every list that evaluated it held a share).
-        unsafe {
-            let result = (ngx.release)(self.handle as *mut c_void);
-            if !succeeded(result) {
-                tracing::warn!(result = %result_text(result), "DLSS: a feature could not be released");
-            }
-            (ngx.destroy)(self.params as *mut Params);
+        if let Some(ngx) = ngx_for_release() {
+            self.release_locked(ngx);
         }
-        RELEASED.fetch_add(1, Relaxed);
     }
 }
 
@@ -1324,6 +1474,14 @@ fn halton(index: i32, base: i32) -> f32 {
     result
 }
 
+/// NVIDIA DLSS Programming Guide jitter phase count: `ceil(8 * (display / render)^2)`
+/// floored at 16 phases so Native/DLAA (`1.0x`) and Ultra Quality (`~0.77x`) maintain
+/// full temporal sub-pixel coverage without shimmering.
+fn jitter_phase_count(render: u32, display: u32) -> i32 {
+    let ratio = display as f32 / render as f32;
+    ((8.0f32 * ratio * ratio).ceil() as i32).max(16)
+}
+
 /// `ffxQuery(context, description)`: on an FSR context the runtime's
 /// answer ([`crate::fsr::query`]), else answered here.
 pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
@@ -1358,8 +1516,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = jitter_phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1519,6 +1676,7 @@ fn make_feature(
     Some(Feature {
         handle: handle as usize,
         params: params as usize,
+        released: AtomicBool::new(false),
         history: History::default(),
         render,
         output,
@@ -1707,10 +1865,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    if SHUTDOWN.load(Acquire) {
+                        None
+                    } else {
+                        make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    }
                 };
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
+                if let Some(ref f) = feature {
+                    let mut tracked = LIVE_FEATURES.lock().unwrap_or_else(|e| e.into_inner());
+                    tracked.retain(|w| w.strong_count() > 0);
+                    tracked.push(Arc::downgrade(f));
+                }
                 let old = std::mem::replace(&mut *slot, feature.clone());
                 (feature, old)
             }
@@ -1729,8 +1896,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
-        let (result, reset) = {
+        let (result, reset, eval_guard) = {
             let _held = lock();
+            if SHUTDOWN.load(Acquire) {
+                code = FFX_OK;
+                return;
+            }
             if feature.history.skipped(dispatch) && !reset {
                 // Said for the first few: a release build counts resets nowhere else.
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1758,15 +1929,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            let eval_guard = EvalGuard::new();
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             feature.history.evaluated(dispatch, result);
-            (result, reset)
+            (result, reset, eval_guard)
         };
         // NGX left the list in a state of its own.
         state.after_foreign(list);
-        // The list's run needs the feature: released only after it.
-        list.hold(Box::new(feature));
+        // The list's run needs the feature and keeps `IN_FLIGHT_EVALS` > 0 until
+        // the list has finished executing on the GPU (or is discarded).
+        list.hold(Box::new((feature, eval_guard)));
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -1813,7 +1986,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, jitter_phase_count, parse_negate_jitter, parse_preset, preset_name};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1874,16 +2047,18 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
-        for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+        // Unset, blank, auto, or default -> 0 (NVIDIA per-mode default).
+        for value in [None, Some(""), Some("  "), Some("\t"), Some("auto"), Some("AUTO"), Some("default"), Some(" Default ")] {
+            assert_eq!(parse_preset(value), Ok(0), "{value:?}");
         }
+        assert_eq!(preset_name(0), "Auto (NVIDIA default)");
         assert_eq!(parse_preset(Some("L")), Ok(12));
         assert_eq!(parse_preset(Some(" k ")), Ok(11));
+        assert_eq!(parse_preset(Some("m")), Ok(13));
         assert_eq!(parse_preset(Some("13")), Ok(13));
         assert_eq!(parse_preset(Some("0")), Ok(0));
         assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
+        // Refused, with the trimmed value for the warning: the caller asks Default (0).
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
         assert_eq!(parse_preset(Some("KL")), Err("KL"));
@@ -1891,6 +2066,18 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn dlss_jitter_phase_count_enforces_16_phase_floor_for_dlaa_and_scales_up() {
+        // Native/DLAA (1.0x) and Ultra Quality (~0.77x) stay at >= 16 phases per NVIDIA spec.
+        assert_eq!(jitter_phase_count(2560, 2560), 16);
+        assert_eq!(jitter_phase_count(1968, 2560), 16);
+        // Quality (~0.667x), Balanced (~0.58x), Performance (0.5x), Ultra Perf (~0.333x) scale quadratically.
+        assert_eq!(jitter_phase_count(1712, 2560), 18);
+        assert_eq!(jitter_phase_count(1488, 2560), 24);
+        assert_eq!(jitter_phase_count(1280, 2560), 32);
+        assert_eq!(jitter_phase_count(848, 2560), 73);
     }
 }
 
