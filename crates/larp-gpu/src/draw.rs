@@ -2814,7 +2814,7 @@ impl State {
     }
 
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
-        if self.cache_topology(topology) {
+        if self.cache_topology(topology) && !list.is_compute() {
             emit_topology(list, topology);
         }
     }
@@ -3058,6 +3058,9 @@ impl State {
     /// The targets the title set last, set on `list`: host views of the
     /// views its handles named then.
     fn targets_viewed(&mut self, list: &HostList) {
+        if list.is_compute() {
+            return;
+        }
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -3190,7 +3193,7 @@ impl State {
     }
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-        if self.cache_viewports(viewports) {
+        if self.cache_viewports(viewports) && !list.is_compute() {
             crate::draw::viewports(list, viewports);
         }
     }
@@ -3205,7 +3208,7 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if self.cache_scissors(rects) {
+        if self.cache_scissors(rects) && !list.is_compute() {
             crate::draw::scissors(list, rects);
         }
     }
@@ -3221,7 +3224,7 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        if self.cache_blend_factor(factor) {
+        if self.cache_blend_factor(factor) && !list.is_compute() {
             crate::draw::blend_factor(list, factor);
         }
     }
@@ -3235,7 +3238,7 @@ impl State {
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        if self.cache_stencil_ref(reference) {
+        if self.cache_stencil_ref(reference) && !list.is_compute() {
             crate::draw::stencil_ref(list, reference);
         }
     }
@@ -3251,7 +3254,7 @@ impl State {
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        if self.cache_depth_bounds(min, max) {
+        if self.cache_depth_bounds(min, max) && !list.is_compute() {
             crate::draw::depth_bounds(list, min, max);
         }
     }
@@ -3297,6 +3300,11 @@ impl State {
         self.host_targets.clear();
         self.input_vertex = None;
         self.input_index = None;
+        // D3D12_COMMAND_LIST_TYPE_COMPUTE has no OM/IA/RS stages; issuing
+        // OMSetRenderTargets or graphics setters invalidates the command list.
+        if list.is_compute() {
+            return;
+        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {

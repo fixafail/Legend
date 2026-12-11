@@ -3621,6 +3621,15 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    /// Depth-plane twin passes deferred from a `COMPUTE` command list (which
+    /// cannot run `record_plane_pass` graphics draws) to be flushed on the
+    /// `GRAPHICS` queue ordered behind the compute submission.
+    pending_plane_passes: Mutex<
+        Vec<(
+            std::sync::Arc<crate::resource::HostTexture>,
+            std::sync::Arc<crate::resource::HostTexture>,
+        )>,
+    >,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -4077,10 +4086,19 @@ fn record_plane_pass(
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
+    if let Some(lease) = record_plane_pass_on(&host_list.list, depth, plane) {
+        host_list.hold(Box::new(lease));
+    }
+}
+
+fn record_plane_pass_on(
+    list: &ID3D12GraphicsCommandList,
+    depth: &ID3D12Resource,
+    plane: &ID3D12Resource,
+) -> Option<PlaneSlotsLease> {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return None;
     };
-    let list = &host_list.list;
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
@@ -4092,13 +4110,11 @@ fn record_plane_pass(
         19 => 20,
         typed => typed,
     });
-    let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
-    };
+    let (root, pipeline) = pass.pipeline(steps, format)?;
     let slices = u32::from(of.DepthOrArraySize);
     let mips = u32::from(of.MipLevels);
     if slices == 0 || mips == 0 {
-        return;
+        return None;
     }
     // Bind invariant descriptor heap, root signature, PSO and topology once
     // before the (slice, mip) loop instead of re-binding on every subresource.
@@ -4188,7 +4204,9 @@ fn record_plane_pass(
         }
     }
     if !lease.slots.is_empty() {
-        host_list.hold(Box::new(lease));
+        Some(lease)
+    } else {
+        None
     }
 }
 
@@ -8504,6 +8522,7 @@ impl Host {
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
+                pending_plane_passes: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -8629,6 +8648,60 @@ impl Host {
     /// Flushes dirty 4-KiB pages of VRAM-mirrored descriptor tables (`SLOT_STRIDES` /
     /// `SLOT_SHIFTS`) onto the graphics queue ahead of a compute-queue submission so
     /// [`Host::sends_signal`] orders compute lists behind the copy.
+    /// Flushes any depth-plane twin passes deferred from a `COMPUTE` submission
+    /// onto the `GRAPHICS` queue ordered behind `compute_fence` so depth planes
+    /// stay 100% bit-exact without emitting graphics draws on compute lists.
+    fn flush_pending_plane_passes(&self, number: u64, runs: &[&HostList], compute_fence: u64) {
+        let mut passes = Vec::new();
+        for run in runs {
+            let mut pending = run.pending_plane_passes.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.is_empty() {
+                passes.append(&mut pending);
+            }
+        }
+        if passes.is_empty() {
+            return;
+        }
+        let Some((lease, list)) = self.small_list() else {
+            return;
+        };
+        let mut leases: Vec<PlaneSlotsLease> = Vec::new();
+        let recorded = unsafe {
+            crate::cardzones::layer(&list, true, "layer: depth planes from compute");
+            for (depth, plane) in &passes {
+                let [write, back] = crate::barriers::depth_written(depth);
+                crate::barriers::record_textures(&list, &[write]);
+                list.ResourceBarrier(&[transition(
+                    &plane.texture,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+                if let Some(slot_lease) = record_plane_pass_on(&list, &depth.texture, &plane.texture) {
+                    leases.push(slot_lease);
+                }
+                list.ResourceBarrier(&[transition(
+                    &plane.texture,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                crate::barriers::record_textures(&list, &[back]);
+            }
+            crate::cardzones::layer_close(&list);
+            list.Close()
+        };
+        if recorded.is_ok()
+            && let Ok(cl) = list.cast::<ID3D12CommandList>()
+        {
+            self.order(crate::queues::GRAPHICS, compute_fence, crate::queues::WHY_SEND);
+            // SAFETY: closed direct list on our graphics queue ordered behind `compute_fence`.
+            self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&[Some(cl)]) });
+            self.card_sent(crate::queues::GRAPHICS);
+            self.sends_made.store(true, Ordering::Relaxed);
+            retire_release(0, (passes, leases));
+        }
+        keep_small(number, (lease, list), Vec::new());
+    }
+
     fn flush_table_mirrors_on_graphics(
         &self,
         number: u64,
@@ -12636,6 +12709,9 @@ impl Host {
                     .unwrap_or(fence);
                 self.sends_at.store(sends_mark, Ordering::Release);
             }
+            if queue == crate::queues::COMPUTE {
+                self.flush_pending_plane_passes(this_submission, runs, fence);
+            }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
@@ -13489,6 +13565,7 @@ impl HostList {
         }
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending_plane_passes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13667,22 +13744,31 @@ impl HostList {
         let Some(rest) = copy.rest() else { return };
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
+        let (rest_eff, to_eff) = if self.compute {
+            (compute_legacy_state(rest), compute_legacy_state(to))
+        } else {
+            (rest, to)
+        };
         let from = {
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
-            let from = at.map_or(rest, |at| away[at].1);
+            let from = at.map_or(rest_eff, |at| away[at].1);
             match at {
-                _ if from == to => return,
-                Some(at) if to == rest => drop(away.swap_remove(at)),
-                Some(at) => away[at].1 = to,
+                _ if from == to_eff => return,
+                Some(at) if to_eff == rest_eff => drop(away.swap_remove(at)),
+                Some(at) => away[at].1 = to_eff,
                 None => {
-                    away.push((copy.clone(), to));
+                    away.push((copy.clone(), to_eff));
                     self.has_away.store(true, Ordering::Relaxed);
                 }
             }
             from
         };
-        let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        let barrier = transition(
+            &copy.texture,
+            D3D12_RESOURCE_STATES(from as i32),
+            D3D12_RESOURCE_STATES(to_eff as i32),
+        );
         self.note_gpu_work();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -13699,7 +13785,19 @@ impl HostList {
             .iter()
             .filter_map(|(copy, state)| {
                 let rest = copy.rest()?;
-                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)))
+                let (from, to) = if self.compute {
+                    (compute_legacy_state(*state), compute_legacy_state(rest))
+                } else {
+                    (*state, rest)
+                };
+                if from == to {
+                    return None;
+                }
+                Some(transition(
+                    &copy.texture,
+                    D3D12_RESOURCE_STATES(from as i32),
+                    D3D12_RESOURCE_STATES(to as i32),
+                ))
             })
             .collect();
         if !barriers.is_empty() {
@@ -13793,6 +13891,15 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        if self.compute {
+            // Compute command lists cannot run graphics depth-plane passes;
+            // defer to the graphics queue ordered behind this submission.
+            self.pending_plane_passes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((depth.clone(), plane.clone()));
+            return;
+        }
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -14177,10 +14284,15 @@ impl HostList {
         let at = *used;
         *used += room;
         // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        // table's constants): omit PIXEL_SHADER_RESOURCE on COMPUTE lists.
+        let constants = if self.compute {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        };
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -20565,6 +20677,21 @@ impl Borderless {
 /// `D3D12_RESOURCE_STATE_COPY_DEST` on either a DIRECT or COMPUTE command list.
 /// `D3D12_RESOURCE_STATE_GENERIC_READ` includes `INDEX_BUFFER` and
 /// `PIXEL_SHADER_RESOURCE`, which are illegal on `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+/// Strips graphics-only `D3D12_RESOURCE_STATES` bits so legacy transitions on a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list never pass illegal states.
+fn compute_legacy_state(state: u32) -> u32 {
+    const GRAPHICS_ONLY: u32 = (D3D12_RESOURCE_STATE_INDEX_BUFFER.0
+        | D3D12_RESOURCE_STATE_RENDER_TARGET.0
+        | D3D12_RESOURCE_STATE_DEPTH_WRITE.0
+        | D3D12_RESOURCE_STATE_DEPTH_READ.0
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_STREAM_OUT.0
+        | D3D12_RESOURCE_STATE_RESOLVE_DEST.0
+        | D3D12_RESOURCE_STATE_RESOLVE_SOURCE.0
+        | D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE.0) as u32;
+    state & !GRAPHICS_ONLY
+}
+
 fn read_state_for_list(compute: bool) -> D3D12_RESOURCE_STATES {
     if compute {
         D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
@@ -21474,6 +21601,7 @@ pub(crate) mod pix_test_support {
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
+            pending_plane_passes: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -22150,6 +22278,17 @@ mod scratch_mirror_tests {
         assert_ne!(compute.0 & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0, 0);
         assert_ne!(compute.0 & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, 0);
         assert_ne!(compute.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
+        let stripped = super::compute_legacy_state(
+            (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_COPY_SOURCE
+                | D3D12_RESOURCE_STATE_INDEX_BUFFER)
+                .0 as u32,
+        );
+        assert_eq!(
+            stripped,
+            (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE).0 as u32
+        );
     }
 
     #[test]

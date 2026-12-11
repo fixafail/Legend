@@ -420,7 +420,7 @@ fn chunk() -> Option<Chunk> {
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     count(C_BEGINS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    if kind != OCCLUSION || list.is_compute() {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };
@@ -462,7 +462,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     count(C_ENDS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    if kind != OCCLUSION || list.is_compute() {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };
@@ -536,6 +536,9 @@ pub(crate) fn outside(list: &crate::host::HostList, work: impl FnOnce()) {
 /// (`crate::list` `cut`): the open segment ends there, and the open
 /// queries go on in the next part ([`take_over`]).
 pub(crate) fn hand_over(list: &crate::host::HostList) -> Vec<Open> {
+    if list.is_compute() {
+        return Vec::new();
+    }
     let mut q = list.queries().state();
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
@@ -549,7 +552,7 @@ pub(crate) fn hand_over(list: &crate::host::HostList) -> Vec<Open> {
 
 /// The queries `open` of the part before `list` go on in it.
 pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
-    if open.is_empty() {
+    if open.is_empty() || list.is_compute() {
         return;
     }
     let mut q = list.queries().state();
