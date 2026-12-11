@@ -753,7 +753,73 @@ impl LegendApp {
 
         ui.add_space(10.0);
 
-        // 3. Two-column body: Hardware-Aware Presets (2x2 grid, left) + Active Summary (right).
+        // 4. Pin Primary Action Bar at the bottom of the PLAY tab FIRST so `LAUNCH LEGEND`
+        // can NEVER be pushed off-screen by any warning banner or long path.
+        egui::TopBottomPanel::bottom("legend_play_action_bar")
+            .frame(egui::Frame::new().fill(CANVAS_BG).inner_margin(Margin {
+                left: 0,
+                right: 0,
+                top: 8,
+                bottom: 0,
+            }))
+            .show_inside(ui, |ui| {
+                workbench_card(ui, |ui| {
+                    let can_launch = self.cfg.valid_game_exe().is_some()
+                        && !self.hw.missing_win10_agility_sdk();
+                    ui.horizontal(|ui| {
+                        let cta = amber_cta_button(ui, "LAUNCH LEGEND", can_launch);
+                        if cta.clicked() && can_launch {
+                            self.handle_launch_click(ctx);
+                        }
+                        if !can_launch {
+                            let reason = if self.hw.missing_win10_agility_sdk() {
+                                "Place D3D12\\D3D12Core.dll (Agility SDK 1.620) beside Legend-FAC.exe (required on Windows 10)"
+                            } else {
+                                "Select game_scarlett_master.exe above to enable launch"
+                            };
+                            cta.on_hover_text(reason);
+                        }
+
+                        ui.add_space(6.0);
+                        let preview_running = self.preview_intro_active.load(Ordering::Relaxed);
+                        if ui
+                            .add_enabled(
+                                !preview_running,
+                                egui::Button::new(
+                                    egui::RichText::new(if preview_running {
+                                        "C64 Intro Open..."
+                                    } else {
+                                        "Preview C64 Intro"
+                                    })
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                                )
+                                .fill(PANEL_RAISED)
+                                .stroke(Stroke::new(1.0_f32, C64_CYAN))
+                                .min_size(Vec2::new(148.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            spawn_preview_window(self.preview_intro_active.clone());
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if steel_button(ui, "Open Logs").clicked() {
+                                let logs = self.cfg.resolved_logs_dir();
+                                let _ = std::fs::create_dir_all(&logs);
+                                open_with_shell(&logs.to_string_lossy());
+                            }
+                            if steel_button(ui, "Open Data Dir").clicked() {
+                                let data = self.cfg.resolved_data_dir();
+                                let _ = std::fs::create_dir_all(&data);
+                                open_with_shell(&data.to_string_lossy());
+                            }
+                        });
+                    });
+                });
+            });
+
+        // 3. Two-column body: Hardware-Aware Presets (2x2 grid + alerts, left) + Active Summary (right).
         ui.columns(2, |cols| {
             cols[0].vertical(|ui| {
                 workbench_card(ui, |ui| {
@@ -765,7 +831,7 @@ impl LegendApp {
                         .size(11.5)
                         .color(TEXT_SECONDARY),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     let mut chosen: Option<HardwarePreset> = None;
                     for pair in HardwarePreset::ALL.chunks(2) {
                         ui.columns(2, |tile_cols| {
@@ -774,7 +840,7 @@ impl LegendApp {
                                     egui::Frame::new()
                                         .fill(PANEL_RAISED)
                                         .corner_radius(CornerRadius::same(4))
-                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .inner_margin(Margin::symmetric(10, 7))
                                         .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT))
                                         .show(ui, |ui| {
                                             ui.set_min_width(ui.available_width());
@@ -797,7 +863,7 @@ impl LegendApp {
                                                                 )
                                                                 .fill(PANEL_RECESSED)
                                                                 .stroke(Stroke::new(1.0_f32, C64_CYAN))
-                                                                .min_size(Vec2::new(54.0, 24.0)),
+                                                                .min_size(Vec2::new(54.0, 22.0)),
                                                             )
                                                             .clicked()
                                                         {
@@ -806,7 +872,7 @@ impl LegendApp {
                                                     },
                                                 );
                                             });
-                                            ui.add_space(3.0);
+                                            ui.add_space(2.0);
                                             ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(preset.subtitle())
@@ -819,7 +885,7 @@ impl LegendApp {
                                 });
                             }
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
                     }
                     if let Some(preset) = chosen {
                         apply_preset(preset, &self.hw, &mut self.cfg, &mut self.gfx);
@@ -828,6 +894,43 @@ impl LegendApp {
                         }
                     }
                 });
+
+                // Place NVIDIA / Agility SDK callout in the left column right below the presets
+                // so it uses the natural space cleanly without overflowing the summary card.
+                if self.hw.missing_win10_agility_sdk() {
+                    ui.add_space(6.0);
+                    callout_banner(
+                        ui,
+                        LedStatus::Error,
+                        "Windows 10 requires D3D12\\D3D12Core.dll (Agility SDK 1.620) beside Legend-FAC.exe.",
+                    );
+                } else if self.hw.needs_nvidia_shader_heap_fix() {
+                    ui.add_space(6.0);
+                    workbench_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new("NVIDIA Shader Heap: 512 MiB (Crash Risk)")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(LED_WARN),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Auto-raises to 2048 MiB on Launch (1x UAC) to prevent 0x887A0005.",
+                                    )
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if steel_button(ui, "Fix Now (2048 MiB)").clicked() {
+                                    let _ = self.apply_nv_heap_fix_now();
+                                }
+                            });
+                        });
+                    });
+                }
             });
 
             cols[1].vertical(|ui| {
@@ -835,10 +938,17 @@ impl LegendApp {
                     section_heading(ui, "Active Configuration Summary");
                     egui::Grid::new("play_summary_grid")
                         .num_columns(2)
-                        .spacing(Vec2::new(16.0, 7.0))
+                        .spacing(Vec2::new(16.0, 5.5))
                         .show(ui, |ui| {
-                            summary_row(ui, "Console Profile", self.cfg.console.label());
-                            summary_row(ui, "Display Mode", self.cfg.display_mode.label());
+                            summary_row(
+                                ui,
+                                "Profile & Display",
+                                &format!(
+                                    "{} · {}",
+                                    self.cfg.console.label(),
+                                    self.cfg.display_mode.label()
+                                ),
+                            );
                             summary_row(ui, "Output Resolution", self.gfx.effective_resolution());
                             summary_row(
                                 ui,
@@ -887,88 +997,6 @@ impl LegendApp {
                             };
                             summary_row(ui, "Startup Mode", launch_mode);
                         });
-
-                    if self.hw.missing_win10_agility_sdk() {
-                        ui.add_space(8.0);
-                        callout_banner(
-                            ui,
-                            LedStatus::Error,
-                            "Windows 10 requires D3D12\\D3D12Core.dll (Agility SDK 1.620) beside Legend-FAC.exe for D3D12 Enhanced Barriers.",
-                        );
-                    }
-
-                    if self.hw.needs_nvidia_shader_heap_fix() {
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            callout_banner(
-                                ui,
-                                LedStatus::Warn,
-                                "NVIDIA driver shader heap is still at 512 MiB default — will auto-set to 2048 MiB on Launch (1x UAC) to prevent 0x887A0005 crashes.",
-                            );
-                        });
-                        ui.add_space(4.0);
-                        if steel_button(ui, "Fix NVIDIA Shader Heap Now (2048 MiB)").clicked() {
-                            let _ = self.apply_nv_heap_fix_now();
-                        }
-                    }
-                });
-            });
-        });
-
-        ui.add_space(12.0);
-
-        // 4. Primary Action Bar.
-        workbench_card(ui, |ui| {
-            let can_launch =
-                self.cfg.valid_game_exe().is_some() && !self.hw.missing_win10_agility_sdk();
-            ui.horizontal(|ui| {
-                let cta = amber_cta_button(ui, "LAUNCH LEGEND", can_launch);
-                if cta.clicked() && can_launch {
-                    self.handle_launch_click(ctx);
-                }
-                if !can_launch {
-                    let reason = if self.hw.missing_win10_agility_sdk() {
-                        "Place D3D12\\D3D12Core.dll (Agility SDK 1.620) beside Legend-FAC.exe (required on Windows 10)"
-                    } else {
-                        "Select game_scarlett_master.exe above to enable launch"
-                    };
-                    cta.on_hover_text(reason);
-                }
-
-                ui.add_space(6.0);
-                let preview_running = self.preview_intro_active.load(Ordering::Relaxed);
-                if ui
-                    .add_enabled(
-                        !preview_running,
-                        egui::Button::new(
-                            egui::RichText::new(if preview_running {
-                                "C64 Intro Open..."
-                            } else {
-                                "Preview C64 Intro"
-                            })
-                            .size(12.5)
-                            .color(TEXT_PRIMARY),
-                        )
-                        .fill(PANEL_RAISED)
-                        .stroke(Stroke::new(1.0_f32, C64_CYAN))
-                        .min_size(Vec2::new(148.0, 38.0)),
-                    )
-                    .clicked()
-                {
-                    spawn_preview_window(self.preview_intro_active.clone());
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if steel_button(ui, "Open Logs").clicked() {
-                        let logs = self.cfg.resolved_logs_dir();
-                        let _ = std::fs::create_dir_all(&logs);
-                        open_with_shell(&logs.to_string_lossy());
-                    }
-                    if steel_button(ui, "Open Data Dir").clicked() {
-                        let data = self.cfg.resolved_data_dir();
-                        let _ = std::fs::create_dir_all(&data);
-                        open_with_shell(&data.to_string_lossy());
-                    }
                 });
             });
         });
