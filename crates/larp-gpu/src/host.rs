@@ -3856,11 +3856,68 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with a pass for
-/// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
+/// Views of twins the pass reads, in a fenced descriptor-slot ring.
 const PLANE_VIEWS: u32 = 256;
+
+/// Fenced descriptor-slot pool for [`PlanePass`]: each allocated slot stays
+/// out of circulation while held by a recording or in-flight [`HostList`]
+/// ([`PlaneSlotsLease`]), and after the lease drops is fenced against
+/// `FINISHED` before reuse so wrap-around can never overwrite a descriptor
+/// still read by an in-flight GPU list.
+struct PlaneSlotRing {
+    free: std::collections::VecDeque<u32>,
+    pending: std::collections::VecDeque<(u64, u32)>,
+}
+
+impl PlaneSlotRing {
+    fn new(capacity: u32) -> Self {
+        Self {
+            free: (0..capacity).collect(),
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn reclaim(&mut self, finished: u64) {
+        while let Some(&(fence, slot)) = self.pending.front() {
+            if fence <= finished {
+                self.pending.pop_front();
+                self.free.push_back(slot);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn take(&mut self, finished: u64) -> Option<u32> {
+        self.reclaim(finished);
+        self.free.pop_front()
+    }
+
+    fn release(&mut self, slots: impl IntoIterator<Item = u32>, fence: u64) {
+        for slot in slots {
+            self.pending.push_back((fence, slot));
+        }
+    }
+}
+
+/// Keeps a [`record_plane_pass`] call's view slots out of [`PlaneSlotRing`]
+/// until the owning [`HostList`] resets/drops, then fences them against
+/// `STARTED` / `FINISHED`.
+struct PlaneSlotsLease {
+    pass: &'static PlanePass,
+    slots: Vec<u32>,
+}
+
+impl Drop for PlaneSlotsLease {
+    fn drop(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mut ring = self.pass.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let fence = STARTED.load(Ordering::SeqCst);
+        ring.release(self.slots.drain(..), fence);
+    }
+}
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -3870,7 +3927,7 @@ struct PlanePass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    slots: Mutex<PlaneSlotRing>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -3904,7 +3961,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                slots: Mutex::new(PlaneSlotRing::new(PLANE_VIEWS)),
                 made: Mutex::default(),
             })
         }
@@ -3961,6 +4018,10 @@ pub(crate) fn compile(
 }
 
 impl PlanePass {
+    fn take_slot(&self, finished: u64) -> Option<u32> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).take(finished)
+    }
+
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
     fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
@@ -4055,13 +4116,14 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return;
     };
+    let list = &host_list.list;
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
@@ -4093,9 +4155,20 @@ fn record_plane_pass(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
-    for slice in 0..slices {
+    let mut lease = PlaneSlotsLease { pass, slots: Vec::new() };
+    'draws: for slice in 0..slices {
         for mip in 0..mips {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let Some(slot) = pass.take_slot(FINISHED.load(Ordering::Acquire)) else {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        slots = PLANE_VIEWS,
+                        "depth planes: all plane-pass view slots are still in flight; skipping draw to avoid overwriting active GPU descriptors (said once)"
+                    );
+                });
+                break 'draws;
+            };
+            lease.slots.push(slot);
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -4156,6 +4229,9 @@ fn record_plane_pass(
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
+    }
+    if !lease.slots.is_empty() {
+        host_list.hold(Box::new(lease));
     }
 }
 
@@ -12669,7 +12745,7 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(self, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
@@ -20193,7 +20269,7 @@ fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() ->
 
 #[cfg(test)]
 mod graphics_queue_lock_tests {
-    use super::{ClockCore, card_before_can_skip, with_graphics_lock_for};
+    use super::{ClockCore, PlaneSlotRing, card_before_can_skip, with_graphics_lock_for};
     use std::sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -20331,5 +20407,33 @@ mod graphics_queue_lock_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn plane_slot_ring_fences_slots_against_finished_and_prevents_in_flight_overwrite() {
+        let mut ring = PlaneSlotRing::new(4);
+
+        // Drain all 4 slots; a 5th take must refuse instead of wrapping over slot 0.
+        assert_eq!(ring.take(10), Some(0));
+        assert_eq!(ring.take(10), Some(1));
+        assert_eq!(ring.take(10), Some(2));
+        assert_eq!(ring.take(10), Some(3));
+        assert_eq!(ring.take(10), None);
+
+        // Release slots 0 and 1 fenced at submission 12: still unavailable at finished=11.
+        ring.release([0, 1], 12);
+        assert_eq!(ring.take(11), None);
+
+        // Once FINISHED reaches 12, slots 0 and 1 become reusable while 2 and 3 remain leased.
+        assert_eq!(ring.take(12), Some(0));
+        assert_eq!(ring.take(12), Some(1));
+        assert_eq!(ring.take(12), None);
+
+        // Release slots 2 and 3 fenced at submission 15.
+        ring.release([2, 3], 15);
+        assert_eq!(ring.take(14), None);
+        assert_eq!(ring.take(15), Some(2));
+        assert_eq!(ring.take(15), Some(3));
+        assert_eq!(ring.take(15), None);
     }
 }
