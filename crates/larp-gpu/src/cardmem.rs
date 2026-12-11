@@ -529,7 +529,7 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 /// A 12 GB card's DXGI process budget is typically 10.5 to 11.2 GiB, while a
 /// 16 GB card reports ~14.5 to 15.2 GiB, so 12 GiB covers 8–12 GB cards
 /// without affecting 16+ GB cards.
-const SHARE_UNDER: u64 = 12 << 30;
+pub(crate) const SHARE_UNDER: u64 = 12 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
