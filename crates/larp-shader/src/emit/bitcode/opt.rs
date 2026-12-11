@@ -2844,6 +2844,252 @@ impl Module {
                     _ => {}
                 }
                 match op {
+                    Bin::Add => {
+                        // `(x - y) + y -> x` and `y + (x - y) -> x` (mod 2^bits).
+                        if let V::Inst(j) = a
+                            && j != i
+                            && let Op::Bin(Bin::Sub, x, y) = self.insts[j as usize].op
+                            && y == b
+                            && !self.is_undef(b)
+                        {
+                            return Some(x);
+                        }
+                        if let V::Inst(j) = b
+                            && j != i
+                            && let Op::Bin(Bin::Sub, x, y) = self.insts[j as usize].op
+                            && y == a
+                            && !self.is_undef(a)
+                        {
+                            return Some(x);
+                        }
+                        let (other, k_outer) = match (ka, kb) {
+                            (None, Some(k)) => (a, k),
+                            (Some(k), None) => (b, k),
+                            _ => return None,
+                        };
+                        if let V::Inst(j) = other
+                            && j != i
+                        {
+                            match self.insts[j as usize].op {
+                                Op::Bin(Bin::Add, x, y) => {
+                                    let inner = match (self.int_k(x), self.int_k(y)) {
+                                        (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                        (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                        _ => None,
+                                    };
+                                    if let Some((base, k_inner)) = inner
+                                        && base != V::Inst(i)
+                                    {
+                                        let combined = k_outer.wrapping_add(k_inner) & all;
+                                        if combined == 0 {
+                                            return Some(base);
+                                        }
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Add, base, kc);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                Op::Bin(Bin::Sub, x, y) => {
+                                    if let (None, Some((_, k_inner))) =
+                                        (self.int_k(x), self.int_k(y))
+                                        && x != V::Inst(i)
+                                    {
+                                        // `(x - c1) + c2 -> x + (c2 - c1)` (mod 2^bits).
+                                        let combined = k_outer.wrapping_sub(k_inner) & all;
+                                        if combined == 0 {
+                                            return Some(x);
+                                        }
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Add, x, kc);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                    if let (Some((_, k_inner)), None) =
+                                        (self.int_k(x), self.int_k(y))
+                                        && y != V::Inst(i)
+                                    {
+                                        // `(c1 - y) + c2 -> (c1 + c2) - y` (mod 2^bits).
+                                        let combined = k_inner.wrapping_add(k_outer) & all;
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Sub, kc, y);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                    Bin::Sub => {
+                        if a == b && !self.is_undef(a) {
+                            return Some(self.k(ty, bits, 0));
+                        }
+                        // `(x + y) - y -> x` and `(y + x) - y -> x` (mod 2^bits).
+                        if let V::Inst(j) = a
+                            && j != i
+                            && let Op::Bin(Bin::Add, x, y) = self.insts[j as usize].op
+                            && !self.is_undef(b)
+                        {
+                            if y == b {
+                                return Some(x);
+                            }
+                            if x == b {
+                                return Some(y);
+                            }
+                        }
+                        if let (None, Some(k_outer)) = (ka, kb)
+                            && let V::Inst(j) = a
+                            && j != i
+                        {
+                            match self.insts[j as usize].op {
+                                Op::Bin(Bin::Add, x, y) => {
+                                    let inner = match (self.int_k(x), self.int_k(y)) {
+                                        (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                        (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                        _ => None,
+                                    };
+                                    if let Some((base, k_inner)) = inner
+                                        && base != V::Inst(i)
+                                    {
+                                        // `(base + c1) - c2 -> base + (c1 - c2)`.
+                                        let combined = k_inner.wrapping_sub(k_outer) & all;
+                                        if combined == 0 {
+                                            return Some(base);
+                                        }
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Add, base, kc);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                Op::Bin(Bin::Sub, x, y) => {
+                                    if let (None, Some((_, k_inner))) =
+                                        (self.int_k(x), self.int_k(y))
+                                        && x != V::Inst(i)
+                                    {
+                                        // `(x - c1) - c2 -> x - (c1 + c2)`.
+                                        let combined = k_inner.wrapping_add(k_outer) & all;
+                                        if combined == 0 {
+                                            return Some(x);
+                                        }
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Sub, x, kc);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                    if let (Some((_, k_inner)), None) =
+                                        (self.int_k(x), self.int_k(y))
+                                        && y != V::Inst(i)
+                                    {
+                                        // `(c1 - y) - c2 -> (c1 - c2) - y`.
+                                        let combined = k_inner.wrapping_sub(k_outer) & all;
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Sub, kc, y);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if let (Some(k_outer), None) = (ka, kb)
+                            && let V::Inst(j) = b
+                            && j != i
+                        {
+                            match self.insts[j as usize].op {
+                                Op::Bin(Bin::Add, x, y) => {
+                                    let inner = match (self.int_k(x), self.int_k(y)) {
+                                        (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                        (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                        _ => None,
+                                    };
+                                    if let Some((base, k_inner)) = inner
+                                        && base != V::Inst(i)
+                                    {
+                                        // `c1 - (base + c2) -> (c1 - c2) - base`.
+                                        let combined = k_outer.wrapping_sub(k_inner) & all;
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Sub, kc, base);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                Op::Bin(Bin::Sub, x, y) => {
+                                    if let (Some((_, k_inner)), None) =
+                                        (self.int_k(x), self.int_k(y))
+                                        && y != V::Inst(i)
+                                    {
+                                        // `c1 - (c2 - y) -> y + (c1 - c2)`.
+                                        let combined = k_outer.wrapping_sub(k_inner) & all;
+                                        if combined == 0 {
+                                            return Some(y);
+                                        }
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Add, y, kc);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                    if let (None, Some((_, k_inner))) =
+                                        (self.int_k(x), self.int_k(y))
+                                        && x != V::Inst(i)
+                                    {
+                                        // `c1 - (x - c2) -> (c1 + c2) - x`.
+                                        let combined = k_outer.wrapping_add(k_inner) & all;
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::Sub, kc, x);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                    Bin::Mul => {
+                        let (other, k_outer) = match (ka, kb) {
+                            (None, Some(k)) => (a, k),
+                            (Some(k), None) => (b, k),
+                            _ => return None,
+                        };
+                        if let V::Inst(j) = other
+                            && j != i
+                            && let Op::Bin(Bin::Mul, x, y) = self.insts[j as usize].op
+                        {
+                            let inner = match (self.int_k(x), self.int_k(y)) {
+                                (None, Some((_, k_inner))) => Some((x, k_inner)),
+                                (Some((_, k_inner)), None) => Some((y, k_inner)),
+                                _ => None,
+                            };
+                            if let Some((base, k_inner)) = inner
+                                && base != V::Inst(i)
+                            {
+                                let combined = k_outer.wrapping_mul(k_inner) & all;
+                                if combined == 0 {
+                                    return Some(self.k(ty, bits, 0));
+                                }
+                                if combined == 1 {
+                                    return Some(base);
+                                }
+                                let kc = self.k(ty, bits, combined);
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, base, kc);
+                                *changed = true;
+                                return self.simplify(i, changed);
+                            }
+                        }
+                        // Wrapping integer `x * 2^k -> x << k` (bit-exact mod 2^bits).
+                        if k_outer > 1 && k_outer.is_power_of_two() {
+                            let shift = u64::from(k_outer.trailing_zeros());
+                            if shift < u64::from(bits) {
+                                let ks = self.k(ty, bits, shift);
+                                self.insts[i as usize].op = Op::Bin(Bin::Shl, other, ks);
+                                *changed = true;
+                                return self.simplify(i, changed);
+                            }
+                        }
+                        None
+                    }
                     Bin::UDiv => {
                         if let Some(k) = kb
                             && k > 1
@@ -2879,6 +3125,7 @@ impl Module {
                             _ => return None,
                         };
                         if let V::Inst(j) = other
+                            && j != i
                             && let Op::Bin(Bin::Xor, x, y) = self.insts[j as usize].op
                         {
                             let inner = match (self.int_k(x), self.int_k(y)) {
@@ -2886,7 +3133,9 @@ impl Module {
                                 (Some((_, k_inner)), None) => Some((y, k_inner)),
                                 _ => None,
                             };
-                            if let Some((base, k_inner)) = inner {
+                            if let Some((base, k_inner)) = inner
+                                && base != V::Inst(i)
+                            {
                                 let combined = (k_outer ^ k_inner) & all;
                                 if combined == 0 {
                                     return Some(base);
@@ -2946,6 +3195,66 @@ impl Module {
                         if is_not_of(self, b, a) || is_not_of(self, a, b) {
                             return Some(self.k(ty, bits, 0));
                         }
+                        let (other, m_outer) = match (ka, kb) {
+                            (None, Some(k)) => (a, k),
+                            (Some(k), None) => (b, k),
+                            _ => return None,
+                        };
+                        if let V::Inst(j) = other
+                            && j != i
+                        {
+                            match self.insts[j as usize].op {
+                                Op::Bin(Bin::And, x, y) => {
+                                    let inner = match (self.int_k(x), self.int_k(y)) {
+                                        (None, Some((_, m_inner))) => Some((x, m_inner)),
+                                        (Some((_, m_inner)), None) => Some((y, m_inner)),
+                                        _ => None,
+                                    };
+                                    if let Some((base, m_inner)) = inner
+                                        && base != V::Inst(i)
+                                    {
+                                        let combined = m_outer & m_inner & all;
+                                        if combined == 0 {
+                                            return Some(self.k(ty, bits, 0));
+                                        }
+                                        if combined == (m_inner & all) {
+                                            return Some(other);
+                                        }
+                                        let kc = self.k(ty, bits, combined);
+                                        self.insts[i as usize].op = Op::Bin(Bin::And, base, kc);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                Op::Bin(Bin::Shl, x, s) => {
+                                    if let Some((_, sh)) = self.int_k(s)
+                                        && sh < u64::from(bits)
+                                    {
+                                        let live = (all << sh) & all;
+                                        if (m_outer & live) == 0 && !self.is_undef(x) {
+                                            return Some(self.k(ty, bits, 0));
+                                        }
+                                        if (m_outer & live) == live {
+                                            return Some(other);
+                                        }
+                                    }
+                                }
+                                Op::Bin(Bin::LShr, x, s) => {
+                                    if let Some((_, sh)) = self.int_k(s)
+                                        && sh < u64::from(bits)
+                                    {
+                                        let live = all >> sh;
+                                        if (m_outer & live) == 0 && !self.is_undef(x) {
+                                            return Some(self.k(ty, bits, 0));
+                                        }
+                                        if (m_outer & live) == live {
+                                            return Some(other);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         None
                     }
                     Bin::Or => {
@@ -2995,6 +3304,143 @@ impl Module {
                         };
                         if is_not_of(self, b, a) || is_not_of(self, a, b) {
                             return Some(self.k(ty, bits, all));
+                        }
+                        let (other, m_outer) = match (ka, kb) {
+                            (None, Some(k)) => (a, k),
+                            (Some(k), None) => (b, k),
+                            _ => return None,
+                        };
+                        if let V::Inst(j) = other
+                            && j != i
+                            && let Op::Bin(Bin::Or, x, y) = self.insts[j as usize].op
+                        {
+                            let inner = match (self.int_k(x), self.int_k(y)) {
+                                (None, Some((_, m_inner))) => Some((x, m_inner)),
+                                (Some((_, m_inner)), None) => Some((y, m_inner)),
+                                _ => None,
+                            };
+                            if let Some((base, m_inner)) = inner
+                                && base != V::Inst(i)
+                            {
+                                let combined = (m_outer | m_inner) & all;
+                                if combined == all {
+                                    return Some(self.k(ty, bits, all));
+                                }
+                                if combined == (m_inner & all) {
+                                    return Some(other);
+                                }
+                                let kc = self.k(ty, bits, combined);
+                                self.insts[i as usize].op = Op::Bin(Bin::Or, base, kc);
+                                *changed = true;
+                                return self.simplify(i, changed);
+                            }
+                        }
+                        None
+                    }
+                    Bin::Shl => {
+                        if let Some(s2) = kb
+                            && s2 > 0
+                            && s2 < u64::from(bits)
+                            && let V::Inst(j) = a
+                            && j != i
+                        {
+                            match self.insts[j as usize].op {
+                                Op::Bin(Bin::Shl, x, s1v) if x != V::Inst(i) => {
+                                    if let Some((_, s1)) = self.int_k(s1v)
+                                        && s1 < u64::from(bits)
+                                    {
+                                        let total = s1 + s2;
+                                        if total >= u64::from(bits) {
+                                            if !self.is_undef(x) {
+                                                return Some(self.k(ty, bits, 0));
+                                            }
+                                        } else {
+                                            let ks = self.k(ty, bits, total);
+                                            self.insts[i as usize].op = Op::Bin(Bin::Shl, x, ks);
+                                            *changed = true;
+                                            return self.simplify(i, changed);
+                                        }
+                                    }
+                                }
+                                Op::Bin(Bin::LShr | Bin::AShr, x, s1v) if x != V::Inst(i) => {
+                                    // `(x >>u/a s) << s -> x & (all << s)`: clears low `s` bits.
+                                    if let Some((_, s1)) = self.int_k(s1v)
+                                        && s1 == s2
+                                    {
+                                        let keep_mask = (all << s2) & all;
+                                        let km = self.k(ty, bits, keep_mask);
+                                        self.insts[i as usize].op = Op::Bin(Bin::And, x, km);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                    Bin::LShr => {
+                        if let Some(s2) = kb
+                            && s2 > 0
+                            && s2 < u64::from(bits)
+                            && let V::Inst(j) = a
+                            && j != i
+                        {
+                            match self.insts[j as usize].op {
+                                Op::Bin(Bin::LShr, x, s1v) if x != V::Inst(i) => {
+                                    if let Some((_, s1)) = self.int_k(s1v)
+                                        && s1 < u64::from(bits)
+                                    {
+                                        let total = s1 + s2;
+                                        if total >= u64::from(bits) {
+                                            if !self.is_undef(x) {
+                                                return Some(self.k(ty, bits, 0));
+                                            }
+                                        } else {
+                                            let ks = self.k(ty, bits, total);
+                                            self.insts[i as usize].op = Op::Bin(Bin::LShr, x, ks);
+                                            *changed = true;
+                                            return self.simplify(i, changed);
+                                        }
+                                    }
+                                }
+                                Op::Bin(Bin::And, x, y) => {
+                                    let inner = match (self.int_k(x), self.int_k(y)) {
+                                        (None, Some((_, m))) => Some((x, m)),
+                                        (Some((_, m)), None) => Some((y, m)),
+                                        _ => None,
+                                    };
+                                    if let Some((base, m)) = inner
+                                        && ((m & all) >> s2) == 0
+                                        && !self.is_undef(base)
+                                    {
+                                        return Some(self.k(ty, bits, 0));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                    Bin::AShr => {
+                        if let Some(s2) = kb
+                            && s2 > 0
+                            && s2 < u64::from(bits)
+                            && let V::Inst(j) = a
+                            && j != i
+                            && let Op::Bin(Bin::AShr, x, s1v) = self.insts[j as usize].op
+                            && x != V::Inst(i)
+                            && let Some((_, s1)) = self.int_k(s1v)
+                            && s1 < u64::from(bits)
+                        {
+                            let total = (s1 + s2).min(u64::from(bits - 1));
+                            if total == s1 {
+                                return Some(a);
+                            }
+                            let ks = self.k(ty, bits, total);
+                            self.insts[i as usize].op = Op::Bin(Bin::AShr, x, ks);
+                            *changed = true;
+                            return self.simplify(i, changed);
                         }
                         None
                     }
@@ -11417,5 +11863,301 @@ mod tests {
         k.m.optimise(ALL);
         let bc2 = k.m.write();
         assert_eq!(bc1, bc2, "int minmax + bfe folding must be idempotent");
+    }
+
+    #[test]
+    fn track_b_fold_int_associative_and_shift_mask_identities() {
+        let mut k = kit();
+        let (i32t, i64t, f32t) = (k.m.int(32), k.m.int(64), k.m.float());
+        let (z0, z1, z2, z3, z4, z5, z6, z8, z10, z12, z16, z20, z24, z31, z32) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(2),
+            k.m.i32(3),
+            k.m.i32(4),
+            k.m.i32(5),
+            k.m.i32(6),
+            k.m.i32(8),
+            k.m.i32(10),
+            k.m.i32(12),
+            k.m.i32(16),
+            k.m.i32(20),
+            k.m.i32(24),
+            k.m.i32(31),
+            k.m.i32(32),
+        );
+        let (k_max32, k_inv3, k_hi16) = (
+            k.m.i32(u32::MAX),
+            k.m.i32(0xAAAA_AAAB),
+            k.m.i32(0x0001_0000),
+        );
+        let (k_0f, k_f0, k_ff, k_1ff, k_fff0, k_ff00, k_hi, k_lo) = (
+            k.m.i32(0x0F),
+            k.m.i32(0xF0),
+            k.m.i32(0xFF),
+            k.m.i32(0x1FF),
+            k.m.i32(0xFFFF_FFF0),
+            k.m.i32(0xFFFF_FF00),
+            k.m.i32(0xFFFF_0000),
+            k.m.i32(0x0000_FFFF),
+        );
+        let x = k.m.call(k.b, k.reads, vec![z0, z0]);
+        let y = k.m.call(k.b, k.reads, vec![z0, z1]);
+        let undef = k.m.undef(i32t);
+
+        // 1. Add / Sub cancellation, associative constant folding, and wrapping boundaries.
+        let sub_self = k.m.bin(k.b, Bin::Sub, x, x); // -> 0
+        let sub_undef = k.m.bin(k.b, Bin::Sub, undef, undef); // stays Sub
+        let add_xy = k.m.bin(k.b, Bin::Add, x, y);
+        let add_sub_y = k.m.bin(k.b, Bin::Sub, add_xy, y); // -> x
+        let add_sub_x = k.m.bin(k.b, Bin::Sub, add_xy, x); // -> y
+        let add_xu = k.m.bin(k.b, Bin::Add, x, undef);
+        let add_sub_u = k.m.bin(k.b, Bin::Sub, add_xu, undef); // stays Sub
+        let sub_xy = k.m.bin(k.b, Bin::Sub, x, y);
+        let sub_add_y = k.m.bin(k.b, Bin::Add, sub_xy, y); // -> x
+        let y_add_sub = k.m.bin(k.b, Bin::Add, y, sub_xy); // -> x
+
+        let add_4 = k.m.bin(k.b, Bin::Add, x, z4);
+        let add_8 = k.m.bin(k.b, Bin::Add, add_4, z4);
+        let add_12 = k.m.bin(k.b, Bin::Add, add_8, z4); // -> Add(x, 12)
+        let add_wrap_m1 = k.m.bin(k.b, Bin::Add, x, k_max32);
+        let add_wrap_0 = k.m.bin(k.b, Bin::Add, add_wrap_m1, z1); // -> x
+        let sub_5 = k.m.bin(k.b, Bin::Sub, x, z5);
+        let sub5_add8 = k.m.bin(k.b, Bin::Add, sub_5, z8); // -> Add(x, 3)
+        let sub5_add5 = k.m.bin(k.b, Bin::Add, sub_5, z5); // -> x
+        let ten_sub_x = k.m.bin(k.b, Bin::Sub, z10, x);
+        let ten_sub_add5 = k.m.bin(k.b, Bin::Add, ten_sub_x, z5); // -> Sub(15, x)
+        let add10 = k.m.bin(k.b, Bin::Add, x, z10);
+        let add10_sub4 = k.m.bin(k.b, Bin::Sub, add10, z4); // -> Add(x, 6)
+        let sub4_sub6 = k.m.bin(k.b, Bin::Sub, sub_5, z6); // -> Sub(x, 11)
+        let ten_sub_sub3 = k.m.bin(k.b, Bin::Sub, ten_sub_x, z3); // -> Sub(7, x)
+        let add_x_5 = k.m.bin(k.b, Bin::Add, x, z5);
+        let k20_sub_add5 = k.m.bin(k.b, Bin::Sub, z20, add_x_5); // -> Sub(15, x)
+        let k20_sub_x = k.m.bin(k.b, Bin::Sub, z20, x);
+        let k20_sub_20subx = k.m.bin(k.b, Bin::Sub, z20, k20_sub_x); // -> x
+        let k5_sub_x = k.m.bin(k.b, Bin::Sub, z5, x);
+        let k20_sub_5subx = k.m.bin(k.b, Bin::Sub, z20, k5_sub_x); // -> Add(x, 15)
+        let k20_sub_xsub5 = k.m.bin(k.b, Bin::Sub, z20, sub_5); // -> Sub(25, x)
+
+        // 64-bit wrapping boundary: `(x64 + u64::MAX) + 1 -> x64`.
+        let x64 = k.m.cast(k.b, Cast::ZExt, x, i64t);
+        let max64 = k.m.int_const(i64t, -1);
+        let one64 = k.m.int_const(i64t, 1);
+        let add64_m1 = k.m.bin(k.b, Bin::Add, x64, max64);
+        let add64_wrap = k.m.bin(k.b, Bin::Add, add64_m1, one64);
+        let add64_lo = k.m.cast(k.b, Cast::Trunc, add64_wrap, i32t); // -> x (Trunc(ZExt(x)))
+
+        // 2. Mul associative folding & power-of-two strength reduction + float negative guard.
+        let mul3 = k.m.bin(k.b, Bin::Mul, x, z3);
+        let mul15 = k.m.bin(k.b, Bin::Mul, mul3, z5); // -> Mul(x, 15)
+        let mul_inv = k.m.bin(k.b, Bin::Mul, mul3, k_inv3); // -> x
+        let mul_hi16 = k.m.bin(k.b, Bin::Mul, x, k_hi16);
+        let mul_zero_mod = k.m.bin(k.b, Bin::Mul, mul_hi16, k_hi16); // -> 0
+        let mul_pow2 = k.m.bin(k.b, Bin::Mul, x, z4); // -> Shl(x, 2)
+        let mul2 = k.m.bin(k.b, Bin::Mul, x, z2);
+        let mul_chain_pow2 = k.m.bin(k.b, Bin::Mul, mul2, z8); // -> Shl(x, 4)
+
+        // Float negative guard: IEEE-754 `f - f` and `f * 1.0` must NEVER fold (NaN / -0.0).
+        let fx = k.m.cast(k.b, Cast::Bitcast, x, f32t);
+        let f_sub_self = k.m.bin(k.b, Bin::Sub, fx, fx);
+        let f_sub_bits = k.m.cast(k.b, Cast::Bitcast, f_sub_self, i32t);
+
+        // 3. And / Or constant mask combining & shift-zero-bit folding.
+        let and_ff = k.m.bin(k.b, Bin::And, x, k_ff);
+        let and_narrow = k.m.bin(k.b, Bin::And, and_ff, k_0f); // -> And(x, 0xF)
+        let and_0f = k.m.bin(k.b, Bin::And, y, k_0f);
+        let and_redundant = k.m.bin(k.b, Bin::And, and_0f, k_ff); // -> and_0f
+        let and_f0 = k.m.bin(k.b, Bin::And, x, k_f0);
+        let and_disjoint = k.m.bin(k.b, Bin::And, and_f0, k_0f); // -> 0
+        let shl4 = k.m.bin(k.b, Bin::Shl, x, z4);
+        let shl4_and_lo = k.m.bin(k.b, Bin::And, shl4, k_0f); // -> 0
+        let shl4_and_hi = k.m.bin(k.b, Bin::And, shl4, k_fff0); // -> shl4
+        let lshr24 = k.m.bin(k.b, Bin::LShr, x, z24);
+        let lshr24_and_hi = k.m.bin(k.b, Bin::And, lshr24, k_ff00); // -> 0
+        let lshr24_and_lo = k.m.bin(k.b, Bin::And, lshr24, k_ff); // -> lshr24
+        let or_0f = k.m.bin(k.b, Bin::Or, x, k_0f);
+        let or_ff = k.m.bin(k.b, Bin::Or, or_0f, k_f0); // -> Or(x, 0xFF)
+        let or_redundant = k.m.bin(k.b, Bin::Or, or_ff, k_0f); // -> or_ff
+        let or_hi = k.m.bin(k.b, Bin::Or, x, k_hi);
+        let or_all = k.m.bin(k.b, Bin::Or, or_hi, k_lo); // -> u32::MAX
+
+        // 4. Shl / LShr / AShr combining, alignment mask, and negative guards.
+        let shl2 = k.m.bin(k.b, Bin::Shl, x, z2);
+        let shl_2_3 = k.m.bin(k.b, Bin::Shl, shl2, z3); // -> Shl(x, 5)
+        let shl20 = k.m.bin(k.b, Bin::Shl, x, z20);
+        let shl_ovf = k.m.bin(k.b, Bin::Shl, shl20, z16); // -> 0
+        let shl20_u = k.m.bin(k.b, Bin::Shl, undef, z20);
+        let shl_ovf_u = k.m.bin(k.b, Bin::Shl, shl20_u, z16); // stays Shl
+        let lshr2 = k.m.bin(k.b, Bin::LShr, x, z2);
+        let lshr2_shl2 = k.m.bin(k.b, Bin::Shl, lshr2, z2); // -> And(x, !3)
+        let ashr3 = k.m.bin(k.b, Bin::AShr, x, z3);
+        let ashr3_shl3 = k.m.bin(k.b, Bin::Shl, ashr3, z3); // -> And(x, !7)
+        let lshr5 = k.m.bin(k.b, Bin::LShr, x, z5);
+        let lshr5_shl2 = k.m.bin(k.b, Bin::Shl, lshr5, z2); // stays Shl
+        let lshr4 = k.m.bin(k.b, Bin::LShr, x, z4);
+        let lshr_4_8 = k.m.bin(k.b, Bin::LShr, lshr4, z8); // -> LShr(x, 12)
+        let lshr20 = k.m.bin(k.b, Bin::LShr, x, z20);
+        let lshr_ovf = k.m.bin(k.b, Bin::LShr, lshr20, z16); // -> 0
+        let and_ff_lshr8 = k.m.bin(k.b, Bin::LShr, and_ff, z8); // -> 0
+        let and_1ff = k.m.bin(k.b, Bin::And, x, k_1ff);
+        let and_1ff_lshr8 = k.m.bin(k.b, Bin::LShr, and_1ff, z8); // stays LShr
+        let ashr10 = k.m.bin(k.b, Bin::AShr, x, z10);
+        let ashr_10_12 = k.m.bin(k.b, Bin::AShr, ashr10, z12); // -> AShr(x, 22)
+        let ashr20 = k.m.bin(k.b, Bin::AShr, x, z20);
+        let ashr_20_20 = k.m.bin(k.b, Bin::AShr, ashr20, z20); // -> AShr(x, 31)
+        let ashr31 = k.m.bin(k.b, Bin::AShr, y, z31);
+        let ashr31_4 = k.m.bin(k.b, Bin::AShr, ashr31, z4); // -> ashr31
+        let shl_poison = k.m.bin(k.b, Bin::Shl, x, z32); // stays Shl (poison untouched)
+
+        let probes = [
+            sub_self,
+            sub_undef,
+            add_sub_y,
+            add_sub_x,
+            add_sub_u,
+            sub_add_y,
+            y_add_sub,
+            add_12,
+            add_wrap_0,
+            sub5_add8,
+            sub5_add5,
+            ten_sub_add5,
+            add10_sub4,
+            sub4_sub6,
+            ten_sub_sub3,
+            k20_sub_add5,
+            k20_sub_20subx,
+            k20_sub_5subx,
+            k20_sub_xsub5,
+            add64_lo,
+            mul15,
+            mul_inv,
+            mul_zero_mod,
+            mul_pow2,
+            mul_chain_pow2,
+            f_sub_bits,
+            and_narrow,
+            and_redundant,
+            and_disjoint,
+            shl4_and_lo,
+            shl4_and_hi,
+            lshr24_and_hi,
+            lshr24_and_lo,
+            or_ff,
+            or_redundant,
+            or_all,
+            shl_2_3,
+            shl_ovf,
+            shl_ovf_u,
+            lshr2_shl2,
+            ashr3_shl3,
+            lshr5_shl2,
+            lshr_4_8,
+            lshr_ovf,
+            and_ff_lshr8,
+            and_1ff_lshr8,
+            ashr_10_12,
+            ashr_20_20,
+            ashr31_4,
+            shl_poison,
+        ];
+        let mut slots = Vec::with_capacity(probes.len());
+        for (idx, v) in probes.into_iter().enumerate() {
+            let sl = k.m.i32(idx as u32);
+            k.m.call(k.b, k.writes, vec![v, sl]);
+            slots.push(sl);
+        }
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(ALL);
+
+        let V::Func(writes_fn) = k.writes else { unreachable!() };
+        let at = |m: &Module, idx: usize| -> V {
+            let sl = slots[idx];
+            m.blocks[0]
+                .body
+                .iter()
+                .find_map(|&id| match &m.insts[id as usize].op {
+                    Op::Call(f, args) if *f == writes_fn && args.len() == 2 && args[1] == sl => {
+                        Some(args[0])
+                    }
+                    _ => None,
+                })
+                .expect("write for slot")
+        };
+        let is_bin = |m: &Module, v: V, op: Bin, lhs: V, rhs_k: u64| -> bool {
+            matches!(
+                v,
+                V::Inst(id) if matches!(m.insts[id as usize].op, Op::Bin(o, a, b) if o == op && a == lhs && m.int_k(b) == Some((32, rhs_k)))
+            )
+        };
+        let is_k_bin = |m: &Module, v: V, op: Bin, lhs_k: u64, rhs: V| -> bool {
+            matches!(
+                v,
+                V::Inst(id) if matches!(m.insts[id as usize].op, Op::Bin(o, a, b) if o == op && m.int_k(a) == Some((32, lhs_k)) && b == rhs)
+            )
+        };
+
+        assert_eq!(k.m.int_k(at(&k.m, 0)), Some((32, 0)));
+        assert!(matches!(at(&k.m, 1), V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Bin(Bin::Sub, ..))));
+        assert_eq!(at(&k.m, 2), x);
+        assert_eq!(at(&k.m, 3), y);
+        assert!(matches!(at(&k.m, 4), V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Bin(Bin::Sub, ..))));
+        assert_eq!(at(&k.m, 5), x);
+        assert_eq!(at(&k.m, 6), x);
+        assert!(is_bin(&k.m, at(&k.m, 7), Bin::Add, x, 12));
+        assert_eq!(at(&k.m, 8), x);
+        assert!(is_bin(&k.m, at(&k.m, 9), Bin::Add, x, 3));
+        assert_eq!(at(&k.m, 10), x);
+        assert!(is_k_bin(&k.m, at(&k.m, 11), Bin::Sub, 15, x));
+        assert!(is_bin(&k.m, at(&k.m, 12), Bin::Add, x, 6));
+        assert!(is_bin(&k.m, at(&k.m, 13), Bin::Sub, x, 11));
+        assert!(is_k_bin(&k.m, at(&k.m, 14), Bin::Sub, 7, x));
+        assert!(is_k_bin(&k.m, at(&k.m, 15), Bin::Sub, 15, x));
+        assert_eq!(at(&k.m, 16), x);
+        assert!(is_bin(&k.m, at(&k.m, 17), Bin::Add, x, 15));
+        assert!(is_k_bin(&k.m, at(&k.m, 18), Bin::Sub, 25, x));
+        assert_eq!(at(&k.m, 19), x);
+
+        assert!(is_bin(&k.m, at(&k.m, 20), Bin::Mul, x, 15));
+        assert_eq!(at(&k.m, 21), x);
+        assert_eq!(k.m.int_k(at(&k.m, 22)), Some((32, 0)));
+        assert!(is_bin(&k.m, at(&k.m, 23), Bin::Shl, x, 2));
+        assert!(is_bin(&k.m, at(&k.m, 24), Bin::Shl, x, 4));
+        assert_eq!(k.m.known_align(at(&k.m, 24), 4), 16);
+        assert!(matches!(at(&k.m, 25), V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Cast(Cast::Bitcast, _))));
+
+        assert!(is_bin(&k.m, at(&k.m, 26), Bin::And, x, 0x0F));
+        assert_eq!(at(&k.m, 27), and_0f);
+        assert_eq!(k.m.int_k(at(&k.m, 28)), Some((32, 0)));
+        assert_eq!(k.m.int_k(at(&k.m, 29)), Some((32, 0)));
+        // `(x << 4) & 0xFFFF_FFF0 -> x << 4`, and GVN unifies it with `(x * 2) * 8 -> x << 4`!
+        assert_eq!(at(&k.m, 30), at(&k.m, 24));
+        assert_eq!(k.m.int_k(at(&k.m, 31)), Some((32, 0)));
+        assert_eq!(at(&k.m, 32), lshr24);
+        assert!(is_bin(&k.m, at(&k.m, 33), Bin::Or, x, 0xFF));
+        assert_eq!(at(&k.m, 34), or_ff);
+        assert_eq!(k.m.int_k(at(&k.m, 35)), Some((32, u64::from(u32::MAX))));
+
+        assert!(is_bin(&k.m, at(&k.m, 36), Bin::Shl, x, 5));
+        assert_eq!(k.m.int_k(at(&k.m, 37)), Some((32, 0)));
+        assert!(matches!(at(&k.m, 38), V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Bin(Bin::Shl, ..))));
+        assert!(is_bin(&k.m, at(&k.m, 39), Bin::And, x, 0xFFFF_FFFC));
+        assert_eq!(k.m.known_align(at(&k.m, 39), 4), 4);
+        assert!(is_bin(&k.m, at(&k.m, 40), Bin::And, x, 0xFFFF_FFF8));
+        assert!(matches!(at(&k.m, 41), V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Bin(Bin::Shl, ..))));
+        assert!(is_bin(&k.m, at(&k.m, 42), Bin::LShr, x, 12));
+        assert_eq!(k.m.int_k(at(&k.m, 43)), Some((32, 0)));
+        assert_eq!(k.m.int_k(at(&k.m, 44)), Some((32, 0)));
+        assert!(matches!(at(&k.m, 45), V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Bin(Bin::LShr, ..))));
+        assert!(is_bin(&k.m, at(&k.m, 46), Bin::AShr, x, 22));
+        assert!(is_bin(&k.m, at(&k.m, 47), Bin::AShr, x, 31));
+        assert_eq!(at(&k.m, 48), ashr31);
+        assert!(matches!(at(&k.m, 49), V::Inst(id) if matches!(k.m.insts[id as usize].op, Op::Bin(Bin::Shl, ..))));
+
+        let bc1 = k.m.write();
+        k.m.optimise(ALL);
+        let bc2 = k.m.write();
+        assert_eq!(bc1, bc2, "associative int & shift/mask folds must be idempotent");
     }
 }
