@@ -11196,6 +11196,15 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        // Drain queued fed-heap copies early (before `ask_once`) so the copy
+        // queue runs bulk DMA concurrently with CPU submission preparation
+        // (write-watch queries, deferred steps, snapshots, texture uploads).
+        // Any fed-heap writes announced during preparation are drained by the
+        // late send below before `signal_copies()`, sharing one fence signal.
+        if crate::heapfeed::queued() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            crate::heapfeed::send(self, this_submission);
+        }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -11449,9 +11458,9 @@ impl Host {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
             }
-            // The fed heap's copies (`crate::heapfeed`), whichever threads
-            // queued them: to the copy queue, and this submission's lists behind
-            // them where they are sent ([`Host::behind_copies`]).
+            // Drain any delta fed-heap copies (`crate::heapfeed`) announced
+            // during submission preparation: to the copy queue, and this
+            // submission's lists behind them ([`Host::behind_copies`]).
             if crate::heapfeed::queued() {
                 crate::heapfeed::send(self, this_submission);
             }
