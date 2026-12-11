@@ -1260,6 +1260,41 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Last timestamp (`now_ms`) at which [`sweep`] completed.
+static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Re-entrancy guard ensuring at most one thread runs [`sweep`] at a time.
+static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Coalesces background sweep wakeups to [`lander`] while one is pending or running.
+static SWEEP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set once [`late_threads`] has spawned `larp-land` (`lander`).
+static LANDER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Runs [`sweep`] under [`SWEEPING`] and updates [`SWEPT`].
+fn run_sweep_guarded() {
+    if let Some(_guard) = try_enter_sweep(&SWEEPING) {
+        sweep();
+        SWEPT.store(now_ms(), Ordering::Release);
+    }
+}
+
+/// Dispatches a due sweep either asynchronously (coalesced through `requested`)
+/// when the background lander thread is active, or synchronously otherwise.
+#[inline]
+fn dispatch_sweep_request(
+    async_ready: bool,
+    requested: &std::sync::atomic::AtomicBool,
+    enqueue_async: impl FnOnce(),
+    run_sync: impl FnOnce(),
+) {
+    if async_ready {
+        if !requested.swap(true, Ordering::AcqRel) {
+            enqueue_async();
+        }
+    } else {
+        run_sync();
+    }
+}
+
 /// Whether [`Host::sweep`] should run [`sweep`] before a submission starts.
 #[inline]
 fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
@@ -6253,6 +6288,9 @@ struct Line {
     /// back by the lander ([`lander`]), on no thread a settle or the frame
     /// waits for. Only the relay adds to it, once the card has run them.
     landed: Vec<(std::time::Instant, Vec<crate::list::Detached>, Vec<usize>)>,
+    /// A periodic [`sweep`] was requested from [`Host::sweep`] to run off
+    /// the submit thread on [`lander`].
+    sweep: bool,
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -6279,6 +6317,7 @@ impl Line {
             settling: false,
             poke: false,
             landed: Vec::new(),
+            sweep: false,
             in_hand: Vec::new(),
         }
     }
@@ -7511,18 +7550,24 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 fn lander() {
     frame_thread();
     loop {
-        let landed = {
+        let (landed, run_sweep) = {
             let mut line = line();
-            while line.landed.is_empty() {
+            while line.landed.is_empty() && !line.sweep {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            std::mem::take(&mut line.landed)
+            let landed = std::mem::take(&mut line.landed);
+            let run_sweep = std::mem::take(&mut line.sweep);
+            (landed, run_sweep)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
         for (at, lists, order) in landed {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if run_sweep {
+            let _reset = SweepGuard(&SWEEP_REQUESTED);
+            run_sweep_guarded();
         }
     }
 }
@@ -7558,6 +7603,7 @@ fn late_threads() {
         if let Err(e) = std::thread::Builder::new().name("larp-land".into()).spawn(lander) {
             fail(format_args!("no thread to reset the lists of landed submissions: {e}"));
         }
+        LANDER_READY.store(true, Ordering::Release);
         tracing::debug!("submissions: sent to the card without a wait for each, landed by a thread of their own");
         // Without it nothing would ever land.
         if let Err(e) = std::thread::Builder::new().name("larp-relay".into()).spawn(relay_worker) {
@@ -11286,23 +11332,26 @@ impl Host {
     fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        // When flights stay in the air beyond `SWEEP_SETTLE_MS`, run sweep
-        // without draining the GPU pipeline: stage::sweep and shadow::let_go_idle
-        // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
-        // retirement (`retire_release`).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        // Before this submission counts as started: `sweep()` is 100% TLS-free
+        // and guards in-flight resources via IDLE_FRAMES, refcounts, and
+        // deferred retirement (`retire_release`). In normal `late` mode,
+        // hand it off to `lander` (`larp-land`) so periodic sweeping never
+        // adds latency spikes inside `ExecuteCommandLists` on the submit
+        // thread; fall back to synchronous sweeping when `!late`.
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
-            && let Some(_guard) = try_enter_sweep(&SWEEPING)
-        {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
+        if !should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Acquire)) {
+            return;
         }
+        let async_ready = late && LANDER_READY.load(Ordering::Acquire);
+        dispatch_sweep_request(
+            async_ready,
+            &SWEEP_REQUESTED,
+            || {
+                line().sweep = true;
+                LINE_LANDED.notify_all();
+            },
+            run_sweep_guarded,
+        );
     }
 
     /// Waits until the thread that lands flights ([`relay_worker`]) has
@@ -20356,7 +20405,7 @@ fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() ->
 
 #[cfg(test)]
 mod graphics_queue_lock_tests {
-    use super::{ClockCore, MipSyncPlan, PlaneSlotRing, card_before_can_skip, copy_read_back_rows, mip_copy_source_target, mip_sync_plan, with_graphics_lock_for};
+    use super::{ClockCore, MipSyncPlan, PlaneSlotRing, SweepGuard, card_before_can_skip, copy_read_back_rows, dispatch_sweep_request, mip_copy_source_target, mip_sync_plan, with_graphics_lock_for};
     use std::sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -20596,5 +20645,32 @@ mod graphics_queue_lock_tests {
             mip_sync_plan(true, true, true),
             MipSyncPlan { wait_compute: true, signal_for_compute: true }
         );
+    }
+
+    #[test]
+    fn sweep_dispatch_coalesces_async_requests_and_falls_back_when_sync() {
+        use std::sync::atomic::AtomicBool;
+
+        let requested = AtomicBool::new(false);
+        let mut async_enqueues = 0usize;
+        let mut sync_runs = 0usize;
+
+        // Async mode coalesces repeated triggers while a sweep is pending/in-flight.
+        dispatch_sweep_request(true, &requested, || async_enqueues += 1, || sync_runs += 1);
+        dispatch_sweep_request(true, &requested, || async_enqueues += 1, || sync_runs += 1);
+        assert_eq!((async_enqueues, sync_runs), (1, 0));
+        assert!(requested.load(Ordering::Acquire));
+
+        // Once the lander finishes (clearing `requested` via SweepGuard), the next trigger enqueues again.
+        drop(SweepGuard(&requested));
+        assert!(!requested.load(Ordering::Acquire));
+        dispatch_sweep_request(true, &requested, || async_enqueues += 1, || sync_runs += 1);
+        assert_eq!((async_enqueues, sync_runs), (2, 0));
+
+        // Sync mode (`!late` or lander not started) runs synchronously without touching `requested`.
+        drop(SweepGuard(&requested));
+        dispatch_sweep_request(false, &requested, || async_enqueues += 1, || sync_runs += 1);
+        assert_eq!((async_enqueues, sync_runs), (2, 1));
+        assert!(!requested.load(Ordering::Acquire));
     }
 }
