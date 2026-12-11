@@ -155,7 +155,7 @@ fn paint_loop(from: Receiver<Snapshot>) {
             continue;
         }
         let mut canvas = small::paint(&s, s.height);
-        shade(&mut canvas.px, canvas.w, |_| 0.92 * super::panels::opacity().max(0.72));
+        shade(&mut canvas.px, canvas.w, |_| 0.86 * super::panels::opacity().max(0.68));
         small::decorate_frame(&mut canvas.px, canvas.w, canvas.h, canvas.k);
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is

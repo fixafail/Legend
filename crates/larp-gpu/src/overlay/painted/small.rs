@@ -56,37 +56,37 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         }
     }
 
-    let size = 17.0;
-    let pad_x = 13.0;
-    let top_accent = 2.0;
-    let box_h = 36.0;
+    let size = 12.5;
+    let pad_x = 9.0;
+    let top_accent = 1.5;
+    let box_h = 25.0;
     let h = (box_h * k).ceil() as u32;
-    let mut c = Canvas::new((1400.0 * k).ceil() as u32, h);
+    let mut c = Canvas::new((1200.0 * k).ceil() as u32, h);
     c.k = k;
 
     // Live status LED on the far left (green >= 58, amber >= 30, coral-red < 30).
-    let led_x = pad_x + 4.5;
+    let led_x = pad_x + 3.0;
     let led_y = top_accent + (box_h - top_accent) * 0.5;
-    c.dot(led_x * k, led_y * k, 3.6 * k, fps_led_color(s.fps));
+    c.dot(led_x * k, led_y * k, 2.6 * k, fps_led_color(s.fps));
 
-    let mut x = pad_x + 16.0;
+    let mut x = pad_x + 11.0;
     for (i, (t, weight, colour, divider)) in parts.iter().enumerate() {
         if *divider {
-            x += 10.0;
+            x += 6.5;
             c.vline(
                 x * k,
-                (top_accent + 8.0) * k,
-                (box_h - 8.0) * k,
+                (top_accent + 5.5) * k,
+                (box_h - 5.5) * k,
                 O_DIVIDER,
-                0.70,
+                0.65,
             );
-            x += 11.0;
+            x += 7.0;
         } else if i > 0 {
-            x += 5.5;
+            x += 3.8;
         }
 
         let (drawn, lift) = if *weight >= 600 {
-            (size * super::canvas::FIGURES, 1.4)
+            (size * super::canvas::FIGURES, 1.0)
         } else {
             (size, 0.0)
         };
@@ -120,7 +120,7 @@ pub(super) fn decorate_frame(px: &mut [u8], w: u32, h: u32, scale_k: f32) {
     if w < 4 || h < 4 {
         return;
     }
-    let top_bar_h = (2.0 * scale_k).round().clamp(1.0, 4.0) as u32;
+    let top_bar_h = (1.5 * scale_k).round().clamp(1.0, 3.0) as u32;
     let put_over = |buf: &mut [u8], x: u32, y: u32, [r, g, b]: [u8; 3], alpha: f32| {
         let idx = ((y * w + x) * 4) as usize;
         let keep = 1.0 - alpha;
