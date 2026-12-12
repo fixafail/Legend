@@ -7,7 +7,7 @@ Ausgangspunkt ist c603aaa. Cache: NONE. Die 60-s-Referenzdatei bleibt unverände
 | 1 · Skripte und Szenen | Script- und Szenenidentität, Lebensdauer und Eingriffe ab Weltstart, Kontrolllauf ohne Skip | Startskripte eingegrenzt, Szenennamen offen |
 | 2 · Cinemabalken | Auftreten über Zeit und Position sowie Gegenprobe bei geändertem Auslöser | Inaktivität reproduziert, Gegenprobe mit einem Schwenk |
 | 3 · Bezugspunkte | Kameraposition vor und nach dem Eingriff, Spielerposition und Streaming-Fokus, nachweisbare Verbraucher | Spieler, Originalkamera und expliziter Fokus verifiziert. Einzelne Verbraucher offen |
-| 4 · Fahrzeugschatten | Bildfolge mit derselben Passage und demselben Fahrzeug, dokumentierte Vergleichsgrenzen | Aufnahmefenster implementiert, Fahrzeugzuordnung offen |
+| 4 · Fahrzeugschatten | Bildfolge mit derselben Passage und demselben Fahrzeug, dokumentierte Vergleichsgrenzen | 45 fortlaufende Presents ausgewertet, Gegenfahrt mit demselben Auto offen |
 | 5 · Gameplay | Eingaben über die Spielsteuerung, natürliche Kamera, messbare Bewegung ohne Eingriffe in die Szene | offen |
 | 6 · Korrekturen | Kleine Änderungen mit isolierten Gegenproben und Regressionstests | offen |
 | 7 · Audit | Codeprüfung, Negativfälle, Builds, Laufdaten, Restunsicherheit und Cache-Grenze | offen |
@@ -51,3 +51,17 @@ Der Kontrollflug 045106-auth-positions mit beiden auf den Start beschränkten Ei
 ## 4 · Fahrzeugschatten
 
 Die bisherigen PNGs lassen jede zweite Zeile und Spalte aus. Bruchteile von Sekunden konnten bei der Benennung auf dieselbe Sekunde gerundet werden. capture_window_s fordert in einem halboffenen Zeitfenster pro Kameratick ein Bild mit eigenem Namen an. Die Dateien tragen Kameratick, Zeit in Mikrosekunden und die Present-Nummer. Nur diese Detailbilder behalten das volle Raster. Es gibt keine Garantie für eine Eins-zu-eins-Zuordnung von Ticks zu Presents. Die tatsächlichen Nummern müssen auf Lücken geprüft werden. Der Capture-Pfad wartet auf die GPU und verändert die Timings.
+
+
+Im Lauf 045753-auth-detail umfasste das Fenster 28,1 bis 29,8 s die Kameraticks 998 bis 1042 und Presents 6815 bis 6859 ohne Nummernlücken, bei 2560 × 1440. Ein weißer Wagen rechts auf der Parkspur verließ das Bild nach links unten. Sein blaues Heckmerkmal war von Present 6827 bis 6842 im Messfenster verfolgbar. Die geschätzte Position lief von (813, 918) bis (9, 1316). Für jede Zeile bis 71 Pixel unterhalb der Marke wurde der Mittelwert aller RGB-Komponenten in einem bis zu 37 Pixel breiten Streifen gebildet. Das dunkelste Zeilenmittel blieb in allen 16 Bildern zwischen 2,98 und 4,72 von 255. Die Zuordnung der Marke basiert auf einer blauen Farbfläche im Bereich x < 935 und y ≥ 910, deren Blauwert über 38 und über dem 1,35-Fachen von Rot und Grün liegt.
+
+Das belegt eine dunkle Zone direkt am Heck bis an den Rand. Unterboden, Kontaktschatten und seitlicher Schlagschatten lassen sich mit diesem Messwert allein nicht trennen. Wegen Gebäudeschatten, wechselnder Fahrzeuge und fehlender gemeinsamer Aufnahme mit der normalen Kamera ist diese Stichprobe kein Ausschluss des gemeldeten Phänomens. Keine Änderung an Sichtbarkeit, LOD, Schatten oder Shadern.
+
+## 5 · Gameplay-Kontrolle
+
+Im Pilotlauf 045511-auth-walk bewegten die normalen Sticks die Spielfigur durch Vegetation und Wasser. In 60,023 s wurden 71,30 m abgetasteter Pfad und 69,67 m maximale Entfernung vom Start gemessen. Die Originalkamera und die gerenderte Position stimmten überein. Das Überspringen der Einführung war in diesem Versuch ausdrücklich eingeschaltet. Dieser Weg ist eine Funktionskontrolle außerhalb der Innenstadt.
+
+Der Gegenversuch 050005-auth-native ohne Skripteingriffe mit drei A-Tastendrücken zeigte die Einführung. Der Titel versetzte die Figur um 96,46 m. Die Sprungerkennung verwarf den Lauf, obwohl der Prozess mit Code 0 endete. Die damalige Bridge gab fälschlich Erfolg zurück. Für die endgültige Messung muss vor dem Aufwärmen der Gameplay-Director dominant sein. Die Erkennung verwendet die gleichen vier Zeigerfelder wie die vorhandene Fahrzeugsteuerung. Fehlende Werte gelten als unbekannt.
+
+
+Im Versuch 050308-auth-story lief die Einführung vollständig und ohne Skripteingriff auf einer eigenen Kopie der Testdaten. Die Kamera war zunächst einem anderen Director zugeordnet. Die Zeitmessung begann rund 327 s nach Prozessstart auf einem Boot. Lenkung allein erzeugte keinen nennenswerten Vortrieb. Die Bewegung durch Wellengang ergab 7,41 m aufsummierten Weg, aber nur 0,23 m maximale Entfernung vom Start in 60,010 s. Alle Stichproben blieben bei der Gameplay-Kamera. Die Prüfung verwirft den Stillstand korrekt, auch wenn durch viele kleine Bewegungen eine große Wegsumme entstehen kann. Der einzige ERROR war die beabsichtigte Zurückweisung. Prozessende 0, Bridge 2.

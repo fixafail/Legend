@@ -50,10 +50,10 @@ const AUTO_CENTER_UPDATE: usize = 0x00b6_9900;
 /// - `CAM_CINEMATIC_DIRECTOR` (`0x098c_1470`): `camCinematicDirector` (`0xd9b9a56e`)
 /// - `CAM_CINEMATIC_ALT_DIRECTOR` (`0x098c_1478`): secondary cinematic director (`0xfe7349f3`)
 /// - `CAM_DOMINANT_DIRECTOR` (`0x098c_14e8`): `camInterface::ms_DominantRenderedDirector`
-const CAM_GAMEPLAY_DIRECTOR: usize = 0x099f_ece8;
-const CAM_CINEMATIC_DIRECTOR: usize = 0x098c_1470;
-const CAM_CINEMATIC_ALT_DIRECTOR: usize = 0x098c_1478;
-const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
+pub(crate) const CAM_GAMEPLAY_DIRECTOR: usize = 0x099f_ece8;
+pub(crate) const CAM_CINEMATIC_DIRECTOR: usize = 0x098c_1470;
+pub(crate) const CAM_CINEMATIC_ALT_DIRECTOR: usize = 0x098c_1478;
+pub(crate) const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
 /// `camBaseDirector::m_RenderState` (`0=rendering, 1=in, 2=out, 3=not rendering`; `0x1401a1f1c`, `0x1420096c3`).
 const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
 const CAM_DIR_PAUSED_OFF: u64 = 0x25e;

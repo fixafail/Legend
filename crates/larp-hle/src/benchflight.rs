@@ -15,10 +15,14 @@
 //! - `+0xA4`: `u16` frame flags (`0x0001` = native `CFocusEntityMgr::SetPosAndVel` via
 //!   `FUN_140f52230` -> `FUN_14275ff60`; `0x000C` = position/orientation cut reset)
 //!
-//! The script overrides a rendered camera and requests a streaming focus.
+//! The flight overrides a rendered camera and requests a streaming focus.
 //! Neither moves the player entity. Camera-dependent rendering and player-
 //! dependent simulation can therefore see different parts of the world.
+//! In gameplay mode the title owns the camera, simulation and environment.
+//! Measurement starts after the gameplay director settles. Controller inputs
+//! come through GameInput and movement is measured on the local player.
 
+mod gameplay;
 mod observation;
 
 use std::cell::RefCell;
@@ -342,6 +346,8 @@ pub struct FlightRoute {
     pub menu_auto_continue: bool,
     pub skip_cutscenes: bool,
     pub trace_positions: bool,
+    pub gameplay: bool,
+    pub min_travel_m: f32,
     pub disable_dof: bool,
     pub capture_interval_s: f64,
     pub capture_window_s: Option<(f64, f64)>,
@@ -365,6 +371,8 @@ impl FlightRoute {
             menu_auto_continue: true,
             skip_cutscenes: true,
             trace_positions: false,
+            gameplay: false,
+            min_travel_m: 5.0,
             disable_dof: false,
             capture_interval_s: 5.0,
             capture_window_s: None,
@@ -372,6 +380,9 @@ impl FlightRoute {
             hovers: Vec::new(),
         };
 
+        let mut skip_selected = false;
+        let mut camera_only = false;
+        let mut movement_requested = false;
         for (idx, raw) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
             let line_no = idx + 1;
             let line = raw.split('#').next().unwrap_or_default().trim();
@@ -399,7 +410,19 @@ impl FlightRoute {
                 }
             };
 
+            camera_only |= matches!(
+                parts[0],
+                "wp" | "hover" | "speed_kmh" | "look_ahead_m" | "pitch_deg" | "fov"
+            );
             match parts.as_slice() {
+                ["mode", "gameplay"] => route.gameplay = true,
+                ["min_travel_m", v] => {
+                    route.min_travel_m = parse_f32(v)?;
+                    if route.min_travel_m <= 0.0 {
+                        return Err(format!("line {line_no}: min_travel_m must be positive"));
+                    }
+                    movement_requested = true;
+                }
                 ["name", v] => route.name = (*v).to_string(),
                 ["warmup_s", v] => {
                     let secs = parse_f64(v)?;
@@ -459,7 +482,10 @@ impl FlightRoute {
                 ["weather", v] => route.weather = Some((*v).to_ascii_lowercase()),
                 ["auto_exit", v] => route.auto_exit = parse_bool(v)?,
                 ["menu_auto_continue", v] => route.menu_auto_continue = parse_bool(v)?,
-                ["skip_cutscenes", v] => route.skip_cutscenes = parse_bool(v)?,
+                ["skip_cutscenes", v] => {
+                    route.skip_cutscenes = parse_bool(v)?;
+                    skip_selected = true;
+                }
                 ["trace_positions", v] => route.trace_positions = parse_bool(v)?,
                 ["disable_dof", v] => route.disable_dof = parse_bool(v)?,
                 ["capture_window_s", a, b] => {
@@ -504,6 +530,19 @@ impl FlightRoute {
             && (a < 0.0 || b <= a || b > route.duration_s || !route.hovers.is_empty())
         {
             return Err("capture_window_s needs 0 <= start < end <= duration_s on a timed route".to_owned());
+        }
+        if route.gameplay {
+            if camera_only || route.time_of_day.is_some() || route.weather.is_some() || route.disable_dof {
+                return Err("gameplay uses native camera, time, weather and depth of field".to_owned());
+            }
+            if !skip_selected {
+                route.skip_cutscenes = false;
+            }
+            route.fov_deg = None;
+            return Ok(route);
+        }
+        if movement_requested {
+            return Err("min_travel_m requires mode gameplay".to_owned());
         }
         if route.hovers.is_empty() && route.waypoints.len() < 2 {
             return Err("route must contain either at least 2 `wp` entries or at least 1 `hover` entry".to_string());
@@ -635,6 +674,10 @@ fn catmull_rom_centripetal(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f32) -> Ve
 }
 
 enum Mode {
+    Gameplay {
+        route: FlightRoute,
+        run: gameplay::Run,
+    },
     ScoutOnly {
         last_log: Option<Instant>,
     },
@@ -700,6 +743,18 @@ fn capture_tick(route: &FlightRoute, t: f64, tick: u64, next: &mut f64) {
         larp_gpu::capture::request_named(format!("bench-detail-{tick:06}-{:09}us", (t * 1e6).round() as u64));
     } else if periodic {
         larp_gpu::capture::request_named(sample_name(scheduled, route.capture_interval_s));
+    }
+}
+
+fn finish_measurement(name: &str) {
+    MEASURING.store(false, Ordering::Release);
+    if let Some(m) = larp_gpu::capture::bench_finish() {
+        tracing::info!(
+            "[bench-flight] BENCHMARK_METRICS route={} frames={} total_s={:.3} avg_fps={:.2} avg_ms={:.3} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} p999_ms={:.2} worst_ms={:.2} best_ms={:.2} low1_fps={:.2} low01_fps={:.2} delta_p95_ms={:.2}",
+            name, m.frames, m.total_s, m.avg_fps, m.avg_ms,
+            m.p50_ms, m.p95_ms, m.p99_ms, m.p999_ms, m.worst_ms,
+            m.best_ms, m.low1_fps, m.low01_fps, m.delta_p95_ms
+        );
     }
 }
 
@@ -1299,6 +1354,13 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
 
         let mut engine = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
         match &mut engine.mode {
+            Mode::Gameplay { route, run } => {
+                let ready = is_live && (!route.skip_cutscenes || WORLD_CLEAN.load(Ordering::Acquire));
+                if ready {
+                    WAITING_FOR_WORLD.store(false, Ordering::Relaxed);
+                }
+                run.tick(route, now, base, ready, live_pos);
+            }
             Mode::ScoutOnly { last_log } => {
                 WAITING_FOR_WORLD.store(!is_live, Ordering::Relaxed);
                 let should_log = last_log.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
@@ -1460,15 +1522,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                         }
 
                         if elapsed >= route.duration_s {
-                            MEASURING.store(false, Ordering::Release);
-                            if let Some(m) = larp_gpu::capture::bench_finish() {
-                                tracing::info!(
-                                    "[bench-flight] BENCHMARK_METRICS route={} frames={} total_s={:.3} avg_fps={:.2} avg_ms={:.3} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} p999_ms={:.2} worst_ms={:.2} best_ms={:.2} low1_fps={:.2} low01_fps={:.2} delta_p95_ms={:.2}",
-                                    route.name, m.frames, m.total_s, m.avg_fps, m.avg_ms,
-                                    m.p50_ms, m.p95_ms, m.p99_ms, m.p999_ms, m.worst_ms,
-                                    m.best_ms, m.low1_fps, m.low01_fps, m.delta_p95_ms
-                                );
-                            }
+                            finish_measurement(&route.name);
                             if route.capture_interval_s > 0.0 {
                                 larp_gpu::capture::request_named("bench-end");
                             }
@@ -1601,7 +1655,7 @@ pub unsafe fn install(base: usize) {
                 return;
             }
         };
-        let spline = if route.hovers.is_empty() {
+        let spline = if !route.gameplay && route.hovers.is_empty() {
             match ArcSpline::build(&route.waypoints) {
                 Ok(sp) => {
                     if route.speed_kmh > 0.0 {
@@ -1627,45 +1681,55 @@ pub unsafe fn install(base: usize) {
         MENU_AUTO_CONTINUE.store(route.menu_auto_continue, Ordering::Release);
         SKIP_CUTSCENES.store(route.skip_cutscenes, Ordering::Release);
         WAITING_FOR_WORLD.store(true, Ordering::Release);
-        let eff_time = std::env::var("LARP_BENCH_TIME")
-            .ok()
-            .and_then(|v| {
-                let (hh, mm) = v.trim().split_once(':')?;
-                let h: i32 = hh.parse().ok()?;
-                let m: i32 = mm.parse().ok()?;
-                ((0..=23).contains(&h) && (0..=59).contains(&m)).then_some((h, m))
-            })
-            .or(route.time_of_day);
-        if let Some((h, m)) = eff_time {
-            CLOCK_LOCK_HM.store(((h as u32) << 8) | (m as u32), Ordering::Release);
-        }
-        let eff_weather = std::env::var("LARP_BENCH_WEATHER")
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && !matches!(s.as_str(), "keep" | "default" | "none"))
-            .or_else(|| route.weather.clone());
-        if let Some(w) = eff_weather {
-            let hash = joaat32_lower(&w);
-            WEATHER_LOCK_DRY.store(is_dry_weather_name(&w), Ordering::Release);
-            let _ = WEATHER_LOCK_NAME.set(w);
-            WEATHER_LOCK_HASH.store(hash, Ordering::Release);
-        }
-        tracing::info!(
-            path = %path.display(),
-            route = %route.name,
-            waypoints = route.waypoints.len(),
-            hovers = route.hovers.len(),
-            warmup_s = route.warmup_s,
-            duration_s = route.duration_s,
-            speed_kmh = route.speed_kmh,
-            skip_cutscenes = route.skip_cutscenes,
-            weather = WEATHER_LOCK_NAME.get().map_or("keep", String::as_str),
-            "bench-flight: route loaded"
-        );
-        Mode::Flight {
-            route,
-            spline,
-            phase: FlightPhase::WaitingForWorld { stable_since: None },
+        if route.gameplay {
+            tracing::info!(
+                path = %path.display(),
+                route = %route.name,
+                skip_cutscenes = route.skip_cutscenes,
+                "bench-flight: gameplay control with native camera and environment"
+            );
+            Mode::Gameplay { route, run: gameplay::Run::default() }
+        } else {
+            let eff_time = std::env::var("LARP_BENCH_TIME")
+                .ok()
+                .and_then(|v| {
+                    let (hh, mm) = v.trim().split_once(':')?;
+                    let h: i32 = hh.parse().ok()?;
+                    let m: i32 = mm.parse().ok()?;
+                    ((0..=23).contains(&h) && (0..=59).contains(&m)).then_some((h, m))
+                })
+                .or(route.time_of_day);
+            if let Some((h, m)) = eff_time {
+                CLOCK_LOCK_HM.store(((h as u32) << 8) | (m as u32), Ordering::Release);
+            }
+            let eff_weather = std::env::var("LARP_BENCH_WEATHER")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty() && !matches!(s.as_str(), "keep" | "default" | "none"))
+                .or_else(|| route.weather.clone());
+            if let Some(w) = eff_weather {
+                let hash = joaat32_lower(&w);
+                WEATHER_LOCK_DRY.store(is_dry_weather_name(&w), Ordering::Release);
+                let _ = WEATHER_LOCK_NAME.set(w);
+                WEATHER_LOCK_HASH.store(hash, Ordering::Release);
+            }
+            tracing::info!(
+                path = %path.display(),
+                route = %route.name,
+                waypoints = route.waypoints.len(),
+                hovers = route.hovers.len(),
+                warmup_s = route.warmup_s,
+                duration_s = route.duration_s,
+                speed_kmh = route.speed_kmh,
+                skip_cutscenes = route.skip_cutscenes,
+                weather = WEATHER_LOCK_NAME.get().map_or("keep", String::as_str),
+                "bench-flight: route loaded"
+            );
+            Mode::Flight {
+                route,
+                spline,
+                phase: FlightPhase::WaitingForWorld { stable_since: None },
+            }
         }
     } else {
         MENU_AUTO_CONTINUE.store(true, Ordering::Release);
@@ -1814,6 +1878,20 @@ mod tests {
         assert!(FlightRoute::parse(&format!("{path}capture_window_s 0 5")).is_ok());
         assert_eq!(sample_name(5.0, 5.0), "bench-t05s");
         assert_ne!(sample_name(1.05, 0.05), sample_name(1.10, 0.05));
+    }
+
+    #[test]
+    fn gameplay_defaults_to_no_script_or_camera_edits() {
+        let control = "mode gameplay";
+        let route = FlightRoute::parse(control).unwrap();
+        assert!(route.gameplay && !route.skip_cutscenes && !route.disable_dof);
+        assert!(route.fov_deg.is_none() && route.waypoints.is_empty());
+        for setting in [
+            "wp 1 1 2", "hover spot 1 1 2 3 4 5", "disable_dof true", "fov 58",
+            "speed_kmh 100", "time_of_day 15:00", "weather sunny", "min_travel_m 0",
+        ] {
+            assert!(FlightRoute::parse(&format!("{control}\n{setting}")).is_err());
+        }
     }
 
     #[test]
