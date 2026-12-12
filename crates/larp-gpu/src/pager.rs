@@ -1418,23 +1418,41 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
-    REFUSED_TOTAL.fetch_add(1, Relaxed);
-    add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+    if i == REFUSED_BUDGET {
+        PRESSURE_BUDGET.fetch_add(1, Relaxed);
+        add(REFUSED_BUDGET_BYTES, bytes);
+    } else {
+        PRESSURE_ROOM.fetch_add(1, Relaxed);
+        add(REFUSED_ROOM_BYTES, bytes);
+    }
 }
 
-/// Hand-outs refused since the start, for any reason: never reset, so a
-/// reader takes differences (`crate::cardmem`'s streaming pressure).
-static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+// Separate from the log counters, drained only when the pressure actually steps.
+static PRESSURE_BUDGET: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_ROOM: AtomicU64 = AtomicU64::new(0);
 
-/// The streamed pool as the streaming pressure reads it: hand-outs refused
-/// since the start, and the title's pool use and budget in bytes. `None`
-/// before the arena is open (the title's counters are not known yet).
-pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+pub(crate) struct PressureSample {
+    pub(crate) budget_refusals: u64,
+    pub(crate) room_refusals: u64,
+    pub(crate) automatic: bool,
+    pub(crate) used: u64,
+    pub(crate) budget: u64,
+}
+
+/// Takes refusals since the last step and reads the title's pool use and
+/// budget in bytes. Before the arena opens the counters are not known yet.
+pub(crate) fn pressure_sample() -> Option<PressureSample> {
     if ARENA[1].load(Relaxed) == 0 {
         return None;
     }
     let (used, budget) = title_use();
-    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
+    Some(PressureSample {
+        budget_refusals: PRESSURE_BUDGET.swap(0, Relaxed),
+        room_refusals: PRESSURE_ROOM.swap(0, Relaxed),
+        automatic: BUDGET_FROM.load(Relaxed) == BUDGET_AUTO,
+        used,
+        budget,
+    })
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
