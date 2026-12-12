@@ -2646,6 +2646,11 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    #[cfg(test)]
+    pub(crate) fn equal_for_test(address: u64, reference: u64) -> Self {
+        Self { address, reference, comparison: 3, mask: None }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
