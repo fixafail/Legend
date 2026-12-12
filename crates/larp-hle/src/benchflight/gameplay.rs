@@ -69,14 +69,14 @@ impl Run {
             }
             return;
         }
+        let director = if live {
+            observation::director(base)
+        } else {
+            "loading"
+        };
         let start = match self.started {
             Some(start) => start,
             None => {
-                let director = if live {
-                    observation::director(base)
-                } else {
-                    "loading"
-                };
                 if director != "gameplay" {
                     if self.waiting_for != Some(director) {
                         tracing::info!("[bench-flight] waiting for gameplay director={director}");
@@ -106,14 +106,14 @@ impl Run {
         if !live {
             self.track.invalid = true;
         }
+        self.left_gameplay |= director != "gameplay";
         if self.track.previous.is_none() || t - self.last_sample >= 0.1 || done {
-            self.left_gameplay |= observation::director(base) != "gameplay";
             self.track
                 .observe(observation::player(base), t - self.last_sample);
             self.last_sample = t;
         }
         if t >= self.next_progress || done {
-            observation::log(base, t, camera, camera);
+            observation::log(base, t, camera, camera, director);
             self.next_progress += 1.0;
         }
         if !done {

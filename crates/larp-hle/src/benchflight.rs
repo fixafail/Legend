@@ -702,6 +702,7 @@ enum FlightPhase {
         ticks: u64,
         next_progress_s: f64,
         next_capture_s: f64,
+        last_director: Option<&'static str>,
     },
     Hovering {
         spot_idx: usize,
@@ -1477,6 +1478,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                                 started: now,
                                 ticks: 0,
                                 next_progress_s: 5.0,
+                                last_director: None,
                                 next_capture_s: if route.capture_interval_s > 0.0 {
                                     route.capture_interval_s
                                 } else {
@@ -1491,6 +1493,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                         ticks,
                         next_progress_s,
                         next_capture_s,
+                        last_director,
                     } => {
                         let Some(sp) = spline.as_ref() else { return };
                         let elapsed = now.duration_since(*started).as_secs_f64();
@@ -1510,8 +1513,13 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                             capture_tick(route, elapsed, *ticks, next_capture_s);
                         }
 
-                        if route.trace_positions && (*ticks == 1 || elapsed >= *next_progress_s || elapsed >= route.duration_s) {
-                            observation::log(base, elapsed, live_pos, pos);
+                        if route.trace_positions {
+                            let director = observation::director(base);
+                            if last_director.replace(director) != Some(director)
+                                || elapsed >= *next_progress_s || elapsed >= route.duration_s
+                            {
+                                observation::log(base, elapsed, live_pos, pos, director);
+                            }
                         }
                         if elapsed >= *next_progress_s && elapsed < route.duration_s {
                             tracing::info!(

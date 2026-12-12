@@ -48,6 +48,16 @@ Eine solche Stichprobe belegt keine vollständige Liste aller Fokusverbraucher. 
 
 Der Kontrollflug 045106-auth-positions mit beiden auf den Start beschränkten Eingriffen und einem Schwenk bei t=24 s beendete 1.666,67 m mit Exit 0, ohne Stall, Fehler und gemeldete Drops. Alle 61 Bilder blieben frei von beidseitigen Cinemabalken. Die ursprüngliche Kamera änderte beim Schwenk ihre Position. Der Spieler blieb stehen, der vorherige explizite Fokus folgte der Renderkamera.
 
+### Geprüfte Verbraucher im Build 1.0.2.1
+
+Die statische Prüfung mit ImageBase 0x140000000 ergab 87 Querverweise auf den Fokusleser 0x144f8c5c0, einschließlich eines Datenverweises. Drei Befunde grenzen die Behauptung ein, die gesamte Simulation sei am Spieler geblieben.
+
+* 0x141950e10 löst in einem Zweig einen Eintrag aus dem Fahrzeugpool auf, entpackt dessen Position bei +0x70 und bildet die horizontale quadratische Entfernung zum gelesenen Fokus.
+* 0x1408aa6d0 prüft einen Handle im Ped-Pool. Im Zweig mit fehlender oder ungültiger Zuordnung vergleicht der Code eine Objektposition mit dem Fokus. Auch 0x141fce6e0 enthält diesen Distanzvergleich. Daraus folgt keine Aussage über die aktive Aufgabe oder Kollisionsreaktion eines bestimmten Fußgängers.
+* 0x1406b0060 und 0x145118d60 wählen unabhängig zwischen Fokus, lokalem Spieler und der gepackten Position bei 0x14a02cf70. Der zweite Pfad hat eine zusätzliche temporäre Position. Die Probe erfasst die Auswahlfelder und die gepackte Position. Sie zeigt, welchen Zweig ein Aufruf zu diesem Zeitpunkt nehmen würde. Sie zählt keine Aufrufe.
+
+Eine statische Referenz in einem Pfad mit dem Text water_gps genügt nicht, um die Straßen- oder Fußgängernavigation zuzuordnen. Eine kameranahe Position ist ebenso wenig ein Beweis für höchste Texturqualität, vollständige Physik oder identische Schatten.
+
 ## 4 · Fahrzeugschatten
 
 Die bisherigen PNGs lassen jede zweite Zeile und Spalte aus. Bruchteile von Sekunden konnten bei der Benennung auf dieselbe Sekunde gerundet werden. capture_window_s fordert in einem halboffenen Zeitfenster pro Kameratick ein Bild mit eigenem Namen an. Die Dateien tragen Kameratick, Zeit in Mikrosekunden und die Present-Nummer. Nur diese Detailbilder behalten das volle Raster. Es gibt keine Garantie für eine Eins-zu-eins-Zuordnung von Ticks zu Presents. Die tatsächlichen Nummern müssen auf Lücken geprüft werden. Der Capture-Pfad wartet auf die GPU und verändert die Timings.

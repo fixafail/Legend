@@ -73,7 +73,20 @@ fn classify_director(read: impl Fn(usize) -> Option<usize>) -> &'static str {
     "other"
 }
 
-pub(super) fn log(base: usize, t: f64, native: Vec3, rendered: Vec3) {
+// These two title helpers choose a spatial reference independently. The
+// second also accepts a temporary override when the selector is zero.
+// This describes the branch selected, not which systems executed it.
+fn reference(selector: Option<u32>, alternate: Option<u32>) -> &'static str {
+    match (selector, alternate) {
+        (Some(0), Some(0)) => "focus",
+        (Some(0), Some(_)) => "alternate",
+        (Some(2), _) => "player",
+        (Some(0) | None, _) => "unknown",
+        _ => "packed",
+    }
+}
+
+pub(super) fn log(base: usize, t: f64, native: Vec3, rendered: Vec3, director: &str) {
     // FUN_144f8c5c0 reads the explicit world point only in position mode.
     // In particular, never report its stale value for an entity focus.
     let mode = copy(base + FOCUS_MODE).map(u32::from_le_bytes);
@@ -87,9 +100,15 @@ pub(super) fn log(base: usize, t: f64, native: Vec3, rendered: Vec3) {
         None
     };
     let player = player(base);
-    let director = director(base);
+    let read = |slot: usize| copy(base + slot).map(u32::from_le_bytes);
+    let first = reference(read(0x0ab5_6f74), Some(0));
+    let second = reference(read(0x0ab5_cc00), read(0x0ab5_6f70));
+    // FUN_144f2b0e0 decodes the packed global used by both fallback paths.
+    let packed = copy(base + 0x0a02_cf70)
+        .map(|b| unpack_world_pos(vector(b)))
+        .filter(|pos| pos.is_finite());
     tracing::info!(
-        "[bench-flight] POSE t={t:.3} native={native:?} rendered={rendered:?} player={player:?} previous_focus_mode={mode:?} previous_point={focus:?} director={director}"
+        "[bench-flight] POSE t={t:.3} native={native:?} rendered={rendered:?} player={player:?} previous_focus_mode={mode:?} previous_point={focus:?} director={director} ref_1406b0060={first} ref_145118d60={second} packed={packed:?}"
     );
 }
 
@@ -97,6 +116,16 @@ pub(super) fn log(base: usize, t: f64, native: Vec3, rendered: Vec3) {
 mod tests {
     use super::*;
     use crate::benchflight::pack_world_pos;
+
+    #[test]
+    fn spatial_reference_depends_on_both_selectors_and_the_override() {
+        assert_eq!(reference(Some(0), Some(0)), "focus");
+        assert_eq!(reference(Some(0), Some(1)), "alternate");
+        assert_eq!(reference(Some(2), Some(1)), "player");
+        assert_eq!(reference(Some(1), None), "packed");
+        assert_eq!(reference(None, Some(0)), "unknown");
+        assert_eq!(reference(Some(0), None), "unknown");
+    }
 
     #[test]
     fn only_a_known_active_gameplay_director_qualifies() {
