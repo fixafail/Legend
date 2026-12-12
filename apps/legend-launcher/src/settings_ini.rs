@@ -804,10 +804,22 @@ fn low_vram_max_pixels(unlock_1440p_low_vram: bool) -> u64 {
     }
 }
 
-/// Whether this GPU can use the experimental 1440p override at all: it is a
-/// <= 8 GB GPU and DLSS or FSR is installed to render below 1440p.
+/// The VRAM floor of the experimental 1440p override: the 8 GB class
+/// (an "8 GB" card reports ~7.9-8 GiB). 6 GB cards (RTX 2060 / 3050 6 GB)
+/// stay at 1080p whatever the override says.
+const LOW_VRAM_1440P_LEAST_GIB: f64 = 7.5;
+
+/// Whether this GPU is in the class the experimental 1440p override is for:
+/// a low-VRAM GPU (< 10 GiB) with at least [`LOW_VRAM_1440P_LEAST_GIB`].
+pub fn low_vram_1440p_class(hw: &HardwareProbe) -> bool {
+    hw.is_low_vram_gpu() && hw.vram_gib() >= LOW_VRAM_1440P_LEAST_GIB
+}
+
+/// Whether this GPU can use the experimental 1440p override at all: it is
+/// in the 8 GB class ([`low_vram_1440p_class`]) and DLSS or FSR is installed
+/// to render below 1440p.
 pub fn low_vram_1440p_possible(hw: &HardwareProbe) -> bool {
-    hw.is_low_vram_gpu() && ((hw.gpu_vendor == GpuVendor::Nvidia && hw.dlss_present) || hw.fsr_present)
+    low_vram_1440p_class(hw) && ((hw.gpu_vendor == GpuVendor::Nvidia && hw.dlss_present) || hw.fsr_present)
 }
 
 fn resolution_pixels(res: &str) -> Option<u64> {
@@ -816,14 +828,15 @@ fn resolution_pixels(res: &str) -> Option<u64> {
 }
 
 /// Returns only verified output resolutions safe for the detected GPU's VRAM.
-/// `unlock_1440p_low_vram` (experimental, opt-in) raises the <= 8 GB ceiling
-/// from 1080p to 1440p; [`sanitize_for_stability`] then enforces upscaling.
+/// `unlock_1440p_low_vram` (experimental, opt-in) raises the ceiling of the
+/// 8 GB class ([`low_vram_1440p_class`]) from 1080p to 1440p;
+/// [`sanitize_for_stability`] then enforces upscaling.
 pub fn safe_resolution_choices(
     hw: &HardwareProbe,
     unlock_1440p_low_vram: bool,
 ) -> Vec<(&'static str, &'static str)> {
     let max_pixels: u64 = if hw.is_low_vram_gpu() {
-        low_vram_max_pixels(unlock_1440p_low_vram)
+        low_vram_max_pixels(unlock_1440p_low_vram && low_vram_1440p_class(hw))
     } else if hw.is_ultra_vram_gpu() || hw.vram_gib() >= 14.0 {
         3840 * 2160
     } else {
@@ -916,7 +929,7 @@ pub fn sanitize_for_stability(
             fixes.push("Console profile locked to Series S for <= 8 GB VRAM".to_owned());
         }
         if resolution_pixels(&gfx.resolution)
-            .is_some_and(|px| px > low_vram_max_pixels(cfg.unlock_1440p_low_vram))
+            .is_some_and(|px| px > low_vram_max_pixels(cfg.unlock_1440p_low_vram && low_vram_1440p_class(hw)))
         {
             gfx.resolution = "1920x1080".to_owned();
             fixes.push("Resolution clamped to 1920x1080 for <= 8 GB VRAM".to_owned());
@@ -1623,6 +1636,37 @@ mod tests {
         apply_preset(HardwarePreset::AutoRecommended, &rtx4060, &mut cfg, &mut gfx);
         assert!(!cfg.unlock_1440p_low_vram);
         assert_eq!(gfx.resolution, "1920x1080");
+    }
+
+    #[test]
+    fn unlock_1440p_is_for_the_8gb_class_only_6gb_stays_at_1080p() {
+        let gib = |g: f64| (g * f64::from(1u32 << 30)) as u64;
+        let card = |name: &str, vram: u64| HardwareProbe { vram_bytes: vram, ..nvidia(name, 0, true) };
+        let rtx2060_6gb = card("NVIDIA GeForce RTX 2060", gib(6.0));
+        let rtx3050_6gb = card("NVIDIA GeForce RTX 3050 6GB Laptop GPU", gib(5.8));
+        let just_under = card("NVIDIA GeForce test", gib(7.49));
+        let rtx4060_8gb = card("NVIDIA GeForce RTX 4060", gib(7.996)); // as an 8 GB card reports it
+        let rtx3070_8gb = card("NVIDIA GeForce RTX 3070", gib(8.0));
+        let unlocked = LauncherConfig { unlock_1440p_low_vram: true, ..LauncherConfig::default() };
+
+        for hw in [&rtx2060_6gb, &rtx3050_6gb, &just_under] {
+            assert!(hw.is_low_vram_gpu());
+            assert!(!low_vram_1440p_class(hw) && !low_vram_1440p_possible(hw), "{}", hw.gpu_name);
+            assert!(!safe_resolution_choices(hw, true).iter().any(|(v, _)| *v == "2560x1440"), "{}", hw.gpu_name);
+            let mut gfx = GraphicsSettings { resolution: "2560x1440".to_owned(), ..GraphicsSettings::default() };
+            let _ = sanitize_for_stability(hw, &mut unlocked.clone(), &mut gfx);
+            assert_eq!(gfx.resolution, "1920x1080", "{} must stay at 1080p even when unlocked", hw.gpu_name);
+        }
+        for hw in [&rtx4060_8gb, &rtx3070_8gb] {
+            assert!(low_vram_1440p_class(hw) && low_vram_1440p_possible(hw), "{}", hw.gpu_name);
+            assert!(safe_resolution_choices(hw, true).iter().any(|(v, _)| *v == "2560x1440"), "{}", hw.gpu_name);
+            assert!(!safe_resolution_choices(hw, false).iter().any(|(v, _)| *v == "2560x1440"));
+            let mut gfx = GraphicsSettings { resolution: "2560x1440".to_owned(), ..GraphicsSettings::default() };
+            let _ = sanitize_for_stability(hw, &mut unlocked.clone(), &mut gfx);
+            assert_eq!(gfx.resolution, "2560x1440", "{}", hw.gpu_name);
+        }
+        // 10 GB and up is not a low-VRAM card: the override does not apply there.
+        assert!(!low_vram_1440p_class(&card("NVIDIA GeForce RTX 3080", gib(10.0))));
     }
 
     #[test]

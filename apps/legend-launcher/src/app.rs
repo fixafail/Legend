@@ -26,7 +26,7 @@ use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_RATE_CHOICES,
     GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
     REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniFile, TEXTURE_DETAIL_CHOICES,
-    apply_preset, is_ultrawide_resolution, low_vram_1440p_possible, monitor_aspect_label,
+    apply_preset, is_ultrawide_resolution, low_vram_1440p_class, low_vram_1440p_possible, monitor_aspect_label,
     monitor_is_ultrawide,
     safe_frame_generation_choices, safe_frame_generator_choices, safe_resolution_choices,
     safe_upscaler_choices, safe_upscaler_mode_choices, sanitize_for_stability, ultrawide_allowed,
@@ -1182,7 +1182,9 @@ impl LegendApp {
                             let tearing_tip = "Tear-Free (default) holds presents to the monitor's refresh: no tearing, \
                                 but a fixed refresh. Allow Tearing presents at once: lowest latency, and what \
                                 G-SYNC / FreeSync need to follow the frame rate. Frame generation always keeps \
-                                tearing allowed (DLSS-G requires v-sync off).";
+                                tearing allowed (DLSS-G requires v-sync off). Choose Frame Generation and VRR \
+                                (Allow Tearing) here before you start: the F10 menu cannot rebuild the swap \
+                                chain's tearing flags in a running game.";
                             ui.label(
                                 egui::RichText::new("Presentation")
                                     .size(12.5)
@@ -1199,7 +1201,11 @@ impl LegendApp {
                                     changed = true;
                                 }
                                 if segment_button(ui, "Allow Tearing", self.cfg.allow_tearing)
-                                    .on_hover_text("Low latency · required for G-SYNC / FreeSync (VRR)")
+                                    .on_hover_text(
+                                        "Low latency · required for G-SYNC / FreeSync (VRR). Choose it, and Frame \
+                                         Generation, here before you start: switching in the F10 menu does not \
+                                         rebuild the swap chain's tearing flags.",
+                                    )
                                     .clicked()
                                 {
                                     self.cfg.allow_tearing = true;
@@ -1223,11 +1229,12 @@ impl LegendApp {
                             }
                             let fg_factor_choices = safe_frame_generation_choices(&self.hw, &self.gfx.frame_generator);
                             let fg_hint = if self.hw.is_nvidia_blackwell() {
-                                "Requires an active upscaler. RTX 50: 3x / 4x DLSS Multi Frame Generation with the DLSS (or Auto) \
-                                 generator and nvngx_dlssg.dll on > 8 GB VRAM; FSR / MVFG stay at 2x."
+                                "Requires an active upscaler. 3x / 4x DLSS Multi Frame Generation: RTX 50 Blackwell · \
+                                 driver/hardware dependent (DLSS or Auto generator, nvngx_dlssg.dll, > 8 GB VRAM); \
+                                 FSR / MVFG stay at 2x."
                             } else {
                                 "Stable 2x frame generation or Off (requires an active upscaler). 3x / 4x DLSS Multi Frame \
-                                 Generation unlocks on NVIDIA RTX 50 GPUs with > 8 GB VRAM."
+                                 Generation: RTX 50 Blackwell · driver/hardware dependent, with > 8 GB VRAM."
                             };
                             changed |= combo_row(
                                 ui,
@@ -1558,6 +1565,11 @@ impl LegendApp {
     fn draw_low_vram_1440p_row(&mut self, ui: &mut Ui) -> bool {
         let mut changed = false;
         let possible = low_vram_1440p_possible(&self.hw);
+        let disabled_why = if low_vram_1440p_class(&self.hw) {
+            "Needs DLSS or FSR installed to render below 1440p"
+        } else {
+            "Only for the 8 GB class (7.5 to 10 GB VRAM): cards with less stay protected at 1080p"
+        };
         let tip = "Unlock 1440p on 8 GB VRAM (Experimental — use with DLSS/FSR Performance). \
             1440p output needs more VRAM than the 8 GB safe budget: Legend keeps DLSS or FSR on at \
             Performance (or Ultra Performance) and Frame Generation off while it is in use. \
@@ -1573,7 +1585,7 @@ impl LegendApp {
                     egui::Checkbox::new(&mut unlock, "Unlock 1440p on 8 GB (Experimental)"),
                 )
                 .on_hover_text(tip)
-                .on_disabled_hover_text("Needs DLSS or FSR installed to render below 1440p");
+                .on_disabled_hover_text(disabled_why);
             if toggle.changed() {
                 self.cfg.unlock_1440p_low_vram = unlock;
                 let monitor_fits = self.hw.monitor_width == 0
