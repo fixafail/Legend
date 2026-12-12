@@ -700,6 +700,85 @@ pub fn recommended_resolution_for_hardware(hw: &HardwareProbe) -> &'static str {
     }
 }
 
+/// The output sizes that switch the runtime to native ultrawide output: the
+/// same three sizes as `uses_native_ultrawide` in `apps/larp/src/run.rs`, which
+/// then installs `hooks::ultrawide_output`. Ultrawide has no switch of its own:
+/// it is `resolution = <one of these>` in `settings.ini` (or `LARP_RESOLUTION`).
+pub const ULTRAWIDE_RESOLUTIONS: [&str; 3] = ["3440x1440", "3840x1200", "5120x1440"];
+
+/// Whether `res` is one of the runtime's native ultrawide output sizes.
+pub fn is_ultrawide_resolution(res: &str) -> bool {
+    ULTRAWIDE_RESOLUTIONS.iter().any(|r| r.eq_ignore_ascii_case(res.trim()))
+}
+
+/// Whether a monitor of `width x height` is clearly wider than 16:9
+/// (21:9, 32:10 or 32:9).
+pub fn monitor_is_ultrawide(width: u32, height: u32) -> bool {
+    height > 0 && f64::from(width) / f64::from(height) >= 2.2
+}
+
+/// A short aspect name for the monitor, for the UI.
+pub fn monitor_aspect_label(width: u32, height: u32) -> &'static str {
+    if height == 0 {
+        return "unknown";
+    }
+    let aspect = f64::from(width) / f64::from(height);
+    if aspect >= 3.4 {
+        "32:9"
+    } else if aspect >= 2.9 {
+        "32:10"
+    } else if aspect >= 2.2 {
+        "21:9"
+    } else if aspect >= 1.7 {
+        "16:9"
+    } else {
+        "16:10"
+    }
+}
+
+/// The native ultrawide output size whose aspect ratio is closest to the
+/// monitor's (`3440x1440` when the monitor is not ultrawide or unknown).
+pub fn ultrawide_resolution_for_monitor(width: u32, height: u32) -> &'static str {
+    if !monitor_is_ultrawide(width, height) {
+        return ULTRAWIDE_RESOLUTIONS[0];
+    }
+    let aspect = f64::from(width) / f64::from(height);
+    ULTRAWIDE_RESOLUTIONS
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            let d = |r: &str| {
+                let (w, h) = r.split_once('x').unwrap_or(("16", "9"));
+                let ra = w.parse::<f64>().unwrap_or(16.0) / h.parse::<f64>().unwrap_or(9.0);
+                (ra - aspect).abs()
+            };
+            d(a).total_cmp(&d(b))
+        })
+        .unwrap_or(ULTRAWIDE_RESOLUTIONS[0])
+}
+
+/// Whether native ultrawide output fits this GPU's safe VRAM envelope: the
+/// same 4K-class tier (>= 14 GB) under which [`safe_resolution_choices`] lists
+/// the ultrawide sizes at all.
+pub fn ultrawide_allowed(hw: &HardwareProbe) -> bool {
+    !hw.is_low_vram_gpu() && (hw.is_ultra_vram_gpu() || hw.vram_gib() >= 14.0)
+}
+
+/// The output size the GRAPHICS tab's Ultrawide switch selects: the monitor's
+/// closest native ultrawide size when `on`, else the best 16:9 size for this
+/// GPU and monitor (never an ultrawide one).
+pub fn ultrawide_switch_resolution(hw: &HardwareProbe, on: bool) -> &'static str {
+    if on {
+        return ultrawide_resolution_for_monitor(hw.monitor_width, hw.monitor_height);
+    }
+    let recommended = recommended_resolution_for_hardware(hw);
+    if is_ultrawide_resolution(recommended) {
+        "2560x1440"
+    } else {
+        recommended
+    }
+}
+
 fn resolution_pixels(res: &str) -> Option<u64> {
     let (w, h) = res.trim().split_once(['x', 'X'])?;
     Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?)
@@ -1339,6 +1418,99 @@ mod tests {
         assert_eq!(GraphicsSettings::from_ini(&ini).frame_generation, "6x");
         let ini = SettingsIniFile::parse("[picture]\nframe_generation = turbo\n");
         assert_eq!(GraphicsSettings::from_ini(&ini).frame_generation, "default");
+    }
+
+    fn with_monitor(mut hw: HardwareProbe, w: u32, h: u32) -> HardwareProbe {
+        hw.monitor_width = w;
+        hw.monitor_height = h;
+        hw
+    }
+
+    #[test]
+    fn ultrawide_switch_matches_the_monitor_and_the_vram_tier() {
+        // Monitor detection: aspect >= 2.2 is ultrawide, mapped to the closest native mode.
+        assert!(!monitor_is_ultrawide(2560, 1440));
+        assert!(!monitor_is_ultrawide(0, 0));
+        assert!(monitor_is_ultrawide(2560, 1080));
+        assert_eq!(monitor_aspect_label(3440, 1440), "21:9");
+        assert_eq!(monitor_aspect_label(3840, 1200), "32:10");
+        assert_eq!(monitor_aspect_label(5120, 1440), "32:9");
+        assert_eq!(monitor_aspect_label(1920, 1080), "16:9");
+        assert_eq!(ultrawide_resolution_for_monitor(3440, 1440), "3440x1440");
+        assert_eq!(ultrawide_resolution_for_monitor(2560, 1080), "3440x1440");
+        assert_eq!(ultrawide_resolution_for_monitor(3840, 1600), "3440x1440");
+        assert_eq!(ultrawide_resolution_for_monitor(3840, 1200), "3840x1200");
+        assert_eq!(ultrawide_resolution_for_monitor(5120, 1440), "5120x1440");
+        assert_eq!(ultrawide_resolution_for_monitor(3840, 1080), "5120x1440");
+        assert_eq!(ultrawide_resolution_for_monitor(1920, 1080), "3440x1440");
+
+        // VRAM tier: the same >= 14 GB tier that lists the ultrawide sizes at all.
+        let rtx4080 = with_monitor(nvidia("NVIDIA GeForce RTX 4080", 16, true), 5120, 1440);
+        let rtx4070 = with_monitor(nvidia("NVIDIA GeForce RTX 4070", 12, true), 3440, 1440);
+        let rtx4060 = with_monitor(nvidia("NVIDIA GeForce RTX 4060", 8, true), 3440, 1440);
+        assert!(ultrawide_allowed(&rtx4080));
+        assert!(!ultrawide_allowed(&rtx4070));
+        assert!(!ultrawide_allowed(&rtx4060));
+        for hw in [&rtx4080, &rtx4070, &rtx4060] {
+            let listed = safe_resolution_choices(hw)
+                .iter()
+                .any(|(v, _)| ULTRAWIDE_RESOLUTIONS.contains(v));
+            assert_eq!(listed, ultrawide_allowed(hw), "{}", hw.gpu_name);
+        }
+
+        // Switching on picks the monitor's mode; switching off never stays ultrawide.
+        assert_eq!(ultrawide_switch_resolution(&rtx4080, true), "5120x1440");
+        let off = ultrawide_switch_resolution(&rtx4080, false);
+        assert!(!is_ultrawide_resolution(off), "{off}");
+        let rtx4090_uw = with_monitor(nvidia("NVIDIA GeForce RTX 4090", 24, true), 3440, 1440);
+        assert_eq!(recommended_resolution_for_hardware(&rtx4090_uw), "3440x1440");
+        assert_eq!(ultrawide_switch_resolution(&rtx4090_uw, false), "2560x1440");
+        assert_eq!(ultrawide_switch_resolution(&rtx4090_uw, true), "3440x1440");
+
+        // The guard keeps a chosen ultrawide size on a GPU that may use it.
+        let mut cfg = LauncherConfig::default();
+        let mut gfx = GraphicsSettings {
+            resolution: ultrawide_switch_resolution(&rtx4080, true).to_owned(),
+            ..GraphicsSettings::default()
+        };
+        let fixes = sanitize_for_stability(&rtx4080, &mut cfg, &mut gfx);
+        assert_eq!(gfx.resolution, "5120x1440", "{fixes:?}");
+        // ...and clamps it on <= 8 GB VRAM.
+        let mut gfx = GraphicsSettings { resolution: "3440x1440".to_owned(), ..GraphicsSettings::default() };
+        let _ = sanitize_for_stability(&rtx4060, &mut cfg, &mut gfx);
+        assert_eq!(gfx.resolution, "1920x1080");
+    }
+
+    #[test]
+    fn ultrawide_resolution_reaches_the_runtime_native_ultrawide_path() {
+        // `apps/larp` reads `resolution` with `larp-game`'s table and turns on
+        // native ultrawide output (`uses_native_ultrawide`) for exactly these sizes.
+        let setting = larp_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "resolution")
+            .expect("runtime resolution setting");
+        assert_eq!(setting.env, Some("LARP_RESOLUTION"));
+        for res in ULTRAWIDE_RESOLUTIONS {
+            let mut ini = SettingsIniFile::default();
+            let gfx = GraphicsSettings { resolution: res.to_owned(), ..GraphicsSettings::default() };
+            gfx.apply_to_ini(&mut ini);
+            let written = ini.to_text();
+            assert!(written.contains(&format!("resolution = {res}\n")), "{written}");
+            let reparsed = GraphicsSettings::from_ini(&SettingsIniFile::parse(&written));
+            assert_eq!(reparsed.resolution, res);
+            assert!(!reparsed.use_custom_resolution, "{res} must stay a preset");
+            let choice = setting
+                .choices
+                .iter()
+                .find(|c| c.text == res)
+                .unwrap_or_else(|| panic!("runtime must accept {res}"));
+            let (w, h) = larp_game::settings::size_of(choice.value);
+            assert_eq!(format!("{w}x{h}"), res);
+            assert!(RESOLUTION_CHOICES.iter().any(|(v, _)| *v == res));
+        }
+        assert!(!is_ultrawide_resolution("3840x2160"));
+        assert!(!is_ultrawide_resolution("2560x1440"));
+        assert!(is_ultrawide_resolution(" 3440X1440 "));
     }
 
     #[test]

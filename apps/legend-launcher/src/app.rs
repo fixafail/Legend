@@ -25,9 +25,10 @@ use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_RATE_CHOICES,
     GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
     REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniFile, TEXTURE_DETAIL_CHOICES,
-    apply_preset, safe_frame_generation_choices, safe_frame_generator_choices,
-    safe_resolution_choices, safe_upscaler_choices, safe_upscaler_mode_choices,
-    sanitize_for_stability,
+    apply_preset, is_ultrawide_resolution, monitor_aspect_label, monitor_is_ultrawide,
+    safe_frame_generation_choices, safe_frame_generator_choices, safe_resolution_choices,
+    safe_upscaler_choices, safe_upscaler_mode_choices, sanitize_for_stability, ultrawide_allowed,
+    ultrawide_switch_resolution,
 };
 use crate::system_probe::{
     GpuVendor, HardwareProbe, apply_nvidia_shader_heap_2048_elevated, clear_cache_dir_safely,
@@ -1095,6 +1096,9 @@ impl LegendApp {
                                 &mut self.gfx.resolution,
                                 &res_choices,
                             );
+                            if !self.hw.is_low_vram_gpu() {
+                                changed |= self.draw_ultrawide_row(ui);
+                            }
 
                             let upscaler_choices = safe_upscaler_choices(&self.hw);
                             changed |= combo_row(
@@ -1146,7 +1150,7 @@ impl LegendApp {
                         });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
                 workbench_card(ui, |ui| {
                     section_heading(ui, "Frame Pacing, Reflex & Frame Generation");
@@ -1254,7 +1258,7 @@ impl LegendApp {
                 });
 
                 // settings.ini actions (every change above is already saved at once).
-                ui.add_space(8.0);
+                ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     let target = format!("Target: {}", self.ini_path.display());
                     if steel_button(ui, "Reset to Auto (Safe)").on_hover_text(&target).clicked() {
@@ -1485,6 +1489,53 @@ impl LegendApp {
             self.dirty_settings = true;
             self.save_all();
         }
+    }
+
+    /// GRAPHICS tab "Aspect" row: switches the output resolution between the
+    /// best 16:9 size and the runtime's native ultrawide size closest to the
+    /// detected monitor (21:9 / 32:10 / 32:9). Ultrawide is not a setting of its
+    /// own: the runtime turns native ultrawide output on from `resolution`.
+    fn draw_ultrawide_row(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        let (mon_w, mon_h) = (self.hw.monitor_width, self.hw.monitor_height);
+        let monitor_uw = monitor_is_ultrawide(mon_w, mon_h);
+        let allowed = ultrawide_allowed(&self.hw);
+        let active = is_ultrawide_resolution(&self.gfx.resolution);
+        let tip = "Ultrawide renders the game natively at 3440x1440 (21:9), 3840x1200 (32:10) or 5120x1440 \
+            (32:9), matched to your monitor. \
+            On a 16:9 monitor an ultrawide image is letterboxed. Needs >= 14 GB VRAM.";
+        ui.label(egui::RichText::new("Aspect").size(12.5).strong().color(TEXT_PRIMARY))
+            .on_hover_text(tip);
+        ui.horizontal(|ui| {
+            if segment_button(ui, "16:9", !active).on_hover_text(tip).clicked() && active {
+                self.gfx.resolution = ultrawide_switch_resolution(&self.hw, false).to_owned();
+                self.gfx.use_custom_resolution = false;
+                changed = true;
+            }
+            let uw = ui
+                .add_enabled_ui(allowed || active, |ui| segment_button(ui, "Ultrawide", active))
+                .inner
+                .on_hover_text(tip)
+                .on_disabled_hover_text("Native ultrawide output needs a GPU with >= 14 GB VRAM");
+            if uw.clicked() && !active {
+                self.gfx.resolution = ultrawide_switch_resolution(&self.hw, true).to_owned();
+                self.gfx.use_custom_resolution = false;
+                changed = true;
+            }
+            let (hint, color) = if mon_w == 0 || mon_h == 0 {
+                ("Monitor not detected".to_owned(), TEXT_MUTED)
+            } else if monitor_uw && !active && allowed {
+                (format!("{} monitor detected", monitor_aspect_label(mon_w, mon_h)), C64_CYAN)
+            } else if active && !monitor_uw {
+                ("Letterboxed on 16:9".to_owned(), AMIGA_AMBER)
+            } else {
+                (format!("{} monitor", monitor_aspect_label(mon_w, mon_h)), TEXT_MUTED)
+            };
+            ui.label(egui::RichText::new(hint).size(11.0).color(color))
+                .on_hover_text(format!("Primary monitor: {mon_w}x{mon_h}"));
+        });
+        ui.end_row();
+        changed
     }
 
     fn draw_system_cache_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
