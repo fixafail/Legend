@@ -594,6 +594,8 @@ pub(crate) fn arena_keep_pages() -> u32 {
 struct CommittedCache {
     os_committed: Vec<u64>,
     free_committed: Vec<u64>,
+    // Membership outlives reacquisition until the slot is popped or compacted.
+    in_fifo: Vec<u64>,
     free_count: u32,
     evict_fifo: VecDeque<u32>,
     keep_limit: u32,
@@ -605,6 +607,7 @@ impl CommittedCache {
         Self {
             os_committed: vec![0u64; words],
             free_committed: vec![0u64; words],
+            in_fifo: vec![0u64; words],
             free_count: 0,
             evict_fifo: VecDeque::new(),
             keep_limit,
@@ -685,6 +688,16 @@ impl CommittedCache {
         true
     }
 
+    fn compact_fifo(&mut self) {
+        self.evict_fifo.retain(|&p| {
+            let free = Self::bit(&self.free_committed, p);
+            if !free {
+                Self::clear_bit(&mut self.in_fifo, p);
+            }
+            free
+        });
+    }
+
     /// Releases `[start, start + count)` from live use: retains committed pages
     /// up to `keep_limit` (or immediately decommits when `keep_limit == 0`),
     /// coalescing evicted runs into sorted contiguous OS decommits.
@@ -718,15 +731,17 @@ impl CommittedCache {
             if Self::bit(&self.os_committed, q) && !Self::bit(&self.free_committed, q) {
                 Self::set_bit(&mut self.free_committed, q);
                 self.free_count += 1;
-                self.evict_fifo.push_back(q);
+                if !Self::bit(&self.in_fifo, q) {
+                    Self::set_bit(&mut self.in_fifo, q);
+                    self.evict_fifo.push_back(q);
+                }
             }
         }
 
         // Prevent unbounded FIFO growth under heavy page reuse without eviction.
         let fifo_cap = (self.keep_limit as usize).saturating_mul(4).max(256);
         if self.evict_fifo.len() > fifo_cap {
-            let free_bits = &self.free_committed;
-            self.evict_fifo.retain(|&p| Self::bit(free_bits, p));
+            self.compact_fifo();
         }
 
         if self.free_count <= self.keep_limit {
@@ -739,6 +754,7 @@ impl CommittedCache {
             let Some(p) = self.evict_fifo.pop_front() else {
                 break;
             };
+            Self::clear_bit(&mut self.in_fifo, p);
             if Self::bit(&self.free_committed, p) {
                 Self::clear_bit(&mut self.free_committed, p);
                 self.free_count = self.free_count.saturating_sub(1);
@@ -1941,6 +1957,88 @@ mod tests {
         assert_eq!(parse_arena_keep_pages(Some("off"), 32 << 30), 0);
         assert_eq!(parse_arena_keep_pages(Some("512"), 16 << 30), 512 * 16);
         assert_eq!(parse_arena_keep_pages(Some("99999"), 32 << 30), 2048 * 16);
+    }
+
+    #[test]
+    fn committed_cache_bounded_under_repeated_alternating_and_random_reuse() {
+        for span in [1, 2, 32] {
+            let mut cache = CommittedCache::new(64, 32);
+            let mut seed = 7u32;
+            let mut committed = [false; 64];
+            for i in 0..100_000 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let p = 17 + if span == 32 { (seed >> 16) % span } else { i % span };
+                let mut called = false;
+                assert!(cache.acquire(p, 1, |q, n| {
+                    assert_eq!((q, n), (p, 1));
+                    called = true;
+                    true
+                }, |_, _| panic!()));
+                // Within budget the old FIFO only commits the first touch.
+                assert_eq!(called, !committed[p as usize]);
+                committed[p as usize] = true;
+                cache.release(p, 1, |_, _| panic!());
+                assert_eq!(cache.evict_fifo.len(), cache.free_count as usize);
+                assert!(cache.evict_fifo.len() <= span as usize);
+            }
+            assert!(cache.acquire(17, 1, |_, _| panic!(), |_, _| panic!()));
+            cache.compact_fifo();
+            assert_eq!(cache.evict_fifo.len(), cache.free_count as usize);
+            assert_eq!(cache.in_fifo, cache.free_committed);
+        }
+    }
+
+    // One-page acquire/release pairs. Model the former duplicate FIFO directly
+    // for short traces (below its compaction threshold).
+    fn fifo_trace(pages: &[u32], old: bool) -> Vec<(bool, Vec<u32>)> {
+        let mut cache = CommittedCache::new(64, 3);
+        let mut free = std::collections::BTreeSet::new();
+        let mut fifo = std::collections::VecDeque::new();
+        pages.iter().map(|&p| {
+            let mut evicted = Vec::new();
+            let mut committed = false;
+            if old {
+                committed = free.insert(p);
+                fifo.push_back(p);
+                if free.len() > 3 {
+                    while free.len() > 2 {
+                        let q = fifo.pop_front().unwrap();
+                        if free.remove(&q) {
+                            evicted.push(q);
+                        }
+                    }
+                    evicted.sort_unstable();
+                }
+            } else {
+                assert!(cache.acquire(p, 1, |_, _| { committed = true; true }, |_, _| panic!()));
+                cache.release(p, 1, |q, n| { evicted.extend(q..q + n); true });
+                assert_eq!(cache.in_fifo, cache.free_committed);
+                assert_eq!(cache.evict_fifo.len(), cache.free_count as usize);
+            }
+            (committed, evicted)
+        }).collect()
+    }
+
+    #[test]
+    fn committed_cache_eviction_order_and_stale_duplicate_counterexample() {
+        let mut seed = 13u32;
+        for _ in 0..1_000 {
+            let mut pages: Vec<_> = (0..50).collect();
+            for i in 1..pages.len() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                pages.swap(i, seed as usize % (i + 1));
+            }
+            pages.extend_from_within(..);
+            assert_eq!(fifo_trace(&pages, false), fifo_trace(&pages, true));
+        }
+        // A stale duplicate of page 0 survived the first eviction in the old
+        // FIFO. Recommitting it revived that obsolete position ahead of 2.
+        let pages = [0, 1, 0, 2, 3, 0, 4];
+        let before = fifo_trace(&pages, true);
+        let after = fifo_trace(&pages, false);
+        assert_eq!(before[..6], after[..6]);
+        assert_eq!(before[6].1, [0, 2]);
+        assert_eq!(after[6].1, [2, 3]);
     }
 
     #[test]
