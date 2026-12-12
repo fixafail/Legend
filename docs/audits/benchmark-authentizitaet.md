@@ -6,7 +6,7 @@ Ausgangspunkt ist c603aaa. Cache: NONE. Die 60-s-Referenzdatei bleibt unverände
 | --- | --- | --- |
 | 1 · Skripte und Szenen | Script- und Szenenidentität, Lebensdauer und Eingriffe ab Weltstart, Kontrolllauf ohne Skip | Startskripte eingegrenzt, Szenennamen offen |
 | 2 · Cinemabalken | Auftreten über Zeit und Position sowie Gegenprobe bei geändertem Auslöser | Inaktivität reproduziert, Gegenprobe mit einem Schwenk |
-| 3 · Bezugspunkte | Kameraposition vor und nach dem Eingriff, Spielerposition und Streaming-Fokus, nachweisbare Verbraucher | offen |
+| 3 · Bezugspunkte | Kameraposition vor und nach dem Eingriff, Spielerposition und Streaming-Fokus, nachweisbare Verbraucher | Spieler, Originalkamera und expliziter Fokus verifiziert. Einzelne Verbraucher offen |
 | 4 · Fahrzeugschatten | Bildfolge mit derselben Passage und demselben Fahrzeug, dokumentierte Vergleichsgrenzen | offen |
 | 5 · Gameplay | Eingaben über die Spielsteuerung, natürliche Kamera, messbare Bewegung ohne Eingriffe in die Szene | offen |
 | 6 · Korrekturen | Kleine Änderungen mit isolierten Gegenproben und Regressionstests | offen |
@@ -37,3 +37,11 @@ Die Korrektur lässt ausschließlich diese beiden Skripthashes im Startfenster f
 Zwischen Sekunde 35 und 40 wechselt die Originalkamera in beiden passiven Flügen mit aktiver Welt ihre Position am ruhenden Spieler. Die gerenderte Kamera setzt den Weg durch die Stadt fort. Ein später Schwenk beendet die Balken und beendet den Perspektivwechsel. Die Beobachtung passt zu einem eingabegesteuerten Inaktivitätsmodus des Titels. Sie widerspricht einem fest an diese Straße gebundenen Auslöser. Die Einführung ohne Skip kann ebenfalls Balken erzeugen.
 
 Die optionale Datei vice_city_camera.pad enthält genau einen normalen, einsekündigen Kameraschwenk ab Messsekunde 24. Die neue Zeitbasis b...s beginnt am tatsächlichen BENCHMARK_START und gilt nur für die Messung. Die alte Route und die beiden bisherigen Zeitbasen bleiben erhalten. Die Eingabe wird explizit über --input-script gewählt. Aufnahmen und Läufe mit Schwenk gehören in eine andere Vergleichsgruppe als die alte Strecke ohne Eingabe.
+
+## 3 · Ortsbezug und Messzeitpunkt
+
+Auf Build 1.0.2.1 nutzt der Fokuspfad die gepackte Entitätsposition bei +0x70. Der lokale Spieler bleibt bei (-1739,30, -4256,40, 2,50). Im Versuch 044047-auth-late kam die Originalkamera bei Sekunde 20 von (-1738,90, -4257,59, 2,99). Der explizite Fokus lag schon bei (-420,61, 182,74, 5,50). Bei Sekunde 60 lag er bei (-651,63, -858,68, 5,46). Die Kamera des Titels bewegte sich unterdessen nur im Umfeld des Spielers.
+
+Die zusätzliche Routendirektive trace_positions true protokolliert am Eintritt in CommitRenderedFrame die ankommende Ansicht, das neue Renderziel und die zuvor veröffentlichte Fokusposition. Die Zeitdifferenz eines Commits ist beabsichtigt. Nur Modus 2 entspricht einem expliziten Punkt. Bei Entitätsfokus bleibt das Feld leer. Die Probe liest über das Betriebssystem aus dem eigenen Prozess und prüft den Spielerzeiger nach dem Kopieren erneut. Eine fehlende Beobachtung wird nicht durch Nullkoordinaten ersetzt.
+
+Eine solche Stichprobe belegt keine vollständige Liste aller Fokusverbraucher. Insbesondere fehlen Zuordnungen einzelner Fußgängeraufgaben, Navigationszellen, Sichtbarkeitsentscheidungen im Schattenpass und konkreter Mesh-LOD-Stufen. Es wird keine Spielerposition geschrieben.

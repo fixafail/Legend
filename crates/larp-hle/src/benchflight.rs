@@ -19,6 +19,8 @@
 //! Neither moves the player entity. Camera-dependent rendering and player-
 //! dependent simulation can therefore see different parts of the world.
 
+mod observation;
+
 use std::cell::RefCell;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -339,6 +341,7 @@ pub struct FlightRoute {
     pub auto_exit: bool,
     pub menu_auto_continue: bool,
     pub skip_cutscenes: bool,
+    pub trace_positions: bool,
     pub disable_dof: bool,
     pub capture_interval_s: f64,
     pub waypoints: Vec<Waypoint>,
@@ -360,6 +363,7 @@ impl FlightRoute {
             auto_exit: true,
             menu_auto_continue: true,
             skip_cutscenes: true,
+            trace_positions: false,
             disable_dof: false,
             capture_interval_s: 5.0,
             waypoints: Vec::new(),
@@ -454,6 +458,7 @@ impl FlightRoute {
                 ["auto_exit", v] => route.auto_exit = parse_bool(v)?,
                 ["menu_auto_continue", v] => route.menu_auto_continue = parse_bool(v)?,
                 ["skip_cutscenes", v] => route.skip_cutscenes = parse_bool(v)?,
+                ["trace_positions", v] => route.trace_positions = parse_bool(v)?,
                 ["disable_dof", v] => route.disable_dof = parse_bool(v)?,
                 ["capture_interval_s", v] => {
                     let iv = parse_f64(v)?;
@@ -1407,6 +1412,9 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                             *next_capture_s += route.capture_interval_s;
                         }
 
+                        if route.trace_positions && (*ticks == 1 || elapsed >= *next_progress_s || elapsed >= route.duration_s) {
+                            observation::log(base, elapsed, live_pos, pos);
+                        }
                         if elapsed >= *next_progress_s && elapsed < route.duration_s {
                             tracing::info!(
                                 "[bench-flight] PROGRESS t={:.2}s dist_m={:.1} speed_kmh={:.1} ticks={} pos=({:.2}, {:.2}, {:.2})",
@@ -1759,6 +1767,13 @@ mod tests {
         assert!(!boot_thread(STORY000_THREAD, 0, 2, false));
         assert!(!boot_thread(STORY000_THREAD, 6, 5, false));
         assert!(!boot_thread(STORY000_THREAD, 6, 2, true));
+    }
+
+    #[test]
+    fn observe_only_when_requested() {
+        let path = "wp 1 1 2\nwp 2 3 4";
+        assert!(!FlightRoute::parse(path).unwrap().trace_positions);
+        assert!(FlightRoute::parse(&format!("trace_positions true\n{path}")).unwrap().trace_positions);
     }
 
     #[test]
