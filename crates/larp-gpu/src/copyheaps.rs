@@ -133,6 +133,51 @@ pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID
     placed
 }
 
+// Uploads of a single page can arrive by the dozen on a recording thread.
+// The channel holds only new committed buffers, each handed out once, never
+// a resource retired from GPU use. At most 4 MiB including the producer.
+const FRESH_PAGES: usize = 64;
+
+fn fresh_pages<T: Send + 'static>(
+    mut make: impl FnMut() -> Option<T> + Send + 'static,
+) -> Option<Mutex<std::sync::mpsc::Receiver<T>>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(FRESH_PAGES - 1);
+    std::thread::Builder::new()
+        .name("larp-copy-pages".into())
+        .spawn(move || {
+            while let Some(page) = make() {
+                if tx.send(page).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    Some(Mutex::new(rx))
+}
+
+/// A ready page for an uploaded copy. The ordinary committed allocation
+/// remains the fallback for a miss, contention or a stopped producer.
+pub(crate) fn fresh_upload(size: u64) -> Option<ID3D12Resource> {
+    if size != STEP {
+        return None;
+    }
+    static PAGES: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Receiver<ID3D12Resource>>>> =
+        std::sync::OnceLock::new();
+    let pages = PAGES.get_or_init(|| {
+        let host = crate::host::host_if_initialized()?;
+        if !host.is_discrete_nvidia() || crate::host::on_wine() || crate::cardmem::pack_copies() {
+            return None;
+        }
+        fresh_pages(move || {
+            if crate::cardmem::last_figures().is_some_and(|f| f.used.saturating_add(FRESH_PAGES as u64 * STEP) > f.budget) {
+                return None;
+            }
+            host.uav_buffer(Pool::Copies, STEP)
+        })
+    });
+    pages.as_ref()?.try_lock().ok()?.try_recv().ok()
+}
+
 /// Copies placed, heaps made and places refused, since the start (for the
 /// copies' lines).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -165,6 +210,25 @@ mod tests {
     use super::{Cutter, MOST, SLAB, packed};
 
     const K64: u64 = 64 << 10;
+
+    #[test]
+    fn fresh_pages_are_single_use_and_a_failed_factory_stops() {
+        let (go, begin) = std::sync::mpsc::channel();
+        let mut ids = 0..3;
+        let pages = super::fresh_pages(move || {
+            begin.recv().ok()?;
+            ids.next()
+        })
+        .unwrap();
+        let rx = pages.lock().unwrap();
+        assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        for _ in 0..4 {
+            go.send(()).unwrap();
+        }
+        assert_eq!(rx.iter().collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        assert!(super::fresh_upload(2 * K64).is_none());
+    }
 
     #[test]
     fn four_copies_of_64_kib_fill_a_heap_and_a_fifth_needs_another() {
