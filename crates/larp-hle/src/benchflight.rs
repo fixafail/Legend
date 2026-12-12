@@ -732,13 +732,20 @@ fn sample_name(scheduled: f64, interval: f64) -> String {
     }
 }
 
+fn next_capture_time(t: f64, interval: f64) -> f64 {
+    let candidate = (1.0 + (t / interval).floor()) * interval;
+    // At some exact deadlines (4.3 / 0.1 for example) the quotient
+    // rounds down. Do not request the same name on the following tick.
+    if candidate > t { candidate } else { t + interval }
+}
+
 fn capture_tick(route: &FlightRoute, t: f64, tick: u64, next: &mut f64) {
     let periodic = route.capture_interval_s > 0.0 && t >= *next;
     let scheduled = *next;
     if periodic {
         // A slow frame can cross several deadlines. Do not label subsequent
         // frames with old times or ask for several captures of one present.
-        *next = (1.0 + (t / route.capture_interval_s).floor()) * route.capture_interval_s;
+        *next = next_capture_time(t, route.capture_interval_s);
     }
     if route.capture_window_s.is_some_and(|(a, b)| (a..b).contains(&t)) {
         larp_gpu::capture::request_named(format!("bench-detail-{tick:06}-{:09}us", (t * 1e6).round() as u64));
@@ -1886,6 +1893,13 @@ mod tests {
         assert!(FlightRoute::parse(&format!("{path}capture_window_s 0 5")).is_ok());
         assert_eq!(sample_name(5.0, 5.0), "bench-t05s");
         assert_ne!(sample_name(1.05, 0.05), sample_name(1.10, 0.05));
+        for n in 1..=600 {
+            let time = n as f64 * 0.1;
+            let next = next_capture_time(time, 0.1);
+            assert!(next > time);
+            assert!((next - time - 0.1).abs() < 1e-10);
+        }
+        assert_eq!(next_capture_time(3.21, 1.0), 4.0);
     }
 
     #[test]
