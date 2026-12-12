@@ -449,6 +449,99 @@ def find_process_window_capture_region(
     }
 
 
+def query_monitor_hdr_sdr_multiplier(monitor_idx: int) -> tuple[bool, float]:
+    """Return `(hdr_enabled, sdr_white_multiplier)` for the active display path `monitor_idx`.
+
+    When Windows HDR (`AdvancedColorEnabled`) is on, DWM scales SDR swapchains into linear
+    16-bit FP16 scRGB by `SDRWhiteLevel / 1000.0` (e.g. `3.050x` at 244 nits). Querying this
+    exact Win32 factor lets `ddagrab` (`rgbaf16` + `libplacebo`) recover 1:1 0-255 sRGB
+    without clipping bright daylight highlights.
+    """
+    if os.name != "nt":
+        return False, 1.0
+    try:
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class HEADER(ctypes.Structure):
+            _fields_ = [
+                ("type", wintypes.UINT), ("size", wintypes.UINT),
+                ("adapterId", LUID), ("id", wintypes.UINT),
+            ]
+
+        class ADV(ctypes.Structure):
+            _fields_ = [
+                ("header", HEADER), ("value", wintypes.UINT),
+                ("colorEncoding", wintypes.UINT), ("bitsPerColorChannel", wintypes.UINT),
+            ]
+
+        class SDR(ctypes.Structure):
+            _fields_ = [("header", HEADER), ("SDRWhiteLevel", wintypes.ULONG)]
+
+        class SRC(ctypes.Structure):
+            _fields_ = [
+                ("adapterId", LUID), ("id", wintypes.UINT),
+                ("modeInfoIdx", wintypes.UINT), ("statusFlags", wintypes.UINT),
+            ]
+
+        class RAT(ctypes.Structure):
+            _fields_ = [("Numerator", wintypes.UINT), ("Denominator", wintypes.UINT)]
+
+        class TGT(ctypes.Structure):
+            _fields_ = [
+                ("adapterId", LUID), ("id", wintypes.UINT), ("modeInfoIdx", wintypes.UINT),
+                ("outputTechnology", wintypes.UINT), ("rotation", wintypes.UINT),
+                ("scaling", wintypes.UINT), ("refreshRate", RAT),
+                ("scanLineOrdering", wintypes.UINT), ("targetAvailable", wintypes.BOOL),
+                ("statusFlags", wintypes.UINT),
+            ]
+
+        class PATH(ctypes.Structure):
+            _fields_ = [
+                ("sourceInfo", SRC), ("targetInfo", TGT), ("flags", wintypes.UINT),
+            ]
+
+        class MODE(ctypes.Structure):
+            _fields_ = [
+                ("infoType", wintypes.UINT), ("id", wintypes.UINT),
+                ("adapterId", LUID), ("pad", ctypes.c_byte * 48),
+            ]
+
+        user32 = ctypes.WinDLL("user32")
+        np, nm = wintypes.UINT(), wintypes.UINT()
+        QDC_ONLY_ACTIVE_PATHS = 2
+        if user32.GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, ctypes.byref(np), ctypes.byref(nm)) != 0 or np.value == 0:
+            return False, 1.0
+        paths = (PATH * np.value)()
+        modes = (MODE * nm.value)()
+        if user32.QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ctypes.byref(np), paths, ctypes.byref(nm), modes, None) != 0:
+            return False, 1.0
+        idx = monitor_idx if 0 <= monitor_idx < np.value else 0
+        tgt = paths[idx].targetInfo
+
+        adv = ADV()
+        adv.header.type = 9  # DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
+        adv.header.size = ctypes.sizeof(adv)
+        adv.header.adapterId = tgt.adapterId
+        adv.header.id = tgt.id
+        if user32.DisplayConfigGetDeviceInfo(ctypes.byref(adv)) != 0:
+            return False, 1.0
+        hdr_on = bool(adv.value & 2)  # advancedColorEnabled
+        if not hdr_on:
+            return False, 1.0
+
+        sdr = SDR()
+        sdr.header.type = 11  # DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL
+        sdr.header.size = ctypes.sizeof(sdr)
+        sdr.header.adapterId = tgt.adapterId
+        sdr.header.id = tgt.id
+        if user32.DisplayConfigGetDeviceInfo(ctypes.byref(sdr)) != 0 or sdr.SDRWhiteLevel == 0:
+            return True, 1.0
+        return True, float(sdr.SDRWhiteLevel) / 1000.0
+    except Exception:
+        return False, 1.0
+
+
 def parse_bitrate_mbps(spec: str | None) -> float | None:
     """Parse bitrate strings like '20M', '20', '20000k' into Mbps; '0' returns None (constqp)."""
     if not spec:
@@ -530,46 +623,87 @@ class NvencRecorder:
                 region = find_process_window_capture_region(target_pid, monitor_override=self.monitor)
             self.capture_region = region
 
+            # Event-driven DXGI capture (`dup_frames=0` + `-fps_mode passthrough`): emit
+            # exactly one captured frame per actual game Present() at its true timestamp.
+            # Eliminates asynchronous polling 1-3-1-3 judder and artificial CFR duplicate
+            # hitches while cutting PCIe/filter work to the real game frame rate.
+            poll_hz = max(int(self.fps), 120)
             if region is not None:
-                filt = (
-                    f"ddagrab=framerate={self.fps}"
+                mon_idx = region["output_idx"]
+                dda_base = (
+                    f"ddagrab=framerate={poll_hz}:dup_frames=0"
                     f":draw_mouse={1 if self.draw_mouse else 0}"
-                    f":output_idx={region['output_idx']}"
+                    f":output_idx={mon_idx}"
                     f":offset_x={region['offset_x']}"
                     f":offset_y={region['offset_y']}"
                     f":video_size={region['width']}x{region['height']}"
                 )
                 region_desc = (
                     f"window {region['width']}x{region['height']}@({region['offset_x']},{region['offset_y']}) "
-                    f"mon={region['output_idx']}"
+                    f"mon={mon_idx}"
                 )
             else:
                 mon_idx = self.monitor if self.monitor is not None else 0
-                filt = (
-                    f"ddagrab=framerate={self.fps}"
+                dda_base = (
+                    f"ddagrab=framerate={poll_hz}:dup_frames=0"
                     f":draw_mouse={1 if self.draw_mouse else 0}"
                     f":output_idx={mon_idx}"
                 )
                 region_desc = f"desktop mon={mon_idx}"
 
+            # With event-driven VFR (`dup_frames=0` + `-fps_mode passthrough`), NVENC's VBR
+            # rate controller assumes `poll_hz` (120 fps) and starves bitrate to ~1/4. Use
+            # high-quality constant QP (qp=16) so every real captured frame gets full crispness.
             if self.bitrate_mbps is not None:
-                bv = int(round(self.bitrate_mbps * 1000))
-                maxrate = int(round(self.bitrate_mbps * 1250))
-                bufsize = int(round(self.bitrate_mbps * 2000))
-                rc_args = [
-                    "-rc", "vbr",
-                    "-b:v", f"{bv}k",
-                    "-maxrate", f"{maxrate}k",
-                    "-bufsize", f"{bufsize}k",
-                ]
-                rc_desc = f"~{self.bitrate_mbps:g}M vbr"
+                vfr_qp = min(self.qp, 16)
+                rc_args = ["-rc", "constqp", "-qp", str(vfr_qp), "-b:v", "0"]
+                rc_desc = f"constqp qp={vfr_qp} (VFR)"
             else:
                 rc_args = ["-rc", "constqp", "-qp", str(self.qp), "-b:v", "0"]
                 rc_desc = f"constqp qp={self.qp}"
 
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            hdr_on, sdr_mult = query_monitor_hdr_sdr_multiplier(mon_idx)
+            if hdr_on and sdr_mult > 1.001:
+                inv = 1.0 / sdr_mult
+                hook_path = self.log_path.parent / "sdr_undo.hook"
+                hook_path.write_text(
+                    f"//!HOOK MAIN\n"
+                    f"//!BIND HOOKED\n"
+                    f"//!DESC Undo Windows DWM SDRWhiteLevel ({sdr_mult:.4f}x)\n"
+                    f"vec4 hook() {{\n"
+                    f"    vec4 c = HOOKED_texOff(0);\n"
+                    f"    c.rgb *= {inv:.8f};\n"
+                    f"    return c;\n"
+                    f"}}\n",
+                    encoding="utf-8",
+                )
+                hook_esc = str(hook_path).replace("\\", "/").replace(":", "\\:")
+                filt = (
+                    f"{dda_base}:output_fmt=rgbaf16,"
+                    f"hwdownload,format=rgbaf16le,"
+                    f"libplacebo=custom_shader_path='{hook_esc}':tonemapping=clip:peak_detect=0:"
+                    f"colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,"
+                    f"setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=limited"
+                )
+                color_desc = f"HDR-aware rgbaf16/{sdr_mult:.3f}x -> Rec.709 1:1"
+            else:
+                # SDR desktop: convert DXGI full-range BGRA explicitly into standard Rec.709
+                # limited-range NV12 with clean VUI metadata (avoids illegal `gbr`+`pc` tags).
+                filt = (
+                    f"{dda_base}:output_fmt=bgra,"
+                    "hwdownload,format=bgra,"
+                    "scale=in_range=pc:out_color_matrix=bt709:out_range=tv,"
+                    "format=nv12,"
+                    "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=limited"
+                )
+                color_desc = "SDR bgra -> Rec.709 1:1"
+
             cmd = [
                 ffmpeg, "-hide_banner", "-loglevel", "warning", "-y",
+                "-filter_threads", "8",
                 "-filter_complex", filt,
+                "-fps_mode", "passthrough",
                 "-c:v", self.encoder,
                 "-preset", "p4", "-tune", "hq",
                 *rc_args,
@@ -579,7 +713,6 @@ class NvencRecorder:
                 "-movflags", "+faststart",
                 str(self.out_path),
             ]
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self._log_file = self.log_path.open("wb")
             try:
                 self._proc = subprocess.Popen(
@@ -598,7 +731,7 @@ class NvencRecorder:
             self.trigger = trigger
             print(
                 f"[legend-bridge] NVENC rec  : STARTED ({self.encoder} @ {self.fps}fps {rc_desc}, "
-                f"{region_desc}, zero-copy d3d11, 0 CUDA, trigger={trigger}) -> {self.out_path.name}",
+                f"{region_desc}, {color_desc}, trigger={trigger}) -> {self.out_path.name}",
                 flush=True,
             )
             return True
