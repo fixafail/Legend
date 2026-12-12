@@ -243,12 +243,12 @@ fn compare_full_object(
     locked(rb, true);
     let list = host.new_list().unwrap();
     list.close();
-    let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
+    let behind = copyback::behind(host, &[&list], number, &mut Vec::new(), None)
         .expect("full-object diagnostic compare");
     gpu_finished(
         host,
         queue,
-        &[Some(list.list.cast().unwrap()), Some(behind)],
+        &[Some(list.raw_list().cast().unwrap()), Some(behind)],
     );
     list.land_readbacks_for_test();
     // SAFETY: as above, now after delivery, through the same guest pointer.
@@ -399,6 +399,7 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
+        unjudged: AtomicBool::new(false),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
@@ -552,4 +553,54 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         "readers must judge an uncontested compare Equal (not_judged={})",
         not_judged_count.load(Relaxed)
     );
+}
+
+#[test]
+fn landing_partial_write_never_reuploads_its_own_changes() {
+    let ranges = [(0, 4096), (4096, 8192), (8192, 12288)];
+    for failed in [0, 4096, 8192] {
+        let mut bytes = vec![1; 12288];
+        let rb = test_readback(&bytes);
+        let dest = std::cell::RefCell::new(&mut bytes);
+        let delivery = deliver(&rb, 19, Some(()), &ranges, |_, from, to| {
+            if from == failed { return false; }
+            dest.borrow_mut()[from..to].fill(2);
+            true
+        }, || Some(*blake3::hash(&dest.borrow()).as_bytes()));
+        assert_eq!(delivery, Delivery::Failed);
+        assert_eq!(rb.landed_sent.load(Relaxed), 0);
+        assert_eq!(rb.seq.load(Relaxed), 2);
+        assert!(matches!(rb.compare_seqlocked(|| title_hash(&rb)), Compared::Equal(..)));
+        closing(&rb);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(rb.cpu_writes.load(Relaxed), 0);
+        bytes[failed] = 3;
+        assert!(matches!(rb.compare_seqlocked(|| title_hash(&rb)), Compared::Different { .. }));
+    }
+}
+
+#[test]
+fn landing_map_failure_unreadable_baseline_and_unwind_are_safe() {
+    let bytes = [1; 32];
+    let rb = test_readback(&bytes);
+    let ranges = [(0, 32)];
+    let map_error = deliver(&rb, 1, None::<()>, &ranges, |_, _, _| panic!(), || title_hash(&rb));
+    assert_eq!(map_error, Delivery::Unmapped);
+    assert_eq!(rb.seq.load(Relaxed), 2);
+    assert!(matches!(rb.compare_seqlocked(|| title_hash(&rb)), Compared::Equal(..)));
+    closing(&rb);
+    #[cfg(feature = "diagnostics")]
+    assert_eq!(rb.cpu_writes.load(Relaxed), 0);
+    assert_eq!(deliver(&rb, 2, Some(()), &ranges, |_, _, _| false, || None), Delivery::Failed);
+    assert_eq!(rb.compare_seqlocked(|| Some([9; 32])), Compared::NotJudged);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        deliver(&rb, 3, Some(()), &ranges, |_, _, _| panic!("write"), || None)
+    }));
+    assert!(panic.is_err());
+    assert_eq!(rb.seq.load(Relaxed), 6);
+    assert_eq!(rb.landed_sent.load(Relaxed), 0);
+    assert_eq!(rb.compare_seqlocked(|| Some([9; 32])), Compared::NotJudged);
+    assert_eq!(deliver(&rb, 4, Some(()), &ranges, |_, _, _| true, || Some([9; 32])), Delivery::Complete);
+    assert_eq!(rb.landed_sent.load(Relaxed), 5);
+    assert_eq!(rb.compare_seqlocked(|| Some([9; 32])), Compared::Equal([9; 32], 8));
 }

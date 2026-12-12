@@ -114,29 +114,29 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
-/// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
+/// structured one, the format's size of a typed one). The caller must replace a refused descriptor before use.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+) -> Result<(), windows::core::HRESULT> {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
-        return;
+        return Ok(());
     };
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
+    let (offset, size) = byte_range(view.FirstElement, view.NumElements, element)?;
     let by_bytes = Desc {
         format: desc.Format,
         dimension: BYTE_OFFSET,
         mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
-        size: u64::from(view.NumElements) * element,
+        offset,
+        size,
         stride: view.StructureByteStride,
         flags: view.Flags,
     };
@@ -144,19 +144,35 @@ pub(crate) fn srv(
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
     if made.is_ok() {
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
+        return Ok(());
     }
-    if made.is_err() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = %windows::core::Error::from(made),
-                format = desc.Format.0,
-                offset = format_args!("{:#x}", by_bytes.offset),
-                size = format_args!("{:#x}", by_bytes.size),
-                stride = by_bytes.stride,
-                flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
-            );
-        });
-    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            error = %windows::core::Error::from(made),
+            format = desc.Format.0,
+            offset = format_args!("{:#x}", by_bytes.offset),
+            size = format_args!("{:#x}", by_bytes.size),
+            stride = by_bytes.stride,
+            flags = by_bytes.flags.0,
+            "buffer view by byte offset: refused"
+        );
+    });
+    Err(made)
+}
+
+fn byte_range(first: u64, count: u32, element: u64) -> Result<(u64, u64), windows::core::HRESULT> {
+    use windows::Win32::Foundation::E_INVALIDARG;
+    let offset = first.checked_mul(element).ok_or(E_INVALIDARG)?;
+    let len = u64::from(count).checked_mul(element).ok_or(E_INVALIDARG)?;
+    offset.checked_add(len).ok_or(E_INVALIDARG)?;
+    Ok((offset, len))
+}
+
+#[test]
+fn byte_range_rejects_overflow_before_creation() {
+    assert_eq!(byte_range(4, 3, 8), Ok((32, 24)));
+    assert!(byte_range(u64::MAX, 1, 2).is_err());
+    assert!(byte_range(0, 2, u64::MAX).is_err());
+    assert!(byte_range(u64::MAX, 1, 1).is_err());
 }

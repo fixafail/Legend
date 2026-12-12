@@ -1245,7 +1245,7 @@ impl HostHeap {
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::Acquire;
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
             (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
@@ -1290,14 +1290,14 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        publish_heap_view(range, from, len, self.raw_at(self.dynamic_base, &buffer, 0, len), || {
+            self.null_raw_at(self.dynamic_base);
+        })?;
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
             self.dynamic_base
         );
-        range[0].store(from, Release);
-        range[1].store(from + len, Release);
         within(from, from + len)
     }
 
@@ -1700,8 +1700,10 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+    pub(crate) fn raw_at(
+        &self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64,
+    ) -> Result<(), windows::core::HRESULT> {
+        let host = host().ok_or(windows::Win32::Foundation::E_FAIL)?;
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1716,9 +1718,10 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index))?;
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
+        Ok(())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2096,6 +2099,7 @@ impl HostHeap {
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
             // With the bytes a raw buffer view begins early by.
+            let mut failed = false;
             let kept = if later {
                 None
             } else if let Some(title) = super::structure_address(&view) {
@@ -2128,15 +2132,14 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                make(&view, self.cpu(index))
+                make_checked(&view, self.cpu(index), &mut failed)
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
-                if crate::perf_flags::opt_view_mirror()
-                    && prev_made == 0
-                    && wanted != NULL_KIND_OTHER
-                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
+                if reusable_null(failed, crate::perf_flags::opt_view_mirror(), prev_made == 0, wanted, || {
+                    self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed)
+                })
                 {
                     skip_keep_none = true;
                 } else {
@@ -3263,6 +3266,7 @@ fn buffer_srv(
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    failed: &mut bool,
 ) -> Option<(Kept, u32)> {
     let Some(shadow) = (if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
@@ -3272,7 +3276,7 @@ fn buffer_srv(
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
+    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at, failed)?;
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
@@ -3346,6 +3350,7 @@ fn buffer_srv_on(
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    failed: &mut bool,
 ) -> Option<(Option<ID3D12Resource>, u32)> {
     use buffer_null as w;
     let offset = shadow.offset(address);
@@ -3473,7 +3478,12 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    let buffer = on_grid.as_ref().unwrap_or(&shadow.buffer);
+    if crate::byteviews::srv(&host.device, buffer, &desc, bytes, at).is_err() {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *failed = true;
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -3893,6 +3903,11 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_checked(view, at, &mut false)
+}
+
+// A failed device call invalidates even a previously cached null descriptor.
+fn make_checked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, failed: &mut bool) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3965,7 +3980,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
+                buffer_srv(data as u64, len, srv_desc(desc), at, failed)
             } else {
                 None
             }
@@ -4053,7 +4068,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 return make_event(view, at).map(|(kept, _)| (kept, 0));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make(&view, at);
+                let made = make_checked(&view, at, failed);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
@@ -4085,7 +4100,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             if *unordered {
                 buffer_uav(address, len, uav_desc(words), at)
             } else {
-                buffer_srv(address, len, srv_desc(words), at)
+                buffer_srv(address, len, srv_desc(words), at, failed)
             }
         }
     }
@@ -5933,4 +5948,43 @@ mod tests {
         let edge = [AtomicU64::new((1u64 << 2) | (1u64 << 3))];
         assert_eq!(drain_dirty_spans(&edge, 4096, 3 * 4096), vec![(2 * 4096, 4096)]);
     }
+}
+
+fn publish_heap_view(
+    range: &[std::sync::atomic::AtomicU64; 2],
+    from: u64,
+    len: u64,
+    made: Result<(), windows::core::HRESULT>,
+    null: impl FnOnce(),
+) -> Option<()> {
+    use std::sync::atomic::Ordering::Release;
+    if made.is_err() {
+        null();
+        range[0].store(u64::MAX, Release);
+        return None;
+    }
+    range[0].store(from, Release);
+    range[1].store(from + len, Release);
+    Some(())
+}
+
+fn reusable_null(failed: bool, enabled: bool, empty: bool, wanted: u8, previous: impl FnOnce() -> u8) -> bool {
+    !failed && enabled && empty && wanted != NULL_KIND_OTHER && previous() == wanted
+}
+
+#[test]
+fn rejected_srv_invalidates_mirror_and_heap_range() {
+    use std::sync::atomic::{AtomicU64, Ordering::Acquire};
+    let kind = NULL_KIND_OTHER ^ 1;
+    assert!(reusable_null(false, true, true, kind, || kind));
+    assert!(!reusable_null(true, true, true, kind, || kind));
+    let range = [AtomicU64::new(0), AtomicU64::new(0)];
+    let mut nulled = false;
+    let err = Err(windows::Win32::Foundation::E_FAIL);
+    assert_eq!(publish_heap_view(&range, 16, 32, err, || nulled = true), None);
+    assert!(nulled);
+    assert_eq!(range[0].load(Acquire), u64::MAX);
+    assert_eq!(range[1].load(Acquire), 0);
+    publish_heap_view(&range, 16, 32, Ok(()), || panic!()).unwrap();
+    assert_eq!(range[1].load(Acquire), 48);
 }

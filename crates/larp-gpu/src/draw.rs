@@ -6388,7 +6388,8 @@ impl State {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width);
+            host.raw_at(view, &buffer, 0, width)
+                .unwrap_or_else(|hr| crate::host::fail(format_args!("required table SRV refused: {hr:?}")));
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to.cast()))
@@ -6627,7 +6628,8 @@ impl State {
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256))
+                        .unwrap_or_else(|hr| crate::host::fail(format_args!("required table SRV refused: {hr:?}")));
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)

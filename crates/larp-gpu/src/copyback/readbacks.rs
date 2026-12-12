@@ -71,6 +71,9 @@ pub(crate) struct Readback {
     /// Odd while the layer writes its title memory (a landing); moved by
     /// every landing and every upload.
     seq: AtomicU64,
+    // Protected by the hash mutex. An unreadable partial landing is not
+    // evidence of CPU writes, even when the previous hash was different.
+    unjudged: AtomicBool,
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
@@ -146,6 +149,7 @@ impl Readback {
     /// against a post-landing hash.
     fn finish_land(&self, hash: Option<[u8; 32]>) {
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        self.unjudged.store(hash.is_none(), Relaxed);
         *slot = hash;
         self.seq.fetch_add(1, Ordering::Release);
     }
@@ -153,6 +157,7 @@ impl Readback {
     /// Publishes an uploaded hash and advances `seq` by 2 under `self.hash`.
     fn finish_upload(&self, hash: [u8; 32]) {
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        self.unjudged.store(false, Relaxed);
         *slot = Some(hash);
         self.seq.fetch_add(2, Ordering::Release);
     }
@@ -170,7 +175,7 @@ impl Readback {
         };
         std::sync::atomic::fence(Ordering::Acquire);
         let slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
-        if self.seq.load(Ordering::Acquire) != seq {
+        if self.seq.load(Ordering::Acquire) != seq || self.unjudged.load(Relaxed) {
             return Compared::NotJudged;
         }
         match *slot {
@@ -268,7 +273,8 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+const WRITE_FAILED: usize = 41;
+const N: usize = 42;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -299,6 +305,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
+        unjudged: AtomicBool::new(false),
         hash: Mutex::new(None),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
@@ -569,6 +576,76 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     })
 }
 
+/// Remain in the queue until the last byte has been handled, including
+/// the map failure and release paths.
+struct InAir<'a>(&'a Readback);
+
+impl Drop for InAir<'_> {
+    fn drop(&mut self) {
+        self.0.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+    }
+}
+
+struct Landing<'a> {
+    rb: &'a Readback,
+    baseline: Option<[u8; 32]>,
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        // On unwind, leave comparisons suspended until a good baseline exists.
+        self.rb.finish_land(self.baseline);
+    }
+}
+
+struct Mapped<'a>(&'a ID3D12Resource);
+
+impl Drop for Mapped<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this guard exists only for a successful, read-only map.
+        unsafe { self.0.Unmap(0, Some(&D3D12_RANGE::default())) };
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    Unmapped,
+    Failed,
+    Complete,
+}
+
+fn deliver<T>(
+    rb: &Readback,
+    sent: u64,
+    mapped: Option<T>,
+    ranges: &[(usize, usize)],
+    mut write: impl FnMut(&T, usize, usize) -> bool,
+    sample: impl FnOnce() -> Option<[u8; 32]>,
+) -> Delivery {
+    rb.begin_land();
+    let mut guard = Landing { rb, baseline: None };
+    let Some(mapped) = mapped else {
+        // Even a first failed map must not turn a subsequent read unlock
+        // into an upload of stale guest bytes (no prior baseline).
+        guard.baseline = sample();
+        return Delivery::Unmapped;
+    };
+    let mut complete = true;
+    for &(from, to) in ranges {
+        complete &= write(&mapped, from, to);
+    }
+    drop(mapped);
+    // Compare future closes with the bytes actually present, even when
+    // writing some pieces failed. Never call that a successful landing.
+    guard.baseline = sample();
+    drop(guard);
+    if !complete {
+        return Delivery::Failed;
+    }
+    rb.landed_sent.store(sent + 1, Relaxed);
+    Delivery::Complete
+}
+
 /// The copies of a submission that has run: each range written at the
 /// title's address as the layer's own write.
 pub(crate) fn land(backs: Vec<Back>) {
@@ -582,7 +659,7 @@ pub(crate) fn land(backs: Vec<Back>) {
             verify(c, v);
             continue;
         }
-        rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let _pending = InAir(rb);
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
         EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
@@ -593,28 +670,29 @@ pub(crate) fn land(backs: Vec<Back>) {
         }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
-        // SAFETY: our read-back buffer, written by the submission that has
-        // run; the range lies inside it.
-        if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
-            add(NOT_MAPPED, 1);
-            once!("a readback object's read-back buffer could not be mapped: not written");
-            continue;
-        }
-        rb.begin_land();
-        for &(from, to) in &c.ranges {
+        // SAFETY: this submission has completed and the alive guard pins the destination.
+        let mapped = unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.ok()
+            .map(|()| Mapped(&c.buffer)).filter(|_| !data.is_null());
+        match deliver(rb, back.frame, mapped, &c.ranges, |_, from, to| {
             let at = rb.start + from;
             let len = to - from;
             crate::watch::our_write(at, len, || {
-                // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
-            });
+                // SAFETY: the guard keeps the read-back buffer mapped across all ranges.
+                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len)
+            })
+        }, || title_hash(rb)) {
+            Delivery::Unmapped => {
+                add(NOT_MAPPED, 1);
+                once!("a readback object's read-back buffer could not be mapped: not written");
+                continue;
+            }
+            Delivery::Failed => {
+                add(WRITE_FAILED, 1);
+                once!("a readback write was incomplete, using the observed memory as the comparison baseline");
+                continue;
+            }
+            Delivery::Complete => {}
         }
-        // SAFETY: mapped above; nothing written.
-        unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
-        // The whole object as the layer leaves it: what a lock's close and
-        // the check compare title memory with.
-        rb.finish_land(title_hash(rb));
-        rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
@@ -828,14 +906,14 @@ pub(super) fn report(frames: f64) {
         h.0 += 1;
         h.1 += rb.len as u64;
     }
-    let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED];
+    let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED] + d[WRITE_FAILED];
     tracing::debug!(
         "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
          write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \
          heap ({:.3} MB); since the start made {} / {} ({:.2} / {:.2} MB), released {}, let go under a creation over them \
          {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB); not made: no read-back \
          buffer {:.2}, no list {:.2}; read-back buffers made {:.2} ({:.3} MB); landed {:.1} ({:.3} MB), frames from send \
-         to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}",
+         to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}, partial writes {:.2}",
         now[1].0,
         now[1].1 as f64 / 1e6,
         now[0].0,
@@ -859,6 +937,7 @@ pub(super) fn report(frames: f64) {
         ever[LATENCY_MOST],
         per(GONE),
         per(NOT_MAPPED),
+        per(WRITE_FAILED),
     );
     tracing::debug!(
         "  readback objects' locks per frame: read locks {:.2}: every copy sent had landed (the newest GPU write \

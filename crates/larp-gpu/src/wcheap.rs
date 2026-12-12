@@ -1591,6 +1591,8 @@ mod tests {
     fn read_unlock_preserves_open_write_lock_and_finalization() {
         const BASE: usize = 0x7000_1000_0000;
         const LEN: usize = 0x1000;
+        // Check the actual intervals. The lock-free touches() test is
+        // conservative during concurrent updates in other tests.
         // Register a synthetic WC-heap reservation matching `regions::WC_HEAP`.
         crate::regions::reserved(BASE, LEN, 0x2000_3000, 0x283, 0x2404, false);
 
@@ -1608,7 +1610,7 @@ mod tests {
         assert!(!open().contains_key(&BASE));
         unlocking(read_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(!crate::finals::touches(BASE, BASE + 256));
+        assert!(crate::finals::meeting(BASE, BASE + 256).is_empty());
 
         // An overlapping read lock/unlock while a write lock is open must not
         // decrement or remove the write lock's `OPEN` entry.
@@ -1618,13 +1620,13 @@ mod tests {
         locked(read_lock);
         unlocking(read_lock);
         assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
-        assert!(!crate::finals::touches(BASE, BASE + 256));
+        assert!(crate::finals::meeting(BASE, BASE + 256).is_empty());
 
         // Closing the real write lock now observes its open entry and marks the
         // written range final.
         unlocking(write_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(crate::finals::touches(BASE, BASE + 256));
+        assert!(!crate::finals::meeting(BASE, BASE + 256).is_empty());
 
         // Nested write locks stay balanced across an interleaved read unlock.
         locked(write_lock);
@@ -1634,10 +1636,10 @@ mod tests {
         assert_eq!(open().get(&BASE).map(|e| e.openers), Some(2));
         unlocking(write_lock);
         assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
-        assert!(!crate::finals::touches(BASE, BASE + 256));
+        assert!(crate::finals::meeting(BASE, BASE + 256).is_empty());
         unlocking(write_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(crate::finals::touches(BASE, BASE + 256));
+        assert!(!crate::finals::meeting(BASE, BASE + 256).is_empty());
 
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
     }
@@ -1675,7 +1677,7 @@ mod tests {
         // range final.
         unlocking(write_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(crate::finals::touches(BASE, BASE + 256));
+        assert!(!crate::finals::meeting(BASE, BASE + 256).is_empty());
 
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
     }
@@ -1757,11 +1759,11 @@ mod tests {
         unlocking(write_lock2);
         assert!(!object2.lock_open());
         assert_eq!(open().get(&BASE2).map(|e| e.openers), Some(1));
-        assert!(!crate::finals::touches(BASE2, BASE2 + 256));
+        assert!(crate::finals::meeting(BASE2, BASE2 + 256).is_empty());
 
         unlocking(write_lock2);
         assert!(!open().contains_key(&BASE2));
-        assert!(crate::finals::touches(BASE2, BASE2 + 256));
+        assert!(!crate::finals::meeting(BASE2, BASE2 + 256).is_empty());
 
         let _ = crate::bufobj::released(BASE);
         let _ = crate::bufobj::released(BASE2);

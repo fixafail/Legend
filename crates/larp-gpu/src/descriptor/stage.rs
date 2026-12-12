@@ -2675,7 +2675,7 @@ mod tests {
         let mut live = Live::default();
         live.begin();
         for slot in 0..2 {
-            crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot));
+            crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot)).expect("raw test SRV");
         }
         let mut kept = fake_kept(0, None);
         let k = Arc::get_mut(&mut kept).unwrap();
