@@ -456,6 +456,23 @@ impl LauncherConfig {
         DEFAULT_TITLE_ID.to_owned()
     }
 
+    /// Where the runtime saves `controls.ini` (`default_controls_save_path` in
+    /// `larp-hle`'s mouse module): `LARP_CONTROLS_INI`, else beside the
+    /// executable (or beside its `bin` folder). It is also the first place
+    /// the runtime reads it from after `LARP_CONTROLS_INI`.
+    pub fn resolved_controls_ini(&self) -> PathBuf {
+        if let Some(explicit) = env_path("LARP_CONTROLS_INI") {
+            return explicit;
+        }
+        let exe_dir = launcher_base_dir().unwrap_or_else(|| PathBuf::from("."));
+        let root = if exe_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
+            exe_dir.parent().map_or_else(|| exe_dir.clone(), Path::to_path_buf)
+        } else {
+            exe_dir
+        };
+        root.join("controls.ini")
+    }
+
     /// Resolves `<data_dir>/<TITLE_ID>/settings.ini`.
     pub fn resolved_settings_ini(&self) -> PathBuf {
         self.resolved_data_dir()

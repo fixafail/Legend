@@ -492,7 +492,9 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn paths_overlap(a: &Path, b: &Path) -> bool {
+/// Whether `a` and `b` are the same folder or one lies inside the other
+/// (case-insensitive, after resolving what can be resolved).
+pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
         p.canonicalize()
             .unwrap_or_else(|_| p.to_path_buf())

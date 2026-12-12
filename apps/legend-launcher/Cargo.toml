@@ -16,6 +16,9 @@ larp = { path = "../larp" }
 larp-gpu.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
+# The runtime's settings table: the importer takes over only keys and values
+# `larp-hle` accepts, and tests check what the launcher writes against it.
+larp-game.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.31"
 png = "0.17"
@@ -24,11 +27,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-
-[dev-dependencies]
-# The runtime's settings table: tests check that what the launcher writes is a
-# value `larp-hle` accepts (no silent fallback to the default).
-larp-game.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

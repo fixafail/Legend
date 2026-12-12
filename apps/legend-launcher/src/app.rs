@@ -18,6 +18,7 @@ use crate::config::{
     LEGEND_VERSION, LauncherConfig, NVIDIA_DLSS_URL, NVIDIA_STREAMLINE_URL, REPO_URL,
     decode_png_rgba, version_badge,
 };
+use crate::importer::{ImportPlan, ImportReport, ImportTargets, apply_import, scan_source};
 use crate::launcher::{
     LaunchPlan, frame_generation_active, presentation_label, validate_game_exe_readonly,
 };
@@ -65,6 +66,13 @@ enum ConfirmClearKind {
     Pipelines,
 }
 
+/// The import dialog: the scan's findings to review, then what was done.
+#[derive(Debug, Clone)]
+enum ImportDialog {
+    Review(ImportPlan),
+    Done(ImportReport),
+}
+
 pub struct LegendApp {
     tab: Tab,
     cfg: LauncherConfig,
@@ -89,6 +97,7 @@ pub struct LegendApp {
 
     preview_intro_active: Arc<AtomicBool>,
     confirm_clear: Option<ConfirmClearKind>,
+    import_dialog: Option<ImportDialog>,
     nv_heap_fix_declined: bool,
 
     /// Set right before closing the egui window to hand off cleanly to `Legend-FAC.exe run ...`.
@@ -164,6 +173,7 @@ impl LegendApp {
             zip_logs_result: Arc::new(Mutex::new(None)),
             preview_intro_active: Arc::new(AtomicBool::new(false)),
             confirm_clear: None,
+            import_dialog: None,
             nv_heap_fix_declined: false,
             pending_launch,
         };
@@ -1644,6 +1654,38 @@ impl LegendApp {
                         }
                     });
                 });
+
+                ui.add_space(10.0);
+
+                workbench_card(ui, |ui| {
+                    section_heading(ui, "Import Saves & Settings");
+                    ui.label(
+                        egui::RichText::new(
+                            "Bring savegames, settings.ini and controls.ini over from another Legend- or \
+                             larp-compatible installation. The source is only read; you review every item \
+                             first, and anything replaced is backed up to data\\backups.",
+                        )
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if steel_button(ui, "Import from Another Install...")
+                            .on_hover_text("Pick the other installation's folder, its data folder, or its title folder")
+                            .clicked()
+                        {
+                            self.pick_import_source();
+                        }
+                        let backups = ImportTargets::for_config(&self.cfg).backups_root;
+                        if backups.is_dir()
+                            && steel_button(ui, "Open Backups")
+                                .on_hover_text(backups.display().to_string())
+                                .clicked()
+                        {
+                            open_with_shell(&backups.to_string_lossy());
+                        }
+                    });
+                });
             });
 
             // Right column: Automatic Stability Guard + Cache Inspector
@@ -2021,6 +2063,152 @@ impl LegendApp {
         });
     }
 
+    /// Asks for the other installation's folder and scans it (read-only).
+    fn pick_import_source(&mut self) {
+        let Some(picked) = rfd::FileDialog::new()
+            .set_title("Select another Legend / larp installation (read-only)")
+            .pick_folder()
+        else {
+            return;
+        };
+        let targets = ImportTargets::for_config(&self.cfg);
+        match scan_source(&picked, &self.cfg.resolved_title_id(), &targets) {
+            Ok(plan) => self.import_dialog = Some(ImportDialog::Review(plan)),
+            Err(e) => self.set_status(format!("Import: {e:#}"), true),
+        }
+    }
+
+    fn draw_import_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.import_dialog.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut run_import = false;
+        egui::Window::new("Import Saves & Settings")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(600.0)
+            .show(ctx, |ui| match &mut dialog {
+                ImportDialog::Review(plan) => {
+                    let from = plan.source_title_dir.as_deref().unwrap_or(&plan.source_root);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("From: {}", from.display())).size(12.5).color(TEXT_PRIMARY),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(from.display().to_string());
+                    ui.add_space(6.0);
+                    for item in &mut plan.items {
+                        ui.checkbox(
+                            &mut item.selected,
+                            egui::RichText::new(item.kind.label()).size(12.5).strong().color(TEXT_PRIMARY),
+                        )
+                        .on_hover_text(format!("{}\n→ {}", item.source.display(), item.target.display()));
+                        ui.indent(item.kind.label(), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("{} → {}", item.summary(), item.target.display()))
+                                        .size(11.0)
+                                        .color(if item.target_exists { AMIGA_AMBER } else { TEXT_MUTED }),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(item.target.display().to_string());
+                        });
+                    }
+                    ui.add_space(8.0);
+                    callout_banner(
+                        ui,
+                        LedStatus::Info,
+                        "The source is only read. Files that would be replaced are copied to \
+                         data\\backups\\import-<time>\\ and verified first; saves are merged (nothing is \
+                         deleted); settings.ini takes only valid, machine-independent settings and is \
+                         checked by the Stability Guard for this PC.",
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if amber_cta_button(ui, "Import (Backup First)", plan.any_selected()).clicked()
+                            && plan.any_selected()
+                        {
+                            run_import = true;
+                        }
+                        if steel_button(ui, "Cancel").clicked() {
+                            keep_open = false;
+                        }
+                    });
+                }
+                ImportDialog::Done(report) => {
+                    callout_banner(ui, LedStatus::Ok, &format!("Imported: {}", report.imported.join(" · ")));
+                    ui.add_space(6.0);
+                    match &report.backup_dir {
+                        Some(dir) => {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "Backup ({} file(s)): {}",
+                                            report.backed_up_files,
+                                            dir.display()
+                                        ))
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(dir.display().to_string());
+                            });
+                            if steel_button(ui, "Open Backup Folder").clicked() {
+                                open_with_shell(&dir.to_string_lossy());
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new("Nothing existed yet, so nothing needed a backup.")
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        }
+                    }
+                    if !report.notes.is_empty() {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                            for note in &report.notes {
+                                ui.label(egui::RichText::new(note).size(11.0).color(TEXT_MUTED));
+                            }
+                        });
+                    }
+                    ui.add_space(10.0);
+                    if steel_button(ui, "Close").clicked() {
+                        keep_open = false;
+                    }
+                }
+            });
+
+        if run_import && let ImportDialog::Review(plan) = &dialog {
+            let targets = ImportTargets::for_config(&self.cfg);
+            match apply_import(plan, &targets, &self.hw, &self.cfg) {
+                Ok(report) => {
+                    self.reload_ini_from_disk();
+                    let backup = report
+                        .backup_dir
+                        .as_ref()
+                        .map_or_else(String::new, |d| format!(" · backup: {}", d.display()));
+                    self.set_status(format!("Import complete{backup}"), false);
+                    dialog = ImportDialog::Done(report);
+                }
+                Err(e) => {
+                    self.set_status(format!("Import failed: {e:#}"), true);
+                    keep_open = false;
+                }
+            }
+        }
+        if keep_open {
+            self.import_dialog = Some(dialog);
+        }
+    }
+
     fn draw_confirm_clear_modal(&mut self, ctx: &egui::Context) {
         let Some(kind) = self.confirm_clear else {
             return;
@@ -2163,6 +2351,7 @@ impl LegendApp {
             });
 
         self.draw_confirm_clear_modal(ctx);
+        self.draw_import_modal(ctx);
         overflow
     }
 }
@@ -2267,6 +2456,7 @@ mod layout_tests {
                 zip_logs_result: Arc::new(Mutex::new(None)),
                 preview_intro_active: Arc::new(AtomicBool::new(false)),
                 confirm_clear: None,
+                import_dialog: None,
                 nv_heap_fix_declined: false,
                 pending_launch: Arc::new(Mutex::new(None)),
             }

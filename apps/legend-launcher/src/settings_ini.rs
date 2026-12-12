@@ -382,6 +382,21 @@ impl SettingsIniFile {
         Ok(())
     }
 
+    /// Every `key = value` entry, once per key (case-insensitive), in the order
+    /// keys first appear, each with its last value (matching `larp-hle`).
+    pub fn entries(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for line in &self.lines {
+            if let Some((k, v)) = parse_entry(line) {
+                match out.iter_mut().find(|(seen, _)| seen.eq_ignore_ascii_case(k)) {
+                    Some(entry) => entry.1 = v.to_owned(),
+                    None => out.push((k.to_owned(), v.to_owned())),
+                }
+            }
+        }
+        out
+    }
+
     /// Returns a map of all parsed key/value entries (last occurrence wins).
     #[cfg(test)]
     pub fn entries_map(&self) -> std::collections::HashMap<String, String> {
