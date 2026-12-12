@@ -1,0 +1,4 @@
+# A single deliberate pan of the native player camera during the flight.
+# Uses real gamepad input at benchmark time. The scripted view stays on its spline.
+b24s stick r 0.6 0
+b25s stick r 0 0

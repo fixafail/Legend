@@ -5,7 +5,7 @@ Ausgangspunkt ist c603aaa. Cache: NONE. Die 60-s-Referenzdatei bleibt unverände
 | Paket | Nachweis | Stand |
 | --- | --- | --- |
 | 1 · Skripte und Szenen | Script- und Szenenidentität, Lebensdauer und Eingriffe ab Weltstart, Kontrolllauf ohne Skip | Startskripte eingegrenzt, Szenennamen offen |
-| 2 · Cinemabalken | Auftreten über Zeit und Position sowie Gegenprobe bei geändertem Auslöser | offen |
+| 2 · Cinemabalken | Auftreten über Zeit und Position sowie Gegenprobe bei geändertem Auslöser | Inaktivität reproduziert, Gegenprobe mit einem Schwenk |
 | 3 · Bezugspunkte | Kameraposition vor und nach dem Eingriff, Spielerposition und Streaming-Fokus, nachweisbare Verbraucher | offen |
 | 4 · Fahrzeugschatten | Bildfolge mit derselben Passage und demselben Fahrzeug, dokumentierte Vergleichsgrenzen | offen |
 | 5 · Gameplay | Eingaben über die Spielsteuerung, natürliche Kamera, messbare Bewegung ohne Eingriffe in die Szene | offen |
@@ -31,3 +31,9 @@ Der Name story000 ergibt mit joaat32_lower den Wert 0x5b5eeffe. Der zweite beoba
 Im Versuch 044349-auth-single-walk blieb nur der zweite Thread von beiden aktiv. Die Einführung lief mit Schauplatzwechseln weiter. In 044638-auth-intro-walk lief stattdessen story000 weiter. Die Originalkamera kehrte wenige Sekunden nach der Freigabe zur Einführung zurück. Ein einmal erreichter Weltstatus ist daher keine hinreichende Freigabe.
 
 Die Korrektur lässt ausschließlich diese beiden Skripthashes im Startfenster für den expliziten Skip zu. Nach der Freigabe gibt es keine weitere Unterdrückung von Spielskripten. Der globale Eingriff in die Szenen-Updates entfällt vollständig. Der Spieler bleibt im normalen Spielbetrieb ohne Benchmark von diesen Änderungen unberührt.
+
+## 2 · Cinemabalken
+
+Zwischen Sekunde 35 und 40 wechselt die Originalkamera in beiden passiven Flügen mit aktiver Welt ihre Position am ruhenden Spieler. Die gerenderte Kamera setzt den Weg durch die Stadt fort. Ein später Schwenk beendet die Balken und beendet den Perspektivwechsel. Die Beobachtung passt zu einem eingabegesteuerten Inaktivitätsmodus des Titels. Sie widerspricht einem fest an diese Straße gebundenen Auslöser. Die Einführung ohne Skip kann ebenfalls Balken erzeugen.
+
+Die optionale Datei vice_city_camera.pad enthält genau einen normalen, einsekündigen Kameraschwenk ab Messsekunde 24. Die neue Zeitbasis b...s beginnt am tatsächlichen BENCHMARK_START und gilt nur für die Messung. Die alte Route und die beiden bisherigen Zeitbasen bleiben erhalten. Die Eingabe wird explizit über --input-script gewählt. Aufnahmen und Läufe mit Schwenk gehören in eine andere Vergleichsgruppe als die alte Strecke ohne Eingabe.

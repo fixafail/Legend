@@ -174,6 +174,22 @@ thread_local! {
 }
 
 static ENGINE: OnceLock<Mutex<BenchEngine>> = OnceLock::new();
+static MEASUREMENT: OnceLock<Instant> = OnceLock::new();
+static MEASURING: AtomicBool = AtomicBool::new(false);
+
+/// A route is run once per process. The pad poller must never lock the camera.
+pub(crate) fn elapsed(now: Instant) -> Option<Duration> {
+    if !MEASURING.load(Ordering::Acquire) {
+        return None;
+    }
+    now.checked_duration_since(*MEASUREMENT.get()?)
+}
+
+fn begin_measurement(now: Instant) {
+    larp_gpu::capture::bench_start();
+    let _ = MEASUREMENT.set(now);
+    MEASURING.store(true, Ordering::Release);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vec3 {
@@ -1348,7 +1364,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                                 route.name, route.duration_s, speed_kmh, sp.total_len(),
                                 p0.x, p0.y, p0.z, h, m, s
                             );
-                            larp_gpu::capture::bench_start();
+                            begin_measurement(now);
                             if route.capture_interval_s > 0.0 {
                                 larp_gpu::capture::request_named("bench-t00s");
                             }
@@ -1400,6 +1416,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                         }
 
                         if elapsed >= route.duration_s {
+                            MEASURING.store(false, Ordering::Release);
                             if let Some(m) = larp_gpu::capture::bench_finish() {
                                 tracing::info!(
                                     "[bench-flight] BENCHMARK_METRICS route={} frames={} total_s={:.3} avg_fps={:.2} avg_ms={:.3} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} p999_ms={:.2} worst_ms={:.2} best_ms={:.2} low1_fps={:.2} low01_fps={:.2} delta_p95_ms={:.2}",

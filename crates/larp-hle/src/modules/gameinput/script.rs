@@ -10,6 +10,7 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!       | b<seconds>s after BENCHMARK_START (never due outside a running benchmark)
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -52,6 +53,7 @@ const PRESS: Duration = Duration::from_millis(150);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum When {
     Seconds(Duration),
+    Benchmark(Duration),
     Frame(u64),
 }
 
@@ -98,12 +100,13 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Frame)
             .map_err(|_| format!("bad frame `{word}`"))
     } else if let Some(seconds) = word.strip_suffix('s') {
-        seconds
+        let clock: fn(Duration) -> When = if seconds.starts_with('b') { When::Benchmark } else { When::Seconds };
+        seconds.strip_prefix('b').unwrap_or(seconds)
             .parse::<f64>()
             .ok()
             .filter(|s| *s >= 0.0)
             .and_then(|s| Duration::try_from_secs_f64(s).ok())
-            .map(When::Seconds)
+            .map(clock)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
         Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
@@ -221,6 +224,7 @@ impl Scripted {
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::Benchmark(at) => crate::benchflight::elapsed(now).is_some_and(|t| t >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
@@ -372,6 +376,17 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_seconds_are_distinct_from_process_and_frame_clocks() {
+        let delay = Duration::from_millis(750);
+        assert_eq!(when("b0.75s"), Ok(When::Benchmark(delay)));
+        assert_eq!(when("0.75s"), Ok(When::Seconds(delay)));
+        assert!(when("b-1s").is_err());
+        assert!(when("bNaNs").is_err());
+        assert!(when("bb1s").is_err());
+        assert!(crate::benchflight::elapsed(Instant::now()).is_none());
+    }
 
     struct NoPad;
 
