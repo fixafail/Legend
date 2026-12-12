@@ -157,7 +157,8 @@ pub const KEEP_PIPELINES_CHOICES: &[(&str, &str)] = &[
 ];
 
 pub const AUDIO_BUFFER_CHOICES: &[(&str, &str)] = &[
-    ("default", "Auto (43 ms High-Spec / 85 ms <=16 GB or <=6P)"),
+    // A RAM reading of zero is unknown. Only the title thread count applies then.
+    ("default", "Auto (85 ms for <=18 GiB RAM or <=12 title threads, else 43 ms)"),
     ("low", "Low (21 ms — Stock Console)"),
     ("normal", "Normal (43 ms — Balanced)"),
     ("high", "High (85 ms — Anti-Crackle / Bluetooth)"),
