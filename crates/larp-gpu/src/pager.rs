@@ -88,7 +88,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -349,9 +349,10 @@ pub fn open(base: usize, len: usize) {
     let keep = arena_keep_pages();
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
-    ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages, keep));
     lower_budget();
+    // Publish the final, immutable budget and its source together.
+    ARENA[1].store(pages as usize * PAGE, Ordering::Release);
     tracing::info!(
         keep_mib = (u64::from(keep) * PAGE as u64) >> 20,
         "streamed memory: arena committed-page cache active (LARP_ARENA_KEEP=0 disables)"
@@ -1442,10 +1443,8 @@ pub(crate) struct PressureSample {
 /// Takes refusals since the last step and reads the title's pool use and
 /// budget in bytes. Before the arena opens the counters are not known yet.
 pub(crate) fn pressure_sample() -> Option<PressureSample> {
-    if ARENA[1].load(Relaxed) == 0 {
-        return None;
-    }
-    let (used, budget) = title_use();
+    // Leave both refusal counts pending if the snapshot is unavailable.
+    let (used, budget) = title_use()?;
     Some(PressureSample {
         budget_refusals: PRESSURE_BUDGET.swap(0, Relaxed),
         room_refusals: PRESSURE_ROOM.swap(0, Relaxed),
@@ -1589,16 +1588,18 @@ static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
 
 /// The title's streamed pool's use and budget, in bytes.
-fn title_use() -> (u64, u64) {
-    let t = title();
-    // SAFETY: the title's counters, eight bytes each in its image; read
-    // without its lock, for the log.
-    unsafe {
-        (
-            (t.used as *const u64).read_volatile(),
-            (t.budget as *const u64).read_volatile(),
-        )
+fn title_use() -> Option<(u64, u64)> {
+    if ARENA[1].load(Ordering::Acquire) == 0 {
+        return None;
     }
+    let t = title();
+    // The title also accounts non-map allocations under its lock. An
+    // allocator-only mirror would miss them. Never wait for the lock here.
+    let used = crate::host::sample_counter(t.used)?;
+    // SAFETY: the title initializes the budget before open, which lowers
+    // it once before publishing the arena. There are no later writers.
+    let budget = unsafe { (t.budget as *const u64).read_volatile() };
+    Some((used, budget))
 }
 
 /// The allocator's frame line, in every build, beside the line of changes
@@ -1625,7 +1626,7 @@ pub(crate) fn line(frames: f64) {
         None
     };
     if let Some((r, since)) = said {
-        let (used, budget) = title_use();
+        let Some((used, budget)) = title_use() else { return };
         let from = BUDGET_FROM.load(Relaxed);
         let words = budget_from(from);
         tracing::info!("{}", refusals_line(r, since, used, budget, words));
@@ -1637,7 +1638,7 @@ pub(crate) fn line(frames: f64) {
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
-    let (used, budget) = title_use();
+    let Some((used, budget)) = title_use() else { return };
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
     tracing::debug!(
@@ -1688,6 +1689,14 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_counter_distinguishes_zero_from_unavailable() {
+        for value in [0u64, 2400 << 20, u64::MAX] {
+            assert_eq!(crate::host::sample_counter((&raw const value) as usize), Some(value));
+        }
+        assert_eq!(crate::host::sample_counter(0), None);
+    }
     use std::time::{Duration, Instant};
 
     #[test]

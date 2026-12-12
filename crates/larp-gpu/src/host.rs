@@ -15550,6 +15550,15 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     read_through_kernel(src, dst, len)
 }
 
+/// Sample an advisory counter whose producer may be updating it. Use the
+/// kernel copy directly, never an in-process load concurrent with a writer.
+/// Allocation decisions still use the authoritative value under the title lock.
+pub(crate) fn sample_counter(address: usize) -> Option<u64> {
+    let mut bytes = [0; 8];
+    read_through_kernel(address as *const u8, bytes.as_mut_ptr(), bytes.len())
+        .then(|| u64::from_le_bytes(bytes))
+}
+
 fn read_through_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

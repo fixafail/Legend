@@ -805,6 +805,35 @@ mod tests {
     }
 
     #[test]
+    fn automatic_limit_rechecks_reserve_after_bursts_and_budget_changes() {
+        for mib in [5226u64, 7256] {
+            let budget = mib << 20;
+            let mut card = Figures { budget, system: budget, used: 0 };
+            card.used = card.target() - card.reserve();
+            let sample = |f: Figures, room| Sample {
+                protect_near: protect_near(true, room, Some(f)),
+                card_over: f.used > f.target(),
+                ..PRESSED
+            };
+            let mut p = Pressure::default();
+            let full = sample(card, 0);
+            assert_eq!(run(&mut p, full, 100), [1, 2]);
+            // Sparse allocation failures do not build up heat across good frames.
+            for _ in 0..20 {
+                assert!(run(&mut p, sample(card, 1), RAISE_FRAMES - 1).is_empty());
+                assert_eq!(p.step(full), None);
+            }
+            // DXGI can reduce the process budget even at unchanged usage.
+            let tight = sample(Figures { budget: budget / 2, ..card }, 0);
+            assert_eq!(run(&mut p, tight, 2 * RAISE_FRAMES), [3, 4]);
+            assert!(run(&mut p, full, LOWER_FRAMES - 1).is_empty());
+            assert_eq!(p.step(sample(card, 1)), None);
+            assert_eq!(run(&mut p, full, 2 * LOWER_FRAMES), [3, 2]);
+            assert_eq!(run(&mut p, sample(card, 1), 2 * RAISE_FRAMES), [3, 4]);
+        }
+    }
+
+    #[test]
     fn automatic_budget_retries_thin_far_bands_without_latching_near_detail_low() {
         let mut p = Pressure::default();
         let retries = Sample { protect_near: true, ..PRESSED };
