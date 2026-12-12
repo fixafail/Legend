@@ -7,7 +7,7 @@ Ausgangspunkt ist c603aaa. Cache: NONE. Die 60-s-Referenzdatei bleibt unverände
 | 1 · Skripte und Szenen | Script- und Szenenidentität, Lebensdauer und Eingriffe ab Weltstart, Kontrolllauf ohne Skip | Startskripte eingegrenzt, Szenennamen offen |
 | 2 · Cinemabalken | Auftreten über Zeit und Position sowie Gegenprobe bei geändertem Auslöser | Inaktivität reproduziert, Gegenprobe mit einem Schwenk |
 | 3 · Bezugspunkte | Kameraposition vor und nach dem Eingriff, Spielerposition und Streaming-Fokus, nachweisbare Verbraucher | Spieler, Originalkamera und expliziter Fokus verifiziert. Einzelne Verbraucher offen |
-| 4 · Fahrzeugschatten | Bildfolge mit derselben Passage und demselben Fahrzeug, dokumentierte Vergleichsgrenzen | offen |
+| 4 · Fahrzeugschatten | Bildfolge mit derselben Passage und demselben Fahrzeug, dokumentierte Vergleichsgrenzen | Aufnahmefenster implementiert, Fahrzeugzuordnung offen |
 | 5 · Gameplay | Eingaben über die Spielsteuerung, natürliche Kamera, messbare Bewegung ohne Eingriffe in die Szene | offen |
 | 6 · Korrekturen | Kleine Änderungen mit isolierten Gegenproben und Regressionstests | offen |
 | 7 · Audit | Codeprüfung, Negativfälle, Builds, Laufdaten, Restunsicherheit und Cache-Grenze | offen |
@@ -45,3 +45,9 @@ Auf Build 1.0.2.1 nutzt der Fokuspfad die gepackte Entitätsposition bei +0x70. 
 Die zusätzliche Routendirektive trace_positions true protokolliert am Eintritt in CommitRenderedFrame die ankommende Ansicht, das neue Renderziel und die zuvor veröffentlichte Fokusposition. Die Zeitdifferenz eines Commits ist beabsichtigt. Nur Modus 2 entspricht einem expliziten Punkt. Bei Entitätsfokus bleibt das Feld leer. Die Probe liest über das Betriebssystem aus dem eigenen Prozess und prüft den Spielerzeiger nach dem Kopieren erneut. Eine fehlende Beobachtung wird nicht durch Nullkoordinaten ersetzt.
 
 Eine solche Stichprobe belegt keine vollständige Liste aller Fokusverbraucher. Insbesondere fehlen Zuordnungen einzelner Fußgängeraufgaben, Navigationszellen, Sichtbarkeitsentscheidungen im Schattenpass und konkreter Mesh-LOD-Stufen. Es wird keine Spielerposition geschrieben.
+
+Der Kontrollflug 045106-auth-positions mit beiden auf den Start beschränkten Eingriffen und einem Schwenk bei t=24 s beendete 1.666,67 m mit Exit 0, ohne Stall, Fehler und gemeldete Drops. Alle 61 Bilder blieben frei von beidseitigen Cinemabalken. Die ursprüngliche Kamera änderte beim Schwenk ihre Position. Der Spieler blieb stehen, der vorherige explizite Fokus folgte der Renderkamera.
+
+## 4 · Fahrzeugschatten
+
+Die bisherigen PNGs lassen jede zweite Zeile und Spalte aus. Bruchteile von Sekunden konnten bei der Benennung auf dieselbe Sekunde gerundet werden. capture_window_s fordert in einem halboffenen Zeitfenster pro Kameratick ein Bild mit eigenem Namen an. Die Dateien tragen Kameratick, Zeit in Mikrosekunden und die Present-Nummer. Nur diese Detailbilder behalten das volle Raster. Es gibt keine Garantie für eine Eins-zu-eins-Zuordnung von Ticks zu Presents. Die tatsächlichen Nummern müssen auf Lücken geprüft werden. Der Capture-Pfad wartet auf die GPU und verändert die Timings.

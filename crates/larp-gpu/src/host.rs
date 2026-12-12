@@ -19544,6 +19544,11 @@ impl Host {
             }
             if let Some((buffer, footprint)) = capture {
                 if let Some(name) = capture_name {
+                    let name = if name.starts_with("bench-detail-") {
+                        format!("{name}-present{frame}")
+                    } else {
+                        name
+                    };
                     crate::capture::save_read_back_as(&name, &buffer, &footprint);
                 } else {
                     crate::capture::save_read_back(frame, &buffer, &footprint);

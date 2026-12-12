@@ -344,6 +344,7 @@ pub struct FlightRoute {
     pub trace_positions: bool,
     pub disable_dof: bool,
     pub capture_interval_s: f64,
+    pub capture_window_s: Option<(f64, f64)>,
     pub waypoints: Vec<Waypoint>,
     pub hovers: Vec<HoverSpot>,
 }
@@ -366,6 +367,7 @@ impl FlightRoute {
             trace_positions: false,
             disable_dof: false,
             capture_interval_s: 5.0,
+            capture_window_s: None,
             waypoints: Vec::new(),
             hovers: Vec::new(),
         };
@@ -460,6 +462,12 @@ impl FlightRoute {
                 ["skip_cutscenes", v] => route.skip_cutscenes = parse_bool(v)?,
                 ["trace_positions", v] => route.trace_positions = parse_bool(v)?,
                 ["disable_dof", v] => route.disable_dof = parse_bool(v)?,
+                ["capture_window_s", a, b] => {
+                    let bounds = (parse_f64(a)?, parse_f64(b)?);
+                    if route.capture_window_s.replace(bounds).is_some() {
+                        return Err(format!("line {line_no}: duplicate capture window"));
+                    }
+                }
                 ["capture_interval_s", v] => {
                     let iv = parse_f64(v)?;
                     if iv < 0.0 {
@@ -492,6 +500,11 @@ impl FlightRoute {
             }
         }
 
+        if let Some((a, b)) = route.capture_window_s
+            && (a < 0.0 || b <= a || b > route.duration_s || !route.hovers.is_empty())
+        {
+            return Err("capture_window_s needs 0 <= start < end <= duration_s on a timed route".to_owned());
+        }
         if route.hovers.is_empty() && route.waypoints.len() < 2 {
             return Err("route must contain either at least 2 `wp` entries or at least 1 `hover` entry".to_string());
         }
@@ -663,6 +676,31 @@ enum FlightPhase {
 
 struct BenchEngine {
     mode: Mode,
+}
+
+/// Keep the original integer names for existing routes. A sub-second
+/// request must never overwrite another request rounded to the same second.
+fn sample_name(scheduled: f64, interval: f64) -> String {
+    if interval.fract() == 0.0 {
+        format!("bench-t{scheduled:02.0}s")
+    } else {
+        format!("bench-t{scheduled}s")
+    }
+}
+
+fn capture_tick(route: &FlightRoute, t: f64, tick: u64, next: &mut f64) {
+    let periodic = route.capture_interval_s > 0.0 && t >= *next;
+    let scheduled = *next;
+    if periodic {
+        // A slow frame can cross several deadlines. Do not label subsequent
+        // frames with old times or ask for several captures of one present.
+        *next = (1.0 + (t / route.capture_interval_s).floor()) * route.capture_interval_s;
+    }
+    if route.capture_window_s.is_some_and(|(a, b)| (a..b).contains(&t)) {
+        larp_gpu::capture::request_named(format!("bench-detail-{tick:06}-{:09}us", (t * 1e6).round() as u64));
+    } else if periodic {
+        larp_gpu::capture::request_named(sample_name(scheduled, route.capture_interval_s));
+    }
 }
 
 fn image_size(base: usize) -> usize {
@@ -1406,10 +1444,8 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                         *ticks = ticks.saturating_add(1);
                         unsafe { write_cam_frame(frame_ptr, pos, fwd, route.fov_deg, false) };
 
-                        if elapsed >= *next_capture_s && elapsed < route.duration_s {
-                            let tag = format!("bench-t{:02}s", (*next_capture_s).round() as u32);
-                            larp_gpu::capture::request_named(tag);
-                            *next_capture_s += route.capture_interval_s;
+                        if elapsed < route.duration_s {
+                            capture_tick(route, elapsed, *ticks, next_capture_s);
                         }
 
                         if route.trace_positions && (*ticks == 1 || elapsed >= *next_progress_s || elapsed >= route.duration_s) {
@@ -1767,6 +1803,17 @@ mod tests {
         assert!(!boot_thread(STORY000_THREAD, 0, 2, false));
         assert!(!boot_thread(STORY000_THREAD, 6, 5, false));
         assert!(!boot_thread(STORY000_THREAD, 6, 2, true));
+    }
+
+    #[test]
+    fn detail_capture_rejects_bad_windows_and_keeps_distinct_names() {
+        let path = "wp 1 1 2\nwp 2 3 4\nduration_s 5\n";
+        for pair in ["-1 1", "3 3", "2 1", "1 5.1", "0 NaN"] {
+            assert!(FlightRoute::parse(&format!("{path}capture_window_s {pair}")).is_err());
+        }
+        assert!(FlightRoute::parse(&format!("{path}capture_window_s 0 5")).is_ok());
+        assert_eq!(sample_name(5.0, 5.0), "bench-t05s");
+        assert_ne!(sample_name(1.05, 0.05), sample_name(1.10, 0.05));
     }
 
     #[test]

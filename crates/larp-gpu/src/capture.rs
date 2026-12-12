@@ -417,20 +417,26 @@ pub fn compute_bench_stats(raw: &[u32]) -> Option<BenchFrameStats> {
     })
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
+fn capture_stride(name: &str) -> u32 {
+    if name.starts_with("bench-detail-") { 1 } else { 2 }
+}
+
+/// Saves 8-bit RGBA or BGRA rows at half size, except for explicit detail windows. The rows
 /// are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    let stride = capture_stride(name);
+    let (w, h) = ((width / stride).max(1), (height / stride).max(1));
+    let stride = stride as usize;
+    // Filter byte 0 per row, then the selected RGB samples.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(stride * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(stride * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -1874,6 +1880,14 @@ mod probe_shape_tests {
 #[cfg(test)]
 mod bench_stats_tests {
     use super::compute_bench_stats;
+
+    #[test]
+    fn detail_capture_alone_retains_the_original_grid() {
+        for name in ["bench-t05s", "scout-marker", "frame-105", "bench-end"] {
+            assert_eq!(super::capture_stride(name), 2);
+        }
+        assert_eq!(super::capture_stride("bench-detail-000100-012345us-present100"), 1);
+    }
 
     #[test]
     fn bench_stats_computes_exact_percentiles_lows_and_delta_p95() {
