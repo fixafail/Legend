@@ -262,6 +262,11 @@ pub struct LauncherConfig {
     /// the frame rate). Frame-generation runs always keep tearing allowed, since
     /// DLSS-G requires v-sync off and the FG pacers present at interval 0.
     pub allow_tearing: bool,
+    /// Experimental, default off: lets <= 8 GB VRAM GPUs output 2560x1440.
+    /// The stability guard then requires DLSS / FSR at Performance (or Ultra
+    /// Performance) and keeps frame generation off; without an upscaler the
+    /// output stays at 1920x1080. The hardware presets switch it off again.
+    pub unlock_1440p_low_vram: bool,
 }
 
 impl Default for LauncherConfig {
@@ -281,6 +286,7 @@ impl Default for LauncherConfig {
             card_times_diag: false,
             check_updates_on_startup: true,
             allow_tearing: false,
+            unlock_1440p_low_vram: false,
         }
     }
 }

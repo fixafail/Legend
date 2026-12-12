@@ -779,15 +779,36 @@ pub fn ultrawide_switch_resolution(hw: &HardwareProbe, on: bool) -> &'static str
     }
 }
 
+/// The output pixel ceiling on <= 8 GB VRAM: 1080p, or 1440p with the
+/// experimental override.
+fn low_vram_max_pixels(unlock_1440p_low_vram: bool) -> u64 {
+    if unlock_1440p_low_vram {
+        2560 * 1440
+    } else {
+        1920 * 1080
+    }
+}
+
+/// Whether this GPU can use the experimental 1440p override at all: it is a
+/// <= 8 GB GPU and DLSS or FSR is installed to render below 1440p.
+pub fn low_vram_1440p_possible(hw: &HardwareProbe) -> bool {
+    hw.is_low_vram_gpu() && ((hw.gpu_vendor == GpuVendor::Nvidia && hw.dlss_present) || hw.fsr_present)
+}
+
 fn resolution_pixels(res: &str) -> Option<u64> {
     let (w, h) = res.trim().split_once(['x', 'X'])?;
     Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?)
 }
 
 /// Returns only verified output resolutions safe for the detected GPU's VRAM.
-pub fn safe_resolution_choices(hw: &HardwareProbe) -> Vec<(&'static str, &'static str)> {
+/// `unlock_1440p_low_vram` (experimental, opt-in) raises the <= 8 GB ceiling
+/// from 1080p to 1440p; [`sanitize_for_stability`] then enforces upscaling.
+pub fn safe_resolution_choices(
+    hw: &HardwareProbe,
+    unlock_1440p_low_vram: bool,
+) -> Vec<(&'static str, &'static str)> {
     let max_pixels: u64 = if hw.is_low_vram_gpu() {
-        1920 * 1080
+        low_vram_max_pixels(unlock_1440p_low_vram)
     } else if hw.is_ultra_vram_gpu() || hw.vram_gib() >= 14.0 {
         3840 * 2160
     } else {
@@ -879,7 +900,9 @@ pub fn sanitize_for_stability(
             cfg.console = ConsoleProfile::SeriesS;
             fixes.push("Console profile locked to Series S for <= 8 GB VRAM".to_owned());
         }
-        if resolution_pixels(&gfx.resolution).is_some_and(|px| px > 1920 * 1080) {
+        if resolution_pixels(&gfx.resolution)
+            .is_some_and(|px| px > low_vram_max_pixels(cfg.unlock_1440p_low_vram))
+        {
             gfx.resolution = "1920x1080".to_owned();
             fixes.push("Resolution clamped to 1920x1080 for <= 8 GB VRAM".to_owned());
         }
@@ -914,6 +937,30 @@ pub fn sanitize_for_stability(
     if !upscaler_valid {
         gfx.upscaler = preferred_upscaler.to_owned();
         fixes.push(format!("Upscaler auto-selected: {}", gfx.upscaler));
+    }
+
+    // 5b. Experimental 1440p on <= 8 GB VRAM: only while DLSS / FSR renders at
+    //     Performance or below, and without frame generation's extra buffers.
+    if hw.is_low_vram_gpu() && resolution_pixels(&gfx.resolution).is_some_and(|px| px > 1920 * 1080) {
+        if !low_vram_1440p_possible(hw) {
+            gfx.resolution = "1920x1080".to_owned();
+            fixes.push("1440p on <= 8 GB VRAM needs DLSS or FSR: resolution kept at 1920x1080".to_owned());
+        } else {
+            // Step 5 left a valid backend; "default" picks DLSS, else FSR.
+            if gfx.upscaler.eq_ignore_ascii_case("off") {
+                gfx.upscaler = preferred_upscaler.to_owned();
+                fixes.push(format!("Upscaler {} enabled for 1440p on <= 8 GB VRAM", gfx.upscaler));
+            }
+            let mode = gfx.upscaler_mode.to_ascii_lowercase();
+            if !matches!(mode.as_str(), "default" | "performance" | "ultra performance") {
+                gfx.upscaler_mode = "performance".to_owned();
+                fixes.push("Upscaler mode set to Performance for 1440p on <= 8 GB VRAM".to_owned());
+            }
+            if crate::launcher::frame_generation_active(&gfx.frame_generation) {
+                gfx.frame_generation = "off".to_owned();
+                fixes.push("Frame Generation off for 1440p on <= 8 GB VRAM".to_owned());
+            }
+        }
     }
 
     // 6. Frame Generation & backend sanity (remove missing backends; clamp the
@@ -970,6 +1017,7 @@ pub fn apply_preset(
 
     gfx.use_custom_resolution = false;
     gfx.custom_resolution.clear();
+    cfg.unlock_1440p_low_vram = false;
     cfg.display_mode = crate::config::DisplayMode::Borderless;
     cfg.card_budget = CardBudget::Auto;
     cfg.card_times_diag = false;
@@ -1192,7 +1240,7 @@ mod tests {
             fsr_present: true,
             ..HardwareProbe::default()
         };
-        let res = safe_resolution_choices(&hw_8gb_amd);
+        let res = safe_resolution_choices(&hw_8gb_amd, false);
         assert!(res.iter().any(|(v, _)| *v == "1920x1080"));
         assert!(!res.iter().any(|(v, _)| *v == "3840x2160"));
         assert!(!res.iter().any(|(v, _)| *v == "2560x1440"));
@@ -1452,7 +1500,7 @@ mod tests {
         assert!(!ultrawide_allowed(&rtx4070));
         assert!(!ultrawide_allowed(&rtx4060));
         for hw in [&rtx4080, &rtx4070, &rtx4060] {
-            let listed = safe_resolution_choices(hw)
+            let listed = safe_resolution_choices(hw, false)
                 .iter()
                 .any(|(v, _)| ULTRAWIDE_RESOLUTIONS.contains(v));
             assert_eq!(listed, ultrawide_allowed(hw), "{}", hw.gpu_name);
@@ -1478,6 +1526,87 @@ mod tests {
         // ...and clamps it on <= 8 GB VRAM.
         let mut gfx = GraphicsSettings { resolution: "3440x1440".to_owned(), ..GraphicsSettings::default() };
         let _ = sanitize_for_stability(&rtx4060, &mut cfg, &mut gfx);
+        assert_eq!(gfx.resolution, "1920x1080");
+    }
+
+    #[test]
+    fn unlock_1440p_on_8gb_is_opt_in_and_forces_performance_upscaling() {
+        let rtx4060 = nvidia("NVIDIA GeForce RTX 4060", 8, true);
+        let unlocked = LauncherConfig { unlock_1440p_low_vram: true, ..LauncherConfig::default() };
+
+        // Default off: 1080p ceiling, 1440p clamped exactly as before.
+        assert!(!LauncherConfig::default().unlock_1440p_low_vram);
+        assert!(!safe_resolution_choices(&rtx4060, false).iter().any(|(v, _)| *v == "2560x1440"));
+        let mut cfg = LauncherConfig::default();
+        let mut gfx = GraphicsSettings { resolution: "2560x1440".to_owned(), ..GraphicsSettings::default() };
+        let _ = sanitize_for_stability(&rtx4060, &mut cfg, &mut gfx);
+        assert_eq!(gfx.resolution, "1920x1080");
+
+        // Opted in: 1440p listed (nothing larger), kept, with Performance DLSS and FG off.
+        let res = safe_resolution_choices(&rtx4060, true);
+        assert!(res.iter().any(|(v, _)| *v == "2560x1440"));
+        assert!(!res.iter().any(|(v, _)| ULTRAWIDE_RESOLUTIONS.contains(v) || *v == "3840x2160"));
+        let mut cfg = unlocked.clone();
+        let mut gfx = GraphicsSettings {
+            resolution: "2560x1440".to_owned(),
+            upscaler: "off".to_owned(),
+            upscaler_mode: "quality".to_owned(),
+            frame_generation: "2x".to_owned(),
+            ..GraphicsSettings::default()
+        };
+        let fixes = sanitize_for_stability(&rtx4060, &mut cfg, &mut gfx);
+        assert_eq!(gfx.resolution, "2560x1440", "{fixes:?}");
+        assert_eq!(gfx.upscaler, "dlss");
+        assert_eq!(gfx.upscaler_mode, "performance");
+        assert_eq!(gfx.frame_generation, "off");
+        assert_eq!(cfg.console, ConsoleProfile::SeriesS, "Series S stays locked");
+        assert_eq!(gfx.texture_detail, "1 level down");
+        // Ultra Performance and Auto (= Performance) are accepted as they are.
+        for mode in ["ultra performance", "default"] {
+            let mut gfx = GraphicsSettings {
+                resolution: "2560x1440".to_owned(),
+                upscaler_mode: mode.to_owned(),
+                ..GraphicsSettings::default()
+            };
+            let _ = sanitize_for_stability(&rtx4060, &mut unlocked.clone(), &mut gfx);
+            assert_eq!(gfx.upscaler_mode, mode);
+            assert_eq!(gfx.resolution, "2560x1440");
+        }
+        // Larger than 1440p is still clamped, even when opted in.
+        let mut gfx = GraphicsSettings { resolution: "3440x1440".to_owned(), ..GraphicsSettings::default() };
+        let _ = sanitize_for_stability(&rtx4060, &mut unlocked.clone(), &mut gfx);
+        assert_eq!(gfx.resolution, "1920x1080");
+
+        // AMD 8 GB with FSR: FSR is switched on.
+        let rx7600 = HardwareProbe {
+            gpu_name: "AMD Radeon RX 7600".to_owned(),
+            gpu_vendor: GpuVendor::Amd,
+            vram_bytes: 8 * 1024 * 1024 * 1024,
+            fsr_present: true,
+            ..HardwareProbe::default()
+        };
+        let mut gfx = GraphicsSettings {
+            resolution: "2560x1440".to_owned(),
+            upscaler: "off".to_owned(),
+            ..GraphicsSettings::default()
+        };
+        let _ = sanitize_for_stability(&rx7600, &mut unlocked.clone(), &mut gfx);
+        assert_eq!((gfx.resolution.as_str(), gfx.upscaler.as_str()), ("2560x1440", "fsr"));
+
+        // No DLSS / FSR installed: the override cannot apply, 1080p stays.
+        let bare = HardwareProbe { fsr_present: false, ..rx7600 };
+        assert!(!low_vram_1440p_possible(&bare));
+        assert!(low_vram_1440p_possible(&rtx4060));
+        let mut gfx = GraphicsSettings { resolution: "2560x1440".to_owned(), ..GraphicsSettings::default() };
+        let fixes = sanitize_for_stability(&bare, &mut unlocked.clone(), &mut gfx);
+        assert_eq!(gfx.resolution, "1920x1080", "{fixes:?}");
+
+        // > 8 GB GPUs are unaffected by the flag; the safe presets switch it off.
+        assert!(!low_vram_1440p_possible(&nvidia("NVIDIA GeForce RTX 4070", 12, true)));
+        let mut cfg = unlocked.clone();
+        let mut gfx = GraphicsSettings::default();
+        apply_preset(HardwarePreset::AutoRecommended, &rtx4060, &mut cfg, &mut gfx);
+        assert!(!cfg.unlock_1440p_low_vram);
         assert_eq!(gfx.resolution, "1920x1080");
     }
 

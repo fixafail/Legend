@@ -25,7 +25,8 @@ use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_RATE_CHOICES,
     GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
     REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniFile, TEXTURE_DETAIL_CHOICES,
-    apply_preset, is_ultrawide_resolution, monitor_aspect_label, monitor_is_ultrawide,
+    apply_preset, is_ultrawide_resolution, low_vram_1440p_possible, monitor_aspect_label,
+    monitor_is_ultrawide,
     safe_frame_generation_choices, safe_frame_generator_choices, safe_resolution_choices,
     safe_upscaler_choices, safe_upscaler_mode_choices, sanitize_for_stability, ultrawide_allowed,
     ultrawide_switch_resolution,
@@ -1087,7 +1088,7 @@ impl LegendApp {
                             });
                             ui.end_row();
 
-                            let res_choices = safe_resolution_choices(&self.hw);
+                            let res_choices = safe_resolution_choices(&self.hw, self.cfg.unlock_1440p_low_vram);
                             changed |= combo_row(
                                 ui,
                                 "gfx_resolution",
@@ -1096,7 +1097,9 @@ impl LegendApp {
                                 &mut self.gfx.resolution,
                                 &res_choices,
                             );
-                            if !self.hw.is_low_vram_gpu() {
+                            if self.hw.is_low_vram_gpu() {
+                                changed |= self.draw_low_vram_1440p_row(ui);
+                            } else {
                                 changed |= self.draw_ultrawide_row(ui);
                             }
 
@@ -1533,6 +1536,53 @@ impl LegendApp {
             };
             ui.label(egui::RichText::new(hint).size(11.0).color(color))
                 .on_hover_text(format!("Primary monitor: {mon_w}x{mon_h}"));
+        });
+        ui.end_row();
+        changed
+    }
+
+    /// GRAPHICS tab row for <= 8 GB GPUs: the experimental, default-off 1440p
+    /// override. Switching it on selects 2560x1440 with Performance upscaling;
+    /// the stability guard keeps DLSS / FSR on and frame generation off while
+    /// it is in use, and clamps back to 1080p when it is switched off.
+    fn draw_low_vram_1440p_row(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        let possible = low_vram_1440p_possible(&self.hw);
+        let tip = "Unlock 1440p on 8 GB VRAM (Experimental — use with DLSS/FSR Performance). \
+            1440p output needs more VRAM than the 8 GB safe budget: Legend keeps DLSS or FSR on at \
+            Performance (or Ultra Performance) and Frame Generation off while it is in use. \
+            Expect texture pop-in, stutter, or a device-lost crash when VRAM runs out; switch it \
+            off again if that happens.";
+        ui.label(egui::RichText::new("VRAM Override").size(12.5).strong().color(TEXT_PRIMARY))
+            .on_hover_text(tip);
+        ui.vertical(|ui| {
+            let mut unlock = self.cfg.unlock_1440p_low_vram;
+            let toggle = ui
+                .add_enabled(
+                    possible || unlock,
+                    egui::Checkbox::new(&mut unlock, "Unlock 1440p on 8 GB (Experimental)"),
+                )
+                .on_hover_text(tip)
+                .on_disabled_hover_text("Needs DLSS or FSR installed to render below 1440p");
+            if toggle.changed() {
+                self.cfg.unlock_1440p_low_vram = unlock;
+                let monitor_fits = self.hw.monitor_width == 0
+                    || (self.hw.monitor_width >= 2560 && self.hw.monitor_height >= 1440);
+                if unlock && monitor_fits {
+                    self.gfx.resolution = "2560x1440".to_owned();
+                    self.gfx.use_custom_resolution = false;
+                    self.gfx.upscaler_mode = "performance".to_owned();
+                }
+                changed = true;
+            }
+            if self.cfg.unlock_1440p_low_vram {
+                ui.label(
+                    egui::RichText::new("Over the 8 GB budget: Performance upscaling, no FG; may stutter or crash")
+                        .size(11.0)
+                        .color(AMIGA_AMBER),
+                )
+                .on_hover_text(tip);
+            }
         });
         ui.end_row();
         changed
@@ -2297,7 +2347,10 @@ mod layout_tests {
         let mut failures = Vec::new();
         for (name, hw) in worst_case_profiles() {
             for banner in [false, true] {
-                let mut app = LegendApp::for_layout_test(LauncherConfig::default(), GraphicsSettings::default(), hw.clone());
+                // Worst case with the banner: the experimental 1440p override (and its
+                // warning line) is on as well; it only shows on <= 8 GB GPUs.
+                let cfg = LauncherConfig { unlock_1440p_low_vram: banner, ..LauncherConfig::default() };
+                let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), hw.clone());
                 if banner {
                     *app.update_state.lock().unwrap() = UpdateCheckState::UpdateAvailable(ReleaseInfo {
                         tag: "v9.9.9".to_owned(),
