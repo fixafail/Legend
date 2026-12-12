@@ -287,28 +287,36 @@ pub fn section_heading(ui: &mut Ui, title: &str) {
 }
 
 /// Renders a compact hardware/status LED pill.
+///
+/// Measured first and allocated as ONE widget, so `ui.horizontal_wrapped` can
+/// wrap pills onto the next line instead of running past the card's edge (a
+/// `Frame` with an inner layout cannot be wrapped: its size is only known after
+/// it was placed).
 pub fn led_pill(ui: &mut Ui, label: &str, value: &str, status: LedStatus, tooltip: Option<&str>) {
-    let resp = egui::Frame::new()
-        .fill(PANEL_RAISED)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(10, 5))
-        .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                let c = status.color();
-                ui.painter().circle_filled(
-                    dot_rect.center(),
-                    4.0,
-                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 65),
-                );
-                ui.painter().circle_filled(dot_rect.center(), 3.0, c);
-                ui.label(egui::RichText::new(label).size(11.5).color(TEXT_SECONDARY));
-                ui.label(egui::RichText::new(value).size(11.5).strong().color(TEXT_PRIMARY));
-            });
-        })
-        .response;
+    const PAD_X: f32 = 10.0;
+    const DOT: f32 = 8.0;
+    const GAP: f32 = 6.0;
+    const HEIGHT: f32 = 28.0;
+    let font = egui::FontId::proportional(11.5);
+    let label_galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), TEXT_SECONDARY);
+    let value_galley = ui.painter().layout_no_wrap(value.to_owned(), font, TEXT_PRIMARY);
+    let width = PAD_X + DOT + GAP + label_galley.size().x + GAP + value_galley.size().x + PAD_X;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(12), PANEL_RAISED);
+        p.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, BEVEL_HIGHLIGHT), StrokeKind::Inside);
+        let c = status.color();
+        let dot = Pos2::new(rect.left() + PAD_X + DOT * 0.5, rect.center().y);
+        p.circle_filled(dot, 4.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 65));
+        p.circle_filled(dot, 3.0, c);
+        let label_x = rect.left() + PAD_X + DOT + GAP;
+        let value_x = label_x + label_galley.size().x + GAP;
+        let label_y = rect.center().y - label_galley.size().y * 0.5;
+        let value_y = rect.center().y - value_galley.size().y * 0.5;
+        p.galley(Pos2::new(label_x, label_y), label_galley, TEXT_SECONDARY);
+        p.galley(Pos2::new(value_x, value_y), value_galley, TEXT_PRIMARY);
+    }
     if let Some(tip) = tooltip {
         resp.on_hover_text(tip);
     }
@@ -406,8 +414,18 @@ pub fn danger_button(ui: &mut Ui, label: &str) -> egui::Response {
     )
 }
 
+/// Fixed width of every form ComboBox (`combo_row`).
+pub const COMBO_WIDTH: f32 = 255.0;
+
+/// Vertical spacing between form grid rows (`egui::Grid::spacing`).
+pub const FORM_ROW_SPACING: f32 = 4.0;
+
 /// Renders a compact single-line labeled ComboBox row aligned in a two-column form grid.
 /// The explanatory `hint` appears cleanly as a hover tooltip so all tabs fit without scrollbars.
+///
+/// The box is exactly [`COMBO_WIDTH`] wide: a selected label longer than that is
+/// truncated (full text on hover) instead of widening the column past its card,
+/// which egui's grid cells otherwise do (`TextWrapMode::Extend`).
 pub fn combo_row(
     ui: &mut Ui,
     id_salt: &str,
@@ -424,22 +442,29 @@ pub fn combo_row(
     let selected_text = choices
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(current))
-        .map_or(current.as_str(), |(_, l)| *l);
-    let combo = egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(egui::RichText::new(selected_text).color(TEXT_PRIMARY))
-        .width(255.0)
-        .show_ui(ui, |ui| {
-            for &(value, display) in choices {
-                let is_sel = current.eq_ignore_ascii_case(value);
-                if ui.selectable_label(is_sel, display).clicked() && !is_sel {
-                    *current = value.to_owned();
-                    changed = true;
-                }
-            }
-        });
-    if !hint.is_empty() {
-        combo.response.on_hover_text(hint);
-    }
+        .map_or(current.as_str(), |(_, l)| *l)
+        .to_owned();
+    let combo = ui
+        .scope(|ui| {
+            ui.set_max_width(COMBO_WIDTH);
+            ui.spacing_mut().button_padding.y = 3.0;
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(egui::RichText::new(&selected_text).color(TEXT_PRIMARY))
+                .width(COMBO_WIDTH)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for &(value, display) in choices {
+                        let is_sel = current.eq_ignore_ascii_case(value);
+                        if ui.selectable_label(is_sel, display).clicked() && !is_sel {
+                            *current = value.to_owned();
+                            changed = true;
+                        }
+                    }
+                })
+        })
+        .inner;
+    let tip = if hint.is_empty() { selected_text } else { format!("{selected_text}\n\n{hint}") };
+    combo.response.on_hover_text(tip);
     ui.end_row();
     changed
 }

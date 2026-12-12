@@ -34,7 +34,8 @@ use crate::system_probe::{
 use crate::theme::{
     AMIGA_AMBER, BEVEL_HIGHLIGHT, BEVEL_SHADOW, C64_CYAN, CANVAS_BG, INPUT_BORDER, LED_ERR, LED_OK,
     LED_WARN, LedStatus, PANEL_RAISED, PANEL_RECESSED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    amber_cta_button, apply_workbench_style, callout_banner, combo_row, danger_button, led_pill,
+    FORM_ROW_SPACING, amber_cta_button, apply_workbench_style, callout_banner, combo_row,
+    danger_button, led_pill,
     paint_copperbar, section_heading, segment_button, steel_button, tab_button, workbench_card,
     workbench_text_edit,
 };
@@ -78,7 +79,6 @@ pub struct LegendApp {
     update_state: Arc<Mutex<UpdateCheckState>>,
     install_state: Arc<Mutex<InstallState>>,
     install_progress_bytes: Arc<AtomicU64>,
-    show_update_notes: bool,
 
     zip_logs_running: Arc<AtomicBool>,
     zip_logs_result: Arc<Mutex<Option<Result<String, String>>>>,
@@ -156,7 +156,6 @@ impl LegendApp {
             update_state,
             install_state: Arc::new(Mutex::new(InstallState::Idle)),
             install_progress_bytes: Arc::new(AtomicU64::new(0)),
-            show_update_notes: false,
             zip_logs_running: Arc::new(AtomicBool::new(false)),
             zip_logs_result: Arc::new(Mutex::new(None)),
             preview_intro_active: Arc::new(AtomicBool::new(false)),
@@ -359,7 +358,7 @@ impl LegendApp {
         }
     }
 
-    fn draw_header(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    fn draw_header(&mut self, ui: &mut Ui) {
         let banner_h = 134.0;
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, banner_h), egui::Sense::empty());
@@ -509,7 +508,17 @@ impl LegendApp {
         // Clean 2px Amiga Copperbar directly under the header banner.
         paint_copperbar(ui, 2.5);
 
-        // Tab strip bar.
+        // Tab strip bar. A newer GitHub release shows as one compact button here
+        // (release notes and the verified install live on the UPDATES tab), so it
+        // never takes vertical space from the tabs below.
+        let available = self
+            .update_state
+            .lock()
+            .ok()
+            .and_then(|g| match &*g {
+                UpdateCheckState::UpdateAvailable(info) => Some(info.tag.clone()),
+                _ => None,
+            });
         egui::Frame::new()
             .fill(PANEL_RECESSED)
             .inner_margin(Margin::symmetric(16, 7))
@@ -535,6 +544,26 @@ impl LegendApp {
                             self.refresh_probe();
                             self.set_status("Hardware, runtime DLLs, and cache refreshed.", false);
                         }
+                        if let Some(tag) = &available {
+                            let update = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!("Update {tag} ↗"))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(AMIGA_AMBER),
+                                    )
+                                    .fill(PANEL_RAISED)
+                                    .stroke(Stroke::new(1.2_f32, AMIGA_AMBER))
+                                    .min_size(Vec2::new(0.0, 32.0)),
+                                )
+                                .on_hover_text(format!(
+                                    "New verified release {tag} (installed: v{LEGEND_VERSION}) — release notes and SHA-256 verified install on the UPDATES tab"
+                                ));
+                            if update.clicked() {
+                                self.tab = Tab::UpdatesCredits;
+                            }
+                        }
                         if self.dirty_settings {
                             if steel_button(ui, "Save Changes").clicked() {
                                 self.save_all();
@@ -548,70 +577,10 @@ impl LegendApp {
                     });
                 });
             });
-
-        // Non-blocking top Update Banner (ONLY shown when a newer GitHub release is found!).
-        let available = self
-            .update_state
-            .lock()
-            .ok()
-            .and_then(|g| match &*g {
-                UpdateCheckState::UpdateAvailable(info) => Some(info.clone()),
-                _ => None,
-            });
-        if let Some(release) = available {
-            egui::Frame::new()
-                .fill(Color32::from_rgb(0x16, 0x26, 0x42))
-                .inner_margin(Margin::symmetric(18, 8))
-                .stroke(Stroke::new(1.0_f32, C64_CYAN))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("UPDATE AVAILABLE: {}", release.tag))
-                                .size(12.5)
-                                .strong()
-                                .color(C64_CYAN),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("(Installed: v{LEGEND_VERSION})"))
-                                .size(12.0)
-                                .color(TEXT_SECONDARY),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if release.zip_asset.is_some()
-                                && release.checksum_asset.is_some()
-                                && steel_button(ui, "Verified Update").clicked()
-                            {
-                                self.tab = Tab::UpdatesCredits;
-                                self.trigger_verified_install(release.clone(), ctx.clone());
-                            }
-                            if steel_button(ui, "Open Release").clicked() {
-                                open_with_shell(&release.html_url);
-                            }
-                            let toggle_lbl = if self.show_update_notes {
-                                "Hide Notes"
-                            } else {
-                                "Release Notes"
-                            };
-                            if steel_button(ui, toggle_lbl).clicked() {
-                                self.show_update_notes = !self.show_update_notes;
-                            }
-                        });
-                    });
-                    if self.show_update_notes && !release.notes.trim().is_empty() {
-                        ui.add_space(6.0);
-                        egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(release.notes.trim())
-                                    .size(11.5)
-                                    .color(TEXT_PRIMARY),
-                            );
-                        });
-                    }
-                });
-        }
     }
 
-    fn draw_play_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    /// Returns how far the body reaches into the pinned launch bar (`0.0` = clear).
+    fn draw_play_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) -> f32 {
         // 1. Live Hardware & Runtime Status LED Pill Strip.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
@@ -721,13 +690,14 @@ impl LegendApp {
 
         // 2. Title Executable Selector Card.
         workbench_card(ui, |ui| {
-            section_heading(ui, "Title Executable (Read-Only)");
             ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("TITLE").size(11.5).strong().color(C64_CYAN))
+                    .on_hover_text("Title executable (strictly read-only)");
                 let edit = workbench_text_edit(
                     ui,
                     &mut self.cfg.game_exe,
                     r"Select game_scarlett_master.exe...",
-                    (ui.available_width() - 120.0).max(200.0),
+                    (ui.available_width() - 110.0).max(200.0),
                 );
                 if edit.changed() {
                     self.dirty_settings = true;
@@ -840,18 +810,11 @@ impl LegendApp {
             });
 
         // 3. Two-column body: Hardware-Aware Presets (2x2 grid + alerts, left) + Active Summary (right).
-        ui.columns(2, |cols| {
+        let body_limit = ui.cursor().max.y;
+        let body = ui.scope(|ui| ui.columns(2, |cols| {
             cols[0].vertical(|ui| {
                 workbench_card(ui, |ui| {
                     section_heading(ui, "One-Click Hardware-Aware Presets");
-                    ui.label(
-                        egui::RichText::new(
-                            "Apply a clean baseline tuned for your GPU, VRAM, and RAM — writes real Legend settings.ini values.",
-                        )
-                        .size(11.5)
-                        .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(6.0);
                     let mut chosen: Option<HardwarePreset> = None;
                     for pair in HardwarePreset::ALL.chunks(2) {
                         ui.columns(2, |tile_cols| {
@@ -958,9 +921,9 @@ impl LegendApp {
                     section_heading(ui, "Active Configuration Summary");
                     egui::Grid::new("play_summary_grid")
                         .num_columns(2)
-                        .spacing(Vec2::new(16.0, 5.5))
+                        .spacing(Vec2::new(16.0, 3.5))
                         .show(ui, |ui| {
-                            summary_row(
+                            summary_line(
                                 ui,
                                 "Profile & Display",
                                 &format!(
@@ -969,13 +932,13 @@ impl LegendApp {
                                     self.cfg.display_mode.label()
                                 ),
                             );
-                            summary_row(ui, "Output Resolution", self.gfx.effective_resolution());
-                            summary_row(
+                            summary_line(ui, "Output Resolution", self.gfx.effective_resolution());
+                            summary_line(
                                 ui,
                                 "Upscaler",
                                 &format!("{} ({})", self.gfx.upscaler, self.gfx.upscaler_mode),
                             );
-                            summary_row(
+                            summary_line(
                                 ui,
                                 "Frame Rate Cap",
                                 if self.cfg.frame_rate_cap == "1000" {
@@ -984,12 +947,12 @@ impl LegendApp {
                                     &self.cfg.frame_rate_cap
                                 },
                             );
-                            summary_row(
+                            summary_line(
                                 ui,
                                 "Frame Generation",
                                 &format!("{} ({})", self.gfx.frame_generation, self.gfx.frame_generator),
                             );
-                            summary_row(
+                            summary_line(
                                 ui,
                                 "Texture VRAM Cap",
                                 &self.cfg.max_texture_dim.summary_label(self.hw.vram_gib()),
@@ -1010,8 +973,8 @@ impl LegendApp {
                                     format!("Auto ({auto_ms} · Pro Audio)")
                                 }
                             };
-                            summary_row(ui, "Audio Buffer", &audio_summary);
-                            summary_row(
+                            summary_line(ui, "Audio Buffer", &audio_summary);
+                            summary_line(
                                 ui,
                                 "Stability Guard",
                                 if self.hw.needs_nvidia_shader_heap_fix() {
@@ -1020,7 +983,7 @@ impl LegendApp {
                                     "Protected · Auto VRAM & Safe Commit"
                                 },
                             );
-                            summary_row(
+                            summary_line(
                                 ui,
                                 "Cache Footprint",
                                 &format!(
@@ -1037,11 +1000,12 @@ impl LegendApp {
                             } else {
                                 "Warm Cache -> Direct Launch (0 ms delay)"
                             };
-                            summary_row(ui, "Startup Mode", launch_mode);
+                            summary_line(ui, "Startup Mode", launch_mode);
                         });
                 });
             });
-        });
+        }));
+        (body.response.rect.bottom() - body_limit).max(0.0)
     }
 
     fn draw_graphics_tab(&mut self, ui: &mut Ui) {
@@ -1054,7 +1018,7 @@ impl LegendApp {
                     section_heading(ui, "Display & Upscaling");
                     egui::Grid::new("gfx_display_grid")
                         .num_columns(2)
-                        .spacing(Vec2::new(16.0, 8.0))
+                        .spacing(Vec2::new(16.0, FORM_ROW_SPACING))
                         .show(ui, |ui| {
                             ui.label(
                                 egui::RichText::new("Console Profile")
@@ -1185,7 +1149,7 @@ impl LegendApp {
                     section_heading(ui, "Frame Pacing, Reflex & Frame Generation");
                     egui::Grid::new("gfx_pacing_grid")
                         .num_columns(2)
-                        .spacing(Vec2::new(16.0, 8.0))
+                        .spacing(Vec2::new(16.0, FORM_ROW_SPACING))
                         .show(ui, |ui| {
                             changed |= combo_row(
                                 ui,
@@ -1245,6 +1209,24 @@ impl LegendApp {
                             }
                         });
                 });
+
+                // settings.ini actions (every change above is already saved at once).
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let target = format!("Target: {}", self.ini_path.display());
+                    if steel_button(ui, "Reset to Auto (Safe)").on_hover_text(&target).clicked() {
+                        apply_preset(HardwarePreset::AutoRecommended, &self.hw, &mut self.cfg, &mut self.gfx);
+                        self.dirty_settings = true;
+                        self.save_all();
+                        self.set_status("Graphics reset to hardware-safe Auto settings.", false);
+                    }
+                    if steel_button(ui, "Reload Disk").on_hover_text(&target).clicked() {
+                        self.reload_ini_from_disk();
+                    }
+                    if steel_button(ui, "Save settings.ini").on_hover_text(&target).clicked() {
+                        self.save_all();
+                    }
+                });
             });
 
             // Right column: Quality, Camera, HUD & Language + Detected Upscaler DLLs
@@ -1253,7 +1235,7 @@ impl LegendApp {
                     section_heading(ui, "Quality, Camera, HUD & Language");
                     egui::Grid::new("gfx_visuals_grid")
                         .num_columns(2)
-                        .spacing(Vec2::new(16.0, 8.0))
+                        .spacing(Vec2::new(16.0, FORM_ROW_SPACING))
                         .show(ui, |ui| {
                             changed |= combo_row(
                                 ui,
@@ -1349,12 +1331,6 @@ impl LegendApp {
                                 AUDIO_REVERB_CHOICES,
                             );
                         });
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("Tip: Hover any label or dropdown for technical details.")
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
                 });
 
                 ui.add_space(10.0);
@@ -1364,17 +1340,17 @@ impl LegendApp {
                     ui.horizontal_wrapped(|ui| {
                         led_pill(
                             ui,
-                            "nvngx_dlss.dll",
+                            "DLSS SR",
                             if self.hw.dlss_present { "Found" } else { "Not Found" },
                             if self.hw.dlss_present { LedStatus::Ok } else { LedStatus::Warn },
-                            None,
+                            Some("nvngx_dlss.dll (NVIDIA DLSS Super Resolution)"),
                         );
                         led_pill(
                             ui,
-                            "nvngx_dlssg.dll",
+                            "DLSS FG",
                             if self.hw.dlss_fg_present { "Found" } else { "Not Found" },
                             if self.hw.dlss_fg_present { LedStatus::Ok } else { LedStatus::Warn },
-                            None,
+                            Some("nvngx_dlssg.dll (NVIDIA DLSS Frame Generation)"),
                         );
                         let (sl_label, sl_status, sl_tip) = match (self.hw.streamline_present, self.hw.hags_enabled) {
                             (true, true) => (
@@ -1383,7 +1359,7 @@ impl LegendApp {
                                 "Streamline SDK + Windows HAGS active — official NVIDIA DLSS-G pipeline ready",
                             ),
                             (true, false) => (
-                                "Needs HAGS (Win Settings)",
+                                "Needs HAGS",
                                 LedStatus::Warn,
                                 "Streamline DLLs found, but Windows Hardware-Accelerated GPU Scheduling (HAGS) is Off — enable HAGS in Windows Graphics Settings + reboot for official Streamline DLSS-G; Direct NGX fallback is used meanwhile",
                             ),
@@ -1393,13 +1369,13 @@ impl LegendApp {
                                 "sl.interposer.dll + sl.common/dlss_g/reflex/pcl in streamline\\ enables NVIDIA's official DLSS-G pipeline (requires Windows HAGS)",
                             ),
                         };
-                        led_pill(ui, "Streamline SDK", sl_label, sl_status, Some(sl_tip));
+                        led_pill(ui, "Streamline", sl_label, sl_status, Some(sl_tip));
                         led_pill(
                             ui,
-                            "FSR Loader",
+                            "FSR",
                             if self.hw.fsr_present { "Found" } else { "Not Found" },
                             if self.hw.fsr_present { LedStatus::Ok } else { LedStatus::Warn },
-                            None,
+                            Some("fsr\\amd_fidelityfx_loader_dx12.dll (AMD FSR 3.1 / 4 upscaling and frame generation)"),
                         );
                     });
 
@@ -1412,80 +1388,51 @@ impl LegendApp {
                             .unwrap_or_else(|| self.cfg.resolved_runtime_root().join("dlss"));
                         let sl_target = self.cfg.resolved_runtime_root().join("streamline");
                         ui.add_space(6.0);
-                        let msg = if !self.hw.dlss_present {
-                            "FSR 3.1 works out of the box. For best NVIDIA DLSS quality, download nvngx_dlss.dll (and optional nvngx_dlssg.dll + Streamline SDK for official DLSS-G) into:"
+                        let (msg, detail) = if !self.hw.dlss_present {
+                            (
+                                "NVIDIA DLSS not installed — FSR works out of the box.",
+                                "For best NVIDIA DLSS quality, download nvngx_dlss.dll (and optional nvngx_dlssg.dll + Streamline SDK for official DLSS-G) into the dlss\\ / streamline\\ folders, then click Rescan.",
+                            )
                         } else {
-                            "For NVIDIA's official DLSS Frame Generation pipeline, copy nvngx_dlssg.dll into dlss\\ and Streamline SDK DLLs (sl.interposer/common/dlss_g/reflex/pcl) into streamline\\:"
+                            (
+                                "Official DLSS-G pipeline: add nvngx_dlssg.dll + Streamline SDK.",
+                                "For NVIDIA's official DLSS Frame Generation pipeline, copy nvngx_dlssg.dll into dlss\\ and Streamline SDK DLLs (sl.interposer/common/dlss_g/reflex/pcl) into streamline\\, then click Rescan.",
+                            )
                         };
-                        ui.label(
-                            egui::RichText::new(msg)
-                                .size(11.0)
-                                .color(TEXT_SECONDARY),
+                        let paths = format!(
+                            "{detail}\n\nDLSS: {}\nStreamline: {}",
+                            dlss_target.display(),
+                            sl_target.display()
                         );
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "DLSS: {}   |   Streamline: {}   (then click Rescan)",
-                                dlss_target.display(),
-                                sl_target.display()
-                            ))
-                            .size(10.5)
-                            .monospace()
-                            .color(C64_CYAN),
-                        );
-                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(msg).size(11.5).color(TEXT_SECONDARY))
+                            .on_hover_text(&paths);
+                        ui.add_space(2.0);
                         ui.horizontal_wrapped(|ui| {
                             if !self.hw.dlss_present
-                                && steel_button(ui, "Get Official NVIDIA DLSS ↗")
+                                && steel_button(ui, "Get DLSS ↗")
                                     .on_hover_text(NVIDIA_DLSS_URL)
                                     .clicked()
                             {
                                 open_with_shell(NVIDIA_DLSS_URL);
                             }
                             if (!self.hw.dlss_fg_present || !self.hw.streamline_present)
-                                && steel_button(ui, "Get NVIDIA Streamline SDK ↗")
+                                && steel_button(ui, "Get Streamline ↗")
                                     .on_hover_text(NVIDIA_STREAMLINE_URL)
                                     .clicked()
                             {
                                 open_with_shell(NVIDIA_STREAMLINE_URL);
                             }
-                            if steel_button(ui, "Open dlss\\ Folder").clicked() {
+                            if steel_button(ui, "dlss\\ Folder").on_hover_text(&paths).clicked() {
                                 let _ = std::fs::create_dir_all(&dlss_target);
                                 open_with_shell(&dlss_target.to_string_lossy());
                             }
                             if (!self.hw.streamline_present)
-                                && steel_button(ui, "Open streamline\\ Folder").clicked()
+                                && steel_button(ui, "streamline\\ Folder").on_hover_text(&paths).clicked()
                             {
                                 let _ = std::fs::create_dir_all(&sl_target);
                                 open_with_shell(&sl_target.to_string_lossy());
                             }
                         });
-                    }
-                });
-            });
-        });
-
-        ui.add_space(10.0);
-
-        // Save / Reload footer for Graphics tab.
-        workbench_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("Target: {}", self.ini_path.display()))
-                        .size(11.5)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if steel_button(ui, "Save settings.ini").clicked() {
-                        self.save_all();
-                    }
-                    if steel_button(ui, "Reload Disk").clicked() {
-                        self.reload_ini_from_disk();
-                    }
-                    if steel_button(ui, "Reset to Auto (Safe)").clicked() {
-                        apply_preset(HardwarePreset::AutoRecommended, &self.hw, &mut self.cfg, &mut self.gfx);
-                        self.dirty_settings = true;
-                        self.save_all();
-                        self.set_status("Graphics reset to hardware-safe Auto settings.", false);
                     }
                 });
             });
@@ -2001,14 +1948,15 @@ impl LegendApp {
     }
 }
 
-impl eframe::App for LegendApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_background_results();
-
+impl LegendApp {
+    /// Draws every panel of one frame and returns how far (in points) the active
+    /// tab's content reaches past the space it has (`0.0` = fits with no clipping
+    /// and no scrollbar). Used by `update` and by the headless layout test.
+    fn draw_frame(&mut self, ctx: &egui::Context) -> f32 {
         egui::TopBottomPanel::top("legend_top_header")
             .frame(egui::Frame::new().fill(CANVAS_BG).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
-                self.draw_header(ui, ctx);
+                self.draw_header(ui);
             });
 
         egui::TopBottomPanel::bottom("legend_status_footer")
@@ -2039,20 +1987,46 @@ impl eframe::App for LegendApp {
                 });
             });
 
+        let mut overflow = 0.0_f32;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(CANVAS_BG)
                     .inner_margin(Margin::symmetric(18, 12)),
             )
-            .show(ctx, |ui| match self.tab {
-                Tab::Play => self.draw_play_tab(ui, ctx),
-                Tab::Graphics => self.draw_graphics_tab(ui),
-                Tab::SystemCache => self.draw_system_cache_tab(ui, ctx),
-                Tab::UpdatesCredits => self.draw_updates_credits_tab(ui, ctx),
+            .show(ctx, |ui| {
+                let space = ui.max_rect();
+                let tab_overflow = match self.tab {
+                    Tab::Play => self.draw_play_tab(ui, ctx),
+                    Tab::Graphics => {
+                        self.draw_graphics_tab(ui);
+                        0.0
+                    }
+                    Tab::SystemCache => {
+                        self.draw_system_cache_tab(ui, ctx);
+                        0.0
+                    }
+                    Tab::UpdatesCredits => {
+                        self.draw_updates_credits_tab(ui, ctx);
+                        0.0
+                    }
+                };
+                let used = ui.min_rect();
+                overflow = tab_overflow
+                    .max(used.bottom() - space.bottom())
+                    .max(used.right() - space.right())
+                    .max(0.0);
             });
 
         self.draw_confirm_clear_modal(ctx);
+        overflow
+    }
+}
+
+impl eframe::App for LegendApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background_results();
+        let _ = self.draw_frame(ctx);
 
         // Keep UI responsive during background download progress.
         if let Ok(guard) = self.install_state.lock()
@@ -2078,6 +2052,14 @@ impl eframe::App for LegendApp {
 fn summary_row(ui: &mut Ui, label: &str, value: &str) {
     ui.label(egui::RichText::new(label).size(12.0).color(TEXT_SECONDARY));
     ui.add(egui::Label::new(egui::RichText::new(value).size(12.0).strong().color(TEXT_PRIMARY)).wrap());
+    ui.end_row();
+}
+
+/// A summary row whose value stays on one line (truncated, full text on hover).
+fn summary_line(ui: &mut Ui, label: &str, value: &str) {
+    ui.label(egui::RichText::new(label).size(12.0).color(TEXT_SECONDARY));
+    ui.add(egui::Label::new(egui::RichText::new(value).size(12.0).strong().color(TEXT_PRIMARY)).truncate())
+        .on_hover_text(value);
     ui.end_row();
 }
 
@@ -2109,4 +2091,137 @@ fn load_texture(ctx: &egui::Context, name: &str, png_bytes: &[u8]) -> Option<Tex
     let (w, h, rgba) = decode_png_rgba(png_bytes).ok()?;
     let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
     Some(ctx.load_texture(name, image, TextureOptions::LINEAR))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::theme::{DESIGN_HEIGHT, DESIGN_WIDTH};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    impl LegendApp {
+        /// An app with no disk, network or texture state, for headless layout checks.
+        fn for_layout_test(cfg: LauncherConfig, gfx: GraphicsSettings, hw: HardwareProbe) -> Self {
+            Self {
+                tab: Tab::Play,
+                cfg,
+                cfg_path: PathBuf::from("legend-launcher.layout-test.json"),
+                ini: SettingsIniFile::default(),
+                ini_path: PathBuf::from(r"C:\Legend\data\7952987A\settings.ini"),
+                gfx,
+                hw,
+                dirty_settings: true,
+                status_line: "Stability Guard auto-repaired 3 setting(s) — layout test status line.".to_owned(),
+                status_is_error: false,
+                banner_tex: None,
+                icon_tex: None,
+                update_state: Arc::new(Mutex::new(UpdateCheckState::Idle)),
+                install_state: Arc::new(Mutex::new(InstallState::Idle)),
+                install_progress_bytes: Arc::new(AtomicU64::new(0)),
+                zip_logs_running: Arc::new(AtomicBool::new(false)),
+                zip_logs_result: Arc::new(Mutex::new(None)),
+                preview_intro_active: Arc::new(AtomicBool::new(false)),
+                confirm_clear: None,
+                nv_heap_fix_declined: false,
+                pending_launch: Arc::new(Mutex::new(None)),
+            }
+        }
+    }
+
+    /// Lays `tab` out headlessly on the fixed `DESIGN_WIDTH x DESIGN_HEIGHT` canvas
+    /// every monitor maps to (`compute_responsive_scale` only changes the zoom) and
+    /// returns the worst overflow over a few frames (grids settle on frame two).
+    fn overflow_of(app: &mut LegendApp, tab: Tab) -> f32 {
+        let ctx = egui::Context::default();
+        apply_workbench_style(&ctx);
+        app.tab = tab;
+        let mut worst = 0.0_f32;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| worst = app.draw_frame(ctx));
+        }
+        worst
+    }
+
+    fn nvidia_missing_dlls(vram_gib: u64) -> HardwareProbe {
+        HardwareProbe {
+            gpu_name: "NVIDIA GeForce RTX 4080".to_owned(),
+            gpu_vendor: GpuVendor::Nvidia,
+            vram_bytes: vram_gib * GIB,
+            ram_bytes: 32 * GIB,
+            os_build: 26100,
+            monitor_width: 3440,
+            monitor_height: 1440,
+            monitor_hz: 144,
+            nvidia_shader_heap_mb: Some(None),
+            nvidia_heap_can_install: true,
+            agility_sdk_version: Some(620),
+            fsr_present: true,
+            ..HardwareProbe::default()
+        }
+    }
+
+    fn worst_case_profiles() -> Vec<(&'static str, HardwareProbe)> {
+        vec![
+            ("nvidia-16gb-no-dlss", nvidia_missing_dlls(16)),
+            ("nvidia-8gb-no-dlss", nvidia_missing_dlls(8)),
+            (
+                "nvidia-32gb-blackwell-full",
+                HardwareProbe {
+                    gpu_name: "NVIDIA GeForce RTX 5090".to_owned(),
+                    dlss_present: true,
+                    dlss_fg_present: true,
+                    streamline_present: true,
+                    hags_enabled: true,
+                    ..nvidia_missing_dlls(32)
+                },
+            ),
+            (
+                "amd-8gb",
+                HardwareProbe {
+                    gpu_name: "AMD Radeon RX 7600".to_owned(),
+                    gpu_vendor: GpuVendor::Amd,
+                    vram_bytes: 8 * GIB,
+                    ram_bytes: 16 * GIB,
+                    os_build: 19045,
+                    monitor_width: 2560,
+                    monitor_height: 1440,
+                    monitor_hz: 60,
+                    fsr_present: true,
+                    ..HardwareProbe::default()
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_tab_fits_the_design_canvas_without_scrollbars_on_worst_case_hardware() {
+        let mut failures = Vec::new();
+        for (name, hw) in worst_case_profiles() {
+            for banner in [false, true] {
+                let mut app = LegendApp::for_layout_test(LauncherConfig::default(), GraphicsSettings::default(), hw.clone());
+                if banner {
+                    *app.update_state.lock().unwrap() = UpdateCheckState::UpdateAvailable(ReleaseInfo {
+                        tag: "v9.9.9".to_owned(),
+                        version: crate::updater::SemVer::parse("9.9.9").unwrap(),
+                        html_url: REPO_URL.to_owned(),
+                        notes: String::new(),
+                        zip_asset: None,
+                        checksum_asset: None,
+                    });
+                }
+                for tab in [Tab::Play, Tab::Graphics, Tab::SystemCache, Tab::UpdatesCredits] {
+                    let overflow = overflow_of(&mut app, tab);
+                    if overflow > 0.5 {
+                        failures.push(format!("{name} banner={banner} {tab:?}: {overflow:.1} pt"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "content clipped past the canvas:\n{}", failures.join("\n"));
+    }
 }
