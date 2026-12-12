@@ -445,57 +445,60 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     };
     let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
     let mut code = ffx::ERROR;
-    let mut ran = false;
-    crate::list::with_state(title_list, |list, state| {
-        ran = true;
-        // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
-        crate::cardzones::own(list, "layer: upscaler (FSR)");
-        let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let use_common_bridge = runtime.library == ffx::Library::Amd;
-        let mut bridged: [bool; 7] = [false; 7];
-        let mut pre_common: Vec<crate::barriers::Texture> = Vec::new();
-        let mut post_common: Vec<crate::barriers::Texture> = Vec::new();
-        let mut moved: Vec<(usize, u32, u32)> = Vec::new();
-        if use_common_bridge {
-            for i in 0..7 {
-                if named[i].is_null() {
-                    continue;
-                }
-                let Some((copy, _)) = crate::resource::host_side(named[i]) else { continue };
-                if copy.rest().is_some() {
-                    continue;
-                }
-                let needs_move = title.resources[i].state & needs(i) == 0;
-                if let Some(orig_layout) = amd_common_bridge_layout(
-                    i,
-                    list.last_stated_layout(&copy),
-                    title.resources[i].state,
-                    needs_move,
-                ) {
-                    let [to_common, from_common] = crate::barriers::common_bridge(&copy.texture, orig_layout);
-                    pre_common.push(to_common);
-                    post_common.push(from_common);
-                    bridged[i] = true;
-                } else if needs_move {
-                    moved.push((i, legacy_state(title.resources[i].state), legacy_state(needs(i))));
-                }
+    let Some(list) = crate::list::host_list(title_list) else {
+        SKIPPED.fetch_add(1, Relaxed);
+        return ffx::ERROR;
+    };
+    // A legacy depth transition can cut the list. Never hold its state
+    // guard across that cut and always dispatch on the continuation.
+    let named = title.resources.map(|r| r.resource as This);
+    // Each resource stated as the title states it, where that holds
+    // the runtime's use; else moved for the dispatch (module comment).
+    let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+    let use_common_bridge = runtime.library == ffx::Library::Amd;
+    let mut bridged: [bool; 7] = [false; 7];
+    let mut pre_common: Vec<crate::barriers::Texture> = Vec::new();
+    let mut post_common: Vec<crate::barriers::Texture> = Vec::new();
+    let mut moved: Vec<(usize, u32, u32)> = Vec::new();
+    if use_common_bridge {
+        for i in 0..7 {
+            if named[i].is_null() {
+                continue;
             }
-        } else {
-            moved = (0..7)
-                .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-                .filter(|&i| title.resources[i].state & needs(i) == 0)
-                .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-                .collect();
+            let Some((copy, _)) = crate::resource::host_side(named[i]) else { continue };
+            if copy.rest().is_some() {
+                continue;
+            }
+            let needs_move = title.resources[i].state & needs(i) == 0;
+            if let Some(orig_layout) = amd_common_bridge_layout(
+                i,
+                list.last_stated_layout(&copy),
+                title.resources[i].state,
+                needs_move,
+            ) {
+                let [to_common, from_common] = crate::barriers::common_bridge(&copy.texture, orig_layout);
+                pre_common.push(to_common);
+                post_common.push(from_common);
+                bridged[i] = true;
+            } else if needs_move {
+                moved.push((i, legacy_state(title.resources[i].state), legacy_state(needs(i))));
+            }
         }
-        if !pre_common.is_empty() {
-            crate::barriers::record_raw(list.cmd7(), &[], &pre_common);
-        }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
+    } else {
+        moved = (0..7)
+            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
+            .filter(|&i| title.resources[i].state & needs(i) == 0)
+            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+            .collect();
+    }
+    if !pre_common.is_empty() {
+        crate::barriers::record_raw(list.cmd7(), &[], &pre_common);
+    }
+    for &(i, from, to) in &moved {
+        crate::barriers::title_transition(title_list, named[i] as usize, u32::MAX, from, to);
+    }
+    crate::list::with_state(title_list, |list, state| {
+        crate::cardzones::own(list, "layer: upscaler (FSR)");
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
@@ -545,12 +548,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-        }
-        if !post_common.is_empty() {
-            crate::barriers::record_raw(list.cmd7(), &[], &post_common);
-        }
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
@@ -563,6 +560,18 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
+    });
+    for &(i, from, to) in &moved {
+        crate::barriers::title_transition(title_list, named[i] as usize, u32::MAX, to, from);
+    }
+    if !post_common.is_empty() {
+        let list = crate::list::host_list(title_list).expect("upscaler continuation");
+        crate::barriers::record_raw(list.cmd7(), &[], &post_common);
+    }
+    if code == ffx::OK {
+        // Input copies require the title layouts restored above. The
+        // transitions may have moved recording to a new command list.
+        let list = crate::list::host_list(title_list).expect("upscaler input copies");
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
         crate::dlssfg::dispatched(
@@ -584,9 +593,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             },
         );
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-    });
-    if !ran {
-        SKIPPED.fetch_add(1, Relaxed);
     }
     code
 }

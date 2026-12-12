@@ -473,9 +473,12 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
 /// where an entry takes the whole texture out of UNORDERED_ACCESS.
-pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture; 2] {
+pub(crate) fn depth_written(texture: &crate::resource::HostTexture, sub: [u32; 6]) -> [Texture; 2] {
     use windows::core::Interface;
-    let resource = texture.texture.as_raw();
+    plane_barriers(texture.texture.as_raw(), sub)
+}
+
+fn plane_barriers(resource: *mut core::ffi::c_void, sub: [u32; 6]) -> [Texture; 2] {
     let (common, write) = (LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE);
     [
         Texture {
@@ -483,7 +486,7 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
             layout: [common, write],
             resource,
-            sub: WHOLE,
+            sub,
             flags: 0,
         },
         Texture {
@@ -491,7 +494,7 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
             layout: [write, common],
             resource,
-            sub: WHOLE,
+            sub,
             flags: 0,
         },
     ]
@@ -1339,7 +1342,7 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
-pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+pub(crate) fn title_groups(this: crate::object::This, count: u32, groups: *const u8) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -1348,6 +1351,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.host_access();
         read.dedup_kept();
+        let Some(list) = crate::list::host_list(this) else { return false };
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1366,12 +1370,23 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         let is_compute = list.is_compute();
+        let copy_out = |target: &HostList| {
+            for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+                target.twin_out(&read.copies[*at], twin, *sub);
+            }
+        };
+        // At UAV exit the actual depth plane is still COMMON. The consumer
+        // transition must be on the continuation, after the graphics draw.
+        let list = if is_compute && read.twins.iter().any(|(into, _, twin, _)| !into && twin.plane.is_some()) {
+            crate::list::bridge_planes(this, copy_out);
+            crate::list::host_list(this).expect("compute continuation")
+        } else {
+            copy_out(list);
+            list
+        };
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             let after = if is_compute { compute_layout(texture.layout[1]) } else { texture.layout[1] };
             list.stated(&read.copies[at], texture.sub, after, says);
-        }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -1403,13 +1418,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 #[allow(dead_code)]
-pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    title_transitions(list, &[(resource, subresource, before, after)]);
+pub(crate) fn title_transition(this: crate::object::This, resource: usize, subresource: u32, before: u32, after: u32) {
+    title_transitions(this, &[(resource, subresource, before, after)]);
 }
 
 /// Batched legacy transitions of title textures from one `ResourceBarrier` call,
 /// emitted as a single enhanced `Barrier` call via [`title_groups`].
-pub(crate) fn title_transitions(list: &HostList, entries: &[(usize, u32, u32, u32)]) {
+pub(crate) fn title_transitions(this: crate::object::This, entries: &[(usize, u32, u32, u32)]) {
     if entries.is_empty() {
         return;
     }
@@ -1441,7 +1456,7 @@ pub(crate) fn title_transitions(list: &HostList, entries: &[(usize, u32, u32, u3
             count: entries.len() as u32,
             records: records.as_ptr().cast(),
         };
-        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        title_groups(this, 1, std::ptr::from_ref(&group).cast());
     } else {
         let records: Vec<TextureRecord> = entries.iter().map(make).collect();
         let group = Group {
@@ -1449,7 +1464,7 @@ pub(crate) fn title_transitions(list: &HostList, entries: &[(usize, u32, u32, u3
             count: records.len() as u32,
             records: records.as_ptr().cast(),
         };
-        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        title_groups(this, 1, std::ptr::from_ref(&group).cast());
     }
 }
 
@@ -2118,6 +2133,20 @@ mod tests {
         assert_eq!(r.kept.len(), 5);
         r.dedup_kept();
         assert_eq!(r.kept, vec![a, b]);
+    }
+
+    #[test]
+    fn plane_pass_restores_common_before_compute_consumer_transition() {
+        for sub in [WHOLE, [1, 2, 1, 2, 0, 1]] {
+            let [write, back] = plane_barriers(std::ptr::null_mut(), sub);
+            let exit = side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_ALL_SHADING, true);
+            let consumer = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, true);
+            assert_eq!(write.layout, [exit.0, LAYOUT_DEPTH_STENCIL_WRITE]);
+            assert_eq!(back.layout, [LAYOUT_DEPTH_STENCIL_WRITE, exit.0]);
+            assert_eq!(back.layout[1], LAYOUT_COMMON);
+            assert_eq!(consumer.0, LAYOUT_GENERIC_READ);
+            assert_eq!((write.sub, back.sub), (sub, sub));
+        }
     }
 
     #[test]

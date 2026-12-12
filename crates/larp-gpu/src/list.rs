@@ -664,6 +664,28 @@ fn cut_with(
     }
 }
 
+/// Close the compute producer, record exactly the plane work on DIRECT,
+/// then restore title state on a new compute list. The ordinary Part machinery
+/// keeps waits, repeats, uploads and leases with their original submission.
+pub(crate) fn bridge_planes(this: This, record: impl FnOnce(&crate::host::HostList)) {
+    let direct = fresh_list(false).unwrap_or_else(|| crate::host::fail(format_args!("no list for depth planes")));
+    let next = fresh_list(true).unwrap_or_else(|| crate::host::fail(format_args!("no compute continuation")));
+    // SAFETY: the title records on one thread. The caller has ended its borrow
+    // of the current list and will reacquire it after this cut.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let current = list.host.take().expect("compute producer");
+    let open = crate::query::hand_over(&current);
+    current.close();
+    list.earlier.push(Part { waits: std::mem::take(&mut list.gate), host: current });
+    record(&direct);
+    direct.close();
+    list.earlier.push(Part { waits: Vec::new(), host: direct });
+    let host = list.host.insert(next);
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
+    crate::query::take_over(host, open);
+    replay_open_pix_if(list, list.host.as_ref().unwrap(), crate::pix::forward_enabled());
+}
+
 /// The memory value waits have named, as the 8-byte words they read: a
 /// bottom-of-pipe value write into one of them ends its host list
 /// ([`end_at_write`]). The title waits for values in slots it keeps for
@@ -1233,7 +1255,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
-    if let Some(list) = host_list(this)
+    if host_list(this).is_some()
         && !barriers.is_null()
     {
         // SAFETY: the title passes `count` barriers.
@@ -1244,8 +1266,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(b, &mut tex_transitions))
             .collect();
         if !tex_transitions.is_empty() {
-            crate::barriers::title_transitions(list, &tex_transitions);
+            crate::barriers::title_transitions(this, &tex_transitions);
         }
+        let list = host_list(this).expect("title list after texture transitions");
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -2759,12 +2782,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
-    if count > 0
-        && let Some(list) = host_list(this)
-    {
-        let _orders = crate::barriers::title_groups(list, count, groups);
+    if count > 0 && host_list(this).is_some() {
+        let _orders = crate::barriers::title_groups(this, count, groups);
         #[cfg(feature = "diagnostics")]
-        if _orders {
+        if _orders && let Some(list) = host_list(this) {
             crate::barriers::title_ordered_indirect(list);
         }
     }
