@@ -14,6 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use larp_gpu::adapter::{EXIT_UNSUPPORTED_GPU, PROBE_FAILED, REFUSAL, SUPPORT};
 
 use crate::c64_intro::{
     IntroHandle, boot_progress_from_log_line, parse_prewarm_line, process_has_visible_window,
@@ -241,11 +242,6 @@ fn append_fg_backend_envs(
     }
 }
 
-/// Exit code used by `larp-gpu::host` when the GPU lacks required D3D12 features
-/// (e.g. `SV_Barycentrics`, SM 6.6 Mesh Shaders, or DXR — such as Intel Arc A-Series,
-/// GTX 10-series, or RX 5000 / RDNA 1).
-const EXIT_UNSUPPORTED_GPU: i32 = 78;
-
 /// Strips ANSI SGR escape sequences (`\x1b[...m`) from log lines for clean native dialogs.
 fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -276,6 +272,14 @@ fn extract_log_error_summary(log_path: &Path) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
+    // A later generic failure line must not hide the per-adapter diagnoses.
+    if let Some((prefix, detail)) = cleaned.iter().rev().find_map(|line| {
+        [REFUSAL, PROBE_FAILED].into_iter().find_map(|prefix| line.split_once(prefix).map(|p| (prefix, p.1)))
+    }) {
+        // Old logs can still end in a retired troubleshooting URL.
+        let detail = detail.split("https://").next().unwrap_or(detail).trim_end();
+        return Some(format!("{prefix}{detail}"));
+    }
     let priority = cleaned.iter().rev().find(|l| {
         let low = l.to_ascii_lowercase();
         low.contains("unsupported gpu")
@@ -296,22 +300,28 @@ fn extract_log_error_summary(log_path: &Path) -> Option<String> {
 fn format_launch_failure(stage: &str, exit_code: Option<i32>, log_path: &Path) -> String {
     let detail = extract_log_error_summary(log_path)
         .unwrap_or_else(|| "No diagnostic output was written to the log.".to_owned());
-    let hint = if exit_code == Some(EXIT_UNSUPPORTED_GPU)
-        || detail.to_ascii_lowercase().contains("unsupported gpu")
-    {
-        "\n\nYour GPU or current graphics driver does not support a required D3D12 capability \
-         (SV_Barycentrics, SM 6.6 Mesh Shaders, DXR 1.1, or Enhanced Barriers).\n\
-         Note: Intel Arc A-Series (Alchemist), GTX 10-series, and RX 5000 / RDNA 1 lack \
-         required hardware capabilities and are currently not supported."
-    } else {
-        "\n\nCheck that D3D12\\D3D12Core.dll (Agility SDK 1.620) is present beside Legend-FAC.exe \
-         and your GPU driver is up to date."
-    };
     let code_str = exit_code.map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+    let title = format!("Legend failed during {stage} (exit code {code_str}).");
+    if let Some(reason) = detail.strip_prefix(PROBE_FAILED) {
+        return format!(
+            "{title}\n\nD3D12 could not verify all adapters.\n{}\n\n\
+             Check the graphics driver and Agility SDK, then rescan.\n{SUPPORT}\n\nFull log\n{}",
+            reason.replace(" | ", "\n\n"),
+            log_path.display(),
+        );
+    }
+    if exit_code == Some(EXIT_UNSUPPORTED_GPU) || detail.to_ascii_lowercase().contains("unsupported gpu") {
+        let adapters = detail.strip_prefix(REFUSAL).unwrap_or(&detail).replace(" | ", "\n\n");
+        return format!(
+            "{title}\n\nD3D12 hardware check\n{adapters}\n\n{}\n\n{SUPPORT}\n\nFull log\n{}",
+            crate::system_probe::GPU_HELP,
+            log_path.display(),
+        );
+    }
     format!(
-        "Legend failed during {stage} (exit code {code_str}).\n\n\
-         Details:\n{detail}{hint}\n\n\
-         Full log:\n{}",
+        "{title}\n\nDetails:\n{detail}\n\n\
+         Check that D3D12\\D3D12Core.dll (Agility SDK 1.620) is present beside Legend-FAC.exe \
+         and your GPU driver is up to date.\n\nFull log:\n{}",
         log_path.display()
     )
 }
@@ -623,7 +633,8 @@ mod tests {
         fs::write(
             &log_path,
             "\x1b[2m2026-12-11T16:00:00Z\x1b[0m \x1b[32mINFO\x1b[0m host device: selected adapter\n\
-             \x1b[2m2026-12-11T16:00:00Z\x1b[0m \x1b[31mERROR\x1b[0m larp_gpu::host: host device: unsupported GPU: it does not support SV_Barycentrics\n",
+             \x1b[2m2026-12-11T16:00:00Z\x1b[0m \x1b[31mERROR\x1b[0m larp_gpu::host: host device: unsupported GPU: Intel UHD Graphics (128 MiB VRAM, driver 1.2.3.4) — SV_Barycentrics=false | Intel Arc A-Series (8192 MiB VRAM, driver 5.6.7.8) — SV_Barycentrics=false\n\
+             ERROR shader prewarm failed\n",
         )
         .unwrap();
 
@@ -635,6 +646,16 @@ mod tests {
         assert!(body.contains("exit code 78"), "{body}");
         assert!(body.contains("SV_Barycentrics"), "{body}");
         assert!(body.contains("Intel Arc A-Series"), "{body}");
+        assert!(body.contains("Intel UHD Graphics (128 MiB VRAM, driver 1.2.3.4)"), "{body}");
+        assert!(body.contains("dedicated GPU") && body.contains("Windows Settings"), "{body}");
+        assert!(body.contains("github.com/fixafail/Legend") && body.contains("https://fluxer.fixafail.dev/"));
+        assert!(!body.contains("github.com/larpcity/"));
+        fs::write(&log_path, format!("{REFUSAL}SV_Barycentrics missing. https://github.com/larpcity/old")).unwrap();
+        let legacy = format_launch_failure("engine startup", Some(EXIT_UNSUPPORTED_GPU), &log_path);
+        assert!(legacy.contains("SV_Barycentrics") && !legacy.contains("github.com/larpcity/"));
+        fs::write(&log_path, format!("{PROBE_FAILED}GPU X — DXR query failed")).unwrap();
+        let probe = format_launch_failure("engine startup", Some(1), &log_path);
+        assert!(probe.contains("GPU X") && probe.contains("could not verify") && !probe.contains("unsupported"));
 
         let _ = fs::remove_file(&log_path);
     }

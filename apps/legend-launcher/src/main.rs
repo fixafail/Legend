@@ -83,6 +83,8 @@ fn main() {
         return;
     }
 
+    // Match engine mode before the first D3D12 device, including the inbox fallback.
+    larp::choose_agility();
     let (phys_w, phys_h, os_scale) = detect_primary_monitor_metrics();
     let (initial_zoom, [init_w, init_h]) = compute_responsive_scale(phys_w, phys_h, os_scale);
 

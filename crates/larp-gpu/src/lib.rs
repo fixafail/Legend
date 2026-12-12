@@ -15,6 +15,12 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// Use the oracle's existing MSVC test-only Agility exports and inbox fallback.
+// Staging D3D12Core.dll alone does not select it for the GPU unit-test binary.
+#[cfg(all(test, windows, target_env = "msvc"))]
+#[path = "../../larp-shader/tests/rdna2_oracle/agility.rs"]
+mod test_agility;
+
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -143,6 +149,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use host::adapter;
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,

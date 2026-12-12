@@ -13,6 +13,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // The unit-test executable chooses its local SDK before d3d12.dll loads.
+        // These link arguments do not propagate to consumers of the rlib.
+        println!("cargo:rustc-link-arg=/DELAYLOAD:d3d12.dll");
+        println!("cargo:rustc-link-arg=delayimp.lib");
+    }
     cc::Build::new()
         .cpp(true)
         .std("c++17")

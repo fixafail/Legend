@@ -1,7 +1,7 @@
 //! Hardware, runtime DLL, Agility SDK, and shader/pipeline cache inspection.
 //!
-//! Uses DXGI adapter enumeration only (ZERO D3D12 device creation!) and
-//! `GlobalMemoryStatusEx` for system RAM.
+//! Shares the runtime's hardware selection policy. Temporary D3D12 devices
+//! are released before the dashboard opens.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -65,6 +65,7 @@ impl CacheStats {
 #[derive(Debug, Clone, Default)]
 pub struct HardwareProbe {
     pub gpu_name: String,
+    pub gpu_warning: Option<String>,
     pub gpu_vendor: GpuVendor,
     pub vram_bytes: u64,
     pub ram_bytes: u64,
@@ -156,7 +157,10 @@ impl HardwareProbe {
 
 /// Runs a complete hardware, runtime DLL, NVIDIA DRS heap, and cache inspection.
 pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> HardwareProbe {
-    let (gpu_name, gpu_vendor, vram_bytes) = detect_primary_gpu();
+    let (gpu_name, gpu_vendor, vram_bytes, gpu_warning) = match larp_gpu::adapter::preflight() {
+        Ok(gpu) => (gpu.name, GpuVendor::from_pci_id(gpu.vendor), gpu.vram_bytes, None),
+        Err(detail) => (String::new(), GpuVendor::Unknown, 0, Some(gpu_warning(&detail))),
+    };
     let ram_bytes = detect_system_ram();
     let os_build = detect_windows_build();
     let (monitor_width, monitor_height, monitor_hz) = detect_primary_monitor_mode();
@@ -197,6 +201,7 @@ pub fn inspect_system(cfg: &LauncherConfig, settings_pipeline_dir: &str) -> Hard
 
     HardwareProbe {
         gpu_name,
+        gpu_warning,
         gpu_vendor,
         vram_bytes,
         ram_bytes,
@@ -621,51 +626,24 @@ fn detect_primary_monitor_mode() -> (u32, u32, u32) {
     (1920, 1080, 60)
 }
 
-#[cfg(windows)]
-fn detect_primary_gpu() -> (String, GpuVendor, u64) {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+pub(crate) const GPU_HELP: &str = "Update your graphics driver. On a hybrid PC, choose the dedicated GPU for \
+    Legend-FAC.exe in Windows Settings > System > Display > Graphics. If the hardware lacks a required feature, \
+    use a compatible GPU.";
 
-    // SAFETY: Pure DXGI enumeration — creates NO D3D12 device.
-    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
-        return (String::new(), GpuVendor::Unknown, 0);
-    };
-
-    let mut best: Option<(String, GpuVendor, u64)> = None;
-    for index in 0..16u32 {
-        // SAFETY: Valid factory instance and sequential adapter index.
-        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
-            break;
-        };
-        // SAFETY: Valid IDXGIAdapter1 instance.
-        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-            continue;
-        };
-        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-            continue;
-        }
-        let nul = desc
-            .Description
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(desc.Description.len());
-        let name = String::from_utf16_lossy(&desc.Description[..nul]).trim().to_owned();
-        let vendor = GpuVendor::from_pci_id(desc.VendorId);
-        let vram = desc.DedicatedVideoMemory as u64;
-        if best.as_ref().is_none_or(|b| vram > b.2) {
-            best = Some((name, vendor, vram));
-        }
-    }
-    best.unwrap_or_else(|| (String::new(), GpuVendor::Unknown, 0))
-}
-
-#[cfg(not(windows))]
-fn detect_primary_gpu() -> (String, GpuVendor, u64) {
-    (String::new(), GpuVendor::Unknown, 0)
+fn gpu_warning(detail: &str) -> String {
+    format!("No GPU passed the D3D12 check.\n{}\n{GPU_HELP}", detail.replace(" | ", "\n"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_banner_preserves_each_failure_and_explains_hybrid_selection() {
+        let warning = gpu_warning("Intel iGPU — SV_Barycentrics=false | AMD discrete — DXR 1.0");
+        assert!(warning.contains("Intel iGPU — SV_Barycentrics=false\nAMD discrete — DXR 1.0"));
+        assert!(warning.contains("driver") && warning.contains("dedicated GPU") && warning.contains("hardware"));
+    }
 
     #[test]
     fn formats_byte_sizes_cleanly() {

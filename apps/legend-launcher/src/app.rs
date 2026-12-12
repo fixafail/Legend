@@ -111,7 +111,10 @@ impl LegendApp {
         let hw = inspect_system(&cfg, &gfx.pipeline_cache_dir);
 
         let mut status_line = "Ready — Protected Mode active · game directory is strictly read-only.".to_owned();
-        if !cfg_existed && !ini_existed {
+        if hw.gpu_warning.is_some() {
+            // A failed probe must not overwrite saved preferences with an unknown GPU's defaults.
+            status_line = "D3D12 hardware check failed. Review the GPU warning on the Play tab.".to_owned();
+        } else if !cfg_existed && !ini_existed {
             // First run: auto-configure every setting cleanly for the detected GPU, VRAM, RAM & monitor.
             apply_preset(HardwarePreset::AutoRecommended, &hw, &mut cfg, &mut gfx);
             let _ = cfg.save(&cfg_path);
@@ -195,7 +198,9 @@ impl LegendApp {
     }
 
     fn save_all(&mut self) -> bool {
-        let _ = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
+        if self.hw.gpu_warning.is_none() {
+            let _ = sanitize_for_stability(&self.hw, &mut self.cfg, &mut self.gfx);
+        }
         if let Err(e) = self.cfg.save(&self.cfg_path) {
             self.set_status(format!("Could not save launcher config: {e}"), true);
             return false;
@@ -333,7 +338,7 @@ impl LegendApp {
     }
 
     fn handle_launch_click(&mut self, ctx: &egui::Context) {
-        if !self.save_all() {
+        if !self.save_all() || self.hw.gpu_warning.is_some() {
             return;
         }
         // Automatically raise NVIDIA's 512 MiB default shader heap to 2048 MiB ONCE before spawning
@@ -614,12 +619,14 @@ impl LegendApp {
                 ui,
                 "GPU",
                 &self.hw.short_gpu_label(),
-                if self.hw.vram_bytes > 0 {
+                if self.hw.gpu_warning.is_some() {
+                    LedStatus::Error
+                } else if self.hw.vram_bytes > 0 {
                     LedStatus::Ok
                 } else {
                     LedStatus::Warn
                 },
-                Some(&self.hw.gpu_name),
+                Some(self.hw.gpu_warning.as_deref().unwrap_or(&self.hw.gpu_name)),
             );
             led_pill(
                 ui,
@@ -704,6 +711,14 @@ impl LegendApp {
 
         ui.add_space(10.0);
 
+        if let Some(message) = &self.hw.gpu_warning {
+            egui::ScrollArea::vertical()
+                .id_salt("gpu_preflight")
+                .max_height(120.0)
+                .show(ui, |ui| callout_banner(ui, LedStatus::Error, message));
+            ui.add_space(6.0);
+        }
+
         // 2. Title Executable Selector Card.
         workbench_card(ui, |ui| {
             section_heading(ui, "Title Executable (Read-Only)");
@@ -767,7 +782,8 @@ impl LegendApp {
             .show_inside(ui, |ui| {
                 workbench_card(ui, |ui| {
                     let can_launch = self.cfg.valid_game_exe().is_some()
-                        && !self.hw.missing_win10_agility_sdk();
+                        && !self.hw.missing_win10_agility_sdk()
+                        && self.hw.gpu_warning.is_none();
                     ui.horizontal(|ui| {
                         let cta = amber_cta_button(ui, "LAUNCH LEGEND", can_launch);
                         if cta.clicked() && can_launch {
@@ -776,6 +792,8 @@ impl LegendApp {
                         if !can_launch {
                             let reason = if self.hw.missing_win10_agility_sdk() {
                                 "Place D3D12\\D3D12Core.dll (Agility SDK 1.620) beside Legend-FAC.exe (required on Windows 10)"
+                            } else if let Some(message) = &self.hw.gpu_warning {
+                                message.as_str()
                             } else {
                                 "Select game_scarlett_master.exe above to enable launch"
                             };

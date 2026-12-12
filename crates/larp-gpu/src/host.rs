@@ -14,7 +14,6 @@ use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo,
 };
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -2623,8 +2622,6 @@ pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
         Ok(host) => {
-            require_shader_caps(&host.device);
-            require_ray_queries(&host.device);
             note_native_16bit(&host.device);
             Some(host)
         }
@@ -2651,36 +2648,7 @@ pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
     asked.is_ok().then_some(options.BarycentricsSupported.as_bool())
 }
 
-/// Whether the device runs mesh shaders at shader model 6.6
-/// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
-/// if a required query fails.
-pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-    // SAFETY: a plain query into a struct of its size.
-    unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS7,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    }
-    .ok()?;
-    if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
-        return Some(false);
-    }
-    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-        HighestShaderModel: D3D_SHADER_MODEL_6_6,
-    };
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_SHADER_MODEL,
-            (&raw mut model).cast(),
-            size_of_val(&model) as u32,
-        )
-    };
-    asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
-}
+pub mod adapter;
 
 /// Whether the device runs native 16-bit shader operations
 /// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), `None` if the query
@@ -2742,242 +2710,10 @@ fn the_missing_native_16bit_warning_says_what_runs_instead() {
     assert!(native_16bit_missing(true).contains("vkd3d-proton"));
 }
 
-/// What a host device's non-optional D3D12 shader capabilities
-/// (`SV_Barycentrics` and mesh shaders at SM 6.6) mean for a run.
-#[derive(Debug, PartialEq, Eq)]
-enum RequiredShaderCaps {
-    Supported,
-    Unknown {
-        barycentrics_unknown: bool,
-        mesh_shaders_unknown: bool,
-    },
-    Refused {
-        missing_barycentrics: bool,
-        missing_mesh_shaders: bool,
-    },
-}
-
-/// The verdict for a device's `SV_Barycentrics` and SM 6.6 mesh shader probes
-/// (`None`: the query failed). Any confirmed `Some(false)` refuses startup even
-/// if the other query returned `None`.
-fn required_shader_caps(barycentrics: Option<bool>, mesh_shaders: Option<bool>) -> RequiredShaderCaps {
-    let missing_barycentrics = barycentrics == Some(false);
-    let missing_mesh_shaders = mesh_shaders == Some(false);
-    if missing_barycentrics || missing_mesh_shaders {
-        return RequiredShaderCaps::Refused {
-            missing_barycentrics,
-            missing_mesh_shaders,
-        };
-    }
-    let barycentrics_unknown = barycentrics.is_none();
-    let mesh_shaders_unknown = mesh_shaders.is_none();
-    if barycentrics_unknown || mesh_shaders_unknown {
-        return RequiredShaderCaps::Unknown {
-            barycentrics_unknown,
-            mesh_shaders_unknown,
-        };
-    }
-    RequiredShaderCaps::Supported
-}
-
-fn shader_cap_names(barycentrics: bool, mesh_shaders: bool) -> &'static str {
-    match (barycentrics, mesh_shaders) {
-        (true, true) => "SV_Barycentrics and mesh shaders (SM 6.6)",
-        (true, false) => "SV_Barycentrics",
-        (false, true) => "mesh shaders (SM 6.6)",
-        (false, false) => "required D3D12 shader capabilities",
-    }
-}
-
 /// Under Wine/Proton these D3D12 shader capabilities come from vkd3d-proton
 /// and the underlying Vulkan driver.
 const WINE_SHADER_CAPS: &str = " Under Wine/Proton these capabilities come from vkd3d-proton: check that \
                                 vkd3d-proton and the Vulkan driver are current.";
-
-/// The text a run refused for missing `SV_Barycentrics` and/or SM 6.6 mesh
-/// shaders stops with. There is no software fallback for either capability.
-fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, wine: bool) -> String {
-    let missing = shader_cap_names(missing_barycentrics, missing_mesh_shaders);
-    format!(
-        "host device: unsupported GPU: it does not support {missing}, which translated pipelines require \
-         (D3D12 would refuse them with E_INVALIDARG and the world would not draw). This is a missing GPU \
-         capability, not a lost device. GPUs lacking required D3D12 shader capabilities (GTX 10-series, \
-         RX 5000 / RDNA 1, Vega, many integrated GPUs) are not supported: {SUPPORTED_GPUS}.{}",
-        if wine { WINE_SHADER_CAPS } else { "" }
-    )
-}
-
-/// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
-/// (SM 6.6), before `require_ray_queries` runs so cards without these
-/// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
-fn require_shader_caps(device: &ID3D12Device) {
-    let barycentrics = barycentrics_supported(device);
-    let mesh_shaders = mesh_shaders_supported(device);
-    match required_shader_caps(barycentrics, mesh_shaders) {
-        RequiredShaderCaps::Supported => {}
-        RequiredShaderCaps::Unknown {
-            barycentrics_unknown,
-            mesh_shaders_unknown,
-        } => {
-            tracing::warn!(
-                "host device: {} support could not be read; continuing without startup refusal",
-                shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
-            );
-        }
-        RequiredShaderCaps::Refused {
-            missing_barycentrics,
-            missing_mesh_shaders,
-        } => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!(
-                "{}",
-                shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
-            );
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device missing required shader capabilities");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn required_shader_caps_covers_all_probe_combinations() {
-    assert_eq!(required_shader_caps(Some(true), Some(true)), RequiredShaderCaps::Supported);
-
-    assert_eq!(
-        required_shader_caps(Some(false), Some(true)),
-        RequiredShaderCaps::Refused {
-            missing_barycentrics: true,
-            missing_mesh_shaders: false,
-        }
-    );
-    assert_eq!(
-        required_shader_caps(Some(true), Some(false)),
-        RequiredShaderCaps::Refused {
-            missing_barycentrics: false,
-            missing_mesh_shaders: true,
-        }
-    );
-    assert_eq!(
-        required_shader_caps(Some(false), Some(false)),
-        RequiredShaderCaps::Refused {
-            missing_barycentrics: true,
-            missing_mesh_shaders: true,
-        }
-    );
-    assert_eq!(
-        required_shader_caps(Some(false), None),
-        RequiredShaderCaps::Refused {
-            missing_barycentrics: true,
-            missing_mesh_shaders: false,
-        }
-    );
-    assert_eq!(
-        required_shader_caps(None, Some(false)),
-        RequiredShaderCaps::Refused {
-            missing_barycentrics: false,
-            missing_mesh_shaders: true,
-        }
-    );
-
-    assert_eq!(
-        required_shader_caps(None, Some(true)),
-        RequiredShaderCaps::Unknown {
-            barycentrics_unknown: true,
-            mesh_shaders_unknown: false,
-        }
-    );
-    assert_eq!(
-        required_shader_caps(Some(true), None),
-        RequiredShaderCaps::Unknown {
-            barycentrics_unknown: false,
-            mesh_shaders_unknown: true,
-        }
-    );
-    assert_eq!(
-        required_shader_caps(None, None),
-        RequiredShaderCaps::Unknown {
-            barycentrics_unknown: true,
-            mesh_shaders_unknown: true,
-        }
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn shader_caps_refusal_names_missing_caps_and_cards() {
-    for wine in [false, true] {
-        let bary_only = shader_caps_refusal(true, false, wine);
-        assert!(bary_only.contains("SV_Barycentrics"), "{bary_only}");
-        assert!(!bary_only.contains("mesh shaders"), "{bary_only}");
-
-        let mesh_only = shader_caps_refusal(false, true, wine);
-        assert!(mesh_only.contains("mesh shaders (SM 6.6)"), "{mesh_only}");
-        assert!(!mesh_only.contains("SV_Barycentrics"), "{mesh_only}");
-
-        let both = shader_caps_refusal(true, true, wine);
-        assert!(both.contains("SV_Barycentrics"), "{both}");
-        assert!(both.contains("mesh shaders (SM 6.6)"), "{both}");
-
-        for msg in [&bary_only, &mesh_only, &both] {
-            for part in [
-                "E_INVALIDARG",
-                "This is a missing GPU capability, not a lost device.",
-                "not a lost device",
-                SUPPORTED_GPUS,
-                "GTX 10-series",
-                "RX 5000",
-                "RDNA 1",
-                "Vega",
-                "integrated GPUs",
-            ] {
-                assert!(msg.contains(part), "{part:?} in {msg}");
-            }
-            assert!(!msg.contains("LARP_ALLOW_NO_RT"), "{msg}");
-            assert!(!msg.contains("nodxr"), "{msg}");
-            assert!(!msg.to_ascii_lowercase().contains("dxr"), "{msg}");
-            if wine {
-                assert!(msg.contains("vkd3d"), "{msg}");
-                assert!(msg.contains("Vulkan"), "{msg}");
-            } else {
-                assert!(!msg.contains("vkd3d"), "{msg}");
-            }
-        }
-    }
-}
-
-/// What a host device's ray-tracing tier means for a run.
-#[derive(Debug, PartialEq, Eq)]
-enum RayQueries {
-    /// Tier 1.1 or above: the host runs the title's ray queries.
-    Supported,
-    /// Tier 1.0: the title reaches gameplay, but host ray tracing is off
-    /// (`crate::rt` needs 1.1), so indirectly lit places go dark.
-    Partial,
-    /// The tier could not be read: the run goes on, host ray tracing off.
-    Unknown,
-    /// No ray tracing, run anyway (`LARP_ALLOW_NO_RT`).
-    AllowedWithout,
-    /// No ray tracing: the run stops before the title stalls or crashes in
-    /// its first 3D scene.
-    Refused,
-}
-
-/// The verdict for a device whose ray-tracing tier (`D3D12_RAYTRACING_TIER`,
-/// e.g. 11 for 1.1) is `tier` (`None`: the query failed), given
-/// `LARP_ALLOW_NO_RT`.
-fn ray_queries(tier: Option<i32>, allow_without: bool) -> RayQueries {
-    match tier {
-        None => RayQueries::Unknown,
-        Some(t) if t >= D3D12_RAYTRACING_TIER_1_1.0 => RayQueries::Supported,
-        Some(t) if t >= D3D12_RAYTRACING_TIER_1_0.0 => RayQueries::Partial,
-        Some(_) if allow_without => RayQueries::AllowedWithout,
-        Some(_) => RayQueries::Refused,
-    }
-}
 
 /// The device's ray-tracing tier (`D3D12_OPTIONS5.RaytracingTier`), `None`
 /// if the query fails.
@@ -2993,98 +2729,6 @@ pub(crate) fn raytracing_tier(device: &ID3D12Device) -> Option<i32> {
 /// A ray-tracing tier as it is written, `1.1` for 11.
 pub(crate) fn tier_text(tier: i32) -> String {
     format!("{}.{}", tier / 10, tier % 10)
-}
-
-/// Where the GPUs larp supports are listed.
-const SUPPORTED_GPUS: &str = "https://github.com/larpcity/larp/blob/main/docs/troubleshooting-and-crashes.md";
-
-/// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
-/// lower on a capable card.
-const WINE_TIER: &str = " Under Wine/Proton the tier comes from vkd3d-proton: check that VKD3D_CONFIG has no \
-                         `nodxr` and that the driver is current.";
-
-/// The text a refused run stops with: the tier found, what larp needs, the
-/// cards it hits, where the supported GPUs are listed and how to run anyway.
-fn ray_queries_refusal(tier: i32, wine: bool) -> String {
-    format!(
-        "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and larp needs DXR \
-         (tier 1.1 for full lighting); without it the title stalls or crashes once it reaches its first 3D scene. \
-         This is a missing GPU capability, not a lost device. GPUs below DXR 1.1 (GTX 10- and 16-series, \
-         RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. LARP_ALLOW_NO_RT=1 starts \
-         the title anyway, with host ray tracing off.{}",
-        tier_text(tier),
-        if wine { WINE_TIER } else { "" }
-    )
-}
-
-/// The warning a tier-1.0 run goes on with.
-fn ray_queries_partial(wine: bool) -> String {
-    format!(
-        "host device: DXR tier 1.0: the title runs, but host ray tracing needs tier 1.1 and stays off, so \
-         indirectly lit places are dark. GPUs below DXR 1.1 are not supported: {SUPPORTED_GPUS}.{}",
-        if wine { WINE_TIER } else { "" }
-    )
-}
-
-/// Stops the run on a host device with no ray tracing, unless
-/// `LARP_ALLOW_NO_RT` allows it: the title's ray-traced work would otherwise
-/// be dropped and the title led into a stall or crash. Warns at tier 1.0 or
-/// when the tier can't be read. `create()` has one caller, `host()`, which
-/// runs this; larp_shader's `Host` makes its own device and is not checked.
-fn require_ray_queries(device: &ID3D12Device) {
-    let tier = raytracing_tier(device);
-    let wine = on_wine();
-    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
-        RayQueries::Supported => {}
-        RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
-        RayQueries::Unknown => {
-            tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
-        }
-        RayQueries::AllowedWithout => tracing::warn!(
-            tier = %tier_text(tier.unwrap_or(0)),
-            "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off and its work is \
-             dropped; expect stalls or a crash in 3D scenes"
-        ),
-        RayQueries::Refused => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device below DXR tier 1.0");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
-        }
-    }
-}
-
-/// The process' exit code for a GPU without ray tracing (not 3: that is
-/// `abort()`'s on Windows and under Wine).
-const EXIT_UNSUPPORTED_GPU: i32 = 78;
-
-#[cfg(test)]
-#[test]
-fn only_a_device_without_ray_tracing_is_refused() {
-    let none = Some(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0);
-    assert_eq!(ray_queries(none, false), RayQueries::Refused);
-    assert_eq!(ray_queries(none, true), RayQueries::AllowedWithout);
-    for allow in [false, true] {
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_0.0), allow), RayQueries::Partial);
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0), allow), RayQueries::Supported);
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0 + 1), allow), RayQueries::Supported);
-        assert_eq!(ray_queries(None, allow), RayQueries::Unknown);
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn the_refusal_names_the_tier_the_cards_and_the_way_round() {
-    let native = ray_queries_refusal(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0, false);
-    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "LARP_ALLOW_NO_RT=1", "not a lost device", SUPPORTED_GPUS] {
-        assert!(native.contains(part), "{part:?} in {native}");
-    }
-    assert!(!native.contains("vkd3d"), "{native}");
-    assert!(ray_queries_refusal(0, true).contains("nodxr"));
-    assert!(ray_queries_partial(true).contains("nodxr") && !ray_queries_partial(false).contains("nodxr"));
 }
 
 #[cfg(test)]
@@ -3312,7 +2956,7 @@ fn create() -> windows::core::Result<Host> {
         if pix || (native && GetModuleHandleW(w!("WinPixTimingCapturer.dll")).is_ok()) {
             crate::pix::mark_attached();
         }
-        let device = create_host_device()?;
+        let device = adapter::create_host_device()?;
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
@@ -3411,12 +3055,8 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
-/// The log's `gpu` line: the card the host device is on, as a report needs
-/// it: its name, its PCI ids, the driver's version as DXGI gives it (with
-/// NVIDIA's public number for it on an NVIDIA card), its own memory and the
-/// budget the system gives this process of it.
-fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
-    let driver = match driver {
+fn driver_text(vendor: u32, driver: Option<u64>) -> String {
+    match driver {
         Some(v) => {
             let part = |shift: u32| (v >> shift) & 0xffff;
             let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
@@ -3427,7 +3067,15 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
             text
         }
         None => "driver version not given by the system".to_owned(),
-    };
+    }
+}
+
+/// The log's `gpu` line: the card the host device is on, as a report needs
+/// it: its name, its PCI ids, the driver's version as DXGI gives it (with
+/// NVIDIA's public number for it on an NVIDIA card), its own memory and the
+/// budget the system gives this process of it.
+fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
+    let driver = driver_text(vendor, driver);
     let budget = match budget_mb {
         Some(mb) => format!("the system's budget for this process {mb} MB"),
         None => "budget not given by the system".to_owned(),
@@ -3477,127 +3125,6 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
         "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
          16368 MB of its own memory, budget not given by the system"
     );
-}
-
-/// Selects the first high-performance hardware D3D12 adapter that supports
-/// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
-/// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
-/// default adapter if `IDXGIFactory6` enumeration yields none.
-unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
-    let mut last_err: Option<windows::core::Error> = None;
-    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
-        let mut idx = 0u32;
-        while let Ok(adapter) = unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-        } {
-            idx += 1;
-            let desc = unsafe { adapter.GetDesc1() }.ok();
-            if let Some(ref d) = desc
-                && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
-            {
-                continue;
-            }
-            let name = desc
-                .as_ref()
-                .map(|d| {
-                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                    String::from_utf16_lossy(&d.Description[..end])
-                })
-                .unwrap_or_else(|| format!("adapter #{idx}"));
-            let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
-            let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
-            let mut candidate: Option<ID3D12Device> = None;
-            let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
-                .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
-            match created {
-                Ok(dev) => match enhanced_barriers(&dev) {
-                    Ok(()) => {
-                        if let Some(ref d) = desc {
-                            crate::mfg::set_device_adapter(d.AdapterLuid);
-                        } else {
-                            // SAFETY: live D3D12 device.
-                            crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
-                        }
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            "host device: selected high-performance adapter"
-                        );
-                        return Ok(dev);
-                    }
-                    Err(e) => {
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            error = %e,
-                            "host device: skipping adapter without enhanced barriers"
-                        );
-                        last_err = Some(e);
-                    }
-                },
-                Err(e) => {
-                    tracing::info!(
-                        adapter = %name,
-                        vendor = format_args!("{vendor:#06x}"),
-                        vram_mb,
-                        error = %e,
-                        "host device: skipping adapter (D3D12CreateDevice failed)"
-                    );
-                    last_err = Some(e);
-                }
-            }
-        }
-    }
-    let mut device: Option<ID3D12Device> = None;
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
-    let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
-    enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
-    // SAFETY: live D3D12 device.
-    crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
-    Ok(device)
-}
-
-/// What the host device must have for the layer's barriers: D3D12 enhanced
-/// barriers (`D3D12_OPTIONS12.EnhancedBarriersSupported`), and its lists as
-/// `ID3D12GraphicsCommandList7`, whose `Barrier` records them. The title's
-/// barrier groups and the layer's own waits go to the host as enhanced
-/// barriers (`crate::barriers`), and a title texture's host texture is
-/// made in the layout the title names, which `ID3D12Device10` takes. The
-/// error names the missing one; a device without it is no host device.
-fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-    // SAFETY: writes `options` of the given size.
-    let ok = unsafe {
-        device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
-            .is_ok()
-    };
-    if !ok || !options.EnhancedBarriersSupported.as_bool() {
-        return Err(windows::core::Error::new(
-            DXGI_ERROR_UNSUPPORTED,
-            "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which \
-             the layer requires",
-        ));
-    }
-    device.cast::<ID3D12Device10>().map_err(|e| {
-        windows::core::Error::new(
-            e.code(),
-            "the host device is no ID3D12Device10 (D3D12 enhanced barriers: a texture made in a layout), which the \
-             layer requires",
-        )
-    })?;
-    crate::allocators::closed_list(crate::allocators::DIRECT, device)?
-        .cast::<ID3D12GraphicsCommandList7>()
-        .map(drop)
-        .map_err(|e| {
-            windows::core::Error::new(
-                e.code(),
-                "the host device's command lists are no ID3D12GraphicsCommandList7 (D3D12 enhanced barriers), \
-                 which the layer requires",
-            )
-        })
 }
 
 /// Places of a list's `held_lately`.
@@ -8509,7 +8036,7 @@ impl Host {
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
-            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
+            let mesh = adapter::mesh_shaders_supported(&self.device);
             tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
         })
