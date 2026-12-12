@@ -1619,7 +1619,12 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.writer.fetch_sub(1, Ordering::Release);
+        // The last writer sees the waiter's bit in the same modification
+        // order as its decrement. The uncontended path is still one RMW.
+        if self.writer.fetch_sub(1, Ordering::Release) == (WAITER | 1) {
+            self.writer.fetch_and(!WAITER, Ordering::Release);
+            crate::fence::wake_address(self.writer.as_ptr().cast());
+        }
     }
 }
 
@@ -1631,25 +1636,47 @@ fn next_generation() -> usize {
     GENERATION.fetch_add(1, Ordering::Relaxed) & 1
 }
 
+const WAITER: usize = 1 << (usize::BITS - 1);
+
+fn wait_for_shard(word: &std::sync::atomic::AtomicUsize) {
+    // SUBMIT_COALESCE excludes a second drain or parity reuse. Writers
+    // can only leave this generation. Never install a waiter on zero.
+    let Ok(count) = word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n != 0).then_some(n | WAITER)
+    }) else {
+        return;
+    };
+    let mut expected = count | WAITER;
+    while expected != 0 {
+        // SAFETY: the aligned atomic and the local comparison word are
+        // live for the call. A decrement before we park fails the comparison.
+        unsafe {
+            crate::fence::wait_on_address(
+                word.as_ptr().cast(), (&raw const expected).cast(), size_of::<usize>(), 10,
+            );
+        }
+        expected = word.load(Ordering::Acquire);
+    }
+}
+
 /// With all shard locks released (and [`SUBMIT_COALESCE`] still held so the
 /// next drain cannot wrap the 2-parity generation counter), waits until every
 /// writer of `generation` has finished copying its bytes into upload memory.
 fn writers_done(generation: usize) {
-    let mut spins = 0u32;
-    let busy = || SHARD_WRITING.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0);
-    let mut since = None;
-    while busy() {
-        spins += 1;
-        if spins < 64 {
-            std::hint::spin_loop();
-        } else {
-            since.get_or_insert_with(std::time::Instant::now);
-            std::thread::yield_now();
+    for _ in 0..64 {
+        if !any_writer_busy(generation) {
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    let since = std::time::Instant::now();
+    for shard in &SHARD_WRITING {
+        let word = &shard.0[generation];
+        if word.load(Ordering::Acquire) != 0 {
+            wait_for_shard(word);
         }
     }
-    if let Some(since) = since {
-        waited_long(since.elapsed());
-    }
+    waited_long(since.elapsed());
 }
 
 const LONG_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
@@ -4323,6 +4350,44 @@ mod tests {
         assert!(take_feed_called);
         assert_eq!(GENERATION.load(Ordering::Relaxed), gen_before + 1);
         QUEUED.store(was_queued, Ordering::Release);
+    }
+
+    #[test]
+    fn delayed_shard_wakes_submitter_only_after_last_writer_across_generations() {
+        let _guard = WRITER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _submit = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
+        for i in 0..16 {
+            let generation = next_generation();
+            let shard = &SHARD_WRITING[i % MAX_SHARDS].0;
+            let writer = &shard[generation];
+            let next = &shard[generation ^ 1];
+            let ticket = |word: &'static std::sync::atomic::AtomicUsize| {
+                word.fetch_add(1, Ordering::AcqRel);
+                Pending { src: 0, dst: std::ptr::null_mut(), len: 0, writer: word }
+            };
+            let first = ticket(writer);
+            let last = ticket(writer);
+            let later = ticket(next);
+            std::thread::scope(|scope| {
+                let submit = scope.spawn(|| writers_done(generation));
+                let start = std::time::Instant::now();
+                while writer.load(Ordering::Acquire) & WAITER == 0 && start.elapsed().as_secs() < 5 {
+                    std::thread::yield_now();
+                }
+                let armed = writer.load(Ordering::Acquire);
+                drop(first);
+                let remaining = writer.load(Ordering::Acquire);
+                let early = submit.is_finished();
+                drop(last);
+                submit.join().unwrap();
+                assert_eq!(armed, WAITER | 2);
+                assert_eq!(remaining, WAITER | 1);
+                assert!(!early);
+                assert_eq!(writer.load(Ordering::Acquire), 0);
+                assert_eq!(next.load(Ordering::Acquire), 1);
+            });
+            drop(later);
+        }
     }
 
     #[test]

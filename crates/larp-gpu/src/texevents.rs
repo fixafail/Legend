@@ -3740,6 +3740,33 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
 }
 
+// Scan under the queue lock, finish reads without it. The queue stays
+// intact for release(). Only the submitter takes uploads. A worker can
+// return Reading to Waiting, so the entire snapshot must be settled by
+// the blocking reader before its prefix can be skipped.
+fn drain_uploads<T, R>(
+    mut scan: impl FnMut(usize, &mut Vec<T>) -> Result<R, usize>,
+    mut finish: impl FnMut(T),
+) -> R {
+    let mut checked_up_to = 0;
+    let mut unread = Vec::new();
+    loop {
+        match scan(checked_up_to, &mut unread) {
+            Ok(taken) => return taken,
+            Err(end) => {
+                for late in unread.drain(..) {
+                    finish(late);
+                }
+                checked_up_to = end;
+            }
+        }
+    }
+}
+
+fn needs_read(bytes: &Bytes) -> bool {
+    matches!(bytes, Bytes::Waiting | Bytes::Reading)
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
@@ -3760,29 +3787,28 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
-    let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
-        }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
+    let (pending, mirrors, unbind) = drain_uploads(
+        |checked_up_to, unread| with_queue(|q| {
+            for p in &q.uploads[checked_up_to..] {
+                if needs_read(&p.late.state()) {
+                    unread.push(p.late.clone());
+                }
+            }
+            if !unread.is_empty() {
+                return Err(q.uploads.len());
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
+                return Ok(None);
             }
             q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
-        });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
-        }
-    };
+            Ok(Some((
+                std::mem::take(&mut q.uploads),
+                std::mem::take(&mut q.mirrors),
+                std::mem::take(&mut q.unbind),
+            )))
+        }),
+        |late| read_late(&late, true),
+    )?;
     add(DRAINS, 1);
     DRAIN_WINDOW[0].fetch_add(1, Relaxed);
     let mut uploads = Vec::with_capacity(pending.len());
@@ -5085,6 +5111,54 @@ mod slots_showing_batch_tests {
 
         assert_eq!(super::MIP_HANDLE_REST.0 & super::SHADER_READ.0, super::SHADER_READ.0);
         assert_ne!(super::MIP_HANDLE_REST.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
+    }
+
+    #[test]
+    fn drain_cursor_keeps_releases_visible_and_settles_workers_returning_to_waiting() {
+        use super::{Bytes, drain_uploads, needs_read};
+        use std::sync::{Arc, Mutex};
+        let entry = |bytes| Arc::new(Mutex::new(bytes));
+        let uploads = Mutex::new(vec![entry(Bytes::Read(None, 0)), entry(Bytes::Reading), entry(Bytes::Waiting)]);
+        let mut scans = Vec::new();
+        let mut first = true;
+        let taken = drain_uploads(
+            |checked, unread| {
+                let mut q = uploads.lock().unwrap();
+                scans.push((checked, q.len()));
+                for late in &q[checked..] {
+                    if needs_read(&late.lock().unwrap()) {
+                        unread.push(late.clone());
+                    }
+                }
+                if unread.is_empty() { Ok(std::mem::take(&mut *q)) } else { Err(q.len()) }
+            },
+            |late| {
+                if first {
+                    std::thread::scope(|s| {
+                        s.spawn(|| {
+                            let mut q = uploads.lock().unwrap();
+                            // A worker hit BOUND. A release must still find
+                            // the original entries, including the settled one.
+                            *q[1].lock().unwrap() = Bytes::Waiting;
+                            *q[0].lock().unwrap() = Bytes::Dropped;
+                            *q[2].lock().unwrap() = Bytes::Dropped;
+                            q.push(entry(Bytes::Waiting));
+                        });
+                    });
+                    first = false;
+                }
+                let mut state = late.lock().unwrap();
+                if matches!(*state, Bytes::Waiting) {
+                    *state = Bytes::Read(None, 0);
+                }
+            },
+        );
+        assert_eq!(scans, [(0, 3), (3, 4), (4, 4)]);
+        for (i, entry) in taken.iter().enumerate() {
+            let state = entry.lock().unwrap();
+            assert!(!needs_read(&state));
+            assert_eq!(matches!(*state, Bytes::Dropped), i % 2 == 0);
+        }
     }
 
     #[test]
