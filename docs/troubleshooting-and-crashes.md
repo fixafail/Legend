@@ -114,8 +114,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The title's render-target alias pool is full: the render targets it needs at one step (`rax`) are more than the pool larp gives it (`rcx`, 2 GiB in v1.3.0 and v1.3.1-rc.2). Seen on Series X at `3840x2160` with `upscaler_mode = native` and every `[untested]` quality option at `ultra`.
 - **Fix:** Fixed on the v1.3.1 release line from v1.3.1-rc.3: the pool is now as large as the title can count (4 GiB less 64 KiB; addresses only, no memory). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the `[untested]` quality options in `settings.ini` back to `default`.
 
-### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (≤10 GB Cards)
-- **Cause:** On cards whose DXGI local budget is under 10 GiB, larp automatically enables shared memory for the render-target alias pool (`LARP_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/larpcity/larp/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/larpcity/larp/pull/4307)).
+### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (Shared Alias Pool)
+- **Cause:** When the first available DXGI local memory budget for this process is below 12 GiB, Legend[FAC] automatically enables shared memory for the render-target alias pool (`LARP_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/larpcity/larp/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/larpcity/larp/pull/4307)).
 - **Workaround:** Set `LARP_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
 
 ### `+0x2219650` — Crashes During Boot Screens on Series S
