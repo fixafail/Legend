@@ -256,6 +256,12 @@ pub struct LauncherConfig {
     pub card_times_diag: bool,
     /// Check GitHub releases on launcher startup (non-blocking background thread).
     pub check_updates_on_startup: bool,
+    /// `false` (default) = Tear-Free: the launcher passes the runtime's existing
+    /// `LARP_NO_TEARING=1` for runs without frame generation. `true` keeps DXGI
+    /// `ALLOW_TEARING` (lowest latency, and what G-SYNC / FreeSync need to follow
+    /// the frame rate). Frame-generation runs always keep tearing allowed, since
+    /// DLSS-G requires v-sync off and the FG pacers present at interval 0.
+    pub allow_tearing: bool,
 }
 
 impl Default for LauncherConfig {
@@ -274,6 +280,7 @@ impl Default for LauncherConfig {
             dlss_fg_backend: DlssFgBackend::Auto,
             card_times_diag: false,
             check_updates_on_startup: true,
+            allow_tearing: false,
         }
     }
 }
@@ -576,6 +583,18 @@ mod tests {
         assert_eq!(parse_title_id("<Game><TitleId>0x1234ABCD</TitleId></Game>").as_deref(), Some("1234ABCD"));
         assert_eq!(parse_title_id("<Game><TitleId>0</TitleId></Game>"), None);
         assert_eq!(parse_title_id("<Game/>"), None);
+    }
+
+    #[test]
+    fn v021_config_files_load_with_tear_free_default() {
+        let old = r#"{"game_exe":"C:\\Games\\game_scarlett_master.exe","console":"series-x","frame_rate_cap":"144"}"#;
+        let cfg: LauncherConfig = serde_json::from_str(old).unwrap();
+        assert!(!cfg.allow_tearing, "configs saved by v0.2.x must load as Tear-Free");
+        assert_eq!(cfg.frame_rate_cap, "144");
+
+        let round = serde_json::to_string(&LauncherConfig { allow_tearing: true, ..cfg }).unwrap();
+        let back: LauncherConfig = serde_json::from_str(&round).unwrap();
+        assert!(back.allow_tearing, "Allow Tearing must persist: {round}");
     }
 
     #[test]

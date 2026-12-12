@@ -18,7 +18,9 @@ use crate::config::{
     LEGEND_VERSION, LauncherConfig, NVIDIA_DLSS_URL, NVIDIA_STREAMLINE_URL, REPO_URL,
     decode_png_rgba, version_badge,
 };
-use crate::launcher::{LaunchPlan, validate_game_exe_readonly};
+use crate::launcher::{
+    LaunchPlan, frame_generation_active, presentation_label, validate_game_exe_readonly,
+};
 use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_GEN_CHOICES,
     FRAME_RATE_CHOICES, GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES,
@@ -927,9 +929,10 @@ impl LegendApp {
                                 ui,
                                 "Profile & Display",
                                 &format!(
-                                    "{} · {}",
+                                    "{} · {} · {}",
                                     self.cfg.console.label(),
-                                    self.cfg.display_mode.label()
+                                    self.cfg.display_mode.label(),
+                                    presentation_label(self.cfg.allow_tearing, &self.gfx.frame_generation)
                                 ),
                             );
                             summary_line(ui, "Output Resolution", self.gfx.effective_resolution());
@@ -1159,6 +1162,38 @@ impl LegendApp {
                                 &mut self.cfg.frame_rate_cap,
                                 FRAME_RATE_CHOICES,
                             );
+                            let tearing_tip = "Tear-Free (default) holds presents to the monitor's refresh: no tearing, \
+                                but a fixed refresh. Allow Tearing presents at once: lowest latency, and what \
+                                G-SYNC / FreeSync need to follow the frame rate. Frame generation always keeps \
+                                tearing allowed (DLSS-G requires v-sync off).";
+                            ui.label(
+                                egui::RichText::new("Presentation")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .on_hover_text(tearing_tip);
+                            ui.horizontal(|ui| {
+                                if segment_button(ui, "Tear-Free", !self.cfg.allow_tearing)
+                                    .on_hover_text(tearing_tip)
+                                    .clicked()
+                                {
+                                    self.cfg.allow_tearing = false;
+                                    changed = true;
+                                }
+                                if segment_button(ui, "Allow Tearing", self.cfg.allow_tearing)
+                                    .on_hover_text("Low latency · required for G-SYNC / FreeSync (VRR)")
+                                    .clicked()
+                                {
+                                    self.cfg.allow_tearing = true;
+                                    changed = true;
+                                }
+                                if frame_generation_active(&self.gfx.frame_generation) {
+                                    ui.label(egui::RichText::new("FG: tearing on").size(11.0).color(TEXT_MUTED))
+                                        .on_hover_text(tearing_tip);
+                                }
+                            });
+                            ui.end_row();
                             if self.hw.gpu_vendor == GpuVendor::Nvidia {
                                 changed |= combo_row(
                                     ui,

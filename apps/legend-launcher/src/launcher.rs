@@ -101,6 +101,8 @@ impl LaunchPlan {
             hags_enabled,
         );
 
+        append_tearing_env(&mut envs, cfg.allow_tearing, &gfx.frame_generation);
+
         let fps_cap = cfg.frame_rate_cap.trim();
         if !fps_cap.is_empty() && !fps_cap.eq_ignore_ascii_case("default") {
             envs.push(("LARP_FRAME_RATE".to_owned(), fps_cap.to_owned()));
@@ -199,6 +201,42 @@ impl LaunchPlan {
     }
 }
 
+/// Whether `settings.ini`'s `frame_generation` asks for generated frames
+/// (`2x`..`6x`); `off`, `default` (the layer's default: off) and empty do not.
+pub fn frame_generation_active(frame_generation: &str) -> bool {
+    let fg = frame_generation.trim().to_ascii_lowercase();
+    !matches!(fg.as_str(), "" | "off" | "0" | "default")
+}
+
+/// How the swap chain will present for this launch, for the UI.
+pub fn presentation_label(allow_tearing: bool, frame_generation: &str) -> &'static str {
+    if frame_generation_active(frame_generation) {
+        "Tearing Allowed (Frame Generation)"
+    } else if allow_tearing {
+        "Allow Tearing (Low Latency · VRR)"
+    } else {
+        "Tear-Free"
+    }
+}
+
+/// Tear-Free is the launcher's default: it passes the runtime's existing
+/// `LARP_NO_TEARING=1`, so `larp-gpu::host` makes the swap chain without
+/// `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` and its interval-0 presents are held to
+/// the screen's refresh (and borderless stays in DWM composed flip).
+///
+/// Never with frame generation: NVIDIA DLSS-G (Streamline) requires v-sync off
+/// and the DLSS-G / FSR FG / MVFG pacers time their interval-0 presents
+/// themselves, so FG runs keep the runtime default (tearing allowed where the
+/// system supports it). `allow_tearing` (the explicit "Allow Tearing" switch)
+/// keeps that default for every run — it is also what G-SYNC / FreeSync need,
+/// because a present without `ALLOW_TEARING` is held to the fixed refresh.
+fn append_tearing_env(envs: &mut Vec<(String, String)>, allow_tearing: bool, frame_generation: &str) {
+    if allow_tearing || frame_generation_active(frame_generation) {
+        return;
+    }
+    envs.push(("LARP_NO_TEARING".to_owned(), "1".to_owned()));
+}
+
 /// Appends `LARP_FG_BACKEND` (and `LARP_STREAMLINE_DIR` when available) only
 /// when DLSS Frame Generation is active, so non-FG runs retain the faster
 /// 3-buffer non-proxied swapchain while DLSS-G runs automatically use NVIDIA's
@@ -211,9 +249,7 @@ fn append_fg_backend_envs(
     streamline_dir: Option<&Path>,
     hags_enabled: bool,
 ) {
-    let fg = frame_generation.trim().to_ascii_lowercase();
-    let fg_active = !matches!(fg.as_str(), "" | "off" | "0" | "default");
-    if !fg_active {
+    if !frame_generation_active(frame_generation) {
         return;
     }
     let generator = frame_generator.trim().to_ascii_lowercase();
@@ -658,6 +694,66 @@ mod tests {
         assert!(probe.contains("GPU X") && probe.contains("could not verify") && !probe.contains("unsupported"));
 
         let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn tear_free_is_the_default_but_never_touches_frame_generation_runs() {
+        let no_tearing = |envs: &[(String, String)]| envs.iter().any(|(k, v)| k == "LARP_NO_TEARING" && v == "1");
+
+        // Default config: Tear-Free for a plain (non-FG) run.
+        assert!(!LauncherConfig::default().allow_tearing, "Tear-Free must be the default");
+        for fg in ["off", "default", "", " OFF "] {
+            let mut envs = Vec::new();
+            append_tearing_env(&mut envs, false, fg);
+            assert!(no_tearing(&envs), "fg={fg:?} must run tear-free: {envs:?}");
+        }
+
+        // Any frame generation keeps the runtime's ALLOW_TEARING (DLSS-G needs v-sync off;
+        // FSR FG / MVFG pacers present at interval 0 themselves).
+        for fg in ["2x", "3x", "4x", "6x"] {
+            let mut envs = Vec::new();
+            append_tearing_env(&mut envs, false, fg);
+            assert!(envs.is_empty(), "fg={fg} must keep tearing allowed: {envs:?}");
+        }
+
+        // Explicit Allow Tearing switch: never forces LARP_NO_TEARING.
+        let mut envs = Vec::new();
+        append_tearing_env(&mut envs, true, "off");
+        assert!(envs.is_empty(), "{envs:?}");
+
+        assert_eq!(presentation_label(false, "off"), "Tear-Free");
+        assert_eq!(presentation_label(true, "off"), "Allow Tearing (Low Latency · VRR)");
+        assert_eq!(presentation_label(false, "3x"), "Tearing Allowed (Frame Generation)");
+    }
+
+    #[test]
+    fn launch_plan_carries_tear_free_and_allow_tearing_choices() {
+        let base = std::env::temp_dir().join(format!("legend-tearing-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let game_dir = base.join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+        let fake_game = game_dir.join("game_scarlett_master.exe");
+        fs::write(&fake_game, b"MZ").unwrap();
+        let cfg = LauncherConfig {
+            game_exe: fake_game.to_string_lossy().into_owned(),
+            data_dir: base.join("data").to_string_lossy().into_owned(),
+            cache_dir: base.join("cache").to_string_lossy().into_owned(),
+            ..LauncherConfig::default()
+        };
+        let has = |plan: &LaunchPlan| plan.envs.iter().any(|(k, _)| k == "LARP_NO_TEARING");
+
+        let plain = LaunchPlan::build(&cfg, &GraphicsSettings::default(), 16.0, true, false).unwrap();
+        assert!(has(&plain), "default launch must be tear-free: {:?}", plain.envs);
+
+        let fg = GraphicsSettings { frame_generation: "2x".to_owned(), ..GraphicsSettings::default() };
+        let fg_plan = LaunchPlan::build(&cfg, &fg, 16.0, true, false).unwrap();
+        assert!(!has(&fg_plan), "FG launch keeps ALLOW_TEARING: {:?}", fg_plan.envs);
+
+        let tearing = LauncherConfig { allow_tearing: true, ..cfg };
+        let tear_plan = LaunchPlan::build(&tearing, &GraphicsSettings::default(), 16.0, true, false).unwrap();
+        assert!(!has(&tear_plan), "Allow Tearing must not pass LARP_NO_TEARING: {:?}", tear_plan.envs);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
