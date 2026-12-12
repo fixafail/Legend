@@ -3607,7 +3607,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l4.ResourceBarrier(&[uav_barrier()]);
         } else {
             let mut post_barriers: Vec<D3D12_RESOURCE_BARRIER> =
-                Vec::with_capacity(dest_resources.len() + 2);
+                Vec::with_capacity(dest_resources.len() + 3);
             for r in &dest_resources {
                 post_barriers.push(uav_barrier_for(r));
             }
@@ -3616,6 +3616,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             if let Some(s) = &scratch {
                 post_barriers.push(uav_barrier_for(s));
+            }
+            if let Some(pool) = position_write_target(&writes, &ready.copies._pool) {
+                post_barriers.push(uav_barrier_for(pool));
             }
             l4.ResourceBarrier(&post_barriers);
         }
@@ -3900,6 +3903,11 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
 #[inline]
 fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
     a0 < b1 && b0 < a1
+}
+
+// The positions pool is allocated separately from AS, postbuild and scratch resources.
+fn position_write_target<'a, W, R>(writes: &[W], pool: &'a R) -> Option<&'a R> {
+    (!writes.is_empty()).then_some(pool)
 }
 
 /// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
@@ -5608,6 +5616,15 @@ mod live_parts_tests {
         assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
         assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
         assert_eq!(POSITION_COUNTS_AT * 4, 34000);
+    }
+
+    #[test]
+    fn completion_barrier_covers_position_writes_once() {
+        assert_eq!(super::position_write_target(&[] as &[u8], &3), None);
+        for writes in [&[1][..], &[1, 2, 3][..]] {
+            let targets: Vec<_> = super::position_write_target(writes, &3).into_iter().copied().collect();
+            assert_eq!(targets, [3]);
+        }
     }
 
     #[test]

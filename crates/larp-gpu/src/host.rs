@@ -1543,6 +1543,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+fn recyclable(submission: u64, finished: u64) -> bool {
+    submission <= finished
+}
+
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1551,7 +1555,7 @@ fn bury(finished: u64) {
         } else {
             let (done, keep) = std::mem::take(&mut *retired)
                 .into_iter()
-                .partition(|(at, _)| *at <= finished);
+                .partition(|(at, _)| recyclable(*at, finished));
             *retired = keep;
             if !done.is_empty() {
                 RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
@@ -1567,7 +1571,7 @@ fn bury(finished: u64) {
         }
         let (done, keep) = std::mem::take(&mut *retired)
             .into_iter()
-            .partition(|(at, ..)| *at <= finished);
+            .partition(|(at, ..)| recyclable(*at, finished));
         *retired = keep;
         if !done.is_empty() {
             RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
@@ -5788,15 +5792,44 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
-/// Of the line's things in order (a flight: its host queue and the value
-/// signalled on that queue's fence behind it; a write or a signal behind a
-/// flight: `None`): how many, from the front, can be landed when the card
-/// has reached `completed` on each queue's fence: everything ahead of the
-/// first flight it has not run. A later flight never lands before an
-/// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// Last use on each independent queue. Only the relay publishes FINISHED, so
+/// submission-number retirement covers small allocators, descriptors and uploads
+/// together even when the last use was on a different queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Completion {
+    graphics: u64,
+    compute: u64,
+}
+
+impl Completion {
+    fn new(queue: usize, fence: u64, graphics: u64) -> Self {
+        if queue == crate::queues::GRAPHICS {
+            Self { graphics: fence, compute: 0 }
+        } else {
+            Self { graphics, compute: fence }
+        }
+    }
+
+    fn values(self) -> [u64; 2] {
+        [self.graphics, self.compute]
+    }
+
+    fn at_write(self, queue: usize, mark: u64) -> [u64; 2] {
+        let mut after = self.values();
+        if mark != 0 {
+            after[queue] = mark.min(after[queue]);
+        }
+        after
+    }
+
+    fn pending(self, completed: [u64; 2]) -> Option<(usize, u64)> {
+        self.values().into_iter().enumerate().find(|&(q, value)| value > completed[q])
+    }
+}
+
+/// A signal or write never lands ahead of a preceding, partially completed flight.
+fn landable(line: &[Option<Completion>], completed: [u64; 2]) -> usize {
+    line.iter().position(|f| f.is_some_and(|f| f.pending(completed).is_some())).unwrap_or(line.len())
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6010,7 +6043,7 @@ struct Sent {
     /// The host queue its lists went to (`crate::queues`), and the value
     /// signalled on that queue's fence behind them.
     queue: usize,
-    fence: u64,
+    completion: Completion,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// Ranges its card copies wrote from other copies ([`Closed`]).
@@ -6039,7 +6072,7 @@ struct Flight {
     /// The host queue its lists run on (`crate::queues`), and the value
     /// signalled on that queue's fence behind them.
     queue: usize,
-    fence: u64,
+    completion: Completion,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -7585,7 +7618,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
         let mut flight = None;
         let writes = line.in_hand.iter().map(|(at, what, n)| (None, at, what, n)).chain(line.line.iter().filter_map(|item| match item {
             Late::Run(f) => {
-                flight = Some((f.queue, f.fence));
+                flight = Some((f.queue, f.completion));
                 None
             }
             Late::Write(at, what, n, mark) => Some((flight.map(|(q, f)| (q, f, *mark)), at, what, n)),
@@ -7601,8 +7634,9 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
                     if wait.holds_for(*v) {
                         LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
                         let mut after = [0; 2];
-                        if let Some((queue, fence, mark)) = by {
-                            after[queue] = if mark == 0 { fence } else { mark.min(fence) };
+                        if let Some((queue, completion, mark)) = by {
+                            let fence = completion.values()[queue];
+                            after = completion.at_write(queue, mark);
                             crate::queues::met_at(mark != 0 && mark < fence);
                         }
                         return Some(after);
@@ -7829,11 +7863,11 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
+                let fences: Vec<Option<Completion>> = line
                     .line
                     .iter()
                     .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
+                        Late::Run(flight) => Some(flight.completion),
                         _ => None,
                     })
                     .collect();
@@ -7842,7 +7876,7 @@ fn relay_worker() {
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    break Err(fences[0].and_then(|f| f.pending(completed)).expect("unfinished flight"));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -8639,10 +8673,10 @@ impl Host {
             let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
             let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| recyclable(*n, finished)) {
                 *lease = None;
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            pool.iter().position(|(n, ..)| recyclable(*n, finished)).map(|i| pool.swap_remove(i).2)
         };
         let list = match kept {
             Some(list) => list,
@@ -8686,7 +8720,9 @@ impl Host {
     /// Flushes any depth-plane twin passes deferred from a `COMPUTE` submission
     /// onto the `GRAPHICS` queue ordered behind `compute_fence` so depth planes
     /// stay 100% bit-exact without emitting graphics draws on compute lists.
-    fn flush_pending_plane_passes(&self, number: u64, runs: &[&HostList], compute_fence: u64) {
+    fn flush_pending_plane_passes(
+        &self, submitted: &mut [u64; 2], number: u64, runs: &[&HostList], compute_fence: u64,
+    ) -> Option<u64> {
         let mut passes = Vec::new();
         for run in runs {
             let mut pending = run.pending_plane_passes.lock().unwrap_or_else(|e| e.into_inner());
@@ -8695,11 +8731,9 @@ impl Host {
             }
         }
         if passes.is_empty() {
-            return;
+            return None;
         }
-        let Some((lease, list)) = self.small_list() else {
-            return;
-        };
+        let (lease, list) = self.small_list().unwrap_or_else(|| fail(format_args!("no list for depth planes")));
         let mut leases: Vec<PlaneSlotsLease> = Vec::new();
         let recorded = unsafe {
             crate::cardzones::layer(&list, true, "layer: depth planes from compute");
@@ -8724,17 +8758,18 @@ impl Host {
             crate::cardzones::layer_close(&list);
             list.Close()
         };
-        if recorded.is_ok()
-            && let Ok(cl) = list.cast::<ID3D12CommandList>()
-        {
-            self.order(crate::queues::GRAPHICS, compute_fence, crate::queues::WHY_SEND);
-            // SAFETY: closed direct list on our graphics queue ordered behind `compute_fence`.
-            self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&[Some(cl)]) });
-            self.card_sent(crate::queues::GRAPHICS);
-            self.sends_made.store(true, Ordering::Relaxed);
-            retire_release(0, (passes, leases));
-        }
+        let cl = recorded.and_then(|()| list.cast::<ID3D12CommandList>())
+            .unwrap_or_else(|e| fail(format_args!("closing depth planes failed ({e})")));
+        self.order(crate::queues::GRAPHICS, compute_fence, crate::queues::WHY_SEND);
+        // SAFETY: the closed list and its resources live until both fences land.
+        self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&[Some(cl)]) });
+        self.card_sent(crate::queues::GRAPHICS);
+        let done = self.signal(submitted, crate::queues::GRAPHICS)
+            .unwrap_or_else(|e| fail(format_args!("signalling depth planes failed ({e})")));
+        self.sends_at.store(done, Ordering::Release);
+        retire_release(0, (passes, leases));
         keep_small(number, (lease, list), Vec::new());
+        Some(done)
     }
 
     fn flush_table_mirrors_on_graphics(
@@ -9295,12 +9330,12 @@ impl Host {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back
             // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| recyclable(*n, finished)) {
                 if let Some(l) = lease.take() {
                     dropped_leases.push(l);
                 }
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            pool.iter().position(|(n, ..)| recyclable(*n, finished)).map(|i| pool.swap_remove(i).2)
         };
         drop(dropped_leases);
         let list = match kept {
@@ -9492,11 +9527,11 @@ impl Host {
         number: u64,
         flush_all_mips: bool,
         mut defer_to: Option<&mut Vec<ID3D12CommandList>>,
-    ) -> bool {
+    ) -> (bool, bool) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        let mut needs_sends_at = self.mips_send(number, flush_all_mips, defer_to.as_deref_mut());
+        let (mut needs_sends_at, private_upload) = self.mips_send(number, flush_all_mips, defer_to.as_deref_mut());
         if let Some(drained) = crate::texevents::take() {
             needs_sends_at |= self.texture_drain(number, drained, defer_to);
         }
@@ -9525,7 +9560,7 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
-        needs_sends_at
+        (needs_sends_at, private_upload)
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -9661,14 +9696,14 @@ impl Host {
         number: u64,
         flush_all: bool,
         defer_to: Option<&mut Vec<ID3D12CommandList>>,
-    ) -> bool {
+    ) -> (bool, bool) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let ops = if flush_all { crate::mips::take_all() } else { crate::mips::take() };
         if ops.is_empty() {
-            return false;
+            return (false, false);
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
@@ -9854,7 +9889,7 @@ impl Host {
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
-        needs_sends_at
+        (needs_sends_at, !deferred && !sync_plan.signal_for_compute)
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -11512,7 +11547,9 @@ impl Host {
             .line
             .iter()
             .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
+                Late::Run(flight) if flight.queue == of && flight.completion.values()[of] > floor => {
+                    Some((flight.completion.values()[of], flight.touch_ref()))
+                }
                 _ => None,
             })
             .collect();
@@ -11553,14 +11590,18 @@ impl Host {
     /// what every compute queue submission from here on goes behind
     /// ([`Host::compute_lists`]), whatever ran on the graphics queue after
     /// it.
-    fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
-        if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
-            return;
+    fn sends_signal(&self, submitted: &mut [u64; 2], late: bool, private_upload: bool) -> u64 {
+        let visible = self.sends_made.swap(false, Ordering::Relaxed);
+        if !late || !(visible || private_upload) {
+            return 0;
         }
-        match self.signal(submitted, crate::queues::GRAPHICS) {
-            Ok(value) => self.sends_at.store(value, Ordering::Release),
-            Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
+        let done = self.signal(submitted, crate::queues::GRAPHICS)
+            .unwrap_or_else(|e| fail(format_args!("signalling graphics sends failed ({e})")));
+        // A private mip copy needs lifetime protection, but no compute queue wait.
+        if visible {
+            self.sends_at.store(done, Ordering::Release);
         }
+        done
     }
 
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
@@ -11861,7 +11902,7 @@ impl Host {
             items.push(Late::Run(Flight {
                 number: sent.number,
                 queue: sent.queue,
-                fence: sent.fence,
+                completion: sent.completion,
                 lists,
                 order,
                 card: sent.card,
@@ -11978,7 +12019,7 @@ impl Host {
             line.line.push(Late::Run(Flight {
                 number,
                 queue: crate::queues::GRAPHICS,
-                fence,
+                completion: Completion::new(crate::queues::GRAPHICS, fence, 0),
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: None,
@@ -12582,11 +12623,12 @@ impl Host {
                 deferred_needs_sends_at = false;
             }
         }
-        deferred_needs_sends_at |= self.texture_send(
+        let (texture_sends, private_upload) = self.texture_send(
             this_submission,
             !late || settled > std::time::Duration::ZERO,
             can_defer_tex.then_some(&mut deferred_tex_cmds),
         );
+        deferred_needs_sends_at |= texture_sends;
         let t_small = std::time::Instant::now();
         PREP_SUB_PEAK_US[2].fetch_max((t_small - t_tex).as_micros() as u64, Ordering::Relaxed);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
@@ -12687,7 +12729,7 @@ impl Host {
                 *e += pre_count;
             }
         }
-        self.sends_signal(&mut submitted, late);
+        let graphics_done = self.sends_signal(&mut submitted, late, private_upload && queue == crate::queues::COMPUTE);
         let prepared = std::time::Instant::now();
         PREP_SUB_PEAK_US[4].fetch_max((prepared - t_pre).as_micros() as u64, Ordering::Relaxed);
         // What the lists touch, kept with the flight for the other queue's
@@ -12778,8 +12820,11 @@ impl Host {
                     .unwrap_or(fence);
                 self.sends_at.store(sends_mark, Ordering::Release);
             }
-            if queue == crate::queues::COMPUTE {
-                self.flush_pending_plane_passes(this_submission, runs, fence);
+            let mut completion = Completion::new(queue, fence, graphics_done);
+            if queue == crate::queues::COMPUTE
+                && let Some(done) = self.flush_pending_plane_passes(&mut submitted, this_submission, runs, fence)
+            {
+                completion.graphics = done;
             }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
@@ -12823,7 +12868,7 @@ impl Host {
             let sent = Sent {
                 number: this_submission,
                 queue,
-                fence,
+                completion,
                 card,
                 back,
                 closed,
@@ -15775,7 +15820,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
                 "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}",
                 f.number,
                 crate::queues::name(f.queue),
-                f.fence,
+                f.completion.values()[f.queue],
                 k + 1,
                 f.order.len()
             );
@@ -22176,6 +22221,31 @@ mod graphics_queue_lock_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn completion_holds_the_retirement_frontier_until_both_queues_finish() {
+        use super::{Completion, landable, recyclable};
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let both = Completion::new(COMPUTE, 42, 9);
+        let line = [Some(both), None, Some(Completion::new(GRAPHICS, 10, 0))];
+        assert_eq!(both.at_write(COMPUTE, 18), [9, 18]);
+        assert_eq!(both.at_write(COMPUTE, 0), [9, 42]);
+        assert_eq!(both.pending([8, 42]), Some((GRAPHICS, 9)));
+        assert_eq!(both.pending([9, 41]), Some((COMPUTE, 42)));
+        let mut slots = PlaneSlotRing::new(1);
+        let slot = slots.take(0).unwrap();
+        slots.release([slot], 1);
+        for done in [[8, 42], [9, 41], [0, 100]] {
+            let finished = landable(&line, done) as u64;
+            assert_eq!(finished, 0);
+            assert!(!recyclable(1, finished), "small list/allocator or upload retired early");
+            assert_eq!(slots.take(finished), None);
+        }
+        assert_eq!(landable(&line, [9, 42]), 2);
+        assert!(recyclable(1, 1));
+        assert_eq!(slots.take(1), Some(0));
+        assert_eq!(landable(&line, [10, 42]), 3);
     }
 
     #[test]
