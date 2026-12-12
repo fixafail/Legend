@@ -508,15 +508,26 @@ fn refresh_drawn_commit_guard() {
     // One refresh at a time, the sample taken under the lock: two callers
     // (workers, the progress thread) could otherwise store readings of
     // different moments out of order, and an older one clear a newer pause.
-    let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(commit) = SystemCommit::sample() else {
-        return;
-    };
-    apply_drawn_commit_guard(&commit);
+    refresh_if_due(&GUARD_REFRESH, Instant::now, || {
+        if let Some(commit) = SystemCommit::sample() {
+            apply_drawn_commit_guard(&commit);
+        }
+    });
 }
 
-/// Serializes [`refresh_drawn_commit_guard`].
-static GUARD_REFRESH: Mutex<()> = Mutex::new(());
+// Coalesce workers arriving on the same stride. Record failed probes too.
+const GUARD_COOLDOWN: Duration = Duration::from_millis(50);
+static GUARD_REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn refresh_if_due(lock: &Mutex<Option<Instant>>, clock: impl FnOnce() -> Instant, sample: impl FnOnce()) {
+    let mut last = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = clock();
+    if last.is_some_and(|at| now.saturating_duration_since(at) < GUARD_COOLDOWN) {
+        return;
+    }
+    *last = Some(now);
+    sample();
+}
 
 /// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
 /// the log when it changes. Called with [`GUARD_REFRESH`] held.
@@ -644,7 +655,7 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
 /// commit headroom is below the drawn-pipeline floor
 /// ([`refresh_drawn_commit_guard`]). The one guard of the quad mask variants
 /// ([`keeps_quad_variant`]) and of the world's load (`LARP_KEEP_WORLD_LOAD`,
-/// [`world_load_may_mark`]).
+/// [`world_load_admits`]).
 fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
 }
@@ -1795,17 +1806,21 @@ fn in_play_prehydrate_admits(p: &Pending) -> bool {
     let cap = in_play_prehydrate_cap(
         crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory()),
     );
-    let marked = IN_PLAY_PREHYDRATE_MARKED.load(Ordering::Relaxed);
-    if marked >= cap {
+    try_mark(&IN_PLAY_PREHYDRATE_MARKED, cap, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard)
+}
+
+fn try_mark(marked: &AtomicU64, cap: u64, low: &AtomicBool, refresh: impl FnOnce()) -> bool {
+    let count = marked.load(Ordering::Relaxed);
+    if count >= cap || low.load(Ordering::Relaxed) {
         return false;
     }
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-        refresh_drawn_commit_guard();
+    if count.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+        refresh();
+        if low.load(Ordering::Relaxed) {
+            return false;
+        }
     }
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-        return false;
-    }
-    IN_PLAY_PREHYDRATE_MARKED.fetch_add(1, Ordering::Relaxed) < cap
+    marked.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then(|| n + 1)).is_ok()
 }
 
 /// Whether one more creation in the world's load may be marked to keep: not
@@ -1815,19 +1830,7 @@ fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
-    let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-        refresh_drawn_commit_guard();
-    }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
-        return false;
-    }
-    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
-}
-
-/// [`world_load_admits`] for `marked` creations so far and the commit guard.
-fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
-    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+    try_mark(&WORLD_LOAD_MARKED, WORLD_LOAD_MAX, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard)
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
@@ -2136,7 +2139,8 @@ fn progress() {
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
-                let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+                let mut last = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+                *last = Some(Instant::now());
                 if let Some(commit) = SystemCommit::sample() {
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
@@ -3199,10 +3203,39 @@ mod tests {
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
-        assert!(world_load_may_mark(0, false));
-        assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
-        assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
-        assert!(!world_load_may_mark(0, true));
+        let low = AtomicBool::new(false);
+        for cap in [WORLD_LOAD_MAX, in_play_prehydrate_cap(16 << 30)] {
+            let count = AtomicU64::new(cap - 1);
+            assert!(try_mark(&count, cap, &low, || {}));
+            for _ in 0..1_000 {
+                assert!(!try_mark(&count, cap, &low, || panic!("cap must precede sampling")));
+            }
+            assert_eq!(count.load(Ordering::Relaxed), cap);
+        }
+    }
+
+    #[test]
+    fn commit_guard_cools_down_rejections_and_resumes_at_six_gib() {
+        let last = Mutex::new(None);
+        let count = AtomicU64::new(0);
+        let low = AtomicBool::new(false);
+        let reads = AtomicU64::new(0);
+        let start = Instant::now();
+        let probe = |at, gib: u64| refresh_if_due(&last, || at, || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            low.store(drawn_commit_paused(low.load(Ordering::Relaxed), gib << 30), Ordering::Relaxed);
+        });
+        for _ in 0..1_000 {
+            assert!(!try_mark(&count, WORLD_LOAD_MAX, &low, || probe(start, 3)));
+            probe(start, 7); // another worker that already passed the fast path
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert!(commit_sample_wanted(false, false, low.load(Ordering::Relaxed)));
+        probe(start + GUARD_COOLDOWN, 5);
+        assert!(!try_mark(&count, WORLD_LOAD_MAX, &low, || panic!()));
+        probe(start + COMMIT_SAMPLE_INTERVAL, 6);
+        assert!(try_mark(&count, WORLD_LOAD_MAX, &low, || probe(start + COMMIT_SAMPLE_INTERVAL, 3)));
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
     }
 
     #[test]

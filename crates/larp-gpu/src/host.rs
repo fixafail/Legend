@@ -129,6 +129,46 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    adapter_info: AdapterInfo,
+}
+
+#[derive(Default)]
+struct AdapterInfo {
+    dedicated: u64,
+    amd: bool,
+    nvidia: bool,
+    blackwell: bool,
+}
+
+impl AdapterInfo {
+    fn new(desc: &DXGI_ADAPTER_DESC1) -> Self {
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let nvidia = desc.VendorId == 0x10de;
+        Self {
+            dedicated: desc.DedicatedVideoMemory as u64,
+            amd: amd_adapter(desc.VendorId, &name),
+            nvidia,
+            blackwell: nvidia && is_nvidia_blackwell_description(&name),
+        }
+    }
+
+    fn discrete_nvidia(&self) -> bool {
+        self.nvidia && self.dedicated != 0
+    }
+}
+
+#[test]
+fn adapter_info_keeps_vendor_and_dedicated_memory_separate() {
+    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, ..Default::default() };
+    assert!(!AdapterInfo::new(&desc).discrete_nvidia());
+    desc.DedicatedVideoMemory = 16 << 30;
+    assert!(AdapterInfo::new(&desc).discrete_nvidia());
+    desc.VendorId = 0x1002;
+    let amd = AdapterInfo::new(&desc);
+    assert!(amd.amd && !amd.discrete_nvidia());
+    assert_eq!(amd.dedicated, 16 << 30);
+    assert_eq!(AdapterInfo::default().dedicated, 0);
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3056,9 +3096,14 @@ fn tiers_are_written_as_their_version() {
 }
 
 /// Native driver blob compatibility for the adapter selected by D3D12.
+#[cfg(test)]
 pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
     // SAFETY: the live adapter fills a descriptor with value fields.
     let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    pipeline_identity_for(adapter, &desc, pix)
+}
+
+fn pipeline_identity_for(adapter: &IDXGIAdapter3, desc: &DXGI_ADAPTER_DESC1, pix: bool) -> Option<WindowsIdentity> {
     // The LUID addresses this adapter in the current boot. Windows returns a
     // device interface path, which identifies the instance across boots.
     let mut name = DISPLAYCONFIG_ADAPTER_NAME {
@@ -3073,7 +3118,7 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     // SAFETY: the header starts a writable packet of its declared size.
     let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
     let display_path = (status == 0).then_some(name.adapterDevicePath.as_slice());
-    let (identity_name, used_description) = adapter_identity_name(&desc, display_path);
+    let (identity_name, used_description) = adapter_identity_name(desc, display_path);
     if used_description {
         tracing::debug!(
             status,
@@ -3085,7 +3130,7 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
         .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
         .ok()? as u64;
-    adapter_identity(&desc, &identity_name, driver, pix)
+    adapter_identity(desc, &identity_name, driver, pix)
 }
 
 // A display-less adapter still has a stable DXGI description. Prefix it so
@@ -3321,10 +3366,9 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let adapter_info = desc.as_ref().map(AdapterInfo::new).unwrap_or_default();
+        let nvidia = adapter_info.nvidia;
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
@@ -3333,9 +3377,10 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         if native {
-            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
+            set_windows_identity(adapter.as_ref().zip(desc.as_ref())
+                .and_then(|(adapter, desc)| pipeline_identity_for(adapter, desc, pix)));
         }
-        say_card(adapter.as_ref());
+        say_card(adapter.as_ref().zip(desc.as_ref()));
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3361,6 +3406,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            adapter_info,
         })
     }
 }
@@ -3393,10 +3439,9 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
 
 /// Says [`card_line`] for the host device's adapter in the log's summary
 /// lines, and keeps it for the summary a crashed run ends with.
-fn say_card(adapter: Option<&IDXGIAdapter3>) {
+fn say_card(adapter: Option<(&IDXGIAdapter3, &DXGI_ADAPTER_DESC1)>) {
     // SAFETY: plain queries of a live adapter that fill our structures.
-    let line = adapter.and_then(|adapter| unsafe {
-        let desc = adapter.GetDesc1().ok()?;
+    let line = adapter.and_then(|(adapter, desc)| unsafe {
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]);
         let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
@@ -19877,57 +19922,23 @@ impl Host {
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
     pub(crate) fn adapter_memory(&self) -> u64 {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+        self.adapter_info.dedicated
     }
 
     /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| {
-                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
-            })
+        self.adapter_info.amd
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+        self.adapter_info.discrete_nvidia()
     }
 
     /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
     /// (used to scope `#249`'s `ptxas` OOM workaround away from Ada/Ampere `#1201`).
     pub(crate) fn is_nvidia_blackwell(&self) -> bool {
-        static BLACKWELL: OnceLock<bool> = OnceLock::new();
-        *BLACKWELL.get_or_init(|| {
-            if on_wine() {
-                return false;
-            }
-            let Some(adapter) = self.adapter.as_ref() else {
-                return false;
-            };
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-                return false;
-            };
-            if desc.VendorId != 0x10de {
-                return false;
-            }
-            let len = desc
-                .Description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..len]);
-            is_nvidia_blackwell_description(&name)
-        })
+        self.adapter_info.blackwell && !on_wine()
     }
 
     /// Converts the UMD version returned by DXGI to NVIDIA's public driver version.
@@ -19946,9 +19957,7 @@ impl Host {
                 return None;
             }
             let adapter = self.adapter.as_ref()?;
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let desc = unsafe { adapter.GetDesc1() }.ok()?;
-            if desc.VendorId != 0x10de {
+            if !self.adapter_info.nvidia {
                 return None;
             }
             // SAFETY: queries the UMD version for IDXGIDevice on this adapter.
