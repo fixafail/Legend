@@ -7,8 +7,11 @@
 //! - A scan ([`scan_source`]) shows exactly what was found before anything is
 //!   written; every item can be deselected.
 //! - Every existing file an import would overwrite is first copied to
-//!   `<data>/backups/import-<UTC timestamp>/`, and the copy is verified, before
-//!   the first byte of the destination changes. A failed backup aborts the import.
+//!   `<data>/backups/import-<UTC timestamp>/`, and every copy is compared
+//!   byte for byte with its original ([`verify_copy`]) before the first byte
+//!   of the destination changes. A failed or differing backup aborts the
+//!   import. The backup folder alone restores what was replaced (its
+//!   `import-manifest.txt` names where each part came from).
 //! - An imported `settings.ini` is never copied verbatim: only keys the runtime
 //!   knows (`larp_game::settings::SETTINGS`, the "picture" page, plus the
 //!   launcher's audio layer keys) with values the runtime accepts are taken,
@@ -21,7 +24,7 @@
 //!   destination inside the read-only game folder are refused.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -276,20 +279,18 @@ pub fn apply_import(
             let copied = if item.target.is_dir() {
                 let listing = list_files(&item.target)?;
                 copy_listed(&item.target, &dest, &listing)?;
-                let check = list_files(&dest)?;
                 ensure!(
-                    check.files.len() == listing.files.len() && check.bytes == listing.bytes,
-                    "backup of {} could not be verified — import aborted, nothing was changed",
+                    list_files(&dest)?.files == listing.files,
+                    "backup of {} could not be verified (its files differ) — import aborted, nothing was changed",
                     item.target.display()
                 );
+                for rel in &listing.files {
+                    verify_copy(&safe_join(&item.target, rel)?, &safe_join(&dest, rel)?)?;
+                }
                 listing.files.len() as u64
             } else {
                 copy_file_atomic(&item.target, &dest)?;
-                ensure!(
-                    fs::metadata(&dest)?.len() == fs::metadata(&item.target)?.len(),
-                    "backup of {} could not be verified — import aborted, nothing was changed",
-                    item.target.display()
-                );
+                verify_copy(&item.target, &dest)?;
                 1
             };
             report.backed_up_files += copied;
@@ -494,6 +495,51 @@ fn list_files(root: &Path) -> Result<Listing> {
     }
     out.files.sort();
     Ok(out)
+}
+
+/// Fails unless `copy` holds exactly the bytes of `original` (both read
+/// again from disk): the check of every backed-up file before an import
+/// writes anything.
+fn verify_copy(original: &Path, copy: &Path) -> Result<()> {
+    ensure!(
+        same_bytes(original, copy)?,
+        "backup of {} differs from the original — import aborted, nothing was changed",
+        original.display()
+    );
+    Ok(())
+}
+
+/// Whether two files hold the same bytes, compared in 64 KiB blocks.
+fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
+    let open = |p: &Path| File::open(p).with_context(|| format!("reading {}", p.display()));
+    let (mut fa, mut fb) = (open(a)?, open(b)?);
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut ba, mut bb) = (vec![0u8; 64 << 10], vec![0u8; 64 << 10]);
+    loop {
+        let (n, m) = (read_full(&mut fa, &mut ba)?, read_full(&mut fb, &mut bb)?);
+        if n != m || ba[..n] != bb[..m] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Reads until `buf` is full or the file ends; the bytes read.
+fn read_full(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 /// `base` joined with `rel`, refusing anything but plain names (no `..`, no
@@ -706,6 +752,66 @@ mod tests {
         // A second import gets its own backup folder.
         let again = apply_import(&plan, &fx.targets, &hw_16gb_nvidia(), &LauncherConfig::default()).unwrap();
         assert_ne!(again.backup_dir, Some(backup));
+    }
+
+    /// Restores what an import replaced from its backup folder alone: each
+    /// `backed_up = <part> <- <where>` line of its manifest puts the part
+    /// back where it was (saves as the whole folder they were).
+    fn restore_from_backup(backup: &Path) -> Vec<PathBuf> {
+        let manifest = fs::read_to_string(backup.join("import-manifest.txt")).unwrap();
+        let mut restored = Vec::new();
+        for line in manifest.lines() {
+            let Some((part, place)) = line.strip_prefix("backed_up = ").and_then(|l| l.split_once(" <- ")) else {
+                continue;
+            };
+            let (from, to) = (backup.join(part), PathBuf::from(place));
+            if from.is_dir() {
+                fs::remove_dir_all(&to).unwrap();
+                copy_listed(&from, &to, &list_files(&from).unwrap()).unwrap();
+            } else {
+                copy_file_atomic(&from, &to).unwrap();
+            }
+            restored.push(to);
+        }
+        restored
+    }
+
+    #[test]
+    fn the_backup_restores_every_replaced_file_byte_for_byte() {
+        let fx = fixture("restore");
+        // Content of the same lengths as the import's, other bytes: a check
+        // by count and length alone could not tell them apart.
+        write(&fx.targets.title_dir.join("saves/user1/scid/Slot~01/data.bin"), b"MY SAVE SLOT 01!!");
+        let title_before = snapshot(&fx.targets.title_dir);
+        let controls_before = fs::read(&fx.targets.controls_ini).unwrap();
+
+        let plan = scan_source(&fx.other_root, TITLE, &fx.targets).unwrap();
+        let report = apply_import(&plan, &fx.targets, &hw_16gb_nvidia(), &LauncherConfig::default()).unwrap();
+        assert_ne!(snapshot(&fx.targets.title_dir), title_before, "the import overwrote");
+        assert_ne!(fs::read(&fx.targets.controls_ini).unwrap(), controls_before);
+
+        let backup = report.backup_dir.expect("a backup");
+        let restored = restore_from_backup(&backup);
+        assert_eq!(restored.len(), 3, "saves, settings.ini and controls.ini: {restored:?}");
+        assert_eq!(snapshot(&fx.targets.title_dir), title_before, "every byte as before the import");
+        assert_eq!(fs::read(&fx.targets.controls_ini).unwrap(), controls_before);
+    }
+
+    #[test]
+    fn a_backup_is_verified_by_its_bytes_not_only_its_length() {
+        let fx = fixture("verify");
+        let (a, b, c) = (fx.base.join("a.bin"), fx.base.join("b.bin"), fx.base.join("c.bin"));
+        write(&a, &vec![7u8; (64 << 10) + 3]);
+        write(&b, &vec![7u8; (64 << 10) + 3]);
+        let mut late = vec![7u8; (64 << 10) + 3];
+        late[64 << 10] = 8; // differs only in the second block
+        write(&c, &late);
+        assert!(verify_copy(&a, &b).is_ok());
+        let err = verify_copy(&a, &c).unwrap_err().to_string();
+        assert!(err.contains("differs from the original"), "{err}");
+        write(&c, b"short");
+        assert!(verify_copy(&a, &c).is_err());
+        assert!(verify_copy(&a, &fx.base.join("missing.bin")).is_err());
     }
 
     #[test]
