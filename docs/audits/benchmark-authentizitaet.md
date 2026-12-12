@@ -11,6 +11,7 @@ Ausgangspunkt ist c603aaa. Cache: NONE. Die 60-s-Referenzdatei bleibt unverände
 | 5 · Gameplay | Eingaben über die Spielsteuerung, natürliche Kamera, messbare Bewegung ohne Eingriffe in die Szene | Fahrzeugbewegung belegt. Gleicher Stadtkurs offen |
 | 6 · Korrekturen | Kleine Änderungen mit isolierten Gegenproben und Regressionstests | Messgrenzen und Auswertung korrigiert |
 | 7 · Audit | Codeprüfung, Negativfälle, Builds, Laufdaten, Restunsicherheit und Cache-Grenze | Teilprüfung, keine Gesamtfreigabe |
+| 8 · Stadtkurs mit Spieler | Lage und Kollisionszustand während des Flugs sowie Rückkehr | Sichtprüfung bestanden, Rückkehr bestätigt |
 
 Ein Flugabschluss allein belegt weder vollständige Simulation noch identische Bilder. Unbekannte Zuordnungen bleiben ausdrücklich offen.
 
@@ -102,4 +103,14 @@ Eine zeitgesteuerte Route setzt passende Start-, Metrik- und Endmarker mit posit
 
 Die Prüfung fand einen Rundungsfehler an periodischen Bildterminen. Bei einem Intervall von 0,1 s konnte der Zeitpunkt 4,3 s zweimal angefordert werden. Die Korrektur deckt 600 aufeinanderfolgende Termine und einen verspäteten Tick ab. Die letzten fokussierten Tests bestanden mit zwölf Rust-Tests im Bereich benchflight sowie sieben Offline-Tests der Bridge. Die Änderungen an der Bildausgabe betreffen benannte Diagnoseaufnahmen. Die unveränderte Standardroute braucht weiterhin die explizite Option --input-script tools/bench/routes/vice_city_camera.pad für die Gegenprobe mit Schwenk. Kein neuer Umgebungsschalter. Keine Änderung an Shadern oder Spielerdaten.
 
-Nach Rückmeldung zur Zahl der Versuche endet die Live-Reihe beim Stadtkurs. Die Daten je Lauf liegen außerhalb des Repositories unter legend-run/reports/20261212-authenticity. Die zusätzlichen Diagnoseproben sind keine Abnahme der Performance. Eine vollständige Workspace-Abnahme, eine Stadtfahrt mit mitbewegtem Spieler, die Zuordnung aller Szenennamen und der Nachweis derselben Fahrzeugpassage mit Originalkamera stehen aus.
+Die Daten je Lauf liegen außerhalb des Repositories unter legend-run/reports/20261212-authenticity. Die zusätzlichen Diagnoseproben sind keine Abnahme der Performance. Eine vollständige Workspace-Abnahme, die Zuordnung aller Szenennamen und der Nachweis derselben Fahrzeugpassage mit Originalkamera stehen aus.
+
+## 8 · Stadtkurs mit Spieler
+
+Die ursprüngliche Kamera entfernte sich vom Spieler. Die separate Route vice_city_player_60s.flight bewegt den Spieler auf demselben Stadtkurs mit. Das Eingabeskript vice_city_camera.pad bewahrt den Schwenk gegen die automatische Inaktivitätskamera. Zielpunkt ist jeweils drei Meter hinter der Kamera entlang der Blickachse. Der Skriptthread überprüft Identität und Fußgängerzustand, schaltet die Kollision über die Spielfunktion ab und versetzt die Figur. Für die Abnahme sind pro Messpunkt mindestens ein Meter Abstand hinter der Kamera und maximal zwölf Meter räumlicher Abstand erforderlich. Die Bridge prüft die Zahl der Proben und die bestätigte Rückkehr.
+
+Beim ersten Versuch 053532-auth-player-city löste der Ortswechsel ein erneutes Laden der Welt aus. Der Lauf wurde im Warmup mit Exit 2 abgelehnt. Position und Kollisionsbits kehrten zum Ausgangswert zurück. Die korrigierte Variante wartet die erneute Weltfreigabe ab und beginnt dann die vollen zehn Sekunden Warmup.
+
+In 053814-auth-player-reload dauerten 1.666,67 m mit 100 km/h insgesamt 60,016 s. Die 2.018 Proben ergaben mindestens 3,000 m hinter der Kamera und maximal 4,836 m räumlichen Abstand. Der Rücklesefehler der Position betrug 0,0000 m. Die Kollisionsbits wechselten von 0 auf 3 und zurück auf 0. Exit 0, vier Warnungen, keine Fehler, Drops oder Stalls. Die Randprüfung erkannte in 301 Aufnahmen keine beidseitigen Cinemabalken. Laut Sichtprüfung des Nutzers waren die Autoschatten korrekt und es wurde kein Fußgänger überfahren. Mit Bildaufnahmen lag der Mittelwert bei 33,62 FPS. Diese Zahl dient nur der Dokumentation des Diagnoselaufs.
+
+Die Bewegung folgt der Kamera ohne Flugzeugphysik. Aus dem Ergebnis lässt sich kein allgemeiner Nachweis für jedes LOD, die Verkehrs-KI oder die Übereinstimmung mit einem regulären Spielflug ableiten. Die Rückkehrprüfung deckt die Position und zwei Kollisionsbits desselben Spielers ab. Bei Prozessabbruch oder Spielerwechsel kann die Rückkehr ausfallen. Die isolierten Spielstände bleiben Voraussetzung.

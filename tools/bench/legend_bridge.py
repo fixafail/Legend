@@ -775,6 +775,8 @@ def parse_bench_flight(lines: list[str]) -> dict[str, Any] | None:
             tail = clean.split("BENCHMARK_METRICS ", 1)[1]
             info["metrics_utc"] = ts
             info["metrics"] = parse_kv(tail)
+        elif "PLAYER_RESTORED " in clean:
+            info["player_return"] = parse_kv(clean.split("PLAYER_RESTORED ", 1)[1])
         elif "BENCHMARK_END " in clean:
             tail = clean.split("BENCHMARK_END ", 1)[1]
             info["end_utc"] = ts
@@ -931,6 +933,8 @@ def print_summary(summary: dict[str, Any]) -> None:
             print(f"{bs.get('route')} | player path {be.get('dist_m')} m | "
                   f"max displacement {be.get('max_displacement_m')} m | valid={be.get('valid')}")
         else:
+            if bs.get("mode") == "player_flight":
+                print(f"Player flight  : {bf.get('player_return') or 'restore unconfirmed'}")
             print("\n--- Scripted Flythrough Benchmark (Exact Per-Frame) ---")
             print(
                 f"Route / Speed  : {bm.get('route', bs.get('route', '?'))} | "
@@ -1390,6 +1394,15 @@ def completed_route(summary: dict[str, Any]) -> bool:
         return False
     if mode == "gameplay":
         return str(end.get("valid")).lower() == "true"
+    if mode == "player_flight":
+        returned = flight.get("player_return") or {}
+        samples = returned.get("samples")
+        ticks = end.get("ticks")
+        separation = returned.get("min_behind_m")
+        return (returned.get("valid") == "true" and returned.get("restored") == "true"
+                and isinstance(samples, int) and isinstance(ticks, int) and ticks > 0
+                and samples == ticks + 1 and isinstance(separation, (int, float))
+                and separation >= 1.0)
     return mode == "flight"
 
 

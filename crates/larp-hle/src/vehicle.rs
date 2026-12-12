@@ -365,6 +365,39 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// One on-foot local Ped on the script thread of the verified title build.
+/// The third value is the native collision state, never a writable address.
+pub(crate) fn flight_ped(base: usize) -> Option<(usize, u32, u32)> {
+    if !verified_base(base) {
+        return None;
+    }
+    // SAFETY: installation checks the build before publishing BASE. Read at
+    // the end of script update, using the same vehicle checks as seat().
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if handle & INVALID_HANDLE_IDX == INVALID_HANDLE_IDX
+            || vehicle_ped_is_in(base, player, handle).is_some()
+        {
+            return None;
+        }
+        // 0x144e63d10 resolves component 0x32, 0x1420833e0 updates bits 21 and 22.
+        let (component, size) = ped_comp_with_size(base, handle, 0x32)?;
+        if size < 0x238 {
+            return None;
+        }
+        let flags = ((component + 0x234) as *const u32).read_unaligned();
+        Some((player as usize, handle, (flags >> 21) & 3))
+    }
+}
+
+pub(crate) fn verified_base(base: usize) -> bool {
+    base != 0 && BUILD_OK.load(Ordering::Acquire) && base == BASE.load(Ordering::Acquire)
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
 /// feature is on.
 pub fn seat() -> Seat {

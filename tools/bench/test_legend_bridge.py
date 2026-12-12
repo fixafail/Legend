@@ -41,6 +41,25 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(2, bridge.run_status(run))
             self.assertTrue(bridge.comparison_issues(run, sample(True)))
 
+    def test_player_flight_needs_confirmed_return_and_behind_samples(self):
+        run = sample()
+        markers = [
+            "[bench-flight] BENCHMARK_START route=r mode=player_flight duration_s=60",
+            "[bench-flight] BENCHMARK_METRICS route=r frames=2100",
+            "[bench-flight] BENCHMARK_END route=r mode=player_flight elapsed_s=60 ticks=2000",
+        ]
+        run["bench_flight"] = bridge.parse_bench_flight(markers)
+        self.assertEqual(2, bridge.run_status(run))
+        result = "[bench-flight] PLAYER_RESTORED valid=true restored=true samples=2001 min_behind_m=2.53"
+        run["bench_flight"] = bridge.parse_bench_flight(markers + [result])
+        self.assertEqual(0, bridge.run_status(run))
+        self.assertIn("different camera modes", bridge.comparison_issues(run, sample()))
+        for key, bad in [("valid", "false"), ("restored", "false"),
+                         ("samples", 2000), ("min_behind_m", 0.1)]:
+            other = deepcopy(run)
+            other["bench_flight"]["player_return"][key] = bad
+            self.assertEqual(2, bridge.run_status(other))
+
     def test_incomplete_or_inconsistent_flight(self):
         self.assertEqual(0, bridge.run_status(sample()))
         for part in ("start", "metrics", "end"):

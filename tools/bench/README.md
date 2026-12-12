@@ -66,3 +66,14 @@ python tools\bench\legend_bridge.py run `
   python tools\bench\legend_bridge.py compare <run_dir_A> <run_dir_B>
   ```
 - **WICHTIG:** Niemals `LARP_GPU_TIMING=1` für normale Performance-Messungen setzen (schaltet `late()` und den Async-Compute-Pfad ab!). Niemals Frame Generation (FG) in FPS-Benchmarks aktivieren.
+
+### Stadtkurs mit mitbewegtem Spieler
+
+Für diesen Stadtkurs im obigen Aufruf die Routenoption durch beide folgenden Zeilen ersetzen.
+
+~~~powershell
+  --bench-flight tools\bench\routes\vice_city_player_60s.flight `
+  --input-script tools\bench\routes\vice_city_camera.pad `
+~~~
+
+Der Spieler folgt der Kamera mit drei Metern Sollabstand und ausgeschalteter Kollision. Die Bridge verlangt die bestätigte Rückkehr zur Ausgangsposition und zum ursprünglichen Kollisionszustand. Für eine Bildkontrolle zusätzlich `--capture-keyframes` verwenden (0,2 s Intervall). Bei Zeitmessungen die Bildausgabe auslassen. Nur Läufe mit gleicher Route, Eingabe, Aufzeichnung und gleichem Profil direkt vergleichen. Die alte Referenzroute bewegt ausschließlich die Kamera.

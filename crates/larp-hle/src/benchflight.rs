@@ -24,6 +24,7 @@
 
 mod gameplay;
 mod observation;
+mod player_flight;
 
 use std::cell::RefCell;
 use std::io::Write as _;
@@ -347,6 +348,7 @@ pub struct FlightRoute {
     pub skip_cutscenes: bool,
     pub trace_positions: bool,
     pub gameplay: bool,
+    pub player_flight: bool,
     pub min_travel_m: f32,
     pub disable_dof: bool,
     pub capture_interval_s: f64,
@@ -372,6 +374,7 @@ impl FlightRoute {
             skip_cutscenes: true,
             trace_positions: false,
             gameplay: false,
+            player_flight: false,
             min_travel_m: 5.0,
             disable_dof: false,
             capture_interval_s: 5.0,
@@ -415,7 +418,8 @@ impl FlightRoute {
                 "wp" | "hover" | "speed_kmh" | "look_ahead_m" | "pitch_deg" | "fov"
             );
             match parts.as_slice() {
-                ["mode", "gameplay"] => route.gameplay = true,
+                ["mode", "gameplay"] if !route.player_flight => route.gameplay = true,
+                ["mode", "player_flight"] if !route.gameplay => route.player_flight = true,
                 ["min_travel_m", v] => {
                     route.min_travel_m = parse_f32(v)?;
                     if route.min_travel_m <= 0.0 {
@@ -540,6 +544,12 @@ impl FlightRoute {
             }
             route.fov_deg = None;
             return Ok(route);
+        }
+        if route.player_flight
+            && (!route.hovers.is_empty() || !route.skip_cutscenes || !route.auto_exit
+                || route.warmup_s < 1.0)
+        {
+            return Err("player_flight requires a timed spline, startup skip, at least 1 s warmup and auto_exit".to_owned());
         }
         if movement_requested {
             return Err("min_travel_m requires mode gameplay".to_owned());
@@ -696,6 +706,7 @@ enum FlightPhase {
         started: Instant,
         ticks: u32,
         last_log_s: u32,
+        reload: Option<Instant>,
     },
     Flying {
         started: Instant,
@@ -986,6 +997,10 @@ fn ptr_ok(at: usize) -> bool {
 }
 
 fn clean_process_exit() -> ! {
+    exit_with_status(0)
+}
+
+fn exit_with_status(code: i32) -> ! {
     // Persist newly drawn pipeline keys (`drawn-pipelines.txt`) and any pending
     // shader/blob records before exiting so repeat runs don't re-hit warm-blob
     // stalls from the final 20 s of the flight (F1).
@@ -994,7 +1009,7 @@ fn clean_process_exit() -> ! {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::thread::sleep(Duration::from_millis(120));
-    std::process::exit(0);
+    std::process::exit(code);
 }
 
 /// Pre-entry hook on `CIISPage_Update` (`0x1427ED280`): auto-confirms the
@@ -1273,6 +1288,9 @@ unsafe extern "C" fn on_scr_thread_update_all_after(_rax: u64, ret_slot: *mut u6
         if base == 0 || (!skip_cutscenes && !env_lock_wanted) {
             return;
         }
+        if WORLD_CLEAN.load(Ordering::Acquire) {
+            player_flight::script_tick();
+        }
         // Wait until local player exists AND the boot loading screen has faded in!
         // Never kill Story000 threads while faded out, or the loading screen stalls.
         let local_player = unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() };
@@ -1330,6 +1348,20 @@ unsafe extern "C" fn on_scr_thread_update_all_after(_rax: u64, ret_slot: *mut u6
             unsafe { apply_clock_and_weather_locks(base) };
         }
     });
+}
+
+fn reject_player_flight(now: Instant, pos: Vec3, fwd: Vec3) -> FlightPhase {
+    player_flight::stop(true);
+    tracing::error!("[bench-flight] player flight rejected, requesting restoration");
+    if MEASURING.swap(false, Ordering::AcqRel) {
+        let _ = larp_gpu::capture::bench_finish();
+    }
+    FlightPhase::Finishing {
+        started: now,
+        final_pos: pos,
+        final_fwd: fwd,
+        closed: false,
+    }
 }
 
 /// Entry callback on `FUN_140f51cb0(camFrame *rcx)` (`camManager::CommitRenderedFrame`).
@@ -1435,11 +1467,19 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                                         "[bench-flight] WARMUP_START route={} warmup_s={:.1} pos=({:.2}, {:.2}, {:.2}) spline_len_m={:.1}",
                                         route.name, route.warmup_s, p0.x, p0.y, p0.z, sp.total_len()
                                     );
+                                    if route.player_flight
+                                        && (!SCR_HOOK_ACTIVE.load(Ordering::Acquire)
+                                            || !player_flight::aim(p0, f0, false))
+                                    {
+                                        *phase = reject_player_flight(now, p0, f0);
+                                        return;
+                                    }
                                     unsafe { write_cam_frame(frame_ptr, p0, f0, route.fov_deg, true) };
                                     *phase = FlightPhase::Warmup {
                                         started: now,
                                         ticks: 1,
                                         last_log_s: 0,
+                                        reload: None,
                                     };
                                 }
                             }
@@ -1448,7 +1488,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                         }
                     }
 
-                    FlightPhase::Warmup { started, ticks, last_log_s } => {
+                    FlightPhase::Warmup { started, ticks, last_log_s, reload } => {
                         let Some(sp) = spline.as_ref() else { return };
                         let p0 = sp.sample_pos(0.0);
                         let f0 = sp.sample_forward(0.0, route.look_ahead_m, route.pitch_deg);
@@ -1465,6 +1505,32 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                                 elapsed, route.warmup_s
                             );
                         }
+                        if route.player_flight {
+                            // A cross-map move can put the world back into loading.
+                            // Require a full warmup after the last such transition.
+                            if !player_flight::aim(p0, f0, is_live && elapsed >= route.warmup_s) {
+                                *phase = reject_player_flight(now, p0, f0);
+                                return;
+                            }
+                            if !is_live {
+                                if reload.is_none() {
+                                    tracing::info!(
+                                        "[bench-flight] waiting for world after placement native={live_pos:?}"
+                                    );
+                                }
+                                let since = *reload.get_or_insert(now);
+                                if now.duration_since(since).as_secs_f64() >= 30.0 {
+                                    *phase = reject_player_flight(now, p0, f0);
+                                    return;
+                                }
+                                *started = now;
+                                return;
+                            }
+                            if reload.take().is_some() {
+                                tracing::info!("[bench-flight] world ready after placement native={live_pos:?}");
+                                *last_log_s = 0;
+                            }
+                        }
                         if elapsed >= route.warmup_s {
                             let speed_kmh = if route.speed_kmh > 0.0 {
                                 route.speed_kmh
@@ -1473,8 +1539,9 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                             };
                             let (h, m, s) = unsafe { read_clock(base) };
                             tracing::info!(
-                                "[bench-flight] BENCHMARK_START route={} duration_s={:.2} speed_kmh={:.2} spline_len_m={:.2} pos=({:.2}, {:.2}, {:.2}) clock={:02}:{:02}:{:02}",
-                                route.name, route.duration_s, speed_kmh, sp.total_len(),
+                                "[bench-flight] BENCHMARK_START route={}{} duration_s={:.2} speed_kmh={:.2} spline_len_m={:.2} pos=({:.2}, {:.2}, {:.2}) clock={:02}:{:02}:{:02}",
+                                route.name, if route.player_flight { " mode=player_flight" } else { "" },
+                                route.duration_s, speed_kmh, sp.total_len(),
                                 p0.x, p0.y, p0.z, h, m, s
                             );
                             begin_measurement(now);
@@ -1514,6 +1581,11 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                         let pos = sp.sample_pos(dist_m);
                         let fwd = sp.sample_forward(dist_m, route.look_ahead_m, route.pitch_deg);
                         *ticks = ticks.saturating_add(1);
+                        if route.player_flight && (!is_live || !player_flight::aim(pos, fwd, true)) {
+                            tracing::error!("[bench-flight] lost player flight at t={elapsed:.3} live={is_live} native={live_pos:?}");
+                            *phase = reject_player_flight(now, pos, fwd);
+                            return;
+                        }
                         unsafe { write_cam_frame(frame_ptr, pos, fwd, route.fov_deg, false) };
 
                         if elapsed < route.duration_s {
@@ -1542,9 +1614,13 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                                 larp_gpu::capture::request_named("bench-end");
                             }
                             tracing::info!(
-                                "[bench-flight] BENCHMARK_END route={} elapsed_s={:.3} dist_m={:.2} speed_kmh={:.2} ticks={} pos=({:.2}, {:.2}, {:.2})",
-                                route.name, elapsed, dist_m, speed_mps * 3.6, *ticks, pos.x, pos.y, pos.z
+                                "[bench-flight] BENCHMARK_END route={}{} elapsed_s={:.3} dist_m={:.2} speed_kmh={:.2} ticks={} pos=({:.2}, {:.2}, {:.2})",
+                                route.name, if route.player_flight { " mode=player_flight" } else { "" },
+                                elapsed, dist_m, speed_mps * 3.6, *ticks, pos.x, pos.y, pos.z
                             );
+                            if route.player_flight {
+                                player_flight::stop(false);
+                            }
                             *phase = FlightPhase::Finishing {
                                 started: now,
                                 final_pos: pos,
@@ -1612,6 +1688,10 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                         unsafe { write_cam_frame(frame_ptr, *final_pos, *final_fwd, route.fov_deg, false) };
                         if route.auto_exit && !*closed && now.duration_since(*started).as_secs_f64() >= FINISH_FLUSH_SECS {
                             *closed = true;
+                            if route.player_flight && !player_flight::restored() {
+                                tracing::error!("[bench-flight] player flight failed or restoration unconfirmed");
+                                exit_with_status(2);
+                            }
                             tracing::info!("[bench-flight] AUTO_EXIT flushing logs and exiting cleanly (code 0)");
                             clean_process_exit();
                         }
@@ -1670,6 +1750,10 @@ pub unsafe fn install(base: usize) {
                 return;
             }
         };
+        if route.player_flight && !player_flight::configure(base) {
+            tracing::error!("bench-flight: unsupported player flight build or native entry");
+            return;
+        }
         let spline = if !route.gameplay && route.hovers.is_empty() {
             match ArcSpline::build(&route.waypoints) {
                 Ok(sp) => {
