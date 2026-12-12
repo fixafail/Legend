@@ -6174,6 +6174,29 @@ impl FlightTouch {
     }
 }
 
+// Send ordering depends only on the latest open compute flight. Inspecting
+// its deferred texture and range sets is useful solely for attribution.
+#[cfg(any(test, not(feature = "diagnostics")))]
+fn open_compute(
+    flights: impl DoubleEndedIterator<Item = (usize, Completion)>,
+    floor: u64,
+    completed: u64,
+    waited: u64,
+) -> Option<u64> {
+    let covered = floor.max(completed).max(waited);
+    flights.rev().find_map(|(queue, fence)| {
+        (queue == crate::queues::COMPUTE && fence.compute > covered).then_some(fence.compute)
+    })
+}
+
+fn graphics_dependency(shared: u64, untold: u64) -> (u64, usize) {
+    if untold > shared {
+        (untold, crate::queues::WHY_UNTOLD)
+    } else {
+        (shared, crate::queues::WHY_SHARED)
+    }
+}
+
 /// What a submission's own work beside the title's commands did, for the
 /// order between the host queues: the title textures its copies of
 /// textures read back (`crate::copyback::behind`) took to a copy layout
@@ -11596,15 +11619,44 @@ impl Host {
     /// send's `kind` (a `SEND_` place of `crate::queues`). The send is
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_wait_compute(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
-        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-            let latest = live.last()?.0;
-            Some((latest, live.iter().any(|(_, t)| t.is_none_or(&touches))))
-        });
-        if let Some(Some((latest, named))) = decided {
-            let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
-            if self.order(crate::queues::GRAPHICS, latest, why) && !named {
-                crate::queues::untold_send(kind);
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            use crate::queues::{COMPUTE, GRAPHICS, WHY_SEND};
+            let _ = (kind, touches);
+            let latest = self.signalled[COMPUTE].load(Ordering::Acquire);
+            let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[GRAPHICS];
+            if latest <= waited {
+                return;
+            }
+            // SAFETY: a plain query of our compute fence.
+            let done = unsafe { self.fences[COMPUTE].GetCompletedValue() };
+            if latest <= done {
+                return;
+            }
+            let need = {
+                let line = line();
+                let flights = line.line.iter().filter_map(|item| match item {
+                    Late::Run(f) => Some((f.queue, f.completion)),
+                    _ => None,
+                });
+                open_compute(flights, 0, done, waited)
+            };
+            if let Some(value) = need {
+                self.order(GRAPHICS, value, WHY_SEND);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
+                let latest = live.last()?.0;
+                Some((latest, live.iter().any(|(_, t)| t.is_none_or(&touches))))
+            });
+            if let Some(Some((latest, named))) = decided {
+                let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
+                if self.order(crate::queues::GRAPHICS, latest, why) && !named {
+                    crate::queues::untold_send(kind);
+                }
             }
         }
     }
@@ -11734,9 +11786,9 @@ impl Host {
         else {
             return;
         };
-        self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
-        if let Some((latest, found)) = untold {
-            let waited = self.order(GRAPHICS, latest, crate::queues::WHY_UNTOLD);
+        let (value, why) = graphics_dependency(shared, untold.map_or(0, |(latest, _)| latest));
+        let waited = self.order(GRAPHICS, value, why) && why == crate::queues::WHY_UNTOLD;
+        if let Some((_, found)) = untold {
             crate::queues::untold_textures(GRAPHICS, found, waited);
         }
     }
@@ -22264,6 +22316,44 @@ mod graphics_queue_lock_tests {
         let stencil = [17, 0, 0, 0, 0, 0];
         assert!(plane_range(stencil, 4, 3, 0).is_none());
         assert_eq!(plane_range(stencil, 4, 3, 1).unwrap()[0], 5);
+    }
+
+    #[test]
+    fn graphics_dependencies_match_two_waits_and_leave_pending_touches_cold() {
+        use super::{Completion, FlightTouch, PreludeNotes, graphics_dependency, open_compute};
+        use crate::queues::{COMPUTE, GRAPHICS, WHY_SHARED, WHY_UNTOLD};
+        let pending = FlightTouch::Pending {
+            noted: PreludeNotes::default(), from: 0, built: Default::default(),
+        };
+        let flights = [
+            (COMPUTE, Completion::new(COMPUTE, 1, 0), &pending),
+            (GRAPHICS, Completion::new(GRAPHICS, 9, 0), &pending),
+            (COMPUTE, Completion::new(COMPUTE, 3, 5), &pending),
+            (COMPUTE, Completion::new(COMPUTE, 4, 0), &pending),
+        ];
+        for count in 0..=flights.len() {
+            for floor in 0..=5 {
+                for done in 0..=5 {
+                    for waited in 0..=5 {
+                        let items = flights[..count].iter().map(|&(q, f, _)| (q, f));
+                        let old = items.clone().filter(|(q, f)| *q == COMPUTE && f.compute > floor.max(done))
+                            .map(|(_, f)| f.compute).filter(|v| *v > waited).next_back();
+                        assert_eq!(open_compute(items, floor, done, waited), old);
+                        for shared in 0..=5 {
+                            for untold in 0..=5 {
+                                let active = |v| if v > floor.max(done) { v } else { 0 };
+                                let (s, u) = (active(shared), active(untold));
+                                let (v, why) = graphics_dependency(s, u);
+                                assert_eq!(waited.max(v), waited.max(s).max(u));
+                                assert_eq!(why, if u > s { WHY_UNTOLD } else { WHY_SHARED });
+                                assert_eq!(v > waited && why == WHY_UNTOLD, u > waited.max(s));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matches!(pending, FlightTouch::Pending { built, .. } if built.get().is_none()));
     }
 
     #[test]
