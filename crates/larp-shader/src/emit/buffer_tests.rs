@@ -522,6 +522,8 @@ mod gpu {
         /// 0, with `levels` levels, whose texel x holds x at every level (so a
         /// sample tells which texel it read).
         Texture { width: u32, levels: u16 },
+        /// Every texel identifies its cube face and mip, with zero reserved for an empty read.
+        Cube { width: u32, levels: u16 },
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -586,12 +588,14 @@ mod gpu {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
                 match t.view {
-                    TestView::Texture { width, levels } => {
+                    TestView::Texture { width, levels } | TestView::Cube { width, levels } => {
+                        let cube = matches!(t.view, TestView::Cube { .. });
+                        let faces = if cube { 6 } else { 1 };
                         let desc = D3D12_RESOURCE_DESC {
                             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                             Width: u64::from(width),
-                            Height: 1,
-                            DepthOrArraySize: 1,
+                            Height: if cube { width } else { 1 },
+                            DepthOrArraySize: faces,
                             MipLevels: levels,
                             Format: t.format,
                             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -603,14 +607,21 @@ mod gpu {
                             .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
                             .map_err(|e| e.to_string())?;
                         let tex = tex.ok_or("a texture")?;
-                        for mip in 0..levels {
+                        for sub in 0..faces * levels {
+                            let (face, mip) = (sub / levels, sub % levels);
                             let width = (width >> mip).max(1);
+                            let height = if cube { width } else { 1 };
                             let pitch = (4 * width).next_multiple_of(256);
-                            let up = buffer(device, u64::from(pitch), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                            let bytes = u64::from(pitch) * u64::from(height);
+                            let up = buffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                             let mut q = std::ptr::null_mut();
                             up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
-                            for x in 0..width {
-                                q.cast::<f32>().add(x as usize).write(x as f32);
+                            for y in 0..height {
+                                let row = q.cast::<u8>().add((y * pitch) as usize).cast::<f32>();
+                                for x in 0..width {
+                                    let value = if cube { f32::from(1 + 16 * face + mip) } else { x as f32 };
+                                    row.add(x as usize).write(value);
+                                }
                             }
                             up.Unmap(0, None);
                             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -618,7 +629,7 @@ mod gpu {
                                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                                     Format: t.format,
                                     Width: width,
-                                    Height: 1,
+                                    Height: height,
                                     Depth: 1,
                                     RowPitch: pitch,
                                 },
@@ -633,7 +644,7 @@ mod gpu {
                                 // SAFETY: as above.
                                 pResource: std::mem::transmute_copy(&tex),
                                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip.into() },
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub.into() },
                             };
                             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                             _source.push(up);
@@ -643,7 +654,15 @@ mod gpu {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )]);
-                        device.CreateShaderResourceView(&tex, None, at);
+                        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: t.format,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                TextureCube: D3D12_TEXCUBE_SRV { MipLevels: levels.into(), ..Default::default() },
+                            },
+                        };
+                        device.CreateShaderResourceView(&tex, cube.then_some(&srv as *const _), at);
                         _source.push(tex);
                     }
                     TestView::Store => {
@@ -1014,6 +1033,108 @@ mod gpu {
             });
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    // RDNA 2 MIMG 0x23. Keep the sampler and gradient operands independent of
+    // the clamp. The 16-bit layout packs the face and clamp into one VGPR.
+    fn cube_grad_shader(clamped: bool, a16: bool, wave64: bool, bias: i32, min: u32, max: u32) -> HostShader {
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        let filter = 1 << 26 | ((bias * 256) as u32 & 0x3fff);
+        for (reg, word) in [(20, 0x92), (21, min << 8 | max << 20), (22, filter)] {
+            body.extend([s_mov_b32(reg, 0xff), word]);
+        }
+        body.push(s_mov_b32(23, 0x80));
+        // s0 = derivative, s1 = face (packed with clamp for A16), s2 = clamp.
+        body.push(vop1(1, 0, sgpr(0)));
+        body.push(vop1(1, 1, 128));
+        if a16 {
+            body.extend([vop1(1, 2, 255), 0x3e00_3e00, vop1(1, 3, sgpr(1))]);
+        } else {
+            body.extend([vop1(1, 2, 128), vop1(1, 3, 128)]);
+            for reg in [4, 5] {
+                body.extend([vop1(1, reg, 255), 1.5f32.to_bits()]);
+            }
+            body.extend([vop1(1, 6, sgpr(1)), vop1(1, 7, sgpr(2))]);
+        }
+        let op = if clamped { 0x23 } else { 0x22 };
+        body.extend([0x3C << 26 | op << 18 | 0x118, 3 << 16 | 5 << 21 | u32::from(a16) << 30]);
+        build_cs_full(&body, true, [1, 1, 1], wave64, true, None, |_| {})
+    }
+
+    #[test]
+    fn cube_grad_uses_native_min_lod_only_for_the_clamped_opcode() {
+        for a16 in [false, true] {
+            for wave64 in [false, true] {
+                for clamped in [false, true] {
+                    let (_, ops) = super::super::shader::recording(|| {
+                        cube_grad_shader(clamped, a16, wave64, 0, 0, 4)
+                    });
+                    let samples: Vec<_> = ops.iter().filter(|s| s.starts_with("sample")).map(String::as_str).collect();
+                    assert_eq!(samples, [if clamped { "sampleGrad.f32" } else { "sampleLevel.f32" }]);
+                }
+            }
+        }
+    }
+
+    /// D3D11.3 sections 7.18.11 and 5.9.4.5.4. Integer mip levels with
+    /// point filtering keep this comparison bit-exact on hardware and WARP.
+    #[test]
+    fn cube_grad_clamp_matches_sampler_order_on_gpu() {
+        let tex = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Cube { width: 16, levels: 5 },
+        };
+        let mut wrong = Vec::new();
+        for (bias, min, max) in [(0, 0, 4), (1, 0, 4), (-1, 0, 4), (0, 2, 3)] {
+            for a16 in [false, true] {
+                for wave64 in [false, true] {
+                    let shader = cube_grad_shader(true, a16, wave64, bias, min, max);
+                    let mut cases = Vec::new();
+                    let mut expected = Vec::new();
+                    for face in 0..6 {
+                        // Width 16: d=0.25 gives LOD 2. Clamp before bias
+                        // would give the wrong level for both signs of bias.
+                        for (gradient, clamp) in [
+                            (0.25f32, 1.0f32),
+                            (0.25, 2.0),
+                            (0.25, 3.0),
+                            (0.25, f32::NAN),
+                            (0.0, 2.0),
+                            (0.0625, 0.0),
+                            (1.0, 0.0),
+                            (0.25, 4.0),
+                            (0.25, -1.0),
+                            (0.25, f32::NEG_INFINITY),
+                        ] {
+                            let lod = (gradient * 16.0).log2() + bias as f32;
+                            let level = lod.min(max as f32).max(min as f32).max(clamp);
+                            expected.push((face, gradient, clamp, (1.0 + 16.0 * face as f32 + level).to_bits()));
+                            let half = |n: f32| ref_f16_bits(n.to_bits(), false);
+                            cases.push(if a16 {
+                                [half(gradient), half(face as f32) | half(clamp) << 16, 0, 32]
+                            } else {
+                                [gradient.to_bits(), (face as f32).to_bits(), clamp.to_bits(), 32]
+                            });
+                        }
+                    }
+                    let mut next = expected.into_iter().cycle();
+                    run_cases_with(&shader, &cases, Some(tex), |backend, _, got| {
+                        let (face, grad, cl, want) = next.next().unwrap();
+                        if got != want {
+                            wrong.push(format!(
+                                "{backend} a16={a16} wave64={wave64} bias={bias} min={min} max={max} \
+                                 face={face} grad={grad} clamp={cl} got={} want={}",
+                                f32::from_bits(got), f32::from_bits(want)
+                            ));
+                        }
+                    });
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} failures\n{}", wrong.len(), wrong.join("\n"));
     }
 
     mod host_float_tests {
