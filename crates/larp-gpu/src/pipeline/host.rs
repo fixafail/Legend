@@ -17,6 +17,9 @@ use windows::core::PCSTR;
 
 use super::{Shader, Translated};
 use crate::host::host;
+use fixed_list::FixedList;
+
+mod fixed_list;
 
 #[cfg(test)]
 #[path = "host/tests.rs"]
@@ -404,6 +407,8 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// Only a statically bounded, single-list compute stage can use a root SRV.
+    pub(crate) fixed_list: Option<FixedList>,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -530,6 +535,7 @@ impl Plan {
             .collect();
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
+            fixed_list: None,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -644,6 +650,15 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        Self::build(shaders, g, quad, true)
+    }
+
+    fn build(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        allow_fixed: bool,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -737,6 +752,9 @@ impl HostPipeline {
                 quad,
                 plan: Plan::of(translated),
             };
+            if allow_fixed && compute.is_some() && host.is_discrete_nvidia() && !crate::host::on_wine() {
+                stage.plan.fixed_list = FixedList::prove(shader, translated, &stage.plan.tables);
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 && stage.user_data.is_none() {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -764,7 +782,8 @@ impl HostPipeline {
                     // A one-view table: the title's root UAVs, a view of
                     // the buffer's host copy whose size bounds the shader's
                     // writes, and our table lists (`SLOT_TABLES`), which the
-                    // view of the scratch chunk bounds. Everything else is a
+                    // view of the scratch chunk bounds unless the stage
+                    // proves its fixed span. Everything else is a
                     // root descriptor: the title's root SRVs and constant
                     // views, at their bytes in the host copy
                     // (`crate::draw`), and ours (the tables of strides and
@@ -775,7 +794,9 @@ impl HostPipeline {
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                            && slot == larp_shader::emit::SLOT_TABLES
+                            && stage.plan.fixed_list.is_none()
                     };
                     if tabled {
                         ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
@@ -850,6 +871,10 @@ impl HostPipeline {
         };
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
+            Err(e) if bound.iter().any(|s| s.plan.fixed_list.is_some()) => {
+                tracing::warn!(error = %e, ?shaders, "fixed list signature refused, retrying bounded table");
+                return Self::build(shaders, g, quad, false);
+            }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
@@ -891,6 +916,11 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(e) if bound[0].plan.fixed_list.is_some() => {
+                    tracing::warn!(error = %e, ?shaders, "fixed list pipeline refused, retrying bounded table");
+                    // Rebuild the signature, blob key and bind plan together.
+                    return Self::build(shaders, g, quad, false);
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();

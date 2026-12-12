@@ -303,6 +303,7 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
         0u8,
         3,
         larp_shader::emit::SLOT_MEMORY,
+        larp_shader::emit::SLOT_TABLES,
         larp_shader::emit::sites::SLOT_RTAS,
         larp_shader::emit::sites::SLOT_RTAS + 1,
     ] {
@@ -365,4 +366,55 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
     let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) };
     assert!(res.is_ok(), "root signature serialization failed: {res:?}");
     assert!(blob.is_some());
+}
+
+/// Run the test binary from a directory containing strands.dat, the 80
+/// concatenated DXBC containers in archive order. Never ship this fixture.
+#[test]
+#[ignore = "requires an external strand corpus, NVIDIA hardware and LARP_D3D12_DEBUG=1"]
+fn strand_compute_pipelines() {
+    use windows::core::Interface;
+    crate::shader_replace::open().unwrap();
+    let data = std::fs::read("strands.dat").unwrap();
+    let mut bytes = &data[..];
+    let device = &crate::host::host().expect("D3D12 host").device;
+    let queue = device
+        .cast::<super::ID3D12InfoQueue>()
+        .expect("enable the D3D12 debug layer");
+    let mut pipelines = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // SAFETY: the queue belongs to the live test device.
+    unsafe { queue.ClearStoredMessages() };
+    while !bytes.is_empty() {
+        let n = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+        assert!(n >= 32 && n <= bytes.len());
+        let shader = crate::pipeline::shader("compute", &bytes[..n]);
+        bytes = &bytes[n..];
+        assert!(seen.insert(shader.hash.clone()));
+        let t = shader.translated().expect("compute shader");
+        let mut plan = super::Plan::of(t);
+        let prove = |plan: &super::Plan| super::FixedList::prove(&shader, t, &plan.tables);
+        assert!(prove(&plan).is_some());
+        // A look-alike with unknown indexing or an unaccounted-for load
+        // must stay on the original bounded table.
+        plan.tables[0].every_slot = true;
+        assert!(prove(&plan).is_none());
+        plan.tables[0].every_slot = false;
+        plan.tables[0].named[36] = None;
+        assert!(prove(&plan).is_none());
+
+        let p = super::HostPipeline::new(std::slice::from_ref(&shader), None, false)
+            .unwrap_or_else(|| panic!("refused {}", shader.hash));
+        let span = p.stages[0].plan.fixed_list.expect("unexpected table fallback");
+        assert_eq!((span.slot, span.words), (0, 37));
+        println!("strand {} root SRV, {} words", shader.hash, span.words);
+        pipelines.push(p);
+    }
+    // SAFETY: the test holds the device and queue until all PSOs have been checked.
+    unsafe {
+        device.GetDeviceRemovedReason().unwrap();
+        assert_eq!(queue.GetNumStoredMessages(), 0, "D3D12 debug layer messages");
+    }
+    assert_eq!(seen.len(), 80);
+    assert_eq!(pipelines.len(), 80);
 }
