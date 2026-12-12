@@ -6,7 +6,8 @@
 //! textures / budget), what of the card's memory each of the layer's pools holds
 //! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
 //! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
-//! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
+//! and the 1 % low), medium (this panel, as text, under a title row with the build's name and
+//! version) and off. Shown from the start with
 //! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
 //! beside it.
 //!
@@ -387,6 +388,18 @@ mod sampler {
     /// The rate frame generation presents at, in the head.
     const GENERATED: [u8; 3] = [132, 204, 148];
 
+    /// The medium panel's top line: the build's name and version, from the
+    /// workspace's version (`larp-gpu` takes it), so a release bump changes
+    /// it with nothing else. The small one-line panel (`painted`) has none.
+    pub(super) const BRAND: &str = concat!("Legend v", env!("CARGO_PKG_VERSION"));
+
+    /// [`BRAND`] as the panel's title row: the title band's darker ground
+    /// across the top, the name at the left margin. It is narrower than
+    /// [`COLUMNS`], so [`Panel::fit`] keeps the panel's width.
+    pub(super) fn brand_row() -> Row {
+        Row { band: Band::Title, spans: vec![span(0, BRAND, Tone::Value)] }
+    }
+
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
     const FREE: [u8; 3] = [112, 132, 162];
@@ -483,7 +496,7 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            let mut rows = vec![brand_row(), Row { band: Band::Head, spans: head }];
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -567,6 +580,65 @@ mod sampler {
                 ));
             }
             Panel { columns: COLUMNS, rows }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::super::{Look, size};
+        use super::*;
+
+        /// A medium panel's rows as [`Sampler::panel`] lays them (head with
+        /// generated frames, the graph, the lows, memory), without the host.
+        fn panel(with_brand: bool) -> Panel {
+            let head = Row {
+                band: Band::Head,
+                spans: vec![
+                    span(0, "144", Tone::Heading),
+                    span(7, "(288)", Tone::Rgb(GENERATED)),
+                    span(13, "fps", Tone::Dim),
+                    right("6.9 ms", Tone::Value),
+                ],
+            };
+            let mut rows = Vec::new();
+            if with_brand {
+                rows.push(brand_row());
+            }
+            rows.push(head);
+            rows.push(Row { band: Band::Bars(vec![(128, Tone::Value); 8]), spans: Vec::new() });
+            rows.push(line("1% low", rate_and_time(9.5), Tone::Value));
+            rows.push(line("VRAM", "9.4 / 13.6 / 14.5 GB", Tone::Value));
+            Panel { columns: COLUMNS, rows }
+        }
+
+        #[test]
+        fn the_brand_is_the_workspace_version_in_a_title_row() {
+            assert_eq!(BRAND, format!("Legend v{}", env!("CARGO_PKG_VERSION")));
+            assert!(BRAND.starts_with("Legend v") && BRAND.len() > "Legend v".len());
+            let row = brand_row();
+            assert_eq!(row.band, Band::Title);
+            assert_eq!(row.spans, vec![Span { column: 0, text: BRAND.to_owned(), tone: Tone::Value }]);
+            // A version far longer than any release's still fits the panel.
+            assert!(larp_core::i18n::display_width("Legend v10.20.300-rc.40") < usize::from(COLUMNS));
+        }
+
+        #[test]
+        fn the_brand_row_keeps_the_panels_width_and_adds_only_its_band() {
+            let plain = panel(false).fit(COLUMNS);
+            let branded = panel(true).fit(COLUMNS);
+            assert_eq!(branded.columns, COLUMNS, "no widening");
+            assert_eq!(branded.columns, plain.columns);
+            // Every other row keeps its columns: values at the edge are not moved.
+            assert_eq!(&branded.rows[1..], &plain.rows[..]);
+            // The title is drawn whole (nothing past the edge is cut).
+            let title = &branded.rows[0].spans[0];
+            assert!(title.column + larp_core::i18n::display_width(&title.text) as u16 <= branded.columns);
+            // Height: the title band against the top (no top margin) instead of the margin.
+            let look = Look::corner(1.0);
+            let (w0, h0) = size(&plain, &look);
+            let (w1, h1) = size(&branded, &look);
+            assert_eq!(w1, w0);
+            assert_eq!(h1, h0 - look.margin + 1 + super::super::super::TITLE_H);
         }
     }
 }
