@@ -8,9 +8,9 @@ Ausgangspunkt ist c603aaa. Cache: NONE. Die 60-s-Referenzdatei bleibt unverände
 | 2 · Cinemabalken | Auftreten über Zeit und Position sowie Gegenprobe bei geändertem Auslöser | Inaktivität reproduziert, Gegenprobe mit einem Schwenk |
 | 3 · Bezugspunkte | Kameraposition vor und nach dem Eingriff, Spielerposition und Streaming-Fokus, nachweisbare Verbraucher | Spieler, Originalkamera und expliziter Fokus verifiziert. Einzelne Verbraucher offen |
 | 4 · Fahrzeugschatten | Bildfolge mit derselben Passage und demselben Fahrzeug, dokumentierte Vergleichsgrenzen | 45 fortlaufende Presents ausgewertet, Gegenfahrt mit demselben Auto offen |
-| 5 · Gameplay | Eingaben über die Spielsteuerung, natürliche Kamera, messbare Bewegung ohne Eingriffe in die Szene | offen |
+| 5 · Gameplay | Eingaben über die Spielsteuerung, natürliche Kamera, messbare Bewegung ohne Eingriffe in die Szene | Fahrzeugbewegung belegt. Gleicher Stadtkurs offen |
 | 6 · Korrekturen | Kleine Änderungen mit isolierten Gegenproben und Regressionstests | Messgrenzen und Auswertung korrigiert |
-| 7 · Audit | Codeprüfung, Negativfälle, Builds, Laufdaten, Restunsicherheit und Cache-Grenze | offen |
+| 7 · Audit | Codeprüfung, Negativfälle, Builds, Laufdaten, Restunsicherheit und Cache-Grenze | Teilprüfung, keine Gesamtfreigabe |
 
 Ein Flugabschluss allein belegt weder vollständige Simulation noch identische Bilder. Unbekannte Zuordnungen bleiben ausdrücklich offen.
 
@@ -38,6 +38,8 @@ Zwischen Sekunde 35 und 40 wechselt die Originalkamera in beiden passiven Flüge
 
 Die optionale Datei vice_city_camera.pad enthält genau einen normalen, einsekündigen Kameraschwenk ab Messsekunde 24. Die neue Zeitbasis b...s beginnt am tatsächlichen BENCHMARK_START und gilt nur für die Messung. Die alte Route und die beiden bisherigen Zeitbasen bleiben erhalten. Die Eingabe wird explizit über --input-script gewählt. Aufnahmen und Läufe mit Schwenk gehören in eine andere Vergleichsgruppe als die alte Strecke ohne Eingabe.
 
+Im Stadtflug 051735-auth-director wechselte der dominante Director bei 36,927 s von gameplay auf cinematic_alt. Present 7224 hatte noch 0/0 Pixel schwarze Ränder. Im unmittelbar nächsten Bild 7225 bei 36,962 s waren es 4/4, dann 8/8 und 11/11. Bei 38,149 s waren 80/80 Pixel bei 2560 × 1440 erreicht. Ein normaler Stickimpuls ab 44 s führte bei 44,038 s zurück zum Gameplay-Director, das Bild bei 45 s war wieder randfrei. Die Aufzeichnung umfasst 156 Detailbilder. Für die Present-Nummern 7204 und 7260 liegen keine PNGs vor. Die entscheidende Folge 7224 bis 7227 ist lückenlos. Die Zeitwerte bezeichnen den Kameratick, nicht die genaue Auslieferungszeit am Monitor.
+
 ## 3 · Ortsbezug und Messzeitpunkt
 
 Auf Build 1.0.2.1 nutzt der Fokuspfad die gepackte Entitätsposition bei +0x70. Der lokale Spieler bleibt bei (-1739,30, -4256,40, 2,50). Im Versuch 044047-auth-late kam die Originalkamera bei Sekunde 20 von (-1738,90, -4257,59, 2,99). Der explizite Fokus lag schon bei (-420,61, 182,74, 5,50). Bei Sekunde 60 lag er bei (-651,63, -858,68, 5,46). Die Kamera des Titels bewegte sich unterdessen nur im Umfeld des Spielers.
@@ -58,6 +60,16 @@ Die statische Prüfung mit ImageBase 0x140000000 ergab 87 Querverweise auf den F
 
 Eine statische Referenz in einem Pfad mit dem Text water_gps genügt nicht, um die Straßen- oder Fußgängernavigation zuzuordnen. Eine kameranahe Position ist ebenso wenig ein Beweis für höchste Texturqualität, vollständige Physik oder identische Schatten.
 
+In allen 15 Stichproben von 051735-auth-director wählten beide Abfragen die gepackte Position. Zum Beispiel lag sie bei 10,001 s genau wie der vorherige explizite Fokus bei (-421,7079, 460,5474, 5,5). Auch bei 36,927 s im Moment des Wechsels zu cinematic_alt entsprachen beide der Stadtposition. Die Figur blieb mehrere Kilometer entfernt.
+
+### Stadtverkehr
+
+Im Lauf 052039-auth-traffic wurden bei gleicher Kamerastrecke und frühem Schwenk 301 Stichproben der beiden Entitätspools genommen. Die zusätzliche temporäre Beobachtung wurde anschließend entfernt. Bei 120 m Radius lag der Median um die Kamera bei 215 Ped- und 112 Fahrzeugeinträgen. Im Umkreis des Spielers waren es bei jeder Messung ein Ped und null Fahrzeuge. Alle 13 protokollierten Kamera-Stichproben zeigten den Gameplay-Director.
+
+Zur Eingrenzung wurden Spuren mit mindestens zehn Beobachtungen, einer geringsten räumlichen Distanz zur Flugkamera unter 8,5 m und einer Höhe relativ zur Kamera zwischen −5,3 und +1 m beim nächsten Vorbeiflug ausgewählt. Mindestens 65 Prozent der Beobachtungen mussten über 2,6 m von den erfassten Fahrzeugzentren entfernt sein. Bei allen 20 so ausgewählten Ped-Spuren blieb der Abstand zur jeweils ersten Position unter 0,5 m. Ein Beispiel lag bei (-449,374, -59,84, 2,454) für 7,2 s an derselben Stelle. Im Fahrzeugpool bewegten sich dagegen 210 Spuren über 10 m vom ersten Messpunkt weg.
+
+Diese Auswahl ist eine örtliche Stichprobe. Pool-Einträge belegen keine sichtbaren Fußgänger, keine bestimmten KI-Aufgaben und keinen Unfall. Die Nähe zur Kamera ist kein Fahrbahnklassifikator. Die Messung liefert einen Anlass, den Spielerabstand als Ursache zu prüfen. Dafür eignet sich eine einzelne kontrollierte Platzierung nahe der auffälligen Passage vor dem Aufwärmen. Der bisherige Flug gibt dem Spieler weder ein Ziel noch eine Bewegung. Ein fortlaufendes Überschreiben seiner Position würde die Wirkung des Abstands mit der Wirkung permanenter Ortswechsel vermischen.
+
 ## 4 · Fahrzeugschatten
 
 Die bisherigen PNGs lassen jede zweite Zeile und Spalte aus. Bruchteile von Sekunden konnten bei der Benennung auf dieselbe Sekunde gerundet werden. capture_window_s fordert in einem halboffenen Zeitfenster pro Kameratick ein Bild mit eigenem Namen an. Die Dateien tragen Kameratick, Zeit in Mikrosekunden und die Present-Nummer. Nur diese Detailbilder behalten das volle Raster. Es gibt keine Garantie für eine Eins-zu-eins-Zuordnung von Ticks zu Presents. Die tatsächlichen Nummern müssen auf Lücken geprüft werden. Der Capture-Pfad wartet auf die GPU und verändert die Timings.
@@ -77,8 +89,17 @@ Der Gegenversuch 050005-auth-native ohne Skripteingriffe mit drei A-Tastendrück
 Im Versuch 050308-auth-story lief die Einführung vollständig und ohne Skripteingriff auf einer eigenen Kopie der Testdaten. Die Kamera war zunächst einem anderen Director zugeordnet. Die Zeitmessung begann rund 327 s nach Prozessstart auf einem Boot. Lenkung allein erzeugte keinen nennenswerten Vortrieb. Die Bewegung durch Wellengang ergab 7,41 m aufsummierten Weg, aber nur 0,23 m maximale Entfernung vom Start in 60,010 s. Alle Stichproben blieben bei der Gameplay-Kamera. Die Prüfung verwirft den Stillstand korrekt, auch wenn durch viele kleine Bewegungen eine große Wegsumme entstehen kann. Der einzige ERROR war die beabsichtigte Zurückweisung. Prozessende 0, Bridge 2.
 
 
+In 050945-auth-boat lief der Story-Einstieg mit aktiven Skripten. Die Bridge übersprang wie in den anderen Läufen ein Startvideo vor dem Menü. Bei 0,65 Gas zwischen Sekunde 1 und 53 bewegte sich die Figur über 788,18 m mit 782,64 m größtem Abstand zum Start. Die 61 Kamera-Samples waren deckungsgleich mit der Originalkamera. Die Fahrt berührte bei etwa 55 s das Ufer. Dieser Versuch ist ein funktionaler Nachweis für die Steuerung und eine Kontrolle des Stillstandstests. Er ist als Stadtvergleich ungeeignet. Seine Eingabedateien bleiben neben den übrigen lokalen Proben.
+
 ## 6 · Auswertung
 
 Die Bridge hält SHA-256 für die effektive Routendatei und das Eingabeskript vor dem Start fest. Vergleichbare Messungen brauchen dieselben Eingaben, Kameramodi, Aufzeichnungs- und Anzeigeparameter. Unterschiedliche Builds sind für A/B ausdrücklich erlaubt. Bei historischen Logs ohne beide Prüfsummen bleiben gleiche Routennamen mit Warnhinweis vergleichbar. Die Builds d6d07c8 und 2165f17 lassen sich so weiterhin anhand der beiden alten Tageslichtläufe vergleichen. Eine Paarung von 045511-auth-walk mit 045753-auth-detail wurde abgewiesen, ebenso 050308-auth-story mit sich selbst.
 
 Eine zeitgesteuerte Route setzt passende Start-, Metrik- und Endmarker mit positiver Frameanzahl und erreichter Dauer voraus. Der Spielprozess kann nach einer zurückgewiesenen Messung sauber schließen. Bei Routen ist der Status der Bridge dann 2, bei Timeout 124. Der Exitcode des eigentlichen Prozesses bleibt im Metadatensatz erhalten. Zeitgesteuerte Aufnahmen ohne Route behalten das bisherige Verhalten. Ein erfolgreicher Abschluss bescheinigt weder Cachewärme noch Bildgleichheit oder Fehlerfreiheit des Renderers.
+
+
+## 7 · Teilprüfung und Grenzen
+
+Die Prüfung fand einen Rundungsfehler an periodischen Bildterminen. Bei einem Intervall von 0,1 s konnte der Zeitpunkt 4,3 s zweimal angefordert werden. Die Korrektur deckt 600 aufeinanderfolgende Termine und einen verspäteten Tick ab. Die letzten fokussierten Tests bestanden mit zwölf Rust-Tests im Bereich benchflight sowie sieben Offline-Tests der Bridge. Die Änderungen an der Bildausgabe betreffen benannte Diagnoseaufnahmen. Die unveränderte Standardroute braucht weiterhin die explizite Option --input-script tools/bench/routes/vice_city_camera.pad für die Gegenprobe mit Schwenk. Kein neuer Umgebungsschalter. Keine Änderung an Shadern oder Spielerdaten.
+
+Nach Rückmeldung zur Zahl der Versuche endet die Live-Reihe beim Stadtkurs. Die Daten je Lauf liegen außerhalb des Repositories unter legend-run/reports/20261212-authenticity. Die zusätzlichen Diagnoseproben sind keine Abnahme der Performance. Eine vollständige Workspace-Abnahme, eine Stadtfahrt mit mitbewegtem Spieler, die Zuordnung aller Szenennamen und der Nachweis derselben Fahrzeugpassage mit Originalkamera stehen aus.
