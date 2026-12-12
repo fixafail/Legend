@@ -4,7 +4,7 @@ Ausgangspunkt ist c603aaa. Cache: NONE. Die 60-s-Referenzdatei bleibt unverände
 
 | Paket | Nachweis | Stand |
 | --- | --- | --- |
-| 1 · Skripte und Szenen | Script- und Szenenidentität, Lebensdauer und Eingriffe ab Weltstart, Kontrolllauf ohne Skip | in Arbeit |
+| 1 · Skripte und Szenen | Script- und Szenenidentität, Lebensdauer und Eingriffe ab Weltstart, Kontrolllauf ohne Skip | Startskripte eingegrenzt, Szenennamen offen |
 | 2 · Cinemabalken | Auftreten über Zeit und Position sowie Gegenprobe bei geändertem Auslöser | offen |
 | 3 · Bezugspunkte | Kameraposition vor und nach dem Eingriff, Spielerposition und Streaming-Fokus, nachweisbare Verbraucher | offen |
 | 4 · Fahrzeugschatten | Bildfolge mit derselben Passage und demselben Fahrzeug, dokumentierte Vergleichsgrenzen | offen |
@@ -13,3 +13,21 @@ Ausgangspunkt ist c603aaa. Cache: NONE. Die 60-s-Referenzdatei bleibt unverände
 | 7 · Audit | Codeprüfung, Negativfälle, Builds, Laufdaten, Restunsicherheit und Cache-Grenze | offen |
 
 Ein Flugabschluss allein belegt weder vollständige Simulation noch identische Bilder. Unbekannte Zuordnungen bleiben ausdrücklich offen.
+
+## 1 · Skripte und Szenen
+
+Lokale Laufnamen beginnen am 12. Dezember 2026 mit der angegebenen Uhrzeit. Bilder und die detaillierten Diagnoseprotokolle bleiben außerhalb des Repositories. Die Probe-Builds hatten zusätzliche, temporäre Beobachtungen. Die Eingriffs- und Beobachtungszähler bezeichnen verschiedene Größen.
+
+| Lauf | Bedingung | Beobachtung |
+| --- | --- | --- |
+| 043023-auth-natural | Kein Skip, weiterhin versetzte Kamera | Schon bei Start Balken, lückenhafte Geometrie, trotz 0 gemeldeter Drops. Als Messung verworfen. |
+| 043226-auth-old | Alte Logik, je ein Bild pro Sekunde | Sekunde 37 oben/unten 29/28 Pixel, ab Sekunde 38 je 40 Pixel bei 1280 × 720. |
+| 043523-auth-pad | Alte Eingriffe instrumentiert, rechter Stick regelmäßig bewegt | 29 Änderungen der Animationsflags bei 20 verschiedenen Definitionsadressen. Der alte Logdeckel von acht Meldungen erfasste nur einen Teil. Keine dauerhaften Balken. |
+| 043823-auth-observe | Beide bekannten Boot-Threads beendet, Animationszustände nur gelesen | 27 verschiedene Kombinationen aus Szene, Definition und Zustand 6/7. 25 Instanz-Definitions-Paare, 18 Definitionsadressen. Die Stadt lädt. |
+| 044047-auth-late | Gleicher Beobachtungsbuild, einmaliger Schwenk nach 105 s Prozesslaufzeit | Balken bei 35 s mit 35/34 Pixeln, bei 36 s mit 40/40, bei 43 s mit 6/6 und bei 44 s mit 0/0. |
+
+Der Name story000 ergibt mit joaat32_lower den Wert 0x5b5eeffe. Der zweite beobachtete Hash ist 0x72e73a29. Die Laufzeitadressen sind nur innerhalb eines Prozesses vergleichbar. Die Probe liest am Definitionsobjekt das Feld +0x154. Die Startsignatur 0xacc2db53 und die wiederholte Signatur 0x9dc643ef traten vor dem Flug auf. Während des Beobachtungsflugs traten unter anderem die Werte 0xe5882483, 0x8746ae33, 0xc4bd6c6a und 0x7f2c209b auf. Dies sind Unterscheidungsmerkmale, keine aufgelösten Namen. Aus dem Zustand oder dem Zeitpunkt allein lässt sich keine Zuordnung zu einzelnen Fußgängern ableiten.
+
+Im Versuch 044349-auth-single-walk blieb nur der zweite Thread von beiden aktiv. Die Einführung lief mit Schauplatzwechseln weiter. In 044638-auth-intro-walk lief stattdessen story000 weiter. Die Originalkamera kehrte wenige Sekunden nach der Freigabe zur Einführung zurück. Ein einmal erreichter Weltstatus ist daher keine hinreichende Freigabe.
+
+Die Korrektur lässt ausschließlich diese beiden Skripthashes im Startfenster für den expliziten Skip zu. Nach der Freigabe gibt es keine weitere Unterdrückung von Spielskripten. Der globale Eingriff in die Szenen-Updates entfällt vollständig. Der Spieler bleibt im normalen Spielbetrieb ohne Benchmark von diesen Änderungen unberührt.

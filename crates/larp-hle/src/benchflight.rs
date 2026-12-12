@@ -15,10 +15,9 @@
 //! - `+0xA4`: `u16` frame flags (`0x0001` = native `CFocusEntityMgr::SetPosAndVel` via
 //!   `FUN_140f52230` -> `FUN_14275ff60`; `0x000C` = position/orientation cut reset)
 //!
-//! Because this hook drives the title's own rendered `camFrame` *and* native
-//! `CFocusEntityMgr` streaming focus before viewport generation (`FUN_140a81940`),
-//! motion vectors, TAA/DLSS/FSR/FG, RT BVH, shadows, LODs, traffic, and
-//! high-detail city streaming all follow the exact scripted flight path.
+//! The script overrides a rendered camera and requests a streaming focus.
+//! Neither moves the player entity. Camera-dependent rendering and player-
+//! dependent simulation can therefore see different parts of the world.
 
 use std::cell::RefCell;
 use std::io::Write as _;
@@ -33,8 +32,7 @@ const PREFERRED: usize = 0x1_4000_0000;
 const COMMIT_RENDERED_FRAME: usize = 0x00F5_1CB0;
 const COMMIT_PROLOGUE: [u8; 9] = [0x56, 0x57, 0x48, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00];
 
-// Binary-verified build 1.0.2.1 clean free-roam / cutscene-teardown hooks
-// (verified in Ghidra on `game_scarlett_master.exe` — zero ambient ped/vehicle suppression).
+// Menu and startup hooks for build 1.0.2.1.
 const IIS_PAGE_UPDATE: usize = 0x027E_D280;
 const IIS_PAGE_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28];
 const IIS_FLOW_EVENT_OFF: usize = 0x18;
@@ -84,12 +82,11 @@ const STORY000_START_CONTENT_MODE: usize = 0x02AF_E990;
 const STORY000_PROLOGUE: [u8; 8] = [0x56, 0x53, 0x48, 0x83, 0xEC, 0x38, 0xB0, 0x08];
 const STORY000_MODE_HASH: u32 = 0x1DE0_5EB0;
 
-const ANIM_SCENE_UPDATE_INNER: usize = 0x050F_89C0;
-const ANIM_SCENE_INNER_PROLOGUE: [u8; 7] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53];
-const ANIM_SCENE_STATE_OFF: usize = 0x43C;
-const ANIM_SCENE_FLAGS_OFF: usize = 0x495;
-const ANIM_SCENE_FLAG_FINISH: u8 = 0x01;
-const ANIM_SCENE_CLEAR_REDIRECT_MASK: u8 = 0x04 | 0x08 | 0x10;
+// Script identity comes from the running thread, not the content-mode hash.
+const STORY000_THREAD: u32 = 0x5b5e_effe;
+// Observed alongside Story000. Leaving this one running continues the
+// introduction, leaving only Story000 running restarts it. No name assumed.
+const INTRO_THREAD: u32 = 0x72e7_3a29;
 
 const IS_SCREEN_FADED_OUT_IMPL: usize = 0x0208_DB70;
 const IS_SCREEN_FADED_OUT_BYTES: [u8; 5] = [0xE9, 0x7B, 0x87, 0xEF, 0x02];
@@ -154,7 +151,6 @@ static HAS_FADE_CHECK: AtomicBool = AtomicBool::new(false);
 static HAS_RENDER_SCRIPT_CAMS: AtomicBool = AtomicBool::new(false);
 static SCR_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STORY_THREADS_KILLED: AtomicU64 = AtomicU64::new(0);
-static ANIMSCENES_FINISHED: AtomicU64 = AtomicU64::new(0);
 static STORY_MODES_BLOCKED: AtomicU64 = AtomicU64::new(0);
 static IIS_CONFIRMS: AtomicU64 = AtomicU64::new(0);
 static GI_DEVICES_ASSIGNED: AtomicU64 = AtomicU64::new(0);
@@ -1016,10 +1012,13 @@ unsafe extern "C" fn on_assign_unassigned_device(regs: *mut Regs) {
 }
 
 /// Pre-entry hook on `Story000_StartContentMode` (`0x142AFE990`): once the world
-/// is live, masks `modeHash == 0x1DE05EB0` so Story000 never restarts.
+/// is visible, temporarily masks `modeHash == 0x1DE05EB0` during the startup window.
 unsafe extern "C" fn on_story000_start_content_mode(regs: *mut Regs) {
     let _ = std::panic::catch_unwind(|| {
-        if !SKIP_CUTSCENES.load(Ordering::Acquire) || !WORLD_VISIBLE.load(Ordering::Acquire) {
+        if !SKIP_CUTSCENES.load(Ordering::Acquire)
+            || !WORLD_VISIBLE.load(Ordering::Acquire)
+            || WORLD_CLEAN.load(Ordering::Acquire)
+        {
             return;
         }
         // SAFETY: saved volatile registers from callhook thunk.
@@ -1029,41 +1028,6 @@ unsafe extern "C" fn on_story000_start_content_mode(regs: *mut Regs) {
             let n = STORY_MODES_BLOCKED.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 {
                 tracing::info!("[bench-flight] blocked Story000_StartContentMode (#{})", n);
-            }
-        }
-    });
-}
-
-/// Pre-entry hook on `CAnimScene_Update` inner (`0x1450F89C0`): once the boot
-/// loading screen has cleared, finishes any active playing/holding cutscene
-/// `CAnimScene` (state 6/7 -> state 10) cleanly.
-unsafe extern "C" fn on_anim_scene_update(regs: *mut Regs) {
-    let _ = std::panic::catch_unwind(|| {
-        if !SKIP_CUTSCENES.load(Ordering::Acquire) || !WORLD_VISIBLE.load(Ordering::Acquire) {
-            return;
-        }
-        let scene = unsafe { (*regs).rcx as usize };
-        if !ptr_ok(scene) {
-            return;
-        }
-        let p = scene as *mut u8;
-        // SAFETY: `CAnimScene` offsets +0x43C (state) & +0x495 (flags) verified in Ghidra.
-        unsafe {
-            let state = p.add(ANIM_SCENE_STATE_OFF).cast::<i32>().read_unaligned();
-            if state == 6 || state == 7 {
-                let flags_ptr = p.add(ANIM_SCENE_FLAGS_OFF);
-                let prev = flags_ptr.read_unaligned();
-                let next = (prev & !ANIM_SCENE_CLEAR_REDIRECT_MASK) | ANIM_SCENE_FLAG_FINISH;
-                if next != prev {
-                    flags_ptr.write_unaligned(next);
-                    let n = ANIMSCENES_FINISHED.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n <= 8 {
-                        tracing::info!(
-                            "[bench-flight] finished CAnimScene state={} flags={:#04x}->{:#04x} (#{})",
-                            state, prev, next, n
-                        );
-                    }
-                }
             }
         }
     });
@@ -1083,10 +1047,13 @@ unsafe extern "C" fn on_scr_thread_update_all_before(regs: *mut Regs) {
     r.ret = after as u64;
 }
 
-/// Terminates active singleplayer `GtaThread`s via `vtable[10]` (`GtaThread_Kill`)
-/// without suppressing ambient pedestrians or traffic, tearing down Story000
-/// cutscene scripts, letterbox bars, scripted DoF, and control locks cleanly.
-unsafe fn terminate_singleplayer_threads(base: usize) -> u32 {
+/// Limit the teardown to identified boot scripts. Never finish arbitrary
+/// animation scenes. State 6/7 also occurs throughout normal world streaming.
+fn boot_thread(name: u32, tid: u32, state: u8, clean: bool) -> bool {
+    !clean && tid != 0 && state < 5 && matches!(name, STORY000_THREAD | INTRO_THREAD)
+}
+
+unsafe fn stop_boot_threads(base: usize) -> u32 {
     let mut killed = 0u32;
     // SAFETY: verified build 1.0.2.1 globals `g_ActiveScrThreadsArray` / `g_ActiveScrThreadsCount`.
     unsafe {
@@ -1111,10 +1078,10 @@ unsafe fn terminate_singleplayer_threads(base: usize) -> u32 {
             let thread = thread_addr as *mut u8;
             let tid = thread.add(SCR_THREAD_ID_OFF).cast::<u32>().read_unaligned();
             let state = *thread.add(SCR_THREAD_STATE_OFF);
-            if tid == 0 || state >= 5 {
+            let name_hash = thread.add(SCR_THREAD_NAME_HASH_OFF).cast::<u32>().read_unaligned();
+            if !boot_thread(name_hash, tid, state, WORLD_CLEAN.load(Ordering::Acquire)) {
                 continue;
             }
-            let name_hash = thread.add(SCR_THREAD_NAME_HASH_OFF).cast::<u32>().read_unaligned();
             let vtable = (thread as *const usize).read_unaligned();
             if !ptr_ok(vtable) {
                 continue;
@@ -1129,7 +1096,7 @@ unsafe fn terminate_singleplayer_threads(base: usize) -> u32 {
             let total = STORY_THREADS_KILLED.fetch_add(1, Ordering::Relaxed) + 1;
             if total <= 12 {
                 tracing::info!(
-                    "[bench-flight] killed Story/SP GtaThread tid={} hash={:#010x} state={}->5 (total={})",
+                    "[bench-flight] stopped boot GtaThread tid={} hash={:#010x} state={}->5 (total={})",
                     tid, name_hash, state, total
                 );
             }
@@ -1206,12 +1173,12 @@ unsafe extern "C" fn on_scr_thread_update_all_after(_rax: u64, ret_slot: *mut u6
             }
             WORLD_VISIBLE.store(true, Ordering::Release);
             tracing::info!(
-                "[bench-flight] WORLD_VISIBLE (loading screen cleared; tearing down singleplayer cutscene scripts)"
+                "[bench-flight] WORLD_VISIBLE (loading screen cleared; checking benchmark startup policy)"
             );
         }
 
-        if skip_cutscenes {
-            let killed = unsafe { terminate_singleplayer_threads(base) };
+        if skip_cutscenes && !WORLD_CLEAN.load(Ordering::Acquire) {
+            let killed = unsafe { stop_boot_threads(base) };
             if killed > 0 {
                 unsafe { disable_script_cams(base) };
                 POST_KILL_CLEANUP_TICKS.store(4, Ordering::Relaxed);
@@ -1224,15 +1191,13 @@ unsafe extern "C" fn on_scr_thread_update_all_after(_rax: u64, ret_slot: *mut u6
                     if next == 0 {
                         unsafe { disable_script_cams(base) };
                     }
-                } else if !WORLD_CLEAN.load(Ordering::Acquire) {
+                } else {
                     let ticks = CLEAN_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
                     if ticks >= 25 {
-                        unsafe { disable_script_cams(base) };
                         WORLD_CLEAN.store(true, Ordering::Release);
                         tracing::info!(
-                            "[bench-flight] WORLD_CLEAN (cutscene teardown complete: killed_threads={}, finished_animscenes={})",
-                            STORY_THREADS_KILLED.load(Ordering::Relaxed),
-                            ANIMSCENES_FINISHED.load(Ordering::Relaxed)
+                            "[bench-flight] WORLD_CLEAN (startup window closed, killed_threads={}, scene_policy=untouched)",
+                            STORY_THREADS_KILLED.load(Ordering::Relaxed)
                         );
                     }
                 }
@@ -1653,7 +1618,7 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
 
     // Install optional build-1.0.2.1 IIS auto-confirm & cutscene-teardown hooks
-    // (each prologue-checked; leaves ambient pedestrians & traffic untouched).
+    // (each prologue-checked).
     if MENU_AUTO_CONTINUE.load(Ordering::Acquire) {
         let gi_helpers_ok = read_bytes(base, GI_ASSIGN_UNASSIGNED, GI_ASSIGN_PROLOGUE.len()) == GI_ASSIGN_PROLOGUE
             && read_bytes(base, GI_ENTRY_IS_VALID, GI_ENTRY_IS_VALID_PROLOGUE.len()) == GI_ENTRY_IS_VALID_PROLOGUE
@@ -1746,17 +1711,6 @@ pub unsafe fn install(base: usize) {
                     tracing::warn!(error = %e, "bench-flight: Story000_StartContentMode hook failed");
                 }
             }
-            if read_bytes(base, ANIM_SCENE_UPDATE_INNER, ANIM_SCENE_INNER_PROLOGUE.len()) == ANIM_SCENE_INNER_PROLOGUE {
-                if let Err(e) = unsafe {
-                    callhook::hook_entry(
-                        base + ANIM_SCENE_UPDATE_INNER,
-                        &ANIM_SCENE_INNER_PROLOGUE,
-                        on_anim_scene_update,
-                    )
-                } {
-                    tracing::warn!(error = %e, "bench-flight: CAnimScene_Update hook failed");
-                }
-            }
         }
     }
 
@@ -1777,6 +1731,18 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_skip_is_scoped_to_known_scripts_during_startup() {
+        assert_eq!(STORY000_THREAD, joaat32_lower("story000"));
+        assert!(boot_thread(STORY000_THREAD, 6, 2, false));
+        assert!(boot_thread(INTRO_THREAD, 24, 2, false));
+        assert!(!boot_thread(INTRO_THREAD, 24, 2, true));
+        assert!(!boot_thread(0x1234_5678, 6, 2, false));
+        assert!(!boot_thread(STORY000_THREAD, 0, 2, false));
+        assert!(!boot_thread(STORY000_THREAD, 6, 5, false));
+        assert!(!boot_thread(STORY000_THREAD, 6, 2, true));
+    }
 
     #[test]
     fn sector_world_pos_round_trips_across_quadrants() {
