@@ -232,6 +232,8 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+mod read_buffers;
+
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
 
@@ -432,7 +434,9 @@ struct Buffer {
 /// request's enqueue to its end ([`Hold`]).
 struct Memory {
     at: *mut u8,
+    // Only the requested span belongs to the read, even for a larger box.
     len: usize,
+    allocation_len: usize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -444,8 +448,10 @@ unsafe impl Sync for Memory {}
 impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        let bytes = read_buffers::take(len).unwrap_or_else(|| vec![0u8; len].into_boxed_slice());
+        let allocation_len = bytes.len();
+        let at = Box::into_raw(bytes).cast::<u8>();
+        Arc::new(Memory { at, len, allocation_len })
     }
 
     /// The bytes, to read.
@@ -461,9 +467,34 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // SAFETY: recover the original full box only after the map, the
+        // detiler and every storage request have released their references.
+        let slice = std::ptr::slice_from_raw_parts_mut(self.at, self.allocation_len);
+        read_buffers::recycle(unsafe { Box::from_raw(slice) });
     }
+}
+
+#[test]
+fn mip_storage_stays_live_until_last_hold_even_after_a_partial_write() {
+    let len = (512 << 10) + 1;
+    let memory = Memory::zeroed(len);
+    let hold = Hold { memory: memory.clone(), from: 4, len: len - 8 };
+    let weak = Arc::downgrade(&memory);
+    drop(memory);
+    // SAFETY: this test is the only user and has no outstanding writes.
+    unsafe {
+        hold.memory.at.add(hold.from).write_bytes(0xa5, hold.len);
+        let other = Memory::zeroed(len);
+        assert_ne!(other.at, hold.memory.at);
+        assert!(other.bytes().iter().all(|&b| b == 0));
+        let bytes = hold.memory.bytes();
+        assert_eq!(bytes.len(), len);
+        assert_eq!(bytes[3], 0);
+        assert!(bytes[4..len - 4].iter().all(|&b| b == 0xa5));
+        assert_eq!(bytes[len - 4], 0);
+    }
+    drop(hold);
+    assert!(weak.upgrade().is_none());
 }
 
 /// What a storage request whose destination lies in a transient buffer
