@@ -1,0 +1,38 @@
+# Legend Deterministic FPS Benchmark Route — Downtown Vice City & Brickell (60s)
+# 60.0 s smooth constant-speed street-level flythrough at exact 100.0 km/h
+# (27.7778 m/s = 1,666.67 m), ~3 m AGL along Biscayne Blvd & US 3 (passing
+# cleanly underneath the North Hwy overpass, sign gantries, Metromover viaduct,
+# and Mariner's Hwy overpass), smoothly climbing over the Vice River Drawbridge
+# (~3.5 m above bridge deck) and descending cleanly into Brickell Avenue.
+name vice_city_100kmh_60s
+warmup_s 10.0
+duration_s 60.0
+speed_kmh 100.0
+fov 58.0
+pitch_deg -1.0
+look_ahead_m 25.0
+time_of_day 15:00
+weather am_clear
+auto_exit true
+menu_auto_continue true
+skip_cutscenes true
+disable_dof true
+capture_interval_s 5.0
+
+wp -432.0   737.0   5.5
+wp -433.0   639.0   5.5
+wp -423.0   540.0   5.5
+wp -422.0   393.0   5.5
+wp -422.0   221.0   5.5
+wp -418.0    49.0   5.5
+wp -440.0   -25.0   5.5
+wp -452.0   -98.0   5.5
+wp -442.0  -235.0   5.5
+wp -442.0  -393.0   5.5
+wp -458.0  -510.0   5.5
+wp -479.0  -575.0   9.5
+wp -503.0  -645.0  13.0
+wp -530.0  -705.0  11.0
+wp -554.0  -775.0   5.8
+wp -665.0  -875.0   5.5
+wp -720.0 -1025.0   5.5

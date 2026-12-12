@@ -1,0 +1,68 @@
+# Legend[FAC] Benchmark, Capture & A/B Telemetry Toolkit (`tools/bench/`)
+
+Dieses Verzeichnis stellt alle Mess-, Auswertungs- und Benchmark-Werkzeuge für **Legend[FAC]** direkt im Repository bereit. Alle Laufzeitdaten (Caches, Logs, Saves, Videos, Run-Ordner) werden weiterhin **strikt außerhalb** des Repositories und des schreibgeschützten Spielverzeichnisses unter `I:\1-gta6xbox\legend-run\` abgelegt.
+
+---
+
+## 1. Übersicht der Mess-Tools im Repository
+
+| Tool | Pfad im Repo | Zweck |
+| --- | --- | --- |
+| **Runtime- & A/B-Bridge** | `tools/bench/legend_bridge.py` | Isolierte Starts, saubere `LARP_*`-Umgebung, automatischer Asset-Scan (DLSS/FSR/Streamline/Agility/Shader-Replace), RAM-Sampling, Graceful-`WM_CLOSE`-Shutdown, `summary.json`, `compare`, NVENC-`splitscreen` |
+| **Standard-Flugroute (60 s)** | `tools/bench/routes/vice_city_100kmh_60s.flight` | Deterministische 60-Sekunden-Strecke durch Downtown Vice City & Brickell (100,0 km/h, 1.666,67 m, 10 s Warmup, `15:00 am_clear`, DoF/Autofokus aus, Cutscene-Skip, Auto-Exit) |
+| **Frame-Timing-Report** | `tools/frame-report/frame_report.py` | Aggregiert die 5-Sekunden-Fenster aus `play.log` (FPS, P50/P95/Worst, `delta-P95`, CPU-Prep, Draws, Drops, VRAM/Shared) — wird von `legend_bridge.py` automatisch eingebunden |
+| **Tiefen-Log-Analyse** | `tools/measure/analyze.py` | Strukturierte JSON-/Markdown-Analyse von `play.log` (Schema in `tools/measure/report.schema.json`) |
+| **Queue-Timing-Report** | `tools/queue-report/queue_timing.py` | Wertet Queue-Überlappung, Wait-Ursachen und `LARP_CARD_TIMES=1`-Zonen aus |
+
+---
+
+## 2. Externe Laufzeit- & Staging-Pfade (außerhalb des Repos)
+
+- **Spielverzeichnis (100 % schreibgeschützt!):** `I:\1-gta6xbox\GTA6\game_scarlett_master.exe`
+- **Isolierter Laufzeit-Root:** `I:\1-gta6xbox\legend-run\`
+  - `bench-bin\Legend-FAC.exe` — gestagte Benchmark-Binary (neben `D3D12\D3D12Core.dll` Agility SDK 1.620!)
+  - `cache-<tag>\` — isolierter Shader-/PSO-Cache (Standard warmer Cache: `cache-legend-v1-smoke`)
+  - `data\` — isolierte Saves/Settings (read-only synchronisiert)
+  - `runs\<YYYYMMDD-HHMMSS>-<label>\` — `play.log`, `summary.json`, `meta.json`, optionale Captures/Videos
+- **Distributions-Ordner:** `I:\1-gta6xbox\Legend-dist\` (enthält `Legend-FAC.exe`, `D3D12\`, `dlss\`, `fsr\`, `streamline\`, `shader-replace\`, `SDL3.dll`)
+
+> **Wichtig:** `Legend-FAC.exe` aus `target\release\Legend-FAC.exe` wird vor dem Testlauf per `Copy-Item -Force` nach `I:\1-gta6xbox\legend-run\bench-bin\Legend-FAC.exe` (und nach bestandener Abnahme identisch nach `I:\1-gta6xbox\Legend-dist\Legend-FAC.exe`, SHA-256 prüfen!) kopiert, weil in `bench-bin\D3D12\` das Agility SDK (`D3D12Core.dll`) liegt.
+
+---
+
+## 3. Pflicht-Workflow für saubere, vergleichbare Messungen
+
+### Schritt 1 — Pre-Flight-Prüfung (vor jedem Live-Lauf!)
+
+1. **Lokale Konsole prüfen (KEIN Remote Desktop!):** `query user` muss `>peacemaker console ... Aktiv` zeigen (0 aktive `rdp-tcp`-Sitzungen).
+2. **Keine Alt-Prozesse und kein Hintergrund-`cargo`:** `Get-Process -Name Legend-FAC,larp,game_scarlett_master,cargo,rustc -ErrorAction SilentlyContinue` muss leer sein.
+3. **Bridge-Preflight:**
+   ```powershell
+   python tools\bench\legend_bridge.py check --exe I:\1-gta6xbox\legend-run\bench-bin\Legend-FAC.exe
+   ```
+
+### Schritt 2 — Standard-Tageslicht-FPS-Lauf (unverfälscht, warmer Cache, kein FG!)
+
+```powershell
+python tools\bench\legend_bridge.py run `
+  --label <eindeutiges-label> `
+  --exe I:\1-gta6xbox\legend-run\bench-bin\Legend-FAC.exe `
+  --cache-tag legend-v1-smoke `
+  --mode fps `
+  --console series-x `
+  --upscaler dlss `
+  --display-mode borderless `
+  --frame-rate 144 `
+  --bench-flight tools\bench\routes\vice_city_100kmh_60s.flight `
+  --timeout 150
+```
+
+- **`--mode fps`** lässt `LARP_CARD_TIMES` und `LARP_D3D12_DRED` **aus** (keine Messverfälschung, volle Command-List-Zusammenfassung aktiv!).
+- **`--mode profile`** aktiviert `LARP_CARD_TIMES=1` (für GPU-Zonen-/Bubble-Analyse — **niemals** für reine FPS-Vergleiche mit `--mode fps` mischen!).
+- **8-GB-VRAM-Test:** zusätzlich `--card-budget 8192`.
+- **FSR-Interop-Smoke-Test:** `--upscaler fsr` (prüft `fsr.rs` `LAYOUT_COMMON`-Brücke + `amd_fidelityfx_upscaler_dx12.dll`).
+- **A/B-Vergleich zweier Läufe:**
+  ```powershell
+  python tools\bench\legend_bridge.py compare <run_dir_A> <run_dir_B>
+  ```
+- **WICHTIG:** Niemals `LARP_GPU_TIMING=1` für normale Performance-Messungen setzen (schaltet `late()` und den Async-Compute-Pfad ab!). Niemals Frame Generation (FG) in FPS-Benchmarks aktivieren.
