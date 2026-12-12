@@ -163,6 +163,17 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def benchmark_input(env: dict[str, str], key: str) -> tuple[str | None, str | None]:
+    """The child runs in a different directory. Fingerprint the file it will open."""
+    if not env.get(key):
+        return None, None
+    path = Path(env[key]).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"{key} input file missing at {path}")
+    env[key] = str(path)
+    return env[key], sha256_file(path)
+
+
 def git_info_for_repo(repo: Path) -> dict[str, str]:
     if not (repo / ".git").exists():
         return {}
@@ -915,14 +926,19 @@ def print_summary(summary: dict[str, Any]) -> None:
         bm = bf["metrics"]
         bs = bf.get("start") or {}
         be = bf.get("end") or {}
-        print("\n--- Scripted Flythrough Benchmark (Exact Per-Frame) ---")
-        print(
-            f"Route / Speed  : {bm.get('route', bs.get('route', '?'))} | "
-            f"{be.get('speed_kmh', bs.get('speed_kmh', '?'))} km/h | "
-            f"{be.get('dist_m', '?')} m in {bm.get('total_s', be.get('elapsed_s', '?'))} s | "
-            f"clock={bs.get('clock', '?')}"
-        )
-        print(f"Start -> End   : {bs.get('pos', '?')} -> {be.get('pos', '?')}")
+        if bs.get("mode") == "gameplay":
+            print("\n--- Native gameplay ---")
+            print(f"{bs.get('route')} | player path {be.get('dist_m')} m | "
+                  f"max displacement {be.get('max_displacement_m')} m | valid={be.get('valid')}")
+        else:
+            print("\n--- Scripted Flythrough Benchmark (Exact Per-Frame) ---")
+            print(
+                f"Route / Speed  : {bm.get('route', bs.get('route', '?'))} | "
+                f"{be.get('speed_kmh', bs.get('speed_kmh', '?'))} km/h | "
+                f"{be.get('dist_m', '?')} m in {bm.get('total_s', be.get('elapsed_s', '?'))} s | "
+                f"clock={bs.get('clock', '?')}"
+            )
+            print(f"Start -> End   : {bs.get('pos', '?')} -> {be.get('pos', '?')}")
         print(
             f"Avg FPS / ms   : {bm.get('avg_fps')} FPS ({bm.get('avg_ms')} ms/frame) | "
             f"{bm.get('frames')} frames"
@@ -1044,22 +1060,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         if capture_world:
             env["LARP_CAPTURE_WORLD"] = "1"
 
-    bench_flight_path: Path | None = None
     if args.bench_flight:
-        bench_flight_path = Path(args.bench_flight).resolve()
-        if not bench_flight_path.is_file():
-            print(f"Benchmark flight route not found: {bench_flight_path}", file=sys.stderr)
-            return 1
-        env["LARP_BENCH_FLIGHT"] = str(bench_flight_path)
+        env["LARP_BENCH_FLIGHT"] = args.bench_flight
     if args.bench_scout:
         env["LARP_BENCH_SCOUT"] = "1"
-
     if args.input_script:
-        script_path = Path(args.input_script).resolve()
-        if not script_path.is_file():
-            print(f"Input script not found: {script_path}", file=sys.stderr)
-            return 1
-        env["LARP_INPUT_SCRIPT"] = str(script_path)
+        env["LARP_INPUT_SCRIPT"] = args.input_script
 
     for kv in args.env or []:
         if "=" not in kv:
@@ -1068,6 +1074,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         k, v = kv.split("=", 1)
         env[k.strip()] = v.strip()
 
+    # Record effective inputs after command-line overrides, before the launch.
+    try:
+        route_file, route_hash = benchmark_input(env, "LARP_BENCH_FLIGHT")
+        pad_file, pad_hash = benchmark_input(env, "LARP_INPUT_SCRIPT")
+    except OSError as exc:
+        print(f"Cannot read benchmark inputs. {exc}", file=sys.stderr)
+        return 1
     cmd = [str(exe), "run", str(GAME_EXE), "--execute", "--console", args.console]
     if args.card_budget:
         cmd.extend(["--card-budget", str(args.card_budget)])
@@ -1081,7 +1094,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
 
     effective_timeout = args.timeout
-    if effective_timeout is None and bench_flight_path is not None:
+    if effective_timeout is None and route_file is not None:
         effective_timeout = 180
 
     print(f"[legend-bridge] Run folder : {run_dir}")
@@ -1089,8 +1102,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"[legend-bridge] Mode       : {args.mode} (LARP_CARD_TIMES={'1' if card_times else 'unset'})")
     print(f"[legend-bridge] Cache      : {cache_dir}")
     print(f"[legend-bridge] Data (RO!) : {DATA_DIR} (game dir {GAME_DIR} strictly read-only)")
-    if bench_flight_path is not None:
-        print(f"[legend-bridge] BenchRoute : {bench_flight_path}")
+    if route_file is not None:
+        print(f"[legend-bridge] BenchRoute : {route_file}")
     print(f"[legend-bridge] Command    : {' '.join(cmd)}")
     if effective_timeout:
         print(f"[legend-bridge] Timeout    : {effective_timeout} s (graceful WM_CLOSE first)")
@@ -1117,7 +1130,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             draw_mouse=bool(args.record_cursor),
             window_capture=not bool(args.record_desktop),
         )
-        sync_mode = "full-run" if (args.record_full_run or bench_flight_path is None) else "bench-flight synced (0.6s preroll)"
+        sync_mode = "full-run" if (args.record_full_run or route_file is None) else "bench-flight synced (0.6s preroll)"
         rc_str = f"~{bitrate_mbps:g}M vbr" if bitrate_mbps is not None else f"constqp qp={recorder.qp}"
         cap_str = "desktop" if args.record_desktop else "game-window (zero-copy ddagrab crop)"
         print(
@@ -1141,7 +1154,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             stderr=subprocess.STDOUT,
         )
 
-        immediate_record = recorder is not None and (args.record_full_run or bench_flight_path is None)
+        immediate_record = recorder is not None and (args.record_full_run or route_file is None)
         if immediate_record and args.record_desktop:
             recorder.start("launch")
 
@@ -1154,7 +1167,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             log_offset = 0
             pending_line = ""
             last_ram_sample = 0.0
-            poll_interval = 0.05 if (bench_flight_path is not None or recorder is not None) else 1.0
+            poll_interval = 0.05 if (route_file is not None or recorder is not None) else 1.0
             warmup_re = re.compile(r"warmup_s=([0-9.]+)")
 
             while not stop_sampler.is_set():
@@ -1171,7 +1184,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     if find_process_window_capture_region(proc.pid, monitor_override=recorder.monitor) is not None:
                         recorder.start("window-ready", target_pid=proc.pid)
 
-                if bench_flight_path is not None:
+                if route_file is not None:
                     try:
                         with log_path.open("rb") as rf:
                             rf.seek(log_offset)
@@ -1295,10 +1308,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         "capture_keyframes": bool(args.capture_keyframes),
         "recorded": bool(args.record),
         "recording": recording_meta,
-        "bench_flight": str(bench_flight_path) if bench_flight_path else None,
+        "bench_flight": route_file,
+        "route_sha256": route_hash,
+        "input_script": pad_file,
+        "input_sha256": pad_hash,
+        "display_mode": env.get("LARP_DISPLAY_MODE"),
+        "bench_time": env.get("LARP_BENCH_TIME"),
+        "bench_weather": env.get("LARP_BENCH_WEATHER"),
         "bench_scout": bool(args.bench_scout),
-        "cache_dir": str(cache_dir),
-        "data_dir": str(DATA_DIR),
+        "cache_dir": env.get("LARP_CACHE_DIR"),
+        "data_dir": env.get("LARP_DATA_DIR"),
         "cmd": cmd,
         "start_utc": start_utc.isoformat().replace("+00:00", "Z"),
         "end_utc": end_utc.isoformat().replace("+00:00", "Z"),
@@ -1311,7 +1330,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     summary = analyze_log(log_path, meta=meta, out_dir=run_dir, exe_for_startup_report=exe)
     print_summary(summary)
-    return 0 if proc.returncode == 0 or timed_out else proc.returncode
+    status = run_status(summary)
+    if route_file and status and not proc.returncode:
+        print("[legend-bridge] Route incomplete or rejected. Excluding this sample.", file=sys.stderr)
+    return status
 
 
 def resolve_summary(target: Path, start_iso: str | None = None, end_iso: str | None = None) -> dict[str, Any]:
@@ -1335,6 +1357,73 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def route_mode(summary: dict[str, Any]) -> str:
+    flight = summary.get("bench_flight") or {}
+    return (flight.get("start") or {}).get("mode", "flight")
+
+
+def completed_route(summary: dict[str, Any]) -> bool:
+    meta = summary.get("meta") or {}
+    flight = summary.get("bench_flight") or {}
+    start = flight.get("start") or {}
+    end = flight.get("end") or {}
+    if meta.get("timed_out") or meta.get("exit_code") not in (0, None):
+        return False
+    if "hovers" in end:
+        # A hover survey only reports an end marker.
+        return bool(end.get("route")) and isinstance(end["hovers"], int) and end["hovers"] > 0 and not start
+    if not start.get("route") or start["route"] != end.get("route"):
+        return False
+    metrics = flight.get("metrics") or {}
+    frames = metrics.get("frames")
+    if metrics.get("route") != start["route"] or not isinstance(frames, int) or frames <= 0:
+        return False
+    duration = start.get("duration_s")
+    elapsed = end.get("elapsed_s")
+    # Start and end are printed with two and three decimals respectively.
+    if not isinstance(duration, (float, int)) or not isinstance(elapsed, (float, int)):
+        return False
+    if duration <= 0 or elapsed + 0.0055 < duration:
+        return False
+    mode = route_mode(summary)
+    if mode != end.get("mode", "flight"):
+        return False
+    if mode == "gameplay":
+        return str(end.get("valid")).lower() == "true"
+    return mode == "flight"
+
+
+def run_status(summary: dict[str, Any]) -> int:
+    meta = summary["meta"]
+    if not meta.get("bench_flight"):
+        # A manually timed non-route recording still ends with WM_CLOSE.
+        return 0 if meta.get("timed_out") else meta["exit_code"]
+    if meta.get("timed_out"):
+        return 124
+    return meta["exit_code"] or (0 if completed_route(summary) else 2)
+
+
+def comparison_issues(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
+    reasons = []
+    ma, mb = (s.get("meta") or {} for s in (a, b))
+    if route_mode(a) != route_mode(b):
+        reasons.append("different camera modes")
+    for label, run, meta in (("A", a, ma), ("B", b, mb)):
+        if (meta.get("bench_flight") or run.get("bench_flight")) and not completed_route(run):
+            reasons.append(f"{label} incomplete or rejected")
+    for key in ("mode", "card_times", "recorded", "console", "upscaler", "resolution", "frame_rate",
+                "card_budget_mb", "stream_budget_mb", "dred", "debug_layer", "capture_world",
+                "capture_keyframes", "input_sha256", "route_sha256", "display_mode",
+                "bench_time", "bench_weather"):
+        if ma.get(key) != mb.get(key):
+            reasons.append(f"{key} differs")
+    # Also covers historical logs without metadata, including hover surveys.
+    routes = [((s.get("bench_flight") or {}).get("end") or {}).get("route") for s in (a, b)]
+    if routes[0] != routes[1]:
+        reasons.append("different routes")
+    return reasons
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
     a = resolve_summary(Path(args.run_a))
     b = resolve_summary(Path(args.run_b))
@@ -1344,14 +1433,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
     print(f"A: {ma.get('label', args.run_a)} ({ma.get('git', {}).get('head', '?')}) | {a.get('log_path')}")
     print(f"B: {mb.get('label', args.run_b)} ({mb.get('git', {}).get('head', '?')}) | {b.get('log_path')}")
 
-    mismatches = []
-    for key in ("card_times", "recorded", "console", "upscaler", "resolution", "card_budget_mb", "stream_budget_mb"):
-        if bool(ma.get(key)) != bool(mb.get(key)) if key in ("card_times", "recorded") else ma.get(key) != mb.get(key):
-            mismatches.append(f"{key}: A={ma.get(key)!r} vs B={mb.get(key)!r}")
+    mismatches = comparison_issues(a, b)
     if mismatches:
-        print("\n[WARNING] Config mismatch between A and B — comparison is NOT apples-to-apples:")
-        for m in mismatches:
-            print(f"  - {m}")
+        print("Comparison refused. " + ", ".join(mismatches), file=sys.stderr)
+        return 2
+    if a.get("bench_flight") and not ma.get("route_sha256"):
+        print("Historical run. Route contents and pad input cannot be verified.")
 
     fa, fb = a.get("frame_report") or {}, b.get("frame_report") or {}
     ba = (a.get("bench_flight") or {}).get("metrics") or {}

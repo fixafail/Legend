@@ -9,7 +9,7 @@ Ausgangspunkt ist c603aaa. Cache: NONE. Die 60-s-Referenzdatei bleibt unverände
 | 3 · Bezugspunkte | Kameraposition vor und nach dem Eingriff, Spielerposition und Streaming-Fokus, nachweisbare Verbraucher | Spieler, Originalkamera und expliziter Fokus verifiziert. Einzelne Verbraucher offen |
 | 4 · Fahrzeugschatten | Bildfolge mit derselben Passage und demselben Fahrzeug, dokumentierte Vergleichsgrenzen | 45 fortlaufende Presents ausgewertet, Gegenfahrt mit demselben Auto offen |
 | 5 · Gameplay | Eingaben über die Spielsteuerung, natürliche Kamera, messbare Bewegung ohne Eingriffe in die Szene | offen |
-| 6 · Korrekturen | Kleine Änderungen mit isolierten Gegenproben und Regressionstests | offen |
+| 6 · Korrekturen | Kleine Änderungen mit isolierten Gegenproben und Regressionstests | Messgrenzen und Auswertung korrigiert |
 | 7 · Audit | Codeprüfung, Negativfälle, Builds, Laufdaten, Restunsicherheit und Cache-Grenze | offen |
 
 Ein Flugabschluss allein belegt weder vollständige Simulation noch identische Bilder. Unbekannte Zuordnungen bleiben ausdrücklich offen.
@@ -65,3 +65,10 @@ Der Gegenversuch 050005-auth-native ohne Skripteingriffe mit drei A-Tastendrück
 
 
 Im Versuch 050308-auth-story lief die Einführung vollständig und ohne Skripteingriff auf einer eigenen Kopie der Testdaten. Die Kamera war zunächst einem anderen Director zugeordnet. Die Zeitmessung begann rund 327 s nach Prozessstart auf einem Boot. Lenkung allein erzeugte keinen nennenswerten Vortrieb. Die Bewegung durch Wellengang ergab 7,41 m aufsummierten Weg, aber nur 0,23 m maximale Entfernung vom Start in 60,010 s. Alle Stichproben blieben bei der Gameplay-Kamera. Die Prüfung verwirft den Stillstand korrekt, auch wenn durch viele kleine Bewegungen eine große Wegsumme entstehen kann. Der einzige ERROR war die beabsichtigte Zurückweisung. Prozessende 0, Bridge 2.
+
+
+## 6 · Auswertung
+
+Die Bridge hält SHA-256 für die effektive Routendatei und das Eingabeskript vor dem Start fest. Vergleichbare Messungen brauchen dieselben Eingaben, Kameramodi, Aufzeichnungs- und Anzeigeparameter. Unterschiedliche Builds sind für A/B ausdrücklich erlaubt. Bei historischen Logs ohne beide Prüfsummen bleiben gleiche Routennamen mit Warnhinweis vergleichbar. Die Builds d6d07c8 und 2165f17 lassen sich so weiterhin anhand der beiden alten Tageslichtläufe vergleichen. Eine Paarung von 045511-auth-walk mit 045753-auth-detail wurde abgewiesen, ebenso 050308-auth-story mit sich selbst.
+
+Eine zeitgesteuerte Route setzt passende Start-, Metrik- und Endmarker mit positiver Frameanzahl und erreichter Dauer voraus. Der Spielprozess kann nach einer zurückgewiesenen Messung sauber schließen. Bei Routen ist der Status der Bridge dann 2, bei Timeout 124. Der Exitcode des eigentlichen Prozesses bleibt im Metadatensatz erhalten. Zeitgesteuerte Aufnahmen ohne Route behalten das bisherige Verhalten. Ein erfolgreicher Abschluss bescheinigt weder Cachewärme noch Bildgleichheit oder Fehlerfreiheit des Renderers.
