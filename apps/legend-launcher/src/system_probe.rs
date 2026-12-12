@@ -31,6 +31,40 @@ impl GpuVendor {
     }
 }
 
+/// NVIDIA GPU generation, from the DXGI adapter name.
+///
+/// Mirrors `larp_gpu::mfg::classify_adapter_description` (crate-private there),
+/// which the runtime uses for its Multi Frame Generation policy; the unit test
+/// below carries the same cases so both stay in step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvidiaArch {
+    Blackwell,
+    Ada,
+    AmpereTuring,
+    Other,
+}
+
+pub fn classify_nvidia_arch(name: &str) -> NvidiaArch {
+    let upper = name.to_ascii_uppercase();
+    let has_ada = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "ADA");
+    if has_ada || upper.contains("L40") || (upper.contains("RTX 40") && !upper.contains("QUADRO")) {
+        NvidiaArch::Ada
+    } else if (upper.contains("RTX 50") && !upper.contains("QUADRO")) || upper.contains("BLACKWELL") {
+        NvidiaArch::Blackwell
+    } else if upper.contains("RTX 30")
+        || upper.contains("RTX 20")
+        || upper.contains("RTX A")
+        || upper.contains("QUADRO RTX")
+        || upper.contains("TITAN RTX")
+    {
+        NvidiaArch::AmpereTuring
+    } else {
+        NvidiaArch::Other
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CacheStats {
     pub shaders_dir: PathBuf,
@@ -107,6 +141,12 @@ impl HardwareProbe {
     /// True on 20+ GB VRAM GPUs (e.g. RTX 4090 / 5090 / RX 7900 XTX) capable of 4K Series X safely.
     pub fn is_ultra_vram_gpu(&self) -> bool {
         self.vram_gib() >= 19.5
+    }
+
+    /// True on NVIDIA RTX 50 (Blackwell), whose DLSS Frame Generation natively
+    /// generates up to 3 frames per rendered frame (4x) without any patching.
+    pub fn is_nvidia_blackwell(&self) -> bool {
+        self.gpu_vendor == GpuVendor::Nvidia && classify_nvidia_arch(&self.gpu_name) == NvidiaArch::Blackwell
     }
 
     /// True on Windows NVIDIA systems whose effective shader heap is still at the 512 MiB driver
@@ -652,6 +692,43 @@ mod tests {
         assert_eq!(format_bytes(2048), "2.0 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+    }
+
+    #[test]
+    fn nvidia_arch_matches_the_runtime_mfg_classifier_cases() {
+        use NvidiaArch::*;
+        // Same cases as `larp_gpu::mfg::tests::gpu_architecture_classification`.
+        for (name, arch) in [
+            ("NVIDIA GeForce RTX 5090", Blackwell),
+            ("nvidia geforce rtx 5070 ti", Blackwell),
+            ("NVIDIA RTX PRO 6000 Blackwell", Blackwell),
+            ("NVIDIA GeForce RTX 4090", Ada),
+            ("NVIDIA GeForce RTX 4060 Laptop GPU", Ada),
+            ("NVIDIA RTX 5000 Ada Generation", Ada),
+            ("NVIDIA RTX 6000 Ada", Ada),
+            ("NVIDIA RTX 2000 Ada Generation", Ada),
+            ("NVIDIA L40S", Ada),
+            ("NVIDIA L40", Ada),
+            ("NVIDIA GeForce RTX 3080", AmpereTuring),
+            ("NVIDIA GeForce RTX 2080 Ti", AmpereTuring),
+            ("NVIDIA RTX A5000", AmpereTuring),
+            ("Quadro RTX 4000", AmpereTuring),
+            ("Quadro RTX 6000", AmpereTuring),
+            ("NVIDIA TITAN RTX", AmpereTuring),
+            ("AMD Radeon RX 7900 XTX", Other),
+            ("Microsoft Basic Display Adapter", Other),
+        ] {
+            assert_eq!(classify_nvidia_arch(name), arch, "{name}");
+        }
+        // Launcher-relevant extras: the 3060 Ti test PC and RTX 50 laptops are not mixed up.
+        assert_eq!(classify_nvidia_arch("NVIDIA GeForce RTX 3060 Ti"), AmpereTuring);
+        assert_eq!(classify_nvidia_arch("NVIDIA GeForce RTX 3050"), AmpereTuring);
+        assert_eq!(classify_nvidia_arch("NVIDIA GeForce RTX 5060 Laptop GPU"), Blackwell);
+
+        let hw = |name: &str, vendor| HardwareProbe { gpu_name: name.to_owned(), gpu_vendor: vendor, ..HardwareProbe::default() };
+        assert!(hw("NVIDIA GeForce RTX 5080", GpuVendor::Nvidia).is_nvidia_blackwell());
+        assert!(!hw("NVIDIA GeForce RTX 4080", GpuVendor::Nvidia).is_nvidia_blackwell());
+        assert!(!hw("NVIDIA GeForce RTX 5080", GpuVendor::Unknown).is_nvidia_blackwell());
     }
 
     #[test]

@@ -22,10 +22,10 @@ use crate::launcher::{
     LaunchPlan, frame_generation_active, presentation_label, validate_game_exe_readonly,
 };
 use crate::settings_ini::{
-    AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_GEN_CHOICES,
-    FRAME_RATE_CHOICES, GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES,
-    HardwarePreset, LANGUAGE_CHOICES, REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES,
-    SettingsIniFile, TEXTURE_DETAIL_CHOICES, apply_preset, safe_frame_generator_choices,
+    AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_RATE_CHOICES,
+    GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
+    REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniFile, TEXTURE_DETAIL_CHOICES,
+    apply_preset, safe_frame_generation_choices, safe_frame_generator_choices,
     safe_resolution_choices, safe_upscaler_choices, safe_upscaler_mode_choices,
     sanitize_for_stability,
 };
@@ -1204,13 +1204,21 @@ impl LegendApp {
                                     REFLEX_CHOICES,
                                 );
                             }
+                            let fg_factor_choices = safe_frame_generation_choices(&self.hw, &self.gfx.frame_generator);
+                            let fg_hint = if self.hw.is_nvidia_blackwell() {
+                                "Requires an active upscaler. RTX 50: 3x / 4x DLSS Multi Frame Generation with the DLSS (or Auto) \
+                                 generator and nvngx_dlssg.dll on > 8 GB VRAM; FSR / MVFG stay at 2x."
+                            } else {
+                                "Stable 2x frame generation or Off (requires an active upscaler). 3x / 4x DLSS Multi Frame \
+                                 Generation unlocks on NVIDIA RTX 50 GPUs with > 8 GB VRAM."
+                            };
                             changed |= combo_row(
                                 ui,
                                 "gfx_fg",
                                 "Frame Generation",
-                                "Stable 2x frame generation or Off (requires an active upscaler)",
+                                fg_hint,
                                 &mut self.gfx.frame_generation,
-                                FRAME_GEN_CHOICES,
+                                &fg_factor_choices,
                             );
                             let fg_choices = safe_frame_generator_choices(&self.hw);
                             changed |= combo_row(

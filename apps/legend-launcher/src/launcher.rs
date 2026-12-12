@@ -771,6 +771,13 @@ mod tests {
         assert!(envs.iter().any(|(k, v)| k == "LARP_FG_BACKEND" && v == "streamline"));
         assert!(envs.iter().any(|(k, v)| k == "LARP_STREAMLINE_DIR" && v == r"C:\Legend\streamline"));
 
+        // RTX 50 MFG 3x / 4x are FG too -> same official Streamline transport.
+        for fg in ["3x", "4x"] {
+            let mut envs = Vec::new();
+            append_fg_backend_envs(&mut envs, DlssFgBackend::Auto, fg, "dlss", Some(sl), true);
+            assert!(envs.iter().any(|(k, v)| k == "LARP_FG_BACKEND" && v == "streamline"), "{fg}: {envs:?}");
+        }
+
         // FG 2x + Auto + Streamline present + HAGS OFF -> clean Direct NGX fallback (no HAGS error spam).
         let mut envs = Vec::new();
         append_fg_backend_envs(&mut envs, DlssFgBackend::Auto, "2x", "default", Some(sl), false);

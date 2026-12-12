@@ -1378,6 +1378,7 @@ dependencies = [
  "eframe",
  "egui",
  "larp",
+ "larp-game",
  "larp-gpu",
  "mimalloc",
  "png 0.17.16",

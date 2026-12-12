@@ -76,11 +76,54 @@ pub const REFLEX_CHOICES: &[(&str, &str)] = &[
     ("boost", "On + Boost"),
 ];
 
+/// Every frame-generation factor the launcher offers. `3x` / `4x` (DLSS Multi
+/// Frame Generation) are only shown and kept where [`max_frame_generation`]
+/// allows them; the runtime (`larp-game` `frame_generation`) also takes them.
 pub const FRAME_GEN_CHOICES: &[(&str, &str)] = &[
     ("default", "Default (Off)"),
     ("off", "Off (Most Stable)"),
     ("2x", "2x (1 generated frame)"),
+    ("3x", "3x (2 generated · RTX 50 DLSS MFG)"),
+    ("4x", "4x (3 generated · RTX 50 DLSS MFG)"),
 ];
+
+/// Highest DLSS Multi Frame Generation factor the launcher unlocks.
+pub const MFG_MAX_FACTOR: u32 = 4;
+
+/// The `N` of a `frame_generation` value `Nx` (`2x` -> 2), `None` for
+/// `off` / `default` / anything else.
+pub fn frame_generation_factor(value: &str) -> Option<u32> {
+    let v = value.trim().to_ascii_lowercase();
+    let n: u32 = v.strip_suffix('x')?.parse().ok()?;
+    (2..=6).contains(&n).then_some(n)
+}
+
+/// The highest frame-generation factor safe on `hw` with `frame_generator`:
+/// - `4` (3x and 4x unlocked) only on NVIDIA RTX 50 (Blackwell, native MFG)
+///   with more than 8 GB VRAM, with DLSS Frame Generation present and selected
+///   (`dlss`, or `default`, which the runtime resolves to DLSS when it can);
+/// - `2` everywhere else: RTX 40 and older (the runtime would hold DLSS-G at 2x
+///   anyway), <= 8 GB VRAM (frame buffers per generated frame), FSR FG / DittoSR
+///   (one generated frame) and MVFG (kept at the stable 2x by the launcher).
+pub fn max_frame_generation(hw: &HardwareProbe, frame_generator: &str) -> u32 {
+    let generator = frame_generator.trim().to_ascii_lowercase();
+    let dlss_fg = matches!(generator.as_str(), "" | "default" | "dlss") && hw.dlss_fg_present;
+    if dlss_fg && hw.is_nvidia_blackwell() && !hw.is_low_vram_gpu() {
+        MFG_MAX_FACTOR
+    } else {
+        2
+    }
+}
+
+/// Frame-generation choices for the GRAPHICS tab on `hw` with `frame_generator`.
+pub fn safe_frame_generation_choices(hw: &HardwareProbe, frame_generator: &str) -> Vec<(&'static str, &'static str)> {
+    let max = max_frame_generation(hw, frame_generator);
+    FRAME_GEN_CHOICES
+        .iter()
+        .copied()
+        .filter(|&(v, _)| frame_generation_factor(v).is_none_or(|n| n <= max))
+        .collect()
+}
 
 pub const FRAME_GENERATOR_CHOICES: &[(&str, &str)] = &[
     ("default", "Auto (Best Available)"),
@@ -482,7 +525,13 @@ impl GraphicsSettings {
         s.upscaler_mode = read_choice("upscaler_mode", UPSCALER_MODE_CHOICES);
         s.upscaler_sharpening = read_choice("upscaler_sharpening", SHARPENING_CHOICES);
         s.reflex = read_choice("reflex", REFLEX_CHOICES);
-        s.frame_generation = read_choice("frame_generation", FRAME_GEN_CHOICES);
+        // Any runtime factor (2x..6x) is read as written, so the Stability Guard
+        // can clamp it for this GPU instead of it silently reading as `default`.
+        s.frame_generation = ini
+            .get("frame_generation")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| v == "off" || frame_generation_factor(v).is_some())
+            .unwrap_or_else(|| "default".to_owned());
         s.frame_generator = read_choice("frame_generator", FRAME_GENERATOR_CHOICES);
         s.texture_detail = read_choice("texture_detail", TEXTURE_DETAIL_CHOICES);
         s.motion_blur = read_choice("motion_blur", SWITCH_CHOICES);
@@ -788,14 +837,8 @@ pub fn sanitize_for_stability(
         fixes.push(format!("Upscaler auto-selected: {}", gfx.upscaler));
     }
 
-    // 6. Frame Generation & backend sanity (clamp experimental 3x..6x; remove missing backends).
-    match gfx.frame_generation.to_ascii_lowercase().as_str() {
-        "default" | "off" | "2x" => {}
-        _ => {
-            gfx.frame_generation = "2x".to_owned();
-            fixes.push("Frame Generation clamped to stable 2x".to_owned());
-        }
-    }
+    // 6. Frame Generation & backend sanity (remove missing backends; clamp the
+    //    factor to what this GPU + backend supports: 3x/4x only on RTX 50).
     let fg_backend_valid = match gfx.frame_generator.to_ascii_lowercase().as_str() {
         "default" | "mvfg" => true,
         "dlss" => hw.gpu_vendor == GpuVendor::Nvidia && hw.dlss_fg_present,
@@ -805,6 +848,21 @@ pub fn sanitize_for_stability(
     if !fg_backend_valid {
         gfx.frame_generator = "default".to_owned();
         fixes.push("Frame Generator reset to Auto".to_owned());
+    }
+    let fg = gfx.frame_generation.to_ascii_lowercase();
+    if !matches!(fg.as_str(), "default" | "off") {
+        let max = max_frame_generation(hw, &gfx.frame_generator);
+        match frame_generation_factor(&fg) {
+            Some(n) if n <= max => {}
+            Some(_) if max > 2 => {
+                gfx.frame_generation = format!("{max}x");
+                fixes.push(format!("Frame Generation clamped to {max}x (RTX 50 DLSS MFG maximum)"));
+            }
+            _ => {
+                gfx.frame_generation = "2x".to_owned();
+                fixes.push("Frame Generation clamped to stable 2x".to_owned());
+            }
+        }
     }
 
     // 7. Reflex is NVIDIA-only.
@@ -1178,6 +1236,109 @@ mod tests {
         assert_eq!(gfx.reflex, "default");
         assert_eq!(gfx.texture_detail, "1 level down");
         assert_eq!(gfx.keep_graphics_pipelines, "off");
+    }
+
+    fn nvidia(name: &str, vram_gib: u64, dlss_fg_present: bool) -> HardwareProbe {
+        HardwareProbe {
+            gpu_name: name.to_owned(),
+            gpu_vendor: GpuVendor::Nvidia,
+            vram_bytes: vram_gib * 1024 * 1024 * 1024,
+            ram_bytes: 32 * 1024 * 1024 * 1024,
+            monitor_width: 2560,
+            monitor_height: 1440,
+            monitor_hz: 240,
+            dlss_present: true,
+            dlss_fg_present,
+            fsr_present: true,
+            ..HardwareProbe::default()
+        }
+    }
+
+    #[test]
+    fn mfg_3x_4x_unlocks_only_on_rtx50_with_dlss_fg_and_more_than_8gb() {
+        let rtx5090 = nvidia("NVIDIA GeForce RTX 5090", 32, true);
+        let rtx5070 = nvidia("NVIDIA GeForce RTX 5070", 12, true);
+        let rtx5060_8gb = nvidia("NVIDIA GeForce RTX 5060", 8, true);
+        let rtx4090 = nvidia("NVIDIA GeForce RTX 4090", 24, true);
+        let rtx4080 = nvidia("NVIDIA GeForce RTX 4080", 16, true);
+        let rtx5090_no_dlssg = nvidia("NVIDIA GeForce RTX 5090", 32, false);
+
+        assert_eq!(max_frame_generation(&rtx5090, "default"), 4);
+        assert_eq!(max_frame_generation(&rtx5090, "dlss"), 4);
+        assert_eq!(max_frame_generation(&rtx5070, "dlss"), 4);
+        assert_eq!(max_frame_generation(&rtx5090, "fsr"), 2, "FSR FG makes one frame");
+        assert_eq!(max_frame_generation(&rtx5090, "mvfg"), 2);
+        assert_eq!(max_frame_generation(&rtx5060_8gb, "dlss"), 2, "<= 8 GB VRAM keeps 2x");
+        assert_eq!(max_frame_generation(&rtx4090, "dlss"), 2, "RTX 40 stays at 2x");
+        assert_eq!(max_frame_generation(&rtx4080, "default"), 2);
+        assert_eq!(max_frame_generation(&rtx5090_no_dlssg, "default"), 2, "no nvngx_dlssg.dll");
+
+        let shown = |hw: &HardwareProbe, generator: &str| -> Vec<&str> {
+            safe_frame_generation_choices(hw, generator).into_iter().map(|(v, _)| v).collect()
+        };
+        assert_eq!(shown(&rtx5090, "dlss"), ["default", "off", "2x", "3x", "4x"]);
+        assert_eq!(shown(&rtx4080, "dlss"), ["default", "off", "2x"]);
+        assert_eq!(shown(&rtx5090, "fsr"), ["default", "off", "2x"]);
+
+        // The Stability Guard keeps 3x/4x on RTX 50 and never lets them fall back silently ...
+        let guarded = |hw: &HardwareProbe, fg: &str, generator: &str| {
+            let mut cfg = LauncherConfig::default();
+            let mut gfx = GraphicsSettings {
+                frame_generation: fg.to_owned(),
+                frame_generator: generator.to_owned(),
+                upscaler: "dlss".to_owned(),
+                ..GraphicsSettings::default()
+            };
+            let _ = sanitize_for_stability(hw, &mut cfg, &mut gfx);
+            gfx.frame_generation
+        };
+        assert_eq!(guarded(&rtx5090, "3x", "dlss"), "3x");
+        assert_eq!(guarded(&rtx5090, "4x", "default"), "4x");
+        assert_eq!(guarded(&rtx5090, "6x", "dlss"), "4x", "clamped to the unlocked maximum");
+        // ... and clamps them to 2x on RTX 40, on 8 GB and for one-frame backends.
+        assert_eq!(guarded(&rtx4090, "3x", "dlss"), "2x");
+        assert_eq!(guarded(&rtx4080, "4x", "default"), "2x");
+        assert_eq!(guarded(&rtx5060_8gb, "4x", "dlss"), "2x");
+        assert_eq!(guarded(&rtx5090, "4x", "fsr"), "2x");
+        assert_eq!(guarded(&rtx5090, "off", "dlss"), "off");
+    }
+
+    #[test]
+    fn mfg_factor_reaches_the_runtime_settings_table_unchanged() {
+        // `larp-hle` reads `frame_generation` with `larp-game`'s table and calls
+        // `larp_gpu::dlssfg::ask(value)`: value = generated frames per rendered one,
+        // which `slfg::switch` / `dlssfg` then cap by the card's native maximum.
+        let setting = larp_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "frame_generation")
+            .expect("runtime frame_generation setting");
+        for (factor, generated) in [("2x", 1.0), ("3x", 2.0), ("4x", 3.0)] {
+            let mut ini = SettingsIniFile::default();
+            let gfx = GraphicsSettings {
+                frame_generation: factor.to_owned(),
+                frame_generator: "dlss".to_owned(),
+                ..GraphicsSettings::default()
+            };
+            gfx.apply_to_ini(&mut ini);
+            let written = ini.to_text();
+            assert!(written.contains(&format!("frame_generation = {factor}\n")), "{written}");
+            let reparsed = SettingsIniFile::parse(&written);
+            assert_eq!(GraphicsSettings::from_ini(&reparsed).frame_generation, factor);
+            let choice = setting
+                .choices
+                .iter()
+                .find(|c| c.text == factor)
+                .unwrap_or_else(|| panic!("runtime must accept {factor}"));
+            assert_eq!(choice.value, generated, "{factor}");
+        }
+        for (value, _) in FRAME_GEN_CHOICES.iter().filter(|(v, _)| *v != "default") {
+            assert!(setting.choices.iter().any(|c| c.text == *value), "{value} is not a runtime value");
+        }
+        // A runtime-only factor is read as written so the guard can clamp it.
+        let ini = SettingsIniFile::parse("[picture]\nframe_generation = 6X\n");
+        assert_eq!(GraphicsSettings::from_ini(&ini).frame_generation, "6x");
+        let ini = SettingsIniFile::parse("[picture]\nframe_generation = turbo\n");
+        assert_eq!(GraphicsSettings::from_ini(&ini).frame_generation, "default");
     }
 
     #[test]
