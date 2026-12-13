@@ -506,6 +506,7 @@ pub(crate) enum Bound {
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade: 65,536 groups during world entry
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
@@ -1107,6 +1108,14 @@ mod tests {
     }
 
     #[test]
+    fn trail_map_runs_the_last_group_in_a_second_dispatch() {
+        assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(bounded("0f303afc7d91c03a"), None);
+        assert_eq!(parts(65_536), [65_535, 1, 0, 0]);
+        assert_eq!(bounded("0f303afc7d91c03b"), Some(Bound::Unread));
+    }
+
+    #[test]
     fn shader_splits_as_the_host_executes() {
         // The shader has the count of parts and the size of one as its own
         // text; the host executes `SPLIT` records of at most `PART` groups.
@@ -1206,7 +1215,7 @@ mod tests {
         let host = crate::host::host().expect("a D3D12 host");
         // Around what two parts held, the final gather at 2960x1664 and
         // 3840x2160, the most the parts hold, and one group over it.
-        for given in [131_070, 131_071, 153_920, 259_200, SPLIT * PART, SPLIT * PART + 1] {
+        for given in [PART, PART + 1, 131_070, 131_071, 153_920, 259_200, SPLIT * PART, SPLIT * PART + 1] {
             let records = records_on_the_card(host, given);
             assert_eq!(records.map(|record| record[0]), parts(given), "{given} groups: {records:?}");
             assert!(records.iter().all(|record| record[1..] == [1, 1]), "{given} groups: {records:?}");
