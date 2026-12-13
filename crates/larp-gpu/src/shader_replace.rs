@@ -1362,6 +1362,16 @@ mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
 
     #[test]
+    fn fullres_shadow_broadcast_uses_the_active_lds_address() {
+        let source = include_str!("../../../shaders/replace/4e816e1ef600ddcf.compute.hlsl");
+        // The guest sets v7 to zero at 0x1ee0 before ds_read_b32 at 0x1ef0.
+        // HLSL also executes the read in lanes that discard its result.
+        let (_, load) = source.split_once("uint _6363 = ").unwrap();
+        assert_eq!(load.split_once(';').unwrap().0.trim(), "_65[0u]");
+        assert!(source.contains("_190 ? _6363 : _6333"));
+    }
+
+    #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
         use std::path::Path;
         let repo = Path::new("repo");
