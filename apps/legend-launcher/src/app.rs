@@ -1410,7 +1410,7 @@ impl LegendApp {
                                 .suffix(" nits"),
                         ).on_hover_text("SDR interface brightness in HDR10 (80–500 nits).").changed();
                         changed |= ui.checkbox(&mut self.cfg.skip_game_intro, "Skip Game Intro")
-                            .on_hover_text("Skip the Bink intro and logos. The C64 prestart still runs on a cold cache.")
+                            .on_hover_text("Skip the 4K opening intro movie. The C64 prestart still runs on a cold cache or manual prewarm.")
                             .changed();
                     });
                     changed |= ui.checkbox(&mut self.cfg.disable_dof, "Disable Depth of Field (Sharper Distance)")
@@ -2597,9 +2597,17 @@ mod layout_tests {
             for banner in [false, true] {
                 // Worst case with the banner: the experimental 1440p override (and its
                 // warning line) is on as well; it only shows on <= 8 GB GPUs.
-                let cfg = LauncherConfig { unlock_1440p_low_vram: banner, ..LauncherConfig::default() };
+                let cfg = LauncherConfig {
+                    unlock_1440p_low_vram: banner,
+                    hdr10: true,
+                    skip_game_intro: true,
+                    disable_dof: true,
+                    cache_dir: r"D:\Games\Portable Applications\Legend\High Performance SSD\Shader and Pipeline Cache\Long Storage Path\User Profile\cache".to_owned(),
+                    ..LauncherConfig::default()
+                };
                 let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), hw.clone());
                 if banner {
+                    app.set_status("Cannot change cache folder: Choose a cache outside the game assets", true);
                     *app.update_state.lock().unwrap() = UpdateCheckState::UpdateAvailable(ReleaseInfo {
                         tag: "v9.9.9".to_owned(),
                         version: crate::updater::SemVer::parse("9.9.9").unwrap(),
