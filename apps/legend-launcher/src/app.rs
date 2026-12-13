@@ -1628,20 +1628,32 @@ impl LegendApp {
         changed
     }
 
+    fn change_cache(&mut self, folder: Option<PathBuf>) {
+        let mut cfg = self.cfg.clone();
+        match cfg.choose_cache(folder.as_deref()).and_then(|_| cfg.save(&self.cfg_path)) {
+            Ok(()) => {
+                self.cfg = cfg;
+                self.refresh_probe();
+                self.set_status("Cache path saved. Existing files stay in place.".to_owned(), false);
+            }
+            Err(e) => self.set_status(format!("Cannot change cache folder: {e}"), true),
+        }
+    }
+
     fn draw_system_cache_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         ui.columns(2, |cols| {
             // Left column: Auto-managed read-only storage & runtime paths (prevents accidental misconfiguration)
             cols[0].vertical(|ui| {
                 workbench_card(ui, |ui| {
-                    section_heading(ui, "Managed Storage & Runtime Paths (Auto)");
+                    section_heading(ui, "Storage & Runtime Paths");
                     ui.label(
                         egui::RichText::new(
-                            "Paths are managed automatically for portable zero-config stability. Your game folder stays strictly read-only.",
+                            "Choose a dedicated cache folder on an SSD. Changing the path leaves existing files in place.",
                         )
                         .size(11.5)
                         .color(TEXT_SECONDARY),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
                     managed_path_row(
                         ui,
                         "Save & Settings Data",
@@ -1667,20 +1679,36 @@ impl LegendApp {
                     );
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        if steel_button(ui, "Open Data Dir").clicked() {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if steel_button(ui, "Open Data").clicked() {
                             let data = self.cfg.resolved_data_dir();
                             let _ = std::fs::create_dir_all(&data);
                             open_with_shell(&data.to_string_lossy());
                         }
-                        if steel_button(ui, "Open Cache Dir").clicked() {
-                            let cache = self.cfg.resolved_cache_dir();
-                            let _ = std::fs::create_dir_all(&cache);
-                            open_with_shell(&cache.to_string_lossy());
-                        }
-                        if steel_button(ui, "Open Logs Dir").clicked() {
+                        if steel_button(ui, "Open Logs").clicked() {
                             let logs = self.cfg.resolved_logs_dir();
                             let _ = std::fs::create_dir_all(&logs);
                             open_with_shell(&logs.to_string_lossy());
+                        }
+                        if steel_button(ui, "Open Cache Dir").clicked() {
+                            match self.cfg.checked_cache_dir().and_then(|dir| {
+                                std::fs::create_dir_all(&dir)?;
+                                Ok(dir)
+                            }) {
+                                Ok(dir) => open_with_shell(&dir.to_string_lossy()),
+                                Err(e) => self.set_status(format!("Cannot open cache folder: {e}"), true),
+                            }
+                        }
+                        if steel_button(ui, "Choose Cache Folder...").clicked()
+                            && let Some(path) = rfd::FileDialog::new().set_title("Choose Cache Folder").pick_folder()
+                        {
+                            self.change_cache(Some(path));
+                        }
+                        if steel_button(ui, "Reset Default")
+                            .on_hover_text("Use automatic cache selection again. No files are deleted.")
+                            .clicked()
+                        {
+                            self.change_cache(None);
                         }
                     });
                 });

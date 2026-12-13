@@ -59,9 +59,10 @@ impl LaunchPlan {
 
         let working_dir = cfg.resolved_runtime_root();
         let data_dir = cfg.resolved_data_dir();
-        let cache_dir = cfg.resolved_cache_dir();
+        let cache_dir = cfg.checked_cache_dir()?;
         let logs_dir = cfg.resolved_logs_dir();
         let pipelines_dir = cfg.resolved_pipelines_dir(&gfx.pipeline_cache_dir);
+        cfg.check_cache_path(&working_dir.join(&pipelines_dir))?;
         let cache_stats = inspect_cache(&cache_dir.join("shaders"), &pipelines_dir);
 
         let mut args = vec![
@@ -639,6 +640,8 @@ mod tests {
         // Simulated 8 GB GPU (e.g. RTX 3060 8 GB) with default Auto -> LARP_MAX_TEXTURE_DIM=1024.
         let plan_cold = LaunchPlan::build(&cfg, &gfx, 8.0, false, false).unwrap();
         assert!(plan_cold.show_cold_intro);
+        let invalid = LauncherConfig { cache_dir: game_dir.display().to_string(), ..cfg.clone() };
+        assert!(LaunchPlan::build(&invalid, &gfx, 8.0, false, false).is_err());
         assert!(!plan_cold.envs.iter().any(|(k, _)| k.starts_with("LARP_HDR") || k == "LARP_SKIP_INTRO" || k == "LARP_DISABLE_DOF"));
         let opted_in = LauncherConfig {
             hdr10: true,

@@ -378,6 +378,61 @@ impl LauncherConfig {
         default_legend_dir("data").unwrap_or(root_data)
     }
 
+    /// Recheck at launch too: JSON, environment, junctions or the selected
+    /// title can change after the folder picker was used.
+    pub fn checked_cache_dir(&self) -> Result<PathBuf> {
+        let dir = self.resolved_runtime_root().join(self.resolved_cache_dir());
+        self.check_cache_path(&dir)?;
+        for leaf in ["images", "shaders", "pipelines", "dstorage"] {
+            self.check_cache_path(&dir.join(leaf))?;
+        }
+        Ok(dir)
+    }
+
+    pub fn check_cache_path(&self, path: &Path) -> Result<()> {
+        // Canonicalize the nearest existing ancestor even on a cold cache.
+        // Never allow a missing component to conceal an unresolved parent jump.
+        anyhow::ensure!(
+            !path.components().any(|c| c == std::path::Component::ParentDir),
+            "Choose a cache folder without parent traversal"
+        );
+        let mut existing = path;
+        while !existing.try_exists()? {
+            anyhow::ensure!(!existing.is_symlink(), "Cache path contains a broken link");
+            existing = existing.parent().context("Cannot locate cache drive")?;
+        }
+        let resolved = existing.canonicalize()?;
+        anyhow::ensure!(resolved.is_dir(), "Cache path must be a directory");
+        anyhow::ensure!(
+            !resolved.ancestors().any(|p| p.join("game_scarlett_master.exe").is_file()),
+            "Choose a cache outside the read-only game folder"
+        );
+        if let Some(game) = self.valid_game_exe() {
+            let game = game.canonicalize()?;
+            if let Some(root) = game.parent() {
+                let key = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+                let candidate = key(&resolved.join(path.strip_prefix(existing)?));
+                let game = key(root);
+                anyhow::ensure!(
+                    !candidate.starts_with(&game) && !game.starts_with(&candidate),
+                    "The cache and the read-only game folder must be separate"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn choose_cache(&mut self, folder: Option<&Path>) -> Result<()> {
+        let mut next = self.clone();
+        next.cache_dir = match folder {
+            Some(p) => p.to_str().context("Cache path is not valid Unicode")?.to_owned(),
+            None => String::new(),
+        };
+        next.checked_cache_dir()?;
+        self.cache_dir = next.cache_dir;
+        Ok(())
+    }
+
     /// Resolves effective `LARP_CACHE_DIR` (explicit config > env var > portable `<exe_dir>/cache`
     /// when install folder is writable > `%LOCALAPPDATA%\Legend\cache`).
     pub fn resolved_cache_dir(&self) -> PathBuf {
@@ -629,6 +684,30 @@ mod tests {
             assert!(loaded.hdr10 && loaded.skip_game_intro && loaded.disable_dof);
             assert_eq!(loaded.hdr_paper_white_nits, expected);
         }
+    }
+
+    #[test]
+    fn cache_choice_protects_game_and_resets_to_automatic() {
+        let root = std::env::temp_dir().join(format!("legend-cache-picker-{}", std::process::id()));
+        let title = root.join("title");
+        let ssd = root.join("title-cache");
+        fs::create_dir_all(&title).unwrap();
+        fs::create_dir_all(&ssd).unwrap();
+        let exe = title.join("game_scarlett_master.exe");
+        fs::write(&exe, b"test").unwrap();
+        let mut cfg = LauncherConfig::default();
+        let automatic = cfg.resolved_cache_dir();
+        assert!(cfg.choose_cache(Some(&title)).is_err());
+        cfg.game_exe = exe.display().to_string();
+        cfg.choose_cache(Some(&ssd)).unwrap();
+        for bad in [&root, &title, &title.join("new"), &ssd.join("..").join("title")] {
+            assert!(cfg.choose_cache(Some(bad)).is_err());
+            assert_eq!(cfg.resolved_cache_dir(), ssd);
+        }
+        cfg.choose_cache(None).unwrap();
+        assert_eq!(cfg.resolved_cache_dir(), automatic);
+        assert!(cfg.cache_dir.is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
