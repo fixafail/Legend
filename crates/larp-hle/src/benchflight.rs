@@ -164,6 +164,7 @@ static GI_DEVICES_ASSIGNED: AtomicU64 = AtomicU64::new(0);
 static IIS_COOLDOWN: AtomicU32 = AtomicU32::new(0);
 static CLEAN_TICKS: AtomicU32 = AtomicU32::new(0);
 static POST_KILL_CLEANUP_TICKS: AtomicU32 = AtomicU32::new(0);
+static FORCE_DOF_OFF: AtomicBool = AtomicBool::new(false);
 static DOF_DISABLED_LOGGED: AtomicBool = AtomicBool::new(false);
 static HAS_CLOCK_SET_TIME: AtomicBool = AtomicBool::new(false);
 static HAS_WEATHER_NATIVES: AtomicBool = AtomicBool::new(false);
@@ -927,6 +928,12 @@ unsafe fn apply_clock_and_weather_locks(base: usize) {
 }
 
 unsafe fn disable_depth_of_field(base: usize, frame: *mut u8) {
+    // SAFETY: the shared hook is gated on the full image hash and the entry prologue.
+    let manager = unsafe { ((base + DOF_MGR_PTR) as *const usize).read_unaligned() };
+    unsafe { neutralize_dof(manager, frame) };
+}
+
+unsafe fn neutralize_dof(mgr: usize, frame: *mut u8) {
     // 1. Neutralize `camFrame` DoF fields to `camFrame::camFrame()` defaults (`FUN_140809010`).
     //    Clearing `+0x78` (`0.0`) also turns off `FUN_141fb3ee0`'s secondary DoF flag (`DAT_1491890c0`).
     unsafe {
@@ -945,7 +952,6 @@ unsafe fn disable_depth_of_field(base: usize, frame: *mut u8) {
         // 2. Disable `CDepthOfField` runtime mode (`*(i32*)(DAT_149e24e70 + 0x1B8) = 0`) so
         //    GPU depth-buffer autofocus (`FUN_140983960` / `FUN_1428eaea0` / `FUN_1445129c0`)
         //    stays off and `FUN_141fb3c60` binds the clean unblurred scene texture.
-        let mgr = ((base + DOF_MGR_PTR) as *const usize).read_unaligned();
         if ptr_ok(mgr) {
             let mode_ptr = (mgr + DOF_MGR_MODE_OFF) as *mut i32;
             let prev = mode_ptr.read_unaligned();
@@ -953,7 +959,7 @@ unsafe fn disable_depth_of_field(base: usize, frame: *mut u8) {
                 mode_ptr.write_unaligned(0);
                 if !DOF_DISABLED_LOGGED.swap(true, Ordering::Relaxed) {
                     tracing::info!(
-                        "[bench-flight] disabled Depth-of-Field / Autofocus (mode {}->0)",
+                        "camera: disabled Depth-of-Field / Autofocus (mode {}->0)",
                         prev
                     );
                 }
@@ -1371,14 +1377,20 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
         if base == 0 {
             return;
         }
-        let Some(engine_lock) = ENGINE.get() else {
-            return;
-        };
         // SAFETY: `regs` is the hook thunk's saved register block; `rcx` is `camFrame*`.
         let frame_ptr = unsafe { (*regs).rcx as *mut u8 };
         if frame_ptr.is_null() || (frame_ptr as usize) < 0x1_0000 {
             return;
         }
+        // The global option also applies in normal play, scout mode and warmup.
+        // Do not touch the benchmark engine or sample world state in normal play.
+        let force_dof_off = FORCE_DOF_OFF.load(Ordering::Relaxed);
+        if force_dof_off {
+            unsafe { disable_depth_of_field(base, frame_ptr) };
+        }
+        let Some(engine_lock) = ENGINE.get() else {
+            return;
+        };
         let (live_pos, live_fwd, live_fov) = unsafe {
             let fwd_raw = frame_ptr.add(0x10).cast::<[f32; 4]>().read_unaligned();
             let pos_raw = frame_ptr.add(0x30).cast::<[f32; 4]>().read_unaligned();
@@ -1426,7 +1438,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                         unsafe { pin_clock(base, h, m) };
                     }
                 }
-                if route.disable_dof && !matches!(phase, FlightPhase::WaitingForWorld { .. }) {
+                if !force_dof_off && route.disable_dof && !matches!(phase, FlightPhase::WaitingForWorld { .. }) {
                     unsafe { disable_depth_of_field(base, frame_ptr) };
                 }
 
@@ -1712,15 +1724,23 @@ pub(crate) fn waiting_for_world() -> bool {
     WAITING_FOR_WORLD.load(Ordering::Relaxed)
 }
 
-/// Installs the scripted benchmark camera/streaming hook if `LARP_BENCH_FLIGHT`
-/// or `LARP_BENCH_SCOUT=1` is set and the image matches build 1.0.2.1.
+const FRAME_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// One consumer-independent entry point for the rendered frame of build 1.0.2.1.
+/// Normal gameplay with stock depth of field installs no hook.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
-pub unsafe fn install(base: usize) {
+pub unsafe fn install(blake3_hex: &str, base: usize) {
     let flight_path = std::env::var_os("LARP_BENCH_FLIGHT").filter(|v| !v.is_empty());
     let scout_on = larp_core::switch::on("LARP_BENCH_SCOUT");
-    if flight_path.is_none() && !scout_on {
+    let bench = flight_path.is_some() || scout_on;
+    let disable_dof = larp_core::switch::on("LARP_DISABLE_DOF");
+    if !bench && !disable_dof {
+        return;
+    }
+    if !blake3_hex.eq_ignore_ascii_case(FRAME_BUILD) {
+        tracing::warn!("camera: unsupported image for CommitRenderedFrame, hook skipped");
         return;
     }
 
@@ -1728,9 +1748,16 @@ pub unsafe fn install(base: usize) {
     if found != COMMIT_PROLOGUE {
         tracing::warn!(
             ?found,
-            "bench-flight: CommitRenderedFrame prologue mismatch at title+{:#x} — hook skipped",
+            "camera: CommitRenderedFrame prologue mismatch at title+{:#x} — hook skipped",
             COMMIT_RENDERED_FRAME
         );
+        return;
+    }
+
+    FORCE_DOF_OFF.store(disable_dof, Ordering::Relaxed);
+    if !bench {
+        BASE.store(base, Ordering::Release);
+        unsafe { install_frame_hook(base) };
         return;
     }
 
@@ -1939,15 +1966,21 @@ pub unsafe fn install(base: usize) {
     }
 
     // SAFETY: prologue verified above and no title threads run yet.
+    unsafe { install_frame_hook(base) };
+}
+
+unsafe fn install_frame_hook(base: usize) {
     match unsafe { callhook::hook_entry(base + COMMIT_RENDERED_FRAME, &COMMIT_PROLOGUE, on_commit_frame) } {
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + COMMIT_RENDERED_FRAME),
-            "bench-flight: CommitRenderedFrame hook installed"
+            disable_dof = FORCE_DOF_OFF.load(Ordering::Relaxed),
+            benchmark = ENGINE.get().is_some(),
+            "camera: CommitRenderedFrame hook installed"
         ),
         Err(e) => {
             BASE.store(0, Ordering::Release);
             WAITING_FOR_WORLD.store(false, Ordering::Release);
-            tracing::error!(error = %e, "bench-flight: failed to install CommitRenderedFrame hook");
+            tracing::error!(error = %e, "camera: failed to install CommitRenderedFrame hook");
         }
     }
 }
@@ -1955,6 +1988,28 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_build_and_dof_fields_are_scoped() {
+        assert!(larp_game::identify(FRAME_BUILD).is_some());
+        let mut frame = [0xffu8; 0xb0];
+        let mut manager = [1u32; DOF_MGR_MODE_OFF / 4 + 2];
+        let manager_address = manager.as_mut_ptr() as usize;
+        // The frame must be neutral even before the manager is initialized.
+        unsafe { neutralize_dof(0, frame.as_mut_ptr()) };
+        let without_manager = frame;
+        unsafe { neutralize_dof(manager_address, frame.as_mut_ptr()) };
+        assert_eq!(frame, without_manager);
+        assert_eq!(&frame[..0x60], &[0xff; 0x60]);
+        assert_eq!(&frame[0x60..0x64], &1.5f32.to_le_bytes());
+        assert_eq!(&frame[0x68..0x6c], &100_000_000f32.to_le_bytes());
+        assert_eq!(&frame[0x70..0x74], &1.0f32.to_le_bytes());
+        assert_eq!(&frame[0x74..0xa0], &[0; 44]);
+        assert_eq!(&frame[0xa0..0xa4], &[0xff; 4]);
+        assert_eq!(&frame[0xa4..0xa6], &(!FLAG_SHALLOW_DOF).to_le_bytes());
+        assert_eq!(&frame[0xa6..], &[0xff; 10]);
+        assert_eq!(&manager[DOF_MGR_MODE_OFF / 4 - 1..], &[1, 0, 1]);
+    }
 
     #[test]
     fn boot_skip_is_scoped_to_known_scripts_during_startup() {

@@ -1413,6 +1413,9 @@ impl LegendApp {
                             .on_hover_text("Skip the Bink intro and logos. The C64 prestart still runs on a cold cache.")
                             .changed();
                     });
+                    changed |= ui.checkbox(&mut self.cfg.disable_dof, "Disable Depth of Field (Sharper Distance)")
+                        .on_hover_text("Keep the camera in focus at all distances, including cinematic scenes.")
+                        .changed();
                 });
 
                 ui.add_space(10.0);
