@@ -2548,10 +2548,36 @@ fn next(worker: usize) -> Arc<Pending> {
 /// count, of which those past the first leave when the hold ends.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
+/// Default concurrent pipeline compiler cap on native Windows AMD (`amdxc64.dll`
+/// crashes under high thread counts on 12–32 thread CPUs; `larpcity/larp` #208).
+const AMD_WINDOWS_DEFAULT_WORKER_CAP: usize = 8;
+
+/// Computes `(steady_workers, while_held_workers)` from CPU threads, RAM, any explicit
+/// `LARP_PRELOAD_THREADS`/`LARP_PRELOAD_CPU` override, and whether the host is native
+/// Windows AMD. Explicit overrides always win; native Windows AMD defaults cap at 8.
+fn worker_counts_for(
+    logical: usize,
+    ram_gib: Option<u64>,
+    asked: Option<usize>,
+    windows_amd: bool,
+) -> (usize, usize) {
+    match asked {
+        Some(n) => (n, n),
+        None => {
+            let steady = default_workers_for(logical, ram_gib);
+            let held = hold_workers_for(logical, ram_gib);
+            if windows_amd {
+                (steady.min(AMD_WINDOWS_DEFAULT_WORKER_CAP), held.min(AMD_WINDOWS_DEFAULT_WORKER_CAP))
+            } else {
+                (steady, held)
+            }
+        }
+    }
+}
+
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -2563,11 +2589,9 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
-    };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    let windows_amd = crate::host::host().is_some_and(|h| h.is_amd()) && !crate::host::on_wine();
+    let (workers, while_held) = worker_counts_for(logical, ram_gib, asked, windows_amd);
+    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, windows_amd, "host pipeline workers: started");
     (workers, while_held)
 }
 
@@ -3648,6 +3672,20 @@ mod tests {
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+    }
+
+    #[test]
+    fn windows_amd_caps_default_pipeline_workers_to_eight_without_overriding_explicit_env() {
+        // High-core / high-RAM PC: native Windows AMD caps defaults at 8, non-AMD stays higher.
+        assert_eq!(worker_counts_for(24, Some(64), None, false), (16, 16));
+        assert_eq!(worker_counts_for(24, Some(64), None, true), (8, 8));
+        assert_eq!(worker_counts_for(16, Some(32), None, false), (12, 12));
+        assert_eq!(worker_counts_for(16, Some(32), None, true), (8, 8));
+        // Low-RAM PC (<=16 GiB): stays at the lower RAM cap (4), never raised.
+        assert_eq!(worker_counts_for(16, Some(16), None, true), (4, 4));
+        // Explicit user override via LARP_PRELOAD_THREADS/CPU is always respected.
+        assert_eq!(worker_counts_for(24, Some(64), Some(12), true), (12, 12));
+        assert_eq!(worker_counts_for(24, Some(64), Some(2), true), (2, 2));
     }
 
     #[test]

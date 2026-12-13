@@ -9092,6 +9092,14 @@ impl Host {
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
+    /// Orders the graphics queue (where `sparse::send` calls `UpdateTileMappings`)
+    /// behind every copy-queue upload submitted so far so sparse geometry tile
+    /// mappings/unmappings cannot race with earlier copy-queue piece writes
+    /// (D3D12 Debug Layer message 1047; `LARP_TILES_AFTER_COPIES`).
+    pub(crate) fn tiles_behind_copies(&self) {
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     /// Ahead of submission `number`'s lists and of everything else of it:
     /// the pieces' bytes waiting to go up (`crate::pieces`), on the copy
     /// queue, as the title's pager puts its page mappings on a copy queue of
