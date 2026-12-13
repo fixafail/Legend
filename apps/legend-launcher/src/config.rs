@@ -262,11 +262,21 @@ pub struct LauncherConfig {
     /// the frame rate). Frame-generation runs always keep tearing allowed, since
     /// DLSS-G requires v-sync off and the FG pacers present at interval 0.
     pub allow_tearing: bool,
+    pub hdr10: bool,
+    #[serde(deserialize_with = "paper_white")]
+    pub hdr_paper_white_nits: u32,
+    pub skip_game_intro: bool,
     /// Experimental, default off: lets <= 8 GB VRAM GPUs output 2560x1440.
     /// The stability guard then requires DLSS / FSR at Performance (or Ultra
     /// Performance) and keeps frame generation off; without an upscaler the
     /// output stays at 1920x1080. The hardware presets switch it off again.
     pub unlock_1440p_low_vram: bool,
+}
+
+pub const PAPER_WHITE_RANGE: std::ops::RangeInclusive<u32> = 80..=500;
+
+fn paper_white<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(u32::deserialize(d)?.clamp(*PAPER_WHITE_RANGE.start(), *PAPER_WHITE_RANGE.end()))
 }
 
 impl Default for LauncherConfig {
@@ -286,6 +296,9 @@ impl Default for LauncherConfig {
             card_times_diag: false,
             check_updates_on_startup: true,
             allow_tearing: false,
+            hdr10: false,
+            hdr_paper_white_nits: 150,
+            skip_game_intro: false,
             unlock_1440p_low_vram: false,
         }
     }
@@ -598,6 +611,22 @@ fn is_dir_writable(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_options_default_for_old_json_and_round_trip() {
+        let mut cfg: LauncherConfig = serde_json::from_str(r#"{"frame_rate_cap":"90"}"#).unwrap();
+        assert_eq!(cfg.frame_rate_cap, "90");
+        assert!(!cfg.hdr10 && !cfg.skip_game_intro);
+        assert_eq!(cfg.hdr_paper_white_nits, 150);
+        cfg.hdr10 = true;
+        cfg.skip_game_intro = true;
+        for (requested, expected) in [(0, 80), (240, 240), (600, 500)] {
+            cfg.hdr_paper_white_nits = requested;
+            let loaded: LauncherConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert!(loaded.hdr10 && loaded.skip_game_intro);
+            assert_eq!(loaded.hdr_paper_white_nits, expected);
+        }
+    }
 
     #[test]
     fn parses_title_id_from_manifest() {

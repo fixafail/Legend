@@ -1398,6 +1398,21 @@ impl LegendApp {
                                 AUDIO_REVERB_CHOICES,
                             );
                         });
+                    ui.horizontal_wrapped(|ui| {
+                        changed |= ui.checkbox(&mut self.cfg.hdr10, "HDR10")
+                            .on_hover_text("Enable HDR in Windows display settings first.")
+                            .changed();
+                        changed |= ui.add_enabled(
+                            self.cfg.hdr10,
+                            egui::DragValue::new(&mut self.cfg.hdr_paper_white_nits)
+                                .range(crate::config::PAPER_WHITE_RANGE)
+                                .prefix("Paper white ")
+                                .suffix(" nits"),
+                        ).on_hover_text("SDR interface brightness in HDR10 (80–500 nits).").changed();
+                        changed |= ui.checkbox(&mut self.cfg.skip_game_intro, "Skip Game Intro")
+                            .on_hover_text("Skip the Bink intro and logos. The C64 prestart still runs on a cold cache.")
+                            .changed();
+                    });
                 });
 
                 ui.add_space(10.0);
