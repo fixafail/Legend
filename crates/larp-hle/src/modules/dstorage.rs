@@ -332,7 +332,7 @@ impl File {
 /// Whether the drive under `file` pays for seeks (a spinning disk), where
 /// reads side by side could cost more seeks than they save. `None` if the
 /// host can't tell.
-fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+pub(super) fn seek_penalty(file: &std::fs::File) -> Option<bool> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,

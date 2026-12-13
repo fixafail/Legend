@@ -177,10 +177,27 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
-fn parse_cap_bytes(raw: Option<&str>) -> u64 {
-    raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CAP_GB)
-        .saturating_mul(1 << 30)
+fn parse_cap_bytes(raw: Option<&str>) -> Option<u64> {
+    raw?.trim().parse::<u64>().ok().map(|gb| gb.saturating_mul(1 << 30))
+}
+
+// Probe the cache volume, which may be on a different drive from the archives.
+// An explicit zero keeps the existing read-only (no new entries) cap.
+fn store_cap(raw: Option<&str>, penalty: impl FnOnce() -> Option<bool>) -> Option<u64> {
+    parse_cap_bytes(raw).or_else(|| (penalty() != Some(true)).then_some(DEFAULT_CAP_GB << 30))
+}
+
+fn cache_seek_penalty(dir: &Path) -> Option<bool> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    // cache_subdir has created the directory. Query its resolved volume before
+    // opening either store file, including on an empty cache or a junction.
+    let directory = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .ok()?;
+    super::seek_penalty(&directory)
 }
 
 /// Disables further writes and drops any queued entries under `store.queue`'s
@@ -216,7 +233,11 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
-    let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
+    let setting = std::env::var("LARP_DSTORAGE_CACHE_GB").ok();
+    let Some(cap) = store_cap(setting.as_deref(), || cache_seek_penalty(&dir)) else {
+        tracing::info!(dir = %dir.display(), "dstorage store: disabled on cache volume with seek penalty");
+        return;
+    };
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
         return;
@@ -1011,11 +1032,23 @@ mod tests {
 
     #[test]
     fn cap_parsing_saturates_without_overflow() {
-        assert_eq!(parse_cap_bytes(None), DEFAULT_CAP_GB << 30);
-        assert_eq!(parse_cap_bytes(Some("0")), 0);
-        assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
-        assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
-        assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
+        assert_eq!(parse_cap_bytes(None), None);
+        assert_eq!(parse_cap_bytes(Some("0")), Some(0));
+        assert_eq!(parse_cap_bytes(Some(" 64 ")), Some(64 << 30));
+        assert_eq!(parse_cap_bytes(Some("not-a-number")), None);
+        assert_eq!(parse_cap_bytes(Some("18446744073709551615")), Some(u64::MAX));
+    }
+
+    #[test]
+    fn only_a_confirmed_seek_penalty_disables_the_default_store() {
+        for setting in [None, Some(""), Some("invalid")] {
+            assert_eq!(store_cap(setting, || Some(true)), None);
+            assert_eq!(store_cap(setting, || Some(false)), Some(DEFAULT_CAP_GB << 30));
+            assert_eq!(store_cap(setting, || None), Some(DEFAULT_CAP_GB << 30));
+        }
+        for gb in [0u64, 1, 64] {
+            assert_eq!(store_cap(Some(&gb.to_string()), || panic!("explicit cap")), Some(gb << 30));
+        }
     }
 
     #[test]
