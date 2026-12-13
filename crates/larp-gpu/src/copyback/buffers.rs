@@ -436,6 +436,17 @@ pub(crate) fn forget(resource: usize) {
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
+/// Pure read-only check whether any list in `runs` wrote a texture tracked for
+/// raw-address buffer copyback, without mutating `kept().first`.
+pub(super) fn has_written(runs: &[&HostList]) -> bool {
+    let kepts = kept();
+    if kepts.by_resource.is_empty() {
+        return false;
+    }
+    runs.iter()
+        .any(|run| run.wrote().iter().any(|(resource, _)| kepts.by_resource.contains_key(resource)))
+}
+
 pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
     let any_first = {

@@ -224,6 +224,13 @@ pub(crate) fn mapped(
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
+/// Pure read-only check whether any list in `runs` wrote a texture tracked for
+/// raw-address buffer copyback (used to keep `Held::Run` coalescing from delaying
+/// `copyback::behind` past a following batch).
+pub(crate) fn has_written(runs: &[&HostList]) -> bool {
+    buffers::has_written(runs)
+}
+
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],

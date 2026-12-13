@@ -485,10 +485,21 @@ fn drain_held_with(mut on_pix: impl FnMut(&Queue, PixOp)) -> Option<(usize, Pict
                                                 break;
                                             }
                                         }
-                                        Held::Run(_, next_order, _)
+                                        Held::Run(next_lists, next_order, _)
                                             if order.len() + next_order.len() <= MAX_COALESCED_LISTS =>
                                         {
-                                            can_merge = true;
+                                            // Do not merge across a batch boundary if `earlier`
+                                            // writes GPU memory or copyback textures that `next`
+                                            // reads on the CPU: `plan_card_order` / `late_blocked`
+                                            // only see already-submitted flights, not pending
+                                            // coalesced batches.
+                                            let earlier: Vec<&crate::host::HostList> =
+                                                order.iter().map(|&i| lists[i].host()).collect();
+                                            let next_runs: Vec<&crate::host::HostList> =
+                                                next_order.iter().map(|&i| next_lists[i].host()).collect();
+                                            if !crate::host::coalescing_hazard(&earlier, &next_runs) {
+                                                can_merge = true;
+                                            }
                                             break;
                                         }
                                         _ => break,

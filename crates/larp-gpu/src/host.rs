@@ -7134,6 +7134,88 @@ fn blocked_by(
     None
 }
 
+/// Pure check whether any deferred CPU step in `steps` conflicts with GPU writes
+/// `(written, by_copy)` from an earlier unsubmitted batch (independent of `PLANNED`).
+fn steps_conflict_with_writes(
+    written: &[(usize, usize)],
+    by_copy: &[(usize, usize, usize)],
+    steps: &[Step],
+) -> bool {
+    if written.is_empty() {
+        return false;
+    }
+    for step in steps {
+        match step {
+            &Step::Copy(dst, src, len, _) => {
+                if touches(written, src, src.saturating_add(len))
+                    || touches(written, dst, dst.saturating_add(len))
+                {
+                    return true;
+                }
+            }
+            &Step::Fill(_, src, len, _) | &Step::HostRead(src, len, _) => {
+                if touches(written, src, src.saturating_add(len)) {
+                    return true;
+                }
+            }
+            Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
+                let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                if touches_other(written, by_copy, copy, *address, address.saturating_add(*len)) {
+                    return true;
+                }
+            }
+            Step::Run(_) => return true,
+            Step::GpuWrite(..) | Step::Host(_) => {}
+        }
+    }
+    false
+}
+
+/// Whether coalescing `next` into the same `Host::submit_with_lock` call as `earlier`
+/// would bypass inter-batch GPU-write -> CPU-read / copyback synchronization.
+///
+/// `plan_card_order` and `late_blocked` only inspect `line.written` (already-submitted
+/// flights), not `earlier`'s pending `Step::GpuWrite`, texture readbacks (`backs`),
+/// bottom-of-pipe writes (`writes`), or tracked raw-address texture copybacks. Splitting
+/// only when a real hazard exists keeps independent batches coalesced at full speed.
+pub(crate) fn coalescing_hazard(earlier: &[&HostList], next: &[&HostList]) -> bool {
+    if crate::copyback::has_written(earlier) {
+        return true;
+    }
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    let mut by_copy: Vec<(usize, usize, usize)> = Vec::new();
+    for list in earlier {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
+            if let Step::GpuWrite(shadow, address, len) = step
+                && *len > 0
+            {
+                let end = address.saturating_add(*len);
+                written.push((*address, end));
+                by_copy.push((std::sync::Arc::as_ptr(shadow) as usize, *address, end));
+            }
+        }
+        for &(_, at, [row, rows, pitch]) in &deferred.backs {
+            if row > 0 && rows > 0 {
+                let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                written.push((at, at.saturating_add(span)));
+            }
+        }
+        for &(at, _, bytes) in &deferred.writes {
+            if bytes > 0 {
+                written.push((at, at.saturating_add(bytes)));
+            }
+        }
+    }
+    if written.is_empty() {
+        return false;
+    }
+    join_ranges(&mut written, std::iter::empty());
+    join_copy_ranges(&mut by_copy, std::iter::empty());
+    next.iter()
+        .any(|list| steps_conflict_with_writes(&written, &by_copy, &list.deferred().copies))
+}
+
 /// With flights in the air, after the submission's write-watch asking:
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
@@ -15812,30 +15894,20 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer; callers write
-        // every uploaded byte before GPU read, with `E_INVALIDARG` fallback (F6).
+        // SAFETY: plain creation and mapping of a zero-initialized upload buffer.
+        // Kept zeroed (`D3D12_HEAP_FLAG_NONE`, matching `card_mapped_buffer` and
+        // `heaps.rs`) because non-GPU_UPLOAD / Win10 scratch callers leave
+        // 256-byte CBV alignment padding, table-list tails, or unreadable piece
+        // fallbacks untouched.
         let made = unsafe {
-            let created = match self.device.CreateCommittedResource(
+            let created = self.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                D3D12_HEAP_FLAG_NONE,
                 &desc,
                 D3D12_RESOURCE_STATE_GENERIC_READ,
                 None,
                 &mut buffer,
-            ) {
-                Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
-                    buffer = None;
-                    self.device.CreateCommittedResource(
-                        &heap,
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        D3D12_RESOURCE_STATE_GENERIC_READ,
-                        None,
-                        &mut buffer,
-                    )
-                }
-                other => other,
-            };
+            );
             created.and_then(|()| {
                 let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                 b.Map(0, None, Some(&mut data))
@@ -22201,5 +22273,51 @@ mod scratch_mirror_tests {
         assert!(!parse_f5_coalesce(Some("0")));
         assert!(!parse_f5_coalesce(Some("off")));
         assert!(!parse_f5_coalesce(Some("false")));
+    }
+
+    #[test]
+    fn coalescing_hazard_detects_cpu_reads_and_runs_against_earlier_gpu_writes() {
+        use super::{Step, StepFrom, steps_conflict_with_writes};
+
+        let written = vec![(0x1000, 0x1200)];
+        let by_copy = vec![(0xAAAA, 0x1000, 0x1200)];
+
+        // Disjoint CPU steps: safe to coalesce.
+        let disjoint = [
+            Step::Fill(0, 0x2000, 0x100, StepFrom::FillRoot),
+            Step::Copy(0x3000, 0x2000, 0x100, StepFrom::CopyRegion),
+            Step::HostRead(0x4000, 0x40, Box::new(|| {})),
+            Step::Host(Box::new(|| {})),
+        ];
+        assert!(!steps_conflict_with_writes(&written, &by_copy, &disjoint));
+
+        // Overlapping Fill, Copy (src or dst), HostRead, and opaque Run MUST split.
+        assert!(steps_conflict_with_writes(
+            &written,
+            &by_copy,
+            &[Step::Fill(0, 0x1100, 0x80, StepFrom::FillRoot)],
+        ));
+        assert!(steps_conflict_with_writes(
+            &written,
+            &by_copy,
+            &[Step::Copy(0x3000, 0x11f0, 0x40, StepFrom::CopyRegion)],
+        ));
+        assert!(steps_conflict_with_writes(
+            &written,
+            &by_copy,
+            &[Step::Copy(0x1080, 0x3000, 0x40, StepFrom::CopyRegion)],
+        ));
+        assert!(steps_conflict_with_writes(
+            &written,
+            &by_copy,
+            &[Step::HostRead(0x0f80, 0x100, Box::new(|| {}))],
+        ));
+        assert!(steps_conflict_with_writes(
+            &written,
+            &by_copy,
+            &[Step::Run(Box::new(|| {}))],
+        ));
+        // Empty earlier writes never conflict (fast path).
+        assert!(!steps_conflict_with_writes(&[], &[], &[Step::Run(Box::new(|| {}))]));
     }
 }
