@@ -1372,6 +1372,20 @@ mod tests {
     }
 
     #[test]
+    fn checkerboard_shadow_raw_loads_apply_their_own_slot_shift() {
+        let source = include_str!("../../../shaders/replace/559d9f0184e15fe3.compute.hlsl");
+        // An outer shifted load cannot supply the shift of a nested lookup.
+        let mut loads = 0;
+        for tail in source.split("heap_srv_raw(").skip(1) {
+            let (slot, call) = tail.split_once(')').unwrap();
+            let Some(args) = call.strip_prefix(".Load<uint>(") else { continue };
+            assert!(args.starts_with(&format!("shifted({slot}, ")), "unshifted raw slot {slot}");
+            loads += 1;
+        }
+        assert_eq!(loads, 65);
+    }
+
+    #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
         use std::path::Path;
         let repo = Path::new("repo");
