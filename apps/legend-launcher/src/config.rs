@@ -310,6 +310,9 @@ impl LauncherConfig {
     /// Returns the launcher's configuration file path (`legend-launcher.json`).
     pub fn config_path() -> PathBuf {
         if let Some(dir) = launcher_base_dir() {
+            if contains_title(&dir) {
+                return local_storage("legend-launcher.json");
+            }
             let beside = dir.join("legend-launcher.json");
             // Keep portable config beside the executable when writable;
             // otherwise fall back to `%LOCALAPPDATA%\Legend\legend-launcher.json`.
@@ -326,7 +329,11 @@ impl LauncherConfig {
     /// Loads `legend-launcher.json` and reports whether a saved config file already existed on disk.
     pub fn load_with_status() -> (Self, PathBuf, bool) {
         let path = Self::config_path();
-        match fs::read_to_string(&path)
+        // Preserve the previous settings of a direct installation, but save changes outside it.
+        let source = launcher_base_dir()
+            .filter(|dir| !path.exists() && contains_title(dir))
+            .map(|dir| dir.join("legend-launcher.json"));
+        match fs::read_to_string(source.as_ref().unwrap_or(&path))
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
         {
@@ -370,12 +377,26 @@ impl LauncherConfig {
         if let Some(env) = env_path("LARP_DATA_DIR") {
             return env;
         }
+        self.automatic_storage("data")
+    }
+
+    fn direct_install(&self, root: &Path) -> bool {
+        contains_title(root) || self.valid_game_exe().is_some_and(|game| {
+            matches!((root.canonicalize(), game.canonicalize()), (Ok(dir), Ok(exe)) if exe.parent() == Some(&dir))
+        })
+    }
+
+    fn automatic_storage(&self, name: &str) -> PathBuf {
         let root = self.resolved_runtime_root();
-        let root_data = root.join("data");
-        if root_data.is_dir() || is_dir_writable(&root) {
-            return root_data;
+        // Check before accepting an existing directory or probing the root for write access.
+        if self.direct_install(&root) {
+            return local_storage(name);
         }
-        default_legend_dir("data").unwrap_or(root_data)
+        let portable = root.join(name);
+        if portable.is_dir() || is_dir_writable(&root) {
+            return portable;
+        }
+        default_legend_dir(name).unwrap_or(portable)
     }
 
     /// Recheck at launch too: JSON, environment, junctions or the selected
@@ -448,20 +469,7 @@ impl LauncherConfig {
         if let Some(env) = env_path("LARP_CACHE_DIR") {
             return env;
         }
-        let root = self.resolved_runtime_root();
-        // An existing cache beside the game itself is still off limits.
-        // Decide before even probing the installation for write access.
-        let direct = contains_title(&root) || self.valid_game_exe().is_some_and(|game| {
-            matches!((root.canonicalize(), game.canonicalize()), (Ok(dir), Ok(exe)) if exe.parent() == Some(&dir))
-        });
-        if direct {
-            return default_legend_dir("cache").unwrap_or_else(|| std::env::temp_dir().join("Legend/cache"));
-        }
-        let root_cache = root.join("cache");
-        if root_cache.is_dir() || is_dir_writable(&root) {
-            return root_cache;
-        }
-        default_legend_dir("cache").unwrap_or(root_cache)
+        self.automatic_storage("cache")
     }
 
     /// Resolves effective DLSS model directory.
@@ -514,6 +522,9 @@ impl LauncherConfig {
     /// Resolves effective logs directory (`<root>/logs` or `<data_dir>/logs`).
     pub fn resolved_logs_dir(&self) -> PathBuf {
         let root = self.resolved_runtime_root();
+        if self.direct_install(&root) {
+            return local_storage("logs");
+        }
         let root_logs = root.join("logs");
         if root_logs.is_dir() || is_dir_writable(&root) {
             return root_logs;
@@ -649,6 +660,10 @@ fn launcher_base_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+fn local_storage(name: &str) -> PathBuf {
+    default_legend_dir(name).unwrap_or_else(|| std::env::temp_dir().join("Legend").join(name))
 }
 
 fn default_legend_dir(name: &str) -> Option<PathBuf> {

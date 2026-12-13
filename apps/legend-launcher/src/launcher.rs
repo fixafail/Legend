@@ -613,18 +613,26 @@ mod tests {
     fn portable_cache_inside_title_and_direct_install_fallback() {
         let exe = std::env::current_exe().unwrap();
         if exe.file_name().unwrap() != "Legend-FAC.exe" {
-            for nested in [true, false] {
-                let base = std::env::temp_dir().join(format!("legend-port-{}-{nested}", std::process::id()));
+            for (nested, renamed) in [(true, false), (false, false), (false, true)] {
+                let base = std::env::temp_dir().join(format!("legend-port-{}-{nested}-{renamed}", std::process::id()));
                 fs::create_dir(&base).unwrap();
                 let game = base.join("title");
                 let port = if nested { game.join("Ports/Legend-FAC") } else { game.clone() };
                 let cache = port.join("cache");
                 fs::create_dir_all(game.join("assets")).unwrap();
-                fs::create_dir_all(cache.join("shaders")).unwrap();
-                fs::create_dir_all(cache.join("pipelines")).unwrap();
-                fs::write(cache.join("shaders/a.dxil"), b"dxil").unwrap();
-                fs::write(cache.join("pipelines/created-pipelines.bin"), b"VICPSOS1").unwrap();
-                fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+                if renamed {
+                    fs::write(game.join("alternate.exe"), b"MZ").unwrap();
+                } else {
+                    // Existing directories must not bypass direct-install protection.
+                    fs::create_dir_all(port.join("data")).unwrap();
+                    fs::create_dir_all(port.join("logs")).unwrap();
+                    fs::write(port.join("legend-launcher.json"), br#"{"frame_rate_cap":"90"}"#).unwrap();
+                    fs::create_dir_all(cache.join("shaders")).unwrap();
+                    fs::create_dir_all(cache.join("pipelines")).unwrap();
+                    fs::write(cache.join("shaders/a.dxil"), b"dxil").unwrap();
+                    fs::write(cache.join("pipelines/created-pipelines.bin"), b"VICPSOS1").unwrap();
+                    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+                }
                 let copy = port.join("Legend-FAC.exe");
                 fs::copy(&exe, &copy).unwrap();
                 let child = Command::new(copy)
@@ -632,6 +640,7 @@ mod tests {
                     .current_dir(&game)
                     .env("LOCALAPPDATA", base.join("local"))
                     .env_remove("LARP_CACHE_DIR")
+                    .env_remove("LARP_DATA_DIR")
                     .env_remove("LARP_PIPELINE_CACHE_DIR")
                     .output().unwrap();
                 fs::remove_dir_all(&base).unwrap();
@@ -645,16 +654,30 @@ mod tests {
         let port = exe.parent().unwrap();
         let nested = port != game;
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
-        let expected = if nested { port.join("cache") } else { local.join("Legend/cache") };
-        let mut cfg = LauncherConfig {
-            game_exe: game.join("game_scarlett_master.exe").display().to_string(),
-            ..LauncherConfig::default()
+        let storage = if nested { port.to_owned() } else { local.join("Legend") };
+        let expected = storage.join("cache");
+        // A probe that ran and deleted its file would also destroy this sentinel.
+        let probe = game.join(format!(".legend-write-probe-{}", std::process::id()));
+        assert_eq!(game.parent().unwrap().join("local"), local);
+        fs::write(&probe, b"unchanged").unwrap();
+        let mut cfg = if game.join("alternate.exe").exists() {
+            // No marker, only the configured game path identifies this directory.
+            LauncherConfig { game_exe: game.join("alternate.exe").display().to_string(), ..LauncherConfig::default() }
+        } else {
+            let (mut cfg, config_path, found) = LauncherConfig::load_with_status();
+            assert!(found && cfg.frame_rate_cap == "90");
+            assert_eq!(config_path, storage.join("legend-launcher.json"));
+            cfg.game_exe = game.join("game_scarlett_master.exe").display().to_string();
+            cfg
         };
         let check_launch = |cfg: &LauncherConfig| {
             assert_eq!(cfg.resolved_cache_dir(), expected);
             assert_eq!(cfg.checked_cache_dir().unwrap(), expected);
             let plan = LaunchPlan::build(cfg, &GraphicsSettings::default(), 16.0, false, false).unwrap();
             assert!(plan.envs.iter().any(|(k, v)| k == "LARP_CACHE_DIR" && Path::new(v) == expected));
+            assert_eq!(cfg.resolved_data_dir(), storage.join("data"));
+            assert!(plan.envs.iter().any(|(k, v)| k == "LARP_DATA_DIR" && Path::new(v) == storage.join("data")));
+            assert_eq!(plan.logs_dir, storage.join("logs"));
             assert_eq!(plan.needs_shader_prewarm, !nested);
         };
         check_launch(&cfg);
@@ -670,6 +693,7 @@ mod tests {
         cfg.choose_cache(Some(&local.join("ssd"))).unwrap();
         cfg.choose_cache(None).unwrap();
         check_launch(&cfg);
+        assert_eq!(fs::read(probe).unwrap(), b"unchanged");
     }
 
     #[test]
