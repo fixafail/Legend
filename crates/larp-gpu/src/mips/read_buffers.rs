@@ -9,6 +9,10 @@ type Bytes = Box<[u8]>;
 const MIN: usize = 512 << 10;
 const MAX: usize = 8 << 20;
 const LIMIT: usize = 96 << 20;
+// Several 2–4 MiB reads can arrive together before the first large
+// allocation retires. Count the worker's reserve against the same limit.
+const BURST_SIZE: usize = 4 << 20;
+const BURST_COUNT: usize = 4;
 
 #[derive(Default)]
 struct Stock {
@@ -63,13 +67,22 @@ fn pool() -> Option<&'static Pool> {
         std::thread::Builder::new()
             .name("larp-mip-zero".into())
             .spawn(move || {
+                let mut cold = true;
                 loop {
                     match rx.recv_timeout(Duration::from_secs(5)) {
-                        Ok(bytes) => clear(&worker, bytes, crate::host::host_ram_ok()),
+                        Ok(bytes) => {
+                            let room = crate::host::host_ram_ok();
+                            clear(&worker, bytes, room);
+                            if cold && room {
+                                prepare_burst(&worker);
+                            }
+                            cold = !room;
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             let old = worker.lock().unwrap_or_else(|e| e.into_inner()).trim();
                             drop(old);
+                            cold = true;
                         }
                     }
                 }
@@ -93,6 +106,30 @@ fn clear(stock: &Mutex<Stock>, mut bytes: Bytes, room: bool) {
     let mut locked = stock.lock().unwrap_or_else(|e| e.into_inner());
     let i = locked.ready.partition_point(|b| b.len() < bytes.len());
     locked.ready.insert(i, bytes);
+}
+
+// Reserve under the lock, fault in pages on the worker without it.
+fn prepare_burst(stock: &Mutex<Stock>) {
+    for _ in 0..BURST_COUNT {
+        {
+            let mut locked = stock.lock().unwrap_or_else(|e| e.into_inner());
+            let i = locked.ready.partition_point(|b| b.len() < BURST_SIZE);
+            if locked.ready.len() - i >= BURST_COUNT || locked.bytes + BURST_SIZE > LIMIT {
+                break;
+            }
+            locked.bytes += BURST_SIZE;
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(BURST_SIZE).is_err() {
+            stock.lock().unwrap_or_else(|e| e.into_inner()).bytes -= BURST_SIZE;
+            break;
+        }
+        bytes.resize(BURST_SIZE, 0);
+        let bytes = bytes.into_boxed_slice();
+        let mut locked = stock.lock().unwrap_or_else(|e| e.into_inner());
+        let i = locked.ready.partition_point(|b| b.len() < BURST_SIZE);
+        locked.ready.insert(i, bytes);
+    }
 }
 
 pub(super) fn take(len: usize) -> Option<Bytes> {
@@ -122,6 +159,27 @@ pub(super) fn recycle(bytes: Bytes) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_reads_before_retirement_use_zeroed_storage_within_the_pool_cap() {
+        let stock = Mutex::new(Stock::default());
+        prepare_burst(&stock);
+        prepare_burst(&stock);
+        {
+            let mut s = stock.lock().unwrap();
+            assert_eq!(s.bytes, BURST_COUNT * BURST_SIZE);
+            let held = [4 << 20, 4 << 20, 2 << 20, (2 << 20) + (64 << 10)]
+                .map(|len| s.take(len).unwrap());
+            assert!(held.iter().all(|buf| buf.iter().all(|&b| b == 0)));
+            assert_eq!(s.bytes, 0);
+            s.bytes = LIMIT - BURST_SIZE;
+        }
+        prepare_burst(&stock);
+        let mut s = stock.lock().unwrap();
+        assert_eq!(s.bytes, LIMIT);
+        assert_eq!(s.trim().len(), 1);
+        assert_eq!(s.bytes, LIMIT - BURST_SIZE);
+    }
 
     #[test]
     fn dirty_and_in_progress_bytes_are_charged_but_unavailable() {
