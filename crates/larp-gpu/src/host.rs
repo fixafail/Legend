@@ -13504,18 +13504,16 @@ impl HostList {
         Some(layout)
     }
 
-    /// The last enhanced layout recorded for whole-texture `copy` within THIS
-    /// command list alone (`self.entries`), safe during parallel recording.
-    pub(crate) fn last_stated_layout(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+    /// The most recent layout of each subresource on this list. A newer
+    /// partial transition overrides only its range, even after a WHOLE entry.
+    pub(crate) fn stated_layouts(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Vec<([u32; 6], u32)> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        for (held, sub, stated) in entries.iter().rev() {
-            if std::sync::Arc::ptr_eq(held, copy)
-                && (*sub == crate::barriers::WHOLE || copy.shape() == [1, 1, 1])
-            {
-                return Some(*stated);
-            }
-        }
-        None
+        crate::resource::recorded_layouts(
+            copy.shape(),
+            entries.iter().filter_map(|(held, sub, stated)| {
+                std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+            }),
+        )
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)

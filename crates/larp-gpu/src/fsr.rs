@@ -430,6 +430,18 @@ fn amd_common_bridge_layout(
     None
 }
 
+/// FidelityFX receives one state for the whole resource. Resolve every
+/// range before emitting any transition, especially for ambiguous depth.
+fn resolve_bridge_ranges(ranges: &mut [([u32; 6], u32)], index: usize, state: u32, needs_move: bool) -> bool {
+    ranges.iter_mut().all(|(_, layout)| {
+        let Some(resolved) = amd_common_bridge_layout(index, Some(*layout), state, needs_move) else {
+            return false;
+        };
+        *layout = resolved;
+        true
+    })
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -470,15 +482,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 continue;
             }
             let needs_move = title.resources[i].state & needs(i) == 0;
-            if let Some(orig_layout) = amd_common_bridge_layout(
-                i,
-                list.last_stated_layout(&copy),
-                title.resources[i].state,
-                needs_move,
-            ) {
-                let [to_common, from_common] = crate::barriers::common_bridge(&copy.texture, orig_layout);
-                pre_common.push(to_common);
-                post_common.push(from_common);
+            let mut ranges = list.stated_layouts(&copy);
+            if resolve_bridge_ranges(&mut ranges, i, title.resources[i].state, needs_move) {
+                for (sub, layout) in ranges {
+                    let [to_common, from_common] = crate::barriers::common_bridge(&copy.texture, sub, layout);
+                    pre_common.push(to_common);
+                    post_common.push(from_common);
+                }
                 bridged[i] = true;
             } else if needs_move {
                 moved.push((i, legacy_state(title.resources[i].state), legacy_state(needs(i))));
@@ -640,6 +650,29 @@ mod tests {
         assert_eq!(parse_pre_exposure(Some("NaN")), None);
         assert_eq!(parse_pre_exposure(Some("inf")), None);
         assert_eq!(parse_pre_exposure(Some("invalid")), None);
+    }
+
+    #[test]
+    fn amd_bridge_restores_newer_mip_slice_and_plane_overrides() {
+        use crate::barriers::{LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS, WHOLE};
+        use crate::resource::recorded_layouts;
+        let shape = [2, 2, 2];
+        let all = (WHOLE, LAYOUT_GENERIC_READ);
+        let plane = ([0, 2, 0, 2, 1, 1], LAYOUT_COPY_SOURCE);
+        let mip = ([7, 0, 0, 0, 0, 0], LAYOUT_UNORDERED_ACCESS);
+        let mut ranges = recorded_layouts(shape, [all, plane, mip].into_iter());
+        assert!(super::resolve_bridge_ranges(&mut ranges, 1, super::ffx::STATE_COMPUTE_READ, false));
+        assert_eq!(ranges.len(), 8);
+        for (i, &(sub, layout)) in ranges.iter().enumerate() {
+            assert_eq!(sub, [i as u32, 0, 0, 0, 0, 0]);
+            assert_eq!(layout, match i { 0..=3 => all.1, 4..=6 => plane.1, _ => mip.1 });
+        }
+        assert_eq!(recorded_layouts(shape, [plane, mip, all].into_iter()), vec![all]);
+        let mut partial = recorded_layouts(shape, [mip].into_iter());
+        assert!(!super::resolve_bridge_ranges(&mut partial, 1, super::ffx::STATE_COMPUTE_READ, false));
+        assert!(super::resolve_bridge_ranges(&mut partial, 0, super::ffx::STATE_COMPUTE_READ, false));
+        assert_eq!(partial[7], mip);
+        assert!(partial[..7].iter().all(|entry| entry.1 == LAYOUT_GENERIC_READ));
     }
 
     #[test]

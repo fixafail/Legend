@@ -124,7 +124,7 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
+pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
@@ -441,7 +441,7 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 /// such as AMD FidelityFX may transition it cleanly per Microsoft's
 /// `D3D12EnhancedBarriers.md`, "Interop with legacy ResourceBarrier") and back
 /// to `layout` afterward.
-pub(crate) fn common_bridge(texture: &ID3D12Resource, layout: u32) -> [Texture; 2] {
+pub(crate) fn common_bridge(texture: &ID3D12Resource, sub: [u32; 6], layout: u32) -> [Texture; 2] {
     use windows::core::Interface;
     let resource = texture.as_raw();
     let (access, sync) = layout_default_access_sync(layout);
@@ -451,7 +451,7 @@ pub(crate) fn common_bridge(texture: &ID3D12Resource, layout: u32) -> [Texture; 
             access: [access, ACCESS_COMMON],
             layout: [layout, LAYOUT_COMMON],
             resource,
-            sub: WHOLE,
+            sub,
             flags: 0,
         },
         Texture {
@@ -459,7 +459,7 @@ pub(crate) fn common_bridge(texture: &ID3D12Resource, layout: u32) -> [Texture; 
             access: [ACCESS_COMMON, access],
             layout: [LAYOUT_COMMON, layout],
             resource,
-            sub: WHOLE,
+            sub,
             flags: 0,
         },
     ]
