@@ -160,11 +160,16 @@ pub fn add_motion(dx: i32, dy: i32) {
     if (dx == 0 && dy == 0) || BASE.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let mut cur = CAM_DELTA.load(Ordering::Relaxed);
+    accumulate(&CAM_DELTA, dx, dy);
+}
+
+#[inline]
+fn accumulate(delta: &AtomicU64, dx: i32, dy: i32) {
+    let mut cur = delta.load(Ordering::Relaxed);
     loop {
         let (cx, cy) = unpack_delta(cur);
         let next = pack_delta(cx.saturating_add(dx), cy.saturating_add(dy));
-        match CAM_DELTA.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) {
+        match delta.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) {
             Ok(_) => break,
             Err(actual) => cur = actual,
         }
@@ -428,22 +433,24 @@ mod tests {
 
     #[test]
     fn packed_cam_delta_accumulates_and_drains_atomically_without_xy_tearing() {
-        let prev_base = super::BASE.swap(0x1000, std::sync::atomic::Ordering::SeqCst);
-        super::clear_motion();
+        // Other tests toggle BASE and clear the live input accumulator when
+        // controls change. Stress the same CAS loop on an independent cell.
+        let delta = std::sync::Arc::new(super::AtomicU64::new(0));
+        let input = delta.clone();
 
         // Multi-threaded producer + consumer stress: every added (1, -1) pair
         // must drain with `dx == -dy` and exact totals, proving no diagonal
         // packet is ever torn or lost between threads.
-        let producer = std::thread::spawn(|| {
+        let producer = std::thread::spawn(move || {
             for _ in 0..20_000 {
-                super::add_motion(1, -1);
+                super::accumulate(&input, 1, -1);
             }
         });
         let mut total_x: i64 = 0;
         let mut total_y: i64 = 0;
         while !producer.is_finished() {
             let (dx, dy) = super::unpack_delta(
-                super::CAM_DELTA.swap(0, std::sync::atomic::Ordering::AcqRel),
+                delta.swap(0, std::sync::atomic::Ordering::AcqRel),
             );
             assert_eq!(dx, -dy, "X/Y pair must never tear across drains");
             total_x += i64::from(dx);
@@ -452,13 +459,12 @@ mod tests {
         }
         producer.join().unwrap();
         let (dx, dy) = super::unpack_delta(
-            super::CAM_DELTA.swap(0, std::sync::atomic::Ordering::AcqRel),
+            delta.swap(0, std::sync::atomic::Ordering::AcqRel),
         );
         assert_eq!(dx, -dy);
         total_x += i64::from(dx);
         total_y += i64::from(dy);
 
-        super::BASE.store(prev_base, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(total_x, 20_000);
         assert_eq!(total_y, -20_000);
     }
