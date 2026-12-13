@@ -50,6 +50,7 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 
 ### Vehicle Controls
 - **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
+- **Automatic vehicle camera** (default) follows the controller and waits 1.5 seconds after mouse movement before recentering. If your existing `controls.ini` sets `vehicle_auto_center = 0`, change it to `auto` to restore this behavior.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights. For NOS in a boost-equipped vehicle, try the horn key (`G` by default in Classic PC). It sends left-stick click (`LS`) at the wheel; rebind `horn` in `controls.ini` to change it.

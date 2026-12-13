@@ -96,7 +96,7 @@ static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The image is build 1.0.2.1 and its base is known: the seat can be read.
 static BUILD_OK: AtomicBool = AtomicBool::new(false);
-static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::Auto as u8);
 static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 

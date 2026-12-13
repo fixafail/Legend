@@ -122,9 +122,9 @@ static WHEEL_RADIAL_PANELS: AtomicBool = AtomicBool::new(false);
 #[repr(u8)]
 pub enum AutoCenterMode {
     /// Stock title behavior: auto-center vehicle camera normally.
-    #[default]
     On = 0,
     /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly.
+    #[default]
     Auto = 1,
     /// Never auto-center vehicle camera while in a vehicle.
     Off = 2,
@@ -165,7 +165,7 @@ impl AutoCenterMode {
     }
 }
 
-static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::Auto as u8);
 /// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
@@ -1926,7 +1926,7 @@ fn default_vehicle_auto_center() -> AutoCenterMode {
         .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
         .ok()
         .and_then(|v| AutoCenterMode::parse(&v))
-        .unwrap_or(AutoCenterMode::On)
+        .unwrap_or_default()
 }
 
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
@@ -3860,10 +3860,11 @@ mod tests {
             let ini = PathBuf::from(std::env::var_os("LARP_CONTROLS_INI").unwrap());
             assert!(ini.starts_with(std::env::temp_dir()));
             assert_eq!(controls_path(), ini);
-            assert_eq!(vehicle_auto_center_mode(), AutoCenterMode::Auto);
+            let (after, before) = expected.split_once('/').unwrap();
+            assert_eq!(vehicle_auto_center_mode().as_str(), before);
             let saved = reset_defaults().unwrap();
             assert_eq!(saved, ini);
-            assert_eq!(vehicle_auto_center_mode().as_str(), expected);
+            assert_eq!(vehicle_auto_center_mode().as_str(), after);
             let text = std::fs::read_to_string(saved).unwrap();
             assert!(!parse_ini_text(&text).contains_key("vehicle_auto_center"));
             return;
@@ -3873,11 +3874,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ini = dir.join("controls.ini");
         let thread = std::thread::current();
-        for (value, expected) in [("0", "off"), ("1", "on")] {
-            std::fs::write(&ini, "vehicle_auto_center = auto\n").unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+        for (env, setting, expected) in [
+            (None, "", "auto/auto"),
+            (None, "0", "auto/off"),
+            (None, "1", "auto/on"),
+            (None, "auto", "auto/auto"),
+            (Some("0"), "auto", "off/auto"),
+            (Some("1"), "auto", "on/auto"),
+        ] {
+            let ini_text = if setting.is_empty() {
+                include_str!("../../../../../docs/controls.example.ini").to_owned()
+            } else {
+                format!("profile = classic\nvehicle_auto_center = {setting}\n")
+            };
+            std::fs::write(&ini, ini_text).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_remove("LARP_VEHICLE_AUTO_CENTER").env_remove("DARNER_VEHICLE_AUTO_CENTER");
+            if let Some(value) = env {
+                child.env("LARP_VEHICLE_AUTO_CENTER", value);
+            }
+            let output = child
                 .args(["--exact", thread.name().unwrap(), "--nocapture"])
-                .env("LARP_VEHICLE_AUTO_CENTER", value)
                 .env("LARP_CONTROLS_INI", &ini)
                 .env(CASE, expected)
                 .output()
