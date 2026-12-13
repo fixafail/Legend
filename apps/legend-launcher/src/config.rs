@@ -403,21 +403,26 @@ impl LauncherConfig {
         }
         let resolved = existing.canonicalize()?;
         anyhow::ensure!(resolved.is_dir(), "Cache path must be a directory");
-        anyhow::ensure!(
-            !resolved.ancestors().any(|p| p.join("game_scarlett_master.exe").is_file()),
-            "Choose a cache outside the read-only game folder"
-        );
-        if let Some(game) = self.valid_game_exe() {
-            let game = game.canonicalize()?;
-            if let Some(root) = game.parent() {
-                let key = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-                let candidate = key(&resolved.join(path.strip_prefix(existing)?));
-                let game = key(root);
-                anyhow::ensure!(
-                    !candidate.starts_with(&game) && !game.starts_with(&candidate),
-                    "The cache and the read-only game folder must be separate"
-                );
+        let key = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        let candidate = key(&resolved.join(path.strip_prefix(existing)?));
+        let port = key(&self.resolved_runtime_root().canonicalize()?);
+        // Only a distinct installed port can own a cache inside a title tree.
+        // Compare resolved paths so a junction out to the assets cannot inherit the exception.
+        let allowed = |root: &Path| {
+            let game = key(root);
+            if game.starts_with(&candidate) {
+                return false;
             }
+            let own_port = port != game && port.starts_with(&game) && candidate.starts_with(&port);
+            !candidate.starts_with(&game) || own_port
+        };
+        for root in resolved.ancestors().filter(|p| contains_title(p)) {
+            anyhow::ensure!(allowed(root), "Choose a cache outside the game assets");
+        }
+        if let Some(game) = self.valid_game_exe()
+            && let Some(root) = game.canonicalize()?.parent()
+        {
+            anyhow::ensure!(allowed(root), "Choose a cache outside the game assets");
         }
         Ok(())
     }
@@ -444,6 +449,14 @@ impl LauncherConfig {
             return env;
         }
         let root = self.resolved_runtime_root();
+        // An existing cache beside the game itself is still off limits.
+        // Decide before even probing the installation for write access.
+        let direct = contains_title(&root) || self.valid_game_exe().is_some_and(|game| {
+            matches!((root.canonicalize(), game.canonicalize()), (Ok(dir), Ok(exe)) if exe.parent() == Some(&dir))
+        });
+        if direct {
+            return default_legend_dir("cache").unwrap_or_else(|| std::env::temp_dir().join("Legend/cache"));
+        }
         let root_cache = root.join("cache");
         if root_cache.is_dir() || is_dir_writable(&root) {
             return root_cache;
@@ -652,8 +665,12 @@ fn env_path(name: &str) -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+fn contains_title(dir: &Path) -> bool {
+    dir.join("game_scarlett_master.exe").is_file()
+}
+
 fn is_dir_writable(dir: &Path) -> bool {
-    if !dir.is_dir() {
+    if !dir.is_dir() || contains_title(dir) {
         return false;
     }
     let probe = dir.join(format!(".legend-write-probe-{}", std::process::id()));

@@ -61,8 +61,8 @@ impl LaunchPlan {
         let data_dir = cfg.resolved_data_dir();
         let cache_dir = cfg.checked_cache_dir()?;
         let logs_dir = cfg.resolved_logs_dir();
-        let pipelines_dir = cfg.resolved_pipelines_dir(&gfx.pipeline_cache_dir);
-        cfg.check_cache_path(&working_dir.join(&pipelines_dir))?;
+        let pipelines_dir = working_dir.join(cfg.resolved_pipelines_dir(&gfx.pipeline_cache_dir));
+        cfg.check_cache_path(&pipelines_dir)?;
         let cache_stats = inspect_cache(&cache_dir.join("shaders"), &pipelines_dir);
 
         let mut args = vec![
@@ -606,6 +606,71 @@ pub fn validate_game_exe_readonly(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::{CardBudget, ConsoleProfile};
+
+    // Exercise current_exe(), the picker and the real launch plan without changing
+    // process-wide environment variables or touching a user's cache.
+    #[test]
+    fn portable_cache_inside_title_and_direct_install_fallback() {
+        let exe = std::env::current_exe().unwrap();
+        if exe.file_name().unwrap() != "Legend-FAC.exe" {
+            for nested in [true, false] {
+                let base = std::env::temp_dir().join(format!("legend-port-{}-{nested}", std::process::id()));
+                fs::create_dir(&base).unwrap();
+                let game = base.join("title");
+                let port = if nested { game.join("Ports/Legend-FAC") } else { game.clone() };
+                let cache = port.join("cache");
+                fs::create_dir_all(game.join("assets")).unwrap();
+                fs::create_dir_all(cache.join("shaders")).unwrap();
+                fs::create_dir_all(cache.join("pipelines")).unwrap();
+                fs::write(cache.join("shaders/a.dxil"), b"dxil").unwrap();
+                fs::write(cache.join("pipelines/created-pipelines.bin"), b"VICPSOS1").unwrap();
+                fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+                let copy = port.join("Legend-FAC.exe");
+                fs::copy(&exe, &copy).unwrap();
+                let child = Command::new(copy)
+                    .args(["--exact", "launcher::tests::portable_cache_inside_title_and_direct_install_fallback"])
+                    .current_dir(&game)
+                    .env("LOCALAPPDATA", base.join("local"))
+                    .env_remove("LARP_CACHE_DIR")
+                    .env_remove("LARP_PIPELINE_CACHE_DIR")
+                    .output().unwrap();
+                fs::remove_dir_all(&base).unwrap();
+                let stdout = String::from_utf8_lossy(&child.stdout);
+                assert!(child.status.success() && stdout.contains("1 passed"), "nested={nested}: {stdout}");
+            }
+            return;
+        }
+
+        let game = std::env::current_dir().unwrap();
+        let port = exe.parent().unwrap();
+        let nested = port != game;
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        let expected = if nested { port.join("cache") } else { local.join("Legend/cache") };
+        let mut cfg = LauncherConfig {
+            game_exe: game.join("game_scarlett_master.exe").display().to_string(),
+            ..LauncherConfig::default()
+        };
+        let check_launch = |cfg: &LauncherConfig| {
+            assert_eq!(cfg.resolved_cache_dir(), expected);
+            assert_eq!(cfg.checked_cache_dir().unwrap(), expected);
+            let plan = LaunchPlan::build(cfg, &GraphicsSettings::default(), 16.0, false, false).unwrap();
+            assert!(plan.envs.iter().any(|(k, v)| k == "LARP_CACHE_DIR" && Path::new(v) == expected));
+            assert_eq!(plan.needs_shader_prewarm, !nested);
+        };
+        check_launch(&cfg);
+        for bad in [&game, game.parent().unwrap(), &game.join("assets"), &game.join("Ports")] {
+            assert!(cfg.choose_cache(Some(bad)).is_err(), "{}", bad.display());
+        }
+        let assets = GraphicsSettings {
+            pipeline_cache_dir: game.join("assets").display().to_string(),
+            ..GraphicsSettings::default()
+        };
+        assert!(LaunchPlan::build(&cfg, &assets, 16.0, false, false).is_err());
+        assert_eq!(cfg.choose_cache(Some(&port.join("cache"))).is_ok(), nested);
+        cfg.choose_cache(Some(&local.join("ssd"))).unwrap();
+        cfg.choose_cache(None).unwrap();
+        check_launch(&cfg);
+    }
 
     #[test]
     fn launch_plan_builds_expected_args_env_and_warm_vs_cold_policy() {
