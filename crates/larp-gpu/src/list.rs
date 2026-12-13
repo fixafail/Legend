@@ -2601,6 +2601,7 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    INDIRECT_DROPPED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
@@ -2621,6 +2622,15 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Every indirect execution counted in [`INDIRECT`] since the start, never
+/// taken back (the performance panel's integrity row).
+static INDIRECT_DROPPED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Indirect executions dropped since the start ([`take_indirect`] takes its
+/// count back, this does not).
+pub(crate) fn indirect_dropped_total() -> u64 {
+    INDIRECT_DROPPED_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
 fn count_dispatch() {
     if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
