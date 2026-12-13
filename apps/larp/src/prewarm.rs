@@ -50,6 +50,26 @@ fn flush_line(line: &str) {
     let _ = std::io::stdout().flush();
 }
 
+// Match larp-gpu's pipeline::make::memory_cap, including its unknown-RAM fallback.
+// The largest containers run first, so their peak working sets can coincide.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(0..=16) => 4,
+        Some(17..=24) => 6,
+        Some(25..=32) => 12,
+        Some(33..=64) => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+fn worker_count(logical: usize, ram_bytes: u64, jobs: Option<usize>) -> usize {
+    // Leave the C64 intro and desktop two threads on larger CPUs.
+    let cpu = if logical > 4 { logical - 2 } else { logical };
+    let ram_gib = (ram_bytes != 0).then_some(ram_bytes >> 30);
+    jobs.unwrap_or_else(|| cpu.min(memory_cap(ram_gib))).max(1)
+}
+
 pub fn run(path: PathBuf, jobs: Option<usize>) -> Result<()> {
     let started = Instant::now();
     let cfg = larp_core::Config::load()?;
@@ -66,9 +86,7 @@ pub fn run(path: PathBuf, jobs: Option<usize>) -> Result<()> {
     }
 
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    // Leave 2 threads spare on high-core CPUs so the 50-Hz C64 intro & desktop stay silky smooth.
-    let default_threads = if logical > 4 { logical - 2 } else { logical };
-    let threads = jobs.unwrap_or(default_threads).max(1);
+    let threads = worker_count(logical, larp_hle::modules::audio::total_system_ram_bytes(), jobs);
 
     let mut unique_containers: Vec<Vec<u8>> = Vec::new();
     let mut seen: HashSet<[u8; 32]> = HashSet::new();
@@ -123,9 +141,11 @@ pub fn run(path: PathBuf, jobs: Option<usize>) -> Result<()> {
     let done_weight = AtomicU64::new(0);
     let report_lock = Mutex::new((0usize, Instant::now()));
 
-    std::thread::scope(|s| {
+    std::thread::scope(|scope| -> Result<()> {
         for _ in 0..threads.min(total) {
-            s.spawn(|| {
+            // Reserve enough stack for deeply nested translations, including with --jobs.
+            let builder = std::thread::Builder::new().stack_size(8 << 20);
+            builder.spawn_scoped(scope, || {
                 while let Some(bytes) = unique_containers.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let _ = larp_gpu::prewarm::translate_to_cache(bytes);
                     let w = (bytes.len() as u64).max(1);
@@ -147,9 +167,10 @@ pub fn run(path: PathBuf, jobs: Option<usize>) -> Result<()> {
                         flush_line(&format!("PREWARM {done} {total} {hits} {misses} {permille}"));
                     }
                 }
-            });
+            }).context("starting shader prewarm worker")?;
         }
-    });
+        Ok(())
+    })?;
 
     let (hits, misses) = larp_gpu::prewarm::counts();
     let elapsed_ms = started.elapsed().as_millis();
@@ -164,4 +185,26 @@ pub fn run(path: PathBuf, jobs: Option<usize>) -> Result<()> {
     }
     flush_line(&format!("PREWARM_DONE {total} {total} {hits} {misses} {elapsed_ms}"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::worker_count;
+
+    #[test]
+    fn prewarm_defaults_respect_physical_ram_and_cpu_limits() {
+        for (gib, expected) in [(0, 8), (16, 4), (17, 6), (24, 6), (25, 12), (32, 12), (33, 16), (64, 16), (65, 24)] {
+            assert_eq!(worker_count(64, gib << 30, None), expected, "{gib} GiB");
+        }
+        assert_eq!(worker_count(12, (16 << 30) - 1, None), 4);
+        assert_eq!(worker_count(12, 32 << 30, None), 10);
+        assert_eq!(worker_count(4, 16 << 30, None), 4);
+        assert_eq!(worker_count(1, 16 << 30, None), 1);
+    }
+
+    #[test]
+    fn prewarm_explicit_jobs_override_both_limits() {
+        assert_eq!(worker_count(8, 16 << 30, Some(11)), 11);
+        assert_eq!(worker_count(64, 64 << 30, Some(1)), 1);
+    }
 }

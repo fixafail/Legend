@@ -129,7 +129,7 @@ enum Command {
     Prewarm {
         /// Read-only game directory or shader archive (`shaders.rpf`).
         path: PathBuf,
-        /// Worker threads (default: logical cores minus 2).
+        /// Worker threads (default: CPU count with two spare above four, capped by physical RAM).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
