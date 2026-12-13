@@ -756,6 +756,50 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        self.heap_handle_with_amd(
+            block,
+            index,
+            sampler,
+            nonuniform,
+            props,
+            super::lower::heap_first_lane(),
+            super::lower::heap_nonuniform_here(),
+        )
+    }
+
+    /// Core implementation of [`Self::heap_handle`] with explicit AMD workaround flags
+    /// for deterministic unit testing without mutating global host state.
+    ///
+    /// Adapted from `iceboerg00/larp-amd` (`5d7f95f`, `9fc9808`) and `larpcity/larp`
+    /// (`heap_handle_with_first_lane`), GPL-3.0-or-later.
+    pub(super) fn heap_handle_with_amd(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        first_lane: bool,
+        force_nonuniform: bool,
+    ) -> V {
+        let nonuniform = nonuniform || (!matches!(index, V::Const(_)) && force_nonuniform);
+        // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4): scalarize a non-constant, uniform
+        // pixel-shader heap index ahead of the heap clamp so the driver builds the handle
+        // from an SGPR instead of a divergent VGPR (prevents RX 6000/7000 0x887A0006 page
+        // faults past the view heap, e.g. pixel 59b1ba494f18c894). Restricted to pixel
+        // shaders so compute threads preserve per-lane indices.
+        let index = if first_lane
+            && self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -1385,6 +1429,99 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn heap_first_lane_decision_table() {
+        use super::super::lower::heap_first_lane_for;
+        assert!(heap_first_lane_for(true, None));
+        assert!(!heap_first_lane_for(false, None));
+        assert!(heap_first_lane_for(true, Some("")));
+        assert!(!heap_first_lane_for(false, Some("  ")));
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!heap_first_lane_for(true, Some(off)), "{off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "yes", " 1 "] {
+            assert!(heap_first_lane_for(false, Some(on)), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn heap_handle_first_lane_is_pixel_only_and_survives_optimise() {
+        use super::super::bitcode::opt;
+        use super::super::lower::with_lane_pairs;
+
+        let has_rfl = |s: &Shader| s.m.has_live_call("dx.op.waveReadLaneFirst.i32");
+
+        // 1. Enabled + pixel + dynamic + uniform -> emits waveReadLaneFirst + WAVE_OPS,
+        //    and Module::optimise(ALL) keeps it alive ahead of createHandleFromHeap.
+        let mut ps = Shader::new(true);
+        let b = ps.entry;
+        let zero = ps.m.i32(0);
+        let dyn_idx = ps.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, ps.t.i32, 59, &[zero, zero]);
+        let h = ps.heap_handle_with_amd(b, dyn_idx, false, false, (11, 0), true, false);
+        let undef = ps.m.undef(ps.t.i32);
+        let four = ps.m.i32(4);
+        let mask = ps.m.i8(15);
+        let res_ret = ps.t.res_ret;
+        let voidt = ps.t.void;
+        let loaded = ps.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h, zero, undef, mask, four]);
+        let v0 = ps.m.extract(b, loaded, 0);
+        let h_uav = ps.root_uav_handle(0);
+        ps.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, zero, undef, v0, v0, v0, v0, mask, four]);
+        ps.m.terminate(b, Term::Ret);
+        assert_ne!(ps.flags & flags::WAVE_OPS, 0);
+        assert!(has_rfl(&ps), "expected waveReadLaneFirst before optimise");
+        ps.m.optimise(opt::ALL);
+        assert!(has_rfl(&ps), "optimise(ALL) must preserve waveReadLaneFirst ahead of createHandleFromHeap");
+
+        // 2. Disabled (NVIDIA/Intel/Wine) -> no waveReadLaneFirst, no WAVE_OPS.
+        let mut ps_off = Shader::new(true);
+        let b = ps_off.entry;
+        let z = ps_off.m.i32(0);
+        let idx = ps_off.op(b, "threadId.i32", Attr::ReadNone, ps_off.t.i32, 93, &[z]);
+        ps_off.heap_handle_with_amd(b, idx, false, false, (11, 0), false, false);
+        assert_eq!(ps_off.flags & flags::WAVE_OPS, 0);
+        assert!(!has_rfl(&ps_off));
+
+        // 3. Compute shader -> untouched even when first_lane == true.
+        let mut cs = Shader::new(false);
+        let b = cs.entry;
+        let z = cs.m.i32(0);
+        let idx = cs.op(b, "threadId.i32", Attr::ReadNone, cs.t.i32, 93, &[z]);
+        cs.heap_handle_with_amd(b, idx, false, false, (11, 0), true, false);
+        assert_eq!(cs.flags & flags::WAVE_OPS, 0);
+        assert!(!has_rfl(&cs));
+
+        // 4. Pixel + force_nonuniform (RDNA 2 list) -> marks non-uniform and skips first_lane.
+        let mut ps_nu = Shader::new(true);
+        let b = ps_nu.entry;
+        let z = ps_nu.m.i32(0);
+        let idx = ps_nu.op(b, "threadId.i32", Attr::ReadNone, ps_nu.t.i32, 93, &[z]);
+        HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        ps_nu.heap_handle_with_amd(b, idx, false, false, (11, 0), true, true);
+        let recorded = HEAP_HANDLES.with(|h| h.take());
+        assert_eq!(recorded, vec![(false, true)]);
+        assert!(!has_rfl(&ps_nu));
+
+        // 5. Pixel + constant index -> untouched.
+        let mut ps_const = Shader::new(true);
+        let b = ps_const.entry;
+        let c = ps_const.m.i32(42);
+        ps_const.heap_handle_with_amd(b, c, false, false, (11, 0), true, true);
+        assert_eq!(ps_const.flags & flags::WAVE_OPS, 0);
+        assert!(!has_rfl(&ps_const));
+
+        // 6. Inside with_lane_pairs -> untouched.
+        let mut ps_lp = Shader::new(true);
+        let b = ps_lp.entry;
+        let z = ps_lp.m.i32(0);
+        let idx = ps_lp.op(b, "threadId.i32", Attr::ReadNone, ps_lp.t.i32, 93, &[z]);
+        with_lane_pairs(|| {
+            ps_lp.heap_handle_with_amd(b, idx, false, false, (11, 0), true, false);
+        });
+        assert_eq!(ps_lp.flags & flags::WAVE_OPS, 0);
+        assert!(!has_rfl(&ps_lp));
     }
 }
 

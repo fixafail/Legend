@@ -4540,6 +4540,160 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU is AMD on native Windows (not Wine/Proton); see [`set_host_amd`].
+static HOST_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the host GPU needs RDNA 2-specific descriptor-heap workarounds on native Windows;
+/// see [`set_host_rdna2`].
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the host GPU is AMD on native Windows (`VendorId == 0x1002 && !on_wine()`).
+/// Enables pixel-shader descriptor-heap index scalarization by default ([`heap_first_lane`])
+/// unless overridden by `LARP_HEAP_FIRST_LANE`.
+pub fn set_host_amd(amd: bool) {
+    HOST_AMD.store(amd, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is AMD on native Windows ([`set_host_amd`]).
+pub fn host_amd() -> bool {
+    HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host GPU needs RDNA 2-specific descriptor-heap workarounds on native Windows.
+/// Enables the RDNA 2 non-uniform heap-handle list ([`heap_nonuniform_programs`]) unless
+/// overridden by `LARP_HEAP_NONUNIFORM`.
+pub fn set_host_rdna2(rdna2: bool) {
+    HOST_RDNA2.store(rdna2, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU needs RDNA 2-specific descriptor-heap workarounds ([`set_host_rdna2`]).
+pub fn host_rdna2() -> bool {
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Decision table for [`heap_first_lane`]: defaults to `amd`, overridden by
+/// `LARP_HEAP_FIRST_LANE` (`0`/`off`/`false`/`no` disables, `1`/`on`/`true`/`yes` enables;
+/// unset, blank or unrecognized keeps `amd`).
+pub(super) fn heap_first_lane_for(amd: bool, env: Option<&str>) -> bool {
+    match env.map(str::trim) {
+        None | Some("") => amd,
+        Some(s)
+            if s == "0"
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(s)
+            if s == "1"
+                || s.eq_ignore_ascii_case("on")
+                || s.eq_ignore_ascii_case("true")
+                || s.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        Some(_) => amd,
+    }
+}
+
+/// Whether pixel-shader uniform dynamic descriptor-heap indices are scalarized with
+/// `dx.op.waveReadLaneFirst.i32` ahead of the heap clamp (`LARP_HEAP_FIRST_LANE`).
+///
+/// Defaults to `true` on native Windows AMD (`host_amd()`) to prevent `amdxc64.dll`
+/// GPU page faults past the view heap (e.g. `pixel 59b1ba494f18c894` on RX 6000/7000),
+/// and `false` on NVIDIA, Intel and Wine/Proton. Adapted from `iceboerg00/larp-amd`
+/// (`5d7f95f`, `9fc9808`) and `larpcity/larp`, GPL-3.0-or-later.
+pub fn heap_first_lane() -> bool {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var("LARP_HEAP_FIRST_LANE").ok());
+    heap_first_lane_for(host_amd(), env.as_deref())
+}
+
+/// Sorted list of program hashes whose dynamic descriptor-heap handles must be marked
+/// non-uniform on Windows AMD RDNA 2 (`amdxc64.dll`), preventing GPU page faults on
+/// first-cutscene / damage-effect compute dispatches (`iceboerg00/larp-amd` #13, `5d7f95f`).
+const RDNA2_HEAP_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NonUniformOverride {
+    Default,
+    Off,
+    List(Vec<u64>),
+}
+
+fn parse_heap_nonuniform_override(env: Option<&str>) -> NonUniformOverride {
+    let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return NonUniformOverride::Default;
+    };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+        || raw.eq_ignore_ascii_case("none")
+    {
+        return NonUniformOverride::Off;
+    }
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+        if let Ok(h) = u64::from_str_radix(hex, 16) {
+            out.push(h);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    NonUniformOverride::List(out)
+}
+
+fn heap_nonuniform_override() -> &'static NonUniformOverride {
+    static ENV: std::sync::OnceLock<NonUniformOverride> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        parse_heap_nonuniform_override(std::env::var("LARP_HEAP_NONUNIFORM").ok().as_deref())
+    })
+}
+
+fn resolve_heap_nonuniform(rdna2: bool, ov: &NonUniformOverride) -> Vec<u64> {
+    match ov {
+        NonUniformOverride::Default => {
+            if rdna2 {
+                RDNA2_HEAP_NONUNIFORM.to_vec()
+            } else {
+                Vec::new()
+            }
+        }
+        NonUniformOverride::Off => Vec::new(),
+        NonUniformOverride::List(list) => list.clone(),
+    }
+}
+
+/// Sorted, deduplicated list of program hashes whose dynamic descriptor-heap handles
+/// are forced non-uniform (`LARP_HEAP_NONUNIFORM`). Part of the shader cache key
+/// (`larp_gpu::shader_cache::build`).
+pub fn heap_nonuniform_programs() -> Vec<u64> {
+    resolve_heap_nonuniform(host_rdna2(), heap_nonuniform_override())
+}
+
+/// Whether the program currently being lowered on this thread forces dynamic
+/// descriptor-heap handles non-uniform ([`heap_nonuniform_programs`]).
+pub(super) fn heap_nonuniform_here() -> bool {
+    let h = super::by_hash::current_hash();
+    if h == 0 {
+        return false;
+    }
+    match heap_nonuniform_override() {
+        NonUniformOverride::Default => {
+            host_rdna2() && RDNA2_HEAP_NONUNIFORM.binary_search(&h).is_ok()
+        }
+        NonUniformOverride::Off => false,
+        NonUniformOverride::List(list) => list.binary_search(&h).is_ok(),
+    }
+}
+
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.
@@ -4708,6 +4862,12 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     LANE_PAIRS.set(was);
     r
+}
+
+/// Whether this thread is currently lowering a console wave64 compute program
+/// as lane pairs (`with_lane_pairs`).
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
@@ -20052,5 +20212,28 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+
+    #[test]
+    fn heap_nonuniform_override_parsing_and_resolution() {
+        use super::{NonUniformOverride, parse_heap_nonuniform_override, resolve_heap_nonuniform};
+        assert_eq!(parse_heap_nonuniform_override(None), NonUniformOverride::Default);
+        assert_eq!(parse_heap_nonuniform_override(Some("  ")), NonUniformOverride::Default);
+        for off in ["0", "off", "OFF", "false", "no", "none"] {
+            assert_eq!(parse_heap_nonuniform_override(Some(off)), NonUniformOverride::Off, "{off:?}");
+        }
+        assert_eq!(
+            resolve_heap_nonuniform(true, &NonUniformOverride::Default),
+            vec![0x3e28_ebd6_128b_d351]
+        );
+        assert!(resolve_heap_nonuniform(false, &NonUniformOverride::Default).is_empty());
+        assert!(resolve_heap_nonuniform(true, &NonUniformOverride::Off).is_empty());
+        let parsed = parse_heap_nonuniform_override(Some(
+            "0x59b1ba494f18c894, 3e28ebd6128bd351 0x3e28ebd6128bd351; invalid",
+        ));
+        assert_eq!(
+            resolve_heap_nonuniform(false, &parsed),
+            vec![0x3e28_ebd6_128b_d351, 0x59b1_ba49_4f18_c894]
+        );
     }
 }

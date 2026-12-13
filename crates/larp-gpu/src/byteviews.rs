@@ -65,6 +65,18 @@ unsafe impl Send for ByOffset {}
 // SAFETY: as above.
 unsafe impl Sync for ByOffset {}
 
+/// Lightweight, non-logging query of `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`
+/// used during adapter initialization to classify unrecognized AMD devices without
+/// triggering `by_offset`'s `OnceLock` prematurely.
+pub(crate) fn probe_options22_supported(device: &ID3D12Device) -> bool {
+    let mut options = [0i32; 4];
+    // SAFETY: `options` matches `D3D12_FEATURE_DATA_D3D12_OPTIONS22`'s 16-byte layout.
+    let asked = unsafe {
+        device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+    };
+    asked.is_ok() && options[1] != 0
+}
+
 /// Asked of the host device once, and said.
 fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();

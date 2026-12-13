@@ -1525,6 +1525,19 @@ impl Module {
         }).collect()
     }
 
+    /// Whether any block in the module contains a live call to `name`.
+    #[cfg(test)]
+    pub(super) fn has_live_call(&self, name: &str) -> bool {
+        self.blocks.iter().any(|b| {
+            b.body.iter().any(|&id| {
+                matches!(
+                    &self.insts[id as usize].op,
+                    Op::Call(f, _) if self.funcs[*f as usize].name == name
+                )
+            })
+        })
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

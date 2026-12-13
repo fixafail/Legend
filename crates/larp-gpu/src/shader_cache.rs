@@ -77,6 +77,15 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And the effective Windows AMD descriptor-heap workarounds
+        // (`LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`), whose defaults
+        // depend on host vendor/generation as well as the environment.
+        hash.update(&[u8::from(larp_shader::emit::heap_first_lane())]);
+        let nu = larp_shader::emit::heap_nonuniform_programs();
+        hash.update(&(nu.len() as u64).to_le_bytes());
+        for program in nu {
+            hash.update(&program.to_le_bytes());
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

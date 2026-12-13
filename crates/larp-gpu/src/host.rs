@@ -3020,6 +3020,27 @@ fn create() -> windows::core::Result<Host> {
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        let windows_amd = adapter_info.amd && native;
+        let amd_gen = desc
+            .as_ref()
+            .filter(|_| adapter_info.amd)
+            .and_then(|d| crate::amdgen::generation(d.DeviceId));
+        let rdna2 = windows_amd
+            && crate::amdgen::rdna2_workarounds(
+                amd_gen,
+                crate::byteviews::probe_options22_supported(&device),
+            );
+        larp_shader::emit::set_host_amd(windows_amd);
+        larp_shader::emit::set_host_rdna2(rdna2);
+        if windows_amd {
+            let generation = amd_gen.map_or("unknown/integrated", crate::amdgen::AmdGen::name);
+            tracing::info!(
+                generation,
+                heap_first_lane = larp_shader::emit::heap_first_lane(),
+                heap_nonuniform_count = larp_shader::emit::heap_nonuniform_programs().len(),
+                "AMD Windows descriptor-heap workarounds configured (LARP_HEAP_FIRST_LANE, LARP_HEAP_NONUNIFORM)"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().zip(desc.as_ref())
                 .and_then(|(adapter, desc)| pipeline_identity_for(adapter, desc, pix)));
