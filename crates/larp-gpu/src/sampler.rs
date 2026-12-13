@@ -75,6 +75,16 @@ impl Fields {
     }
 }
 
+/// Secondary LOD bias in the sampler's signed 1.4 field. The title also
+/// sends a NaN when resetting the upscaler. It must not reach D3D12.
+fn secondary_bias(bits: u32) -> f32 {
+    let f = f32::from_bits(bits);
+    if !f.is_finite() {
+        return 0.0;
+    }
+    (f * 16.0).trunc().clamp(-31.0, 31.0) / 16.0
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -89,7 +99,9 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        // D3D12 exposes one bias per sampler. This is the full-strength
+        // setting, independent of the bound view's TexturePerfModulation.
+        bias: f(11) + secondary_bias(words[12]),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -109,6 +121,43 @@ mod tests {
         words[13] = 1;
         words[16] = 1;
         words
+    }
+
+    #[test]
+    fn secondary_bias_truncates_magnitude_before_applying_the_sign() {
+        for (input, expected) in [
+            (-1.580_f32, -1.5625),
+            (-1.778, -1.75),
+            (-2.58, -1.9375),
+            (3.0, 1.9375),
+            (1.580, 1.5625),
+            (0.0625, 0.0625),
+            (-0.0624, 0.0),
+            (f32::MAX, 1.9375),
+        ] {
+            assert_eq!(secondary_bias(input.to_bits()), expected);
+        }
+    }
+
+    #[test]
+    fn inactive_and_nonfinite_secondary_bias_leave_the_primary_intact() {
+        let mut words = point_1x();
+        words[11] = (-0.5_f32).to_bits();
+        for bits in [0, 0x7fc0_0000, f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits()] {
+            words[12] = bits;
+            assert_eq!(secondary_bias(bits), 0.0);
+            assert_eq!(console(&words).MipLODBias, -0.5);
+        }
+    }
+
+    #[test]
+    fn only_the_secondary_bias_is_quantized() {
+        let mut words = point_1x();
+        words[11] = (-0.5_f32).to_bits();
+        words[12] = (-1.580_f32).to_bits();
+        assert_eq!(console(&words).MipLODBias, -2.0625);
+        words[11] = 0.03125_f32.to_bits();
+        assert_eq!(console(&words).MipLODBias, -1.53125);
     }
 
     #[test]
