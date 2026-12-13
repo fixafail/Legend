@@ -121,6 +121,21 @@ To keep upstream fixes from `larpcity/larp` cleanly cherry-pickable with minimal
 | **Upscaling & Display** | DLSS, FSR, DittoSR, Frame Generation (Streamline / MVFG / FSR), Reflex, HDR10, Ultrawide |
 | **Input & Audio** | Raw Input Mouse & Keyboard, native DualSense / DualShock 4 HID (USB & BT) + haptics, XMA2 & Opus audio |
 
+### `v0.3.1` — AMD RDNA 2/3/4 Stability, Streaming Stutter Fix & Launcher QoL
+- **Windows AMD RDNA 2/3/4 crash fixes (`crates/larp-shader`, `crates/larp-gpu`, `Cache: FULL`):**
+  - **Pixel descriptor-heap scalarization (`LARP_HEAP_FIRST_LANE`, default ON on native Windows AMD):** Inserts `dx.op.waveReadLaneFirst.i32` ahead of the view-heap clamp on uniform dynamic pixel-shader heap indices, preventing `amdxc64.dll` `0x887A0006` GPU page faults on world entry (e.g. `pixel 59b1ba494f18c894` on RX 6000/7000). Adapted from `iceboerg00/larp-amd` (`5d7f95f`, `9fc9808`) and `larpcity/larp` (`GPL-3.0-or-later`).
+  - **RDNA 2 non-uniform compute protection (`LARP_HEAP_NONUNIFORM`, PCI Device ID classification in `amdgen.rs`):** Marks `0x3e28ebd6128bd351` non-uniform on native Windows AMD RDNA 2 (`RX 6000`, with `OPTIONS22` fallback for unknown/integrated IDs) to prevent first-cutscene/damage-effect `amdxc64.dll` page faults.
+  - **Native Wave64 shader fixes (`wave64_native` + `uniform_rfl` Case 2B):** Fixes the 4 previously dropped native-Wave64 compute shaders (`b22a16a178976e1b`, `a26a38d61f256901`, `6871d6e4b3ac9a10`, `926c46bab3b86bd6`) and fixes `Lower::fsrc` / `v_fmac_f32` bypassing `self.free_on` in multi-step guarded float chains. Verified offline with `dxil.dll` across all 26,503 GTA 6 shader containers in Wave64 AMD RDNA 2 mode (`2,682/2,682` compute validated, `0` errors).
+  - **Sparse geometry ordering & AMD pipeline worker cap:** Orders sparse geometry `UpdateTileMappings` behind pending copy-queue uploads (`LARP_TILES_AFTER_COPIES`, default ON; prevents D3D12 Debug Layer message 1047 on 8–12 GiB cards) and caps default pipeline compiler workers to 8 on native Windows AMD (`larpcity/larp #208`).
+- **Windows 10 / non-`GPU_UPLOAD` & streaming stutter fixes (`crates/larp-gpu`):**
+  - **Large mip read-buffer burst priming (`mips/read_buffers.rs`):** Background `larp-mip-zero` worker primes up to four 4 MiB buffers within the existing 96 MiB cap (`host_ram_ok()`-guarded), cutting a measured `28.7–31.1 ms` synchronous render-thread streaming hitch down to `0.0272 ms` (`RTX 4080` 1440p DLSS Quality final RC: `37.47 FPS`, `31.02` 1% low, `29.88` 0.1% low, `34.61 ms` worst frame, `0` errors/drops/misses).
+  - **Zero-initialized upload buffers & `Held::Run` GPU-write hazard guard:** Removes `CREATE_NOT_ZEROED` from `Host::upload_buffer` for non-`GPU_UPLOAD` / Windows 10 scratch callers, and guards coalesced `Held::Run` batches against inter-batch `Step::GpuWrite` / readback / copyback hazards (`0` unnecessary splits across 165,178 RTX 4080 submissions).
+  - **D3D12 & FSR stability:** Eliminates enhanced-barrier `ID 1417` (`SYNC_NONE` on concrete layouts + asymmetric compute globals), preserves per-subresource layouts across AMD FSR's `COMMON` bridge (`T1-B13`), and splits the 65,536-group TrailMap indirect dispatch cleanly at the host limit (`T1-B20`).
+- **Vehicle camera, HDD safety & Launcher QoL (`apps/legend-launcher`, `crates/larp-hle`):**
+  - Vehicle camera auto-center now defaults to `auto` (controller auto-follows; mouse holds free for 1.5 s) and ships a verified stock `controls.ini` via `tools/release_controls.py`.
+  - Adds **HDR10** (with paper-white nits), **Skip Game Intro** (`LARP_SKIP_INTRO=1`), and binary-verified **Disable Depth of Field** (`LARP_DISABLE_DOF=1`) controls to the launcher.
+  - Automatically disables the DirectStorage decoded cache store on seek-bound HDD volumes, adds an SSD **Cache Folder Picker** with strict game-folder write protection (including direct-install fallback), and caps shader prewarm memory/stack safely.
+
 ### `v0.3.0` — D3D12.X Fidelity, 8 GB Resilience & Launcher UX
 - **RDNA 2 Cube-Map Gradient LOD Clamp (`ABI-39`, `crates/larp-shader`):** Preserves explicit LOD clamps on cube-map `image_sample_d_cl` instructions via native `SampleGrad` across **29 Wave64 pixel shaders (248 sites)** — verified `264/960 → 0/960` GPU differential mismatches on RTX 4080, `25,665` untouched shaders byte-identical, `0` new validator findings.
 - **Secondary mip bias** (`crates/larp-gpu`, `Cache: NONE`). The host truncates the signed 1.4 value from `CreateSamplerX` word 12 toward zero, limits its magnitude to 31/16, ignores nonfinite reset values and adds it to the primary bias. TAA2U requests −1.5 on Series S and 0 on Series X.
@@ -180,6 +195,7 @@ Legend stands on the work of the upstream projects and community contributors be
 - The original `larp` code at commit `1c2a608` is preserved in [LarpCity’s history](https://github.com/larpcity/larp/tree/stock-original) under `GPL-3.0-or-later`.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by **Marvisak** and contributors (`GPL-3.0-or-later`) — original Xbox Series compatibility layer foundation.
 - **TrustNo1** and contributors (`GPL-3.0-or-later`) contributed DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera and controller hold support.
+- **[`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd)** (`GPL-3.0-or-later`) contributed Windows AMD RDNA 2/3/4 descriptor-heap scalarization, PCI Device ID generation classification (`amdgen.rs`), RDNA 2 non-uniform shader workarounds, and sparse geometry tile-after-copy ordering (`be97eb5`).
 - **ivall** and contributors provided a behavioral reference (`GPL-2.0-only`).
 
 ### Upstream Community Contributors & Maintainers (via LarpCity)
