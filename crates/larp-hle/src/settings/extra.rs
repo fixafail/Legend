@@ -41,7 +41,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "vehicle_auto_center",
         store: Store::Controls,
-        values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_VEHICLE_AUTO_CENTER"),
     },
     Start {
@@ -932,10 +932,16 @@ mod tests {
         assert!(mouse::wheel_invert());
         assert_eq!(current(&s, wheel_idx), 1);
 
-        let pick_auto = STARTS[ac_idx].values.iter().position(|(v, _)| *v == "auto").unwrap();
-        set(&mut s, ac_idx, pick_auto);
-        assert_eq!(mouse::vehicle_auto_center_mode(), mouse::AutoCenterMode::Auto);
-        assert_eq!(current(&s, ac_idx), pick_auto);
+        let reset = default_of(&STARTS[ac_idx]);
+        assert_eq!(reset, 0);
+        for (index, mode) in [(1, mouse::AutoCenterMode::On), (2, mouse::AutoCenterMode::Off)] {
+            set(&mut s, ac_idx, index);
+            assert_eq!(mouse::vehicle_auto_center_mode(), mode);
+            set(&mut s, ac_idx, reset);
+            assert_eq!(mouse::vehicle_auto_center_mode(), mouse::AutoCenterMode::Auto);
+            assert_eq!(current(&s, ac_idx), reset);
+            assert_eq!(controls_value_at(&mouse::controls_path(), "vehicle_auto_center").as_deref(), Some("auto"));
+        }
     }
 
     #[test]
