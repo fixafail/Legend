@@ -24,13 +24,14 @@ Higher smoothness in Legend **never** comes from turning off in-game denoisers, 
 - **Clean shadows (no blocky road shadows):** Fixed a signed/unsigned bitfield bug affecting the game's tiled shadow shaders.
 - **Full hair rendering on 8 GB GPUs (`80/80` pipelines):** Fixed a host buffer-binding rejection that previously dropped up to half of all hair-strand compute pipelines on 8 GB cards.
 - **Correct 3D clouds & volumetric fog:** Fixed the 3D volume texture mip layout against AMD's reference address library (2.38 million corrupted bytes → `0`).
+- **Sharper roads, signs and distant textures.** Legend restores the title's secondary mip bias (`MipLODBiasSecondary`, word 12 of `CreateSamplerX`) for DLSS, FSR and Series S TAA2U. The sampler selects finer texture detail without adding a sharpening filter. This host change is `Cache: NONE`.
 - **Crisper texture filtering & reflections:** Fixed `ANISO_POINT` sampler blurring (8 real title samplers) and preserved explicit cube-map LOD clamps across **29 pixel shaders (248 sites)** — verified bit-for-bit on real GPU hardware.
 - **Intact 16-bit surface & lighting data:** Fixed 16-bit packed typed buffer loads across all channel widths.
-- **All 86 hardware ray-tracing shaders stay untouched**, and every shader compiler pass is verified offline against an independent **RDNA 2 CPU-vs-GPU differential oracle**.
+- **All 86 replacement programs remain enabled.** Two ray-traced shadow shaders now use the correct memory addresses. Their inline ray queries are unchanged.
 
 ### 3. Built & Tested for Both 8 GB and 16+ GB GPUs
 Every Legend release is cross-verified on **both** a real **8 GB VRAM / 16 GB RAM** system (Series S profile) and a **16 GB VRAM / 32 GB RAM** system (Series X profile) so fixes for one tier never break the other:
-- **No more blurry-texture panic loop on 8 GB cards:** Fixed the adaptive VRAM pressure controller that kept 8 GB GPUs stuck at maximum pressure (`77–91%` of gameplay → **`0%`**), preserving sharp close-range textures without exceeding VRAM limits.
+- **Sharper nearby textures on 8 GB cards.** In the completed Series S comparisons, time at maximum VRAM pressure fell from 63–78% to 0%. The close-range detail band stayed active throughout both runs.
 - **Auto-protected hardware presets:** Automatically configures safe, crash-free defaults for your detected GPU, VRAM, RAM, and monitor — plus an optional **experimental 1440p override** for 8 GB cards.
 
 ### 4. Tear-Free by Default, Modern Display Features & Built-In HUD
@@ -88,7 +89,7 @@ Side-by-side A/B measurement on identical hardware, settings, save state, and a 
 | **Peak System RAM (`WorkingSet`)** | 13,032 MiB | **11,768 MiB** | **−1.23 GiB less RAM** |
 | **Errors / Dropped Draws / Crashes** | 0 / 0 / 0 | **0 / 0 / 0** | **100% clean** |
 
-**8 GB verification · RTX 3060 Ti, 16 GB RAM, Series S.** In two completed 1080p runs per version, v0.3.0 created `80/80` hair pipelines (v0.2.1 created `40/80`) and reduced dropped draws per frame from `9–15` to `0`. Time at VRAM pressure stage 4 fell from `63–78%` to `0.00%`. The close-range texture band stayed active for `100%` of each run, up from `10–36%`. Peak process RAM fell by about 500 MiB. Both scored v0.3.0 runs recorded zero errors, panics, crashes or drops. Experimental 1440p also passed a separate short test.
+**8 GB verification · RTX 3060 Ti, 16 GB RAM, Series S.** In two completed 1080p comparison runs per version before the final sampler and shadow updates, the v0.3.0 candidate created `80/80` hair pipelines (v0.2.1 created `40/80`) and reduced dropped draws per frame from `9–15` to `0`. Time at VRAM pressure stage 4 fell from `63–78%` to `0.00%`. The close-range texture band stayed active for `100%` of each run, up from `10–36%`. Peak process RAM fell by about 500 MiB. Both scored candidate runs recorded zero errors, panics, crashes or drops. Experimental 1440p also passed a separate short test.
 
 ---
 
@@ -122,10 +123,12 @@ To keep upstream fixes from `larpcity/larp` cleanly cherry-pickable with minimal
 
 ### `v0.3.0` — D3D12.X Fidelity, 8 GB Resilience & Launcher UX
 - **RDNA 2 Cube-Map Gradient LOD Clamp (`ABI-39`, `crates/larp-shader`):** Preserves explicit LOD clamps on cube-map `image_sample_d_cl` instructions via native `SampleGrad` across **29 Wave64 pixel shaders (248 sites)** — verified `264/960 → 0/960` GPU differential mismatches on RTX 4080, `25,665` untouched shaders byte-identical, `0` new validator findings.
-- **3D Volume Texture Mip Layout (`ABI-17`, `crates/larp-gpu`):** Corrected depth-group stride & packed mip tail indexing against AMD PAL (`gfx10addrlib`) — `2,379,278 → 0` wrong payload bytes on real `32³ R8` & `128³ BC5` volumes (`−0.0199 → 0.9989` mip correlation; 4.27M coordinates verified).
+- **Secondary mip bias** (`crates/larp-gpu`, `Cache: NONE`). The host truncates the signed 1.4 value from `CreateSamplerX` word 12 toward zero, limits its magnitude to 31/16, ignores nonfinite reset values and adds it to the primary bias. TAA2U requests −1.5 on Series S and 0 on Series X.
+- **Ray-traced shadow replacements** (`Cache: PARTIAL`). Checked against the original ISA, F4 (`4e816e1ef600ddcf`) keeps the groupshared LDS read in bounds at word zero. F2 (`559d9f0184e15fe3`) applies each nested raw SRV load’s own byte offset. Both preserve the RayQuery path.
+- **3D Volume Texture Mip Layout (`ABI-17`, `crates/larp-formats`):** Corrected depth-group stride & packed mip tail indexing against AMD PAL (`gfx10addrlib`) — `2,379,278 → 0` wrong payload bytes on real `32³ R8` & `128³ BC5` volumes (`−0.0199 → 0.9989` mip correlation; 4.27M coordinates verified).
 - **Dynamic `ANISO_POINT` Sampler Correctness (`ABI-01`, `crates/larp-gpu`):** Fixed `CreateSamplerX` (`XY=2, MaxAnisotropy=1`) filtering 8 real title samplers as point-sampled instead of erroneously bilinear/mip-linear (`0.25/0.75/1.1875/1.5625 → 0/1/0/1` exact GPU readback).
 - **Hair-Strand Compute Pipelines (`CS_InterpolateStrands`, `crates/larp-gpu`):** Verified root-SRV binding fallback with shader bounds/alignment/lifetime checks — **`80/80`** hair pipelines created (fixing `40/80` rejections & draw drops on 8 GB GPUs), `36,556/36,556` GPU addresses exact, `0` D3D12 debug-layer messages.
-- **8 GB Adaptive VRAM Pressure & Pool Counter Race Fix (`crates/larp-gpu`):** Separates title budget refusals from real arena exhaustion (`76–91% → 0.00%` stuck time at pressure stage 4 on 8 GB cards; `268,800` identical state transitions on 16 GB) plus thread-safe pool counter reads verified via Ghidra.
+- **8 GB VRAM pressure and pool counters** (`crates/larp-gpu`). The controller distinguishes a rejected budget request from an exhausted arena. The 16 GB check reproduced all 268,800 state transitions. Counter reads are synchronized with the allocator.
 - **Multi-GPU Selection & Pre-Flight D3D12 Check (`ABI-26`):** `IDXGIFactory6` high-performance adapter evaluation (`SM 6.6`, Binding Tier 3, WaveSize 32, Mesh Shaders, `SV_Barycentrics`) with clear error reporting instead of silent exit.
 - **Launcher UX & HUD (`apps/legend-launcher`, `crates/larp-gpu`)** — The four-tab layout fits at 1280×820. The launcher adds a savegame, settings and controls importer with byte-for-byte backup and restore checks, Tear-Free by default with VRR/FG guidance, RTX 50 3x/4x MFG, native ultrawide and an experimental 1440p override for 8 GB cards (`7.5 GiB ≤ VRAM < 10 GiB`). The medium `F9` HUD shows the dynamic `Legend vX.Y.Z` title bar and a live `drops / misses` integrity row. The alias-pool documentation now gives the correct `12 GiB` threshold.
 
@@ -174,16 +177,16 @@ Legend stands on the work of the upstream projects and community contributors be
 
 ### Upstream Foundations
 - **[LarpCity (`larp`)](https://git.larpcity.xyz/larpcity/larp)** ([GitHub Mirror](https://github.com/larpcity/larp), forked from `main` @ `a273b2b`, `GPL-3.0-or-later`) — direct upstream base of Legend, including scoped shader cache keys, multi-vendor NVIDIA/AMD/Arc/Linux fixes, hot pipeline residency, and test infrastructure.
-- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved upstream on [`stock-original`](https://github.com/larpcity/larp/tree/stock-original).
+- The original `larp` code at commit `1c2a608` is preserved in [LarpCity’s history](https://github.com/larpcity/larp/tree/stock-original) under `GPL-3.0-or-later`.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by **Marvisak** and contributors (`GPL-3.0-or-later`) — original Xbox Series compatibility layer foundation.
-- **[Darner](https://github.com/tyr0nsur/Darner)** by **TrustNo1** and contributors (`GPL-3.0-or-later`) — DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
-- **[XCL](https://github.com/ivall/xcl)** by **ivall** and contributors (`GPL-2.0-only`) — behavioral reference.
+- **TrustNo1** and contributors (`GPL-3.0-or-later`) contributed DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera and controller hold support.
+- **ivall** and contributors provided a behavioral reference (`GPL-2.0-only`).
 
 ### Upstream Community Contributors & Maintainers (via LarpCity)
 Huge thanks to all upstream reviewers, developers, and testers whose PRs, debugging, DRED/RGD captures, and hardware testing built the foundation Legend forks from:
 
 - **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`, **Mitto** (`drawn-pipelines.txt` hot-PSO residency design).
-- **AMD RDNA Debugging, Live-Quads Breakthrough & Community Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` ([`MrStuffnStuff/larp-amd-linux`](https://github.com/MrStuffnStuff/larp-amd-linux)).
+- **AMD RDNA debugging and live quads** — `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00`, `@Bov3rs`, `@Zelbrad`, `@StormicK`, `@MrStuffnStuff`.
 - **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
 - **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
 - **Upstream Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
