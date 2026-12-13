@@ -1297,6 +1297,13 @@ fn sanitize_compute_global(b: &Global) -> Option<Global> {
     if sb == SYNC_NONE && sa == SYNC_NONE {
         return None;
     }
+    if ab == ACCESS_NO_ACCESS || aa == ACCESS_NO_ACCESS {
+        // A global barrier has no individual subresource to deactivate. Keep
+        // the surviving dependency and cover the missing scope conservatively.
+        // COMMON on both sides follows the same rule as Read::host_access.
+        let sync = [sb, sa].map(|s| if s == SYNC_NONE { SYNC_ALL } else { s });
+        return Some(Global { sync, access: [ACCESS_COMMON; 2] });
+    }
     Some(Global { sync: [sb, sa], access: [ab, aa] })
 }
 
@@ -2329,6 +2336,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn asymmetric_globals() -> [Global; 2] {
+        let read = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_DEPTH_STENCIL_READ],
+        };
+        [read, Global { sync: [read.sync[1], read.sync[0]], access: [read.access[1], read.access[0]] }]
+    }
+
+    #[test]
+    fn asymmetric_compute_globals_keep_the_valid_scope_without_deactivation() {
+        let expected = [
+            [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            [SYNC_ALL, SYNC_COMPUTE_SHADING],
+        ];
+        for (input, sync) in asymmetric_globals().into_iter().zip(expected) {
+            assert!(input.global_takes());
+            let out = sanitize_compute_global(&input).expect("one compute dependency");
+            assert_eq!(out, Global { sync, access: [ACCESS_COMMON; 2] });
+            assert!(out.global_takes());
+            assert_eq!(sanitize_compute_global(&out), Some(out));
+        }
+        let mut mixed = asymmetric_globals()[0];
+        mixed.sync[1] |= SYNC_COPY;
+        mixed.access[1] |= ACCESS_COPY_SOURCE;
+        assert_eq!(sanitize_compute_global(&mixed).unwrap().access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE]);
+        let explicit = Global { sync: [SYNC_COPY, SYNC_NONE], access: [ACCESS_COPY_DEST, ACCESS_NO_ACCESS] };
+        assert_eq!(sanitize_compute_global(&explicit).unwrap().sync, [SYNC_COPY, SYNC_ALL]);
+    }
+
+    #[test]
+    #[ignore = "run alone with D3D12 Graphics Tools, enhanced barriers and async compute"]
+    fn compute_globals_on_debug_queue() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+
+        assert!(crate::queues::async_compute(), "must exercise compute sanitization");
+        // SAFETY: enable debugging before device creation in this isolated test.
+        // Keep allocator, list and queue alive until their fence completes.
+        unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            D3D12GetDebugInterface(&mut debug)?;
+            debug.unwrap().EnableDebugLayer();
+            let factory: IDXGIFactory6 = CreateDXGIFactory1()?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+            let name = String::from_utf16_lossy(&adapter.GetDesc1()?.Description);
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            let device = device.unwrap();
+            let info: ID3D12InfoQueue = device.cast()?;
+            let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: kind, ..Default::default()
+            })?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            // Real GPU work on both sides: an otherwise empty list only tests warning 1356.
+            let buffer = |kind, state| -> windows::core::Result<ID3D12Resource> {
+                let mut resource = None;
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 8,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource,
+                )?;
+                Ok(resource.unwrap())
+            };
+            let src = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            let dst = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            let mut messages = 0;
+            for (i, input) in asymmetric_globals().into_iter().enumerate() {
+                assert!(sanitize_compute_global(&input).is_some_and(|g| g.global_takes() && !g.sync.contains(&SYNC_NONE)));
+                info.ClearStoredMessages();
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, kind, &allocator, None)?;
+                assert_eq!(list.GetType(), kind);
+                list.CopyBufferRegion(&dst, 0, &src, 0, 4);
+                record_raw(&list, &[input], &[]);
+                list.CopyBufferRegion(&dst, 4, &src, 4, 4);
+                let closed = list.Close();
+                if closed.is_ok() {
+                    queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    queue.Signal(&fence, i as u64 + 1)?;
+                    fence.SetEventOnCompletion(i as u64 + 1, Default::default())?;
+                }
+                let n = info.GetNumStoredMessages();
+                println!("{} COMPUTE {input:?} -> {:?}, close={closed:?}, messages={n}",
+                    name.trim_end_matches('\0'), sanitize_compute_global(&input));
+                for j in 0..n {
+                    let mut size = 0;
+                    info.GetMessage(j, None, &mut size)?;
+                    let mut storage = vec![0u64; size.div_ceil(8)];
+                    let ptr = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    info.GetMessage(j, Some(ptr), &mut size)?;
+                    let m = &*ptr;
+                    let description = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                    println!("id={} severity={} {}", m.ID.0, m.Severity.0,
+                        String::from_utf8_lossy(description).trim_end_matches('\0'));
+                }
+                messages += n;
+                closed?;
+                device.GetDeviceRemovedReason()?;
+            }
+            assert_eq!(messages, 0);
+        }
+        Ok(())
     }
 
     #[test]
