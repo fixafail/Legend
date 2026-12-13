@@ -148,6 +148,10 @@ const fn v_add_f16(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
     vop2(0x32, vdst, vsrc1, src0)
 }
 
+const fn v_fmac_f32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+    vop2(0x2B, vdst, vsrc1, src0)
+}
+
 /// VOPC `op vcc, src0, vsrc1`.
 const fn vopc(op: u32, src0: u16, vsrc1: u8) -> u32 {
     0x7C00_0000 | (op << 17) | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
@@ -216,6 +220,7 @@ const SFI0_WAVE_OPS: u64 = 0x4000;
 struct DxilStats {
     symbols: HashSet<String>,
     barrier_calls: usize,
+    select_insts: usize,
 }
 
 struct BitReader<'a> {
@@ -270,6 +275,7 @@ fn dxil_stats(dxil: &[u8]) -> DxilStats {
     let mut symbols = HashSet::new();
     let mut barrier_id: Option<u64> = None;
     let mut barrier_calls = 0usize;
+    let mut select_insts = 0usize;
     let mut next_val_id: u64 = 0;
     let mut stack: Vec<(u64, u32)> = vec![(0, 2)];
 
@@ -338,6 +344,10 @@ fn dxil_stats(dxil: &[u8]) -> DxilStats {
                         }
                     }
                     12 => {
+                        // FUNCTION_BLOCK: FUNC_CODE_INST_VSELECT (29) is `Op::Select`.
+                        if code == 29 {
+                            select_insts += 1;
+                        }
                         // FUNCTION_BLOCK: FUNC_CODE_INST_CALL (34) has ops = [pal, cc, fn_rel_id, ...].
                         // Value-producing records increment `next_val_id`; void calls / stores / terminators do not.
                         if code == 34 && ops.len() >= 3 {
@@ -363,7 +373,7 @@ fn dxil_stats(dxil: &[u8]) -> DxilStats {
             _ => panic!("unexpected abbrev id {id} in block {block_id}"),
         }
     }
-    DxilStats { symbols, barrier_calls }
+    DxilStats { symbols, barrier_calls, select_insts }
 }
 
 /// Builds a synthetic wave64 `64x1x1` compute shader with:
@@ -561,6 +571,15 @@ fn case2_positive_guarded_wave_any_free_values() {
                     stats.symbols
                 );
             }
+            // On wave32, `wave_wide` emits 1 `select` for the scalarised wave-mask / diamond;
+            // on wave64, there are 0 selects. Neither `v_rcp_f32` nor any subsequent float op
+            // may keep a guarded `self.floats` select alive (before the `fsrc` fix: 2 on wave32
+            // and 1 on wave64).
+            let expected_selects = usize::from(wave32);
+            assert_eq!(
+                stats.select_insts, expected_selects,
+                "case2b {label}: guarded multi-step float chain (`v_add_f32 -> v_rcp_f32 -> v_readfirstlane_b32`) must read unguarded `self.free`, not guarded `self.floats` select"
+            );
             let _ = stats.barrier_calls;
         });
     }
@@ -1071,6 +1090,60 @@ fn case10_case2c_rejects_multi_write_valu_and_movrel() {
                 );
             });
         }
+    }
+}
+
+#[test]
+fn case2b_guarded_fmac_chain_respects_free_on() {
+    // Regression test for multi-step guarded float chains (`Lower::fsrc` and
+    // `v_fmac_f32` accumulator) under `uniform_rfl` Case 2B on both Wave32 and Wave64:
+    //   s6 = 0
+    //   vcc = (32 <= v0)               // lanes 32..63 active, lanes 0..31 inactive
+    //   s[12:13] = exec; exec &= vcc
+    //   s_cbranch_execz +5             // widened `wave_any` branch
+    //   v1 = s1                        // uniform
+    //   v2 = v_add_f32(s0, v1)         // writes `free[v2]` AND guarded `floats[v2] = select(g, f, old)`
+    //   v3 = v_rcp_f32(v2)             // `fsrc(v2)` must read unguarded `free[v2]`, NOT `floats[v2]`
+    //   v3 = v_fmac_f32(s0, v2, v3)    // accumulator read must read unguarded `free[v3]`, NOT `floats[v3]`
+    //   s6 = v_readfirstlane_b32(v3)   // demoted via Case 2B `free_values`
+    //   exec |= s[12:13]
+    //   v4 = s6
+    //   buffer_store_dword v4, s[8:11], 0
+    let mut body = vec![
+        s_mov_b32(6, inline_u(0)),
+        v_cmp_le_u32(inline_u(32) as u16, 0),
+        s_and_saveexec_b64(12, VCC_LO),
+        s_cbranch_execz(5),
+        v_mov_b32(1, 1),
+        v_add_f32(2, 0, 1),
+        v_rcp_f32(3, vgpr(2)),
+        v_fmac_f32(3, 0, 2),
+        v_readfirstlane_b32(6, 3),
+        s_or_b64(EXEC_LO, EXEC_LO, 12),
+        v_mov_b32(4, 6),
+    ];
+    body.extend_from_slice(&buffer_store_dword(4, 8, 0));
+    let native = make_cs_program(&body, &[], &[]);
+    let wide: HashSet<usize> = [0].into_iter().collect();
+
+    for (wave32, nvidia, label) in [(true, true, "wave32/NVIDIA"), (false, false, "wave64/AMD")] {
+        with_host(wave32, nvidia, || {
+            let shader = emit_cs(&native, Some(&wide));
+            validate_dxil(&shader.dxil, &format!("case2b_fmac {label}"));
+            let stats = dxil_stats(&shader.dxil);
+            assert!(
+                !stats.symbols.contains("dx.op.waveReadLaneAt.i32"),
+                "case2b_fmac {label}: expected guarded wave_any rfl demoted via free_values, symbols={:?}",
+                stats.symbols
+            );
+            // Before fixing `Lower::fsrc` and `v_fmac_f32`, guarded `self.floats` selects
+            // leaked into `free[v3]` (3 selects on wave32, 2 on wave64).
+            let expected_selects = usize::from(wave32);
+            assert_eq!(
+                stats.select_insts, expected_selects,
+                "case2b_fmac {label}: v_fmac_f32 accumulator and fsrc must read unguarded `self.free`, not guarded `self.floats` select"
+            );
+        });
     }
 }
 
