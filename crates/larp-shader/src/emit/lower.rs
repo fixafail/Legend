@@ -5978,12 +5978,11 @@ impl<'a> Lower<'a> {
         let every = if halves {
             self.all_lanes(self.cur_ir)
         } else {
-            all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+            self.whole_blocks()
+                .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
         if !every {
-            if halves {
-                need(self.cur_ir);
-            }
+            need(self.cur_ir);
             return Err(WHERE);
         }
         let c = self.cur;
@@ -7172,11 +7171,27 @@ impl<'a> Lower<'a> {
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
-        // host waves know every lane runs that block.
+        // host waves (or a native 64-lane host wave with full 64-thread waves) know every
+        // lane runs that block on the unguarded spine.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let native_wave64 = self.exchange.is_none()
+            && !self.local
+            && self.x.p.wave64
+            && self.s.wave_size == Some(64)
+            && self.s.threads.is_some_and(|t| t.iter().product::<u32>() % 64 == 0);
+        let on_spine = made != Some(self.cur_ir) || (self.span.is_none() && self.guard_depth == 0);
+        let whole = if self.exchange.is_some() && !self.local {
+            made.is_none_or(|b| self.all_lanes(b))
+        } else if native_wave64 && on_spine {
+            made.is_none_or(|b| {
+                self.whole_blocks()
+                    .is_some_and(|all| all.get(b).copied().unwrap_or(false))
+            })
+        } else {
+            false
+        };
         if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
+            if (self.exchange.is_some() && !self.local) || (native_wave64 && on_spine) {
                 need(made.unwrap_or(0));
             }
             return Err(MASK_ELSEWHERE);

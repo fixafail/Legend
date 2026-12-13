@@ -753,6 +753,58 @@ fn emit_forms(
             }
         }
     }
+    // A console wave64 compute program on a native wave64 host (AMD RDNA / Intel Xe):
+    // a 16-bit wave sum (`half_sum`) or a mask holding lanes outside EXEC (`MASK_ELSEWHERE`)
+    // requires every lane of the 64-lane wave at the block where it runs. Widening the
+    // enclosing per-lane branches to wave-wide EXEC masking (`widen_with`) uses zero group
+    // barriers on a native 64-lane host and matches console hardware execution directly.
+    if matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && !host_uses_wave32()
+    {
+        let initial_needs = lower::take_needs();
+        let initial_wide = if initial_needs.is_empty() {
+            Vec::new()
+        } else {
+            lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
+        };
+        let again = widen_with(c, native, p, false, initial_wide, Some((st, io, res)));
+        if again.is_ok() {
+            return again.map(|(shader, _)| shader);
+        }
+        // If a per-lane early-out or skip blocked widening, retry on the exact forms
+        // without early-outs / skips (matching the wave32 recovery path above).
+        for stripped in [
+            ir::without_early_outs(p),
+            ir::without_skips(p, false),
+            ir::without_skips(p, true),
+        ] {
+            let Some(sp) = stripped else { continue };
+            let Ok(sst) = structure::structure(&sp) else { continue };
+            let Ok(sio) = io::raise(&sp, native) else { continue };
+            let Ok(sres) = resource::track(&sp, &native.layout, native.stage, Some(&sst)) else {
+                continue;
+            };
+            lower::take_needs();
+            let attempt = emit_program(c, native, &sp, &sst, &sio, &sres);
+            if attempt.is_ok() {
+                return attempt.map(|(shader, _)| shader);
+            }
+            if matches!(&attempt, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)) {
+                let needs = lower::take_needs();
+                let init_w = if needs.is_empty() {
+                    Vec::new()
+                } else {
+                    lower::branches_around_of(&sp, &sst, &sres, &needs).unwrap_or_default()
+                };
+                let widened = widen_with(c, native, &sp, false, init_w, Some((&sst, &sio, &sres)));
+                if widened.is_ok() {
+                    return widened.map(|(shader, _)| shader);
+                }
+            }
+        }
+    }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
     // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
