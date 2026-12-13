@@ -36,7 +36,7 @@ Every Legend release is cross-verified on **both** a real **8 GB VRAM / 16 GB RA
 ### 4. Tear-Free by Default, Modern Display Features & Built-In HUD
 - **Tear-Free presentation out of the box** (with an explicit **Allow Tearing (Low Latency · VRR)** toggle for G-SYNC / FreeSync users; Frame Generation launches automatically preserve tearing as required).
 - **Upscaling & Frame Generation:** Supports DLSS, FSR, DittoSR, Frame Generation (including **3x / 4x DLSS Multi-Frame Generation** on RTX 50 Blackwell GPUs with >8 GB VRAM), NVIDIA Reflex, HDR10, and native **21:9 / 32:9 Ultrawide**.
-- **Built-in `Legend` telemetry HUD (`F9`):** Compact live FPS, 1% / 0.1% lows, frametime graph, and VRAM pool breakdown.
+- **Built-in `Legend` telemetry HUD (`F9`)** — Track live FPS, 1% and 0.1% lows, the frametime graph and VRAM pools. The medium panel also shows `drops / misses`, the running totals of dropped work and shader cache misses.
 
 ### 5. Safe Savegame & Settings Migration — Zero Lost Saves
 - **Built-in Importer (`SYSTEM & CACHE` tab):** Safely migrate your savegames, `settings.ini`, and `controls.ini` from another installation with a file-by-file preview.
@@ -88,7 +88,7 @@ Side-by-side A/B measurement on identical hardware, settings, save state, and a 
 | **Peak System RAM (`WorkingSet`)** | 13,032 MiB | **11,768 MiB** | **−1.23 GiB less RAM** |
 | **Errors / Dropped Draws / Crashes** | 0 / 0 / 0 | **0 / 0 / 0** | **100% clean** |
 
-*(Additional `v0.3.0` real 8 GB verification on RTX 3060 Ti 8 GB / 16 GB RAM · Series S: `0/80` rejected hair pipelines vs. `40/80` previously, `0.00%` time at VRAM pressure stage 4 vs. `76–91%` previously, `100%` close-range texture band preserved, `0` errors / panics / crashes / drops.)*
+**8 GB verification · RTX 3060 Ti, 16 GB RAM, Series S.** In two completed 1080p runs per version, v0.3.0 created `80/80` hair pipelines (v0.2.1 created `40/80`) and reduced dropped draws per frame from `9–15` to `0`. Time at VRAM pressure stage 4 fell from `63–78%` to `0.00%`. The close-range texture band stayed active for `100%` of each run, up from `10–36%`. Peak process RAM fell by about 500 MiB. Both scored v0.3.0 runs recorded zero errors, panics, crashes or drops. Experimental 1440p also passed a separate short test.
 
 ---
 
@@ -127,7 +127,7 @@ To keep upstream fixes from `larpcity/larp` cleanly cherry-pickable with minimal
 - **Hair-Strand Compute Pipelines (`CS_InterpolateStrands`, `crates/larp-gpu`):** Verified root-SRV binding fallback with shader bounds/alignment/lifetime checks — **`80/80`** hair pipelines created (fixing `40/80` rejections & draw drops on 8 GB GPUs), `36,556/36,556` GPU addresses exact, `0` D3D12 debug-layer messages.
 - **8 GB Adaptive VRAM Pressure & Pool Counter Race Fix (`crates/larp-gpu`):** Separates title budget refusals from real arena exhaustion (`76–91% → 0.00%` stuck time at pressure stage 4 on 8 GB cards; `268,800` identical state transitions on 16 GB) plus thread-safe pool counter reads verified via Ghidra.
 - **Multi-GPU Selection & Pre-Flight D3D12 Check (`ABI-26`):** `IDXGIFactory6` high-performance adapter evaluation (`SM 6.6`, Binding Tier 3, WaveSize 32, Mesh Shaders, `SV_Barycentrics`) with clear error reporting instead of silent exit.
-- **Launcher UX & HUD (`apps/legend-launcher`, `crates/larp-gpu`):** Savegame/settings/controls importer with byte-for-byte verified backups & restore tests; Tear-Free default + VRR/FG guidance; RTX 50 3x/4x MFG unlock; native Ultrawide toggle; experimental 1440p override strictly scoped to 8 GB cards (`7.5–10 GiB`); full 1280×820 zero-clipping layout fix; dynamic `Legend vX.Y.Z` title bar in the `F9` performance HUD; corrected alias-pool threshold docs (`12 GiB`).
+- **Launcher UX & HUD (`apps/legend-launcher`, `crates/larp-gpu`)** — The four-tab layout fits at 1280×820. The launcher adds a savegame, settings and controls importer with byte-for-byte backup and restore checks, Tear-Free by default with VRR/FG guidance, RTX 50 3x/4x MFG, native ultrawide and an experimental 1440p override for 8 GB cards (`7.5 GiB ≤ VRAM < 10 GiB`). The medium `F9` HUD shows the dynamic `Legend vX.Y.Z` title bar and a live `drops / misses` integrity row. The alias-pool documentation now gives the correct `12 GiB` threshold.
 
 ### `v0.1.0 – v0.2.1` — Anti-Stutter Engine, Memory Resilience & Verified DXIL Optimizer
 - **Anti-micro-stutter & copy-queue overhaul:** Off-thread `Hosted::texture()` pre-creation, `SHADER_READ | COPY_SOURCE` mip rest states, 12 MiB FIFO streaming drain pacing, background `Host::sweep()`, 8-shard lock-striped `heapfeed` + single-list sweep-line disjoint `copy_spans`, early DMA overlap, per-queue `CardClock` decoupling (`GRAPHICS` vs. `COMPUTE`), batched `root_uav` allocation, and batched write-watch guard openings.
