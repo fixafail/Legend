@@ -2,8 +2,8 @@
 //! (`LARP_BENCH_FLIGHT=<route-file>` / `LARP_BENCH_SCOUT=1`) for build 1.0.2.1
 //! (RVAs from preferred base `0x140000000`).
 //!
-//! Strictly opt-in: when neither `LARP_BENCH_FLIGHT` nor `LARP_BENCH_SCOUT` is
-//! set, no detour is installed and zero runtime overhead is added.
+//! The frame hook is shared with the explicit `LARP_DISABLE_DOF` option.
+//! No detour is installed when all three options are off.
 //!
 //! ## Binary-verified hook mechanism (Ghidra `game_scarlett_master.exe`)
 //! Hooks `camManager::CommitRenderedFrame(camFrame *rcx)` at `title + 0x00F5_1CB0`
@@ -1726,6 +1726,10 @@ pub(crate) fn waiting_for_world() -> bool {
 
 const FRAME_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
+fn disable_dof_requested(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
+}
+
 /// One consumer-independent entry point for the rendered frame of build 1.0.2.1.
 /// Normal gameplay with stock depth of field installs no hook.
 ///
@@ -1735,7 +1739,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let flight_path = std::env::var_os("LARP_BENCH_FLIGHT").filter(|v| !v.is_empty());
     let scout_on = larp_core::switch::on("LARP_BENCH_SCOUT");
     let bench = flight_path.is_some() || scout_on;
-    let disable_dof = larp_core::switch::on("LARP_DISABLE_DOF");
+    let disable_dof = std::env::var("LARP_DISABLE_DOF").is_ok_and(|v| disable_dof_requested(&v));
     if !bench && !disable_dof {
         return;
     }
@@ -1988,6 +1992,16 @@ unsafe fn install_frame_hook(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disable_dof_requires_explicit_opt_in() {
+        for value in ["1", " on ", "ON", "TrUe", " true\n"] {
+            assert!(disable_dof_requested(value), "{value:?}");
+        }
+        for value in ["", " ", "0", "off", "false", "yes", "2", "ture", "onn", "1.0"] {
+            assert!(!disable_dof_requested(value), "{value:?}");
+        }
+    }
 
     #[test]
     fn frame_build_and_dof_fields_are_scoped() {
