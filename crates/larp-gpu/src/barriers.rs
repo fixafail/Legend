@@ -91,6 +91,13 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+
+// An undefined texture layout requires NO_ACCESS, not NONE. NONE would
+// promise no earlier/later use in the entire ExecuteCommandLists scope.
+// Title lists and our transfer brackets can reactivate the same subresource
+// within that scope (debug ID 1417). Its other users' stages are not known
+// at record time. ALL works on DIRECT and COMPUTE, without preserving data.
+const UNDEFINED_SYNC: u32 = SYNC_ALL;
 const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
@@ -274,10 +281,8 @@ pub(crate) fn layout_default_access_sync(layout: u32) -> (u32, u32) {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
-    // `LAYOUT_UNDEFINED` holds no access and must always pair with `SYNC_NONE`
-    // and `ACCESS_NO_ACCESS`.
     if layout == LAYOUT_UNDEFINED {
-        return (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE);
+        return (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, UNDEFINED_SYNC);
     }
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
@@ -396,8 +401,11 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let (sync, held) = if layout == LAYOUT_UNDEFINED {
+        (UNDEFINED_SYNC, ACCESS_NO_ACCESS)
+    } else {
+        (SYNC_ALL, ACCESS_COMMON)
+    };
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -1243,7 +1251,7 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) 
     const CQ_COPY_DST: u32 = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32;
     let layout = compute_layout(layout);
     if layout == LAYOUT_UNDEFINED {
-        return (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+        return (UNDEFINED_SYNC, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
     }
     let layout_mask = match layout {
         LAYOUT_COMMON => ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE,
@@ -2097,14 +2105,14 @@ mod tests {
             assert_ne!(actual_sync, SYNC_NONE, "concrete layout must never emit SYNC_NONE");
         }
 
-        // Only LAYOUT_UNDEFINED keeps (NO_ACCESS, SYNC_NONE), even if title gave other bits.
+        // Undefined can be reactivated in another list in the same execution scope.
         assert_eq!(
             side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_ALL),
         );
         assert_eq!(
             side(LAYOUT_UNDEFINED, ACCESS_COMMON, SYNC_ALL, false),
-            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_ALL),
         );
     }
 
@@ -2182,6 +2190,34 @@ mod tests {
     }
 
     #[test]
+    fn discard_and_reactivate_can_share_an_execute_scope() {
+        let sub = [1, 0, 0, 0, 0, 0];
+        let (layout, access, sync) = side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false);
+        for after in [true, false] {
+            let at = usize::from(after);
+            let mut t = Texture {
+                sync: [SYNC_COPY; 2],
+                access: [ACCESS_COPY_DEST; 2],
+                layout: [LAYOUT_COPY_DEST; 2],
+                resource: std::ptr::null_mut(),
+                sub,
+                flags: u32::from(!after),
+            };
+            t.sync[at] = sync;
+            t.access[at] = access;
+            t.layout[at] = layout;
+            let compute = sanitize_compute_texture(&t).unwrap();
+            for entry in [&t, &compute] {
+                assert_eq!(entry.sync[at], SYNC_ALL);
+                assert_eq!(entry.access[at], ACCESS_NO_ACCESS);
+                assert_eq!(entry.layout[at], LAYOUT_UNDEFINED);
+                assert_eq!(entry.sync[1 - at], SYNC_COPY);
+                assert_eq!((entry.flags, entry.sub), (t.flags, sub));
+            }
+        }
+    }
+
+    #[test]
     fn compute_texture_layout_access_scope_matrix() {
         use windows::Win32::Graphics::Direct3D12::*;
         let srv = ACCESS_SHADER_RESOURCE;
@@ -2214,7 +2250,7 @@ mod tests {
                     let (s, a, l) = compute_texture_side(scope, access, input);
                     assert_eq!(l, layout);
                     if l == LAYOUT_UNDEFINED {
-                        assert_eq!((s, a), (SYNC_NONE, ACCESS_NO_ACCESS));
+                        assert_eq!((s, a), (SYNC_ALL, ACCESS_NO_ACCESS));
                         continue;
                     }
                     assert_ne!(s, SYNC_NONE);
@@ -2373,7 +2409,7 @@ mod tests {
             assert_eq!(scq.access, cq_gr.access);
         }
 
-        // UNDEFINED layout forces SYNC_NONE / ACCESS_NO_ACCESS.
+        // Compute sanitization must preserve the execution scope for UNDEFINED.
         let undef = Texture {
             sync: [SYNC_ALL, SYNC_COPY],
             access: [ACCESS_COMMON, ACCESS_COPY_DEST],
@@ -2383,7 +2419,7 @@ mod tests {
             flags: 0,
         };
         let su = sanitize_compute_texture(&undef).expect("undefined-to-copy-dest transition");
-        assert_eq!(su.sync, [SYNC_NONE, SYNC_COPY]);
+        assert_eq!(su.sync, [SYNC_ALL, SYNC_COPY]);
         assert_eq!(su.access, [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]);
         assert_eq!(su.layout, [LAYOUT_UNDEFINED, LAYOUT_COPY_DEST]);
     }
