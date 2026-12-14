@@ -8,40 +8,42 @@
 
 ---
 
-## Why Legend? (What It Improves Over Stock LarpCity)
+## Why Legend?
 
-Legend is built around one simple rule: **smoother frame pacing and higher real performance without ever cutting graphics, dropping shaders, or sneaking in visual shortcuts.**
+Legend is built around one simple rule: **clean compatibility, steady frame pacing, and real engine fixes without ever cutting graphics, dropping shaders, or sneaking in visual shortcuts.**
 
-### 1. Dramatically Less Micro-Stutter & No 1-Second Streaming Freezes
-Open-world driving and flying feel noticeably smoother than stock LarpCity — even when GPU-bound with full hardware ray tracing:
-- **8.2× smaller worst-frame hitches** (`1,038.6 ms` freeze → `126.1 ms`) and **10× smaller frame-time jumps**
-- **~29% less frame-to-frame micro-stutter**, **+13% higher open-world FPS**, and **+30% higher minimum window FPS**
-- **~30% faster warm-start pipeline loading** and **1.23 GiB less system RAM usage**
-- Long-session VRAM and RAM leak fixes for 30+ minute play sessions
+### 1. Steady Frame Pacing, Streaming Resilience & Low Overhead
+Open-world driving and flying stay smooth even when GPU-bound with full hardware ray tracing:
+- **Eliminated 28–31 ms streaming buffer hitches:** Background `larp-mip-zero` priming cuts measured `28.7–31.1 ms` synchronous render-thread mip-buffer bursts down to `0.027 ms` within the existing 96 MiB cap.
+- **Dedicated Async Compute & low-stutter upload pipeline:** Lock-striped copy-queue batching, early DMA overlap, E-core worker quarantine, off-thread texture pre-creation, and streaming-pause synchronization keep frame pacing steady.
+- **Long-session stability & HDD safety:** Memory-leak fixes and self-healing OOM pool recovery for 30+ minute sessions, plus automatic DirectStorage cache protection on seek-bound HDDs and a custom SSD Cache Folder Picker.
 
-### 2. Unstripped Graphics — Zero Draw Drops, Zero Disabled Shaders
-Higher smoothness in Legend **never** comes from turning off in-game denoisers, hiding 540p/Series-S downgrades inside Series-X presets, or dropping draw calls. Instead, Legend fixes real rendering bugs at the root:
+### 2. Unstripped Graphics — Zero Draw Drops, Zero DXIL Validator Errors
+Performance and stability in Legend **never** come from turning off in-game denoisers, hiding Series S downgrades inside Series X presets, or dropping draw calls. Instead, Legend fixes real rendering and compiler bugs at the root:
+- **Zero DXIL validator errors (`152 → 0` across the full game corpus):** Fixed DXIL signature declaration order (`78 → 0`), unread packed water-shader input interpolation (`3 → 0`), and added an in-game **native mesh-shader output linker** (`71 → 0`, `241/241` Wave32 & Wave64 valid, `312/312` D3D12 debug-layer pipelines with `0` new errors; `25,765/25,765` offline validated modules).
+- **Windows AMD RDNA 2 / 3 / 4 crash fixes (`amdxc64.dll`):** Descriptor-heap scalarization (`LARP_HEAP_FIRST_LANE`), RDNA 2 non-uniform compute protection (`LARP_HEAP_NONUNIFORM`), native Wave64 fixes (`2,682/2,682` compute shaders validated offline), and sparse geometry tile-after-copy ordering (`LARP_TILES_AFTER_COPIES`).
 - **Clean shadows (no blocky road shadows):** Fixed a signed/unsigned bitfield bug affecting the game's tiled shadow shaders.
 - **Full hair rendering on 8 GB GPUs (`80/80` pipelines):** Fixed a host buffer-binding rejection that previously dropped up to half of all hair-strand compute pipelines on 8 GB cards.
 - **Correct 3D clouds & volumetric fog:** Fixed the 3D volume texture mip layout against AMD's reference address library (2.38 million corrupted bytes → `0`).
-- **Sharper roads, signs and distant textures.** Legend restores the title's secondary mip bias (`MipLODBiasSecondary`, word 12 of `CreateSamplerX`) for DLSS, FSR and Series S TAA2U. The sampler selects finer texture detail without adding a sharpening filter. This host change is `Cache: NONE`.
+- **Sharper roads, signs and distant textures:** Legend restores the title's secondary mip bias (`MipLODBiasSecondary`, word 12 of `CreateSamplerX`) for DLSS, FSR and Series S TAA2U — selecting finer texture detail without adding a sharpening filter (`Cache: NONE`).
 - **Crisper texture filtering & reflections:** Fixed `ANISO_POINT` sampler blurring (8 real title samplers) and preserved explicit cube-map LOD clamps across **29 pixel shaders (248 sites)** — verified bit-for-bit on real GPU hardware.
 - **Intact 16-bit surface & lighting data:** Fixed 16-bit packed typed buffer loads across all channel widths.
-- **All 86 replacement programs remain enabled.** Two ray-traced shadow shaders now use the correct memory addresses. Their inline ray queries are unchanged.
+- **All 86 replacement programs remain enabled:** Two ray-traced shadow shaders use corrected memory addresses with their inline ray queries unchanged.
 
 ### 3. Built & Tested for Both 8 GB and 16+ GB GPUs
-Every Legend release is cross-verified on **both** a real **8 GB VRAM / 16 GB RAM** system (Series S profile) and a **16 GB VRAM / 32 GB RAM** system (Series X profile) so fixes for one tier never break the other:
-- **Sharper nearby textures on 8 GB cards.** In the completed Series S comparisons, time at maximum VRAM pressure fell from 63–78% to 0%. The close-range detail band stayed active throughout both runs.
+Legend is designed and tested for both **8 GB VRAM / 16 GB RAM** systems (Series S profile) and **16+ GB VRAM / 32 GB RAM** systems (Series X profile), with dedicated live 8 GB hardware verification on major platform updates:
+- **Sharper nearby textures on 8 GB cards (verified in `v0.3.0`):** In the completed Series S comparisons on RTX 3060 Ti (8 GB / 16 GB RAM), time at maximum VRAM pressure fell from `63–78%` to `0.00%`, and the close-range detail band stayed active for `100%` of both runs.
 - **Auto-protected hardware presets:** Automatically configures safe, crash-free defaults for your detected GPU, VRAM, RAM, and monitor — plus an optional **experimental 1440p override** for 8 GB cards.
 
 ### 4. Tear-Free by Default, Modern Display Features & Built-In HUD
 - **Tear-Free presentation out of the box** (with an explicit **Allow Tearing (Low Latency · VRR)** toggle for G-SYNC / FreeSync users; Frame Generation launches automatically preserve tearing as required).
-- **Upscaling & Frame Generation:** Supports DLSS, FSR, DittoSR, Frame Generation (including **3x / 4x DLSS Multi-Frame Generation** on RTX 50 Blackwell GPUs with >8 GB VRAM), NVIDIA Reflex, HDR10, and native **21:9 / 32:9 Ultrawide**.
-- **Built-in `Legend` telemetry HUD (`F9`)** — Track live FPS, 1% and 0.1% lows, the frametime graph and VRAM pools. The medium panel also shows `drops / misses`, the running totals of dropped work and shader cache misses.
+- **Upscaling & Display Controls:** Supports DLSS, FSR, DittoSR, Frame Generation (including **3x / 4x DLSS Multi-Frame Generation** on RTX 50 Blackwell GPUs with >8 GB VRAM), NVIDIA Reflex, **HDR10 (+ Paper White nits)**, **Skip Game Intro**, optional **Disable Depth of Field**, and native **21:9 / 32:9 Ultrawide**.
+- **Built-in `Legend` telemetry HUD (`F9`):** Track live FPS, 1% and 0.1% lows, the frametime graph and VRAM pools. The medium panel also shows `drops / misses`, the running totals of dropped work and shader cache misses.
 
-### 5. Safe Savegame & Settings Migration — Zero Lost Saves
+### 5. Safe Savegame Migration & Foreign `settings.ini` Guard
 - **Built-in Importer (`SYSTEM & CACHE` tab):** Safely migrate your savegames, `settings.ini`, and `controls.ini` from another installation with a file-by-file preview.
-- **Byte-for-byte verified Auto-Backup:** Before anything is overwritten, Legend creates a timestamped backup under `data\backups\` and verifies **every single file byte-for-byte**. Your original source folder is strictly read-only, and Legend's built-in updater never touches your saves.
+- **Foreign & Risky `settings.ini` Guard:** Automatically detects leftover foreign keys from other setups and risky `[untested]` VRAM/texture overrides on `≤ 8 GB` cards (strictly read-only), with safe 1-click cleanup backed by a byte-verified backup.
+- **Byte-for-byte verified Auto-Backup:** Before anything is overwritten, Legend creates a timestamped backup under `data\backups\` and verifies **every single file byte-for-byte**. Your original game folder is strictly read-only, and Legend's built-in updater never touches your saves.
 
 ### 6. One Portable Executable — Zero Setup Hassle
 - **Single binary (`Legend-FAC.exe`):** Combines the native C64/Amiga-inspired launcher, lossless `settings.ini` editor, SHA-256-verified GitHub auto-updater, and the game runtime — no Electron, no WebView2, no background bloat.
@@ -69,27 +71,20 @@ Every Legend release is cross-verified on **both** a real **8 GB VRAM / 16 GB RA
 
 ---
 
-## Measured Performance: Legend vs. Stock LarpCity
+## Verified Measurements (`v0.3.x`)
 
-Side-by-side A/B measurement on identical hardware, settings, save state, and a matched 330-second open-world 3D route (menu/loading excluded, 100% warm cache, both clean exit `0` with `0` errors and `0` dropped draws):
+Measured on the deterministic 60-second Vice City flight (`tools/bench/routes/vice_city_player_60s.flight` + `vice_city_camera.pad`, warm shader cache, 10 s warmup, 0 errors and 0 dropped draws):
 
-> **Test System:** NVIDIA GeForce RTX 4080 16 GB · Intel Core i9-12900K · 32 GB RAM · Windows 10 22H2 · `series-x` · `2560×1440` Borderless · DLSS Ultra Quality (`1968×1104` internal) · Full Hardware Ray Tracing (DXR Tier 1.2) · Frame Generation Off · Reflex On.
+> **16 GB Test System:** NVIDIA GeForce RTX 4080 16 GB · Intel Core i9-12900K · 32 GB RAM · NVIDIA 596.49 · `series-x` · `2560×1440` Borderless · DLSS Quality · Full Hardware Ray Tracing (DXR Tier 1.2) · Frame Generation Off · Reflex On.
 
-| Metric (Pure 3D Gameplay) | Stock LarpCity | **Legend** | **Improvement** |
-|---|---:|---:|---:|
-| **3D Average FPS (`≥ 500 draws`, 330 s)** | 33.46 FPS | **36.58 FPS** | **+9.3% (+3.12 FPS)** |
-| **3D Median FPS** | 31.70 FPS | **36.05 FPS** | **+13.7% (+4.35 FPS)** |
-| **Heavy Open-World 3D FPS (`≥ 2000 draws`)** | 31.01 FPS | **35.03 FPS** | **+13.0% (+4.02 FPS)** |
-| **Minimum Window FPS** | 21.1 FPS | **27.5 FPS** | **+30.3% (+6.4 FPS)** |
-| **1% Low (`P99` Frame Time)** | 55.2 ms (18.1 FPS) | **50.2 ms (19.9 FPS)** | **−5.0 ms (+9.9% FPS)** |
-| **Worst Single-Frame Hitch** | 1,038.6 ms *(>1 s freeze)* | **126.1 ms** | **8.2× smaller (−87.9%)** |
-| **Frame-to-Frame Micro-Stutter (Heavy 3D)** | 4.35 ms | **3.10 ms** | **−28.7% less jitter** |
-| **Largest Frame-to-Frame Jump** | 1,021.6 ms | **102.6 ms** | **10× smoother (−90.0%)** |
-| **Warm-Start Pipeline Load** | 21.83 s *(83,765 PSOs)* | **15.33 s *(88,688 PSOs)*** | **−29.8% faster** |
-| **Peak System RAM (`WorkingSet`)** | 13,032 MiB | **11,768 MiB** | **−1.23 GiB less RAM** |
-| **Errors / Dropped Draws / Crashes** | 0 / 0 / 0 | **0 / 0 / 0** | **100% clean** |
+| Release / Verification Run | Flights | Avg FPS | 1% Low | 0.1% Low | Worst / P95 | Errors / Drops / Misses | Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`v0.3.1` final RC (`82e0179`)** | 1× 60 s | **37.47 FPS** | **31.02 FPS** | **29.88 FPS** | `34.61 ms` worst · `1.10 ms` ΔP95 | `0 / 0 / 0` | Mip read-buffer priming (`28.7–31.1 ms → 0.027 ms`) |
+| **`v0.3.2` (`cce8ac1` / FX03 RC)** | 4× 60 s | **37.02 FPS** | **26.41 FPS** | **18.82 FPS** | `30.73 ms` P95 · `0.0000 m` drift | `0 / 0 / 0` | `152 → 0` DXIL validator errors, streaming-pause sync, `settings.ini` guard |
 
-**8 GB verification · RTX 3060 Ti, 16 GB RAM, Series S.** In two completed 1080p comparison runs per version before the final sampler and shadow updates, the v0.3.0 candidate created `80/80` hair pipelines (v0.2.1 created `40/80`) and reduced dropped draws per frame from `9–15` to `0`. Time at VRAM pressure stage 4 fell from `63–78%` to `0.00%`. The close-range texture band stayed active for `100%` of each run, up from `10–36%`. Peak process RAM fell by about 500 MiB. Both scored candidate runs recorded zero errors, panics, crashes or drops. Experimental 1440p also passed a separate short test.
+*Honest note on run variance: Open-world traffic, pedestrian, and streaming simulation still introduce natural run-to-run variance across flights. `v0.3.2` focuses on complete DXIL shader compliance (`152 → 0`), streaming-pause synchronization, and `settings.ini` safety rather than promised FPS gains over `v0.3.1`.*
+
+**8 GB live verification (`v0.3.0` · RTX 3060 Ti, 16 GB RAM, Series S, 1080p):** In two completed 1080p comparison runs per version during the `v0.3.0` sign-off, Legend created `80/80` hair pipelines (`v0.2.1` created `40/80`) and reduced dropped draws per frame from `9–15` to `0`. Time at VRAM pressure stage 4 fell from `63–78%` to `0.00%`. The close-range texture band stayed active for `100%` of each run (up from `10–36%`), peak process RAM fell by ~500 MiB, and both scored runs recorded `0` errors, panics, crashes, or drops. *(Live 8 GB and native AMD/Intel hardware testing for `v0.3.1`/`v0.3.2` relies on offline Wave32/Wave64 corpus validation, D3D12 debug-layer pipeline checks, and unit tests.)*
 
 ---
 
