@@ -121,6 +121,18 @@ To keep upstream fixes from `larpcity/larp` cleanly cherry-pickable with minimal
 | **Upscaling & Display** | DLSS, FSR, DittoSR, Frame Generation (Streamline / MVFG / FSR), Reflex, HDR10, Ultrawide |
 | **Input & Audio** | Raw Input Mouse & Keyboard, native DualSense / DualShock 4 HID (USB & BT) + haptics, XMA2 & Opus audio |
 
+### `v0.3.2` — Zero DXIL Validator Errors, Streaming-Pause Sync & `settings.ini` Guard
+- **Complete DXIL validator compliance (`crates/larp-shader`, `crates/larp-gpu`, `Cache: FULL`):**
+  - **Stable DXIL signature declaration order (`emit/container.rs`):** Preserves original declaration order within signature rows instead of re-sorting by column, eliminating **78** DXIL validator errors without altering shader math or signature masks.
+  - **Water-shader packed input interpolation (`emit/shader.rs`):** Matches four provably unread packed float inputs across three water pixel shaders to their flat-interpolated siblings, eliminating **3** interpolation errors while keeping all read inputs and disassembly math identical.
+  - **Native mesh-shader output linker (`emit/mesh_link.rs`, `pipeline/host.rs`, `shader_cache.rs`, active in-game):** Links the **71** oversized mesh shaders (>32 KiB full output interface) against their paired pixel consumers, pruning only complete generic output fields unread by the pixel shader and extending cache keys with the consumer interface (**241/241** Wave32 & Wave64 variants valid, **312/312** native D3D12 debug-layer pipelines with `0` new errors).
+  - **Offline compute/vertex full-interface validation (`emit/bitcode/mesh_compute.rs`):** Adds an offline compute+vertex translation path for standalone corpus validation without a paired pixel shader (**25,765/25,765** DXIL modules validated with `0` errors across Wave32 & Wave64; `6,014,000` bytes GPU readback identical; runtime keeps the native mesh linker active).
+- **Streaming-pause & benchmark synchronization (`crates/larp-hle`):**
+  - Keeps player-flight synchronization and scripted input playback aligned across short in-engine streaming pauses (`<= 2 s` static-bounds waits) with bounded camera advance (`<= 250 ms`), fixing two boundary edge cases.
+  - Isolates extra pause-observer, DirectStorage timing, and frame-history telemetry strictly behind `--features diagnostics` (zero overhead in release builds) and removes redundant timer queries and mutex contention.
+- **Foreign & risky `settings.ini` guard (`apps/legend-launcher`, `Cache: NONE`):**
+  - Detects foreign `settings.ini` keys from other setups and risky `[untested]` VRAM/texture overrides on `<= 8 GB` GPUs strictly read-only, and offers safe 1-click cleanup backed by a timestamped, byte-for-byte verified backup under `data\backups\` while keeping the game folder strictly read-only.
+
 ### `v0.3.1` — AMD RDNA 2/3/4 Stability, Streaming Stutter Fix & Launcher QoL
 - **Windows AMD RDNA 2/3/4 crash fixes (`crates/larp-shader`, `crates/larp-gpu`, `Cache: FULL`):**
   - **Pixel descriptor-heap scalarization (`LARP_HEAP_FIRST_LANE`, default ON on native Windows AMD):** Inserts `dx.op.waveReadLaneFirst.i32` ahead of the view-heap clamp on uniform dynamic pixel-shader heap indices, preventing `amdxc64.dll` `0x887A0006` GPU page faults on world entry (e.g. `pixel 59b1ba494f18c894` on RX 6000/7000). Adapted from `iceboerg00/larp-amd` (`5d7f95f`, `9fc9808`) and `larpcity/larp` (`GPL-3.0-or-later`).
