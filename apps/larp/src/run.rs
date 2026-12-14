@@ -321,7 +321,9 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // Start only after setup succeeds, immediately before title code can run.
-    // The guard joins its worker before the mapped image is released.
+    // Both guards join their workers before the mapped image is released.
+    #[cfg(feature = "diagnostics")]
+    let _pause_watch = larp_hle::benchflight::diagnostics::watch_streaming_pauses(&hash, &image);
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
     let main =

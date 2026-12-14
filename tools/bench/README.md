@@ -77,3 +77,7 @@ Für diesen Stadtkurs im obigen Aufruf die Routenoption durch beide folgenden Ze
 ~~~
 
 Der Spieler folgt der Kamera mit drei Metern Sollabstand und ausgeschalteter Kollision. Die Bridge verlangt die bestätigte Rückkehr zur Ausgangsposition und zum ursprünglichen Kollisionszustand. Für eine Bildkontrolle zusätzlich `--capture-keyframes` verwenden (0,2 s Intervall). Bei Zeitmessungen die Bildausgabe auslassen. Nur Läufe mit gleicher Route, Eingabe, Aufzeichnung und gleichem Profil direkt vergleichen. Die alte Referenzroute bewegt ausschließlich die Kamera.
+
+Bei `player_flight` folgen Eingaben wie `b24s` und `b25s` der zuletzt gesetzten Kameraposition auf der Zeitachse der Route. Der Pad-Poller übernimmt sie bei der ersten Abfrage ab dem jeweiligen Zeitpunkt. Die Länge eines Tastendrucks in Millisekunden bleibt Echtzeit.
+
+Bei einer reinen Streaming-Pause hält die Fluguhr bis einschließlich 2.000 ms an. Erst ein wieder aktiver Spielzustand innerhalb dieser Frist erlaubt die Fortsetzung oder den Abschluss am Ziel. Ein langer Frame bewegt die Kamera um höchstens 250 ms weiter. Die FPS-Messung zählt die tatsächlichen Framezeiten einschließlich der Pause. Für direkte FPS-Vergleiche die im Log gemeldeten Pausen und begrenzten Schritte getrennt ausweisen und Läufe ohne Eingriff der Fluguhr miteinander vergleichen.

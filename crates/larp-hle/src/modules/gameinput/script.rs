@@ -18,6 +18,10 @@
 //!         trigger <l|r> <v>       0 to 1; 0 hands it back to the host
 //! ```
 //!
+//! For player flights, b-times follow the last applied camera step, including
+//! streaming holds and the limit on long frames. Other benchmarks use real
+//! elapsed time. Press durations always use real milliseconds.
+//!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
@@ -221,10 +225,12 @@ impl Scripted {
         }
         let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
+        // All steps in one poll must observe the same camera tick.
+        let benchmark = crate::benchflight::elapsed(now);
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
-            When::Benchmark(at) => crate::benchflight::elapsed(now).is_some_and(|t| t >= at),
+            When::Benchmark(at) => benchmark.is_some_and(|t| t >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);

@@ -11,7 +11,7 @@ const FOCUS_POSITION: usize = 0x0ab5_6f30;
 
 // A player can disappear between the two reads. Copy from our own mapped
 // image through the OS so a stale address yields a missing observation.
-fn copy<const N: usize>(address: usize) -> Option<[u8; N]> {
+pub(super) fn copy<const N: usize>(address: usize) -> Option<[u8; N]> {
     let mut buffer = [0; N];
     let mut read = 0;
     // SAFETY: local buffer of exactly N bytes, valid length pointer. No

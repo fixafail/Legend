@@ -85,6 +85,10 @@ mod on {
         pub(crate) fn now() -> Stamp {
             Stamp(Instant::now())
         }
+
+        pub(crate) fn age_at(self, now: Instant) -> std::time::Duration {
+            now.saturating_duration_since(self.0)
+        }
     }
 
     const PHASES: usize = 5;

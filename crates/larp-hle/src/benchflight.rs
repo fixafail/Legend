@@ -22,6 +22,8 @@
 //! Measurement starts after the gameplay director settles. Controller inputs
 //! come through GameInput and movement is measured on the local player.
 
+#[cfg(feature = "diagnostics")]
+pub mod diagnostics;
 mod gameplay;
 mod observation;
 mod player_flight;
@@ -182,20 +184,52 @@ thread_local! {
 }
 
 static ENGINE: OnceLock<Mutex<BenchEngine>> = OnceLock::new();
-static MEASUREMENT: OnceLock<Instant> = OnceLock::new();
+static MEASUREMENT: OnceLock<InputClock> = OnceLock::new();
 static MEASURING: AtomicBool = AtomicBool::new(false);
+
+/// Player flights publish each accepted camera time. Extrapolating from the
+/// last tick could fire an input during a pause or the part of a long frame
+/// that the camera will never advance through.
+struct InputClock {
+    started: Instant,
+    player_ns: Option<AtomicU64>,
+}
+
+impl InputClock {
+    fn new(started: Instant, player_flight: bool) -> Self {
+        Self {
+            started,
+            player_ns: player_flight.then(|| AtomicU64::new(0)),
+        }
+    }
+
+    fn publish(&self, t: Duration) {
+        if let Some(ns) = &self.player_ns {
+            let value = u64::try_from(t.as_nanos()).unwrap_or(u64::MAX);
+            ns.store(value, Ordering::Release);
+        }
+    }
+
+    fn elapsed(&self, now: Instant) -> Option<Duration> {
+        let wall = now.checked_duration_since(self.started)?;
+        Some(match &self.player_ns {
+            Some(ns) => Duration::from_nanos(ns.load(Ordering::Acquire)),
+            None => wall,
+        })
+    }
+}
 
 /// A route is run once per process. The pad poller must never lock the camera.
 pub(crate) fn elapsed(now: Instant) -> Option<Duration> {
     if !MEASURING.load(Ordering::Acquire) {
         return None;
     }
-    now.checked_duration_since(*MEASUREMENT.get()?)
+    MEASUREMENT.get()?.elapsed(now)
 }
 
-fn begin_measurement(now: Instant) {
+fn begin_measurement(now: Instant, player_flight: bool) {
     larp_gpu::capture::bench_start();
-    let _ = MEASUREMENT.set(now);
+    let _ = MEASUREMENT.set(InputClock::new(now, player_flight));
     MEASURING.store(true, Ordering::Release);
 }
 
@@ -733,6 +767,8 @@ enum FlightPhase {
 
 struct BenchEngine {
     mode: Mode,
+    #[cfg(feature = "diagnostics")]
+    recent: diagnostics::RecentFrames,
 }
 
 /// Keep the original integer names for existing routes. A sub-second
@@ -887,62 +923,15 @@ impl WorldFlags {
     }
 }
 
-/// Frames the camera hook saw lately ([`RECENT`]): when each came and the
-/// time since the one before, for a line that explains an abort.
-struct RecentFrames {
-    last: Option<Instant>,
-    gaps: std::collections::VecDeque<(Instant, Duration)>,
-}
-
-/// How far back [`RecentFrames`] looks.
-const RECENT: Duration = Duration::from_secs(2);
-
-impl RecentFrames {
-    const fn new() -> Self {
-        RecentFrames {
-            last: None,
-            gaps: std::collections::VecDeque::new(),
-        }
-    }
-
-    fn seen(&mut self, now: Instant) {
-        if let Some(last) = self.last.replace(now) {
-            self.gaps
-                .push_back((now, now.saturating_duration_since(last)));
-        }
-        while self
-            .gaps
-            .front()
-            .is_some_and(|&(at, _)| now.saturating_duration_since(at) > RECENT)
-        {
-            self.gaps.pop_front();
-        }
-    }
-
-    fn longest(&self) -> Option<Duration> {
-        self.gaps.iter().map(|&(_, gap)| gap).max()
-    }
-}
-
-static RECENT_FRAMES: Mutex<RecentFrames> = Mutex::new(RecentFrames::new());
-
-/// Why a player flight stopped, in words: the world condition that failed
-/// (or the player flight's own refusal to follow, `refused`), how long the
-/// flight had waited for a streaming pause ([`FlightClock`]), the longest
-/// frame of the last [`RECENT`] and what DirectStorage held.
-fn abort_cause(
-    world: &WorldFlags,
-    refused: bool,
-    waited: Option<Duration>,
-    longest_frame: Option<Duration>,
-    backlog: Option<crate::modules::dstorage::Backlog>,
-) -> String {
+/// Explain a rejected flight even when detailed diagnostics are disabled.
+fn abort_cause(world: &WorldFlags, refused: bool, waited: Option<Duration>) -> String {
     const REFUSED: &str = "the player flight stopped following the camera (the player must stay at least 1 m \
                            behind it and within 12 m of it)";
     let mut cause = match (refused, world.is_live()) {
         (true, true) => format!("the world is live; {REFUSED}"),
         (true, false) => format!("{REFUSED}; the world: {}", world.why_not()),
-        (false, _) => world.why_not(),
+        (false, true) => "the world resumed after the streaming deadline".to_owned(),
+        (false, false) => world.why_not(),
     };
     if let Some(waited) = waited {
         cause.push_str(&format!(
@@ -950,17 +939,6 @@ fn abort_cause(
             waited.as_millis(),
             STREAMING_HOLD_MAX.as_millis()
         ));
-    }
-    match longest_frame {
-        Some(frame) => cause.push_str(&format!(
-            "; longest frame of the last 2 s {} ms",
-            frame.as_millis()
-        )),
-        None => cause.push_str("; no frame timed yet"),
-    }
-    match backlog {
-        Some(backlog) => cause.push_str(&format!("; {backlog}")),
-        None => cause.push_str("; DirectStorage not started"),
     }
     cause
 }
@@ -1032,6 +1010,10 @@ impl ClockStep {
             ClockStep::Fly { t, .. } | ClockStep::Hold { t, .. } | ClockStep::Stop { t, .. } => t,
         }
     }
+
+    fn finishes(&self, duration_s: f64) -> bool {
+        matches!(self, Self::Fly { t, .. } if t.as_secs_f64() >= duration_s)
+    }
 }
 
 impl FlightClock {
@@ -1045,7 +1027,15 @@ impl FlightClock {
         let frame = now.saturating_duration_since(self.last.replace(now).unwrap_or(started));
         if let Some((since, t)) = self.hold {
             let waited = now.saturating_duration_since(since);
-            if world.is_live() {
+            // Check the deadline even if this is the first live tick after the pause.
+            let live = world.is_live();
+            if waited > STREAMING_HOLD_MAX || (!live && !world.streaming_only()) {
+                return ClockStep::Stop {
+                    t,
+                    waited: Some(waited),
+                };
+            }
+            if live {
                 // Fly on from where the pause began, without a jump.
                 self.hold = None;
                 self.holds += 1;
@@ -1055,12 +1045,6 @@ impl FlightClock {
                     t: self.flight_time(started, now),
                     waited: Some(waited),
                     long: None,
-                };
-            }
-            if !world.streaming_only() || waited > STREAMING_HOLD_MAX {
-                return ClockStep::Stop {
-                    t,
-                    waited: Some(waited),
                 };
             }
             return ClockStep::Hold { t, long: None };
@@ -1084,94 +1068,6 @@ impl FlightClock {
         }
         self.hold = Some((now, t));
         ClockStep::Hold { t, long }
-    }
-}
-
-/// Polls of the title's streaming pause ([`watch_streaming_pauses`]).
-const PAUSE_POLL: Duration = Duration::from_millis(20);
-/// Streaming pauses shorter than this are not logged.
-const PAUSE_LOGGED: Duration = Duration::from_millis(100);
-
-/// One streaming pause at a time, as polls see it.
-#[derive(Default)]
-struct PauseWatch {
-    since: Option<Instant>,
-    reached: bool,
-}
-
-#[derive(Debug, PartialEq)]
-enum PauseEvent {
-    /// The pause has lasted [`PAUSE_LOGGED`]: the moment to look at what
-    /// holds it.
-    Reached,
-    /// A pause that reached [`PAUSE_LOGGED`] ended, after this long.
-    Ended(Duration),
-}
-
-impl PauseWatch {
-    fn step(&mut self, now: Instant, held: bool) -> Option<PauseEvent> {
-        match (self.since, held) {
-            (None, true) => {
-                self.since = Some(now);
-                self.reached = false;
-                None
-            }
-            (Some(since), true)
-                if !self.reached && now.saturating_duration_since(since) >= PAUSE_LOGGED =>
-            {
-                self.reached = true;
-                Some(PauseEvent::Reached)
-            }
-            (Some(since), false) => {
-                self.since = None;
-                std::mem::take(&mut self.reached)
-                    .then(|| PauseEvent::Ended(now.saturating_duration_since(since)))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Logs each time the title holds game time for its streaming (category 2
-/// of `SYS_PAUSE`, [`SYS_PAUSE_STREAMING`]) for at least [`PAUSE_LOGGED`]:
-/// how long, and what DirectStorage held [`PAUSE_LOGGED`] into it. In
-/// every run of the verified build, benchmark or not; it reads the flag
-/// every [`PAUSE_POLL`] and writes nothing to the title.
-fn watch_streaming_pauses(base: usize) {
-    let spawned = std::thread::Builder::new().name("larp-pause-watch".into()).spawn(move || {
-        let mut watch = PauseWatch::default();
-        let mut backlog = None;
-        let mut pauses = 0u64;
-        loop {
-            std::thread::sleep(PAUSE_POLL);
-            // SAFETY: verified build 1.0.2.1 RVA inside mapped `.data`; a
-            // byte the title writes, only read here.
-            let sys_pause = unsafe { std::ptr::read_volatile((base + SYS_PAUSE) as *const u8) };
-            match watch.step(Instant::now(), sys_pause & SYS_PAUSE_STREAMING != 0) {
-                Some(PauseEvent::Reached) => backlog = crate::modules::dstorage::backlog(),
-                Some(PauseEvent::Ended(held)) => {
-                    pauses += 1;
-                    let then = backlog.take();
-                    if pauses <= 64 || pauses.is_power_of_two() {
-                        let then = then.map_or_else(
-                            || "DirectStorage not started".to_owned(),
-                            |b| b.to_string(),
-                        );
-                        tracing::info!(
-                            "streaming pause {pauses}: the title held game time for {} ms until \
-                             the static collision (StaticBounds) around the player was loaded; \
-                             {} ms into it: {then}",
-                            held.as_millis(),
-                            PAUSE_LOGGED.as_millis(),
-                        );
-                    }
-                }
-                None => {}
-            }
-        }
-    });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "streaming pause watch: thread not started");
     }
 }
 
@@ -1767,12 +1663,10 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
         let world = unsafe { WorldFlags::read(base, live_pos) };
         let is_live = world.is_live();
         let now = Instant::now();
-        RECENT_FRAMES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .seen(now);
-
-        let mut engine = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = engine_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let engine = &mut *guard;
+        #[cfg(feature = "diagnostics")]
+        engine.recent.seen(now);
         match &mut engine.mode {
             Mode::Gameplay { route, run } => {
                 let ready = is_live && (!route.skip_cutscenes || WORLD_CLEAN.load(Ordering::Acquire));
@@ -1924,7 +1818,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                                 route.duration_s, speed_kmh, sp.total_len(),
                                 p0.x, p0.y, p0.z, h, m, s
                             );
-                            begin_measurement(now);
+                            begin_measurement(now, route.player_flight);
                             if route.capture_interval_s > 0.0 {
                                 larp_gpu::capture::request_named("bench-t00s");
                             }
@@ -1986,20 +1880,14 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                                 tracing::error!(
                                     "[bench-flight] lost player flight at t={elapsed:.3} live={is_live} native={live_pos:?}"
                                 );
-                                let longest_frame = RECENT_FRAMES
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .longest();
-                                tracing::info!(
-                                    "[bench-flight] abort cause: {}",
-                                    abort_cause(
-                                        &world,
-                                        !stopped,
-                                        waited,
-                                        longest_frame,
-                                        crate::modules::dstorage::backlog()
-                                    )
+                                let cause = abort_cause(&world, !stopped, waited);
+                                #[cfg(feature = "diagnostics")]
+                                let cause = diagnostics::with_details(
+                                    cause,
+                                    engine.recent.longest(),
+                                    crate::modules::dstorage::backlog(),
                                 );
+                                tracing::info!("[bench-flight] abort cause: {cause}");
                                 *phase = reject_player_flight(now, pos, fwd);
                                 return;
                             }
@@ -2030,20 +1918,31 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                             }
                         }
                         unsafe { write_cam_frame(frame_ptr, pos, fwd, route.fov_deg, false) };
+                        if let Some(input) = MEASUREMENT.get() {
+                            input.publish(if elapsed > route.duration_s {
+                                Duration::from_secs_f64(route.duration_s)
+                            } else {
+                                step.t()
+                            });
+                        }
 
                         if elapsed < route.duration_s {
                             capture_tick(route, elapsed, *ticks, next_capture_s);
                         }
 
+                        // A pause can begin on the very tick that reaches the endpoint.
+                        let finished = step.finishes(route.duration_s);
+                        let progress = elapsed >= *next_progress_s && elapsed < route.duration_s;
                         if route.trace_positions {
                             let director = observation::director(base);
                             if last_director.replace(director) != Some(director)
-                                || elapsed >= *next_progress_s || elapsed >= route.duration_s
+                                || progress
+                                || finished
                             {
                                 observation::log(base, elapsed, live_pos, pos, director);
                             }
                         }
-                        if elapsed >= *next_progress_s && elapsed < route.duration_s {
+                        if progress {
                             tracing::info!(
                                 "[bench-flight] PROGRESS t={:.2}s dist_m={:.1} speed_kmh={:.1} ticks={} pos=({:.2}, {:.2}, {:.2})",
                                 elapsed, dist_m, speed_mps * 3.6, *ticks, pos.x, pos.y, pos.z
@@ -2051,7 +1950,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                             *next_progress_s += 5.0;
                         }
 
-                        if elapsed >= route.duration_s {
+                        if finished {
                             finish_measurement(&route.name);
                             if route.capture_interval_s > 0.0 {
                                 larp_gpu::capture::request_named("bench-end");
@@ -2179,9 +2078,6 @@ fn disable_dof_requested(value: &str) -> bool {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let verified = blake3_hex.eq_ignore_ascii_case(FRAME_BUILD);
-    if verified {
-        watch_streaming_pauses(base);
-    }
     let flight_path = std::env::var_os("LARP_BENCH_FLIGHT").filter(|v| !v.is_empty());
     let scout_on = larp_core::switch::on("LARP_BENCH_SCOUT");
     let bench = flight_path.is_some() || scout_on;
@@ -2315,7 +2211,11 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         Mode::ScoutOnly { last_log: None }
     };
 
-    let _ = ENGINE.set(Mutex::new(BenchEngine { mode }));
+    let _ = ENGINE.set(Mutex::new(BenchEngine {
+        mode,
+        #[cfg(feature = "diagnostics")]
+        recent: diagnostics::RecentFrames::default(),
+    }));
     BASE.store(base, Ordering::Release);
 
     // Install optional build-1.0.2.1 IIS auto-confirm & cutscene-teardown hooks
@@ -2484,6 +2384,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "diagnostics")]
     #[test]
     fn the_abort_cause_names_the_condition_the_longest_frame_and_the_backlog() {
         let streaming = WorldFlags {
@@ -2498,10 +2399,8 @@ mod tests {
             last_submit: Some(Duration::from_millis(9)),
             workers: 4,
         };
-        let cause = abort_cause(
-            &streaming,
-            false,
-            Some(Duration::from_millis(2_064)),
+        let cause = diagnostics::with_details(
+            abort_cause(&streaming, false, Some(Duration::from_millis(2_064))),
             Some(Duration::from_millis(97)),
             Some(backlog),
         );
@@ -2517,10 +2416,8 @@ mod tests {
             ),
             "{cause}"
         );
-        let follow = abort_cause(
-            &live_world(),
-            true,
-            None,
+        let follow = diagnostics::with_details(
+            abort_cause(&live_world(), true, None),
             Some(Duration::from_millis(331)),
             None,
         );
@@ -2533,7 +2430,7 @@ mod tests {
             "{follow}"
         );
         // A refusal while a streaming pause is waited out names both.
-        let held = abort_cause(&streaming, true, None, None, None);
+        let held = abort_cause(&streaming, true, None);
         assert!(
             held.starts_with("the player flight stopped following the camera")
                 && held
@@ -2651,6 +2548,61 @@ mod tests {
     }
 
     #[test]
+    fn a_late_first_live_tick_cannot_hide_a_streaming_timeout() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut clock = FlightClock::default();
+        assert_eq!(clock.step(t0, at(70), &streaming_world()), hold(70, None));
+        let late = clock.step(t0, at(2_071), &live_world());
+        assert_eq!(late, stop(70, Some(2_001)));
+        assert_eq!((clock.holds, clock.held), (0, Duration::ZERO));
+        assert!(!late.finishes(0.070));
+        let cause = abort_cause(&live_world(), false, Some(Duration::from_millis(2_001)));
+        assert!(
+            cause.contains("streaming deadline") && cause.contains("2001 ms"),
+            "{cause}"
+        );
+    }
+
+    #[test]
+    fn a_pause_on_the_last_step_requires_a_live_tick_to_finish() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut clock = FlightClock::default();
+        let held = clock.step(t0, at(200), &streaming_world());
+        assert_eq!(held, hold(200, None));
+        assert!(!held.finishes(0.2));
+        let resumed = clock.step(t0, at(2_200), &live_world());
+        assert_eq!(resumed, fly(200, Some(2_000), None));
+        assert!(resumed.finishes(0.2));
+        assert!(!resumed.finishes(0.201));
+    }
+
+    #[test]
+    fn player_inputs_follow_camera_steps_across_pauses_and_long_frames() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let at = |m| t0 + ms(m);
+        let mut clock = FlightClock::default();
+        let player = InputClock::new(t0, true);
+        let ordinary = InputClock::new(t0, false);
+        assert_eq!(player.elapsed(t0), Some(Duration::ZERO));
+        let held = clock.step(t0, at(70), &streaming_world());
+        player.publish(held.t());
+        assert_eq!(player.elapsed(at(1_570)), Some(ms(70)));
+        let resumed = clock.step(t0, at(2_070), &live_world());
+        player.publish(resumed.t());
+        // A poll inside the next long frame cannot run ahead of the camera.
+        assert_eq!(player.elapsed(at(2_459)), Some(ms(70)));
+        let next = clock.step(t0, at(2_460), &live_world());
+        assert_eq!(next, fly(320, None, Some(390)));
+        player.publish(next.t());
+        ordinary.publish(next.t());
+        assert_eq!(player.elapsed(at(2_460)), Some(ms(320)));
+        assert_eq!(ordinary.elapsed(at(2_460)), Some(ms(2_460)));
+    }
+
+    #[test]
     fn the_flight_clock_stops_the_flight_for_a_long_pause_or_any_other_reason() {
         let streaming = streaming_world();
         let menu = WorldFlags {
@@ -2676,44 +2628,6 @@ mod tests {
         assert_eq!(clock.step(t0, at(170), &both), stop(70, Some(100)));
         // Stopping counts no pause as waited out.
         assert_eq!((clock.holds, clock.held), (0, Duration::ZERO));
-    }
-
-    #[test]
-    fn recent_frames_keep_the_longest_gap_of_the_last_two_seconds() {
-        let mut frames = RecentFrames::new();
-        let t0 = Instant::now();
-        assert_eq!(frames.longest(), None);
-        frames.seen(t0);
-        assert_eq!(frames.longest(), None);
-        frames.seen(t0 + Duration::from_millis(330));
-        frames.seen(t0 + Duration::from_millis(400));
-        assert_eq!(frames.longest(), Some(Duration::from_millis(330)));
-        // 2 s after the long one, only the shorter gaps remain.
-        for ms in (500..=2500).step_by(100) {
-            frames.seen(t0 + Duration::from_millis(ms));
-        }
-        assert_eq!(frames.longest(), Some(Duration::from_millis(100)));
-    }
-
-    #[test]
-    fn the_pause_watch_reports_only_pauses_that_reach_the_threshold() {
-        let mut watch = PauseWatch::default();
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        // A pause shorter than the threshold says nothing.
-        assert_eq!(watch.step(at(0), true), None);
-        assert_eq!(watch.step(at(80), true), None);
-        assert_eq!(watch.step(at(99), false), None);
-        assert_eq!(watch.step(at(120), false), None);
-        // A longer one: reached once, then its whole length when it ends.
-        assert_eq!(watch.step(at(200), true), None);
-        assert_eq!(watch.step(at(300), true), Some(PauseEvent::Reached));
-        assert_eq!(watch.step(at(400), true), None);
-        assert_eq!(
-            watch.step(at(1_900), false),
-            Some(PauseEvent::Ended(Duration::from_millis(1_700)))
-        );
-        assert_eq!(watch.step(at(2_000), false), None);
     }
 
     #[test]

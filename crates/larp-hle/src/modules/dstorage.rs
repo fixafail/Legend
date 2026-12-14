@@ -493,8 +493,9 @@ struct Lanes {
     clock: [u64; PRIORITY_CLASSES],
     now: u64,
     lane_now: [u64; PRIORITY_CLASSES],
-    /// When the title last submitted a queue, for [`backlog`].
-    last_submit: Option<std::time::Instant>,
+    #[cfg(feature = "diagnostics")]
+    /// Most recent batch, including empty submits.
+    last_submit: Option<Stamp>,
 }
 
 /// A queue's requests in the scheduler.
@@ -509,7 +510,7 @@ struct Lane {
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
-    statuses: VecDeque<(u64, Status)>,
+    statuses: VecDeque<SubmittedStatus>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
     running: BTreeMap<u64, Option<(usize, usize)>>,
@@ -600,6 +601,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
+                    #[cfg(feature = "diagnostics")]
                     last_submit: None,
                 }),
                 work: Condvar::new(),
@@ -634,6 +636,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        #[cfg(feature = "diagnostics")]
         WORKERS.store(started, Ordering::Release);
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
@@ -648,9 +651,11 @@ impl Scheduler {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 /// Workers started ([`scheduler`]); 0 until the title's first queue.
 static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(feature = "diagnostics")]
 /// What DirectStorage holds at one moment, for a line that explains a
 /// stall ([`backlog`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -670,6 +675,7 @@ pub struct Backlog {
     pub workers: usize,
 }
 
+#[cfg(feature = "diagnostics")]
 impl std::fmt::Display for Backlog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -692,6 +698,7 @@ impl std::fmt::Display for Backlog {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 /// DirectStorage's backlog now; `None` before the title's first queue
 /// started the workers. Takes the scheduler's lock once: for a line that
 /// explains a stall, not for every frame.
@@ -704,6 +711,7 @@ pub fn backlog() -> Option<Backlog> {
     Some(lanes.backlog(std::time::Instant::now(), workers))
 }
 
+#[cfg(feature = "diagnostics")]
 impl Lanes {
     fn backlog(&self, now: std::time::Instant, workers: usize) -> Backlog {
         let mut backlog = Backlog {
@@ -711,7 +719,7 @@ impl Lanes {
             running: 0,
             unsubmitted: 0,
             oldest_status: None,
-            last_submit: self.last_submit.map(|at| now.saturating_duration_since(at)),
+            last_submit: self.last_submit.map(|at| at.age_at(now)),
             workers,
         };
         for lane in self.lanes.values() {
@@ -719,8 +727,8 @@ impl Lanes {
             backlog.running += lane.running.len();
             backlog.unsubmitted += lane.unsubmitted.len();
             // (A lane's status entries are in submission order.)
-            if let Some((_, status)) = lane.statuses.front() {
-                let age = now.saturating_duration_since(status.since);
+            if let Some(pending) = lane.statuses.front() {
+                let age = pending.since.age_at(now);
                 backlog.oldest_status =
                     Some(backlog.oldest_status.map_or(age, |oldest| oldest.max(age)));
             }
@@ -928,21 +936,28 @@ impl Lanes {
         let Some(lane) = self.lanes.get_mut(&id) else {
             return;
         };
-        self.last_submit = Some(std::time::Instant::now());
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        // Reuse the batch start for the last-submit observation. Before
+        // submission no status needs a timestamp, even in diagnostics.
         let now = Stamp::now();
+        #[cfg(feature = "diagnostics")]
+        {
+            self.last_submit = Some(now);
+        }
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
-                Command::Status(mut status) => {
-                    status.submitted = now;
-                    status.since = std::time::Instant::now();
-                    lane.statuses.push_back((seq, status));
-                }
+                Command::Status(status) => lane.statuses.push_back(SubmittedStatus {
+                    seq,
+                    status,
+                    batch: now,
+                    #[cfg(feature = "diagnostics")]
+                    since: Stamp::now(),
+                }),
             }
         }
         lane.flush();
@@ -972,22 +987,23 @@ impl Lane {
 
     /// Writes the status entries whose earlier reads have all finished.
     fn flush(&mut self) {
-        while let Some(&(seq, _)) = self.statuses.front() {
+        while let Some(seq) = self.statuses.front().map(|pending| pending.seq) {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
                 return;
             }
-            let Some((_, status)) = self.statuses.pop_front() else {
+            let Some(pending) = self.statuses.pop_front() else {
                 return;
             };
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
+            pending
+                .status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
-            stats::status_written(status.submitted);
+            stats::status_written(pending.batch);
         }
     }
 }
@@ -1170,15 +1186,20 @@ enum Command {
     Status(Status),
 }
 
+/// Keep status age distinct from the latency of its whole batch.
+/// Outside diagnostics the batch stamp is zero-sized.
+struct SubmittedStatus {
+    seq: u64,
+    status: Status,
+    batch: Stamp,
+    #[cfg(feature = "diagnostics")]
+    since: Stamp,
+}
 
 /// A status entry to write, holding a reference on its array.
 struct Status {
     array: Array,
     index: u32,
-    /// When the title submitted it.
-    submitted: Stamp,
-    /// The same in every build, for [`backlog`].
-    since: std::time::Instant,
 }
 
 impl Drop for Status {
@@ -1216,15 +1237,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    queue(
-        this,
-        Command::Status(Status {
-            array,
-            index,
-            submitted: Stamp::now(),
-            since: std::time::Instant::now(),
-        }),
-    );
+    queue(this, Command::Status(Status { array, index }));
 }
 
 /// Adds a command to the queue; blocks while the queue is full. A queue's
@@ -1986,6 +1999,7 @@ mod queue_tests {
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
+            #[cfg(feature = "diagnostics")]
             last_submit: None,
         }
     }
@@ -2053,14 +2067,10 @@ mod queue_tests {
     fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
         unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
-        Command::Status(Status {
-            array,
-            index,
-            submitted: Stamp::now(),
-            since: std::time::Instant::now(),
-        })
+        Command::Status(Status { array, index })
     }
 
+    #[cfg(feature = "diagnostics")]
     #[test]
     fn backlog_counts_reads_and_ages_the_oldest_unwritten_status_entry() {
         let array = status_array_for_test(2);
@@ -2083,6 +2093,9 @@ mod queue_tests {
         lane.unsubmitted.push(test_status(array, 0));
         lanes.submit(1);
         let submitted = std::time::Instant::now();
+        let first_batch = lanes.backlog(submitted, 4);
+        // The batch begins at or before submission of its first status.
+        assert!(first_batch.last_submit.unwrap() >= first_batch.oldest_status.unwrap());
         let lane = lanes.lanes.get_mut(&2).unwrap();
         lane.unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));

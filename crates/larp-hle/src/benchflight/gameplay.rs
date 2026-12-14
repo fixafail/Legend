@@ -97,7 +97,7 @@ impl Run {
                     route.duration_s,
                     route.skip_cutscenes
                 );
-                begin_measurement(now);
+                begin_measurement(now, false);
                 now
             }
         };
