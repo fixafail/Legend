@@ -18,16 +18,19 @@ use crate::config::{
     LEGEND_VERSION, LauncherConfig, NVIDIA_DLSS_URL, NVIDIA_STREAMLINE_URL, REPO_URL,
     decode_png_rgba, version_badge,
 };
-use crate::importer::{ImportPlan, ImportReport, ImportTargets, apply_import, scan_source};
+use crate::importer::{
+    ImportPlan, ImportReport, ImportTargets, SettingsCleanupReport, apply_import,
+    clean_settings_ini_with_backup, scan_source,
+};
 use crate::launcher::{
     LaunchPlan, frame_generation_active, presentation_label, validate_game_exe_readonly,
 };
 use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_RATE_CHOICES,
     GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
-    REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniFile, TEXTURE_DETAIL_CHOICES,
-    apply_preset, is_ultrawide_resolution, low_vram_1440p_class, low_vram_1440p_possible, monitor_aspect_label,
-    monitor_is_ultrawide,
+    REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniAudit, SettingsIniFile,
+    TEXTURE_DETAIL_CHOICES, apply_preset, audit_settings_ini, is_ultrawide_resolution,
+    low_vram_1440p_class, low_vram_1440p_possible, monitor_aspect_label, monitor_is_ultrawide,
     safe_frame_generation_choices, safe_frame_generator_choices, safe_resolution_choices,
     safe_upscaler_choices, safe_upscaler_mode_choices, sanitize_for_stability, ultrawide_allowed,
     ultrawide_switch_resolution,
@@ -73,6 +76,13 @@ enum ImportDialog {
     Done(ImportReport),
 }
 
+/// The foreign / risky `settings.ini` cleanup dialog.
+#[derive(Debug, Clone)]
+enum SettingsCleanupDialog {
+    Review,
+    Done(SettingsCleanupReport),
+}
+
 pub struct LegendApp {
     tab: Tab,
     cfg: LauncherConfig,
@@ -98,6 +108,9 @@ pub struct LegendApp {
     preview_intro_active: Arc<AtomicBool>,
     confirm_clear: Option<ConfirmClearKind>,
     import_dialog: Option<ImportDialog>,
+    settings_audit: SettingsIniAudit,
+    settings_audit_dismissed: bool,
+    cleanup_dialog: Option<SettingsCleanupDialog>,
     nv_heap_fix_declined: bool,
 
     /// Set right before closing the egui window to hand off cleanly to `Legend-FAC.exe run ...`.
@@ -149,6 +162,18 @@ impl LegendApp {
             }
         }
 
+        let settings_audit = if ini_existed {
+            audit_settings_ini(&ini, &hw)
+        } else {
+            SettingsIniAudit::default()
+        };
+        if hw.gpu_warning.is_none() && settings_audit.needs_attention() {
+            status_line = format!(
+                "settings.ini: {} Click 'Clean settings.ini !' above (verified backup first).",
+                settings_audit.short_summary()
+            );
+        }
+
         let banner_tex = load_texture(&cc.egui_ctx, "legend_banner", BANNER_PNG);
         let icon_tex = load_texture(&cc.egui_ctx, "legend_icon", ICON_PNG);
 
@@ -174,6 +199,9 @@ impl LegendApp {
             preview_intro_active: Arc::new(AtomicBool::new(false)),
             confirm_clear: None,
             import_dialog: None,
+            settings_audit,
+            settings_audit_dismissed: false,
+            cleanup_dialog: None,
             nv_heap_fix_declined: false,
             pending_launch,
         };
@@ -192,6 +220,7 @@ impl LegendApp {
 
     fn refresh_probe(&mut self) {
         self.hw = inspect_system(&self.cfg, &self.gfx.pipeline_cache_dir);
+        self.settings_audit = audit_settings_ini(&self.ini, &self.hw);
     }
 
     fn reload_ini_from_disk(&mut self) {
@@ -201,6 +230,7 @@ impl LegendApp {
                 self.gfx = GraphicsSettings::from_ini(&ini);
                 self.ini = ini;
                 self.dirty_settings = false;
+                self.settings_audit_dismissed = false;
                 self.refresh_probe();
                 self.set_status(format!("Loaded {}", self.ini_path.display()), false);
             }
@@ -578,6 +608,28 @@ impl LegendApp {
                                 self.tab = Tab::UpdatesCredits;
                             }
                         }
+                        if self.settings_audit.needs_attention() && !self.settings_audit_dismissed {
+                            let clean_pill = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Clean settings.ini !")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(LED_WARN),
+                                    )
+                                    .fill(PANEL_RAISED)
+                                    .stroke(Stroke::new(1.2_f32, LED_WARN))
+                                    .min_size(Vec2::new(0.0, 32.0)),
+                                )
+                                .on_hover_text(format!(
+                                    "settings.ini contains foreign or risky overrides: {}\nKeys: {}\nClick to review and clean safely (verified backup first).",
+                                    self.settings_audit.short_summary(),
+                                    self.settings_audit.preview_keys(16)
+                                ));
+                            if clean_pill.clicked() {
+                                self.cleanup_dialog = Some(SettingsCleanupDialog::Review);
+                            }
+                        }
                         if self.dirty_settings {
                             if steel_button(ui, "Save Changes").clicked() {
                                 self.save_all();
@@ -927,6 +979,40 @@ impl LegendApp {
                             });
                         });
                     });
+                } else if self.settings_audit.needs_attention() && !self.settings_audit_dismissed {
+                    ui.add_space(6.0);
+                    workbench_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("settings.ini: Foreign / Risky Overrides")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(LED_WARN),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if steel_button(ui, "Ignore").clicked() {
+                                    self.settings_audit_dismissed = true;
+                                }
+                                if steel_button(ui, "Clean (Backup)...").clicked() {
+                                    self.cleanup_dialog = Some(SettingsCleanupDialog::Review);
+                                }
+                            });
+                        });
+                        let summary = self.settings_audit.short_summary();
+                        let preview = self.settings_audit.preview_keys(16);
+                        let hover = if preview.is_empty() {
+                            summary.clone()
+                        } else {
+                            format!("{summary}\nKeys: {preview}")
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(summary).size(11.0).color(TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(hover);
+                    });
                 }
             });
 
@@ -992,7 +1078,9 @@ impl LegendApp {
                             summary_line(
                                 ui,
                                 "Stability Guard",
-                                if self.hw.needs_nvidia_shader_heap_fix() {
+                                if self.settings_audit.needs_attention() && !self.settings_audit_dismissed {
+                                    "Warning · Foreign/Risky settings.ini (Clean Recommended)"
+                                } else if self.hw.needs_nvidia_shader_heap_fix() {
                                     "Protected · NVIDIA 2048 MiB Auto-Fix on Launch"
                                 } else {
                                     "Protected · Auto VRAM & Safe Commit"
@@ -2267,6 +2355,204 @@ impl LegendApp {
         }
     }
 
+    fn draw_cleanup_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.cleanup_dialog.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut run_cleanup = false;
+
+        egui::Window::new("Clean settings.ini (Backup First)")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(600.0)
+            .show(ctx, |ui| match &mut dialog {
+                SettingsCleanupDialog::Review => {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("File: {}", self.ini_path.display()))
+                                .size(12.0)
+                                .color(TEXT_PRIMARY),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(self.ini_path.display().to_string());
+                    ui.add_space(6.0);
+
+                    if !self.settings_audit.unknown_keys.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "• {} unknown key(s) from another build (ignored by Legend):",
+                                self.settings_audit.unknown_keys.len()
+                            ))
+                            .size(12.0)
+                            .strong()
+                            .color(LED_WARN),
+                        );
+                        let preview = preview_slice(&self.settings_audit.unknown_keys, 12);
+                        ui.indent("cleanup_unknown_keys", |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(preview).size(11.0).monospace().color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                    if !self.settings_audit.low_vram_risky_overrides.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "• {} risky <=8 GB texture/VRAM override(s) (can cause sharp/blurry flicker):",
+                                self.settings_audit.low_vram_risky_overrides.len()
+                            ))
+                            .size(12.0)
+                            .strong()
+                            .color(LED_WARN),
+                        );
+                        let preview = preview_slice(&self.settings_audit.low_vram_risky_overrides, 12);
+                        ui.indent("cleanup_low_vram_keys", |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(preview).size(11.0).monospace().color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                    if !self.settings_audit.untested_overrides.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "• {} total non-default [untested] override(s) will reset to title defaults.",
+                                self.settings_audit.untested_overrides.len()
+                            ))
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    callout_banner(
+                        ui,
+                        LedStatus::Info,
+                        "Your current settings.ini is copied to data\\backups\\settings-cleanup-<time>\\ \
+                         and byte-verified before anything is written. Valid Legend [picture] and [layer] \
+                         settings are kept, foreign/untested entries are removed, and the Stability Guard \
+                         checks the result for this GPU.",
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if amber_cta_button(ui, "Clean (Backup First)", true).clicked() {
+                            run_cleanup = true;
+                        }
+                        if steel_button(ui, "Ignore for Now").clicked() {
+                            self.settings_audit_dismissed = true;
+                            keep_open = false;
+                        }
+                        if steel_button(ui, "Cancel").clicked() {
+                            keep_open = false;
+                        }
+                    });
+                }
+                SettingsCleanupDialog::Done(report) => {
+                    let removed = report.removed_unknown.len() + report.removed_untested.len();
+                    callout_banner(
+                        ui,
+                        LedStatus::Ok,
+                        &format!(
+                            "Cleaned settings.ini: kept {} valid setting(s), removed {} foreign/untested entry(s), {} Stability Guard repair(s).",
+                            report.kept.len(),
+                            removed,
+                            report.repairs.len()
+                        ),
+                    );
+                    ui.add_space(6.0);
+                    if let Some(dir) = &report.backup_dir {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("Verified backup: {}", dir.display()))
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(dir.display().to_string());
+                        ui.add_space(4.0);
+                        if steel_button(ui, "Open Backup Folder").clicked() {
+                            open_with_shell(&dir.to_string_lossy());
+                        }
+                    }
+
+                    let mut notes: Vec<String> = Vec::new();
+                    notes.extend(
+                        report
+                            .removed_unknown
+                            .iter()
+                            .map(|s| format!("removed foreign key: {s}")),
+                    );
+                    notes.extend(
+                        report
+                            .removed_untested
+                            .iter()
+                            .map(|s| format!("reset [untested]: {s}")),
+                    );
+                    notes.extend(
+                        report
+                            .repairs
+                            .iter()
+                            .map(|s| format!("Stability Guard: {s}")),
+                    );
+                    if !notes.is_empty() {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                            for note in &notes {
+                                ui.label(egui::RichText::new(note).size(11.0).color(TEXT_MUTED));
+                            }
+                        });
+                    }
+                    ui.add_space(10.0);
+                    if steel_button(ui, "Close").clicked() {
+                        keep_open = false;
+                    }
+                }
+            });
+
+        if run_cleanup {
+            let targets = ImportTargets::for_config(&self.cfg);
+            let mut next_cfg = self.cfg.clone();
+            match clean_settings_ini_with_backup(&self.ini_path, &targets, &self.hw, &mut next_cfg) {
+                Ok((cleaned, report)) => {
+                    self.cfg = next_cfg;
+                    if let Err(e) = self.cfg.save(&self.cfg_path) {
+                        self.set_status(format!("settings.ini cleaned, but saving launcher config failed: {e}"), true);
+                    } else {
+                        let backup = report
+                            .backup_dir
+                            .as_ref()
+                            .map_or_else(String::new, |d| format!(" · backup: {}", d.display()));
+                        self.set_status(format!("Cleaned settings.ini safely{backup}"), false);
+                    }
+                    self.gfx = GraphicsSettings::from_ini(&cleaned);
+                    self.ini = cleaned;
+                    self.dirty_settings = false;
+                    self.settings_audit_dismissed = false;
+                    self.refresh_probe();
+                    dialog = SettingsCleanupDialog::Done(report);
+                }
+                Err(e) => {
+                    self.set_status(format!("settings.ini cleanup refused: {e:#}"), true);
+                    keep_open = false;
+                }
+            }
+        }
+
+        if keep_open {
+            self.cleanup_dialog = Some(dialog);
+        }
+    }
+
     fn draw_confirm_clear_modal(&mut self, ctx: &egui::Context) {
         let Some(kind) = self.confirm_clear else {
             return;
@@ -2410,6 +2696,7 @@ impl LegendApp {
 
         self.draw_confirm_clear_modal(ctx);
         self.draw_import_modal(ctx);
+        self.draw_cleanup_modal(ctx);
         overflow
     }
 }
@@ -2478,6 +2765,18 @@ fn managed_path_row(ui: &mut Ui, label: &str, resolved: &str) {
     ui.add_space(6.0);
 }
 
+fn preview_slice(items: &[String], max_items: usize) -> String {
+    if items.is_empty() || max_items == 0 {
+        return String::new();
+    }
+    let shown = items.len().min(max_items);
+    let mut out = items[..shown].join(", ");
+    if items.len() > shown {
+        out.push_str(&format!(" (+{} more)", items.len() - shown));
+    }
+    out
+}
+
 fn load_texture(ctx: &egui::Context, name: &str, png_bytes: &[u8]) -> Option<TextureHandle> {
     let (w, h, rgba) = decode_png_rgba(png_bytes).ok()?;
     let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
@@ -2515,6 +2814,9 @@ mod layout_tests {
                 preview_intro_active: Arc::new(AtomicBool::new(false)),
                 confirm_clear: None,
                 import_dialog: None,
+                settings_audit: SettingsIniAudit::default(),
+                settings_audit_dismissed: false,
+                cleanup_dialog: None,
                 nv_heap_fix_declined: false,
                 pending_launch: Arc::new(Mutex::new(None)),
             }
@@ -2607,6 +2909,35 @@ mod layout_tests {
                 };
                 let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), hw.clone());
                 if banner {
+                    app.settings_audit = SettingsIniAudit {
+                        unknown_keys: vec![
+                            "upscaler_sharpener".to_owned(),
+                            "ray_reconstruction".to_owned(),
+                            "weather_fix".to_owned(),
+                            "crowd_density".to_owned(),
+                            "traffic_density".to_owned(),
+                            "film_grain".to_owned(),
+                            "vignette".to_owned(),
+                            "aim_vignette".to_owned(),
+                            "draw_scale".to_owned(),
+                            "depth_of_field".to_owned(),
+                            "display_mode".to_owned(),
+                        ],
+                        untested_overrides: vec![
+                            "people_texture_limit".to_owned(),
+                            "deepsurface_quality".to_owned(),
+                            "texture_level_bias".to_owned(),
+                        ],
+                        low_vram_risky_overrides: if hw.is_low_vram_gpu() {
+                            vec![
+                                "people_texture_limit".to_owned(),
+                                "deepsurface_quality".to_owned(),
+                                "texture_level_bias".to_owned(),
+                            ]
+                        } else {
+                            Vec::new()
+                        },
+                    };
                     app.set_status("Cannot change cache folder: Choose a cache outside the game assets", true);
                     *app.update_state.lock().unwrap() = UpdateCheckState::UpdateAvailable(ReleaseInfo {
                         tag: "v9.9.9".to_owned(),

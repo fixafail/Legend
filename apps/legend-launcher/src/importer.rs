@@ -33,7 +33,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::config::LauncherConfig;
 use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, GraphicsSettings, IniSection, SettingsIniFile,
-    sanitize_for_stability,
+    frame_generation_factor, sanitize_for_stability,
 };
 use crate::system_probe::{HardwareProbe, format_bytes, paths_overlap};
 
@@ -417,6 +417,221 @@ pub fn merge_imported_settings(
     SettingsMerge { ini, imported, skipped, repairs }
 }
 
+/// What cleaning the local `settings.ini` did.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsCleanupReport {
+    /// Verified backup folder created before modifying `settings.ini` (`None`
+    /// only if no file existed yet on disk).
+    pub backup_dir: Option<PathBuf>,
+    /// Valid `[picture]` and `[layer]` settings preserved.
+    pub kept: Vec<String>,
+    /// Unknown foreign keys dropped.
+    pub removed_unknown: Vec<String>,
+    /// Non-default `[untested]` overrides reset to title defaults.
+    pub removed_untested: Vec<String>,
+    /// Invalid values reset or Stability Guard repairs applied for this GPU.
+    pub repairs: Vec<String>,
+}
+
+/// Builds a clean `settings.ini` from `current`: keeps every valid Legend
+/// `[picture]` and `[layer]` setting (preserving local `pipeline_cache_dir`
+/// when outside the read-only game folder), removes foreign unknown keys and
+/// `[untested]` overrides, and runs the Stability Guard for `hw`.
+pub fn build_cleaned_settings_ini(
+    current: &SettingsIniFile,
+    hw: &HardwareProbe,
+    cfg: &mut LauncherConfig,
+    protected_dirs: &[PathBuf],
+) -> (SettingsIniFile, SettingsCleanupReport) {
+    use larp_game::settings::{Page, SETTINGS, renamed_key};
+
+    let mut clean = SettingsIniFile::default();
+    let mut report = SettingsCleanupReport::default();
+
+    for (key, value) in current.entries() {
+        let lower = key.to_ascii_lowercase();
+        let v = value.trim();
+
+        match lower.as_str() {
+            "audio_buffer" => {
+                if v.eq_ignore_ascii_case("default") || v.is_empty() {
+                    continue;
+                }
+                if let Some((canonical, _)) = AUDIO_BUFFER_CHOICES
+                    .iter()
+                    .find(|(c, _)| c.eq_ignore_ascii_case(v))
+                {
+                    clean.set("audio_buffer", canonical, IniSection::Layer);
+                    report.kept.push(format!("audio_buffer = {canonical}"));
+                } else {
+                    report.repairs.push(format!("audio_buffer = {v:?} reset to default"));
+                }
+                continue;
+            }
+            "audio_reverb" => {
+                if v.eq_ignore_ascii_case("default") || v.is_empty() {
+                    continue;
+                }
+                if let Some((canonical, _)) = AUDIO_REVERB_CHOICES
+                    .iter()
+                    .find(|(c, _)| c.eq_ignore_ascii_case(v))
+                {
+                    clean.set("audio_reverb", canonical, IniSection::Layer);
+                    report.kept.push(format!("audio_reverb = {canonical}"));
+                } else {
+                    report.repairs.push(format!("audio_reverb = {v:?} reset to default"));
+                }
+                continue;
+            }
+            "keep_graphics_pipelines" => {
+                if v.eq_ignore_ascii_case("off") {
+                    clean.set("keep_graphics_pipelines", "off", IniSection::Layer);
+                    report.kept.push("keep_graphics_pipelines = off".to_owned());
+                } else if !v.is_empty() && !v.eq_ignore_ascii_case("default") {
+                    clean.set("keep_graphics_pipelines", "off", IniSection::Layer);
+                    report.repairs.push(
+                        "keep_graphics_pipelines locked Off (prevents commit crashes)".to_owned(),
+                    );
+                }
+                continue;
+            }
+            "pipeline_cache_dir" => {
+                let unquoted = v.trim_matches('"').trim();
+                if unquoted.is_empty() || unquoted.eq_ignore_ascii_case("default") {
+                    continue;
+                }
+                let overlaps_protected = protected_dirs
+                    .iter()
+                    .any(|dir| paths_overlap(Path::new(unquoted), dir));
+                if overlaps_protected {
+                    report.repairs.push(
+                        "pipeline_cache_dir pointed inside read-only game folder; reset to default"
+                            .to_owned(),
+                    );
+                } else {
+                    clean.set("pipeline_cache_dir", unquoted, IniSection::Layer);
+                    report.kept.push(format!("pipeline_cache_dir = {unquoted}"));
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let canonical_key = renamed_key(&lower).unwrap_or(lower.as_str());
+        let Some(setting) = SETTINGS
+            .iter()
+            .find(|s| s.key.eq_ignore_ascii_case(canonical_key))
+        else {
+            report.removed_unknown.push(format!("{key} = {v}"));
+            continue;
+        };
+
+        if setting.page != Page::Picture {
+            if !v.is_empty() && !v.eq_ignore_ascii_case("default") {
+                report.removed_untested.push(format!("{} = {v}", setting.key));
+            }
+            continue;
+        }
+
+        if v.is_empty() || v.eq_ignore_ascii_case("default") {
+            continue;
+        }
+
+        if setting.key == "frame_generation" {
+            let fg_lower = v.to_ascii_lowercase();
+            if fg_lower == "off" || frame_generation_factor(&fg_lower).is_some() {
+                clean.set("frame_generation", &fg_lower, IniSection::Picture);
+                report.kept.push(format!("frame_generation = {fg_lower}"));
+            } else {
+                report
+                    .repairs
+                    .push(format!("frame_generation = {v:?} reset to default"));
+            }
+            continue;
+        }
+
+        if let Some(choice) = setting
+            .choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(v))
+        {
+            clean.set(setting.key, choice.text, IniSection::Picture);
+            report.kept.push(format!("{} = {}", setting.key, choice.text));
+        } else {
+            report
+                .repairs
+                .push(format!("{} = {v:?} reset to default", setting.key));
+        }
+    }
+
+    let mut gfx = GraphicsSettings::from_ini(&clean);
+    if hw.gpu_warning.is_none() {
+        report.repairs.extend(sanitize_for_stability(hw, cfg, &mut gfx));
+    }
+    gfx.apply_to_ini(&mut clean);
+    (clean, report)
+}
+
+/// Backs up `ini_path` (with byte-for-byte verification) into
+/// `<backups_root>/settings-cleanup-<UTC>/` and atomically writes the cleaned
+/// `settings.ini`. Refuses to touch anything inside the read-only game folder.
+pub fn clean_settings_ini_with_backup(
+    ini_path: &Path,
+    targets: &ImportTargets,
+    hw: &HardwareProbe,
+    cfg: &mut LauncherConfig,
+) -> Result<(SettingsIniFile, SettingsCleanupReport)> {
+    refuse_protected(ini_path, targets)?;
+
+    let (current, had_file) = if ini_path.exists() {
+        let text = read_small_text(ini_path)?;
+        (SettingsIniFile::parse(&text), true)
+    } else {
+        (SettingsIniFile::default(), false)
+    };
+
+    let backup_dir = if had_file {
+        let dir = unique_backup_dir_with_prefix(&targets.backups_root, "settings-cleanup")?;
+        refuse_protected(&dir, targets)?;
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let dest = dir.join("settings.ini");
+        copy_file_atomic(ini_path, &dest)?;
+        verify_copy(ini_path, &dest)?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    let (cleaned, mut report) =
+        build_cleaned_settings_ini(&current, hw, cfg, &targets.protected);
+
+    if let Some(dir) = &backup_dir {
+        let mut manifest = format!(
+            "Legend settings.ini cleanup backup\ncreated_utc = {}\nsource = {}\n",
+            utc_stamp(SystemTime::now()),
+            ini_path.display()
+        );
+        for item in &report.kept {
+            manifest.push_str(&format!("kept = {item}\n"));
+        }
+        for item in &report.removed_unknown {
+            manifest.push_str(&format!("removed_unknown = {item}\n"));
+        }
+        for item in &report.removed_untested {
+            manifest.push_str(&format!("removed_untested = {item}\n"));
+        }
+        for item in &report.repairs {
+            manifest.push_str(&format!("repair = {item}\n"));
+        }
+        fs::write(dir.join("cleanup-manifest.txt"), manifest)
+            .with_context(|| format!("writing manifest in {}", dir.display()))?;
+    }
+
+    cleaned.save(ini_path)?;
+    report.backup_dir = backup_dir;
+    Ok((cleaned, report))
+}
+
 /// Machine-specific keys (the F10 menu's settings share leaves the same out):
 /// folders, paths, libraries, devices and memory budgets.
 fn machine_specific(key: &str) -> bool {
@@ -588,13 +803,18 @@ fn copy_file_atomic(from: &Path, to: &Path) -> Result<()> {
 
 /// `<backups_root>/import-YYYYMMDD-HHMMSS` (UTC), suffixed when taken.
 fn unique_backup_dir(backups_root: &Path) -> Result<PathBuf> {
+    unique_backup_dir_with_prefix(backups_root, "import")
+}
+
+/// `<backups_root>/<prefix>-YYYYMMDD-HHMMSS` (UTC), suffixed when taken.
+fn unique_backup_dir_with_prefix(backups_root: &Path, prefix: &str) -> Result<PathBuf> {
     let stamp = utc_stamp(SystemTime::now());
-    let base = backups_root.join(format!("import-{stamp}"));
+    let base = backups_root.join(format!("{prefix}-{stamp}"));
     if !base.exists() {
         return Ok(base);
     }
     for n in 2..1000 {
-        let candidate = backups_root.join(format!("import-{stamp}-{n}"));
+        let candidate = backups_root.join(format!("{prefix}-{stamp}-{n}"));
         if !candidate.exists() {
             return Ok(candidate);
         }
@@ -955,5 +1175,108 @@ made_up_key = 1
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(utc_stamp(UNIX_EPOCH + std::time::Duration::from_secs(1_797_033_600 + 3_661)), "20261212-010101");
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+    }
+
+    #[test]
+    fn settings_cleanup_backs_up_verifiably_removes_foreign_keys_and_passes_audit() {
+        let fx = fixture("settings_cleanup");
+        let ini_path = fx.targets.title_dir.join("settings.ini");
+        let dirty_bytes = b"\
+[picture]
+resolution = 1920x1080
+upscaler = dlss
+upscaler_mode = quality
+reflex = on
+motion_blur = off
+gamma = 15
+upscaler_sharpener = 1
+ray_reconstruction = on
+display_mode = borderless
+depth_of_field = off
+vignette = off
+aim_vignette = off
+draw_scale = 1
+crowd_density = 1
+traffic_density = 1
+film_grain = off
+weather_fix = on
+
+[untested]
+people_texture_limit = ultra
+people_props_texture_limit = ultra
+deepsurface_quality = ultra
+texture_level_bias = 0
+texture_streaming_quality = low
+
+[layer]
+audio_buffer = high
+pipeline_cache_dir = D:\\FastSSD\\LegendPipelines
+keep_graphics_pipelines = on
+";
+        write(&ini_path, dirty_bytes);
+
+        let gpu_8gb = HardwareProbe {
+            gpu_name: "NVIDIA GeForce RTX 5060".to_owned(),
+            gpu_vendor: GpuVendor::Nvidia,
+            vram_bytes: 8 << 30,
+            dlss_present: true,
+            dlss_fg_present: true,
+            fsr_present: true,
+            ..HardwareProbe::default()
+        };
+
+        let before = SettingsIniFile::load_or_default(&ini_path).unwrap();
+        let audit_before = crate::settings_ini::audit_settings_ini(&before, &gpu_8gb);
+        assert!(audit_before.needs_attention());
+        assert_eq!(audit_before.unknown_keys.len(), 11);
+        assert_eq!(audit_before.low_vram_risky_overrides.len(), 5);
+
+        let mut cfg = LauncherConfig::default();
+        let (cleaned, report) =
+            clean_settings_ini_with_backup(&ini_path, &fx.targets, &gpu_8gb, &mut cfg).unwrap();
+
+        // 1. Verified backup holds exact original bytes plus cleanup manifest.
+        let backup_dir = report.backup_dir.as_ref().expect("backup dir created");
+        assert!(backup_dir.starts_with(&fx.targets.backups_root));
+        assert_eq!(fs::read(backup_dir.join("settings.ini")).unwrap(), dirty_bytes);
+        let manifest = fs::read_to_string(backup_dir.join("cleanup-manifest.txt")).unwrap();
+        assert!(manifest.contains("removed_unknown = weather_fix = on"), "{manifest}");
+        assert!(manifest.contains("removed_untested = people_texture_limit = ultra"), "{manifest}");
+
+        // 2. Valid [picture] and [layer] settings preserved; unsafe ones repaired for 8 GB.
+        assert_eq!(cleaned.get("resolution").as_deref(), Some("1920x1080"));
+        assert_eq!(cleaned.get("upscaler").as_deref(), Some("dlss"));
+        assert_eq!(cleaned.get("upscaler_mode").as_deref(), Some("quality"));
+        assert_eq!(cleaned.get("reflex").as_deref(), Some("on"));
+        assert_eq!(cleaned.get("motion_blur").as_deref(), Some("off"));
+        assert_eq!(cleaned.get("gamma").as_deref(), Some("15"));
+        assert_eq!(cleaned.get("audio_buffer").as_deref(), Some("high"));
+        assert_eq!(cleaned.get("pipeline_cache_dir").as_deref(), Some(r"D:\FastSSD\LegendPipelines"));
+        assert_eq!(cleaned.get("keep_graphics_pipelines").as_deref(), Some("off"));
+        assert_eq!(cleaned.get("texture_detail").as_deref(), Some("1 level down"));
+        assert_eq!(report.removed_unknown.len(), 11);
+        assert_eq!(report.removed_untested.len(), 5);
+
+        // 3. Re-reading from disk passes the audit with zero issues.
+        let reloaded = SettingsIniFile::load_or_default(&ini_path).unwrap();
+        let audit_after = crate::settings_ini::audit_settings_ini(&reloaded, &gpu_8gb);
+        assert!(!audit_after.needs_attention(), "{audit_after:?}");
+        assert!(audit_after.unknown_keys.is_empty());
+        assert!(audit_after.untested_overrides.is_empty());
+    }
+
+    #[test]
+    fn settings_cleanup_refuses_to_write_inside_protected_game_folder() {
+        let fx = fixture("cleanup_protected");
+        let game_dir = fx.base.join("GTA6");
+        let bad_ini = game_dir.join("data").join(TITLE).join("settings.ini");
+        write(&bad_ini, b"[picture]\nweather_fix = on\n");
+        let mut targets = fx.targets.clone();
+        targets.protected = vec![game_dir];
+
+        let mut cfg = LauncherConfig::default();
+        assert!(clean_settings_ini_with_backup(&bad_ini, &targets, &hw_16gb_nvidia(), &mut cfg).is_err());
+        assert_eq!(fs::read(&bad_ini).unwrap(), b"[picture]\nweather_fix = on\n");
+        assert!(!targets.backups_root.exists());
     }
 }

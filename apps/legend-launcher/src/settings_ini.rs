@@ -1190,6 +1190,151 @@ pub fn apply_preset(
     let _ = sanitize_for_stability(hw, cfg, gfx);
 }
 
+/// Layer-owned `[layer]` keys recognized in `settings.ini` (mirroring
+/// `larp_hle::settings::LAYER_KEYS`).
+pub const LAYER_KEYS: &[&str] = &[
+    "pipeline_cache_dir",
+    "keep_graphics_pipelines",
+    "audio_buffer",
+    "audio_reverb",
+];
+
+/// Non-default `[untested]` override count at which any GPU is warned that
+/// `settings.ini` looks like a bulk dump from another build or preset.
+pub const BULK_UNTESTED_WARN_THRESHOLD: usize = 10;
+
+/// `[untested]` keys that directly affect texture streaming, VRAM pool pressure,
+/// mip bias, or ray-tracing memory on `<= 8 GB` GPUs (exact root causes of
+/// sharp/blurry texture flickering and pool thrashing when copied from other builds).
+pub const LOW_VRAM_RISKY_UNTESTED_KEYS: &[&str] = &[
+    "people_texture_limit",
+    "people_props_texture_limit",
+    "vehicle_texture_limit",
+    "weapon_texture_limit",
+    "texture_quality",
+    "texture_streaming_quality",
+    "texture_level_bias",
+    "texture_upgrades_a_frame",
+    "decoration_texture_shift",
+    "deepsurface_quality",
+    "hair_gpu_memory_budget",
+    "bvh_quality",
+    "rt_dynamic_shadows",
+    "rt_local_shadows",
+    "rt_directional_shadows",
+    "rt_lod_light_shadows",
+    "vehicle_hd_count",
+];
+
+/// Whether `canonical_key` (a lowercase `larp_game::settings::Page::Untested`
+/// key) can directly destabilize texture streaming or VRAM pools on `<= 8 GB` GPUs.
+pub fn is_low_vram_risky_untested_key(canonical_key: &str) -> bool {
+    canonical_key.starts_with("texture_distance_")
+        || LOW_VRAM_RISKY_UNTESTED_KEYS.contains(&canonical_key)
+}
+
+/// Result of inspecting the active `settings.ini` for foreign keys from other
+/// builds or risky `[untested]` overrides. Pure and read-only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsIniAudit {
+    /// Keys not recognized by Legend's runtime (`SETTINGS`, `RENAMED_KEYS`, or `LAYER_KEYS`).
+    pub unknown_keys: Vec<String>,
+    /// Recognized `[untested]` keys set to a non-`default` value.
+    pub untested_overrides: Vec<String>,
+    /// Subset of `untested_overrides` that stress texture streaming / VRAM on `<= 8 GB` GPUs.
+    pub low_vram_risky_overrides: Vec<String>,
+}
+
+impl SettingsIniAudit {
+    /// True when `settings.ini` contains foreign unknown keys, low-VRAM risky
+    /// `[untested]` overrides (on `<= 8 GB` GPUs), or a bulk `[untested]` dump.
+    pub fn needs_attention(&self) -> bool {
+        !self.unknown_keys.is_empty()
+            || !self.low_vram_risky_overrides.is_empty()
+            || self.untested_overrides.len() >= BULK_UNTESTED_WARN_THRESHOLD
+    }
+
+    /// Compact one-line summary for the Play tab alert card.
+    pub fn short_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.unknown_keys.is_empty() {
+            parts.push(format!("{} foreign key(s)", self.unknown_keys.len()));
+        }
+        if !self.low_vram_risky_overrides.is_empty() {
+            parts.push(format!(
+                "{} risky <=8 GB texture/VRAM override(s)",
+                self.low_vram_risky_overrides.len()
+            ));
+        } else if !self.untested_overrides.is_empty() {
+            parts.push(format!("{} [untested] override(s)", self.untested_overrides.len()));
+        }
+        if parts.is_empty() {
+            "settings.ini looks clean.".to_owned()
+        } else {
+            format!(
+                "{} — may cause stutter or texture flicker.",
+                parts.join(" · ")
+            )
+        }
+    }
+
+    /// Compact comma-separated preview of flagged keys for tooltips and the review modal.
+    pub fn preview_keys(&self, max_items: usize) -> String {
+        let all: Vec<&str> = self
+            .unknown_keys
+            .iter()
+            .chain(self.low_vram_risky_overrides.iter())
+            .chain(
+                self.untested_overrides
+                    .iter()
+                    .filter(|k| !self.low_vram_risky_overrides.contains(k)),
+            )
+            .map(String::as_str)
+            .collect();
+        if all.is_empty() || max_items == 0 {
+            return String::new();
+        }
+        let shown = all.len().min(max_items);
+        let mut out = all[..shown].join(", ");
+        if all.len() > shown {
+            out.push_str(&format!(" (+{} more)", all.len() - shown));
+        }
+        out
+    }
+}
+
+/// Inspects `ini` against Legend's runtime setting table (`larp_game::settings`)
+/// and `[layer]` keys without modifying any file.
+pub fn audit_settings_ini(ini: &SettingsIniFile, hw: &HardwareProbe) -> SettingsIniAudit {
+    use larp_game::settings::{Page, SETTINGS, renamed_key};
+
+    let mut audit = SettingsIniAudit::default();
+    let low_vram = hw.is_low_vram_gpu();
+
+    for (key, value) in ini.entries() {
+        let lower = key.to_ascii_lowercase();
+        if LAYER_KEYS.iter().any(|k| *k == lower) {
+            continue;
+        }
+        let canonical = renamed_key(&lower).unwrap_or(lower.as_str());
+        match SETTINGS.iter().find(|s| s.key.eq_ignore_ascii_case(canonical)) {
+            None => audit.unknown_keys.push(key),
+            Some(setting) if setting.page == Page::Picture => {}
+            Some(setting) => {
+                let v = value.trim();
+                if !v.is_empty() && !v.eq_ignore_ascii_case("default") {
+                    audit.untested_overrides.push(setting.key.to_owned());
+                    if low_vram && is_low_vram_risky_untested_key(setting.key) {
+                        audit.low_vram_risky_overrides.push(setting.key.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    audit
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,5 +1885,78 @@ mod tests {
         assert_eq!(reloaded.get("audio_reverb").as_deref(), Some("off"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn low_vram_risky_untested_keys_all_exist_on_untested_page() {
+        for &key in LOW_VRAM_RISKY_UNTESTED_KEYS {
+            let setting = larp_game::settings::SETTINGS
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("risky key `{key}` missing from larp_game::settings::SETTINGS"));
+            assert_eq!(
+                setting.page,
+                larp_game::settings::Page::Untested,
+                "risky key `{key}` must be on Page::Untested"
+            );
+        }
+        // Every key in the default template must pass the audit cleanly on any GPU.
+        let clean = SettingsIniFile::default();
+        assert!(!audit_settings_ini(&clean, &nvidia("NVIDIA GeForce RTX 5060", 8, true)).needs_attention());
+        assert!(!audit_settings_ini(&clean, &nvidia("NVIDIA GeForce RTX 4080", 16, true)).needs_attention());
+    }
+
+    #[test]
+    fn audit_flags_foreign_keys_and_low_vram_untested_overrides_without_false_positives() {
+        let gpu_8gb = nvidia("NVIDIA GeForce RTX 5060", 8, true);
+        let gpu_16gb = nvidia("NVIDIA GeForce RTX 4080", 16, true);
+
+        // 1. Clean Legend settings + one harmless [untested] tweak on 16 GB -> no warning.
+        let mild = SettingsIniFile::parse(
+            "[picture]\nupscaler = dlss\nupscaler_mode = quality\n[untested]\ngrass_lod = 1\nwater_quality = default\n[layer]\naudio_buffer = high\n",
+        );
+        let mild_16 = audit_settings_ini(&mild, &gpu_16gb);
+        assert!(!mild_16.needs_attention(), "{mild_16:?}");
+        assert_eq!(mild_16.untested_overrides, vec!["grass_lod"]);
+        // On 8 GB, grass_lod alone is also not in the risky texture/VRAM set and < 10 overrides.
+        assert!(!audit_settings_ini(&mild, &gpu_8gb).needs_attention());
+
+        // 2. Legacy renamed larp key must NOT be flagged as an unknown foreign key.
+        let renamed = SettingsIniFile::parse("[untested]\ntex_lod_scale_lod = default\n");
+        let renamed_audit = audit_settings_ini(&renamed, &gpu_8gb);
+        assert!(renamed_audit.unknown_keys.is_empty());
+        assert!(!renamed_audit.needs_attention());
+
+        // 3. Risky 8 GB texture/VRAM override (e.g. people_texture_limit = ultra) flags on 8 GB, not 16 GB.
+        let vram_risk = SettingsIniFile::parse(
+            "[picture]\nupscaler = dlss\n[untested]\npeople_texture_limit = ultra\ntexture_level_bias = 0\n",
+        );
+        let risk_8 = audit_settings_ini(&vram_risk, &gpu_8gb);
+        assert!(risk_8.needs_attention());
+        assert_eq!(risk_8.low_vram_risky_overrides, vec!["people_texture_limit", "texture_level_bias"]);
+        assert!(!audit_settings_ini(&vram_risk, &gpu_16gb).needs_attention());
+
+        // 4. Hogalla-style foreign settings.ini with unknown keys + bulk [untested] overrides flags on ALL GPUs.
+        let foreign = SettingsIniFile::parse(
+            "[picture]\nupscaler = dlss\nupscaler_mode = quality\n\
+             upscaler_sharpener = 1\nray_reconstruction = on\ndisplay_mode = borderless\n\
+             depth_of_field = off\nvignette = off\naim_vignette = off\ndraw_scale = 1\n\
+             crowd_density = 1\ntraffic_density = 1\nfilm_grain = off\nweather_fix = on\n\
+             [untested]\npeople_texture_limit = ultra\ndeepsurface_quality = ultra\ntexture_level_bias = 0\n",
+        );
+        let f8 = audit_settings_ini(&foreign, &gpu_8gb);
+        assert!(f8.needs_attention());
+        assert_eq!(f8.unknown_keys.len(), 11);
+        assert_eq!(f8.low_vram_risky_overrides.len(), 3);
+        let f16 = audit_settings_ini(&foreign, &gpu_16gb);
+        assert!(f16.needs_attention());
+        assert_eq!(f16.unknown_keys.len(), 11);
+        assert!(f16.low_vram_risky_overrides.is_empty());
+
+        // 5. Last occurrence wins: resetting an untested override back to `default` clears it.
+        let overridden_back = SettingsIniFile::parse(
+            "[untested]\npeople_texture_limit = ultra\npeople_texture_limit = default\n",
+        );
+        assert!(!audit_settings_ini(&overridden_back, &gpu_8gb).needs_attention());
     }
 }
