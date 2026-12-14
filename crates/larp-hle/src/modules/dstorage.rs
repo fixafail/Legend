@@ -493,6 +493,8 @@ struct Lanes {
     clock: [u64; PRIORITY_CLASSES],
     now: u64,
     lane_now: [u64; PRIORITY_CLASSES],
+    /// When the title last submitted a queue, for [`backlog`].
+    last_submit: Option<std::time::Instant>,
 }
 
 /// A queue's requests in the scheduler.
@@ -598,6 +600,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
+                    last_submit: None,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -631,6 +634,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        WORKERS.store(started, Ordering::Release);
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -641,6 +645,87 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Workers started ([`scheduler`]); 0 until the title's first queue.
+static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What DirectStorage holds at one moment, for a line that explains a
+/// stall ([`backlog`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backlog {
+    /// Reads submitted and not started, over every queue.
+    pub waiting: usize,
+    /// Reads running.
+    pub running: usize,
+    /// Reads and status entries the title enqueued and has not submitted.
+    pub unsubmitted: usize,
+    /// How long ago the title submitted the status entry not yet written
+    /// that it submitted longest ago; none when every one is written.
+    pub oldest_status: Option<std::time::Duration>,
+    /// How long ago the title last submitted a queue; none if never.
+    pub last_submit: Option<std::time::Duration>,
+    /// Workers running the reads.
+    pub workers: usize,
+}
+
+impl std::fmt::Display for Backlog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "DirectStorage {} reads waiting, {} running on {} workers, {} enqueued and not submitted, ",
+            self.waiting, self.running, self.workers, self.unsubmitted
+        )?;
+        match self.oldest_status {
+            Some(age) => write!(
+                f,
+                "oldest unwritten status entry submitted {} ms ago",
+                age.as_millis()
+            )?,
+            None => write!(f, "every submitted status entry written")?,
+        }
+        match self.last_submit {
+            Some(age) => write!(f, ", last Submit {} ms ago", age.as_millis()),
+            None => write!(f, ", no Submit yet"),
+        }
+    }
+}
+
+/// DirectStorage's backlog now; `None` before the title's first queue
+/// started the workers. Takes the scheduler's lock once: for a line that
+/// explains a stall, not for every frame.
+pub fn backlog() -> Option<Backlog> {
+    let workers = WORKERS.load(Ordering::Acquire);
+    if workers == 0 {
+        return None;
+    }
+    let lanes = scheduler()?.lock();
+    Some(lanes.backlog(std::time::Instant::now(), workers))
+}
+
+impl Lanes {
+    fn backlog(&self, now: std::time::Instant, workers: usize) -> Backlog {
+        let mut backlog = Backlog {
+            waiting: 0,
+            running: 0,
+            unsubmitted: 0,
+            oldest_status: None,
+            last_submit: self.last_submit.map(|at| now.saturating_duration_since(at)),
+            workers,
+        };
+        for lane in self.lanes.values() {
+            backlog.waiting += lane.reads.len();
+            backlog.running += lane.running.len();
+            backlog.unsubmitted += lane.unsubmitted.len();
+            // (A lane's status entries are in submission order.)
+            if let Some((_, status)) = lane.statuses.front() {
+                let age = now.saturating_duration_since(status.since);
+                backlog.oldest_status =
+                    Some(backlog.oldest_status.map_or(age, |oldest| oldest.max(age)));
+            }
+        }
+        backlog
     }
 }
 
@@ -843,6 +928,7 @@ impl Lanes {
         let Some(lane) = self.lanes.get_mut(&id) else {
             return;
         };
+        self.last_submit = Some(std::time::Instant::now());
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
@@ -854,6 +940,7 @@ impl Lanes {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
                 Command::Status(mut status) => {
                     status.submitted = now;
+                    status.since = std::time::Instant::now();
                     lane.statuses.push_back((seq, status));
                 }
             }
@@ -1090,6 +1177,8 @@ struct Status {
     index: u32,
     /// When the title submitted it.
     submitted: Stamp,
+    /// The same in every build, for [`backlog`].
+    since: std::time::Instant,
 }
 
 impl Drop for Status {
@@ -1133,6 +1222,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
             array,
             index,
             submitted: Stamp::now(),
+            since: std::time::Instant::now(),
         }),
     );
 }
@@ -1896,6 +1986,7 @@ mod queue_tests {
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
+            last_submit: None,
         }
     }
 
@@ -1962,7 +2053,98 @@ mod queue_tests {
     fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
         unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
-        Command::Status(Status { array, index, submitted: Stamp::now() })
+        Command::Status(Status {
+            array,
+            index,
+            submitted: Stamp::now(),
+            since: std::time::Instant::now(),
+        })
+    }
+
+    #[test]
+    fn backlog_counts_reads_and_ages_the_oldest_unwritten_status_entry() {
+        let array = status_array_for_test(2);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(2, 8));
+        let fresh = lanes.backlog(std::time::Instant::now(), 4);
+        assert_eq!((fresh.last_submit, fresh.unsubmitted), (None, 0));
+        assert!(
+            fresh
+                .to_string()
+                .ends_with("every submitted status entry written, no Submit yet"),
+            "{fresh}"
+        );
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted
+            .push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+        lane.unsubmitted
+            .push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+        lane.unsubmitted.push(test_status(array, 0));
+        lanes.submit(1);
+        let submitted = std::time::Instant::now();
+        let lane = lanes.lanes.get_mut(&2).unwrap();
+        lane.unsubmitted
+            .push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+        lane.unsubmitted.push(test_status(array, 1));
+        lanes.submit(2);
+        // Enqueued, not submitted: counted apart.
+        let lane = lanes.lanes.get_mut(&2).unwrap();
+        lane.unsubmitted
+            .push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+        let first = lanes.start().unwrap();
+        let later = submitted + std::time::Duration::from_millis(300);
+        let backlog = lanes.backlog(later, 4);
+        assert_eq!(
+            (
+                backlog.waiting,
+                backlog.running,
+                backlog.unsubmitted,
+                backlog.workers
+            ),
+            (2, 1, 1, 4)
+        );
+        let oldest = backlog.oldest_status.unwrap();
+        assert!(
+            oldest >= std::time::Duration::from_millis(300),
+            "{oldest:?}"
+        );
+        assert!(oldest < std::time::Duration::from_secs(5), "{oldest:?}");
+        let last = backlog.last_submit.unwrap();
+        assert!(last <= oldest, "{last:?} {oldest:?}");
+        let line = backlog.to_string();
+        assert!(
+            line.starts_with(
+                "DirectStorage 2 reads waiting, 1 running on 4 workers, 1 enqueued and not submitted, \
+                 oldest unwritten status entry submitted "
+            ) && line.contains(" ms ago, last Submit ")
+                && line.ends_with(" ms ago"),
+            "{line}"
+        );
+        lanes.finish(&first, Ok(()));
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        lanes.lanes.get_mut(&2).unwrap().unsubmitted.clear();
+        let backlog = lanes.backlog(later, 4);
+        assert_eq!(
+            (
+                backlog.waiting,
+                backlog.running,
+                backlog.unsubmitted,
+                backlog.oldest_status
+            ),
+            (0, 0, 0, None)
+        );
+        let line = backlog.to_string();
+        assert!(
+            line.starts_with(
+                "DirectStorage 0 reads waiting, 0 running on 4 workers, 0 enqueued and not submitted, \
+                 every submitted status entry written, last Submit "
+            ),
+            "{line}"
+        );
+        release(array);
     }
 
     #[test]
