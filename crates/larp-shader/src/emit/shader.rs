@@ -895,6 +895,9 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        if self.pixel {
+            align_unread_pixel_inputs(&mut self.inputs);
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1358,9 +1361,66 @@ impl Shader {
     }
 }
 
+/// A per-vertex fetch can make a packed float constant during lowering.
+/// DXIL requires a single interpolation mode for the row. Only change
+/// unused linear floats when every read in the row is constant. In
+/// particular, leave sample-frequency declarations and system values alone.
+fn align_unread_pixel_inputs(inputs: &mut [SigElement]) {
+    for i in 0..inputs.len() {
+        let field = &inputs[i];
+        let Some(row) = field.row else { continue };
+        if field.kind != 0 || field.comp != 9 || field.usage != 0 || field.interp != 2 {
+            continue;
+        }
+        let mut reads = inputs.iter().filter(|e| e.row == Some(row) && e.usage != 0);
+        if reads.next().is_some_and(|e| e.interp == 1) && reads.all(|e| e.interp == 1) {
+            inputs[i].interp = 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unread_linear_pixel_floats_follow_a_flat_sibling() {
+        let field = |row, col, interp, usage| SigElement {
+            name: "TEXCOORD".into(),
+            index: u32::from(col),
+            kind: 0,
+            comp: 9,
+            interp,
+            row,
+            col,
+            cols: 1,
+            usage,
+            half: false,
+        };
+        let mut inputs = [
+            field(Some(2), 3, 2, 0),
+            field(Some(2), 1, 1, 1),
+            field(Some(5), 3, 1, 1),
+            field(Some(5), 0, 2, 0),
+            field(Some(3), 0, 2, 0),
+            field(None, 0, 2, 0),
+            field(None, 1, 1, 1),
+            field(Some(4), 0, 1, 1),
+            field(Some(4), 1, 2, 1),
+            field(Some(4), 2, 2, 0),
+            field(Some(5), 1, 6, 0),
+            SigElement { kind: 3, ..field(Some(5), 2, 2, 0) },
+            SigElement { comp: 5, ..field(Some(2), 0, 2, 0) },
+        ];
+        let mut expected = inputs.clone();
+        expected[0].interp = 1;
+        expected[3].interp = 1;
+        align_unread_pixel_inputs(&mut inputs);
+        assert_eq!(inputs, expected);
+        align_unread_pixel_inputs(&mut inputs);
+        assert_eq!(inputs, expected);
+    }
+
     use crate::emit::bitcode::{Bin, Term};
 
     fn slow_op(
