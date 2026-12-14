@@ -110,6 +110,7 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+pub mod mesh_link;
 mod own_bits;
 mod rect;
 mod sampler;

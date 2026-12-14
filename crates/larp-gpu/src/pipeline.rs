@@ -135,6 +135,8 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Only standalone mesh translations over the host output budget.
+    pub(crate) link_mesh: bool,
 }
 
 impl Shader {
@@ -382,6 +384,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        link_mesh: false,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -445,7 +448,14 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    let link_mesh = host.stage == HwStage::Ms && match larp_shader::emit::mesh_link::needs_link(&host.dxil) {
+        Ok(over) => over,
+        Err(error) => {
+            tracing::warn!(%error, "cannot inspect mesh declaration");
+            false
+        }
+    };
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, link_mesh }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the

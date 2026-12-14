@@ -895,6 +895,19 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        let size = self.prepare();
+        self.serialize(size)
+    }
+
+    pub fn finish_stage(mut self) -> Result<Vec<u8>, &'static str> {
+        let size = self.prepare();
+        if self.pixel || self.mesh.is_some() {
+            super::mesh_link::apply(&mut self)?;
+        }
+        Ok(self.serialize(size))
+    }
+
+    fn prepare(&mut self) -> u32 {
         if self.pixel {
             align_unread_pixel_inputs(&mut self.inputs);
         }
@@ -920,6 +933,10 @@ impl Shader {
                 }
             }
         }
+        ud_size
+    }
+
+    fn serialize(mut self, ud_size: u32) -> Vec<u8> {
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

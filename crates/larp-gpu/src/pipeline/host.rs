@@ -21,6 +21,45 @@ use fixed_list::FixedList;
 
 mod fixed_list;
 
+/// The root signature and stage plans use the original translations. A
+/// linked translation must agree on every host-visible field except DXIL.
+fn linked_code(
+    original: &Translated,
+    mut linked: larp_shader::emit::HostShader,
+) -> Result<Vec<u8>, String> {
+    let code = std::mem::replace(&mut linked.dxil, original.host.dxil.clone());
+    if linked != original.host {
+        return Err("linked stage changed its host contract".into());
+    }
+    Ok(code)
+}
+
+struct MeshCode {
+    mesh: Vec<u8>,
+    pixel: Option<Vec<u8>>,
+}
+
+fn mesh_code(
+    first: &Shader,
+    ms: &Translated,
+    pixel: Option<&Arc<Shader>>,
+    quad: bool,
+) -> Result<MeshCode, String> {
+    let pixel = if let Some(ps) = pixel {
+        let t = if quad { ps.quad_translated() } else { ps.translated() }
+            .ok_or("missing pixel translation")?;
+        if t.replaced {
+            return Err("pixel replacement has an independent interface".into());
+        }
+        Some(linked_code(t, crate::shader_cache::linked_pixel(&ps.container, quad)?)?)
+    } else {
+        // The generated quad mask stage reads only SV_Position.
+        None
+    };
+    let linked = crate::shader_cache::linked_mesh(&first.container, pixel.as_deref())?;
+    Ok(MeshCode { mesh: linked_code(ms, linked)?, pixel })
+}
+
 #[cfg(test)]
 #[path = "host/tests.rs"]
 mod tests;
@@ -968,13 +1007,44 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
-        if mesh.is_some() {
-            // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+        if let Some(first) = mesh {
+            let ms = first.translated()?;
+            let linked = if ms.link_mesh && !ms.replaced {
+                match mesh_code(first, ms, find("pixel"), quad) {
+                    Ok(pair) => Some(pair),
+                    Err(error) => {
+                        tracing::warn!(%error, ?shaders, "mesh link failed, retaining original stages");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            // Both the native cache key and the driver see exactly these
+            // bytes. Keep the linked buffers alive until creation completes.
+            let create = |pair: Option<&MeshCode>| {
+                let mesh = pair.map_or_else(|| dxil(0), |p| &p.mesh[..]);
+                let pixel = pair.and_then(|p| p.pixel.as_deref()).unwrap_or_else(|| dxil(1));
+                let name = super::blobs::name("mesh triangles", &root_blob, &[mesh, pixel], &state);
+                let bytes = |b: &[u8]| if b.is_empty() {
+                    D3D12_SHADER_BYTECODE::default()
+                } else {
+                    D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() }
+                };
+                mesh_pipeline(&host.device, &root, bytes(mesh), bytes(pixel), g, sample_mask, depth_bounds, &name)
+            };
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let made = match create(linked.as_ref()) {
+                Err(e) if linked.is_some() && !super::blobs::passed_over() => {
+                    tracing::warn!(error = %e, ?shaders, "linked mesh pipeline refused, retrying original stages");
+                    host.log_messages();
+                    create(None)
+                }
+                result => result,
+            };
+            let pso = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,

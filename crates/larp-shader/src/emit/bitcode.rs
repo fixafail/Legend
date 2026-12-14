@@ -1525,6 +1525,64 @@ impl Module {
         }).collect()
     }
 
+    /// Signature IDs index metadata, not registers. Only the ID operand
+    /// changes. A load of an omitted field is always a hard link failure.
+    pub(super) fn remap_interface(
+        &mut self,
+        ids: &[Option<u32>],
+        pixel: bool,
+    ) -> Result<(), &'static str> {
+        let mut changes = Vec::new();
+        for b in &self.blocks {
+            for &id in &b.body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else { continue };
+                let op = self.funcs[*f as usize].name.as_str();
+                let relevant = if pixel {
+                    op.starts_with("dx.op.loadInput.") || op.starts_with("dx.op.attributeAtVertex.")
+                        || op.starts_with("dx.op.evalCentroid.") || op.starts_with("dx.op.evalSampleIndex.")
+                        || op.starts_with("dx.op.evalSnapped.")
+                } else {
+                    op.starts_with("dx.op.storeVertexOutput.")
+                };
+                if !relevant {
+                    continue;
+                }
+                let old = args.get(1).and_then(|&v| self.int_value(v))
+                    .and_then(|v| usize::try_from(v).ok()).ok_or("nonconstant signature ID")?;
+                let new = *ids.get(old).ok_or("signature ID out of range")?;
+                if pixel && new.is_none() {
+                    return Err("untracked pixel input read");
+                }
+                if new != Some(old as u32) {
+                    changes.push((id, new));
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for (id, new) in changes {
+            if let Some(new) = new {
+                let value = self.i32(new);
+                if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                    args[1] = value;
+                }
+            } else {
+                // A void store of an unconsumed vertex attribute. Keep
+                // all producers and all other instructions in order.
+                if removed.is_empty() {
+                    removed.resize(self.insts.len(), false);
+                }
+                removed[id as usize] = true;
+            }
+        }
+        if !removed.is_empty() {
+            for b in &mut self.blocks {
+                b.body.retain(|&id| !removed[id as usize]);
+            }
+            self.drop_unused_functions();
+        }
+        Ok(())
+    }
+
     /// Whether any block in the module contains a live call to `name`.
     #[cfg(test)]
     pub(super) fn has_live_call(&self, name: &str) -> bool {

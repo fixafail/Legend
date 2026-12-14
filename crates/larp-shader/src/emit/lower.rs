@@ -6390,7 +6390,7 @@ impl<'a> Lower<'a> {
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            self.s.finish_stage().map_err(|why| unsupported(0, why))?
         };
         Ok(Lowered {
             #[cfg(all(test, windows))]
@@ -9203,9 +9203,8 @@ impl<'a> Lower<'a> {
         if !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
-            // shortcut: outputs past the cap even at the lane count are
-            // still emitted with the lower maxima (drivers take them);
-            // refuse them here if one hangs.
+            // Keep the full interface for standalone translation. The host can
+            // specialise it once the actual pixel consumer is known.
             self.s.mesh = Some(mesh);
         }
         Ok(mesh)

@@ -118,6 +118,42 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// The pixel variant is independent of its producer. The mesh code depends
+/// on the exact consumer, including its quad variant and translator rules.
+pub(crate) fn linked_pixel(container: &[u8], quad: bool) -> Result<HostShader, String> {
+    let name = if quad { "mesh-pixel-quad.dxil" } else { "mesh-pixel.dxil" };
+    translation(container, name, |c| {
+        larp_shader::emit::mesh_link::pixel(c, quad).map_err(|e| e.to_string())
+    })
+}
+
+fn mesh_rules(rules: &[u8; 32], pixel: Option<&[u8]>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(rules);
+    hash.update(&[u8::from(pixel.is_some())]);
+    if let Some(ps) = pixel {
+        hash.update(ps);
+    }
+    *hash.finalize().as_bytes()
+}
+
+pub(crate) fn linked_mesh(container: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::mesh_link::mesh(c, pixel).map_err(|e| e.to_string())
+    };
+    let Some(cache) = CACHE.get() else { return translate(container) };
+    cached(
+        cache,
+        "mesh-linked.dxil",
+        build(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &mesh_rules(&larp_shader::emit::rules_for(container), pixel),
+        container,
+        translate,
+    )
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
@@ -547,4 +583,12 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[test]
+fn mesh_link_keys_distinguish_consumers_and_depth() {
+    let rules = [0; 32];
+    assert_ne!(mesh_rules(&rules, None), mesh_rules(&rules, Some(&[])));
+    assert_ne!(mesh_rules(&rules, Some(b"ps")), mesh_rules(&rules, Some(b"quad")));
+    assert_ne!(mesh_rules(&rules, Some(b"ps")), mesh_rules(&[1; 32], Some(b"ps")));
 }
