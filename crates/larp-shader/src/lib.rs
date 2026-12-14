@@ -80,6 +80,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mesh_link.rs"),
+        include_str!("emit/bitcode/mesh_compute.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
@@ -122,6 +123,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/bitcode/mesh_compute/gpu_tests.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/rect.rs"),

@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub mod mesh_compute;
 pub mod opt;
 mod pairs;
 

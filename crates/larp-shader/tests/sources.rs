@@ -30,10 +30,14 @@ fn test_only(src: &Path, name: &str) -> bool {
         vec![src.join(dir).join("mod.rs"), src.join(dir.with_extension("rs"))]
     };
     let decl = format!("#[cfg(test)]\nmod {stem};");
+    let windows_decl = format!("#[cfg(all(test, windows))]\nmod {stem};");
     parents
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
-        .any(|t| t.replace("\r\n", "\n").lines().map(str::trim).collect::<Vec<_>>().join("\n").contains(&decl))
+        .any(|t| {
+            let code = t.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+            code.contains(&decl) || code.contains(&windows_decl)
+        })
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -59,6 +63,7 @@ const SCOPED: &[&str] = &[
     "emit/uniform_rfl.rs",
 ];
 const AUX: &[&str] = &[
+    "emit/bitcode/mesh_compute/gpu_tests.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
     "emit/rect.rs",
@@ -306,6 +311,8 @@ fn core_reaches_scoped_only_at_known_sites() {
 fn only_modules_declared_for_tests_are_left_out() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     assert!(test_only(&src, "emit/buffer_tests.rs"));
+    assert!(test_only(&src, "emit/bitcode/mesh_compute/gpu_tests.rs"));
+    assert!(!test_only(&src, "emit/bitcode/mesh_compute.rs"));
     for name in ["emit/lower.rs", "emit/mod.rs", "lib.rs", "emit/bitcode/opt.rs"] {
         assert!(!test_only(&src, name), "{name}");
     }

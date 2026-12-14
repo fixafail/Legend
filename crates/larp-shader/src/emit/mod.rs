@@ -110,6 +110,7 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+pub use bitcode::mesh_compute;
 pub mod mesh_link;
 mod own_bits;
 mod rect;

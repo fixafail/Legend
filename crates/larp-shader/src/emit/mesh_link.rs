@@ -42,6 +42,7 @@ pub fn needs_link(dxil: &[u8]) -> Result<bool, ShaderError> {
 enum Link {
     Pixel,
     Mesh(Vec<SigElement>),
+    Compute(super::mesh_compute::Capture),
 }
 
 thread_local! {
@@ -59,6 +60,10 @@ fn scoped<T>(link: Link, run: impl FnOnce() -> T) -> T {
     }
     let _guard = Restore(REQUEST.replace(Some(link)));
     run()
+}
+
+pub(super) fn with_compute<T>(capture: super::mesh_compute::Capture, run: impl FnOnce() -> T) -> T {
+    scoped(Link::Compute(capture), run)
 }
 
 /// Translate the real consumer first, including its quad variant.
@@ -147,6 +152,7 @@ pub(super) fn apply(s: &mut Shader) -> Result<(), &'static str> {
                 let keep = mesh_fields(&s.outputs, inputs)?;
                 (&mut s.outputs, keep)
             }
+            Some(Link::Compute(capture)) => return super::mesh_compute::convert(s, capture),
             Some(_) => return Err("unexpected stage in mesh link"),
         };
         let mut ids = Vec::with_capacity(fields.len());
