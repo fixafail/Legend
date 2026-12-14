@@ -90,7 +90,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    // The validator reconstructs packed rows in signature metadata order.
+    // Keep ties stable, including repeated system names and unallocated elements.
+    order.sort_by_key(|&i| elements[i].row.unwrap_or(u32::MAX));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -449,6 +451,43 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_preserves_declaration_order_inside_a_register() {
+        let field = |kind, name: &str, index, row, col| SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: 0,
+            row,
+            col,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let fields = [
+            field(6, "SV_ClipDistance", 0, Some(2), 0),
+            field(0, "COLOR", 1, Some(1), 3),
+            field(17, "SV_Depth", 0, None, 0),
+            field(0, "TEXCOORD", 0, Some(1), 0),
+            field(6, "SV_ClipDistance", 1, Some(2), 1),
+        ];
+        for input in [true, false] {
+            let bytes = signature(&fields, input);
+            let records: Vec<_> = bytes[8..8 + 32 * fields.len()].chunks_exact(32).collect();
+            for (record, index) in records.iter().zip([1, 3, 0, 4, 2]) {
+                let e = &fields[index];
+                let pos = u32::from_le_bytes(record[4..8].try_into().unwrap()) as usize;
+                assert_eq!(&bytes[pos..pos + e.name.len()], e.name.as_bytes());
+                assert_eq!(&record[8..12], &e.index.to_le_bytes());
+                assert_eq!(&record[20..24], &e.row.unwrap_or(u32::MAX).to_le_bytes());
+                assert_eq!(record[24], e.mask());
+                assert_eq!(record[25], if input { e.mask() } else { 15 ^ e.mask() });
+            }
+            assert_eq!(records[2][4..8], records[3][4..8]);
+        }
+    }
 
     /// Original reference implementation (dynamic `sin()` + `Vec` allocations).
     fn hash_reference(data: &[u8]) -> [u8; 16] {
