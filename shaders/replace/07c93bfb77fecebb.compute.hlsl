@@ -16,7 +16,8 @@
 //   are not read, so the interface (.interface) is user data 4 (slot 0), 5 (slot 1) and 7 (group base);
 // - after X, the walk's cap flag (v53, which X counts as a hit when all ones) is the candidate loop's, all
 //   ones where it stopped at the walk's cap (the include's stop);
-// - code that only fed what is gone is removed.
+// - the 64 threads share the saved flags, ballot and ordered tile reduction through LDS. One lane
+//   writes the common outputs. The two ray-query paths rejoin before the tile operations.
 // Departures from the console code: the include's (the t range, the stop counting candidates where the
 // walk counts the wave's passes) and a heap slot past
 // the title's area, which is not traced.
@@ -43,6 +44,90 @@ struct SPIRV_Cross_Input
 
 groupshared uint _79[1155];
 
+// These slots are written once per group. No overlap with the decompiled
+// LDS addresses (tile result at 1024, wave allocator at 1154).
+uint tile_lane(uint group_index)
+{
+    if (group_index == 0u)
+        _79[1154u] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint base = 0u;
+    if (WaveIsFirstLane())
+        InterlockedAdd(_79[1154u], 32u, base);
+    return WaveReadLaneFirst(base) + WaveGetLaneIndex();
+}
+
+groupshared uint saved_tile_flags;
+groupshared uint tile_ballot[2];
+
+uint2 tile_mask(uint lane, bool set)
+{
+    uint mask = WaveActiveBallot(set).x;
+    if (WaveIsFirstLane())
+        tile_ballot[lane >> 5u] = mask;
+    GroupMemoryBarrierWithGroupSync();
+    return uint2(tile_ballot[0], tile_ballot[1]);
+}
+
+struct TileReduction
+{
+    uint shade;
+    uint samples;
+    uint same_shade;
+    uint same_samples;
+    uint least_samples;
+    float3 moments; // sum, sum of squares, minimum radius
+};
+groupshared TileReduction tile_halves[2];
+
+float3 combine_moments(float3 a, float3 b)
+{
+    precise float2 sums = a.xy + b.xy;
+    return float3(sums, min(a.z, b.z));
+}
+
+// 0x8818-0x896c. A WaveActiveSum need not use the console's addition
+// order. Apply its three DPP8 selectors, row mirror and permlanex16,
+// then combine lane 32 with lane 0. Both waves enter with all lanes live.
+TileReduction reduce_tile(uint lane, uint shade, uint samples, float value, float radius)
+{
+    uint i = WaveGetLaneIndex();
+    precise float square = value * value;
+    float3 m = float3(value, value == 0.0f ? 0.0f : square, radius);
+    m = combine_moments(WaveReadLaneAt(m, i ^ 1u), m);
+    m = combine_moments(WaveReadLaneAt(m, (i & ~3u) | ((i ^ 2u) & 2u)), m);
+    m = combine_moments(WaveReadLaneAt(m, (i & ~7u) | ((i ^ 4u) & 4u)), m);
+    m = combine_moments(WaveReadLaneAt(m, i ^ 15u), m);
+    m = combine_moments(WaveReadLaneAt(m, 16u), m);
+
+    TileReduction part;
+    part.shade = WaveReadLaneFirst(shade);
+    part.samples = WaveReadLaneFirst(samples);
+    part.same_shade = uint(WaveActiveAllEqual(shade));
+    part.same_samples = uint(WaveActiveAllEqual(samples));
+    part.least_samples = WaveActiveMin(samples);
+    part.moments = m;
+    if (WaveIsFirstLane())
+        tile_halves[lane >> 5u] = part;
+    GroupMemoryBarrierWithGroupSync();
+
+    TileReduction a = tile_halves[0];
+    TileReduction b = tile_halves[1];
+    a.same_shade &= b.same_shade & uint(a.shade == b.shade);
+    a.same_samples &= b.same_samples & uint(a.samples == b.samples);
+    a.least_samples = min(a.least_samples, b.least_samples);
+    a.moments = combine_moments(b.moments, a.moments);
+    return a;
+}
+
+bool tile_is_flat(TileReduction tile, float threshold)
+{
+    precise float mean = tile.moments.x * 0.015625f;
+    precise float square = mean * mean;
+    precise float variance = mad(0.015625f, tile.moments.y, -square);
+    return (tile.same_shade != 0u && tile.same_samples != 0u) || variance <= threshold;
+}
+
 #include "trace_shadow_rays.hlsli"
 
 uint spvPackHalf2x16(float2 value)
@@ -56,16 +141,11 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
-void comp_main()
+void comp_main(uint group_index)
 {
     uint4 _92 = asuint(_71_m0[1u]);
-    _79[1154u] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    uint _107;
-    InterlockedAdd(_79[1154u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _107);
-    uint _108 = WaveReadLaneFirst(_107);
-    uint _110 = (_108 + WaveGetLaneIndex()) % 8u;
-    uint _113 = _108 + WaveGetLaneIndex();
+    uint _113 = tile_lane(group_index);
+    uint _110 = _113 % 8u;
     uint _115 = (_113 / 8u) % 8u;
     uint _116 = _92.y;
     uint _119 = _92.x;
@@ -96,14 +176,17 @@ void comp_main()
         uint _254 = min((((_116 + 672u) >> 5u) << 2u), 2147483584u);
         uint _274 = uint(int(_242 + (uint(int(_242) >> int(31u)) >> 29u)) >> int(3u)) + _221;
         uint _275 = uint(int(_249 + (uint(int(_249) >> int(31u)) >> 29u)) >> int(3u)) + _217;
-        float4 _276 = heap_rwtex2d_float(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)].xxxx;
+        if (_150 == 0u)
+            saved_tile_flags = asuint(heap_rwtex2d_float(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)]);
+        GroupMemoryBarrierWithGroupSync();
         float _302 = asfloat(heap_srv_raw(_186).Load<uint>(shifted(_186, (min(_219, 2147483584u) >> 2u) * 4 + 0)));
         float _308 = asfloat(heap_srv_raw(_186).Load<uint>(shifted(_186, (min((_219 + 4u), 2147483584u) >> 2u) * 4 + 0)));
         float _314 = asfloat(heap_srv_raw(_186).Load<uint>(shifted(_186, (min((_219 + 8u), 2147483584u) >> 2u) * 4 + 0)));
-        uint _315 = WaveReadLaneFirst(asuint(_276.x));
+        uint _315 = saved_tile_flags;
         uint _321 = WaveReadLaneFirst(uint(asfloat(asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 12u)).y)));
         uint _324 = ((_315 & 2u) == 0u) ? _321 : 0u;
-        heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = 0.0f.xxxx;
+        if (_150 == 0u)
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = 0.0f.xxxx;
         uint _338 = (_217 << 3u) + _200;
         uint _340 = (_221 << 3u) + _197;
         uint _341 = 63u & _200;
@@ -3382,10 +3465,7 @@ void comp_main()
                             _15953 = true;
                             break;
                         }
-                        case 1:
-                        {
-                            return;
-                        }
+                        // Both walk exits select -1 or 0. No lane exits before the tile barriers.
                         default:
                         {
                             _13524 = _16031;
@@ -3480,16 +3560,20 @@ void comp_main()
         {
             _13667 = (asuint(table_cbv(asuint(asfloat(_54.Load<uint>((min((((_119 + 5824u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 13u)).y != 0u) ? 4294967295u : 0u;
         }
-        uint4 _13674 = WaveActiveBallot(4294967295u == _13667);
-        uint _13675 = _13674.x;
+        uint2 mask64 = tile_mask(_150, _13667 == 0xffffffffu);
         bool _13676 = _150 >= 32u;
-        bool _13684 = uint((countbits(_13676 ? 0u : _13675) + countbits(_13676 ? _13675 : 0u)) != 0u) != 0u;
+        bool _13684 = any(mask64 != 0u);
         uint _13690 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13697 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13703 = (_13636 >> 21u) & 1u;
-        heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(_13684 ? 2u : 0u).x;
+        if (_150 == 0u)
+            heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(_13684 ? 2u : 0u).x;
         uint _13721 = (asuint(asfloat(heap_srv_raw(_13690).Load<uint>(shifted(_13690, (min((_219 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
-        heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(WaveReadLaneFirst(asuint(heap_rwtex2d_float(_13697)[uint2(_274, _275)].xxxx.x)) | (_315 & 16u)).x;
+        if (_150 == 0u)
+        {
+            uint flags = asuint(heap_rwtex2d_float(_13697)[uint2(_274, _275)]);
+            heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(flags | (_315 & 16u));
+        }
         uint _13733 = _13684 ? 0u : 1065353216u;
         uint _13737 = (WaveGetLaneIndex() & 3u) << 1u;
         uint _13741 = WaveGetLaneIndex() & 4294967292u;
@@ -3908,36 +3992,19 @@ void comp_main()
         }
         float _14769 = asfloat(_14768);
         precise float _14770 = 255.0f * _14769;
-        uint4 _14775 = WaveActiveBallot(true);
-        uint _14776 = _14775.x;
-        uint _14777 = _13676 ? 0u : _14776;
-        uint _14778 = _13676 ? _14776 : 0u;
-        uint _14780 = firstbitlow(_14778);
-        precise float _14786 = _14769 * _14769;
         precise float _14789 = 0.5f + _14770;
         uint _14790 = uint(_14789);
-        uint _14791 = ((_14777 != 0u) ? firstbitlow(_14777) : ((_14778 == 0u) ? _14780 : (_14780 + 32u))) & 31u;
-        uint _14792 = WaveReadLaneAt(_14790, _14791);
-        uint4 _14795 = WaveActiveBallot(!(_14792 == _14790));
-        uint _14796 = _14795.x;
-        uint _14803 = ((countbits(_13676 ? 0u : _14796) + countbits(_13676 ? _14796 : 0u)) != 0u) ? 0u : 1u;
-        bool _14804 = _14803 != 0u;
-        uint _14805 = WaveReadLaneAt(_14767, _14791);
-        bool _14806 = _14805 == _14767;
-        uint4 _14808 = WaveActiveBallot(!_14806);
-        uint _14809 = _14808.x;
-        bool _14818 = (((countbits(_13676 ? 0u : _14809) + countbits(_13676 ? _14809 : 0u)) != 0u) ? 0u : 1u) != 0u;
-        uint _14819 = WaveActiveMin(_14767);
-        float _14820 = WaveActiveSum(_14769);
-        float _14821 = WaveActiveSum((_14769 == 0.0f) ? 0.0f : _14786);
         precise float _14822 = 1.0f / _13642;
         precise float _14827 = _13625 * _14822;
-        float _14836 = WaveActiveMin(asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u));
+        float radius = asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u);
+        TileReduction tile = reduce_tile(_150, _14790, _14767, _14769, radius);
+        bool _14804 = tile.same_shade != 0u;
+        bool _14818 = tile.same_samples != 0u;
+        uint _14819 = tile.least_samples;
+        float _14836 = tile.moments.z;
         uint _14842 = ((10000.0f < _14836) || (10000.0f > _14836)) ? asuint(_14836) : 0u;
         float _14843 = asfloat(_14842);
-        uint4 _14849 = WaveActiveBallot((_14803 == 0u) && (4.0f < float(uint(_14843))));
-        uint _14850 = _14849.x;
-        bool _14858 = uint((countbits(_13676 ? 0u : _14850) + countbits(_13676 ? _14850 : 0u)) != 0u) != 0u;
+        bool _14858 = !_14804 && (4.0f < float(uint(_14843)));
         precise float _14873 = 1.0f / float((_14819 > 1u) ? _14819 : 1u);
         float _14874 = asfloat(_13684 ? asuint((((1069547520u | _14842) & 2147483647u) == 0u) ? asfloat(1069547520u & _14842) : max(1.5f, _14843)) : _14842);
         precise float _14875 = _14873 * _14874;
@@ -3945,15 +4012,12 @@ void comp_main()
         float _14882 = asfloat(_14881);
         float _14883 = min(_14882, 0.0f);
         uint _14893 = WaveReadLaneFirst(uint(((_14881 & 2147483647u) > 2139095040u) ? min(_14883, 64.0f) : max(_14883, min(max(_14882, 0.0f), 64.0f))));
-        heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_14893).xxxx;
+        if (_150 == 0u)
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_14893).xxxx;
         GroupMemoryBarrierWithGroupSync();
         if (0u == ((_115 << 3u) + _110))
         {
             uint _14910 = min((((_116 + 384u) >> 5u) << 2u), 2147483584u);
-            precise float _14911 = 0.015625f * _14820;
-            float _14914 = (_14820 == 0.0f) ? 0.0f : _14911;
-            precise float _14915 = _14914 * _14914;
-            precise float _14918 = (-0.0f) - ((_14914 == 0.0f) ? 0.0f : _14915);
             uint _14933;
             if (_14818)
             {
@@ -3981,12 +4045,11 @@ void comp_main()
                 _14943 = 0u;
                 _14944 = 0u;
             }
-            bool _14946 = mad(0.015625f, _14821, _14918) <= asfloat(_14933);
             uint _14947 = WaveReadLaneFirst(_14942);
             uint _14948 = WaveReadLaneFirst(_14943);
             uint _14949 = WaveReadLaneFirst(_14944);
             uint _15104;
-            if (_14804 ? (_14818 || _14946) : _14946)
+            if (tile_is_flat(tile, asfloat(_14933)))
             {
                 _15104 = 4294967295u;
             }
@@ -4100,8 +4163,8 @@ void comp_main()
 
 [WaveSize(32)] // the translation's wave size
 [numthreads(64, 1, 1)]
-void main(SPIRV_Cross_Input stage_input)
+void main(SPIRV_Cross_Input stage_input, uint group_index : SV_GroupIndex)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    comp_main();
+    comp_main(group_index);
 }
