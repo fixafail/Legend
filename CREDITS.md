@@ -42,3 +42,13 @@ without fast-math flags, come from the bandaid larp fork (`dsvk/bandaid`, GPL-3.
 [RicerBoy/DropItLikeItsHot 3cce948](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
 (`crates/larp-shader/src/emit/levers.rs` `fma_split`, `Lower::fused`; GPL-3.0-or-later). Legend writes it again for its own
 translator, limits the default to NVIDIA hosts, and keeps `FMad` for the double-word normalisation FMA that needs one rounding.
+
+## Wave-wide programs, scalar-load skips and ballot lanes (G07)
+
+The two wave-wide rules (`CS_RTConstantCostShadowsTileClassificationNormalCones`, `CS_ResolveVolumetrics`) and the proven scalar-load skip
+form (`LARP_EXEC_LOAD_SKIPS`: `ir::without_scalar_load_skips`, `ir::with_scalar_load_skips`, the `ends` and EXEC-slot conditions) follow
+[RicerBoy/DropItLikeItsHot 3cce948](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
+(`crates/larp-shader/src/emit/by_hash.rs`, `ir.rs`, `emit/mod.rs`; GPL-3.0-or-later), which carries larpcity/larp PR #2941 (BenjaminEmag,
+local shadow classification) and PR #2978 (scalar-load skips). The ballot dword and lane-half fix in `emit/bitcode/pairs.rs` follows larpcity/larp
+PR #5604. Legend adapts them to its own tables: the family default of `LARP_EXEC_LOAD_SKIPS` leaves programs that `by_hash` names to their rules, the
+volumetric rule is off by default until its live check, and every part has tests of its own.

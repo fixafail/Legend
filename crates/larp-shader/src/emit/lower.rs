@@ -5408,7 +5408,12 @@ impl<'a> Lower<'a> {
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
-            if group > 32 && !fixed.left.is_empty() {
+            // (a proven scalar-load skip, `LARP_EXEC_LOAD_SKIPS`, needs it only where the
+            // lowering asks the group's answer: larpcity/larp PR #2978)
+            if group > 32
+                && !fixed.left.is_empty()
+                && (!crate::ir::scalar_load_skips() || !ask.is_empty())
+            {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }

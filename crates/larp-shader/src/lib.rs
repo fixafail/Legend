@@ -136,6 +136,7 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "LARP_FMA_SPLIT",
+    "LARP_EXEC_LOAD_SKIPS",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
     "LARP_LOOP_REPORT",

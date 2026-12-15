@@ -477,7 +477,62 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    rule_with(h, local_shadow_classifier(), resolve_volumetrics_whole())
+}
+
+/// [`rule_of`] with the two switches given.
+fn rule_with(h: u64, classifier: bool, volumetrics: bool) -> Option<Rule> {
+    if h == LOCAL_SHADOW_CLASSIFIER && classifier {
+        return Some(Rule::WaveWide);
+    }
+    if h == RESOLVE_VOLUMETRICS && volumetrics {
+        return Some(Rule::WaveWide);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
+/// `shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones` (`_ade1dbeb`): one console
+/// wave a block of 8 x 8 tiles of 16 x 16 pixels. It decides per tile whether a local light's
+/// shadow is traced or taken flat, builds the trace passes' tile lists and writes the per-light
+/// grid they and the light passes read. The wave-wide values are `s_bcnt1_i32_b64` of lane masks
+/// at 0x29a8, 0x2ab0, 0x2b48, 0x2c48, 0x2ce0, 0x2d90 and 0x2e60. As two host waves of 32 lanes
+/// each 8 x 4 half decided for itself: flat 16-pixel blocks in horizontal bands in the shadows
+/// of lamps and car lights. [`Rule::WaveWide`] unless `LARP_LOCAL_SHADOW_CLASSIFIER=0`; tried
+/// first, the translation goes on as before when it does not take. larpcity/larp PR #2941
+/// (BenjaminEmag), also in `RicerBoy/DropItLikeItsHot` 3cce948, GPL-3.0-or-later.
+const LOCAL_SHADOW_CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
+
+fn local_shadow_classifier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LOCAL_SHADOW_CLASSIFIER").is_none_or(|v| v != "0"))
+}
+
+/// `sr_tracing:CS_ResolveVolumetrics` (`_a82a83f4`; 8 x 8 x 1, one console wave a tile): the
+/// volumetrics (fog, sky haze) resolved to the screen. 0x2280 to 0x22d0 OR the lanes' fog-volume
+/// mask words over the wave (`s_or_saveexec_b64 s[8:9], -1`, a DPP `v_or_b32`,
+/// `v_permlanex16_b32`, `v_readlane_b32` of lanes 32 and 0), and 0x2314 on walks the OR's bits
+/// (`s_ff1_i32_b32`) blending each volume. On a host of 32-lane waves each 8 x 4 half of a
+/// tile ORs its own masks (the program a host of that kind takes only in an approximate form).
+/// [`Rule::WaveWide`] with `LARP_RESOLVE_VOLUMETRICS_WHOLE=1`, off with `=0`; unset it follows
+/// [`RESOLVE_VOLUMETRICS_DEFAULT`]. `RicerBoy/DropItLikeItsHot` 3cce948 has it as an opt-in
+/// ("ours"), GPL-3.0-or-later.
+const RESOLVE_VOLUMETRICS: u64 = 0x89ed_0b98_1f99_573c;
+
+/// What `LARP_RESOLVE_VOLUMETRICS_WHOLE` unset means: off until a run compares the sky and the
+/// fog with it (the volumetric fog blocks of G07).
+const RESOLVE_VOLUMETRICS_DEFAULT: bool = false;
+
+fn resolve_volumetrics_whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| resolve_volumetrics_from(std::env::var_os("LARP_RESOLVE_VOLUMETRICS_WHOLE").as_deref()))
+}
+
+fn resolve_volumetrics_from(value: Option<&std::ffi::OsStr>) -> bool {
+    match value {
+        Some(v) if v == "1" => true,
+        Some(v) if v == "0" => false,
+        _ => RESOLVE_VOLUMETRICS_DEFAULT,
+    }
 }
 
 /// [`rules_for`] of a program no table names.
@@ -563,6 +618,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         #[cfg(test)]
         None,
     )
+}
+
+/// Whether a rule of this module names the program in `c`: a rule by hash ([`rule`]), table
+/// rows ([`rules`]) or lowering details ([`lowering`]). Family-wide lowerings (`LARP_EXEC_LOAD_SKIPS`)
+/// leave such programs to their own rules.
+pub(super) fn names_program(c: &Container) -> bool {
+    rule(c).is_some() || rules(c) != Rules::default() || lowering(c) != Lowering::default()
 }
 
 fn rules_digest(
@@ -825,6 +887,37 @@ mod tests {
             assert!(lowering_of(h).rounded_points, "{h:016x}");
         }
         assert!(!lowering_of(0).rounded_points);
+    }
+
+    /// The two programs the wave-wide switches name (G07): each gets [`Rule::WaveWide`] with its
+    /// switch on and no rule with it off, no other program changes with either, and neither is
+    /// in [`WHOLE`] (a switch off would then not turn the rule off).
+    #[test]
+    fn wave_wide_switches_apply_to_exactly_their_programs() {
+        for h in [LOCAL_SHADOW_CLASSIFIER, RESOLVE_VOLUMETRICS] {
+            assert!(!WHOLE.iter().any(|e| e.0 == h), "{h:016x}");
+        }
+        assert_eq!(LOCAL_SHADOW_CLASSIFIER, 0x2620618869072a85);
+        assert_eq!(RESOLVE_VOLUMETRICS, 0x89ed0b981f99573c);
+        assert_eq!(rule_with(LOCAL_SHADOW_CLASSIFIER, true, false), Some(Rule::WaveWide));
+        assert_eq!(rule_with(LOCAL_SHADOW_CLASSIFIER, false, true), None);
+        assert_eq!(rule_with(RESOLVE_VOLUMETRICS, false, true), Some(Rule::WaveWide));
+        assert_eq!(rule_with(RESOLVE_VOLUMETRICS, true, false), None);
+        for (classifier, volumetrics) in [(false, false), (true, true), (true, false), (false, true)] {
+            for &(h, rule) in WHOLE {
+                assert_eq!(rule_with(h, classifier, volumetrics), Some(rule), "{h:016x}");
+            }
+            assert_eq!(rule_with(0x1234, classifier, volumetrics), None);
+        }
+    }
+
+    #[test]
+    fn resolve_volumetrics_switch_follows_its_value_then_the_default() {
+        use std::ffi::OsStr;
+        assert_eq!(resolve_volumetrics_from(None), RESOLVE_VOLUMETRICS_DEFAULT);
+        assert!(resolve_volumetrics_from(Some(OsStr::new("1"))));
+        assert!(!resolve_volumetrics_from(Some(OsStr::new("0"))));
+        assert_eq!(resolve_volumetrics_from(Some(OsStr::new("yes"))), RESOLVE_VOLUMETRICS_DEFAULT);
     }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
