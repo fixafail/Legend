@@ -517,6 +517,9 @@ pub struct CopyBackCalls {
 /// Title globals and offsets the copy-back replacements read.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyBackGlobals {
+    /// Set A's [width, height] and first CPU pointer in each bank (five records at stride 0x20).
+    pub water_size: usize,
+    pub water_pointers: [usize; 2],
     /// `g_tex_region_map_layout_q`: the region views' layout object.
     pub region_map_layout: usize,
     /// The three sampler views the query setup needs filled (their first
@@ -1911,6 +1914,9 @@ const HOOKS: &[Hooks] = &[Hooks {
             free: 0x4D9_C130,
         },
         globals: CopyBackGlobals {
+            // Verified against the ten memset inputs of targets_a_clear.
+            water_size: 0x76B_41D8,
+            water_pointers: [0x76B_4260, 0x76B_4300],
             region_map_layout: 0x7EC_8940,
             views: [0x7ED_03D0, 0x7EC_8950, 0x7ED_0410],
             query_sampler: 0x7EC_8678,

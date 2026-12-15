@@ -424,6 +424,35 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     Ok(data)
 }
 
+// Set A clear after larp-dan via DelusionFix@1aa6a9f8e65bcebf7a19d6f239d749af8185c49a and
+// RicerBoy/DropItLikeItsHot@3cce94856fcf598fb5650cbaab9a08458ea77ba6 (GPL-3.0-or-later).
+/// Only target addresses still owned by the water readback registry can be used.
+/// Take an owned host reference for each. The caller is the creation thread.
+pub fn clear_water_set(size: [u32; 2], pointers: [usize; 10]) -> Result<u64, &'static str> {
+    let resources = {
+        let map = kept();
+        let mut resources = [0; 10];
+        for (i, &ptr) in pointers.iter().enumerate() {
+            if ptr == 0 || pointers[..i].contains(&ptr) {
+                return Err("null or duplicate water pointer");
+            }
+            resources[i] = *map.by_resource.iter()
+                .find(|(_, k)| k.case == Case::WaterTarget && k.data == ptr)
+                .ok_or("no matching water target")?.0;
+        }
+        resources
+    };
+    let mut hosts = Vec::with_capacity(resources.len());
+    for r in resources {
+        let host = crate::resource::host_copy_made(r as crate::object::This).ok_or("water target has no live texture")?;
+        if hosts.iter().any(|other| Arc::ptr_eq(other, &host)) {
+            return Err("duplicate water texture");
+        }
+        hosts.push(host);
+    }
+    crate::texevents::zero_water_set(size, hosts)
+}
+
 pub(super) fn read_exposure(resource: usize, address: usize) {
     if !super::exposure::tracked() {
         return;
