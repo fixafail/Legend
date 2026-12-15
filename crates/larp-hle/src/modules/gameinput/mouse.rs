@@ -1031,7 +1031,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
 /// Updates `key = value` inside an INI text in place while preserving comments,
 /// sections, and unrelated lines. Removes duplicate `aliases` so old alias keys
 /// cannot shadow a newly edited value.
-fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> String {
+pub(crate) fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> String {
     let matches_target = |k: &str| -> bool {
         k.eq_ignore_ascii_case(key) || aliases.iter().any(|a| k.eq_ignore_ascii_case(a))
     };
@@ -1848,7 +1848,7 @@ fn matches_classic_before_drag_update(
 
 /// Read presets by name or exact layout. Keep edited and explicitly custom
 /// files as they are. A file with only non-binding options uses Classic PC.
-fn infer_profile(entries: &HashMap<String, String>) -> Profile {
+pub(crate) fn infer_profile(entries: &HashMap<String, String>) -> Profile {
     let no_bindings = || !binding_key_names().iter().any(|key| entries.contains_key(*key));
     let classic = || {
         no_bindings()
@@ -1894,7 +1894,7 @@ fn mark_custom(s: &mut LiveStore) {
 /// Makes `p` the active profile in the file's text and entries: a preset
 /// replaces every binding (options such as sensitivity stay), Custom only
 /// names the bindings as they are.
-fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>, p: Profile) {
+pub(crate) fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>, p: Profile) {
     if p != Profile::Custom {
         let names = binding_key_names();
         *raw_text = remove_ini_keys(raw_text, &names);

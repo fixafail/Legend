@@ -1380,6 +1380,7 @@ dependencies = [
  "larp",
  "larp-game",
  "larp-gpu",
+ "larp-hle",
  "mimalloc",
  "png 0.17.16",
  "rfd",

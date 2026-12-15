@@ -1277,9 +1277,67 @@ const OPTI_PL: OptiStrings = OptiStrings {
     install_hint: "Pobierz, rozpakuj obok Legend-FAC.exe i kliknij Skanuj ponownie.",
 };
 
+/// Localized labels for sharing settings presets as files (Q01).
+#[derive(Debug, Clone, Copy)]
+pub struct ShareStrings {
+    pub menu: &'static str,
+    pub export: &'static str,
+    pub import: &'static str,
+    pub import_tip: &'static str,
+}
+
+pub const fn share_strings(lang: UiLang) -> &'static ShareStrings {
+    match lang {
+        UiLang::En => &ShareStrings {
+            menu: "Share preset",
+            export: "Export preset…",
+            import: "Import preset…",
+            import_tip: "Backs up your files first, then merges only valid settings (Legend or LarpCity format)",
+        },
+        UiLang::De => &ShareStrings {
+            menu: "Preset teilen",
+            export: "Preset exportieren…",
+            import: "Preset importieren…",
+            import_tip: "Sichert zuerst deine Dateien und übernimmt dann nur gültige Einstellungen (Legend- oder LarpCity-Format)",
+        },
+        UiLang::Es => &ShareStrings {
+            menu: "Compartir preset",
+            export: "Exportar preset…",
+            import: "Importar preset…",
+            import_tip: "Primero respalda tus archivos y luego aplica solo ajustes válidos (formato Legend o LarpCity)",
+        },
+        UiLang::Fr => &ShareStrings {
+            menu: "Partager un profil",
+            export: "Exporter le profil…",
+            import: "Importer un profil…",
+            import_tip: "Sauvegarde d'abord vos fichiers, puis n'applique que les réglages valides (format Legend ou LarpCity)",
+        },
+        UiLang::Pt => &ShareStrings {
+            menu: "Compartilhar preset",
+            export: "Exportar preset…",
+            import: "Importar preset…",
+            import_tip: "Faz backup dos seus arquivos primeiro e depois aplica só ajustes válidos (formato Legend ou LarpCity)",
+        },
+        UiLang::Pl => &ShareStrings {
+            menu: "Udostępnij profil",
+            export: "Eksportuj profil…",
+            import: "Importuj profil…",
+            import_tip: "Najpierw tworzy kopię Twoich plików, potem stosuje tylko poprawne ustawienia (format Legend lub LarpCity)",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_languages_have_preset_share_labels() {
+        for lang in UiLang::ALL {
+            let s = share_strings(lang);
+            assert!(!s.menu.is_empty() && !s.export.is_empty() && !s.import.is_empty() && !s.import_tip.is_empty());
+        }
+    }
 
     #[test]
     fn all_languages_have_complete_optiscaler_copy() {

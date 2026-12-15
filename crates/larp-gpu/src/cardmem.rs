@@ -683,6 +683,12 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     )
 }
 
+/// Physical VRAM on the active rendering adapter. Zero means unknown.
+/// Checking a preset must never initialize a device.
+pub fn adapter_memory_bytes() -> u64 {
+    crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory())
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;

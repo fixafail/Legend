@@ -3,8 +3,8 @@
 //! The file names every setting the menu has by its stable key, in three
 //! sections: `[settings]` (the options of `settings.ini`), `[menu]` (the
 //! menu's own file and the start options) and `[controls]` (the Controls tab:
-//! `controls.ini`). It is self-describing: `[larp-settings]` has a `format`
-//! and a `version`.
+//! `controls.ini`). It is self-describing: `[legend-settings]` has a version. Legacy LarpCity
+//! files can also declare their format.
 //!
 //! Nothing machine-specific goes in: no folder (the pipeline cache), no
 //! path, no DLL, nothing that names a device, and no memory budget (its
@@ -24,20 +24,20 @@ use larp_game::settings::{SETTINGS, When};
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Profile};
 
 use super::extra::{self, STARTS, Store};
-use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
+use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice};
 
 /// The columns a note has in the classic panel's one line.
 const NOTE_COLUMNS: usize = 74;
 
 /// The file the export writes, beside `settings.ini`.
-pub(super) const FILE_NAME: &str = "larp-settings-export.ini";
-/// The format's name and version, in `[larp-settings]`.
-const FORMAT: &str = "larp-settings";
+pub(super) const FILE_NAME: &str = "legend-settings-export.ini";
+/// The format's name and version, in `[legend-settings]`.
+const FORMAT: &str = "legend-settings";
 const VERSION: u32 = 1;
 /// A file larger than this is not a settings file.
-const MAX_BYTES: u64 = 1 << 20;
+pub(super) const MAX_BYTES: u64 = 1 << 20;
 
-const HEADER: &str = "larp-settings";
+const HEADER: &str = FORMAT;
 const SETTINGS_SECTION: &str = "settings";
 const MENU_SECTION: &str = "menu";
 const CONTROLS_SECTION: &str = "controls";
@@ -55,7 +55,7 @@ pub(super) fn excluded(key: &str) -> bool {
         || EXCLUDED.contains(&k.as_str())
         || k.ends_with("_dir")
         || k.ends_with("_id")
-        || ["path", "folder", "dll", "device", "guid", "serial"].iter().any(|w| k.contains(w))
+        || ["budget", "path", "folder", "dll", "device", "guid", "serial"].iter().any(|w| k.contains(w))
 }
 
 /// Whether `value` is a path (a drive, a UNC path or a slash).
@@ -71,7 +71,7 @@ pub(super) struct Entry {
     pub(super) value: String,
 }
 
-fn entry(section: &'static str, key: &str, value: impl Into<String>) -> Entry {
+pub(super) fn entry(section: &'static str, key: &str, value: impl Into<String>) -> Entry {
     Entry { section, key: key.to_owned(), value: value.into() }
 }
 
@@ -122,20 +122,10 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
-    let mut out = String::from(
-        "; LarpCity settings export (F10 menu). Share this file and import it with\n\
-         ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
-         ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
-         ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
-    );
-    out.push_str(&format!("[{HEADER}]\nformat = {FORMAT}\nversion = {VERSION}\n"));
+    let mut out = format!("[{HEADER}]\nversion = {VERSION}\n");
     for section in [SETTINGS_SECTION, MENU_SECTION, CONTROLS_SECTION] {
-        let mut any = false;
-        for e in entries.iter().filter(|e| e.section == section) {
-            if !any {
-                out.push_str(&format!("\n[{section}]\n"));
-                any = true;
-            }
+        out.push_str(&format!("\n[{section}]\n"));
+        for e in entries.iter().filter(|e| e.section == section && !excluded(&e.key)) {
             out.push_str(&format!("{} = {}\n", e.key, e.value));
         }
     }
@@ -154,6 +144,10 @@ pub(super) struct Line {
 /// The lines of an import file, or why it is not a settings file.
 pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
     let text = text.trim_start_matches('\u{feff}');
+    if text.contains('\0') || text.len() as u64 > MAX_BYTES {
+        return Err("invalid or oversized settings file".into());
+    }
+    let mut header_name = None;
     let mut section = String::new();
     let mut lines = Vec::new();
     for (i, raw) in text.lines().enumerate() {
@@ -163,17 +157,35 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
         }
         if let Some(name) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
             section = name.trim().to_ascii_lowercase();
+            if section.is_empty() || section.len() > 64 || section.contains(['[', ']']) {
+                return Err("invalid section".into());
+            }
+            if matches!(section.as_str(), HEADER | "larp-settings") {
+                if header_name.replace(section.clone()).is_some() || !lines.is_empty() {
+                    return Err("misplaced or duplicate settings header".into());
+                }
+                section = HEADER.to_owned();
+            }
             continue;
+        }
+        if t.starts_with('[') || lines.len() >= 8192 || t.len() > 4096 {
+            return Err("invalid section or too many settings".into());
         }
         if let Some((k, v)) = t.split_once('=') {
             lines.push(Line { number: i + 1, section: section.clone(), key: k.trim().to_ascii_lowercase(), value: v.trim().to_owned() });
         }
     }
+    let format = header_name.ok_or("missing preset header")?;
+    for field in ["format", "version"] {
+        if lines.iter().filter(|l| l.section == HEADER && l.key == field).count() > 1 {
+            return Err(format!("duplicate {field}"));
+        }
+    }
     let header = |key: &str| lines.iter().rev().find(|l| l.section == HEADER && l.key == key).map(|l| l.value.as_str());
     let version = header("version")
         .and_then(|v| v.parse::<u32>().ok())
-        .filter(|_| header("format").is_none_or(|f| f.eq_ignore_ascii_case(FORMAT)))
-        .ok_or_else(|| "not a settings file made by the export (no [larp-settings] version)".to_owned())?;
+        .filter(|_| header("format").is_none_or(|f| f.eq_ignore_ascii_case(&format)))
+        .ok_or_else(|| "invalid settings format or version".to_owned())?;
     if version == 0 || version > VERSION {
         return Err(format!("version {version} is not one this build reads (it reads up to {VERSION})"));
     }
@@ -206,7 +218,6 @@ pub(super) struct Plan {
 
 impl Plan {
     /// How many values the plan sets.
-    #[cfg(test)]
     pub(super) fn count(&self) -> usize {
         self.settings.len() + self.menu.len() + self.starts.len() + self.controls.count()
     }
@@ -239,10 +250,13 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
     let mut plan = Plan::default();
     for l in last_line_wins(lines) {
         if l.section == HEADER {
+            if !matches!(l.key.as_str(), "format" | "version") {
+                plan.ignored.push(format!("{HEADER}.{}", l.key));
+            }
             continue;
         }
         let name = format!("{}.{}", l.section, l.key);
-        if excluded(&l.key) {
+        if excluded(&l.key) || larp_game::settings::renamed_key(&l.key).is_some_and(excluded) {
             plan.skipped.push((name, "machine-specific, never imported".to_owned()));
             continue;
         }
@@ -454,13 +468,12 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
 /// Reads `path` as an export and applies it; the note says what happened.
 pub(super) fn import_file(s: &mut State, path: &Path) -> String {
     let result = (|| -> Result<Outcome, String> {
-        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-        if meta.len() > MAX_BYTES {
-            return Err("the file is too large to be a settings file".to_owned());
+        let (plan, guarded) = super::presets::checked_plan(path, larp_gpu::cardmem::adapter_memory_bytes())?;
+        if plan.count() > 0 {
+            let backup = super::presets::backup(&s.path, &mouse::controls_path())?;
+            println!("settings       import: backup {}, VRAM guard skipped {guarded}", backup.display());
         }
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let lines = parse(&mouse::decode_controls(&bytes))?;
-        Ok(apply(s, plan(&lines)))
+        Ok(apply(s, plan))
     })();
     match result {
         Ok(outcome) => {
@@ -472,7 +485,8 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
                 outcome.ignored,
                 if outcome.restart { ", some at the next start" } else { "" }
             );
-            outcome.note()
+            let guarded = outcome.skipped.iter().filter(|(_, why)| why.starts_with("VRAM guard")).count();
+            if guarded > 0 { format!("VRAM guard: {guarded}. {}", outcome.note()) } else { outcome.note() }
         }
         Err(e) => {
             println!("settings       import: {} not imported ({e})", path.display());
@@ -530,7 +544,7 @@ pub(super) fn export_path(s: &State) -> PathBuf {
 pub(super) fn export(s: &State) -> String {
     let entries = snapshot(s);
     let path = export_path(s);
-    match save(&path, &render(&entries)) {
+    match super::presets::write_export(&path, &s.path, &mouse::controls_path(), &entries) {
         Ok(()) => {
             let full = absolute_clean(&path);
             println!("settings       export: {} values written to {}", entries.len(), full.display());
@@ -756,7 +770,7 @@ mod tests {
     #[test]
     fn what_is_exported_is_imported_as_it_was() {
         let text = render(&entries());
-        assert!(text.contains("[larp-settings]\nformat = larp-settings\nversion = 1"), "{text}");
+        assert!(text.contains("[legend-settings]\nversion = 1"), "{text}");
         let plan = plan(&parse(&text).expect("our own export parses"));
         assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
         assert!(plan.ignored.is_empty(), "{:?}", plan.ignored);
@@ -783,7 +797,7 @@ mod tests {
     #[test]
     fn a_choice_of_every_option_round_trips() {
         // Each option's every value, as the export would write it.
-        for def in SETTINGS.iter() {
+        for def in SETTINGS.iter().filter(|d| !excluded(d.key)) {
             let mut texts = vec!["default"];
             texts.extend(def.choices.iter().map(|c| c.text));
             for (n, text) in texts.iter().enumerate() {
@@ -841,7 +855,7 @@ mod tests {
             assert!(excluded(key), "{key}");
         }
         for def in SETTINGS.iter() {
-            assert!(!excluded(def.key), "{} would never be exported", def.key);
+            assert_eq!(excluded(def.key), def.key.contains("budget"), "{}", def.key);
         }
         for st in STARTS {
             assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget"), "{}", st.key);

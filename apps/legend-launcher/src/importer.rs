@@ -650,10 +650,24 @@ fn looks_like_path(value: &str) -> bool {
         || value.contains('\\')
 }
 
-fn refuse_protected(target: &Path, targets: &ImportTargets) -> Result<()> {
+pub(crate) fn refuse_protected(target: &Path, targets: &ImportTargets) -> Result<()> {
+    // On Windows an existing path canonicalizes with a verbatim prefix,
+    // a new file does not. Resolve the nearest existing parent on both sides.
+    let resolve = |path: &Path| -> Result<PathBuf> {
+        let path = std::path::absolute(path)?;
+        for ancestor in path.ancestors() {
+            if ancestor.try_exists()? {
+                let suffix = path.strip_prefix(ancestor)?;
+                let base = ancestor.canonicalize()?;
+                return Ok(if suffix.as_os_str().is_empty() { base } else { base.join(suffix) });
+            }
+        }
+        bail!("cannot resolve destination {}", path.display())
+    };
+    let resolved = resolve(target)?;
     for dir in &targets.protected {
         ensure!(
-            !paths_overlap(target, dir),
+            !paths_overlap(&resolved, &resolve(dir)?),
             "refusing to write {} inside the read-only game folder",
             target.display()
         );
@@ -915,6 +929,53 @@ mod tests {
             dlss_present: true,
             ..HardwareProbe::default()
         }
+    }
+
+    #[test]
+    fn shared_presets_respect_small_card_audit_and_preserve_local_files() {
+        use larp_hle::settings::presets;
+        use crate::settings_ini::{audit_settings_ini, SettingsIniFile};
+        let fx = fixture("preset-guard");
+        let settings = fx.targets.title_dir.join("settings.ini");
+        let controls = &fx.targets.controls_ini;
+        let preset = fx.other_root.join("community.ini");
+        let input = b"[legend-settings]\nversion=1\n[settings]\npeople_texture_limit=ultra\ntexture_level_bias=0\nunknown=1\ngamma=bogus\nupscaler=dlss\n[menu]\nconsole=series-x\n[controls]\njump=Space\n";
+        write(&preset, input);
+        let mut hw = hw_16gb_nvidia();
+        for gib in [0, 8, 16] {
+            hw.vram_bytes = gib << 30;
+            let old = fs::read(&settings).unwrap();
+            let report = presets::import_preset(&preset, &settings, controls, hw.vram_bytes).unwrap();
+            assert_eq!(report.ignored, 1);
+            assert_eq!(report.guarded, if gib < 10 { 3 } else { 0 });
+            assert_eq!(report.skipped, report.guarded + 1);
+            assert_eq!(fs::read(report.backup.unwrap().join("settings.ini")).unwrap(), old);
+            let result = fs::read_to_string(&settings).unwrap();
+            assert!(result.contains("upscaler = dlss") && !result.contains("bogus"));
+            let audit = audit_settings_ini(&SettingsIniFile::parse(&result), &hw);
+            assert!(audit.low_vram_risky_overrides.is_empty());
+            assert_eq!(result.contains("people_texture_limit = ultra"), gib == 16);
+            assert_eq!(fs::read(&preset).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn launcher_exports_compatible_controls_without_installation_data() {
+        use larp_hle::settings::presets;
+        let fx = fixture("preset-export");
+        let path = fx.other_root.join("legend.ini");
+        let settings = fx.targets.title_dir.join("settings.ini");
+        let controls = &fx.targets.controls_ini;
+        let ini = SettingsIniFile::parse("[picture]\nupscaler = dlss\n[layer]\npipeline_cache_dir = C:\\Users\\Someone\n");
+        presets::export_preset(&path, &settings, controls, &ini.to_text()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("[legend-settings]\nversion = 1"));
+        assert!(!text.contains("Someone") && text.contains("[controls]"));
+        let report = presets::import_preset(&path, &settings, controls, 8 << 30).unwrap();
+        assert!(report.applied >= 2 && report.skipped == 0);
+        assert!(refuse_protected(&fx.base.join("game/export.ini"), &fx.targets).is_err());
+        assert!(refuse_protected(&fx.base.join("game/nested/export.ini"), &fx.targets).is_err());
+        assert!(refuse_protected(&fx.base.join("game-other/export.ini"), &fx.targets).is_ok());
     }
 
     #[test]

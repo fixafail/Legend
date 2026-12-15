@@ -21,7 +21,7 @@ use crate::config::{
     COMMUNITY_URL, ConsoleProfile, DisplayMode, DlssFgBackend, DlssPreset, LEGEND_GIT_SHA,
     LEGEND_VERSION, LauncherConfig, REPO_URL, SavedUpscale, decode_png_rgba,
 };
-use crate::i18n::{UiLang, opti_strings, preset_benefits, preset_subtitle, strings};
+use crate::i18n::{UiLang, opti_strings, preset_benefits, preset_subtitle, share_strings, strings};
 use crate::importer::{
     ImportPlan, ImportReport, ImportTargets, SettingsCleanupReport, apply_import,
     clean_settings_ini_with_backup, scan_source,
@@ -1795,6 +1795,21 @@ impl LegendApp {
                     {
                         self.reload_ini_from_disk();
                     }
+                    let share = share_strings(self.lang);
+                    ui.menu_button(share.menu, |ui| {
+                        if ui.button(share.export).clicked() {
+                            ui.close_menu();
+                            self.share_preset(false);
+                        }
+                        if ui
+                            .add_enabled(!self.dirty_settings, egui::Button::new(share.import))
+                            .on_hover_text(share.import_tip)
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.share_preset(true);
+                        }
+                    });
                     if steel_button(ui, s.gfx_save_ini)
                         .on_hover_text(&target)
                         .clicked()
@@ -1945,6 +1960,53 @@ impl LegendApp {
             self.dirty_settings = true;
             self.cfg.active_preset = None;
             let _ = self.save_all();
+        }
+    }
+
+    /// Exports or imports a shareable settings preset (Q01): Legend or LarpCity
+    /// format, validated keys only, VRAM guard for small cards, verified backups.
+    fn share_preset(&mut self, import: bool) {
+        use larp_hle::settings::presets;
+        let dialog = rfd::FileDialog::new().add_filter("Settings preset", &["ini"]);
+        let selected = if import {
+            dialog.set_title("Import Legend or LarpCity preset").pick_file()
+        } else {
+            dialog.set_file_name(presets::EXPORT_NAME).save_file()
+        };
+        let Some(path) = selected else { return };
+        let settings = self.cfg.resolved_settings_ini();
+        let controls = self.cfg.resolved_controls_ini();
+        let targets = ImportTargets::for_config(&self.cfg);
+        for dest in if import { vec![&settings, &controls] } else { vec![&path] } {
+            if let Err(e) = crate::importer::refuse_protected(dest, &targets) {
+                self.set_status(e.to_string(), true);
+                return;
+            }
+        }
+        if import {
+            match presets::import_preset(&path, &settings, &controls, self.hw.vram_bytes) {
+                Ok(r) => {
+                    if r.applied > 0 {
+                        self.reload_ini_from_disk();
+                        self.cfg.active_preset = None;
+                    }
+                    self.set_status(
+                        format!(
+                            "Preset: {} applied, {} skipped (VRAM guard: {}), {} unknown. Backups beside settings.ini.",
+                            r.applied, r.skipped, r.guarded, r.ignored
+                        ),
+                        r.guarded > 0 || r.applied == 0,
+                    );
+                }
+                Err(e) => self.set_status(format!("Preset import failed: {e}"), true),
+            }
+        } else {
+            let mut ini = self.ini.clone();
+            self.gfx.apply_to_ini(&mut ini);
+            match presets::export_preset(&path, &settings, &controls, &ini.to_text()) {
+                Ok(()) => self.set_status(format!("Preset saved to {}", path.display()), false),
+                Err(e) => self.set_status(format!("Preset export failed: {e}"), true),
+            }
         }
     }
 

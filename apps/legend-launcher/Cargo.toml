@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 larp = { path = "../larp" }
 larp-gpu.workspace = true
+larp-hle.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
 # The runtime's settings table: the importer takes over only keys and values
