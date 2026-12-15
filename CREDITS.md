@@ -15,3 +15,14 @@ The issue was identified by larp-dan and described in
 and [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
 (GPL-3.0-or-later). Legend resolves the actual ten readback slots and initializes the
 corresponding GPU resources with copies from a single zero upload.
+
+## Partial alias protection
+
+The overlap bound follows hasmangreg and ivorycrayon (larpcity/larp #1816),
+[skuza-oss/vodka #215](https://github.com/skuza-oss/vodka/issues/215)
+and rison1337's [shoreline fix](https://github.com/skuza-oss/vodka/pull/443)
+(ea14568, issues #295 and #322). Adapted from
+[vodka 926b76c](https://github.com/skuza-oss/vodka/tree/926b76cb0a931daeb6f8bf04cd99907f4ff2f1cf)
+and [RicerBoy/DropItLikeItsHot 3cce948](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
+under GPL-3.0-or-later. Legend merges repeated physical ranges and measures
+the aligned heap sizes against the original placement of the same members.

@@ -1,3 +1,7 @@
+//! Overlap guards adapted from RicerBoy/DropItLikeItsHot 3cce948, skuza-oss/vodka
+//! 926b76c (#215, #443 ea14568 by rison1337), larpcity/larp #1816 (hasmangreg,
+//! ivorycrayon). GPL-3.0-or-later. See CREDITS.md.
+//!
 //! The title's alias pool on the host: its resources' host copies share
 //! memory where the title has them share physical pages.
 //!
@@ -359,6 +363,191 @@ fn heap_priority<'a>(members: impl IntoIterator<Item = &'a D3D12_RESOURCE_DESC>)
     best
 }
 
+struct One {
+    address: usize,
+    desc: D3D12_RESOURCE_DESC,
+    bytes: u64,
+    size: u64,
+    alignment: u64,
+    heap: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Rules {
+    limit: bool,
+    split: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    index: usize,
+    from: usize,
+    to: usize,
+}
+
+// Intersect within a physical page, counting a byte only once even if
+// a member maps that physical page at several virtual addresses.
+fn add_page(spans: &mut Vec<Span>, shares: &mut [Vec<bool>], common: &mut [Vec<u64>]) {
+    if !common.is_empty() {
+        spans.sort_unstable_by_key(|s| (s.index, s.from));
+        spans.dedup_by(|next, prev| {
+            if next.index != prev.index || next.from > prev.to {
+                return false;
+            }
+            prev.to = prev.to.max(next.to);
+            true
+        });
+    }
+    for (n, a) in spans.iter().enumerate() {
+        for b in &spans[n + 1..] {
+            let (i, j) = (a.index, b.index);
+            if i == j {
+                continue;
+            }
+            shares[i][j] = true;
+            shares[j][i] = true;
+            if !common.is_empty() {
+                let bytes = a.to.min(b.to).saturating_sub(a.from.max(b.from)) as u64;
+                common[i][j] += bytes;
+                common[j][i] += bytes;
+            }
+        }
+    }
+}
+
+/// Scale the physical intersection to both host footprints. Round down
+/// on each side so padding cannot enlarge the allowed fraction.
+fn allowed_overlap(common: u64, a: &One, b: &One) -> u64 {
+    let scale = |r: &One| {
+        (u128::from(common.min(r.bytes)) * u128::from(r.size) / u128::from(r.bytes.max(1))) as u64
+    };
+    scale(a).min(scale(b))
+}
+
+/// 691c456b95e4519f writes the wide UAV, ee153b918d4ef2c9 samples it.
+/// A partial alias with the packed RT need not cover the same texels on
+/// the host. Only identical full spans with equal host sizes may alias.
+fn shoreline_pair(a: &One, b: &One) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS as UAV,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (wide, packed) = if a.desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    wide.desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT
+        && packed.desc.Format == DXGI_FORMAT_R11G11B10_FLOAT
+        && wide.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && packed.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && wide.desc.Flags == UAV
+        && packed.desc.Flags == (UAV | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+}
+
+fn shoreline_split(a: &One, b: &One, common: u64) -> bool {
+    shoreline_pair(a, b) && (common != a.bytes || common != b.bytes || a.size != b.size)
+}
+
+type Interval = (u64, u64, usize);
+
+fn heap_size(there: &[Interval], ones: &[One]) -> (u64, u64) {
+    let top = there
+        .iter()
+        .map(|p| p.1)
+        .max()
+        .unwrap_or(0)
+        .max(PAGE as u64)
+        .next_multiple_of(PAGE as u64);
+    let alignment = there
+        .iter()
+        .map(|p| ones[p.2].alignment)
+        .max()
+        .unwrap_or(PAGE as u64);
+    (top.next_multiple_of(alignment), alignment)
+}
+
+struct Packing {
+    offsets: Vec<u64>,
+    placed: Vec<Vec<Interval>>,
+    split: usize,
+    rejected: usize,
+}
+
+impl Packing {
+    fn total(&self, ones: &[One]) -> u64 {
+        self.placed.iter().map(|v| heap_size(v, ones).0).sum()
+    }
+}
+
+fn pack(
+    ones: &[One],
+    shares: &[Vec<bool>],
+    common: &[Vec<u64>],
+    heaps_n: usize,
+    rules: Rules,
+) -> Packing {
+    let mut split = 0;
+    let mut rejected = 0;
+    let mut blocked = vec![false; ones.len()];
+    // Largest first, each at the lowest offset (0, or the end of one
+    // placed) where everything placed that it would overlap shares a page
+    // with it.
+    let mut order: Vec<usize> = (0..ones.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+    let mut offsets = vec![0u64; ones.len()];
+    for &i in &order {
+        let one = &ones[i];
+        let there = &mut placed[one.heap];
+        if rules.split {
+            for &(_, _, j) in there.iter() {
+                blocked[j] = shares[i][j] && shoreline_split(one, &ones[j], common[i][j]);
+                split += usize::from(blocked[j]);
+            }
+        }
+        let mut fits = |at: u64, from: u64, to: u64, j: usize| {
+            if to <= at || from >= at + one.size {
+                return true;
+            }
+            if !shares[i][j] || blocked[j] {
+                return false;
+            }
+            if rules.split && at != from && shoreline_pair(one, &ones[j]) {
+                return false;
+            }
+            if !rules.limit {
+                return true;
+            }
+            let amount = to.min(at + one.size) - from.max(at);
+            let fits = amount <= allowed_overlap(common[i][j], one, &ones[j]);
+            rejected += usize::from(!fits);
+            fits
+        };
+        let at = ends[one.heap]
+            .iter()
+            .map(|&end| end.next_multiple_of(one.alignment))
+            .find(|&at| there.iter().all(|&(from, to, j)| fits(at, from, to, j)))
+            .expect("the aligned end of the last interval always fits");
+        offsets[i] = at;
+        there.push((at, at + one.size, i));
+        let end = at + one.size;
+        let ends = &mut ends[one.heap];
+        if let Err(spot) = ends.binary_search(&end) {
+            ends.insert(spot, end);
+        }
+    }
+    Packing {
+        offsets,
+        placed,
+        split,
+        rejected,
+    }
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -367,15 +556,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // (The pages come in address order.)
     let under = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
+        pages[first..].iter().take_while(move |p| p.0 < to).map(move |&(base, page)| {
+            (page, from.saturating_sub(base), (to - base).min(PAGE))
+        })
     };
-    struct One {
-        address: usize,
-        desc: D3D12_RESOURCE_DESC,
-        size: u64,
-        alignment: u64,
-        heap: usize,
-    }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
     let one_heap = unsafe {
@@ -388,12 +572,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let mut by_page: HashMap<[usize; 2], Vec<Span>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
+        for (page, from, to) in under(address, m.end) {
+            by_page.entry(page).or_default().push(Span { index: ones.len(), from, to });
             any = true;
         }
         if !any {
@@ -405,7 +589,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
+                by_page.values_mut().for_each(|v| v.retain(|span| span.index != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
@@ -416,41 +600,33 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One {
+            address,
+            bytes: (m.end - address) as u64,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+        });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
-    }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
+    // Keep both opt-in until the small-card budget has been measured.
+    static RULES: std::sync::LazyLock<Rules> = std::sync::LazyLock::new(|| Rules {
+        limit: larp_core::switch::on("LARP_ALIAS_OVERLAP_LIMIT"),
+        split: larp_core::switch::on("LARP_SHORELINE_ALIAS_SPLIT"),
+    });
+    let rules = *RULES;
+    let mut shares = vec![vec![false; ones.len()]; ones.len()];
+    let mut common = if rules.limit || rules.split { vec![vec![0; ones.len()]; ones.len()] } else { Vec::new() };
+    for spans in by_page.values_mut() {
+        add_page(spans, &mut shares, &mut common);
     }
+    let baseline = if common.is_empty() {
+        None
+    } else {
+        Some(pack(&ones, &shares, &[], heaps_n, Rules::default()).total(&ones))
+    };
+    let Packing { placed, offsets, split, rejected } = pack(&ones, &shares, &common, heaps_n, rules);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -459,10 +635,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+        let (size, alignment) = heap_size(there, &ones);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[n],
@@ -486,6 +661,20 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
+    let original = baseline.unwrap_or(held);
+    let delta = held as i64 - original as i64;
+    tracing::info!(
+        members = ones.len(),
+        overlap_limit = rules.limit,
+        shoreline_split = rules.split,
+        split_pairs = split,
+        rejected_overlaps = rejected,
+        baseline_bytes = original,
+        pool_bytes = held,
+        delta_bytes = delta,
+        delta_mib = delta as f64 / 1048576.0,
+        "alias pool: overlap guards"
+    );
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
@@ -587,6 +776,102 @@ mod tests {
             Flags: flags,
             ..Default::default()
         }
+    }
+
+    fn placed_member(address: usize, bytes: u64, size: u64) -> One {
+        One {
+            address,
+            bytes,
+            size,
+            desc: tex_desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            alignment: PAGE as u64,
+            heap: 0,
+        }
+    }
+
+    #[test]
+    fn allowed_overlap_rounds_down_on_both_sides_without_overflow() {
+        let a = placed_member(0, 7, 10);
+        let b = placed_member(1, 6, 16);
+        assert_eq!(allowed_overlap(3, &a, &b), 4);
+        assert_eq!(allowed_overlap(3, &b, &a), 4);
+        assert_eq!(allowed_overlap(6, &a, &b), 8);
+        assert_eq!(allowed_overlap(0, &a, &b), 0);
+        let big = placed_member(2, u64::MAX, u64::MAX);
+        assert_eq!(allowed_overlap(u64::MAX, &big, &big), u64::MAX);
+        assert_eq!(allowed_overlap(8, &placed_member(3, 0, 9), &b), 0);
+    }
+
+    #[test]
+    fn physical_intersections_deduplicate_repeated_subranges() {
+        let mut shares = vec![vec![false; 3]; 3];
+        let mut common = vec![vec![0; 3]; 3];
+        let mut spans = vec![
+            (0, 20, 50),
+            (0, 0, 30),
+            (1, 10, 40),
+            (1, 10, 40),
+            (2, 50, 100),
+            (0, 80, 90),
+        ]
+        .into_iter()
+        .map(|(index, from, to)| Span { index, from, to })
+        .collect();
+        add_page(&mut spans, &mut shares, &mut common);
+        assert!(shares[1][2]);
+        assert_eq!(
+            common,
+            vec![vec![0, 30, 10], vec![30, 0, 0], vec![10, 0, 0]]
+        );
+    }
+
+    #[test]
+    fn shoreline_split_separates_only_partial_float_pairs() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+        let p = PAGE as u64;
+        let mut a = placed_member(0, p, p);
+        let mut b = placed_member(PAGE, p, p);
+        a.desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        b.desc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+        assert!(!shoreline_split(&a, &b, p / 2));
+        b.desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        assert!(shoreline_split(&a, &b, p / 2));
+        assert!(shoreline_split(&b, &a, p / 2));
+        assert!(!shoreline_split(&a, &b, p));
+        b.size = 2 * p;
+        assert!(shoreline_split(&b, &a, p));
+        b.bytes = 2 * p;
+        let ones = [a, b];
+        let shares = vec![vec![false, true], vec![true, false]];
+        let mut common = vec![vec![0, p], vec![p, 0]];
+        let original = pack(&ones, &shares, &[], 1, Rules::default());
+        assert_eq!(original.offsets, [0, 0]);
+        assert_eq!(original.total(&ones), 2 * p);
+        let safe = pack(
+            &ones,
+            &shares,
+            &common,
+            1,
+            Rules {
+                split: true,
+                limit: false,
+            },
+        );
+        assert_eq!(safe.split, 1);
+        assert_eq!(safe.offsets, [2 * p, 0]);
+        assert_eq!(safe.total(&ones), 3 * p);
+        let cap = Rules {
+            split: false,
+            limit: true,
+        };
+        assert_eq!(pack(&ones, &shares, &common, 1, cap).offsets, [0, 0]);
+        common[0][1] = p - 1;
+        common[1][0] = p - 1;
+        let reduced = pack(&ones, &shares, &common, 1, cap);
+        assert_eq!(reduced.rejected, 1);
+        assert_eq!(reduced.offsets, [2 * p, 0]);
     }
 
     #[test]
