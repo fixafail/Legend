@@ -1891,7 +1891,7 @@ mod sun_leaf_tests {
             assert!(sun_leaf_alpha_for(Some(word), false), "{word:?}");
         }
         // The proposal the build ships until the world run has shown the picture and the cost.
-        assert!(!SUN_LEAF_ALPHA_DEFAULT);
+        assert!(!sun_leaf_alpha_for(None, SUN_LEAF_ALPHA_DEFAULT));
     }
 
     /// Each of the twenty sources calls the alpha test at every site of its walks, and only there: one

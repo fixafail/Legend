@@ -69,26 +69,35 @@ bool sun_leaf_note(bool front, uint primitive, float2 bary)
 ByteAddressBuffer sun_leaf_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> sun_leaf_tex(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
-// A byte offset through the raw view at heap slot `slot`, which begins `view_shifts[slot]` bytes before the
-// console's view; the sum that passes 2^32 is not taken (as the translation does).
-uint sun_leaf_at(uint shift, uint off)
+// Reject a missing stream before dereferencing any of the candidate's slots.
+// TITLE_LIMIT is the null entry at the end of the title region. In particular,
+// clamping a missing slot there does not make it a texture of the requested type.
+struct SunStream
 {
-    uint b = off + shift;
-    return b < shift ? off : b;
+    uint slot;
+    uint shift;
+    uint bytes;
+};
+
+SunStream sun_leaf_stream(uint slot, uint shift)
+{
+    SunStream s;
+    s.slot = slot;
+    s.shift = shift;
+    uint size;
+    sun_leaf_raw(NonUniformResourceIndex(slot)).GetDimensions(size);
+    s.bytes = (shift <= size && (shift & 3u) == 0u) ? size - shift : 0u;
+    return s;
 }
 
-// The dword at byte `off` of the console's view at `slot`, whose raw view begins `shift` bytes before it.
-uint sun_leaf_word_at(uint slot, uint shift, uint off)
+uint sun_leaf_word(SunStream s, uint off, inout bool valid)
 {
-    return sun_leaf_raw(slot).Load<uint>((min(sun_leaf_at(shift, off), 2147483584u) >> 2u) * 4u);
-}
-
-// The same for a slot a record names: the lane's own, with its shift read here.
-uint sun_leaf_word(uint slot, uint off)
-{
-    uint shift = view_shifts.Load<uint>(min(slot, 2097151u) * 4);
-    return sun_leaf_raw(NonUniformResourceIndex(slot)).Load<uint>(
-        (min(sun_leaf_at(shift, off), 2147483584u) >> 2u) * 4u);
+    if (s.bytes < 4u || off > s.bytes - 4u || (off & 3u) != 0u)
+    {
+        valid = false;
+        return 0u;
+    }
+    return sun_leaf_raw(NonUniformResourceIndex(s.slot)).Load<uint>(off + s.shift);
 }
 
 // A view slot a record names in its low 27 bits, as the translation clamps one.
@@ -98,25 +107,25 @@ uint sun_leaf_slot(uint word)
 }
 
 // A vertex number of the primitive's triangle: the 16-bit number at byte `at` of the geometry's buffer.
-uint sun_leaf_vertex(uint geometry, uint at)
+uint sun_leaf_vertex(SunStream geometry, uint at, inout bool valid)
 {
-    uint w = sun_leaf_word(geometry, at & 2147483644u);
+    uint w = sun_leaf_word(geometry, at & ~3u, valid);
     return (((at >> 1u) & 1u) != 0u) ? (w >> 16u) : (w & 65535u);
 }
 
 // The UV of vertex `vertex` in the UV buffer `uvs`: two floats, or two 16-bit signed normalized values scaled
 // by the float at byte 124 of the buffer (`stream` is its dword at byte 12).
-float2 sun_leaf_uv(uint uvs, uint stream, uint vertex)
+float2 sun_leaf_uv(SunStream uvs, uint stream, uint vertex, inout bool valid)
 {
     uint stride = 60u & (stream >> 3u);
     uint first = 33554428u & (stream >> 7u);
     uint at = (((vertex << 8u) >> 8u) * stride) + first;
     if ((stream & 15u) == 2u)
     {
-        return asfloat(uint2(sun_leaf_word(uvs, at), sun_leaf_word(uvs, at + 4u)));
+        return asfloat(uint2(sun_leaf_word(uvs, at, valid), sun_leaf_word(uvs, at + 4u, valid)));
     }
-    float scale = asfloat(sun_leaf_word(uvs, 124u));
-    uint packed = sun_leaf_word(uvs, at);
+    float scale = asfloat(sun_leaf_word(uvs, 124u, valid));
+    uint packed = sun_leaf_word(uvs, at, valid);
     float u = max(float(int((packed & 65535u) << 16u) >> 16) / 32767.0f, -1.0f);
     float v = max(float(int(packed & 4294901760u) >> 16) / 32767.0f, -1.0f);
     return float2(scale * u, scale * v);
@@ -124,42 +133,58 @@ float2 sun_leaf_uv(uint uvs, uint stream, uint vertex)
 
 // The record's own alpha test of the candidate set by `sun_leaf_note`: its texture's alpha at the hit's
 // interpolated UV against `threshold` (R +84).
-bool sun_leaf_alpha_passes(uint records, uint shift, uint record, float threshold, SamplerState smp)
+bool sun_leaf_alpha_passes(SunStream records, uint base, float threshold, SamplerState smp, bool kind3)
 {
-    uint base = record;
-    uint r4 = sun_leaf_word_at(records, shift, base + 4u);
-    uint geometry = sun_leaf_slot(sun_leaf_word_at(records, shift, base + 12u));
-    uint uvs = sun_leaf_slot(sun_leaf_word_at(records, shift, base + 16u));
+    bool valid = true;
+    uint r4 = sun_leaf_word(records, base + 4u, valid);
+    uint g = sun_leaf_slot(sun_leaf_word(records, base + 12u, valid));
+    uint u = sun_leaf_slot(sun_leaf_word(records, base + 16u, valid));
+    uint texture = sun_leaf_slot(sun_leaf_word(records, base + 52u, valid));
+    if (!valid || g == 0u || u == 0u || texture == 0u ||
+        g >= TITLE_LIMIT || u >= TITLE_LIMIT || texture >= TITLE_LIMIT)
+    {
+        return kind3;
+    }
+    SunStream geometry = sun_leaf_stream(g, view_shifts.Load<uint>(g * 4u));
+    SunStream uvs = sun_leaf_stream(u, view_shifts.Load<uint>(u * 4u));
     // The geometry's header (byte 0, 4), the primitive's word and its vertices' numbers.
-    uint head0 = sun_leaf_word(geometry, 0u);
-    uint head1 = sun_leaf_word(geometry, 4u);
+    uint head0 = sun_leaf_word(geometry, 0u, valid);
+    uint head1 = sun_leaf_word(geometry, 4u, valid);
     uint words = ((head0 << 4u) & 2097136u) | 12u;
-    uint p = sun_leaf_word(geometry, (sun_leaf_primitive << 2u) + words);
+    if (!valid || sun_leaf_primitive > ((0xffffffffu - words) >> 2u)) return kind3;
+    uint p = sun_leaf_word(geometry, (sun_leaf_primitive << 2u) + words, valid);
     uint cluster = 12u + (32752u & (p >> 17u));
-    uint c0 = sun_leaf_word(geometry, cluster);
-    uint c1 = sun_leaf_word(geometry, cluster + 4u);
+    uint c0 = sun_leaf_word(geometry, cluster, valid);
+    uint c1 = sun_leaf_word(geometry, cluster + 4u, valid);
+    // The cluster offset contributes at most 0x3fffe, the vertex another 254.
+    if (!valid || head1 > ((0xffffffffu - words - 0x400fcu) >> 2u)) return kind3;
     uint list = (words + (head1 << 2u)) + ((((c0 << 2u) & 65536u) | (65535u & c1)) << 1u);
-    uint v0 = sun_leaf_vertex(geometry, list + (254u & (p << 1u)));
-    uint v1 = sun_leaf_vertex(geometry, list + (254u & (p >> 6u)));
-    uint v2 = sun_leaf_vertex(geometry, list + (254u & (p >> 13u)));
+    uint v0 = sun_leaf_vertex(geometry, list + (254u & (p << 1u)), valid);
+    uint v1 = sun_leaf_vertex(geometry, list + (254u & (p >> 6u)), valid);
+    uint v2 = sun_leaf_vertex(geometry, list + (254u & (p >> 13u)), valid);
     // Bit 6 of R +4: the winding the record's triangles are stored in; the UVs of the first and last corner
     // then change places (the light passes' body does the same).
     bool swapped = ((r4 >> 6u) & 1u) != 0u;
-    uint stream = sun_leaf_word(uvs, 12u);
-    float2 uv_a = sun_leaf_uv(uvs, stream, swapped ? v2 : v0);
-    float2 uv_b = sun_leaf_uv(uvs, stream, v1);
-    float2 uv_c = sun_leaf_uv(uvs, stream, swapped ? v0 : v2);
+    uint stream = sun_leaf_word(uvs, 12u, valid);
+    float2 uv_a = sun_leaf_uv(uvs, stream, swapped ? v2 : v0, valid);
+    float2 uv_b = sun_leaf_uv(uvs, stream, v1, valid);
+    float2 uv_c = sun_leaf_uv(uvs, stream, swapped ? v0 : v2, valid);
+    if (!valid) return kind3;
     float i = sun_leaf_bary.x;
     float j = sun_leaf_bary.y;
     float2 uv = ((1.0f - i) - j) * uv_a + i * uv_b + j * uv_c;
-    float4 transform = asfloat(uint4(sun_leaf_word_at(records, shift, base + 68u),
-                                     sun_leaf_word_at(records, shift, base + 72u),
-                                     sun_leaf_word_at(records, shift, base + 76u),
-                                     sun_leaf_word_at(records, shift, base + 80u)));
+    float4 transform = asfloat(uint4(sun_leaf_word(records, base + 68u, valid),
+                                     sun_leaf_word(records, base + 72u, valid),
+                                     sun_leaf_word(records, base + 76u, valid),
+                                     sun_leaf_word(records, base + 80u, valid)));
     float2 tuv = float2(transform.x * uv.x + transform.z, transform.y * uv.y + transform.w);
     tuv -= floor(tuv);
-    uint texture = sun_leaf_slot(sun_leaf_word_at(records, shift, base + 52u));
-    float alpha = sun_leaf_tex(NonUniformResourceIndex(texture)).SampleLevel(smp, tuv, 0.0f).w;
+    if (!valid || !all(isfinite(tuv))) return kind3;
+    Texture2D<float4> tex = sun_leaf_tex(NonUniformResourceIndex(texture));
+    uint width, height;
+    tex.GetDimensions(width, height);
+    if (width == 0u || height == 0u) return kind3;
+    float alpha = tex.SampleLevel(smp, tuv, 0.0f).w;
     return alpha >= threshold;
 }
 
@@ -168,8 +193,12 @@ bool sun_leaf_alpha_passes(uint records, uint shift, uint record, float threshol
 // byte offset of R[r] (r * 116) and `shift` the slot's shift, as the body has them.
 bool sun_leaf_gate(bool kind3, uint records, uint record, uint shift, SamplerState smp)
 {
-    uint kinds = sun_leaf_word_at(records, shift, record);
-    float threshold = asfloat(sun_leaf_word_at(records, shift, record + 84u));
+    if (records >= NULL_SLOT) return kind3;
+    SunStream r = sun_leaf_stream(records, shift);
+    if (r.bytes < 116u || record > r.bytes - 116u || (record % 116u) != 0u) return kind3;
+    bool valid = true;
+    uint kinds = sun_leaf_word(r, record, valid);
+    float threshold = asfloat(sun_leaf_word(r, record + 84u, valid));
     if ((kinds & 245760u) != 0u || !(threshold > 0.0f))
     {
         return kind3;
@@ -181,7 +210,7 @@ bool sun_leaf_gate(bool kind3, uint records, uint record, uint shift, SamplerSta
             return false;
         }
     }
-    return sun_leaf_alpha_passes(records, shift, record, threshold, smp);
+    return sun_leaf_alpha_passes(r, record, threshold, smp, kind3);
 }
 
 #define SUN_CAND(rq) sun_leaf_note((rq).CandidateTriangleFrontFace(), (rq).CandidatePrimitiveIndex(), (rq).CandidateTriangleBarycentrics())
