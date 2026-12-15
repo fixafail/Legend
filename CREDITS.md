@@ -1,0 +1,9 @@
+# Graphics compatibility credits
+
+## DLSS exposure and small readbacks
+
+The strict exposure key follows [sov87, PR #248](https://github.com/RicerBoy/DropItLikeItsHot/pull/248)
+at a815f149bc2856a19c74073ac48ca8d6650de193. The default policy and readback
+modes are based on [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
+and its contributors (dlss.rs, rrfixes.rs, copyback/exposure.rs, GPL-3.0-or-later).
+Legend uses its own submission callbacks and completion fences.

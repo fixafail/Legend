@@ -181,7 +181,9 @@ fn release(block: Block) {
 }
 
 /// A texture's buffer.
+// Exposure readback design after RicerBoy/DropItLikeItsHot@3cce94856fcf598fb5650cbaab9a08458ea77ba6 (GPL-3.0-or-later).
 pub(crate) struct Kept {
+    pub(super) exposure: Option<Box<super::exposure::Tracker>>,
     case: Case,
     buffer: ID3D12Resource,
     data: usize,
@@ -373,8 +375,15 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
              (console: plain, row pitch): its readers find texels elsewhere than the console's"
         );
     }
-    let block = Block::make(total).ok_or("no read-back buffer")?;
+    let exposure = if case == Case::ReadMap {
+        super::exposure::Tracker::new(d.Format.0, d.Width, d.Height, d.DepthOrArraySize, total)
+    } else {
+        None
+    };
+    let bytes = exposure.as_ref().map_or(total, |t| t.bytes());
+    let block = Block::make(bytes).ok_or("no read-back buffer")?;
     let k = Arc::new(Kept {
+        exposure,
         case,
         buffer: block.buffer,
         data: block.data,
@@ -403,7 +412,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         }
     }
     add(MADE_BY + case as usize, 1);
-    add(MADE_BYTES_BY + case as usize, total);
+    add(MADE_BYTES_BY + case as usize, bytes);
     tracing::debug!(
         resource,
         ?case,
@@ -413,6 +422,16 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         "readback buffers: made for a texture the card writes and the CPU reads"
     );
     Ok(data)
+}
+
+pub(super) fn read_exposure(resource: usize, address: usize) {
+    if !super::exposure::tracked() {
+        return;
+    }
+    let k = kept().by_resource.get(&resource).cloned();
+    if let Some(k) = k && k.data == address && let Some(tracker) = &k.exposure {
+        tracker.read(address);
+    }
 }
 
 /// The title released `resource`: its buffer goes ([`release`]).
@@ -477,8 +496,12 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)], number: u64) {
     for (k, copy) in work {
+        let mut footprint = k.footprint;
+        if let Some(tracker) = &k.exposure {
+            footprint.Offset = tracker.record(number);
+        }
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
@@ -486,7 +509,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&k.buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&copy.texture),
@@ -502,7 +525,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
     for (k, _) in work {
         add(COPIES_BY + k.case as usize, 1);
-        add(COPY_BYTES_BY + k.case as usize, k.size);
+        add(COPY_BYTES_BY + k.case as usize, k.exposure.as_ref().map_or(k.size, |t| t.len as u64));
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
     }
 }

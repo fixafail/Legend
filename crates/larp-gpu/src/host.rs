@@ -12620,6 +12620,10 @@ impl Host {
                         backs.push((at, at.saturating_add(span)));
                     }
                 }
+                // The copyback can follow all the groups. Only the final fence covers it.
+                for back in &deferred.texture_backs {
+                    back.signal(&self.fences[queue], fence);
+                }
                 for &(at, what, bytes) in &deferred.writes {
                     writes.push((at, what, bytes, mark));
                 }

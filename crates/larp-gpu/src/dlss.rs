@@ -1224,8 +1224,7 @@ struct Feature {
     /// Render and output size it was made for.
     render: [u32; 2],
     output: [u32; 2],
-    /// Made to find the exposure itself (the context's flag, or a dispatch
-    /// without an exposure texture).
+    /// True if NGX computes exposure for this feature.
     auto_exposure: bool,
 }
 
@@ -1846,18 +1845,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut made_here = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure; optional
-            // `LARP_DLSS_AUTO_EXPOSURE=0|1` overrides auto-exposure cleanly for A/B checks.
-            let default_auto = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
-            let auto_exposure = match auto_exposure_override() {
-                Some(forced) if exposure.is_some() => forced,
-                _ => default_auto,
-            };
+            let auto_exposure = use_auto_exposure(exposure.is_some(), auto_exposure_override());
+            static SEEN: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+            SEEN[usize::from(exposure.is_some())].call_once(|| {
+                tracing::info!(texture = exposure.is_some(), auto_exposure, "DLSS: exposure source");
+            });
             let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
-                    && render[0] <= f.render[0]
-                    && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
+                feature_fits((f.render, f.output, f.auto_exposure), (render, upscale, auto_exposure))
             });
             let asked = (wanted_render, upscale, auto_exposure);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
@@ -2013,6 +2007,25 @@ mod tests {
     }
 
     #[test]
+    fn exposure_policy_and_feature_key() {
+        use super::{exposure_override, feature_fits, use_auto_exposure};
+        assert_eq!(exposure_override(Some("0"), Some("1")), Some(false));
+        assert_eq!(exposure_override(Some("auto"), Some("1")), Some(true));
+        assert_eq!(exposure_override(None, None), None);
+        assert!(use_auto_exposure(false, Some(false)));
+        assert!(use_auto_exposure(true, Some(true)));
+        assert!(!use_auto_exposure(true, None));
+        for made in [false, true] {
+            for asked in [false, true] {
+                let key = ([1200, 800], [2400, 1600], made);
+                assert_eq!(feature_fits(key, ([960, 720], key.1, asked)), made == asked);
+                assert!(!feature_fits(key, ([1201, 720], key.1, asked)));
+                assert!(!feature_fits(key, (key.0, [1800, 1200], asked)));
+            }
+        }
+    }
+
+    #[test]
     fn a_missed_dispatch_resets_history_once() {
         let history = History::default();
         assert!(history.needs_reset(1, false));
@@ -2122,16 +2135,31 @@ fn parse_auto_exposure_override(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Optional `LARP_DLSS_AUTO_EXPOSURE=0|1` override for DLSS auto-exposure when an
-/// exposure texture is supplied by the title.
+// Exposure fixes adapted from RicerBoy/DropItLikeItsHot@3cce94856fcf598fb5650cbaab9a08458ea77ba6 (GPL-3.0-or-later).
+// Strict feature key after sov87 PR #248, a815f149bc2856a19c74073ac48ca8d6650de193.
+type FeatureKey = ([u32; 2], [u32; 2], bool);
+
+fn feature_fits((max, output, auto): FeatureKey, (render, upscale, requested): FeatureKey) -> bool {
+    output == upscale && render[0] <= max[0] && render[1] <= max[1] && auto == requested
+}
+
+fn use_auto_exposure(texture: bool, value: Option<bool>) -> bool {
+    !texture || value.unwrap_or(false)
+}
+
+fn exposure_override(dlss: Option<&str>, general: Option<&str>) -> Option<bool> {
+    parse_auto_exposure_override(dlss).or_else(|| parse_auto_exposure_override(general))
+}
+
 fn auto_exposure_override() -> Option<bool> {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        let parsed = parse_auto_exposure_override(std::env::var("LARP_DLSS_AUTO_EXPOSURE").ok().as_deref());
-        if let Some(enabled) = parsed {
-            tracing::info!(enabled, "DLSS: auto-exposure override active (LARP_DLSS_AUTO_EXPOSURE)");
-        }
-        parsed
+        let value = exposure_override(
+            std::env::var("LARP_DLSS_AUTO_EXPOSURE").ok().as_deref(),
+            std::env::var("LARP_UPSCALER_AUTO_EXPOSURE").ok().as_deref(),
+        );
+        tracing::info!(?value, "DLSS: auto-exposure override with a title texture (DLSS-specific first)");
+        value
     })
 }
 

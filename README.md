@@ -195,6 +195,8 @@ $env:LARP_UPSCALER  = 'dlss'
 
 ## Credits, Contributors & License
 
+See [graphics compatibility credits](CREDITS.md) for individual sources and revisions.
+
 Legend stands on the work of the upstream projects and community contributors below. Full git history and authorship are preserved in this repository.
 
 ### Upstream Foundations

@@ -51,6 +51,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{Host, HostList};
 
 pub mod buffers;
+// Exposure readback design after RicerBoy/DropItLikeItsHot@3cce94856fcf598fb5650cbaab9a08458ea77ba6 (GPL-3.0-or-later).
+pub(crate) mod exposure;
 pub(crate) mod readbacks;
 
 macro_rules! once {
@@ -69,7 +71,15 @@ pub(crate) fn writes(state: u32) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+pub(crate) struct Back(Arc<buffers::Kept>, u64, u64);
+
+impl Back {
+    pub(crate) fn signal(&self, fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, value: u64) {
+        if let Some(tracker) = &self.0.exposure {
+            tracker.signal(self.2, fence, value);
+        }
+    }
+}
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
 fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
@@ -198,6 +208,7 @@ pub(crate) fn mapped(
             add(MAP_BUFFER, 1);
             #[cfg(feature = "diagnostics")]
             buffers::judge_read(address);
+            buffers::read_exposure(resource as usize, address);
             Some(address as *mut u8)
         }
         Err(why) => {
@@ -270,20 +281,20 @@ pub(crate) fn behind(
         crate::cardzones::own(tail, "layer: copies back behind the lists");
         let list = tail.raw_list();
         crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
+        buffers::record(list, &kept, number);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
         readbacks::recorded(last, buffer_copies, frame);
         buffers::sent(&kept, frame);
         if !kept.is_empty() {
-            last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+            last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame, number)).collect());
         }
         return None;
     }
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
+        buffers::record(list, &kept, number);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
     });
@@ -295,7 +306,7 @@ pub(crate) fn behind(
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame, number)).collect());
     }
     Some(list)
 }
@@ -303,7 +314,10 @@ pub(crate) fn behind(
 /// The copies into textures' readback buffers of a submission that has
 /// run: counted (`buffers::ran`); nothing else is done with them.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, sent, number) in backs {
+        if let Some(tracker) = &k.exposure {
+            tracker.ran(number);
+        }
         buffers::ran(&k, sent);
     }
 }
