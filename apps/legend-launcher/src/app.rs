@@ -7,7 +7,7 @@
 //! - `System` (Paths, automatic crash guards, cache inspector & C64 intro preview)
 //! - `Logs & Updates` (Diagnostic log packager, SHA-256 GitHub updater & GPL-3.0-or-later credits)
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -919,24 +919,27 @@ impl LegendApp {
         ui.vertical_centered(|ui| {
             ui.label(
                 egui::RichText::new(s.setup_title)
-                    .size(26.0)
+                    .size(22.0)
                     .strong()
                     .color(TEXT_PRIMARY),
             );
             let (line, _) = ui.allocate_exact_size(Vec2::new(96.0, 3.0), Sense::hover());
             paint_sunset_line(ui.painter(), line);
-            ui.add_space(2.0);
+            ui.add_space(1.0);
             ui.label(
                 egui::RichText::new(s.setup_subtitle)
-                    .size(12.5)
+                    .size(11.5)
                     .color(TEXT_SECONDARY),
             );
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         if let Some(message) = &self.hw.gpu_warning {
-            callout_banner(ui, LedStatus::Error, message);
-            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .id_salt("setup_gpu_preflight")
+                .max_height(68.0)
+                .show(ui, |ui| callout_banner(ui, LedStatus::Error, message));
+            ui.add_space(4.0);
         }
 
         let mut pick_exe = false;
@@ -958,7 +961,7 @@ impl LegendApp {
                     }
                 },
             );
-            ui.add_space(3.0);
+            ui.add_space(2.0);
 
             // Step 2: Legend Core found (green checkmark)
             let exe_display = self
@@ -974,7 +977,7 @@ impl LegendApp {
                 &exe_display,
                 |_ui| {},
             );
-            ui.add_space(3.0);
+            ui.add_space(2.0);
 
             // Step 3: Import saves & settings (optional)
             setup_step_row(
@@ -990,7 +993,7 @@ impl LegendApp {
                     }
                 },
             );
-            ui.add_space(3.0);
+            ui.add_space(2.0);
 
             // Step 4: Presets & shader prep note
             setup_step_row(
@@ -1005,11 +1008,11 @@ impl LegendApp {
 
             // Subtle system status bar below steps (mirrors screenshot's NVIDIA profile bar)
             if self.hw.needs_nvidia_shader_heap_fix() || self.hw.missing_win10_agility_sdk() {
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(PANEL_RECESSED)
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(14, 8))
+                    .inner_margin(Margin::symmetric(12, 5))
                     .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -1046,7 +1049,7 @@ impl LegendApp {
             self.tab = Tab::System;
         }
 
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         // Same presets and active-setup overview as the ready Play page.
         ui.columns(2, |cols| {
@@ -1077,22 +1080,27 @@ impl LegendApp {
                 if steel_button(ui, s.play_change_btn).clicked() {
                     self.pick_game_exe();
                 }
-                egui::Frame::new()
-                    .fill(PANEL_RECESSED)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("✓").size(12.0).strong().color(LED_OK));
-                            ui.label(
-                                egui::RichText::new(s.play_game_verified)
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            )
-                            .on_hover_text(&self.cfg.game_exe);
-                        });
-                    });
+                let mut badge = egui::text::LayoutJob::default();
+                badge.append(
+                    "✓ ",
+                    0.0,
+                    egui::TextFormat::simple(egui::FontId::proportional(12.0), LED_OK),
+                );
+                badge.append(
+                    s.play_game_verified,
+                    0.0,
+                    egui::TextFormat::simple(egui::FontId::proportional(11.5), TEXT_SECONDARY),
+                );
+                ui.add(
+                    egui::Button::new(badge)
+                        .sense(Sense::hover())
+                        .fill(PANEL_RECESSED)
+                        .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(0.0, 28.0))
+                        .truncate(),
+                )
+                .on_hover_text(format!("{}\n{}", s.play_game_verified, self.cfg.game_exe));
             });
         });
 
@@ -1515,7 +1523,7 @@ impl LegendApp {
                 self.gfx_view = GfxView::Upscalers;
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         if self.gfx_view == GfxView::Upscalers {
             ui.columns(2, |cols| {
                 cols[0].vertical(|ui| self.draw_libs_card(ui));
@@ -1671,7 +1679,7 @@ impl LegendApp {
                         });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
                 workbench_card(ui, |ui| {
                     section_heading(ui, s.gfx_sec_pacing);
@@ -1778,45 +1786,6 @@ impl LegendApp {
                                 }
                             }
                         });
-                });
-
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    let target = format!("Target: {}", self.ini_path.display());
-                    if steel_button(ui, s.gfx_reset_auto)
-                        .on_hover_text(&target)
-                        .clicked()
-                    {
-                        self.apply_selected_preset(HardwarePreset::AutoRecommended);
-                    }
-                    if steel_button(ui, s.gfx_reload)
-                        .on_hover_text(&target)
-                        .clicked()
-                    {
-                        self.reload_ini_from_disk();
-                    }
-                    let share = share_strings(self.lang);
-                    ui.menu_button(share.menu, |ui| {
-                        if ui.button(share.export).clicked() {
-                            ui.close_menu();
-                            self.share_preset(false);
-                        }
-                        if ui
-                            .add_enabled(!self.dirty_settings, egui::Button::new(share.import))
-                            .on_hover_text(share.import_tip)
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.share_preset(true);
-                        }
-                    });
-                    if steel_button(ui, s.gfx_save_ini)
-                        .on_hover_text(&target)
-                        .clicked()
-                        && self.save_all()
-                    {
-                        self.set_status(format!("Saved {}", self.ini_path.display()), false);
-                    }
                 });
             });
 
@@ -1956,6 +1925,47 @@ impl LegendApp {
             });
         });
 
+        // Full-width action bar below both columns so all 4 buttons stay on
+        // one visible row in all 6 languages under Windows Segoe UI metrics.
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let target = format!("Target: {}", self.ini_path.display());
+            if steel_button(ui, s.gfx_reset_auto)
+                .on_hover_text(&target)
+                .clicked()
+            {
+                self.apply_selected_preset(HardwarePreset::AutoRecommended);
+            }
+            if steel_button(ui, s.gfx_reload)
+                .on_hover_text(&target)
+                .clicked()
+            {
+                self.reload_ini_from_disk();
+            }
+            let share = share_strings(self.lang);
+            ui.menu_button(share.menu, |ui| {
+                if ui.button(share.export).clicked() {
+                    ui.close_menu();
+                    self.share_preset(false);
+                }
+                if ui
+                    .add_enabled(!self.dirty_settings, egui::Button::new(share.import))
+                    .on_hover_text(share.import_tip)
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.share_preset(true);
+                }
+            });
+            if steel_button(ui, s.gfx_save_ini)
+                .on_hover_text(&target)
+                .clicked()
+                && self.save_all()
+            {
+                self.set_status(format!("Saved {}", self.ini_path.display()), false);
+            }
+        });
+
         if changed {
             self.dirty_settings = true;
             self.cfg.active_preset = None;
@@ -1974,36 +1984,63 @@ impl LegendApp {
             dialog.set_file_name(presets::EXPORT_NAME).save_file()
         };
         let Some(path) = selected else { return };
+        self.share_preset_at(&path, import);
+    }
+
+    /// Runs the file-backed export or import for `path` without opening an OS dialog.
+    fn share_preset_at(&mut self, path: &Path, import: bool) {
+        use larp_hle::settings::presets;
         let settings = self.cfg.resolved_settings_ini();
         let controls = self.cfg.resolved_controls_ini();
         let targets = ImportTargets::for_config(&self.cfg);
-        for dest in if import { vec![&settings, &controls] } else { vec![&path] } {
+        for dest in if import {
+            vec![settings.as_path(), controls.as_path()]
+        } else {
+            vec![path]
+        } {
             if let Err(e) = crate::importer::refuse_protected(dest, &targets) {
                 self.set_status(e.to_string(), true);
                 return;
             }
         }
         if import {
-            match presets::import_preset(&path, &settings, &controls, self.hw.vram_bytes) {
+            match presets::import_preset(path, &settings, &controls, self.hw.vram_bytes) {
                 Ok(r) => {
+                    let mut cfg_save_err: Option<String> = None;
                     if r.applied > 0 {
                         self.reload_ini_from_disk();
-                        self.cfg.active_preset = None;
+                        // Persist the cleared preset highlight to legend-launcher.json without
+                        // rewriting the freshly imported settings.ini / controls.ini.
+                        if self.cfg.active_preset.take().is_some()
+                            && let Err(e) = self.cfg.save(&self.cfg_path)
+                        {
+                            cfg_save_err = Some(e.to_string());
+                        }
                     }
-                    self.set_status(
-                        format!(
-                            "Preset: {} applied, {} skipped (VRAM guard: {}), {} unknown. Backups beside settings.ini.",
-                            r.applied, r.skipped, r.guarded, r.ignored
-                        ),
-                        r.guarded > 0 || r.applied == 0,
-                    );
+                    if let Some(err) = cfg_save_err {
+                        self.set_status(
+                            format!(
+                                "Preset: {} applied, {} skipped (VRAM guard: {}), {} unknown — but saving launcher state failed: {err}",
+                                r.applied, r.skipped, r.guarded, r.ignored
+                            ),
+                            true,
+                        );
+                    } else {
+                        self.set_status(
+                            format!(
+                                "Preset: {} applied, {} skipped (VRAM guard: {}), {} unknown. Backups beside settings.ini.",
+                                r.applied, r.skipped, r.guarded, r.ignored
+                            ),
+                            r.guarded > 0 || r.applied == 0,
+                        );
+                    }
                 }
                 Err(e) => self.set_status(format!("Preset import failed: {e}"), true),
             }
         } else {
             let mut ini = self.ini.clone();
             self.gfx.apply_to_ini(&mut ini);
-            match presets::export_preset(&path, &settings, &controls, &ini.to_text()) {
+            match presets::export_preset(path, &settings, &controls, &ini.to_text()) {
                 Ok(()) => self.set_status(format!("Preset saved to {}", path.display()), false),
                 Err(e) => self.set_status(format!("Preset export failed: {e}"), true),
             }
@@ -2119,28 +2156,29 @@ impl LegendApp {
                     status,
                     self.opti.ini.as_ref().map(|p| p.display().to_string()).as_deref(),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if steel_button(ui, o.rescan).clicked() {
-                        rescan = true;
-                    }
-                    if steel_button(ui, o.folder).clicked() {
-                        open_with_shell(&self.cfg.resolved_runtime_root().to_string_lossy());
-                    }
-                    match self.opti.state {
-                        OptiState::Active => {
-                            if steel_button(ui, o.turn_off).clicked() {
-                                toggle = Some(false);
-                            }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                match self.opti.state {
+                    OptiState::Active => {
+                        if steel_button(ui, o.turn_off).clicked() {
+                            toggle = Some(false);
                         }
-                        OptiState::Parked => {
-                            if orange_button(ui, o.turn_on).clicked() {
-                                toggle = Some(true);
-                            }
-                        }
-                        OptiState::Absent => {}
                     }
-                });
+                    OptiState::Parked => {
+                        if orange_button(ui, o.turn_on).clicked() {
+                            toggle = Some(true);
+                        }
+                    }
+                    OptiState::Absent => {}
+                }
+                if steel_button(ui, o.folder).clicked() {
+                    open_with_shell(&self.cfg.resolved_runtime_root().to_string_lossy());
+                }
+                if steel_button(ui, o.rescan).clicked() {
+                    rescan = true;
+                }
             });
 
             if self.opti.present() {
@@ -2188,15 +2226,14 @@ impl LegendApp {
             // Conflicts with one-click fixes where a safe fix exists.
             if self.opti.foreign_d3d12core.is_some() {
                 ui.horizontal(|ui| {
+                    if orange_button(ui, o.fix).clicked() {
+                        fix_d3d12 = true;
+                    }
                     ui.add(
-                        egui::Label::new(egui::RichText::new(o.conf_d3d12).size(11.0).color(LED_WARN)).truncate(),
+                        egui::Label::new(egui::RichText::new(o.conf_d3d12).size(11.0).color(LED_WARN))
+                            .truncate(),
                     )
                     .on_hover_text(o.conf_d3d12);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if orange_button(ui, o.fix).clicked() {
-                            fix_d3d12 = true;
-                        }
-                    });
                 });
             }
             if !self.opti.misplaced.is_empty() {
@@ -3735,22 +3772,64 @@ mod layout_tests {
         }
     }
 
-    fn overflow_of(app: &mut LegendApp, tab: Tab) -> f32 {
+    fn render_for_test(
+        app: &mut LegendApp,
+        tab: Tab,
+        system_fonts: bool,
+        screen_size: Vec2,
+        zoom: f32,
+    ) -> (f32, egui::FullOutput) {
         let ctx = egui::Context::default();
+        if system_fonts {
+            crate::theme::install_system_fonts(&ctx);
+        }
         apply_workbench_style(&ctx);
+        if (zoom - 1.0).abs() > 0.001 {
+            ctx.set_zoom_factor(zoom);
+        }
         app.tab = tab;
         let mut worst = 0.0_f32;
+        let mut last_output = egui::FullOutput::default();
         for _ in 0..3 {
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    Pos2::ZERO,
-                    Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT),
-                )),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen_size)),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| worst = app.draw_frame(ctx));
+            last_output = ctx.run(input, |ctx| worst = app.draw_frame(ctx));
         }
-        worst
+        (worst, last_output)
+    }
+
+    fn overflow_of(app: &mut LegendApp, tab: Tab, system_fonts: bool) -> f32 {
+        render_for_test(
+            app,
+            tab,
+            system_fonts,
+            Vec2::new(DESIGN_WIDTH, DESIGN_HEIGHT),
+            1.0,
+        )
+        .0
+    }
+
+    fn collect_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, Rect)> {
+        fn walk(shape: &egui::epaint::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), t.visual_bounding_rect(), clip));
+                }
+                egui::epaint::Shape::Vec(list) => {
+                    for s in list {
+                        walk(s, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, cs.clip_rect, &mut out);
+        }
+        out
     }
 
     fn nvidia_missing_dlls(vram_gib: u64) -> HardwareProbe {
@@ -3810,91 +3889,94 @@ mod layout_tests {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let mut failures = Vec::new();
-        for lang in UiLang::ALL {
-            for (name, hw) in worst_case_profiles() {
-                for banner in [false, true] {
-                    // Test both first-run setup mode (empty game_exe) and ready dashboard mode
-                    for (mode_name, game_exe) in [("setup", String::new()), ("ready", current_exe.clone())] {
-                        let cfg = LauncherConfig {
-                            game_exe,
-                            unlock_1440p_low_vram: banner,
-                            hdr10: true,
-                            skip_game_intro: true,
-                            disable_dof: true,
-                            active_preset: Some(HardwarePreset::AutoRecommended),
-                            cache_dir: r"D:\Games\Portable Applications\Legend\High Performance SSD\Shader and Pipeline Cache\Long Storage Path\User Profile\cache".to_owned(),
-                            ..LauncherConfig::default()
-                        };
-                        let mut app = LegendApp::for_layout_test(
-                            cfg,
-                            GraphicsSettings::default(),
-                            hw.clone(),
-                            lang,
-                        );
-                        if banner {
-                            // Worst-case OptiScaler card: active NR build, OptiFG, old driver, all conflicts.
-                            app.opti = OptiScan {
-                                state: OptiState::Active,
-                                variant: OptiVariant::NeuralRendering,
-                                proxy: Some("dxgi.dll".to_owned()),
-                                ini: Some(PathBuf::from(r"C:\Legend\OptiScaler.ini")),
-                                optifg_on: true,
-                                nr_supported: true,
-                                nr_enabled: false,
-                                nr_runtime_present: false,
-                                nr_runtime_misplaced: Some(PathBuf::from(r"C:\Legend\nvngx.dll_dlssnr.dll")),
-                                nvidia_driver: Some(59_649),
-                                foreign_d3d12core: Some(PathBuf::from(r"C:\Legend\D3D12Core.dll")),
-                                misplaced: vec![PathBuf::from(r"C:\Legend\dlss"), PathBuf::from(r"C:\Games\GTA6")],
+        for system_fonts in [false, true] {
+            let font_tag = if system_fonts { "sysfont" } else { "builtin" };
+            for lang in UiLang::ALL {
+                for (name, hw) in worst_case_profiles() {
+                    for banner in [false, true] {
+                        // Test both first-run setup mode (empty game_exe) and ready dashboard mode
+                        for (mode_name, game_exe) in [("setup", String::new()), ("ready", current_exe.clone())] {
+                            let cfg = LauncherConfig {
+                                game_exe,
+                                unlock_1440p_low_vram: banner,
+                                hdr10: true,
+                                skip_game_intro: true,
+                                disable_dof: true,
+                                active_preset: Some(HardwarePreset::AutoRecommended),
+                                cache_dir: r"D:\Games\Portable Applications\Legend\High Performance SSD\Shader and Pipeline Cache\Long Storage Path\User Profile\cache".to_owned(),
+                                ..LauncherConfig::default()
                             };
-                            app.settings_audit = SettingsIniAudit {
-                                unknown_keys: vec![
-                                    "upscaler_sharpener".to_owned(),
-                                    "ray_reconstruction".to_owned(),
-                                    "weather_fix".to_owned(),
-                                ],
-                                untested_overrides: vec![
-                                    "people_texture_limit".to_owned(),
-                                    "deepsurface_quality".to_owned(),
-                                ],
-                                low_vram_risky_overrides: if hw.is_low_vram_gpu() {
-                                    vec![
+                            let mut app = LegendApp::for_layout_test(
+                                cfg,
+                                GraphicsSettings::default(),
+                                hw.clone(),
+                                lang,
+                            );
+                            if banner {
+                                // Worst-case OptiScaler card: active NR build, OptiFG, old driver, all conflicts.
+                                app.opti = OptiScan {
+                                    state: OptiState::Active,
+                                    variant: OptiVariant::NeuralRendering,
+                                    proxy: Some("dxgi.dll".to_owned()),
+                                    ini: Some(PathBuf::from(r"C:\Legend\OptiScaler.ini")),
+                                    optifg_on: true,
+                                    nr_supported: true,
+                                    nr_enabled: false,
+                                    nr_runtime_present: false,
+                                    nr_runtime_misplaced: Some(PathBuf::from(r"C:\Legend\nvngx.dll_dlssnr.dll")),
+                                    nvidia_driver: Some(59_649),
+                                    foreign_d3d12core: Some(PathBuf::from(r"C:\Legend\D3D12Core.dll")),
+                                    misplaced: vec![PathBuf::from(r"C:\Legend\dlss"), PathBuf::from(r"C:\Games\GTA6")],
+                                };
+                                app.settings_audit = SettingsIniAudit {
+                                    unknown_keys: vec![
+                                        "upscaler_sharpener".to_owned(),
+                                        "ray_reconstruction".to_owned(),
+                                        "weather_fix".to_owned(),
+                                    ],
+                                    untested_overrides: vec![
                                         "people_texture_limit".to_owned(),
                                         "deepsurface_quality".to_owned(),
-                                    ]
-                                } else {
-                                    Vec::new()
-                                },
-                            };
-                            *app.update_state.lock().unwrap() =
-                                UpdateCheckState::UpdateAvailable(ReleaseInfo {
-                                    tag: "v9.9.9".to_owned(),
-                                    version: crate::updater::SemVer::parse("9.9.9").unwrap(),
-                                    html_url: REPO_URL.to_owned(),
-                                    notes: "Sample release notes.".to_owned(),
-                                    zip_asset: None,
-                                    checksum_asset: None,
-                                });
-                        }
-                        let tabs: &[Tab] = if mode_name == "setup" {
-                            &[Tab::Play]
-                        } else {
-                            &Tab::ALL
-                        };
-                        for &tab in tabs {
-                            let views: &[GfxView] = if tab == Tab::Graphics {
-                                &[GfxView::Settings, GfxView::Upscalers]
+                                    ],
+                                    low_vram_risky_overrides: if hw.is_low_vram_gpu() {
+                                        vec![
+                                            "people_texture_limit".to_owned(),
+                                            "deepsurface_quality".to_owned(),
+                                        ]
+                                    } else {
+                                        Vec::new()
+                                    },
+                                };
+                                *app.update_state.lock().unwrap() =
+                                    UpdateCheckState::UpdateAvailable(ReleaseInfo {
+                                        tag: "v9.9.9".to_owned(),
+                                        version: crate::updater::SemVer::parse("9.9.9").unwrap(),
+                                        html_url: REPO_URL.to_owned(),
+                                        notes: "Sample release notes.".to_owned(),
+                                        zip_asset: None,
+                                        checksum_asset: None,
+                                    });
+                            }
+                            let tabs: &[Tab] = if mode_name == "setup" {
+                                &[Tab::Play]
                             } else {
-                                &[GfxView::Settings]
+                                &Tab::ALL
                             };
-                            for &view in views {
-                                app.gfx_view = view;
-                                let overflow = overflow_of(&mut app, tab);
-                                if overflow > 0.5 {
-                                    failures.push(format!(
-                                        "{:?} {name} {mode_name} banner={banner} {tab:?}/{view:?}: {overflow:.1} pt",
-                                        lang
-                                    ));
+                            for &tab in tabs {
+                                let views: &[GfxView] = if tab == Tab::Graphics {
+                                    &[GfxView::Settings, GfxView::Upscalers]
+                                } else {
+                                    &[GfxView::Settings]
+                                };
+                                for &view in views {
+                                    app.gfx_view = view;
+                                    let overflow = overflow_of(&mut app, tab, system_fonts);
+                                    if overflow > 0.5 {
+                                        failures.push(format!(
+                                            "{font_tag} {:?} {name} {mode_name} banner={banner} {tab:?}/{view:?}: {overflow:.1} pt",
+                                            lang
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -3907,5 +3989,177 @@ mod layout_tests {
             "content clipped past the canvas:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn windows_fonts_keep_graphics_actions_visible_and_play_header_non_overlapping() {
+        let current_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (zoom, [init_w, init_h]) = crate::theme::compute_responsive_scale(2560.0, 1440.0, 1.0);
+        let screen_pts = Vec2::new(init_w / zoom, init_h / zoom);
+        let hw = HardwareProbe {
+            gpu_name: "NVIDIA GeForce RTX 4080".to_owned(),
+            dlss_present: true,
+            dlss_fg_present: true,
+            streamline_present: true,
+            hags_enabled: true,
+            ..nvidia_missing_dlls(16)
+        };
+
+        for lang in UiLang::ALL {
+            let s = strings(lang);
+            let share = share_strings(lang);
+            let cfg = LauncherConfig {
+                game_exe: current_exe.clone(),
+                active_preset: Some(HardwarePreset::AutoRecommended),
+                ..LauncherConfig::default()
+            };
+            let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), hw.clone(), lang);
+
+            // 1. Graphics -> Settings: all 4 action buttons visible on one row within clip rect.
+            app.gfx_view = GfxView::Settings;
+            let (overflow, out) = render_for_test(&mut app, Tab::Graphics, true, screen_pts, zoom);
+            assert!(
+                overflow <= 0.5,
+                "{lang:?} Graphics/Settings overflowed by {overflow:.1} pt at 1440p zoom"
+            );
+            let texts = collect_text_rects(&out.shapes);
+            let find_exact = |needle: &str| {
+                texts
+                    .iter()
+                    .find(|(t, _, _)| t == needle)
+                    .copied_or_clone(needle, lang)
+            };
+            let (reset_r, reset_clip) = find_exact(s.gfx_reset_auto);
+            let (reload_r, reload_clip) = find_exact(s.gfx_reload);
+            let (share_r, share_clip) = find_exact(share.menu);
+            let (save_r, save_clip) = find_exact(s.gfx_save_ini);
+            for (name, r, clip) in [
+                ("reset", reset_r, reset_clip),
+                ("reload", reload_r, reload_clip),
+                ("share", share_r, share_clip),
+                ("save", save_r, save_clip),
+            ] {
+                assert!(
+                    r.top() >= clip.top() - 0.5
+                        && r.bottom() <= clip.bottom() + 0.5
+                        && r.left() >= clip.left() - 0.5
+                        && r.right() <= clip.right() + 0.5,
+                    "{lang:?} Graphics {name} button clipped: rect={r:?} clip={clip:?}"
+                );
+            }
+            assert!(
+                (save_r.center().y - reset_r.center().y).abs() < 6.0,
+                "{lang:?} Graphics action bar wrapped onto two rows: reset={reset_r:?} save={save_r:?}"
+            );
+            assert!(
+                reset_r.right() < reload_r.left()
+                    && reload_r.right() < share_r.left()
+                    && share_r.right() < save_r.left(),
+                "{lang:?} Graphics action buttons overlapped: reset={reset_r:?} reload={reload_r:?} share={share_r:?} save={save_r:?}"
+            );
+
+            // 2. Ready Play header: verified badge must stay inside clip rect and never overlap Change.
+            let (play_overflow, play_out) =
+                render_for_test(&mut app, Tab::Play, true, screen_pts, zoom);
+            assert!(
+                play_overflow <= 0.5,
+                "{lang:?} Play ready overflowed by {play_overflow:.1} pt at 1440p zoom"
+            );
+            let play_texts = collect_text_rects(&play_out.shapes);
+            let (change_r, change_clip) = play_texts
+                .iter()
+                .find(|(t, _, _)| t == s.play_change_btn)
+                .map(|(_, r, c)| (*r, *c))
+                .unwrap_or_else(|| panic!("{lang:?} missing play_change_btn"));
+            let (badge_r, badge_clip) = play_texts
+                .iter()
+                .find(|(t, _, _)| t.starts_with("✓ "))
+                .map(|(_, r, c)| (*r, *c))
+                .unwrap_or_else(|| panic!("{lang:?} missing verified game badge"));
+            assert!(
+                change_r.right() <= change_clip.right() + 0.5
+                    && badge_r.right() <= badge_clip.right() + 0.5,
+                "{lang:?} Play header exceeded clip rect: badge={badge_r:?}({badge_clip:?}) change={change_r:?}({change_clip:?})"
+            );
+            assert!(
+                badge_r.right() < change_r.left(),
+                "{lang:?} Play verified badge overlapped Change button: badge={badge_r:?} change={change_r:?}"
+            );
+        }
+    }
+
+    trait FindTextExt {
+        fn copied_or_clone(self, needle: &str, lang: UiLang) -> (Rect, Rect);
+    }
+
+    impl FindTextExt for Option<&(String, Rect, Rect)> {
+        fn copied_or_clone(self, needle: &str, lang: UiLang) -> (Rect, Rect) {
+            self.map(|(_, r, c)| (*r, *c))
+                .unwrap_or_else(|| panic!("{lang:?}: label {needle:?} not rendered"))
+        }
+    }
+
+    #[test]
+    fn preset_import_clears_and_persists_active_preset_without_rewriting_ini() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "legend_r1_preset_import_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let cfg_path = root.join("legend-launcher.json");
+        let cfg = LauncherConfig {
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            active_preset: Some(HardwarePreset::LowLatency),
+            ..LauncherConfig::default()
+        };
+        cfg.save(&cfg_path).unwrap();
+
+        let settings_path = cfg.resolved_settings_ini();
+        let controls_path = cfg.resolved_controls_ini();
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(&settings_path, "[settings]\nupscaler = dlss\nmotion_blur = on\n").unwrap();
+        std::fs::write(&controls_path, "[controls]\nprofile = modern\n").unwrap();
+
+        let import_path = root.join("larp-settings-export.ini");
+        std::fs::write(
+            &import_path,
+            "[larp-settings]\nformat = larp-settings\nversion = 1\n\n[settings]\nupscaler = default\nmotion_blur = off\n",
+        )
+        .unwrap();
+
+        let hw = nvidia_missing_dlls(16);
+        let mut app = LegendApp::for_layout_test(cfg, GraphicsSettings::default(), hw, UiLang::De);
+        app.cfg_path = cfg_path.clone();
+        app.ini_path = settings_path.clone();
+        app.dirty_settings = false;
+
+        app.share_preset_at(&import_path, true);
+
+        assert_eq!(app.cfg.active_preset, None);
+        assert!(!app.dirty_settings);
+        assert!(!app.status_is_error, "status: {}", app.status_line);
+        assert_eq!(app.gfx.upscaler, "default");
+        assert_eq!(app.gfx.motion_blur, "off");
+
+        // Close without clicking Save, then reload from disk: active_preset must stay None
+        // and the imported settings.ini must remain intact.
+        let reloaded: LauncherConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(reloaded.active_preset, None);
+
+        let ini_after = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(ini_after.contains("upscaler = default"), "ini:\n{ini_after}");
+        assert!(ini_after.contains("motion_blur = off"), "ini:\n{ini_after}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

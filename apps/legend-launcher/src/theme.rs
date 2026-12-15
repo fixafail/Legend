@@ -268,7 +268,7 @@ pub fn workbench_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -
     egui::Frame::new()
         .fill(PANEL_RECESSED)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::symmetric(14, 11))
         .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT))
         .show(ui, add_contents)
         .inner
@@ -426,36 +426,36 @@ pub fn setup_step_row(
     egui::Frame::new()
         .fill(bg)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(14, 7))
+        .inner_margin(Margin::symmetric(12, 5))
         .stroke(Stroke::new(1.0_f32, border))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 // Round step badge (sunset gradient while it is the current step)
-                let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                 let (b_fg, b_txt) = if done {
-                    ui.painter().circle_filled(badge_rect.center(), 13.0, Color32::from_rgb(0x12, 0x30, 0x24));
-                    ui.painter().circle_stroke(badge_rect.center(), 13.0, Stroke::new(1.0_f32, LED_OK));
+                    ui.painter().circle_filled(badge_rect.center(), 12.0, Color32::from_rgb(0x12, 0x30, 0x24));
+                    ui.painter().circle_stroke(badge_rect.center(), 12.0, Stroke::new(1.0_f32, LED_OK));
                     (LED_OK, "✓".to_owned())
                 } else if highlight {
-                    gradient_round_rect(ui.painter(), badge_rect, 13.0, AMIGA_AMBER, SUNSET_PINK);
+                    gradient_round_rect(ui.painter(), badge_rect, 12.0, AMIGA_AMBER, SUNSET_PINK);
                     (TEXT_DARK, step_num.to_string())
                 } else {
-                    ui.painter().circle_filled(badge_rect.center(), 13.0, PANEL_RAISED);
-                    ui.painter().circle_stroke(badge_rect.center(), 13.0, Stroke::new(1.0_f32, INPUT_BORDER));
+                    ui.painter().circle_filled(badge_rect.center(), 12.0, PANEL_RAISED);
+                    ui.painter().circle_stroke(badge_rect.center(), 12.0, Stroke::new(1.0_f32, INPUT_BORDER));
                     (TEXT_MUTED, step_num.to_string())
                 };
                 ui.painter().text(
                     badge_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     b_txt,
-                    egui::FontId::proportional(13.0),
+                    egui::FontId::proportional(12.5),
                     b_fg,
                 );
 
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     let title_color = if highlight && !done {
                         AMIGA_AMBER
                     } else {
@@ -463,7 +463,7 @@ pub fn setup_step_row(
                     };
                     ui.label(
                         egui::RichText::new(title)
-                            .size(13.5)
+                            .size(13.0)
                             .strong()
                             .color(title_color),
                     );
