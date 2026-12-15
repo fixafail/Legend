@@ -1,3 +1,5 @@
+// Culling dependencies adapted from RicerBoy/DropItLikeItsHot 3cce948
+// (GPL-3.0-or-later). See CREDITS.md.
 //! Pipeline states. Both descriptions start as on PC: the root signature,
 //! then the shader stages (five for graphics, one for compute); streams
 //! carry the rest of the graphics state as subobjects of the standard
@@ -61,6 +63,7 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    cull: bool,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -110,6 +113,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
+                cull: cullfirst::classify(stage, bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -391,6 +395,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: Vec::new(),
+        cull: false,
         translated,
         quad: OnceLock::new(),
     }))
@@ -656,13 +661,15 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+mod cullfirst;
+
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() {
+    if hashes.is_empty() || cullfirst::protect(shaders) {
         return None;
     }
     shaders

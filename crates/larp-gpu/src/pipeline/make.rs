@@ -1,3 +1,5 @@
+// Culling dependencies adapted from RicerBoy/DropItLikeItsHot 3cce948
+// (GPL-3.0-or-later). See CREDITS.md.
 //! Host pipelines are made by workers, from the start on: every pipeline
 //! the list of an earlier run names ([`listed`], `super::created`) and
 //! every one the title creates is queued at once, and the title is kept at
@@ -365,9 +367,8 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
+/// container holds it.
+pub(super) fn entry_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
     let start = container[..end]
@@ -1013,6 +1014,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        // Indirect draws consume the counts and depth from this chain.
+        // Its lifetime dependency takes precedence over the frame budget.
+        if super::cullfirst::protect(&p.shaders) {
+            super::cullfirst::waited();
+            wait_for(p, frame);
+            return p.made.get()?.as_ref();
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -3136,7 +3144,10 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    if !leave_out().is_empty()
+        && !super::cullfirst::protect(shaders)
+        && shaders.iter().any(|s| leave_out().contains(&s.hash))
+    {
         return Some("named in LARP_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
@@ -3528,6 +3539,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
+            cull: false,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         });
@@ -3558,6 +3570,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
+            cull: false,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         })

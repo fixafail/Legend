@@ -26,3 +26,11 @@ and rison1337's [shoreline fix](https://github.com/skuza-oss/vodka/pull/443)
 and [RicerBoy/DropItLikeItsHot 3cce948](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
 under GPL-3.0-or-later. Legend merges repeated physical ranges and measures
 the aligned heap sizes against the original placement of the same members.
+
+## Streamed levels and culling dependencies
+
+[RicerBoy/DropItLikeItsHot 3cce948](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
+credits the original DILIH filled-level and culling work (827990626 and
+d9bfc1cf9) and NoneNameDev/SomeRandomGame 82d9a95 for copy ordering
+(GPL-3.0-or-later). Legend verifies sparse reads in the upload, rotates
+pending checks and reuses the existing descriptor and submission paths.

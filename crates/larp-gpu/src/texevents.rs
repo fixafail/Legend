@@ -1,3 +1,5 @@
+// Placed mip visibility adapted from RicerBoy/DropItLikeItsHot 3cce948 and
+// NoneNameDev/SomeRandomGame 82d9a95 (GPL-3.0-or-later). See CREDITS.md.
 //! Textures driven by the title's events: placed views, and texture
 //! objects the title fills. Textures the host writes hold what the host
 //! wrote (`crate::texture`), but for a lock of the title's that writes one
@@ -92,6 +94,8 @@
 //! The queue's lock protects the queue: upload memory is made with no lock
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
+
+pub(crate) mod filled;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -457,10 +461,9 @@ pub(crate) struct Hosted {
     /// mip-handle and loaded-handle textures ([`Hosted::for_handle`],
     /// [`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
-    /// Diagnostics: the first title level from which every level's bytes
+    /// The first title level from which every level's bytes
     /// were there at its last read that went into a copy
-    /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
-    #[cfg(feature = "diagnostics")]
+    /// (the diagnostics and the release path share the two sentinel values).
     present: std::sync::atomic::AtomicU32,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -528,8 +531,7 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
-            #[cfg(feature = "diagnostics")]
-            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            present: std::sync::atomic::AtomicU32::new(filled::NEVER),
         })
     }
 
@@ -831,6 +833,7 @@ struct Late {
     shape: Arc<Shape>,
     address: u64,
     state: Mutex<Bytes>,
+    found: std::sync::atomic::AtomicU32,
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read the texture thread is in).
     settled: std::sync::Condvar,
@@ -855,7 +858,12 @@ enum Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        Arc::new(Late {
+            hosted, shape, address,
+            state: Mutex::new(Bytes::Waiting),
+            found: std::sync::atomic::AtomicU32::new(filled::NEVER),
+            settled: std::sync::Condvar::new(),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -936,7 +944,7 @@ fn read_late(late: &Late, by_drain: bool) {
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
-    let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
+    let (detiled, _missing) = read_runs(late.address, late.shape.size, &late.shape.runs, reader, Some(late), |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
@@ -961,7 +969,9 @@ fn read_late(late: &Late, by_drain: bool) {
         DRAIN_WINDOW[2].fetch_add(f.total, Relaxed);
     }
     #[cfg(feature = "diagnostics")]
-    late.hosted.read_for_copy(late.address, &late.shape, _missing);
+    if !*filled::ON {
+        late.hosted.read_for_copy(late.address, &late.shape, _missing);
+    }
     // (Bytes not there are counted in diagnostics builds only.)
     if hash.is_some() || _missing > 0 {
         with_registry(|r| {
@@ -1235,6 +1245,17 @@ enum Reader {
 /// diagnostics builds, the bytes of the runs that were not there (by
 /// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
+    read_runs(address, size, runs, reader, None, f)
+}
+
+fn read_runs<R>(
+    address: u64,
+    size: usize,
+    runs: &[(u64, u64)],
+    reader: Reader,
+    placed: Option<&Late>,
+    f: impl FnOnce(&[u8]) -> R,
+) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
@@ -1243,11 +1264,13 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
         let bytes = &mut read[..size];
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
+        let mut sparse = false;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
             let Some(piece) = bytes.get_mut(at..at + len) else { continue };
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
+                sparse = true;
                 add(UNREADABLE + reader as usize, 1);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -1258,6 +1281,11 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 piece.fill(0);
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
+        }
+        if let Some(late) = placed && *filled::ON {
+            let level = if sparse { filled::verify(late, bytes) } else { late.shape.held };
+            // The state mutex publishes this alongside the corresponding bytes.
+            late.found.store(level, Relaxed);
         }
         (f(bytes), missing)
     })
@@ -1712,7 +1740,8 @@ fn find(r: &Registry, view: &View) -> Found {
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
         return Found { texture: Err(Miss::Other), miss: None, clamped };
     };
-    if e.shape.held > 0 && !from_level(&mut words, e.shape.base, e.shape.held, e.shape.levels) {
+    let first = filled::first(&e.hosted, &e.shape);
+    if first > 0 && !from_level(&mut words, e.shape.base, first, e.shape.levels) {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
     }
     Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
@@ -3769,6 +3798,8 @@ pub(crate) fn take_objects() -> Vec<ObjectUpload> {
 
 /// An upload a drain records.
 pub(crate) struct Upload {
+    address: u64,
+    level: u32,
     pub(crate) hosted: Arc<Hosted>,
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
@@ -3845,6 +3876,7 @@ fn needs_read(bytes: &Bytes) -> bool {
 /// detiled now. None if nothing waits.
 pub(crate) fn take() -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
+    filled::drain();
     #[cfg(feature = "diagnostics")]
     {
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -3901,7 +3933,12 @@ pub(crate) fn take() -> Option<Drained> {
         {
             add(COPIES, f.parts.len() as u64);
         }
-        uploads.push(Upload { hosted: late.hosted.clone(), from });
+        uploads.push(Upload {
+            hosted: late.hosted.clone(),
+            from,
+            address: late.address,
+            level: late.found.load(Relaxed),
+        });
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);

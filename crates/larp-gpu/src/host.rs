@@ -1,3 +1,5 @@
+// Placed mip visibility adapted from RicerBoy/DropItLikeItsHot 3cce948 and
+// NoneNameDev/SomeRandomGame 82d9a95 (GPL-3.0-or-later). See CREDITS.md.
 //! The host GPU: one D3D12 device, two queues (`crate::queues`: the title's
 //! graphics queue and the layer's own work on one, the title's compute
 //! queues on the other), and a window to present on.
@@ -9374,6 +9376,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
             }
         }
+        crate::texevents::filled::sent(&drained.uploads, number);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
