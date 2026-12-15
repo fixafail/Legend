@@ -25,6 +25,22 @@ the entire `target/shader-replace/` tree, including the subdirectories and the b
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
+## Release staging
+
+Run these commands from the repository root with Python 3.11 or newer. Use a staging
+directory without a previous `shader-replace/` tree. The verifier expects this directory
+at the package root and ignores unrelated files elsewhere in the package.
+
+    cargo build --release -p larp
+    python tools/release_shader_replace.py stage STAGING_DIR
+    python tools/release_shader_replace.py verify STAGING_DIR
+    python tools/release_shader_replace.py verify PACKAGE.zip
+
+The build records the expected files in `target/shader-replace.files`. Staging and verification
+reject incomplete or stale build trees and check each relative path and SHA-256, including
+the wide, NVIDIA `-Od` and RT counter variants. Keep the manifest outside the package.
+Run the packaging tests with `python tools/test_release_shader_replace.py`.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and

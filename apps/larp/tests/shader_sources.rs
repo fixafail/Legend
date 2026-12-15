@@ -75,3 +75,24 @@ fn a_define_is_found_through_quoted_includes_and_nowhere_else() {
     // A system include (<...>) is not one of ours.
     assert!(!shader_sources::mentions("#include <counts.hlsli>\n", dir, needle, &mut read));
 }
+
+#[test]
+fn view_heap_layout_can_come_from_a_shared_header() {
+    use std::path::Path;
+    let dir = Path::new("shaders/replace");
+    let mut read = |file: &Path| {
+        (file == dir.join("shadow.hlsli")).then(|| "#include \"view_heap_layout.hlsli\"".to_owned())
+    };
+    assert!(shader_sources::mentions(
+        "#include \"shadow.hlsli\"",
+        dir,
+        "view_heap_layout.hlsli",
+        &mut read
+    ));
+    assert!(!shader_sources::mentions(
+        "#include \"math.hlsli\"",
+        dir,
+        "view_heap_layout.hlsli",
+        &mut read
+    ));
+}

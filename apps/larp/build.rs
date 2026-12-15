@@ -231,6 +231,9 @@ fn replacements() {
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
+    let manifest = out.with_extension("files");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    let mut expected = Vec::new();
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
@@ -305,6 +308,7 @@ fn replacements() {
                 continue;
             }
             let to = out.join(format!("{name}.{kind}"));
+            expected.push(to.strip_prefix(&out).unwrap().to_string_lossy().replace('\\', "/"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -313,8 +317,8 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let uses_layout = source.lines().any(|line| {
-            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+        let uses_layout = shader_sources::mentions(&source, &sources, "view_heap_layout.hlsli", &mut |include| {
+            std::fs::read_to_string(include).ok()
         });
         // The diagnostic RT position counters (u252 atomics) are compiled only
         // with `-DLARP_RT_COUNTS=1`. Every build compiles a source that uses
@@ -343,6 +347,7 @@ fn replacements() {
         for (dir, heap_size, opt_flag, rt_counts) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
+            expected.push(to.strip_prefix(&out).unwrap().to_string_lossy().replace('\\', "/"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
@@ -376,4 +381,11 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    // List every planned output, including up-to-date files. Keep this
+    // outside the runtime directory so the loader never treats it as DXIL.
+    expected.sort_unstable();
+    let contents = expected.join("\n") + "\n";
+    if std::fs::read_to_string(&manifest).as_deref().ok() != Some(contents.as_str()) {
+        std::fs::write(&manifest, contents).unwrap_or_else(|e| panic!("{}: {e}", manifest.display()));
+    }
 }

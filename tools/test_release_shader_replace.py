@@ -1,0 +1,89 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+import warnings
+from zipfile import ZipFile
+
+from release_shader_replace import package
+
+
+class ShaderPackage(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.build = root / "target/shader-replace"
+        self.stage = root / "stage"
+        self.zip = root / "test.zip"
+        self.paths = [
+            "test.compute.dxil",
+            "test.compute.views",
+            "test.compute.interface",
+            "heap-2097152/test.compute.dxil",
+            "nvidia-od/test.compute.dxil",
+            "nvidia-od/heap-2097152/test.compute.dxil",
+            "rt-counts/test.compute.dxil",
+            "rt-counts/heap-2097152/test.compute.dxil",
+        ]
+        for name in self.paths:
+            file = self.build / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(name.encode())
+        self.build.with_suffix(".files").write_text("\n".join(self.paths), encoding="utf-8")
+        self.stage.mkdir()
+        (self.stage / "controls.ini").write_bytes(b"keep")
+        self.assertEqual(package("stage", self.stage, self.build), len(self.paths))
+
+    def make_zip(self):
+        with ZipFile(self.zip, "w") as archive:
+            for file in self.stage.rglob("*"):
+                archive.write(file, file.relative_to(self.stage))
+
+    def test_roundtrip_and_no_overlay(self):
+        self.make_zip()
+        for target in (self.stage, self.zip):
+            self.assertEqual(package("verify", target, self.build), len(self.paths))
+        with self.assertRaises(FileExistsError):
+            package("stage", self.stage, self.build)
+        self.assertEqual((self.stage / "controls.ini").read_bytes(), b"keep")
+
+    def test_every_file_is_required(self):
+        for name in self.paths:
+            with self.subTest(name=name):
+                file = self.stage / "shader-replace" / name
+                file.unlink()
+                self.make_zip()
+                for target in (self.stage, self.zip):
+                    with self.assertRaisesRegex(ValueError, "missing"):
+                        package("verify", target, self.build)
+                file.write_bytes(name.encode())
+
+    def test_incomplete_build(self):
+        (self.build / self.paths[-1]).unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            package("verify", self.stage, self.build)
+
+    def test_changed_or_extra_bytes(self):
+        (self.stage / "shader-replace" / self.paths[3]).write_bytes(b"wrong")
+        self.make_zip()
+        for target in (self.stage, self.zip):
+            with self.assertRaisesRegex(ValueError, "differs"):
+                package("verify", target, self.build)
+        (self.stage / "shader-replace/stale.dxil").touch()
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            package("verify", self.stage, self.build)
+
+    def test_duplicate_and_ambiguous_names(self):
+        original = "shader-replace/" + self.paths[-1]
+        for name in (original, original.upper(), "sub/" + original, original.replace("/", "\\")):
+            with self.subTest(name=name):
+                self.make_zip()
+                with ZipFile(self.zip, "a") as archive, warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="Duplicate name:", category=UserWarning)
+                    archive.writestr(name, b"wrong")
+                with self.assertRaises(ValueError):
+                    package("verify", self.zip, self.build)
+
+
+if __name__ == "__main__":
+    unittest.main()
