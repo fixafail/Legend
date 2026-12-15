@@ -90,12 +90,28 @@ pub fn need_dxc() -> Option<PathBuf> {
     found
 }
 
+// Several tests in one process can preprocess the same shader and form
+// concurrently. Keep each invocation's output private through read and removal.
+fn expanded_path(hash: &str, form: Form) -> PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("atlas-{hash}-{form:?}-{}-{id}.i", std::process::id()))
+}
+
+#[test]
+fn same_shader_and_form_get_distinct_output_paths() {
+    let path = || expanded_path(PROGRAMS[3], Form::Lamp);
+    assert_ne!(path(), path());
+}
+
 /// Program `hash` in `form`, as the compiler's preprocessor leaves it (comments gone, macros and
 /// conditionals resolved), with the flags the build compiles it with.
 pub fn expanded(dxc: &Path, hash: &str, form: Form) -> String {
     let from = replace_dir().join(format!("{hash}.compute.hlsl"));
-    let to = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("atlas-{hash}-{form:?}-{}.i", std::process::id()));
+    let to = expanded_path(hash, form);
     let run = Command::new(dxc)
         .args([
             "-nologo",
