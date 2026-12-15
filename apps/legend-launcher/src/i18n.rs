@@ -1,0 +1,1095 @@
+//! Lightweight 6-language UI localization for the Legend Launcher.
+//!
+//! Supported languages: English (`en`), Deutsch (`de`), Español (`es`),
+//! Français (`fr`), Português (`pt`), Polski (`pl`).
+//! All strings are static `&'static str` tables with zero runtime allocations
+//! and full Latin-script glyph support on both Segoe UI and egui's built-in font.
+
+use serde::{Deserialize, Serialize};
+
+use crate::settings_ini::HardwarePreset;
+
+/// UI display language for the Legend Launcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiLang {
+    #[default]
+    En,
+    De,
+    Es,
+    Fr,
+    Pt,
+    Pl,
+}
+
+impl UiLang {
+    pub const ALL: [Self; 6] = [Self::En, Self::De, Self::Es, Self::Fr, Self::Pt, Self::Pl];
+
+    /// Short uppercase code shown in the compact sidebar switcher.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::En => "EN",
+            Self::De => "DE",
+            Self::Es => "ES",
+            Self::Fr => "FR",
+            Self::Pt => "PT",
+            Self::Pl => "PL",
+        }
+    }
+
+    /// Native language name shown in the language dropdown.
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::De => "Deutsch",
+            Self::Es => "Español",
+            Self::Fr => "Français",
+            Self::Pt => "Português",
+            Self::Pl => "Polski",
+        }
+    }
+
+    /// Best-effort detection of the OS UI language on first launch.
+    /// Falls back to [`UiLang::En`] when the system uses another language.
+    #[cfg(windows)]
+    pub fn detect_system() -> Self {
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // SAFETY: Standard Win32 query taking no pointers and returning a LANGID.
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        Self::from_windows_primary_lang(lang_id & 0x03FF)
+    }
+
+    #[cfg(not(windows))]
+    pub fn detect_system() -> Self {
+        let env = std::env::var("LC_ALL")
+            .or_else(|_| std::env::var("LANG"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if env.starts_with("de") {
+            Self::De
+        } else if env.starts_with("es") {
+            Self::Es
+        } else if env.starts_with("fr") {
+            Self::Fr
+        } else if env.starts_with("pt") {
+            Self::Pt
+        } else if env.starts_with("pl") {
+            Self::Pl
+        } else {
+            Self::En
+        }
+    }
+
+    /// Maps a Windows `PRIMARYLANGID` (`LANG_*`) to one of our 6 supported languages.
+    pub const fn from_windows_primary_lang(primary: u16) -> Self {
+        match primary {
+            0x07 => Self::De, // LANG_GERMAN
+            0x0A => Self::Es, // LANG_SPANISH
+            0x0C => Self::Fr, // LANG_FRENCH
+            0x16 => Self::Pt, // LANG_PORTUGUESE
+            0x15 => Self::Pl, // LANG_POLISH
+            _ => Self::En,
+        }
+    }
+}
+
+/// Plain-language, benefit-only explanation shown when clicking `?` on a preset.
+#[derive(Debug, Clone, Copy)]
+pub struct PresetBenefits {
+    pub tagline: &'static str,
+    pub points: [&'static str; 3],
+}
+
+/// Complete localized UI copy for one language.
+#[derive(Debug, Clone, Copy)]
+pub struct Strings {
+    // Sidebar navigation
+    pub nav_play: &'static str,
+    pub nav_graphics: &'static str,
+    pub nav_saves: &'static str,
+    pub nav_system: &'static str,
+    pub nav_logs_updates: &'static str,
+    pub sidebar_by_fac: &'static str,
+    pub sidebar_join_fluxer: &'static str,
+    pub sidebar_fluxer_sub: &'static str,
+    pub sidebar_updates: &'static str,
+    pub sidebar_language: &'static str,
+
+    // Bottom action bar & quick menu
+    pub btn_play: &'static str,
+    pub btn_save: &'static str,
+    pub status_finish_setup: &'static str,
+    pub status_ready_prefix: &'static str,
+    pub quick_preview_c64: &'static str,
+    pub quick_c64_open: &'static str,
+    pub quick_rescan: &'static str,
+    pub quick_open_data: &'static str,
+    pub quick_open_logs: &'static str,
+
+    // First-run setup checklist (when game_exe not yet selected)
+    pub setup_title: &'static str,
+    pub setup_subtitle: &'static str,
+    pub setup_step1_title: &'static str,
+    pub setup_step1_desc: &'static str,
+    pub setup_step1_btn: &'static str,
+    pub setup_step2_title: &'static str,
+    pub setup_step3_title: &'static str,
+    pub setup_step3_desc: &'static str,
+    pub setup_step3_btn: &'static str,
+    pub setup_step4_title: &'static str,
+    pub setup_step4_desc: &'static str,
+    pub setup_nv_note: &'static str,
+    pub setup_check_btn: &'static str,
+
+    // Ready Play dashboard
+    pub play_title: &'static str,
+    pub play_subtitle: &'static str,
+    pub play_game_verified: &'static str,
+    pub play_change_btn: &'static str,
+    pub presets_heading: &'static str,
+    pub presets_hint: &'static str,
+    pub btn_apply: &'static str,
+    pub badge_active: &'static str,
+    pub help_tooltip: &'static str,
+    pub help_modal_heading: &'static str,
+    pub help_modal_apply: &'static str,
+    pub btn_close: &'static str,
+    pub summary_heading: &'static str,
+
+    // Graphics page
+    pub gfx_title: &'static str,
+    pub gfx_subtitle: &'static str,
+    pub gfx_sec_display: &'static str,
+    pub gfx_sec_pacing: &'static str,
+    pub gfx_sec_quality: &'static str,
+    pub gfx_sec_libs: &'static str,
+    pub gfx_reset_auto: &'static str,
+    pub gfx_reload: &'static str,
+    pub gfx_save_ini: &'static str,
+
+    // Saves & Import page
+    pub saves_title: &'static str,
+    pub saves_subtitle: &'static str,
+    pub saves_sec_import: &'static str,
+    pub saves_import_desc: &'static str,
+    pub saves_import_btn: &'static str,
+    pub saves_open_backups: &'static str,
+    pub saves_open_data: &'static str,
+    pub saves_sec_health: &'static str,
+    pub saves_health_ok: &'static str,
+    pub saves_health_warn: &'static str,
+    pub saves_clean_btn: &'static str,
+    pub saves_ignore_btn: &'static str,
+
+    // System page
+    pub sys_title: &'static str,
+    pub sys_subtitle: &'static str,
+    pub sys_sec_paths: &'static str,
+    pub sys_sec_guard: &'static str,
+    pub sys_sec_cache: &'static str,
+    pub sys_choose_cache: &'static str,
+    pub sys_reset_default: &'static str,
+    pub sys_open_cache: &'static str,
+    pub sys_clear_shaders: &'static str,
+    pub sys_clear_pipelines: &'static str,
+    pub sys_fix_nv_heap: &'static str,
+    pub sys_rescan_btn: &'static str,
+
+    // Logs & Updates page
+    pub logs_title: &'static str,
+    pub logs_subtitle: &'static str,
+    pub logs_sec_diag: &'static str,
+    pub logs_package_btn: &'static str,
+    pub logs_packaging_btn: &'static str,
+    pub logs_open_btn: &'static str,
+    pub logs_sec_updates: &'static str,
+    pub logs_check_now: &'static str,
+    pub logs_check_startup: &'static str,
+    pub logs_sec_credits: &'static str,
+    pub logs_download_install: &'static str,
+    pub logs_open_github: &'static str,
+}
+
+pub const fn strings(lang: UiLang) -> &'static Strings {
+    match lang {
+        UiLang::En => &EN,
+        UiLang::De => &DE,
+        UiLang::Es => &ES,
+        UiLang::Fr => &FR,
+        UiLang::Pt => &PT,
+        UiLang::Pl => &PL,
+    }
+}
+
+/// Honest 1-line subtitle directly under each preset title.
+pub const fn preset_subtitle(preset: HardwarePreset, lang: UiLang) -> &'static str {
+    match (preset, lang) {
+        (HardwarePreset::AutoRecommended, UiLang::En) => "Optimal balance for your GPU & monitor (Series S on <= 8 GB)",
+        (HardwarePreset::AutoRecommended, UiLang::De) => "Optimale Balance für deine GPU & Monitor (Series S ab <= 8 GB)",
+        (HardwarePreset::AutoRecommended, UiLang::Es) => "Equilibrio óptimo para tu GPU y monitor (Series S en <= 8 GB)",
+        (HardwarePreset::AutoRecommended, UiLang::Fr) => "Équilibre optimal pour votre GPU et écran (Series S <= 8 Go)",
+        (HardwarePreset::AutoRecommended, UiLang::Pt) => "Equilíbrio ideal para sua GPU e monitor (Series S em <= 8 GB)",
+        (HardwarePreset::AutoRecommended, UiLang::Pl) => "Optymalny balans dla GPU i monitora (Series S dla <= 8 GB)",
+
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::En) => "Highest safe visual quality within your VRAM limit",
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::De) => "Höchste sichere Bildqualität innerhalb deines VRAM-Limits",
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::Es) => "Máxima calidad visual segura dentro de tu límite de VRAM",
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::Fr) => "Qualité visuelle maximale sûre dans la limite de votre VRAM",
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::Pt) => "Máxima qualidade visual segura dentro do limite da sua VRAM",
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::Pl) => "Najwyższa bezpieczna jakość obrazu w limicie pamięci VRAM",
+
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::En) => "Extra VRAM headroom · Series S · 1080p · 60 FPS cap",
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::De) => "Extra-VRAM-Reserve · Series S · 1080p · 60-FPS-Limit",
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Es) => "Margen extra de VRAM · Series S · 1080p · límite 60 FPS",
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Fr) => "Marge VRAM supplémentaire · Series S · 1080p · 60 FPS max",
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Pt) => "Folga extra de VRAM · Series S · 1080p · limite 60 FPS",
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Pl) => "Dodatkowy zapas VRAM · Series S · 1080p · limit 60 FPS",
+
+        (HardwarePreset::LowLatency, UiLang::En) => "Performance scale · Reflex Boost · FG Off · 144+ FPS cap",
+        (HardwarePreset::LowLatency, UiLang::De) => "Performance-Skala · Reflex Boost · FG Aus · 144+-FPS-Limit",
+        (HardwarePreset::LowLatency, UiLang::Es) => "Escala Rendimiento · Reflex Boost · FG Off · límite 144+ FPS",
+        (HardwarePreset::LowLatency, UiLang::Fr) => "Échelle Perf · Reflex Boost · FG Désactivé · 144+ FPS max",
+        (HardwarePreset::LowLatency, UiLang::Pt) => "Escala Desempenho · Reflex Boost · FG Off · limite 144+ FPS",
+        (HardwarePreset::LowLatency, UiLang::Pl) => "Skala Wydajność · Reflex Boost · FG Wył · limit 144+ FPS",
+    }
+}
+
+/// Pure, jargon-free player benefits displayed when clicking `?` on a preset.
+pub const fn preset_benefits(preset: HardwarePreset, lang: UiLang) -> PresetBenefits {
+    match (preset, lang) {
+        // 1. Series X Pro (Auto)
+        (HardwarePreset::AutoRecommended, UiLang::En) => PresetBenefits {
+            tagline: "The effortless sweet spot — just hit Play.",
+            points: [
+                "Crisp visuals and smooth motion automatically matched to your PC and screen.",
+                "Built-in stability protection helps prevent crashes and sudden slowdowns.",
+                "Zero tweaking required — balanced comfort right from your first launch.",
+            ],
+        },
+        (HardwarePreset::AutoRecommended, UiLang::De) => PresetBenefits {
+            tagline: "Der entspannte Allrounder — einfach auf Spielen klicken.",
+            points: [
+                "Scharfes Bild und flüssiger Ablauf, automatisch passend zu deinem PC und Bildschirm.",
+                "Eingebauter Stabilitätsschutz hilft, Abstürze und plötzliche Hänger zu vermeiden.",
+                "Kein Herumprobieren nötig — sofort ein rundes Spielgefühl ab dem ersten Start.",
+            ],
+        },
+        (HardwarePreset::AutoRecommended, UiLang::Es) => PresetBenefits {
+            tagline: "El punto dulce sin esfuerzo — solo pulsa Jugar.",
+            points: [
+                "Imagen nítida y movimiento fluido ajustados automáticamente a tu PC y pantalla.",
+                "Protección integrada para evitar cierres inesperados y tirones bruscos.",
+                "Sin complicaciones: gran equilibrio visual y fluidez desde el primer minuto.",
+            ],
+        },
+        (HardwarePreset::AutoRecommended, UiLang::Fr) => PresetBenefits {
+            tagline: "Le meilleur équilibre sans effort — cliquez et jouez.",
+            points: [
+                "Image nette et fluidité adaptées automatiquement à votre PC et votre écran.",
+                "Protection intégrée contre les plantages et les ralentissements soudains.",
+                "Aucun réglage complexe nécessaire : tout fonctionne idéalement dès le départ.",
+            ],
+        },
+        (HardwarePreset::AutoRecommended, UiLang::Pt) => PresetBenefits {
+            tagline: "O equilíbrio perfeito sem esforço — é só clicar em Jogar.",
+            points: [
+                "Imagem nítida e movimento fluido ajustados automaticamente ao seu PC e monitor.",
+                "Proteção integrada para evitar travamentos e quedas bruscas durante o jogo.",
+                "Sem precisar mexer em nada: ótima experiência logo na primeira vez.",
+            ],
+        },
+        (HardwarePreset::AutoRecommended, UiLang::Pl) => PresetBenefits {
+            tagline: "Złoty środek bez wysiłku — po prostu kliknij Graj.",
+            points: [
+                "Ostry obraz i płynna rozgrywka automatycznie dopasowane do Twojego PC i ekranu.",
+                "Wbudowana ochrona stabilności pomaga uniknąć zawieszeń i nagłych przycięć.",
+                "Zero kombinowania — świetny balans od samego pierwszego uruchomienia.",
+            ],
+        },
+
+        // 2. Legend Reference
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::En) => PresetBenefits {
+            tagline: "Vice City at its sharpest, cleanest, and most scenic.",
+            points: [
+                "Brings out the finest textures, cleanest edges, and richest world details.",
+                "Ideal for soaking in sunsets, neon reflections, and wide city views.",
+                "Still stays comfortably within what your graphics card can handle cleanly.",
+            ],
+        },
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::De) => PresetBenefits {
+            tagline: "Vice City so scharf, klar und detailreich wie möglich.",
+            points: [
+                "Holt die feinsten Oberflächen, saubersten Kanten und vollsten Weltdetails heraus.",
+                "Perfekt, wenn du Sonnenuntergänge, Neon-Spiegelungen und die Stadt genießen willst.",
+                "Bleibt dabei bewusst im sicheren Wohlfühlbereich deiner Grafikkarte.",
+            ],
+        },
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::Es) => PresetBenefits {
+            tagline: "Vice City con la máxima nitidez y riqueza visual.",
+            points: [
+                "Resalta las texturas más finas, bordes más limpios y cada detalle del mundo.",
+                "Ideal para disfrutar atardeceres, reflejos de neón y vistas panorámicas.",
+                "Se mantiene siempre dentro de un margen seguro para tu tarjeta gráfica.",
+            ],
+        },
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::Fr) => PresetBenefits {
+            tagline: "Vice City dans toute sa netteté et sa richesse visuelle.",
+            points: [
+                "Révèle les textures les plus fines, des contours propres et un monde très détaillé.",
+                "Idéal pour profiter des couchers de soleil, des néons et des panoramas.",
+                "Reste dans la zone de confort de votre carte graphique pour jouer sereinement.",
+            ],
+        },
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::Pt) => PresetBenefits {
+            tagline: "Vice City no auge da nitidez e dos detalhes.",
+            points: [
+                "Destaca texturas mais ricas, bordas limpas e todos os detalhes do cenário.",
+                "Perfeito para curtir pores do sol, reflexos de neon e vistas da cidade.",
+                "Mantém tudo dentro de uma faixa segura para a sua placa de vídeo.",
+            ],
+        },
+        (HardwarePreset::HighQualitySeriesX1440p, UiLang::Pl) => PresetBenefits {
+            tagline: "Vice City w najbardziej ostrym i bogatym wydaniu.",
+            points: [
+                "Wydobywa najdrobniejsze detale świata, czyste krawędzie i najwyższą wyrazistość.",
+                "Idealne do podziwiania zachodów słońca, neonów i panoramy miasta.",
+                "Nadal pozostaje w bezpiecznym zakresie możliwości Twojej karty graficznej.",
+            ],
+        },
+
+        // 3. Legend Shield
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::En) => PresetBenefits {
+            tagline: "Calm, rock-solid comfort for long, worry-free sessions.",
+            points: [
+                "Extra breathing room keeps pacing steady even in the busiest neighborhoods.",
+                "Great for mid-range PCs, laptops, or marathon sessions without sudden hiccups.",
+                "Prioritizes clean sound and reliable stability from start to finish.",
+            ],
+        },
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::De) => PresetBenefits {
+            tagline: "Ruhiger, felsenfester Komfort für lange, entspannte Sessions.",
+            points: [
+                "Zusätzliche Sicherheitsreserve hält das Spielgefühl selbst in vollen Stadtteilen ruhig.",
+                "Super für Mittelklasse-PCs, Laptops oder lange Spielabende ohne plötzliche Aussetzer.",
+                "Sorgt für sauberen Ton und verlässliche Ruhe von Anfang bis Ende.",
+            ],
+        },
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Es) => PresetBenefits {
+            tagline: "Comodidad sólida y tranquila para sesiones largas sin sustos.",
+            points: [
+                "Margen adicional para mantener un ritmo constante incluso en zonas concurridas.",
+                "Excelente para PCs de gama media, portátiles o partidas largas sin interrupciones.",
+                "Prioriza un sonido limpio y una estabilidad fiable de principio a fin.",
+            ],
+        },
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Fr) => PresetBenefits {
+            tagline: "Confort calme et ultra-stable pour de longues sessions.",
+            points: [
+                "Une marge supplémentaire garde une cadence régulière même en plein centre-ville.",
+                "Parfait pour les PC milieu de gamme, portables ou longues soirées sans accroc.",
+                "Privilégie un son propre et une tranquillité constante du début à la fin.",
+            ],
+        },
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Pt) => PresetBenefits {
+            tagline: "Conforto firme e tranquilo para longas sessões sem dor de cabeça.",
+            points: [
+                "Folga extra mantém o ritmo constante mesmo nas áreas mais movimentadas.",
+                "Ótimo para PCs intermediários, notebooks ou jogatinas longas sem engasgos.",
+                "Garante áudio limpo e estabilidade confiável do começo ao fim.",
+            ],
+        },
+        (HardwarePreset::Vram8GbSafeSeriesS, UiLang::Pl) => PresetBenefits {
+            tagline: "Spokojny, niezawodny komfort na długie sesje bez stresu.",
+            points: [
+                "Dodatkowy zapas utrzymuje równe tempo gry nawet w zatłoczonych dzielnicach.",
+                "Świetne dla średniej klasy PC, laptopów i wielogodzinnego grania bez niespodzianek.",
+                "Stawia na czysty dźwięk i pewną stabilność od startu do końca.",
+            ],
+        },
+
+        // 4. Legend Boost
+        (HardwarePreset::LowLatency, UiLang::En) => PresetBenefits {
+            tagline: "Fastest response and lightest feel in fast action.",
+            points: [
+                "Noticeably snappier camera and steering when driving fast or in action.",
+                "Extra speed headroom keeps crowded streets feeling nimble and fluid.",
+                "Direct, immediate control with zero artificial delay.",
+            ],
+        },
+        (HardwarePreset::LowLatency, UiLang::De) => PresetBenefits {
+            tagline: "Direkteste Reaktion und leichtestes Spielgefühl in der Action.",
+            points: [
+                "Spürbar flinkere Kamera und Lenkung bei schnellen Fahrten und Verfolgungen.",
+                "Zusätzliche Geschwindigkeitsreserve hält volle Straßen leichtfüßig und direkt.",
+                "Unmittelbare Steuerung ohne künstliche Verzögerung.",
+            ],
+        },
+        (HardwarePreset::LowLatency, UiLang::Es) => PresetBenefits {
+            tagline: "Respuesta más rápida y sensación más ágil en plena acción.",
+            points: [
+                "Cámara y conducción notablemente más ágiles en persecuciones y curvas rápidas.",
+                "Más holgura de fluidez para que las calles llenas se sientan ligeras.",
+                "Control directo e inmediato sin retraso artificial.",
+            ],
+        },
+        (HardwarePreset::LowLatency, UiLang::Fr) => PresetBenefits {
+            tagline: "Réactivité maximale et sensation ultra-légère dans l'action.",
+            points: [
+                "Caméra et conduite nettement plus vives lors des courses-poursuites.",
+                "Plus de fluidité pour garder des rues animées toujours réactives.",
+                "Contrôle direct et immédiat sans latence artificielle.",
+            ],
+        },
+        (HardwarePreset::LowLatency, UiLang::Pt) => PresetBenefits {
+            tagline: "Resposta mais rápida e sensação super leve na ação.",
+            points: [
+                "Câmera e direção visivelmente mais ágeis em perseguições e alta velocidade.",
+                "Mais folga de fluidez para ruas movimentadas parecerem sempre leves.",
+                "Controle direto e imediato sem atraso artificial.",
+            ],
+        },
+        (HardwarePreset::LowLatency, UiLang::Pl) => PresetBenefits {
+            tagline: "Najszybsza reakcja i najlżejsze odczucie w dynamicznej akcji.",
+            points: [
+                "Wyraźnie szybsza kamera i sterowanie podczas szybkiej jazdy i pościgów.",
+                "Dodatkowy zapas płynności sprawia, że zatłoczone ulice są lekkie i żwawe.",
+                "Bezpośrednia, natychmiastowa kontrola bez sztucznego opóźnienia.",
+            ],
+        },
+    }
+}
+
+const EN: Strings = Strings {
+    nav_play: "Play",
+    nav_graphics: "Graphics",
+    nav_saves: "Saves & Import",
+    nav_system: "System",
+    nav_logs_updates: "Logs & Updates",
+    sidebar_by_fac: "BY FAC",
+    sidebar_join_fluxer: "Join Fluxer",
+    sidebar_fluxer_sub: "FAC Community",
+    sidebar_updates: "Updates",
+    sidebar_language: "Language",
+
+    btn_play: "Play",
+    btn_save: "Save",
+    status_finish_setup: "Finish setup to play",
+    status_ready_prefix: "Ready",
+    quick_preview_c64: "Preview C64 Intro",
+    quick_c64_open: "C64 Intro Open...",
+    quick_rescan: "Rescan Hardware",
+    quick_open_data: "Open Data Folder",
+    quick_open_logs: "Open Logs Folder",
+
+    setup_title: "Set up Legend",
+    setup_subtitle: "Legend detects almost everything automatically.",
+    setup_step1_title: "Select your game executable",
+    setup_step1_desc: "Pick game_scarlett_master.exe — Legend treats the game folder strictly read-only.",
+    setup_step1_btn: "Choose File...",
+    setup_step2_title: "Legend Core found",
+    setup_step3_title: "Import saves & settings",
+    setup_step3_desc: "Optional — safely copy saves from another Legend or larp installation.",
+    setup_step3_btn: "Import...",
+    setup_step4_title: "Pick a preset & prepare shaders",
+    setup_step4_desc: "Recommended Series X Pro (Auto) is already tuned for your PC.",
+    setup_nv_note: "NVIDIA Shader Heap profile — check under \"System\" to prevent long-session crashes.",
+    setup_check_btn: "Check",
+
+    play_title: "Play Legend",
+    play_subtitle: "Pick a preset that matches your mood, or launch directly with your current setup.",
+    play_game_verified: "Game folder verified (read-only)",
+    play_change_btn: "Change...",
+    presets_heading: "Presets",
+    presets_hint: "Click ? on any preset to see its benefits in plain language.",
+    btn_apply: "Apply",
+    badge_active: "Active",
+    help_tooltip: "What are the benefits?",
+    help_modal_heading: "Why choose this preset?",
+    help_modal_apply: "Use this preset",
+    btn_close: "Close",
+    summary_heading: "Active Setup",
+
+    gfx_title: "Graphics & Audio",
+    gfx_subtitle: "Changes save automatically and stay protected by Legend's Stability Guard.",
+    gfx_sec_display: "Display & Upscaling",
+    gfx_sec_pacing: "Frame Pacing, Reflex & Frame Generation",
+    gfx_sec_quality: "Quality, Camera, HUD & Audio",
+    gfx_sec_libs: "Detected Upscaler & Frame-Gen Libraries",
+    gfx_reset_auto: "Reset to Series X Pro (Auto)",
+    gfx_reload: "Reload Disk",
+    gfx_save_ini: "Save settings.ini",
+
+    saves_title: "Saves, Settings & Backups",
+    saves_subtitle: "Import from other installations or clean foreign overrides with verified backups.",
+    saves_sec_import: "Import Saves & Settings",
+    saves_import_desc: "Bring savegames, settings.ini and controls.ini over from another Legend or larp installation. The source is only read, and anything replaced is backed up first.",
+    saves_import_btn: "Import from Another Install...",
+    saves_open_backups: "Open Backups",
+    saves_open_data: "Open Data Folder",
+    saves_sec_health: "settings.ini Health Check",
+    saves_health_ok: "Your settings.ini is clean — no foreign keys or risky low-VRAM overrides detected.",
+    saves_health_warn: "Foreign or risky overrides detected in settings.ini. Clean safely with a verified backup first.",
+    saves_clean_btn: "Clean (Backup First)...",
+    saves_ignore_btn: "Ignore",
+
+    sys_title: "System & Cache",
+    sys_subtitle: "Storage paths, automatic crash guards, and shader/pipeline cache tools.",
+    sys_sec_paths: "Storage & Runtime Paths",
+    sys_sec_guard: "Automatic Stability Guard",
+    sys_sec_cache: "Shader & Pipeline Cache",
+    sys_choose_cache: "Choose Cache Folder...",
+    sys_reset_default: "Reset Default",
+    sys_open_cache: "Open Cache",
+    sys_clear_shaders: "Clear Shaders",
+    sys_clear_pipelines: "Clear Pipelines",
+    sys_fix_nv_heap: "Fix NVIDIA Shader Heap (2048 MiB)",
+    sys_rescan_btn: "Rescan System",
+
+    logs_title: "Logs, Updates & Credits",
+    logs_subtitle: "Diagnostic bundles, SHA-256 verified GitHub updates, and open-source foundations.",
+    logs_sec_diag: "Diagnostic Logs",
+    logs_package_btn: "Package Logs (ZIP)",
+    logs_packaging_btn: "Packaging Logs...",
+    logs_open_btn: "Open Logs Folder",
+    logs_sec_updates: "Verified GitHub Updates",
+    logs_check_now: "Check Now",
+    logs_check_startup: "Check GitHub releases on startup",
+    logs_sec_credits: "Credits & GPL-3.0-or-later License",
+    logs_download_install: "Download & Install Update",
+    logs_open_github: "Open on GitHub",
+};
+
+const DE: Strings = Strings {
+    nav_play: "Spielen",
+    nav_graphics: "Grafik",
+    nav_saves: "Spielstände",
+    nav_system: "System",
+    nav_logs_updates: "Protokolle & Updates",
+    sidebar_by_fac: "VON FAC",
+    sidebar_join_fluxer: "Fluxer beitreten",
+    sidebar_fluxer_sub: "FAC-Community",
+    sidebar_updates: "Aktualisieren",
+    sidebar_language: "Sprache",
+
+    btn_play: "Spielen",
+    btn_save: "Speichern",
+    status_finish_setup: "Schließe die Einrichtung ab, um zu spielen",
+    status_ready_prefix: "Bereit",
+    quick_preview_c64: "C64-Intro Vorschau",
+    quick_c64_open: "C64-Intro läuft...",
+    quick_rescan: "Hardware neu prüfen",
+    quick_open_data: "Datenordner öffnen",
+    quick_open_logs: "Protokolle öffnen",
+
+    setup_title: "Legend einrichten",
+    setup_subtitle: "Legend erkennt das meiste automatisch.",
+    setup_step1_title: "Wähle deine Spiel-Datei",
+    setup_step1_desc: "Wähle game_scarlett_master.exe — Legend fasst den Spielordner niemals schreibend an.",
+    setup_step1_btn: "Datei auswählen...",
+    setup_step2_title: "Legend Core gefunden",
+    setup_step3_title: "Spielstände übernehmen",
+    setup_step3_desc: "Optional — kopiere Spielstände sicher aus einer anderen Legend- oder larp-Installation.",
+    setup_step3_btn: "Importieren...",
+    setup_step4_title: "Preset wählen & Shader vorbereiten",
+    setup_step4_desc: "Series X Pro (Auto) ist bereits optimal auf deinen PC abgestimmt.",
+    setup_nv_note: "NVIDIA-Profil für den Shader-Cache — unter „System“ prüfen, um Abstürze zu vermeiden.",
+    setup_check_btn: "Prüfen",
+
+    play_title: "Legend spielen",
+    play_subtitle: "Wähle ein Preset nach deinem Geschmack oder starte direkt mit deiner Einrichtung.",
+    play_game_verified: "Spielordner geprüft (schreibgeschützt)",
+    play_change_btn: "Ändern...",
+    presets_heading: "Presets",
+    presets_hint: "Klicke auf ? bei einem Preset, um einfach und klar seine Vorteile zu sehen.",
+    btn_apply: "Aktivieren",
+    badge_active: "Aktiv",
+    help_tooltip: "Was sind die Vorteile?",
+    help_modal_heading: "Was bringt dir dieses Preset?",
+    help_modal_apply: "Dieses Preset nutzen",
+    btn_close: "Schließen",
+    summary_heading: "Aktuelle Einrichtung",
+
+    gfx_title: "Grafik & Audio",
+    gfx_subtitle: "Änderungen werden automatisch gespeichert und vom Stabilitätsschutz abgesichert.",
+    gfx_sec_display: "Anzeige & Upscaling",
+    gfx_sec_pacing: "Bildrate, Reflex & Frame Generation",
+    gfx_sec_quality: "Qualität, Kamera, HUD & Audio",
+    gfx_sec_libs: "Erkannte Upscaler- & Frame-Gen-Bibliotheken",
+    gfx_reset_auto: "Auf Series X Pro (Auto) zurücksetzen",
+    gfx_reload: "Neu laden",
+    gfx_save_ini: "settings.ini speichern",
+
+    saves_title: "Spielstände, Einstellungen & Backups",
+    saves_subtitle: "Übernehme Daten aus anderen Installationen oder bereinige fremde Einträge mit Backup.",
+    saves_sec_import: "Spielstände & Einstellungen importieren",
+    saves_import_desc: "Übernimm Spielstände, settings.ini und controls.ini aus einer anderen Legend- oder larp-Installation. Die Quelle wird nur gelesen; alles Ersetzte wird vorher gesichert.",
+    saves_import_btn: "Aus anderer Installation importieren...",
+    saves_open_backups: "Backups öffnen",
+    saves_open_data: "Datenordner öffnen",
+    saves_sec_health: "Prüfung der settings.ini",
+    saves_health_ok: "Deine settings.ini ist sauber — keine fremden oder riskanten Einträge gefunden.",
+    saves_health_warn: "Fremde oder riskante Einträge in settings.ini gefunden. Sicher mit Backup bereinigen.",
+    saves_clean_btn: "Bereinigen (mit Backup)...",
+    saves_ignore_btn: "Ignorieren",
+
+    sys_title: "System & Cache",
+    sys_subtitle: "Speicherpfade, automatischer Absturzschutz sowie Shader- und Pipeline-Cache.",
+    sys_sec_paths: "Speicher- & Laufzeitpfade",
+    sys_sec_guard: "Automatischer Stabilitätsschutz",
+    sys_sec_cache: "Shader- & Pipeline-Cache",
+    sys_choose_cache: "Cache-Ordner wählen...",
+    sys_reset_default: "Standard",
+    sys_open_cache: "Cache öffnen",
+    sys_clear_shaders: "Shader leeren",
+    sys_clear_pipelines: "Pipelines leeren",
+    sys_fix_nv_heap: "NVIDIA Shader-Heap anheben (2048 MiB)",
+    sys_rescan_btn: "System neu prüfen",
+
+    logs_title: "Protokolle, Updates & Credits",
+    logs_subtitle: "Diagnose-Pakete, SHA-256-geprüfte GitHub-Updates und Open-Source-Grundlagen.",
+    logs_sec_diag: "Diagnose-Protokolle",
+    logs_package_btn: "Logs packen (ZIP)",
+    logs_packaging_btn: "Packe Logs...",
+    logs_open_btn: "Log-Ordner öffnen",
+    logs_sec_updates: "Geprüfte GitHub-Updates",
+    logs_check_now: "Jetzt prüfen",
+    logs_check_startup: "Beim Start nach Updates suchen",
+    logs_sec_credits: "Credits & GPL-3.0-or-later Lizenz",
+    logs_download_install: "Herunterladen & Installieren",
+    logs_open_github: "Auf GitHub öffnen",
+};
+
+const ES: Strings = Strings {
+    nav_play: "Jugar",
+    nav_graphics: "Gráficos",
+    nav_saves: "Partidas",
+    nav_system: "Sistema",
+    nav_logs_updates: "Registros y Updates",
+    sidebar_by_fac: "POR FAC",
+    sidebar_join_fluxer: "Unirse a Fluxer",
+    sidebar_fluxer_sub: "Comunidad FAC",
+    sidebar_updates: "Actualizar",
+    sidebar_language: "Idioma",
+
+    btn_play: "Jugar",
+    btn_save: "Guardar",
+    status_finish_setup: "Completa la configuración para jugar",
+    status_ready_prefix: "Listo",
+    quick_preview_c64: "Vista previa intro C64",
+    quick_c64_open: "Intro C64 abierta...",
+    quick_rescan: "Reescanear hardware",
+    quick_open_data: "Abrir carpeta de datos",
+    quick_open_logs: "Abrir registros",
+
+    setup_title: "Configurar Legend",
+    setup_subtitle: "Legend detecta casi todo automáticamente.",
+    setup_step1_title: "Elige el ejecutable del juego",
+    setup_step1_desc: "Selecciona game_scarlett_master.exe — Legend nunca modifica la carpeta del juego.",
+    setup_step1_btn: "Elegir archivo...",
+    setup_step2_title: "Legend Core encontrado",
+    setup_step3_title: "Importar partidas y ajustes",
+    setup_step3_desc: "Opcional — copia tus partidas de otra instalación de Legend o larp de forma segura.",
+    setup_step3_btn: "Importar...",
+    setup_step4_title: "Elige preset y prepara shaders",
+    setup_step4_desc: "Series X Pro (Auto) ya está ajustado para tu PC.",
+    setup_nv_note: "Perfil de memoria de shaders NVIDIA — revísalo en \"Sistema\" para evitar cierres.",
+    setup_check_btn: "Revisar",
+
+    play_title: "Jugar a Legend",
+    play_subtitle: "Elige el preset ideal para ti o inicia directamente con tu configuración.",
+    play_game_verified: "Carpeta del juego verificada (solo lectura)",
+    play_change_btn: "Cambiar...",
+    presets_heading: "Presets",
+    presets_hint: "Pulsa ? en cualquier preset para ver sus ventajas en lenguaje sencillo.",
+    btn_apply: "Aplicar",
+    badge_active: "Activo",
+    help_tooltip: "¿Qué ventajas tiene?",
+    help_modal_heading: "¿Por qué elegir este preset?",
+    help_modal_apply: "Usar este preset",
+    btn_close: "Cerrar",
+    summary_heading: "Configuración activa",
+
+    gfx_title: "Gráficos y Audio",
+    gfx_subtitle: "Los cambios se guardan solos y están protegidos por el Guardián de Estabilidad.",
+    gfx_sec_display: "Pantalla y Reescalado",
+    gfx_sec_pacing: "Fotogramas, Reflex y Generación de Cuadros",
+    gfx_sec_quality: "Calidad, Cámara, HUD y Audio",
+    gfx_sec_libs: "Bibliotecas de Reescalado detectadas",
+    gfx_reset_auto: "Restablecer a Series X Pro (Auto)",
+    gfx_reload: "Recargar",
+    gfx_save_ini: "Guardar settings.ini",
+
+    saves_title: "Partidas, Ajustes y Copias",
+    saves_subtitle: "Importa desde otra instalación o limpia ajustes externos con copia de seguridad.",
+    saves_sec_import: "Importar partidas y ajustes",
+    saves_import_desc: "Trae partidas, settings.ini y controls.ini desde otra instalación de Legend o larp. El origen solo se lee y todo lo reemplazado se respalda antes.",
+    saves_import_btn: "Importar de otra instalación...",
+    saves_open_backups: "Abrir copias",
+    saves_open_data: "Abrir carpeta de datos",
+    saves_sec_health: "Revisión de settings.ini",
+    saves_health_ok: "Tu settings.ini está limpio — sin claves ajenas ni ajustes arriesgados.",
+    saves_health_warn: "Se detectaron ajustes externos o arriesgados en settings.ini. Limpia con copia de seguridad.",
+    saves_clean_btn: "Limpiar (con copia)...",
+    saves_ignore_btn: "Ignorar",
+
+    sys_title: "Sistema y Caché",
+    sys_subtitle: "Rutas de almacenamiento, protección automática y herramientas de caché.",
+    sys_sec_paths: "Rutas de almacenamiento",
+    sys_sec_guard: "Protección automática",
+    sys_sec_cache: "Caché de Shaders y Pipelines",
+    sys_choose_cache: "Elegir carpeta de caché...",
+    sys_reset_default: "Por defecto",
+    sys_open_cache: "Abrir caché",
+    sys_clear_shaders: "Limpiar Shaders",
+    sys_clear_pipelines: "Limpiar Pipelines",
+    sys_fix_nv_heap: "Ajustar Heap NVIDIA (2048 MiB)",
+    sys_rescan_btn: "Reescanear sistema",
+
+    logs_title: "Registros, Updates y Créditos",
+    logs_subtitle: "Paquetes de diagnóstico, actualizaciones verificadas por SHA-256 y licencias.",
+    logs_sec_diag: "Registros de diagnóstico",
+    logs_package_btn: "Empaquetar Logs (ZIP)",
+    logs_packaging_btn: "Empaquetando...",
+    logs_open_btn: "Abrir carpeta de logs",
+    logs_sec_updates: "Actualizaciones verificadas de GitHub",
+    logs_check_now: "Comprobar ahora",
+    logs_check_startup: "Buscar actualizaciones al iniciar",
+    logs_sec_credits: "Créditos y Licencia GPL-3.0-or-later",
+    logs_download_install: "Descargar e instalar",
+    logs_open_github: "Abrir en GitHub",
+};
+
+const FR: Strings = Strings {
+    nav_play: "Jouer",
+    nav_graphics: "Graphismes",
+    nav_saves: "Sauvegardes",
+    nav_system: "Système",
+    nav_logs_updates: "Journaux & MàJ",
+    sidebar_by_fac: "PAR FAC",
+    sidebar_join_fluxer: "Rejoindre Fluxer",
+    sidebar_fluxer_sub: "Communauté FAC",
+    sidebar_updates: "Mises à jour",
+    sidebar_language: "Langue",
+
+    btn_play: "Jouer",
+    btn_save: "Enregistrer",
+    status_finish_setup: "Terminez la configuration pour jouer",
+    status_ready_prefix: "Prêt",
+    quick_preview_c64: "Aperçu intro C64",
+    quick_c64_open: "Intro C64 ouverte...",
+    quick_rescan: "Réanalyser le matériel",
+    quick_open_data: "Ouvrir dossier Data",
+    quick_open_logs: "Ouvrir journaux",
+
+    setup_title: "Configurer Legend",
+    setup_subtitle: "Legend détecte presque tout automatiquement.",
+    setup_step1_title: "Sélectionnez l'exécutable du jeu",
+    setup_step1_desc: "Choisissez game_scarlett_master.exe — le dossier du jeu reste strictement intact.",
+    setup_step1_btn: "Choisir fichier...",
+    setup_step2_title: "Legend Core détecté",
+    setup_step3_title: "Importer sauvegardes & réglages",
+    setup_step3_desc: "Optionnel — copiez vos sauvegardes depuis une autre installation Legend ou larp.",
+    setup_step3_btn: "Importer...",
+    setup_step4_title: "Choisir un profil & préparer shaders",
+    setup_step4_desc: "Series X Pro (Auto) est déjà réglé pour votre PC.",
+    setup_nv_note: "Profil shader NVIDIA — à vérifier dans « Système » pour éviter tout crash.",
+    setup_check_btn: "Vérifier",
+
+    play_title: "Jouer à Legend",
+    play_subtitle: "Choisissez un profil adapté ou lancez directement votre configuration.",
+    play_game_verified: "Dossier du jeu vérifié (lecture seule)",
+    play_change_btn: "Modifier...",
+    presets_heading: "Profils",
+    presets_hint: "Cliquez sur ? sur un profil pour voir ses avantages simplement.",
+    btn_apply: "Appliquer",
+    badge_active: "Actif",
+    help_tooltip: "Quels sont les avantages ?",
+    help_modal_heading: "Pourquoi choisir ce profil ?",
+    help_modal_apply: "Utiliser ce profil",
+    btn_close: "Fermer",
+    summary_heading: "Configuration active",
+
+    gfx_title: "Graphismes & Audio",
+    gfx_subtitle: "Les changements sont sauvegardés automatiquement avec protection de stabilité.",
+    gfx_sec_display: "Affichage & Upscaling",
+    gfx_sec_pacing: "Fluidité, Reflex & Frame Generation",
+    gfx_sec_quality: "Qualité, Caméra, ATH & Audio",
+    gfx_sec_libs: "Bibliothèques Upscaler détectées",
+    gfx_reset_auto: "Réinitialiser sur Series X Pro (Auto)",
+    gfx_reload: "Recharger",
+    gfx_save_ini: "Enregistrer settings.ini",
+
+    saves_title: "Sauvegardes, Réglages & Backups",
+    saves_subtitle: "Importez depuis une autre installation ou nettoyez settings.ini avec sauvegarde.",
+    saves_sec_import: "Importer sauvegardes et réglages",
+    saves_import_desc: "Importez vos sauvegardes, settings.ini et controls.ini depuis une autre installation Legend ou larp. La source est uniquement lue et chaque fichier remplacé est sauvegardé.",
+    saves_import_btn: "Importer d'une autre installation...",
+    saves_open_backups: "Ouvrir backups",
+    saves_open_data: "Ouvrir dossier Data",
+    saves_sec_health: "Contrôle de settings.ini",
+    saves_health_ok: "Votre settings.ini est propre — aucune clé étrangère ni option risquée détectée.",
+    saves_health_warn: "Options étrangères ou risquées détectées dans settings.ini. Nettoyage sûr recommandé.",
+    saves_clean_btn: "Nettoyer (avec backup)...",
+    saves_ignore_btn: "Ignorer",
+
+    sys_title: "Système & Cache",
+    sys_subtitle: "Chemins de stockage, protections automatiques et gestion du cache.",
+    sys_sec_paths: "Chemins de stockage",
+    sys_sec_guard: "Protection automatique",
+    sys_sec_cache: "Cache Shaders & Pipelines",
+    sys_choose_cache: "Choisir dossier cache...",
+    sys_reset_default: "Par défaut",
+    sys_open_cache: "Ouvrir cache",
+    sys_clear_shaders: "Vider Shaders",
+    sys_clear_pipelines: "Vider Pipelines",
+    sys_fix_nv_heap: "Corriger Heap NVIDIA (2048 Mio)",
+    sys_rescan_btn: "Réanalyser le système",
+
+    logs_title: "Journaux, Mises à jour & Crédits",
+    logs_subtitle: "Archives de diagnostic, mises à jour vérifiées SHA-256 et licences open-source.",
+    logs_sec_diag: "Journaux de diagnostic",
+    logs_package_btn: "Compresser Logs (ZIP)",
+    logs_packaging_btn: "Compression...",
+    logs_open_btn: "Ouvrir dossier logs",
+    logs_sec_updates: "Mises à jour GitHub vérifiées",
+    logs_check_now: "Vérifier",
+    logs_check_startup: "Vérifier les mises à jour au démarrage",
+    logs_sec_credits: "Crédits & Licence GPL-3.0-or-later",
+    logs_download_install: "Télécharger & Installer",
+    logs_open_github: "Ouvrir sur GitHub",
+};
+
+const PT: Strings = Strings {
+    nav_play: "Jogar",
+    nav_graphics: "Gráficos",
+    nav_saves: "Saves e Importar",
+    nav_system: "Sistema",
+    nav_logs_updates: "Logs e Updates",
+    sidebar_by_fac: "POR FAC",
+    sidebar_join_fluxer: "Entrar no Fluxer",
+    sidebar_fluxer_sub: "Comunidade FAC",
+    sidebar_updates: "Atualizações",
+    sidebar_language: "Idioma",
+
+    btn_play: "Jogar",
+    btn_save: "Salvar",
+    status_finish_setup: "Conclua a configuração para jogar",
+    status_ready_prefix: "Pronto",
+    quick_preview_c64: "Prévia da intro C64",
+    quick_c64_open: "Intro C64 aberta...",
+    quick_rescan: "Reescanear hardware",
+    quick_open_data: "Abrir pasta Data",
+    quick_open_logs: "Abrir pasta Logs",
+
+    setup_title: "Configurar Legend",
+    setup_subtitle: "O Legend detecta quase tudo automaticamente.",
+    setup_step1_title: "Selecione o executável do jogo",
+    setup_step1_desc: "Escolha game_scarlett_master.exe — a pasta do jogo é tratada como somente leitura.",
+    setup_step1_btn: "Escolher arquivo...",
+    setup_step2_title: "Legend Core encontrado",
+    setup_step3_title: "Importar saves e ajustes",
+    setup_step3_desc: "Opcional — copie seus saves com segurança de outra instalação Legend ou larp.",
+    setup_step3_btn: "Importar...",
+    setup_step4_title: "Escolha um preset e prepare shaders",
+    setup_step4_desc: "Series X Pro (Auto) já está calibrado para o seu PC.",
+    setup_nv_note: "Perfil de shader NVIDIA — verifique em \"Sistema\" para evitar travamentos.",
+    setup_check_btn: "Verificar",
+
+    play_title: "Jogar Legend",
+    play_subtitle: "Escolha o preset ideal ou inicie diretamente com sua configuração atual.",
+    play_game_verified: "Pasta do jogo verificada (somente leitura)",
+    play_change_btn: "Alterar...",
+    presets_heading: "Presets",
+    presets_hint: "Clique em ? em qualquer preset para ver as vantagens sem termos técnicos.",
+    btn_apply: "Aplicar",
+    badge_active: "Ativo",
+    help_tooltip: "Quais são as vantagens?",
+    help_modal_heading: "Por que escolher este preset?",
+    help_modal_apply: "Usar este preset",
+    btn_close: "Fechar",
+    summary_heading: "Configuração ativa",
+
+    gfx_title: "Gráficos e Áudio",
+    gfx_subtitle: "Alterações são salvas automaticamente e protegidas pelo Guarda de Estabilidade.",
+    gfx_sec_display: "Tela e Upscaling",
+    gfx_sec_pacing: "Ritmo de Quadros, Reflex e Frame Generation",
+    gfx_sec_quality: "Qualidade, Câmera, HUD e Áudio",
+    gfx_sec_libs: "Bibliotecas de Upscaler detectadas",
+    gfx_reset_auto: "Restaurar Series X Pro (Auto)",
+    gfx_reload: "Recarregar",
+    gfx_save_ini: "Salvar settings.ini",
+
+    saves_title: "Saves, Ajustes e Backups",
+    saves_subtitle: "Importe de outra instalação ou limpe chaves externas com backup verificado.",
+    saves_sec_import: "Importar saves e ajustes",
+    saves_import_desc: "Traga saves, settings.ini e controls.ini de outra instalação Legend ou larp. A origem é apenas lida e tudo que for substituído recebe backup antes.",
+    saves_import_btn: "Importar de outra instalação...",
+    saves_open_backups: "Abrir backups",
+    saves_open_data: "Abrir pasta Data",
+    saves_sec_health: "Saúde do settings.ini",
+    saves_health_ok: "Seu settings.ini está limpo — nenhuma chave externa ou opção arriscada.",
+    saves_health_warn: "Opções externas ou arriscadas encontradas no settings.ini. Limpe com backup.",
+    saves_clean_btn: "Limpar (com backup)...",
+    saves_ignore_btn: "Ignorar",
+
+    sys_title: "Sistema e Cache",
+    sys_subtitle: "Caminhos de armazenamento, proteção automática e gerenciamento de cache.",
+    sys_sec_paths: "Caminhos de armazenamento",
+    sys_sec_guard: "Proteção automática",
+    sys_sec_cache: "Cache de Shaders e Pipelines",
+    sys_choose_cache: "Escolher pasta de cache...",
+    sys_reset_default: "Padrão",
+    sys_open_cache: "Abrir cache",
+    sys_clear_shaders: "Limpar Shaders",
+    sys_clear_pipelines: "Limpar Pipelines",
+    sys_fix_nv_heap: "Corrigir Heap NVIDIA (2048 MiB)",
+    sys_rescan_btn: "Reescanear sistema",
+
+    logs_title: "Logs, Atualizações e Créditos",
+    logs_subtitle: "Pacotes de diagnóstico, atualizações verificadas SHA-256 e créditos open-source.",
+    logs_sec_diag: "Logs de diagnóstico",
+    logs_package_btn: "Empacotar Logs (ZIP)",
+    logs_packaging_btn: "Empacotando...",
+    logs_open_btn: "Abrir pasta de logs",
+    logs_sec_updates: "Atualizações verificadas no GitHub",
+    logs_check_now: "Verificar agora",
+    logs_check_startup: "Buscar atualizações ao iniciar",
+    logs_sec_credits: "Créditos e Licença GPL-3.0-or-later",
+    logs_download_install: "Baixar e Instalar",
+    logs_open_github: "Abrir no GitHub",
+};
+
+const PL: Strings = Strings {
+    nav_play: "Graj",
+    nav_graphics: "Grafika",
+    nav_saves: "Zapisy i Import",
+    nav_system: "System",
+    nav_logs_updates: "Logi i Aktualizacje",
+    sidebar_by_fac: "OD FAC",
+    sidebar_join_fluxer: "Dołącz do Fluxer",
+    sidebar_fluxer_sub: "Społeczność FAC",
+    sidebar_updates: "Aktualizacje",
+    sidebar_language: "Język",
+
+    btn_play: "Graj",
+    btn_save: "Zapisz",
+    status_finish_setup: "Dokończ konfigurację, aby zagrać",
+    status_ready_prefix: "Gotowy",
+    quick_preview_c64: "Podgląd intra C64",
+    quick_c64_open: "Intro C64 otwarte...",
+    quick_rescan: "Skanuj sprzęt ponownie",
+    quick_open_data: "Otwórz folder Data",
+    quick_open_logs: "Otwórz folder Logs",
+
+    setup_title: "Konfiguracja Legend",
+    setup_subtitle: "Legend wykrywa prawie wszystko automatycznie.",
+    setup_step1_title: "Wybierz plik wykonywalny gry",
+    setup_step1_desc: "Wskaż game_scarlett_master.exe — Legend traktuje folder gry wyłącznie do odczytu.",
+    setup_step1_btn: "Wybierz plik...",
+    setup_step2_title: "Znaleziono Legend Core",
+    setup_step3_title: "Importuj zapisy i ustawienia",
+    setup_step3_desc: "Opcjonalnie — bezpiecznie skopiuj zapisy z innej instalacji Legend lub larp.",
+    setup_step3_btn: "Importuj...",
+    setup_step4_title: "Wybierz profil i przygotuj shadery",
+    setup_step4_desc: "Series X Pro (Auto) jest już dopasowany do Twojego komputera.",
+    setup_nv_note: "Profil shaderów NVIDIA — sprawdź w „System”, aby zapobiec awariom.",
+    setup_check_btn: "Sprawdź",
+
+    play_title: "Graj w Legend",
+    play_subtitle: "Wybierz profil dopasowany do stylu gry lub uruchom od razu.",
+    play_game_verified: "Folder gry zweryfikowany (tylko do odczytu)",
+    play_change_btn: "Zmień...",
+    presets_heading: "Profile",
+    presets_hint: "Kliknij ? przy profilu, aby poznać jego zalety bez technicznego żargonu.",
+    btn_apply: "Zastosuj",
+    badge_active: "Aktywny",
+    help_tooltip: "Jakie są zalety?",
+    help_modal_heading: "Dlaczego warto wybrać ten profil?",
+    help_modal_apply: "Użyj tego profilu",
+    btn_close: "Zamknij",
+    summary_heading: "Aktywna konfiguracja",
+
+    gfx_title: "Grafika i Dźwięk",
+    gfx_subtitle: "Zmiany zapisują się automatycznie pod opieką Ochrony Stabilności.",
+    gfx_sec_display: "Ekran i Skalowanie",
+    gfx_sec_pacing: "Płynność, Reflex i Frame Generation",
+    gfx_sec_quality: "Jakość, Kamera, HUD i Dźwięk",
+    gfx_sec_libs: "Wykryte biblioteki Upscaler / FG",
+    gfx_reset_auto: "Przywróć Series X Pro (Auto)",
+    gfx_reload: "Wczytaj z dysku",
+    gfx_save_ini: "Zapisz settings.ini",
+
+    saves_title: "Zapisy, Ustawienia i Kopie",
+    saves_subtitle: "Importuj z innej instalacji lub wyczyść obce wpisy z pełną kopią zapasową.",
+    saves_sec_import: "Importuj zapisy i ustawienia",
+    saves_import_desc: "Przenieś zapisy gry, settings.ini i controls.ini z innej instalacji Legend lub larp. Źródło jest tylko czytane, a zastępowane pliki najpierw trafiają do kopii zapasowej.",
+    saves_import_btn: "Importuj z innej instalacji...",
+    saves_open_backups: "Otwórz kopie",
+    saves_open_data: "Otwórz folder Data",
+    saves_sec_health: "Kontrola settings.ini",
+    saves_health_ok: "Twój plik settings.ini jest czysty — brak obcych i ryzykownych wpisów.",
+    saves_health_warn: "Wykryto obce lub ryzykowne wpisy w settings.ini. Zalecane czyszczenie z kopią.",
+    saves_clean_btn: "Wyczyść (z kopią)...",
+    saves_ignore_btn: "Ignoruj",
+
+    sys_title: "System i Pamięć Podręczna",
+    sys_subtitle: "Ścieżki danych, automatyczna ochrona stabilności i zarządzanie pamięcią shaderów.",
+    sys_sec_paths: "Ścieżki danych i środowiska",
+    sys_sec_guard: "Automatyczna Ochrona Stabilności",
+    sys_sec_cache: "Pamięć Shaderów i Pipeline",
+    sys_choose_cache: "Wybierz folder cache...",
+    sys_reset_default: "Domyślny",
+    sys_open_cache: "Otwórz cache",
+    sys_clear_shaders: "Wyczyść Shadery",
+    sys_clear_pipelines: "Wyczyść Pipeline",
+    sys_fix_nv_heap: "Zwiększ Heap NVIDIA (2048 MiB)",
+    sys_rescan_btn: "Skanuj system ponownie",
+
+    logs_title: "Logi, Aktualizacje i Autorzy",
+    logs_subtitle: "Pakiety diagnostyczne, aktualizacje z weryfikacją SHA-256 i licencje open-source.",
+    logs_sec_diag: "Logi diagnostyczne",
+    logs_package_btn: "Spakuj Logi (ZIP)",
+    logs_packaging_btn: "Pakowanie...",
+    logs_open_btn: "Otwórz folder logów",
+    logs_sec_updates: "Zweryfikowane aktualizacje GitHub",
+    logs_check_now: "Sprawdź teraz",
+    logs_check_startup: "Sprawdzaj aktualizacje przy starcie",
+    logs_sec_credits: "Autorzy i Licencja GPL-3.0-or-later",
+    logs_download_install: "Pobierz i Zainstaluj",
+    logs_open_github: "Otwórz na GitHub",
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_languages_have_non_empty_preset_benefits() {
+        for lang in UiLang::ALL {
+            let s = strings(lang);
+            assert!(!s.nav_play.is_empty());
+            assert!(!s.btn_play.is_empty());
+            for preset in HardwarePreset::ALL {
+                assert!(!preset_subtitle(preset, lang).is_empty());
+                let b = preset_benefits(preset, lang);
+                assert!(!b.tagline.is_empty());
+                for pt in b.points {
+                    assert!(!pt.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_primary_lang_maps_all_six_languages() {
+        assert_eq!(UiLang::from_windows_primary_lang(0x09), UiLang::En);
+        assert_eq!(UiLang::from_windows_primary_lang(0x07), UiLang::De);
+        assert_eq!(UiLang::from_windows_primary_lang(0x0A), UiLang::Es);
+        assert_eq!(UiLang::from_windows_primary_lang(0x0C), UiLang::Fr);
+        assert_eq!(UiLang::from_windows_primary_lang(0x16), UiLang::Pt);
+        assert_eq!(UiLang::from_windows_primary_lang(0x15), UiLang::Pl);
+        assert_eq!(UiLang::from_windows_primary_lang(0x11), UiLang::En); // fallback
+    }
+}

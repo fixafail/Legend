@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::UiLang;
+use crate::settings_ini::HardwarePreset;
+
 pub const LEGEND_VERSION: &str = env!("LEGEND_VERSION");
 pub const LEGEND_GIT_SHA: &str = env!("LEGEND_GIT_SHA");
 pub const DEFAULT_TITLE_ID: &str = "7952987A";
@@ -272,6 +275,10 @@ pub struct LauncherConfig {
     /// Performance) and keeps frame generation off; without an upscaler the
     /// output stays at 1920x1080. The hardware presets switch it off again.
     pub unlock_1440p_low_vram: bool,
+    /// Launcher UI display language (`None` = detect OS language once on startup).
+    pub ui_language: Option<UiLang>,
+    /// Last one-click preset applied from the Play screen (visual highlight only).
+    pub active_preset: Option<HardwarePreset>,
 }
 
 pub const PAPER_WHITE_RANGE: std::ops::RangeInclusive<u32> = 80..=500;
@@ -302,6 +309,8 @@ impl Default for LauncherConfig {
             skip_game_intro: false,
             disable_dof: false,
             unlock_1440p_low_vram: false,
+            ui_language: None,
+            active_preset: None,
         }
     }
 }

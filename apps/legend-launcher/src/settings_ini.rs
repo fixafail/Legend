@@ -621,7 +621,8 @@ impl GraphicsSettings {
 }
 
 /// One-click hardware-aware launcher presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum HardwarePreset {
     AutoRecommended,
     HighQualitySeriesX1440p,
@@ -639,19 +640,10 @@ impl HardwarePreset {
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::AutoRecommended => "Auto (Recommended)",
-            Self::HighQualitySeriesX1440p => "Quality (GPU-Safe)",
-            Self::Vram8GbSafeSeriesS => "Maximum Stability",
-            Self::LowLatency => "Smooth / Low Latency",
-        }
-    }
-
-    pub const fn subtitle(self) -> &'static str {
-        match self {
-            Self::AutoRecommended => "Optimal stable balance for your GPU & monitor",
-            Self::HighQualitySeriesX1440p => "Highest safe visual quality within your VRAM",
-            Self::Vram8GbSafeSeriesS => "Extra VRAM headroom · 1080p · 60 FPS cap",
-            Self::LowLatency => "Performance scale · Reflex Boost · FG Off",
+            Self::AutoRecommended => "Series X Pro (Auto)",
+            Self::HighQualitySeriesX1440p => "Legend Reference",
+            Self::Vram8GbSafeSeriesS => "Legend Shield",
+            Self::LowLatency => "Legend Boost",
         }
     }
 }
