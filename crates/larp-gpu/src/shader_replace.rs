@@ -38,6 +38,18 @@
 //! view heap by index, which the layer shows in their slots (`crate::rt`
 //! "heap slots").
 //!
+//! The seven programs of the ray-traced local shadows above Low
+//! ([`SHADOW_ATLAS_REPLACEMENTS`]) read and write one shadow-mask atlas with the two
+//! translated writers of it (`larp_shader::emit::ShadowAtlasForm`), so all nine must speak
+//! one layout. Each of the seven is built in three forms from one source: the folder's own
+//! (the console's encoding), `atlas/` (`LARP_SHADOW_ATLAS_LAYOUT`) and `lamp/`
+//! (`LARP_LAMP_SHADOW_FIX`, on top of it), each with its `heap-2097152/`. [`open`] settles the
+//! form for the run ([`effective_form`]): the one the switches ask for when all seven have it
+//! (and its wide variant), else the next one down, at last the console's, which is the
+//! title's encoding and what the translation of the seven speaks too. The translator is told
+//! (`set_shadow_atlas_form`), so that its two writers take the same form, and the form is part
+//! of [`identity`].
+//!
 //! A program that does not translate has no interface to take. Its
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
@@ -50,7 +62,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
+    HostShader, ROOT_CBV_SPACE, SHADOW_ATLAS_REPLACEMENTS, ShadowAtlasForm, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
     USER_GROUP_BASE, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
@@ -178,6 +190,23 @@ struct File {
     /// the plain file, where [`sun_leaf_alpha`] is on. Only the sun shadow
     /// traces have one.
     leaf: Option<Box<File>>,
+    /// Same program in the layout form of the shadow atlas (`atlas/`), and in the lamp form
+    /// (`lamp/`): only the seven programs of [`SHADOW_ATLAS_REPLACEMENTS`] have them. Each has
+    /// its own `wide`.
+    atlas: Option<Box<File>>,
+    lamp: Option<Box<File>>,
+}
+
+impl File {
+    /// The file in `form` of the shadow atlas: the form's variant where there is one, else
+    /// this (the console's form, and every program that is not of the atlas).
+    fn in_form(&self, form: ShadowAtlasForm) -> &File {
+        match form {
+            ShadowAtlasForm::Console => self,
+            ShadowAtlasForm::Layout => self.atlas.as_deref().unwrap_or(self),
+            ShadowAtlasForm::Lamp => self.lamp.as_deref().unwrap_or(self),
+        }
+    }
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -218,6 +247,9 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
         }
     }
+    // The form the nine programs of the shadow atlas speak: the folder's files hold all three
+    // forms, the switches and what is complete pick one.
+    hash.update(format!("atlas {:?}", larp_shader::emit::shadow_atlas_form()).as_bytes());
     *hash.finalize().as_bytes()
 }
 
@@ -240,6 +272,10 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "rt-counts/heap-2097152",
         "sun-leaf",
         "sun-leaf/heap-2097152",
+        "atlas",
+        "atlas/heap-2097152",
+        "lamp",
+        "lamp/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -309,17 +345,69 @@ pub fn open() -> Result<(), String> {
                 tracing::info!(
                     "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
                 );
+                // The seven are the translation's, in the console's encoding: so are the writers.
+                larp_shader::emit::set_shadow_atlas_form(ShadowAtlasForm::Console);
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| {
+            let dir = folder();
+            let files = dir.and_then(|dir| {
                 // Before the files load: an edit while reading changes this, so it fails closed.
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
-            })
+                read(&dir)
+            });
+            // Before the first translation: the form the writers take (`larp-shader`). A folder
+            // that was not read leaves the seven to the translation, and the writers with them
+            // in the console's encoding (`larp prewarm` goes on after the error).
+            larp_shader::emit::set_shadow_atlas_form(match &files {
+                Ok(files) => settle_form(files),
+                Err(_) => ShadowAtlasForm::Console,
+            });
+            files.map(compact)
         })
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+/// Whether all seven programs of the atlas are in the folder with a build in `form`, and the
+/// wide one of it. The console's form needs nothing: its builds are the folder's own, and a
+/// program without one is the translation's, which speaks the same encoding.
+fn form_ready(files: &HashMap<(String, &'static str), File>, form: ShadowAtlasForm) -> bool {
+    form == ShadowAtlasForm::Console
+        || SHADOW_ATLAS_REPLACEMENTS.iter().all(|hash| {
+            files
+                .get(&((*hash).to_owned(), "compute"))
+                .is_some_and(|base| {
+                    let variant = base.in_form(form);
+                    !std::ptr::eq(variant, base) && variant.wide.is_some()
+                })
+        })
+}
+
+/// The form of the atlas the run uses, of the form the switches ask for and what the folder
+/// has of it: that form if `ready` says so, else the next one down (the lamp fix needs the
+/// layout; the layout needs nothing but itself), at last the console's, which always is.
+fn effective_form(requested: ShadowAtlasForm, ready: impl Fn(ShadowAtlasForm) -> bool) -> ShadowAtlasForm {
+    let order = [ShadowAtlasForm::Lamp, ShadowAtlasForm::Layout, ShadowAtlasForm::Console];
+    let from = order.iter().position(|f| *f == requested).unwrap_or(order.len() - 1);
+    order[from..].iter().copied().find(|f| ready(*f)).unwrap_or(ShadowAtlasForm::Console)
+}
+
+/// [`effective_form`] for the files read, logged.
+fn settle_form(files: &HashMap<(String, &'static str), File>) -> ShadowAtlasForm {
+    let requested = larp_shader::emit::requested_shadow_atlas_form();
+    let form = effective_form(requested, |f| form_ready(files, f));
+    if form == requested {
+        tracing::info!(?form, "shadow atlas: the seven replacements and the two translated writers take this form");
+    } else {
+        tracing::warn!(
+            ?requested,
+            ?form,
+            "shadow atlas: the folder lacks a build (or its wide variant) of the requested form for some of the \
+             seven replacements (shaders/replace/atlas, lamp); every program of the atlas takes the form given"
+        );
+    }
+    form
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
@@ -624,6 +712,25 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        // The two other forms of the shadow atlas (`atlas/`, `lamp/`, each with its wide
+        // build): the seven programs have them, [`settle_form`] says which the run uses.
+        for (folder, label) in [("atlas", "atlas"), ("lamp", "lamp")] {
+            let Some(mut form) = load_variant(&dir.join(folder).join(&fname), file, label, refused) else {
+                continue;
+            };
+            form.wide = load_variant(
+                &dir.join(folder).join("heap-2097152").join(&fname),
+                file,
+                &format!("{label} wide"),
+                refused,
+            )
+            .map(Box::new);
+            if folder == "atlas" {
+                file.atlas = Some(Box::new(form));
+            } else {
+                file.lamp = Some(Box::new(form));
+            }
+        }
         // The counters only a diagnostics build reads (`crate::rt`, positions):
         // a plain build leaves the folder alone.
         if cfg!(feature = "diagnostics")
@@ -863,6 +970,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         od: None,
         counted: None,
         leaf: None,
+        atlas: None,
+        lamp: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1104,15 +1213,20 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    // The form of the shadow atlas the run settled on (`settle_form`): for the seven programs of
+    // it their build in that form, for any other program the file itself.
+    let atlas = larp_shader::emit::shadow_atlas_form();
+    let form = base.in_form(atlas);
     // The sun shadows' alpha test's file (`LARP_SUN_LEAF_ALPHA`) when it is on and the program has one for
-    // the heap in use; else a diagnostics build's counters variant, when it has one; else the plain file.
+    // the heap in use; else a diagnostics build's counters variant, when it has one; else the plain file
+    // (in the atlas form, for the seven programs that have one).
     let leaf_variant = base.leaf.as_deref().filter(|_| sun_leaf_alpha()).and_then(pick_heap_variant);
     if let Some(leaf) = leaf_variant {
         tracing::info!(hash, file = %leaf.path.display(), "shader replacement: the sun shadows' alpha test's (LARP_SUN_LEAF_ALPHA)");
     }
     let o3_variant = leaf_variant
         .or_else(|| base.counted.as_deref().and_then(pick_heap_variant))
-        .or_else(|| pick_heap_variant(base));
+        .or_else(|| pick_heap_variant(form));
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
@@ -1171,6 +1285,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             file = %file.path.display(),
             "shader replacement refused: {why}; the translation is used"
         );
+        mixed_atlas(hash, atlas);
         return None;
     }
     let mut with = match with_views(host, &file.views) {
@@ -1183,6 +1298,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 file = %file.path.display(),
                 "shader replacement refused: {why}; the translation is used"
             );
+            mixed_atlas(hash, atlas);
             return None;
         }
     };
@@ -1215,6 +1331,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
              declares: {}); the translation is used",
             interface(&with)
         );
+        mixed_atlas(hash, atlas);
         return None;
     }
     *host = with;
@@ -1259,6 +1376,21 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+/// A program of the shadow atlas whose replacement was refused runs as translated, in the
+/// console's encoding, while the others of the nine take `atlas`: the atlas is then a mix that the
+/// tiled lighting reads wrong. Said (the nine cannot change form once the writers are translated);
+/// `LARP_SHADOW_ATLAS_LAYOUT=0` runs all of them in the console's.
+fn mixed_atlas(hash: &str, atlas: ShadowAtlasForm) {
+    if atlas != ShadowAtlasForm::Console && SHADOW_ATLAS_REPLACEMENTS.contains(&hash) {
+        tracing::error!(
+            hash,
+            ?atlas,
+            "shadow atlas: this program runs as translated (console encoding) while the others of the atlas take \
+             the form given: the local shadows read wrong; LARP_SHADOW_ATLAS_LAYOUT=0 runs all in the console's"
+        );
+    }
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -1844,5 +1976,121 @@ mod sun_leaf_tests {
                 }
             }
         }
+    }
+}
+
+/// The three forms of the shadow atlas: which one a run takes of what the switches ask for and the
+/// folder holds, so that the seven replacements and the two translated writers agree.
+#[cfg(test)]
+mod atlas_form_tests {
+    use super::{File, ShadowAtlasForm, effective_form, form_ready, SHADOW_ATLAS_REPLACEMENTS};
+    use ShadowAtlasForm::{Console, Lamp, Layout};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn blank(name: &str) -> File {
+        File {
+            path: PathBuf::from(name),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            native_16bit: false,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            counted: None,
+            leaf: None,
+            atlas: None,
+            lamp: None,
+        }
+    }
+
+    /// A program with a build in each form asked for, each with a wide one if `wide`.
+    fn program(hash: &str, forms: &[ShadowAtlasForm], wide: bool) -> File {
+        let mut base = blank(hash);
+        base.wide = Some(Box::new(blank(hash)));
+        for form in forms {
+            let mut variant = blank(&format!("{hash} {form:?}"));
+            variant.wide = wide.then(|| Box::new(blank(&format!("{hash} {form:?} wide"))));
+            match form {
+                Layout => base.atlas = Some(Box::new(variant)),
+                Lamp => base.lamp = Some(Box::new(variant)),
+                Console => unreachable!("the console's form is the folder's own"),
+            }
+        }
+        base
+    }
+
+    fn folder(forms: &[ShadowAtlasForm], wide: bool) -> HashMap<(String, &'static str), File> {
+        SHADOW_ATLAS_REPLACEMENTS.iter().map(|h| ((*h).to_owned(), "compute")).zip(
+            SHADOW_ATLAS_REPLACEMENTS.iter().map(|h| program(h, forms, wide)),
+        ).collect()
+    }
+
+    #[test]
+    fn the_requested_form_is_taken_when_it_is_complete_else_the_next_one_down() {
+        let all = |_| true;
+        assert_eq!(effective_form(Lamp, all), Lamp);
+        assert_eq!(effective_form(Layout, all), Layout);
+        assert_eq!(effective_form(Console, all), Console);
+        // no lamp build: the layout, the lamp fix needs it
+        assert_eq!(effective_form(Lamp, |f| f != Lamp), Layout);
+        // neither: the console's
+        assert_eq!(effective_form(Lamp, |f| f == Console), Console);
+        assert_eq!(effective_form(Layout, |f| f == Console), Console);
+        // the layout is not given up for a lamp build that is there, if it was not asked for
+        assert_eq!(effective_form(Layout, |f| f != Layout), Console);
+        // nothing is ready, not even the console's: still the console's
+        assert_eq!(effective_form(Lamp, |_| false), Console);
+    }
+
+    #[test]
+    fn a_form_is_ready_when_all_seven_have_it_and_its_wide_build() {
+        let both = folder(&[Layout, Lamp], true);
+        assert!(form_ready(&both, Console));
+        assert!(form_ready(&both, Layout));
+        assert!(form_ready(&both, Lamp));
+        assert_eq!(super::effective_form(Lamp, |f| form_ready(&both, f)), Lamp);
+
+        // without the wide builds a run with the 2M-slot heap would use the translation for them
+        let narrow = folder(&[Layout, Lamp], false);
+        assert!(!form_ready(&narrow, Layout) && !form_ready(&narrow, Lamp));
+        assert_eq!(super::effective_form(Lamp, |f| form_ready(&narrow, f)), Console);
+
+        // only the layout built
+        let layout_only = folder(&[Layout], true);
+        assert_eq!(super::effective_form(Lamp, |f| form_ready(&layout_only, f)), Layout);
+
+        // an old folder: the console's builds only
+        let old = folder(&[], true);
+        assert_eq!(super::effective_form(Lamp, |f| form_ready(&old, f)), Console);
+        assert!(form_ready(&HashMap::new(), Console));
+        assert!(!form_ready(&HashMap::new(), Layout));
+    }
+
+    #[test]
+    fn one_missing_program_gives_up_the_form_for_all() {
+        let mut files = folder(&[Layout, Lamp], true);
+        // the Full program lost its lamp build
+        let full = files.get_mut(&("07c93bfb77fecebb".to_owned(), "compute")).unwrap();
+        full.lamp = None;
+        assert!(form_ready(&files, Layout) && !form_ready(&files, Lamp));
+        // one of the seven absent from the folder altogether
+        files.remove(&("96ccb14ef981fd85".to_owned(), "compute"));
+        assert!(!form_ready(&files, Layout));
+        assert_eq!(super::effective_form(Lamp, |f| form_ready(&files, f)), Console);
+    }
+
+    #[test]
+    fn a_program_takes_the_build_of_the_form_or_its_own_file() {
+        let p = program("0e64f14fae060d04", &[Layout, Lamp], true);
+        assert_eq!(p.in_form(Console).path, PathBuf::from("0e64f14fae060d04"));
+        assert_eq!(p.in_form(Layout).path, PathBuf::from("0e64f14fae060d04 Layout"));
+        assert_eq!(p.in_form(Lamp).path, PathBuf::from("0e64f14fae060d04 Lamp"));
+        // a program that is not of the atlas has no such builds
+        let other = program("191ecaed66eea3b1", &[], true);
+        assert!(std::ptr::eq(other.in_form(Lamp), &other) && std::ptr::eq(other.in_form(Layout), &other));
     }
 }

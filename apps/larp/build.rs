@@ -10,10 +10,15 @@
 //! beside a source of the same name is copied beside the output. A source
 //! that uses `LARP_RT_COUNTS` (itself or through an include) is compiled
 //! once more with it defined, into `rt-counts/`: the diagnostic counters,
-//! which only a diagnostics build of the layer loads, and one that names
-//! `LARP_SUN_LEAF_ALPHA` (the twenty sun shadow traces, through
-//! `sun_leaf_alpha.hlsli`) once more with `-DLARP_SUN_LEAF_ALPHA=1`, into
-//! `sun-leaf/`, which the layer loads where that switch is on. A file that fails,
+//! which only a diagnostics build of the layer loads. A source that uses
+//! `LARP_SHADOW_ATLAS_LAYOUT` (the seven programs of the ray-traced local
+//! shadows, through `shadow_atlas_layout.hlsli`) is compiled in its other two
+//! forms as well: into `atlas/` with it defined (the layout), and into
+//! `lamp/` with it and `LARP_LAMP_SHADOW_FIX` defined (the lamp fix), each
+//! with its `heap-2097152/`: the folder itself is the console's form, which
+//! the loader falls back to (`shader_replace`). A source that names `LARP_SUN_LEAF_ALPHA` (the twenty sun shadow traces, through
+//! `sun_leaf_alpha.hlsli`) is compiled once more with it, into `sun-leaf/`
+//! (and its `heap-2097152/`), which the layer loads where that switch is on. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
 //!
@@ -179,7 +184,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
-    define: Option<&str>,
+    defines: &[&str],
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -201,8 +206,8 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
-    if let Some(define) = define {
-        command.arg(define);
+    for define in defines {
+        command.arg(format!("-D{define}=1"));
     }
     let run = command
         .arg(from)
@@ -215,6 +220,23 @@ fn compile(
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
+
+/// One compile: the source, the output, the profile, the heap size, dxc's
+/// optimisation flag and the macros defined (each as `-D<name>=1`).
+type Job<'a> = (&'a Path, PathBuf, &'static str, Option<u32>, &'static str, &'static [&'static str]);
+
+/// One folder of outputs for a source: where, the heap size, the optimisation
+/// flag and the macros defined.
+type Variant = (PathBuf, Option<u32>, &'static str, &'static [&'static str]);
+
+/// The macros of the diagnostic counters' build.
+const COUNTED: &[&str] = &["LARP_RT_COUNTS"];
+/// The macros of the layout form of the shadow atlas (`atlas/`).
+const ATLAS: &[&str] = &["LARP_SHADOW_ATLAS_LAYOUT"];
+/// The macros of the lamp form (`lamp/`): the layout, and the lamp fix over it.
+const LAMP: &[&str] = &["LARP_SHADOW_ATLAS_LAYOUT", "LARP_LAMP_SHADOW_FIX"];
+/// The macro of the sun shadow traces' alpha-test form (`sun-leaf/`).
+const LEAF: &[&str] = &["LARP_SUN_LEAF_ALPHA"];
 
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
 /// near 260 MB on the largest (3 MiB) source and near 110 MB on
@@ -283,7 +305,7 @@ fn replacements() {
     }
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
+    let mut jobs: Vec<Job> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -340,39 +362,60 @@ fn replacements() {
         let uses_sun_leaf = shader_sources::mentions(&source, &sources, "LARP_SUN_LEAF_ALPHA", &mut |include| {
             std::fs::read_to_string(include).ok()
         });
+        // The shadow atlas has three forms (`shadow_atlas_layout.hlsli`): the
+        // folder's own (the console's) and `atlas/` and `lamp/`, each with
+        // the heap variant. The forms are built for the seven sources of that
+        // path only, and only beside a plain build: a source that also wants
+        // the counters or the NVIDIA build has no such combination.
+        let uses_atlas = shader_sources::mentions(&source, &sources, "LARP_SHADOW_ATLAS_LAYOUT", &mut |include| {
+            std::fs::read_to_string(include).ok()
+        });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        if uses_atlas && (uses_rt_counts || needs_nvidia_od || !uses_layout) {
+            failed.push(format!(
+                "{}: a source of the shadow atlas forms must use view_heap_layout.hlsli and no counters or NVIDIA build",
+                path.display()
+            ));
+            continue;
+        }
         let counted = out.join("rt-counts");
         let leaf = out.join("sun-leaf");
-        let counts_define = Some("-DLARP_RT_COUNTS=1");
-        let leaf_define = Some("-DLARP_SUN_LEAF_ALPHA=1");
-        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
-        ]
-        .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
-        .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
-        }))
-        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", counts_define)))
-        .chain(
-            (uses_rt_counts && uses_layout)
-                .then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", counts_define)),
-        )
-        .chain(uses_sun_leaf.then(|| (leaf.clone(), uses_layout.then_some(1_000_000), "-O3", leaf_define)))
-        .chain(
-            (uses_sun_leaf && uses_layout)
-                .then(|| (leaf.join("heap-2097152"), Some(2_097_152), "-O3", leaf_define)),
-        )
-        .collect();
-        for (dir, heap_size, opt_flag, define) in variants {
+        let mut variants: Vec<Variant> = vec![(out.clone(), uses_layout.then_some(1_000_000), "-O3", &[])];
+        if uses_layout {
+            variants.push((out.join("heap-2097152"), Some(2_097_152), "-O3", &[]));
+        }
+        if needs_nvidia_od {
+            variants.push((out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", &[]));
+            if uses_layout {
+                variants.push((out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", &[]));
+            }
+        }
+        if uses_rt_counts {
+            variants.push((counted.clone(), uses_layout.then_some(1_000_000), "-O3", COUNTED));
+            if uses_layout {
+                variants.push((counted.join("heap-2097152"), Some(2_097_152), "-O3", COUNTED));
+            }
+        }
+        if uses_atlas {
+            for (folder, defines) in [("atlas", ATLAS), ("lamp", LAMP)] {
+                variants.push((out.join(folder), Some(1_000_000), "-O3", defines));
+                variants.push((out.join(folder).join("heap-2097152"), Some(2_097_152), "-O3", defines));
+            }
+        }
+        if uses_sun_leaf {
+            variants.push((leaf.clone(), uses_layout.then_some(1_000_000), "-O3", LEAF));
+            if uses_layout {
+                variants.push((leaf.join("heap-2097152"), Some(2_097_152), "-O3", LEAF));
+            }
+        }
+        for (dir, heap_size, opt_flag, defines) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             expected.push(to.strip_prefix(&out).unwrap().to_string_lossy().replace('\\', "/"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, defines));
         }
     }
     if !jobs.is_empty() {
@@ -387,10 +430,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, define)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, defines)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, define) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, defines) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

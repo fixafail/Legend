@@ -102,7 +102,10 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{
+    SHADOW_ATLAS_REPLACEMENTS, ShadowAtlasForm, code_key, requested_shadow_atlas_form, rules_for, set_shadow_atlas_form,
+    shadow_atlas_form, shadow_atlas_form_from,
+};
 pub mod sites;
 mod container;
 mod counted;

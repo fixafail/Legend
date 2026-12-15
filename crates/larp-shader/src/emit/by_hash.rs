@@ -12,6 +12,10 @@
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
 //!   that path holds.
+//!   The shadow atlas' two writers have a second table per [`ShadowAtlasForm`]
+//!   ([`SHADOW_ATLAS_LAYOUT`], [`SHADOW_ATLAS_LINEAR`]), chained after [`CODE`] in the form the
+//!   loader of the replacements settled ([`set_shadow_atlas_form`]); each program's cache key
+//!   takes the rules of its form, so toggling a switch re-translates only those two.
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -113,30 +117,140 @@ pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
     lds_rule(code).unwrap_or_else(|| cs.lds_bytes())
 }
 
-/// The rules of [`CODE`] (and, switched on, [`GI_ULTRA_REFLECT`]) for a program's GFX10 code as
-/// stored, on this host, in the table's order: a program may have several, each a stretch of its
-/// own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    code_rules_in(code, gi_ultra_reflect_fix())
+/// How the shadow-mask atlas of the ray-traced local shadows above Low is encoded, for the two
+/// translated writers of it (`eb9a057a81d18c42`, `e6ac855a4cddb16d`) and, by the same name, for
+/// the seven replacements that read and write it ([`SHADOW_ATLAS_REPLACEMENTS`]; the loader
+/// builds `shaders/replace/atlas/` and `lamp/` for the other two forms): all nine take one
+/// form, or the atlas is a mix of layouts that the tiled lighting reads wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowAtlasForm {
+    /// The console's: `min(class, 3) << 6 | round(63 sqrt(v))`. The translated writers keep the
+    /// title's code.
+    Console,
+    /// `round(63 sqrt(v)) << 2 | min(class, 3)`: the byte the lighting reads as byte / 255 is
+    /// the root's value, class in its two low bits ([`SHADOW_ATLAS_LAYOUT`]).
+    Layout,
+    /// `round(63 v) << 2 | min(class, 3)`, the value itself, one ballot per reservation in the
+    /// replacements, the mean of the nine taps in the denoisers ([`SHADOW_ATLAS_LINEAR`]).
+    Lamp,
 }
 
-fn code_rules_in(code: &[u8], gi_ultra_reflect: bool) -> impl Iterator<Item = &'static Code> {
-    code_rules_keyed(code.len(), code_key(code), gi_ultra_reflect)
+/// The seven replacements (shader hash, as in `shaders/replace/`) that read or write the atlas
+/// and have a build per [`ShadowAtlasForm`]: Eighth, Quarter, Half, Full, FullAdaptive and the
+/// two denoisers.
+pub const SHADOW_ATLAS_REPLACEMENTS: [&str; 7] = [
+    "96ccb14ef981fd85",
+    "0e64f14fae060d04",
+    "002e93a6cc2aa355",
+    "07c93bfb77fecebb",
+    "dbdbf36298727135",
+    "b1eb5db361c10621",
+    "c07823591d4c66c0",
+];
+
+/// The writers' stretches in [`ShadowAtlasForm::Layout`].
+pub(crate) const SHADOW_ATLAS_LAYOUT: &[Code] = include!("by_hash/shadow_atlas.rs");
+
+/// The writers' stretches in [`ShadowAtlasForm::Lamp`].
+pub(crate) const SHADOW_ATLAS_LINEAR: &[Code] = include!("by_hash/shadow_atlas_linear.rs");
+
+/// The rules of the form: [`CODE`] holds nothing for the atlas, the console's is the title's.
+fn atlas_rules(form: ShadowAtlasForm) -> &'static [Code] {
+    match form {
+        ShadowAtlasForm::Console => &[],
+        ShadowAtlasForm::Layout => SHADOW_ATLAS_LAYOUT,
+        ShadowAtlasForm::Lamp => SHADOW_ATLAS_LINEAR,
+    }
+}
+
+/// The form the environment asks for: `LARP_SHADOW_ATLAS_LAYOUT` (default on; `0`, `off`,
+/// `false` or `no` leave the console's encoding) and, on top of it, `LARP_LAMP_SHADOW_FIX`
+/// (default on, same spelling; it needs the layout).
+pub fn requested_shadow_atlas_form() -> ShadowAtlasForm {
+    static FORM: std::sync::OnceLock<ShadowAtlasForm> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| {
+        shadow_atlas_form_from(
+            std::env::var("LARP_SHADOW_ATLAS_LAYOUT").ok().as_deref(),
+            std::env::var("LARP_LAMP_SHADOW_FIX").ok().as_deref(),
+        )
+    })
+}
+
+/// [`requested_shadow_atlas_form`] of the two switches' values.
+pub fn shadow_atlas_form_from(layout: Option<&str>, lamp: Option<&str>) -> ShadowAtlasForm {
+    let on = |v: Option<&str>| {
+        v.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    };
+    if !on(layout) {
+        ShadowAtlasForm::Console
+    } else if on(lamp) {
+        ShadowAtlasForm::Lamp
+    } else {
+        ShadowAtlasForm::Layout
+    }
+}
+
+/// 0: not said ([`requested_shadow_atlas_form`]), then 1 + the form's index.
+static SHADOW_ATLAS_FORM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The form the translated writers take, as the loader of the replacements settled it
+/// ([`set_shadow_atlas_form`]): the form its seven replacements are all present in. A
+/// program that translates before the loader said gets the one the environment asks for.
+pub fn shadow_atlas_form() -> ShadowAtlasForm {
+    match SHADOW_ATLAS_FORM.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => ShadowAtlasForm::Console,
+        2 => ShadowAtlasForm::Layout,
+        3 => ShadowAtlasForm::Lamp,
+        _ => requested_shadow_atlas_form(),
+    }
+}
+
+/// Settles the form of the atlas for the rest of the run: the form the replacements of
+/// [`SHADOW_ATLAS_REPLACEMENTS`] are loaded in (the loader falls back to the console's when it
+/// cannot load all seven in the requested one). Call before the first translation.
+pub fn set_shadow_atlas_form(form: ShadowAtlasForm) {
+    let v = match form {
+        ShadowAtlasForm::Console => 1,
+        ShadowAtlasForm::Layout => 2,
+        ShadowAtlasForm::Lamp => 3,
+    };
+    SHADOW_ATLAS_FORM.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The rules of [`CODE`] (and, switched on, [`GI_ULTRA_REFLECT`]) for a program's GFX10 code as
+/// stored, on this host, in the table's order: a program may have several, each a stretch of its
+/// own. The atlas form's follow.
+fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+    code_rules_in(code, gi_ultra_reflect_fix(), shadow_atlas_form())
+}
+
+fn code_rules_in(code: &[u8], gi_ultra_reflect: bool, form: ShadowAtlasForm) -> impl Iterator<Item = &'static Code> {
+    code_rules_keyed(code.len(), code_key(code), gi_ultra_reflect, form)
 }
 
 /// [`code_rules`] by the key ([`Code::len`], [`Code::fnv`]) of the program's code.
-fn code_rules_keyed(len: usize, fnv: u64, gi_ultra_reflect: bool) -> impl Iterator<Item = &'static Code> {
+fn code_rules_keyed(
+    len: usize,
+    fnv: u64,
+    gi_ultra_reflect: bool,
+    form: ShadowAtlasForm,
+) -> impl Iterator<Item = &'static Code> {
     let opt_in = [(gi_ultra_reflect, GI_ULTRA_REFLECT)];
     CODE.iter()
+        .chain(atlas_rules(form))
         .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
-/// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
-/// this host.
+/// `code` (a program's GFX10 code as stored) with what [`CODE`] and the atlas form replace in
+/// that program on this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+    replace_code_in(code, shadow_atlas_form());
+}
+
+pub(crate) fn replace_code_in(code: &mut [u8], form: ShadowAtlasForm) {
+    let rules: Vec<&Code> = code_rules_in(code, gi_ultra_reflect_fix(), form).collect();
     for rule in rules {
         apply(code, rule);
     }
@@ -1107,14 +1221,14 @@ mod tests {
             // A program of the key's length with other code is none of them.
             let other = vec![0xA5u8; *len];
             assert_ne!(code_key(&other), *fnv);
-            assert_eq!(code_rules_in(&other, true).count(), 0, "{len}: rules for code that is not the program's");
-            assert_eq!(code_rules_in(&other, false).count(), 0);
+            assert_eq!(code_rules_in(&other, true, ShadowAtlasForm::Console).count(), 0, "{len}: rules for code that is not the program's");
+            assert_eq!(code_rules_in(&other, false, ShadowAtlasForm::Console).count(), 0);
             // The program's own key: its rules with the switch on, none with it off.
-            let on = code_rules_keyed(*len, *fnv, true).count();
+            let on = code_rules_keyed(*len, *fnv, true, ShadowAtlasForm::Console).count();
             let n = GI_ULTRA_REFLECT.iter().filter(|r| r.len == *len && r.fnv == *fnv).count();
             assert!(n >= 8, "{len}: {n} rules");
             assert_eq!(on, n);
-            assert_eq!(code_rules_keyed(*len, *fnv, false).count(), 0);
+            assert_eq!(code_rules_keyed(*len, *fnv, false, ShadowAtlasForm::Console).count(), 0);
             assert!(!CODE.iter().any(|r| r.len == *len && r.fnv == *fnv));
         }
         // A replaced stretch stays inside the code and leaves the words of every other offset alone.
@@ -1132,6 +1246,78 @@ mod tests {
                 "byte {i:#x} changed outside the rules' stretches"
             );
         }
+    }
+
+    /// The two switches of the atlas: on by default, off by `0`/`off`/`false`/`no`, and the lamp
+    /// fix needs the layout.
+    #[test]
+    fn atlas_form_follows_the_two_switches() {
+        use ShadowAtlasForm::{Console, Lamp, Layout};
+        assert_eq!(shadow_atlas_form_from(None, None), Lamp);
+        assert_eq!(shadow_atlas_form_from(Some("1"), Some("1")), Lamp);
+        assert_eq!(shadow_atlas_form_from(None, Some("0")), Layout);
+        assert_eq!(shadow_atlas_form_from(Some("on"), Some(" Off ")), Layout);
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert_eq!(shadow_atlas_form_from(Some(off), None), Console, "{off:?}");
+            assert_eq!(shadow_atlas_form_from(Some(off), Some("1")), Console, "{off:?}");
+            assert_eq!(shadow_atlas_form_from(None, Some(off)), Layout, "{off:?}");
+        }
+        assert_eq!(shadow_atlas_form_from(Some(""), None), Lamp, "an empty value is not an off");
+    }
+
+    /// The writers' stretches of the atlas: of the same two programs in both forms, each stretch
+    /// inside the code, the words fitting the bytes they replace, no two of a program overlapping,
+    /// and the console's form replaces nothing.
+    #[test]
+    fn atlas_rules_are_well_formed_in_both_forms() {
+        assert!(atlas_rules(ShadowAtlasForm::Console).is_empty());
+        let keys = |set: &[Code]| {
+            let mut k: Vec<(usize, u64)> = set.iter().map(|r| (r.len, r.fnv)).collect();
+            k.sort_unstable();
+            k.dedup();
+            k
+        };
+        assert_eq!(keys(SHADOW_ATLAS_LAYOUT), keys(SHADOW_ATLAS_LINEAR));
+        assert_eq!(keys(SHADOW_ATLAS_LAYOUT).len(), 2);
+        for (name, set) in [("layout", SHADOW_ATLAS_LAYOUT), ("linear", SHADOW_ATLAS_LINEAR)] {
+            for (i, r) in set.iter().enumerate() {
+                let at = format!("{name} entry {i} ({:#x}..{:#x})", r.from, r.to);
+                assert!(r.every_host, "{at}: the atlas must hold on every host");
+                assert!(!r.words.is_empty() && r.from % 4 == 0 && r.to % 4 == 0 && r.from < r.to, "{at}");
+                assert!(r.to <= r.len, "{at}: past the code ({})", r.len);
+                assert!(r.words.len() * 4 <= r.to - r.from, "{at}: {} words do not fit", r.words.len());
+                for o in &set[..i] {
+                    assert!(
+                        (o.len, o.fnv) != (r.len, r.fnv) || o.to <= r.from || r.to <= o.from,
+                        "{at} overlaps {:#x}..{:#x}",
+                        o.from,
+                        o.to
+                    );
+                }
+                // CODE holds nothing for the same programs
+                assert!(!CODE.iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)), "{at}: CODE names it too");
+            }
+        }
+    }
+
+    /// The form a program's rules are taken in is the form's: the layout and linear sets
+    /// differ in the stretches they replace, and the console's takes none.
+    #[test]
+    fn atlas_form_chooses_the_rules_of_a_program() {
+        use ShadowAtlasForm::{Console, Lamp, Layout};
+        let first = &SHADOW_ATLAS_LAYOUT[0];
+        // a program of the key without the code itself cannot be built; the filter is the key
+        let of = |form| {
+            atlas_rules(form)
+                .iter()
+                .filter(|r| (r.len, r.fnv) == (first.len, first.fnv))
+                .map(|r| (r.from, r.to, r.words.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        assert!(of(Console).is_empty());
+        assert_ne!(of(Layout), of(Lamp));
+        assert_eq!(of(Layout).len(), 2);
+        assert_eq!(of(Lamp).len(), 1);
     }
 
     #[test]

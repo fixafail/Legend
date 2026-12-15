@@ -76,3 +76,18 @@ Legend compared every rule's range with the title's code in the shader dump befo
 The Q3 guard follows sov87's Ultra RT 2.0 (PR #282, as shipped in DropItLikeItsHot 3cce948: finite Ultra row vectors, the full-resolution
 switch, the Ultra-only indirect split, the aliased tile pointers cleared before `sr_destroy`); Legend re-reads every address and byte of the
 1.0.2.1 image in Ghidra, checks them all before writing anything, and keeps the whole guard off if any check or hook fails.
+
+## Local shadow atlas layout and lamp shadow fix (`LARP_SHADOW_ATLAS_LAYOUT`, `LARP_LAMP_SHADOW_FIX`)
+
+The finding that the ray-traced local shadows' atlas byte (`min(class,3) << 6 | round(63 sqrt(v))`) is read by the
+tiled lighting as `byte / 255`, so that a settled shadowed pixel is lit at 192/255, and the layout
+`round(63 sqrt(v)) << 2 | min(class,3)` with the machine-code stretches of the two translated writers are
+larpcity/larp PR #3096 (eipastel, GPL-3.0-or-later). The lamp form (the value itself instead of its root, one
+`WaveActiveBallot` a reservation after larpcity/larp #3958, and the mean instead of the sum in the denoisers)
+is zeldapkmn/larp-RT 60d5d4a16 (GPL-3.0-or-later). Both come through
+[RicerBoy/DropItLikeItsHot 3cce948](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
+(`crates/larp-shader/src/emit/by_hash/shadow_atlas.rs`, `tests/shadow_atlas.rs`, `tests/lamp_shadow_fix.rs`,
+`crates/larp-gpu/src/shader_replace.rs`; GPL-3.0-or-later). Legend keeps the machine-code words of the layout form,
+writes the lamp form's own (the root's slot is the shift's), builds the replacements' three forms from one
+source by macros instead of fourteen files, falls back to a form all nine programs have, and checks the writers'
+code and the forms through the compiler's preprocessor.

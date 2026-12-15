@@ -26,6 +26,11 @@ class ShaderPackage(unittest.TestCase):
             "rt-counts/heap-2097152/test.compute.dxil",
             "sun-leaf/test.compute.dxil",
             "sun-leaf/heap-2097152/test.compute.dxil",
+            # the layout and lamp forms of the shadow atlas (G08), each with its wide build
+            "atlas/test.compute.dxil",
+            "atlas/heap-2097152/test.compute.dxil",
+            "lamp/test.compute.dxil",
+            "lamp/heap-2097152/test.compute.dxil",
         ]
         for name in self.paths:
             file = self.build / name
@@ -59,6 +64,19 @@ class ShaderPackage(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "missing"):
                         package("verify", target, self.build)
                 file.write_bytes(name.encode())
+
+    def test_the_atlas_forms_are_part_of_the_package(self):
+        # A build without the atlas/ and lamp/ folders is incomplete, a package without them too:
+        # the loader would fall back to the console's form (every program of the atlas must speak
+        # one layout), so a release that lost them is not the build's.
+        for name in self.paths:
+            if name.startswith(("atlas/", "lamp/")):
+                with self.subTest(name=name):
+                    (self.stage / "shader-replace" / name).unlink()
+                    with self.assertRaisesRegex(ValueError, "missing"):
+                        package("verify", self.stage, self.build)
+                    (self.stage / "shader-replace" / name).write_bytes(name.encode())
+        self.assertEqual(package("verify", self.stage, self.build), len(self.paths))
 
     def test_incomplete_build(self):
         (self.build / self.paths[-1]).unlink()

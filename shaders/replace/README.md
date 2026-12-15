@@ -40,6 +40,31 @@ declaration; without the define it is two inert macros, so their plain file is b
 include. `LARP_SUN_LEAF_ALPHA` (`crates/larp-gpu/src/shader_replace.rs`) chooses the `sun-leaf/` file; a variant
 binds exactly what its plain file binds. The header says what the console's walk decides and what the define adds.
 
+## The shadow atlas forms (`shadow_atlas_layout.hlsli`)
+
+Seven replacements (`96ccb14ef981fd85` Eighth, `0e64f14fae060d04` Quarter, `002e93a6cc2aa355` Half,
+`07c93bfb77fecebb` Full, `dbdbf36298727135` FullAdaptive and the two denoisers `b1eb5db361c10621`,
+`c07823591d4c66c0`) read and write the shadow-mask atlas of the ray-traced local shadows above Low, as do
+two translated writers (`eb9a057a81d18c42`, `e6ac855a4cddb16d`, `emit/by_hash/shadow_atlas*.rs`) and the
+tiled lighting. All nine must speak one layout, so each of the seven is one source built in three forms,
+chosen by macros that the included `shadow_atlas_layout.hlsli` turns into the byte's layout:
+
+| Form | Defines | Folder (each with `heap-2097152/`) | Atlas byte |
+| --- | --- | --- | --- |
+| console | none | the folder itself | `min(class,3) << 6 \| round(63 sqrt(v))` (the title's) |
+| layout | `LARP_SHADOW_ATLAS_LAYOUT` | `atlas/` | `round(63 sqrt(v)) << 2 \| min(class,3)` |
+| lamp | `LARP_SHADOW_ATLAS_LAYOUT`, `LARP_LAMP_SHADOW_FIX` | `lamp/` | `round(63 v) << 2 \| min(class,3)`, one ballot a reservation, the denoisers' mean |
+
+The loader reads the form the switches ask for (`LARP_SHADOW_ATLAS_LAYOUT`, `LARP_LAMP_SHADOW_FIX`, both on
+by default) when all seven programs have it and its wide build, else the next one down, at last the console's
+(`shader_replace::effective_form`, logged as `shadow atlas:`), and tells the translator
+(`larp_shader::emit::set_shadow_atlas_form`) so that its two writers take the same form. The console form
+compiles to the very DXIL the sources had before the header. Use the macros (`ATLAS_PACK`,
+`ATLAS_VALUE_BITS`, `ATLAS_CLASS_BITS`, `ATLAS_STORED`, `ATLAS_DECODED`) for every access of the atlas in
+these sources; `tests/shadow_atlas.rs` and `tests/lamp_shadow_fix.rs` read the three forms through the
+compiler's preprocessor. A source that includes the header cannot also use `LARP_RT_COUNTS` or have an
+`nvidia-od` build (`apps/larp/build.rs` refuses it).
+
 ## Release staging
 
 Run these commands from the repository root with Python 3.11 or newer. Use a staging
