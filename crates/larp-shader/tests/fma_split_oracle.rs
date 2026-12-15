@@ -8,7 +8,7 @@
 //! compares every lane bit for bit with that two-rounding model. With the switch off
 //! (`LARP_FMA_SPLIT=0`, DXIL `FMad`) it only reports how often the host's result is the fused one.
 //!
-//! Offline-only (`Cache: NONE`, 0% runtime cost).
+//! Offline test. Changing the translation option changes the shader cache key.
 
 #![cfg(windows)]
 
@@ -65,6 +65,7 @@ fn check(wave64: bool, lanes: usize) {
         eprintln!("[fma_split] wave64={wave64}: not run on this adapter");
         return;
     };
+    assert_eq!(outputs.len(), lanes, "incomplete GPU readback");
     let split = larp_shader::emit::fma_split();
     let (mut as_fused, mut as_split, mut differ) = (0usize, 0usize, 0usize);
     for (lane, (i, o)) in inputs.iter().zip(&outputs).enumerate() {
@@ -76,6 +77,7 @@ fn check(wave64: bool, lanes: usize) {
         differ += usize::from(fused != unfused);
         as_fused += usize::from(o[0] == fused);
         as_split += usize::from(o[0] == unfused);
+        assert!(o[0] == fused || o[0] == unfused, "lane {lane} on {adapter}: unexpected rounding");
         if split {
             assert_eq!(
                 o[0], unfused,

@@ -4547,46 +4547,22 @@ thread_local! {
     pub(super) static TEST_FMA_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `LARP_FMA_SPLIT`'s value: `0`, `off`, `false` or `no` turn it off, `1`, `on`, `true` or `yes`
-/// on; unset, blank or unrecognized keeps `nvidia` (on only for an NVIDIA host).
+/// The workaround changes rounding in every translated program. It is an
+/// explicit NVIDIA experiment, including when a config moves to another GPU.
 pub(super) fn fma_split_for(env: Option<&str>, nvidia: bool) -> bool {
-    match env.map(str::trim) {
-        Some(s)
-            if s == "0"
-                || s.eq_ignore_ascii_case("off")
-                || s.eq_ignore_ascii_case("false")
-                || s.eq_ignore_ascii_case("no") =>
-        {
-            false
-        }
-        Some(s)
-            if s == "1"
-                || s.eq_ignore_ascii_case("on")
-                || s.eq_ignore_ascii_case("true")
-                || s.eq_ignore_ascii_case("yes") =>
-        {
-            true
-        }
-        _ => nvidia,
-    }
+    nvidia && env.is_some_and(|s| {
+        let s = s.trim();
+        ["1", "on", "true", "yes"].iter().any(|v| s.eq_ignore_ascii_case(v))
+    })
 }
 
-/// `LARP_FMA_SPLIT` (on for an NVIDIA host, off elsewhere unless set; `=0` gives the old form
-/// everywhere): whether the console's fused f32 multiply-adds ([`Lower::fused`]) become a
-/// multiply and an add instead of DXIL `FMad`.
+/// Whether to split the console's fused f32 multiply-adds ([`Lower::fused`]).
+/// The reported artifact involves tiled shadow program 0xab5455fc6abb804f.
+/// Both that program and 0x922e1d0ee1e19a85 mix fused and unfused operations.
+/// The GPU oracle checks rounding, not the cause of the visual artifact.
 ///
-/// A tiled shadow pass (`0xab5455fc6abb804f`, `CS_ShadowRenderTiledCascadesAlpha`) rebuilds a
-/// normal from differences of nearly equal products with a chain of `v_fma_f32`; under `FMad`
-/// on NVIDIA, sunlit faces and skin came out shadowed in hard 16 x 16 blocks and an X-shaped
-/// cross, while its twin (`0x922e1d0ee1e19a85`), with unfused `v_mad_f32`, was fine. Idea from
-/// `dsvk/bandaid`, as ported to `RicerBoy/DropItLikeItsHot` (`3cce948`, `levers.rs`
-/// `fma_split`, `Lower::fused`), GPL-3.0-or-later; written again for this translator.
-///
-/// Measured here (`tests/fma_split_oracle.rs`, RTX 4080): `FMad` on that host *is* the fused
-/// result bit for bit, as the console's `v_fma_f32` is, and the pair keeps two roundings. So the
-/// split trades console-exact arithmetic for the picture, only where the artifact was seen:
-/// on AMD, whose `FMad` is the same fused instruction as the console's, it would only lose
-/// exactness, and nothing shows the artifact there or on Intel.
+/// Idea from `dsvk/bandaid` via `RicerBoy/DropItLikeItsHot` (3cce948,
+/// `levers.rs`, `Lower::fused`), GPL-3.0-or-later.
 pub fn fma_split() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_FMA_SPLIT.get() {
@@ -13904,7 +13880,7 @@ impl<'a> Lower<'a> {
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
                 // shortcut: DXIL has no fused f32 multiply-add: a product and a sum
-                // (`LARP_FMA_SPLIT`, on for NVIDIA), or FMad, which the driver may fuse.
+                // (`LARP_FMA_SPLIT`, opt-in on NVIDIA), or FMad, which the driver may fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = self.fused(a, bb, cc);
                 float(self, r)
@@ -20287,13 +20263,14 @@ mod int_image_load_tests {
     }
 
     #[test]
-    fn fma_split_is_on_for_nvidia_unless_set() {
+    fn fma_split_requires_both_nvidia_and_opt_in() {
         for env in [None, Some(""), Some("garbage")] {
-            assert!(super::fma_split_for(env, true), "{env:?}: NVIDIA's default");
+            assert!(!super::fma_split_for(env, true), "{env:?}: NVIDIA's default");
             assert!(!super::fma_split_for(env, false), "{env:?}: other hosts keep FMad");
         }
         for on in ["1", "on", " YES ", "true"] {
-            assert!(super::fma_split_for(Some(on), false), "{on:?}");
+            assert!(super::fma_split_for(Some(on), true), "{on:?}");
+            assert!(!super::fma_split_for(Some(on), false), "{on:?}");
         }
         for off in ["0", " 0 ", "off", "OFF", "false", "No"] {
             assert!(!super::fma_split_for(Some(off), true), "{off:?}");

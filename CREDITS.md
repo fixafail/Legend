@@ -41,7 +41,7 @@ The finding that the tiled cascade shadow program `ab5455fc6abb804f` rebuilds it
 without fast-math flags, come from the bandaid larp fork (`dsvk/bandaid`, GPL-3.0-or-later) as ported to
 [RicerBoy/DropItLikeItsHot 3cce948](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
 (`crates/larp-shader/src/emit/levers.rs` `fma_split`, `Lower::fused`; GPL-3.0-or-later). Legend writes it again for its own
-translator, limits the default to NVIDIA hosts, and keeps `FMad` for the double-word normalisation FMA that needs one rounding.
+translator, offers the experiment only on NVIDIA hosts with explicit opt-in, and keeps `FMad` for the double-word normalisation FMA that needs one rounding.
 
 ## Wave-wide programs, scalar-load skips and ballot lanes (G07)
 
