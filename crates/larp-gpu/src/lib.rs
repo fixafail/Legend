@@ -150,6 +150,18 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+/// Arms or disarms the execution of the indirect dispatches of GI Ultra's full-resolution
+/// reflection and ray binning programs in parts (`larp_hle::q3_guard`, while Ultra is the active
+/// tier; off otherwise, so no other tier pays for it).
+pub fn set_q3_indirect_split(on: bool) {
+    indirect::set_q3_split(on);
+}
+
+/// Whether [`set_q3_indirect_split`] armed it (for the log and tests).
+pub fn q3_indirect_split() -> bool {
+    indirect::q3_split()
+}
+
 pub use host::adapter;
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_background_thread,

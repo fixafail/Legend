@@ -2681,6 +2681,68 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Entered at `sr_frame_update`: GI Ultra's switch and dispatch split follow the active tier
+/// (`larp_hle::q3_guard::on_frame_update`).
+unsafe extern "C" fn q3_frame_update(_regs: *mut larp_loader::callhook::Regs) {
+    larp_hle::q3_guard::on_frame_update();
+}
+
+/// Entered at `sr_destroy`: the aliased reflection tile pointers are cleared before the title frees
+/// them (`larp_hle::q3_guard::before_destroy`).
+unsafe extern "C" fn q3_destroy(_regs: *mut larp_loader::callhook::Regs) {
+    larp_hle::q3_guard::before_destroy();
+}
+
+/// GI Ultra's full-resolution reflections kept safe (`LARP_RT_Q3_NAN_GUARD`, on unless `=0`;
+/// `larp_hle::q3_guard`, table `larp_game::hooks::Q3Guard`), in the image at `base`, if it is a
+/// build we have the table for. All or nothing: every address and byte of the table is checked
+/// first, then `sr_destroy` (the hook that stops the double free) and `sr_frame_update` are hooked,
+/// and only then is the Ultra row of the title's table made finite and the guard armed. Any
+/// difference or failure leaves the title exactly as it is, with one line in the log. Call before
+/// the title runs.
+pub fn q3_guard(blake3_hex: &str, base: usize) {
+    if !larp_hle::q3_guard::asked() {
+        tracing::info!("Q3 guard: off (LARP_RT_Q3_NAN_GUARD=0): GI Ultra's reflections are as the title has them");
+        return;
+    }
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.q3_guard.as_ref()) else {
+        tracing::warn!("Q3 guard: off: no table for this build");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
+    // runs yet; `hook_entry` checks each prologue (whole instructions without a relative operand;
+    // nothing branches into them, Ghidra) and refuses on any difference.
+    let made = unsafe {
+        larp_hle::q3_guard::prepare(base, t, |f, hook| {
+            let before = match hook {
+                larp_hle::q3_guard::Hook::Destroy => q3_destroy,
+                larp_hle::q3_guard::Hook::FrameUpdate => q3_frame_update,
+            };
+            larp_loader::callhook::hook_entry(base + f.rva, f.entry, before).map_err(|e| e.to_string())
+        })
+    };
+    let made = match made {
+        Ok(made) => made,
+        // The hooks that were placed do nothing while the guard is not armed.
+        Err(why) => {
+            tracing::warn!("Q3 guard: off: {why}");
+            return;
+        }
+    };
+    let (u, d) = (&t.sr_frame_update, &t.sr_destroy);
+    match larp_hle::q3_guard::arm(base, t) {
+        Ok(()) => tracing::info!(
+            "Q3 guard: on ({made} of the Ultra row's 5 vectors made finite; sr_frame_update at title+{:#x} and sr_destroy at title+{:#x} hooked)",
+            u.rva,
+            d.rva
+        ),
+        Err(e) => {
+            larp_hle::q3_guard::disable();
+            tracing::warn!("Q3 guard: off: {e}");
+        }
+    }
+}
+
 /// Detours the title's settings apply and its settings manager's update
 /// in the image at `base`, if it is a build we have them for: the layer's
 /// settings (the settings file and the menu, `larp_hle::settings`,

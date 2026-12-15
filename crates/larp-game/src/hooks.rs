@@ -1408,6 +1408,7 @@ pub struct Hooks {
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub audio_anti_crackle: Option<AudioAntiCrackle>,
     pub first_person: Option<FirstPerson>,
+    pub q3_guard: Option<Q3Guard>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2174,6 +2175,25 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    q3_guard: Some(Q3Guard {
+        // push rsi; push rbx; sub rsp, 28h. Called once from the function at title+0x2299B0.
+        sr_frame_update: Function { rva: 0x22A_EE0, entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // push r15; push r14; push r13; push r12 (the first 8 bytes of its prologue).
+        sr_destroy: Function {
+            rva: 0x358_D170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        // Row 3 of the table at title+0x6B4_D760 is title+0x6B4_DA60.
+        ultra_roughness: [0x6B4_DAC0, 0x6B4_DAD0],
+        ultra_remap: [0x6B4_DAE0, 0x6B4_DAF0, 0x6B4_DB00],
+        active_gi_tier: 0x6B4_DEF4,
+        upscale_mode: 0x6B4_DF58,
+        tile_buf_a: 0x876_E640,
+        tile_view_a: 0x876_E660,
+        tile_buf_b: 0x876_E680,
+        tile_view_b: 0x876_E6A0,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2208,6 +2228,44 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// GI Ultra's (the fourth RT quality tier, "Q3") full-resolution reflections, which the title's
+/// own tables and its reflection reset do not carry (`larp_hle::q3_guard`, `LARP_RT_Q3_NAN_GUARD`).
+/// Every address and byte here was read in Ghidra from this exact image (Retail 1.0.2.1) and is
+/// checked again at the start (`larp_hle::q3_guard::verify`) before anything is written; the
+/// protocol is in `legend-run/reports/v033-gfx-phase2/G10/Befund.md`.
+///
+/// What the title does at Ultra, in short: the quality table (`title+0x6B4_D760`, a row of 0x100
+/// bytes per tier, rows 0 to 3) holds in the Ultra row five vectors that are `[1, 1, 1, 1]`
+/// where the other rows hold a low and a high end of a range (`+0x60`, `+0x70`: roughness;
+/// `+0x80`, `+0x90`, `+0xA0`: the three remaps); `sr_init_reset` copies them to live globals and
+/// the reflection constants' fill divides by `high - low` (`vrcpps`, no guard) for the last
+/// three: infinity and NaN. The reset also sets the tier's tile buffer and view pointer arrays so
+/// that, at Ultra, the first of each pair is the second, and `sr_destroy` frees both: twice.
+/// And the timecycle tick writes the full-resolution switch every tick.
+#[derive(Debug, Clone, Copy)]
+pub struct Q3Guard {
+    /// `sr_frame_update`, once a frame (single caller chain to the render thread's frame):
+    /// the Ultra switch and the dispatch split are kept in step with the active tier there.
+    pub sr_frame_update: Function,
+    /// `sr_destroy()`, no arguments, whose single caller frees the reflection resources at a
+    /// reset and at exit: the aliased pointers are cleared at its entry.
+    pub sr_destroy: Function,
+    /// The Ultra row's roughness vectors (`row 3 + 0x60`, `+0x70`), stock `[1, 1, 1, 1]`.
+    pub ultra_roughness: [usize; 2],
+    /// The Ultra row's remap vectors (`row 3 + 0x80`, `+0x90`, `+0xA0`), stock `[1, 1, 1, 1]`.
+    pub ultra_remap: [usize; 3],
+    /// The tier `sr_init_reset` applied (`i32`, 0 to 3, written by the reset).
+    pub active_gi_tier: usize,
+    /// The full-resolution direct switch (`u8`, 0 or 1): 1 is the half-resolution 2x upscaler.
+    pub upscale_mode: usize,
+    /// The reflection tile buffers and views: three pointers each (`u64`), arrays A then B of
+    /// each pair; zero until the reset.
+    pub tile_buf_a: usize,
+    pub tile_view_a: usize,
+    pub tile_buf_b: usize,
+    pub tile_view_b: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

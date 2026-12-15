@@ -58,11 +58,77 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// `LARP_GI_ULTRA_REFLECT_FIX` (on unless `=0`): entries of [`CODE`]'s kind for GI Ultra's
+/// full-resolution reflections (see the file): the two temporal resolves' cache of reflection
+/// texels made to hold what a group reads at the screen's resolution (with [`LDS_BYTES`]), and the
+/// two spatial filters' stores and tiles at that resolution. Ported from zeldapkmn/larp-RT
+/// (60d5d4a16, GPL-3.0-or-later) through RicerBoy/DropItLikeItsHot (3cce948); every rule's range
+/// was compared with the title's code in the shader dump (see CREDITS.md).
+///
+/// Cache: PARTIAL. The switch is not in `SWITCHES`: [`rules_for`] digests what applies to each
+/// program ([`code_rules`], [`lds_rule`]), so only the four programs' keys change with it.
+const GI_ULTRA_REFLECT: &[Code] = include!("by_hash/gi_ultra_reflect.rs");
+
+/// Whether [`GI_ULTRA_REFLECT`] and [`LDS_BYTES`] apply: on unless `LARP_GI_ULTRA_REFLECT_FIX` is
+/// `0`, `off`, `false` or `no` (read once).
+pub fn gi_ultra_reflect_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gi_ultra_reflect_fix_for(std::env::var("LARP_GI_ULTRA_REFLECT_FIX").ok().as_deref()))
+}
+
+/// [`gi_ultra_reflect_fix`] for a value of the variable: only an off word (surrounding whitespace
+/// and case ignored, as the other switches' words) turns it off.
+fn gi_ultra_reflect_fix_for(env: Option<&str>) -> bool {
+    !env.map(str::trim).is_some_and(|s| {
+        s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Compute programs that get more LDS than their header allocates
+/// (`native::ComputeIo::lds_bytes`), with [`gi_ultra_reflect_fix`]: (the length and the FNV-1a of
+/// the program's code as stored, the bytes of thread-group shared memory the program has on the
+/// host). For code that [`GI_ULTRA_REFLECT`] changes, on every host, to keep more in LDS than the
+/// title's build of the program does, and keyed as those rules are so that the two cannot part:
+/// the lowering takes an LDS address to be inside the program's LDS (the shortcut at `lower`'s
+/// `ds_*` instructions).
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+/// [`LDS_BYTES`]' entry for a program's code as stored, where the switch is on.
+fn lds_rule(code: &[u8]) -> Option<u32> {
+    lds_rule_in(code, gi_ultra_reflect_fix())
+}
+
+fn lds_rule_in(code: &[u8], on: bool) -> Option<u32> {
+    let len = code.len();
+    if !on || !LDS_BYTES.iter().any(|e| e.0 == len) {
+        return None;
+    }
+    let fnv = code_key(code);
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// The LDS of a compute program, in bytes: [`LDS_BYTES`]' for its code (as stored), or what its
+/// header allocates.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    lds_rule(code).unwrap_or_else(|| cs.lds_bytes())
+}
+
+/// The rules of [`CODE`] (and, switched on, [`GI_ULTRA_REFLECT`]) for a program's GFX10 code as
+/// stored, on this host, in the table's order: a program may have several, each a stretch of its
+/// own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_in(code, gi_ultra_reflect_fix())
+}
+
+fn code_rules_in(code: &[u8], gi_ultra_reflect: bool) -> impl Iterator<Item = &'static Code> {
+    code_rules_keyed(code.len(), code_key(code), gi_ultra_reflect)
+}
+
+/// [`code_rules`] by the key ([`Code::len`], [`Code::fnv`]) of the program's code.
+fn code_rules_keyed(len: usize, fnv: u64, gi_ultra_reflect: bool) -> impl Iterator<Item = &'static Code> {
+    let opt_in = [(gi_ultra_reflect, GI_ULTRA_REFLECT)];
     CODE.iter()
+        .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -72,10 +138,15 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
-        for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
-            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
+        apply(code, rule);
+    }
+}
+
+/// `code` with one stretch replaced: the rule's words, then `s_nop` up to its end.
+fn apply(code: &mut [u8], rule: &Code) {
+    let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+    for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -694,6 +765,12 @@ fn rules_digest_with_scoped(
         f.bool(*every_host);
         any = true;
     }
+    // [`LDS_BYTES`], by the same code (`LARP_GI_ULTRA_REFLECT_FIX`, on unless `=0`)
+    if let Some(bytes) = program.and_then(|p| lds_rule(&p.code)) {
+        f.u64(0x4c44_535f_4259_5445); // "LDS_BYTE"
+        f.u32(bytes);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
@@ -951,6 +1028,109 @@ mod tests {
                 .map(|h| format!("{h:016x}"))
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+
+    /// An entry of [`LDS_BYTES`] goes with code [`GI_ULTRA_REFLECT`] replaces on every host (the
+    /// header's LDS is right for the title's own code), in a header's 512-byte steps and inside the
+    /// 32 KiB a host group may have; no other table replaces code in those programs, and the
+    /// rules' stretches lie inside their program and apart from each other.
+    #[test]
+    fn gi_ultra_lds_bytes_go_with_its_replaced_code() {
+        for &(len, fnv, bytes) in LDS_BYTES {
+            assert!(
+                GI_ULTRA_REFLECT.iter().any(|r| r.len == len && r.fnv == fnv && r.every_host),
+                "{len} bytes, {fnv:#018x}: LDS for code no rule of GI_ULTRA_REFLECT replaces on every host"
+            );
+            assert!(bytes.is_multiple_of(512) && bytes <= 32 * 1024, "{fnv:#018x}: {bytes} bytes of LDS");
+            assert_eq!(LDS_BYTES.iter().filter(|e| e.0 == len && e.1 == fnv).count(), 1);
+        }
+        for r in CODE {
+            assert!(
+                !GI_ULTRA_REFLECT.iter().any(|g| g.len == r.len && g.fnv == r.fnv),
+                "{:#018x}: another table replaces code in a GI Ultra program",
+                r.fnv
+            );
+        }
+        for (i, a) in GI_ULTRA_REFLECT.iter().enumerate() {
+            assert!(a.every_host, "{:#x}", a.from);
+            assert!(a.from < a.to && a.to <= a.len && a.from % 4 == 0 && a.to % 4 == 0, "{:#x}", a.from);
+            assert!(a.words.len() * 4 <= a.to - a.from, "{:#018x} at {:#x}: too many words", a.fnv, a.from);
+            for b in &GI_ULTRA_REFLECT[i + 1..] {
+                assert!(
+                    a.fnv != b.fnv || a.to <= b.from || b.to <= a.from,
+                    "{:#018x}: {:#x} and {:#x} overlap",
+                    a.fnv,
+                    a.from,
+                    b.from
+                );
+            }
+        }
+        let code = vec![0u8; 8512];
+        assert_eq!(lds_rule_in(&code, true), None, "an unlisted program of a listed length");
+        assert_eq!(lds_rule_in(&code, false), None);
+    }
+
+    #[test]
+    fn gi_ultra_switch_words() {
+        assert!(gi_ultra_reflect_fix_for(None), "on by default");
+        for on in ["1", "on", "true", "yes", "", "garbage", " 1 "] {
+            assert!(gi_ultra_reflect_fix_for(Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", "OFF", "false", "No", " 0", "0 ", "0\r"] {
+            assert!(!gi_ultra_reflect_fix_for(Some(off)), "{off:?}");
+        }
+    }
+
+    /// With the switch off nothing of [`GI_ULTRA_REFLECT`] applies and, with it on, rules exist for
+    /// exactly the four programs of the table (by length and FNV-1a of the code as stored): any other
+    /// program, whatever its code, gets the same rules (none) either way, which is what keeps GI
+    /// Low, Medium and High and every other program of the title as they are.
+    #[test]
+    fn gi_ultra_switch_touches_only_its_four_programs() {
+        let mut keys: Vec<(usize, u64)> = GI_ULTRA_REFLECT.iter().map(|r| (r.len, r.fnv)).collect();
+        keys.dedup();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 4, "the four programs of GI Ultra's reflections");
+        assert_eq!(LDS_BYTES.len(), 2);
+        assert_eq!(
+            keys,
+            [
+                (5504, 0x5760_82ff_a6c8_171c),
+                (8512, 0x425f_4f8e_ab8c_7578),
+                (9728, 0x4a91_3b36_d8c4_f41d),
+                (14336, 0x0af3_8db4_05c5_9ec3)
+            ]
+        );
+        for (len, fnv) in &keys {
+            // A program of the key's length with other code is none of them.
+            let other = vec![0xA5u8; *len];
+            assert_ne!(code_key(&other), *fnv);
+            assert_eq!(code_rules_in(&other, true).count(), 0, "{len}: rules for code that is not the program's");
+            assert_eq!(code_rules_in(&other, false).count(), 0);
+            // The program's own key: its rules with the switch on, none with it off.
+            let on = code_rules_keyed(*len, *fnv, true).count();
+            let n = GI_ULTRA_REFLECT.iter().filter(|r| r.len == *len && r.fnv == *fnv).count();
+            assert!(n >= 8, "{len}: {n} rules");
+            assert_eq!(on, n);
+            assert_eq!(code_rules_keyed(*len, *fnv, false).count(), 0);
+            assert!(!CODE.iter().any(|r| r.len == *len && r.fnv == *fnv));
+        }
+        // A replaced stretch stays inside the code and leaves the words of every other offset alone.
+        let mut code = vec![0x11u8; 8512];
+        let before = code.clone();
+        // rules of the opaque resolve applied to a buffer of its length: only `from..to` ranges change
+        for rule in GI_ULTRA_REFLECT.iter().filter(|r| r.len == 8512) {
+            apply(&mut code, rule);
+        }
+        let changed: Vec<usize> = (0..code.len()).filter(|&i| code[i] != before[i]).collect();
+        assert!(!changed.is_empty());
+        for i in changed {
+            assert!(
+                GI_ULTRA_REFLECT.iter().any(|r| r.len == 8512 && (r.from..r.to).contains(&i)),
+                "byte {i:#x} changed outside the rules' stretches"
+            );
         }
     }
 

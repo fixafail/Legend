@@ -64,3 +64,15 @@ HLSL (it is built from local sources there), so Legend writes it again: `shaders
 reads the record, vertex and UV data the way Legend's own light shadow body (`trace_shadow_rays.hlsli`) does, and
 the twenty replacements are edited at their body sites by macros that leave the plain file unchanged. The variant
 folder, its loading and its default are Legend's own.
+
+## GI Ultra full-resolution reflections (`LARP_GI_ULTRA_REFLECT_FIX`, `LARP_RT_Q3_NAN_GUARD`)
+
+The rewrite of the two temporal resolves' reflection cache and of the two spatial filters' stores and tiles (larpcity/larp issue #1474),
+with the 16-entry layout, the three fill passes and the 4608 bytes of LDS, is by zeldapkmn
+([zeldapkmn/larp-RT 60d5d4a16](https://github.com/zeldapkmn/larp-RT), GPL-3.0-or-later), taken from
+[RicerBoy/DropItLikeItsHot 3cce948](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
+(`emit/by_hash/gi_ultra_reflect.rs`, `lds_bytes.rs`, `tests/reflection_cache.rs`, `tests/reflection_filter.rs`; GPL-3.0-or-later).
+Legend compared every rule's range with the title's code in the shader dump before taking it.
+The Q3 guard follows sov87's Ultra RT 2.0 (PR #282, as shipped in DropItLikeItsHot 3cce948: finite Ultra row vectors, the full-resolution
+switch, the Ultra-only indirect split, the aliased tile pointers cleared before `sr_destroy`); Legend re-reads every address and byte of the
+1.0.2.1 image in Ghidra, checks them all before writing anything, and keeps the whole guard off if any check or hook fails.

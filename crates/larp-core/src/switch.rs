@@ -30,6 +30,20 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     }
 }
 
+/// Read the switch `name` from the environment as [`on`] does, but on when unset: only an off
+/// word (`0`, `off`, `false`, `no`, empty) turns it off. For the switches that are on by default.
+pub fn on_by_default(name: &str) -> bool {
+    value_on_by_default(name, std::env::var_os(name).as_deref())
+}
+
+/// [`on_by_default`] for a value already read; `name` is only for the warning.
+fn value_on_by_default(name: &str, value: Option<&OsStr>) -> bool {
+    match said(value) {
+        Said::Unset => true,
+        _ => value_on(name, value),
+    }
+}
+
 /// Read the word variable `name` from the environment: the one of `words`
 /// it is set to, `None` when unset or empty, and `None` with a warning for
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
@@ -78,7 +92,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, said, value_on, value_on_by_default, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -128,6 +142,18 @@ mod tests {
         assert!(!on(Some("0")), "\"0\", the documented off");
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
+        assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn on_by_default_is_on_when_unset_and_off_only_for_an_off_word() {
+        let on = |value: Option<&str>| value_on_by_default("LARP_TEST", value.map(OsStr::new));
+        assert!(on(None), "unset");
+        assert!(!on(Some("0")), "\"0\"");
+        assert!(!on(Some("0 ")), "cmd keeps the space before &&");
+        assert!(!on(Some("off")));
+        assert!(!on(Some("")), "empty");
+        assert!(on(Some("1")));
         assert!(on(Some("garbage")), "an unknown word reads as on");
     }
 
