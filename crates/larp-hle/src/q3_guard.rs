@@ -64,7 +64,7 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// What the layer did to the switch and what it has said, between frames.
 #[derive(Debug, Default)]
 struct State {
-    /// The layer put the switch to 0 and the title has not written it since.
+    /// We wrote the last observed 1 -> 0. A title write of the same value is indistinguishable.
     forced: bool,
     /// Whether the switch was last said to be put to Ultra's value (`true`) or back (`false`).
     logged: Option<bool>,
@@ -261,24 +261,29 @@ unsafe fn sync_with(base: usize, t: &Q3Guard, state: &mut State) -> Synced {
     // SAFETY: a byte of the image's data.
     let mode = unsafe { AtomicU8::from_ptr((base + t.upscale_mode) as *mut u8) };
     let now = mode.load(Ordering::Relaxed);
-    let ultra = tier == 3;
-    larp_gpu::set_q3_indirect_split(ultra);
     if now > 1 {
+        state.forced = false;
         return Synced::OddSwitch(now);
     }
-    if ultra {
-        state.forced = true;
-        if now != 0 {
-            mode.store(0, Ordering::Relaxed);
+    let ultra = tier == 3;
+    larp_gpu::set_q3_indirect_split(ultra);
+    // The timecycle can select zero itself. Only undo a transition we made,
+    // and never overwrite a different value observed since the load above.
+    if ultra && now == 1 {
+        state.forced = mode
+            .compare_exchange(1, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok();
+        if state.forced {
             return Synced::Wrote { ultra, mode: 0 };
         }
-    } else if state.forced {
-        // The title writes the switch each tick; this only covers the ticks until it does.
-        state.forced = false;
-        if now == 0 {
-            mode.store(1, Ordering::Relaxed);
-            return Synced::Wrote { ultra, mode: 1 };
-        }
+    } else if !ultra
+        && std::mem::take(&mut state.forced)
+        && now == 0
+        && mode
+            .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        return Synced::Wrote { ultra, mode: 1 };
     }
     Synced::Kept { ultra }
 }
@@ -622,6 +627,15 @@ mod tests {
                 assert!(!larp_gpu::q3_indirect_split());
             }
         }
+        // A zero selected by the title must survive a complete visit to Ultra.
+        m.put(TABLE.upscale_mode, 0u8);
+        for tier in [3i32, 3, 2] {
+            m.put(TABLE.active_gi_tier, tier);
+            assert_eq!(step(&m, &mut st), Synced::Kept { ultra: tier == 3 });
+            assert_eq!(m.get::<u8>(TABLE.upscale_mode), 0);
+            assert!(!st.forced);
+            assert_eq!(larp_gpu::q3_indirect_split(), tier == 3);
+        }
         // Ultra: 1 -> 0, then kept.
         m.put(TABLE.active_gi_tier, 3i32);
         m.put(TABLE.upscale_mode, 1u8);
@@ -669,7 +683,7 @@ mod tests {
         m.put(TABLE.upscale_mode, 7u8);
         assert_eq!(step(&m, &mut st), Synced::OddSwitch(7));
         assert_eq!(m.get::<u8>(TABLE.upscale_mode), 7);
-        larp_gpu::set_q3_indirect_split(false);
+        assert!(!larp_gpu::q3_indirect_split());
     }
 
     #[test]
