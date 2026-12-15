@@ -12,23 +12,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use egui::{
-    Color32, ColorImage, CornerRadius, Margin, Pos2, Sense, Stroke, StrokeKind, TextureHandle,
+    Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle,
     TextureOptions, Ui, Vec2,
 };
 
 use crate::c64_intro::{should_show_cold_intro, spawn_preview_window};
 use crate::config::{
     COMMUNITY_URL, ConsoleProfile, DisplayMode, DlssFgBackend, DlssPreset, LEGEND_GIT_SHA,
-    LEGEND_VERSION, LauncherConfig, NVIDIA_DLSS_URL, NVIDIA_STREAMLINE_URL, REPO_URL,
-    decode_png_rgba,
+    LEGEND_VERSION, LauncherConfig, REPO_URL, SavedUpscale, decode_png_rgba,
 };
-use crate::i18n::{UiLang, preset_benefits, preset_subtitle, strings};
+use crate::i18n::{UiLang, opti_strings, preset_benefits, preset_subtitle, strings};
 use crate::importer::{
     ImportPlan, ImportReport, ImportTargets, SettingsCleanupReport, apply_import,
     clean_settings_ini_with_backup, scan_source,
 };
 use crate::launcher::{
     LaunchPlan, frame_generation_active, presentation_label, validate_game_exe_readonly,
+};
+use crate::optiscaler::{
+    NrBlock, OptiScan, OptiState, OptiVariant, detect_nvidia_driver, driver_label,
+    park_foreign_d3d12core, recommended_links, scan as scan_optiscaler,
+    set_enabled as set_optiscaler_enabled, set_nr_enabled,
 };
 use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_RATE_CHOICES,
@@ -50,7 +54,7 @@ use crate::theme::{
     LEGEND_ORANGE_SOFT, LedStatus, PANEL_RAISED, PANEL_RECESSED, SIDEBAR_BG, SIDEBAR_WIDTH,
     TEXT_DARK, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, amber_cta_button, apply_workbench_style,
     callout_banner, combo_row, danger_button, help_icon_button, install_system_fonts, led_pill,
-    orange_button, page_header, section_heading, segment_button, setup_step_row, sidebar_nav_item,
+    orange_button, page_header, paint_sunset_line, section_heading, segment_button, setup_step_row, sidebar_nav_item,
     steel_button, workbench_card,
 };
 use crate::updater::{
@@ -81,6 +85,12 @@ impl Tab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GfxView {
+    Settings,
+    Upscalers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfirmClearKind {
     Shaders,
     Pipelines,
@@ -102,6 +112,7 @@ enum SettingsCleanupDialog {
 
 pub struct LegendApp {
     tab: Tab,
+    gfx_view: GfxView,
     lang: UiLang,
     cfg: LauncherConfig,
     cfg_path: PathBuf,
@@ -109,6 +120,7 @@ pub struct LegendApp {
     ini_path: PathBuf,
     gfx: GraphicsSettings,
     hw: HardwareProbe,
+    opti: OptiScan,
     dirty_settings: bool,
     status_line: String,
     status_is_error: bool,
@@ -183,9 +195,19 @@ impl LegendApp {
 
         let icon_tex = load_texture(&cc.egui_ctx, "legend_icon", ICON_PNG);
         let update_state = Arc::new(Mutex::new(UpdateCheckState::Idle));
+        let nvidia_driver = if hw.gpu_vendor == GpuVendor::Nvidia {
+            detect_nvidia_driver()
+        } else {
+            None
+        };
+        let game_dir = cfg
+            .valid_game_exe()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        let opti = scan_optiscaler(&cfg.resolved_runtime_root(), game_dir.as_deref(), nvidia_driver);
 
-        let app = Self {
+        let mut app = Self {
             tab: Tab::Play,
+            gfx_view: GfxView::Settings,
             lang,
             cfg,
             cfg_path,
@@ -193,6 +215,7 @@ impl LegendApp {
             ini_path,
             gfx,
             hw,
+            opti,
             dirty_settings: false,
             status_line,
             status_is_error: false,
@@ -215,6 +238,9 @@ impl LegendApp {
 
         if app.cfg.check_updates_on_startup {
             app.trigger_update_check(cc.egui_ctx.clone());
+        }
+        if app.hw.gpu_warning.is_none() {
+            app.sync_optiscaler_coupling();
         }
 
         app
@@ -266,6 +292,11 @@ impl LegendApp {
     fn refresh_probe(&mut self) {
         self.hw = inspect_system(&self.cfg, &self.gfx.pipeline_cache_dir);
         self.settings_audit = audit_settings_ini(&self.ini, &self.hw);
+        self.opti = scan_optiscaler(
+            &self.cfg.resolved_runtime_root(),
+            self.game_dir().as_deref(),
+            self.opti.nvidia_driver,
+        );
     }
 
     fn reload_ini_from_disk(&mut self) {
@@ -536,14 +567,21 @@ impl LegendApp {
                     ui.allocate_exact_size(flux_rect_size, Sense::click());
                 if ui.is_rect_visible(flux_rect) {
                     let p = ui.painter();
-                    let bg = if flux_resp.hovered() {
-                        FLUXER_INDIGO_HOVER
-                    } else {
-                        FLUXER_INDIGO
-                    };
-                    p.rect_filled(flux_rect, CornerRadius::same(8), bg);
+                    // Glass card with an indigo rim instead of a solid brand block.
+                    let hovered = flux_resp.hovered();
+                    p.rect_filled(
+                        flux_rect,
+                        CornerRadius::same(10),
+                        if hovered { Color32::from_rgb(0x22, 0x26, 0x40) } else { PANEL_RAISED },
+                    );
+                    p.rect_stroke(
+                        flux_rect,
+                        CornerRadius::same(10),
+                        Stroke::new(1.0_f32, if hovered { FLUXER_INDIGO_HOVER } else { FLUXER_INDIGO }),
+                        StrokeKind::Inside,
+                    );
                     let dot_c = Pos2::new(flux_rect.left() + 22.0, flux_rect.center().y);
-                    p.circle_filled(dot_c, 11.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42));
+                    p.circle_filled(dot_c, 11.0, FLUXER_INDIGO);
                     p.text(
                         dot_c,
                         egui::Align2::CENTER_CENTER,
@@ -563,7 +601,7 @@ impl LegendApp {
                         egui::Align2::LEFT_TOP,
                         s.sidebar_fluxer_sub,
                         egui::FontId::proportional(10.5),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+                        TEXT_SECONDARY,
                     );
                 }
                 if flux_resp
@@ -633,32 +671,32 @@ impl LegendApp {
                 bottom: 8,
             }))
             .show_inside(ui, |ui| {
-                // Brand block: bold LEGEND + vibrant Legend Orange BY FAC pill
+                // Brand block: LEGEND with the Vice-sunset underline, quiet "by FAC" below
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new("LEGEND")
-                                .size(23.0)
+                                .size(24.0)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
                     });
-                    ui.add_space(2.0);
+                    let (line_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
+                    paint_sunset_line(
+                        ui.painter(),
+                        Rect::from_min_size(line_rect.min + Vec2::new(7.0, 0.0), Vec2::new(70.0, 3.0)),
+                    );
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        egui::Frame::new()
-                            .fill(AMIGA_AMBER)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(s.sidebar_by_fac)
-                                        .size(10.0)
-                                        .strong()
-                                        .color(TEXT_DARK),
-                                );
-                            });
+                        ui.add_space(7.0);
+                        ui.label(
+                            egui::RichText::new(s.sidebar_by_fac)
+                                .size(10.0)
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
                     });
                 });
 
@@ -810,6 +848,7 @@ impl LegendApp {
                         }
                         if ui.button(s.quick_rescan).clicked() {
                             self.refresh_probe();
+                            self.sync_optiscaler_coupling();
                             self.set_status("Hardware, runtime DLLs, and cache refreshed.", false);
                         }
                         if ui.button(s.quick_open_data).clicked() {
@@ -860,21 +899,50 @@ impl LegendApp {
         }
     }
 
+    /// First-run setup: one centered column with a clear heading, the four
+    /// steps, then presets and the active-setup overview.
     fn draw_setup_view(&mut self, ui: &mut Ui) {
+        let avail = ui.available_width();
+        let width = avail.min(900.0);
+        let pad = ((avail - width) * 0.5).max(0.0);
+        ui.horizontal_top(|ui| {
+            ui.add_space(pad);
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                self.draw_setup_content(ui);
+            });
+        });
+    }
+
+    fn draw_setup_content(&mut self, ui: &mut Ui) {
         let s = strings(self.lang);
-        page_header(ui, s.setup_title, s.setup_subtitle);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new(s.setup_title)
+                    .size(26.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            let (line, _) = ui.allocate_exact_size(Vec2::new(96.0, 3.0), Sense::hover());
+            paint_sunset_line(ui.painter(), line);
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(s.setup_subtitle)
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+            );
+        });
+        ui.add_space(6.0);
 
         if let Some(message) = &self.hw.gpu_warning {
             callout_banner(ui, LedStatus::Error, message);
             ui.add_space(8.0);
         }
 
-        // Constrain setup checklist rows cleanly; presets below use full width.
         let mut pick_exe = false;
         let mut run_import = false;
         let mut goto_system = false;
         ui.scope(|ui| {
-            ui.set_max_width(860.0);
 
             // Step 1: Select game executable (active orange highlight)
             setup_step_row(
@@ -890,7 +958,7 @@ impl LegendApp {
                     }
                 },
             );
-            ui.add_space(6.0);
+            ui.add_space(3.0);
 
             // Step 2: Legend Core found (green checkmark)
             let exe_display = self
@@ -906,7 +974,7 @@ impl LegendApp {
                 &exe_display,
                 |_ui| {},
             );
-            ui.add_space(6.0);
+            ui.add_space(3.0);
 
             // Step 3: Import saves & settings (optional)
             setup_step_row(
@@ -922,7 +990,7 @@ impl LegendApp {
                     }
                 },
             );
-            ui.add_space(6.0);
+            ui.add_space(3.0);
 
             // Step 4: Presets & shader prep note
             setup_step_row(
@@ -978,10 +1046,13 @@ impl LegendApp {
             self.tab = Tab::System;
         }
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
-        // Preview our 4 presets in a sleek 1-row 4-column strip so setup stays airy & zero-scroll!
-        self.draw_presets_strip(ui);
+        // Same presets and active-setup overview as the ready Play page.
+        ui.columns(2, |cols| {
+            cols[0].vertical(|ui| self.draw_presets_card(ui));
+            cols[1].vertical(|ui| self.draw_summary_card(ui));
+        });
     }
 
     fn draw_ready_play_dashboard(&mut self, ui: &mut Ui) {
@@ -1095,6 +1166,21 @@ impl LegendApp {
                 if warm { LedStatus::Ok } else { LedStatus::Info },
                 Some("Warm cache launches directly (0 ms delay). Cold cache shows the C64 prestart while compiling."),
             );
+            if self.opti.present() {
+                let o = opti_strings(self.lang);
+                let (value, status) = match (self.opti.state, self.opti.optifg_on) {
+                    (OptiState::Active, true) => (format!("{} · OptiFG", o.state_active), LedStatus::Ok),
+                    (OptiState::Active, false) => (o.state_active.to_owned(), LedStatus::Ok),
+                    _ => (o.state_parked.to_owned(), LedStatus::Info),
+                };
+                led_pill(
+                    ui,
+                    "OptiScaler",
+                    &value,
+                    if self.opti.conflict_count() > 0 { LedStatus::Warn } else { status },
+                    Some("Graphics → OptiScaler"),
+                );
+            }
         });
 
         ui.add_space(10.0);
@@ -1176,7 +1262,13 @@ impl LegendApp {
                 }
             });
 
-            cols[1].vertical(|ui| {
+            cols[1].vertical(|ui| self.draw_summary_card(ui));
+        });
+    }
+
+    /// "Active setup" overview card (Play page and first-run setup).
+    fn draw_summary_card(&mut self, ui: &mut Ui) {
+        let s = strings(self.lang);
                 workbench_card(ui, |ui| {
                     section_heading(ui, s.summary_heading);
                     egui::Grid::new("play_summary_grid")
@@ -1274,8 +1366,6 @@ impl LegendApp {
                             summary_line(ui, "Startup Mode", launch_mode);
                         });
                 });
-            });
-        });
     }
 
     fn draw_presets_card(&mut self, ui: &mut Ui) {
@@ -1310,6 +1400,7 @@ impl LegendApp {
                                 .stroke(Stroke::new(if is_active { 1.3_f32 } else { 1.0_f32 }, stroke_col))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 4.0;
                                     ui.horizontal(|ui| {
                                         ui.add(
                                             egui::Label::new(
@@ -1401,124 +1492,37 @@ impl LegendApp {
         }
     }
 
-    /// Compact single-row 4-column preset strip used on the first-run Setup screen.
-    fn draw_presets_strip(&mut self, ui: &mut Ui) {
-        let s = strings(self.lang);
-        let mut chosen: Option<HardwarePreset> = None;
-        let mut toggled_help: Option<HardwarePreset> = None;
-
-        workbench_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(s.presets_heading.to_uppercase())
-                        .size(11.0)
-                        .strong()
-                        .color(AMIGA_AMBER),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(s.presets_hint)
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                );
-            });
-            ui.add_space(6.0);
-
-            ui.columns(4, |cols| {
-                for (idx, &preset) in HardwarePreset::ALL.iter().enumerate() {
-                    let is_active = self.cfg.active_preset == Some(preset);
-                    let help_open = self.preset_help == Some(preset);
-                    cols[idx].vertical(|ui| {
-                        let (fill, stroke_col) = if is_active {
-                            (LEGEND_ORANGE_SOFT, AMIGA_AMBER)
-                        } else {
-                            (PANEL_RAISED, BEVEL_HIGHLIGHT)
-                        };
-                        egui::Frame::new()
-                            .fill(fill)
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(9, 7))
-                            .stroke(Stroke::new(
-                                if is_active { 1.3_f32 } else { 1.0_f32 },
-                                stroke_col,
-                            ))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(preset.title())
-                                                .size(12.0)
-                                                .strong()
-                                                .color(if is_active {
-                                                    AMIGA_AMBER_HOVER
-                                                } else {
-                                                    TEXT_PRIMARY
-                                                }),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if help_icon_button(ui, help_open, s.help_tooltip)
-                                                .clicked()
-                                            {
-                                                toggled_help = Some(preset);
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.add_space(4.0);
-                                let btn_lbl = if is_active { s.badge_active } else { s.btn_apply };
-                                let btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(btn_lbl)
-                                                .size(11.0)
-                                                .strong()
-                                                .color(if is_active {
-                                                    TEXT_DARK
-                                                } else {
-                                                    TEXT_PRIMARY
-                                                }),
-                                        )
-                                        .fill(if is_active { AMIGA_AMBER } else { PANEL_RECESSED })
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            if is_active { AMIGA_AMBER_HOVER } else { INPUT_BORDER },
-                                        ))
-                                        .corner_radius(CornerRadius::same(5))
-                                        .min_size(Vec2::new(62.0, 22.0)),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if btn.clicked() {
-                                    chosen = Some(preset);
-                                }
-                            });
-                    });
-                }
-            });
-        });
-
-        if let Some(preset) = chosen {
-            self.apply_selected_preset(preset);
-        }
-        if let Some(preset) = toggled_help {
-            self.preset_help = if self.preset_help == Some(preset) {
-                None
-            } else {
-                Some(preset)
-            };
-        }
-    }
-
     // -------------------------------------------------------------------------
     // Page 2: GRAPHICS
     // -------------------------------------------------------------------------
     fn draw_graphics_tab(&mut self, ui: &mut Ui) {
         let s = strings(self.lang);
         page_header(ui, s.gfx_title, s.gfx_subtitle);
+
+        // Two views on the Graphics page: the settings, and upscaler libraries + OptiScaler.
+        let o = opti_strings(self.lang);
+        ui.horizontal(|ui| {
+            if segment_button(ui, o.tab_settings, self.gfx_view == GfxView::Settings).clicked() {
+                self.gfx_view = GfxView::Settings;
+            }
+            let conflicts = self.opti.conflict_count();
+            let label = if conflicts > 0 {
+                format!("{} ({conflicts})", o.tab_upscalers)
+            } else {
+                o.tab_upscalers.to_owned()
+            };
+            if segment_button(ui, &label, self.gfx_view == GfxView::Upscalers).clicked() {
+                self.gfx_view = GfxView::Upscalers;
+            }
+        });
+        ui.add_space(8.0);
+        if self.gfx_view == GfxView::Upscalers {
+            ui.columns(2, |cols| {
+                cols[0].vertical(|ui| self.draw_libs_card(ui));
+                cols[1].vertical(|ui| self.draw_optiscaler_card(ui));
+            });
+            return;
+        }
 
         let mut changed = false;
 
@@ -1934,10 +1938,20 @@ impl LegendApp {
                         )
                         .changed();
                 });
+            });
+        });
 
-                ui.add_space(8.0);
+        if changed {
+            self.dirty_settings = true;
+            self.cfg.active_preset = None;
+            let _ = self.save_all();
+        }
+    }
 
-                workbench_card(ui, |ui| {
+    /// Detected NVIDIA DLSS / Streamline / AMD FSR libraries.
+    fn draw_libs_card(&mut self, ui: &mut Ui) {
+        let s = strings(self.lang);
+        workbench_card(ui, |ui| {
                     section_heading(ui, s.gfx_sec_libs);
                     ui.horizontal_wrapped(|ui| {
                         led_pill(
@@ -1992,22 +2006,8 @@ impl LegendApp {
                             .resolved_dlss_dir()
                             .unwrap_or_else(|| self.cfg.resolved_runtime_root().join("dlss"));
                         let sl_target = self.cfg.resolved_runtime_root().join("streamline");
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if !self.hw.dlss_present
-                                && steel_button(ui, "Get DLSS ↗")
-                                    .on_hover_text(NVIDIA_DLSS_URL)
-                                    .clicked()
-                            {
-                                open_with_shell(NVIDIA_DLSS_URL);
-                            }
-                            if (!self.hw.dlss_fg_present || !self.hw.streamline_present)
-                                && steel_button(ui, "Get Streamline ↗")
-                                    .on_hover_text(NVIDIA_STREAMLINE_URL)
-                                    .clicked()
-                            {
-                                open_with_shell(NVIDIA_STREAMLINE_URL);
-                            }
                             if steel_button(ui, "dlss\\ Folder").clicked() {
                                 let _ = std::fs::create_dir_all(&dlss_target);
                                 open_with_shell(&dlss_target.to_string_lossy());
@@ -2021,11 +2021,287 @@ impl LegendApp {
                         });
                     }
                 });
+    }
+
+    /// OptiScaler card on the Graphics page: status, on/off, OptiFG, the
+    /// Neural Rendering switch, conflicts with fixes and GPU-matched links.
+    fn draw_optiscaler_card(&mut self, ui: &mut Ui) {
+        let o = opti_strings(self.lang);
+        let mut toggle: Option<bool> = None;
+        let mut nr_set: Option<bool> = None;
+        let mut fix_d3d12 = false;
+        let mut rescan = false;
+
+        workbench_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("OPTISCALER")
+                        .size(11.0)
+                        .strong()
+                        .color(AMIGA_AMBER),
+                );
+                let (state_txt, status) = match self.opti.state {
+                    OptiState::Active => (o.state_active, LedStatus::Ok),
+                    OptiState::Parked => (o.state_parked, LedStatus::Info),
+                    OptiState::Absent => (o.state_absent, LedStatus::Warn),
+                };
+                let detail = match (&self.opti.proxy, self.opti.variant) {
+                    (Some(proxy), OptiVariant::NeuralRendering) => format!("{proxy} · {}", o.variant_nr),
+                    (Some(proxy), OptiVariant::Official) => proxy.clone(),
+                    (None, _) => String::new(),
+                };
+                led_pill(
+                    ui,
+                    state_txt,
+                    &detail,
+                    status,
+                    self.opti.ini.as_ref().map(|p| p.display().to_string()).as_deref(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if steel_button(ui, o.rescan).clicked() {
+                        rescan = true;
+                    }
+                    if steel_button(ui, o.folder).clicked() {
+                        open_with_shell(&self.cfg.resolved_runtime_root().to_string_lossy());
+                    }
+                    match self.opti.state {
+                        OptiState::Active => {
+                            if steel_button(ui, o.turn_off).clicked() {
+                                toggle = Some(false);
+                            }
+                        }
+                        OptiState::Parked => {
+                            if orange_button(ui, o.turn_on).clicked() {
+                                toggle = Some(true);
+                            }
+                        }
+                        OptiState::Absent => {}
+                    }
+                });
             });
+
+            if self.opti.present() {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(if self.opti.optifg_on { o.optifg_on } else { o.optifg_off })
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+                // DLSS 5 Neural Rendering: one switch, written to [DlssNr] Enabled only.
+                let block = self.opti.nr_block(&self.hw);
+                ui.horizontal(|ui| {
+                    let mut nr = self.opti.nr_enabled;
+                    let can_toggle = block.is_none() || self.opti.nr_enabled;
+                    let resp = ui
+                        .add_enabled(can_toggle, egui::Checkbox::new(&mut nr, o.nr_label))
+                        .on_hover_text(o.nr_next_start);
+                    if resp.changed() {
+                        nr_set = Some(nr);
+                    }
+                    let reason = match block {
+                        Some(NrBlock::NeedsFork) => Some(o.nr_needs_fork.to_owned()),
+                        Some(NrBlock::NotNvidia) => Some(o.nr_not_nvidia.to_owned()),
+                        Some(NrBlock::DriverTooOld(d)) => {
+                            Some(format!("{} {}", o.nr_driver_old, driver_label(d)))
+                        }
+                        Some(NrBlock::NoRuntime) => Some(o.nr_no_runtime.to_owned()),
+                        None => self
+                            .opti
+                            .nr_driver_below_recommended()
+                            .map(|d| format!("{} {}", o.nr_driver_old, driver_label(d))),
+                    };
+                    if let Some(reason) = reason {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&reason).size(10.5).color(TEXT_MUTED))
+                                .truncate(),
+                        )
+                        .on_hover_text(&reason);
+                    }
+                });
+            }
+
+            // Conflicts with one-click fixes where a safe fix exists.
+            if self.opti.foreign_d3d12core.is_some() {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(o.conf_d3d12).size(11.0).color(LED_WARN)).truncate(),
+                    )
+                    .on_hover_text(o.conf_d3d12);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if orange_button(ui, o.fix).clicked() {
+                            fix_d3d12 = true;
+                        }
+                    });
+                });
+            }
+            if !self.opti.misplaced.is_empty() {
+                let where_ = self
+                    .opti
+                    .misplaced
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.add(
+                    egui::Label::new(egui::RichText::new(o.conf_misplaced).size(11.0).color(LED_WARN)).truncate(),
+                )
+                .on_hover_text(where_);
+            }
+            if let Some(path) = &self.opti.nr_runtime_misplaced {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(o.conf_nr_runtime).size(11.0).color(LED_WARN)).truncate(),
+                )
+                .on_hover_text(format!("{}\n\n{}", o.conf_nr_runtime, path.display()));
+            }
+
+            // GPU-matched download links (third-party mods clearly marked).
+            let links = recommended_links(&self.hw, self.opti.present());
+            if !links.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!("{} · {}", o.links_heading, self.hw.short_gpu_label()))
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for link in &links {
+                        let label = if link.third_party {
+                            format!("{} ↗ · {}", link.name, o.third_party)
+                        } else {
+                            format!("{} ↗", link.name)
+                        };
+                        let tip = if link.third_party {
+                            format!("{}\n\n{}", link.url, o.third_party_tip)
+                        } else {
+                            link.url.to_owned()
+                        };
+                        let btn = ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(label).size(11.5).color(if link.third_party {
+                                    AMIGA_AMBER_HOVER
+                                } else {
+                                    TEXT_PRIMARY
+                                }))
+                                .fill(PANEL_RAISED)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if link.third_party { AMIGA_AMBER } else { INPUT_BORDER },
+                                ))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(0.0, 26.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tip);
+                        if btn.clicked() {
+                            open_with_shell(link.url);
+                        }
+                    }
+                });
+                if !self.opti.present() {
+                    ui.label(egui::RichText::new(o.install_hint).size(10.5).color(TEXT_MUTED));
+                }
+            }
         });
 
+        let root = self.cfg.resolved_runtime_root();
+        let game_dir = self.game_dir();
+        if let Some(enable) = toggle
+            && let Some(proxy) = self.opti.proxy.clone()
+        {
+            match set_optiscaler_enabled(&root, &proxy, enable, game_dir.as_deref()) {
+                Ok(()) => self.set_status(
+                    format!("OptiScaler {} ({proxy}).", if enable { "on" } else { "off" }),
+                    false,
+                ),
+                Err(e) => self.set_status(format!("OptiScaler: {e:#}"), true),
+            }
+            rescan = true;
+        }
+        if let Some(enable) = nr_set {
+            match set_nr_enabled(&root, enable, game_dir.as_deref()) {
+                Ok(backup) => self.set_status(
+                    format!(
+                        "Neural Rendering {} in OptiScaler.ini (backup: {}).",
+                        if enable { "on" } else { "off" },
+                        backup.display()
+                    ),
+                    false,
+                ),
+                Err(e) => self.set_status(format!("OptiScaler.ini: {e:#}"), true),
+            }
+            rescan = true;
+        }
+        if fix_d3d12 {
+            match park_foreign_d3d12core(&root, game_dir.as_deref()) {
+                Ok(to) => self.set_status(format!("D3D12Core.dll moved to {}.", to.display()), false),
+                Err(e) => self.set_status(format!("D3D12Core.dll: {e:#}"), true),
+            }
+            rescan = true;
+        }
+        if rescan {
+            self.rescan_optiscaler();
+        }
+    }
+
+    fn game_dir(&self) -> Option<PathBuf> {
+        self.cfg
+            .valid_game_exe()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    }
+
+    /// Re-scans OptiScaler and applies the Legend upscaler / frame generation coupling.
+    fn rescan_optiscaler(&mut self) {
+        self.opti = scan_optiscaler(
+            &self.cfg.resolved_runtime_root(),
+            self.game_dir().as_deref(),
+            self.opti.nvidia_driver,
+        );
+        self.sync_optiscaler_coupling();
+    }
+
+    /// While OptiScaler is active, Legend feeds it the matching upscaler input
+    /// (NVIDIA: DLSS, AMD / Intel: FSR 3.1) and keeps its own frame generation
+    /// off whenever OptiFG is on. Switching OptiScaler off restores what the
+    /// player had before.
+    fn sync_optiscaler_coupling(&mut self) {
+        let active = self.opti.state == OptiState::Active;
+        let mut changed = false;
+        match (active, self.cfg.optiscaler_saved.is_some()) {
+            (true, false) => {
+                self.cfg.optiscaler_saved = Some(SavedUpscale {
+                    upscaler: self.gfx.upscaler.clone(),
+                    frame_generation: self.gfx.frame_generation.clone(),
+                });
+                let input = if self.hw.gpu_vendor == GpuVendor::Nvidia && self.hw.dlss_present {
+                    Some("dlss")
+                } else if self.hw.fsr_present {
+                    Some("fsr")
+                } else {
+                    None
+                };
+                if let Some(input) = input {
+                    self.gfx.upscaler = input.to_owned();
+                }
+                changed = true;
+            }
+            (false, true) => {
+                if let Some(saved) = self.cfg.optiscaler_saved.take() {
+                    self.gfx.upscaler = saved.upscaler;
+                    self.gfx.frame_generation = saved.frame_generation;
+                }
+                changed = true;
+            }
+            _ => {}
+        }
+        if active && self.opti.optifg_on && self.gfx.frame_generation != "off" {
+            self.gfx.frame_generation = "off".to_owned();
+            changed = true;
+        }
         if changed {
-            self.dirty_settings = true;
             self.cfg.active_preset = None;
             let _ = self.save_all();
         }
@@ -2322,6 +2598,7 @@ impl LegendApp {
                         }
                         if steel_button(ui, s.sys_rescan_btn).clicked() {
                             self.refresh_probe();
+                            self.sync_optiscaler_coupling();
                             self.set_status("Hardware, runtime DLLs, and cache refreshed.", false);
                         }
                     });
@@ -3192,6 +3469,12 @@ impl LegendApp {
                     .stroke(Stroke::new(1.0_f32, BEVEL_HIGHLIGHT)),
             )
             .show(ctx, |ui| {
+                // Legend signature: thin Vice-sunset line along the top of the action bar.
+                let panel = ui.clip_rect();
+                paint_sunset_line(
+                    ui.painter(),
+                    Rect::from_min_size(panel.min, Vec2::new(panel.width(), 2.0)),
+                );
                 self.draw_bottom_bar(ui, ctx);
             });
 
@@ -3345,7 +3628,6 @@ fn load_texture(ctx: &egui::Context, name: &str, png_bytes: &[u8]) -> Option<Tex
 mod layout_tests {
     use super::*;
     use crate::theme::{DESIGN_HEIGHT, DESIGN_WIDTH};
-    use egui::Rect;
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -3359,6 +3641,7 @@ mod layout_tests {
         ) -> Self {
             Self {
                 tab: Tab::Play,
+                gfx_view: GfxView::Settings,
                 lang,
                 cfg,
                 cfg_path: PathBuf::from("legend-launcher.layout-test.json"),
@@ -3366,6 +3649,7 @@ mod layout_tests {
                 ini_path: PathBuf::from(r"C:\Legend\data\7952987A\settings.ini"),
                 gfx,
                 hw,
+                opti: OptiScan::default(),
                 dirty_settings: true,
                 status_line: "Stability Guard auto-repaired 3 setting(s) — layout test status line."
                     .to_owned(),
@@ -3486,6 +3770,21 @@ mod layout_tests {
                             lang,
                         );
                         if banner {
+                            // Worst-case OptiScaler card: active NR build, OptiFG, old driver, all conflicts.
+                            app.opti = OptiScan {
+                                state: OptiState::Active,
+                                variant: OptiVariant::NeuralRendering,
+                                proxy: Some("dxgi.dll".to_owned()),
+                                ini: Some(PathBuf::from(r"C:\Legend\OptiScaler.ini")),
+                                optifg_on: true,
+                                nr_supported: true,
+                                nr_enabled: false,
+                                nr_runtime_present: false,
+                                nr_runtime_misplaced: Some(PathBuf::from(r"C:\Legend\nvngx.dll_dlssnr.dll")),
+                                nvidia_driver: Some(59_649),
+                                foreign_d3d12core: Some(PathBuf::from(r"C:\Legend\D3D12Core.dll")),
+                                misplaced: vec![PathBuf::from(r"C:\Legend\dlss"), PathBuf::from(r"C:\Games\GTA6")],
+                            };
                             app.settings_audit = SettingsIniAudit {
                                 unknown_keys: vec![
                                     "upscaler_sharpener".to_owned(),
@@ -3521,12 +3820,20 @@ mod layout_tests {
                             &Tab::ALL
                         };
                         for &tab in tabs {
-                            let overflow = overflow_of(&mut app, tab);
-                            if overflow > 0.5 {
-                                failures.push(format!(
-                                    "{:?} {name} {mode_name} banner={banner} {tab:?}: {overflow:.1} pt",
-                                    lang
-                                ));
+                            let views: &[GfxView] = if tab == Tab::Graphics {
+                                &[GfxView::Settings, GfxView::Upscalers]
+                            } else {
+                                &[GfxView::Settings]
+                            };
+                            for &view in views {
+                                app.gfx_view = view;
+                                let overflow = overflow_of(&mut app, tab);
+                                if overflow > 0.5 {
+                                    failures.push(format!(
+                                        "{:?} {name} {mode_name} banner={banner} {tab:?}/{view:?}: {overflow:.1} pt",
+                                        lang
+                                    ));
+                                }
                             }
                         }
                     }

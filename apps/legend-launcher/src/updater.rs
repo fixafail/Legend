@@ -25,6 +25,8 @@ const PROTECTED_FILENAMES: &[&str] = &[
     "controls.ini",
     "menu_style.ini",
     "game-dir.txt",
+    // Player-installed OptiScaler settings (never part of a Legend release).
+    "optiscaler.ini",
 ];
 
 const PROTECTED_TOP_DIRS: &[&str] = &["data", "cache", "saves", "storage", "logs", "mods"];

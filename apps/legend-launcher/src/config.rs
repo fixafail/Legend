@@ -279,6 +279,16 @@ pub struct LauncherConfig {
     pub ui_language: Option<UiLang>,
     /// Last one-click preset applied from the Play screen (visual highlight only).
     pub active_preset: Option<HardwarePreset>,
+    /// Legend's upscaler and frame generation from before OptiScaler was
+    /// switched on, restored when OptiScaler is switched off again.
+    pub optiscaler_saved: Option<SavedUpscale>,
+}
+
+/// Legend upscaler / frame generation choices kept while OptiScaler is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedUpscale {
+    pub upscaler: String,
+    pub frame_generation: String,
 }
 
 pub const PAPER_WHITE_RANGE: std::ops::RangeInclusive<u32> = 80..=500;
@@ -311,6 +321,7 @@ impl Default for LauncherConfig {
             unlock_1440p_low_vram: false,
             ui_language: None,
             active_preset: None,
+            optiscaler_saved: None,
         }
     }
 }

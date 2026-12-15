@@ -1061,9 +1061,242 @@ const PL: Strings = Strings {
     logs_open_github: "Otwórz na GitHub",
 };
 
+/// Localized copy for the OptiScaler card (Graphics page) and Play pill.
+#[derive(Debug, Clone, Copy)]
+pub struct OptiStrings {
+    pub tab_settings: &'static str,
+    pub tab_upscalers: &'static str,
+    pub state_active: &'static str,
+    pub state_parked: &'static str,
+    pub state_absent: &'static str,
+    pub variant_nr: &'static str,
+    pub turn_off: &'static str,
+    pub turn_on: &'static str,
+    pub folder: &'static str,
+    pub rescan: &'static str,
+    pub optifg_on: &'static str,
+    pub optifg_off: &'static str,
+    pub nr_label: &'static str,
+    pub nr_needs_fork: &'static str,
+    pub nr_not_nvidia: &'static str,
+    pub nr_driver_old: &'static str,
+    pub nr_no_runtime: &'static str,
+    pub nr_next_start: &'static str,
+    pub conf_d3d12: &'static str,
+    pub conf_misplaced: &'static str,
+    pub conf_nr_runtime: &'static str,
+    pub fix: &'static str,
+    pub links_heading: &'static str,
+    pub third_party: &'static str,
+    pub third_party_tip: &'static str,
+    pub install_hint: &'static str,
+}
+
+pub const fn opti_strings(lang: UiLang) -> &'static OptiStrings {
+    match lang {
+        UiLang::En => &OPTI_EN,
+        UiLang::De => &OPTI_DE,
+        UiLang::Es => &OPTI_ES,
+        UiLang::Fr => &OPTI_FR,
+        UiLang::Pt => &OPTI_PT,
+        UiLang::Pl => &OPTI_PL,
+    }
+}
+
+const OPTI_EN: OptiStrings = OptiStrings {
+    tab_settings: "Settings",
+    tab_upscalers: "Upscalers & OptiScaler",
+    state_active: "Active",
+    state_parked: "Off",
+    state_absent: "Not installed",
+    variant_nr: "Neural Rendering build",
+    turn_off: "Turn off",
+    turn_on: "Turn on",
+    folder: "Folder",
+    rescan: "Rescan",
+    optifg_on: "OptiFG on · Legend frame generation off",
+    optifg_off: "OptiFG off",
+    nr_label: "DLSS 5 Neural Rendering",
+    nr_needs_fork: "needs the dlss-unlocked OptiScaler build",
+    nr_not_nvidia: "needs an NVIDIA RTX GPU",
+    nr_driver_old: "needs NVIDIA driver 610.88+ (616.64+ recommended) · installed",
+    nr_no_runtime: "nvngx_dlssnr.dll missing next to Legend-FAC.exe",
+    nr_next_start: "applies on next game start",
+    conf_d3d12: "Foreign D3D12Core.dll next to Legend-FAC.exe clashes with Legend's Agility SDK",
+    conf_misplaced: "OptiScaler files in a folder where they do not load",
+    conf_nr_runtime: "Neural Rendering file has the wrong name or folder (must be nvngx_dlssnr.dll next to Legend-FAC.exe)",
+    fix: "Fix",
+    links_heading: "Recommended for your GPU",
+    third_party: "3rd-party",
+    third_party_tip: "Third-party mod · not reviewed by Legend · use at your own risk · not included in Legend downloads",
+    install_hint: "Download, extract next to Legend-FAC.exe, then press Rescan.",
+};
+
+const OPTI_DE: OptiStrings = OptiStrings {
+    tab_settings: "Einstellungen",
+    tab_upscalers: "Upscaler & OptiScaler",
+    state_active: "Aktiv",
+    state_parked: "Aus",
+    state_absent: "Nicht installiert",
+    variant_nr: "Neural-Rendering-Build",
+    turn_off: "Ausschalten",
+    turn_on: "Einschalten",
+    folder: "Ordner",
+    rescan: "Neu prüfen",
+    optifg_on: "OptiFG an · Legend Frame Generation aus",
+    optifg_off: "OptiFG aus",
+    nr_label: "DLSS 5 Neural Rendering",
+    nr_needs_fork: "braucht den OptiScaler-Build von dlss-unlocked",
+    nr_not_nvidia: "braucht eine NVIDIA-RTX-Grafikkarte",
+    nr_driver_old: "braucht NVIDIA-Treiber 610.88+ (empfohlen 616.64+) · installiert",
+    nr_no_runtime: "nvngx_dlssnr.dll fehlt neben Legend-FAC.exe",
+    nr_next_start: "gilt ab dem nächsten Spielstart",
+    conf_d3d12: "Fremde D3D12Core.dll neben Legend-FAC.exe beißt sich mit Legends Agility SDK",
+    conf_misplaced: "OptiScaler-Dateien in einem Ordner, in dem sie nicht greifen",
+    conf_nr_runtime: "Neural-Rendering-Datei falsch benannt oder im falschen Ordner (muss nvngx_dlssnr.dll neben Legend-FAC.exe sein)",
+    fix: "Beheben",
+    links_heading: "Empfohlen für deine Grafikkarte",
+    third_party: "Drittanbieter",
+    third_party_tip: "Drittanbieter-Mod · nicht von Legend geprüft · auf eigene Gefahr · nicht in Legend-Downloads enthalten",
+    install_hint: "Herunterladen, neben Legend-FAC.exe entpacken, dann Neu prüfen.",
+};
+
+const OPTI_ES: OptiStrings = OptiStrings {
+    tab_settings: "Ajustes",
+    tab_upscalers: "Reescaladores y OptiScaler",
+    state_active: "Activo",
+    state_parked: "Apagado",
+    state_absent: "No instalado",
+    variant_nr: "Versión Neural Rendering",
+    turn_off: "Apagar",
+    turn_on: "Encender",
+    folder: "Carpeta",
+    rescan: "Reescanear",
+    optifg_on: "OptiFG activo · generación de cuadros de Legend apagada",
+    optifg_off: "OptiFG apagado",
+    nr_label: "DLSS 5 Neural Rendering",
+    nr_needs_fork: "requiere la versión de OptiScaler de dlss-unlocked",
+    nr_not_nvidia: "requiere una GPU NVIDIA RTX",
+    nr_driver_old: "requiere driver NVIDIA 610.88+ (recomendado 616.64+) · instalado",
+    nr_no_runtime: "falta nvngx_dlssnr.dll junto a Legend-FAC.exe",
+    nr_next_start: "se aplica al iniciar el juego",
+    conf_d3d12: "Un D3D12Core.dll ajeno junto a Legend-FAC.exe choca con el Agility SDK de Legend",
+    conf_misplaced: "Archivos de OptiScaler en una carpeta donde no se cargan",
+    conf_nr_runtime: "El archivo de Neural Rendering tiene nombre o carpeta incorrectos (debe ser nvngx_dlssnr.dll junto a Legend-FAC.exe)",
+    fix: "Arreglar",
+    links_heading: "Recomendado para tu GPU",
+    third_party: "Terceros",
+    third_party_tip: "Mod de terceros · no revisado por Legend · bajo tu propio riesgo · no incluido en las descargas de Legend",
+    install_hint: "Descarga, extrae junto a Legend-FAC.exe y pulsa Reescanear.",
+};
+
+const OPTI_FR: OptiStrings = OptiStrings {
+    tab_settings: "Réglages",
+    tab_upscalers: "Upscalers & OptiScaler",
+    state_active: "Actif",
+    state_parked: "Désactivé",
+    state_absent: "Non installé",
+    variant_nr: "Version Neural Rendering",
+    turn_off: "Désactiver",
+    turn_on: "Activer",
+    folder: "Dossier",
+    rescan: "Réanalyser",
+    optifg_on: "OptiFG actif · génération d'images Legend désactivée",
+    optifg_off: "OptiFG désactivé",
+    nr_label: "DLSS 5 Neural Rendering",
+    nr_needs_fork: "nécessite la version OptiScaler de dlss-unlocked",
+    nr_not_nvidia: "nécessite un GPU NVIDIA RTX",
+    nr_driver_old: "nécessite le pilote NVIDIA 610.88+ (616.64+ conseillé) · installé",
+    nr_no_runtime: "nvngx_dlssnr.dll absent à côté de Legend-FAC.exe",
+    nr_next_start: "appliqué au prochain lancement",
+    conf_d3d12: "Un D3D12Core.dll étranger à côté de Legend-FAC.exe entre en conflit avec l'Agility SDK de Legend",
+    conf_misplaced: "Fichiers OptiScaler dans un dossier où ils ne se chargent pas",
+    conf_nr_runtime: "Le fichier Neural Rendering a un mauvais nom ou dossier (doit être nvngx_dlssnr.dll à côté de Legend-FAC.exe)",
+    fix: "Corriger",
+    links_heading: "Recommandé pour votre GPU",
+    third_party: "Tiers",
+    third_party_tip: "Mod tiers · non vérifié par Legend · à vos risques · non inclus dans les téléchargements Legend",
+    install_hint: "Téléchargez, extrayez à côté de Legend-FAC.exe, puis Réanalyser.",
+};
+
+const OPTI_PT: OptiStrings = OptiStrings {
+    tab_settings: "Ajustes",
+    tab_upscalers: "Upscalers e OptiScaler",
+    state_active: "Ativo",
+    state_parked: "Desligado",
+    state_absent: "Não instalado",
+    variant_nr: "Versão Neural Rendering",
+    turn_off: "Desligar",
+    turn_on: "Ligar",
+    folder: "Pasta",
+    rescan: "Reescanear",
+    optifg_on: "OptiFG ligado · geração de quadros do Legend desligada",
+    optifg_off: "OptiFG desligado",
+    nr_label: "DLSS 5 Neural Rendering",
+    nr_needs_fork: "requer a versão do OptiScaler do dlss-unlocked",
+    nr_not_nvidia: "requer uma GPU NVIDIA RTX",
+    nr_driver_old: "requer driver NVIDIA 610.88+ (recomendado 616.64+) · instalado",
+    nr_no_runtime: "nvngx_dlssnr.dll ausente ao lado do Legend-FAC.exe",
+    nr_next_start: "vale no próximo início do jogo",
+    conf_d3d12: "Um D3D12Core.dll estranho ao lado do Legend-FAC.exe conflita com o Agility SDK do Legend",
+    conf_misplaced: "Arquivos do OptiScaler numa pasta onde não carregam",
+    conf_nr_runtime: "Arquivo de Neural Rendering com nome ou pasta errados (deve ser nvngx_dlssnr.dll ao lado do Legend-FAC.exe)",
+    fix: "Corrigir",
+    links_heading: "Recomendado para sua GPU",
+    third_party: "Terceiros",
+    third_party_tip: "Mod de terceiros · não revisado pelo Legend · por sua conta e risco · não incluído nos downloads do Legend",
+    install_hint: "Baixe, extraia ao lado do Legend-FAC.exe e clique em Reescanear.",
+};
+
+const OPTI_PL: OptiStrings = OptiStrings {
+    tab_settings: "Ustawienia",
+    tab_upscalers: "Upscalery i OptiScaler",
+    state_active: "Aktywny",
+    state_parked: "Wyłączony",
+    state_absent: "Nie zainstalowano",
+    variant_nr: "Wersja Neural Rendering",
+    turn_off: "Wyłącz",
+    turn_on: "Włącz",
+    folder: "Folder",
+    rescan: "Skanuj ponownie",
+    optifg_on: "OptiFG włączony · generowanie klatek Legend wyłączone",
+    optifg_off: "OptiFG wyłączony",
+    nr_label: "DLSS 5 Neural Rendering",
+    nr_needs_fork: "wymaga wersji OptiScaler z dlss-unlocked",
+    nr_not_nvidia: "wymaga karty NVIDIA RTX",
+    nr_driver_old: "wymaga sterownika NVIDIA 610.88+ (zalecany 616.64+) · zainstalowany",
+    nr_no_runtime: "brak nvngx_dlssnr.dll obok Legend-FAC.exe",
+    nr_next_start: "działa od następnego uruchomienia gry",
+    conf_d3d12: "Obcy D3D12Core.dll obok Legend-FAC.exe koliduje z Agility SDK Legend",
+    conf_misplaced: "Pliki OptiScaler w folderze, w którym się nie ładują",
+    conf_nr_runtime: "Plik Neural Rendering ma złą nazwę lub folder (musi być nvngx_dlssnr.dll obok Legend-FAC.exe)",
+    fix: "Napraw",
+    links_heading: "Polecane dla Twojej karty",
+    third_party: "Zewnętrzny",
+    third_party_tip: "Mod zewnętrzny · niesprawdzony przez Legend · na własne ryzyko · nie jest częścią pobrań Legend",
+    install_hint: "Pobierz, rozpakuj obok Legend-FAC.exe i kliknij Skanuj ponownie.",
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_languages_have_complete_optiscaler_copy() {
+        for lang in UiLang::ALL {
+            let o = opti_strings(lang);
+            for s in [
+                o.tab_settings, o.tab_upscalers,
+                o.state_active, o.state_parked, o.state_absent, o.variant_nr, o.turn_off, o.turn_on,
+                o.folder, o.rescan, o.optifg_on, o.optifg_off, o.nr_label, o.nr_needs_fork,
+                o.nr_not_nvidia, o.nr_driver_old, o.nr_no_runtime, o.nr_next_start, o.conf_d3d12,
+                o.conf_misplaced, o.conf_nr_runtime, o.fix, o.links_heading, o.third_party,
+                o.third_party_tip, o.install_hint,
+            ] {
+                assert!(!s.is_empty(), "{lang:?}");
+            }
+        }
+    }
 
     #[test]
     fn all_languages_have_non_empty_preset_benefits() {

@@ -4,6 +4,7 @@
 //! Legend Orange (`#F97316`) primary actions, crisp hairline borders, and
 //! zero-scrollbar responsive scaling across 768p through 4K monitors.
 
+use egui::epaint::{Mesh, Shape};
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, Visuals};
 
 /// Logical design canvas dimensions (in egui points) where every page fits
@@ -61,29 +62,31 @@ pub fn compute_c64_intro_size(screen_w: i32, screen_h: i32) -> (i32, i32) {
     ((768.0 * scale).round() as i32, (544.0 * scale).round() as i32)
 }
 
-/// Deep Obsidian Carbon main canvas (`#0C0D10`).
-pub const CANVAS_BG: Color32 = Color32::from_rgb(0x0C, 0x0D, 0x10);
-/// Left navigation rail (`#101116`).
-pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x10, 0x11, 0x16);
-/// Persistent bottom action bar (`#0E1014`).
-pub const BOTTOM_BAR_BG: Color32 = Color32::from_rgb(0x0E, 0x10, 0x14);
-/// Primary card surface (`#15171D`).
-pub const PANEL_RECESSED: Color32 = Color32::from_rgb(0x15, 0x17, 0x1D);
-/// Elevated interactive surface (`#1D2028`).
-pub const PANEL_RAISED: Color32 = Color32::from_rgb(0x1D, 0x20, 0x28);
-/// Interactive hover surface (`#262A34`).
-pub const PANEL_HOVER: Color32 = Color32::from_rgb(0x26, 0x2A, 0x34);
-/// Crisp subtle card border (`#252933`).
-pub const BEVEL_HIGHLIGHT: Color32 = Color32::from_rgb(0x25, 0x29, 0x33);
+/// Deep Vice-night main canvas (`#0B0C14`).
+pub const CANVAS_BG: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x14);
+/// Left navigation rail (`#0E101B`).
+pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0E, 0x10, 0x1B);
+/// Persistent bottom action bar (`#0D0F19`).
+pub const BOTTOM_BAR_BG: Color32 = Color32::from_rgb(0x0D, 0x0F, 0x19);
+/// Primary card surface (`#141725`).
+pub const PANEL_RECESSED: Color32 = Color32::from_rgb(0x14, 0x17, 0x25);
+/// Elevated interactive surface (`#1B1F30`).
+pub const PANEL_RAISED: Color32 = Color32::from_rgb(0x1B, 0x1F, 0x30);
+/// Interactive hover surface (`#242A3E`).
+pub const PANEL_HOVER: Color32 = Color32::from_rgb(0x24, 0x2A, 0x3E);
+/// Crisp subtle card border (`#23283A`).
+pub const BEVEL_HIGHLIGHT: Color32 = Color32::from_rgb(0x23, 0x28, 0x3A);
 
-/// Vibrant Legend Orange primary accent (`#F97316`).
-pub const AMIGA_AMBER: Color32 = Color32::from_rgb(0xF9, 0x73, 0x16);
-/// Legend Orange hover highlight (`#FF8533`).
-pub const AMIGA_AMBER_HOVER: Color32 = Color32::from_rgb(0xFF, 0x85, 0x33);
-/// Legend Orange pressed shade (`#DC5F0B`).
-pub const LEGEND_ORANGE_PRESSED: Color32 = Color32::from_rgb(0xDC, 0x5F, 0x0B);
-/// Soft translucent orange wash for active presets / callouts.
-pub const LEGEND_ORANGE_SOFT: Color32 = Color32::from_rgba_premultiplied(0x2D, 0x19, 0x0C, 0xFF);
+/// Vibrant Legend Orange primary accent (`#FF7A1A`), start of the sunset gradient.
+pub const AMIGA_AMBER: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x1A);
+/// Legend Orange hover highlight (`#FF9040`).
+pub const AMIGA_AMBER_HOVER: Color32 = Color32::from_rgb(0xFF, 0x90, 0x40);
+/// Legend Orange pressed shade (`#E0620C`).
+pub const LEGEND_ORANGE_PRESSED: Color32 = Color32::from_rgb(0xE0, 0x62, 0x0C);
+/// Vice sunset pink (`#FF3D7F`), end of the sunset gradient.
+pub const SUNSET_PINK: Color32 = Color32::from_rgb(0xFF, 0x3D, 0x7F);
+/// Soft warm wash for active presets / callouts (`#2A1822`).
+pub const LEGEND_ORANGE_SOFT: Color32 = Color32::from_rgb(0x2A, 0x18, 0x22);
 /// Crisp informational sky accent (`#4CC9F0`).
 pub const C64_CYAN: Color32 = Color32::from_rgb(0x4C, 0xC9, 0xF0);
 /// Fluxer community brand indigo (`#5865F2`).
@@ -97,15 +100,53 @@ pub const LED_WARN: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
 /// Error coral red LED (`#EF4444`).
 pub const LED_ERR: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
 
-/// Deep recessed input well (`#0B0C0F`) for TextEdit fields.
-pub const INPUT_BG: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0F);
-/// Crisp border for inactive inputs and dropdowns (`#323746`).
-pub const INPUT_BORDER: Color32 = Color32::from_rgb(0x32, 0x37, 0x46);
+/// Deep recessed input well (`#0A0B12`) for TextEdit fields.
+pub const INPUT_BG: Color32 = Color32::from_rgb(0x0A, 0x0B, 0x12);
+/// Crisp border for inactive inputs and dropdowns (`#30364C`).
+pub const INPUT_BORDER: Color32 = Color32::from_rgb(0x30, 0x36, 0x4C);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF2, 0xF4, 0xF8);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA3, 0xA9, 0xB8);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x70, 0x76, 0x86);
-pub const TEXT_DARK: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0E);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF2, 0xF3, 0xFA);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA6, 0xAD, 0xC4);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x70, 0x78, 0x94);
+pub const TEXT_DARK: Color32 = Color32::from_rgb(0x12, 0x0A, 0x10);
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgba_premultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+}
+
+/// Fills `rect` (rounded by `radius`) with a left-to-right gradient.
+pub fn gradient_round_rect(painter: &egui::Painter, rect: Rect, radius: f32, left: Color32, right: Color32) {
+    let r = radius.min(rect.height() * 0.5).min(rect.width() * 0.5).max(0.0);
+    let steps = 48u32;
+    let mut mesh = Mesh::default();
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = rect.left() + rect.width() * t;
+        let dx = if x < rect.left() + r {
+            rect.left() + r - x
+        } else if x > rect.right() - r {
+            x - (rect.right() - r)
+        } else {
+            0.0
+        };
+        let inset = if dx > 0.0 { r - (r * r - dx * dx).max(0.0).sqrt() } else { 0.0 };
+        let c = lerp_color(left, right, t);
+        mesh.colored_vertex(Pos2::new(x, rect.top() + inset), c);
+        mesh.colored_vertex(Pos2::new(x, rect.bottom() - inset), c);
+        if i > 0 {
+            let b = i * 2;
+            mesh.add_triangle(b - 2, b - 1, b);
+            mesh.add_triangle(b - 1, b + 1, b);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Legend's signature: a thin Vice-sunset line (orange to pink).
+pub fn paint_sunset_line(painter: &egui::Painter, rect: Rect) {
+    gradient_round_rect(painter, rect, rect.height() * 0.5, AMIGA_AMBER, SUNSET_PINK);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedStatus {
@@ -130,25 +171,28 @@ impl LedStatus {
 /// while keeping egui's bundled fonts as fallbacks for symbols and icons.
 #[cfg(windows)]
 pub fn install_system_fonts(ctx: &egui::Context) {
-    let candidates = [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-    ];
-    for path in candidates {
+    // Segoe UI for text, Segoe UI Symbol right behind it for ✓ ▶ ◆ ▣ ◉ and
+    // friends; egui's bundled fonts stay as the last fallback.
+    let mut fonts = egui::FontDefinitions::default();
+    let mut slot = 0usize;
+    for (name, path) in [
+        ("windows_ui", r"C:\Windows\Fonts\segoeui.ttf"),
+        ("windows_symbols", r"C:\Windows\Fonts\seguisym.ttf"),
+    ] {
         if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "windows_ui".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
+            fonts
+                .font_data
+                .insert(name.to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
-                .insert(0, "windows_ui".to_owned());
-            ctx.set_fonts(fonts);
-            return;
+                .insert(slot, name.to_owned());
+            slot += 1;
         }
+    }
+    if slot > 0 {
+        ctx.set_fonts(fonts);
     }
 }
 
@@ -278,32 +322,23 @@ pub fn sidebar_nav_item(
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let bg = if active {
-            PANEL_RAISED
-        } else if response.hovered() {
-            Color32::from_rgb(0x18, 0x1A, 0x22)
-        } else {
-            Color32::TRANSPARENT
-        };
-        if bg != Color32::TRANSPARENT {
-            p.rect_filled(rect, CornerRadius::same(7), bg);
-        }
         if active {
+            // Soft Vice-sunset shimmer instead of a hard accent strip.
+            gradient_round_rect(
+                p,
+                rect,
+                9.0,
+                Color32::from_rgba_unmultiplied(0xFF, 0x7A, 0x1A, 0x30),
+                Color32::from_rgba_unmultiplied(0xFF, 0x3D, 0x7F, 0x0A),
+            );
             p.rect_stroke(
                 rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0_f32, BEVEL_HIGHLIGHT),
+                CornerRadius::same(9),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xFF, 0x7A, 0x1A, 0x40)),
                 StrokeKind::Inside,
             );
-            // Crisp Legend Orange active accent strip on the left edge.
-            p.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(rect.left() + 3.0, rect.top() + 8.0),
-                    Pos2::new(rect.left() + 6.0, rect.bottom() - 8.0),
-                ),
-                CornerRadius::same(2),
-                AMIGA_AMBER,
-            );
+        } else if response.hovered() {
+            p.rect_filled(rect, CornerRadius::same(9), Color32::from_rgb(0x16, 0x19, 0x28));
         }
 
         let icon_color = if active { AMIGA_AMBER } else { TEXT_MUTED };
@@ -391,21 +426,25 @@ pub fn setup_step_row(
     egui::Frame::new()
         .fill(bg)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(14, 9))
+        .inner_margin(Margin::symmetric(14, 7))
         .stroke(Stroke::new(1.0_f32, border))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                // Step square badge
+                // Round step badge (sunset gradient while it is the current step)
                 let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                let (b_bg, b_fg, b_txt) = if done {
-                    (Color32::from_rgb(0x14, 0x32, 0x22), LED_OK, "✓".to_owned())
+                let (b_fg, b_txt) = if done {
+                    ui.painter().circle_filled(badge_rect.center(), 13.0, Color32::from_rgb(0x12, 0x30, 0x24));
+                    ui.painter().circle_stroke(badge_rect.center(), 13.0, Stroke::new(1.0_f32, LED_OK));
+                    (LED_OK, "✓".to_owned())
                 } else if highlight {
-                    (AMIGA_AMBER, TEXT_DARK, step_num.to_string())
+                    gradient_round_rect(ui.painter(), badge_rect, 13.0, AMIGA_AMBER, SUNSET_PINK);
+                    (TEXT_DARK, step_num.to_string())
                 } else {
-                    (PANEL_RAISED, TEXT_MUTED, step_num.to_string())
+                    ui.painter().circle_filled(badge_rect.center(), 13.0, PANEL_RAISED);
+                    ui.painter().circle_stroke(badge_rect.center(), 13.0, Stroke::new(1.0_f32, INPUT_BORDER));
+                    (TEXT_MUTED, step_num.to_string())
                 };
-                ui.painter().rect_filled(badge_rect, CornerRadius::same(6), b_bg);
                 ui.painter().text(
                     badge_rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -416,6 +455,7 @@ pub fn setup_step_row(
 
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     let title_color = if highlight && !done {
                         AMIGA_AMBER
                     } else {
@@ -517,24 +557,28 @@ pub fn amber_cta_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Respon
         if enabled { Sense::click() } else { Sense::hover() },
     );
     if ui.is_rect_visible(rect) {
-        let fill = if !enabled {
-            PANEL_RAISED
-        } else if response.is_pointer_button_down_on() {
-            LEGEND_ORANGE_PRESSED
-        } else if response.hovered() {
-            AMIGA_AMBER_HOVER
-        } else {
-            AMIGA_AMBER
-        };
         let text_color = if enabled { TEXT_DARK } else { TEXT_MUTED };
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(7), fill);
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(7),
-            Stroke::new(1.0_f32, if enabled { AMIGA_AMBER_HOVER } else { BEVEL_HIGHLIGHT }),
-            StrokeKind::Inside,
-        );
+        let radius = rect.height() * 0.5;
+        if !enabled {
+            p.rect_filled(rect, CornerRadius::same(radius as u8), PANEL_RAISED);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(radius as u8),
+                Stroke::new(1.0_f32, BEVEL_HIGHLIGHT),
+                StrokeKind::Inside,
+            );
+        } else {
+            // Vice-sunset pill: orange to pink, brighter on hover, deeper when pressed.
+            let (left, right) = if response.is_pointer_button_down_on() {
+                (LEGEND_ORANGE_PRESSED, Color32::from_rgb(0xE0, 0x2E, 0x6A))
+            } else if response.hovered() {
+                (AMIGA_AMBER_HOVER, Color32::from_rgb(0xFF, 0x58, 0x92))
+            } else {
+                (AMIGA_AMBER, SUNSET_PINK)
+            };
+            gradient_round_rect(p, rect, radius, left, right);
+        }
         p.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,

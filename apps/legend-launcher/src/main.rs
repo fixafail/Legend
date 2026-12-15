@@ -26,6 +26,7 @@ mod config;
 mod i18n;
 mod importer;
 mod launcher;
+mod optiscaler;
 mod settings_ini;
 mod system_probe;
 mod theme;

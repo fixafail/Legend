@@ -1,0 +1,676 @@
+//! OptiScaler support for the launcher: detection beside `Legend-FAC.exe`, safe
+//! on/off parking, conflict checks, the DLSS 5 Neural Rendering switch and
+//! GPU-matched download links.
+//!
+//! Legend never ships OptiScaler or any third-party DLL. The launcher only
+//! finds what the player placed next to `Legend-FAC.exe`, renames the proxy DLL
+//! to park it, and writes exactly one key (`[DlssNr] Enabled`) of
+//! `OptiScaler.ini` after a byte-verified backup. The read-only game folder is
+//! never written.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+use crate::system_probe::{GpuVendor, HardwareProbe, NvidiaArch, classify_nvidia_arch, paths_overlap};
+
+/// File names OptiScaler can be installed as (its README / installer list).
+pub const PROXY_NAMES: &[&str] = &[
+    "dxgi.dll",
+    "winmm.dll",
+    "version.dll",
+    "dbghelp.dll",
+    "d3d12.dll",
+    "wininet.dll",
+    "winhttp.dll",
+];
+/// Suffix of a proxy DLL the launcher parked ("OptiScaler off").
+pub const PARKED_SUFFIX: &str = ".legend-off";
+pub const INI_NAME: &str = "OptiScaler.ini";
+/// Runtime the OptiScaler NR fork needs beside OptiScaler or the game executable.
+pub const NR_RUNTIME: &str = "nvngx_dlssnr.dll";
+/// Minimum NVIDIA driver for DLSS Neural Rendering (hundredths: 610.88).
+pub const NR_MIN_DRIVER: u32 = 61_088;
+/// Recommended NVIDIA driver for DLSS Neural Rendering (hundredths: 616.64).
+pub const NR_RECOMMENDED_DRIVER: u32 = 61_664;
+
+const SIGNATURE: &[u8] = b"OptiScaler";
+const BACKUP_DIR: &str = "_legend-backups";
+const PARK_DIR: &str = "_legend-parked";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptiState {
+    #[default]
+    Absent,
+    Active,
+    Parked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptiVariant {
+    #[default]
+    Official,
+    /// The Neural Rendering fork (shipped by dlss-unlocked): its ini has `[DlssNr]`.
+    NeuralRendering,
+}
+
+/// Everything the launcher knows about OptiScaler next to `Legend-FAC.exe`.
+#[derive(Debug, Clone, Default)]
+pub struct OptiScan {
+    pub state: OptiState,
+    pub variant: OptiVariant,
+    /// Proxy DLL name (`dxgi.dll`, ...) of an active or parked install.
+    pub proxy: Option<String>,
+    pub ini: Option<PathBuf>,
+    /// OptiScaler's own frame generation is switched on in `OptiScaler.ini`.
+    pub optifg_on: bool,
+    /// `[DlssNr]` exists in `OptiScaler.ini`.
+    pub nr_supported: bool,
+    /// `[DlssNr] Enabled=true`.
+    pub nr_enabled: bool,
+    pub nr_runtime_present: bool,
+    /// A Neural Rendering runtime under a wrong name or in a wrong folder.
+    pub nr_runtime_misplaced: Option<PathBuf>,
+    /// NVIDIA driver version in hundredths (`59649` = 596.49), when known.
+    pub nvidia_driver: Option<u32>,
+    /// A `D3D12Core.dll` directly beside `Legend-FAC.exe` (Legend's lives in `D3D12\`).
+    pub foreign_d3d12core: Option<PathBuf>,
+    /// Folders holding OptiScaler files where they do not load.
+    pub misplaced: Vec<PathBuf>,
+}
+
+impl OptiScan {
+    pub fn present(&self) -> bool {
+        self.state != OptiState::Absent
+    }
+
+    /// The installed NVIDIA driver runs Neural Rendering but is older than recommended.
+    pub fn nr_driver_below_recommended(&self) -> Option<u32> {
+        self.nvidia_driver
+            .filter(|&d| (NR_MIN_DRIVER..NR_RECOMMENDED_DRIVER).contains(&d))
+    }
+
+    pub fn conflict_count(&self) -> usize {
+        usize::from(self.foreign_d3d12core.is_some())
+            + usize::from(!self.misplaced.is_empty())
+            + usize::from(self.nr_runtime_misplaced.is_some())
+    }
+
+    /// Why the Neural Rendering switch cannot be turned on, if it cannot.
+    pub fn nr_block(&self, hw: &HardwareProbe) -> Option<NrBlock> {
+        if self.ini.is_none() || !self.nr_supported {
+            return Some(NrBlock::NeedsFork);
+        }
+        if hw.gpu_vendor != GpuVendor::Nvidia {
+            return Some(NrBlock::NotNvidia);
+        }
+        if let Some(driver) = self.nvidia_driver
+            && driver < NR_MIN_DRIVER
+        {
+            return Some(NrBlock::DriverTooOld(driver));
+        }
+        if !self.nr_runtime_present {
+            return Some(NrBlock::NoRuntime);
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NrBlock {
+    NeedsFork,
+    NotNvidia,
+    DriverTooOld(u32),
+    NoRuntime,
+}
+
+/// `59649` -> `"596.49"`.
+pub fn driver_label(hundredths: u32) -> String {
+    format!("{}.{:02}", hundredths / 100, hundredths % 100)
+}
+
+/// Scans `root` (the folder of `Legend-FAC.exe`) and, read-only, the game folder.
+pub fn scan(root: &Path, game_dir: Option<&Path>, nvidia_driver: Option<u32>) -> OptiScan {
+    let mut out = OptiScan {
+        nvidia_driver,
+        ..OptiScan::default()
+    };
+
+    for name in PROXY_NAMES {
+        let live = root.join(name);
+        let parked = root.join(format!("{name}{PARKED_SUFFIX}"));
+        if has_signature(&live) {
+            out.state = OptiState::Active;
+            out.proxy = Some((*name).to_owned());
+            break;
+        }
+        if has_signature(&parked) {
+            out.state = OptiState::Parked;
+            out.proxy = Some((*name).to_owned());
+        }
+    }
+
+    let ini = root.join(INI_NAME);
+    if ini.is_file() {
+        if let Ok(text) = fs::read_to_string(&ini) {
+            let flags = read_ini_flags(&text);
+            out.optifg_on = flags.optifg_on;
+            out.nr_supported = flags.nr_section;
+            out.nr_enabled = flags.nr_enabled;
+            if flags.nr_section {
+                out.variant = OptiVariant::NeuralRendering;
+            }
+        }
+        out.ini = Some(ini);
+    }
+
+    out.nr_runtime_present = root.join(NR_RUNTIME).is_file();
+    if !out.nr_runtime_present {
+        let candidates = [
+            root.join("nvngx.dll_dlssnr.dll"),
+            root.join("dlss").join(NR_RUNTIME),
+            root.join("dlss").join("nvngx.dll_dlssnr.dll"),
+        ];
+        out.nr_runtime_misplaced = candidates.into_iter().find(|p| p.is_file());
+    }
+
+    let core = root.join("D3D12Core.dll");
+    if core.is_file() {
+        out.foreign_d3d12core = Some(core);
+    }
+
+    let dlss = root.join("dlss");
+    if folder_has_optiscaler(&dlss) {
+        out.misplaced.push(dlss);
+    }
+    if let Some(game) = game_dir
+        && !paths_overlap(game, root)
+        && folder_has_optiscaler(game)
+    {
+        out.misplaced.push(game.to_path_buf());
+    }
+    out
+}
+
+fn folder_has_optiscaler(dir: &Path) -> bool {
+    dir.join(INI_NAME).is_file() || PROXY_NAMES.iter().any(|n| has_signature(&dir.join(n)))
+}
+
+/// Whether `path` is a file that names OptiScaler in its bytes (tells an
+/// OptiScaler `dxgi.dll` apart from ReShade, Special K or the system DLL).
+fn has_signature(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 256 * 1024 * 1024 {
+        return false;
+    }
+    fs::read(path).is_ok_and(|bytes| contains(&bytes, SIGNATURE))
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let mut at = 0usize;
+    while let Some(pos) = haystack[at..].iter().position(|&b| b == first) {
+        let start = at + pos;
+        if haystack[start + 1..].starts_with(rest) {
+            return true;
+        }
+        at = start + 1;
+        if at >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct IniFlags {
+    optifg_on: bool,
+    nr_section: bool,
+    nr_enabled: bool,
+}
+
+fn read_ini_flags(text: &str) -> IniFlags {
+    let mut flags = IniFlags::default();
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_ascii_lowercase();
+            if section == "dlssnr" {
+                flags.nr_section = true;
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value
+            .split([';', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match (section.as_str(), key.as_str()) {
+            ("framegen", "enabled") if value == "true" => flags.optifg_on = true,
+            // Older OptiScaler builds: `FGType=optifg` / `nukems`.
+            ("framegen", "fgtype") if !matches!(value.as_str(), "" | "auto" | "nofg" | "nofg0") => {
+                flags.optifg_on = true;
+            }
+            ("dlssnr", "enabled") => flags.nr_enabled = value == "true",
+            _ => {}
+        }
+    }
+    flags
+}
+
+fn refuse_game_folder(root: &Path, game_dir: Option<&Path>) -> Result<()> {
+    if let Some(game) = game_dir
+        && paths_overlap(root, game)
+    {
+        bail!("refusing to change files inside the read-only game folder");
+    }
+    Ok(())
+}
+
+/// Turns OptiScaler on or off by renaming its proxy DLL (`dxgi.dll` <->
+/// `dxgi.dll.legend-off`). `OptiScaler.ini` and everything else stay as they are.
+pub fn set_enabled(root: &Path, proxy: &str, enable: bool, game_dir: Option<&Path>) -> Result<()> {
+    refuse_game_folder(root, game_dir)?;
+    if !PROXY_NAMES.contains(&proxy) {
+        bail!("{proxy} is not an OptiScaler proxy name");
+    }
+    let live = root.join(proxy);
+    let parked = root.join(format!("{proxy}{PARKED_SUFFIX}"));
+    let (from, to) = if enable { (&parked, &live) } else { (&live, &parked) };
+    if !from.is_file() {
+        bail!("{} not found", from.display());
+    }
+    if to.exists() {
+        bail!("{} already exists; remove it first", to.display());
+    }
+    fs::rename(from, to).with_context(|| {
+        format!("renaming {} (close the game first if it is running)", from.display())
+    })
+}
+
+/// Moves a foreign `D3D12Core.dll` from beside `Legend-FAC.exe` into
+/// `_legend-parked\` so it cannot replace Legend's Agility SDK. Returns the new path.
+pub fn park_foreign_d3d12core(root: &Path, game_dir: Option<&Path>) -> Result<PathBuf> {
+    refuse_game_folder(root, game_dir)?;
+    let core = root.join("D3D12Core.dll");
+    if !core.is_file() {
+        bail!("no D3D12Core.dll beside Legend-FAC.exe");
+    }
+    let dir = root.join(PARK_DIR);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut target = dir.join("D3D12Core.dll");
+    if target.exists() {
+        target = dir.join(format!("D3D12Core.{}.dll", unix_secs()));
+    }
+    fs::rename(&core, &target).with_context(|| format!("moving {}", core.display()))?;
+    Ok(target)
+}
+
+/// Sets `[DlssNr] Enabled` in `OptiScaler.ini` and changes nothing else. A
+/// byte-verified copy of the old file goes to `_legend-backups\` first.
+/// Returns the backup path.
+pub fn set_nr_enabled(root: &Path, enable: bool, game_dir: Option<&Path>) -> Result<PathBuf> {
+    refuse_game_folder(root, game_dir)?;
+    let ini = root.join(INI_NAME);
+    let original = fs::read(&ini).with_context(|| format!("reading {}", ini.display()))?;
+    let text = String::from_utf8(original.clone()).context("OptiScaler.ini is not UTF-8")?;
+
+    let backup_dir = root.join(BACKUP_DIR);
+    fs::create_dir_all(&backup_dir).with_context(|| format!("creating {}", backup_dir.display()))?;
+    let backup = backup_dir.join(format!("OptiScaler.ini.{}.bak", unix_secs()));
+    fs::write(&backup, &original).with_context(|| format!("writing {}", backup.display()))?;
+    if fs::read(&backup).ok().as_deref() != Some(original.as_slice()) {
+        bail!("backup {} could not be verified; OptiScaler.ini left unchanged", backup.display());
+    }
+
+    let updated = with_nr_enabled(&text, enable);
+    let tmp = root.join(format!("{INI_NAME}.legend-tmp"));
+    fs::write(&tmp, updated.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, &ini).with_context(|| format!("replacing {}", ini.display()))?;
+    Ok(backup)
+}
+
+/// The ini text with `[DlssNr] Enabled` set; every other byte is kept.
+fn with_nr_enabled(text: &str, enable: bool) -> String {
+    let value = if enable { "true" } else { "false" };
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+
+    let mut in_nr = false;
+    let mut header: Option<usize> = None;
+    let mut section_end: Option<usize> = None;
+    for (i, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            if in_nr {
+                section_end = Some(i);
+                break;
+            }
+            in_nr = name.trim().eq_ignore_ascii_case("DlssNr");
+            if in_nr {
+                header = Some(i);
+            }
+            continue;
+        }
+        if in_nr
+            && !line.starts_with(';')
+            && let Some((key, _)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("Enabled")
+        {
+            let indent_len = raw.len() - raw.trim_start().len();
+            let indent = &raw[..indent_len];
+            let key_text = raw.trim_start().split('=').next().unwrap_or("Enabled");
+            let ending = if raw.ends_with("\r\n") {
+                "\r\n"
+            } else if raw.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            lines[i] = format!("{indent}{key_text}={value}{ending}");
+            return lines.concat();
+        }
+    }
+
+    match header {
+        Some(h) => {
+            let at = section_end.unwrap_or(lines.len());
+            let _ = h;
+            if at > 0 && !lines[at - 1].ends_with('\n') {
+                lines[at - 1].push_str(newline);
+            }
+            lines.insert(at, format!("Enabled={value}{newline}"));
+            lines.concat()
+        }
+        None => {
+            let mut out = lines.concat();
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(newline);
+            }
+            out.push_str(&format!("{newline}[DlssNr]{newline}Enabled={value}{newline}"));
+            out
+        }
+    }
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// One download link the launcher can offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModLink {
+    pub name: &'static str,
+    pub url: &'static str,
+    /// Not from NVIDIA or the OptiScaler project itself.
+    pub third_party: bool,
+}
+
+pub const LINK_DLSS: ModLink = ModLink {
+    name: "NVIDIA DLSS",
+    url: crate::config::NVIDIA_DLSS_URL,
+    third_party: false,
+};
+pub const LINK_STREAMLINE: ModLink = ModLink {
+    name: "NVIDIA Streamline",
+    url: crate::config::NVIDIA_STREAMLINE_URL,
+    third_party: false,
+};
+pub const LINK_OPTISCALER: ModLink = ModLink {
+    name: "OptiScaler",
+    url: "https://github.com/optiscaler/OptiScaler/releases",
+    third_party: false,
+};
+pub const LINK_DLSS_UNLOCKED: ModLink = ModLink {
+    name: "dlss-unlocked",
+    url: "https://github.com/ShyVortex/dlss-unlocked/releases",
+    third_party: true,
+};
+pub const LINK_NUKEM: ModLink = ModLink {
+    name: "dlssg-to-fsr3",
+    url: "https://github.com/Nukem9/dlssg-to-fsr3/releases",
+    third_party: true,
+};
+
+/// Links matched to the detected GPU. NVIDIA DLSS / Streamline only appear
+/// while they are missing; OptiScaler links only while OptiScaler is absent.
+pub fn recommended_links(hw: &HardwareProbe, opti_present: bool) -> Vec<ModLink> {
+    let mut out = Vec::new();
+    let nvidia = hw.gpu_vendor == GpuVendor::Nvidia;
+    let arch = if nvidia {
+        classify_nvidia_arch(&hw.gpu_name)
+    } else {
+        NvidiaArch::Other
+    };
+    let rtx = nvidia && arch != NvidiaArch::Other;
+    if rtx && !hw.dlss_present {
+        out.push(LINK_DLSS);
+    }
+    if nvidia
+        && matches!(arch, NvidiaArch::Blackwell | NvidiaArch::Ada)
+        && (!hw.streamline_present || !hw.dlss_fg_present)
+    {
+        out.push(LINK_STREAMLINE);
+    }
+    if opti_present {
+        return out;
+    }
+    out.push(LINK_OPTISCALER);
+    match (hw.gpu_vendor, arch) {
+        (GpuVendor::Nvidia, NvidiaArch::Ada) => out.push(LINK_DLSS_UNLOCKED),
+        (GpuVendor::Nvidia, NvidiaArch::AmpereTuring) => {
+            out.push(LINK_DLSS_UNLOCKED);
+            out.push(LINK_NUKEM);
+        }
+        (GpuVendor::Amd | GpuVendor::Intel, _) => out.push(LINK_DLSS_UNLOCKED),
+        _ => {}
+    }
+    out
+}
+
+/// NVIDIA's display driver version (hundredths) from the DXGI user-mode driver
+/// version of the NVIDIA adapter with the most dedicated memory.
+#[cfg(windows)]
+pub fn detect_nvidia_driver() -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
+    use windows::core::Interface;
+
+    // SAFETY: plain DXGI factory / adapter queries; every COM object is released on drop.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut best: Option<(usize, i64)> = None;
+        for index in 0..16u32 {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.VendorId != 0x10DE {
+                continue;
+            }
+            let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) else {
+                continue;
+            };
+            if best.is_none_or(|(mem, _)| desc.DedicatedVideoMemory > mem) {
+                best = Some((desc.DedicatedVideoMemory, umd));
+            }
+        }
+        best.map(|(_, umd)| nvidia_umd_to_hundredths(umd as u64))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_nvidia_driver() -> Option<u32> {
+    None
+}
+
+/// `32.0.15.9649` -> `59649` (596.49): NVIDIA's version is the last digit of
+/// the third part followed by the fourth part.
+pub fn nvidia_umd_to_hundredths(version: u64) -> u32 {
+    let third = (version >> 16) & 0xFFFF;
+    let fourth = version & 0xFFFF;
+    ((third % 10) * 10_000 + fourth) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("legend-opti-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_proxy(path: &Path) {
+        let mut bytes = vec![0u8; 4096];
+        bytes.extend_from_slice(b"...OptiScaler v0.9.5...");
+        bytes.extend_from_slice(&[0u8; 512]);
+        fs::write(path, bytes).unwrap();
+    }
+
+    const INI: &str = "[FrameGen]\r\n; Enables Frame Generation\r\nEnabled=auto\r\nFGOutput=fsrfg\r\n\r\n[DlssNr]\r\nSkinProtection=false\r\n; Enabled=true in a comment must not count\r\nEnabled=auto\r\nPreload=auto\r\n\r\n[Log]\r\nLogLevel=2\r\n";
+
+    #[test]
+    fn umd_version_maps_to_nvidia_driver_numbers() {
+        let v = |a: u64, b: u64, c: u64, d: u64| (a << 48) | (b << 32) | (c << 16) | d;
+        assert_eq!(nvidia_umd_to_hundredths(v(32, 0, 15, 9649)), 59_649);
+        assert_eq!(nvidia_umd_to_hundredths(v(32, 0, 16, 1088)), NR_MIN_DRIVER);
+        assert_eq!(nvidia_umd_to_hundredths(v(32, 0, 16, 1664)), NR_RECOMMENDED_DRIVER);
+        assert_eq!(driver_label(59_649), "596.49");
+        assert_eq!(driver_label(61_088), "610.88");
+    }
+
+    #[test]
+    fn ini_flags_read_optifg_and_neural_rendering_and_ignore_comments() {
+        let flags = read_ini_flags(INI);
+        assert_eq!(flags, IniFlags { optifg_on: false, nr_section: true, nr_enabled: false });
+        let on = INI.replace("Enabled=auto\r\nFGOutput", "Enabled=true\r\nFGOutput").replace(
+            "Enabled=auto\r\nPreload",
+            "Enabled=true\r\nPreload",
+        );
+        let flags = read_ini_flags(&on);
+        assert!(flags.optifg_on && flags.nr_enabled);
+        assert!(read_ini_flags("[FrameGen]\nFGType=optifg\n").optifg_on);
+        assert!(!read_ini_flags("[FrameGen]\nFGType=nofg\n").optifg_on);
+    }
+
+    #[test]
+    fn nr_switch_changes_only_its_own_line_and_keeps_a_verified_backup() {
+        let root = temp_root("nr");
+        fs::write(root.join(INI_NAME), INI).unwrap();
+        let backup = set_nr_enabled(&root, true, None).unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), INI);
+        let after = fs::read_to_string(root.join(INI_NAME)).unwrap();
+        assert_eq!(
+            after,
+            INI.replace("Enabled=auto\r\nPreload", "Enabled=true\r\nPreload"),
+            "only [DlssNr] Enabled may change"
+        );
+        assert!(read_ini_flags(&after).nr_enabled);
+        assert!(!read_ini_flags(&after).optifg_on);
+
+        set_nr_enabled(&root, false, None).unwrap();
+        assert!(!read_ini_flags(&fs::read_to_string(root.join(INI_NAME)).unwrap()).nr_enabled);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nr_switch_adds_the_key_or_section_when_missing() {
+        assert_eq!(with_nr_enabled("[DlssNr]\nPreload=auto\n[Log]\n", true), "[DlssNr]\nPreload=auto\nEnabled=true\n[Log]\n");
+        assert_eq!(with_nr_enabled("[Log]\r\nLogLevel=2", false), "[Log]\r\nLogLevel=2\r\n\r\n[DlssNr]\r\nEnabled=false\r\n");
+    }
+
+    #[test]
+    fn scan_toggle_and_conflicts_never_touch_the_game_folder() {
+        let root = temp_root("scan");
+        let game = temp_root("game");
+        fake_proxy(&root.join("dxgi.dll"));
+        fs::write(root.join(INI_NAME), INI).unwrap();
+        fs::write(root.join("D3D12Core.dll"), b"foreign").unwrap();
+        fs::create_dir_all(root.join("dlss")).unwrap();
+        fs::write(root.join("dlss").join(INI_NAME), INI).unwrap();
+        fs::write(root.join("nvngx.dll_dlssnr.dll"), b"nr").unwrap();
+        fs::write(game.join(INI_NAME), INI).unwrap();
+        // A non-OptiScaler dxgi.dll (ReShade, ...) in the game folder is not OptiScaler.
+        fs::write(game.join("winmm.dll"), b"reshade").unwrap();
+
+        let scan1 = scan(&root, Some(&game), Some(59_649));
+        assert_eq!(scan1.state, OptiState::Active);
+        assert_eq!(scan1.proxy.as_deref(), Some("dxgi.dll"));
+        assert_eq!(scan1.variant, OptiVariant::NeuralRendering);
+        assert!(scan1.foreign_d3d12core.is_some());
+        assert_eq!(scan1.misplaced.len(), 2);
+        assert!(scan1.nr_runtime_misplaced.is_some() && !scan1.nr_runtime_present);
+        assert_eq!(scan1.conflict_count(), 3);
+        let nvidia = HardwareProbe { gpu_vendor: GpuVendor::Nvidia, ..HardwareProbe::default() };
+        assert_eq!(scan1.nr_block(&nvidia), Some(NrBlock::DriverTooOld(59_649)));
+
+        set_enabled(&root, "dxgi.dll", false, Some(&game)).unwrap();
+        assert!(root.join("dxgi.dll.legend-off").is_file() && !root.join("dxgi.dll").exists());
+        assert_eq!(scan(&root, Some(&game), None).state, OptiState::Parked);
+        set_enabled(&root, "dxgi.dll", true, Some(&game)).unwrap();
+        assert_eq!(scan(&root, Some(&game), None).state, OptiState::Active);
+        assert_eq!(fs::read_to_string(root.join(INI_NAME)).unwrap(), INI, "toggling keeps the ini");
+
+        let parked = park_foreign_d3d12core(&root, Some(&game)).unwrap();
+        assert!(parked.is_file() && !root.join("D3D12Core.dll").exists());
+
+        // The game folder is read-only: every write refuses it.
+        assert!(set_enabled(&game, "dxgi.dll", false, Some(&game)).is_err());
+        assert!(set_nr_enabled(&game, true, Some(&game)).is_err());
+        assert!(park_foreign_d3d12core(&game, Some(&game)).is_err());
+        assert_eq!(fs::read_to_string(game.join(INI_NAME)).unwrap(), INI);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn links_match_the_gpu_and_mark_third_party_mods() {
+        let gpu = |name: &str, vendor| HardwareProbe { gpu_name: name.to_owned(), gpu_vendor: vendor, ..HardwareProbe::default() };
+        let names = |links: Vec<ModLink>| links.iter().map(|l| l.name).collect::<Vec<_>>();
+
+        assert_eq!(
+            names(recommended_links(&gpu("NVIDIA GeForce RTX 5080", GpuVendor::Nvidia), false)),
+            ["NVIDIA DLSS", "NVIDIA Streamline", "OptiScaler"]
+        );
+        assert_eq!(
+            names(recommended_links(&gpu("NVIDIA GeForce RTX 4080", GpuVendor::Nvidia), false)),
+            ["NVIDIA DLSS", "NVIDIA Streamline", "OptiScaler", "dlss-unlocked"]
+        );
+        assert_eq!(
+            names(recommended_links(&gpu("NVIDIA GeForce RTX 3060 Ti", GpuVendor::Nvidia), false)),
+            ["NVIDIA DLSS", "OptiScaler", "dlss-unlocked", "dlssg-to-fsr3"]
+        );
+        assert_eq!(names(recommended_links(&gpu("AMD Radeon RX 7600", GpuVendor::Amd), false)), ["OptiScaler", "dlss-unlocked"]);
+        assert_eq!(names(recommended_links(&gpu("NVIDIA GeForce GTX 1660", GpuVendor::Nvidia), false)), ["OptiScaler"]);
+
+        let full = HardwareProbe { dlss_present: true, dlss_fg_present: true, streamline_present: true, ..gpu("NVIDIA GeForce RTX 4080", GpuVendor::Nvidia) };
+        assert!(recommended_links(&full, true).is_empty());
+        let third: Vec<bool> = [LINK_DLSS_UNLOCKED, LINK_NUKEM, LINK_OPTISCALER, LINK_DLSS]
+            .iter()
+            .map(|l| l.third_party)
+            .collect();
+        assert_eq!(third, [true, true, false, false]);
+        assert!(recommended_links(&full, false).iter().all(|l| l.url.starts_with("https://github.com/")));
+    }
+}
