@@ -4540,6 +4540,63 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`fma_split`] as if `LARP_FMA_SPLIT` turned it on
+    /// (`Some(true)`) or off (`Some(false)`), whatever the environment and the host say.
+    pub(super) static TEST_FMA_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_FMA_SPLIT`'s value: `0`, `off`, `false` or `no` turn it off, `1`, `on`, `true` or `yes`
+/// on; unset, blank or unrecognized keeps `nvidia` (on only for an NVIDIA host).
+pub(super) fn fma_split_for(env: Option<&str>, nvidia: bool) -> bool {
+    match env.map(str::trim) {
+        Some(s)
+            if s == "0"
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(s)
+            if s == "1"
+                || s.eq_ignore_ascii_case("on")
+                || s.eq_ignore_ascii_case("true")
+                || s.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        _ => nvidia,
+    }
+}
+
+/// `LARP_FMA_SPLIT` (on for an NVIDIA host, off elsewhere unless set; `=0` gives the old form
+/// everywhere): whether the console's fused f32 multiply-adds ([`Lower::fused`]) become a
+/// multiply and an add instead of DXIL `FMad`.
+///
+/// A tiled shadow pass (`0xab5455fc6abb804f`, `CS_ShadowRenderTiledCascadesAlpha`) rebuilds a
+/// normal from differences of nearly equal products with a chain of `v_fma_f32`; under `FMad`
+/// on NVIDIA, sunlit faces and skin came out shadowed in hard 16 x 16 blocks and an X-shaped
+/// cross, while its twin (`0x922e1d0ee1e19a85`), with unfused `v_mad_f32`, was fine. Idea from
+/// `dsvk/bandaid`, as ported to `RicerBoy/DropItLikeItsHot` (`3cce948`, `levers.rs`
+/// `fma_split`, `Lower::fused`), GPL-3.0-or-later; written again for this translator.
+///
+/// Measured here (`tests/fma_split_oracle.rs`, RTX 4080): `FMad` on that host *is* the fused
+/// result bit for bit, as the console's `v_fma_f32` is, and the pair keeps two roundings. So the
+/// split trades console-exact arithmetic for the picture, only where the artifact was seen:
+/// on AMD, whose `FMad` is the same fused instruction as the console's, it would only lose
+/// exactness, and nothing shows the artifact there or on Intel.
+pub fn fma_split() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FMA_SPLIT.get() {
+        return on;
+    }
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var("LARP_FMA_SPLIT").ok());
+    fma_split_for(env.as_deref(), host_nvidia())
+}
+
 /// Whether the host GPU is AMD on native Windows (not Wine/Proton); see [`set_host_amd`].
 static HOST_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -7622,6 +7679,24 @@ impl<'a> Lower<'a> {
             46,
             &[a, b, c],
         )
+    }
+
+    /// The console's fused f32 multiply-add `a * b + c` (`v_fma_f32`, `v_fmaak_f32`,
+    /// `v_fmamk_f32`, `v_fmac_f32`): with [`fma_split`], a multiply then an add, each rounded
+    /// (a DXIL `FMul` and `FAdd` carry no fast-math flags, so the driver keeps them apart);
+    /// without, DXIL `FMad`, which the driver may fuse.
+    ///
+    /// Only these four take it. `v_mad_*`/`v_mac_*` are a multiply and an add already; f16,
+    /// f64 and mixed-precision multiply-adds, `v_div_fmas_f32`, the attribute interpolation
+    /// and the double-word FMA of [`Self::norm_quotient`] (which needs one rounding) keep
+    /// `FMad`.
+    fn fused(&mut self, a: V, b: V, c: V) -> V {
+        if !fma_split() {
+            return self.fmad(a, b, c);
+        }
+        let blk = self.cur;
+        let m = self.s.m.bin(blk, Bin::Mul, a, b);
+        self.s.m.bin(blk, Bin::Add, m, c)
     }
 
     /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
@@ -13823,9 +13898,10 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
+                // shortcut: DXIL has no fused f32 multiply-add: a product and a sum
+                // (`LARP_FMA_SPLIT`, on for NVIDIA), or FMad, which the driver may fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = self.fmad(a, bb, cc);
+                let r = self.fused(a, bb, cc);
                 float(self, r)
             }
             "v_div_scale_f32" => {
@@ -13985,7 +14061,7 @@ impl<'a> Lower<'a> {
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
                 let acc = self.float_of(acc)?;
                 let r = match name {
-                    "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_fmac_f32" => self.fused(a, bb, acc),
                     "v_mac_f32" => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -20128,6 +20204,95 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    /// A program with the four fused f32 multiply-adds the switch covers, each into its own
+    /// register with a product of its own (equal products would be one value), summed into `v0`
+    /// so none is dropped: `v_fma_f32 v6`, `v_fmac_f32 v7`, `v_fmamk_f32 v8`, `v_fmaak_f32 v9`.
+    fn four_fused_body() -> Vec<u32> {
+        let mut body = vec![vop1(0x001, 7, 256 + 4)]; // v7 = v4: the accumulator of v_fmac
+        body.extend_from_slice(&vop3(0x14b, 6, 256 + 1, 256 + 2, 256 + 3)); // v6 = v1 * v2 + v3
+        body.push(vop2(0x2b, 7, 3, 256 + 2)); // v7 = v2 * v3 + v7
+        body.extend_from_slice(&[vop2(0x2c, 8, 3, 256 + 1), 0x4040_0000]); // v8 = v1 * 3.0 + v3
+        body.extend_from_slice(&[vop2(0x2d, 9, 3, 256 + 1), 0x3F00_0000]); // v9 = v1 * v3 + 0.5
+        body.push(vop2(0x03, 0, 7, 256 + 6)); // v0 = v6 + v7
+        body.push(vop2(0x03, 0, 0, 256 + 8)); // v0 = v8 + v0
+        body.push(vop2(0x03, 0, 0, 256 + 9)); // v0 = v9 + v0
+        body
+    }
+
+    /// The `dx.op.tertiary.f32` declarations of a program, its float multiplies and adds
+    /// (LLVM binop opcodes 2 and 0; the integer ones of the fixed prelude are the same in both
+    /// lowerings of one body, so the counts are compared between two) and the binops that
+    /// carry fast-math flags (a fourth operand).
+    fn float_shape(dxil: &[u8]) -> (usize, usize, usize, usize) {
+        let fmads = dxil_names(dxil).iter().filter(|n| *n == "dx.op.tertiary.f32").count();
+        let (mut muls, mut adds, mut flagged) = (0, 0, 0);
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(12) && code == 2 {
+                match ops.get(2) {
+                    Some(2) => muls += 1,
+                    Some(0) => adds += 1,
+                    _ => {}
+                }
+                if ops.len() > 3 {
+                    flagged += 1;
+                }
+            }
+        });
+        (fmads, muls, adds, flagged)
+    }
+
+    fn emit_four_fused(split: bool) -> Vec<u8> {
+        super::TEST_FMA_SPLIT.set(Some(split));
+        let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &four_fused_body());
+        super::TEST_FMA_SPLIT.set(None);
+        dxil
+    }
+
+    /// `LARP_FMA_SPLIT` (on): the four fused f32 multiply-adds become a multiply and an add
+    /// with no fast-math flag (the driver may then not fuse them again), and with it off they
+    /// are DXIL `FMad` as before.
+    #[test]
+    fn fma_split_turns_the_four_fused_multiply_adds_into_a_multiply_and_an_add() {
+        let (off_fmad, off_mul, off_add, off_flagged) = float_shape(&emit_four_fused(false));
+        let (on_fmad, on_mul, on_add, on_flagged) = float_shape(&emit_four_fused(true));
+        assert_eq!(off_fmad, 1, "FMad is declared once and called four times");
+        assert_eq!(on_fmad, 0, "no FMad left with the split");
+        assert_eq!(on_mul, off_mul + 4, "one multiply each");
+        assert_eq!(on_add, off_add + 4, "one add each");
+        assert_eq!((off_flagged, on_flagged), (0, 0), "no fast-math flag anywhere");
+    }
+
+    /// What the switch does not touch: `v_mad_f32` is a multiply and an add already, and
+    /// `v_fma_f16` keeps `FMad`, so the DXIL is the same with the split on or off.
+    #[test]
+    fn fma_split_leaves_mad_and_half_precision_alone() {
+        let body = |split: bool| {
+            super::TEST_FMA_SPLIT.set(Some(split));
+            let mut body = Vec::new();
+            body.extend_from_slice(&vop3(0x141, 6, 256 + 1, 256 + 2, 256 + 3)); // v_mad_f32
+            body.extend_from_slice(&vop3(0x34b, 7, 256 + 1, 256 + 2, 256 + 3)); // v_fma_f16
+            body.push(vop2(0x03, 0, 7, 256 + 6));
+            let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body);
+            super::TEST_FMA_SPLIT.set(None);
+            dxil
+        };
+        assert_eq!(body(true), body(false));
+    }
+
+    #[test]
+    fn fma_split_is_on_for_nvidia_unless_set() {
+        for env in [None, Some(""), Some("garbage")] {
+            assert!(super::fma_split_for(env, true), "{env:?}: NVIDIA's default");
+            assert!(!super::fma_split_for(env, false), "{env:?}: other hosts keep FMad");
+        }
+        for on in ["1", "on", " YES ", "true"] {
+            assert!(super::fma_split_for(Some(on), false), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "No"] {
+            assert!(!super::fma_split_for(Some(off), true), "{off:?}");
+        }
     }
 }
 

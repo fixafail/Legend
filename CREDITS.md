@@ -34,3 +34,11 @@ credits the original DILIH filled-level and culling work (827990626 and
 d9bfc1cf9) and NoneNameDev/SomeRandomGame 82d9a95 for copy ordering
 (GPL-3.0-or-later). Legend verifies sparse reads in the upload, rotates
 pending checks and reuses the existing descriptor and submission paths.
+
+## Fused multiply-add split (`LARP_FMA_SPLIT`)
+
+The finding that the tiled cascade shadow program `ab5455fc6abb804f` rebuilds its normal wrongly under DXIL `FMad` on NVIDIA, and the remedy of a multiply then an add
+without fast-math flags, come from the bandaid larp fork (`dsvk/bandaid`, GPL-3.0-or-later) as ported to
+[RicerBoy/DropItLikeItsHot 3cce948](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
+(`crates/larp-shader/src/emit/levers.rs` `fma_split`, `Lower::fused`; GPL-3.0-or-later). Legend writes it again for its own
+translator, limits the default to NVIDIA hosts, and keeps `FMad` for the double-word normalisation FMA that needs one rounding.
