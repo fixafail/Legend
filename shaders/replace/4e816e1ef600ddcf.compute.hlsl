@@ -10,10 +10,11 @@
 // translation's handles, with this host's view heap clamps (null slot 999999); user data b0 space0, 12
 // dwords; [WaveSize(32)] [numthreads(64, 1, 1)]: the console wave of 64 lanes (the group) runs as two host
 // waves of 32, each taking its first console lane from a group-shared counter behind the entry's barrier.
-// (A structural comparison of that text with the translation differs in one count, raw stores 22
-// against 26, with the dwords stored equal, 42: the translation's two stores of three dwords, 0x1ed8 onward,
-// are three stores each here.) These changes, each marked where it is:
-// - site 1 (console E 0x1460, X 0x1c18, node test 0x1700):
+// The initial LDS word and the wave counter are separate from the
+// broadcast and reduction slots below. After the ray query, both halves
+// participate in the Wave64 reduction before lane zero updates the tile.
+// Changes from the generated shader:
+//// - site 1 (console E 0x1460, X 0x1c18, node test 0x1700):
 //   the walk is one host query of structure view 0 at t248 space1 (4e816e1ef600ddcf.compute.views: the
 //   view at console slot 1 +0x60, loaded at 0x138c, root parameter 1 dword 24). Flags FORCE_OPAQUE |
 //   ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES (the cull multiplier at 0x19f8 is 1; the
@@ -32,22 +33,15 @@
 //   region) they keep their values at E, as the translation's walk keeps them.
 //   The root load before E (header +48, 0x1414), the walk's stack bottom (0x1440) and the walk's group-shared
 //   stack go with the walk, and so do the three meetings of the host waves that served only it (around the
-//   stack bottom's write, and at the walk region's exit). The four meetings around the program's own LDS
-//   accesses stay (dword 0: the write at 0xc4, the read at 0x1ef0, the write at 0x2238, the read at 0x2334);
-//   the group-shared array is that dword and the host waves' counter.
+//   stack bottom's write, and at the walk region's exit). Dword 0 still
+//   carries the tile at 0xc4, 0x1ef0, 0x2238 and 0x2334.
 // - the iteration cap. The walk counts its passes per console wave (s11, 0x162c) and past 0xfffe (0x1634)
 //   ends the walk with v34 all ones in every lane still walking; the code after X takes such a lane as a hit
 //   (0x1c40-0x1c50): v28 its current t max, v31 0 (shadowed). A host query has no cap and runs to its
 //   first hit or a miss: no lane is shadowed for reaching the cap.
 // - title memory by address (t254 memory_pages, u253 memory_faults, the copies through memory_copy_*), which
-//   only the walk read, is not declared: no read of title memory by address is left.
-// The rest is the translation as it came: every name is a number of the decompile; the stores (two of three
-// dwords, four texture stores, four atomics) are the translation's.
-//
-// Not established: the cross-lane code after X is the translation's, and its ballots, minimum and sums are
-// each host wave's over its 32 lanes where the console's are over the wave's 64; whether the tile's results
-// then stand for both halves. The read at 0x1ef0 uses v7, set to zero at 0x1ee0 in the active lanes.
-// The unconditional HLSL load uses that same valid address even in lanes that discard its result.
+//   only the walk read, is not declared: no read of title memory by address is left.// - the minimum, quantized equality and moments at 0x1d0c-0x1ec4 use both
+//   halves. Only the original lane (0, 0) allocates and writes records.
 
 #include "view_heap_layout.hlsli"
 
@@ -88,9 +82,7 @@ struct SPIRV_Cross_Input
     uint3 gl_WorkGroupID : SV_GroupID;
 };
 
-// Dword 0: the program's own (console LDS dword 0: 0xc4, 0x1ef0, 0x2238, 0x2334); dword 1: the host waves'
-// counter (two host waves of 32 per console wave take their first console lane from it).
-groupshared uint _65[2];
+#include "shadow_fullres_tile.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -103,16 +95,12 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
-void comp_main()
+void comp_main(uint group_index)
 {
     uint4 _78 = asuint(_58_m0[1u]);
-    _65[1u] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    uint _93;
-    InterlockedAdd(_65[1u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _93);
-    uint _94 = WaveReadLaneFirst(_93);
-    uint _96 = (_94 + WaveGetLaneIndex()) % 8u;
-    uint _101 = ((_94 + WaveGetLaneIndex()) / 8u) % 8u;
+    uint _204 = fullres_lane(group_index);
+    uint _96 = _204 % 8u;
+    uint _101 = _204 / 8u;
     uint _102 = _78.y;
     uint _121 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _122 = min(_121, NULL_SLOT);
@@ -128,18 +116,19 @@ void comp_main()
     float2 _185 = asfloat(uint2(_178, _181));
     uint _187 = asuint(_185.x);
     uint _189 = asuint(_185.y);
-    bool _190 = (_101 << 3u) == (-_96);
-    uint _191 = WaveReadLaneFirst(_189);
-    uint _192 = WaveReadLaneFirst(_187);
+    bool _190 = _204 == 0u;
+    if (_190)
+        fullres_record = uint2(_187, _189);
     GroupMemoryBarrierWithGroupSync();
-    uint _204 = (_94 + WaveGetLaneIndex()) & 63u;
+    uint _191 = fullres_record.y;
+    uint _192 = fullres_record.x;
     uint4 _208 = asuint(_58_m0[2u]);
     uint _209 = _208.x;
     uint _210 = _208.y;
     uint _211 = _208.z;
     if (_190)
     {
-        _65[(_190 ? 0u : _187) >> 2u] = _190 ? _192 : _189;
+        _65[0u] = _192;
     }
     uint _216 = (_191 >> 11u) & 2047u;
     uint _222 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 128u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -1126,21 +1115,11 @@ void comp_main()
     float _2185 = asfloat(_2162 ? asuint(_2181) : _2100);
     precise float _2186 = _2184 * _2185;
     uint _6079;
-    uint _6080;
-    uint _6081;
-    uint _6082;
-    uint _6083;
-    uint _6084;
     uint _6085;
     uint _6086;
     if ((_2160 & 268435456u) == 0u)
     {
         _6079 = _2104;
-        _6080 = _609;
-        _6081 = _435;
-        _6082 = _437;
-        _6083 = _373;
-        _6084 = _332;
         _6085 = _2162 ? 3296329728u : _2102;
         _6086 = _2162 ? 1065353216u : _2105;
     }
@@ -1437,18 +1416,10 @@ void comp_main()
         bool _3110 = 0u != _3109;
         uint _3111 = _2162 ? 0u : _2105;
         uint _3112 = _2162 ? 3296329728u : _2916;
-        uint4 _3116 = WaveActiveBallot(_2091 ? false : (_2092 ? false : (!_3110)));
-        uint _3117 = _3116.x;
-        bool _3118 = _204 >= 32u;
         uint _7553;
-        uint _7554;
-        uint _7555;
-        uint _7556;
-        uint _7557;
-        uint _7558;
         uint _7559;
         uint _7560;
-        if ((countbits(_3118 ? 0u : _3117) + countbits(_3118 ? _3117 : 0u)) != 0u)
+        if (fullres_walk_needed(_204, _2162 && !_3110))
         {
             uint _3125 = _370 + 104u;
             uint _3127 = _370 + 496u;
@@ -1661,7 +1632,6 @@ void comp_main()
             // _3785 (v9, committed triangle pointer, 0 at E) 1 on a hit, else 0; _3783 (v8) the committed t on a hit,
             // else t max at E; _3823 (v34, all ones at the iteration cap) 0: a query has no cap. _3779 (v5), _3787 (v10),
             // _3811 (v28) and _3817 (v31) are read after X only in the lanes that did not walk: their values at E.
-            // _7549, the translator's loop guard: as for a walk that ended.
             uint _3779 = _3688;
             uint _3783 = _3684;
             uint _3785 = _2162 ? 0u : _3003;
@@ -1669,7 +1639,6 @@ void comp_main()
             uint _3811 = _3112;
             uint _3817 = _3111;
             uint _3823 = _2162 ? 0u : _2326;
-            bool _7549 = true;
             RayDesc _ray1 = {float3(asfloat(_3107), asfloat(_3103), asfloat(_3099)), 0.0f, float3(asfloat(_2906), asfloat(_2907), asfloat(_2919)), asfloat(_3684)};
             if (_2162 && ray_valid(_ray1))
             {
@@ -1686,7 +1655,6 @@ void comp_main()
             uint _6064;
             uint _6071;
             uint _6076;
-            if (_7549)
             {
                 // (the meeting after the walk's region goes with the walk's stack)
                 _6064 = _2162 ? ((_2091 ? false : (_2092 ? false : (0u != _3785))) ? (_2162 ? ((_2091 ? false : (_2092 ? false : (4u > (_2162 ? (4u & _3785) : _3779)))) ? 1u : 2u) : _3779) : 0u) : _3779;
@@ -1694,41 +1662,25 @@ void comp_main()
                 _6071 = _2162 ? ((_2091 ? false : (_2092 ? false : _6067)) ? _3783 : 3296329728u) : _3811;
                 _6076 = _2162 ? ((_2091 ? false : (_2092 ? false : (_3110 || _6067))) ? 0u : 1065353216u) : _3817;
             }
-            else
-            {
-                return;
-            }
             _7553 = _6064;
-            _7554 = _3783;
-            _7555 = _3785;
-            _7556 = _3787;
-            _7557 = _2906;
-            _7558 = _2907;
             _7559 = _6071;
             _7560 = _6076;
         }
         else
         {
             _7553 = _3089;
-            _7554 = _3109;
-            _7555 = _3003;
-            _7556 = _3010;
-            _7557 = _2906;
-            _7558 = _2907;
             _7559 = _3112;
             _7560 = _3111;
         }
         _6079 = _7553;
-        _6080 = _7554;
-        _6081 = _7555;
-        _6082 = _7556;
-        _6083 = _7557;
-        _6084 = _7558;
         _6085 = _7559;
         _6086 = _7560;
     }
     uint _6087 = _2162 ? _2101 : _6079;
-    uint _6088 = WaveReadLaneFirst(_6087);
+    if (_190)
+        fullres_first = _6087;
+    GroupMemoryBarrierWithGroupSync();
+    uint _6088 = fullres_first;
     precise float _6089 = 1.0f / _2098;
     float _6093 = mad(spvUnpackHalf2x16(_430 >> 16u).x, 0.3333333432674407958984375f, 0.0f);
     float _6094 = asfloat(_6085);
@@ -1759,7 +1711,7 @@ void comp_main()
     float _6200 = ((_6127 == 0.0f) || (_6194 == 0.0f)) ? 0.0f : _6196;
     float _6205 = ((asuint(_6200) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _6200);
     precise float _6206 = _6205 * _6195;
-    float _6215 = WaveActiveMin(asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
+    float _6215 = fullres_min(_204, asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
     uint _6216 = _370 + 84u;
     uint _6217 = _6216 + _6113;
     uint _6268;
@@ -1784,21 +1736,7 @@ void comp_main()
     float _6294 = clamp(_6293, 0.0f, 1.0f);
     uint _6296 = 1u & _6290;
     float _6301 = asfloat((_6296 == 1u) ? 1097859072u : 1132396544u);
-    uint4 _6303 = WaveActiveBallot(true);
-    uint _6304 = _6303.x;
-    bool _6305 = _204 >= 32u;
-    uint _6306 = _6305 ? 0u : _6304;
-    uint _6307 = _6305 ? _6304 : 0u;
-    uint _6309 = firstbitlow(_6307);
-    uint _6315 = uint(mad(_6294, _6301, 0.5f));
-    uint _6317 = WaveReadLaneAt(_6315, ((_6306 != 0u) ? firstbitlow(_6306) : ((_6307 == 0u) ? _6309 : (_6309 + 32u))) & 31u);
-    uint4 _6320 = WaveActiveBallot(!(_6317 == _6315));
-    uint _6321 = _6320.x;
-    float _6329 = WaveActiveSum(_6294);
-    precise float _6330 = _6294 * _6294;
-    float _6332 = (_6294 == 0.0f) ? 0.0f : _6330;
-    uint _6333 = asuint(_6332);
-    float _6334 = WaveActiveSum(_6332);
+    FullresHalf tile = fullres_reduce(_204, _6294, _6301);
     uint _6343 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _6344 = min(_6343, NULL_SLOT);
     uint _6353 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6343, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -1811,261 +1749,89 @@ void comp_main()
     uint _6374 = _6355 + 4u;
     uint _6375 = _6374 + _6353;
     uint _6383 = asuint(asfloat(heap_ByteAddressBuffer(_6344).Load<uint>((min(((_6375 < _6353) ? _6374 : _6375), 2147483584u) >> 2u) * 4 + 0)));
-    bool _6384 = (((countbits(_6305 ? 0u : _6321) + countbits(_6305 ? _6321 : 0u)) != 0u) ? 0u : 1u) == 0u;
     uint _6388 = min((((_102 + 192u) >> 5u) << 2u), 2147483584u);
     bool _6389 = 4294967295u == _6268;
-    bool _6390 = 255u < (_190 ? _6363 : _6333);
     uint _6399 = uint(int(_6373 + (uint(int(_6373) >> int(31u)) >> 29u)) >> int(3u)) + _369;
     uint _6400 = uint(int(_6383 + (uint(int(_6383) >> int(31u)) >> 29u)) >> int(3u)) + _216;
     GroupMemoryBarrierWithGroupSync();
-    bool _6401 = !_6390;
-    if (_190 ? _6401 : true)
+    // The full-group reductions precede the single-lane region. No group
+    // synchronization or wave operation occurs inside it.
+    if (_190)
     {
-        uint _6520 = _190 ? asuint(heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_6360 >> 2u) * 4 + 0))), NULL_SLOT))[min((_190 ? 3u : _6268), 134217727u)].xxxx.x) : _6080;
-        precise float _6526 = 1.0f / asfloat(_190 ? asuint(float((countbits(_6306) + countbits(_6307)) & 255u)) : _6268);
-        float _6529 = asfloat(_190 ? asuint(_6526) : _6268);
-        precise float _6530 = _6334 * _6529;
-        bool _6532 = _6529 == 0.0f;
-        precise float _6537 = _6329 * _6529;
-        uint _6542 = _190 ? asuint(((_6329 == 0.0f) || _6532) ? 0.0f : _6537) : _6268;
-        float _6543 = asfloat(_6542);
-        precise float _6544 = (-0.0f) - _6543;
-        uint _6564;
-        uint _6565;
-        uint _6566;
-        uint _6567;
-        if (_190 && (_6384 ? (!_6389) : (_6389 ? _6401 : true)))
+        bool reuse = _6363 > 255u;
+        uint counter = table_lists.Load(_6360);
+        bool allocate = false;
+        if (!reuse)
         {
-            _6564 = 0u;
-            _6565 = 0u;
-            _6566 = 0u;
-            _6567 = 0u;
+            float threshold = heap_RWBuffer_float4(min(counter, NULL_SLOT))[3u].x;
+            allocate = fullres_needs_slot(tile, threshold);
         }
-        else
+        uint slot = 0xffffffffu;
+        if (reuse ? _6389 : allocate)
         {
-            _6564 = _190 ? ((_216 << 16u) | _369) : _6333;
-            _6565 = _190 ? reversebits(64u) : _6082;
-            _6566 = _190 ? ((_6400 << 14u) & 16760832u) : _6083;
-            _6567 = _190 ? (_6399 & 16383u) : _6084;
+            uint capacity = 0u;
+            if (!reuse)
+            {
+                uint _6654 = table_lists.Load(_6159);
+                bool _6656 = (_6654 >> 31u) != 0u;
+                uint _6660 = min((_6656 ? HEAP_VIEW_SLOT : _6654), NULL_SLOT);
+                capacity = heap_ByteAddressBuffer(_6660).Load(min((_6656 ? (_6654 << 4u) : 0u) + 80u, 2147483584u) + 4u);
+            }
+            uint records = table_lists.Load(_6388);
+            uint counter_shift = view_shifts.Load(min(counter, 2097151u) * 4u);
+            uint record_shift = view_shifts.Load(min(records, 2097151u) * 4u);
+            slot = fullres_submit(heap_RWByteAddressBuffer(min(counter, NULL_SLOT)), counter_shift,
+                                  heap_RWByteAddressBuffer(min(records, NULL_SLOT)), record_shift,
+                                  reuse, _6389, capacity, uint2(_6399, _6400), uint2(_369, _216));
         }
-        uint _6571 = WaveReadLaneFirst(_6565);
-        uint4 _6572 = WaveActiveBallot(_190);
-        uint _6573 = _6572.x;
-        uint _6574 = _6572.y;
-        bool _6578 = _6573 != 0u;
-        bool _6580 = _6578 || (_6574 != 0u);
-        uint _6583 = _6580 ? (_6578 ? firstbitlow(_6573) : (firstbitlow(_6574) + 32u)) : WaveGetLaneIndex();
-        uint _6584 = WaveReadLaneAt(_6565, _6583);
-        uint _6586 = WaveReadLaneFirst(_6566);
-        uint _6587 = WaveReadLaneAt(_6566, _6583);
-        uint _6589 = WaveReadLaneFirst(_6567);
-        uint _6590 = WaveReadLaneAt(_6567, _6583);
-        uint _6592 = _190 ? 4294967295u : _6081;
-        uint _6833;
-        uint _6834;
-        uint _6835;
-        if (_190 && (_6384 ? (asfloat(_6520) >= asfloat(_190 ? asuint(mad(_6544, _6543, asfloat(_190 ? asuint(((_6334 == 0.0f) || _6532) ? 0.0f : _6530) : _6081))) : _6081)) : true))
+        if (!reuse)
         {
-            _6833 = _6520;
-            _6834 = _6592;
-            _6835 = _6565;
-        }
-        else
-        {
-            uint _6598 = _6305 ? 4294967295u : ((1u << (_204 & 31u)) - 1u);
-            uint _6599 = countbits(_6598);
-            uint4 _6601 = WaveActiveBallot(_190);
-            uint _6602 = _6601.x;
-            uint _6603 = _6305 ? 0u : _6602;
-            uint _6604 = _6305 ? _6602 : 0u;
-            uint _6606 = firstbitlow(_6604);
-            uint _6614 = (_204 < 32u) ? 0u : (_204 - 32u);
-            uint _6619 = (_6614 >= 32u) ? 4294967295u : ((1u << (_6614 & 31u)) - 1u);
-            uint _6620 = countbits(_6619);
-            uint _6649;
-            if (_190 ? (!(((_6603 != 0u) ? firstbitlow(_6603) : ((_6604 == 0u) ? _6606 : (_6606 + 32u))) == (_190 ? (_6620 + (_190 ? _6599 : _6080)) : _6081))) : true)
+            precise float mean = tile.sums.x * 0.015625f;
+            precise float code = mad(mean, _6301, 0.5f);
+            uint result = slot == 0xffffffffu ? uint(code) : 256u + slot;
+            _65[0u] = result;
+            if (slot == 0xffffffffu)
             {
-                _6649 = _190 ? 0u : _6080;
+                // 0x2240-0x22e8 adjusts only the texture value, not LDS.
+                uint _6865 = _6087;
+                precise float _6866 = 1.0f / _6301;
+                uint _6880 = asuint(asfloat(table_lists.Load<uint>((_144 >> 2u) * 4 + 0)));
+                uint _6881 = min(_6880, NULL_SLOT);
+                uint _6890 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6880, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                uint _6891 = _6865 + _6890;
+                float _6900 = float(result);
+                float _6901 = _6866;
+                precise float _6902 = _6900 * _6901;
+                bool _6904 = _6901 == 0.0f;
+                float _6909 = float(_192);
+                precise float _6910 = _6909 * _6901;
+                uint _6917 = (asuint(asfloat(heap_ByteAddressBuffer(_6881).Load<uint>((min(((_6891 < _6890) ? _6865 : _6891), 2147483584u) >> 2u) * 4 + 0))) >> 9u) & 511u;
+                uint _6920 = (_6917 * 136u) + 104u;
+                uint _6925 = asuint(asfloat(table_lists.Load<uint>((_139 >> 2u) * 4 + 0)));
+                uint _6926 = min(_6925, NULL_SLOT);
+                uint _6935 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6925, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                uint _6936 = _6920 + _6935;
+                precise float _6946 = 1.0f - asfloat(heap_ByteAddressBuffer(_6926).Load<uint>((min(((_6936 < _6935) ? _6920 : _6936), 2147483584u) >> 2u) * 4 + 0));
+                precise float _6947 = _6946 * 2.0f;
+                uint _6950 = asuint(_6917 != 511u ? clamp(_6947, 0.0f, 1.0f) : 1.0f);
+                uint _6951 = _370 + 96u;
+                precise float _6953 = (-1.0f) + (((_6900 == 0.0f) || _6904) ? 0.0f : _6902);
+                uint _6960 = asuint(asfloat(table_lists.Load<uint>((_144 >> 2u) * 4 + 0)));
+                uint _6961 = min(_6960, NULL_SLOT);
+                uint _6970 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6960, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+                uint _6971 = _6951 + _6970;
+                precise float _6981 = 0.0039215688593685626983642578125f * _6953;
+                float _6986 = (_6953 == 0.0f) ? 0.0f : _6981;
+                float _6987 = asfloat(_6950);
+                precise float _6988 = _6986 * _6987;
+                float _7005 = ((_6909 == 0.0f) || _6904) ? 0.0f : _6910;
+                uint factor = heap_ByteAddressBuffer(_6961).Load(min(((_6971 < _6970) ? _6951 : _6971), 2147483584u) & ~3u) >> 24u;
+                float _7006 = mad(((_6986 == 0.0f) || (_6987 == 0.0f)) ? 0.0f : _6988, float(factor), 1.0f);
+                precise float _7007 = _7005 * _7006;
+                result = uint(mad(_6301, ((_7005 == 0.0f) || (_7006 == 0.0f)) ? 0.0f : _7007, 0.5f));
             }
-            else
-            {
-                uint _6634 = asuint(asfloat(table_lists.Load<uint>((_6360 >> 2u) * 4 + 0)));
-                uint _6648;
-                heap_RWByteAddressBuffer(min(_6634, NULL_SLOT)).InterlockedAdd((min(asuint(asfloat(view_shifts.Load<uint>((min((min(_6634, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 2147483584u) >> 2u) * 4 + 0, countbits(_6603) + countbits(_6604), _6648);
-                _6649 = _6648;
-            }
-            uint _6654 = asuint(asfloat(table_lists.Load<uint>((_6159 >> 2u) * 4 + 0)));
-            bool _6656 = (_6654 >> 31u) != 0u;
-            uint _6660 = min((_6656 ? HEAP_VIEW_SLOT : _6654), NULL_SLOT);
-            uint4 _6672 = WaveActiveBallot(_190);
-            uint _6673 = _6672.x;
-            uint _6674 = _6305 ? 0u : _6673;
-            uint _6675 = _6305 ? _6673 : 0u;
-            uint _6680 = firstbitlow(_6675);
-            uint _6687 = WaveReadLaneAt(_6649, ((_6674 != 0u) ? firstbitlow(_6674) : ((_6675 == 0u) ? _6680 : (_6680 + 32u))) & 31u);
-            uint _6693 = _190 ? (_6687 + (_190 ? (countbits(_6675 & _6619) + (_190 ? countbits(_6674 & _6598) : _6081)) : _6649)) : _6649;
-            bool _6694 = asuint(asfloat(uint2(_1338, heap_ByteAddressBuffer(_6660).Load<uint>(((min(((_6656 ? (_6654 << 4u) : 0u) + 80u), 2147483584u) >> 2u) + 1u) * 4 + 0))).y) > _6693;
-            bool _6695 = _190 && _6694;
-            uint _6696 = _6695 ? 1u : _6592;
-            uint _6697 = _6696 * 4u;
-            uint _6702 = asuint(asfloat(table_lists.Load<uint>((_6360 >> 2u) * 4 + 0)));
-            uint _6710 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6702, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-            uint _6711 = _6697 + _6710;
-            if (_6695)
-            {
-                uint _6719;
-                heap_RWByteAddressBuffer(min(_6702, NULL_SLOT)).InterlockedMax((min(((_6711 < _6710) ? _6697 : _6711), 2147483584u) >> 2u) * 4 + 0, _6693, _6719);
-            }
-            uint _6830;
-            uint _6831;
-            if (_190 && (_6384 ? (_6389 ? false : _6694) : (_6389 ? (_6390 ? false : _6694) : _6694)))
-            {
-                _6830 = _6696;
-                _6831 = _6565;
-            }
-            else
-            {
-                uint4 _6726 = WaveActiveBallot(_6695);
-                uint _6727 = _6726.x;
-                uint _6728 = _6305 ? 0u : _6727;
-                uint _6729 = _6305 ? _6727 : 0u;
-                uint _6731 = firstbitlow(_6729);
-                uint _6738 = _6695 ? (_6620 + (_6695 ? _6599 : _6592)) : _6565;
-                uint _6769;
-                uint _6770;
-                if (_190 ? (_6694 ? (!(((_6728 != 0u) ? firstbitlow(_6728) : ((_6729 == 0u) ? _6731 : (_6731 + 32u))) == _6738)) : true) : true)
-                {
-                    _6769 = _6695 ? 0u : _6592;
-                    _6770 = _6738;
-                }
-                else
-                {
-                    uint _6751 = asuint(asfloat(table_lists.Load<uint>((_6360 >> 2u) * 4 + 0)));
-                    uint _6759 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6751, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _6760 = 16u + _6759;
-                    uint _6768;
-                    heap_RWByteAddressBuffer(min(_6751, NULL_SLOT)).InterlockedAdd((min(((_6760 < _6759) ? 16u : _6760), 2147483584u) >> 2u) * 4 + 0, countbits(_6728) + countbits(_6729), _6768);
-                    _6769 = _6768;
-                    _6770 = 4u;
-                }
-                uint4 _6771 = WaveActiveBallot(_6695);
-                uint _6772 = _6771.x;
-                uint4 _6779 = WaveActiveBallot(_6695);
-                uint _6780 = _6779.x;
-                uint _6781 = _6779.y;
-                bool _6785 = _6780 != 0u;
-                bool _6787 = _6785 || (_6781 != 0u);
-                uint _6799 = _6695 ? _6564 : _6770;
-                uint _6800 = _6695 ? (((_6580 ? _6587 : _6586) | (_6580 ? _6590 : _6589)) | (_6580 ? _6584 : _6571)) : _6769;
-                uint _6804 = (_6695 ? ((_6787 ? WaveReadLaneAt(_6769, _6787 ? (_6785 ? firstbitlow(_6780) : (firstbitlow(_6781) + 32u)) : WaveGetLaneIndex()) : WaveReadLaneFirst(_6769)) + (_6695 ? (countbits((_6305 ? _6772 : 0u) & _6619) + (_6695 ? countbits((_6305 ? 0u : _6772) & _6598) : _6770)) : _6566)) : _6567) * 12u;
-                uint _6809 = asuint(asfloat(table_lists.Load<uint>((_6388 >> 2u) * 4 + 0)));
-                uint _6817 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6809, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                uint _6818 = _6804 + _6817;
-                uint _6821 = min(_6809, NULL_SLOT);
-                if (_6695)
-                {
-                    uint _6824 = min(((_6818 < _6817) ? _6804 : _6818), 2147483584u) >> 2u;
-                    heap_RWByteAddressBuffer(_6821).Store<uint>(_6824 * 4 + 0, _6800);
-                    heap_RWByteAddressBuffer(_6821).Store<uint>((_6824 + 1u) * 4 + 0, _6799);
-                    heap_RWByteAddressBuffer(_6821).Store<uint>((_6824 + 2u) * 4 + 0, _6695 ? 0u : _6566);
-                }
-                _6830 = _6800;
-                _6831 = _6799;
-            }
-            _6833 = _6693;
-            _6834 = _6695 ? _6693 : _6830;
-            _6835 = _6831;
-        }
-        bool _6836 = 4294967295u == _6834;
-        bool _6837 = _190 && _6836;
-        uint _6847 = (_190 && (!_6836)) ? (256u + _6834) : (_6837 ? uint(asfloat(_6837 ? asuint(mad(_6543, _6301, 0.5f)) : _6542)) : _6542);
-        uint _6848 = _190 ? 0u : _6564;
-        if (_190)
-        {
-            _65[_6848 >> 2u] = _6847;
-        }
-        uint4 _6852 = WaveActiveBallot(_6837);
-        uint _6853 = _6852.x;
-        uint _6854 = _6852.y;
-        bool _6858 = _6853 != 0u;
-        bool _6860 = _6858 || (_6854 != 0u);
-        uint _6865 = _6860 ? WaveReadLaneAt(_6087, _6860 ? (_6858 ? firstbitlow(_6853) : (firstbitlow(_6854) + 32u)) : WaveGetLaneIndex()) : WaveReadLaneFirst(_6087);
-        precise float _6866 = 1.0f / _6301;
-        uint _6880 = asuint(asfloat(table_lists.Load<uint>((_144 >> 2u) * 4 + 0)));
-        uint _6881 = min(_6880, NULL_SLOT);
-        uint _6890 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6880, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint _6891 = _6865 + _6890;
-        float _6900 = asfloat(_6837 ? asuint(float(_6847)) : _6847);
-        float _6901 = asfloat(_6837 ? asuint(_6866) : _6834);
-        precise float _6902 = _6900 * _6901;
-        bool _6904 = _6901 == 0.0f;
-        float _6909 = asfloat(_6837 ? asuint(float(_192)) : _6835);
-        precise float _6910 = _6909 * _6901;
-        uint _6917 = (asuint(asfloat(heap_ByteAddressBuffer(_6881).Load<uint>((min(((_6891 < _6890) ? _6865 : _6891), 2147483584u) >> 2u) * 4 + 0))) >> 9u) & 511u;
-        uint _6920 = (_6917 * 136u) + 104u;
-        uint _6925 = asuint(asfloat(table_lists.Load<uint>((_139 >> 2u) * 4 + 0)));
-        uint _6926 = min(_6925, NULL_SLOT);
-        uint _6935 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6925, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint _6936 = _6920 + _6935;
-        precise float _6946 = 1.0f - asfloat(heap_ByteAddressBuffer(_6926).Load<uint>((min(((_6936 < _6935) ? _6920 : _6936), 2147483584u) >> 2u) * 4 + 0));
-        precise float _6947 = _6946 * 2.0f;
-        uint _6950 = (_190 && (_6836 && (_6917 != 511u))) ? asuint(clamp(_6947, 0.0f, 1.0f)) : (_6837 ? 1065353216u : _6833);
-        uint _6951 = _370 + 96u;
-        precise float _6953 = (-1.0f) + asfloat(_6837 ? asuint(((_6900 == 0.0f) || _6904) ? 0.0f : _6902) : _6848);
-        uint _6960 = asuint(asfloat(table_lists.Load<uint>((_144 >> 2u) * 4 + 0)));
-        uint _6961 = min(_6960, NULL_SLOT);
-        uint _6970 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6960, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint _6971 = _6951 + _6970;
-        float _6980 = asfloat(_6837 ? asuint(_6953) : _6848);
-        precise float _6981 = 0.0039215688593685626983642578125f * _6980;
-        float _6986 = asfloat(_6837 ? asuint((_6980 == 0.0f) ? 0.0f : _6981) : _6848);
-        float _6987 = asfloat(_6950);
-        precise float _6988 = _6986 * _6987;
-        float _7005 = asfloat(_6837 ? asuint(((_6909 == 0.0f) || _6904) ? 0.0f : _6910) : _6847);
-        float _7006 = asfloat(_6837 ? asuint(mad(asfloat(_6837 ? asuint(((_6986 == 0.0f) || (_6987 == 0.0f)) ? 0.0f : _6988) : _6848), asfloat(_6837 ? asuint(float((asuint(asfloat(heap_ByteAddressBuffer(_6961).Load<uint>((min(((_6971 < _6970) ? _6951 : _6971), 2147483584u) >> 2u) * 4 + 0))) >> 24u) & 255u)) : _6950), 1.0f)) : _6848);
-        precise float _7007 = _7005 * _7006;
-        if (_190)
-        {
-            heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_102 + 384u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_6399, _6400)] = asfloat(_6837 ? uint(asfloat(_6837 ? asuint(mad(_6301, asfloat(_6837 ? asuint(((_7005 == 0.0f) || (_7006 == 0.0f)) ? 0.0f : _7007) : _6847), 0.5f)) : _6847)) : _6847).xxxx;
-        }
-    }
-    else
-    {
-        if (_6389)
-        {
-            uint _6406 = _6305 ? 4294967295u : ((1u << (_204 & 31u)) - 1u);
-            uint4 _6408 = WaveActiveBallot(_190);
-            uint _6409 = _6408.x;
-            uint _6410 = _6305 ? 0u : _6409;
-            uint _6411 = _6305 ? _6409 : 0u;
-            uint _6413 = firstbitlow(_6411);
-            uint _6421 = (_204 < 32u) ? 0u : (_204 - 32u);
-            uint _6426 = (_6421 >= 32u) ? 4294967295u : ((1u << (_6421 & 31u)) - 1u);
-            uint _6456;
-            if (((_6410 != 0u) ? firstbitlow(_6410) : ((_6411 == 0u) ? _6413 : (_6413 + 32u))) == (countbits(_6426) + countbits(_6406)))
-            {
-                uint _6438 = asuint(asfloat(table_lists.Load<uint>((_6360 >> 2u) * 4 + 0)));
-                uint _6446 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6438, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                uint _6447 = 16u + _6446;
-                uint _6455;
-                heap_RWByteAddressBuffer(min(_6438, NULL_SLOT)).InterlockedAdd((min(((_6447 < _6446) ? 16u : _6447), 2147483584u) >> 2u) * 4 + 0, countbits(_6410) + countbits(_6411), _6455);
-                _6456 = _6455;
-            }
-            else
-            {
-                _6456 = 0u;
-            }
-            uint4 _6458 = WaveActiveBallot(_190);
-            uint _6459 = _6458.x;
-            uint _6477 = (WaveReadLaneFirst(_6456) + (countbits((_6305 ? _6459 : 0u) & _6426) + countbits((_6305 ? 0u : _6459) & _6406))) * 12u;
-            uint _6482 = asuint(asfloat(table_lists.Load<uint>((_6388 >> 2u) * 4 + 0)));
-            uint _6490 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6482, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-            uint _6491 = _6477 + _6490;
-            uint _6494 = min(_6482, NULL_SLOT);
-            uint _6497 = min(((_6491 < _6490) ? _6477 : _6491), 2147483584u) >> 2u;
-            heap_RWByteAddressBuffer(_6494).Store<uint>(_6497 * 4 + 0, (((_6400 & 1023u) | 2048u) << 14u) | (_6399 & 16383u));
-            heap_RWByteAddressBuffer(_6494).Store<uint>((_6497 + 1u) * 4 + 0, (_216 << 16u) | _369);
-            heap_RWByteAddressBuffer(_6494).Store<uint>((_6497 + 2u) * 4 + 0, 0u);
+            uint output_view = table_lists.Load(min(((_102 + 384u) >> 5u) << 2u, 2147483584u));
+            heap_RWTexture2D_float4(min(output_view, NULL_SLOT))[uint2(_6399, _6400)] = asfloat(result).xxxx;
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -2124,7 +1890,7 @@ void comp_main()
             _7154 = _7551;
             _7155 = _7552;
         }
-        uint _7156 = WaveReadLaneFirst(_6087);
+        uint _7156 = _6088;
         uint _7157 = 4294967040u + _65[0u];
         uint _7162 = asuint(asfloat(table_lists.Load<uint>((_144 >> 2u) * 4 + 0)));
         uint _7163 = min(_7162, NULL_SLOT);
@@ -2195,8 +1961,8 @@ void comp_main()
 
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
-void main(SPIRV_Cross_Input stage_input)
+void main(SPIRV_Cross_Input stage_input, uint group_index : SV_GroupIndex)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    comp_main();
+    comp_main(group_index);
 }

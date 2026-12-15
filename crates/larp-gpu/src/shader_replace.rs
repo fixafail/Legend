@@ -1368,7 +1368,20 @@ mod tests {
         // HLSL also executes the read in lanes that discard its result.
         let (_, load) = source.split_once("uint _6363 = ").unwrap();
         assert_eq!(load.split_once(';').unwrap().0.trim(), "_65[0u]");
-        assert!(source.contains("_190 ? _6363 : _6333"));
+        // EXEC is narrowed to the tile origin at 0x1ed0. Only this
+        // lane may consume the broadcast and publish the next result.
+        assert!(source.contains("bool _190 = _204 == 0u;"));
+        let (_, after_read) = load.split_once("GroupMemoryBarrierWithGroupSync();").unwrap();
+        let (writer, _) = after_read.split_once("GroupMemoryBarrierWithGroupSync();").unwrap();
+        let writer = writer
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(writer.starts_with("if (_190) { bool reuse = _6363 > 255u;"));
+        assert!(writer.contains("_65[0u] = result;"));
+        assert_eq!(source.matches("_6363").count(), 2);
     }
 
     #[test]
