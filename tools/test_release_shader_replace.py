@@ -24,6 +24,8 @@ class ShaderPackage(unittest.TestCase):
             "nvidia-od/heap-2097152/test.compute.dxil",
             "rt-counts/test.compute.dxil",
             "rt-counts/heap-2097152/test.compute.dxil",
+            "sun-leaf/test.compute.dxil",
+            "sun-leaf/heap-2097152/test.compute.dxil",
         ]
         for name in self.paths:
             file = self.build / name

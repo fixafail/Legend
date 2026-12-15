@@ -25,6 +25,21 @@ the entire `target/shader-replace/` tree, including the subdirectories and the b
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
+## Variant folders
+
+Besides the plain file, the build writes variants of the same source into folders of their own, which the layer
+reads in place of the plain file where their switch asks: `heap-2097152/` (the 2,097,152-slot heap), `nvidia-od/`
+(`-Od`, for `191ecaed66eea3b1` only), `rt-counts/` (a source that uses `LARP_RT_COUNTS`, diagnostics builds only) and
+`sun-leaf/` (with its own `heap-2097152/`): a source that names `LARP_SUN_LEAF_ALPHA`, compiled with
+`-DLARP_SUN_LEAF_ALPHA=1`. The twenty `RTShadowTrace32*` sun shadow traces (`1250dc0656b3c091`, `221925bf9ed4e06e`,
+`22f3f0f74693bff9`, `43ce3255529b200a`, `534b3645dd344ab2`, `693d1d787d4a22eb`, `7ec122fc9eedf367`,
+`813783478ebb80e6`, `881646f629ed5b13`, `9701445db7a7e2f9`, `9ad3577822ed8af2`, `a41f0b553a07e79d`,
+`a96bb7e19625fc8d`, `b1e1f8b58b12a8bb`, `c2d3fdeffa839418`, `d50c03da6d935d87`, `e9c39e7efe3c508d`,
+`f656e96a62bb116b`, `fb515ca95d694c18`, `ffd9788ba9fec033`) include `sun_leaf_alpha.hlsli` after their `view_shifts`
+declaration; without the define it is two inert macros, so their plain file is byte for byte the one before the
+include. `LARP_SUN_LEAF_ALPHA` (`crates/larp-gpu/src/shader_replace.rs`) chooses the `sun-leaf/` file; a variant
+binds exactly what its plain file binds. The header says what the console's walk decides and what the define adds.
+
 ## Release staging
 
 Run these commands from the repository root with Python 3.11 or newer. Use a staging

@@ -10,7 +10,10 @@
 //! beside a source of the same name is copied beside the output. A source
 //! that uses `LARP_RT_COUNTS` (itself or through an include) is compiled
 //! once more with it defined, into `rt-counts/`: the diagnostic counters,
-//! which only a diagnostics build of the layer loads. A file that fails,
+//! which only a diagnostics build of the layer loads, and one that names
+//! `LARP_SUN_LEAF_ALPHA` (the twenty sun shadow traces, through
+//! `sun_leaf_alpha.hlsli`) once more with `-DLARP_SUN_LEAF_ALPHA=1`, into
+//! `sun-leaf/`, which the layer loads where that switch is on. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
 //!
@@ -176,7 +179,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
-    rt_counts: bool,
+    define: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -198,8 +201,8 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
-    if rt_counts {
-        command.arg("-DLARP_RT_COUNTS=1");
+    if let Some(define) = define {
+        command.arg(define);
     }
     let run = command
         .arg(from)
@@ -280,7 +283,7 @@ fn replacements() {
     }
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -330,28 +333,46 @@ fn replacements() {
         let uses_rt_counts = shader_sources::mentions(&source, &sources, "LARP_RT_COUNTS", &mut |include| {
             std::fs::read_to_string(include).ok()
         });
+        // The sun shadow traces' alpha test (`LARP_SUN_LEAF_ALPHA`, `sun_leaf_alpha.hlsli`): a source that
+        // names the define (itself or through an include) is compiled once more with it, into `sun-leaf/`,
+        // which the layer reads in place of the plain file where the switch is on (`shader_replace`). The
+        // plain file is compiled without the define, so it is the same as before the include.
+        let uses_sun_leaf = shader_sources::mentions(&source, &sources, "LARP_SUN_LEAF_ALPHA", &mut |include| {
+            std::fs::read_to_string(include).ok()
+        });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let counted = out.join("rt-counts");
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
+        let leaf = out.join("sun-leaf");
+        let counts_define = Some("-DLARP_RT_COUNTS=1");
+        let leaf_define = Some("-DLARP_SUN_LEAF_ALPHA=1");
+        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
         }))
-        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true)))
-        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true)))
+        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", counts_define)))
+        .chain(
+            (uses_rt_counts && uses_layout)
+                .then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", counts_define)),
+        )
+        .chain(uses_sun_leaf.then(|| (leaf.clone(), uses_layout.then_some(1_000_000), "-O3", leaf_define)))
+        .chain(
+            (uses_sun_leaf && uses_layout)
+                .then(|| (leaf.join("heap-2097152"), Some(2_097_152), "-O3", leaf_define)),
+        )
         .collect();
-        for (dir, heap_size, opt_flag, rt_counts) in variants {
+        for (dir, heap_size, opt_flag, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             expected.push(to.strip_prefix(&out).unwrap().to_string_lossy().replace('\\', "/"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
         }
     }
     if !jobs.is_empty() {
@@ -366,10 +387,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, define)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, define) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

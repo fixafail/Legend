@@ -52,3 +52,15 @@ form (`LARP_EXEC_LOAD_SKIPS`: `ir::without_scalar_load_skips`, `ir::with_scalar_
 local shadow classification) and PR #2978 (scalar-load skips). The ballot dword and lane-half fix in `emit/bitcode/pairs.rs` follows larpcity/larp
 PR #5604. Legend adapts them to its own tables: the family default of `LARP_EXEC_LOAD_SKIPS` leaves programs that `by_hash` names to their rules, the
 volumetric rule is off by default until its live check, and every part has tests of its own.
+
+## Sun shadow alpha test (`LARP_SUN_LEAF_ALPHA`)
+
+The idea of testing the alpha of cut-out surfaces in the ray-traced sun shadow traces, and of letting one-sided
+see-through decals cast nothing from behind, comes from `zeldapkmn/larp-RT` (commits 60d5d4a16 and bb6e5732e,
+`shaders/replace/sun_leaf_alpha.hlsli`; GPL-3.0-or-later) as carried by
+[RicerBoy/DropItLikeItsHot 3cce948](https://github.com/RicerBoy/DropItLikeItsHot/tree/3cce94856fcf598fb5650cbaab9a08458ea77ba6)
+(`docs/SWITCHES.md` `LARP_SUN_LEAF_ALPHA`, `crates/larp-gpu/src/shader_replace.rs`). Neither repository holds the
+HLSL (it is built from local sources there), so Legend writes it again: `shaders/replace/sun_leaf_alpha.hlsli`
+reads the record, vertex and UV data the way Legend's own light shadow body (`trace_shadow_rays.hlsli`) does, and
+the twenty replacements are edited at their body sites by macros that leave the plain file unchanged. The variant
+folder, its loading and its default are Legend's own.
