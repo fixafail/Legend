@@ -1,3 +1,4 @@
+// Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
 // Table packing and copy accounting adapted from fixafail/Razor 47dacdd (GPL-3.0-or-later).
@@ -194,7 +195,7 @@ fn mirror(handle: u64, by: host::By) {
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror_by(index, handle, by);
+            host.mirror_write(index, handle, by);
         }
         return;
     }
@@ -204,7 +205,7 @@ fn mirror(handle: u64, by: host::By) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror_by(index, handle, by);
+                host.mirror_write(index, handle, by);
             }
         }
     }
@@ -771,11 +772,19 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let resource = crate::resource::placed_desc_key(resource);
     let desc = normalize_placed_desc(unordered, desc);
+    shape_of_normalized(unordered, &resource, &desc)
+}
+
+/// Builds `(Shape, address)` from a placed resource key and view descriptor
+/// that have already passed through `placed_desc_key` and
+/// `normalize_placed_desc`.
+#[inline]
+fn shape_of_normalized(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -971,32 +980,55 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    match &view {
+    if let Some(words) = inline_words_for(&view, false) {
+        return words;
+    }
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+/// [`words_for`] taking `&View` when the caller retains ownership of `view`
+/// (avoiding an unconditional 128-byte `View` clone on the self-contained fast
+/// path). `normalized` is true only when a `View::Placed`'s resource and desc
+/// have already been passed through `placed_desc_key` and `normalize_placed_desc`.
+fn words_for_ref(view: &View, normalized: bool) -> [u32; 2] {
+    if let Some(words) = inline_words_for(view, normalized) {
+        return words;
+    }
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+}
+
+#[inline]
+fn inline_words_for(view: &View, normalized: bool) -> Option<[u32; 2]> {
+    match view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return words;
+                return Some(words);
             }
         }
         View::Placed(unordered, resource, desc) => {
-            let (shape, address) = shape_of(*unordered, resource, desc);
+            let (shape, address) = if normalized {
+                shape_of_normalized(*unordered, resource, desc)
+            } else {
+                shape_of(*unordered, resource, desc)
+            };
             if crate::mips::is_handle(address)
                 && let Some(shape) = shape_number(shape)
             {
-                return mip_words(shape, address);
+                return Some(mip_words(shape, address));
             }
             if address >> PLACED_ADDRESS_BITS == 0
                 && let Some(shape) = shape_number(shape)
             {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return placed_words(shape, address);
+                return Some(placed_words(shape, address));
             }
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    None
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1708,7 +1740,7 @@ pub(crate) extern "system" fn create_placed_srv(
         if crate::texevents::takes(&view) {
             crate::texevents::placed(&view);
             if handle != 0 {
-                event_record(handle, view);
+                event_record_inner(handle, view, true);
             }
             return;
         }
@@ -1720,7 +1752,7 @@ pub(crate) extern "system" fn create_placed_srv(
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
 /// the title slot `handle`, as a texture event's ([`event_record`]).
 pub(crate) fn write_mip_view(handle: u64, view: View) {
-    event_record(handle, view);
+    event_record_inner(handle, view, false);
 }
 
 /// The record of a texture event's `view` (a placed texture of
@@ -1737,10 +1769,9 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// its judgement; the record and its note as the slot's own are written
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
-fn event_record(handle: u64, view: View) {
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+fn event_record_inner(handle: u64, view: View, normalized: bool) {
+    let [i, generation] = words_for_ref(&view, normalized);
+    let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     apart_from_makings(handle, || {
@@ -1790,7 +1821,8 @@ pub(crate) extern "system" fn create_placed_uav(
     }
 }
 
-/// [`record`] of a view of placed memory: a view of per-frame memory has
+/// [`record`] of a view of placed memory (already normalized by
+/// `create_placed_srv` / `create_placed_uav`): a view of per-frame memory has
 /// its host view made now, by the calling thread, and its record carries
 /// the slot, or it reads bytes of the fed heap and its record carries their
 /// place ([`Record::carried`], `stage::carry`).
@@ -1798,9 +1830,8 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for_ref(&view, true);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -1812,7 +1843,13 @@ fn placed_record(handle: u64, view: View) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.remake(index, handle, host::By::Write);
+        host.remake_with(
+            index,
+            handle,
+            host::By::Write,
+            u64::from(generation) << 32 | u64::from(i),
+            &view,
+        );
         return;
     }
     mirror(handle, host::By::Write);
@@ -1848,13 +1885,68 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
-        }
+        mirror_range(dst, count, step);
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
         }
+    }
+}
+
+/// Mirrors a contiguous range of `count` descriptors of stride `step` starting
+/// at `dst` into their shader-visible host heap (resolving `SHADER_HEAPS_READ`
+/// once for the whole range and skipping CPU-only heap copies in O(1)).
+fn mirror_range(dst: u64, count: u32, step: u64) {
+    if count == 0 || step == 0 {
+        return;
+    }
+    let Some(end) = u64::from(count).checked_mul(step).and_then(|len| dst.checked_add(len)) else {
+        tracing::error!(dst, count, step, "descriptor mirror range overflow");
+        return;
+    };
+    // SAFETY: null, or a list published for the run (`SHADER_HEAPS_READ`).
+    let Some(heaps) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+        return;
+    };
+    if let Some(&(_, _, at)) = heaps.iter().find(|&&(hstart, hend, _)| dst >= hstart && end <= hend) {
+        // SAFETY: heap stays alive while title copies into it (`SHADER_HEAPS_READ`).
+        let heap = unsafe { &*(at as *const Heap) };
+        if increment(heap.desc.kind).map(u64::from) == Some(step)
+            && let Some(base) = heap.index(dst)
+            && let Some(stop) = base.checked_add(count)
+            && stop <= heap.desc.count
+        {
+            if let Some(host) = heap.host.get() {
+                if let Some(host) = host {
+                    for i in 0..count {
+                        host.mirror_write(base + i, dst + u64::from(i) * step, host::By::Write);
+                    }
+                }
+                return;
+            }
+            let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+            match heap.host.get() {
+                None => {
+                    pending.extend(base..stop);
+                    return;
+                }
+                Some(host) => {
+                    drop(pending);
+                    if let Some(host) = host {
+                        for i in 0..count {
+                            host.mirror_write(base + i, dst + u64::from(i) * step, host::By::Write);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    } else if !heaps.iter().any(|&(hstart, hend, _)| dst < hend && end > hstart) {
+        // Entire destination range lies outside all shader-visible heaps.
+        return;
+    }
+    for i in 0..u64::from(count) {
+        mirror(dst + i * step, host::By::Write);
     }
 }
 
@@ -2112,5 +2204,41 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn shape_of_normalized_and_words_for_ref_match_unnormalized_paths() {
+        use super::{View, shape_of_normalized, words_for, words_for_ref};
+        let mut raw_res = [0xABCD_1234; 14];
+        raw_res[0] = 1; // BUFFER
+        raw_res[4] = 4096;
+        raw_res[5] = 0;
+        raw_res[6] = 1;
+        raw_res[8] = 0;
+
+        let mut raw_desc = [0xDEAD_BEEF; 16];
+        raw_desc[0] = 0;
+        raw_desc[1] = 1; // BUFFER SRV
+        raw_desc[2] = 0x1688;
+        raw_desc[4] = 0;
+        raw_desc[5] = 0;
+        raw_desc[6] = 64;
+        raw_desc[7] = 16;
+        raw_desc[8] = 0;
+        raw_desc[10] = 0x1000_2000;
+        raw_desc[11] = 0x0000_0001;
+
+        for unordered in [false, true] {
+            let norm_res = crate::resource::placed_desc_key(&raw_res);
+            let norm_desc = normalize_placed_desc(unordered, &raw_desc);
+            assert_eq!(
+                shape_of(unordered, &raw_res, &raw_desc),
+                shape_of_normalized(unordered, &norm_res, &norm_desc),
+                "shape_of_normalized must agree with shape_of for unordered={unordered}"
+            );
+            let view = View::Placed(unordered, norm_res, norm_desc);
+            assert_eq!(words_for_ref(&view, true), words_for(view.clone()));
+            assert_eq!(words_for_ref(&view, false), words_for(view));
+        }
     }
 }

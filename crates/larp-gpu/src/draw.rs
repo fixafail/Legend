@@ -1,3 +1,4 @@
+// Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 // Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
 // Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
@@ -544,6 +545,12 @@ pub(crate) struct State {
     /// zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), ListView>,
+    last_list_view: Option<(usize, usize, ListView)>,
+    kept_pipelines: crate::host::FastSet<(usize, usize)>,
+    kept_pipelines_list: u64,
+    refreshed: RefreshedMemo,
+    #[cfg(not(feature = "diagnostics"))]
+    fed_held_list: u64,
     /// Only list-held, read-only views qualify. New mappings invalidate the scope.
     byte_views: crate::host::FastMap<(usize, u64), CachedByteView>,
     byte_views_scope: (u64, u64, u64, u64),
@@ -641,7 +648,7 @@ impl Asker {
 }
 
 /// Slots of a [`Memo`].
-const MEMO_SLOTS: usize = 64;
+const MEMO_SLOTS: usize = 256;
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
@@ -657,8 +664,8 @@ const MEMO_SLOTS: usize = 64;
 #[derive(Default)]
 struct Memo {
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
-    /// Slots that hold an answer.
-    filled: usize,
+    /// Indices of populated entries in `slots` for O(filled) clearing.
+    used: Vec<u8>,
     /// The count of changes and the frame the answers were given at.
     seq: u64,
     frame: u64,
@@ -666,9 +673,8 @@ struct Memo {
 
 impl Memo {
     fn clear(&mut self) {
-        if self.filled > 0 {
-            self.slots.iter_mut().for_each(|s| *s = None);
-            self.filled = 0;
+        for idx in self.used.drain(..) {
+            self.slots[usize::from(idx)] = None;
         }
     }
 
@@ -711,7 +717,7 @@ impl Memo {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
+        let i = (h >> 56) as usize;
         let hit = self.slots[i].as_ref().is_some_and(|(a, l, _)| *a == address && *l == len);
         if hit {
             let shadow = &self.slots[i].as_ref().unwrap().2;
@@ -743,7 +749,7 @@ impl Memo {
         );
         let found = crate::shadow::find(address, len)?;
         if self.slots[i].is_none() {
-            self.filled += 1;
+            self.used.push(i as u8);
         }
         self.slots[i] = Some((address, len, found));
         self.slots[i].as_ref().map(|(_, _, s)| s)
@@ -754,6 +760,53 @@ impl Memo {
     #[track_caller]
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
         self.find_ref(address, len, asker).cloned()
+    }
+}
+
+/// Per-list deduplication of non-owned `Shadow::refresh` / `Shadow::refresh_exact`
+/// calls on the recording thread, scoped strictly to `list.refresh_key()`.
+/// Eliminates repeated `HostList::deferred` mutex locks when root views bind
+/// the same `(shadow, address, len)` multiple times between list copies/resets.
+#[derive(Default)]
+struct RefreshedMemo {
+    key: (u64, u64),
+    seen: crate::host::FastSet<(usize, usize, usize)>,
+}
+
+impl RefreshedMemo {
+    fn clear(&mut self) {
+        self.key = (0, 0);
+        self.seen.clear();
+    }
+
+    #[inline]
+    fn refresh(
+        &mut self,
+        list: &HostList,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+        exact: bool,
+        ask: Ask,
+    ) {
+        if shadow.only_held() {
+            shadow.owned_use(list, address, len, ask);
+            return;
+        }
+        let len = len.min(shadow.left(address));
+        let rkey = list.refresh_key();
+        if self.key != rkey {
+            self.seen.clear();
+            self.key = rkey;
+        }
+        let tag = if exact { (len as usize) | (1usize << 63) } else { len as usize };
+        if self.seen.insert((std::sync::Arc::as_ptr(shadow) as usize, address as usize, tag)) {
+            if exact {
+                shadow.refresh_exact(list, address, len, ask);
+            } else {
+                shadow.refresh(list, address, len, ask);
+            }
+        }
     }
 }
 
@@ -885,6 +938,14 @@ struct UploadBlock {
     copy: Option<(ID3D12Resource, u64, u64)>,
 }
 
+/// Outcome of resolving an address against a list's [`UploadBlock`]s without
+/// cloning the underlying `ID3D12Resource`.
+enum UploadView {
+    Outside,
+    NoScratch,
+    At { offset: u64, gpu: u64 },
+}
+
 /// Root views bound inside a list's upload block, and their bytes, since
 /// the last report.
 #[cfg(feature = "diagnostics")]
@@ -936,6 +997,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.last_list_view = None;
         self.byte_views.clear();
         self.byte_views_scope = (0, 0, 0, 0);
         self.own_table_cache.clear();
@@ -1725,7 +1787,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            crate::host::note_constant_in_place();
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -2290,7 +2352,7 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+fn root_view(list: &HostList, memo: &mut Memo, refreshed: &mut RefreshedMemo, address: u64, size: u64) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
@@ -2305,13 +2367,13 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
-        shadow.refresh(list, address, len, ask);
+        refreshed.refresh(list, shadow, address, len, false, ask);
         return Some(gpu);
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
     if shadow.owned() {
-        shadow.refresh(list, address, len, ask);
+        refreshed.refresh(list, shadow, address, len, false, ask);
         if let Some(gpu) = list.card_constants(shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
@@ -2349,7 +2411,14 @@ fn view_bias(
 /// that many bytes, copied whole at submission with nothing asked of the
 /// guards (`Shadow::refresh_exact`); without one `len` bytes from there,
 /// as root views always were. Counted either way (diagnostics).
-fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, len: u64) {
+fn refresh_root_srv(
+    list: &HostList,
+    refreshed: &mut RefreshedMemo,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    size: u64,
+    len: u64,
+) {
     let left = shadow.left(address);
     if size != 0 {
         let len = size.min(left);
@@ -2358,12 +2427,12 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
             crate::rootsize::used(false, address, size, len, left);
             crate::finals::view_bound(address as usize, len as usize);
         }
-        shadow.refresh_exact(list, address, len, Ask::sized(Who::RootSrvSized, size));
+        refreshed.refresh(list, shadow, address, len, true, Ask::sized(Who::RootSrvSized, size));
         return;
     }
     #[cfg(feature = "diagnostics")]
     crate::rootsize::used(false, address, size, len, left);
-    shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
+    refreshed.refresh(list, shadow, address, len, false, Ask::sizeless(Who::RootSrv));
 }
 
 /// Binds host address `gpu` as the root SRV at `param`, or with none the
@@ -2811,6 +2880,12 @@ impl State {
             lent,
             singles,
             list_views,
+            last_list_view,
+            kept_pipelines,
+            kept_pipelines_list,
+            refreshed,
+            #[cfg(not(feature = "diagnostics"))]
+            fed_held_list,
             byte_views,
             byte_views_scope,
             own_table_cache,
@@ -2888,6 +2963,14 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        *last_list_view = None;
+        kept_pipelines.reuse();
+        *kept_pipelines_list = 0;
+        refreshed.clear();
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            *fed_held_list = 0;
+        }
         byte_views.reuse();
         *byte_views_scope = (0, 0, 0, 0);
         own_table_cache.reuse();
@@ -2912,31 +2995,38 @@ impl State {
         }
     }
 
-    /// Whether `address` lies in a block the list handed out.
-    fn in_upload_block(&self, address: u64) -> bool {
-        self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
-    }
-
     /// For a root view at `address` inside a block the list handed out:
-    /// the buffer of `list`'s upload memory that holds the block's bytes,
-    /// the offset of `address` there, its host GPU address and the bytes
-    /// of the block from there on. The bytes are filled when the list is
-    /// submitted, once per block and host list.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+    /// its offset and host GPU address in `list`'s upload memory (without
+    /// cloning the COM `ID3D12Resource`). The bytes are filled when the list
+    /// is submitted, once per block and host list.
+    fn upload_view(&mut self, list: &HostList, address: u64) -> UploadView {
+        if self.upload_blocks.is_empty() {
+            return UploadView::Outside;
+        }
+        let Some(block) = self
+            .upload_blocks
+            .iter_mut()
+            .find(|b| b.start <= address && address - b.start < b.len)
+        else {
+            return UploadView::Outside;
+        };
         if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
+            let Some((buffer, offset, gpu, to)) = list.scratch_view(block.len) else {
+                return UploadView::NoScratch;
+            };
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
         }
-        let (buffer, offset, gpu) = block.copy.as_ref()?;
+        let Some((_, offset, gpu)) = block.copy.as_ref() else {
+            return UploadView::NoScratch;
+        };
         let into = address - block.start;
         #[cfg(feature = "diagnostics")]
         {
             UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
-        Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+        UploadView::At { offset: *offset + into, gpu: *gpu + into }
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -3868,14 +3958,20 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            self.host_pipeline = pso_raw;
+        }
+        // A root signature may change independently of the pipeline state.
+        let list_id = list.id();
+        if self.kept_pipelines_list != list_id {
+            self.kept_pipelines.clear();
+            self.kept_pipelines_list = list_id;
+        }
+        if self.kept_pipelines.insert((pso_raw, root)) {
+            list.use_and_keep_pipeline(&p.pso, &p.root, &p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3969,9 +4065,9 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let listed = (u.root == RootType::Table)
+                        .then(|| made.iter().find(|m| m.0 == u.slot))
+                        .flatten();
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -4063,11 +4159,11 @@ impl State {
                     }
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
-                    let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    let block = match self.upload_view(list, address) {
+                        UploadView::At { gpu, .. } if gpu % 256 == 0 => Some(gpu),
+                        _ => None,
+                    };
+                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, &mut self.refreshed, address, size)) else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
@@ -4239,24 +4335,25 @@ impl State {
         if crate::shadow::in_null_page(address) {
             return None;
         }
-        let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
+        let (gpu, offset) = match self.upload_view(list, address) {
+            UploadView::At { offset, gpu } => (gpu, offset),
+            UploadView::NoScratch => {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
-            };
-            (gpu, offset)
-        } else {
-            let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv) else {
+            }
+            UploadView::Outside => {
+                let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv) else {
+                    #[cfg(feature = "diagnostics")]
+                    null(buffer_null::NO_COPY);
+                    return None;
+                };
+                let left = s.left(address);
                 #[cfg(feature = "diagnostics")]
-                null(buffer_null::NO_COPY);
-                return None;
-            };
-            let left = s.left(address);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::ROOT_WINDOW_REACH.note(s.window(), size, left);
-            refresh_root_srv(list, s, address, size, left);
-            (s.gpu(address), s.buffer_offset(address))
+                crate::copystat::ROOT_WINDOW_REACH.note(s.window(), size, left);
+                refresh_root_srv(list, &mut self.refreshed, s, address, size, left);
+                (s.gpu(address), s.buffer_offset(address))
+            }
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -4566,13 +4663,8 @@ impl State {
         // drawn from stale buffers). Each copy tracks its own monotonic
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
-        // keeping a map of past copy IDs.
-        for (shadow, from, to) in spans.iter() {
-            if shadow.unwatched() && !shadow.whole_due(frame) {
-                continue;
-            }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-        }
+        // keeping a map of past copy IDs. Batched under one `deferred` lock.
+        list.refresh_heap_spans(&spans, frame);
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -5816,6 +5908,7 @@ impl State {
         };
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
+        let heap_view_range = host.heap_view_range();
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
@@ -5909,7 +6002,7 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = self.stand(list, host, heap, heap_key, heap_view_range, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -6143,8 +6236,12 @@ impl State {
                 crate::shows::listed(list_words, |word| host.cpu(table_word_slot(word)).ptr, || program_of(self.pipeline, t));
             }
         }
-        let view = match self.list_views.get(&(heap_key, target)) {
-            Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
+        let cached_view = match self.last_list_view {
+            Some((hk, ch, v)) if hk == heap_key && ch == target => Some(v),
+            _ => self.list_views.get(&(heap_key, target)).copied(),
+        };
+        let view = match cached_view {
+            Some(view) if starts.iter().all(|p| p.chunk == target) => view,
             _ => {
                 once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
                 return None;
@@ -6207,6 +6304,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap: &crate::descriptor::Heap,
         heap_key: usize,
+        heap_view_range: Option<(u64, u64)>,
         staged_here: bool,
         (table, first, described): (u64, u32, Described),
         now: Counts,
@@ -6344,14 +6442,27 @@ impl State {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
                 let staged = record.and_then(crate::descriptor::staged_record_from_words);
-                let entry = match staged.as_ref().and_then(|r| bytes_word_from_record(list, host, r)) {
+                let decoded = staged
+                    .as_ref()
+                    .map_or(crate::descriptor::stage::DecodedCarried::None, crate::descriptor::stage::decode_carried);
+                let entry = match self.bytes_word_from_decoded(list, host, heap_view_range, decoded) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => {
-                        self.list_entry_with_record(list, title(k), staged, host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
-                    }
+                    None => self.list_entry_with_record(
+                        list,
+                        title(k),
+                        staged,
+                        decoded,
+                        host,
+                        heap_key,
+                        staged_here,
+                        handle(k),
+                        entry_kind(e),
+                        reads.has(k),
+                        kept,
+                    )?,
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
@@ -6585,28 +6696,31 @@ impl State {
         };
         if let Some(slot) = slot
             && let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
-            && q.index == slot
-            && let Some(n) = stage::numbered(slot)
         {
-            if self.seen.named.test(n)
-                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
+            let decoded = stage::decode_carried(&r);
+            if let Some(q) = stage::quick_decoded(&r, decoded)
+                && q.index == slot
+                && let Some(n) = stage::numbered(slot)
             {
-                #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !q.texture);
-                count_view(Sight::Repeat);
-                return Some(lasts);
-            }
-            if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == slot
-            {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
-                    Some(steady) if self.seen.named.test(n) => {
-                        self.seen.made_ready(list, n, steady);
-                        Some(steady.lasts())
-                    }
-                    _ => None,
-                };
+                if self.seen.named.test(n)
+                    && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
+                {
+                    #[cfg(feature = "diagnostics")]
+                    self.repeat_checked(list, &r, !q.texture);
+                    count_view(Sight::Repeat);
+                    return Some(lasts);
+                }
+                if let Some(taken) = stage::find_decoded(&r, decoded, &self.live)
+                    && taken.index() == slot
+                {
+                    return match readable(list, kind, taken.view(), Some(&taken)) {
+                        Some(steady) if self.seen.named.test(n) => {
+                            self.seen.made_ready(list, n, steady);
+                            Some(steady.lasts())
+                        }
+                        _ => None,
+                    };
+                }
             }
         }
         match crate::descriptor::view(handle) {
@@ -6659,15 +6773,23 @@ impl State {
             return None;
         };
         let chunk = buffer.as_raw() as usize;
-        if !self.list_views.contains_key(&(heap_key, chunk)) {
-            let view = self.single(heap_key, host)?;
-            // SAFETY: a live buffer.
-            let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width)
-                .unwrap_or_else(|hr| crate::host::fail(format_args!("required table SRV refused: {hr:?}")));
-            // A bad VA must not affect the ordinary bounded table path.
-            let base = gpu.checked_sub(offset).unwrap_or_default();
-            self.list_views.insert((heap_key, chunk), ListView { slot: view, base, width });
+        if !matches!(self.last_list_view, Some((hk, ch, _)) if hk == heap_key && ch == chunk) {
+            let lv = match self.list_views.get(&(heap_key, chunk)).copied() {
+                Some(lv) => lv,
+                None => {
+                    let view = self.single(heap_key, host)?;
+                    // SAFETY: a live buffer.
+                    let width = unsafe { buffer.GetDesc() }.Width;
+                    host.raw_at(view, &buffer, 0, width)
+                        .unwrap_or_else(|hr| crate::host::fail(format_args!("required table SRV refused: {hr:?}")));
+                    // A bad VA must not affect the ordinary bounded table path.
+                    let base = gpu.checked_sub(offset).unwrap_or_default();
+                    let lv = ListView { slot: view, base, width };
+                    self.list_views.insert((heap_key, chunk), lv);
+                    lv
+                }
+            };
+            self.last_list_view = Some((heap_key, chunk, lv));
         }
         Some((chunk, offset, to.cast()))
     }
@@ -6729,7 +6851,10 @@ impl State {
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
         let record = title.and_then(|_| crate::descriptor::staged_record(handle));
-        self.list_entry_with_record(list, title, record, host, heap_key, staged_here, handle, kind, read, kept)
+        let decoded = record
+            .as_ref()
+            .map_or(crate::descriptor::stage::DecodedCarried::None, crate::descriptor::stage::decode_carried);
+        self.list_entry_with_record(list, title, record, decoded, host, heap_key, staged_here, handle, kind, read, kept)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6738,6 +6863,7 @@ impl State {
         list: &HostList,
         title: Option<u32>,
         record: Option<crate::descriptor::Record>,
+        decoded: crate::descriptor::stage::DecodedCarried,
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         staged_here: bool,
@@ -6777,7 +6903,7 @@ impl State {
         // nothing to make readable now: the stage does not read it).
         if staged_here
             && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
+            && let Some(q) = stage::quick_decoded(r, decoded)
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
@@ -6809,7 +6935,7 @@ impl State {
             }
         };
         let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+            Some(r) if staged_here => match stage::take_decoded(&r, decoded, &self.live) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
@@ -6904,7 +7030,8 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => {
+                match table_constants(list, host, &mut self.memo, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -6932,7 +7059,8 @@ impl State {
                     count(null_kind);
                     Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
                 }
-            },
+                }
+            }
             Some(view) => {
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
@@ -7995,15 +8123,79 @@ fn entry_kind(entry: u32) -> ResourceType {
 #[cfg(feature = "diagnostics")]
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    bytes_word_from_record(list, host, &r)
+    bytes_word_from_decoded(list, host, crate::descriptor::stage::decode_carried(&r))
 }
 
-fn bytes_word_from_record(
+impl State {
+    /// Ensures `crate::heapfeed::FED` is held by `list` (once per `list.id()`
+    /// in non-diagnostics builds; `heap_view_range` is strictly a subrange of
+    /// `FED`'s immutable `[start, end)`).
+    #[cfg(not(feature = "diagnostics"))]
+    #[inline]
+    fn ensure_fed_held(&mut self, list: &HostList, at: u64, len: u64) -> bool {
+        let id = list.id();
+        if self.fed_held_list == id {
+            return true;
+        }
+        let Some(copy) = crate::heapfeed::copy_holding(at, len) else {
+            return false;
+        };
+        copy.refresh(list, at, len, Ask::sized(Who::TableSrv, len));
+        self.fed_held_list = id;
+        true
+    }
+
+    #[inline]
+    fn bytes_word_from_decoded(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_view_range: Option<(u64, u64)>,
+        decoded: crate::descriptor::stage::DecodedCarried,
+    ) -> Option<u32> {
+        let crate::descriptor::stage::DecodedCarried::Bytes { at, len } = decoded else {
+            return None;
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(units) = heap_view_offset(heap_view_range, at, len) {
+            return self.ensure_fed_held(list, at, u64::from(len))
+                .then_some(larp_shader::emit::BYTES_IN_HEAP | units);
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ = heap_view_range;
+        let units = host.heap_view(at, len)?;
+        let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
+        copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            self.fed_held_list = list.id();
+        }
+        Some(larp_shader::emit::BYTES_IN_HEAP | units)
+    }
+}
+
+/// Computes the 16-byte unit offset of `[address, address + size)` inside a
+/// hoisted immutable `HostHeap::heap_view_range()`, matching `HostHeap::heap_view`.
+#[inline]
+pub(crate) fn heap_view_offset(range: Option<(u64, u64)>, address: u64, size: u32) -> Option<u32> {
+    let (start, end) = range?;
+    let tail = address.checked_add(u64::from(size))?;
+    let offset = address.checked_sub(start)?;
+    if tail > end || !offset.is_multiple_of(16) {
+        return None;
+    }
+    u32::try_from(offset / 16).ok().filter(|u| *u < larp_shader::emit::BYTES_IN_HEAP)
+}
+
+#[cfg(feature = "diagnostics")]
+fn bytes_word_from_decoded(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
-    r: &crate::descriptor::Record,
+    decoded: crate::descriptor::stage::DecodedCarried,
 ) -> Option<u32> {
-    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
+    let crate::descriptor::stage::DecodedCarried::Bytes { at, len } = decoded else {
+        return None;
+    };
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
@@ -9590,5 +9782,55 @@ mod table_word_tests {
             hash_viewed_entries(&[(3, ResourceType::Srv), (7, ResourceType::Cbv)]),
             hash_viewed_entries(&[(3, ResourceType::Srv), (7, ResourceType::Cbv)]),
         );
+    }
+
+    #[test]
+    fn refreshed_memo_dedups_within_epoch_and_invalidates_on_epoch_or_list_change() {
+        use super::RefreshedMemo;
+        let mut memo = RefreshedMemo::default();
+        let key1 = (10u64, 1u64);
+        let entry_plain = (0x1000usize, 0x2000usize, 256usize);
+        let entry_exact = (0x1000usize, 0x2000usize, 256usize | (1usize << 63));
+
+        // First insert in epoch (10, 1)
+        memo.key = key1;
+        assert!(memo.seen.insert(entry_plain));
+        assert!(!memo.seen.insert(entry_plain), "duplicate refresh in same epoch must dedup");
+        assert!(memo.seen.insert(entry_exact), "exact refresh must stay distinct from plain refresh");
+        assert!(!memo.seen.insert(entry_exact));
+
+        // Advancing refresh epoch (e.g. after defer_copy) clears seen entries
+        let key2 = (10u64, 2u64);
+        if memo.key != key2 {
+            memo.seen.clear();
+            memo.key = key2;
+        }
+        assert!(memo.seen.insert(entry_plain), "new refresh epoch must re-admit refresh");
+
+        // Resetting/switching list id clears seen entries
+        memo.clear();
+        assert_eq!(memo.key, (0, 0));
+        assert!(memo.seen.is_empty());
+    }
+
+    #[test]
+    fn heap_view_offset_checks_bounds_alignment_and_overflow() {
+        use super::heap_view_offset;
+        let range = Some((0x1000u64, 0x2000u64));
+        assert_eq!(heap_view_offset(None, 0x1000, 64), None);
+        assert_eq!(heap_view_offset(range, 0x1000, 64), Some(0));
+        assert_eq!(heap_view_offset(range, 0x1040, 256), Some(4));
+        assert_eq!(heap_view_offset(range, 0x1ff0, 16), Some(0xff));
+        // Unaligned to 16 bytes
+        assert_eq!(heap_view_offset(range, 0x1008, 16), None);
+        // Past end or before start
+        assert_eq!(heap_view_offset(range, 0x0ff0, 16), None);
+        assert_eq!(heap_view_offset(range, 0x1ff0, 32), None);
+        // Overflow guard
+        assert_eq!(heap_view_offset(Some((0x1000, u64::MAX)), u64::MAX - 8, 32), None);
+        let full = Some((0, u64::MAX));
+        assert_eq!(heap_view_offset(full, 1 << 35, 16), None); // reserved kind bit
+        assert_eq!(heap_view_offset(full, 1 << 36, 16), None); // u32 truncation
+        assert_eq!(heap_view_offset(full, (1 << 35) - 16, 16), Some(0x7fff_ffff));
     }
 }

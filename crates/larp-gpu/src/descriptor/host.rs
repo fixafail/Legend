@@ -1,3 +1,4 @@
+// Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 3591259 + 4684b4b and skuza-oss/vodka v0.7.4–v0.7.5 (GPL-3.0-or-later).
 // Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
@@ -455,6 +456,11 @@ pub(crate) struct HostHeap {
     /// something reads it: a draw through a table, or [`HostHeap::buffer_slots`]
     /// for shaders that pick buffers from the whole heap.
     buffers: AtomicSlotSet,
+    /// Title slots that currently show a texture from `crate::texevents`'
+    /// registry (`Registry::show` succeeded under `made_locks[stripe]`).
+    /// Checked lock-free before calling `texevents::not_shown(handle)` so
+    /// non-registry descriptor overwrites skip the global `REGISTRY` mutex.
+    shown_registry: AtomicSlotSet,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them (lock-free 2-level bitset).
     changed: AtomicChangeSet,
@@ -531,6 +537,12 @@ pub(crate) fn device_removed() -> Option<String> {
 /// view of a texture object, since the start (diagnostic counts).
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn note_texture_slot_write(placed: bool) {
+    let count = if placed { &PLACED_TEXTURE_SLOTS } else { &OBJECT_TEXTURE_SLOTS };
+    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Slots of a view heap the title gave back to its pool
 /// ([`HostHeap::buffer_slot_freed`]), and those of them that held a buffer
@@ -956,6 +968,7 @@ impl HostHeap {
             strides_mirror,
             shifts,
             buffers: AtomicSlotSet::new(if sampler { 0 } else { count }),
+            shown_registry: AtomicSlotSet::new(if sampler { 0 } else { count }),
             changed: AtomicChangeSet::new(if sampler { 0 } else { count }),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
@@ -1473,13 +1486,25 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
+    /// Returns the immutable `(start, end)` title range of the heap view once
+    /// published so callers (`State::stage_lists`) can hoist the atomic loads
+    /// out of per-entry descriptor-table loops.
+    #[inline]
+    pub(crate) fn heap_view_range(&self) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Acquire;
+        let (range, _) = &self.heap_view;
+        let end = range[1].load(Acquire);
+        if end != 0 {
+            Some((range[0].load(Acquire), end))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
         use std::sync::atomic::Ordering::Acquire;
         let (range, tried) = &self.heap_view;
-        let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
-        };
+        let within = |start, end| crate::draw::heap_view_offset(Some((start, end)), address, size);
         // (The end is stored last: with it, the start is there.)
         let end = range[1].load(Acquire);
         let start = range[0].load(Acquire);
@@ -1724,6 +1749,21 @@ impl HostHeap {
             }
         }
         self.keep(index, None);
+        if self.shown_registry.contains(index) {
+            self.shown_registry.remove(index);
+        }
+    }
+
+    /// Drops `handle` from `crate::texevents`' registry only when this slot
+    /// was previously recorded as showing a registry texture; otherwise only
+    /// clears any active hold (fast relaxed atomic load when none are held).
+    #[inline]
+    fn forget_registry_slot(&self, index: u32, handle: u64) {
+        if self.shown_registry.contains(index) && self.shown_registry.remove(index) {
+            crate::texevents::not_shown(handle);
+        } else {
+            crate::texevents::not_held(handle);
+        }
     }
 
     /// The title slots that hold buffer views.
@@ -1782,10 +1822,10 @@ impl HostHeap {
         // view of a texture object.
         match view {
             Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
-                PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                note_texture_slot_write(true);
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
-                OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                note_texture_slot_write(false);
             }
             _ => {}
         }
@@ -1802,7 +1842,9 @@ impl HostHeap {
             let write_wc = if opt
                 && let Some(held) = self.strides_held.get(index as usize)
             {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
+                // Avoid unconditional `LOCK XCHG` when the shadow value already matches.
+                held.load(std::sync::atomic::Ordering::Relaxed) != stride_val
+                    && held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
             } else {
                 true
             };
@@ -2071,10 +2113,25 @@ impl HostHeap {
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
     /// ([`HostHeap::make_from`]'s `again`).
+    /// [`HostHeap::remake`], reusing an already-materialized `&View` when the
+    /// record read under `made_locks[stripe]` still matches `known_key`
+    /// (for self-contained non-table records where `view_at` is deterministic).
+    pub(crate) fn remake_with(&self, index: u32, handle: u64, by: By, known_key: u64, known_view: &View) {
+        #[cfg(feature = "diagnostics")]
+        super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.make_from_inner(index, handle, by, true, Some((known_key, known_view)), false);
+    }
+
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from_inner(index, handle, by, true, None, false);
+    }
+
+    /// Writes still take the slot stripe, including repeated records.
+    /// Only a draw may reuse an already published record before locking.
+    pub(crate) fn mirror_write(&self, index: u32, handle: u64, by: By) {
+        let _ = self.make_from_inner(index, handle, by, false, None, false);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2088,7 +2145,12 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from_inner(index, handle, by, false, None, true)
+    }
+
+    #[cfg(test)]
+    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+        self.make_from_inner(index, handle, by, again, None, true)
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -2106,7 +2168,15 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from_inner(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+        known: Option<(u64, &View)>,
+        need_view: bool,
+    ) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -2172,7 +2242,18 @@ impl HostHeap {
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let view: Option<std::borrow::Cow<'_, View>> = if tag == VIEW_TAG {
+            match known {
+                Some((known_key, known_view))
+                    if key == known_key && (generation >> super::KIND_SHIFT) == super::PLACED =>
+                {
+                    Some(std::borrow::Cow::Borrowed(known_view))
+                }
+                _ => view_at(i, generation).map(std::borrow::Cow::Owned),
+            }
+        } else {
+            None
+        };
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -2180,8 +2261,8 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
-        if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
-            return view;
+        if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_deref(), for_draw) {
+            return if need_view { view.map(std::borrow::Cow::into_owned) } else { None };
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -2268,7 +2349,7 @@ impl HostHeap {
                 );
                 self.make_null(index);
                 self.note_buffer(index, None);
-                crate::texevents::not_shown(handle);
+                self.forget_registry_slot(index, handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 self.note_buffer(index, None);
@@ -2290,13 +2371,13 @@ impl HostHeap {
             // have run before a list that reads this slot: the slot keeps
             // showing the same texture at its old levels until it has
             // (`crate::texevents::hold`; made then by the drain).
-            let event = crate::texevents::takes(&view);
+            let event = crate::texevents::takes(view.as_ref());
             let mut making = None;
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)
             let mut judged = None;
             if event {
-                match crate::texevents::hold(handle, key, &view, for_draw) {
+                match crate::texevents::hold(handle, key, view.as_ref(), for_draw) {
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
@@ -2308,7 +2389,7 @@ impl HostHeap {
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return Some(view);
+                        return if need_view { Some(view.into_owned()) } else { None };
                     }
                     crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
                 }
@@ -2316,16 +2397,12 @@ impl HostHeap {
                 // A record that is not the registry's (a buffer view, a
                 // structure view, another texture's): the slot shows no
                 // texture of the registry from here on, and a hold of it
-                // is over. (A buffer view in a slot made from nothing, as
-                // buffer views written are, showed no texture: the registry
-                // is not asked.)
-                if view.is_buffer() && prev_made == 0 {
-                    crate::texevents::not_held(handle);
-                } else {
-                    crate::texevents::not_shown(handle);
-                }
+                // is over. `forget_registry_slot` skips locking global
+                // `texevents::REGISTRY` unless this slot previously showed
+                // a registry texture.
+                self.forget_registry_slot(index, handle);
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(view.as_ref()));
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -2383,7 +2460,7 @@ impl HostHeap {
             let mut failed = false;
             let kept = if later {
                 None
-            } else if let Some(title) = super::structure_address(&view) {
+            } else if let Some(title) = super::structure_address(view.as_ref()) {
                 // A structure view: the host top level at its address
                 // (`crate::rt`, programs that pick it from the heap), its
                 // shift the mark those programs trace only a slot with.
@@ -2405,27 +2482,35 @@ impl HostHeap {
                     (None, _) => {
                         self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                         self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                        if self.shown_registry.contains(index) {
+                            self.shown_registry.remove(index);
+                        }
                         crate::texevents::unshown(handle);
                     }
-                    (Some(_), Some(m)) => crate::texevents::slot_made(m),
-                    (Some(_), None) => {}
+                    (Some(_), Some(m)) => {
+                        self.shown_registry.insert(index);
+                        crate::texevents::slot_made(m);
+                    }
+                    (Some(_), None) => {
+                        self.shown_registry.insert(index);
+                    }
                 }
                 event.map(|(kept, _)| (kept, 0))
-            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+            } else if !self.sampler && sampler_in_views(view.as_ref(), "a title slot mirrored") {
                 None
             } else {
-                make_checked(&view, self.cpu(index), &mut failed)
+                make_checked(view.as_ref(), self.cpu(index), &mut failed)
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
-                let wanted = null_kind_for(&view);
+                let wanted = null_kind_for(view.as_ref());
                 if reusable_null(failed, crate::perf_flags::opt_view_mirror(), prev_made == 0, wanted, || {
                     self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed)
                 })
                 {
                     skip_keep_none = true;
                 } else {
-                    null_for(&view, self.cpu(index));
+                    null_for(view.as_ref(), self.cpu(index));
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
                 }
             } else if kept.is_some() {
@@ -2434,7 +2519,7 @@ impl HostHeap {
             // A shader view the title placed at an object's memory, made
             // at its write.
             #[cfg(feature = "diagnostics")]
-            if by == By::Write && !event && matches!(&view, View::Placed(false, resource, _) if resource[0] != 1) {
+            if by == By::Write && !event && matches!(view.as_ref(), View::Placed(false, resource, _) if resource[0] != 1) {
                 use std::sync::atomic::Ordering::Relaxed;
                 super::MAKINGS[super::PLACED_AT_WRITE].fetch_add(1, Relaxed);
                 if kept.is_none() {
@@ -2457,7 +2542,7 @@ impl HostHeap {
                 self.made_ready[index as usize].store(final_made, std::sync::atomic::Ordering::Release);
             }
         }
-        Some(view)
+        if need_view { Some(view.into_owned()) } else { None }
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no

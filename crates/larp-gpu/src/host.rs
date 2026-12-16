@@ -1,3 +1,4 @@
+// Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 // Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
@@ -3212,10 +3213,10 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+const HELD_LATELY: usize = 64;
 /// Direct-mapped read-only texture use cache on [`HostList::uses`], skipping
 /// `self.named.lock()` for repeated read-only binds of the same texture.
-const USED_LATELY: usize = 32;
+const USED_LATELY: usize = 128;
 
 /// Pack only the three shader-read combinations. A stale pointer and
 /// a newer use mask must never be observed as a pair on a collision.
@@ -3374,7 +3375,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: Mutex<Vec<std::sync::Arc<str>>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -6622,6 +6623,12 @@ static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic
 /// graphics heap read where they are, in the heap view
 /// (`crate::draw`'s `table_constants`).
 pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_constant_in_place() {
+    CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Constant views whose bytes are in a buffer on the card
 /// (`crate::draw` `table_constants`, `root_view`). Tables' views of what
 /// flights write: bound where they are, copied for not lying on 256 bytes,
@@ -7241,7 +7248,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<String> = list.pipeline_names().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -8592,7 +8599,7 @@ impl Host {
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 used_lately_copy: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
@@ -13079,7 +13086,7 @@ impl Host {
                                     "host submission: not finished after 5 s; its lists follow"
                                 );
                                 for (n, run) in held.iter().enumerate() {
-                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let pipelines = run.pipeline_names();
                                     let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
                                     tracing::warn!(
                                         "  unfinished list {n}: {} commands, pipelines {pipelines:?}",
@@ -13161,7 +13168,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -13170,7 +13177,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
@@ -13179,7 +13186,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let pipelines = run.pipeline_names();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
             fail(format_args!(
@@ -14541,12 +14548,142 @@ impl HostList {
             && (!self.is_dirty(DIRTY_NAMED) || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
     }
 
+    /// Sorted, deduplicated pipeline names bound on this list (for slow-submission
+    /// and failure logs; hot recording paths avoid `BTreeSet`/`String` allocations).
+    fn pipeline_names(&self) -> std::collections::BTreeSet<String> {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|s| s.as_ref().to_owned())
+            .collect()
+    }
+
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
+        if !pipelines.iter().any(|s| s.as_ref() == name) {
+            pipelines.push(std::sync::Arc::from(name));
             self.mark_dirty(DIRTY_PIPELINES);
+        }
+    }
+
+    /// Keeps `pso` and `root` alive on this list under a single `deferred`
+    /// lock and records `name` (zero `String` heap allocation) when `pso` is
+    /// first bound on this list.
+    pub(crate) fn use_and_keep_pipeline(
+        &self,
+        pso: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+        name: &std::sync::Arc<str>,
+    ) {
+        let first_pso = {
+            let mut deferred = self.deferred_mut();
+            let first = deferred.kept_ids.insert(pso.as_raw() as usize);
+            let pso: &ID3D12Object = pso;
+            let root: &ID3D12Object = root;
+            if first {
+                deferred.kept.push(pso.clone());
+            }
+            if deferred.kept_ids.insert(root.as_raw() as usize) {
+                deferred.kept.push(root.clone());
+            }
+            first
+        };
+        if first_pso {
+            let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            pipelines.push(std::sync::Arc::clone(name));
+            self.mark_dirty(DIRTY_PIPELINES);
+        }
+    }
+
+    /// Refreshes all spans collected by `State::heap_buffers` (`HeapPass`)
+    /// under a single `deferred` lock instead of acquiring `self.deferred`
+    /// once per picked host copy (up to ~4,000+ copies/frame).
+    pub(crate) fn refresh_heap_spans(
+        &self,
+        spans: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)],
+        frame: u64,
+    ) {
+        if spans.is_empty() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let mut diag_open: Vec<(std::sync::Arc<crate::bufobj::Object>, u64, u64, u64)> = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let (mut held_first, mut held_again) = (0u64, 0u64);
+        {
+            let mut deferred = self.deferred_mut();
+            for (shadow, from, to) in spans {
+                if shadow.unwatched() && !shadow.whole_due(frame) {
+                    continue;
+                }
+                let asked = to - from;
+                let ask = Ask::sized(crate::askwhy::Who::HeapViews, asked);
+                if shadow.only_held() {
+                    let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                    let first = match deferred.copies_held.entry(copy) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(shadow.clone());
+                            true
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => false,
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    if first {
+                        held_first += 1;
+                    } else {
+                        held_again += 1;
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = first;
+                    if let Some(object) = shadow.uploaded_object() {
+                        if object.lock_open()
+                            && !deferred.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
+                        {
+                            deferred.open_uses.push(object.clone());
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let len = asked.min(shadow.left(*from));
+                                diag_open.push((object.clone(), *from, asked, len));
+                            }
+                        }
+                    } else if shadow.fed() {
+                        #[cfg(feature = "diagnostics")]
+                        if crate::heapfeed::check_on() {
+                            let len = asked.min(shadow.left(*from));
+                            deferred.fed_reads.note(*from, len, ask);
+                        }
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            let len = asked.min(shadow.left(*from));
+                            crate::regions::kept(*from as usize, len as usize);
+                        }
+                    }
+                } else {
+                    let len = asked.min(shadow.left(*from)) as usize;
+                    let key = (std::sync::Arc::as_ptr(shadow) as usize, *from as usize, len);
+                    if deferred.refreshed.insert(key) {
+                        deferred.copies.push(Step::Refresh(shadow.clone(), *from as usize, len, ask));
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat;
+            if held_first > 0 {
+                drawstat::add(drawstat::COPIES_HELD, held_first);
+            }
+            if held_again > 0 {
+                drawstat::add(drawstat::COPIES_HELD_AGAIN, held_again);
+            }
+            let who = Ask::sized(crate::askwhy::Who::HeapViews, 0).who_words();
+            for (object, from, asked, len) in diag_open {
+                crate::bufobj::used_open(&object);
+                crate::bufobj::rings::used(&object, from, asked, len, who);
+            }
         }
     }
 
@@ -16045,7 +16182,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = list.pipeline_names();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]

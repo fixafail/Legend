@@ -1,3 +1,4 @@
+// Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
 // Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
 //! Host views made once per record, for the lists of view slots a draw's
 //! tables are read through (`crate::draw`, `table_lists`).
@@ -1129,11 +1130,70 @@ pub(crate) struct Quick {
     pub(crate) carried: bool,
 }
 
+/// Decoded & checksum-verified payload carried in `Record::carried`, computed
+/// once per record so `bytes_word_from_record`, `quick_decoded`, and
+/// `take_decoded`/`find_decoded` share a single `KeyHasher` verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodedCarried {
+    None,
+    Bytes { at: u64, len: u32 },
+    Entry { i: u32, generation: u32 },
+    Slot { index: u32, slot: u32, serial: u64 },
+}
+
+/// Verifies and classifies `r.carried` in a single hash pass.
+#[inline]
+pub(crate) fn decode_carried(r: &Record) -> DecodedCarried {
+    let [w0, w1, w2, position, check] = r.carried;
+    if check == 0 {
+        return DecodedCarried::None;
+    }
+    let mut h = KeyHasher::default();
+    h.write_u64(u64::from(r.generation) << 32 | u64::from(r.i));
+    h.write_u64(u64::from(w0) | u64::from(w1) << 32);
+    h.write_u64(u64::from(w2) | u64::from(position) << 32);
+    if ((h.finish() >> 32) as u32 | 1) != check {
+        return DecodedCarried::None;
+    }
+    if position == BYTES {
+        let at = u64::from(w1) | u64::from(w2) << 32;
+        return DecodedCarried::Bytes { at, len: w0 };
+    }
+    if position == ENTRY {
+        if w2 != 0 {
+            return DecodedCarried::None;
+        }
+        return DecodedCarried::Entry { i: w0, generation: w1 };
+    }
+    let serial = u64::from(w1) | u64::from(w2) << 32;
+    if serial == 0 {
+        return DecodedCarried::None;
+    }
+    let Some(heap) = heap() else {
+        return DecodedCarried::None;
+    };
+    let Some(index) = heap.base.checked_add(w0) else {
+        return DecodedCarried::None;
+    };
+    if heap.owner.get(w0 as usize).is_some_and(|o| o.load(Acquire) == serial) {
+        DecodedCarried::Slot { index, slot: w0, serial }
+    } else {
+        DecodedCarried::None
+    }
+}
+
 /// The slot of the view record `r` names, if a kept view of the table
 /// answers for it or it carries the slot of a view of per-frame memory
 /// whose set still has it: one load each. (A bind whose list named the
 /// slot already names it so; the first use in a list asks [`take`].)
+#[cfg(feature = "diagnostics")]
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
+    quick_decoded(r, decode_carried(r))
+}
+
+/// [`quick`] reusing an already-decoded [`DecodedCarried`].
+#[inline]
+pub(crate) fn quick_decoded(r: &Record, decoded: DecodedCarried) -> Option<Quick> {
     match r.generation >> KIND_SHIFT {
         0 => {
             let key = entry_made(r.i)?.key.load(Acquire);
@@ -1146,11 +1206,13 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
         }
         PLACED | MIP => {
             if r.generation >> KIND_SHIFT == PLACED
-                && let Some(c) = carried(r)
+                && let DecodedCarried::Slot { index, .. } = decoded
             {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+                return Some(Quick { index, texture: false, carried: true });
             }
-            let (i, generation) = carried_entry(r)?;
+            let DecodedCarried::Entry { i, generation } = decoded else {
+                return None;
+            };
             let key = PLACED_TABLE.made(i)?.key.load(Acquire);
             let flags = (key >> 32) as u32;
             answers(key, generation).then_some(Quick {
@@ -1165,6 +1227,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
 
 /// A slot carried in a record ([`carry`]).
 struct Carried {
+    #[allow(dead_code)]
     index: u32,
     slot: u32,
     serial: u64,
@@ -1197,6 +1260,7 @@ fn entry_words(r: &Record, i: u32, generation: u32) -> [u32; 5] {
 
 /// The entry of [`PLACED_TABLE`] record `r` carries and its generation, if
 /// it carries one.
+#[cfg(test)]
 fn carried_entry(r: &Record) -> Option<(u32, u32)> {
     let [i, generation, hi, position, check] = r.carried;
     if check == 0 || position != ENTRY || hi != 0 {
@@ -1218,6 +1282,7 @@ fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
 /// The bytes of the fed heap record `r` carries, their address and length,
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `larp_shader::emit::BYTES_IN_HEAP`).
+#[cfg(test)]
 pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
     let [len, lo, hi, position, check] = r.carried;
     if check == 0 || position != BYTES {
@@ -1225,25 +1290,6 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
     }
     let at = u64::from(lo) | u64::from(hi) << 32;
     (bytes_words(r, at, len)[4] == check).then_some((at, len))
-}
-
-/// The slot record `r` carries, if it carries one whose set has it still.
-fn carried(r: &Record) -> Option<Carried> {
-    let [slot, lo, hi, position, check] = r.carried;
-    if check == 0 || position == ENTRY || position == BYTES {
-        return None;
-    }
-    let heap = heap()?;
-    let c = Carried {
-        index: heap.base.checked_add(slot)?,
-        slot,
-        serial: u64::from(lo) | u64::from(hi) << 32,
-        position,
-    };
-    if carried_words(r, &c)[4] != check || c.serial == 0 {
-        return None;
-    }
-    (heap.owner.get(slot as usize)?.load(Acquire) == c.serial).then_some(c)
 }
 
 /// Diagnostics: whether heap slot `index` is a slot of the sets' whose set
@@ -1378,27 +1424,33 @@ pub(crate) enum Got {
 /// those are the draw's): its staged view, found or made now, for the list
 /// `live`, which is live ([`Live::begin`]): what it gives stands until that
 /// list ends. Nothing is taken for the list: no lock of what is found, no
-/// reference count.
-pub(crate) fn take(r: &Record, live: &Live) -> Got {
+/// reference count. Reuses an already-decoded [`DecodedCarried`].
+pub(crate) fn take_decoded(r: &Record, decoded: DecodedCarried, live: &Live) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),
         PLACED => {
-            if let Some(c) = carried(r)
-                && let Some(taken) = take_carried(&c)
+            if let DecodedCarried::Slot { slot, serial, .. } = decoded
+                && let Some(taken) = take_carried_slot(slot, serial)
             {
                 return Got::Staged(taken);
             }
-            take_entry(r, true)
+            take_entry_decoded(r, decoded, true)
         }
-        MIP => take_entry(r, true),
+        MIP => take_entry_decoded(r, decoded, true),
         _ => Got::Gone,
     }
 }
 
 /// The staged view record `r` names, if there is one now; none made. For
 /// the list `live`, as [`take`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
+    find_decoded(r, decode_carried(r), live)
+}
+
+/// [`find`] reusing an already-decoded [`DecodedCarried`].
+pub(crate) fn find_decoded(r: &Record, decoded: DecodedCarried, live: &Live) -> Option<Taken> {
     debug_assert!(live.serial() != 0, "a staged view found for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => {
@@ -1406,14 +1458,18 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
             let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
             Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
         }
-        PLACED => match carried(r).and_then(|c| take_carried(&c)) {
-            Some(taken) => Some(taken),
-            None => match take_entry(r, false) {
+        PLACED => {
+            if let DecodedCarried::Slot { slot, serial, .. } = decoded
+                && let Some(taken) = take_carried_slot(slot, serial)
+            {
+                return Some(taken);
+            }
+            match take_entry_decoded(r, decoded, false) {
                 Got::Staged(taken) => Some(taken),
                 _ => None,
-            },
-        },
-        MIP => match take_entry(r, false) {
+            }
+        }
+        MIP => match take_entry_decoded(r, decoded, false) {
             Got::Staged(taken) => Some(taken),
             _ => None,
         },
@@ -1421,15 +1477,18 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     }
 }
 
-/// The view of per-frame memory in carried slot `c` of a record, whose
-/// set had it at [`carried`]'s look. That look was a live list's: the slot
+/// The view of per-frame memory in carried slot `slot` of a record, whose
+/// set had it at [`decode_carried`]'s look. That look was a live list's: the slot
 /// and the view there stay until the list ends ([`Live`]), so the view
 /// found by the slot ([`Heap::framed`], stored before the owner) is the
 /// set's.
-fn take_carried(c: &Carried) -> Option<Taken> {
+fn take_carried_slot(slot: u32, serial: u64) -> Option<Taken> {
     let heap = heap()?;
-    let framed = heap.framed.get(c.slot as usize)?.load(Acquire).cast_const();
-    (!framed.is_null() && live_ref(framed).slot == c.slot).then(|| Taken::framed(framed, Found::Carried, false))
+    if serial == 0 || heap.owner.get(slot as usize)?.load(Acquire) != serial {
+        return None;
+    }
+    let framed = heap.framed.get(slot as usize)?.load(Acquire).cast_const();
+    (!framed.is_null() && live_ref(framed).slot == slot).then(|| Taken::framed(framed, Found::Carried, false))
 }
 
 #[cfg(test)]
@@ -1578,8 +1637,8 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// ([`PLACED_TABLE`]), found, or with `make` made now, as [`take_kept`]
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
-fn take_entry(r: &Record, make: bool) -> Got {
-    let Some((i, generation)) = carried_entry(r) else {
+fn take_entry_decoded(r: &Record, decoded: DecodedCarried, make: bool) -> Got {
+    let DecodedCarried::Entry { i, generation } = decoded else {
         return take_placed(r.i, r.generation, make);
     };
     let Some(e) = PLACED_TABLE.made(i) else {
@@ -3033,5 +3092,46 @@ mod tests {
         assert!(old.upgrade().is_some());
         drop(ended);
         assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn decode_carried_matches_individual_decoders_and_rejects_corrupt_payloads() {
+        let base = Record { i: 0x1234_5678, generation: (PLACED << KIND_SHIFT) | 42, carried: [0; 5] };
+
+        // Bytes payload
+        let mut r_bytes = base;
+        r_bytes.carried = bytes_words(&base, 0x0000_0012_3456_7800, 4096);
+        assert_eq!(decode_carried(&r_bytes), DecodedCarried::Bytes { at: 0x0000_0012_3456_7800, len: 4096 });
+        assert_eq!(carried_bytes(&r_bytes), Some((0x0000_0012_3456_7800, 4096)));
+        assert_eq!(carried_entry(&r_bytes), None);
+
+        // Corrupt checksum rejected
+        let mut r_bad = r_bytes;
+        r_bad.carried[4] ^= 0x10;
+        assert_eq!(decode_carried(&r_bad), DecodedCarried::None);
+        assert_eq!(carried_bytes(&r_bad), None);
+
+        // Zero checksum rejected
+        let mut r_zero = r_bytes;
+        r_zero.carried[4] = 0;
+        assert_eq!(decode_carried(&r_zero), DecodedCarried::None);
+
+        // Entry payload
+        let mut r_entry = base;
+        r_entry.carried = entry_words(&base, 99, 7);
+        assert_eq!(decode_carried(&r_entry), DecodedCarried::Entry { i: 99, generation: 7 });
+        assert_eq!(carried_entry(&r_entry), Some((99, 7)));
+        assert_eq!(carried_bytes(&r_entry), None);
+
+        // Entry payload with non-zero hi word rejected even with matching hash
+        let mut r_hi = base;
+        r_hi.carried = carried_words(&base, &Carried { index: 0, slot: 99, serial: (1u64 << 32) | 7, position: ENTRY });
+        assert_eq!(decode_carried(&r_hi), DecodedCarried::None);
+        assert_eq!(carried_entry(&r_hi), None);
+
+        // Slot payload with zero serial rejected
+        let mut r_zero_serial = base;
+        r_zero_serial.carried = carried_words(&base, &Carried { index: 0, slot: 5, serial: 0, position: 3 });
+        assert_eq!(decode_carried(&r_zero_serial), DecodedCarried::None);
     }
 }

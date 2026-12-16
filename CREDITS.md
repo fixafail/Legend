@@ -239,3 +239,8 @@ Heap write partitioning, initialization on fault and shard draining adapt
 [fixafail/Razor 4a2c21c](https://github.com/fixafail/Razor/commit/4a2c21c)
 (GPL-3.0-or-later). Legend marks entire intersected component ranges by
 their end points and sweeps them once to bound repeated wide queries.
+
+Command recording, carried descriptors and heap span collection adapt
+[fixafail/Razor](https://github.com/fixafail/Razor) 4ac3f04, cc91739, 1f4dd76
+and f2751b2 (GPL-3.0-or-later). Legend retains serialized writes, separate
+root lifetimes, exact counters and validation of constant-buffer aliases.
