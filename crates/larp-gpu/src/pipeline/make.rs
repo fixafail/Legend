@@ -310,7 +310,7 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
-    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop_limited`]):
     /// the shared container (never freed), and the low bit for a quad mask
     /// variant's pixel stage, which is a program of its own.
     fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
@@ -2138,10 +2138,14 @@ fn progress() {
         let mut max_filled: u16 = 0;
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, u16, Option<&'static str>, bool)> = None;
+        let mut cache_checked = false;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if holding_input() && ADAPTIVE.load(Ordering::Acquire) {
+                refresh_compile_memory();
+            }
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
             if commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
@@ -2177,9 +2181,16 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
+                if hold && !cache_checked && LISTED_QUEUED.load(Ordering::Relaxed) && making_now() == 0 {
+                    cache_checked = true;
+                    crate::drivercache::once(|| holding_input() && making_now() == 0 && WAITING.load(Ordering::Relaxed) == 0);
+                    if WAITING.load(Ordering::Relaxed) != 0 || FINISHED.load(Ordering::Relaxed) != batch_from + made {
+                        empty_since = None;
+                        continue;
+                    }
+                }
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
+                    finish_hold();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -2246,8 +2257,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        finish_hold();
     }
 }
 
@@ -2405,6 +2415,10 @@ struct Queue {
     /// Of those, the ones the first pipeline is still being made with, and
     /// by which worker: until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
+    // Count actual claims, including repeated stages, rather than relying on
+    // worker index or the number of threads successfully spawned.
+    active: u64,
+    memory: Option<CompileMemory>,
 }
 
 impl Queue {
@@ -2415,11 +2429,14 @@ impl Queue {
             requested: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
+            active: 0,
+            memory: None,
         }
     }
 
     /// Worker `worker` made what it popped last (or leaves).
     fn done(&mut self, worker: usize) {
+        self.active &= !(1u64 << worker);
         self.compiling.retain(|&(w, _)| w != worker);
     }
 
@@ -2443,12 +2460,20 @@ impl Queue {
 
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
+    #[cfg(test)]
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_limited(worker, usize::MAX)
+    }
+
+    fn pop_limited(&mut self, worker: usize, limit: usize) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
+        // A visible draw or dispatch never waits behind the bulk-build cap.
+        if requested.is_none() && self.active.count_ones() as usize >= limit {
+            return None;
+        }
         let p = requested
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
@@ -2461,6 +2486,7 @@ impl Queue {
             }
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        self.active |= 1u64 << worker;
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
     }
@@ -2529,11 +2555,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+        let holding = holding_input();
+        if leaves(worker, steady, holding) {
+            queue.done(worker);
+            AVAILABLE.notify_one();
+            return None;
+        }
+        let limit = if holding { queue.memory.as_ref().map_or(steady, |m| m.limit) } else { steady };
+        if let Some(p) = queue.pop_limited(worker, limit) {
+            return Some(p);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -2584,6 +2617,97 @@ fn worker_counts_for(
     }
 }
 
+// Startup policy adapted from larp-more-better 58cf4da, pipeline/make.rs
+// (GPL-3.0-or-later). Use the existing progress thread and the queue lock
+// instead of parking individual workers with queued work still unclaimed.
+fn native_hold(logical: usize, ram: Option<u64>, asked: Option<usize>, native_nv: bool, old: usize) -> usize {
+    if !native_nv || asked.is_some() {
+        return old;
+    }
+    let cap = match ram {
+        Some(0..=12) | None => return old,
+        Some(13..=16) => 8,
+        Some(17..=24) => 12,
+        Some(_) => 28,
+    };
+    logical.saturating_sub(1).clamp(2, cap)
+}
+
+struct CompileMemory {
+    max: usize,
+    fallback: usize,
+    limit: usize,
+    low: bool,
+}
+
+impl CompileMemory {
+    fn new(max: usize, fallback: usize) -> Self {
+        Self { max, fallback, limit: fallback.min(max), low: false }
+    }
+
+    fn sample() -> Option<(u64, u64)> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: this is a plain integer structure, initialized to the size Windows expects.
+        let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: the initialized structure is exclusively borrowed for the call.
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 {
+            return None;
+        }
+        // Current system and process commit, without counting hypothetical pagefile growth.
+        let commit = SystemCommit::sample()?;
+        Some((mem.ullAvailPhys, mem.ullAvailPageFile.min(commit.limit.saturating_sub(commit.used))))
+    }
+
+    fn update(&mut self, sample: Option<(u64, u64)>) -> usize {
+        let Some((ram, commit)) = sample else {
+            self.limit = self.limit.min(self.fallback);
+            return self.limit;
+        };
+        let (phys_floor, commit_floor) = if self.low { (1536 << 20, 3 << 30) } else { (1 << 30, 2 << 30) };
+        self.low = ram < phys_floor || commit < commit_floor;
+        self.limit = if !self.low {
+            self.max
+        } else if commit < 2 << 30 {
+            2
+        } else if commit < 4 << 30 {
+            4
+        } else {
+            (self.max / 2).max(4)
+        }.min(self.max);
+        self.limit
+    }
+}
+
+static ADAPTIVE: AtomicBool = AtomicBool::new(false);
+
+fn refresh_compile_memory() {
+    let sample = CompileMemory::sample();
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(memory) = queue.memory.as_mut() {
+        let old = memory.limit;
+        let limit = memory.update(sample);
+        if limit != old {
+            if limit > old {
+                AVAILABLE.notify_all();
+            }
+            drop(queue);
+            tracing::info!(old, limit, ?sample, "pipeline startup worker budget changed");
+        }
+    }
+}
+
+fn finish_hold() {
+    note_hold_ended();
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        HOLD.store(false, Ordering::Relaxed);
+        queue.memory = None;
+        AVAILABLE.notify_all();
+    }
+    larp_pipeline::packfile::wake_waiters();
+}
+
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -2599,8 +2723,18 @@ fn worker_count() -> (usize, usize) {
         None => None,
     };
     let windows_amd = crate::host::host().is_some_and(|h| h.is_amd()) && !crate::host::on_wine();
-    let (workers, while_held) = worker_counts_for(logical, ram_gib, asked, windows_amd);
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, windows_amd, "host pipeline workers: started");
+    let native_nv = !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_discrete_nvidia());
+    let (workers, old_hold) = worker_counts_for(logical, ram_gib, asked, windows_amd);
+    let while_held = native_hold(logical, ram_gib, asked, native_nv, old_hold).max(workers);
+    if native_nv && asked.is_none() && holding_input() {
+        let mut memory = CompileMemory::new(while_held, old_hold);
+        memory.update(CompileMemory::sample());
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).memory = Some(memory);
+        ADAPTIVE.store(true, Ordering::Release);
+    } else {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).memory = Some(CompileMemory::new(while_held, while_held));
+    }
+    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, windows_amd, native_nv, "host pipeline workers: started");
     (workers, while_held)
 }
 
@@ -2700,17 +2834,15 @@ fn workers() -> bool {
                     let mut quarantined_bg = false;
                     loop {
                         let holding = holding_input();
-                        if leaves(i, steady, holding) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
                         if !holding && !quarantined_bg {
                             crate::host::background_thread();
                             quarantined_bg = true;
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let Some(p) = next(i, steady) else {
+                            WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            return;
+                        };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2967,7 +3099,7 @@ fn set_own_priority(
     Some(want)
 }
 
-/// Raises a worker that just took `p` ([`Queue::pop`]) itself (`raise`), if
+/// Raises a worker that just took `p` ([`Queue::pop_limited`]) itself (`raise`), if
 /// a draw asked for `p` before ([`ready`] marks the ask before it queues it,
 /// under the queue's lock): whether it did ([`raise_marked`]). A thread that
 /// waits for `p` and looks at its maker later ([`boost_maker`]) finds it
@@ -3550,6 +3682,48 @@ mod tests {
 
     fn drained(queue: &mut Queue) -> Vec<String> {
         std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn nvidia_startup_budget_obeys_ram_override_and_pressure() {
+        let limits = |ram| native_hold(24, ram, None, true, 12);
+        assert_eq!(limits(Some(15)), 8);
+        assert_eq!(limits(Some(23)), 12);
+        assert_eq!(limits(Some(31)), 23);
+        assert_eq!(limits(None), 12);
+        assert_eq!(native_hold(48, Some(127), None, true, 24), 28);
+        assert_eq!(native_hold(24, Some(31), Some(6), true, 6), 6);
+        assert_eq!(native_hold(24, Some(31), None, false, 8), 8);
+        assert_eq!(native_hold(8, Some(31), None, true, 8), 7);
+        let mut budget = CompileMemory::new(23, 12);
+        let gib = 1u64 << 30;
+        assert_eq!(budget.limit, 12);
+        assert_eq!(budget.update(Some((6*gib, 8*gib))), 23);
+        assert_eq!(budget.update(Some((gib/2, 8*gib))), 11);
+        assert_eq!(budget.update(Some((gib, 8*gib))), 11);
+        assert_eq!(budget.update(Some((2*gib, gib))), 2);
+        assert_eq!(budget.update(Some((2*gib, 2*gib))), 4);
+        assert_eq!(budget.update(Some((2*gib, 3*gib))), 23);
+        assert_eq!(budget.update(None), 12);
+        assert_eq!(budget.update(Some((0, 0))), 2);
+        assert_eq!(budget.update(None), 2);
+    }
+
+    #[test]
+    fn startup_pressure_keeps_requested_work_and_drains_every_pipeline() {
+        let mut queue = Queue::new();
+        let [a, b, ask] = [pending("compute", "a"), pending("vertex", "b"), pending("vertex", "ask")];
+        for p in [&a, &b, &ask] {
+            queue.push(p, QUEUED);
+        }
+        assert!(Arc::ptr_eq(&queue.pop_limited(7, 1).unwrap(), &a));
+        assert!(queue.pop_limited(2, 1).is_none());
+        queue.push(&ask, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop_limited(2, 1).unwrap(), &ask));
+        assert!(queue.pop_limited(2, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop_limited(7, 1).unwrap(), &b));
+        assert!(queue.pop_limited(7, 1).is_none());
+        assert!(queue.compiling.is_empty());
     }
 
     #[test]

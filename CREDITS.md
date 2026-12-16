@@ -100,3 +100,8 @@ revision `58cf4da`, GPL-3.0-or-later, `crates/larp-pipeline/src/packfile.rs`.
 The same project's `pipeline/blobs_pack.rs` and `pipeline/catalog.rs` informed
 Legend's integration. Legend keeps its scoped blob identities, inner VICBLOB1
 validation, warm manifest, legacy files, and catalog fingerprint checks.
+The NVIDIA startup worker sizing and memory hysteresis use the same project's
+pipeline/make.rs as a reference. Legend counts claimed work under its own
+queue lock and keeps requested pipelines independent of the background cap.
+drivercache.rs adapts the one-shot NVIDIA DXCache idea from that revision.
+It checks page attributes and limits scans to the existing startup hold.
