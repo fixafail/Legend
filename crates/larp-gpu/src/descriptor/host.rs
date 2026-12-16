@@ -1,3 +1,4 @@
+// Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Host descriptor heaps behind the title's shader-visible heaps (decision
 //! 0007, step 3). A view heap holds the title's slots in the title's order
@@ -219,6 +220,12 @@ pub(crate) struct HostHeap {
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    /// Published per-slot view key (`Ordering::Release`) strictly *after*
+    /// `Create*View`, `null_kind`, `set_shift`, `set_null_why`, and `keep()`
+    /// finish under the stripe mutex, and cleared to `0` (`Ordering::Release`)
+    /// before any mutation or `unmake()`. Lets `make_from(By::Draw, false)`
+    /// skip the stripe mutex on unchanged slots via an `Ordering::Acquire` load.
+    made_ready: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -284,6 +291,24 @@ pub(crate) struct HostHeap {
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
+
+/// Only a draw can elide the stripe. A descriptor write must always
+/// observe the current record under its stripe, even for an A-B-A update.
+#[inline]
+fn ready_view<T>(
+    ready: &std::sync::atomic::AtomicU64,
+    key: u64,
+    for_draw: bool,
+    again: bool,
+    lookup: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    use std::sync::atomic::Ordering::Acquire;
+    if !for_draw || again || key == 0 || key == REMADE_AWAY || ready.load(Acquire) != key {
+        return None;
+    }
+    let view = lookup()?;
+    (ready.load(Acquire) == key).then_some(view)
+}
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -703,6 +728,9 @@ impl HostHeap {
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
             stripes,
             made: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            made_ready: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             null_kind: (0..count as usize)
@@ -1424,6 +1452,7 @@ impl HostHeap {
         let Some(slot) = self.made.get(index as usize) else {
             return;
         };
+        self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
         let key = slot.swap(0, std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return;
@@ -1875,6 +1904,23 @@ impl HostHeap {
             }
             return None;
         }
+        // Lock-free Acquire fast path for unchanged slots already fully
+        // mirrored into the host descriptor heap (`for_draw && !again`).
+        // `made_ready` is published with `Release` only after descriptor
+        // creation (`Create*View`), shift/null_kind updates, and `keep()`
+        // complete, and cleared before any mutation or `unmake()`.
+        if for_draw && !again {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                let ready = &self.made_ready[index as usize];
+                if let Some(view) = ready_view(ready, key, for_draw, again, || view_at(i, generation)) {
+                    #[cfg(feature = "diagnostics")]
+                    drawstat::add(drawstat::LOOKED, 1);
+                    return Some(view);
+                }
+            }
+        }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
@@ -1985,6 +2031,7 @@ impl HostHeap {
                         });
                     }
                 }
+                self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
@@ -2027,6 +2074,7 @@ impl HostHeap {
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
                         if again && prev_made == key {
+                            self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                             self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2087,6 +2135,9 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // Clear `made_ready` before mutating the host CPU descriptor so no
+            // lock-free reader can observe the slot mid-update.
+            self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -2123,6 +2174,7 @@ impl HostHeap {
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
+                        self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                         self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                         crate::texevents::unshown(handle);
                     }
@@ -2168,6 +2220,12 @@ impl HostHeap {
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
+            }
+            // Publish the finalized key strictly *after* descriptor creation,
+            // shift/null_kind updates, and `keep()` have completed under lock.
+            let final_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            if final_made != 0 && final_made != REMADE_AWAY {
+                self.made_ready[index as usize].store(final_made, std::sync::atomic::Ordering::Release);
             }
         }
         Some(view)
@@ -6003,4 +6061,26 @@ fn rejected_srv_invalidates_mirror_and_heap_range() {
     assert_eq!(range[1].load(Acquire), 0);
     publish_heap_view(&range, 16, 32, Ok(()), || panic!()).unwrap();
     assert_eq!(range[1].load(Acquire), 48);
+}
+
+#[test]
+fn ready_slot_is_for_draws_only_and_checks_the_key_across_lookup() {
+    use std::sync::atomic::{AtomicU64, Ordering::Release};
+
+    let key = 1u64 << 32 | 37;
+    let slot = AtomicU64::new(0);
+    assert_eq!(ready_view(&slot, key, true, false, || Some(3)), None);
+    slot.store(key, Release);
+    assert_eq!(ready_view(&slot, key, true, false, || Some(3)), Some(3));
+    assert_eq!(ready_view(&slot, key, false, false, || Some(3)), None);
+    assert_eq!(ready_view(&slot, key, true, true, || Some(3)), None);
+    assert_eq!(ready_view(&slot, key, true, false, || None::<u8>), None);
+    for other in [0, REMADE_AWAY, key + (1 << 32)] {
+        slot.store(key, Release);
+        assert_eq!(ready_view(&slot, key, true, false, || {
+            slot.store(other, Release);
+            Some(3)
+        }), None);
+        assert_eq!(ready_view(&slot, key, true, false, || Some(3)), None);
+    }
 }

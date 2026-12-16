@@ -1,3 +1,4 @@
+// Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
 // Table packing and copy accounting adapted from fixafail/Razor 47dacdd (GPL-3.0-or-later).
 //! Descriptor heaps: zeroed memory, with handles that are plain addresses
 //! (CPU and GPU alike, as on the console).
@@ -1532,6 +1533,12 @@ pub(crate) fn named(handle: u64) -> Named {
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
+    view_with_key(handle).map(|(_, view)| view)
+}
+
+/// The key and live view come from the same record snapshot, including
+/// when the title has just repopulated a slot with another generation.
+pub(crate) fn view_with_key(handle: u64) -> Option<(u64, View)> {
     if handle == 0 {
         return None;
     }
@@ -1539,7 +1546,8 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if tag != VIEW_TAG {
         return None;
     }
-    view_at(i, generation)
+    let view = view_at(i, generation)?;
+    Some((u64::from(generation) << 32 | u64::from(i), view))
 }
 
 /// The address in the record words `i` and `generation`, if they name a

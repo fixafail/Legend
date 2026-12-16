@@ -1,3 +1,4 @@
+// Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
 // Card constant pool adapted from fixafail/Razor d61a4e9 (GPL-3.0-or-later).
 // Table packing and copy accounting adapted from fixafail/Razor 47dacdd (GPL-3.0-or-later).
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
@@ -3204,6 +3205,36 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
 
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
+/// Direct-mapped read-only texture use cache on [`HostList::uses`], skipping
+/// `self.named.lock()` for repeated read-only binds of the same texture.
+const USED_LATELY: usize = 32;
+
+/// Pack only the three shader-read combinations. A stale pointer and
+/// a newer use mask must never be observed as a pair on a collision.
+fn shader_read_key(pointer: usize, wanted: u32) -> Option<usize> {
+    if pointer == 0 || pointer & 3 != 0 || !matches!(wanted, 0x40 | 0x80 | 0xc0) {
+        return None;
+    }
+    Some(pointer | (wanted as usize >> 6))
+}
+
+// Per-container dirty bits tracked in `HostList::dirty_bits` (`AtomicU16`) so
+// `clear()`, `layouts_submitted()`, `own_back()`, `Touch::of`, and submission
+// paths skip mutex locks on untouched containers.
+const DIRTY_OPEN: u16 = 1 << 0;
+const DIRTY_DEFERRED: u16 = 1 << 1;
+const DIRTY_NAMED: u16 = 1 << 2;
+const DIRTY_ENTRIES: u16 = 1 << 3;
+const DIRTY_AWAY: u16 = 1 << 4;
+const DIRTY_TWINS: u16 = 1 << 5;
+const DIRTY_PIPELINES: u16 = 1 << 7;
+const DIRTY_CARD_READS: u16 = 1 << 8;
+const DIRTY_CARD_CONSTANTS: u16 = 1 << 9;
+const DIRTY_NOTES: u16 = 1 << 10;
+const DIRTY_SCRATCH: u16 = 1 << 11;
+const DIRTY_CARD_FILLS: u16 = 1 << 12;
+const DIRTY_CARD_DECLARED: u16 = 1 << 13;
+const DIRTY_CARD_CLOSED: u16 = 1 << 14;
 
 /// Parses `LARP_F5_COALESCE` (Orchi Audit F5: coalesces drawless barrier-only
 /// title lists, keeps eligible draw lists lazily open for inline barrier /
@@ -3269,6 +3300,12 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Direct-mapped cache of recent read-only texture uses (`HostList::uses`):
+    /// stores the texture pointer and exact shader-read class in one word
+    /// while `Named::last == TEXTURE_READ`, skipping `self.named.lock()` on
+    /// repeated read-only binds. Invalidated on any write use of the texture
+    /// and zeroed in [`HostList::clear`].
+    used_lately_copy: [std::sync::atomic::AtomicUsize; USED_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -3289,9 +3326,6 @@ pub(crate) struct HostList {
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
     away: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>>,
-    /// True when `away` may be non-empty, so `own_back` skips locking `away`
-    /// on lists that never moved an owned texture.
-    has_away: std::sync::atomic::AtomicBool,
     /// True after a buffer/global barrier was recorded on the list, so
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
@@ -3300,10 +3334,10 @@ pub(crate) struct HostList {
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
     title: bool,
-    /// True after the list has been opened for recording and not yet cleared
-    /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
-    /// already cleared in `release()`.
-    dirty: std::sync::atomic::AtomicBool,
+    /// Per-container dirty bitmask (`DIRTY_*`) updated on mutation so `clear()`,
+    /// `reset()`, `own_back()`, `layouts_submitted()`, `Touch::of`, and prelude
+    /// scans skip mutexes for untouched containers.
+    dirty_bits: std::sync::atomic::AtomicU16,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -6050,10 +6084,12 @@ impl Touch {
         for list in runs {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
-            for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+            if list.is_dirty(DIRTY_NAMED) {
+                for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                }
             }
-            {
+            if list.is_dirty(DIRTY_DEFERRED) {
                 let deferred = list.deferred();
                 for step in &deferred.copies {
                     match step {
@@ -6070,15 +6106,21 @@ impl Touch {
                     t.held.insert(key);
                 }
             }
-            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+            if list.is_dirty(DIRTY_CARD_DECLARED) {
+                for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                }
             }
-            for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
-                add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+            if list.is_dirty(DIRTY_CARD_CLOSED) {
+                for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                    add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+                }
             }
-            for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.steps, shadow, from, end);
+            if list.is_dirty(DIRTY_CARD_READS) {
+                for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.steps, shadow, from, end);
+                }
             }
         }
         // The layer's own: a texture taken to a copy layout and back.
@@ -8207,14 +8249,18 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
         );
     };
     for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
-                add(shadow, *address, *len);
+        if list.is_dirty(DIRTY_DEFERRED) {
+            for step in &list.deferred().copies {
+                if let Step::GpuWrite(shadow, address, len) = step {
+                    add(shadow, *address, *len);
+                }
             }
         }
         // What the list's card copies write ([`copy_late`]).
-        for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            add(shadow, *address, *len);
+        if list.is_dirty(DIRTY_CARD_DECLARED) {
+            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                add(shadow, *address, *len);
+            }
         }
     }
     back
@@ -8228,6 +8274,9 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    if !list.is_dirty(DIRTY_DEFERRED) {
+        return;
+    }
     // Diagnostics: the constants the list read in the heap view, against
     // what they held at its submission.
     #[cfg(feature = "diagnostics")]
@@ -8526,14 +8575,14 @@ impl Host {
                 pending_barriers: Mutex::default(),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                used_lately_copy: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
                 away: Mutex::default(),
-                has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 title: false,
-                dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                dirty_bits: std::sync::atomic::AtomicU16::new(if lease.is_some() { DIRTY_OPEN } else { 0 }),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -13046,7 +13095,7 @@ impl Host {
         // shader writes, no value written when it is done. The wait for
         // such a one is only for order and for what the card still holds.
         #[cfg(feature = "diagnostics")]
-        if back.is_empty() && runs.iter().all(|l| l.deferred().writes.is_empty()) {
+        if back.is_empty() && runs.iter().all(|l| !l.is_dirty(DIRTY_DEFERRED) || l.deferred().writes.is_empty()) {
             use crate::copystat::{C, add};
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
@@ -13056,8 +13105,10 @@ impl Host {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
             read_backs(list);
-            for &(at, what, bytes) in &list.deferred().writes {
-                what.write(at as *mut u8, bytes);
+            if list.is_dirty(DIRTY_DEFERRED) {
+                for &(at, what, bytes) in &list.deferred().writes {
+                    what.write(at as *mut u8, bytes);
+                }
             }
         }
         self.log_messages();
@@ -13330,6 +13381,18 @@ impl Drop for HostList {
 }
 
 impl HostList {
+    #[inline]
+    fn mark_dirty(&self, bit: u16) {
+        if self.dirty_bits.load(Ordering::Relaxed) & bit == 0 {
+            self.dirty_bits.fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn is_dirty(&self, bit: u16) -> bool {
+        self.dirty_bits.load(Ordering::Acquire) & bit != 0
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -13517,7 +13580,11 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
-            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+            let count = if self.is_dirty(DIRTY_NOTES) {
+                (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1)
+            } else {
+                0
+            };
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -13546,7 +13613,9 @@ impl HostList {
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
-        self.deferred().at_close.run(true);
+        if self.is_dirty(DIRTY_DEFERRED) {
+            self.deferred().at_close.run(true);
+        }
         // After everything else the list records.
         self.own_back();
         // Keep eligible title graphics lists with real GPU work lazily open until
@@ -13578,7 +13647,7 @@ impl HostList {
         let started = std::time::Instant::now();
         self._alive.used();
         self.finish_close();
-        if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
+        if !crate::perf_flags::opt_list_reuse() || self.dirty_bits.load(Ordering::Acquire) != 0 {
             self.clear();
         }
         self.open();
@@ -13624,7 +13693,7 @@ impl HostList {
         let lease = crate::submitzones::host(|| crate::allocators::open(self.allocator_kind(), list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.mark_dirty(DIRTY_OPEN);
         }
         Ok(())
     }
@@ -13640,8 +13709,9 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        let bits = self.dirty_bits.swap(0, Ordering::AcqRel);
         self.id.store(fresh_id(), Ordering::Relaxed);
-        {
+        if bits & DIRTY_DEFERRED != 0 {
             let mut deferred = self.deferred();
             deferred.clear();
             for held in &self.held_lately {
@@ -13652,10 +13722,18 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.has_away.store(false, Ordering::Relaxed);
+        if bits & DIRTY_NAMED != 0 {
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for entry in &self.used_lately_copy {
+                entry.store(0, Ordering::Release);
+            }
+        }
+        if bits & DIRTY_ENTRIES != 0 {
+            self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if bits & DIRTY_AWAY != 0 {
+            self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.has_barrier.store(false, Ordering::Relaxed);
         self.has_gpu_work.store(false, Ordering::Relaxed);
         if self.has_pending_barriers.swap(false, Ordering::AcqRel) {
@@ -13663,21 +13741,39 @@ impl HostList {
             pb.globals.clear();
             pb.textures.clear();
         }
-        self.dirty.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if bits & DIRTY_TWINS != 0 {
+            self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if bits & DIRTY_PIPELINES != 0 {
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if bits & DIRTY_CARD_READS != 0 {
+            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if bits & DIRTY_CARD_FILLS != 0 {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if bits & DIRTY_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if bits & DIRTY_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         // Every submission of the list has run: return pooled card_constants
         // slabs to CARD_CONST_SPARE (buffers decay back to COMMON on GPU completion).
-        return_card_constants(&self.card_constants);
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if bits & DIRTY_CARD_CONSTANTS != 0 {
+            return_card_constants(&self.card_constants);
+        }
+        if bits & DIRTY_NOTES != 0 {
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pix_depth.store(0, Ordering::Relaxed);
-        {
+        if bits & DIRTY_SCRATCH != 0 {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
@@ -13690,14 +13786,14 @@ impl HostList {
     /// submissions carrying RT structure/positions writes are ordered against it.
     pub(crate) fn note_rt_read(&self) {
         self.rt_read.store(true, Ordering::Relaxed);
-        self.dirty.store(true, Ordering::Relaxed);
+        self.mark_dirty(DIRTY_OPEN);
     }
 
     /// Notes that this list recorded a ray-tracing structure/positions write so
     /// cross-queue submissions carrying RT reads or writes are ordered against it.
     pub(crate) fn note_rt_write(&self) {
         self.rt_write.store(true, Ordering::Relaxed);
-        self.dirty.store(true, Ordering::Relaxed);
+        self.mark_dirty(DIRTY_OPEN);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -13718,23 +13814,32 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let legal = legal_for(copy.flags(), wanted);
+        // (By what the title asks: unordered access to a depth texture,
+        // which its host copy's flags do not allow, writes its twin.)
+        let write = wanted & WRITE_STATES != 0;
+        let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
+        let lately_slot = (copy_ptr >> 6) % USED_LATELY;
+        let read_key = shader_read_key(copy_ptr, wanted)
+            .filter(|_| copy.rest().is_none() && !crate::copyback::writes(legal));
+        if let Some(key) = read_key
+            && self.used_lately_copy[lately_slot].load(Ordering::Acquire) == key
+        {
+            return false;
+        }
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
         if crate::copyback::writes(legal) {
-            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            self.deferred_mut().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
             // Diagnostics: a GPU writer of a texture whose lock writes go
             // into its host copy (`crate::texevents` `lock_written`).
             #[cfg(feature = "diagnostics")]
             copy.note_list_write();
         }
-        // (By what the title asks: unordered access to a depth texture,
-        // which its host copy's flags do not allow, writes its twin.)
-        let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(copy_ptr).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -13742,6 +13847,8 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            self.mark_dirty(DIRTY_NAMED);
+            self.used_lately_copy[lately_slot].store(read_key.unwrap_or(0), Ordering::Release);
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -13779,6 +13886,9 @@ impl HostList {
     /// for the diagnostics that read a texture inside the list.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        if !self.is_dirty(DIRTY_NAMED) {
+            return None;
+        }
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
     }
@@ -13801,14 +13911,21 @@ impl HostList {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            self.mark_dirty(DIRTY_NAMED);
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        {
+            self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+            self.mark_dirty(DIRTY_ENTRIES);
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
+        if !self.is_dirty(DIRTY_ENTRIES) {
+            return;
+        }
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
@@ -13824,9 +13941,11 @@ impl HostList {
             return None;
         }
         let mut layout = copy.layouts().first()?.1;
-        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if std::sync::Arc::ptr_eq(held, copy) {
-                layout = *stated;
+        if self.is_dirty(DIRTY_ENTRIES) {
+            for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if std::sync::Arc::ptr_eq(held, copy) {
+                    layout = *stated;
+                }
             }
         }
         Some(layout)
@@ -13835,6 +13954,9 @@ impl HostList {
     /// The most recent layout of each subresource on this list. A newer
     /// partial transition overrides only its range, even after a WHOLE entry.
     pub(crate) fn stated_layouts(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Vec<([u32; 6], u32)> {
+        if !self.is_dirty(DIRTY_ENTRIES) {
+            return Vec::new();
+        }
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         crate::resource::recorded_layouts(
             copy.shape(),
@@ -13868,7 +13990,7 @@ impl HostList {
                 Some(at) => away[at].1 = to_eff,
                 None => {
                     away.push((copy.clone(), to_eff));
-                    self.has_away.store(true, Ordering::Relaxed);
+                    self.mark_dirty(DIRTY_AWAY);
                 }
             }
             from
@@ -13886,7 +14008,9 @@ impl HostList {
     /// Before the close: every texture of the layer's own the list has out
     /// of its resting state goes back to it ([`HostList::own_use`]).
     fn own_back(&self) {
-        if crate::perf_flags::opt_list_reuse() && !self.has_away.swap(false, Ordering::Relaxed) {
+        if crate::perf_flags::opt_list_reuse()
+            && self.dirty_bits.fetch_and(!DIRTY_AWAY, Ordering::AcqRel) & DIRTY_AWAY == 0
+        {
             return;
         }
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
@@ -13919,6 +14043,7 @@ impl HostList {
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
+        self.mark_dirty(DIRTY_TWINS);
     }
 
     /// Records the copy of the subresources `sub` of depth texture `depth`
@@ -13938,6 +14063,7 @@ impl HostList {
         self.holds_twin(twin);
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            self.mark_dirty(DIRTY_NAMED);
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
         self.note_gpu_work();
@@ -14132,6 +14258,7 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((what, range));
+        self.mark_dirty(DIRTY_NOTES);
     }
 
     /// Records a title PIX `SetMarker` with UTF-16LE NUL-terminated `name`.
@@ -14164,6 +14291,7 @@ impl HostList {
         });
         if let Some(mut notes) = notes {
             notes.push((text.into_owned(), None));
+            self.mark_dirty(DIRTY_NOTES);
         }
     }
 
@@ -14180,6 +14308,7 @@ impl HostList {
             }
         });
         self.pix_depth.fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty(DIRTY_OPEN);
     }
 
     /// Records a matching PIX `EndEvent` if an open PIX `BeginEvent` exists on this list.
@@ -14203,6 +14332,7 @@ impl HostList {
     pub(crate) fn mark(&self, repeat: Repeat) {
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
+        self.mark_dirty(DIRTY_OPEN);
     }
 
     /// What [`HostList::mark`] was told.
@@ -14215,6 +14345,7 @@ impl HostList {
     /// (`crate::hudless` `before_target_draw`): its id, taken at the submission.
     pub(crate) fn mark_hudless(&self, id: u64) {
         self.hudless.store(id, Ordering::Relaxed);
+        self.mark_dirty(DIRTY_OPEN);
     }
 
     /// The hudless copy the list recorded, if any.
@@ -14254,6 +14385,7 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+        self.mark_dirty(DIRTY_OPEN);
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -14261,7 +14393,7 @@ impl HostList {
     /// upload or resolve (they defer a step or name a texture), no barrier
     /// of a texture, no bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
-        {
+        if self.is_dirty(DIRTY_DEFERRED) {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
@@ -14276,7 +14408,7 @@ impl HostList {
                 return false;
             }
         }
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.is_dirty(DIRTY_NAMED) || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Whether nothing recorded since the list was opened does any work
@@ -14288,7 +14420,7 @@ impl HostList {
     fn skippable_after_steps(&self) -> bool {
         !self.has_barrier.load(Ordering::Relaxed)
             && !self.queries.has_work()
-            && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && (!self.is_dirty(DIRTY_NAMED) || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
     }
 
     /// Notes a pipeline the list binds.
@@ -14296,10 +14428,16 @@ impl HostList {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
+            self.mark_dirty(DIRTY_PIPELINES);
         }
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
+        self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn deferred_mut(&self) -> std::sync::MutexGuard<'_, Deferred> {
+        self.mark_dirty(DIRTY_DEFERRED);
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -14311,7 +14449,7 @@ impl HostList {
     /// far: a call into the kernel for some 480 bytes, 14,042 times a frame
     /// in one run (6.8 MB; "moves 19 ms" with the refreshes' own reads).
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
-        let mut deferred = self.deferred();
+        let mut deferred = self.deferred_mut();
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
@@ -14353,6 +14491,7 @@ impl HostList {
             return None;
         }
         let room = len.checked_next_multiple_of(256)?;
+        self.mark_dirty(DIRTY_CARD_CONSTANTS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, at, was_readable) = c.alloc(host, room)?;
         // Read as a constant buffer (a root view) and through a raw view (a
@@ -14388,6 +14527,7 @@ impl HostList {
                 address as usize,
                 (address + len) as usize,
             ));
+            self.mark_dirty(DIRTY_CARD_READS);
             Some((buffer, at))
         }
     }
@@ -14420,6 +14560,7 @@ impl HostList {
             dest.writing(dst, len);
         }
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).push((dest.clone(), dst, len));
+        self.mark_dirty(DIRTY_CARD_DECLARED);
         CARD_COPIES.with(|c| {
             c.borrow_mut().push(CardCopy {
                 src: source.clone(),
@@ -14434,6 +14575,9 @@ impl HostList {
     /// The card-backed scratch chunk of this list (`GPU_UPLOAD` or `DEFAULT`
     /// VRAM mirror) that holds `[dst, dst + len)`, and the offset there ([`fill_late`]).
     fn fill_chunk(&self, dst: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
+        if !self.is_dirty(DIRTY_SCRATCH) {
+            return None;
+        }
         let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         s.chunks
             .iter()
@@ -14444,6 +14588,9 @@ impl HostList {
     /// Collects `(upload_buf, default_buf, used_bytes)` for every VRAM-mirrored
     /// scratch chunk touched since this list's last reset.
     fn mirrored_chunks(&self, out: &mut Vec<(ID3D12Resource, ID3D12Resource, u64)>) {
+        if !self.is_dirty(DIRTY_SCRATCH) {
+            return;
+        }
         let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, _, used) in &s.chunks {
             if *used > 0
@@ -14456,7 +14603,7 @@ impl HostList {
 
     /// Tests for pending fills without taking their resources.
     fn has_card_fills(&self) -> bool {
-        !self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.is_dirty(DIRTY_CARD_FILLS) && !self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Transfers pending fills to the prelude recorder.
@@ -14464,6 +14611,9 @@ impl HostList {
         &self,
         out: &mut Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     ) {
+        if !self.is_dirty(DIRTY_CARD_FILLS) {
+            return;
+        }
         let mut fills = self.card_fills.lock().unwrap_or_else(|e| e.into_inner());
         if !fills.is_empty() {
             out.append(&mut *fills);
@@ -14479,7 +14629,7 @@ impl HostList {
         // A piece's address is not memory: its system copy is read
         // (`crate::pieces`).
         let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
-        let mut deferred = self.deferred();
+        let mut deferred = self.deferred_mut();
         if deferred.at_close.hold(dst as usize, src as usize, len, from) {
             return;
         }
@@ -14491,14 +14641,14 @@ impl HostList {
     /// (`crate::constcheck`).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn heap_constants(&self, address: u64, size: u32, pipeline: usize) {
-        self.deferred().heap_constants.note(address, size, pipeline);
+        self.deferred_mut().heap_constants.note(address, size, pipeline);
     }
 
     /// Diagnostics, with the fed heap's check: a bind reads `len` bytes at
     /// title address `address` of the fed heap (`crate::heapfeed::Reads`).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn fed_read(&self, address: u64, len: u64, ask: crate::askwhy::Ask) {
-        self.deferred().fed_reads.note(address, len, ask);
+        self.deferred_mut().fed_reads.note(address, len, ask);
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -14511,7 +14661,7 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
-        let mut deferred = self.deferred();
+        let mut deferred = self.deferred_mut();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred
@@ -14531,7 +14681,7 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
-        let mut deferred = self.deferred();
+        let mut deferred = self.deferred_mut();
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
         if deferred.refreshed.insert(key) {
@@ -14547,7 +14697,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
+        self.deferred_mut()
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
     }
@@ -14557,12 +14707,15 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+        self.deferred_mut().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
     /// For `crate::copyback`: the textures the list moved into a write
     /// state since its reset, by resource, with their host copies.
     pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
+        if !self.is_dirty(DIRTY_DEFERRED) {
+            return Vec::new();
+        }
         self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
     }
 
@@ -14592,7 +14745,9 @@ impl HostList {
     /// recorded behind this submission of the list, counted once it has run
     /// (`read_backs`).
     pub(crate) fn defer_texture_backs(&self, backs: Vec<crate::copyback::Back>) {
-        self.deferred().texture_backs.extend(backs);
+        if !backs.is_empty() {
+            self.deferred_mut().texture_backs.extend(backs);
+        }
     }
 
     /// For `crate::copyback`: the list declares `[address, address + len)`
@@ -14603,7 +14758,7 @@ impl HostList {
         if address == end {
             return;
         }
-        let mut d = self.deferred();
+        let mut d = self.deferred_mut();
         match d.readbacks.iter_mut().find(|writes| std::sync::Arc::ptr_eq(&writes.shadow, shadow)) {
             Some(writes) => writes.insert(address, end),
             None => {
@@ -14618,13 +14773,18 @@ impl HostList {
     /// For `crate::copyback`: the readback objects' ranges the list
     /// declared written since its reset ([`HostList::note_readback`]).
     pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
+        if !self.is_dirty(DIRTY_DEFERRED) {
+            return Vec::new();
+        }
         self.deferred().readbacks.clone()
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind
     /// this submission of the list, landed once it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
-        self.deferred().readback_backs.extend(backs);
+        if !backs.is_empty() {
+            self.deferred_mut().readback_backs.extend(backs);
+        }
     }
 
     #[cfg(test)]
@@ -14634,19 +14794,19 @@ impl HostList {
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
-        self.deferred().writes.push((dst as usize, what, bytes));
+        self.deferred_mut().writes.push((dst as usize, what, bytes));
     }
 
     /// The list ends at a bottom-of-pipe value write a queue may wait for
     /// (`crate::list`'s cut there): its submission signals the host queue's
     /// fence behind it, and the write counts from that signal.
     pub(crate) fn end_at_write(&self) {
-        self.deferred().ends_at_write = true;
+        self.deferred_mut().ends_at_write = true;
     }
 
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
     pub(crate) fn ends_at_write(&self) -> bool {
-        self.deferred().ends_at_write
+        self.is_dirty(DIRTY_DEFERRED) && self.deferred().ends_at_write
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -14656,7 +14816,7 @@ impl HostList {
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
         name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        self.deferred_mut().hold_upload(buffer.clone(), size);
         Some((buffer, data))
     }
 
@@ -14715,7 +14875,7 @@ impl HostList {
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let place = place.then(|| (lent(&buffer), 0));
-            self.deferred().hold_upload(buffer, alloc_len);
+            self.deferred_mut().hold_upload(buffer, alloc_len);
             return Some((place, gpu, data));
         }
         // The chunk in use while `len` fits at `align` in what is left of it,
@@ -14738,6 +14898,7 @@ impl HostList {
         let (at, next_used) = scratch_fit(s.used, s.chunks[cur].1, len, align)?;
         s.used = next_used;
         s.chunks[cur].2 = next_used;
+        self.mark_dirty(DIRTY_SCRATCH);
         let place = place.then(|| (lent(s.chunks[cur].0.gpu_buffer()), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
@@ -14745,6 +14906,9 @@ impl HostList {
     /// The bytes of scratch chunks the list holds now (after a reset:
     /// none).
     pub(crate) fn scratch_kept(&self) -> u64 {
+        if !self.is_dirty(DIRTY_SCRATCH) {
+            return 0;
+        }
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         scratch.chunks.iter().map(|c| c.1).sum()
     }
@@ -14760,7 +14924,7 @@ impl HostList {
             })
             .as_ref()?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
-        let mut deferred = self.deferred();
+        let mut deferred = self.deferred_mut();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
             let at = *data;
@@ -14852,7 +15016,7 @@ impl HostList {
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
+        if !self.is_dirty(DIRTY_DEFERRED) || !self.deferred().budget_zeroed {
             return;
         }
         let (Some(Some(card)), Some(Some((mapped, _)))) =
@@ -14927,7 +15091,7 @@ impl HostList {
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
         let at = self.deferred().indirect_used;
         let buffer = self.indirect_scratch(at.checked_add(size)?)?;
-        self.deferred().indirect_used = at + size;
+        self.deferred_mut().indirect_used = at + size;
         Some((buffer, at))
     }
 
@@ -14935,7 +15099,7 @@ impl HostList {
     /// write lock on it is open: noted once per object, and counted.
     /// Whether this was the list's first such use of it.
     pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
-        let mut d = self.deferred();
+        let mut d = self.deferred_mut();
         if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
             return false;
         }
@@ -14951,12 +15115,16 @@ impl HostList {
     /// yet taken.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn noted_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
-        self.deferred().open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
+        self.is_dirty(DIRTY_DEFERRED)
+            && self.deferred().open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
     }
 
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+        if !self.is_dirty(DIRTY_DEFERRED) {
+            return Vec::new();
+        }
         std::mem::take(&mut self.deferred().open_uses)
     }
 
@@ -14990,7 +15158,7 @@ impl HostList {
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
-            let mut deferred = self.deferred();
+            let mut deferred = self.deferred_mut();
             let first = match deferred.copies_held.entry(copy) {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert(shadow.clone());
@@ -15017,7 +15185,7 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
-        let mut deferred = self.deferred();
+        let mut deferred = self.deferred_mut();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
         if deferred.kept_ids.insert(object.as_raw() as usize)
@@ -15029,20 +15197,20 @@ impl HostList {
 
     #[cfg(test)]
     pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
-        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
+        self.is_dirty(DIRTY_DEFERRED) && self.deferred().kept_ids.contains(&(object.as_raw() as usize))
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the
     /// address of a thing alive that the list then holds as one
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
     pub(crate) fn first(&self, id: usize) -> bool {
-        self.deferred().kept_ids.insert(id)
+        self.deferred_mut().kept_ids.insert(id)
     }
 
     /// Keeps `thing` until the list is reset (after it has run, or without
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
-        self.deferred().held.push(thing);
+        self.deferred_mut().held.push(thing);
     }
 
     /// The title's occlusion queries on the list (`crate::query`).
@@ -15064,13 +15232,13 @@ impl HostList {
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
-        self.deferred().textures.insert(key)
+        self.deferred_mut().textures.insert(key)
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
-        let mut deferred = self.deferred();
+        let mut deferred = self.deferred_mut();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
@@ -15078,14 +15246,14 @@ impl HostList {
 
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work)));
+        self.deferred_mut().copies.push(Step::Host(Box::new(work)));
     }
 
     /// As [`HostList::defer_host`], recording the title-memory range
     /// `[src, src + len)` read by `work` so late-wait / relay waits for
     /// in-flight writes to that range.
     pub(crate) fn defer_host_read(&self, src: *const u8, len: usize, work: impl Fn() + Send + 'static) {
-        self.deferred()
+        self.deferred_mut()
             .copies
             .push(Step::HostRead(src as usize, len, Box::new(work)));
     }
@@ -15102,7 +15270,7 @@ impl HostList {
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
-        let had_deferred = {
+        let had_deferred = if self.is_dirty(DIRTY_DEFERRED) {
             let mut deferred = self.deferred();
             let had_work = !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
@@ -15128,13 +15296,19 @@ impl HostList {
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
             had_work
+        } else {
+            false
         };
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.dirty_bits.fetch_and(!DIRTY_CARD_DECLARED, Ordering::AcqRel) & DIRTY_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.dirty_bits.fetch_and(!DIRTY_CARD_CLOSED, Ordering::AcqRel) & DIRTY_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         if !had_deferred {
             return false;
         }
@@ -15217,6 +15391,7 @@ impl HostList {
                         // ahead of the lists.
                         batch.add(&shadow, src, len, Ask::sized(Who::Fill, len as u64));
                         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((chunk, at, shadow, from, len as u64));
+                        self.mark_dirty(DIRTY_CARD_FILLS);
                         FILL_LATE[0].fetch_add(1, Ordering::Relaxed);
                         FILL_LATE[4].fetch_add(len as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
@@ -15258,6 +15433,7 @@ impl HostList {
                                         b - a,
                                         source.clone(),
                                     ));
+                                    self.mark_dirty(DIRTY_CARD_CLOSED);
                                     CARD_COPIES.with(|c| {
                                         c.borrow_mut().push(CardCopy {
                                             src: source.clone(),
@@ -21662,14 +21838,14 @@ pub(crate) mod pix_test_support {
             pending_barriers: Mutex::default(),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            used_lately_copy: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
             away: Mutex::default(),
-            has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
-            dirty: std::sync::atomic::AtomicBool::new(false),
+            dirty_bits: std::sync::atomic::AtomicU16::new(0),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -22401,6 +22577,52 @@ fn scratch_fit(used: u64, cap: u64, len: u64, align: u64) -> Option<(u64, u64)> 
 
 #[cfg(test)]
 mod scratch_mirror_tests {
+    #[test]
+    fn host_list_dirty_bits_track_mutations_and_clear_only_touched_containers() {
+        use std::sync::atomic::Ordering;
+        use super::pix_test_support::mock_host_list;
+        use super::{DIRTY_DEFERRED, DIRTY_NAMED, DIRTY_PIPELINES};
+
+        let (list, _log) = mock_host_list();
+        assert_eq!(list.dirty_bits.load(Ordering::Acquire), 0);
+        assert!(list.untouched());
+        assert!(list.skippable_after_steps());
+        assert!(!list.has_card_fills());
+        assert_eq!(list.scratch_kept(), 0);
+
+        list.used_pipeline("PS_Test");
+        assert!(list.is_dirty(DIRTY_PIPELINES));
+        assert!(!list.is_dirty(DIRTY_DEFERRED));
+        assert!(!list.is_dirty(DIRTY_NAMED));
+
+        list.defer_host(|| {});
+        assert!(list.is_dirty(DIRTY_DEFERRED));
+        assert!(!list.untouched());
+
+        list.clear();
+        assert_eq!(list.dirty_bits.load(Ordering::Acquire), 0);
+        assert!(list.untouched());
+        assert!(list.pipelines.lock().unwrap().is_empty());
+        assert!(list.deferred.lock().unwrap().copies.is_empty());
+    }
+
+    #[test]
+    fn texture_read_keys_are_exact_and_never_admit_writes() {
+        use super::shader_read_key;
+        for at in [0x1000, 0x1800, 0x2000] {
+            for state in [0x40, 0x80, 0xc0] {
+                let key = shader_read_key(at, state).unwrap();
+                assert_eq!(key & !3, at);
+                assert_eq!((key & 3) << 6, state as usize);
+            }
+            for state in [0, 4, 8, 0x10, 0x48, 0x88, 0x400, 0x800] {
+                assert_eq!(shader_read_key(at, state), None);
+            }
+        }
+        assert_eq!(shader_read_key(0, 0xc0), None);
+        assert_eq!(shader_read_key(0x1001, 0x40), None);
+    }
+
     use super::{should_mirror_scratch, subtract_intervals};
 
     #[test]
