@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! The title's graphics heap as one buffer in the card's memory, fed from
 //! title memory at the moments the title states a range of it written.
@@ -709,7 +710,26 @@ static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * E
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
+#[cfg(feature = "diagnostics")]
 const HELD_US: usize = 2 * EVENTS + 5;
+
+/// Keep `Instant::now()` clock reads and timing counter updates out of the
+/// hot `written()` and `drain_for_send()` lock paths unless diagnostics are built in.
+struct FeedTimer(#[cfg(feature = "diagnostics")] std::time::Instant);
+
+impl FeedTimer {
+    fn start() -> Self {
+        Self(
+            #[cfg(feature = "diagnostics")]
+            std::time::Instant::now(),
+        )
+    }
+
+    fn finish(self) {
+        #[cfg(feature = "diagnostics")]
+        count(HELD_US, self.0.elapsed().as_micros() as u64);
+    }
+}
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -1948,7 +1968,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = FeedTimer::start();
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -1991,7 +2011,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.finish();
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -2957,13 +2977,19 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    #[cfg(feature = "diagnostics")]
+    let held = n(c[HELD_US]);
+    #[cfg(feature = "diagnostics")]
+    let timing = format_args!(" the feed's lock held by announcements {held:.0} microseconds;");
+    #[cfg(not(feature = "diagnostics"))]
+    let timing = "";
     tracing::debug!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB);{timing} reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -2987,7 +3013,6 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
         n(c[FAULTED]),
     );
     lie_line(frames);
@@ -3094,12 +3119,12 @@ fn drain_for_send(number: u64, only_if_idle: bool) -> Option<(Vec<Queued>, ID3D1
     let mut made: Option<Made> = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = FeedTimer::start();
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
         drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.finish();
         drop(made.take());
         if let Some(m) = want.make_for_close() {
             made = Some(m);
@@ -3107,7 +3132,7 @@ fn drain_for_send(number: u64, only_if_idle: bool) -> Option<(Vec<Queued>, ID3D1
         }
         no_upload_memory();
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = FeedTimer::start();
         if !guard.pending_small.is_empty() {
             let Feed { pending_small, scratch, .. } = &mut *guard;
             compact_pending_writes(pending_small, scratch);
@@ -3128,7 +3153,7 @@ fn drain_for_send(number: u64, only_if_idle: bool) -> Option<(Vec<Queued>, ID3D1
         only_if_idle,
     ) else {
         drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.finish();
         drop(sc);
         drop(made);
         return None;
@@ -3138,7 +3163,7 @@ fn drain_for_send(number: u64, only_if_idle: bool) -> Option<(Vec<Queued>, ID3D1
         (heap.start, heap.shadow.buffer.clone())
     });
     drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    held.finish();
     let Some((heap_start, buffer)) = heap_info else {
         // Complete `writers_done` before releasing `SUBMIT_COALESCE` so the next
         // drain cannot flip `GENERATION` while an earlier generation still copies.

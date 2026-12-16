@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 //! The memory the layer takes on the host device, by pool: what each pool
 //! holds now, in every build, for a log line ([`second`]) and the
 //! performance panel (`crate::overlay::perf`).
@@ -380,7 +381,11 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    let info_on = tracing::enabled!(tracing::Level::INFO);
+    let debug_on = tracing::enabled!(tracing::Level::DEBUG);
+    if !info_on && !debug_on {
+        return;
+    }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
@@ -391,7 +396,27 @@ pub(crate) fn second() {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    if info_on {
+        let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = crate::cardmem::host_memory_mb();
+        let (card_mb, budget_mb, shared_mb) = match groups {
+            Some([own, shared]) => (Some(own[1] >> 20), Some(own[0] >> 20), Some(shared[1] >> 20)),
+            None => (None, None, None),
+        };
+        tracing::info!(
+            ram_mb,
+            committed_mb,
+            pc_ram_free_mb,
+            pc_commit_free_mb,
+            card_mb,
+            budget_mb,
+            shared_mb,
+            pressure = crate::cardmem::pressure_level(),
+            "memory summary"
+        );
+    }
+    if debug_on {
+        line(groups, passed);
+    }
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Memory management adapted from fixafail/Razor 20084a9 (GPL-3.0-or-later). See CREDITS.md.
 // Mip scheduling adapted from fixafail/Razor 10112c7 and skuza-oss/vodka (GPL-3.0-or-later).
@@ -9706,16 +9707,17 @@ impl Host {
             seen_idx: &mut FastMap<usize, usize>,
             hosted: &std::sync::Arc<Hosted>,
         ) -> Option<usize> {
-            let key = std::sync::Arc::as_ptr(hosted) as usize;
-            if let Some(&i) = seen_idx.get(&key) {
-                return Some(i);
-            }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
-            let i = seen.len();
-            seen.push(Seen { hosted: hosted.clone(), texture, state, last_wave: 0 });
-            seen_idx.insert(key, i);
-            Some(i)
+            mip_texture_slot(
+                seen,
+                seen_idx,
+                std::sync::Arc::as_ptr(hosted) as usize,
+                |s| std::sync::Arc::as_ptr(&s.hosted) as usize,
+                || {
+                    let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+                    let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+                    Some(Seen { hosted: hosted.clone(), texture, state, last_wave: 0 })
+                },
+            )
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -12031,22 +12033,28 @@ impl Host {
     }
 
     /// Presents `swap_chain` while holding `graphics_queue_lock` so the
-    /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
-    /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
+    /// frame-generation pacer thread cannot race DXGI fullscreen recovery or
+    /// `IDXGISwapChain::Present` against concurrent `ExecuteCommandLists`/`Signal`
+    /// on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
+        let do_present = || {
+            #[cfg(windows)]
+            let still_exclusive = leave_dxgi_fullscreen(swap_chain);
+            #[cfg(not(windows))]
+            let still_exclusive = false;
+            let flags = present_flags_for(still_exclusive);
+            // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
+            unsafe { swap_chain.Present(0, flags) }
+        };
         // Only serialize Present against `graphics_queue_lock` when an active
         // frame-generation pacer thread (`slfg` / `dlssfg`) can concurrently
         // submit on `queues[GRAPHICS]`; with FG off, the presenting thread is
         // already the sole graphics-queue caller (F6).
         let fg_active = crate::slfg::ready() || crate::dlssfg::asked_count() > 0;
         if fg_active {
-            with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
-                // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-                unsafe { swap_chain.Present(0, present_flags()) }
-            })
+            with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, do_present)
         } else {
-            // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            unsafe { swap_chain.Present(0, present_flags()) }
+            do_present()
         }
     }
 
@@ -16551,6 +16559,13 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+/// Present flags for interval 0, stripping `DXGI_PRESENT_ALLOW_TEARING` while
+/// DXGI exclusive fullscreen could still be active (tearing is illegal in
+/// exclusive fullscreen and fails `Present` with `DXGI_ERROR_INVALID_CALL`).
+fn present_flags_for(still_exclusive: bool) -> DXGI_PRESENT {
+    if still_exclusive { DXGI_PRESENT(0) } else { present_flags() }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -19768,11 +19783,26 @@ impl Host {
             // title's picture. The layer takes the key itself
             // ([`alt_enter`]). On the factory the swap chain names as its
             // parent, which is the one whose association counts.
-            let associated = swap_chain
-                .GetParent::<IDXGIFactory1>()
-                .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
-            if let Err(e) = associated {
-                tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
+            // Associate both the swap chain's parent factory AND our plain
+            // factory when they differ (e.g. under a Streamline factory proxy).
+            let parent = swap_chain.GetParent::<IDXGIFactory1>();
+            match &parent {
+                Ok(parent) => {
+                    if let Err(e) = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
+                        tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter on the swap chain parent");
+                    }
+                    if parent.as_raw() != factory.as_raw()
+                        && let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)
+                    {
+                        tracing::warn!(error = %e, "window: could not disable Alt+Enter on the system DXGI factory");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "window: could not query swap chain parent factory for Alt+Enter");
+                    if let Err(e2) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
+                        tracing::warn!(error = %e2, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
+                    }
+                }
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
@@ -20852,7 +20882,120 @@ pub fn set_borderless(on: bool) -> bool {
     }
 }
 
+// The window thread only requests a check. Keep DXGI calls on the presenter
+// thread, with a single relaxed load on frames without window events.
+// Adapted from readmet3xt-lab/Beer-by-Foxhound b001b2f (GPL-3.0-or-later).
+#[cfg(windows)]
+static CHECK_FULLSCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static FULLSCREEN_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(windows)]
+const MAX_FULLSCREEN_RETRIES: u32 = 60;
+
+#[cfg(windows)]
+fn is_dxgi_device_lost(err: &windows::core::Error) -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    };
+    let code = err.code();
+    code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_HUNG || code == DXGI_ERROR_DEVICE_RESET
+}
+
+/// Checks and leaves DXGI exclusive fullscreen when `pending` was armed by a
+/// window event (`WM_ACTIVATE` / `WM_SIZE`). Uses atomic `swap(false, AcqRel)`
+/// so concurrent window events are never lost, re-arms `pending` (bounded by
+/// [`MAX_FULLSCREEN_RETRIES`]) on transient non-device-removed DXGI errors, and
+/// returns `true` if exclusive fullscreen may still be active on this frame.
+#[cfg(windows)]
+fn recover_fullscreen_step(
+    pending: &std::sync::atomic::AtomicBool,
+    retries: &std::sync::atomic::AtomicU32,
+    query: impl FnOnce() -> Result<bool, bool>,
+    leave: impl FnOnce() -> Result<(), bool>,
+) -> bool {
+    if !pending.load(Ordering::Acquire) || !pending.swap(false, Ordering::AcqRel) {
+        // After the retry budget expires, remain conservative until a fresh
+        // window event allows the next query. Fullscreen may still be active.
+        return retries.load(Ordering::Relaxed) > MAX_FULLSCREEN_RETRIES;
+    }
+    let rearm = |device_lost: bool| {
+        if !device_lost && retries.fetch_add(1, Ordering::Relaxed) < MAX_FULLSCREEN_RETRIES {
+            pending.store(true, Ordering::Release);
+        }
+    };
+    match query() {
+        Ok(false) => {
+            retries.store(0, Ordering::Relaxed);
+            false
+        }
+        Err(device_lost) => {
+            rearm(device_lost);
+            !device_lost
+        }
+        Ok(true) => match leave() {
+            Ok(()) => {
+                retries.store(0, Ordering::Relaxed);
+                false
+            }
+            Err(device_lost) => {
+                rearm(device_lost);
+                !device_lost
+            }
+        },
+    }
+}
+
+#[cfg(windows)]
+fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) -> bool {
+    recover_fullscreen_step(
+        &CHECK_FULLSCREEN,
+        &FULLSCREEN_RETRIES,
+        || {
+            let mut full = windows::core::BOOL(0);
+            // SAFETY: live swap chain and writable BOOL; no output interface requested.
+            match unsafe { swap_chain.GetFullscreenState(Some(&mut full), None) } {
+                Ok(()) => Ok(full.as_bool()),
+                Err(e) => {
+                    let lost = is_dxgi_device_lost(&e);
+                    if lost {
+                        note_device_removed_err("host::leave_dxgi_fullscreen::query", &e);
+                    }
+                    Err(lost)
+                }
+            }
+        },
+        || {
+            // SAFETY: presenter owns the swap chain (serialized under graphics_queue_lock
+            // when FG is active); windowed mode takes no target.
+            match unsafe { swap_chain.SetFullscreenState(false, None) } {
+                Ok(()) => {
+                    tracing::info!("display mode: left DXGI exclusive fullscreen");
+                    Ok(())
+                }
+                Err(e) => {
+                    let lost = is_dxgi_device_lost(&e);
+                    if lost {
+                        note_device_removed_err("host::leave_dxgi_fullscreen::leave", &e);
+                    }
+                    if FULLSCREEN_RETRIES.load(Ordering::Relaxed) == 0 {
+                        tracing::warn!(error = %e, "display mode: could not leave DXGI exclusive fullscreen");
+                    }
+                    Err(lost)
+                }
+            }
+        },
+    )
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    #[cfg(windows)]
+    {
+        let shown = SHOWN_IN.load(Ordering::Acquire);
+        if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
+            FULLSCREEN_RETRIES.store(0, Ordering::Relaxed);
+            CHECK_FULLSCREEN.store(true, Ordering::Release);
+        }
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
@@ -21353,6 +21496,63 @@ pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
 #[cfg(test)]
 mod borderless_tests {
     use super::Borderless;
+
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_fullscreen_is_queried_only_after_a_window_event_and_retries_transient_errors() {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+        use super::{
+            DXGI_PRESENT, MAX_FULLSCREEN_RETRIES, Ordering, present_flags_for, recover_fullscreen_step,
+        };
+        let pending = AtomicBool::new(false);
+        let retries = AtomicU32::new(0);
+
+        // No pending event: never touches DXGI.
+        assert!(!recover_fullscreen_step(
+            &pending,
+            &retries,
+            || panic!("unexpected DXGI query"),
+            || panic!("unexpected DXGI leave"),
+        ));
+
+        // Windowed mode clears pending and resets retries.
+        pending.store(true, Ordering::Release);
+        assert!(!recover_fullscreen_step(&pending, &retries, || Ok(false), || panic!("not exclusive")));
+        assert!(!pending.load(Ordering::Acquire));
+        assert_eq!(retries.load(Ordering::Relaxed), 0);
+
+        // Successful exit from exclusive fullscreen clears pending and allows normal flags.
+        pending.store(true, Ordering::Release);
+        assert!(!recover_fullscreen_step(&pending, &retries, || Ok(true), || Ok(())));
+        assert!(!pending.load(Ordering::Acquire));
+
+        // Transient query or leave error re-arms pending and reports still_exclusive=true
+        // (which strips DXGI_PRESENT_ALLOW_TEARING on that frame).
+        pending.store(true, Ordering::Release);
+        assert!(recover_fullscreen_step(&pending, &retries, || Err(false), || Ok(())));
+        assert!(pending.load(Ordering::Acquire));
+        assert_eq!(retries.load(Ordering::Relaxed), 1);
+        assert!(recover_fullscreen_step(&pending, &retries, || Ok(true), || Err(false)));
+        assert!(pending.load(Ordering::Acquire));
+        assert_eq!(retries.load(Ordering::Relaxed), 2);
+        assert_eq!(present_flags_for(true), DXGI_PRESENT(0));
+
+        // Device-removed stops retrying immediately without re-arming.
+        assert!(!recover_fullscreen_step(&pending, &retries, || Ok(true), || Err(true)));
+        assert!(!pending.load(Ordering::Acquire));
+
+        // Bounded retry limit prevents infinite retry loops.
+        retries.store(MAX_FULLSCREEN_RETRIES, Ordering::Relaxed);
+        pending.store(true, Ordering::Release);
+        assert!(recover_fullscreen_step(&pending, &retries, || Ok(true), || Err(false)));
+        assert!(!pending.load(Ordering::Acquire));
+        // Retry exhaustion doesn't prove exclusive mode has ended. The next
+        // present must still suppress tearing, without an unbounded query loop.
+        assert!(recover_fullscreen_step(&pending, &retries, || panic!("extra query"), || panic!("leave")));
+        retries.store(0, Ordering::Relaxed);
+        pending.store(true, Ordering::Release);
+        assert!(!recover_fullscreen_step(&pending, &retries, || Ok(false), || panic!("leave")));
+    }
 
     fn short(exact: bool, composed: bool, wine: bool) -> bool {
         Borderless {
@@ -22142,6 +22342,73 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
     );
     if !unique.is_empty() {
         retire_release(bytes, unique);
+    }
+}
+
+/// Uploads can be followed by Shows for the same texture. Check the newest
+/// textures first and build the hash index only past `MIP_SCAN`.
+const MIP_SCAN: usize = 4;
+
+fn mip_texture_slot<T>(
+    seen: &mut Vec<T>,
+    index: &mut FastMap<usize, usize>,
+    key: usize,
+    key_of: impl Fn(&T) -> usize,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<usize> {
+    use std::collections::hash_map::Entry;
+
+    let next = seen.len();
+    if next <= MIP_SCAN {
+        if let Some(i) = seen.iter().rposition(|entry| key_of(entry) == key) {
+            return Some(i);
+        }
+        seen.push(make()?);
+        if next == MIP_SCAN {
+            index.extend(seen.iter().enumerate().map(|(i, entry)| (key_of(entry), i)));
+        }
+        return Some(next);
+    }
+    match index.entry(key) {
+        Entry::Occupied(entry) => Some(*entry.get()),
+        Entry::Vacant(entry) => {
+            seen.push(make()?);
+            entry.insert(next);
+            Some(next)
+        }
+    }
+}
+
+#[cfg(test)]
+mod mip_texture_tests {
+    use super::{FastMap, MIP_SCAN, mip_texture_slot};
+
+    #[test]
+    fn mip_slots_survive_failed_resolutions_and_index_growth() {
+        let mut seen = Vec::new();
+        let mut index = FastMap::default();
+        let key = |i: usize| (i + 3) * 64;
+        let key_of = |value: &usize| *value;
+        for i in 0..=2 * MIP_SCAN {
+            let k = key(i);
+            let failed = mip_texture_slot(&mut seen, &mut index, k, key_of, || None);
+            assert_eq!(failed, None);
+            assert_eq!(seen.len(), i);
+            assert!(!index.contains_key(&k));
+            if i <= MIP_SCAN {
+                assert_eq!(index.capacity(), 0);
+            }
+            let slot = mip_texture_slot(&mut seen, &mut index, k, key_of, || Some(k));
+            assert_eq!(slot, Some(i));
+            if i >= MIP_SCAN {
+                assert_eq!(index.len(), i + 1);
+            }
+            for j in 0..=i {
+                let duplicate = || panic!("resolved twice");
+                let slot = mip_texture_slot(&mut seen, &mut index, key(j), key_of, duplicate);
+                assert_eq!(slot, Some(j));
+            }
+        }
     }
 }
 

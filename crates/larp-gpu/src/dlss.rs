@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 //! NVIDIA DLSS or AMD FSR in place of the title's FidelityFX upscaler
 //! (on by default; `LARP_UPSCALER=off` leaves the title as it is).
 //!
@@ -215,12 +216,24 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
+fn unavailable(asked: u32, why: &str, missing: &[OnceLock<String>]) -> String {
+    let base = larp_core::i18n::format("status.not_there", &[&why]);
+    let detail = asked
+        .checked_sub(1)
+        .and_then(|i| missing.get(i as usize))
+        .and_then(OnceLock::get);
+    match detail {
+        Some(error) => format!("{base} {}: {error}.", name(asked)),
+        None => base,
+    }
+}
+
 /// For the settings menu: how the upscaler stands against what was asked
 /// for: which answers (and FSR's version), why one asked is not there, or
 /// when what is asked is taken; empty with nothing to say.
 pub fn status() -> String {
     if let Some(why) = NOT_USED.get() {
-        return larp_core::i18n::format("status.not_there", &[why]);
+        return unavailable(ASKED_UPSCALER.load(Relaxed), why, &MISSING);
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
@@ -2199,4 +2212,24 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod unavailable_status_tests {
+    use super::{DEFAULT, DITTO, DLSS, FSR, OWN, OnceLock, unavailable};
+
+    #[test]
+    fn unavailable_reports_only_the_selected_runtime_error() {
+        let errors = ["ngx", "ffx", "ditto"].map(|s| OnceLock::from(s.to_owned()));
+        for (backend, detail) in [(DLSS, "DLSS: ngx."), (FSR, "FSR: ffx."), (DITTO, "DittoSR: ditto.")] {
+            let text = unavailable(backend, "none", &errors);
+            assert!(text.ends_with(detail), "unexpected text for backend {backend}: {text}");
+        }
+        for backend in [DEFAULT, OWN, 4] {
+            let text = unavailable(backend, "none", &errors);
+            assert!(!text.contains("ngx") && !text.contains("ffx") && !text.contains("ditto"), "{text}");
+        }
+        let empty = unavailable(DLSS, "no hooks", &[OnceLock::new()]);
+        assert!(!empty.contains("DLSS:"), "{empty}");
+    }
 }

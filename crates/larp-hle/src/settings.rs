@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 //! The layer's settings for the title (`larp_game::settings`): the
 //! settings file beside the saves, the values it gives put into the
 //! title's settings blocks at the title's own points, and the menu over
@@ -641,11 +642,43 @@ pub fn console_from_command_line(given: bool) {
     CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
-/// Writes the file's text, through a new file put in its place.
+/// Writes the file's text, through a new file put in its place, retrying
+/// transient `PermissionDenied` errors briefly when an AV scanner locks `path`.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    retry_rename(&new, path, |from, to| std::fs::rename(from, to), std::thread::sleep)
+}
+
+fn is_transient_rename_error(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(32 | 33)) {
+        // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) from AV/indexer locks.
+        return true;
+    }
+    false
+}
+
+fn retry_rename(
+    tmp: &Path,
+    path: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    let mut retries = 10u32;
+    loop {
+        match rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_rename_error(&e) && retries > 0 => {
+                retries -= 1;
+                sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -1329,6 +1362,61 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn save_rename_retries_transient_errors_only() {
+        use std::io::ErrorKind;
+        use std::path::Path;
+        for (kind, failures, expected_retries, expect_ok) in [
+            (ErrorKind::PermissionDenied, 3, 3, true),
+            (ErrorKind::PermissionDenied, 11, 10, false),
+            (ErrorKind::InvalidInput, 1, 0, false),
+        ] {
+            let (mut attempts, mut waits) = (0u32, 0u32);
+            let res = super::retry_rename(
+                Path::new("settings.ini.new"),
+                Path::new("settings.ini"),
+                |_, _| {
+                    attempts += 1;
+                    if attempts <= failures {
+                        Err(std::io::Error::from(kind))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |d| {
+                    assert_eq!(d, std::time::Duration::from_millis(10));
+                    waits += 1;
+                },
+            );
+            assert_eq!(waits, expected_retries);
+            assert_eq!(res.is_ok(), expect_ok);
+        }
+        #[cfg(windows)]
+        for raw in [32, 33] {
+            let (mut attempts, mut waits) = (0u32, 0u32);
+            let res = super::retry_rename(
+                Path::new("settings.ini.new"),
+                Path::new("settings.ini"),
+                |_, _| {
+                    attempts += 1;
+                    if attempts <= 3 {
+                        Err(std::io::Error::from_raw_os_error(raw))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |d| {
+                    assert_eq!(d, std::time::Duration::from_millis(10));
+                    waits += 1;
+                },
+            );
+            assert!(res.is_ok(), "raw os error {raw} must retry");
+            assert_eq!(waits, 3);
+            assert_eq!(attempts, 4);
+        }
+    }
+
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 

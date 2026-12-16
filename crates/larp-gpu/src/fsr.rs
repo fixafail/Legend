@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 //! AMD FSR in place of the title's FidelityFX upscaler: the second answer
 //! of [`crate::dlss`], whose four entry points pass a context made for FSR
 //! here. The title's descriptions are FidelityFX's public API, the same
@@ -455,7 +456,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
+    let Some(api) = ffx::api(runtime.library).filter(|_| ffx::device_removed_reason().is_none()) else {
+        SKIPPED.fetch_add(1, Relaxed);
+        return ffx::ERROR;
+    };
     let mut code = ffx::ERROR;
     let Some(list) = crate::list::host_list(title_list) else {
         SKIPPED.fetch_add(1, Relaxed);

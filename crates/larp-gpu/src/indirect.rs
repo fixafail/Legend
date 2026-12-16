@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 //! Indirect execution's arguments, bounded before the GPU reads them. The
 //! title's own compute passes write most of them; a pass we drop or
 //! translate wrongly leaves whatever the memory held, and a draw of four
@@ -69,7 +70,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 4;
+static const uint SPLIT = 6;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -443,12 +444,12 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them. Four parts hold the final gather at every
-/// render size the layer gives: 8 groups for each 16x16 tile are 153,920 at
-/// 2960x1664 and 259,200 at 3840x2160, and a record over what the parts
-/// hold runs its first 65,535 groups alone (the clamp), so the tiles after
-/// them keep what they showed before.
-pub(crate) const SPLIT: u32 = 4;
+/// and the bytes between them. Six parts hold the final gather at every
+/// render size up through native 5K2K (5120x2160 / 5120x2176): 8 groups for
+/// each 16x16 tile are 153,920 at 2960x1664, 259,200 at 3840x2160, and
+/// 348,160 at 5120x2176 (six parts cover 393,210 groups). A record over what
+/// the parts hold runs its first 65,535 groups alone (the clamp).
+pub(crate) const SPLIT: u32 = 6;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -1150,7 +1151,7 @@ mod tests {
     fn trail_map_runs_the_last_group_in_a_second_dispatch() {
         assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(bounded("0f303afc7d91c03a"), None);
-        assert_eq!(parts(65_536), [65_535, 1, 0, 0]);
+        assert_eq!(parts(65_536), [65_535, 1, 0, 0, 0, 0]);
         assert_eq!(bounded("0f303afc7d91c03b"), Some(Bound::Unread));
     }
 
@@ -1203,8 +1204,16 @@ mod tests {
         // 8 groups for each 16x16 tile: 115,200, 153,920 and 259,200, and
         // at the ultrawide outputs the title renders whole, 154,800 and
         // 230,400.
-        for (width, height) in [(2560, 1440), (2960, 1664), (3840, 2160), (3440, 1440), (5120, 1440)] {
-            let groups = (width / 16) * (height / 16) * 8;
+        for (width, height) in [
+            (2560u32, 1440u32),
+            (2960, 1664),
+            (3840, 2160),
+            (3440, 1440),
+            (5120, 1440),
+            (5120, 2160),
+            (5120, 2176),
+        ] {
+            let groups = width.div_ceil(16) * height.div_ceil(16) * 8;
             assert!(groups <= SPLIT * PART, "{width}x{height}: {groups} groups");
         }
     }
@@ -1213,7 +1222,7 @@ mod tests {
     fn every_group_runs_once_while_the_parts_hold_the_dispatch() {
         // Around what two parts held (131,070), the final gather at
         // 2960x1664 and 3840x2160, and the most the parts hold.
-        for given in [0, 1, PART, PART + 1, 131_070, 131_071, 153_920, 259_200, SPLIT * PART] {
+        for given in [0, 1, PART, PART + 1, 131_070, 131_071, 153_920, 259_200, 345_600, 348_160, SPLIT * PART] {
             let parts = parts(given);
             assert_eq!(parts.iter().sum::<u32>(), given);
             assert!(parts.iter().all(|&x| x <= PART));
@@ -1289,7 +1298,7 @@ mod tests {
         let host = crate::host::host().expect("a D3D12 host");
         // Around what two parts held, the final gather at 2960x1664 and
         // 3840x2160, the most the parts hold, and one group over it.
-        for given in [PART, PART + 1, 131_070, 131_071, 153_920, 259_200, SPLIT * PART, SPLIT * PART + 1] {
+        for given in [PART, PART + 1, 131_070, 131_071, 153_920, 259_200, 345_600, 348_160, SPLIT * PART, SPLIT * PART + 1] {
             let records = records_on_the_card(host, given);
             assert_eq!(records.map(|record| record[0]), parts(given), "{given} groups: {records:?}");
             assert!(records.iter().all(|record| record[1..] == [1, 1]), "{given} groups: {records:?}");

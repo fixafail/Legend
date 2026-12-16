@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Memory management adapted from fixafail/Razor 63abc93 and 20084a9 (GPL-3.0-or-later). See CREDITS.md.
 // Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
 //! The card's memory as one budget for the whole layer: what the system
@@ -626,6 +627,41 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     }
 }
 
+/// Process and system RAM/commit telemetry (MiB) sampled only on the 30-second
+/// periodic memory summary. Missing OS queries return `None` rather than 0 so
+/// unsupported queries never masquerade as zero headroom.
+// Adapted from readmet3xt-lab/Beer-by-Foxhound 8605958 (GPL-3.0-or-later).
+#[cfg(windows)]
+pub(crate) fn host_memory_mb() -> [Option<u64>; 4] {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut process = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    let mut system = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: current process handle and two writable output structs with declared sizes.
+    let process_ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, process.cb) } != 0;
+    // SAFETY: dwLength matches MEMORYSTATUSEX.
+    let system_ok = unsafe { GlobalMemoryStatusEx(&mut system) } != 0;
+    [
+        process_ok.then_some(process.WorkingSetSize as u64 >> 20),
+        process_ok.then_some(process.PagefileUsage as u64 >> 20),
+        system_ok.then_some(system.ullAvailPhys >> 20),
+        system_ok.then_some(system.ullAvailPageFile >> 20),
+    ]
+}
+
+#[cfg(not(windows))]
+pub(crate) fn host_memory_mb() -> [Option<u64>; 4] {
+    [None; 4]
+}
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]) and AMD Windows small copies pack ([`packs_on`]): as a
 /// Series S, with a host copy each, the layer held 9.4 to 9.7 GB on the card.
@@ -717,6 +753,16 @@ pub fn adapter_memory_bytes() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn summary_samples_process_and_system_memory() {
+        let [ram, committed, ram_free, commit_free] = host_memory_mb();
+        assert!(ram.is_some_and(|mb| mb > 0));
+        assert!(committed.is_some());
+        assert!(ram_free.is_some());
+        assert!(commit_free.is_some());
+    }
+
     use std::ffi::OsStr;
 
     use super::*;

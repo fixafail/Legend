@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
 // Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
@@ -383,7 +384,9 @@ impl SettingsIniFile {
         out
     }
 
-    /// Atomically writes `settings.ini` via temporary sibling file and rename.
+    /// Atomically writes `settings.ini` via temporary sibling file and rename,
+    /// retrying transient `PermissionDenied` errors (e.g., Windows Defender or
+    /// indexer briefly holding the destination open).
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -394,8 +397,7 @@ impl SettingsIniFile {
         let tmp = path.with_extension("ini.new");
         fs::write(&tmp, self.to_text())
             .with_context(|| format!("writing {}", tmp.display()))?;
-        fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-        Ok(())
+        rename_replacing(&tmp, path)
     }
 
     /// Every `key = value` entry, once per key (case-insensitive), in the order
@@ -423,6 +425,45 @@ impl SettingsIniFile {
             }
         }
         map
+    }
+}
+
+/// Atomically renames `tmp` onto `path`, retrying transient `PermissionDenied`
+/// errors up to 20 times (500 ms total) when an AV scanner briefly locks `path`.
+// Adapted from readmet3xt-lab/Beer-by-Foxhound 7cfbd14 (GPL-3.0-or-later).
+pub(crate) fn rename_replacing(tmp: &Path, path: &Path) -> Result<()> {
+    retry_rename(tmp, path, |from, to| fs::rename(from, to), std::thread::sleep)
+        .with_context(|| format!("replacing {}", path.display()))
+}
+
+fn is_transient_rename_error(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(32 | 33)) {
+        // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) from AV/indexer locks.
+        return true;
+    }
+    false
+}
+
+fn retry_rename(
+    tmp: &Path,
+    path: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    let mut retries = 20u32;
+    loop {
+        match rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_rename_error(&e) && retries > 0 => {
+                retries -= 1;
+                sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -1445,6 +1486,61 @@ pub fn audit_settings_ini(ini: &SettingsIniFile, hw: &HardwareProbe) -> Settings
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rename_retries_transient_errors_only() {
+        use std::io::ErrorKind;
+        for (kind, failures, expected_retries, expect_ok) in [
+            (ErrorKind::PermissionDenied, 20, 20, true),
+            (ErrorKind::PermissionDenied, 21, 20, false),
+            (ErrorKind::InvalidInput, 1, 0, false),
+        ] {
+            let (mut attempts, mut waits) = (0u32, 0u32);
+            let res = retry_rename(
+                Path::new("settings.ini.new"),
+                Path::new("settings.ini"),
+                |_, _| {
+                    attempts += 1;
+                    if attempts <= failures {
+                        Err(std::io::Error::from(kind))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |d| {
+                    assert_eq!(d, std::time::Duration::from_millis(25));
+                    waits += 1;
+                },
+            );
+            assert_eq!(attempts, expected_retries + 1);
+            assert_eq!(waits, expected_retries);
+            assert_eq!(res.is_ok(), expect_ok);
+        }
+        #[cfg(windows)]
+        for raw in [32, 33] {
+            let (mut attempts, mut waits) = (0u32, 0u32);
+            let res = retry_rename(
+                Path::new("settings.ini.new"),
+                Path::new("settings.ini"),
+                |_, _| {
+                    attempts += 1;
+                    if attempts <= 3 {
+                        Err(std::io::Error::from_raw_os_error(raw))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |d| {
+                    assert_eq!(d, std::time::Duration::from_millis(25));
+                    waits += 1;
+                },
+            );
+            assert!(res.is_ok(), "raw os error {raw} must retry");
+            assert_eq!(waits, 3);
+            assert_eq!(attempts, 4);
+        }
+    }
+
     use super::*;
 
     #[test]

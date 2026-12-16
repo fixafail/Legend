@@ -1,3 +1,4 @@
+// Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 //! `SGD5`: the engine's shader file. Each record holds one shader container,
 //! deflate-packed. The header tables are not decoded yet, so records are
 //! found by their marker and cross-checked by their sizes:
@@ -29,7 +30,10 @@ pub struct Record<'a> {
 impl Record<'_> {
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
-        let mut state = zlib_rs::Inflate::new(false, 15);
+        self.unpack_with(&mut zlib_rs::Inflate::new(false, 15))
+    }
+
+    fn unpack_with(&self, state: &mut zlib_rs::Inflate) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         loop {
@@ -53,6 +57,8 @@ impl Record<'_> {
                 } else {
                     out.len().saturating_mul(2).min(self.unpacked_size)
                 };
+                // Avoid doubling past the declared unpacked size on the final step.
+                out.try_reserve_exact(next_len - out_pos).ok()?;
                 out.resize(next_len, 0);
             }
             let status = state
@@ -90,6 +96,19 @@ pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
     memchr::memmem::find_iter(file, &MARKER).filter_map(|at| record(file, at))
 }
 
+/// Decode complete records in file order, skipping corrupt streams while
+/// reusing a single `zlib_rs::Inflate` allocation (resetting window state
+/// between records).
+pub fn unpacked(file: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+    let mut decoder = None;
+    records(file).filter_map(move |record| {
+        let state = decoder.get_or_insert_with(|| zlib_rs::Inflate::new(false, 15));
+        let bytes = record.unpack_with(state);
+        state.reset(false);
+        bytes
+    })
+}
+
 fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
     let u32_at = |o: usize| {
         file.get(o..o + 4)
@@ -120,4 +139,43 @@ fn name_before(file: &[u8], nul: usize) -> Option<&str> {
     (run.saturating_sub(1)..nul)
         .find(|&l| usize::from(file[l]) == nul - l)
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn append(file: &mut Vec<u8>, size: u32, packed: &[u8]) {
+        let n = (12 + packed.len() as u32).to_le_bytes();
+        file.extend_from_slice(&[0, 0x32]);
+        file.extend_from_slice(&n);
+        file.extend_from_slice(&MARKER);
+        file.extend_from_slice(&n);
+        file.extend_from_slice(&size.to_le_bytes());
+        file.extend_from_slice(packed);
+    }
+
+    #[test]
+    fn unpacked_starts_each_stream_with_an_empty_window_even_after_errors() {
+        // Raw DEFLATE of 8193 'A's: forces growth past both 4 and 8 KiB.
+        let run = [
+            0xed, 0xc1, 0x01, 0x0d, 0, 0, 0, 0xc2, 0xa0, 0x6c, 0xef, 0x5f, 0xca, 0x1c, 0x6e, 0x40,
+            1, 0, 0, 0, 0, 0, 0, 0, 0xf7, 6,
+        ];
+        let mut file = MAGIC.to_vec();
+        append(&mut file, 8193, &run);
+        // Back-reference requiring a preset dictionary must fail.
+        append(&mut file, 15, &[0x43, 3, 0]);
+        append(&mut file, 8192, &run);
+        append(&mut file, 8194, &run);
+        append(&mut file, 8193, &run[..20]);
+        append(&mut file, 0, &[3, 0]);
+        append(&mut file, 8193, &run);
+
+        let expected = [vec![b'A'; 8193], Vec::new(), vec![b'A'; 8193]];
+        let decoded: Vec<_> = unpacked(&file).collect();
+        assert_eq!(decoded, expected);
+        assert!(decoded[0].capacity() < 16 * 1024);
+        assert!(records(&file).filter_map(|r| r.unpack()).eq(expected));
+    }
 }

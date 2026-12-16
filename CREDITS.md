@@ -181,3 +181,10 @@ AVX2 XMA processing, voice masks and ordered texture preparation adapt
 and skuza-oss/vodka 24c529a, 3ab56a9 (GPL-3.0-or-later). Legend routes
 filled-level retries through the same FIFO and compares exceptional
 floating-point cases bit for bit in the synthesis tests.
+
+Window recovery, safe settings replacement, memory reporting, mip tracking
+and wide dispatch bounds adapt [fixafail/Razor 9a53a31](https://github.com/fixafail/Razor/commit/9a53a31)
+with [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b),
+skuza-oss/vodka v0.7.4–v0.7.5 and readmet3xt-lab/Beer-by-Foxhound b001b2f
+(GPL-3.0-or-later). Legend keeps the conflicting mip transfers ordered
+and suppresses tearing after fullscreen retry exhaustion.
