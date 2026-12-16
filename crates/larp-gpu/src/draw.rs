@@ -1,7 +1,7 @@
 // Single-pass recording adapted from fixafail/Razor 2dda1f5 and cf8b8a9 (GPL-3.0-or-later).
 // Submit and streaming changes adapted from fixafail/Razor f7792a1 through 5877a47 (GPL-3.0-or-later).
 // Recording changes adapted from fixafail/Razor 4ac3f04, cc91739, 1f4dd76 and f2751b2 (GPL-3.0-or-later).
-// Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
+// Descriptor table lifetime protection adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 // Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
 // Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
 // Table packing and copy accounting adapted from fixafail/Razor 47dacdd (GPL-3.0-or-later).
@@ -4457,8 +4457,7 @@ impl State {
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
-        let compute = list.is_compute();
-        let gpu = host.shifts_gpu_for(compute)?;
+        let gpu = host.shifts_gpu()?;
         let asked = (id, self.heaps, gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
@@ -4466,7 +4465,7 @@ impl State {
         self.heap_tables[1] = asked;
         // The list may outlive the title's heap object, which owns the table
         // and its optional `TableMirror` staging upload + dirty bitmaps.
-        if let Some(buffer) = host.shifts_buffer_for(compute)
+        if let Some(buffer) = host.shifts_buffer()
             && list.first_use(buffer.as_raw() as usize)
         {
             list.keep(buffer);
@@ -4505,8 +4504,7 @@ impl State {
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
-        let compute = list.is_compute();
-        let gpu = host.strides_gpu_for(compute)?;
+        let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
         if self.heap_tables[0] == asked {
             return Some(gpu);
@@ -4515,7 +4513,7 @@ impl State {
         // The sweep is once per list, but every bound table (and its optional
         // `TableMirror`) must live until execution, including a second heap
         // bound after the first sweep.
-        if let Some(buffer) = host.strides_buffer_for(compute)
+        if let Some(buffer) = host.strides_buffer()
             && list.first_use(buffer.as_raw() as usize)
         {
             list.keep(buffer);

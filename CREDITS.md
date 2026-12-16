@@ -217,16 +217,14 @@ skuza-oss/vodka #1310 and larpcity/larp #5479 (GPL-3.0-or-later).
 Legend uses its existing mip wave planner, checks the C ABI for failed
 budget queries and keeps its hardware-specific texture caps.
 
-Per-queue stride and shift table replicas and their lifetime protection adapt
+Descriptor table lifetime protection adapts
 [fixafail/Razor f62581f](https://github.com/fixafail/Razor/commit/f62581f)
 and [e5db685](https://github.com/fixafail/Razor/commit/e5db685)
-(GPL-3.0-or-later). Legend retains its checked prelude submission, graphics
-plane bridges and separate synchronization for all texture uploads.
+(GPL-3.0-or-later). Legend orders the shared mirror on the graphics queue.
 
-Heap write partitioning, initialization on fault and shard draining adapt
+Heap scratch initialization on fault, range checks and differential tests adapt
 [fixafail/Razor 4a2c21c](https://github.com/fixafail/Razor/commit/4a2c21c)
-(GPL-3.0-or-later). Legend marks entire intersected component ranges by
-their end points and sweeps them once to bound repeated wide queries.
+(GPL-3.0-or-later). Legend retains ordered results with its previous range scan and shard drain.
 
 Command recording, carried descriptors and heap span collection adapt
 [fixafail/Razor](https://github.com/fixafail/Razor) 4ac3f04, cc91739, 1f4dd76
