@@ -149,3 +149,7 @@ Bounded submission draws on
 [fixafail/Razor 25234ff](https://github.com/fixafail/Razor/commit/25234ff)
 (GPL-3.0-or-later). Legend keeps signals on the calling thread after
 handing off earlier lists. Midframe generation uses inline submission.
+
+DirectStorage index batching adapts
+[fixafail/Razor 6baa668](https://github.com/fixafail/Razor/commit/6baa668)
+(GPL-3.0-or-later). Legend retains its original BCPack decoder and identity.
