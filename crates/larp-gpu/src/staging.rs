@@ -1,3 +1,4 @@
+// Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Queue and upload bookkeeping adapted from fixafail/Razor 3ef9129 (GPL-3.0-or-later).
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Upload memory for bytes the CPU sends to buffers in the card's memory.
@@ -304,10 +305,26 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = self.bytes();
+        let reservation = std::cell::Cell::new(None);
         let (buffer, data) = allocate_staging(
             crate::host::on_wine(),
-            || crate::cardmem::may_place(bytes),
-            || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
+            || {
+                let res = crate::cardmem::may_place(bytes);
+                let ok = res.is_some();
+                reservation.set(res);
+                ok
+            },
+            || {
+                let got = host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes);
+                if got.is_some() {
+                    if let Some(r) = reservation.take() {
+                        r.commit();
+                    }
+                } else {
+                    drop(reservation.take());
+                }
+                got
+            },
             || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
         )?;
         if !self.own {

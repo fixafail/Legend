@@ -220,3 +220,11 @@ and [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b),
 larp-more-better, cuddlyblanket/larp-frontier and skuza-oss/vodka v0.7.5
 (GPL-3.0-or-later). Legend keeps native wakeups, promotes independent
 records only and validates the identity of every measured phase.
+
+BC detiling, D3D12MA query caching and failure handling, scoped placement
+reservations and subresource-specific frame-generation copies adapt
+[fixafail/Razor a64bf95](https://github.com/fixafail/Razor/commit/a64bf95)
+and [a63a53d](https://github.com/fixafail/Razor/commit/a63a53d),
+skuza-oss/vodka #1310 and larpcity/larp #5479 (GPL-3.0-or-later).
+Legend uses its existing mip wave planner, checks the C ABI for failed
+budget queries and keeps its hardware-specific texture caps.

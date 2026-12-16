@@ -1,3 +1,4 @@
+// Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Host copies of title buffers (decision 0007, step 3 and "Copies of title
@@ -338,15 +339,15 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        return None;
-    }
+    let reservation = crate::cardmem::may_place(size)?;
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
-    if buffer.is_none() {
+    if buffer.is_some() {
+        reservation.commit();
+    } else {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
@@ -437,19 +438,21 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
+    let Some(reservation) = crate::cardmem::may_place(size) else {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
-    if made.is_none() {
-        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-    } else {
+    if made.is_some() {
+        reservation.commit();
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
+    } else {
+        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     }
     made
 }

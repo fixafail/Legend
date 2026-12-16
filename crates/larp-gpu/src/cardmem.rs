@@ -1,3 +1,4 @@
+// Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Memory management adapted from fixafail/Razor 63abc93 and 20084a9 (GPL-3.0-or-later). See CREDITS.md.
 // Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
@@ -162,6 +163,7 @@ struct Look {
     /// Bytes reserved via [`may_place`] since the last `video_memory()` refresh,
     /// kept under [`LOOK`] so check-and-reserve is strictly atomic (`RZ-SAF-06`/`K19`).
     placed_since: u64,
+    epoch: u64,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
@@ -170,6 +172,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     figures: None,
     heaps: 0,
     placed_since: 0,
+    epoch: 0,
 });
 
 fn refresh_look_locked(l: &mut Look, host: &crate::host::Host, frame: u64) {
@@ -184,6 +187,7 @@ fn refresh_look_locked(l: &mut Look, host: &crate::host::Host, frame: u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed_since = 0;
+    l.epoch = l.epoch.wrapping_add(1);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -533,31 +537,85 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
-fn reserve_placed_in(l: &mut Look, bytes: u64) -> bool {
-    let Some(f) = l.figures else { return true };
-    let limit = f.budget / 10 * 8;
+/// Headroom reserved out of the 80% placeable limit on `<10 GiB` cards when
+/// frame generation is requested so Streamline / DLSS-FG / FSR-FG optical-flow
+/// and history buffers do not collide with placeable shadow/window buffers
+/// (`RZ-SAF-06`).
+const UPSCALER_ROOM: u64 = 512 << 20;
+
+fn upscaler_room_for(physical: u64, fg_asked: bool) -> u64 {
+    if fg_asked && physical > 0 && physical < (10 << 30) {
+        UPSCALER_ROOM
+    } else {
+        0
+    }
+}
+
+/// An epoch-scoped reservation from [`may_place`].
+///
+/// Call [`PlacedReservation::commit`] once the host allocation succeeds.
+/// Dropping without committing rolls back `bytes` from [`LOOK`] **only** if
+/// `LOOK` is still in the exact refresh epoch that recorded the reservation
+/// (never erasing a newer epoch's live reservations, and no-op when `figures`
+/// or `host` was unavailable).
+#[must_use = "commit a PlacedReservation after allocation succeeds, or drop to roll back"]
+pub(crate) struct PlacedReservation {
+    bytes: u64,
+    epoch: Option<u64>,
+}
+
+impl PlacedReservation {
+    pub(crate) fn commit(mut self) {
+        self.epoch = None;
+    }
+}
+
+impl Drop for PlacedReservation {
+    fn drop(&mut self) {
+        if let Some(epoch) = self.epoch.take() {
+            let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            release_placed_in(&mut l, self.bytes, epoch);
+        }
+    }
+}
+
+fn reserve_placed_in(l: &mut Look, bytes: u64, reserve: u64) -> Option<Option<u64>> {
+    let Some(f) = l.figures else { return Some(None) };
+    let limit = (f.budget / 10 * 8).saturating_sub(reserve);
     let next = f.used.saturating_add(l.placed_since).saturating_add(bytes);
     if next <= limit {
         l.placed_since = l.placed_since.saturating_add(bytes);
-        true
+        Some(Some(l.epoch))
     } else {
-        false
+        None
+    }
+}
+
+fn release_placed_in(l: &mut Look, bytes: u64, epoch: u64) {
+    if l.epoch == epoch {
+        l.placed_since = l.placed_since.saturating_sub(bytes);
     }
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
+/// under four fifths of the budget (less [`UPSCALER_ROOM`] on `<10 GiB` cards
+/// when frame generation is requested). Copies are made as the world loads,
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
-/// reserved atomically under [`LOOK`] so concurrent callers cannot overshoot.
-pub(crate) fn may_place(bytes: u64) -> bool {
+/// reserved atomically under [`LOOK`] so concurrent callers cannot overshoot,
+/// and rolled back automatically if the returned [`PlacedReservation`] is
+/// dropped without [`PlacedReservation::commit`].
+pub(crate) fn may_place(bytes: u64) -> Option<PlacedReservation> {
     let Some(host) = crate::host::host_if_initialized() else {
-        return true;
+        return Some(PlacedReservation { bytes: 0, epoch: None });
     };
+    let frame = crate::frame::current();
+    let reserve = upscaler_room_for(host.adapter_memory(), crate::dlssfg::is_asked());
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look_locked(&mut l, host, crate::frame::current());
-    reserve_placed_in(&mut l, bytes)
+    refresh_look_locked(&mut l, host, frame);
+    let epoch = reserve_placed_in(&mut l, bytes, reserve)?;
+    Some(PlacedReservation { bytes, epoch })
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -779,15 +837,39 @@ mod tests {
             }),
             heaps: 0,
             placed_since: 0,
+            epoch: 7,
         };
         // Limit is 80% of 1000 = 800 -> 300 bytes of headroom.
-        assert!(reserve_placed_in(&mut l, 200));
+        assert_eq!(reserve_placed_in(&mut l, 200, 0), Some(Some(7)));
         assert_eq!(l.placed_since, 200);
-        assert!(!reserve_placed_in(&mut l, 150), "must reject overshoot");
+        assert_eq!(reserve_placed_in(&mut l, 150, 0), None, "must reject overshoot");
         assert_eq!(l.placed_since, 200);
-        assert!(reserve_placed_in(&mut l, 100));
+        assert_eq!(reserve_placed_in(&mut l, 100, 0), Some(Some(7)));
         assert_eq!(l.placed_since, 300);
-        assert!(!reserve_placed_in(&mut l, 1));
+        assert_eq!(reserve_placed_in(&mut l, 1, 0), None);
+        // Same-epoch release rolls back the failed reservation.
+        release_placed_in(&mut l, 100, 7);
+        assert_eq!(l.placed_since, 200);
+        // Advancing to a new epoch (refresh_look_locked) invalidates stale-epoch releases
+        // so a slow failed allocation from epoch 7 cannot erase epoch 8's live reservations.
+        l.placed_since = 0;
+        l.epoch = 8;
+        assert_eq!(reserve_placed_in(&mut l, 250, 0), Some(Some(8)));
+        release_placed_in(&mut l, 200, 7);
+        assert_eq!(l.placed_since, 250, "stale epoch release must not touch epoch 8");
+        // With no figures, reservation is allowed without incrementing placed_since (epoch = None).
+        l.figures = None;
+        assert_eq!(reserve_placed_in(&mut l, 999, 0), Some(None));
+        assert_eq!(l.placed_since, 250);
+        // With an upscaler reserve of 100, effective limit is 700 -> only 200 bytes headroom.
+        l.figures = Some(Figures { budget: 1000, system: 1000, used: 500 });
+        l.placed_since = 0;
+        assert_eq!(reserve_placed_in(&mut l, 201, 100), None);
+        assert_eq!(reserve_placed_in(&mut l, 200, 100), Some(Some(8)));
+        assert_eq!(upscaler_room_for(8 << 30, true), UPSCALER_ROOM);
+        assert_eq!(upscaler_room_for(8 << 30, false), 0);
+        assert_eq!(upscaler_room_for(16 << 30, true), 0);
+        assert_eq!(upscaler_room_for(0, true), 0);
     }
 
     #[test]
@@ -798,17 +880,18 @@ mod tests {
             figures: Some(Figures { budget: 1000, system: 1000, used: 500 }),
             heaps: 0,
             placed_since: 0,
+            epoch: 0,
         });
         let winners = std::thread::scope(|scope| {
             let callers: Vec<_> = (0..12)
-                .map(|_| scope.spawn(|| reserve_placed_in(&mut sample.lock().unwrap(), 60)))
+                .map(|_| scope.spawn(|| reserve_placed_in(&mut sample.lock().unwrap(), 60, 0).is_some()))
                 .collect();
             callers.into_iter().map(|t| t.join().unwrap()).filter(|&ok| ok).count()
         });
         assert_eq!(winners, 5);
         let mut sample = sample.into_inner().unwrap();
         assert_eq!(sample.placed_since, 300);
-        assert!(!reserve_placed_in(&mut sample, u64::MAX));
+        assert!(reserve_placed_in(&mut sample, u64::MAX, 0).is_none());
         assert_eq!(sample.placed_since, 300);
     }
 

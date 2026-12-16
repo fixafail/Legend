@@ -1,3 +1,4 @@
+// Allocation query error handling adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 //! Host textures for the textures the title places, cut from heaps that
 //! stay.
 //!
@@ -57,8 +58,8 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
-    fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64) -> HRESULT;
+    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64) -> HRESULT;
 }
 
 /// The size of a heap of the pools' on a card of 10 GiB or more: textures of
@@ -199,7 +200,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
+    unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken).ok().ok()? };
     Some([heaps, taken])
 }
 
@@ -211,8 +212,8 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled).ok().ok()?;
+        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken).ok().ok()?;
     }
     Some([count, pooled, all])
 }

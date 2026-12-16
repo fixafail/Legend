@@ -1,3 +1,4 @@
+// Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
 //! `src/texheap.rs`. Only a Windows target has D3D12.
 
@@ -25,6 +26,8 @@ fn main() {
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
+        .flag_if_supported("/EHsc")
+        .flag_if_supported("-fexceptions")
         .warnings(false)
         .compile("larp_d3d12ma");
     cc::Build::new()

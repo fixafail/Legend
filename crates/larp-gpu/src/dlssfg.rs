@@ -1,3 +1,4 @@
+// Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Ordered submission adapted from fixafail/Razor 25234ff (GPL-3.0-or-later). See CREDITS.md.
 //! Frame generation between the title's presented frames, by one of two
@@ -90,7 +91,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
@@ -352,6 +354,11 @@ fn fsr_version() -> String {
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)
+}
+
+/// Whether frame generation is requested for this run (`crate::cardmem`).
+pub(crate) fn is_asked() -> bool {
+    asked() != 0
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -920,6 +927,31 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// (`crate::cardzones`).
 pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth and motion vectors";
 
+/// Pure layout decision for subresource `0` (mip 0, slice 0, plane 0) of a
+/// title guide texture during parallel command-list recording (`RZ-SAF-06`).
+///
+/// Returns `Some(layout)` only when the current host list itself authoritatively
+/// stated a concrete layout for subresource `0` that does not already hold
+/// `ACCESS_COPY_SOURCE` on this queue type. Never reads stale submission-time
+/// `HostTexture::layouts()`, never brackets `LAYOUT_UNDEFINED` (which would
+/// discard live guide data mid-frame), never touches plane 1 (stencil), and
+/// never brackets graphics-only layouts on compute lists.
+fn guide_subresource0_bracket_layout(stated: &[([u32; 6], u32)], is_compute: bool) -> Option<u32> {
+    let layout = stated.iter().find_map(|&(sub, layout)| {
+        (sub == crate::barriers::WHOLE || sub == [0, 0, 0, 0, 0, 0]).then_some(layout)
+    })?;
+    if layout == crate::barriers::LAYOUT_UNDEFINED {
+        return None;
+    }
+    if crate::barriers::holds_for_queue(layout, crate::barriers::ACCESS_COPY_SOURCE, is_compute) {
+        return None;
+    }
+    if is_compute && !crate::barriers::valid_on_compute(layout) {
+        return None;
+    }
+    Some(layout)
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
@@ -929,31 +961,86 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+    let (Some(host_depth), Some(host_vectors)) = (
+        crate::resource::host_copy(d.depth),
+        crate::resource::host_copy(d.vectors),
+    ) else {
         return;
     };
+    let depth = &host_depth.texture;
+    let vectors = &host_vectors.texture;
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
     crate::cardzones::own(list, CARD_INPUTS);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
+    // Title textures use enhanced barriers; `barriers::side` already promotes
+    // shader-resource layouts (including queue-specific variants) to
+    // copy-source-compatible generic-read layouts. Only bracket subresource 0
+    // when THIS list itself explicitly stated a concrete non-copy-source layout
+    // (never consulting stale submission-time `HostTexture::layouts()`).
+    let mut to_barriers = Vec::new();
+    let mut back_barriers = Vec::new();
+    let is_compute = list.is_compute();
+    for host_tex in [&host_depth, &host_vectors] {
+        if host_tex.rest().is_none() {
+            let stated = list.stated_layouts(host_tex);
+            if let Some(layout) = guide_subresource0_bracket_layout(&stated, is_compute) {
+                let [enter, leave] = crate::barriers::around(
+                    &host_tex.texture,
+                    [0, 0, 0, 0, 0, 0],
+                    layout,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                );
+                to_barriers.push(enter);
+                back_barriers.push(leave);
+            }
+        }
+    }
+    if !to_barriers.is_empty() {
+        crate::barriers::record_textures(list.cmd(), &to_barriers);
+    }
+    // SAFETY: an open host list; subresource 0 (depth / motion vectors) is in a
+    // copy-source-compatible layout via `barriers::side` or bracketed above;
+    // multi-plane/mipmapped textures copy subresource 0 only via
+    // `CopyTextureRegion` so stencil plane 1 is never read or transitioned;
+    // our own copies transition cleanly from/to `INPUT_REST`.
     unsafe {
-        list.cmd().ResourceBarrier(&[
+        let cmd = list.cmd();
+        let copy_guide = |dst: &ID3D12Resource, src: &ID3D12Resource, shape: [u32; 3]| {
+            if shape == [1, 1, 1] {
+                cmd.CopyResource(dst, src);
+            } else {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(dst),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(src),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                cmd.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+        };
+        cmd.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
-        list.cmd().CopyResource(&copies.depth, depth);
-        list.cmd().CopyResource(&copies.vectors, vectors);
-        list.cmd().ResourceBarrier(&[
+        copy_guide(&copies.depth, depth, host_depth.shape());
+        copy_guide(&copies.vectors, vectors, host_vectors.shape());
+        cmd.ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
     }
+    if !back_barriers.is_empty() {
+        crate::barriers::record_textures(list.cmd(), &back_barriers);
+    }
     list.hold(Box::new(copies.clone()));
+    list.hold(Box::new(host_depth));
+    list.hold(Box::new(host_vectors));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
         copies,
@@ -3512,5 +3599,72 @@ mod midframe_tests {
         assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
         let target = mid.arm_for_next_frame(200, 1);
         assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
+    }
+
+    #[test]
+    fn guide_subresource0_brackets_only_authoritative_concrete_non_copy_layouts() {
+        use super::guide_subresource0_bracket_layout;
+        use crate::barriers::{
+            LAYOUT_COMMON, LAYOUT_COMPUTE_GENERIC_READ, LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ,
+            LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, WHOLE,
+        };
+        let sub0 = [0, 0, 0, 0, 0, 0];
+        let sub1 = [1, 0, 0, 0, 0, 0];
+
+        // Unstated on this list (e.g. set in earlier unsubmitted list / first-use list /
+        // pre-cut list): never invent a barrier from stale submission-time state.
+        assert_eq!(guide_subresource0_bracket_layout(&[], false), None);
+
+        // Explicitly UNDEFINED (or unstated plane 0 when only plane 1 was stated):
+        // never emit UNDEFINED -> COPY_SOURCE -> UNDEFINED (mid-frame data discard).
+        assert_eq!(guide_subresource0_bracket_layout(&[(WHOLE, LAYOUT_UNDEFINED)], false), None);
+        let only_stencil_stated = crate::resource::recorded_layouts(
+            [1, 1, 2],
+            std::iter::once((sub1, LAYOUT_DEPTH_STENCIL_WRITE)),
+        );
+        assert_eq!(guide_subresource0_bracket_layout(&only_stencil_stated, false), None);
+
+        // 2-plane depth+stencil where plane 0 is GENERIC_READ / DIRECT_GENERIC_READ / COMMON
+        // and plane 1 (stencil) is DEPTH_STENCIL_WRITE: plane 0 already holds COPY_SOURCE,
+        // plane 1 is untouched because CopyTextureRegion copies subresource 0 only.
+        for ok in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ] {
+            let stated = crate::resource::recorded_layouts(
+                [1, 1, 2],
+                [(WHOLE, LAYOUT_DEPTH_STENCIL_WRITE), (sub0, ok)].into_iter(),
+            );
+            assert_eq!(guide_subresource0_bracket_layout(&stated, false), None);
+        }
+
+        // Concrete non-copy-source layout explicitly stated for subresource 0 on this list
+        // IS bracketed cleanly on direct lists.
+        let ds_read = crate::resource::recorded_layouts(
+            [1, 1, 2],
+            [(WHOLE, LAYOUT_DEPTH_STENCIL_WRITE), (sub0, LAYOUT_DEPTH_STENCIL_READ)].into_iter(),
+        );
+        assert_eq!(
+            guide_subresource0_bracket_layout(&ds_read, false),
+            Some(LAYOUT_DEPTH_STENCIL_READ)
+        );
+        assert_eq!(
+            guide_subresource0_bracket_layout(&[(sub0, LAYOUT_UNORDERED_ACCESS)], false),
+            Some(LAYOUT_UNORDERED_ACCESS)
+        );
+
+        // Compute list: COMPUTE_GENERIC_READ holds COPY_SOURCE; graphics-only layouts are
+        // never bracketed (avoiding sanitize_compute_texture collapsing them to COMMON);
+        // compute-valid UAV IS bracketed.
+        assert_eq!(
+            guide_subresource0_bracket_layout(&[(sub0, LAYOUT_COMPUTE_GENERIC_READ)], true),
+            None
+        );
+        assert_eq!(
+            guide_subresource0_bracket_layout(&[(sub0, LAYOUT_DEPTH_STENCIL_READ)], true),
+            None
+        );
+        assert_eq!(
+            guide_subresource0_bracket_layout(&[(sub0, LAYOUT_UNORDERED_ACCESS)], true),
+            Some(LAYOUT_UNORDERED_ACCESS)
+        );
     }
 }

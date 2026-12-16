@@ -1,3 +1,4 @@
+// Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Mip scheduling adapted from fixafail/Razor 10112c7 and skuza-oss/vodka (GPL-3.0-or-later).
 //! Streamed mip levels held on the card only, under handles.
@@ -570,6 +571,9 @@ pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// Raw tiled 2D non-XOR BC1–BC7 mip bytes staged for GPU compute detiling
+    /// into a VRAM-aware 16 MiB scratch arena inside `Host::mips_send` (`RZ-CPU-04`).
+    GpuDetile(crate::detile_gpu::GpuDetileOp),
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -609,7 +613,7 @@ impl QueuedOp {
 
     fn kind(&self) -> OpKind {
         match self.op {
-            Op::Upload { .. } => OpKind::Upload,
+            Op::Upload { .. } | Op::GpuDetile(_) => OpKind::Upload,
             Op::Copy { .. } => OpKind::Copy,
             Op::Shows { .. } => OpKind::Shows,
         }
@@ -620,6 +624,7 @@ impl QueuedOp {
     fn deps(&self) -> (u64, [usize; 2]) {
         match &self.op {
             Op::Upload { into, .. } => (0, [Arc::as_ptr(into) as usize, 0]),
+            Op::GpuDetile(g) => (0, [Arc::as_ptr(&g.into) as usize, 0]),
             Op::Copy { from, into, .. } => (0, [Arc::as_ptr(from) as usize, Arc::as_ptr(into) as usize]),
             Op::Shows { handle, hosted } => (*handle, [Arc::as_ptr(hosted) as usize, 0]),
         }
@@ -1527,14 +1532,14 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
             if d.upload.is_some() {
                 // Pre-create the host texture off the submit thread (outside the
                 // handles and submission locks) so `Host::mips_send` hits the
@@ -1732,6 +1737,7 @@ fn detile(
     image: Option<&(larp_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
+    allow_gpu: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
@@ -1806,6 +1812,54 @@ fn detile(
     }
     if parts.is_empty() {
         return d;
+    }
+    // Offload large (>= 64 KiB, <= 16 MiB) 2D non-XOR BC1–BC7 mip detiles to
+    // GPU compute (`RZ-CPU-04`), keeping CPU reads, kept-check hashing, and
+    // loaded handles on the CPU path and falling back cleanly on OOM/over-budget.
+    if allow_gpu
+        && !hashes
+        && !cpu
+        && (crate::detile_gpu::MIN_GPU_DETILE_BYTES..=crate::detile_gpu::SCRATCH_SIZE).contains(&total)
+        && crate::detile_gpu::eligible_layout(layout)
+    {
+        let slices_set: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
+        let mut stage_parts = Vec::with_capacity(parts.len());
+        let mut all_ok = true;
+        for slice in slices_set {
+            let relocated_layout;
+            let (r, in_layout) = if whole {
+                (layout, slice)
+            } else {
+                relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
+                (&relocated_layout, 0)
+            };
+            for &(level, p_slice, sub, f, _rows, _row_bytes) in &parts {
+                if p_slice != slice {
+                    continue;
+                }
+                if let Some(sp) = crate::detile_gpu::stage_part(r, level - shift, in_layout, sub, f) {
+                    stage_parts.push(sp);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok {
+                break;
+            }
+        }
+        if all_ok
+            && let Some(op) = crate::detile_gpu::try_stage(hosted, layout, bytes, total, &stage_parts)
+        {
+            for &(level, slice, _sub, f, rows, _row_bytes) in &parts {
+                d.done.push((level, slice));
+                let piece_bytes = u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
+                d.upload_bytes = d.upload_bytes.saturating_add(piece_bytes);
+                add(count, piece_bytes);
+            }
+            d.upload = Some(Op::GpuDetile(op));
+            return d;
+        }
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
@@ -2448,6 +2502,7 @@ fn try_trim(
 pub(crate) fn submission() {
     static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     try_trim(&MIPS, &LAST_FRAME, crate::frame::current(), crate::cardmem::figures);
+    crate::detile_gpu::trim(crate::host::finished());
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -2612,7 +2667,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
             if d.upload.is_some() {
                 // Pre-create the host texture off the submit thread (before
                 // `with_mips` and submit drain) so `Host::mips_send` hits the

@@ -1,3 +1,4 @@
+// Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
@@ -9733,6 +9734,7 @@ impl Host {
                 seen[i].state = state;
             }
         }
+        let mut gpu_detile = false;
         let mut writes_exposed_dest = false;
         let mut copy_source_needs_transition = false;
         let mut has_shows = false;
@@ -9740,6 +9742,10 @@ impl Host {
             match op {
                 Op::Upload { into, .. } => {
                     writes_exposed_dest |= into.was_sent();
+                }
+                Op::GpuDetile(g) => {
+                    gpu_detile = true;
+                    writes_exposed_dest |= g.into.was_sent();
                 }
                 Op::Copy { from, into, .. } => {
                     writes_exposed_dest |= into.was_sent();
@@ -9779,11 +9785,22 @@ impl Host {
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
+        // The staging guard retained a scratch buffer. Only the graphics
+        // queue uses it. Return it to COMMON before the next wave/list.
+        let scratch = gpu_detile.then(|| {
+            if !crate::detile_gpu::pipeline_ready() {
+                fail(format_args!("missing GPU detile pipeline after staging"));
+            }
+            crate::detile_gpu::acquire_scratch(number)
+                .unwrap_or_else(|| fail(format_args!("missing GPU detile scratch after staging")))
+        });
+        let mut scratch_used = 0u64;
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // Resolve in the original order. Move a transition before
                 // preceding copies only while none uses its resource.
                 enum Transfer<'a> {
+                    Detile { i: usize, op: &'a crate::detile_gpu::GpuDetileOp, base: u64 },
                     Upload {
                         i: usize,
                         buffer: &'a ID3D12Resource,
@@ -9795,12 +9812,45 @@ impl Host {
                 let mut pending = Vec::new();
                 let mut wave = 1;
                 let flush = |pending: &mut Vec<Transfer<'_>>, seen: &[Seen], barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                    let detiling = pending.iter().any(|op| matches!(op, Transfer::Detile { .. }));
+                    if detiling {
+                        let buf = scratch.as_ref().expect("detile wave requires scratch");
+                        list.ResourceBarrier(&[transition(buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        if !crate::detile_gpu::bind_pipeline(&list) {
+                            fail(format_args!("GPU detile bind failed after staging"));
+                        }
+                        for t in pending.iter() {
+                            if let Transfer::Detile { op, base, .. } = t {
+                                crate::detile_gpu::record_dispatches(&list, buf, *base, op);
+                            }
+                        }
+                        barriers.push(transition(buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                    }
                     if !barriers.is_empty() {
                         list.ResourceBarrier(barriers);
                         barriers.clear();
                     }
                     for transfer in pending.drain(..) {
                         match transfer {
+                            Transfer::Detile { i, op, base } => {
+                                let buffer = scratch.as_ref().expect("detile source");
+                                for dispatch in &op.dispatches {
+                                    let subresource = dispatch.subresource;
+                                    let mut footprint = dispatch.footprint;
+                                    footprint.Offset += base;
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[i].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(buffer),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
                             Transfer::Upload { i, buffer, copies } => {
                                 for &(subresource, footprint) in copies {
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -9833,14 +9883,37 @@ impl Host {
                             }
                         }
                     }
+                    if detiling {
+                        let buf = scratch.as_ref().expect("detile wave requires scratch");
+                        list.ResourceBarrier(&[transition(buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    }
                 };
                 for op in &ops {
                     match op {
+                        Op::GpuDetile(op) => {
+                            buffers.push(op.tiled.clone());
+                            let Some(i) = find(&mut seen, &mut seen_idx, &op.into) else {
+                                fail(format_args!("staged GPU detile destination unavailable"));
+                            };
+                            let need = op.scratch_bytes.next_multiple_of(crate::detile_gpu::PLACEMENT_ALIGN);
+                            if scratch_used + need > crate::detile_gpu::SCRATCH_SIZE
+                                || mip_wave_conflict(wave, seen[i].last_wave, seen[i].state, D3D12_RESOURCE_STATE_COPY_DEST)
+                            {
+                                flush(&mut pending, &seen, &mut barriers);
+                                scratch_used = 0;
+                                wave += 1;
+                            }
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            seen[i].last_wave = wave;
+                            pending.push(Transfer::Detile { i, op, base: scratch_used });
+                            scratch_used += need;
+                        }
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
                             if mip_wave_conflict(wave, seen[i].last_wave, seen[i].state, D3D12_RESOURCE_STATE_COPY_DEST) {
                                 flush(&mut pending, &seen, &mut barriers);
+                                scratch_used = 0;
                                 wave += 1;
                             }
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
@@ -9861,6 +9934,7 @@ impl Host {
                                 || mip_wave_conflict(wave, seen[i].last_wave, seen[i].state, D3D12_RESOURCE_STATE_COPY_DEST)
                             {
                                 flush(&mut pending, &seen, &mut barriers);
+                                scratch_used = 0;
                                 wave += 1;
                             }
                             move_to(&mut seen, f, target, &mut barriers);

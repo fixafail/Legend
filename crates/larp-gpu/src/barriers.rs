@@ -1,3 +1,4 @@
+// Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 882a65e and 4684b4b, skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 // Enhanced barriers adapted from fixafail/Razor e409b7c, skuza-oss/vodka and OceanDrive (GPL-3.0-or-later).
 //! The title's barrier groups and the layer's own waits on host lists.
@@ -138,24 +139,24 @@ pub(crate) const LAYOUT_COMMON: u32 = 0;
 pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
-const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
-const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+pub(crate) const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_COMMON: u32 = 18;
-const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+pub(crate) const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
-const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+pub(crate) const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
 const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
 const LAYOUT_COMPUTE_COMMON: u32 = 24;
-const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
+pub(crate) const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
 const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
-const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
+pub(crate) const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
 const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
 const LAYOUT_COMPUTE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
@@ -301,8 +302,18 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync)),
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+        LAYOUT_SHADER_RESOURCE
+        | LAYOUT_DIRECT_SHADER_RESOURCE
+        | LAYOUT_COMPUTE_SHADER_RESOURCE
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_DIRECT_GENERIC_READ
+        | LAYOUT_COMPUTE_GENERIC_READ => {
+            let layout = match layout {
+                LAYOUT_SHADER_RESOURCE => LAYOUT_GENERIC_READ,
+                LAYOUT_DIRECT_SHADER_RESOURCE => LAYOUT_DIRECT_GENERIC_READ,
+                LAYOUT_COMPUTE_SHADER_RESOURCE => LAYOUT_COMPUTE_GENERIC_READ,
+                _ => layout,
+            };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
@@ -367,13 +378,47 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Queue-aware version of [`holds`] for recording-time decisions on either
+/// DIRECT (`is_compute == false`) or COMPUTE (`is_compute == true`) lists.
+pub(crate) fn holds_for_queue(layout: u32, access: u32, is_compute: bool) -> bool {
+    if !is_compute {
+        return holds(layout, access);
+    }
+    match access {
+        ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 24 | 25 | 27),
+        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 24 | 25 | 28),
+        ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 24 | 29),
+        _ => false,
+    }
+}
+
+/// Whether `layout` is natively valid on a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// list without collapsing a graphics-only layout to `LAYOUT_COMMON`.
+pub(crate) fn valid_on_compute(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_COMMON
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_UNORDERED_ACCESS
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_COPY_DEST
+            | LAYOUT_COMPUTE_COMMON
+            | LAYOUT_COMPUTE_GENERIC_READ
+            | LAYOUT_COMPUTE_UNORDERED_ACCESS
+            | LAYOUT_COMPUTE_SHADER_RESOURCE
+            | LAYOUT_COMPUTE_COPY_SOURCE
+            | LAYOUT_COMPUTE_COPY_DEST
+    )
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -3134,6 +3179,23 @@ mod tests {
             assert_ne!(b.access[0], ACCESS_COMMON);
             assert_ne!(b.access[1], ACCESS_COMMON);
         }
+    }
+
+    #[test]
+    fn queue_specific_shader_resource_layouts_promote_to_copy_source_compatible_generic_read() {
+        let (l_dir, a_dir, s_dir) = side(LAYOUT_DIRECT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false);
+        assert_eq!(l_dir, LAYOUT_DIRECT_GENERIC_READ);
+        assert_eq!(a_dir, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE);
+        assert_eq!(s_dir, SYNC_PIXEL_SHADING | SYNC_COPY);
+        assert!(holds_for_queue(l_dir, ACCESS_COPY_SOURCE, false));
+
+        let (l_cmp, a_cmp, s_cmp) = side(LAYOUT_COMPUTE_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false);
+        assert_eq!(l_cmp, LAYOUT_COMPUTE_GENERIC_READ);
+        assert_eq!(a_cmp, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE);
+        assert_eq!(s_cmp, SYNC_COMPUTE_SHADING | SYNC_COPY);
+        assert!(holds_for_queue(l_cmp, ACCESS_COPY_SOURCE, true));
+        assert!(valid_on_compute(l_cmp));
+        assert!(!valid_on_compute(LAYOUT_DEPTH_STENCIL_WRITE));
     }
 }
 
