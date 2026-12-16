@@ -29,12 +29,25 @@ pub(super) struct Run {
 // horizontal forward vectors. Backtracking cancels instead of counting as travel.
 #[derive(Default)]
 struct Orbit {
+    previous_warmup: Option<Vec3>,
     last: Option<Vec3>,
     degrees: f64,
     invalid: bool,
 }
 
 impl Orbit {
+    // The stick is already held during loading. Start on the first frame
+    // crossing world +Y in the right-stick direction after the settle time.
+    // Use the same yaw convention as the scout, without moving the camera.
+    fn crossed_start(&mut self, fwd: Vec3) -> bool {
+        let Some(prev) = self.previous_warmup.replace(fwd) else {
+            return false;
+        };
+        prev.is_finite() && fwd.is_finite()
+            && prev.y > 0.0 && fwd.y > 0.0 && prev.x < 0.0 && fwd.x >= 0.0
+            && prev.x * fwd.x + prev.y * fwd.y > 0.0
+    }
+
     fn observe(&mut self, fwd: Vec3) {
         if !fwd.is_finite() || fwd.x * fwd.x + fwd.y * fwd.y < 1e-6 {
             self.invalid = true;
@@ -121,11 +134,15 @@ impl Run {
                         self.waiting_for = Some(director);
                     }
                     self.ready = None;
+                    self.orbit.previous_warmup = None;
                     return;
                 }
                 self.waiting_for = None;
                 let ready = *self.ready.get_or_insert(now);
                 if now.duration_since(ready).as_secs_f64() < WORLD_SETTLE_SECS + route.warmup_s {
+                    return;
+                }
+                if orbit && !self.orbit.crossed_start(forward) {
                     return;
                 }
                 self.started = Some(now);
@@ -155,6 +172,15 @@ impl Run {
         }
         if t >= self.next_progress || done {
             observation::log(base, t, camera, camera, director);
+            if orbit {
+                let yaw = (-forward.x).atan2(forward.y).to_degrees();
+                // SAFETY: base is the same verified title image as in scout mode.
+                let (h, m, s) = unsafe { super::read_clock(base) };
+                tracing::info!(
+                    "[bench-flight] ORBIT t={t:.3} yaw_deg={yaw:.3} turn_deg={:.3} clock={h:02}:{m:02}:{s:02}",
+                    self.orbit.degrees
+                );
+            }
             self.next_progress += 1.0;
         }
         if !done {

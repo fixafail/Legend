@@ -9,7 +9,7 @@ Dieses Verzeichnis stellt alle Mess-, Auswertungs- und Benchmark-Werkzeuge für 
 | Tool | Pfad im Repo | Zweck |
 | --- | --- | --- |
 | **Runtime- & A/B-Bridge** | `tools/bench/legend_bridge.py` | Isolierte Starts, saubere `LARP_*`-Umgebung, automatischer Asset-Scan (DLSS/FSR/Streamline/Agility/Shader-Replace), RAM-Sampling, Graceful-`WM_CLOSE`-Shutdown, `summary.json`, `compare`, NVENC-`splitscreen` |
-| **Standard-Flugroute (60 s)** | `tools/bench/routes/vice_city_100kmh_60s.flight` | Deterministische 60-Sekunden-Strecke durch Downtown Vice City & Brickell (100,0 km/h, 1.666,67 m, 10 s Warmup, `15:00 am_clear`, DoF/Autofokus aus, Cutscene-Skip, Auto-Exit) |
+| **Standard-Benchmark (44 s)** | `tools/bench/routes/deck_orbit_44s.flight` + `deck_orbit.pad` | Native Kameradrehung um die stehende Figur auf der Terrasse. Der Spielstand bestimmt den Ort. |
 | **Frame-Timing-Report** | `tools/frame-report/frame_report.py` | Aggregiert die 5-Sekunden-Fenster aus `play.log` (FPS, P50/P95/Worst, `delta-P95`, CPU-Prep, Draws, Drops, VRAM/Shared) — wird von `legend_bridge.py` automatisch eingebunden |
 | **Tiefen-Log-Analyse** | `tools/measure/analyze.py` | Strukturierte JSON-/Markdown-Analyse von `play.log` (Schema in `tools/measure/report.schema.json`) |
 | **Queue-Timing-Report** | `tools/queue-report/queue_timing.py` | Wertet Queue-Überlappung, Wait-Ursachen und `LARP_CARD_TIMES=1`-Zonen aus |
@@ -41,7 +41,7 @@ Dieses Verzeichnis stellt alle Mess-, Auswertungs- und Benchmark-Werkzeuge für 
    python tools\bench\legend_bridge.py check --exe I:\1-gta6xbox\legend-run\bench-bin\Legend-FAC.exe
    ```
 
-### Schritt 2 — Standard-Tageslicht-FPS-Lauf (unverfälscht, warmer Cache, kein FG!)
+### Schritt 2 — Standard-FPS-Lauf am Haus (unverfälscht, warmer Cache, kein FG!)
 
 ```powershell
 python tools\bench\legend_bridge.py run `
@@ -53,8 +53,12 @@ python tools\bench\legend_bridge.py run `
   --upscaler dlss `
   --display-mode borderless `
   --frame-rate 144 `
-  --bench-flight tools\bench\routes\vice_city_100kmh_60s.flight `
-  --timeout 150
+  --resolution 2560x1440 `
+  --env LARP_UPSCALER_SCALE=quality `
+  --env LARP_FRAME_GENERATION=off `
+  --env "LARP_DATA_DIR=<isolierte Kopie des Terrassenspielstands>" `
+  --bench-flight `
+  --timeout 350
 ```
 
 - **`--mode fps`** lässt `LARP_CARD_TIMES` und `LARP_D3D12_DRED` **aus** (keine Messverfälschung, volle Command-List-Zusammenfassung aktiv!).
@@ -84,7 +88,7 @@ Bei einer reinen Streaming-Pause hält die Fluguhr bis einschließlich 2.000 ms 
 
 ### Kameradrehung am Haus (44 s)
 
-Für die native Kameradrehung die beiden Routenoptionen zusammen verwenden.
+`--bench-flight` ohne Pfad wählt die Terrassenroute mit der passenden Pad-Datei. Explizit entspricht das diesen Optionen.
 
 ~~~powershell
   --bench-flight tools\bench\routes\deck_orbit_44s.flight `
@@ -93,8 +97,11 @@ Für die native Kameradrehung die beiden Routenoptionen zusammen verwenden.
 
 Die Bewegung folgt dem rechten Stick aus Leonida Test Lab 2.0.5
 (`Data/App/world-spin.txt`, GPL-3.0). Die Eingaben für das Startmenü übernimmt
-Legend. Die Spielkamera bleibt aktiv, ebenso der normale Einstieg. Die Messung beginnt nach 1,5 s
-Stabilisierung und 5 s Aufwärmzeit mit durchgehend aktiver Gameplay-Kamera. Ab dann
+Legend. Die Spielkamera bleibt aktiv, ebenso der normale Einstieg. Nach 1,5 s
+Stabilisierung und 5 s Aufwärmzeit mit durchgehend aktiver Gameplay-Kamera
+beginnt die Messung beim nächsten Durchgang durch die Blickrichtung +Y
+(0°) mit rechtem Stick. Die zusätzliche Wartezeit hängt vom Startwinkel ab.
+Das Log zeigt den tatsächlichen Winkel und die Spieluhr pro Sekunde. Ab dann
 wechselt der Stick alle zehn Sekunden zwischen 0,61 und 0,60.
 
 Der Spielstand legt den Ort fest. Für die Terrasse eine eigene Kopie des

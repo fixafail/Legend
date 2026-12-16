@@ -46,7 +46,8 @@ LEGEND_REPO = Path(__file__).resolve().parents[2]
 DEFAULT_EXE = LEGEND_REPO / "target" / "release" / "Legend-FAC.exe"
 DEFAULT_SHADER_REPLACE = LEGEND_REPO / "target" / "shader-replace"
 FRAME_REPORT_PY = LEGEND_REPO / "tools" / "frame-report" / "frame_report.py"
-DEFAULT_BENCH_ROUTE = Path(__file__).resolve().parent / "routes" / "vice_city_100kmh_60s.flight"
+DEFAULT_BENCH_ROUTE = Path(__file__).resolve().parent / "routes" / "deck_orbit_44s.flight"
+DEFAULT_BENCH_PAD = DEFAULT_BENCH_ROUTE.with_name("deck_orbit.pad")
 
 # Read-only reference runtime assets (never modified by this bridge).
 REF_LARP_ROOT = Path(r"I:\1-gta6xbox\larp")
@@ -1220,6 +1221,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         k, v = kv.split("=", 1)
         env[k.strip()] = v.strip()
 
+    # Select the matching stick script only for the bundled deck route.
+    route = env.get("LARP_BENCH_FLIGHT")
+    if route and Path(route).resolve() == DEFAULT_BENCH_ROUTE:
+        env.setdefault("LARP_INPUT_SCRIPT", str(DEFAULT_BENCH_PAD))
+
     # Record effective inputs after command-line overrides, before the launch.
     try:
         route_file, route_hash = benchmark_input(env, "LARP_BENCH_FLIGHT")
@@ -1828,7 +1834,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--record-desktop", action="store_true", help="Capture full monitor desktop instead of cropping to the game window's client area.")
     pr.add_argument("--record-cursor", action="store_true", help="Include mouse cursor in --record capture (hidden by default).")
     pr.add_argument("--record-full-run", action="store_true", help="Record entire process lifetime instead of auto-syncing to BENCHMARK_START..END.")
-    pr.add_argument("--bench-flight", default=None, help="Path to a .flight scripted benchmark route (sets LARP_BENCH_FLIGHT).")
+    pr.add_argument("--bench-flight", nargs="?", const=str(DEFAULT_BENCH_ROUTE), metavar="ROUTE",
+                    help="Run the 44 s deck orbit with its pad, or supply an explicit .flight route.")
     pr.add_argument("--bench-scout", action="store_true", help="Enable passive coordinate scouting logger (LARP_BENCH_SCOUT=1).")
     pr.add_argument("--input-script", default=None, help="Optional LARP_INPUT_SCRIPT file.")
     pr.add_argument("--timeout", type=int, default=None, help="Auto-stop after N seconds via graceful WM_CLOSE.")
