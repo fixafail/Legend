@@ -578,7 +578,19 @@ pub const SETTINGS: &[Setting] = &[
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
-    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
+    // Not When::Reset: the title's minimum GI probe spacing (`DAT_146b4dc88`)
+    // latches one-way (`min(dc88, spacing)` in `FUN_141ee7bc0`) and never rises
+    // back after Ultra (8 px -> 32 px), so a live tier change can leave stale
+    // probe state until a fresh process start.
+    untested(
+        "global_illumination_quality",
+        "Global illumination quality",
+        "Quality of the global illumination.",
+        0x4a8,
+        Kind::I32,
+        QUALITY,
+        When::Start("the title latches its minimum GI probe spacing for the whole session"),
+    ),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
@@ -674,6 +686,15 @@ mod when_tests {
         // restart (or another row's frame reset), so the menu must not
         // say "at once" for it.
         let s = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").expect("the option is there");
+        assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
+    }
+
+    #[test]
+    fn global_illumination_quality_requires_restart() {
+        // `DAT_146b4dc88` latches one-way downward (`min(dc88, spacing)`), so
+        // changing GI tiers mid-session (e.g. Ultra -> High) is not clean until
+        // a fresh process start.
+        let s = SETTINGS.iter().find(|s| s.key == "global_illumination_quality").expect("the option is there");
         assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
     }
 }

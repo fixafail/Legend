@@ -921,6 +921,34 @@ mod tests {
     }
 
     #[test]
+    fn importing_global_illumination_quality_asks_for_restart_and_never_queues_live() {
+        let dir = std::env::temp_dir().join(format!("larp-share-gi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("settings.ini");
+        let mut s = State {
+            path: path.clone(),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: true,
+            applied: true,
+        };
+        let gi = SETTINGS.iter().position(|d| d.key == "global_illumination_quality").unwrap();
+        let text = "[larp-settings]\nversion = 1\n[settings]\nglobal_illumination_quality = ultra\n";
+        let outcome = apply(&mut s, plan(&parse(text).unwrap()));
+        let saved = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(outcome.restart, "changing GI tier via preset import must request restart");
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(s.opts[gi].queued, None, "GI tier change must never queue a mid-session reset");
+        assert!(saved.contains("global_illumination_quality = ultra"), "{saved}");
+    }
+
+    #[test]
     fn a_key_written_twice_counts_once_and_the_last_line_wins() {
         let def = &SETTINGS[0];
         let first = def.choices[0].text;
