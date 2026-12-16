@@ -1,3 +1,4 @@
+// Queue and upload bookkeeping adapted from fixafail/Razor 3ef9129 (GPL-3.0-or-later).
 //! The console's DirectStorage (`XCRDAPI.dll`): a factory that opens files
 //! and creates request queues and status arrays the title polls. Its
 //! interfaces have grown since 2020 (new interface ids, new slots); the
@@ -485,6 +486,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Number of threads currently blocked on `Scheduler::finished`.
+    finished_waiters: usize,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -597,6 +600,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
+                    finished_waiters: 0,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
@@ -646,6 +650,21 @@ fn scheduler() -> Option<&'static Scheduler> {
 }
 
 impl Scheduler {
+    // Registration and observation both happen with lanes locked. Only
+    // Condvar::wait may release it between the increment and the wait.
+    fn wait_finished<'a>(&self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        lanes.finished_waiters += 1;
+        let mut lanes = self.finished.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
+        lanes
+    }
+
+    fn notify_finished(&self, lanes: &MutexGuard<'_, Lanes>) {
+        if lanes.finished_waiters != 0 {
+            self.finished.notify_all();
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -803,7 +822,7 @@ fn work(scheduler: &'static Scheduler) {
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        scheduler.notify_finished(&lanes);
     }
 }
 
@@ -1059,13 +1078,10 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_finished(lanes);
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    scheduler.notify_finished(&lanes);
     drop(lanes);
     drop(dropped_requests);
     for into in dropped {
@@ -1289,10 +1305,7 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_finished(lanes);
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1924,6 +1937,11 @@ mod queue_tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    // The cancellation test manually dequeues the global scheduler's
+    // next job. Do not let it steal a live file read belonging to a
+    // parallel test. Other real submitters may still run concurrently.
+    static TEST_SUBMIT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
         let mut raw = std::ptr::null_mut();
@@ -1933,6 +1951,7 @@ mod queue_tests {
 
     #[test]
     fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
+        let _submit = TEST_SUBMIT.write().unwrap_or_else(|e| e.into_inner());
         let (a, b) = (queue_for_test(), queue_for_test());
         let mut bytes = [0u8; 96];
         let source = [1u8; 32];
@@ -1986,6 +2005,42 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }
 
+    #[test]
+    fn completion_wakes_all_registered_waiters_under_the_lanes_lock() {
+        let scheduler = Scheduler {
+            lanes: Mutex::new(test_lanes(1)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        };
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..4 {
+                let ready = tx.clone();
+                let scheduler = &scheduler;
+                scope.spawn(move || {
+                    let mut lanes = scheduler.lock();
+                    ready.send(()).unwrap();
+                    while lanes.next_id == 0 {
+                        lanes = scheduler.wait_finished(lanes);
+                    }
+                });
+            }
+            drop(tx);
+            for _ in 0..4 {
+                rx.recv().unwrap();
+            }
+            let mut lanes = scheduler.lock();
+            let registered = lanes.finished_waiters;
+            lanes.next_id = 1;
+            scheduler.notify_finished(&lanes);
+            if registered != 4 {
+                scheduler.finished.notify_all();
+            }
+            assert_eq!(registered, 4);
+        });
+        assert_eq!(scheduler.lock().finished_waiters, 0);
+    }
+
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: HashMap::new(),
@@ -1995,6 +2050,7 @@ mod queue_tests {
             staged: 0,
             staging,
             starved: false,
+            finished_waiters: 0,
             blocked: None,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
@@ -2470,6 +2526,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let _submit = TEST_SUBMIT.read().unwrap_or_else(|e| e.into_inner());
         let _one = mip_buffers();
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
@@ -2567,6 +2624,7 @@ mod queue_tests {
 
     #[test]
     fn file_read_completes_after_title_releases_file_handle() {
+        let _submit = TEST_SUBMIT.read().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("larp-dstorage-file-addref-{}", std::process::id()));
         let expected: Vec<u8> = (0..64u8).map(|b| b.wrapping_mul(3).wrapping_add(7)).collect();
         std::fs::write(&path, &expected).unwrap();
@@ -2619,6 +2677,7 @@ mod queue_tests {
 
     #[test]
     fn closing_queue_and_closed_enqueue_release_file_reference() {
+        let _submit = TEST_SUBMIT.read().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("larp-dstorage-file-close-{}", std::process::id()));
         std::fs::write(&path, [0x5Au8; 64]).unwrap();
         let file = open_file_for_test(&path);

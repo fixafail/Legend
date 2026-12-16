@@ -1,9 +1,11 @@
+// Queue and upload bookkeeping adapted from fixafail/Razor 3ef9129 (GPL-3.0-or-later).
 // Ordered submission adapted from fixafail/Razor 25234ff (GPL-3.0-or-later). See CREDITS.md.
 //! Command queues. Submitted lists run on the host GPU and are waited for,
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -43,7 +45,7 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: std::sync::Mutex<VecDeque<Held>>,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
@@ -120,6 +122,26 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free mirror of `WAITING.len()` so `release_held` skips locking `WAITING`
+/// on the common empty fast path.
+static WAITING_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn mark_waiting(this: This) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
+    }
+}
+
+fn unmark_waiting(q: usize) {
+    let mut waiting = lock(&WAITING);
+    let before = waiting.len();
+    waiting.retain(|&w| w != q);
+    if waiting.len() != before {
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
+    }
+}
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -218,7 +240,7 @@ fn watch_values() {
             waiting.iter().any(|&q| {
                 // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
                 let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
             })
         });
         if met {
@@ -359,13 +381,10 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        mark_waiting(this);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -382,7 +401,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if held.is_empty() {
         return false;
     }
-    held.push(what());
+    held.push_back(what());
     true
 }
 
@@ -413,13 +432,13 @@ fn drain_held_with(mut on_pix: impl FnMut(&Queue, PixOp)) -> Option<(usize, Pict
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                if let Some(Held::Present(picture)) = held.first_mut() {
+                if let Some(Held::Present(picture)) = held.front_mut() {
                     if ready.is_none() {
                         ready = picture.take().map(|p| (q, p));
                     }
                     break;
                 }
-                let met = match held.first() {
+                let met = match held.front() {
                     None => break,
                     Some(Held::Wait(fence, value))
                         if crate::fence::value(fence.as_this()) < *value =>
@@ -439,7 +458,7 @@ fn drain_held_with(mut on_pix: impl FnMut(&Queue, PixOp)) -> Option<(usize, Pict
                     },
                     Some(_) => None,
                 };
-                match held.remove(0) {
+                match held.pop_front().expect("checked non-empty above") {
                     Held::Wait(..) => {}
                     Held::Value(_) => {
                         // The part behind the wait goes behind the write
@@ -510,9 +529,9 @@ fn drain_held_with(mut on_pix: impl FnMut(&Queue, PixOp)) -> Option<(usize, Pict
                                     break;
                                 }
                                 for _ in 0..peek {
-                                    let _ = held.remove(0);
+                                    let _ = held.pop_front();
                                 }
-                                if let Held::Run(next_lists, next_order, next_after) = held.remove(0) {
+                                if let Some(Held::Run(next_lists, next_order, next_after)) = held.pop_front() {
                                     record_coalesced_split(&mut split_after, order.len(), next_order.len());
                                     let base = lists.len();
                                     lists.extend(next_lists);
@@ -587,7 +606,7 @@ fn drain_held_with(mut on_pix: impl FnMut(&Queue, PixOp)) -> Option<(usize, Pict
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                unmark_waiting(q);
             }
         }
         if !moved {
@@ -604,6 +623,11 @@ fn drain_held_with(mut on_pix: impl FnMut(&Queue, PixOp)) -> Option<(usize, Pict
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(by: Releaser) {
+    // Only speculative scans may use the empty hint. Fence rewinds
+    // and presents must serialize against publication of a new queue.
+    if !matches!(by, Releaser::Fence | Releaser::Present) && WAITING_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -649,8 +673,8 @@ pub(crate) fn release_held(by: Releaser) {
 fn finish_present(q: usize) {
     // Each posted picture owns one reference to its queue until this point.
     let this = q as This;
-    let front = lock(&queue(this).held).remove(0);
-    debug_assert!(matches!(front, Held::Present(None)));
+    let front = lock(&queue(this).held).pop_front();
+    debug_assert!(matches!(front, Some(Held::Present(None))));
     release(this);
 }
 
@@ -671,7 +695,7 @@ pub(crate) fn held_report() -> Vec<String> {
             lines.push(format!("queue {q:#x} kind {}: what it holds is locked", queue.kind));
             continue;
         };
-        let stands = match held.first() {
+        let stands = match held.front() {
             None => "nothing".to_string(),
             Some(Held::Wait(fence, value)) => {
                 format!(
@@ -813,6 +837,7 @@ extern "system" fn release(this: This) -> u32 {
         held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -962,7 +987,7 @@ fn apply_pix_marker_with(
     let op = pix_op_from(marker);
     let mut held = lock(&q.held);
     if !held.is_empty() {
-        held.push(Held::Pix(op));
+        held.push_back(Held::Pix(op));
         return;
     }
     drop(held);
@@ -1067,7 +1092,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -1083,12 +1108,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            mark_waiting(this);
             // The fence may have got there meanwhile.
             release_held(Releaser::Queue);
         }
@@ -1300,13 +1320,8 @@ extern "system" fn present(
         present_now(&picture);
     } else {
         object::add_ref(this);
-        lock(&queue(this).held).push(Held::Present(Some(picture)));
-        {
-            let mut waiting = lock(&WAITING);
-            if !waiting.contains(&(this as usize)) {
-                waiting.push(this as usize);
-            }
-        }
+        lock(&queue(this).held).push_back(Held::Present(Some(picture)));
+        mark_waiting(this);
         // Leave an unmet prefix to the fence producer or value watcher.
         release_held(Releaser::Present);
     }
@@ -1855,8 +1870,9 @@ mod tests {
             post(consumer),
             Held::Pix(PixOp::EndEvent),
         ]);
-        lock(&queue(other).held).push(post(other));
-        lock(&WAITING).extend([consumer as usize, other as usize]);
+        lock(&queue(other).held).push_back(post(other));
+        mark_waiting(consumer);
+        mark_waiting(other);
         let mut events = Vec::new();
         let (q, _) = drain_held_with(|_, _| panic!()).unwrap();
         assert_eq!(q, other as usize);

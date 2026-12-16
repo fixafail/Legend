@@ -158,3 +158,7 @@ Read sharing and ordered mip transfers draw on
 [fixafail/Razor 10112c7](https://github.com/fixafail/Razor/commit/10112c7)
 and skuza-oss/vodka (GPL-3.0-or-later). Legend checks both frame markers
 after querying the budget and preserves the exact copy source state.
+
+Queue storage, spare upload limits and DirectStorage wakeups adapt
+[fixafail/Razor 3ef9129](https://github.com/fixafail/Razor/commit/3ef9129)
+(GPL-3.0-or-later). Fence and present scans still observe the queue lock.

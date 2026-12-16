@@ -1,3 +1,4 @@
+// Queue and upload bookkeeping adapted from fixafail/Razor 3ef9129 (GPL-3.0-or-later).
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! Upload memory for bytes the CPU sends to buffers in the card's memory.
 //! A user cuts a piece of `n` bytes, writes the bytes into it, and queues a
@@ -35,6 +36,10 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+/// Maximum number of reusable idle arenas kept in reserve alongside `current`;
+/// excess completed arenas are released promptly on `trim()` instead of waiting
+/// `IDLE_MS`.
+const MAX_IDLE_ARENAS: usize = 4;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -201,15 +206,32 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
+    /// Keep the current arena ready for the next cut. The caller drops the
+    /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                released.push(slot.take().unwrap().buffer);
+            if Some(i) == self.current {
+                continue;
             }
+            let Some(arena) = slot.as_mut() else {
+                continue;
+            };
+            if arena.usage.reusable(finished) {
+                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                    released.push(slot.take().unwrap().buffer);
+                } else {
+                    idle += 1;
+                }
+            }
+        }
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
+        }
+        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+            self.arenas.shrink_to_fit();
         }
         released
     }
@@ -446,5 +468,33 @@ mod tests {
         let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 upload buffers"]
+    fn only_finished_spares_count_against_the_idle_limit() {
+        let mut staging = Staging::new("upload limit", |_, _| {});
+        let mut pieces = Vec::new();
+        // One active arena and seven spares. Arena 0 has a future
+        // fence, arena 1 a pending upload. Neither may be reclaimed.
+        for _ in 0..8 {
+            let buffer = Want { len: ARENA_PIECE_MOST, own: false, name: "upload limit", made: |_, _| {} }.make().unwrap();
+            let piece = staging.cut_with(ARENA_PIECE_MOST, buffer).ok().unwrap();
+            pieces.push(piece);
+        }
+        let current = staging.current.unwrap();
+        for piece in pieces {
+            staging.taken(piece.arena, 5);
+        }
+        staging.arenas[0].as_mut().unwrap().usage.sent_in = 6;
+        staging.arenas[1].as_mut().unwrap().usage.waiting = 1;
+        assert_eq!(staging.trim(5, 0).len(), 1);
+        assert!(staging.arenas[0].is_some() && staging.arenas[1].is_some());
+        assert_eq!(staging.trim(5, IDLE_MS).len(), MAX_IDLE_ARENAS);
+        assert_eq!(staging.current, Some(current));
+        assert!(staging.arenas[current].is_some());
+        staging.taken(Some(1), 6);
+        assert!(staging.trim(6, IDLE_MS).is_empty());
+        assert_eq!(staging.trim(6, 2 * IDLE_MS).len(), 2);
     }
 }
