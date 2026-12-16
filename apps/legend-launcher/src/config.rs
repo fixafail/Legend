@@ -277,12 +277,22 @@ pub struct LauncherConfig {
     pub unlock_1440p_low_vram: bool,
     /// Launcher UI display language (`None` = detect OS language once on startup).
     pub ui_language: Option<UiLang>,
-    /// Last one-click preset applied from the Play screen (visual highlight only).
+    /// Last one-click preset applied from the Play screen (also drives
+    /// opt-in preset migrations across Legend releases).
     pub active_preset: Option<HardwarePreset>,
+    /// Revision of Legend's built-in preset definitions that last wrote
+    /// `active_preset`. Starts at `0` for older config files so preset users
+    /// automatically receive newly verified preset improvements on update
+    /// while custom (`active_preset == None`) configs stay untouched.
+    pub active_preset_revision: u32,
     /// Legend's upscaler and frame generation from before OptiScaler was
     /// switched on, restored when OptiScaler is switched off again.
     pub optiscaler_saved: Option<SavedUpscale>,
 }
+
+/// Current revision of the built-in launcher preset definitions.
+/// Bump whenever a release changes verified settings inside a built-in preset.
+pub const CURRENT_PRESET_REVISION: u32 = 1;
 
 /// Legend upscaler / frame generation choices kept while OptiScaler is active.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +331,7 @@ impl Default for LauncherConfig {
             unlock_1440p_low_vram: false,
             ui_language: None,
             active_preset: None,
+            active_preset_revision: 0,
             optiscaler_saved: None,
         }
     }
@@ -777,10 +788,17 @@ mod tests {
         let cfg: LauncherConfig = serde_json::from_str(old).unwrap();
         assert!(!cfg.allow_tearing, "configs saved by v0.2.x must load as Tear-Free");
         assert_eq!(cfg.frame_rate_cap, "144");
+        assert_eq!(cfg.active_preset_revision, 0);
 
-        let round = serde_json::to_string(&LauncherConfig { allow_tearing: true, ..cfg }).unwrap();
+        let round = serde_json::to_string(&LauncherConfig {
+            allow_tearing: true,
+            active_preset_revision: CURRENT_PRESET_REVISION,
+            ..cfg
+        })
+        .unwrap();
         let back: LauncherConfig = serde_json::from_str(&round).unwrap();
         assert!(back.allow_tearing, "Allow Tearing must persist: {round}");
+        assert_eq!(back.active_preset_revision, CURRENT_PRESET_REVISION);
     }
 
     #[test]

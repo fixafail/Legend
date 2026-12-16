@@ -18,8 +18,8 @@ use egui::{
 
 use crate::c64_intro::{should_show_cold_intro, spawn_preview_window};
 use crate::config::{
-    COMMUNITY_URL, ConsoleProfile, DisplayMode, DlssFgBackend, DlssPreset, LEGEND_GIT_SHA,
-    LEGEND_VERSION, LauncherConfig, REPO_URL, SavedUpscale, decode_png_rgba,
+    COMMUNITY_URL, CURRENT_PRESET_REVISION, ConsoleProfile, DisplayMode, DlssFgBackend, DlssPreset,
+    LEGEND_GIT_SHA, LEGEND_VERSION, LauncherConfig, REPO_URL, SavedUpscale, decode_png_rgba,
 };
 use crate::i18n::{UiLang, opti_strings, preset_benefits, preset_subtitle, share_strings, strings};
 use crate::importer::{
@@ -38,11 +38,12 @@ use crate::settings_ini::{
     AUDIO_BUFFER_CHOICES, AUDIO_REVERB_CHOICES, EXPOSURE_CHOICES, FRAME_RATE_CHOICES,
     GraphicsSettings, HUD_PLACEMENT_CHOICES, HUD_SCALE_CHOICES, HardwarePreset, LANGUAGE_CHOICES,
     REFLEX_CHOICES, SHARPENING_CHOICES, SWITCH_CHOICES, SettingsIniAudit, SettingsIniFile,
-    TEXTURE_DETAIL_CHOICES, apply_preset, audit_settings_ini, is_ultrawide_resolution,
-    low_vram_1440p_class, low_vram_1440p_possible, monitor_aspect_label, monitor_is_ultrawide,
-    safe_frame_generation_choices, safe_frame_generator_choices, safe_resolution_choices,
-    safe_upscaler_choices, safe_upscaler_mode_choices, sanitize_for_stability, ultrawide_allowed,
-    ultrawide_switch_resolution,
+    TEXTURE_DETAIL_CHOICES, apply_preset, audit_settings_ini, default_preset_for_hardware,
+    is_ultrawide_resolution, low_vram_1440p_class, low_vram_1440p_possible,
+    migrate_active_preset_if_needed, monitor_aspect_label, monitor_is_ultrawide,
+    native_4k_ultra_pool_warning, safe_frame_generation_choices, safe_frame_generator_choices,
+    safe_resolution_choices, safe_upscaler_choices, safe_upscaler_mode_choices,
+    sanitize_for_stability, ultrawide_allowed, ultrawide_switch_resolution,
 };
 use crate::system_probe::{
     GpuVendor, HardwareProbe, apply_nvidia_shader_heap_2048_elevated, clear_cache_dir_safely,
@@ -169,18 +170,31 @@ impl LegendApp {
         if hw.gpu_warning.is_some() {
             status_line = "D3D12 hardware check failed — see System for details.".to_owned();
         } else if !cfg_existed && !ini_existed {
-            apply_preset(HardwarePreset::AutoRecommended, &hw, &mut cfg, &mut gfx);
-            cfg.active_preset = Some(HardwarePreset::AutoRecommended);
+            let initial_preset = default_preset_for_hardware(&hw);
+            apply_preset(initial_preset, &hw, &mut cfg, &mut gfx);
+            cfg.active_preset = Some(initial_preset);
+            cfg.active_preset_revision = CURRENT_PRESET_REVISION;
             let _ = cfg.save(&cfg_path);
             gfx.apply_to_ini(&mut ini);
             let _ = ini.save(&ini_path);
         } else {
+            let migrated = migrate_active_preset_if_needed(&hw, &mut cfg, &mut gfx);
             let fixes = sanitize_for_stability(&hw, &mut cfg, &mut gfx);
-            if !fixes.is_empty() {
+            if migrated.is_some() || !fixes.is_empty() {
                 let _ = cfg.save(&cfg_path);
                 gfx.apply_to_ini(&mut ini);
                 let _ = ini.save(&ini_path);
-                status_line = format!("Stability Guard auto-repaired {} setting(s).", fixes.len());
+                status_line = match (migrated, fixes.len()) {
+                    (Some(preset), 0) => format!(
+                        "Updated preset \"{}\" to v{LEGEND_VERSION} defaults.",
+                        preset.title()
+                    ),
+                    (Some(preset), n) => format!(
+                        "Updated preset \"{}\" and auto-repaired {n} setting(s).",
+                        preset.title()
+                    ),
+                    (None, n) => format!("Stability Guard auto-repaired {n} setting(s)."),
+                };
             }
         }
 
@@ -359,6 +373,7 @@ impl LegendApp {
     fn apply_selected_preset(&mut self, preset: HardwarePreset) {
         apply_preset(preset, &self.hw, &mut self.cfg, &mut self.gfx);
         self.cfg.active_preset = Some(preset);
+        self.cfg.active_preset_revision = CURRENT_PRESET_REVISION;
         if self.save_all() {
             self.set_status(format!("Preset: {}", preset.title()), false);
         }
@@ -1267,6 +1282,13 @@ impl LegendApp {
                         )
                         .on_hover_text(summary);
                     });
+                } else if native_4k_ultra_pool_warning(&self.gfx, &self.ini) {
+                    ui.add_space(8.0);
+                    callout_banner(
+                        ui,
+                        LedStatus::Warn,
+                        "Native 4K + Ultra overrides can exceed the 2,048 MiB render-target pool. Use DLSS/FSR Ultra Quality for 4K output.",
+                    );
                 }
             });
 
@@ -1344,7 +1366,9 @@ impl LegendApp {
                             summary_line(
                                 ui,
                                 "Stability Guard",
-                                if self.settings_audit.needs_attention()
+                                if native_4k_ultra_pool_warning(&self.gfx, &self.ini) {
+                                    "Warning · Native 4K + Ultra can exceed 2 GiB pool"
+                                } else if self.settings_audit.needs_attention()
                                     && !self.settings_audit_dismissed
                                 {
                                     "Warning · Clean settings.ini recommended"
@@ -4161,5 +4185,44 @@ mod layout_tests {
         assert!(ini_after.contains("motion_blur = off"), "ini:\n{ini_after}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_tab_with_native_4k_ultra_pool_warning_never_overflows() {
+        let current_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let hw = HardwareProbe {
+            gpu_name: "NVIDIA GeForce RTX 4090".to_owned(),
+            dlss_present: true,
+            dlss_fg_present: true,
+            streamline_present: true,
+            hags_enabled: true,
+            monitor_width: 3840,
+            monitor_height: 2160,
+            ..nvidia_missing_dlls(24)
+        };
+        let ini = SettingsIniFile::parse(
+            "[picture]\nresolution = 3840x2160\nupscaler = dlss\nupscaler_mode = native\n\
+             [untested]\nlocal_shadow_quality = ultra\nglobal_illumination_quality = ultra\n",
+        );
+        let gfx = GraphicsSettings::from_ini(&ini);
+        assert!(native_4k_ultra_pool_warning(&gfx, &ini));
+
+        for lang in UiLang::ALL {
+            let cfg = LauncherConfig {
+                game_exe: current_exe.clone(),
+                active_preset: Some(HardwarePreset::HighQualitySeriesX1440p),
+                active_preset_revision: CURRENT_PRESET_REVISION,
+                ..LauncherConfig::default()
+            };
+            let mut app = LegendApp::for_layout_test(cfg, gfx.clone(), hw.clone(), lang);
+            app.ini = ini.clone();
+            let overflow = overflow_of(&mut app, Tab::Play, true);
+            assert!(
+                overflow <= 0.5,
+                "{lang:?} Play tab with Native 4K + Ultra warning overflowed by {overflow:.1} pt"
+            );
+        }
     }
 }

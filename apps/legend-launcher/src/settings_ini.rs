@@ -214,11 +214,21 @@ pub const AUDIO_REVERB_CHOICES: &[(&str, &str)] = &[
     ("off", "Off (Dry Bypass — Saves Audio CPU)"),
 ];
 
+/// Quality tiers accepted by `[untested]` graphics options managed by presets.
+pub const QUALITY_TIER_CHOICES: &[(&str, &str)] = &[
+    ("default", "Default (Title Built-in)"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("ultra", "Ultra"),
+];
+
 /// Section target inside `settings.ini`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IniSection {
     Picture,
     Layer,
+    Untested,
 }
 
 impl IniSection {
@@ -226,6 +236,7 @@ impl IniSection {
         match self {
             Self::Picture => "picture",
             Self::Layer => "layer",
+            Self::Untested => "untested",
         }
     }
 }
@@ -478,6 +489,7 @@ pub struct GraphicsSettings {
     pub keep_graphics_pipelines: String,
     pub audio_buffer: String,
     pub audio_reverb: String,
+    pub rt_local_shadows: String,
 }
 
 impl Default for GraphicsSettings {
@@ -503,6 +515,7 @@ impl Default for GraphicsSettings {
             keep_graphics_pipelines: "default".to_owned(),
             audio_buffer: "default".to_owned(),
             audio_reverb: "default".to_owned(),
+            rt_local_shadows: "default".to_owned(),
         }
     }
 }
@@ -558,6 +571,7 @@ impl GraphicsSettings {
         s.keep_graphics_pipelines = read_choice("keep_graphics_pipelines", KEEP_PIPELINES_CHOICES);
         s.audio_buffer = read_choice("audio_buffer", AUDIO_BUFFER_CHOICES);
         s.audio_reverb = read_choice("audio_reverb", AUDIO_REVERB_CHOICES);
+        s.rt_local_shadows = read_choice("rt_local_shadows", QUALITY_TIER_CHOICES);
 
         if let Some(pdir) = ini.get("pipeline_cache_dir") {
             let t = pdir.trim();
@@ -617,6 +631,14 @@ impl GraphicsSettings {
         );
         ini.set("audio_buffer", &self.audio_buffer, IniSection::Layer);
         ini.set("audio_reverb", &self.audio_reverb, IniSection::Layer);
+        // Only emit `[untested] rt_local_shadows` when non-default or already present
+        // in the INI, so fresh default INIs stay untouched while switching away from
+        // `Legend Reference` cleanly resets an earlier `high` override back to `default`.
+        if !self.rt_local_shadows.eq_ignore_ascii_case("default")
+            || ini.get("rt_local_shadows").is_some()
+        {
+            ini.set("rt_local_shadows", &self.rt_local_shadows, IniSection::Untested);
+        }
     }
 }
 
@@ -1017,7 +1039,88 @@ pub fn sanitize_for_stability(
         fixes.push("NVIDIA Reflex reset on non-NVIDIA GPU".to_owned());
     }
 
+    // 8. RT local shadow tiers above Low/Default add significant BVH/atlas pressure on <= 8 GB GPUs.
+    if hw.is_low_vram_gpu()
+        && !gfx.rt_local_shadows.eq_ignore_ascii_case("default")
+        && !gfx.rt_local_shadows.eq_ignore_ascii_case("low")
+    {
+        gfx.rt_local_shadows = "default".to_owned();
+        fixes.push("RT local shadows reset to default on <= 8 GB VRAM".to_owned());
+    }
+
     fixes
+}
+
+/// Picks the initial first-run preset for a fresh installation on `hw`:
+/// `>= 20 GB` GPUs (`is_ultra_vram_gpu`) start on `Legend Reference`
+/// (`HighQualitySeriesX1440p`); all other GPUs start on `Series X Pro (Auto)`
+/// (`AutoRecommended`).
+pub fn default_preset_for_hardware(hw: &HardwareProbe) -> HardwarePreset {
+    if hw.is_ultra_vram_gpu() {
+        HardwarePreset::HighQualitySeriesX1440p
+    } else {
+        HardwarePreset::AutoRecommended
+    }
+}
+
+/// Re-applies the active built-in preset when a newer Legend release bumped
+/// [`crate::config::CURRENT_PRESET_REVISION`], keeping personal settings
+/// (language, HUD, exposure, paths, HDR, intro/DoF/tearing) intact.
+/// Never touches custom configurations (`cfg.active_preset == None`).
+pub fn migrate_active_preset_if_needed(
+    hw: &HardwareProbe,
+    cfg: &mut LauncherConfig,
+    gfx: &mut GraphicsSettings,
+) -> Option<HardwarePreset> {
+    let preset = cfg.active_preset?;
+    if cfg.active_preset_revision >= crate::config::CURRENT_PRESET_REVISION {
+        return None;
+    }
+    apply_preset(preset, hw, cfg, gfx);
+    cfg.active_preset_revision = crate::config::CURRENT_PRESET_REVISION;
+    Some(preset)
+}
+
+/// `[untested]` quality keys whose `ultra` tier expands RAGE-9's fixed
+/// 2,048 MiB render-target alias pool (`ALIAS_PAGES = 0x8000`).
+pub const RENDER_TARGET_POOL_ULTRA_KEYS: &[&str] = &[
+    "local_shadow_quality",
+    "directional_shadow_quality",
+    "rt_local_shadows",
+    "rt_directional_shadows",
+    "global_illumination_quality",
+    "reflection_quality",
+    "volumetrics_quality",
+];
+
+/// Returns `true` when native 4K+ output (`upscaler = off` or `upscaler_mode = native`
+/// at `>= 3840x2160`) is combined with multiple `ultra` quality overrides, which
+/// can exceed Legend's fixed 2,048 MiB render-target pool (`ALIAS_PAGES = 0x8000`)
+/// regardless of GPU VRAM size.
+pub fn native_4k_ultra_pool_warning(gfx: &GraphicsSettings, ini: &SettingsIniFile) -> bool {
+    let Some(px) = resolution_pixels(gfx.effective_resolution()) else {
+        return false;
+    };
+    if px < 3840 * 2160 {
+        return false;
+    }
+    let is_native = gfx.upscaler.eq_ignore_ascii_case("off")
+        || gfx.upscaler_mode.eq_ignore_ascii_case("native");
+    if !is_native {
+        return false;
+    }
+    let ultra_count = RENDER_TARGET_POOL_ULTRA_KEYS
+        .iter()
+        .filter(|&&key| {
+            if key == "rt_local_shadows" {
+                gfx.rt_local_shadows.eq_ignore_ascii_case("ultra")
+            } else {
+                ini.get(key)
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("ultra"))
+            }
+        })
+        .count();
+    ultra_count >= 2
 }
 
 /// Applies a hardware-aware preset to both `LauncherConfig` and `GraphicsSettings`
@@ -1042,6 +1145,7 @@ pub fn apply_preset(
     cfg.card_budget = CardBudget::Auto;
     cfg.card_times_diag = false;
     gfx.keep_graphics_pipelines = "off".to_owned();
+    gfx.rt_local_shadows = "default".to_owned();
 
     match preset {
         HardwarePreset::AutoRecommended => {
@@ -1110,6 +1214,13 @@ pub fn apply_preset(
                 "1 level down".to_owned()
             } else {
                 "full".to_owned()
+            };
+            // Verified by G20 (0 missing shadow mappings across 1.18M checks):
+            // enable High ray-traced local shadows on >= 16 GB cards (~15+ GiB reported).
+            gfx.rt_local_shadows = if !hw.is_low_vram_gpu() && hw.vram_gib() >= 15.0 {
+                "high".to_owned()
+            } else {
+                "default".to_owned()
             };
             cfg.max_texture_dim = MaxTextureDim::Auto;
             gfx.motion_blur = "off".to_owned();
@@ -1950,5 +2061,140 @@ mod tests {
             "[untested]\npeople_texture_limit = ultra\npeople_texture_limit = default\n",
         );
         assert!(!audit_settings_ini(&overridden_back, &gpu_8gb).needs_attention());
+    }
+
+    #[test]
+    fn u07_first_run_preset_and_legend_reference_rt_local_shadows() {
+        let gpu_8gb = nvidia("NVIDIA GeForce RTX 4060", 8, true);
+        let gpu_16gb = nvidia("NVIDIA GeForce RTX 4080", 16, true);
+        let gpu_24gb = HardwareProbe {
+            monitor_width: 3840,
+            monitor_height: 2160,
+            ..nvidia("NVIDIA GeForce RTX 4090", 24, true)
+        };
+
+        // First-run auto-selection: >= 20 GB -> Legend Reference; <= 16 GB -> AutoRecommended.
+        assert_eq!(default_preset_for_hardware(&gpu_8gb), HardwarePreset::AutoRecommended);
+        assert_eq!(default_preset_for_hardware(&gpu_16gb), HardwarePreset::AutoRecommended);
+        assert_eq!(
+            default_preset_for_hardware(&gpu_24gb),
+            HardwarePreset::HighQualitySeriesX1440p
+        );
+
+        // Legend Reference enables rt_local_shadows = high on >= 16 GB, never on 8 GB,
+        // and does not trigger a false settings.ini audit warning.
+        let mut cfg = LauncherConfig::default();
+        let mut gfx = GraphicsSettings::default();
+        let mut ini = SettingsIniFile::default();
+
+        apply_preset(HardwarePreset::HighQualitySeriesX1440p, &gpu_16gb, &mut cfg, &mut gfx);
+        assert_eq!(gfx.rt_local_shadows, "high");
+        gfx.apply_to_ini(&mut ini);
+        assert_eq!(ini.get("rt_local_shadows").as_deref(), Some("high"));
+        assert!(!audit_settings_ini(&ini, &gpu_16gb).needs_attention());
+
+        // Switching to AutoRecommended resets an existing rt_local_shadows back to default.
+        apply_preset(HardwarePreset::AutoRecommended, &gpu_16gb, &mut cfg, &mut gfx);
+        assert_eq!(gfx.rt_local_shadows, "default");
+        gfx.apply_to_ini(&mut ini);
+        assert_eq!(ini.get("rt_local_shadows").as_deref(), Some("default"));
+
+        // Fresh default INI without rt_local_shadows stays clean (no [untested] emitted).
+        let mut clean_ini = SettingsIniFile::default();
+        gfx.apply_to_ini(&mut clean_ini);
+        assert!(clean_ini.get("rt_local_shadows").is_none());
+
+        // Stability Guard resets rt_local_shadows = high back to default on <= 8 GB GPUs.
+        gfx.rt_local_shadows = "high".to_owned();
+        let fixes = sanitize_for_stability(&gpu_8gb, &mut cfg, &mut gfx);
+        assert_eq!(gfx.rt_local_shadows, "default");
+        assert!(fixes.iter().any(|f| f.contains("RT local shadows")));
+    }
+
+    #[test]
+    fn u07_preset_migration_updates_active_preset_and_leaves_custom_untouched() {
+        let gpu_16gb = nvidia("NVIDIA GeForce RTX 4080", 16, true);
+
+        // 1. Existing user on Legend Reference with old revision 0 gets upgraded,
+        //    while personal settings stay untouched.
+        let mut cfg = LauncherConfig {
+            active_preset: Some(HardwarePreset::HighQualitySeriesX1440p),
+            active_preset_revision: 0,
+            hdr10: true,
+            hdr_paper_white_nits: 260,
+            skip_game_intro: true,
+            disable_dof: true,
+            allow_tearing: true,
+            ..LauncherConfig::default()
+        };
+        let mut gfx = GraphicsSettings {
+            language: "german".to_owned(),
+            hud_scale: "0.85".to_owned(),
+            exposure: "+0.25".to_owned(),
+            audio_buffer: "high".to_owned(),
+            rt_local_shadows: "default".to_owned(),
+            ..GraphicsSettings::default()
+        };
+        let migrated = migrate_active_preset_if_needed(&gpu_16gb, &mut cfg, &mut gfx);
+        assert_eq!(migrated, Some(HardwarePreset::HighQualitySeriesX1440p));
+        assert_eq!(cfg.active_preset_revision, crate::config::CURRENT_PRESET_REVISION);
+        assert_eq!(gfx.rt_local_shadows, "high");
+        assert_eq!(gfx.language, "german");
+        assert_eq!(gfx.hud_scale, "0.85");
+        assert_eq!(gfx.exposure, "+0.25");
+        assert_eq!(gfx.audio_buffer, "high");
+        assert!(cfg.hdr10 && cfg.skip_game_intro && cfg.disable_dof && cfg.allow_tearing);
+        assert_eq!(cfg.hdr_paper_white_nits, 260);
+
+        // Calling again at the current revision is a no-op.
+        assert_eq!(migrate_active_preset_if_needed(&gpu_16gb, &mut cfg, &mut gfx), None);
+
+        // 2. Custom user (active_preset == None) is NEVER overwritten on update.
+        let mut custom_cfg = LauncherConfig {
+            active_preset: None,
+            active_preset_revision: 0,
+            ..LauncherConfig::default()
+        };
+        let mut custom_gfx = GraphicsSettings {
+            upscaler_mode: "performance".to_owned(),
+            rt_local_shadows: "default".to_owned(),
+            ..GraphicsSettings::default()
+        };
+        assert_eq!(
+            migrate_active_preset_if_needed(&gpu_16gb, &mut custom_cfg, &mut custom_gfx),
+            None
+        );
+        assert_eq!(custom_gfx.upscaler_mode, "performance");
+        assert_eq!(custom_gfx.rt_local_shadows, "default");
+    }
+
+    #[test]
+    fn u07_native_4k_ultra_pool_warning_triggers_only_for_native_4k_with_ultra_overrides() {
+        let ini_ultra = SettingsIniFile::parse(
+            "[picture]\nresolution = 3840x2160\nupscaler = dlss\nupscaler_mode = native\n\
+             [untested]\nlocal_shadow_quality = ultra\nglobal_illumination_quality = ultra\n",
+        );
+        let mut gfx = GraphicsSettings::from_ini(&ini_ultra);
+        // Native 4K (DLAA) + 2 Ultra keys -> warn!
+        assert!(native_4k_ultra_pool_warning(&gfx, &ini_ultra));
+
+        // 4K output with DLSS Ultra Quality (2960x1664 internal) -> safe (no warn)!
+        gfx.upscaler_mode = "ultra quality".to_owned();
+        assert!(!native_4k_ultra_pool_warning(&gfx, &ini_ultra));
+
+        // Native 4K with upscaler = off -> warn!
+        gfx.upscaler = "off".to_owned();
+        assert!(native_4k_ultra_pool_warning(&gfx, &ini_ultra));
+
+        // 1440p native + Ultra -> safe (no warn)!
+        gfx.resolution = "2560x1440".to_owned();
+        assert!(!native_4k_ultra_pool_warning(&gfx, &ini_ultra));
+
+        // Native 4K without Ultra overrides (e.g. Legend Reference default / rt_local_shadows=high) -> no warn!
+        let ini_high = SettingsIniFile::parse(
+            "[picture]\nresolution = 3840x2160\nupscaler = off\n[untested]\nrt_local_shadows = high\n",
+        );
+        let gfx_high = GraphicsSettings::from_ini(&ini_high);
+        assert!(!native_4k_ultra_pool_warning(&gfx_high, &ini_high));
     }
 }
