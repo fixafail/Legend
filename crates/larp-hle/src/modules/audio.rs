@@ -1,3 +1,4 @@
+// XMA paths adapted from fixafail/Razor ad8a2e4 and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
 //! The console's audio hardware (`AcpHal.dll`):
 //!
 //! * the APU heap: host memory with 32-bit device addresses;
@@ -789,6 +790,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
+    xma.active_mask = (0..counts[4].div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
     S_OK
 }
 
@@ -988,12 +990,16 @@ struct Xma {
     array: usize,
     /// One entry per context, with separate decoding and ring locks.
     slots: Vec<Slot>,
+    /// One bit per context: set on `enable`, cleared on `disable`, so `pump`
+    /// scans only enabled voices instead of touching every idle slot.
+    active_mask: Vec<AtomicU64>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         slots: Vec::new(),
+        active_mask: Vec::new(),
     };
 }
 
@@ -1155,6 +1161,7 @@ impl Xma {
             },
         });
         slot.state.store(SLOT_ACTIVE, Ordering::Release);
+        self.active_mask[index as usize / 64].fetch_or(1u64 << (index % 64), Ordering::Release);
         drop(voice);
         wake_decoder();
     }
@@ -1168,6 +1175,8 @@ impl Xma {
             let mut voice = lock(&slot.voice);
             let ring = lock(&slot.ring);
             slot.state.store(SLOT_INACTIVE, Ordering::Release);
+            self.active_mask[index as usize / 64]
+                .fetch_and(!(1u64 << (index % 64)), Ordering::Release);
             (voice.take(), *ring, context.snapshot(&ring))
         };
         let Some(voice) = voice else {
@@ -1215,15 +1224,28 @@ impl Xma {
 
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
-    fn pump(&self, busy: &mut Vec<u32>) {
+    /// Returns how many contexts are currently enabled (including drained ones
+    /// waiting for an input refill) so the decoder thread can park longer when
+    /// no XMA voices are active at all.
+    fn pump(&self, busy: &mut Vec<u32>) -> u32 {
         if self.array == 0 {
-            return;
+            return 0;
         }
         let start = Instant::now();
         busy.clear();
-        busy.extend((0..self.slots.len() as u32).filter(|&i| {
-            self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
-        }));
+        for (word_idx, mask) in self.active_mask.iter().enumerate() {
+            let mut word = mask.load(Ordering::Acquire);
+            while word != 0 {
+                let idx = word_idx as u32 * 64 + word.trailing_zeros();
+                if (idx as usize) < self.slots.len()
+                    && self.slots[idx as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
+                {
+                    busy.push(idx);
+                }
+                word &= word - 1;
+            }
+        }
+        let enabled = busy.len() as u32;
         let mut active = 0;
         let mut first = true;
         while !busy.is_empty() {
@@ -1263,6 +1285,7 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        enabled
     }
 }
 
@@ -1496,31 +1519,39 @@ fn voice_log(xma: &Xma) {
     }
     *last = Some(Instant::now());
     drop(last);
-    for (index, slot) in xma.slots.iter().enumerate() {
-        if slot.state.load(Ordering::Acquire) == SLOT_INACTIVE {
-            continue;
+    for (word_idx, mask) in xma.active_mask.iter().enumerate() {
+        let mut word = mask.load(Ordering::Acquire);
+        while word != 0 {
+            let index = word_idx * 64 + word.trailing_zeros() as usize;
+            word &= word - 1;
+            let Some(slot) = xma.slots.get(index) else {
+                continue;
+            };
+            if slot.state.load(Ordering::Acquire) == SLOT_INACTIVE {
+                continue;
+            }
+            let Some(context) = xma.context(index as u32) else {
+                continue;
+            };
+            let voice = lock(&slot.voice);
+            let Some(voice) = voice.as_ref() else {
+                continue;
+            };
+            let (taken, words) = {
+                let ring = lock(&slot.ring);
+                (*ring, context.snapshot(&ring))
+            };
+            let taken = taken.blocks * SAMPLES_PER_BLOCK / words.channels();
+            tracing::info!(
+                index,
+                ms = voice.trace.since.elapsed().as_millis(),
+                produced = voice.trace.produced,
+                taken,
+                read_bit = words.field(2, 0, 26),
+                ended = voice.ended,
+                "XMA voice position"
+            );
         }
-        let Some(context) = xma.context(index as u32) else {
-            continue;
-        };
-        let voice = lock(&slot.voice);
-        let Some(voice) = voice.as_ref() else {
-            continue;
-        };
-        let (taken, words) = {
-            let ring = lock(&slot.ring);
-            (*ring, context.snapshot(&ring))
-        };
-        let taken = taken.blocks * SAMPLES_PER_BLOCK / words.channels();
-        tracing::info!(
-            index,
-            ms = voice.trace.since.elapsed().as_millis(),
-            produced = voice.trace.produced,
-            taken,
-            read_bit = words.field(2, 0, 26),
-            ended = voice.ended,
-            "XMA voice position"
-        );
     }
 }
 
@@ -1560,14 +1591,17 @@ fn wake_decoder() {
                     DIRTY.store(false, Ordering::SeqCst);
                     #[cfg(feature = "diagnostics")]
                     voice_log(&xma());
-                    xma().pump(&mut busy);
+                    let enabled = xma().pump(&mut busy);
                     if DIRTY.load(Ordering::Acquire) {
                         continue;
                     }
                     PARKED.store(true, Ordering::SeqCst);
                     if !DIRTY.load(Ordering::SeqCst) {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        // When no XMA voice is enabled at all, park longer; `enable`
+                        // sets `DIRTY` and unparks immediately.
+                        let wait_ms = if enabled == 0 { 20 } else { 2 };
+                        std::thread::park_timeout(std::time::Duration::from_millis(wait_ms));
                     }
                     PARKED.store(false, Ordering::Release);
                 }
@@ -2088,6 +2122,7 @@ mod tests {
                 ring: Mutex::new(Taken::default()),
                 state: AtomicU8::new(SLOT_ACTIVE),
             }],
+            active_mask: vec![AtomicU64::new(1)],
         });
         let context = state.context(0).unwrap();
         context.set(0, 2 | 20 << 12 | 1 << 20 | 4 << 22);
@@ -2126,7 +2161,11 @@ mod tests {
     fn xma_snapshot_keeps_format_and_merges_only_changed_fields() {
         let _serial = lock(&CONTEXT_TESTS);
         let mut words = [0u32; 16];
-        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: vec![Slot::default()],
+            active_mask: vec![AtomicU64::new(0)],
+        };
         let context = state.context(0).unwrap();
         context.set(0, 2 | 1 << 20 | 4 << 22 | 3 << 27);
         // Input 1 size, loop end/start skips, initial skip, 48 kHz stereo;
@@ -2162,7 +2201,11 @@ mod tests {
     fn xma_publication_uses_the_live_read_position() {
         let _serial = lock(&CONTEXT_TESTS);
         let mut words = [0u32; 16];
-        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: vec![Slot::default()],
+            active_mask: vec![AtomicU64::new(0)],
+        };
         let context = state.context(0).unwrap();
         context.set(0, 4 << 22 | 3 << 27);
         context.set(1, 1 << 31);
@@ -2190,6 +2233,7 @@ mod tests {
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
             slots: vec![Slot::default()],
+            active_mask: vec![AtomicU64::new(0)],
         });
         let context = state.context(0).unwrap();
         context.set(0, 4 << 22);
@@ -2241,6 +2285,7 @@ mod tests {
                 ring: Mutex::new(Taken::default()),
                 state: AtomicU8::new(SLOT_ACTIVE),
             }).collect(),
+            active_mask: vec![AtomicU64::new(0b11)],
         });
         let mut outputs = Vec::new();
         for i in 0..2 {
@@ -3030,6 +3075,38 @@ mod tests {
 
         drop(slice);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn xma_active_mask_tracks_enable_disable_across_words_and_reports_idle() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut words = vec![0u32; 130 * 16];
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: (0..130).map(|_| Slot::default()).collect(),
+            active_mask: (0..130usize.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        };
+        let mut busy = Vec::new();
+        assert_eq!(state.pump(&mut busy), 0);
+        assert!(state.active_mask.iter().all(|w| w.load(Ordering::Acquire) == 0));
+
+        // Enable slots across all three 64-bit mask words (1, 65, 129).
+        for idx in [1u32, 65, 129] {
+            state.enable(idx);
+        }
+        assert_eq!(state.active_mask[0].load(Ordering::Acquire), 1u64 << 1);
+        assert_eq!(state.active_mask[1].load(Ordering::Acquire), 1u64 << 1);
+        assert_eq!(state.active_mask[2].load(Ordering::Acquire), 1u64 << 1);
+        assert_eq!(state.pump(&mut busy), 3);
+
+        state.disable(65);
+        assert_eq!(state.active_mask[1].load(Ordering::Acquire), 0);
+        assert_eq!(state.pump(&mut busy), 2);
+
+        state.disable(1);
+        state.disable(129);
+        assert!(state.active_mask.iter().all(|w| w.load(Ordering::Acquire) == 0));
+        assert_eq!(state.pump(&mut busy), 0);
     }
 }
 

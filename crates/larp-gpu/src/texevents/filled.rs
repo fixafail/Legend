@@ -1,9 +1,10 @@
+// Ordered retry integration for fixafail/Razor ad8a2e4 (GPL-3.0-or-later).
 //! Placed level availability and submission ordering. Adapted from
 //! RicerBoy/DropItLikeItsHot 3cce948 and NoneNameDev/SomeRandomGame
 //! 82d9a95 (GPL-3.0-or-later). See CREDITS.md.
 
 use super::{
-    Arc, AtomicU64, BTreeMap, Hosted, Late, Mutex, Pending, Relaxed, Shape, Upload, runs,
+    Arc, AtomicU64, BTreeMap, Hosted, Late, Mutex, ReadBy, Relaxed, Shape, Upload, runs,
     with_queue, with_registry,
 };
 use std::sync::{LazyLock, Weak};
@@ -230,28 +231,19 @@ fn retry(address: u64, weak: Weak<Hosted>, frame: u64) {
     }
     // Revalidate after the probes. Register the upload under the same lock
     // and in the same order as placed(), so release can still cancel it.
-    let late = with_registry(|r| {
-        let e = r.entries.get(&address)?;
+    let shards = super::texture_shards();
+    with_registry(|r| {
+        let Some(e) = r.entries.get(&address) else { return };
         if !Arc::ptr_eq(&e.hosted, &host)
             || host.queued.load(Relaxed) != 0
             || host.present.load(Relaxed) != level
         {
-            return None;
+            return;
         }
-        host.queued.fetch_add(1, Relaxed);
-        let late = Late::new(host, shape, address);
-        with_queue(|q| {
-            q.uploads.push(Pending {
-                late: late.clone(),
-                frame,
-            })
-        });
-        Some(late)
-    });
-    if let Some(late) = late {
+        let late = Late::new(host, shape, address, ReadBy::Either);
+        with_queue(|q| q.enqueue(late, frame, shards));
         RETRIED.fetch_add(1, Relaxed);
-        super::send_late(&late);
-    }
+    });
 }
 
 pub(super) fn drain() {
@@ -364,7 +356,7 @@ mod tests {
         let region =
             Region(unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) });
         assert!(!region.0.is_null());
-        let late = Late::new(host, shape.clone(), region.0 as u64);
+        let late = Late::new(host, shape.clone(), region.0 as u64, super::ReadBy::Either);
         let mut bytes = vec![0u8; size];
         assert_eq!(verify(&late, &mut bytes), EMPTY);
         for level in [2, 1, 0] {
