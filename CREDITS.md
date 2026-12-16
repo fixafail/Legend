@@ -263,3 +263,7 @@ RT decoder ordering and missing-structure handling were reviewed against
 [Kosko4578/yotikz 0846d64c](https://github.com/Kosko4578/yotikz/commit/0846d64c7703d45e9a7bae8e58e8711e8e6908ed)
 (GPL-3.0-or-later). Legend retains complete dispatches and binds a DXR null
 acceleration structure for an unavailable query target off NVIDIA.
+
+The native Windows AMD DRED default also draws on Kosko4578/yotikz
+08eba515 (GPL-3.0-or-later). Legend scopes the automatic setting to the
+runtime adapter attempt and keeps explicit user settings.

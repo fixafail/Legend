@@ -75,34 +75,44 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// `LARP_ASYNC_COMPUTE=1` (default ON unless `LARP_ONE_QUEUE=1`, `!late()`, or
+/// `LARP_ASYNC_COMPUTE=1` (default ON unless AMD on native Windows, `LARP_ONE_QUEUE=1`, `!late()`, or
 /// explicitly disabled via `LARP_ASYNC_COMPUTE=0|off|false|no`): run the
 /// title's compute queues on a true D3D12 `D3D12_COMMAND_LIST_TYPE_COMPUTE`
 /// queue with compute-typed allocators/lists and sanitized compute barriers so
 /// GPU compute work overlaps graphics execution bit-exactly.
-fn parse_async_compute(value: Option<&str>) -> bool {
+fn parse_async_compute(value: Option<&str>, windows_amd: bool) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => false,
-        _ => true,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => !windows_amd,
     }
 }
 
-pub(crate) fn async_compute() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let env = std::env::var("LARP_ASYNC_COMPUTE").ok();
-        let wanted = parse_async_compute(env.as_deref());
-        let on = !one() && crate::host::late() && wanted;
-        if on {
-            tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
-        } else if !wanted {
-            tracing::info!("host queues: async compute disabled (LARP_ASYNC_COMPUTE=0); compute uses a second direct queue");
-        }
-        on
-    })
+static ASYNC_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn want_async(windows_amd: bool) -> bool {
+    let env = std::env::var("LARP_ASYNC_COMPUTE").ok();
+    !one() && crate::host::late() && parse_async_compute(env.as_deref(), windows_amd)
 }
 
-/// The D3D12 command queue type for host queue [`COMPUTE`].
+/// Called on the selected runtime adapter, before creating either queue.
+/// An early query or the dashboard probe must not pin the wrong default.
+pub(crate) fn configure_async(windows_amd: bool) {
+    ASYNC_COMPUTE.get_or_init(|| {
+        let on = want_async(windows_amd);
+        if on {
+            tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+        } else if !one() {
+            tracing::info!(windows_amd, "host queues: compute uses a second direct queue");
+        }
+        on
+    });
+}
+
+pub(crate) fn async_compute() -> bool {
+    ASYNC_COMPUTE.get().copied().unwrap_or_else(|| want_async(false))
+}
+
 pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
     if async_compute() {
         D3D12_COMMAND_LIST_TYPE_COMPUTE
@@ -509,13 +519,19 @@ mod tests {
 
     #[test]
     fn async_compute_defaults_on_and_honors_explicit_opt_out() {
-        assert!(parse_async_compute(None));
-        assert!(parse_async_compute(Some("")));
-        assert!(parse_async_compute(Some("1")));
-        assert!(parse_async_compute(Some("on")));
-        assert!(!parse_async_compute(Some("0")));
-        assert!(!parse_async_compute(Some(" off ")));
-        assert!(!parse_async_compute(Some("FALSE")));
-        assert!(!parse_async_compute(Some("no")));
+        assert!(!parse_async_compute(None, true));
+        assert!(!parse_async_compute(Some(""), true));
+        assert!(!parse_async_compute(Some("off"), true));
+        assert!(!parse_async_compute(Some("unknown"), true));
+        assert!(parse_async_compute(Some(" 1 "), true));
+        assert!(parse_async_compute(Some("True"), true));
+        assert!(parse_async_compute(None, false));
+        assert!(parse_async_compute(Some(""), false));
+        assert!(parse_async_compute(Some("1"), false));
+        assert!(parse_async_compute(Some("on"), false));
+        assert!(!parse_async_compute(Some("0"), false));
+        assert!(!parse_async_compute(Some(" off "), false));
+        assert!(!parse_async_compute(Some("FALSE"), false));
+        assert!(!parse_async_compute(Some("no"), false));
     }
 }

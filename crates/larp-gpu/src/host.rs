@@ -3025,6 +3025,7 @@ fn create() -> windows::core::Result<Host> {
             crate::pix::mark_attached();
         }
         let device = adapter::create_host_device()?;
+        DEVICE_DRED.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"));
         // Before publishing any pipeline identity or letting shader work start.
         note_native_16bit(&device);
         // Before anything else has a static sampler.
@@ -4161,6 +4162,12 @@ mod twin_copy_indices_tests {
     }
 }
 
+static DEVICE_DRED: OnceLock<bool> = OnceLock::new();
+
+fn note_auto_dred() {
+    let _ = DEVICE_DRED.set(true);
+}
+
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
 /// build): the runtime keeps each list's commands by kind and how far the
 /// card came in it, and names what a faulting address lies in. A diagnostics
@@ -4169,8 +4176,7 @@ mod twin_copy_indices_tests {
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
+    DEVICE_DRED.get().copied().unwrap_or_else(|| larp_core::switch::on("LARP_D3D12_DRED"))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group

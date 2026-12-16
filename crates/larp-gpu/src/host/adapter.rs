@@ -3,6 +3,7 @@
 // Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
 // please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
 
+// AMD DRED default informed by Kosko4578/yotikz 08eba515 (GPL-3.0-or-later).
 //! D3D12 startup checks shared by the launcher and the runtime.
 //! Only the runtime publishes the chosen LUID or initializes the host.
 
@@ -220,7 +221,45 @@ fn enumerate() -> windows::core::Result<Vec<IDXGIAdapter1>> {
     Ok(adapters)
 }
 
-fn inspect(adapter: IDXGIAdapter1) -> Option<Result<(Adapter, ID3D12Device), Failure>> {
+fn native_amd(vendor: u32, name: &str, wine: bool) -> bool {
+    !wine && super::amd_adapter(vendor, name)
+}
+
+// DRED affects subsequent D3D12CreateDevice calls. Scope the automatic
+// opt-in to a single candidate so rejecting an AMD GPU cannot affect a
+// later NVIDIA device in the same process. Never probe the host recursively.
+struct AutoDred(ID3D12DeviceRemovedExtendedDataSettings);
+
+impl AutoDred {
+    fn begin() -> Option<Self> {
+        let mut settings: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+        // SAFETY: process-local settings interface, before device creation.
+        unsafe {
+            D3D12GetDebugInterface(&mut settings).ok()?;
+            let settings = settings?;
+            settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            Some(Self(settings))
+        }
+    }
+}
+
+impl Drop for AutoDred {
+    fn drop(&mut self) {
+        // SAFETY: the interface remains live. Already-created devices keep
+        // their settings. An explicit switch never takes this path.
+        unsafe {
+            self.0.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_SYSTEM_CONTROLLED);
+            self.0.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_SYSTEM_CONTROLLED);
+        }
+    }
+}
+
+fn auto_dred(runtime: bool, windows_amd: bool, override_present: bool) -> bool {
+    runtime && windows_amd && !override_present
+}
+
+fn inspect(adapter: IDXGIAdapter1, runtime: bool) -> Option<Result<(Adapter, ID3D12Device), Failure>> {
     // SAFETY: the adapter remains live while DXGI returns its descriptor and optional driver version.
     let desc = match unsafe { adapter.GetDesc1() } {
         Ok(d) if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 => return None,
@@ -249,7 +288,22 @@ fn inspect(adapter: IDXGIAdapter1) -> Option<Result<(Adapter, ID3D12Device), Fai
             .ok()
             .map(|v| v as u64),
     };
-    Some(checked(info, device_for(&adapter)))
+    let automatic = auto_dred(
+        runtime,
+        native_amd(info.vendor, &info.name, on_wine()),
+        std::env::var_os("LARP_D3D12_DRED").is_some(),
+    );
+    let scope = if automatic { AutoDred::begin() } else { None };
+    let result = checked(info, device_for(&adapter));
+    if result.is_ok() && automatic {
+        if scope.is_some() {
+            super::note_auto_dred();
+            tracing::info!("device-removed data on (native Windows AMD): breadcrumbs and page faults");
+        } else {
+            tracing::warn!("native Windows AMD: DRED settings unavailable");
+        }
+    }
+    Some(result)
 }
 
 fn checked<D>(info: Adapter, result: Result<D, Failure>) -> Result<(Adapter, D), Failure> {
@@ -298,7 +352,7 @@ fn select<D>(
 fn choose(inspect_all: bool) -> Result<(Adapter, ID3D12Device), Failure> {
     let adapters = enumerate()
         .map_err(|e| Failure::probe(format!("DXGI enumeration failed ({:?})", e.code())))?;
-    select(adapters.into_iter().filter_map(inspect), inspect_all)
+    select(adapters.into_iter().filter_map(|a| inspect(a, !inspect_all)), inspect_all)
 }
 
 /// Query all visible hardware for the dashboard. Release the temporary devices
@@ -313,6 +367,7 @@ pub(super) fn create_host_device() -> windows::core::Result<ID3D12Device> {
     match choose(false) {
         Ok((adapter, device)) => {
             // The description belongs to the adapter passed to D3D12CreateDevice.
+            crate::queues::configure_async(native_amd(adapter.vendor, &adapter.name, on_wine()));
             crate::mfg::set_device_adapter(adapter.luid);
             tracing::info!(adapter = %adapter.name, vendor = format_args!("{:#06x}", adapter.vendor),
                 vram_mb = adapter.vram_bytes >> 20, "host device: selected high-performance adapter");
@@ -357,6 +412,19 @@ mod tests {
             driver: Some(0x0001_0002_0003_0004),
         };
         checked(adapter, caps.check())
+    }
+
+    #[test]
+    fn only_a_native_amd_runtime_without_an_override_enables_automatic_dred() {
+        assert!(native_amd(0x1002, "AMD Radeon RX 9060 XT", false));
+        assert!(!native_amd(0x1002, "AMD Radeon RX 9060 XT", true));
+        assert!(!native_amd(0x1002, "NVIDIA GeForce RTX 4080", false));
+        assert!(!native_amd(0x10de, "NVIDIA GeForce RTX 4080", false));
+        assert!(!native_amd(0x8086, "Intel", false));
+        assert!(auto_dred(true, true, false));
+        assert!(!auto_dred(false, true, false));
+        assert!(!auto_dred(true, false, false));
+        assert!(!auto_dred(true, true, true));
     }
 
     #[test]
