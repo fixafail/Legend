@@ -15244,8 +15244,9 @@ impl HostList {
                     asked[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
                     asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
                     asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
+                    crate::indirect::report_u2(|i| words.add(i).read_volatile());
                 }
-                for k in 0..10 {
+                for k in 0..crate::indirect::BUDGET_WORDS {
                     words.add(k).write_volatile(0);
                 }
             })));
@@ -15278,8 +15279,8 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
+        let zeros = std::array::from_fn::<_, { crate::indirect::BUDGET_WORDS }, _>(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            Dest: at + 4 * i as u64,
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the
@@ -15322,7 +15323,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
+            self.list.CopyBufferRegion(mapped, 0, card, 0, (crate::indirect::BUDGET_WORDS * 4) as u64);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,

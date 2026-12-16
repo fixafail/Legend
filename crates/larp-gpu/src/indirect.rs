@@ -101,6 +101,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 InterlockedMax(budget[9], count_offset, was);
             }
             InterlockedMax(budget[8], given.x, was);
+#ifdef TRACE_U2
+            // The high bits give the first of three words in this list's budget.
+            uint slot = has_count >> 4u;
+            if (slot != 0u) {
+                uint peak = max(given.x, max(given.y, given.z));
+                InterlockedAdd(budget[slot], 1u, was);
+                InterlockedMax(budget[slot + 1u], peak, was);
+                if (peak > 65535u) InterlockedAdd(budget[slot + 2u], 1u, was);
+            }
+#endif
         }
         eff_count = 0;
     }
@@ -348,7 +358,11 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    #[cfg(feature = "diagnostics")]
+    let source = &format!("#define TRACE_U2 1\n{SOURCE}");
+    #[cfg(not(feature = "diagnostics"))]
+    let source = SOURCE;
+    make_from(device, source)
 }
 
 /// The clamp compiled from `source`.
@@ -655,6 +669,50 @@ fn bounded_at(hash: &str, q3: bool) -> Option<Bound> {
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
 
+// The first ten words are shared with the production clamp. Diagnostics
+// extend only the readback and initialization within the two 256-byte buffers.
+#[cfg(feature = "diagnostics")]
+const U2: [&str; 5] = [
+    "002e93a6cc2aa355",
+    "07c93bfb77fecebb",
+    "0e64f14fae060d04",
+    "96ccb14ef981fd85",
+    "dbdbf36298727135",
+];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) const BUDGET_WORDS: usize = 10 + U2.len() * 3;
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) const BUDGET_WORDS: usize = 10;
+const _: () = assert!(BUDGET_WORDS * 4 <= 256);
+
+#[cfg(feature = "diagnostics")]
+fn check_flags(hash: &str) -> u32 {
+    CHECK | U2.iter().position(|&s| s == hash).map_or(0, |i| ((10 + i * 3) as u32) << 4)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report_u2(read: impl Fn(usize) -> u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static COUNTS: [[AtomicU64; 3]; U2.len()] = [const { [const { AtomicU64::new(0) }; 3] }; U2.len()];
+    for (i, hash) in U2.iter().enumerate() {
+        let first = 10 + i * 3;
+        let n = u64::from(read(first));
+        if n == 0 {
+            continue;
+        }
+        let peak = u64::from(read(first + 1));
+        let over = u64::from(read(first + 2));
+        let count = COUNTS[i][0].fetch_add(n, Relaxed);
+        let previous = COUNTS[i][1].fetch_max(peak, Relaxed);
+        let exceeded = COUNTS[i][2].fetch_add(over, Relaxed);
+        if count == 0 || peak > previous || over > 0 {
+            tracing::info!(%hash, seen = count + n, peak = peak.max(previous), over = exceeded + over,
+                "U2 indirect readback");
+        }
+    }
+}
+
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
 /// program [`bounded`] exempts, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension
@@ -665,7 +723,7 @@ fn bounded_at(hash: &str, q3: bool) -> Option<Bound> {
 /// (callers bind theirs after). False, with nothing recorded, if the
 /// record or the clamp is not there.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
+pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), hash: &str) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     // SAFETY: a live D3D12 buffer resource.
@@ -678,10 +736,11 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
-    let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+    let tag = hash.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(u32::MAX);
+    let constants = [2u32, 12, 1, args_offset, check_flags(hash), tag];
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
-    // budget's words 7 and 8, by atomics.
+    // budget's diagnostic fields from word 7 on, by atomics.
     unsafe {
         let l = list.cmd();
         l.SetComputeRootSignature(&c.root);
@@ -1072,6 +1131,23 @@ mod clamp_shader_tests {
                 0,
             ));
 
+            #[cfg(feature = "diagnostics")]
+            let ((_trace, trace), (_inputs, inputs)) = {
+                use super::{CHECK, U2, check_flags};
+                let (trace, at) = make_shared(256);
+                let (inputs, data) = make_shared(256);
+                assert_eq!(check_flags("07c93bfb77feceba"), CHECK);
+                for (i, hash) in U2.into_iter().enumerate() {
+                    let xyz = [65533 + i as u32, 1, if i == 0 { 65536 } else { 1 }];
+                    data.add(i * 3).copy_from_nonoverlapping(xyz.as_ptr(), 3);
+                    assert!(record_clamp_at(
+                        &clamp, &list, (&trace, 0), trace.GetGPUVirtualAddress(),
+                        (&inputs, (12 * i) as u64), None, (2, 12, 1), check_flags(hash),
+                    ));
+                }
+                ((trace, at), (inputs, data))
+            };
+
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
@@ -1080,6 +1156,18 @@ mod clamp_shader_tests {
             fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
             WaitForSingleObject(event, INFINITE);
             let _ = CloseHandle(event);
+
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(*trace, 0);
+                assert_eq!(*trace.add(7), 3);
+                for i in 0..5 {
+                    let row = trace.add(10 + i * 3);
+                    let peak = if i == 0 { 65536 } else { 65533 + i as u32 };
+                    assert_eq!((*row, *row.add(1), *row.add(2)), (1, peak, u32::from(peak > 65535)));
+                    assert_eq!(*inputs.add(i * 3), 65533 + i as u32);
+                }
+            }
 
             // Verify Case 1 (70 draws across 2 groups: record 5 sentinel -> 0, all 69 valid preserved).
             assert_eq!((*dst_p.add(0), *dst_p.add(1), *dst_p.add(2), *dst_p.add(3)), (100, 3, 7, 11));

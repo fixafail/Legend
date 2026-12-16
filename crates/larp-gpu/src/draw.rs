@@ -7948,8 +7948,12 @@ impl State {
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
-                let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                let hash = p.stages.first().map_or("", |s| s.shader.hash.as_str());
+                let ok = crate::indirect::record_check(list, (&bounded, at), hash);
+                if !ok {
+                    tracing::warn!(hash, "indirect record check unavailable");
+                }
+                ok
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
