@@ -172,7 +172,14 @@ uint heap_index(uint w) { return min((w << 5u) >> 5u, TITLE_LIMIT); }   // s_loa
 float lmul(float a, float b) { P float r = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : r; }   // v_mul_legacy_f32
 float fmin_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = min(a, b); return (o & 0x7fffffffu) == 0u ? asfloat(o) : r; }
 float fmax_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = max(a, b); return (o & 0x7fffffffu) == 0u ? asfloat(asuint(a) & asuint(b)) : r; }
-float med3(float a, float b, float c) { P float lo = min(a, b); P float r = isnan(a) ? min(lo, c) : max(lo, min(max(a, b), c)); return r; }
+// 0x21b4 v_med3_f32. Any NaN selects the minimum of the other inputs.
+// Match the RDNA 2 oracle's canonical quiet NaN when no number remains.
+float med3(float a, float b, float c)
+{
+    P float lo = min(a, b);
+    P float r = (isnan(a) || isnan(b) || isnan(c)) ? min(lo, c) : max(lo, min(max(a, b), c));
+    return isnan(r) ? asfloat(0x7fc00000u) : r;
+}
 float fract_c(float x) { P float f = frac(x); return f >= 1.0f ? asfloat(0x3f7fffffu) : f; }
 float rcp_c(float x) { P float r = 1.0f / x; return r; }
 float sat(float x) { P float r = saturate(x); return r; }
