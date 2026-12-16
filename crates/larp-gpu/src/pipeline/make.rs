@@ -2047,7 +2047,11 @@ pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AT_PHASES.store(true, Ordering::Relaxed);
+        AVAILABLE.notify_all();
+    }
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -2429,6 +2433,7 @@ struct Queue {
     // Count actual claims, including repeated stages, rather than relying on
     // worker index or the number of threads successfully spawned.
     active: u64,
+    computing: u64,
     memory: Option<CompileMemory>,
 }
 
@@ -2441,6 +2446,7 @@ impl Queue {
             started: BTreeSet::new(),
             compiling: Vec::new(),
             active: 0,
+            computing: 0,
             memory: None,
         }
     }
@@ -2448,6 +2454,7 @@ impl Queue {
     /// Worker `worker` made what it popped last (or leaves).
     fn done(&mut self, worker: usize) {
         self.active &= !(1u64 << worker);
+        self.computing &= !(1u64 << worker);
         self.compiling.retain(|&(w, _)| w != worker);
     }
 
@@ -2485,12 +2492,10 @@ impl Queue {
         if requested.is_none() && self.active.count_ones() as usize >= limit {
             return None;
         }
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| self.pop_graphics())?;
+        let p = requested.or_else(|| self.pop_background(limit))?;
+        if p.computes() {
+            self.computing |= 1u64 << worker;
+        }
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -2502,7 +2507,29 @@ impl Queue {
         Some(p)
     }
 
-    /// The first queued graphics pipeline none of whose shaders another
+    // larp-more-better 58cf4da, GPL-3.0-or-later. Leave about a third of a
+    // mixed pool for graphics. Do not waste workers when a lane is empty.
+    fn pop_background(&mut self, limit: usize) -> Option<Arc<Pending>> {
+        for lane in [&mut self.compute_queued, &mut self.queued] {
+            while lane.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+                lane.pop_front();
+            }
+        }
+        let compute_cap = limit.saturating_sub((limit / 3).max(1)).max(1);
+        let compute = self.queued.is_empty() || (self.computing.count_ones() as usize) < compute_cap;
+        if compute && let Some(p) = Self::pop_unconflicted(&mut self.compute_queued, &self.compiling) {
+            return Some(p);
+        }
+        if let Some(p) = Self::pop_unconflicted(&mut self.queued, &self.compiling) {
+            return Some(p);
+        }
+        if compute && let Some(p) = self.compute_queued.pop_front() {
+            return Some(p);
+        }
+        self.queued.pop_front()
+    }
+
+    /// The first queued pipeline none of whose shaders another
     /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of
     /// the front; else the front one. The host driver compiles each new
     /// shader at the pipeline it first comes with and reuses it whatever
@@ -2514,25 +2541,15 @@ impl Queue {
     /// it again: 8,354 s of process time; 7 such starts and 7,164 s (-14 %)
     /// with this (2,000 of them: 1,151-1,177 s against 856-907 s).
     /// Only the order changes, never what is made.
-    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
-        // A queued entry can have been asked for since, and claimed.
-        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
-            self.queued.pop_front();
+    fn pop_unconflicted(lane: &mut VecDeque<Arc<Pending>>, compiling: &[(usize, usize)]) -> Option<Arc<Pending>> {
+        if compiling.is_empty() {
+            return lane.pop_front();
         }
-        let compiling = &self.compiling;
-        let at = if compiling.is_empty() {
-            0
-        } else {
-            self.queued
-                .iter()
-                .take(GRAPHICS_SCAN)
-                .position(|p| {
-                    p.queue_state.load(Ordering::Relaxed) == QUEUED
-                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
-                })
-                .unwrap_or(0)
-        };
-        self.queued.remove(at)
+        let at = lane.iter().take(GRAPHICS_SCAN).position(|p| {
+            p.queue_state.load(Ordering::Relaxed) == QUEUED
+                && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+        })?;
+        lane.remove(at)
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -2566,7 +2583,20 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+fn play_budget(steady: usize, setting: Option<&str>, presented: u64, phases: bool) -> usize {
+    if phases || presented < 120 {
+        return steady;
+    }
+    match setting.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(0) => steady,
+        Some(n) => steady.min(n),
+        None => steady.min(2),
+    }
+}
+
 fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
+    static PLAY: OnceLock<Option<String>> = OnceLock::new();
+    let setting = PLAY.get_or_init(|| std::env::var("LARP_IN_PLAY_WORKERS").ok());
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let holding = holding_input();
@@ -2575,7 +2605,11 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
             AVAILABLE.notify_one();
             return None;
         }
-        let limit = if holding { queue.memory.as_ref().map_or(steady, |m| m.limit) } else { steady };
+        let limit = if holding {
+            queue.memory.as_ref().map_or(steady, |m| m.limit)
+        } else {
+            play_budget(steady, setting.as_deref(), crate::queue::presented(), AT_PHASES.load(Ordering::Relaxed))
+        };
         if let Some(p) = queue.pop_limited(worker, limit) {
             return Some(p);
         }
@@ -3735,6 +3769,33 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop_limited(7, 1).unwrap(), &b));
         assert!(queue.pop_limited(7, 1).is_none());
         assert!(queue.compiling.is_empty());
+    }
+
+    #[test]
+    fn two_background_workers_only_after_120_presents_outside_phases() {
+        assert_eq!(play_budget(12, None, 119, false), 12);
+        assert_eq!(play_budget(12, None, 120, false), 2);
+        assert_eq!(play_budget(12, None, 120, true), 12);
+        assert_eq!(play_budget(12, Some(" 0 "), 999, false), 12);
+        assert_eq!(play_budget(12, Some("3"), 999, false), 3);
+        assert_eq!(play_budget(8, Some("30"), 999, false), 8);
+        assert_eq!(play_budget(1, None, 999, false), 1);
+    }
+
+    #[test]
+    fn mixed_background_lanes_keep_graphics_moving_without_duplicate_shader_starts() {
+        let c = shader("compute", "same");
+        let a = Arc::new(Pending::new(vec![c.clone()],None));
+        let b = Arc::new(Pending::new(vec![c],None));
+        let other = pending("compute", "different");
+        let g = pending("vertex", "graphics");
+        let mut q = Queue::new();
+        for p in [&a,&b,&other,&g] { q.push(p,QUEUED); }
+        assert!(Arc::ptr_eq(&q.pop_limited(0,3).unwrap(), &a));
+        assert!(Arc::ptr_eq(&q.pop_limited(1,3).unwrap(), &other));
+        assert!(Arc::ptr_eq(&q.pop_limited(2,3).unwrap(), &g));
+        assert!(Arc::ptr_eq(&q.pop_limited(0,3).unwrap(), &b));
+        assert!(q.pop_limited(1,3).is_none());
     }
 
     #[test]

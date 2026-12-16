@@ -111,3 +111,6 @@ live objects. Legend validates record bounds and batches new descriptions.
 The offline precompile command and process-local shards are based on the
 workflow in apps/larp/src/precompile.rs and pipeline/precompile.rs at the
 same revision. NVIDIA function IDs match the public nvapi_interface.h.
+The two-lane compile scheduling and in-play cap draw on pipeline/make.rs
+in larp-more-better 58cf4da (GPL-3.0-or-later). Requested work bypasses the
+background budget and render-phase barriers wake all steady workers.

@@ -224,6 +224,8 @@ packed PSO cache and leaves the runtime warm manifest in place. Existing
 loose blobs remain readable. LARP_PACKFILE_CACHE=0 selects the loose backend
 for regular launches. LARP_CATALOG_MMAP=0 selects copied catalog reads.
 LARP_DXCACHE_WS_TRIM=0 disables the optional one-shot residency pass.
+LARP_IN_PLAY_WORKERS limits background compilation after 120 presents
+(default 2, 0 retains the steady pool). Requested pipelines take priority.
 
 The cache storage, root replay and startup policies adapt selected work
 from larp-more-better 58cf4da (GPL-3.0-or-later). See CREDITS.md.
