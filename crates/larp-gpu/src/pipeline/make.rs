@@ -144,6 +144,16 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
+    /// Offline workers must exercise the actual host creation path. Failure
+    /// stays observable even on reused/quad variants, never a successful skip.
+    pub(super) fn precompile(&self, quad: bool) -> bool {
+        if left_out(&self.shaders).is_some() { return false; }
+        let graphics = self.graphics.as_deref();
+        let variant = graphics.is_some_and(|g| quad || (quad_prewarm() && g.takes_quad_mask()));
+        HostPipeline::new(&self.shaders, graphics, false).is_some()
+            && (!variant || HostPipeline::new(&self.shaders, graphics, true).is_some())
+    }
+
     fn make(&self) {
         if self.made.get().is_some() {
             return;

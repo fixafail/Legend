@@ -19,6 +19,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod prewarm;
+mod precompile;
 mod run;
 mod shader;
 mod startup_report;
@@ -66,6 +67,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Build a local native NVIDIA pipeline cache offline from recorded lists.
+    Precompile(precompile::Args),
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -257,6 +260,7 @@ pub fn run_cli() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
+        Command::Precompile(args) => precompile::run(args),
         Command::Prewarm { path, jobs } => {
             prewarm::run(path, jobs.map(std::num::NonZeroUsize::get))
         }

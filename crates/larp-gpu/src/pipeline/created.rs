@@ -1088,6 +1088,18 @@ pub(crate) struct ListedRead {
     pub(crate) without_shader: u64,
 }
 
+impl ListedRead {
+    pub(super) fn offline_digest(&self) -> Option<blake3::Hash> {
+        let mut hash = blake3::Hasher::new();
+        for (fingerprint, whole) in [(self.fingerprints.list, self.whole), (self.fingerprints.shaders, self.shaders_whole)] {
+            let FileFingerprint::Present { len, hash: digest } = fingerprint else { return None };
+            if whole != len || self.without_shader != 0 { return None; }
+            hash.update(digest.as_bytes());
+        }
+        Some(hash.finalize())
+    }
+}
+
 /// Reads the stored containers and the list in `dir`, hands each record whose
 /// shaders all resolve to `hand` as a `Pending`, and keys every record for the
 /// first save. An error other than a missing file is returned.

@@ -987,6 +987,7 @@ pub(crate) mod host;
 mod known;
 mod make;
 mod roots;
+pub mod precompile;
 mod manifest;
 pub(crate) mod samplers;
 

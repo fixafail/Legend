@@ -208,6 +208,26 @@ $env:LARP_UPSCALER  = 'dlss'
 
 ---
 
+### Offline pipeline warm-up on native Windows NVIDIA
+
+Use a private cache recorded by your own installation. Keep the game closed.
+The cache needs both created-pipelines.bin and created-shaders.bin inside
+its pipelines subdirectory. Run the CLI from your build directory.
+
+    larp.exe precompile --cache-dir "D:\LegendBench\cache" --processes 2 --threads 2
+
+The parent checks device identity, supervises 2–8 local workers with 2–4
+threads each and verifies their output. A worker that reports no progress for
+120 seconds fails the command. The NVIDIA disk-cache override is confined to
+the disposable workers. No driver profile is edited. This command uses the
+packed PSO cache and leaves the runtime warm manifest in place. Existing
+loose blobs remain readable. LARP_PACKFILE_CACHE=0 selects the loose backend
+for regular launches. LARP_CATALOG_MMAP=0 selects copied catalog reads.
+LARP_DXCACHE_WS_TRIM=0 disables the optional one-shot residency pass.
+
+The cache storage, root replay and startup policies adapt selected work
+from larp-more-better 58cf4da (GPL-3.0-or-later). See CREDITS.md.
+
 ## Credits, Contributors & License
 
 See [graphics compatibility credits](CREDITS.md) for individual sources and revisions.

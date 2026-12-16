@@ -44,7 +44,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use larp_pipeline::packfile::{PackfileOptions, PackfileStore, ReadOutcome};
+use larp_pipeline::packfile::{PackfileOptions, PackfileShardWriter, PackfileStore, ReadOutcome};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1122,12 +1122,57 @@ fn run_writer(
     }
 }
 
+// Workers share only a read handle to the parent's pack. Each has one
+// process-local append-only shard. Never fall back to loose output on failure.
+static OFFLINE: OnceLock<Mutex<Option<PackfileShardWriter>>> = OnceLock::new();
+
+pub(super) fn exclusive_pack(dir: &Path) -> anyhow::Result<PackfileStore> {
+    let identity = WINDOWS_IDENTITY.get().copied().flatten().ok_or_else(|| anyhow::anyhow!("unknown adapter identity"))?;
+    let mut store = Store::new(dir, Scope::NativeWindows(Some(identity)), retained_cap_now());
+    store.enable_pack();
+    let pack = store.pack.ok_or_else(|| anyhow::anyhow!("no writable scoped pipeline cache"))?;
+    anyhow::ensure!(!pack.is_read_only(), "cache already in use or a shard could not be merged");
+    Ok(pack)
+}
+
+pub(super) fn start_shard(expected: &str) -> anyhow::Result<()> {
+    let pack = store().and_then(|s| s.pack.as_ref()).ok_or_else(|| anyhow::anyhow!("missing parent pack"))?;
+    anyhow::ensure!(pack.is_read_only() && blake3::Hash::from_bytes(pack.scope_digest()).to_hex().as_str() == expected,
+        "precompile worker and parent scopes differ or parent lock not held");
+    let writer = PackfileShardWriter::create(pack.root(), pack.name(), pack.scope_digest(), std::process::id())?;
+    OFFLINE.set(Mutex::new(Some(writer))).map_err(|_| anyhow::anyhow!("shard already open"))
+}
+
+pub(super) fn finish_shard() -> anyhow::Result<usize> {
+    let writer = OFFLINE.get().and_then(|sink| sink.lock().ok()?.take())
+        .ok_or_else(|| anyhow::anyhow!("missing or failed shard"))?;
+    let n = writer.records();
+    writer.finish()?;
+    anyhow::ensure!(COUNTS.blob_failed.load(Relaxed) == 0, "driver did not return every requested blob");
+    anyhow::ensure!(n as u64 == MADE.load(Relaxed), "incomplete shard");
+    Ok(n)
+}
+
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 /// In folder mode, also enforces `store.retained_cap` on queued writer bytes:
 /// if enqueueing `blob` would exceed the cap, the enqueue is skipped cleanly
 /// (the pipeline will simply be compiled again on the next run).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    // Only the explicit offline worker can install this sink.
+    if let Some(shard) = OFFLINE.get() {
+        let mut bytes = Vec::with_capacity(HEADER + blob.len());
+        bytes.extend_from_slice(&header(&blob));
+        bytes.extend_from_slice(&blob);
+        let mut sink = shard.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(writer) = sink.as_mut()
+            && let Err(error) = writer.append(pack_key(name), &bytes)
+        {
+            tracing::error!(%error, "precompile shard write failed");
+            *sink = None;
+        }
+        return;
+    }
     if let Some(pack) = &store.pack
         && !pack.is_read_only()
         && !pack.write_failed()
