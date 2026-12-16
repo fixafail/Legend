@@ -206,3 +206,10 @@ preparation adapt [fixafail/Razor a3d0d6e](https://github.com/fixafail/Razor/com
 and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later). Legend checks descriptor
 epochs before retirement, keeps per-destination RT publication and
 continues to use the remap-aware reader for packed BVH data.
+
+The streaming pager, queue-local DirectStorage batches and sharded store
+adapt [fixafail/Razor c4adfb5](https://github.com/fixafail/Razor/commit/c4adfb5)
+with [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b)
+and skuza-oss/vodka v0.7.5 (ExzoTikStyle, larpcity/larp #6758, #2260,
+#6659 and #3746, GPL-3.0-or-later). Legend retains the independent
+serial writer check, the refusal epoch and retry on failed decommit.

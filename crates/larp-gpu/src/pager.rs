@@ -1,3 +1,4 @@
+// Warm arena pool adapted from fixafail/Razor c4adfb5 + 4684b4b and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
 // Memory management adapted from fixafail/Razor 63abc93 and 20084a9 (GPL-3.0-or-later). See CREDITS.md.
 //! The layer's allocator of streamed memory, in place of the title's pager.
 //!
@@ -17,16 +18,13 @@
 //! window's address range, made by the runtime as the title's plain
 //! reservations are (`larp_hle` xmem `XMemVirtualAlloc`, registered in
 //! `crate::regions`). Its pages are committed where the title's pager
-//! mapped pool pages and decommitted where it unmapped them: a block's
-//! first pages, as many as its chunk's size rounded to 64 KiB (the title
-//! maps no more of a block), and a small page, at the hand-out; all of them
-//! when the block or the emptied small page goes back to the free ones
-//! (one a storage read still writes: when it leaves its rest). So what the
-//! process has committed of the arena is what is handed out, and a title
-//! or layer access to memory given back faults as it would on the console
-//! once the unmap ran, where it read whatever the next owner wrote. The
+//! mapped pool pages. A block commits just the prefix covering its chunk,
+//! rounded to 64 KiB. Empty small pages and returned blocks can stay
+//! committed in a bounded per-order warm pool until reused or evicted.
+//! An evicted block rejoins the buddy allocator only after its off-lock
+//! decommit completes. A stale access can see old or reused bytes. The
 //! layer's own reads of title memory at an address it holds from before a
-//! release go through the kernel and fail there (`crate::safecopy`). Two
+//! release go through the kernel and can fail there (`crate::safecopy`). Two
 //! of its accesses come after the recording. The rectangle expansion
 //! (`crate::draw`) reads its vertices at the submission: a streamed
 //! buffer's only where a pipeline got no rectangle stage and its vertex
@@ -42,8 +40,8 @@
 //! **The shapes.** As the title's pager hands them out:
 //! - A chunk of over 61441 bytes gets a block of its own: 64 KiB pages, a
 //!   power of two of them, aligned to the block's size, from a buddy
-//!   allocator over the arena's pages ([`Buddy`]); the lowest free address
-//!   that fits is taken.
+//!   allocator over the arena's pages ([`Buddy`]). Prefer the newest warm
+//!   block of that order, then the lowest free address that fits.
 //! - A smaller chunk gets 4 KiB slots in a small page (one 64 KiB page of 16
 //!   slots); a chunk of the CPU (a resource map's virtual chunk) and one of
 //!   the GPU (a physical chunk) never share a page. The first run of free
@@ -102,6 +100,233 @@ const BIG: u64 = 61442;
 /// Orders of the buddy allocator: blocks of 1 to 2^MAX_ORDER pages.
 const MAX_ORDER: usize = 20;
 
+// Adapted from ExzoTikStyle's larpcity/larp#6758 and skuza-oss/vodka v0.7.5.
+// Replaces the bitmap committed-page cache with a bounded per-order LIFO
+// warm pool and strictly off-lock `VirtualFree(MEM_DECOMMIT)` while preserving
+// Razor's RAM-tiered cap (64 MiB <=16 GiB, 256 MiB >=24 GiB) and headroom floor.
+/// Reference ceiling for the warm LIFO pool on >=24 GiB hosts (scaled by RAM tier).
+#[cfg(test)]
+const WARM_CAP_NORMAL: u64 = 256 << 20;
+/// Reduced warm pool cap ceiling when system headroom drops below [`HEADROOM_LOW`].
+const WARM_CAP_LOW: u64 = 128 << 20;
+/// Warm pool cap when system headroom drops below [`HEADROOM_CRITICAL`].
+const WARM_CAP_CRITICAL: u64 = 0;
+const HEADROOM_LOW: u64 = 6 << 30;
+const HEADROOM_CRITICAL: u64 = 3 << 30;
+const HEADROOM_REFRESH: Duration = Duration::from_millis(250);
+const MAX_RECLAIM_RETRIES: usize = 2;
+
+static ARENA_GEN: AtomicU64 = AtomicU64::new(0);
+static ARENA_LIFECYCLE: Mutex<()> = Mutex::new(());
+// Absolute committed pages that outlived their arena (storage writes or
+// failed decommits). Only an overlapping reservation can adopt them.
+static RETIRED_PAGES: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+static ACTIVE_DECOMMITS: AtomicUsize = AtomicUsize::new(0);
+static DECOMMIT_WAIT: Mutex<()> = Mutex::new(());
+static DECOMMIT_CV: Condvar = Condvar::new();
+static WARM_CAP_CACHE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static LAST_WARM_CAP: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[cfg(test)]
+static TEST_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn warm_cap_for_headroom(headroom: Option<u64>, limit: u64) -> u64 {
+    match headroom {
+        None => limit,
+        Some(h) if h < HEADROOM_CRITICAL => WARM_CAP_CRITICAL,
+        Some(h) if h < HEADROOM_LOW => (limit / 2).min(WARM_CAP_LOW),
+        Some(_) => limit,
+    }
+}
+
+fn configured_warm_cap() -> u64 {
+    u64::from(arena_keep_pages()) * PAGE as u64
+}
+
+/// Sample before acquiring either pager lock. Contenders reuse the last
+/// sample instead of waiting on a system query.
+fn cached_warm_cap() -> u64 {
+    let limit = configured_warm_cap();
+    #[cfg(test)]
+    {
+        let headroom = TEST_HEADROOM.load(Relaxed);
+        if headroom != u64::MAX {
+            return warm_cap_for_headroom(Some(headroom), limit.max(WARM_CAP_NORMAL));
+        }
+    }
+    if limit == 0 {
+        return 0;
+    }
+    if let Ok(mut checked) = WARM_CAP_CACHE.try_lock() {
+        let now = std::time::Instant::now();
+        if checked.is_none_or(|last| now.saturating_duration_since(last) >= HEADROOM_REFRESH) {
+            let headroom = avail_memory_headroom().map(|(pf, phys)| pf.min(phys));
+            let cap = warm_cap_for_headroom(headroom, limit);
+            LAST_WARM_CAP.store(cap, Relaxed);
+            *checked = Some(now);
+        }
+    }
+    LAST_WARM_CAP.load(Relaxed).min(limit)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingDecommit {
+    page: u32,
+    order: Option<usize>,
+    committed: u32,
+}
+
+fn retire_pages(base: usize, page: u32, committed: u32) {
+    let start = base + page as usize * PAGE;
+    let mut retired = RETIRED_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    retired.extend((0..committed).map(|i| start + i as usize * PAGE));
+}
+
+struct DecommitGuard;
+
+impl DecommitGuard {
+    fn acquire() -> Self {
+        ACTIVE_DECOMMITS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for DecommitGuard {
+    fn drop(&mut self) {
+        if ACTIVE_DECOMMITS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = DECOMMIT_WAIT.lock().unwrap_or_else(|e| e.into_inner());
+            DECOMMIT_CV.notify_all();
+        }
+    }
+}
+
+fn wait_pending_decommits() {
+    if ACTIVE_DECOMMITS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = DECOMMIT_WAIT.lock().unwrap_or_else(|e| e.into_inner());
+    while ACTIVE_DECOMMITS.load(Ordering::Acquire) != 0 {
+        guard = DECOMMIT_CV.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+struct PendingBatch {
+    base: usize,
+    arena_gen: u64,
+    items: Vec<PendingDecommit>,
+    _guard: DecommitGuard,
+}
+
+#[derive(Default)]
+struct WarmPool {
+    by_order: [VecDeque<WarmBlock>; MAX_ORDER + 1],
+    next_age: u64,
+    bytes: u64,
+}
+
+struct WarmBlock {
+    page: u32,
+    committed: u32,
+    age: u64,
+}
+
+impl WarmPool {
+    fn push(&mut self, page: u32, order: usize, committed: u32) {
+        debug_assert!((1..=1 << order).contains(&committed));
+        self.by_order[order].push_back(WarmBlock {
+            page,
+            committed,
+            age: self.next_age,
+        });
+        self.next_age += 1;
+        self.bytes += u64::from(committed) * PAGE as u64;
+    }
+
+    fn pop_for(&mut self, order: usize) -> Option<WarmBlock> {
+        let block = self.by_order[order].pop_back()?;
+        self.bytes -= u64::from(block.committed) * PAGE as u64;
+        Some(block)
+    }
+
+    fn evict_oldest(&mut self, pending: &mut Vec<PendingDecommit>) -> bool {
+        // Only the 21 queue heads can be oldest, independent of pool size.
+        let Some((_, order)) = self
+            .by_order
+            .iter()
+            .enumerate()
+            .filter_map(|(order, q)| Some((q.front()?.age, order)))
+            .min()
+        else {
+            return false;
+        };
+        let block = self.by_order[order].pop_front().unwrap();
+        self.bytes -= u64::from(block.committed) * PAGE as u64;
+        pending.push(PendingDecommit {
+            page: block.page,
+            order: Some(order),
+            committed: block.committed,
+        });
+        add(WARM_EVICTED, 1);
+        true
+    }
+
+    fn evict_over(&mut self, cap: u64, pending: &mut Vec<PendingDecommit>) {
+        while self.bytes > cap {
+            if !self.evict_oldest(pending) {
+                break;
+            }
+        }
+    }
+}
+
+/// Decommits pending blocks outside both `STATE` and `Locked`, then briefly locks `STATE` to
+/// return buddy-owned blocks if the same arena generation is still open. Keeping `_guard` alive
+/// until all `VirtualFree` calls finish blocks `clear_arena`/`open` from reusing the range.
+fn finish_decommits(batch: Option<PendingBatch>) {
+    let Some(mut batch) = batch else {
+        return;
+    };
+    // Record the remaining committed prefix in place. Only a successful
+    // whole-block decommit can transfer ownership back to the buddy.
+    for item in &mut batch.items {
+        if State::decommit_at(batch.base, item.page, item.committed) {
+            item.committed = 0;
+        }
+    }
+    let mut g = state();
+    let Some(st) = g
+        .as_mut()
+        .filter(|s| s.arena_gen == batch.arena_gen && s.base == batch.base)
+    else {
+        drop(g);
+        for item in batch.items {
+            if item.committed != 0 {
+                retire_pages(batch.base, item.page, item.committed);
+            }
+        }
+        return;
+    };
+    for item in batch.items {
+        if let Some(order) = item.order {
+            if item.committed == 0 {
+                st.buddy.give(item.page, order);
+                continue;
+            }
+        } else if let Some((page, order, prefix)) = st.trimming.remove(&item.page).flatten() {
+            // The prefix was freed during an off-lock retry. Reunite it
+            // with any tail still committed before making it reusable.
+            st.give(page, order, prefix + item.committed);
+            // The freeing thread already enforced its cap without this
+            // block. Use the current cap and leave eviction I/O off-lock.
+            st.warm.evict_over(st.warm_cap, &mut st.pending_decommits);
+            continue;
+        }
+        if item.committed != 0 {
+            st.pending_decommits.push(item);
+        }
+    }
+}
+
 /// Where the title keeps what the allocator works with: offsets resolved to
 /// addresses in its image.
 #[derive(Clone, Copy, Debug)]
@@ -134,11 +359,53 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
-/// The arena's start and length, from [`open`].
-static ARENA: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
-/// The length of the reservation [`open`] was given, which the title is told as its windows'
-/// size (the arena is its whole 64 KiB pages).
-static RESERVED: AtomicUsize = AtomicUsize::new(0);
+/// Writers hold `ARENA_LIFECYCLE`. Keep the odd interval to two stores so
+/// readers never spin on a lock, storage request or host memory operation.
+struct ArenaPublication {
+    sequence: AtomicU64,
+    base: AtomicUsize,
+    reserved: AtomicUsize,
+}
+
+impl ArenaPublication {
+    const fn new() -> Self {
+        Self {
+            sequence: AtomicU64::new(0),
+            base: AtomicUsize::new(0),
+            reserved: AtomicUsize::new(0),
+        }
+    }
+
+    fn publish(&self, base: usize, reserved: usize) {
+        self.sequence.fetch_add(1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.base.store(base, Relaxed);
+        self.reserved.store(reserved, Relaxed);
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+
+    fn window(&self) -> (usize, usize) {
+        loop {
+            let before = self.sequence.load(Ordering::Acquire);
+            if before & 1 == 0 {
+                let base = self.base.load(Relaxed);
+                let reserved = self.reserved.load(Relaxed);
+                std::sync::atomic::fence(Ordering::Acquire);
+                if before == self.sequence.load(Relaxed) {
+                    return (base, reserved);
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn arena(&self) -> (usize, usize) {
+        let (base, reserved) = self.window();
+        (base, reserved / PAGE * PAGE)
+    }
+}
+
+static ARENA: ArenaPublication = ArenaPublication::new();
 
 /// Whether any of `[at, at + len)` lies in the address range of streamed memory: the
 /// reservation published as the pager's windows, `[base, base + its size)` as the title tests
@@ -147,13 +414,14 @@ static RESERVED: AtomicUsize = AtomicUsize::new(0);
 /// never a prebuilt structure's title address, nor an address the title would rebase as one
 /// of its windows'.
 pub(crate) fn meets_window(at: u64, len: u64) -> bool {
-    let (base, size) = (ARENA[0].load(Relaxed) as u64, RESERVED.load(Relaxed) as u64);
+    let (base, size) = ARENA.window();
+    let (base, size) = (base as u64, size as u64);
     size != 0 && at < base + size && base < at.saturating_add(len.max(1))
 }
 
 /// Whether `[at, at + len)` lies in the arena (none before [`open`]).
 pub(crate) fn in_arena(at: usize, len: usize) -> bool {
-    let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
+    let (base, size) = ARENA.arena();
     size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
 }
 
@@ -344,20 +612,53 @@ fn lower_budget() {
     );
 }
 
+/// Whole 64 KiB pages for a non-empty arena reservation that fits `u32` page indices.
+fn arena_pages(len: usize) -> Option<u32> {
+    let pages = u32::try_from(len / PAGE).ok()?;
+    (pages > 0).then_some(pages)
+}
+
+fn close_current_arena_locked(_lifecycle: &std::sync::MutexGuard<'_, ()>) {
+    let prev = {
+        let mut g = state();
+        ARENA.publish(0, 0);
+        g.take()
+    };
+    drop(prev);
+    wait_pending_decommits();
+}
+
+fn clear_arena() {
+    let lifecycle = ARENA_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    close_current_arena_locked(&lifecycle);
+}
+
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
-    let pages = (len / PAGE) as u32;
-    let keep = arena_keep_pages();
-    RESERVED.store(len, Relaxed);
-    ARENA[0].store(base, Relaxed);
-    *state() = Some(State::new(base, pages, keep));
+    let Some(pages) = base.checked_add(len).and_then(|_| arena_pages(len)) else {
+        tracing::error!(
+            base = format_args!("{base:#x}"),
+            len = format_args!("{len:#x}"),
+            "streamed memory: the pager arena is empty, exceeds the address space, or exceeds the page limit; it stays closed"
+        );
+        clear_arena();
+        return;
+    };
+    let cap = configured_warm_cap();
+    let lifecycle = ARENA_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    close_current_arena_locked(&lifecycle);
+    {
+        let mut g = state();
+        *g = Some(State::new(base, pages, cap));
+    }
     lower_budget();
-    // Publish the final, immutable budget and its source together.
-    ARENA[1].store(pages as usize * PAGE, Ordering::Release);
+    // Publish the final, immutable budget and arena window together.
+    ARENA.publish(base, len);
+    drop(lifecycle);
     tracing::info!(
-        keep_mib = (u64::from(keep) * PAGE as u64) >> 20,
-        "streamed memory: arena committed-page cache active (LARP_ARENA_KEEP=0 disables)"
+        keep_mib = cap >> 20,
+        "streamed memory: arena warm LIFO pool active (LARP_ARENA_KEEP=0 disables)"
     );
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -372,6 +673,7 @@ pub fn open(base: usize, len: usize) {
 /// The arena of `len` bytes could not be reserved: the pager's windows
 /// stay unset (said).
 pub fn not_reserved(len: usize) {
+    clear_arena();
     tracing::error!(
         len = format_args!("{len:#x}"),
         "streamed memory: the arena could not be reserved; the pager's windows stay unset"
@@ -509,16 +811,17 @@ struct Buddy {
 }
 
 impl Buddy {
-    fn new(pages: u32) -> Buddy {
+    fn new(pages: u32, reserved: impl Iterator<Item = u32>) -> Buddy {
         let mut free = vec![BTreeSet::new(); MAX_ORDER + 1];
         let mut at = 0u32;
-        while at < pages {
-            let order = (0..=MAX_ORDER as u32)
-                .rev()
-                .find(|&k| at % (1 << k) == 0 && at as u64 + (1u64 << k) <= pages as u64)
-                .unwrap_or(0);
-            free[order as usize].insert(at);
-            at += 1 << order;
+        // Cover each free interval between the sorted, already committed pages.
+        for end in reserved.chain(std::iter::once(pages)) {
+            while at < end {
+                let order = at.trailing_zeros().min((end - at).ilog2()).min(MAX_ORDER as u32);
+                free[order as usize].insert(at);
+                at += 1 << order;
+            }
+            at = end.saturating_add(1);
         }
         Buddy { free }
     }
@@ -617,236 +920,21 @@ pub(crate) fn arena_keep_pages() -> u32 {
     })
 }
 
-/// Tracks which 64 KiB arena pages are currently `MEM_COMMIT` in the OS and
-/// retains up to `keep_limit` freed committed pages in a FIFO pool, evicting in
-/// sorted contiguous batches to minimize `VirtualFree` TLB shootdown IPIs.
-struct CommittedCache {
-    os_committed: Vec<u64>,
-    free_committed: Vec<u64>,
-    // Membership outlives reacquisition until the slot is popped or compacted.
-    in_fifo: Vec<u64>,
-    free_count: u32,
-    evict_fifo: VecDeque<u32>,
-    keep_limit: u32,
-}
-
-impl CommittedCache {
-    fn new(pages: u32, keep_limit: u32) -> Self {
-        let words = (pages as usize).div_ceil(64);
-        Self {
-            os_committed: vec![0u64; words],
-            free_committed: vec![0u64; words],
-            in_fifo: vec![0u64; words],
-            free_count: 0,
-            evict_fifo: VecDeque::new(),
-            keep_limit,
-        }
-    }
-
-    #[inline]
-    fn bit(map: &[u64], page: u32) -> bool {
-        let idx = (page as usize) >> 6;
-        let mask = 1u64 << (page & 63);
-        map.get(idx).is_some_and(|&w| w & mask != 0)
-    }
-
-    #[inline]
-    fn set_bit(map: &mut [u64], page: u32) {
-        let idx = (page as usize) >> 6;
-        if let Some(w) = map.get_mut(idx) {
-            *w |= 1u64 << (page & 63);
-        }
-    }
-
-    #[inline]
-    fn clear_bit(map: &mut [u64], page: u32) {
-        let idx = (page as usize) >> 6;
-        if let Some(w) = map.get_mut(idx) {
-            *w &= !(1u64 << (page & 63));
-        }
-    }
-
-    /// Ensures `[start, start + count)` are `MEM_COMMIT`, issuing OS commits
-    /// only for contiguous sub-runs not already committed. Rolls back any newly
-    /// committed sub-runs if an OS commit fails.
-    fn acquire(
-        &mut self,
-        start: u32,
-        count: u32,
-        mut commit_run: impl FnMut(u32, u32) -> bool,
-        mut decommit_run: impl FnMut(u32, u32) -> bool,
-    ) -> bool {
-        if count == 0 {
-            return true;
-        }
-        let end = start.saturating_add(count);
-        let mut newly_committed: Vec<(u32, u32)> = Vec::new();
-        let mut p = start;
-        while p < end {
-            if Self::bit(&self.os_committed, p) {
-                p += 1;
-                continue;
-            }
-            let run_start = p;
-            while p < end && !Self::bit(&self.os_committed, p) {
-                p += 1;
-            }
-            let run_len = p - run_start;
-            if !commit_run(run_start, run_len) {
-                for (rs, rl) in newly_committed {
-                    if decommit_run(rs, rl) {
-                        for q in rs..rs + rl {
-                            Self::clear_bit(&mut self.os_committed, q);
-                        }
-                    } else {
-                        self.keep_free(rs, rs + rl);
-                    }
-                }
-                return false;
-            }
-            for q in run_start..run_start + run_len {
-                Self::set_bit(&mut self.os_committed, q);
-            }
-            newly_committed.push((run_start, run_len));
-        }
-        // Mark any previously cached free-committed pages in this range as live.
-        for q in start..end {
-            if Self::bit(&self.free_committed, q) {
-                Self::clear_bit(&mut self.free_committed, q);
-                self.free_count = self.free_count.saturating_sub(1);
-            }
-        }
-        true
-    }
-
-    fn compact_fifo(&mut self) {
-        self.evict_fifo.retain(|&p| {
-            let free = Self::bit(&self.free_committed, p);
-            if !free {
-                Self::clear_bit(&mut self.in_fifo, p);
-            }
-            free
-        });
-    }
-
-    // A failed decommit leaves the page committed. Keep it eligible both for
-    // reuse and for retry under pressure, with at most one FIFO entry per page.
-    fn keep_free(&mut self, start: u32, end: u32) {
-        for q in start..end {
-            if Self::bit(&self.os_committed, q) && !Self::bit(&self.free_committed, q) {
-                Self::set_bit(&mut self.free_committed, q);
-                self.free_count += 1;
-                if !Self::bit(&self.in_fifo, q) {
-                    Self::set_bit(&mut self.in_fifo, q);
-                    self.evict_fifo.push_back(q);
-                }
-            }
-        }
-    }
-
-    /// Releases `[start, start + count)` from live use: retains committed pages
-    /// up to `keep_limit` (or immediately decommits when `keep_limit == 0`),
-    /// coalescing evicted runs into sorted contiguous OS decommits.
-    fn release(&mut self, start: u32, count: u32, mut decommit_run: impl FnMut(u32, u32) -> bool) {
-        if count == 0 {
-            return;
-        }
-        let end = start.saturating_add(count);
-        if self.keep_limit == 0 {
-            let mut p = start;
-            while p < end {
-                if !Self::bit(&self.os_committed, p) {
-                    p += 1;
-                    continue;
-                }
-                let run_start = p;
-                while p < end && Self::bit(&self.os_committed, p) {
-                    p += 1;
-                }
-                let run_len = p - run_start;
-                if decommit_run(run_start, run_len) {
-                    for q in run_start..run_start + run_len {
-                        Self::clear_bit(&mut self.os_committed, q);
-                    }
-                } else {
-                    self.keep_free(run_start, p);
-                }
-            }
-            return;
-        }
-
-        self.keep_free(start, end);
-        // Prevent unbounded FIFO growth under heavy page reuse without eviction.
-        let fifo_cap = (self.keep_limit as usize).saturating_mul(4).max(256);
-        if self.evict_fifo.len() > fifo_cap {
-            self.compact_fifo();
-        }
-
-        if self.free_count <= self.keep_limit {
-            return;
-        }
-        let target = (self.keep_limit * 3) / 4;
-        self.evict(self.free_count - target, decommit_run);
-    }
-
-    /// Evict only cached, free pages. The pager lock excludes reacquisition.
-    fn drain_free(&mut self, decommit_run: impl FnMut(u32, u32) -> bool) -> u32 {
-        self.evict(self.free_count, decommit_run)
-    }
-
-    fn evict(&mut self, count: u32, mut decommit_run: impl FnMut(u32, u32) -> bool) -> u32 {
-        if count == 0 {
-            return 0;
-        }
-        let to_evict = count as usize;
-        let mut evicted = Vec::with_capacity(to_evict);
-        while evicted.len() < to_evict {
-            let Some(p) = self.evict_fifo.pop_front() else {
-                break;
-            };
-            Self::clear_bit(&mut self.in_fifo, p);
-            if Self::bit(&self.free_committed, p) {
-                Self::clear_bit(&mut self.free_committed, p);
-                self.free_count = self.free_count.saturating_sub(1);
-                evicted.push(p);
-            }
-        }
-        if evicted.is_empty() {
-            return 0;
-        }
-        evicted.sort_unstable();
-        let mut decommitted = 0u32;
-        let mut i = 0;
-        while i < evicted.len() {
-            let run_start = evicted[i];
-            let mut run_end = run_start + 1;
-            i += 1;
-            while i < evicted.len() && evicted[i] == run_end {
-                run_end += 1;
-                i += 1;
-            }
-            let run_len = run_end - run_start;
-            if decommit_run(run_start, run_len) {
-                for q in run_start..run_end {
-                    Self::clear_bit(&mut self.os_committed, q);
-                }
-                decommitted += run_len;
-            } else {
-                self.keep_free(run_start, run_end);
-            }
-        }
-        decommitted
-    }
-}
-
-/// Immediately decommits all cached free arena pages when system RAM or commit
-/// headroom drops under pressure (`RZ-MEM-02`).
+/// Skip a busy pager on the host's low-RAM sweep and stage at most 16 calls
+/// off-lock (`RZ-MEM-02`, larpcity/larp#6758).
 pub(crate) fn reclaim_kept() {
-    // This is a periodic opportunistic trim, never block a renderer on the pager.
-    let Ok(mut g) = STATE.try_lock() else { return };
-    let Some(st) = g.as_mut() else { return };
-    let base = st.base;
-    st.cache.drain_free(|p, n| State::decommit_at(base, p, n));
+    let pending = {
+        let Ok(mut guard) = STATE.try_lock() else { return };
+        let Some(st) = guard.as_mut() else { return };
+        st.settle_inherited(16);
+        for _ in st.pending_decommits.len()..16 {
+            if !st.warm.evict_oldest(&mut st.pending_decommits) {
+                break;
+            }
+        }
+        st.take_pending_up_to(16)
+    };
+    finish_decommits(pending);
 }
 
 /// GPU/texture release notifications collected under `STATE` and dispatched
@@ -873,7 +961,6 @@ struct State {
     base: usize,
     pages: u32,
     buddy: Buddy,
-    cache: CommittedCache,
     /// Live blocks by first page.
     blocks: BTreeMap<u32, Block>,
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
@@ -882,11 +969,34 @@ struct State {
     runs: [[BTreeSet<u32>; 17]; 2],
     /// Blocks given back while a storage read still wrote them (first
     /// page, order and committed pages): free again once it does not
-    /// ([`State::settle`]).
+    /// ([`State::settle_for_take`]).
     resting: Vec<(u32, usize, u32)>,
+    /// Pages inherited from earlier reservations. Drain through decommit
+    /// before reuse, since a fresh reservation can have the same address.
+    inherited: Vec<u32>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    arena_gen: u64,
+    warm: WarmPool,
+    /// Sampled outside both locks at the start of each map operation.
+    warm_cap: u64,
+    pending_decommits: Vec<PendingDecommit>,
+    /// Tail start -> prefix returned while its trim was outside STATE.
+    trimming: BTreeMap<u32, Option<(u32, usize, u32)>>,
+}
+
+#[derive(Default)]
+struct Attempt {
+    allow_reclaim: bool,
+    used_warm: bool,
+}
+
+#[derive(Debug)]
+enum TakeError {
+    Budget,
+    NoRoom,
+    ReclaimAndRetry,
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -914,19 +1024,111 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        // The lifecycle lock excludes a reopen. The old state has already
+        // been detached from STATE and needs no buddy returns.
+        self.resting.extend(self.trimming.values().flatten().copied());
+        self.resting
+            .extend(self.inherited.drain(..).map(|page| (page, 0, 1)));
+        for (page, order, committed) in self.resting.drain(..) {
+            if Self::written_at(self.base, page, order) {
+                retire_pages(self.base, page, committed);
+            } else {
+                self.pending_decommits.push(PendingDecommit {
+                    page,
+                    order: Some(order),
+                    committed,
+                });
+            }
+        }
+        self.warm.evict_over(0, &mut self.pending_decommits);
+        for item in self.pending_decommits.drain(..) {
+            if !Self::decommit_at(self.base, item.page, item.committed) {
+                retire_pages(self.base, item.page, item.committed);
+            }
+        }
+    }
+}
+
 impl State {
-    fn new(base: usize, pages: u32, keep_limit: u32) -> State {
+    fn new(base: usize, pages: u32, warm_cap: u64) -> State {
+        // Reservations are PAGE-aligned. Split at page granularity so even
+        // a shifted or smaller window inherits exactly its overlapping pages.
+        let mut retired = RETIRED_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let inherited: Vec<_> = retired
+            .range(base..base + pages as usize * PAGE)
+            .map(|&at| ((at - base) / PAGE) as u32)
+            .collect();
+        for &page in &inherited {
+            retired.remove(&(base + page as usize * PAGE));
+        }
+        drop(retired);
         State {
             base,
             pages,
-            buddy: Buddy::new(pages),
-            cache: CommittedCache::new(pages, keep_limit),
+            buddy: Buddy::new(pages, inherited.iter().copied()),
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            inherited,
             counted: 0,
+            arena_gen: ARENA_GEN.fetch_add(1, Ordering::AcqRel),
+            warm: WarmPool::default(),
+            warm_cap,
+            pending_decommits: Vec::new(),
+            trimming: BTreeMap::new(),
         }
+    }
+
+    fn take_pending(&mut self) -> Option<PendingBatch> {
+        self.take_pending_up_to(usize::MAX)
+    }
+
+    fn take_pending_up_to(&mut self, limit: usize) -> Option<PendingBatch> {
+        if self.pending_decommits.is_empty() {
+            return None;
+        }
+        let items = if self.pending_decommits.len() <= limit {
+            std::mem::take(&mut self.pending_decommits)
+        } else {
+            self.pending_decommits.drain(..limit).collect()
+        };
+        for item in &items {
+            if item.order.is_none() {
+                self.trimming.insert(item.page, None);
+            }
+        }
+        Some(PendingBatch {
+            base: self.base,
+            arena_gen: self.arena_gen,
+            items,
+            _guard: DecommitGuard::acquire(),
+        })
+    }
+
+    /// Absorb an unstarted trim on rollback or a failed trim on release.
+    fn absorb_pending_tail(&mut self, page: u32, order: usize, committed: u32) -> u32 {
+        if committed == 1 << order {
+            return committed;
+        }
+        let Some(tail_start) = page.checked_add(committed) else {
+            return committed;
+        };
+        let block_end = page.saturating_add(1u32 << order);
+        let Some(idx) = self.pending_decommits.iter().position(|item| {
+            item.order.is_none()
+                && item.page == tail_start
+                && item
+                    .page
+                    .checked_add(item.committed)
+                    .is_some_and(|end| end <= block_end)
+        }) else {
+            return committed;
+        };
+        let tail = self.pending_decommits.swap_remove(idx);
+        committed.saturating_add(tail.committed)
     }
 
     fn address(&self, page: u32) -> usize {
@@ -936,7 +1138,7 @@ impl State {
     /// The arena page of `address`, if it lies in the arena.
     fn page_of(&self, address: usize) -> Option<u32> {
         let off = address.checked_sub(self.base)?;
-        let page = (off / PAGE) as u32;
+        let page = u32::try_from(off / PAGE).ok()?;
         (page < self.pages).then_some(page)
     }
 
@@ -956,52 +1158,109 @@ impl State {
         written
     }
 
-    /// A block nothing holds any more, its first `committed` pages
-    /// committed, goes back to the free ones and its pages to the committed
-    /// cache (or the system), unless a storage read still writes it: then it
-    /// rests as it is.
+    /// Never cache, decommit or recycle a destination while storage writes it.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
+        // A failed trim can be retried while the map's owner is freeing it.
+        // Never let a growing reuse race VirtualFree on that same tail.
+        if committed < 1 << order
+            && let Some(prefix) = self.trimming.get_mut(&(page + committed))
+        {
+            *prefix = Some((page, order, committed));
+            return;
+        }
+        let committed = self.absorb_pending_tail(page, order, committed);
         if self.written(page, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
+        } else if u64::from(committed) * PAGE as u64 > self.warm_cap {
+            self.pending_decommits.push(PendingDecommit {
+                page,
+                order: Some(order),
+                committed,
+            });
         } else {
-            let base = self.base;
-            self.cache.release(page, committed, |p, n| Self::decommit_at(base, p, n));
-            self.buddy.give(page, order);
+            self.warm.push(page, order, committed);
         }
     }
 
-    /// The resting blocks whose reads are done go back to the free ones.
-    fn settle(&mut self) {
-        let State { base, resting, buddy, cache, .. } = self;
-        let base = *base;
+    fn settle_inherited(&mut self, limit: usize) {
+        self.inherited.retain(|&page| {
+            if self.pending_decommits.len() >= limit || Self::written_at(self.base, page, 0) {
+                return true;
+            }
+            self.pending_decommits.push(PendingDecommit {
+                page,
+                order: Some(0),
+                committed: 1,
+            });
+            false
+        });
+    }
+
+    fn settle_for_take(&mut self) {
+        self.settle_inherited(usize::MAX);
+        let base = self.base;
         settle_resting(
-            resting,
+            &mut self.resting,
             |page, order| Self::written_at(base, page, order),
-            |page, order, committed| {
-                cache.release(page, committed, |p, n| Self::decommit_at(base, p, n));
-                buddy.give(page, order);
-            },
+            |page, order, committed| self.warm.push(page, order, committed),
         );
     }
 
-    /// Commits `pages` pages from `page`, reusing any pages already committed
-    /// in the arena cache; false if the host refused.
-    fn commit(&mut self, page: u32, pages: u32) -> bool {
-        let base = self.base;
-        self.cache.acquire(
-            page,
-            pages,
-            |p, n| Self::commit_at(base, p, n),
-            |p, n| Self::decommit_at(base, p, n),
-        )
+    fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<u32, TakeError> {
+        // A matching block can be reused immediately even on a cap step-down.
+        self.settle_for_take();
+        let hit = self.warm.pop_for(order);
+        self.warm.evict_over(self.warm_cap, &mut self.pending_decommits);
+        if let Some(WarmBlock { page, committed, .. }) = hit {
+            add(WARM_HITS, 1);
+            attempt.used_warm = true;
+            if committed < needed {
+                if !self.commit(page + committed, needed - committed) {
+                    self.pending_decommits.push(PendingDecommit {
+                        page,
+                        order: Some(order),
+                        committed,
+                    });
+                    return Err(TakeError::NoRoom);
+                }
+            } else if committed > needed {
+                // Only the tail is decommitted. The buddy still belongs to
+                // the live prefix, unless rollback absorbs the trim first.
+                self.pending_decommits.push(PendingDecommit {
+                    page: page + needed,
+                    order: None,
+                    committed: committed - needed,
+                });
+            }
+            return Ok(page);
+        }
+        add(WARM_MISSES, 1);
+        let Some(page) = self.buddy.take(order) else {
+            // An earlier warm hit can itself prevent buddy coalescing.
+            if attempt.allow_reclaim
+                && (1u32 << order) <= self.pages
+                && (attempt.used_warm
+                    || self.warm.bytes != 0
+                    || self.pending_decommits.iter().any(|p| p.order.is_some()))
+            {
+                return Err(TakeError::ReclaimAndRetry);
+            }
+            return Err(TakeError::NoRoom);
+        };
+        if !self.commit(page, needed) {
+            self.buddy.give(page, order);
+            return Err(TakeError::NoRoom);
+        }
+        Ok(page)
     }
 
-    fn commit_at(base: usize, page: u32, pages: u32) -> bool {
+    /// Only called for uncommitted pages, including the tail of a growing block.
+    fn commit(&self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
-        let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
+        let (at, len) = (self.base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
@@ -1021,11 +1280,15 @@ impl State {
 
     fn decommit_at(base: usize, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+        #[cfg(test)]
+        if tests::FAIL_DECOMMIT.swap(false, Relaxed) {
+            return false;
+        }
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
-        // out in and no storage read writes (`give`, `settle`).
+        // out in and no storage read writes (`give`, `settle_for_take`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
@@ -1042,24 +1305,18 @@ impl State {
         true
     }
 
-    /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
-    /// (a multiple of 64 KiB).
-    fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
+    /// The buddy reserves a power of two, but only whole pages covering
+    /// the chunk are committed and charged.
+    fn block(&mut self, bytes: u64, kind: Kind, attempt: &mut Attempt) -> Result<usize, TakeError> {
         let order = order_for(bytes);
-        self.settle();
-        let Some(page) = self.buddy.take(order) else {
-            refuse(REFUSED_ROOM, round64k(bytes));
-            return None;
-        };
-        let committed = (round64k(bytes) / PAGE as u64) as u32;
-        if !self.commit(page, committed) {
-            self.buddy.give(page, order);
-            refuse(REFUSED_ROOM, round64k(bytes));
-            return None;
+        if order > MAX_ORDER {
+            return Err(TakeError::NoRoom);
         }
+        let committed = bytes.div_ceil(PAGE as u64) as u32;
+        let page = self.take_pages(order, committed, attempt)?;
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
-        self.counted += round64k(bytes);
-        Some(self.address(page))
+        self.counted += u64::from(committed) * PAGE as u64;
+        Ok(self.address(page))
     }
 
     /// Gives back the block at `address` that was handed out as `kind` for
@@ -1117,7 +1374,7 @@ impl State {
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, attempt: &mut Attempt) -> Result<usize, TakeError> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -1127,28 +1384,18 @@ impl State {
                 let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
-                return Some(self.address(page) + slot as usize * SLOT);
+                return Ok(self.address(page) + slot as usize * SLOT);
             }
         }
         if !t.allows(PAGE as u64) {
-            return None;
+            return Err(TakeError::Budget);
         }
-        let asked = u64::from(n) * SLOT as u64;
-        self.settle();
-        let Some(page) = self.buddy.take(0) else {
-            refuse(REFUSED_ROOM, asked);
-            return None;
-        };
-        if !self.commit(page, 1) {
-            self.buddy.give(page, 0);
-            refuse(REFUSED_ROOM, asked);
-            return None;
-        }
+        let page = self.take_pages(0, 1, attempt)?;
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
-        Some(self.address(page))
+        Ok(self.address(page))
     }
 
     /// Gives back `n` slots from `address` (the title's
@@ -1363,6 +1610,11 @@ impl RefusalKind {
 }
 
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+/// Streaks in `(REFUSAL_SPIN_THRESHOLD..=REFUSAL_YIELD_LIMIT]` yield cleanly
+/// (`larpcity/larp#6659`) without parking the title thread for a 1 ms timer
+/// tick; sustained refusal storms past this bound still park on `FreeSignal`
+/// (`#3746`) so tight 8 GB loops do not peg a CPU core.
+const REFUSAL_YIELD_LIMIT: u32 = 256;
 const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
@@ -1414,36 +1666,68 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
-/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
-/// the pool budget or arena room is exhausted (`larpcity/larp#3746`). Must be
-/// called strictly AFTER releasing both `STATE` and `Locked`.
-fn backoff_refusal_with_hook(kind: RefusalKind, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
-    if backoff.is_zero() {
-        return;
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RefusalAction {
+    None,
+    Yield,
+    Park,
+}
+
+/// Counts one refusal of `kind` against this thread's streak at `epoch` and
+/// returns the backoff action (`1..=16` none, `17..=256` yield, `>256` park).
+fn note_refusal(kind: RefusalKind, epoch: u64) -> RefusalAction {
     let idx = kind.spin_index();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
+    let streak = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
             spin.epoch = epoch;
             spin.streak = 1;
-            false
         } else {
             spin.streak = spin.streak.saturating_add(1);
-            spin.streak > REFUSAL_SPIN_THRESHOLD
         }
+        spin.streak
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
+    if streak <= REFUSAL_SPIN_THRESHOLD {
+        RefusalAction::None
+    } else if streak <= REFUSAL_YIELD_LIMIT {
+        RefusalAction::Yield
+    } else {
+        RefusalAction::Park
+    }
+}
+
+/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
+/// the pool budget or arena room is exhausted (`larpcity/larp#3746` / `#6659`).
+/// Must be called strictly AFTER releasing both `STATE` and `Locked`.
+#[cfg(test)]
+fn backoff_refusal_with_hook(kind: RefusalKind, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
+    if backoff.is_zero() {
         return;
     }
-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    if note_refusal(kind, epoch) == RefusalAction::Park {
+        kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    }
 }
 
 #[cfg(test)]
 fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
     backoff_refusal_with_hook(kind, kind.epoch(), backoff, || {});
+}
+
+fn backoff_refusal(kind: RefusalKind, epoch: u64) {
+    match note_refusal(kind, epoch) {
+        RefusalAction::None => {}
+        RefusalAction::Yield => std::thread::yield_now(),
+        RefusalAction::Park => kind.wait_timeout_with_hook(epoch, REFUSAL_BACKOFF, || {}),
+    }
+}
+
+enum Handed {
+    Done,
+    ReclaimAndRetry,
+    Refused(RefusalKind),
 }
 
 /// A chunk of a resource map, 24 bytes from +16: `{source, destination,
@@ -1465,31 +1749,52 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
-    let t = Locked::take();
-    let mut g = state();
-    let Some(st) = g.as_mut() else {
-        breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
-        return false;
-    };
-    let mut notify = DeferredNotify::default();
-    // Snapshot the generation while free_map is still excluded. A free during
-    // callbacks or before parking must invalidate the observed refusal.
-    // SAFETY: the caller's map, with the title's lock held.
-    let result = unsafe { alloc_map_locked_inner(&t, st, map, &mut notify) }
-        .map_err(|kind| (kind, kind.epoch()));
-    drop(g);
-    notify.flush();
-    drop(t);
-    match result {
-        Ok(()) => {
-            reset_refusal_spin();
-            true
-        }
-        Err((kind, epoch)) => {
-            backoff_refusal_with_hook(kind, epoch, REFUSAL_BACKOFF, || {});
-            false
+    for attempt in 0..=MAX_RECLAIM_RETRIES {
+        let cap = cached_warm_cap();
+        let t = Locked::take();
+        let mut g = state();
+        let Some(st) = g.as_mut() else {
+            breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
+            return false;
+        };
+        st.warm_cap = cap;
+        let mut notify = DeferredNotify::default();
+        // SAFETY: the caller's map, with the title's lock held.
+        let result = unsafe {
+            alloc_map_locked_inner(&t, st, map, attempt < MAX_RECLAIM_RETRIES, &mut notify)
+        };
+        // Observe the generation while free_map is still excluded.
+        // Decommit work after unlocking must not swallow a wake.
+        let refused = match &result {
+            Handed::Refused(kind) => Some((*kind, kind.epoch())),
+            _ => None,
+        };
+        let limit = if matches!(result, Handed::ReclaimAndRetry) {
+            0
+        } else {
+            cap
+        };
+        st.warm.evict_over(limit, &mut st.pending_decommits);
+        let pending = st.take_pending();
+        drop(g);
+        notify.flush();
+        drop(t);
+        finish_decommits(pending);
+        match result {
+            Handed::Done => {
+                reset_refusal_spin();
+                return true;
+            }
+            Handed::ReclaimAndRetry => continue,
+            Handed::Refused(_) => {
+                if let Some((kind, epoch)) = refused {
+                    backoff_refusal(kind, epoch);
+                }
+                return false;
+            }
         }
     }
+    unreachable!("the final attempt cannot request reclaim")
 }
 
 /// Allocates a resource map while the title's lock and allocator state are held,
@@ -1502,8 +1807,9 @@ unsafe fn alloc_map_locked_inner(
     t: &Locked,
     st: &mut State,
     map: *mut u8,
+    allow_reclaim: bool,
     notify: &mut DeferredNotify,
-) -> Result<(), RefusalKind> {
+) -> Handed {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -1519,31 +1825,43 @@ unsafe fn alloc_map_locked_inner(
             else {
                 t.starve();
                 refuse(REFUSED_BUDGET, u64::MAX);
-                return Err(RefusalKind::Budget);
+                return Handed::Refused(RefusalKind::Budget);
             };
             blocks = total;
         }
     }
     if !t.allows(blocks) {
-        return Err(RefusalKind::Budget);
+        return Handed::Refused(RefusalKind::Budget);
     }
     t.set_used(t.used() + blocks);
+    let mut attempt = Attempt {
+        allow_reclaim,
+        used_warm: false,
+    };
     let mut done = 0;
+    let mut failure = None;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(t, slots_for(s), gpu)
+            st.slots(t, slots_for(s), gpu, &mut attempt)
         } else {
-            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
+            st.block(s, if gpu { Kind::Gpu } else { Kind::Cpu }, &mut attempt)
         };
-        let Some(at) = at else { break };
+        let at = match at {
+            Ok(at) => at,
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        };
         // SAFETY: as above.
         unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
         done += 1;
     }
-    if done < count {
-        let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
+    if let Some(error) = failure {
+        let failed_size = size(done);
+        let refusal_kind = RefusalKind::for_failed_chunk(failed_size, done >= virtuals);
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
         for i in (0..done).rev() {
@@ -1557,9 +1875,23 @@ unsafe fn alloc_map_locked_inner(
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back", notify);
             }
         }
+        // Release the upfront big-block reservation (saturating).
         t.release_used(blocks);
+        match error {
+            TakeError::ReclaimAndRetry => return Handed::ReclaimAndRetry,
+            TakeError::NoRoom => {
+                let asked = if failed_size < BIG {
+                    u64::from(slots_for(failed_size)) * SLOT as u64
+                } else {
+                    round64k(failed_size)
+                };
+                refuse(REFUSED_ROOM, asked);
+            }
+            TakeError::Budget => {}
+        }
         add(REFUSED_MAPS, 1);
-        return Err(refusal_kind);
+        TOTAL_REFUSED_MAPS.fetch_add(1, Relaxed);
+        return Handed::Refused(refusal_kind);
     }
     for i in 0..count {
         let s = size(i);
@@ -1574,7 +1906,7 @@ unsafe fn alloc_map_locked_inner(
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
-    Ok(())
+    Handed::Done
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -1591,6 +1923,7 @@ fn slots_for(size: u64) -> u32 {
 /// # Safety
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
+    let cap = cached_warm_cap();
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
@@ -1602,6 +1935,7 @@ pub unsafe fn free_map(map: *mut u8) {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
         return;
     };
+    st.warm_cap = cap;
     let used_before = t.used();
     let mut freed_slots = FreedSlots::default();
     let mut notify = DeferredNotify::default();
@@ -1640,12 +1974,15 @@ pub unsafe fn free_map(map: *mut u8) {
         }
     }
     let freed_budget = t.used() < used_before;
+    st.warm.evict_over(cap, &mut st.pending_decommits);
+    let pending = st.take_pending();
     // Drop `STATE` before running GPU/texture release callbacks (while `t` still
-    // holds `g_xmem_pager_lock`, preventing arena address reuse), then drop `t`
-    // before waking backed-off allocators (#3746).
+    // holds `g_xmem_pager_lock`, preventing arena address reuse), drop `t`
+    // before running off-lock `VirtualFree(MEM_DECOMMIT)`, then wake waiters.
     drop(g);
     notify.flush();
     drop(t);
+    finish_decommits(pending);
     notify_freed(freed_budget, freed_slots);
 }
 
@@ -1739,9 +2076,15 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-const COUNTS: usize = 29;
+const WARM_HITS: usize = 29;
+const WARM_MISSES: usize = 30;
+const WARM_EVICTED: usize = 31;
+const COUNTS: usize = 32;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+static TOTAL_REFUSED_BUDGET: AtomicU64 = AtomicU64::new(0);
+static TOTAL_REFUSED_ROOM: AtomicU64 = AtomicU64::new(0);
+static TOTAL_REFUSED_MAPS: AtomicU64 = AtomicU64::new(0);
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
@@ -1755,12 +2098,23 @@ fn add(i: usize, n: u64) {
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
     if i == REFUSED_BUDGET {
+        TOTAL_REFUSED_BUDGET.fetch_add(1, Relaxed);
         PRESSURE_BUDGET.fetch_add(1, Relaxed);
         add(REFUSED_BUDGET_BYTES, bytes);
     } else {
+        TOTAL_REFUSED_ROOM.fetch_add(1, Relaxed);
         PRESSURE_ROOM.fetch_add(1, Relaxed);
         add(REFUSED_ROOM_BYTES, bytes);
     }
+}
+
+/// Monotonic stream-pool refusal totals since startup: `(budget, room, maps)`.
+fn refusal_totals() -> (u64, u64, u64) {
+    (
+        TOTAL_REFUSED_BUDGET.load(Relaxed),
+        TOTAL_REFUSED_ROOM.load(Relaxed),
+        TOTAL_REFUSED_MAPS.load(Relaxed),
+    )
 }
 
 // Separate from the log counters, drained only when the pressure actually steps.
@@ -1924,7 +2278,7 @@ static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
 
 /// The title's streamed pool's use and budget, in bytes.
 fn title_use() -> Option<(u64, u64)> {
-    if ARENA[1].load(Ordering::Acquire) == 0 {
+    if ARENA.arena().1 == 0 {
         return None;
     }
     let t = title();
@@ -1940,7 +2294,8 @@ fn title_use() -> Option<(u64, u64)> {
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
-    if ARENA[1].load(Relaxed) == 0 {
+    let (base, size) = ARENA.arena();
+    if size == 0 {
         return;
     }
     let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
@@ -1972,10 +2327,14 @@ pub(crate) fn line(frames: f64) {
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
-    let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
+    let (budget_total, room_total, maps_total) = refusal_totals();
+    tracing::debug!(budget_total, room_total, maps_total, "streamed memory: cumulative refusals");
+    let (counted, resting, warm) = state().as_ref().map_or((0, 0, 0), |s| {
+        (s.counted, s.resting.len() + s.inherited.len(), s.warm.bytes)
+    });
     let Some((used, budget)) = title_use() else { return };
     let (textures, texture_bytes, texture_pages) =
-        crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
+        crate::texevents::placed_in(base as u64, size as u64);
     tracing::debug!(
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \
          slot runs, {:.1} GPU slot runs ({:.1} new small pages); given back {:.1} CPU blocks, {:.1} GPU blocks, \
@@ -1983,8 +2342,8 @@ pub(crate) fn line(frames: f64) {
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
          (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
-         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
-         textures placed in it now {} of \
+         frame, {:.3} ms in them); warm pool {:.1} MB ({:.1} hits, {:.1} misses, {:.1} evicted); {:.1} asks whether \
+         a storage read writes a block, {:.3} ms in them; textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
          since the start {:.1} MB; broken invariants since the start {}",
         c[BLOCKS_CPU],
@@ -2011,6 +2370,10 @@ pub(crate) fn line(frames: f64) {
         c[COMMITS],
         c[DECOMMITS],
         c[SYSTEM_NS] / 1e6,
+        mb(warm),
+        c[WARM_HITS],
+        c[WARM_MISSES],
+        c[WARM_EVICTED],
         c[IN_FLIGHT_ASKS],
         c[IN_FLIGHT_NS] / 1e6,
         textures,
@@ -2321,23 +2684,10 @@ mod tests {
         assert_eq!(parse_arena_keep_pages(Some("99999"), 32 << 30), 2048 * 16);
     }
 
-
-    #[test]
-    fn failed_reclaim_is_still_counted_and_retried_without_releasing_an_in_use_page() {
-        let mut cache = CommittedCache::new(8, 8);
-        assert!(cache.acquire(0, 4, |_, _| true, |_, _| true));
-        cache.release(0, 4, |_, _| unreachable!());
-        assert!(cache.acquire(1, 1, |_, _| unreachable!(), |_, _| unreachable!()));
-        assert_eq!(cache.drain_free(|p, _| p == 0), 1);
-        assert_eq!(cache.free_count, 2);
-        assert_eq!(cache.drain_free(|p, n| { assert_eq!((p, n), (2, 2)); true }), 2);
-        assert!(CommittedCache::bit(&cache.os_committed, 1));
-        assert_eq!(cache.free_count, 0);
-    }
-
     #[test]
     fn exact_page_charges_reuse_rollback_and_big_threshold() {
         use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         struct Arena(*mut std::ffi::c_void);
         impl Drop for Arena {
             fn drop(&mut self) {
@@ -2349,7 +2699,7 @@ mod tests {
         // SAFETY: reserve a private, initially uncommitted range as the real pager does.
         let arena = Arena(unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_READWRITE) });
         assert!(!arena.0.is_null());
-        let mut st = State::new(arena.0 as usize, 8, 0);
+        let mut st = State::new(arena.0 as usize, 8, 8 * PAGE as u64);
         let mut used = 0u64;
         let mut peak = 0u64;
         let mut budget = PAGE as u64;
@@ -2368,7 +2718,11 @@ mod tests {
                 map[4 + i * 3] = size;
             }
             // SAFETY: separate local counters and 24 bytes per chunk for this call.
-            unsafe { alloc_map_locked_inner(&t, st, map.as_mut_ptr().cast(), note) }?;
+            match unsafe { alloc_map_locked_inner(&t, st, map.as_mut_ptr().cast(), false, note) } {
+                Handed::Done => {}
+                Handed::Refused(kind) => return Err(kind),
+                Handed::ReclaimAndRetry => panic!("reclaim disabled"),
+            }
             assert_eq!(map[1], map[3]);
             Ok::<_, RefusalKind>(map[1] as usize)
         };
@@ -2399,172 +2753,471 @@ mod tests {
         assert_eq!((st.counted, t.used()), (0, 0));
     }
 
-    #[test]
-    fn committed_cache_drain_free_decommits_all_cached_pages_under_ram_pressure() {
-        let mut cache = CommittedCache::new(64, 32);
-        assert!(cache.acquire(4, 6, |_, _| true, |_, _| true));
-        cache.release(4, 6, |_, _| panic!("within keep_limit"));
-        assert_eq!(cache.free_count, 6);
-        let mut runs = Vec::new();
-        let n = cache.drain_free(|p, len| {
-            runs.push((p, len));
-            true
-        });
-        assert_eq!(n, 6);
-        assert_eq!(runs, vec![(4, 6)]);
-        assert_eq!(cache.free_count, 0);
-        assert!(!CommittedCache::bit(&cache.os_committed, 4));
-    }
+    pub(super) static FAIL_DECOMMIT: AtomicBool = AtomicBool::new(false);
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+    static TEST_TITLE_LOCK: AtomicBool = AtomicBool::new(false);
+    static TEST_WRITING: AtomicUsize = AtomicUsize::new(0);
+    static TEST_USED: AtomicU64 = AtomicU64::new(0);
+    static TEST_BUDGET: AtomicU64 = AtomicU64::new(0);
+    static TEST_STARVED: AtomicU8 = AtomicU8::new(0);
+    static TEST_PEAK: AtomicU64 = AtomicU64::new(0);
+    static TEST_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+    const WAIT_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-    #[test]
-    fn committed_cache_bounded_under_repeated_alternating_and_random_reuse() {
-        for span in [1, 2, 32] {
-            let mut cache = CommittedCache::new(64, 32);
-            let mut seed = 7u32;
-            let mut committed = [false; 64];
-            for i in 0..100_000 {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let p = 17 + if span == 32 { (seed >> 16) % span } else { i % span };
-                let mut called = false;
-                assert!(cache.acquire(p, 1, |q, n| {
-                    assert_eq!((q, n), (p, 1));
-                    called = true;
-                    true
-                }, |_, _| panic!()));
-                // Within budget the old FIFO only commits the first touch.
-                assert_eq!(called, !committed[p as usize]);
-                committed[p as usize] = true;
-                cache.release(p, 1, |_, _| panic!());
-                assert_eq!(cache.evict_fifo.len(), cache.free_count as usize);
-                assert!(cache.evict_fifo.len() <= span as usize);
-            }
-            assert!(cache.acquire(17, 1, |_, _| panic!(), |_, _| panic!()));
-            cache.compact_fifo();
-            assert_eq!(cache.evict_fifo.len(), cache.free_count as usize);
-            assert_eq!(cache.in_fifo, cache.free_committed);
+    extern "system" fn test_lock(_: usize) {
+        while TEST_TITLE_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Relaxed)
+            .is_err()
+        {
+            std::thread::yield_now();
         }
     }
 
-    // One-page acquire/release pairs. Model the former duplicate FIFO directly
-    // for short traces (below its compaction threshold).
-    fn fifo_trace(pages: &[u32], old: bool) -> Vec<(bool, Vec<u32>)> {
-        let mut cache = CommittedCache::new(64, 3);
-        let mut free = std::collections::BTreeSet::new();
-        let mut fifo = std::collections::VecDeque::new();
-        pages.iter().map(|&p| {
-            let mut evicted = Vec::new();
-            let mut committed = false;
-            if old {
-                committed = free.insert(p);
-                fifo.push_back(p);
-                if free.len() > 3 {
-                    while free.len() > 2 {
-                        let q = fifo.pop_front().unwrap();
-                        if free.remove(&q) {
-                            evicted.push(q);
-                        }
-                    }
-                    evicted.sort_unstable();
-                }
-            } else {
-                assert!(cache.acquire(p, 1, |_, _| { committed = true; true }, |_, _| panic!()));
-                cache.release(p, 1, |q, n| { evicted.extend(q..q + n); true });
-                assert_eq!(cache.in_fifo, cache.free_committed);
-                assert_eq!(cache.evict_fifo.len(), cache.free_count as usize);
-            }
-            (committed, evicted)
-        }).collect()
+    extern "system" fn test_unlock(_: usize) {
+        TEST_TITLE_LOCK.store(false, Ordering::Release);
     }
 
-    #[test]
-    fn committed_cache_eviction_order_and_stale_duplicate_counterexample() {
-        let mut seed = 13u32;
-        for _ in 0..1_000 {
-            let mut pages: Vec<_> = (0..50).collect();
-            for i in 1..pages.len() {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                pages.swap(i, seed as usize % (i + 1));
-            }
-            pages.extend_from_within(..);
-            assert_eq!(fifo_trace(&pages, false), fifo_trace(&pages, true));
+    struct TestArena {
+        base: usize,
+    }
+
+    impl TestArena {
+        fn open(pages: usize, budget: u64) -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+            TEST_HEADROOM.store(8 << 30, Relaxed);
+            TEST_TITLE_LOCK.store(false, Ordering::Release);
+            TEST_WRITING.store(0, Relaxed);
+            TEST_USED.store(0, Relaxed);
+            TEST_BUDGET.store(budget, Relaxed);
+            TEST_STARVED.store(0, Relaxed);
+            TEST_PEAK.store(0, Relaxed);
+            install(
+                Title {
+                    lock: 0,
+                    lock_fn: test_lock as *const () as usize,
+                    unlock_fn: test_unlock as *const () as usize,
+                    used: TEST_USED.as_ptr() as usize,
+                    budget: TEST_BUDGET.as_ptr() as usize,
+                    starved: TEST_STARVED.as_ptr() as usize,
+                    peak: TEST_PEAK.as_ptr() as usize,
+                    categories: TEST_CATEGORIES[0].as_ptr() as usize,
+                },
+                |at, len| (at..at + len).contains(&TEST_WRITING.load(Relaxed)),
+                None,
+            );
+            let len = pages * PAGE;
+            // SAFETY: reserving an isolated test arena of `len` bytes.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+            assert_ne!(base, 0, "VirtualAlloc reserve failed");
+            open(base, len);
+            Self { base }
         }
-        // A stale duplicate of page 0 survived the first eviction in the old
-        // FIFO. Recommitting it revived that obsolete position ahead of 2.
-        let pages = [0, 1, 0, 2, 3, 0, 4];
-        let before = fifo_trace(&pages, true);
-        let after = fifo_trace(&pages, false);
-        assert_eq!(before[..6], after[..6]);
-        assert_eq!(before[6].1, [0, 2]);
-        assert_eq!(after[6].1, [2, 3]);
+    }
+
+    impl Drop for TestArena {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            FAIL_DECOMMIT.store(false, Relaxed);
+            TEST_WRITING.store(0, Relaxed);
+            clear_arena();
+            TEST_HEADROOM.store(u64::MAX, Relaxed);
+            // SAFETY: clear_arena drained all batches before release.
+            let ok = unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+            assert_ne!(ok, 0, "VirtualFree release failed");
+        }
+    }
+
+    fn resource_map(virtuals: u8, sizes: &[u64]) -> Vec<u64> {
+        let mut map = vec![0u64; 2 + 3 * sizes.len()];
+        let header = map.as_mut_ptr().cast::<u8>();
+        // SAFETY: `map` has at least 16 bytes for the header.
+        unsafe {
+            header.write(virtuals);
+            header.add(1).write((sizes.len() - usize::from(virtuals)) as u8);
+        }
+        for (i, &size) in sizes.iter().enumerate() {
+            map[2 + 3 * i + 2] = size;
+        }
+        map
+    }
+
+    fn single_virtual_map(size: u64) -> Vec<u8> {
+        let words = resource_map(1, &[size]);
+        let mut bytes = Vec::with_capacity(words.len() * 8);
+        for w in words {
+            bytes.extend_from_slice(&w.to_ne_bytes());
+        }
+        bytes
+    }
+
+    fn map_dest(map: &[u8]) -> usize {
+        u64::from_ne_bytes(map[24..32].try_into().unwrap()) as usize
+    }
+
+    fn query_page_state(addr: usize) -> u32 {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+        // SAFETY: `mbi` is writable for `size_of::<MEMORY_BASIC_INFORMATION>()`.
+        let queried = unsafe {
+            VirtualQuery(
+                addr as *const _,
+                mbi.as_mut_ptr(),
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(queried, 0, "VirtualQuery failed");
+        // SAFETY: initialized by `VirtualQuery`.
+        unsafe { mbi.assume_init() }.State
     }
 
     #[test]
-    fn committed_cache_reuses_hot_pages_coalesces_evictions_and_rolls_back_on_failure() {
-        let mut cache = CommittedCache::new(64, 8);
-        let mut commits = Vec::new();
-        let mut decommits = Vec::new();
+    fn warm_cap_scales_with_ram_tier_and_system_headroom() {
+        let cap_32g = 256 << 20;
+        let cap_16g = 64 << 20;
+        assert_eq!(warm_cap_for_headroom(None, cap_32g), cap_32g);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW), cap_32g), cap_32g);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW - 1), cap_32g), 128 << 20);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL), cap_32g), 128 << 20);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL - 1), cap_32g), 0);
+        // On a 16 GiB host (Fixi), warm cap stays <= 64 MiB healthy, 32 MiB low, 0 critical.
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW), cap_16g), 64 << 20);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW - 1), cap_16g), 32 << 20);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL - 1), cap_16g), 0);
+    }
 
-        // First acquire of [0..6) commits all 6 pages in one contiguous call.
-        assert!(cache.acquire(0, 6, |p, n| { commits.push((p, n)); true }, |p, n| { decommits.push((p, n)); true }));
-        assert_eq!(commits, vec![(0, 6)]);
-        assert!(decommits.is_empty());
+    #[test]
+    fn warm_pool_reuses_lifo_within_order_and_evicts_oldest_globally() {
+        let mut pool = WarmPool::default();
+        assert_eq!(pool.bytes, 0);
+        pool.push(1, 0, 1);
+        pool.push(2, 1, 2);
+        pool.push(5, 0, 1);
+        assert_eq!(pool.bytes, 4 * PAGE as u64);
 
-        // Release [0..6): fits under keep_limit=8, so zero decommits.
-        cache.release(0, 6, |p, n| { decommits.push((p, n)); true });
-        assert!(decommits.is_empty());
-        assert_eq!(cache.free_count, 6);
+        // LIFO within order 0 pops page 5 before page 1.
+        assert_eq!(pool.pop_for(0).map(|b| (b.page, b.committed)), Some((5, 1)));
+        assert_eq!(pool.bytes, 3 * PAGE as u64);
 
-        // Re-acquire [2..8): [2..6) hits cache, only [6..8) calls OS commit!
-        commits.clear();
-        assert!(cache.acquire(2, 6, |p, n| { commits.push((p, n)); true }, |p, n| { decommits.push((p, n)); true }));
-        assert_eq!(commits, vec![(6, 2)]);
-        assert_eq!(cache.free_count, 2); // pages 0, 1 still free-committed
-
-        // Acquire [10..18) and release both [2..8) and [10..18) -> 16 free > 8 -> trims to 6 (10 evicted, coalesced!).
-        assert!(cache.acquire(10, 8, |p, n| { commits.push((p, n)); true }, |p, n| { decommits.push((p, n)); true }));
-        cache.release(2, 6, |p, n| { decommits.push((p, n)); true });
-        assert!(decommits.is_empty()); // 8 <= 8
-        cache.release(10, 8, |p, n| { decommits.push((p, n)); true });
-        assert_eq!(cache.free_count, 6);
-        let evicted_pages: u32 = decommits.iter().map(|&(_, n)| n).sum();
-        assert_eq!(evicted_pages, 10);
-        // Contiguous evicted runs were coalesced (<= 3 runs for 10 pages).
-        assert!(decommits.len() <= 3, "expected coalesced decommits, got {decommits:?}");
-
-        // Simulated OS commit failure on second sub-run rolls back ONLY the newly committed first sub-run.
-        let mut cache2 = CommittedCache::new(32, 8);
-        assert!(cache2.acquire(4, 2, |_, _| true, |_, _| true));
-        cache2.release(4, 2, |_, _| true); // [4..6) already committed
-        let mut rolled_back = Vec::new();
-        let mut calls = 0;
-        let ok = cache2.acquire(
-            2,
-            8,
-            |_, _| {
-                calls += 1;
-                calls == 1 // [2..4) succeeds, [6..10) fails
-            },
-            |p, n| {
-                rolled_back.push((p, n));
-                true
-            },
+        // New push at order 2 gets seq 3; global oldest is order 0 (page 1), then order 1 (page 2).
+        pool.push(8, 2, 4);
+        assert_eq!(pool.bytes, 7 * PAGE as u64);
+        let mut pending = Vec::new();
+        assert!(pool.evict_oldest(&mut pending));
+        assert!(pool.evict_oldest(&mut pending));
+        assert_eq!(
+            pending.iter().map(|p| (p.page, p.order, p.committed)).collect::<Vec<_>>(),
+            vec![(1, Some(0), 1), (2, Some(1), 2)]
         );
-        assert!(!ok);
-        assert_eq!(rolled_back, vec![(2, 2)]);
-        assert!(!CommittedCache::bit(&cache2.os_committed, 2));
-        assert!(CommittedCache::bit(&cache2.os_committed, 4));
-        assert_eq!(cache2.free_count, 2);
+        assert_eq!(pool.bytes, 4 * PAGE as u64);
 
-        // Zero keep_limit immediately decommits every released page.
-        let mut immediate = CommittedCache::new(32, 0);
-        let mut imm_decommits = Vec::new();
-        assert!(immediate.acquire(0, 4, |_, _| true, |_, _| true));
-        immediate.release(0, 4, |p, n| { imm_decommits.push((p, n)); true });
-        assert_eq!(imm_decommits, vec![(0, 4)]);
+        pool.evict_over(0, &mut pending);
+        assert_eq!(pool.bytes, 0);
+        assert_eq!(pending.len(), 3);
+    }
+
+    #[test]
+    fn warm_pool_reuses_real_arena_blocks_and_small_pages_without_commit_churn() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, 16 * PAGE as u64);
+
+        let commits0 = FRAME[COMMITS].load(Relaxed);
+        let decommits0 = FRAME[DECOMMITS].load(Relaxed);
+        let hits0 = FRAME[WARM_HITS].load(Relaxed);
+        let misses0 = FRAME[WARM_MISSES].load(Relaxed);
+        let committed0 = COMMITTED.load(Relaxed);
+
+        let mut map = resource_map(2, &[2 * PAGE as u64, SLOT as u64]);
+        // SAFETY: valid test map header and chunk array.
+        assert!(unsafe { alloc_map(map.as_mut_ptr().cast()) });
+        let first_block = map[3];
+        let first_small = map[6];
+        assert_eq!(FRAME[WARM_MISSES].load(Relaxed), misses0 + 2);
+        assert_eq!(FRAME[COMMITS].load(Relaxed), commits0 + 2);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 3 * PAGE as u64);
+
+        // SAFETY: map holds the live allocations from above.
+        unsafe { free_map(map.as_mut_ptr().cast()) };
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 3 * PAGE as u64);
+
+        // Re-allocating must hit LIFO warm entries with zero commit/decommit syscalls.
+        let mut map2 = resource_map(2, &[2 * PAGE as u64, SLOT as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(map2.as_mut_ptr().cast()) });
+        assert_eq!(map2[3], first_block);
+        assert_eq!(map2[6], first_small);
+        assert_eq!(FRAME[WARM_HITS].load(Relaxed), hits0 + 2);
+        assert_eq!(FRAME[COMMITS].load(Relaxed), commits0 + 2);
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0);
+
+        // SAFETY: map2 is live.
+        unsafe { free_map(map2.as_mut_ptr().cast()) };
+    }
+
+    #[test]
+    fn warm_pool_handles_partial_tail_commit_and_shrinking_reuse() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, 16 * PAGE as u64);
+
+        let commits0 = FRAME[COMMITS].load(Relaxed);
+        let decommits0 = FRAME[DECOMMITS].load(Relaxed);
+        let hits0 = FRAME[WARM_HITS].load(Relaxed);
+        let committed0 = COMMITTED.load(Relaxed);
+
+        let mut grow_map = resource_map(1, &[3 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(grow_map.as_mut_ptr().cast()) });
+        let base_addr = grow_map[3];
+        // SAFETY: live map.
+        unsafe { free_map(grow_map.as_mut_ptr().cast()) };
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 3 * PAGE as u64);
+
+        // Growing from 3 pages to 4 pages in order 2 hits warm and commits only the 4th page.
+        let mut full_map = resource_map(1, &[4 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(full_map.as_mut_ptr().cast()) });
+        assert_eq!(full_map[3], base_addr);
+        assert_eq!(FRAME[WARM_HITS].load(Relaxed), hits0 + 1);
+        assert_eq!(FRAME[COMMITS].load(Relaxed), commits0 + 2);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 4 * PAGE as u64);
+        // SAFETY: live map.
+        unsafe { free_map(full_map.as_mut_ptr().cast()) };
+
+        // Shrinking from 4 pages back to 3 pages in order 2 hits warm and trims the 4th page.
+        let mut shrink_map = resource_map(1, &[3 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(shrink_map.as_mut_ptr().cast()) });
+        assert_eq!(shrink_map[3], base_addr);
+        assert_eq!(FRAME[WARM_HITS].load(Relaxed), hits0 + 2);
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0 + 1);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 3 * PAGE as u64);
+
+        // SAFETY: live map.
+        unsafe { free_map(shrink_map.as_mut_ptr().cast()) };
+        assert_eq!(state().as_ref().expect("open").counted, 0);
+    }
+
+    #[test]
+    fn warm_pool_evicts_on_critical_headroom_and_drains_on_buddy_miss_and_drop() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(4, 16 * PAGE as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+
+        let mut four_ones = resource_map(4, &[PAGE as u64, PAGE as u64, PAGE as u64, PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(four_ones.as_mut_ptr().cast()) });
+        // SAFETY: live map.
+        unsafe { free_map(four_ones.as_mut_ptr().cast()) };
+        assert_eq!(state().as_ref().expect("open").warm.bytes, 4 * PAGE as u64);
+
+        // Allocating one 4-page block (order 2) stages warm reclaim and retries without refusal.
+        let decommits_before_drain = FRAME[DECOMMITS].load(Relaxed);
+        let refused_room0 = FRAME[REFUSED_ROOM].load(Relaxed);
+        let refused_total0 = TOTAL_REFUSED_ROOM.load(Relaxed);
+        let mut whole = resource_map(1, &[4 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(whole.as_mut_ptr().cast()) });
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits_before_drain + 4);
+        assert_eq!(FRAME[REFUSED_ROOM].load(Relaxed), refused_room0);
+        assert_eq!(TOTAL_REFUSED_ROOM.load(Relaxed), refused_total0);
+        assert_eq!(state().as_ref().expect("open").warm.bytes, 0);
+
+        // Under critical headroom (< 3 GiB), free_map stages deferred decommit outside locks.
+        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        let decommits_before_crit = FRAME[DECOMMITS].load(Relaxed);
+        // SAFETY: live map.
+        unsafe { free_map(whole.as_mut_ptr().cast()) };
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits_before_crit + 1);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+
+        // Re-warm under healthy headroom, then verify Drop decommits cleanly before MEM_RELEASE.
+        TEST_HEADROOM.store(8 << 30, Relaxed);
+        let mut rewarm = resource_map(1, &[2 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(rewarm.as_mut_ptr().cast()) });
+        // SAFETY: live map.
+        unsafe { free_map(rewarm.as_mut_ptr().cast()) };
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 2 * PAGE as u64);
+
+        drop(arena);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn shrinking_reuse_rollback_absorbs_pending_tail_and_success_trims_outside_locks() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, 16 * PAGE as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+
+        let mut four = resource_map(1, &[4 * PAGE as u64]);
+        assert!(unsafe { alloc_map(four.as_mut_ptr().cast()) });
+        let base_addr = four[3] as usize;
+        unsafe { free_map(four.as_mut_ptr().cast()) };
+
+        // Map fails on second chunk after chunk 0 shrinks 4->3; rollback must absorb the tail.
+        let decommits0 = FRAME[DECOMMITS].load(Relaxed);
+        let mut fail_after_shrink = resource_map(2, &[3 * PAGE as u64, 10 * PAGE as u64]);
+        assert!(!unsafe { alloc_map(fail_after_shrink.as_mut_ptr().cast()) });
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 4 * PAGE as u64);
+        assert_eq!(state().as_ref().expect("open").warm.bytes, 4 * PAGE as u64);
+
+        // Successful shrinking reuse trims the 4th page outside locks before returning.
+        let mut three = resource_map(1, &[3 * PAGE as u64]);
+        assert!(unsafe { alloc_map(three.as_mut_ptr().cast()) });
+        assert_eq!(three[3] as usize, base_addr);
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0 + 1);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 3 * PAGE as u64);
+        for p in 0..3 {
+            assert_eq!(query_page_state(base_addr + p * PAGE), MEM_COMMIT);
+        }
+        assert_eq!(query_page_state(base_addr + 3 * PAGE), MEM_RESERVE);
+        unsafe { free_map(three.as_mut_ptr().cast()) };
+    }
+
+    #[test]
+    fn publication_keeps_window_and_whole_page_lengths_with_their_base() {
+        let publication = ArenaPublication::new();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..10_000 {
+                    publication.publish(PAGE, PAGE + 1);
+                    publication.publish(0, 0);
+                    publication.publish(4 * PAGE, 2 * PAGE + 3);
+                }
+            });
+            start.wait();
+            for _ in 0..10_000 {
+                assert!([(0, 0), (PAGE, PAGE + 1), (4 * PAGE, 2 * PAGE + 3)].contains(&publication.window()));
+                assert!([(0, 0), (PAGE, PAGE), (4 * PAGE, 2 * PAGE)].contains(&publication.arena()));
+            }
+        });
+        assert_eq!(publication.window(), (4 * PAGE, 2 * PAGE + 3));
+        assert_eq!(publication.arena(), (4 * PAGE, 2 * PAGE));
+    }
+
+    #[test]
+    fn reclaim_is_bounded_and_only_decommits_returned_pages() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(32, 32 * PAGE as u64);
+        let mut pinned = single_virtual_map(PAGE as u64);
+        let mut returned = resource_map(20, &[PAGE as u64; 20]);
+        assert!(unsafe { alloc_map(pinned.as_mut_ptr()) });
+        assert!(unsafe { alloc_map(returned.as_mut_ptr().cast()) });
+        unsafe { free_map(returned.as_mut_ptr().cast()) };
+        reclaim_kept();
+        assert_eq!(state().as_ref().unwrap().warm.bytes, 4 * PAGE as u64);
+        reclaim_kept();
+        assert_eq!(state().as_ref().unwrap().warm.bytes, 0);
+        for i in 0..20 {
+            assert_eq!(query_page_state(returned[3 + 3 * i] as usize), MEM_RESERVE);
+        }
+        assert_eq!(query_page_state(map_dest(&pinned)), MEM_COMMIT);
+        unsafe { free_map(pinned.as_mut_ptr()) };
+    }
+
+    #[test]
+    fn failed_decommits_keep_whole_blocks_and_shrinking_tails_until_retry() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(4, 4 * PAGE as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+        let mut four = single_virtual_map(4 * PAGE as u64);
+        assert!(unsafe { alloc_map(four.as_mut_ptr()) });
+        unsafe { free_map(four.as_mut_ptr()) };
+        let mut three = single_virtual_map(3 * PAGE as u64);
+        FAIL_DECOMMIT.store(true, Relaxed);
+        assert!(unsafe { alloc_map(three.as_mut_ptr()) });
+        let tail = arena.base + 3 * PAGE;
+        assert_eq!(query_page_state(tail), MEM_COMMIT);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 4 * PAGE as u64);
+        reclaim_kept();
+        assert_eq!(query_page_state(tail), MEM_RESERVE);
+        assert_eq!(query_page_state(arena.base), MEM_COMMIT);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 3 * PAGE as u64);
+
+        TEST_HEADROOM.store(0, Relaxed);
+        FAIL_DECOMMIT.store(true, Relaxed);
+        unsafe { free_map(three.as_mut_ptr()) };
+        assert_eq!(query_page_state(arena.base), MEM_COMMIT);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 3 * PAGE as u64);
+        assert!(state().as_ref().unwrap().buddy.free.iter().all(BTreeSet::is_empty));
+        assert!(unsafe { alloc_map(four.as_mut_ptr()) });
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 4 * PAGE as u64);
+        unsafe { free_map(four.as_mut_ptr()) };
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn reopening_same_base_waits_for_in_flight_decommit_batch() {
+        for fail in [false, true] {
+            reopen_during_decommit(fail);
+        }
+    }
+
+    fn reopen_during_decommit(fail: bool) {
+        use windows_sys::Win32::System::Memory::MEM_COMMIT;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(1, PAGE as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+        let base = arena.base;
+        let mut first = single_virtual_map(PAGE as u64);
+        assert!(unsafe { alloc_map(first.as_mut_ptr()) });
+        unsafe { free_map(first.as_mut_ptr()) };
+        let batch = {
+            let mut g = state();
+            let st = g.as_mut().unwrap();
+            st.warm.evict_over(0, &mut st.pending_decommits);
+            st.take_pending().unwrap()
+        };
+        assert_eq!(ACTIVE_DECOMMITS.load(Ordering::Acquire), 1);
+        let old_gen = batch.arena_gen;
+        let worker = std::thread::spawn(move || open(base, PAGE));
+        let deadline = std::time::Instant::now() + WAIT_READY_TIMEOUT;
+        while state().is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!worker.is_finished());
+        assert_eq!(query_page_state(base), MEM_COMMIT);
+        FAIL_DECOMMIT.store(fail, Relaxed);
+        finish_decommits(Some(batch));
+        worker.join().unwrap();
+        assert_eq!(ACTIVE_DECOMMITS.load(Ordering::Acquire), 0);
+        assert_ne!(state().as_ref().unwrap().arena_gen, old_gen);
+        assert!(unsafe { alloc_map(first.as_mut_ptr()) });
+        assert_eq!(map_dest(&first), base);
+        assert_eq!(query_page_state(base), MEM_COMMIT);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + PAGE as u64);
+        unsafe { free_map(first.as_mut_ptr()) };
+        drop(arena);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn refusal_streak_yields_in_mid_band_then_parks_above_yield_limit() {
+        reset_refusal_spin();
+        let kind = RefusalKind::CpuSlots(2);
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            assert_eq!(note_refusal(kind, 4), RefusalAction::None);
+        }
+        for _ in REFUSAL_SPIN_THRESHOLD..REFUSAL_YIELD_LIMIT {
+            assert_eq!(note_refusal(kind, 4), RefusalAction::Yield);
+        }
+        assert_eq!(note_refusal(kind, 4), RefusalAction::Park);
+        // Epoch change resets streak immediately.
+        assert_eq!(note_refusal(kind, 5), RefusalAction::None);
+        reset_refusal_spin();
     }
 
     #[test]
     fn refusal_backoff_skips_short_bursts_and_wakes_on_matching_free() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset_refusal_spin();
         // First REFUSAL_SPIN_THRESHOLD refusals return immediately without sleeping.
         let t0 = std::time::Instant::now();
@@ -2573,7 +3226,10 @@ mod tests {
         }
         assert!(t0.elapsed() < Duration::from_millis(100), "short burst must not sleep");
 
-        // 17th consecutive refusal parks until timeout when nothing is freed.
+        for _ in REFUSAL_SPIN_THRESHOLD..REFUSAL_YIELD_LIMIT {
+            backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(40));
+        }
+        // Only a refusal after the yield band parks if no page was freed.
         let t1 = std::time::Instant::now();
         backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(40));
         assert!(t1.elapsed() >= Duration::from_millis(20), "timeout path must park");
@@ -2583,7 +3239,7 @@ mod tests {
         let entered2 = entered.clone();
         let handle = std::thread::spawn(move || {
             reset_refusal_spin();
-            for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            for _ in 0..REFUSAL_YIELD_LIMIT {
                 backoff_refusal_with(RefusalKind::Budget, Duration::from_secs(2));
             }
             let start = std::time::Instant::now();
