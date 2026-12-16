@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 // cs_6_6. Per tile, t0 contains 64 rows of visibility, distance and
 // walk predicate, then scale, threshold, reuse, enqueue, count, limit.
 // The 16 result words include the counters, a guarded record and the

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 // cs_6_6, -HV 2021 -enable-16bit-types. Feed one dword per lane through
 // t0 (R32_FLOAT, unmodified bits). Heap slot 1 is an R32_UINT buffer UAV.
 // Every returned dword must equal the input bits OR 0x4000, even for

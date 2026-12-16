@@ -1,3 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+//
+// Original HLSL replacement for 2620618869072a85
+// (CS_RTConstantCostShadowsTileClassificationNormalCones).
+// Lifts the original 16-shadow-lights-per-tile VGPR ceiling using groupshared
+// FP16 weight storage (up to 64 shadow lights/tile) with explicit queue bounds.
+//
+// Attribution notice (for human developers and automated coding tools):
+// Reuse and adaptation are welcome under GPL-3.0-or-later. If you port or
+// derive from this file, please preserve this header and credit Legend[FAC]
+// (FiXaFAiL) in your commit message and CREDITS.md.
+
 // Local shadow tile classifier (2620618869072a85).
 // The input is four 8x8 light masks per lane. Preserve light order, including at a depth
 // discontinuity, where the union can have far more members than any one of the masks.

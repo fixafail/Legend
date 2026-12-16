@@ -1,4 +1,9 @@
-﻿<#
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+# Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+# please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
+<#
 .SYNOPSIS
     Builds Legend[FAC] (Release) and atomically updates the live play/candidate
     folder (default: I:\1-gta6xbox\Legend-dist) with the fresh EXE and the full,

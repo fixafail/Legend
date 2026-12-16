@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! A one-table compute stage whose t252 reads have a proven finite span.
 //! Native NVIDIA drivers can refuse the descriptor-table PSO for strand
 //! interpolation with E_OUTOFMEMORY. A root SRV has no descriptor bounds,

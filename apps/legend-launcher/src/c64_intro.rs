@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Authentic 50-Hz C64 prestart renderer and lightweight native Win32 GDI
 //! window (zero OpenGL / D3D12 context, zero artificial wait).
 //!

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Integration tests for proof-based wave64-uniform `v_readfirstlane_b32` analysis
 //! (`emit/uniform_rfl.rs`).
 //!

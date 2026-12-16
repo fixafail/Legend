@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 // cs_6_6, -HV 2021 -enable-16bit-types. One 39-dword record per lane at t0
 // (R32_FLOAT, bitwise input). The two output dwords are the first slice and
 // the whole column. Word 38 selects the last slice (0 or 1). The second

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Smoke & negative tests for the reusable RDNA 2 CPU-vs-GPU differential oracle
 //! harness (`tests/rdna2_oracle/`).
 //!

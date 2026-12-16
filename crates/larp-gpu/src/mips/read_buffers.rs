@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! CPU destinations of large mip reads. Only the last Memory reference
 //! returns storage. The worker clears the entire allocation before publishing
 //! it. A miss always takes the ordinary zeroed allocation path.

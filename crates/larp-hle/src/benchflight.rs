@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Deterministic script-driven flythrough & scouting benchmark hook
 //! (`LARP_BENCH_FLIGHT=<route-file>` / `LARP_BENCH_SCOUT=1`) for build 1.0.2.1
 //! (RVAs from preferred base `0x140000000`).

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Launching `larp.exe` cleanly with strict zero-artificial-wait policy:
 //!
 //! - Warm cache (`shaders/` populated AND `created-pipelines.bin` present):

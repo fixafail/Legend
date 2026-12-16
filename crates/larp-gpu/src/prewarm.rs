@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Offline shader cache pre-warming using the exact host GPU device capabilities
 //! and content-addressed disk cache (`LARP_CACHE_DIR/shaders`) used at runtime.
 //!

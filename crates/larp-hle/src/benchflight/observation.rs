@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Opt-in observations at entry to the title's camera commit. The native
 //! focus at that point belongs to the previous commit.
 use super::{LOCAL_PLAYER, Vec3, ptr_ok, unpack_world_pos};

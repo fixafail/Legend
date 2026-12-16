@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Pre-translates console shader containers into the real runtime disk cache
 //! (`LARP_CACHE_DIR/shaders`) with live stdout progress for the C64 prestart intro.
 //!

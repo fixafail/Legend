@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! OptiScaler support for the launcher: detection beside `Legend-FAC.exe`, safe
 //! on/off parking, conflict checks, the DLSS 5 Neural Rendering switch and
 //! GPU-matched download links.

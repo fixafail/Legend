@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Lossless, comment-preserving `settings.ini` reader/writer compatible with
 //! `larp-game` and `larp-hle`, plus hardware-aware presets and configuration
 //! safety warnings.

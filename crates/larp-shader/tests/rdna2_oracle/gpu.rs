@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! SM 6.6 D3D12 compute runner for the Legend RDNA 2 differential oracle.
 //!
 //! Translates a [`NativeProgram`] through `larp-shader`'s public pipeline

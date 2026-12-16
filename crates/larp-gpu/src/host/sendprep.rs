@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Split a large immediate title submission at dependency-closed list
 //! boundaries so the GPU can run one group while the CPU prepares the next.
 //! Each group uses the normal late flight path. Holding `host.submitted`

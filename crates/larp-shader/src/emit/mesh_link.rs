@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Specialise an oversized mesh interface after lowering and optimisation.
 //! The pixel stage selects whole fields. Register packing, half conversion,
 //! live channels, system values and the original binding plans stay intact.

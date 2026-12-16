@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Measure player movement through the native camera without writing to it.
 use super::{
     FINISH_FLUSH_SECS, FlightRoute, Vec3, WORLD_SETTLE_SECS, begin_measurement, capture_tick,

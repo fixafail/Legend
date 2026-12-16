@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 // cs_6_6. Each 8 x 8 tile is one group. For each logical lane t0 holds
 // value, sample count (bits), radius, ballot predicate (bits), threshold.
 // Return the masks, uniformity, extrema, moments and decision for each

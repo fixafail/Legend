@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Round-trip the real export rewriter, GPU-created DRAW_INDEXED records,
 //! index buffer and generated VS. Stream output captures all lanes before
 //! rasterisation without a pixel shader or floating-point comparisons.

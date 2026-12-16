@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Dedicated real-time Raw Input mouse thread (`HWND_MESSAGE` + `RIDEV_INPUTSINK`).
 //!
 //! Root cause addressed:

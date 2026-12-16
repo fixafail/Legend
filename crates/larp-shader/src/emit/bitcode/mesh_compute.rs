@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Standalone alternative for a full mesh signature that cannot fit in 32 KiB.
 //! Keep the mesh programme through optimisation. Only replace its three export
 //! operations, in place. A vertex shader replays the exact 32-bit components.

@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Delay-loads `d3d12.dll` for `larp-shader` test binaries on Windows MSVC
 //! so `emit::host` can choose between a staged Agility SDK runtime
 //! (`D3D12\D3D12Core.dll` beside the test binary) and Windows' own runtime

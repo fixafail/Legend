@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Opt-in city flight. The camera publishes a target. Only the script thread
 //! calls the title's Ped methods, after the script scheduler has returned.
 use super::{Vec3, observation, read_bytes};

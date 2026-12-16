@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Agility SDK exports for Windows MSVC integration test binaries.
 //!
 //! `crates/larp-shader/build.rs` delay-loads `d3d12.dll` for all `larp-shader`

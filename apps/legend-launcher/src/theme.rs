@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Modern Obsidian Dark & Legend Orange visual theme for the Legend Launcher.
 //!
 //! Calm high-contrast dark surfaces (`#0C0D10` / `#14161B`) paired with vibrant

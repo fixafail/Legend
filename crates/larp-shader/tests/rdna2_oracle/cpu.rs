@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Independent RDNA 2 / GFX10 CPU reference interpreter for differential testing.
 //!
 //! Executes the exact same GFX10 bytecode passed to `larp-shader` (decoded via

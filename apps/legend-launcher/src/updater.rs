@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Native Windows WinHTTP GitHub release checker and SHA-256 verified updater.
 //!
 //! - Zero OpenSSL dependencies: uses Windows native `WinHTTP` over HTTPS only.

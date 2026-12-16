@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
+// Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
+// please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
+
 //! Regression tests for `tbuffer_load_format_d16_{x,xy,xyz,xyzw}` packing.
 //!
 //! Verifies that MTBUF D16 format loads (`0x08..=0x0B`) pack 16-bit channels
