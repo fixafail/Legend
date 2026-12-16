@@ -1551,8 +1551,26 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     }
 }
 
-extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
-    copy_resource(this, dst, src);
+// Retail 1.0.2.1, 0x14248c293: CopyResourceX(r, r, 0x10) after a render pass.
+// Host resources have no separate console metadata plane to copy in place.
+// No host write occurred here: in particular, don't take ownership of an alias.
+fn route_copy_resource_x(dst: This, src: This, flags: u32, copy: impl FnOnce()) {
+    if dst.is_null() || dst != src {
+        return copy();
+    }
+    static SEEN: Mutex<std::collections::BTreeSet<u32>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    let first = SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(flags);
+    if first {
+        tracing::info!(
+            flags = format_args!("{flags:#x}"),
+            "CopyResourceX: in-place request"
+        );
+    }
+}
+
+extern "system" fn copy_resource_x(this: This, dst: This, src: This, flags: u32) {
+    route_copy_resource_x(dst, src, flags, || copy_resource(this, dst, src));
 }
 
 /// A copy location as titles pass it, laid out as the host's: a resource,
@@ -3282,6 +3300,31 @@ mod pix_table_tests {
             color: MarkerColor::None,
             timestamp: 0,
         }
+    }
+
+    #[test]
+    fn self_copy_x_never_records_a_host_write_or_a_copy() {
+        assert_eq!(list_table(false)[84], copy_resource_x as *const ());
+        assert_eq!(list_table(true)[86], copy_resource_x as *const ());
+        let a = Object::new(&NEWER_LIST_FUNCTIONS);
+        let b = Object::new(&NEWER_LIST_FUNCTIONS);
+        let mut copies = 0;
+        for flags in [0x10, 0, u32::MAX, 0x10] {
+            route_copy_resource_x(&a, &a, flags, || panic!("in-place host copy"));
+            route_copy_resource_x(&a, &b, flags, || copies += 1);
+            route_copy_resource_x(&b, &a, flags, || copies += 1);
+        }
+        assert_eq!(copies, 8);
+        route_copy_resource_x(std::ptr::null(), std::ptr::null(), 0, || copies += 1);
+        assert_eq!(copies, 9);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let resource = Object::new(&NEWER_LIST_FUNCTIONS);
+                    copy_resource_x(std::ptr::null(), &resource, &resource, 0x10);
+                });
+            }
+        });
     }
 
     #[test]
