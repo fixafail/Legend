@@ -6886,6 +6886,14 @@ impl SubmitCopies {
         &mut self.spans[*index]
     }
 
+    fn collect_lists(&mut self, runs: &[&HostList]) {
+        for (i, list) in runs.iter().enumerate() {
+            if list.is_dirty(DIRTY_DEFERRED) {
+                self.gather(i, &list.deferred().copies);
+            }
+        }
+    }
+
     fn gather(&mut self, list: usize, steps: &[Step]) {
         let checking = !self.written.is_empty();
         for (i, step) in steps.iter().enumerate() {
@@ -6953,11 +6961,12 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
             }
         }
     }
-    for (i, list) in runs.iter().enumerate() {
-        if list.is_dirty(DIRTY_DEFERRED) {
-            copies.gather(i, &list.deferred().copies);
-        }
+    // With no outstanding writes the initial block check cannot depend
+    // on these lists. Build their refresh spans once bulk DMA is in flight.
+    if copies.written.is_empty() {
+        return;
     }
+    copies.collect_lists(runs);
     if planning && !copies.has_run && !copies.items.is_empty() {
         plan_card_order(runs, copies, &owners);
     }
@@ -9024,7 +9033,11 @@ impl Host {
         if total == 0 {
             return false;
         }
-        let split_for_tiles = !pieces.is_empty() && independent_n > 0 && self.tiles_wait_needed();
+        // Even when only non-geometry mappings are pending, sparse::send
+        // runs before piece copies. Let independent DMA overlap that work.
+        let split_for_tiles = !pieces.is_empty()
+            && independent_n > 0
+            && (crate::sparse::has_pending() || self.tiles_wait_needed());
         if split_for_tiles {
             let mut independent: Vec<CopyRef<'_>> = Vec::with_capacity(independent_n);
             for send in &up {
@@ -12467,6 +12480,11 @@ impl Host {
         }
         let t_ask = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
+        // Same immutable submission, still under the submission lock. The
+        // initial write snapshot is unchanged until the post-watch recheck.
+        if copies.written.is_empty() {
+            copies.collect_lists(runs);
+        }
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
