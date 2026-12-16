@@ -86,6 +86,10 @@ struct DispatchUpscale {
 
 const _: () = {
     assert!(std::mem::size_of::<ffx::Resource>() == 0x30);
+    assert!(std::mem::offset_of!(ffx::Resource, state) == 0x28);
+    assert!(std::mem::offset_of!(DispatchUpscale, resources) + 4 * 0x30 == 0xD8);
+    assert!(std::mem::offset_of!(DispatchUpscale, resources) + 5 * 0x30 == 0x108);
+    assert!(std::mem::offset_of!(DispatchUpscale, frame_ms) == 0x190);
     assert!(std::mem::size_of::<CreateUpscale>() == 0x30);
     assert!(std::mem::offset_of!(DispatchUpscale, jitter) == 0x168);
     assert!(std::mem::offset_of!(DispatchUpscale, sharpness) == 0x18C);

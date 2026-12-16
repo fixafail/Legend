@@ -1777,6 +1777,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
+    #[cfg(feature = "diagnostics")]
+    {
+        // Sample at the same point on successive dispatches, including the
+        // samples around a hitch. This is a CPU interval, not GPU frame time.
+        use std::time::Instant;
+        static LAST: std::sync::Mutex<Option<(usize, Instant)>> = std::sync::Mutex::new(None);
+        let id = std::ptr::from_ref(ctx) as usize;
+        let delta_us = {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            last.replace((id, now))
+                .filter(|(previous, _)| *previous == id)
+                .map_or(0, |(_, at)| now.duration_since(at).as_micros())
+        };
+        let mask_state = |off| (!resource(off).is_null()).then(|| read::<u32>(desc, off + 0x28));
+        tracing::debug!(target: "larp_gpu::dlss::dispatch", delta_us, frame_ms, reset,
+            reactive = ?mask_state(0xD8), composition = ?mask_state(0x108),
+            dlss = ctx.fsr.is_none(), "upscale inputs");
+    }
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
