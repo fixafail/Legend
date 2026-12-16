@@ -28,7 +28,7 @@ Performance and stability in Legend **never** come from turning off in-game deno
 - **Sharper roads, signs and distant textures:** Legend restores the title's secondary mip bias (`MipLODBiasSecondary`, word 12 of `CreateSamplerX`) for DLSS, FSR and Series S TAA2U — selecting finer texture detail without adding a sharpening filter (`Cache: NONE`).
 - **Crisper texture filtering & reflections:** Fixed `ANISO_POINT` sampler blurring (8 real title samplers) and preserved explicit cube-map LOD clamps across **29 pixel shaders (248 sites)** — verified bit-for-bit on real GPU hardware.
 - **Intact 16-bit surface & lighting data:** Fixed 16-bit packed typed buffer loads across all channel widths.
-- **All 86 replacement programs remain enabled:** Two ray-traced shadow shaders use corrected memory addresses with their inline ray queries unchanged.
+- **Complete ray-traced shadow & reflection fidelity (`v0.3.3`):** Eliminates vehicle/depth-edge dark shadow tiles (`8,302 → 0` missing mappings across `1,185,571` live night checks) via an extended 64-lights/tile local shadow classifier, fixes Wave64→Wave32 register-retry synchronization, lamp shadow atlas bit packing, foliage sun-shadow cutout alpha tests, and GI Ultra full-resolution reflections & NaN safety.
 
 ### 3. Built & Tested for Both 8 GB and 16+ GB GPUs
 Legend is designed and tested for both **8 GB VRAM / 16 GB RAM** systems (Series S profile) and **16+ GB VRAM / 32 GB RAM** systems (Series X profile), with dedicated live 8 GB hardware verification on major platform updates:
@@ -115,6 +115,21 @@ To keep upstream fixes from `larpcity/larp` cleanly cherry-pickable with minimal
 | **GPU Backend** | Direct3D 12 (`crates/larp-gpu`) + Agility SDK 1.620.2 + `D3D12MA` |
 | **Upscaling & Display** | DLSS, FSR, DittoSR, Frame Generation (Streamline / MVFG / FSR), Reflex, HDR10, Ultrawide |
 | **Input & Audio** | Raw Input Mouse & Keyboard, native DualSense / DualShock 4 HID (USB & BT) + haptics, XMA2 & Opus audio |
+
+### `v0.3.3` — Fidelity first.
+- **Vehicle & depth-edge dark shadow tile fix (`G20`, `shaders/replace/2620618869072a85.compute.hlsl`, `crates/larp-gpu`):**
+  - Clean-room HLSL replacement for `CS_RTConstantCostShadowsTileClassificationNormalCones` lifts the original 16-shadow-lights/tile VGPR ceiling to **64 shadow lights/tile** in 8 KiB `groupshared` FP16 weight storage with a bounded 48/tile aggregate queue guard (`LARP_SHADOW_CLASSIFIER_EXT=0` keeps the translated control path).
+  - Verified on RTX 4080 across **76 offline GPU dispatches** (`1,102,225 / 1,102,225` identical pairs on `<= 16`-light tiles, `5,925` overflow pairs recovered) and live night captures (**`8,302 → 0`** missing shadow mappings across **`1,185,571`** checked mappings in 80 frames; `0` new D3D12 errors).
+- **Ray-traced shadows, foliage cutouts & GI Ultra fidelity (`G06`–`G10`, `a3be0e2`, `crates/larp-shader`, `crates/larp-gpu`, `crates/larp-hle`, `Cache: FULL`):**
+  - **Wave64→Wave32 group-uniform register-retry fix (`a3be0e2`):** Prevents half-wave desynchronization across `GroupMemoryBarrierWithGroupSync` in translated local shadow classification (`1,537,344 / 1,537,344` GPU differential values exact).
+  - **Wave-wide classification, scalar-load skips & ballot lanes (`G07`, `35699f9`):** Fixes wave-wide light-list classification and ballot lane ordering (`LARP_EXEC_LOAD_SKIPS`).
+  - **Local shadow atlas layout & lamp shadows (`G08`, `29b7cee`):** Fixes the `min(class,3) << 6` vs. `<< 2` shadow-atlas byte layout and lamp shadow weighting (`LARP_SHADOW_ATLAS_LAYOUT`, `LARP_LAMP_SHADOW_FIX`; **325** verified `shader-replace/` files).
+  - **Sun-shadow foliage & cutout alpha test (`G09`, `2188da1`, `d1b2ab5`):** Tests cutout alpha and one-sided decals inside ray-traced sun shadow traces with stream-range bounds validation (`LARP_SUN_LEAF_ALPHA`).
+  - **GI Ultra reflections, Q3 NaN guard & restart safety (`G10`, `1d9684a`, `2913e33`, `8562474`):** Fixes full-resolution reflection cache/filter layout (`LARP_GI_ULTRA_REFLECT_FIX`), guards Q3 transitions (`LARP_RT_Q3_NAN_GUARD`), and marks `global_illumination_quality` as restart-required (`When::Start`) because the title's minimum GI probe spacing (`DAT_146b4dc88`) latches one-way downward.
+  - **Optional NVIDIA cascade FMA split (`G06`, `4fca146`, `d1d863d`):** Preserves default `FMad` rounding while offering explicit opt-in (`LARP_FMA_SPLIT=1`) for `ab5455fc6abb804f` on NVIDIA hosts.
+- **Launcher `Fidelity first.` update (`U07`, `apps/legend-launcher`, `Cache: NONE`):**
+  - Updated branding (`Legend - Fidelity first.`), first-run auto-preset (`>= 20 GB` VRAM → `Legend Reference`), verified `rt_local_shadows = high` on `>= 16 GB` in `Legend Reference` (cleanly reset on other presets and guarded on `<= 8 GB`), versioned preset migration (`active_preset_revision`) that updates built-in preset defaults on upgrade without ever touching custom (`active_preset == None`) configs, and a targeted non-blocking warning when native 4K + multiple `ultra` overrides approach the fixed 2,048 MiB render-target pool (`ALIAS_PAGES = 0x8000`).
+- **Clear SPDX / `GPL-3.0-or-later` provenance headers (`5877fa3`):** Added standardized SPDX license & attribution headers across all **54** original Legend[FAC] source files.
 
 ### `v0.3.2` — Zero DXIL Validator Errors, Streaming-Pause Sync & `settings.ini` Guard
 - **Complete DXIL validator compliance (`crates/larp-shader`, `crates/larp-gpu`, `Cache: FULL`):**
