@@ -1066,7 +1066,11 @@ def print_summary(summary: dict[str, Any]) -> None:
         bm = bf["metrics"]
         bs = bf.get("start") or {}
         be = bf.get("end") or {}
-        if bs.get("mode") == "gameplay":
+        if bs.get("mode") == "orbit":
+            print("\n--- Native camera orbit ---")
+            print(f"{bs.get('route')} | turn {be.get('turn_deg')} deg | "
+                  f"max displacement {be.get('max_displacement_m')} m | valid={be.get('valid')}")
+        elif bs.get("mode") == "gameplay":
             print("\n--- Native gameplay ---")
             print(f"{bs.get('route')} | player path {be.get('dist_m')} m | "
                   f"max displacement {be.get('max_displacement_m')} m | valid={be.get('valid')}")
@@ -1530,6 +1534,12 @@ def completed_route(summary: dict[str, Any]) -> bool:
     mode = route_mode(summary)
     if mode != end.get("mode", "flight"):
         return False
+    if mode == "orbit":
+        turn, displacement = end.get("turn_deg"), end.get("max_displacement_m")
+        return (end.get("valid") == "true" and end.get("discontinuity") == "false"
+                and end.get("left_gameplay") == "false" and bool(meta.get("input_sha256"))
+                and isinstance(turn, (int, float)) and abs(turn) >= 360
+                and isinstance(displacement, (int, float)) and 0 <= displacement <= 1)
     if mode == "gameplay":
         return str(end.get("valid")).lower() == "true"
     if mode == "player_flight":

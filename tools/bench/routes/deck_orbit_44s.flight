@@ -1,0 +1,9 @@
+# Native camera at the loaded save. Pair with deck_orbit.pad.
+name deck_orbit_44s
+mode orbit
+skip_cutscenes false
+menu_auto_continue true
+warmup_s 5
+duration_s 44
+capture_interval_s 5
+auto_exit true

@@ -1,0 +1,9 @@
+# Right stick only, based on Leonida Test Lab 2.0.5, Data/App/world-spin.txt.
+# Prime during startup, then reassert on the benchmark clock every 10 s.
+5s stick r 0.60 0
+b0s stick r 0.61 0
+b10s stick r 0.60 0
+b20s stick r 0.61 0
+b30s stick r 0.60 0
+b40s stick r 0.61 0
+b43.9s stick r 0 0

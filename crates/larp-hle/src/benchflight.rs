@@ -372,6 +372,12 @@ pub struct HoverSpot {
     pub dwell_s: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeMode {
+    Walk,
+    Orbit,
+}
+
 #[derive(Clone, Debug)]
 pub struct FlightRoute {
     pub name: String,
@@ -387,7 +393,7 @@ pub struct FlightRoute {
     pub menu_auto_continue: bool,
     pub skip_cutscenes: bool,
     pub trace_positions: bool,
-    pub gameplay: bool,
+    native: Option<NativeMode>,
     pub player_flight: bool,
     pub min_travel_m: f32,
     pub disable_dof: bool,
@@ -413,7 +419,7 @@ impl FlightRoute {
             menu_auto_continue: true,
             skip_cutscenes: true,
             trace_positions: false,
-            gameplay: false,
+            native: None,
             player_flight: false,
             min_travel_m: 5.0,
             disable_dof: false,
@@ -458,8 +464,12 @@ impl FlightRoute {
                 "wp" | "hover" | "speed_kmh" | "look_ahead_m" | "pitch_deg" | "fov"
             );
             match parts.as_slice() {
-                ["mode", "gameplay"] if !route.player_flight => route.gameplay = true,
-                ["mode", "player_flight"] if !route.gameplay => route.player_flight = true,
+                ["mode", mode] if !route.player_flight && route.native.is_none() => match *mode {
+                    "gameplay" => route.native = Some(NativeMode::Walk),
+                    "orbit" => route.native = Some(NativeMode::Orbit),
+                    "player_flight" => route.player_flight = true,
+                    _ => return Err(format!("line {line_no}: unknown mode {mode}")),
+                },
                 ["min_travel_m", v] => {
                     route.min_travel_m = parse_f32(v)?;
                     if route.min_travel_m <= 0.0 {
@@ -575,7 +585,10 @@ impl FlightRoute {
         {
             return Err("capture_window_s needs 0 <= start < end <= duration_s on a timed route".to_owned());
         }
-        if route.gameplay {
+        if movement_requested && route.native != Some(NativeMode::Walk) {
+            return Err("min_travel_m requires mode gameplay".to_owned());
+        }
+        if route.native.is_some() {
             if camera_only || route.time_of_day.is_some() || route.weather.is_some() || route.disable_dof {
                 return Err("gameplay uses native camera, time, weather and depth of field".to_owned());
             }
@@ -590,9 +603,6 @@ impl FlightRoute {
                 || route.warmup_s < 1.0)
         {
             return Err("player_flight requires a timed spline, startup skip, at least 1 s warmup and auto_exit".to_owned());
-        }
-        if movement_requested {
-            return Err("min_travel_m requires mode gameplay".to_owned());
         }
         if route.hovers.is_empty() && route.waypoints.len() < 2 {
             return Err("route must contain either at least 2 `wp` entries or at least 1 `hover` entry".to_string());
@@ -1678,7 +1688,7 @@ unsafe extern "C" fn on_commit_frame(regs: *mut Regs) {
                 if ready {
                     WAITING_FOR_WORLD.store(false, Ordering::Relaxed);
                 }
-                run.tick(route, now, base, ready, live_pos);
+                run.tick(route, now, base, ready, live_pos, live_fwd);
             }
             Mode::ScoutOnly { last_log } => {
                 WAITING_FOR_WORLD.store(!is_live, Ordering::Relaxed);
@@ -2132,7 +2142,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             tracing::error!("bench-flight: unsupported player flight build or native entry");
             return;
         }
-        let spline = if !route.gameplay && route.hovers.is_empty() {
+        let spline = if route.native.is_none() && route.hovers.is_empty() {
             match ArcSpline::build(&route.waypoints) {
                 Ok(sp) => {
                     if route.speed_kmh > 0.0 {
@@ -2158,7 +2168,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         MENU_AUTO_CONTINUE.store(route.menu_auto_continue, Ordering::Release);
         SKIP_CUTSCENES.store(route.skip_cutscenes, Ordering::Release);
         WAITING_FOR_WORLD.store(true, Ordering::Release);
-        if route.gameplay {
+        if route.native.is_some() {
             tracing::info!(
                 path = %path.display(),
                 route = %route.name,
@@ -2701,7 +2711,7 @@ mod tests {
     fn gameplay_defaults_to_no_script_or_camera_edits() {
         let control = "mode gameplay";
         let route = FlightRoute::parse(control).unwrap();
-        assert!(route.gameplay && !route.skip_cutscenes && !route.disable_dof);
+        assert!(route.native == Some(NativeMode::Walk) && !route.skip_cutscenes && !route.disable_dof);
         assert!(route.fov_deg.is_none() && route.waypoints.is_empty());
         for setting in [
             "wp 1 1 2", "hover spot 1 1 2 3 4 5", "disable_dof true", "fov 58",

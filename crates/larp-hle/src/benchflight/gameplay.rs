@@ -3,9 +3,9 @@
 // Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
 // please preserve attribution to Legend[FAC] (FiXaFAiL) in derived works.
 
-//! Measure player movement through the native camera without writing to it.
+//! Observe native walking or camera rotation without writing to the camera.
 use super::{
-    FINISH_FLUSH_SECS, FlightRoute, Vec3, WORLD_SETTLE_SECS, begin_measurement, capture_tick,
+    FINISH_FLUSH_SECS, FlightRoute, NativeMode, Vec3, WORLD_SETTLE_SECS, begin_measurement, capture_tick,
     clean_process_exit, finish_measurement, observation,
 };
 use std::time::Instant;
@@ -21,7 +21,37 @@ pub(super) struct Run {
     tick: u64,
     next_progress: f64,
     track: Track,
+    orbit: Orbit,
     left_gameplay: bool,
+}
+
+// Unwrap heading across north using the signed angle between consecutive
+// horizontal forward vectors. Backtracking cancels instead of counting as travel.
+#[derive(Default)]
+struct Orbit {
+    last: Option<Vec3>,
+    degrees: f64,
+    invalid: bool,
+}
+
+impl Orbit {
+    fn observe(&mut self, fwd: Vec3) {
+        if !fwd.is_finite() || fwd.x * fwd.x + fwd.y * fwd.y < 1e-6 {
+            self.invalid = true;
+            return;
+        }
+        if let Some(prev) = self.last.replace(fwd) {
+            let dot = prev.x * fwd.x + prev.y * fwd.y;
+            let cross = prev.x * fwd.y - prev.y * fwd.x;
+            // A cut is not evidence of stick travel.
+            self.invalid |= dot <= 0.0;
+            self.degrees += f64::from(cross.atan2(dot).to_degrees());
+        }
+    }
+
+    fn completed(&self, track: &Track) -> bool {
+        !self.invalid && self.degrees.abs() >= 360.0 && !track.invalid && track.furthest <= 1.0
+    }
 }
 
 #[derive(Default)]
@@ -64,7 +94,10 @@ impl Run {
         base: usize,
         live: bool,
         camera: Vec3,
+        forward: Vec3,
     ) {
+        let orbit = route.native == Some(NativeMode::Orbit);
+        let mode = if orbit { "orbit" } else { "gameplay" };
         if let Some(done) = self.finished {
             if route.auto_exit && now.duration_since(done).as_secs_f64() >= FINISH_FLUSH_SECS {
                 tracing::info!(
@@ -97,7 +130,7 @@ impl Run {
                 }
                 self.started = Some(now);
                 tracing::info!(
-                    "[bench-flight] BENCHMARK_START route={} mode=gameplay duration_s={:.2} skip_cutscenes={}",
+                    "[bench-flight] BENCHMARK_START route={} mode={mode} duration_s={:.2} skip_cutscenes={}",
                     route.name,
                     route.duration_s,
                     route.skip_cutscenes
@@ -115,6 +148,9 @@ impl Run {
         if self.track.previous.is_none() || t - self.last_sample >= 0.1 || done {
             self.track
                 .observe(observation::player(base), t - self.last_sample);
+            if orbit {
+                self.orbit.observe(forward);
+            }
             self.last_sample = t;
         }
         if t >= self.next_progress || done {
@@ -126,17 +162,27 @@ impl Run {
             capture_tick(route, t, self.tick, &mut self.next_capture);
         }
         if done {
-            let valid = !self.left_gameplay && self.track.moved(route.min_travel_m);
+            let valid = !self.left_gameplay
+                && if orbit {
+                    self.orbit.completed(&self.track)
+                } else {
+                    self.track.moved(route.min_travel_m)
+                };
             finish_measurement(&route.name);
             tracing::info!(
-                "[bench-flight] BENCHMARK_END route={} mode=gameplay elapsed_s={t:.3} dist_m={:.2} max_displacement_m={:.2} discontinuity={} left_gameplay={} valid={valid}",
+                "[bench-flight] BENCHMARK_END route={} mode={mode} elapsed_s={t:.3} dist_m={:.2} max_displacement_m={:.2} discontinuity={} left_gameplay={} valid={valid}{}",
                 route.name,
                 self.track.path,
                 self.track.furthest,
-                self.track.invalid,
-                self.left_gameplay
+                self.track.invalid || self.orbit.invalid,
+                self.left_gameplay,
+                if orbit { format!(" turn_deg={:.2}", self.orbit.degrees) } else { String::new() }
             );
-            if !valid {
+            if !valid && orbit {
+                tracing::error!(
+                    "[bench-flight] orbit rejected: need a continuous native turn >= 360 degrees with player displacement <= 1 m"
+                );
+            } else if !valid {
                 tracing::error!(
                     "[bench-flight] gameplay rejected: gameplay camera and continuous player movement of at least {} m required",
                     route.min_travel_m

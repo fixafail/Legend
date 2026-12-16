@@ -81,3 +81,29 @@ Der Spieler folgt der Kamera mit drei Metern Sollabstand und ausgeschalteter Kol
 Bei `player_flight` folgen Eingaben wie `b24s` und `b25s` der zuletzt gesetzten Kameraposition auf der Zeitachse der Route. Der Pad-Poller übernimmt sie bei der ersten Abfrage ab dem jeweiligen Zeitpunkt. Die Länge eines Tastendrucks in Millisekunden bleibt Echtzeit.
 
 Bei einer reinen Streaming-Pause hält die Fluguhr bis einschließlich 2.000 ms an. Erst ein wieder aktiver Spielzustand innerhalb dieser Frist erlaubt die Fortsetzung oder den Abschluss am Ziel. Ein langer Frame bewegt die Kamera um höchstens 250 ms weiter. Die FPS-Messung zählt die tatsächlichen Framezeiten einschließlich der Pause. Für direkte FPS-Vergleiche die im Log gemeldeten Pausen und begrenzten Schritte getrennt ausweisen und Läufe ohne Eingriff der Fluguhr miteinander vergleichen.
+
+### Kameradrehung am Haus (44 s)
+
+Für die native Kameradrehung die beiden Routenoptionen zusammen verwenden.
+
+~~~powershell
+  --bench-flight tools\bench\routes\deck_orbit_44s.flight `
+  --input-script tools\bench\routes\deck_orbit.pad `
+~~~
+
+Die Bewegung folgt dem rechten Stick aus Leonida Test Lab 2.0.5
+(`Data/App/world-spin.txt`, GPL-3.0). Die Eingaben für das Startmenü übernimmt
+Legend. Die Spielkamera bleibt aktiv, ebenso der normale Einstieg. Die Messung beginnt nach 1,5 s
+Stabilisierung und 5 s Aufwärmzeit mit durchgehend aktiver Gameplay-Kamera. Ab dann
+wechselt der Stick alle zehn Sekunden zwischen 0,61 und 0,60.
+
+Der Spielstand legt den Ort fest. Für die Terrasse eine eigene Kopie des
+Lab-Benchmark-Spielstands in einem isolierten `LARP_DATA_DIR` mit den eigenen
+Legend-Einstellungen verwenden. Weder der Spielstand noch das Test Lab selbst
+gehören zum Benchmark-Code. Eingabegeräte während des Laufs ruhen lassen.
+
+`mode orbit` erfordert mindestens eine volle Nettodrehung, maximal einen Meter
+Abstand vom Startpunkt und durchgehend die native Gameplay-Kamera. Im Endmarker
+stehen der vorzeichenbehaftete Winkel `turn_deg` und `max_displacement_m`.
+Nur mit demselben Spielstand, Profil und Eingabeskript vergleichen. Der
+Stadtflug misst zusätzlich Streaming bei Ortswechseln und bleibt separat.
