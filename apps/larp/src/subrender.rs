@@ -43,10 +43,6 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
-// Retail worker scheduling adapted from Razor 1ff9956 and 4684b4b
-// (GPL-3.0-or-later). See lpt.rs for the full provenance.
-mod lpt;
-
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -812,10 +808,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
-        lpt::install(blake3_hex, s, base, BUILT);
-        return;
-    };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -849,12 +842,9 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => {
-            lpt::install(blake3_hex, s, base, threads);
-            tracing::info!(
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-            );
-        }
+        Ok(replayed) => tracing::info!(
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+        ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }

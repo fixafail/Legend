@@ -145,11 +145,6 @@ List tracking, view publication and table reuse adapt
 draw-only fast paths separate from writes and publishes each recent
 texture read as one atomic key.
 
-Bounded submission draws on
-[fixafail/Razor 25234ff](https://github.com/fixafail/Razor/commit/25234ff)
-(GPL-3.0-or-later). Legend keeps signals on the calling thread after
-handing off earlier lists. Midframe generation uses inline submission.
-
 DirectStorage index batching adapts
 [fixafail/Razor 6baa668](https://github.com/fixafail/Razor/commit/6baa668)
 (GPL-3.0-or-later). Legend retains its original BCPack decoder and identity.
@@ -213,13 +208,6 @@ with [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b)
 and skuza-oss/vodka v0.7.5 (ExzoTikStyle, larpcity/larp #6758, #2260,
 #6659 and #3746, GPL-3.0-or-later). Legend retains the independent
 serial writer check, the refusal epoch and retry on failed decommit.
-
-Worker-side render scheduling adapts
-[fixafail/Razor 1ff9956](https://github.com/fixafail/Razor/commit/1ff9956)
-and [4684b4b](https://github.com/fixafail/Razor/commit/4684b4b),
-larp-more-better, cuddlyblanket/larp-frontier and skuza-oss/vodka v0.7.5
-(GPL-3.0-or-later). Legend keeps native wakeups, promotes independent
-records only and validates the identity of every measured phase.
 
 BC detiling, D3D12MA query caching and failure handling, scoped placement
 reservations and subresource-specific frame-generation copies adapt

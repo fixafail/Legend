@@ -1,6 +1,5 @@
 // Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Memory management adapted from fixafail/Razor 20084a9 (GPL-3.0-or-later). See CREDITS.md.
-// Ordered submission adapted from fixafail/Razor 25234ff (GPL-3.0-or-later). See CREDITS.md.
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
 //! D3D12.X on host D3D12.
 //!
@@ -26,7 +25,6 @@
 mod test_agility;
 
 mod submitzones;
-mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;

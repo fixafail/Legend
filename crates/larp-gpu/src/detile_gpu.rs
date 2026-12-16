@@ -25,6 +25,24 @@ use windows::core::s;
 
 use crate::texevents::Hosted;
 
+fn use_gpu_for_cpu_count(logical: u32) -> bool {
+    (1..=8).contains(&logical)
+}
+
+/// Reserve compute detiling for small hosts. A process affinity mask can
+/// understate the machine's logical CPU count, so query all groups once.
+pub(crate) fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+        // SAFETY: the documented all-groups selector takes no pointers.
+        let logical = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+        let enabled = use_gpu_for_cpu_count(logical);
+        tracing::info!(logical, enabled, "BC texture GPU detiling");
+        enabled
+    })
+}
+
 /// Minimum detiled linear footprint (`64 KiB`) before offloading to GPU compute.
 /// Smaller mips and tiny mip tails remain faster on the CPU without dispatch overhead.
 pub(crate) const MIN_GPU_DETILE_BYTES: u64 = 64 << 10;
@@ -819,6 +837,16 @@ pub(crate) unsafe fn record_dispatches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_detile_requires_a_known_small_host() {
+        for n in [0, 9, 12, 16, 24, 64, 128, u32::MAX] {
+            assert!(!use_gpu_for_cpu_count(n));
+        }
+        for n in 1..=8 {
+            assert!(use_gpu_for_cpu_count(n));
+        }
+    }
     use larp_formats::texture::Desc;
 
     #[test]

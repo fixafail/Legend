@@ -1837,6 +1837,7 @@ fn detile(
         && !hashes
         && !cpu
         && (crate::detile_gpu::MIN_GPU_DETILE_BYTES..=crate::detile_gpu::SCRATCH_SIZE).contains(&total)
+        && crate::detile_gpu::enabled()
         && crate::detile_gpu::eligible_layout(layout)
     {
         let slices_set: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
@@ -2547,7 +2548,9 @@ pub(crate) fn submission() {
     static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     static LAST_US: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
-    if let Some(figures) = try_trim(&MIPS, &LAST_FRAME, &LAST_US, frame, crate::host::now_us(), crate::cardmem::figures) {
+    if let Some(figures) = try_trim(&MIPS, &LAST_FRAME, &LAST_US, frame, crate::host::now_us(), crate::cardmem::figures)
+        && crate::detile_gpu::enabled()
+    {
         crate::detile_gpu::trim(crate::host::finished(), figures.is_some_and(|f| f.over_budget()));
     }
 }

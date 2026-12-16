@@ -137,8 +137,6 @@ fn submit_wait32(queue: &GuestObject, newer: bool, words: &'static GuestWords, m
 
 fn pump() {
     release_held(Releaser::Queue);
-    // Observe actual host submission, including the negative cases.
-    crate::submitahead::drain();
 }
 
 fn check_runs_once(host: &Host, words: &GuestWords, case: &str) {
@@ -194,17 +192,15 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
     let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
     submit(&producer, &producer_list);
 
-    // CPU submission is asynchronous. Observe only, without pumping the
-    // consumer ourselves or letting the GPU producer through the gate.
+    // A competing scan may own the released lists. Observe without pumping
+    // the consumer ourselves or letting the GPU producer through the gate.
     let immediate = queue_state(host, GRAPHICS).signalled;
     let deadline = Instant::now() + TIMEOUT / 2;
-    crate::submitahead::drain();
-    let drained = queue_state(host, GRAPHICS).signalled;
     // A competing held-queue scan can also be the one releasing the work.
     while queue_state(host, GRAPHICS).signalled == graphics_before && Instant::now() < deadline {
         sleep(Duration::from_millis(1));
     }
-    println!("consumer signalled before={graphics_before} immediate={immediate} drained={drained}");
+    println!("consumer signalled before={graphics_before} immediate={immediate}");
     let compute = queue_state(host, COMPUTE);
     let graphics = queue_state(host, GRAPHICS);
     assert!(

@@ -1,4 +1,3 @@
-// Ordered submission adapted from fixafail/Razor 25234ff (GPL-3.0-or-later). See CREDITS.md.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Legend[FAC] (FiXaFAiL)
 // Original Legend[FAC] source file. Reuse under GPL-3.0-or-later;
@@ -465,7 +464,6 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let planning = Instant::now();
-    crate::submitahead::drain();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
