@@ -234,6 +234,8 @@ pub(crate) fn identity() -> [u8; 32] {
     hash.update(&[u8::from(switched_off())]);
     // Which of the sun shadow traces' two files is in use changes the programs the pipelines are made from.
     hash.update(&[u8::from(sun_leaf_alpha())]);
+    // The control uses the translated program even when both sets of files are identical.
+    hash.update(&[u8::from(extended_classifier())]);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -317,7 +319,31 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// G20 retains the translator's two-pass classifier as the control. This selects only the
+/// extended classifier. All tracers, denoisers and atlas layout switches stay independent.
+const LOCAL_CLASSIFIER: &str = "2620618869072a85";
+
+fn extended_classifier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_by_default("LARP_SHADOW_CLASSIFIER_EXT"))
+}
+
+fn use_translation(hash: &str, stage: &str, extended: impl FnOnce() -> bool) -> bool {
+    stage == "compute" && hash.eq_ignore_ascii_case(LOCAL_CLASSIFIER) && !extended()
+}
+
+#[test]
+fn shadow_classifier_control_only_bypasses_the_classifier() {
+    assert!(use_translation(LOCAL_CLASSIFIER, "compute", || false));
+    assert!(!use_translation(LOCAL_CLASSIFIER, "compute", || true));
+    assert!(!use_translation(LOCAL_CLASSIFIER, "pixel", || unreachable!()));
+    assert!(!use_translation("96ccb14ef981fd85", "compute", || unreachable!()));
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
+    if use_translation(hash, stage, extended_classifier) {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage))

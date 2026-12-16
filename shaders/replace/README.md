@@ -65,6 +65,24 @@ these sources; `tests/shadow_atlas.rs` and `tests/lamp_shadow_fix.rs` read the t
 compiler's preprocessor. A source that includes the header cannot also use `LARP_RT_COUNTS` or have an
 `nvidia-od` build (`apps/larp/build.rs` refuses it).
 
+## Local shadow classification (`2620618869072a85`)
+
+A 16×16 tile can straddle two depths, with more than 16 distinct shadow slots
+in the union of its four 8×8 light masks. The two-pass replacement keeps the
+original ordering and FP32 sum. Each lane uses a separate row of packed FP16
+weights (8 KiB per group). Up to 64 weights fit per tile. The group may use
+that limit only when the summed upper bound fits the existing queue allocation
+of 48 lights per tile on average. Otherwise every lane is capped at 48. A
+work item writes at most four DWORDs to a single queue. A zero visibility
+value remains valid.
+
+The default uses the replacement. `LARP_SHADOW_CLASSIFIER_EXT=0` selects
+the translated classifier for regression checks. This changes the pipeline
+blob identity. It leaves the shader translation cache, the atlas form and
+the light sort unchanged. For a useful comparison enable local RT shadows
+on High and inspect the road immediately above distant vehicle roofs at night.
+The straight-line math comes from Legend's Wave32 translation at `a3be0e2`.
+
 ## Release staging
 
 Run these commands from the repository root with Python 3.11 or newer. Use a staging
