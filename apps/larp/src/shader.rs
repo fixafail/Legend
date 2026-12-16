@@ -235,7 +235,8 @@ fn format_instruction(i: &Instruction, wave64: bool) -> String {
     format!("    {:06x}: {:<44} {text}", i.offset, words.join(" "))
 }
 
-/// The translated (non-replacement) members of OVER and OVER_Q3 need the
+/// The translated members of OVER and OVER_Q3 and the original program
+/// behind the UHD primary GatherVBuffer replacement need the
 /// first x group of each part. Check the actual emitted interfaces from the
 /// retail corpus, rather than a synthetic one-dimensional layout.
 #[test]
@@ -246,20 +247,27 @@ fn split_programs_keep_group_base() {
     let corpus = std::fs::read(path).expect("read local shader corpus");
     let mut pending = std::collections::BTreeSet::from([
         "03e3e26783a5799b",
+        "0b66319d2ec8ee68",
         "0ea6fac38d096770",
         "0f303afc7d91c03a",
+        "27eda70a9b51b1b7",
         "2dc364df5d3278b8",
+        "2fe078146e7045ff",
         "34992f2b65a789a5",
+        "3592426e3e9142d8",
+        "4a1a6cda9de2974b",
         "63381c3250b287fa",
         "7168dd781ca7efb9",
         "71883e40620a567a",
+        "731a39171b568298",
         "940c2635dc1312f4",
         "cad2edef5ecea3ba",
+        "cfd83392ec9ae408",
         "d2b169b82f67ec5b",
         "dd411d22d78b3625",
         "ff6fdf23ce0b9048",
     ]);
-    assert_eq!(pending.len(), 13);
+    assert_eq!(pending.len(), 20);
     for source in sources(&corpus) {
         let bytes = source.bytes().expect("unpack shader record");
         let digest = blake3::hash(&bytes).to_hex();

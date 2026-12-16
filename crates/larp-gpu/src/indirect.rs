@@ -528,21 +528,28 @@ pub(crate) enum Bound {
 }
 
 /// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by their writer's arithmetic the record can pass
+/// ([`bound_split`]): by writer arithmetic or measured readback a record can pass
 /// [`PART`] groups in x at a render size the layer gives.
 /// By hash, in order.
 const OVER: &[&str] = &[
+    "0b66319d2ec8ee68", // Primary_GenerateShaderBins: 72,480 at 2160p
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
     "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade: 65,536 groups during world entry
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    "27eda70a9b51b1b7", // Primary_SpatialFilter: 72,480 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
+    "2fe078146e7045ff", // Primary_Shade: 72,480 at 2160p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar: 72,480 at 2160p
+    "4a1a6cda9de2974b", // Primary_ShadeCopy: observed up to 88,704 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: 129,600 at 2160p
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "cfd83392ec9ae408", // Primary_GatherCopy: observed up to 88,416 at 2160p
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
 ];
 
@@ -1044,13 +1051,13 @@ mod clamp_shader_tests {
             *ov_budget_p.add(0) = (1u32 << 27) - 2_500;
         }
 
-        // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
+        // 2. Test compute split (IN_PARTS) for 129,600 groups in x.
         let (split_src, split_src_p) = make_shared(256);
         let (split_dst, split_dst_p) = make_shared(256);
         let (split_budget, split_budget_p) = make_shared(256);
         // SAFETY: writing 3 dwords into 256-byte buffer.
         unsafe {
-            *split_src_p.add(0) = 115_200;
+            *split_src_p.add(0) = 129_600;
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
         }
@@ -1222,10 +1229,14 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
-            // Verify Case 2 (compute split: 65535 + 49665 = 115200).
+            // Verify Case 2 (compute split: 65535 + 64065 = 129600).
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
-            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
-            assert_eq!(*split_budget_p.add(0), 115_200 * 64);
+            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (64_065, 1, 1));
+            assert_eq!(*split_budget_p.add(0), 129_600 * 64);
+            for part in 2..super::SPLIT as usize {
+                assert_eq!(*split_dst_p.add(part * 3), 0);
+            }
+            assert_eq!(*split_src_p, 129_600);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
@@ -1266,6 +1277,32 @@ mod tests {
     fn parts(given: u32) -> [u32; SPLIT as usize] {
         let x = if given <= SPLIT * PART { given } else { given.min(PART) };
         std::array::from_fn(|part| x.saturating_sub(part as u32 * PART).min(PART))
+    }
+
+    #[test]
+    fn native_uhd_indirect_records_keep_all_groups() {
+        // Observed overflow at 3840x2160. The heat-haze dispatch occurs
+        // below GI Ultra too. An observed tier does not bound probe counts.
+        for hash in [
+            "0b66319d2ec8ee68",
+            "27eda70a9b51b1b7",
+            "2fe078146e7045ff",
+            "3592426e3e9142d8",
+            "4a1a6cda9de2974b",
+            "731a39171b568298",
+            "cfd83392ec9ae408",
+        ] {
+            for q3 in [false, true] {
+                assert_eq!(bounded_at(hash, q3), None, "{hash}");
+            }
+        }
+        for groups in [65_535, 65_536, 72_480, 88_704, 129_600] {
+            let ids = parts(groups).into_iter().enumerate().flat_map(|(part, n)| {
+                let base = part as u32 * PART;
+                base..base + n
+            });
+            assert!(ids.eq(0..groups));
+        }
     }
 
     #[test]
