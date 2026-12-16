@@ -2686,10 +2686,7 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
 pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
-        Ok(host) => {
-            note_native_16bit(&host.device);
-            Some(host)
-        }
+        Ok(host) => Some(host),
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None
@@ -2734,6 +2731,11 @@ pub(crate) fn native_16bit_supported(device: &ID3D12Device) -> Option<bool> {
 /// [`native_16bit_supported`] of the host device, read once when it is made.
 static NATIVE_16BIT: OnceLock<Option<bool>> = OnceLock::new();
 
+/// Outer None before device creation, inner None after a failed query.
+pub(crate) fn queried_native_16bit() -> Option<Option<bool>> {
+    NATIVE_16BIT.get().copied()
+}
+
 /// Whether the host device runs native 16-bit shader operations: `None`
 /// before the host device is made, or when the query failed.
 pub(crate) fn native_16bit_ops() -> Option<bool> {
@@ -2748,6 +2750,7 @@ pub(crate) fn native_16bit_ops() -> Option<bool> {
 fn note_native_16bit(device: &ID3D12Device) {
     let supported = native_16bit_supported(device);
     let _ = NATIVE_16BIT.set(supported);
+    crate::shader_replace::finish_play_atlas(supported);
     if supported == Some(false) {
         tracing::warn!("{}", native_16bit_missing(on_wine()));
     }
@@ -3022,6 +3025,8 @@ fn create() -> windows::core::Result<Host> {
             crate::pix::mark_attached();
         }
         let device = adapter::create_host_device()?;
+        // Before publishing any pipeline identity or letting shader work start.
+        note_native_16bit(&device);
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();

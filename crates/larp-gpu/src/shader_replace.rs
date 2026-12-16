@@ -365,6 +365,17 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
+    open_inner(false)
+}
+
+/// Play reads the folder before reserving low address space and making D3D12.
+/// Defer the atlas choice until the actual device is known, without making
+/// a probe device or moving device creation earlier in startup.
+pub fn open_for_play() -> Result<(), String> {
+    open_inner(true)
+}
+
+fn open_inner(play: bool) -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
             if switched_off() {
@@ -381,13 +392,26 @@ pub fn open() -> Result<(), String> {
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
                 read(&dir)
             });
-            // Before the first translation: the form the writers take (`larp-shader`). A folder
-            // that was not read leaves the seven to the translation, and the writers with them
-            // in the console's encoding (`larp prewarm` goes on after the error).
-            larp_shader::emit::set_shadow_atlas_form(match &files {
-                Ok(files) => settle_form(files),
-                Err(_) => ShadowAtlasForm::Console,
-            });
+            match &files {
+                Ok(files) => {
+                    let choices = AtlasChoices::from_files(files);
+                    if play {
+                        // Normal run: host creation calls finish_play_atlas. Also
+                        // handle the case where the host was already made.
+                        let mut pending = PLAY_ATLAS.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(native) = crate::host::queried_native_16bit() {
+                            choices.publish(native == Some(true));
+                        } else {
+                            *pending = Some(choices);
+                        }
+                    } else {
+                        // Offline translate has no device. Prewarm has one and
+                        // must use exactly the same policy as play on query failure.
+                        choices.publish(crate::host::queried_native_16bit().is_none_or(|v| v == Some(true)));
+                    }
+                }
+                Err(_) => larp_shader::emit::set_shadow_atlas_form(ShadowAtlasForm::Console),
+            }
             files.map(compact)
         })
         .as_ref()
@@ -395,18 +419,67 @@ pub fn open() -> Result<(), String> {
         .map_err(Clone::clone)
 }
 
-/// Whether all seven programs of the atlas are in the folder with a build in `form`, and the
-/// wide one of it. The console's form needs nothing: its builds are the folder's own, and a
-/// program without one is the translation's, which speaks the same encoding.
-fn form_ready(files: &HashMap<(String, &'static str), File>, form: ShadowAtlasForm) -> bool {
+// Exact PSV0 contract of the seven compute programs. Both translated
+// denoisers bind user data, the table and shifts. The five .interface
+// tracers additionally bind the fixed structure view and two samplers.
+fn atlas_bindings(tracer: bool) -> Vec<Binding> {
+    let at = |kind, space, lower, structure| Binding { kind, space, lower, upper: lower, structure };
+    let mut list = vec![
+        at(2, USER_DATA_SPACE, 0, false),
+        at(4, ROOT_CBV_SPACE, u32::from(SLOT_TABLES), false),
+        at(4, ROOT_CBV_SPACE, u32::from(SLOT_SHIFTS), false),
+    ];
+    if tracer {
+        list.extend([
+            at(4, ROOT_CBV_SPACE, u32::from(SLOT_RTAS), true),
+            at(1, SAMPLER_SPACE, 0, false),
+            at(1, SAMPLER_SPACE, 1, false),
+        ]);
+    }
+    list
+}
+
+const ATLAS_VIEW: View = View { k: 0, slot: 1, dword: 24, positions: false };
+const ATLAS_SAMPLERS: [([u32; 4], bool); 2] = [
+    ([0, 0x00c00000, 0x18500000, 0], false),
+    ([0x92, 0x00c00000, 0x14000000, 0], false),
+];
+
+fn atlas_interface(file: &File, tracer: bool, native: bool) -> bool {
+    if file.native_16bit && !native {
+        return false;
+    }
+    let bindings = atlas_bindings(tracer);
+    if file.bindings.len() != bindings.len() || !bindings.iter().all(|b| file.bindings.contains(b)) {
+        return false;
+    }
+    if tracer {
+        file.heap && file.views == [ATLAS_VIEW] && file.interface.as_ref().is_some_and(|i| {
+            i.group_base == Some(7) && i.strides && i.samplers == ATLAS_SAMPLERS
+        })
+    } else {
+        file.interface.is_none() && file.views.is_empty() && !file.heap
+    }
+}
+
+fn atlas_tracer(hash: &str) -> bool {
+    !matches!(hash, "b1eb5db361c10621" | "c07823591d4c66c0")
+}
+
+/// Check both heaps, as the descriptor capacity may not have been negotiated yet.
+/// No alternate leaf or diagnostic variant may bypass the common encoding.
+fn form_ready(files: &HashMap<(String, &'static str), File>, form: ShadowAtlasForm, native: bool) -> bool {
     form == ShadowAtlasForm::Console
         || SHADOW_ATLAS_REPLACEMENTS.iter().all(|hash| {
-            files
-                .get(&((*hash).to_owned(), "compute"))
-                .is_some_and(|base| {
-                    let variant = base.in_form(form);
-                    !std::ptr::eq(variant, base) && variant.wide.is_some()
-                })
+            files.get(&((*hash).to_owned(), "compute")).is_some_and(|base| {
+                let tracer = atlas_tracer(hash);
+                let variant = base.in_form(form);
+                !std::ptr::eq(variant, base)
+                    && base.leaf.is_none()
+                    && base.counted.is_none()
+                    && atlas_interface(variant, tracer, native)
+                    && variant.wide.as_deref().is_some_and(|w| atlas_interface(w, tracer, native))
+            })
         })
 }
 
@@ -419,21 +492,38 @@ fn effective_form(requested: ShadowAtlasForm, ready: impl Fn(ShadowAtlasForm) ->
     order[from..].iter().copied().find(|f| ready(*f)).unwrap_or(ShadowAtlasForm::Console)
 }
 
-/// [`effective_form`] for the files read, logged.
-fn settle_form(files: &HashMap<(String, &'static str), File>) -> ShadowAtlasForm {
-    let requested = larp_shader::emit::requested_shadow_atlas_form();
-    let form = effective_form(requested, |f| form_ready(files, f));
-    if form == requested {
-        tracing::info!(?form, "shadow atlas: the seven replacements and the two translated writers take this form");
-    } else {
-        tracing::warn!(
-            ?requested,
-            ?form,
-            "shadow atlas: the folder lacks a build (or its wide variant) of the requested form for some of the \
-             seven replacements (shaders/replace/atlas, lamp); every program of the atlas takes the form given"
-        );
+struct AtlasChoices {
+    requested: ShadowAtlasForm,
+    native: ShadowAtlasForm,
+    portable: ShadowAtlasForm,
+}
+
+impl AtlasChoices {
+    fn from_files(files: &HashMap<(String, &'static str), File>) -> Self {
+        let requested = larp_shader::emit::requested_shadow_atlas_form();
+        let choose = |native| effective_form(requested, |f| form_ready(files, f, native));
+        Self { requested, native: choose(true), portable: choose(false) }
     }
-    form
+
+    fn publish(self, native_16bit: bool) {
+        let requested = self.requested;
+        let form = if native_16bit { self.native } else { self.portable };
+        larp_shader::emit::set_shadow_atlas_form(form);
+        if form == requested {
+            tracing::info!(?form, native_16bit, "shadow atlas: the seven replacements and the two translated writers take this form");
+        } else {
+            tracing::warn!(?requested, ?form, native_16bit,
+                "shadow atlas: no complete compatible set for requested form, using one common encoding");
+        }
+    }
+}
+
+static PLAY_ATLAS: std::sync::Mutex<Option<AtlasChoices>> = std::sync::Mutex::new(None);
+
+pub(crate) fn finish_play_atlas(native: Option<bool>) {
+    if let Some(choices) = PLAY_ATLAS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        choices.publish(native == Some(true));
+    }
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
@@ -739,7 +829,7 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             file.od = Some(Box::new(od));
         }
         // The two other forms of the shadow atlas (`atlas/`, `lamp/`, each with its wide
-        // build): the seven programs have them, [`settle_form`] says which the run uses.
+        // build): the seven programs have them, [`AtlasChoices`] says which the run uses.
         for (folder, label) in [("atlas", "atlas"), ("lamp", "lamp")] {
             let Some(mut form) = load_variant(&dir.join(folder).join(&fname), file, label, refused) else {
                 continue;
@@ -2009,10 +2099,15 @@ mod sun_leaf_tests {
 /// folder holds, so that the seven replacements and the two translated writers agree.
 #[cfg(test)]
 mod atlas_form_tests {
-    use super::{File, ShadowAtlasForm, effective_form, form_ready, SHADOW_ATLAS_REPLACEMENTS};
+    use super::{File, ShadowAtlasForm, effective_form, SHADOW_ATLAS_REPLACEMENTS};
+
     use ShadowAtlasForm::{Console, Lamp, Layout};
     use std::collections::HashMap;
     use std::path::PathBuf;
+
+    fn form_ready(files: &HashMap<(String, &'static str), File>, form: ShadowAtlasForm) -> bool {
+        super::form_ready(files, form, true)
+    }
 
     fn blank(name: &str) -> File {
         File {
@@ -2035,11 +2130,26 @@ mod atlas_form_tests {
 
     /// A program with a build in each form asked for, each with a wide one if `wide`.
     fn program(hash: &str, forms: &[ShadowAtlasForm], wide: bool) -> File {
-        let mut base = blank(hash);
-        base.wide = Some(Box::new(blank(hash)));
+        let make = |name: &str| {
+            let mut f = blank(name);
+            let tracer = super::atlas_tracer(hash);
+            f.bindings = super::atlas_bindings(tracer);
+            if tracer {
+                f.heap = true;
+                f.views.push(super::ATLAS_VIEW);
+                f.interface = Some(super::Interface {
+                    group_base: Some(7),
+                    strides: true,
+                    samplers: super::ATLAS_SAMPLERS.to_vec(),
+                });
+            }
+            f
+        };
+        let mut base = make(hash);
+        base.wide = Some(Box::new(make(hash)));
         for form in forms {
-            let mut variant = blank(&format!("{hash} {form:?}"));
-            variant.wide = wide.then(|| Box::new(blank(&format!("{hash} {form:?} wide"))));
+            let mut variant = make(&format!("{hash} {form:?}"));
+            variant.wide = wide.then(|| Box::new(make(&format!("{hash} {form:?} wide"))));
             match form {
                 Layout => base.atlas = Some(Box::new(variant)),
                 Lamp => base.lamp = Some(Box::new(variant)),
@@ -2094,6 +2204,47 @@ mod atlas_form_tests {
         assert_eq!(super::effective_form(Lamp, |f| form_ready(&old, f)), Console);
         assert!(form_ready(&HashMap::new(), Console));
         assert!(!form_ready(&HashMap::new(), Layout));
+    }
+
+    #[test]
+    fn both_heaps_and_all_seven_programs_must_run_on_the_actual_device() {
+        for hash in SHADOW_ATLAS_REPLACEMENTS {
+            for wide in [false, true] {
+                let mut files = folder(&[Layout, Lamp], true);
+                let key = (hash.to_owned(), "compute");
+                let lamp = files.get_mut(&key).unwrap().lamp.as_mut().unwrap();
+                let file = if wide { lamp.wide.as_mut().unwrap() } else { lamp };
+                file.native_16bit = true;
+                let choose = |native| effective_form(Lamp, |f| super::form_ready(&files, f, native));
+                assert_eq!(choose(false), Layout);
+                assert_eq!(choose(true), Lamp);
+            }
+        }
+    }
+
+    #[test]
+    fn one_bad_atlas_interface_disqualifies_the_whole_form() {
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+        if !out.is_dir() {
+            return;
+        }
+        let mut files = super::read(&out).expect("built shader replacements");
+        let choose = |files: &_| effective_form(Lamp, |f| form_ready(files, f));
+        assert_eq!(choose(&files), Lamp);
+        assert!(form_ready(&files, Layout));
+        assert_eq!(effective_form(Lamp, |f| super::form_ready(&files, f, false)), Console);
+        let key = ("07c93bfb77fecebb".to_owned(), "compute");
+        let perturb_view = |files: &mut HashMap<(String, &'static str), File>| {
+            files.get_mut(&key).unwrap().lamp.as_mut().unwrap().wide.as_mut().unwrap().views[0].dword ^= 1;
+        };
+        perturb_view(&mut files);
+        assert_eq!(choose(&files), Layout);
+        perturb_view(&mut files);
+        files.get_mut(&key).unwrap().lamp.as_mut().unwrap().interface = None;
+        assert_eq!(choose(&files), Layout);
+        let dn = files.get_mut(&("c07823591d4c66c0".to_owned(), "compute")).unwrap();
+        dn.atlas.as_mut().unwrap().bindings[0].upper = u32::MAX;
+        assert_eq!(choose(&files), Console);
     }
 
     #[test]
