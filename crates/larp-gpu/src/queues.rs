@@ -1,3 +1,4 @@
+// Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 //! The host's two queues. The title has one graphics queue and four
 //! compute queues, ordered against each other only by its own fences (its
 //! value waits and bottom-of-pipe writes, and its queue fences). Its
@@ -132,7 +133,7 @@ fn parse_one_queue(value: Option<&str>) -> bool {
     value.is_some_and(|value| value.trim() == "1")
 }
 
-fn one() -> bool {
+pub(crate) fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());

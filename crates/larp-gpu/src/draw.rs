@@ -1,3 +1,4 @@
+// Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 // Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
 // Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
 // Table packing and copy accounting adapted from fixafail/Razor 47dacdd (GPL-3.0-or-later).
@@ -4296,17 +4297,22 @@ impl State {
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
-        let gpu = host.shifts_gpu()?;
+        let compute = list.is_compute();
+        let gpu = host.shifts_gpu_for(compute)?;
         let asked = (id, self.heaps, gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
         }
         self.heap_tables[1] = asked;
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.shifts_buffer()
+        // The list may outlive the title's heap object, which owns the table
+        // and its optional `TableMirror` staging upload + dirty bitmaps.
+        if let Some(buffer) = host.shifts_buffer_for(compute)
             && list.first_use(buffer.as_raw() as usize)
         {
             list.keep(buffer);
+            if let Some(mirror) = host.shifts_mirror() {
+                list.hold(Box::new(mirror));
+            }
         }
         Some(gpu)
     }
@@ -4339,16 +4345,23 @@ impl State {
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
-        let gpu = host.strides_gpu()?;
+        let compute = list.is_compute();
+        let gpu = host.strides_gpu_for(compute)?;
         let asked = (id, self.heaps, gpu);
         if self.heap_tables[0] == asked {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
-        // The sweep is once per list, but every bound table must live until
-        // execution, including a second heap bound after the first sweep.
-        if let Some(buffer) = host.strides_buffer() {
+        // The sweep is once per list, but every bound table (and its optional
+        // `TableMirror`) must live until execution, including a second heap
+        // bound after the first sweep.
+        if let Some(buffer) = host.strides_buffer_for(compute)
+            && list.first_use(buffer.as_raw() as usize)
+        {
             list.keep(buffer);
+            if let Some(mirror) = host.strides_mirror() {
+                list.hold(Box::new(mirror));
+            }
         }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;

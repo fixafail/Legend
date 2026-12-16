@@ -1,3 +1,4 @@
+// Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 // Streaming and allocation work adapted from fixafail/Razor a64bf95 + a63a53d (GPL-3.0-or-later).
 // Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 9a53a31, 4684b4b and skuza-oss/vodka (GPL-3.0-or-later). See CREDITS.md.
@@ -8723,12 +8724,14 @@ impl Host {
         out
     }
 
-    /// Flushes dirty 4-KiB pages of VRAM-mirrored descriptor tables (`SLOT_STRIDES` /
-    /// `SLOT_SHIFTS`) onto the graphics queue ahead of a compute-queue submission so
-    /// [`Host::sends_signal`] orders compute lists behind the copy.
-    fn flush_table_mirrors_on_graphics(&self, number: u64) {
+    /// DIRECT plane bridges in a compute batch use the graphics table.
+    /// Submit its pages in the graphics FIFO, before any such bridge.
+    fn flush_gfx_table_mirrors_for_plane_bridge(&self, number: u64) {
+        if !crate::descriptor::host::has_dirty_mirrors(false) {
+            return;
+        }
         let (lease, list) = self.required_small(false);
-        let tables = crate::descriptor::host::take_dirty_mirrors();
+        let tables = crate::descriptor::host::take_dirty_mirrors(false);
         if tables.is_empty() {
             // SAFETY: closing an unused open command list before returning it to the pool.
             if unsafe { list.Close() }.is_ok() {
@@ -8757,7 +8760,6 @@ impl Host {
             list.Close()
         };
         let cl = required_submission(recorded, &list, "descriptor table mirrors");
-        self.graphics_send(crate::queues::SEND_COPIES, |_| true);
         // SAFETY: a closed direct command list on our graphics queue.
         self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.ExecuteCommandLists(&[Some(cl)]) });
         self.card_sent(crate::queues::GRAPHICS);
@@ -8797,7 +8799,7 @@ impl Host {
     /// 2. Executes all GPU-order `card_fills` across `runs` behind resource-scoped
     ///    UAV barriers on their distinct source shadow buffers,
     /// 3. Mirrors dirty 4-KiB pages of VRAM-mirrored `SLOT_STRIDES` / `SLOT_SHIFTS`
-    ///    tables (inline on `GRAPHICS`, or ordered via `graphics_send` on `COMPUTE`),
+    ///    tables into this queue’s independent buffer,
     /// 4. Transitions every touched `DEFAULT` / `GPU_UPLOAD` destination buffer from
     ///    `COPY_DEST -> GENERIC_READ` in one batched `ResourceBarrier`.
     fn submission_prelude(
@@ -8805,17 +8807,16 @@ impl Host {
         number: u64,
         runs: &[&HostList],
         queue: usize,
-        floor: u64,
         noted: &mut PreludeNotes,
         will_run: bool,
         leading_barriers: (&[crate::barriers::Global], &[crate::barriers::Texture]),
-    ) -> (Option<ID3D12CommandList>, bool) {
+    ) -> Option<ID3D12CommandList> {
         if !will_run {
             let mut discarded = Vec::new();
             for list in runs {
                 list.take_card_fills(&mut discarded);
             }
-            return (None, false);
+            return None;
         }
         let any_fills = runs.iter().any(|list| list.has_card_fills());
         let mut mirrored_chunks = Vec::new();
@@ -8824,25 +8825,17 @@ impl Host {
                 list.mirrored_chunks(&mut mirrored_chunks);
             }
         }
-        let any_dirty_tables = crate::descriptor::host::has_dirty_mirrors();
-        let wants_inline_tables = if !any_dirty_tables {
-            false
-        } else if queue == crate::queues::COMPUTE {
-            self.flush_table_mirrors_on_graphics(number);
-            false
-        } else {
-            true
-        };
+        let is_compute = queue == crate::queues::COMPUTE && crate::queues::async_compute();
+        let any_dirty_tables = crate::descriptor::host::has_dirty_mirrors(is_compute);
         if mirrored_chunks.is_empty()
             && !any_fills
-            && !wants_inline_tables
+            && !any_dirty_tables
             && leading_barriers.0.is_empty()
             && leading_barriers.1.is_empty()
         {
-            return (None, false);
+            return None;
         }
         let _zone = larp_tracy::zone!("submission prelude");
-        let is_compute = queue == crate::queues::COMPUTE && crate::queues::async_compute();
         // Acquire the prelude command list BEFORE draining fills or dirty
         // table mirrors so a list allocation failure cannot drop work (F8).
         let (lease, list) = self.required_small(is_compute);
@@ -8853,18 +8846,8 @@ impl Host {
         noted
             .read
             .extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
-        let mut inline_table_needs_sends_at = false;
-        let inline_tables = if wants_inline_tables {
-            let dirty = crate::descriptor::host::take_dirty_mirrors();
-            if !dirty.is_empty() {
-                // Order inline table mirrors behind in-flight COMPUTE without setting
-                // `sends_made` prematurely before `sub_prelude` is actually executed.
-                if self.has_flights(crate::queues::COMPUTE, floor) {
-                    self.graphics_wait_compute(crate::queues::SEND_COPIES, |_| true);
-                }
-                inline_table_needs_sends_at = true;
-            }
-            dirty
+        let inline_tables = if any_dirty_tables {
+            crate::descriptor::host::take_dirty_mirrors(is_compute)
         } else {
             Vec::new()
         };
@@ -8878,7 +8861,7 @@ impl Host {
             if unsafe { list.Close() }.is_ok() {
                 keep_small_for(is_compute, number, (lease, list), Vec::new());
             }
-            return (None, false);
+            return None;
         }
         let mut held_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(fills.len());
         // SAFETY: an open direct command list and live upload/default/shadow buffers.
@@ -8968,7 +8951,7 @@ impl Host {
         };
         let out = Some(required_submission(recorded, &list, "submission prelude"));
         keep_small_for(is_compute, number, (lease, list), held_shadows);
-        (out, inline_table_needs_sends_at)
+        out
     }
 
     /// Ahead of submission `number`'s lists, and of the card's other copies
@@ -12868,16 +12851,14 @@ impl Host {
         // Any behind-the-lists layer work (`copyback::behind`, `card.check`) runs
         // after `runs`; stamp it before recording the submission-wide prelude at `at = 0`.
         crate::cardzones::layers_before(runs.len(), queue);
-        let (sub_prelude, sub_prelude_needs_sends_at) = self.submission_prelude(
+        let sub_prelude = self.submission_prelude(
             this_submission,
             runs,
             queue,
-            floor,
             &mut noted,
             will_run_any || !lists.is_empty(),
             (&leading_globals, &leading_textures),
         );
-        deferred_needs_sends_at |= sub_prelude_needs_sends_at;
         let pre_count = deferred_tex_cmds.len() + usize::from(sub_prelude.is_some());
         if pre_count > 0 {
             let mut pre: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(pre_count);
@@ -12955,7 +12936,7 @@ impl Host {
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
-                // When async compute is active and deferred uploads/table mirrors
+                // When async compute is active and deferred uploads
                 // sit in `lists[0..pre_count]`, signal right after `pre_count` so
                 // `self.sends_at` unblocks subsequent COMPUTE work without waiting
                 // for all GRAPHICS draws in this submission to complete.
@@ -12974,6 +12955,9 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
+                if !plane_bridges.is_empty() {
+                    self.flush_gfx_table_mirrors_for_plane_bridge(this_submission);
+                }
                 self.send_groups(&mut submitted, queue, &lists, &ends, &plane_bridges)
                     .map(|sent| (sent, pre_mark_idx))
             });

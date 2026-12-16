@@ -228,3 +228,9 @@ and [a63a53d](https://github.com/fixafail/Razor/commit/a63a53d),
 skuza-oss/vodka #1310 and larpcity/larp #5479 (GPL-3.0-or-later).
 Legend uses its existing mip wave planner, checks the C ABI for failed
 budget queries and keeps its hardware-specific texture caps.
+
+Per-queue stride and shift table replicas and their lifetime protection adapt
+[fixafail/Razor f62581f](https://github.com/fixafail/Razor/commit/f62581f)
+and [e5db685](https://github.com/fixafail/Razor/commit/e5db685)
+(GPL-3.0-or-later). Legend retains its checked prelude submission, graphics
+plane bridges and separate synchronization for all texture uploads.

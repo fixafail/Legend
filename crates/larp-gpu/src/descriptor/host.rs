@@ -1,3 +1,4 @@
+// Per-queue descriptor tables adapted from fixafail/Razor f62581f + e5db685 (GPL-3.0-or-later).
 // Adapted from fixafail/Razor 3591259 + 4684b4b and skuza-oss/vodka v0.7.4–v0.7.5 (GPL-3.0-or-later).
 // Recording hot paths adapted from fixafail/Razor 15420c0 (GPL-3.0-or-later). See CREDITS.md.
 // Host safety changes adapted from fixafail/Razor 5bc2047 (GPL-3.0-or-later). See CREDITS.md.
@@ -429,11 +430,13 @@ pub(crate) struct HostHeap {
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
-    /// (`larp_shader::emit::SLOT_STRIDES`): a card-mapped, VRAM-mirrored, or
-    /// upload buffer of `SLOT_STRIDES_COUNT` dwords, its GPU address and CPU mapping.
+    /// (`larp_shader::emit::SLOT_STRIDES`): a card-mapped (`GPU_UPLOAD`),
+    /// per-queue VRAM-mirrored, or upload buffer of `SLOT_STRIDES_COUNT`
+    /// dwords, its primary (graphics) GPU address and CPU mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
-    /// When `strides` is mirrored from `UPLOAD -> DEFAULT` VRAM, owns the
-    /// upload staging buffer backing `strides.2` and tracks dirty 4-KiB pages.
+    /// When `strides` is mirrored from `UPLOAD -> DEFAULT` VRAM per queue,
+    /// owns the upload staging buffer backing `strides.2`, the optional
+    /// async-compute `DEFAULT` replica, and per-queue dirty 4-KiB bitmaps.
     strides_mirror: Option<std::sync::Arc<TableMirror>>,
     /// Shadow copy of `strides` in normal RAM so no-op writes skip touching
     /// write-combined GPU memory (avoiding PCIe WC buffer flushes on subsequent locks).
@@ -832,8 +835,8 @@ impl HostHeap {
             (!sampler)
                 .then(|| {
                     let bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
-                    // Read by shaders, only written by the CPU: in the card's
-                    // memory, as the lists' scratch memory.
+                    // Read by shaders, only written by the CPU: prefer ReBAR
+                    // `GPU_UPLOAD` when available.
                     if let Some((buffer, data)) = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
                         // SAFETY: the buffer's whole mapping; a live buffer.
                         let gpu = unsafe {
@@ -846,20 +849,43 @@ impl HostHeap {
                     let (upload, data) = host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?;
                     // SAFETY: the buffer's whole mapping.
                     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-                    if !crate::host::on_wine()
-                        && let Some(default) = host.default_read_buffer(crate::hostmem::Pool::Bind, bytes)
+                    // Mirror into per-queue `DEFAULT` VRAM buffers so each
+                    // queue updates its own replica inline inside
+                    // `submission_prelude` with zero cross-queue waits or
+                    // PCIe shader-read contention. When `LARP_ASYNC_COMPUTE=0`
+                    // runs two concurrent DIRECT queues (`!one && !async_compute`),
+                    // command lists share `is_compute() == false`, so stay on
+                    // direct `UPLOAD` to avoid cross-queue aliasing.
+                    let async_compute = crate::queues::async_compute();
+                    let can_mirror = !crate::host::on_wine()
+                        && (crate::queues::one() || async_compute);
+                    if can_mirror
+                        && let Some(default_gfx) = host.default_read_buffer(crate::hostmem::Pool::Bind, bytes)
                     {
-                        // SAFETY: a live DEFAULT buffer; D3D12_HEAP_FLAG_NONE zero-initializes it.
-                        let gpu = unsafe { default.GetGPUVirtualAddress() };
-                        crate::host::name(&default, || format!("{what} (VRAM mirror)"));
-                        crate::host::name(&upload, || format!("{what} (upload staging)"));
-                        let mirror = register_table_mirror(upload, default.clone());
-                        tracing::info!(
-                            table = what,
-                            size_mb = bytes >> 20,
-                            "descriptor table: mirroring UPLOAD table into DEFAULT VRAM"
-                        );
-                        return Some((default, gpu, data as usize, Some(mirror)));
+                        let default_comp = if async_compute {
+                            host.default_read_buffer(crate::hostmem::Pool::Bind, bytes).map(|buf| {
+                                // SAFETY: a live DEFAULT buffer; D3D12_HEAP_FLAG_NONE zero-initializes it.
+                                let gpu = unsafe { buf.GetGPUVirtualAddress() };
+                                crate::host::name(&buf, || format!("{what} (VRAM mirror compute)"));
+                                (buf, gpu)
+                            })
+                        } else {
+                            None
+                        };
+                        if !async_compute || default_comp.is_some() {
+                            // SAFETY: a live DEFAULT buffer; D3D12_HEAP_FLAG_NONE zero-initializes it.
+                            let gpu = unsafe { default_gfx.GetGPUVirtualAddress() };
+                            crate::host::name(&default_gfx, || format!("{what} (VRAM mirror graphics)"));
+                            crate::host::name(&upload, || format!("{what} (upload staging)"));
+                            let mirror = register_table_mirror(upload, default_gfx.clone(), default_comp);
+                            tracing::info!(
+                                table = what,
+                                size_mb = bytes >> 20,
+                                async_compute,
+                                "descriptor table: per-queue DEFAULT VRAM mirror active"
+                            );
+                            return Some((default_gfx, gpu, data as usize, Some(mirror)));
+                        }
                     }
                     // SAFETY: a live buffer.
                     let gpu = unsafe { upload.GetGPUVirtualAddress() };
@@ -1517,20 +1543,55 @@ impl HostHeap {
     }
 
     /// The GPU address of the table of element strides by title slot (view
-    /// heaps).
-    pub(crate) fn strides_gpu(&self) -> Option<u64> {
+    /// heaps), selecting the compute-queue `DEFAULT` replica when `compute` is
+    /// true and per-queue VRAM mirroring is active.
+    pub(crate) fn strides_gpu_for(&self, compute: bool) -> Option<u64> {
+        if compute
+            && let Some(mirror) = &self.strides_mirror
+            && let Some((_, gpu)) = &mirror.default_comp
+        {
+            return Some(*gpu);
+        }
         self.strides.as_ref().map(|s| s.1)
     }
 
+    /// The primary (graphics) GPU address of the table of element strides.
+    #[cfg(test)]
+    pub(crate) fn strides_gpu(&self) -> Option<u64> {
+        self.strides_gpu_for(false)
+    }
+
     /// The GPU address of the table of raw view shifts by host slot (view
-    /// heaps; see the field).
-    pub(crate) fn shifts_gpu(&self) -> Option<u64> {
+    /// heaps; see the field), selecting the compute-queue `DEFAULT` replica
+    /// when `compute` is true and per-queue VRAM mirroring is active.
+    pub(crate) fn shifts_gpu_for(&self, compute: bool) -> Option<u64> {
+        if compute
+            && let Some((_, shifts)) = &self.shifts
+            && let Some(mirror) = &shifts.mirror
+            && let Some((_, gpu)) = &mirror.default_comp
+        {
+            return Some(*gpu);
+        }
         self.shifts.as_ref().map(|s| s.0)
     }
 
-    /// The table of raw view shifts by host slot (see the field).
-    pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
+    /// The table of raw view shifts by host slot for `compute` vs graphics lists.
+    pub(crate) fn shifts_buffer_for(&self, compute: bool) -> Option<&ID3D12Resource> {
+        if compute
+            && let Some((_, shifts)) = &self.shifts
+            && let Some(mirror) = &shifts.mirror
+            && let Some((buf, _)) = &mirror.default_comp
+        {
+            return Some(buf);
+        }
         self.shifts.as_ref().map(|s| &s.1.buffer)
+    }
+
+    /// Strong handle to the shift table's [`TableMirror`] (when VRAM-mirrored)
+    /// so a command list that outlives its title [`Heap`] still keeps pending
+    /// dirty-page copies live until `submission_prelude` drains them.
+    pub(crate) fn shifts_mirror(&self) -> Option<std::sync::Arc<TableMirror>> {
+        self.shifts.as_ref()?.1.mirror.clone()
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
@@ -1553,9 +1614,28 @@ impl HostHeap {
             .map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Acquire)))
     }
 
-    /// The table's buffer, for a list to hold.
-    pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
+    /// The table's buffer for `compute` vs graphics lists, for a list to hold.
+    pub(crate) fn strides_buffer_for(&self, compute: bool) -> Option<&ID3D12Resource> {
+        if compute
+            && let Some(mirror) = &self.strides_mirror
+            && let Some((buf, _)) = &mirror.default_comp
+        {
+            return Some(buf);
+        }
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// Strong handle to the stride table's [`TableMirror`] (when VRAM-mirrored)
+    /// so a command list that outlives its title [`Heap`] keeps pending dirty-page
+    /// copies live until `submission_prelude` drains them.
+    pub(crate) fn strides_mirror(&self) -> Option<std::sync::Arc<TableMirror>> {
+        self.strides_mirror.clone()
+    }
+
+    /// The primary (graphics) stride table buffer.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
+        self.strides_buffer_for(false)
     }
 
     /// Makes host slot `index` (title slot `handle`) null again if it shows
@@ -2788,41 +2868,77 @@ const MIRROR_PAGE_COUNT: usize = (MIRROR_TABLE_BYTES >> MIRROR_PAGE_SHIFT) as us
 const MIRROR_WORDS: usize = MIRROR_PAGE_COUNT.div_ceil(64);
 const _: () = assert!(MIRROR_TABLE_BYTES % MIRROR_PAGE_BYTES == 0);
 
-/// Dirty-page tracker for an `UPLOAD -> DEFAULT` VRAM-mirrored descriptor table
-/// (`SLOT_STRIDES` or `SLOT_SHIFTS`) on systems without `GPU_UPLOAD` heaps.
-struct TableMirror {
+/// Per-queue dirty-page tracker for an `UPLOAD -> DEFAULT` VRAM-mirrored
+/// descriptor table (`SLOT_STRIDES` or `SLOT_SHIFTS`) on non-`GPU_UPLOAD`
+/// hosts. Queue 0 (`GRAPHICS`) and queue 1 (`COMPUTE`) each own an independent
+/// `DEFAULT` replica and dirty bitmap so each queue mirrors inline inside its
+/// own `submission_prelude` with zero cross-queue fence waits.
+pub(crate) struct TableMirror {
     upload: ID3D12Resource,
-    default: ID3D12Resource,
-    dirty: [std::sync::atomic::AtomicU64; MIRROR_WORDS],
+    default_gfx: ID3D12Resource,
+    default_comp: Option<(ID3D12Resource, u64)>,
+    dirty: [[std::sync::atomic::AtomicU64; MIRROR_WORDS]; 2],
+}
+
+static DIRTY_MIRROR_ANY: [std::sync::atomic::AtomicBool; 2] = [
+    std::sync::atomic::AtomicBool::new(false),
+    std::sync::atomic::AtomicBool::new(false),
+];
+static TABLE_MIRRORS: Mutex<Vec<std::sync::Weak<TableMirror>>> = Mutex::new(Vec::new());
+
+#[inline]
+fn mark_queue_dirty(
+    dirty: &[std::sync::atomic::AtomicU64],
+    any: &std::sync::atomic::AtomicBool,
+    index: u32,
+) {
+    let page = ((index as usize) * 4) >> MIRROR_PAGE_SHIFT;
+    if let Some(word) = dirty.get(page >> 6) {
+        // Dekker ordering paired with `take_dirty_mirrors` (`any.swap(false, SeqCst)`
+        // followed by `word.swap(0, SeqCst)`): guarantees zero lost dirty pages
+        // while keeping burst writes free of repeated cache-line invalidations.
+        word.fetch_or(1u64 << (page & 63), std::sync::atomic::Ordering::SeqCst);
+        if !any.load(std::sync::atomic::Ordering::SeqCst) {
+            any.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 impl TableMirror {
-    fn new(upload: ID3D12Resource, default: ID3D12Resource) -> Self {
+    fn new(
+        upload: ID3D12Resource,
+        default_gfx: ID3D12Resource,
+        default_comp: Option<(ID3D12Resource, u64)>,
+    ) -> Self {
         Self {
             upload,
-            default,
-            dirty: [const { std::sync::atomic::AtomicU64::new(0) }; MIRROR_WORDS],
+            default_gfx,
+            default_comp,
+            dirty: [
+                [const { std::sync::atomic::AtomicU64::new(0) }; MIRROR_WORDS],
+                [const { std::sync::atomic::AtomicU64::new(0) }; MIRROR_WORDS],
+            ],
         }
     }
 
     #[inline]
     fn mark_slot(&self, index: u32) {
-        let page = ((index as usize) * 4) >> MIRROR_PAGE_SHIFT;
-        if let Some(word) = self.dirty.get(page >> 6) {
-            word.fetch_or(1u64 << (page & 63), std::sync::atomic::Ordering::Release);
+        mark_queue_dirty(&self.dirty[0], &DIRTY_MIRROR_ANY[0], index);
+        if self.default_comp.is_some() {
+            mark_queue_dirty(&self.dirty[1], &DIRTY_MIRROR_ANY[1], index);
         }
     }
 }
 
-static HAS_TABLE_MIRRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TABLE_MIRRORS: Mutex<Vec<std::sync::Weak<TableMirror>>> = Mutex::new(Vec::new());
-
-fn register_table_mirror(upload: ID3D12Resource, default: ID3D12Resource) -> std::sync::Arc<TableMirror> {
-    let mirror = std::sync::Arc::new(TableMirror::new(upload, default));
+fn register_table_mirror(
+    upload: ID3D12Resource,
+    default_gfx: ID3D12Resource,
+    default_comp: Option<(ID3D12Resource, u64)>,
+) -> std::sync::Arc<TableMirror> {
+    let mirror = std::sync::Arc::new(TableMirror::new(upload, default_gfx, default_comp));
     let mut reg = TABLE_MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
     reg.retain(|w| w.strong_count() > 0);
     reg.push(std::sync::Arc::downgrade(&mirror));
-    HAS_TABLE_MIRRORS.store(true, std::sync::atomic::Ordering::Release);
     mirror
 }
 
@@ -2833,7 +2949,7 @@ fn drain_dirty_spans(dirty: &[std::sync::atomic::AtomicU64], page_bytes: u64, to
     let mut cur_start: Option<u64> = None;
     let mut cur_end: u64 = 0;
     for (word_idx, atom) in dirty.iter().enumerate() {
-        let mut bits = atom.swap(0, std::sync::atomic::Ordering::AcqRel);
+        let mut bits = atom.swap(0, std::sync::atomic::Ordering::SeqCst);
         if bits == 0 {
             if let Some(start) = cur_start.take() {
                 spans.push((start, cur_end - start));
@@ -2869,26 +2985,21 @@ fn drain_dirty_spans(dirty: &[std::sync::atomic::AtomicU64], page_bytes: u64, to
     spans
 }
 
-/// Returns `true` if any active VRAM-mirrored descriptor table currently has
-/// at least one dirty 4-KiB page, without clearing any dirty bits (`RZ-SAF-04`/`F8`).
-pub(crate) fn has_dirty_mirrors() -> bool {
-    if !HAS_TABLE_MIRRORS.load(std::sync::atomic::Ordering::Acquire) {
-        return false;
-    }
-    let alive: Vec<std::sync::Arc<TableMirror>> = {
-        let reg = TABLE_MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
-        reg.iter().filter_map(|w| w.upgrade()).collect()
-    };
-    alive
-        .iter()
-        .any(|m| m.dirty.iter().any(|a| a.load(std::sync::atomic::Ordering::Acquire) != 0))
+/// Lock-free peek returning `true` if queue `compute` (`false` = graphics,
+/// `true` = async compute) may have dirty 4-KiB descriptor-table pages to
+/// mirror, without clearing any dirty bits (`F8`).
+#[inline]
+pub(crate) fn has_dirty_mirrors(compute: bool) -> bool {
+    DIRTY_MIRROR_ANY[usize::from(compute)].load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Drains dirty 4-KiB page spans across all active VRAM-mirrored descriptor
-/// tables (`SLOT_STRIDES` / `SLOT_SHIFTS`). Fast-paths to empty with a single
-/// atomic load when `GPU_UPLOAD` is active or no mirrors exist.
-pub(crate) fn take_dirty_mirrors() -> Vec<(ID3D12Resource, ID3D12Resource, Vec<(u64, u64)>)> {
-    if !HAS_TABLE_MIRRORS.load(std::sync::atomic::Ordering::Acquire) {
+/// Drains dirty 4-KiB page spans for queue `compute` (`false` = graphics,
+/// `true` = async compute) across all active per-queue VRAM-mirrored
+/// descriptor tables (`SLOT_STRIDES` / `SLOT_SHIFTS`). Fast-paths to empty
+/// with a single atomic exchange when no pages changed for that queue.
+pub(crate) fn take_dirty_mirrors(compute: bool) -> Vec<(ID3D12Resource, ID3D12Resource, Vec<(u64, u64)>)> {
+    let q = usize::from(compute);
+    if !DIRTY_MIRROR_ANY[q].swap(false, std::sync::atomic::Ordering::SeqCst) {
         return Vec::new();
     }
     let alive: Vec<std::sync::Arc<TableMirror>> = {
@@ -2906,23 +3017,33 @@ pub(crate) fn take_dirty_mirrors() -> Vec<(ID3D12Resource, ID3D12Resource, Vec<(
     };
     let mut dirty_tables = Vec::new();
     for m in alive {
-        let spans = drain_dirty_spans(&m.dirty, MIRROR_PAGE_BYTES, MIRROR_TABLE_BYTES);
+        let default = if compute {
+            let Some((buf, _)) = &m.default_comp else {
+                continue;
+            };
+            buf.clone()
+        } else {
+            m.default_gfx.clone()
+        };
+        let spans = drain_dirty_spans(&m.dirty[q], MIRROR_PAGE_BYTES, MIRROR_TABLE_BYTES);
         if !spans.is_empty() {
-            dirty_tables.push((m.upload.clone(), m.default.clone(), spans));
+            dirty_tables.push((m.upload.clone(), default, spans));
         }
     }
     dirty_tables
 }
 
 pub(crate) struct Shifts<B = ID3D12Resource> {
-    /// Backing resource owning the GPU-visible table (`DEFAULT` when mirrored,
-    /// `GPU_UPLOAD` / `UPLOAD` otherwise), kept alive as long as `Shifts` lives.
+    /// Backing resource owning the primary (graphics) GPU-visible table
+    /// (`DEFAULT` when mirrored, `GPU_UPLOAD` / `UPLOAD` otherwise), kept
+    /// alive as long as `Shifts` lives.
     buffer: B,
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
     held: Box<[std::sync::atomic::AtomicU8]>,
-    /// When mirrored into `DEFAULT` VRAM, owns the upload staging resource
-    /// backing `card` and tracks dirty 4-KiB pages.
+    /// When mirrored into per-queue `DEFAULT` VRAM, owns the upload staging
+    /// resource backing `card`, optional async-compute replica, and per-queue
+    /// dirty 4-KiB bitmaps.
     mirror: Option<std::sync::Arc<TableMirror>>,
 }
 // SAFETY: `buffer` / `mirror` own the mapping for as long as `Shifts` lives; a slot's
@@ -2939,7 +3060,7 @@ static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 impl<B> Shifts<B> {
     /// Over the table mapped at `card`, kept alive by `buffer`:
     /// `SLOT_STRIDES_COUNT` dwords of zero.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn new(buffer: B, card: *mut u32) -> Self {
         Self::new_with_mirror(buffer, card, None)
     }
@@ -6170,6 +6291,122 @@ mod tests {
         // Clamping against total_bytes at the end.
         let edge = [AtomicU64::new((1u64 << 2) | (1u64 << 3))];
         assert_eq!(drain_dirty_spans(&edge, 4096, 3 * 4096), vec![(2 * 4096, 4096)]);
+    }
+
+    #[test]
+    fn concurrent_queue_drains_cover_every_marked_page() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        let dirty = [const { [const { AtomicU64::new(0) }; MIRROR_WORDS] }; 2];
+        let any = [const { AtomicBool::new(false) }; 2];
+        let writers = AtomicUsize::new(4);
+        std::thread::scope(|scope| {
+            for q in 0..2 {
+                let (bits, pending, left) = (&dirty[q], &any[q], &writers);
+                scope.spawn(move || {
+                    let mut seen = [false; MIRROR_PAGE_COUNT];
+                    loop {
+                        let done = left.load(Ordering::Acquire) == 0;
+                        if pending.swap(false, Ordering::SeqCst) {
+                            for (at, bytes) in drain_dirty_spans(bits, MIRROR_PAGE_BYTES, MIRROR_TABLE_BYTES) {
+                                let pages = |n: u64| (n / MIRROR_PAGE_BYTES) as usize;
+                                seen[pages(at)..pages(at + bytes)].fill(true);
+                            }
+                        } else if done {
+                            break;
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                    assert!(seen.into_iter().all(|v| v));
+                    assert!(bits.iter().all(|b| b.load(Ordering::Acquire) == 0));
+                });
+            }
+            for shard in 0..4 {
+                let (dirty, any, left) = (&dirty, &any, &writers);
+                scope.spawn(move || {
+                    for page in (shard..MIRROR_PAGE_COUNT).step_by(4) {
+                        let index = ((page + 1) * (MIRROR_PAGE_BYTES as usize / 4) - 1) as u32;
+                        for q in 0..2 {
+                            mark_queue_dirty(&dirty[q], &any[q], index);
+                        }
+                    }
+                    left.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "isolated D3D12 process with an empty global mirror registry"]
+    fn list_holds_the_replica_pair_after_heap_release() {
+        use windows::core::Interface;
+        use crate::hostmem::Pool;
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        let (upload, _) = host.upload_buffer(Pool::Bind, MIRROR_TABLE_BYTES).unwrap();
+        let gfx = host.default_read_buffer(Pool::Bind, MIRROR_TABLE_BYTES).unwrap();
+        let comp = host.default_read_buffer(Pool::Bind, MIRROR_TABLE_BYTES).unwrap();
+        // SAFETY: a live GPU buffer on this device.
+        let va = unsafe { comp.GetGPUVirtualAddress() };
+        let table = register_table_mirror(upload, gfx.clone(), Some((comp.clone(), va)));
+        let weak = std::sync::Arc::downgrade(&table);
+        list.hold(Box::new(table.clone()));
+        table.mark_slot(0);
+        table.mark_slot(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
+        drop(table);
+        list.close();
+        for (compute, target) in [(true, comp), (false, gfx)] {
+            let entries = take_dirty_mirrors(compute);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].1.as_raw(), target.as_raw());
+            assert_eq!(entries[0].2, [(0, MIRROR_PAGE_BYTES), (MIRROR_TABLE_BYTES - MIRROR_PAGE_BYTES, MIRROR_PAGE_BYTES)]);
+            assert!(!has_dirty_mirrors(compute));
+        }
+        list.release();
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn per_queue_dirty_mirror_tracks_graphics_and_compute_independently() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let gfx_dirty = [const { AtomicU64::new(0) }; MIRROR_WORDS];
+        let comp_dirty = [const { AtomicU64::new(0) }; MIRROR_WORDS];
+        let any_gfx = AtomicBool::new(false);
+        let any_comp = AtomicBool::new(false);
+
+        // Slot 0 (page 0) and slot 1024 (page 1) written -> both queues marked.
+        mark_queue_dirty(&gfx_dirty, &any_gfx, 0);
+        mark_queue_dirty(&comp_dirty, &any_comp, 0);
+        mark_queue_dirty(&gfx_dirty, &any_gfx, 1024);
+        mark_queue_dirty(&comp_dirty, &any_comp, 1024);
+        assert!(any_gfx.load(Ordering::Acquire));
+        assert!(any_comp.load(Ordering::Acquire));
+
+        // Draining graphics leaves compute untouched.
+        assert!(any_gfx.swap(false, Ordering::SeqCst));
+        assert_eq!(
+            drain_dirty_spans(&gfx_dirty, MIRROR_PAGE_BYTES, MIRROR_TABLE_BYTES),
+            vec![(0, 2 * MIRROR_PAGE_BYTES)]
+        );
+        assert!(!any_gfx.load(Ordering::Acquire));
+        assert!(any_comp.load(Ordering::Acquire));
+
+        // Additional write after graphics drain dirties page 5 for both.
+        mark_queue_dirty(&gfx_dirty, &any_gfx, 5 * 1024);
+        mark_queue_dirty(&comp_dirty, &any_comp, 5 * 1024);
+
+        // Compute drains pages 0..1 AND page 5 together.
+        assert!(any_comp.swap(false, Ordering::SeqCst));
+        assert_eq!(
+            drain_dirty_spans(&comp_dirty, MIRROR_PAGE_BYTES, MIRROR_TABLE_BYTES),
+            vec![(0, 2 * MIRROR_PAGE_BYTES), (5 * MIRROR_PAGE_BYTES, MIRROR_PAGE_BYTES)]
+        );
+        // Graphics drains only the newly dirtied page 5.
+        assert!(any_gfx.swap(false, Ordering::SeqCst));
+        assert_eq!(
+            drain_dirty_spans(&gfx_dirty, MIRROR_PAGE_BYTES, MIRROR_TABLE_BYTES),
+            vec![(5 * MIRROR_PAGE_BYTES, MIRROR_PAGE_BYTES)]
+        );
     }
 }
 
