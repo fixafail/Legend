@@ -105,3 +105,6 @@ pipeline/make.rs as a reference. Legend counts claimed work under its own
 queue lock and keeps requested pipelines independent of the background cap.
 drivercache.rs adapts the one-shot NVIDIA DXCache idea from that revision.
 It checks page attributes and limits scans to the existing startup hold.
+Root signature replay uses the VICROOT1 format from pipeline/roots.rs in
+larp-more-better 58cf4da (GPL-3.0-or-later). Each D3D12 device has its own
+live objects. Legend validates record bounds and batches new descriptions.

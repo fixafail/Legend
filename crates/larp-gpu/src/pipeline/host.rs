@@ -1708,14 +1708,30 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
     if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes)) {
         return Ok(root.0.clone());
     }
-    // Made outside the lock: the driver may take a while.
-    // SAFETY: `bytes` is a whole serialized root signature.
+    // Serialize only first creations. Replay before the first live root
+    // and publish a single object per device, even with concurrent callers.
+    let mut all = ROOTS.write().unwrap_or_else(|e| e.into_inner());
+    let roots = all.entry(raw).or_insert_with(|| {
+        let mut loaded = HashMap::new();
+        for root in super::roots::load() {
+            if loaded.contains_key(&root) { continue; }
+            // SAFETY: bounded, complete serialized RTS0 container. D3D12
+            // validates the signature. A rejected one is not memoized.
+            let result: windows::core::Result<ID3D12RootSignature> = unsafe { device.CreateRootSignature(0, &root) };
+            if let Ok(signature) = result {
+                loaded.insert(root, SharedRoot(signature));
+            }
+        }
+        loaded
+    });
+    if let Some(root) = roots.get(bytes) {
+        return Ok(root.0.clone());
+    }
+    // SAFETY: the live serializer supplied the complete blob.
     let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
-    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
-    // Another thread may have made the same one meanwhile: every caller
-    // takes the one kept first.
-    let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
-    Ok(kept.0.clone())
+    roots.insert(bytes.to_vec(), SharedRoot(made.clone()));
+    super::roots::remember(bytes);
+    Ok(made)
 }
 
 #[cfg(test)]
@@ -1816,6 +1832,7 @@ mod cache_tests {
         }
 
         let (four, eight) = (serialized_root(4), serialized_root(8));
+        assert!(super::super::roots::whole(&four) && super::super::roots::whole(&eight));
         let a = cached_root(&hardware, &four).expect("made");
         let b = cached_root(&hardware, &four).expect("kept");
         assert_eq!(a.as_raw(), b.as_raw(), "one root signature per device and bytes");

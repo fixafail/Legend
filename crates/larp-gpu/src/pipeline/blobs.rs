@@ -1409,6 +1409,7 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writers' queues to drain, then says the counts.
 pub(crate) fn flush_pack(budget: Duration) {
+    super::roots::save();
     if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
         let flushed = pack.flush_timeout(budget);
         tracing::info!(

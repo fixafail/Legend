@@ -1289,6 +1289,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "fs2",
  "larp-core",
  "larp-formats",
  "larp-pipeline",

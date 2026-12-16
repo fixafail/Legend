@@ -2183,6 +2183,7 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && !cache_checked && LISTED_QUEUED.load(Ordering::Relaxed) && making_now() == 0 {
                     cache_checked = true;
+                    super::roots::save();
                     crate::drivercache::once(|| holding_input() && making_now() == 0 && WAITING.load(Ordering::Relaxed) == 0);
                     if WAITING.load(Ordering::Relaxed) != 0 || FINISHED.load(Ordering::Relaxed) != batch_from + made {
                         empty_since = None;
