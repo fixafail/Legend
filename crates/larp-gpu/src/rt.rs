@@ -1,3 +1,4 @@
+// Query fallback and ordering reviewed against Kosko4578/yotikz 0846d64c (GPL-3.0-or-later).
 // Non-finite RT input handling informed by Kosko4578/yotikz 08eba515 (GPL-3.0-or-later). See CREDITS.md.
 // Submission and RT work adapted from fixafail/Razor a3d0d6e and skuza-oss/vodka v0.7.5 (GPL-3.0-or-later).
 // Concurrency fixes adapted from fixafail/Razor c102dfc and skuza-oss/vodka (GPL-3.0-or-later).
@@ -169,6 +170,11 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    /// Address to bind for a missing TLAS. Sizing still needs the nonzero
+    /// address above as a stand-in for buffers populated at record time.
+    missing_gpu: u64,
+    #[cfg(feature = "diagnostics")]
+    suppress_queries: bool,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -225,6 +231,13 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+// DXR, "Additional SRV type": GPUVA zero is a defined miss for an
+// acceleration-structure SRV, in a root descriptor and on the view heap.
+// Skipping the entire dispatch would also lose its unrelated output.
+fn missing_address(empty: u64, guard_inputs: bool, keep_empty: bool) -> u64 {
+    if guard_inputs && !keep_empty { 0 } else { empty }
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -268,6 +281,14 @@ fn make_ready() -> Option<Ready> {
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
+    let keep_empty = guard_inputs && larp_core::switch::on("LARP_RT_EMPTY");
+    let missing_gpu = missing_address(empty_gpu, guard_inputs, keep_empty);
+    #[cfg(feature = "diagnostics")]
+    let suppress_queries = guard_inputs && !larp_core::switch::on_by_default("LARP_RAY_TRACING");
+    #[cfg(feature = "diagnostics")]
+    if suppress_queries {
+        tracing::warn!("LARP_RAY_TRACING=0: diagnostic null query targets, AS builds and shader dispatches retained");
+    }
     Some(Ready {
         device,
         decode,
@@ -275,6 +296,9 @@ fn make_ready() -> Option<Ready> {
         guard_inputs,
         empty,
         empty_gpu,
+        missing_gpu,
+        #[cfg(feature = "diagnostics")]
+        suppress_queries,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -1284,7 +1308,7 @@ pub(crate) fn released(at: usize, len: usize) {
 }
 
 /// The host GPU address of the top level a structure view names, for a translated query
-/// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
+/// (`draw.rs`): the host structure mapped at `title`, else an empty or null AS; kept alive with
 /// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
 /// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
 /// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
@@ -1314,6 +1338,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     list.note_rt_read();
     let pool = ready.copies.gpu;
+    #[cfg(feature = "diagnostics")]
+    if ready.suppress_queries {
+        count(hash, P_BOUND_EMPTY);
+        return Some((0, pool));
+    }
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
@@ -1337,7 +1366,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
-    Some((ready.empty_gpu, pool))
+    Some((ready.missing_gpu, pool))
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -1989,7 +2018,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let shown = s.built.get(&title).cloned().or_else(|| {
         made().map(|r| Shown {
             resource: r.empty.clone(),
-            gpu: r.empty_gpu,
+            gpu: r.missing_gpu,
             span: None,
             holds: None,
         })
@@ -1999,12 +2028,15 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
         s.by_handle.insert(handle, (title, None));
         return None;
     };
+    let location = shown.gpu;
+    #[cfg(feature = "diagnostics")]
+    let location = if made().is_some_and(|r| r.suppress_queries) { 0 } else { location };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_UNKNOWN,
         ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: shown.gpu },
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: location },
         },
     };
     let host = host()?;
@@ -2169,7 +2201,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
 #[cfg(feature = "diagnostics")]
 fn heap_counts() -> [u64; 7] {
     let (mut host, mut empty) = (0u64, 0u64);
-    let empty_gpu = made().map(|r| r.empty_gpu);
+    let empty_gpu = made().map(|r| r.missing_gpu);
     if let Some(s) = heap_slots().as_ref() {
         for (_, now) in s.by_handle.values() {
             match now {
@@ -3338,6 +3370,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
+        // The build's later barrier cannot order the title's UAV writes
+        // before these shader reads. Both decoders read the original inputs
+        // and write disjoint output ranges, so one leading barrier suffices.
+        if ready.guard_inputs {
+            // SAFETY: an open build list, a global UAV barrier owns no resource.
+            unsafe { l.cmd().ResourceBarrier(&[uav_barrier()]) };
+        }
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
@@ -5686,6 +5725,15 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn only_a_missing_structure_off_nvidia_uses_the_null_address() {
+        let empty = 0x10000;
+        assert_eq!(super::missing_address(empty, false, false), empty);
+        assert_eq!(super::missing_address(empty, false, true), empty);
+        assert_eq!(super::missing_address(empty, true, true), empty);
+        assert_eq!(super::missing_address(empty, true, false), 0);
     }
 
     #[test]

@@ -258,3 +258,8 @@ and validates generation, source words and destination before reuse.
 RT input hardening draws on [Kosko4578/yotikz](https://github.com/Kosko4578/yotikz/commit/08eba51527f710ec0712b59b004f19a0b48464a5)
 08eba515 (GPL-3.0-or-later). Legend keeps the native NVIDIA path, isolates
 refit-capable geometry and supplies a finite identity for masked transforms.
+
+RT decoder ordering and missing-structure handling were reviewed against
+[Kosko4578/yotikz 0846d64c](https://github.com/Kosko4578/yotikz/commit/0846d64c7703d45e9a7bae8e58e8711e8e6908ed)
+(GPL-3.0-or-later). Legend retains complete dispatches and binds a DXR null
+acceleration structure for an unavailable query target off NVIDIA.

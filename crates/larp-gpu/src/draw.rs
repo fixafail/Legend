@@ -2572,8 +2572,8 @@ impl Sent {
     ///
     /// # Safety
     /// An open list with the root signature of `param` set; the address is
-    /// in memory that lives until the list has run, the handle in the bound
-    /// heap.
+    /// in memory that lives until the list has run (or zero for a null
+    /// acceleration structure SRV), the handle in the bound heap.
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
@@ -4165,7 +4165,7 @@ impl State {
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
-                        // SAFETY: an open list; the structure lives while the list holds it.
+                        // SAFETY: a held structure, or DXR's explicit null AS address.
                         unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                         continue;
                     }
